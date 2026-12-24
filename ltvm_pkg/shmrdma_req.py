@@ -310,9 +310,11 @@ def host_checks(arch: str | None = None) -> list[Req]:
     qemu = _qemu(arch)
     caps = _qemu_caps(qemu)
     backend = shmrdma.SHARED_RAM_BACKEND
-    reinstall = "reinstall ltvm's QEMU: `sudo ltvm setup --qemu --force`"
-    qemu_fix: Callable[[], None] | None = None
     from .host_setup import is_macos
+    from .host_setup_version import install_command
+
+    reinstall = f"reinstall ltvm's QEMU: `{install_command()} --qemu --force`"
+    qemu_fix: Callable[[], None] | None = None
 
     if is_macos() and (arch or _native_arch()) != _native_arch():
         reinstall = (
@@ -562,20 +564,24 @@ def target_checks(t: Target) -> list[Req]:
             # last time), so only a forced rebuild retries it.
             fix=lambda: _build_image(t, force=True),
             how=f"ltvm build image {t.name}{k} --lustre-tree <tree> "
-            f"--force (a fetched image predates it, as does a cross-arch "
-            f"one built by an older ltvm)",
+            f"--force, or fetch a newer one (an image built or released "
+            f"before the module has none, nor has a cross-arch one built "
+            f"by an older ltvm)",
             recheck=lambda: _current_has_kmod(t),
         )
     )
     # a VM's own record means it was created already: one that
     # booted on such an image is warned about after it starts
     if has_kmod and t.has_kmod is None:
+        old = shmrdma.image_has_nic_tags(t.image) is False
         reqs.append(
             Req(
                 f"{t.name} image binds --nic shmrdma devices",
                 frozenset({SHMRDMA_NIC}),
-                shmrdma.image_has_nic_tags(t.image) is not False,
-                f"{t.image}: its guest module predates them",
+                not old,
+                f"{t.image}: its guest module predates them"
+                if old
+                else str(t.image),
                 fix=lambda: _build_image(t, force=True),
                 how=f"ltvm build image {t.name}{k} --lustre-tree "
                 f"<tree> --force",
@@ -647,7 +653,11 @@ def features_of(
 
 
 def refusal(
-    feats: set[str], t: Target | None = None, arch: str | None = None
+    feats: set[str],
+    t: Target | None = None,
+    arch: str | None = None,
+    *,
+    backend: str = "",
 ) -> str | None:
     """One message naming what *feats* lack here, or None if nothing.
 
@@ -658,9 +668,12 @@ def refusal(
     if not feats:
         return None
     arch = arch or (t.arch if t is not None else None)
-    reqs = host_checks(arch) + (target_checks(t) if t is not None else [])
+    native = backend != "whpx"
+    reqs = host_checks(arch) if native else []
+    if t is not None:
+        reqs += target_checks(t)
     missing = [r for r in reqs if r.hard and not r.ok and r.needed_by(feats)]
-    running = _root_daemon_check() if OWN_DAEMON in feats else None
+    running = _root_daemon_check() if native and OWN_DAEMON in feats else None
     if running is not None and not running.ok:
         missing.append(running)
     if not missing:
@@ -669,6 +682,7 @@ def refusal(
         SHMRDMA: "--shmrdma or --nic shmrdma",
         SHMNET: "--nic shmnet",
         HOST_NODE: "--host-node",
+        P2PMEM: "--p2pmem",
     }
     asked = ", ".join(flags[f] for f in sorted(feats) if f in flags)
     target = ""

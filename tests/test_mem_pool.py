@@ -28,6 +28,7 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     conf = tmp_path / "ltvm.conf"
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
     monkeypatch.setattr(mem_packing, "is_macos", lambda: False)
+    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
     monkeypatch.setattr(mem_packing.host_ksm, "running", lambda: False)
     mem_packing._warned.clear()
     return conf
@@ -253,6 +254,33 @@ class TestEvictability:
     def test_nodes_use_their_prior(self) -> None:
         r = mem_pool.plan(9e9, 0, [], [], [(2048, NODE, False, True)], P, True)
         assert r.need == math.ceil(mem_pool.PRIORS[(True, NODE)][0] * 2048)
+
+    def test_a_guest_under_prior_mem_holds_what_a_2_gib_one_does(self) -> None:
+        mean, sd = mem_pool.PRIORS[(True, SINGLE)]
+        small = mem_pool.plan(
+            9e9, 0, [], [], [(1536, SINGLE, False, True)], P, True
+        )
+        full = mem_pool.plan(
+            9e9, 0, [], [], [(2048, SINGLE, False, True)], P, True
+        )
+        assert small.need == full.need == math.ceil(mean * 2048)
+        assert small.margin == full.margin
+        # Never more than all of its own -m.
+        assert mem_pool.expected_share(0.72, 1024) == 1.0
+        assert mem_pool.expected_share(mean, 4096) == mean
+        r = mem_pool.plan(
+            9e9, 0, [], [], [(1024, SINGLE, False, True)], P, False
+        )
+        assert r.need == 1024
+        assert qemu_run.queue_want(1536, SINGLE, False)[0] == full.need
+
+    def test_observed_share_is_of_prior_mem_under_it(self) -> None:
+        guests = [_q(f"g{i}", 1200, mem=1536) for i in range(3)]
+        r = mem_pool.plan(
+            50000, 0, guests, [], [(1536, SINGLE, False, True)], P, True
+        )
+        assert r.shares[SINGLE] == round(1200 / 2048, 3)
+        assert r.need == 1200
 
     def test_ksm_priors_are_sookies_review_mix(self) -> None:
         # Sookie, 2026-12-14: the single-VM review suites with KSM's
@@ -593,6 +621,41 @@ class TestReaders:
         assert got["build cccccccccccc"].growth == 4096 - 1024
         assert got["build aaaaaaaaaaaa"].path == str(scope)
 
+    @pytest.mark.parametrize(
+        ("held", "limit", "growth"),
+        [
+            # 47 GB is a peak for 80 jobs at once; it is not charged.
+            (3000, 47104, 8192 - 3000),
+            (3000, 4096, 1096),
+            (12000, 47104, 3000),
+            (12000, 14336, 2336),
+            (12000, None, 3000),
+        ],
+    )
+    def test_a_build_is_charged_for_what_it_holds(
+        self, tmp_path: Path, held: int, limit: int | None, growth: int
+    ) -> None:
+        scope = tmp_path / "cg" / ("libpod-" + "a" * 64 + ".scope")
+        scope.mkdir(parents=True)
+        (scope / "cgroup.procs").write_text("21\n")
+        cache = 9000
+        (scope / "memory.current").write_text(str((held + cache) << 20))
+        (scope / "memory.stat").write_text(
+            f"anon {(held - 300) << 20}\nfile {cache << 20}\n"
+            f"kernel {300 << 20}\nshmem 0\n"
+        )
+        (scope / "memory.max").write_text(
+            "max\n" if limit is None else str(limit << 20)
+        )
+        (tmp_path / "proc" / "21").mkdir(parents=True)
+        (tmp_path / "proc" / "21" / "comm").write_text("make\n")
+        with (
+            patch.object(mem_pool, "PROC", tmp_path / "proc"),
+            patch.object(mem_pool, "CGROUP", tmp_path / "cg"),
+        ):
+            (got,) = mem_pool.builds(8192)
+        assert (got.held, got.growth) == (held, growth)
+
 
 def _running(tmp_vmdir: Path, *specs: tuple[str, int, str]) -> None:  # noqa: F811
     for i, (name, mem, owner) in enumerate(specs):
@@ -835,8 +898,14 @@ class TestReserve:
         ],
     )
     def test_default(
-        self, site: Path, total: int, pooled: int, watch: int
+        self,
+        site: Path,
+        total: int,
+        pooled: int,
+        watch: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
         site.write_text("[memory]\npacking = pooled\n")
         assert qemu_run._memory_reserve(total) == pooled
         assert qemu_run.watch_reserve(total) == watch
@@ -848,7 +917,16 @@ class TestReserve:
         assert qemu_run._memory_reserve(102400) == 10240
         assert qemu_run.watch_reserve(102400) == 10240
 
-    def test_sookies_lines_do_not_move(self, site: Path) -> None:
+    def test_macos_lines_come_from_the_pooled_reserve(
+        self, site: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: True)
+        assert qemu_run.watch_reserve(24576) == 1536
+
+    def test_sookies_lines_do_not_move(
+        self, site: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
         site.write_text("[memory]\npacking = pooled\n")
         p = mem_packing.settings()
         assert p is not None
@@ -863,6 +941,7 @@ class TestReserve:
         site.write_text("[memory]\npacking = pooled\n")
         with (
             patch.object(qemu_run, "_read_meminfo_mb", return_value=102400),
+            patch.object(qemu_run, "_cgroup_memory_limit_mb", return_value=0),
             patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
             patch.object(mem_pool, "foreign_qemus", return_value=[]),
             patch.object(mem_pool, "builds", return_value=[]),
@@ -1139,6 +1218,50 @@ class TestOthers:
             40000, 8192, [other], [], [(2048, SINGLE, False, True)], p, True
         )
         assert got.growth == 2048 - 1000
+
+    def test_overcommit_divides_the_peak(self, site: Path) -> None:
+        """[memory] overcommit stretches the not-evictable worst case, as
+        it stretches the reserved count's budget."""
+        other = Guest("dev", 4096, 1000, SINGLE, evictable=False)
+        site.write_text("[memory]\npacking = pooled\novercommit = 1.5\n")
+        p = mem_packing.settings()
+        assert p is not None and p.overcommit == 1.5
+        got = mem_pool.plan(
+            40000, 8192, [other], [], [(2048, SINGLE, False, False)], p, True
+        )
+        share = mem_pool.PEAKS[SINGLE] / 1.5
+        assert share > got.shares["single"]
+        assert got.growth == math.ceil(share * 4096) - 1000
+        assert got.fixed == math.ceil(share * 2048)
+        assert any("over overcommit 1.5" in line for line in got.describe())
+
+    def test_overcommit_stops_at_the_evictable_share(self, site: Path) -> None:
+        other = Guest("dev", 4096, 100, SINGLE, evictable=False)
+        site.write_text("[memory]\npacking = pooled\novercommit = 10\n")
+        p = mem_packing.settings()
+        assert p is not None
+        got = mem_pool.plan(40000, 8192, [other], [], [], p, True)
+        floor = got.shares["single"]
+        assert got.growth == math.ceil(floor * 4096) - 100
+
+    def test_others_wins_over_overcommit(self, site: Path) -> None:
+        other = Guest("dev", 4096, 1000, SINGLE, evictable=False)
+        site.write_text(
+            "[memory]\npacking = pooled\novercommit = 2\npacking_others = 0\n"
+        )
+        p = mem_packing.settings()
+        assert p is not None
+        got = mem_pool.plan(40000, 8192, [other], [], [], p, True)
+        assert got.growth == 0
+
+    def test_overcommit_leaves_unmerged_guests_whole(self, site: Path) -> None:
+        site.write_text("[memory]\npacking = pooled\novercommit = 2\n")
+        p = mem_packing.settings()
+        assert p is not None
+        got = mem_pool.plan(
+            40000, 8192, [], [], [(2048, SINGLE, True, False)], p, True
+        )
+        assert got.need == 2048
 
     def test_unset_takes_the_peak(self, site: Path) -> None:
         site.write_text("[memory]\npacking = pooled\n")

@@ -1,0 +1,286 @@
+From 307c6daf083ac87cd4bc5428fbf14e1ff83f82c8 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 14:27:50 -0600
+Subject: [PATCH 23/23] block: batch Windows file I/O and deallocate sparse
+ zero ranges
+
+Transfer each threaded request with one Windows read or write. Bounce
+scattered buffers once, as the overlapped path already does.
+
+Implement zero and discard requests for sparse files using the
+Windows file system control. Keep ordinary zero writes as a
+fallback where the caller needs to preserve allocation.
+---
+ block/file-win32.c | 184 ++++++++++++++++++++++++++++++---------------
+ block/trace-events |   2 +-
+ 2 files changed, 126 insertions(+), 60 deletions(-)
+
+diff --git a/block/file-win32.c b/block/file-win32.c
+index cb98462..95fd2d7 100644
+--- a/block/file-win32.c
++++ b/block/file-win32.c
+@@ -30,6 +30,7 @@
+ #include "qemu/memalign.h"
+ #include "qemu/module.h"
+ #include "qemu/option.h"
++#include "qemu/units.h"
+ #include "block/raw-aio.h"
+ #include "trace.h"
+ #include "block/thread-pool.h"
+@@ -64,87 +65,67 @@ typedef struct BDRVRawReopenState {
+     HANDLE hfile;
+ } BDRVRawReopenState;
+ 
++typedef struct RawWin32ZeroData {
++    HANDLE hfile;
++    int64_t offset;
++    int64_t bytes;
++    bool overlapped;
++} RawWin32ZeroData;
++
+ /*
+- * Read/writes the data to/from a given linear buffer.
++ * Read or write one linear buffer.
+  *
+  * Returns the number of bytes handles or -errno in case of an error. Short
+  * reads are only returned if the end of the file is reached.
+  */
+-static ssize_t handle_aiocb_rw(RawWin32AIOData *aiocb)
+-{
+-    size_t offset = 0;
+-    int i;
+-
+-    for (i = 0; i < aiocb->aio_niov; i++) {
+-        OVERLAPPED ov;
+-        DWORD ret, ret_count, len;
+-
+-        memset(&ov, 0, sizeof(ov));
+-        ov.Offset = (aiocb->aio_offset + offset);
+-        ov.OffsetHigh = (aiocb->aio_offset + offset) >> 32;
+-        len = aiocb->aio_iov[i].iov_len;
+-        if (aiocb->aio_type & QEMU_AIO_WRITE) {
+-            ret = WriteFile(aiocb->hfile, aiocb->aio_iov[i].iov_base,
+-                            len, &ret_count, &ov);
+-        } else {
+-            ret = ReadFile(aiocb->hfile, aiocb->aio_iov[i].iov_base,
+-                           len, &ret_count, &ov);
+-        }
+-        if (!ret) {
+-            if (!(aiocb->aio_type & QEMU_AIO_WRITE) &&
+-                GetLastError() == ERROR_HANDLE_EOF) {
+-                break;
+-            }
+-            return -EIO;
+-        }
+-        if (ret_count != len) {
+-            offset += ret_count;
+-            break;
++static ssize_t handle_aiocb_rw(RawWin32AIOData *aiocb, void *buf)
++{
++    OVERLAPPED ov = {
++        .Offset = aiocb->aio_offset,
++        .OffsetHigh = aiocb->aio_offset >> 32,
++    };
++    DWORD transferred;
++    BOOL ok;
++
++    if (aiocb->aio_type & QEMU_AIO_WRITE) {
++        ok = WriteFile(aiocb->hfile, buf, aiocb->aio_nbytes, &transferred, &ov);
++    } else {
++        ok = ReadFile(aiocb->hfile, buf, aiocb->aio_nbytes, &transferred, &ov);
++        if (!ok && GetLastError() == ERROR_HANDLE_EOF) {
++            return 0;
+         }
+-        offset += len;
+     }
+-
+-    return offset;
++    return ok ? (ssize_t)transferred : -EIO;
+ }
+ 
+ static ssize_t handle_aiocb_aligned(RawWin32AIOData *aiocb)
+ {
+     BlockDriverState *bs = aiocb->bs;
+-    size_t alignment = bdrv_min_mem_align(bs);
+     bool write = aiocb->aio_type & QEMU_AIO_WRITE;
+-    RawWin32AIOData request = *aiocb;
+-    struct iovec iov;
++    void *buf;
+     ssize_t ret;
+-    int i;
+ 
+-    if (!(bs->open_flags & BDRV_O_NOCACHE)) {
+-        return handle_aiocb_rw(aiocb);
+-    }
+-    for (i = 0; i < aiocb->aio_niov; i++) {
+-        if (!QEMU_IS_ALIGNED((uintptr_t)aiocb->aio_iov[i].iov_base, alignment) ||
+-            !QEMU_IS_ALIGNED(aiocb->aio_iov[i].iov_len,
+-                             bs->bl.request_alignment)) {
+-            break;
+-        }
++    if (!aiocb->aio_nbytes) {
++        return 0;
+     }
+-    if (i == aiocb->aio_niov) {
+-        return handle_aiocb_rw(aiocb);
++    buf = aiocb->aio_iov[0].iov_base;
++    if (aiocb->aio_niov == 1 &&
++        (!(bs->open_flags & BDRV_O_NOCACHE) ||
++         QEMU_IS_ALIGNED((uintptr_t)buf, bdrv_min_mem_align(bs)))) {
++        return handle_aiocb_rw(aiocb, buf);
+     }
+-    iov.iov_len = aiocb->aio_nbytes;
+-    iov.iov_base = qemu_try_blockalign(bs, iov.iov_len);
+-    if (iov.iov_base == NULL) {
++    buf = qemu_try_blockalign(bs, aiocb->aio_nbytes);
++    if (!buf) {
+         return -ENOMEM;
+     }
+     if (write) {
+-        iov_to_buf(aiocb->aio_iov, aiocb->aio_niov, 0, iov.iov_base, iov.iov_len);
++        iov_to_buf(aiocb->aio_iov, aiocb->aio_niov, 0, buf, aiocb->aio_nbytes);
+     }
+-    request.aio_iov = &iov;
+-    request.aio_niov = 1;
+-    ret = handle_aiocb_rw(&request);
++    ret = handle_aiocb_rw(aiocb, buf);
+     if (!write && ret > 0) {
+-        iov_from_buf(aiocb->aio_iov, aiocb->aio_niov, 0, iov.iov_base, ret);
++        iov_from_buf(aiocb->aio_iov, aiocb->aio_niov, 0, buf, ret);
+     }
+-    qemu_vfree(iov.iov_base);
++    qemu_vfree(buf);
+     return ret;
+ }
+ 
+@@ -216,7 +197,7 @@ static BlockAIOCB *paio_submit(BlockDriverState *bs, HANDLE hfile,
+     acb->aio_nbytes = count;
+     acb->aio_offset = offset;
+ 
+-    trace_file_paio_submit(acb, opaque, offset, count, type);
++    trace_file_paio_submit(acb, opaque, offset, count, type, qiov ? qiov->niov : 0);
+     return thread_pool_submit_aio(aio_worker, acb, cb, opaque);
+ }
+ 
+@@ -449,6 +430,7 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
+ 
+     /* When extending regular files, we get zeros from the OS */
+     bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
++    bs->supported_zero_flags = BDRV_REQ_MAY_UNMAP | BDRV_REQ_NO_FALLBACK;
+ 
+     ret = 0;
+ fail:
+@@ -493,6 +475,88 @@ static BlockAIOCB *raw_aio_flush(BlockDriverState *bs,
+     return paio_submit(bs, s->hfile, 0, NULL, 0, cb, opaque, QEMU_AIO_FLUSH);
+ }
+ 
++static int raw_sparse_zero_range(void *opaque)
++{
++    RawWin32ZeroData *req = opaque;
++    BY_HANDLE_FILE_INFORMATION info;
++    FILE_ZERO_DATA_INFORMATION range;
++    OVERLAPPED ov = { 0 };
++    HANDLE event = NULL;
++    uint64_t length, offset = req->offset, bytes = req->bytes;
++    DWORD transferred;
++    DWORD error;
++    BOOL ok;
++
++    if (!GetFileInformationByHandle(req->hfile, &info)) {
++        return -EIO;
++    }
++    length = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
++    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) ||
++        offset > length || bytes > length - offset) {
++        return -ENOTSUP;
++    }
++
++    if (req->overlapped) {
++        event = CreateEvent(NULL, TRUE, FALSE, NULL);
++        if (!event) {
++            return -EIO;
++        }
++        /* Keep this worker's completion out of the block AIO port. */
++        ov.hEvent = (HANDLE)((uintptr_t)event | 1);
++    }
++    range.FileOffset.QuadPart = req->offset;
++    range.BeyondFinalZero.QuadPart = req->offset + req->bytes;
++    ok = DeviceIoControl(req->hfile, FSCTL_SET_ZERO_DATA,
++                         &range, sizeof(range), NULL, 0, &transferred,
++                         event ? &ov : NULL);
++    if (!ok && event && GetLastError() == ERROR_IO_PENDING) {
++        ok = GetOverlappedResult(req->hfile, &ov, &transferred, TRUE);
++    }
++    error = ok ? ERROR_SUCCESS : GetLastError();
++    if (event) {
++        CloseHandle(event);
++    }
++    switch (error) {
++    case ERROR_SUCCESS:
++        return 0;
++    case ERROR_INVALID_FUNCTION:
++    case ERROR_NOT_SUPPORTED:
++    case ERROR_INVALID_PARAMETER:
++        return -ENOTSUP;
++    default:
++        return -EIO;
++    }
++}
++
++static coroutine_fn int raw_co_pdiscard(BlockDriverState *bs,
++                                        int64_t offset, int64_t bytes)
++{
++    BDRVRawState *s = bs->opaque;
++    RawWin32ZeroData req = {
++        .hfile = s->hfile,
++        .offset = offset,
++        .bytes = bytes,
++        .overlapped = s->aio != NULL,
++    };
++
++    return thread_pool_submit_co(raw_sparse_zero_range, &req);
++}
++
++static coroutine_fn int raw_co_pwrite_zeroes(BlockDriverState *bs,
++                                            int64_t offset, int64_t bytes,
++                                            BdrvRequestFlags flags)
++{
++    const uint64_t unit = 64 * KiB;
++    uint64_t first = QEMU_ALIGN_UP((uint64_t)offset, unit);
++
++    /* NTFS and ReFS only reclaim complete 64 KiB units. */
++    if (!(flags & BDRV_REQ_MAY_UNMAP) ||
++        (uint64_t)bytes < first - offset + unit) {
++        return -ENOTSUP;
++    }
++    return raw_co_pdiscard(bs, offset, bytes);
++}
++
+ static void raw_close(BlockDriverState *bs)
+ {
+     BDRVRawState *s = bs->opaque;
+@@ -778,6 +842,8 @@ BlockDriver bdrv_file = {
+     .bdrv_aio_pwritev   = raw_aio_pwritev,
+     .bdrv_aio_flush     = raw_aio_flush,
+ 
++    .bdrv_co_pdiscard      = raw_co_pdiscard,
++    .bdrv_co_pwrite_zeroes = raw_co_pwrite_zeroes,
+     .bdrv_co_truncate   = raw_co_truncate,
+     .bdrv_co_getlength  = raw_co_getlength,
+     .bdrv_co_get_allocated_file_size
+diff --git a/block/trace-events b/block/trace-events
+index 950c82d..a1a721d 100644
+--- a/block/trace-events
++++ b/block/trace-events
+@@ -59,7 +59,7 @@ qmp_block_job_dismiss(void *job) "job %p"
+ qmp_block_stream(void *bs) "bs %p"
+ 
+ # file-win32.c
+-file_paio_submit(void *acb, void *opaque, int64_t offset, int count, int type) "acb %p opaque %p offset %"PRId64" count %d type %d"
++file_paio_submit(void *acb, void *opaque, int64_t offset, int count, int type, int niov) "acb %p opaque %p offset %"PRId64" count %d type %d niov %d"
+ 
+ # io_uring.c
+ luring_cqe_handler(void *req, int ret) "req %p ret %d"
+-- 
+2.43.0
+

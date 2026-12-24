@@ -96,6 +96,31 @@ class TestQueue:
         assert sq.cmd_suite_queue(args) == 0
         return json.loads(capsys.readouterr().out)
 
+    @pytest.mark.parametrize(
+        "suite,shape,gb",
+        [
+            ("sanity-ec", "single-osts8", 1.75),
+            ("sanity-ec@cluster", "cluster-osts8", 6),
+        ],
+    )
+    def test_dial_prices_fitted_suite(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        suite: str,
+        shape: str,
+        gb: float,
+    ) -> None:
+        values = {"sanity-ec": {"1a": 0.1, "1b": 0.2, "41q": 0.3}}
+        monkeypatch.setattr(sp, "dial_values", lambda fs: (values, "fixture"))
+        out = self._run(tmp_path, capsys, suite, "--dial", "50")
+        rows = out["dial_table"]
+        assert len(rows) == 3
+        assert {(row["shape"], row["shape_gb"]) for row in rows} == {
+            (shape, gb)
+        }
+
     def test_sanity_ec_runs_on_eight_osts(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -347,7 +372,7 @@ class TestNeedsInTheQueue:
         got = sorted((j["suite"], j["only"], j["shape"]) for j in out["jobs"])
         assert got == [
             ("sanity", ["50", "400"], "single"),
-            ("sanity", ["51f", "398c"], "single-mem3072"),
+            ("sanity", ["51f", "398c"], "single-mem2560"),
             ("sanityn", ["16j", "16l"], "single"),
-            ("sanityn", ["16k"], "single-mem3072"),
+            ("sanityn", ["16k"], "single-mem2560"),
         ]

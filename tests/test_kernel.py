@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import kernel_build, target_config
 from ltvm_pkg.kernel_build import (
     SrpmNotFoundError,
     _build_config_fragment,
@@ -21,6 +24,7 @@ from ltvm_pkg.kernel_build import (
     _run_kernel_podman,
     _shell_var,
     _srpm_fallback_urls,
+    _stage_config_inputs,
     apply_srpm_override,
     diagnose_srpm_not_found,
     download_srpm,
@@ -29,6 +33,7 @@ from ltvm_pkg.kernel_build import (
     parse_lustre_target,
     resolve_lustre_files,
 )
+from ltvm_pkg.target_config import TargetConfig
 from tests.conftest import (
     _ROCKY9_YAML,
     _make_config,
@@ -354,6 +359,29 @@ class TestDownloadSrpm:
         assert calls[1].endswith(srpm)
 
 
+class TestDownloadMode:
+    """The cache is shared: another user's build must read the source."""
+
+    @pytest.mark.parametrize("source", ["srpm", "suse", "upstream"])
+    def test_cached_source_is_world_readable(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        from ltvm_pkg.kernel_build import _download
+        from ltvm_pkg.upstream_kernel import UpstreamRelease, download_tarball
+
+        with patch("subprocess.run", new=TestDownloadSrpm._curl_mock()):
+            if source == "srpm":
+                got = download_srpm("k.src.rpm", tmp_path, _ROCKY9_SRPM_URL)
+            elif source == "suse":
+                got = _download("https://x/k.tar.gz", tmp_path / "k.tar.gz")
+            else:
+                got = download_tarball(
+                    UpstreamRelease("7.2.3", "https://x/linux-7.2.3.tar.xz"),
+                    tmp_path,
+                )
+        assert got.stat().st_mode & 0o777 == 0o644
+
+
 class TestSrpmFallbackUrls:
     _PUB = "https://dl.rockylinux.org/pub/rocky/9/BaseOS/source/tree/Packages/k"
 
@@ -667,6 +695,25 @@ class TestEnsureContainerImage:
 
 
 class TestBuildConfigFragment:
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "mainline",
+            "ubuntu2204",
+            "ubuntu2404",
+            "ubuntu2604",
+            "ubuntu2604-server",
+        ],
+    )
+    def test_whpx_timers_and_balloon_in_defconfig_targets(
+        self, target: str
+    ) -> None:
+        cfg = TargetConfig(target, arch="x86_64")
+        fragment = _build_config_fragment(cfg).splitlines()
+        assert "CONFIG_HYPERVISOR_GUEST=y" in fragment
+        assert "CONFIG_HYPERV=y" in fragment
+        assert "CONFIG_VIRTIO_BALLOON=m" in fragment
+
     def test_contains_common_fragment(self, tmp_targets: Path) -> None:
         cfg = _make_config(tmp_targets)
         frag = _build_config_fragment(cfg)
@@ -840,6 +887,52 @@ class TestOverlayHelper:
         assert (tmp_path / "config-overlay-missed").read_text() == ""
 
 
+class TestInnerScriptHelpers:
+    """The files each kernel family's inner script sources: a build needs
+    them all staged, and an edit to any must make the kernel stale."""
+
+    FAMILIES = [
+        ("rocky9", kernel_build.INNER_SCRIPT),
+        ("opensuse156", kernel_build.INNER_SCRIPT_SUSE),
+        ("ubuntu2404", kernel_build.INNER_SCRIPT_DEB),
+        ("mainline", kernel_build.INNER_SCRIPT_UPSTREAM),
+    ]
+
+    @staticmethod
+    def _sourced(script: Path) -> list[str]:
+        names = re.findall(
+            r"^source /input/staging/(\S+)$", script.read_text(), re.M
+        )
+        assert "kernel-build-common.sh" in names
+        return names
+
+    @pytest.mark.parametrize("target,script", FAMILIES)
+    def test_staged(self, target: str, script: Path, tmp_path: Path) -> None:
+        _stage_config_inputs(TargetConfig(target), tmp_path)
+        for name in self._sourced(script):
+            real = target_config.TARGETS_DIR / "common" / name
+            assert (tmp_path / name).read_bytes() == real.read_bytes()
+
+    @pytest.mark.parametrize("target,script", FAMILIES)
+    def test_in_the_input_hash(
+        self,
+        target: str,
+        script: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tc = TargetConfig(target)
+        assert script.name in tc.input_components("kernel")
+        common = tmp_path / "common"
+        shutil.copytree(target_config.TARGETS_DIR / "common", common)
+        monkeypatch.setattr(target_config, "TARGETS_DIR", tmp_path)
+        for name in self._sourced(script):
+            before = tc.input_hash("kernel")
+            with (common / name).open("a") as f:
+                f.write("# edited\n")
+            assert tc.input_hash("kernel") != before, name
+
+
 # ------------------------------------------------------------------
 # TestKernelStatus
 # ------------------------------------------------------------------
@@ -864,8 +957,8 @@ class TestKernelStatus:
         without extra_hash never matched the persisted hash).  Round 18
         over-corrected to always-not-stale, which silently hid genuine
         staleness from the status table.  The right answer is "unknown"
-        -- the CLI then renders ``built (?)`` so the user knows the
-        check was inconclusive.
+        -- the CLI then says the Lustre tree was not compared, so the
+        user knows the check was inconclusive.
         """
         cfg = _make_config(tmp_targets)
         kernel_dir = cfg.kernel_output_dir()
@@ -1145,8 +1238,13 @@ class TestArchiveOutgoingVmlinux:
         os.utime(old, (past, past))
 
         self._mk(tmp_path, "cccc")
-        with patch.object(kernel_build, "elf_build_id", return_value="cccc"):
-            kernel_build.archive_outgoing_vmlinux(tmp_path, keep=1)
+        with (
+            patch.object(
+                kernel_build, "elf_build_id", side_effect=["cccc", "dddd"]
+            ),
+            kernel_build.keeping_outgoing_vmlinux(tmp_path, keep=1),
+        ):
+            self._mk(tmp_path, "dddd")
 
         # newest archive survives, older ones pruned
         remaining = sorted(p.name for p in tmp_path.glob("vmlinux-*"))
@@ -1163,3 +1261,13 @@ class TestArchiveOutgoingVmlinux:
             kernel_build.archive_outgoing_vmlinux(tmp_path)
         assert (tmp_path / "vmlinux-dddd").read_bytes() == b"already-kept"
         assert not (tmp_path / "vmlinux").exists()
+
+    def test_archives_without_readelf(self, tmp_path, monkeypatch):
+        """macOS hosts may have no binutils."""
+        from ltvm_pkg import kernel_build
+        from tests.test_gaps import fake_vmlinux
+
+        monkeypatch.setenv("PATH", str(tmp_path))
+        fake_vmlinux(tmp_path / "vmlinux", b"\xab" * 20)
+        assert kernel_build.archive_outgoing_vmlinux(tmp_path) == "ab" * 20
+        assert (tmp_path / f"vmlinux-{'ab' * 20}").exists()

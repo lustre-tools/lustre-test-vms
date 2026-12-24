@@ -992,8 +992,6 @@
    "111e",
    "111f",
    "111g",
-   "112m",
-   "112n",
    "115",
    "116a",
    "116b",
@@ -1832,6 +1830,8 @@
     "112j",
     "112k",
     "112l",
+    "112m",
+    "112n",
     "117",
     "136"
    ],
@@ -4112,7 +4112,6 @@
    "64k",
    "64l",
    "66g",
-   "67",
    "68",
    "72a",
    "72b",
@@ -4192,6 +4191,7 @@
    "66b",
    "66c",
    "66d",
+   "67",
    "69",
    "70",
    "71",
@@ -4627,8 +4627,8 @@
     "one fail_loc for client and servers on one VM: 0x80000408 set on local, checked by both"
    ],
    "67": [
-    "cluster",
-    "fail_loc on two nodes at once (C,O); one VM has one fail_loc"
+    "single",
+    "needs GSS: the queue moves it to a cluster with shared keys (suite_shape.SUBTEST_NEEDS)"
    ],
    "68": [
     "cluster",

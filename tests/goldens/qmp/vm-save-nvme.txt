@@ -1,0 +1,19 @@
+# host: linux
+# after: ltvm create co1-vm rocky9 --owner golden --nvme 1G
+> ltvm vm snapshot co1-vm t1 --memory
+qmp co1-vm query-status
+qmp co1-vm query-version
+qmp co1-vm query-migrate-capabilities
+qmp co1-vm stop
+qmp co1-vm blockdev-snapshot-internal-sync {"device": "rootfs", "name": "ltvm-mem.t1.c0ffee"}
+$ cp --reflink=auto --sparse=always @ROOT@/vms/overlays/co1-vm-disk1.img @ROOT@/snapshots/vm-co1-vm/.t1.partial/co1-vm-disk1.img
+$ cp --reflink=auto --sparse=always @ROOT@/vms/overlays/co1-vm-disk2.img @ROOT@/snapshots/vm-co1-vm/.t1.partial/co1-vm-disk2.img
+$ cp --reflink=auto --sparse=always @ROOT@/vms/overlays/co1-vm-disk3.img @ROOT@/snapshots/vm-co1-vm/.t1.partial/co1-vm-disk3.img
+$ cp --reflink=auto --sparse=always @ROOT@/vms/overlays/co1-vm-nvme0.img @ROOT@/snapshots/vm-co1-vm/.t1.partial/co1-vm-nvme0.img
+qmp co1-vm migrate-set-parameters {"max-bandwidth": 10737418240, "multifd-channels": 4}
+qmp co1-vm migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": true}, {"capability": "mapped-ram", "state": true}]}
+qmp co1-vm migrate {"uri": "file:@ROOT@/snapshots/vm-co1-vm/.t1.partial/co1-vm.ram"}
+qmp co1-vm query-migrate
+qmp co1-vm query-migrate
+qmp co1-vm cont
+exit 0

@@ -1,0 +1,7 @@
+# host: linux
+# after: ltvm create co1-vm rocky9 --owner golden --ost-pi 512
+> ltvm vm snapshot co1-vm t1 --memory
+qmp co1-vm query-status
+! error: cannot snapshot:
+!   co1-vm: --ost-pi (QEMU saves an NVMe disk only without a namespace device of its own)
+exit 1

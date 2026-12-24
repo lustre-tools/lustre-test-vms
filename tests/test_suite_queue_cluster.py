@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -16,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import podman_run
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -51,7 +53,7 @@ class TestShapes:
             "client:q-cl1-c1",
             "client:q-cl1-c2",
         ]
-        assert ss.size(c) == (4, 8, 8192)
+        assert ss.size(c) == (4, 8, 6144)
         assert ss.tag(c) == "cluster"
         assert ss.failover_pairs("q-cl1", c) == []
 
@@ -66,9 +68,12 @@ class TestShapes:
             "client:x-c2",
             "client:x-c3",
         ]
-        assert ss.failover_pairs("x", c) == ["x-mds1f=x-mds1"]
-        assert ss.node_names("x", c)[-1] == "x-mds1f"
-        assert ss.size(c)[0] == 8
+        assert ss.failover_pairs("x", c) == [
+            "x-mds1f=x-mds1",
+            "x-mds2f=x-mds2",
+        ]
+        assert ss.node_names("x", c)[-1] == "x-mds2f"
+        assert ss.size(c)[0] == 9
         assert ss.tag(c) == "cluster:mds=2,clients=3,mgs=separate,failover=mds"
         c = ss.parse("cluster:mgs=oss", CFG)
         assert ss.node_specs("x", c)[1] == "mgs+oss:x-oss1:4"
@@ -113,6 +118,8 @@ class TestShapes:
         assert ss.single_env(s) == [
             "MDSCOUNT=1",
             "OSTCOUNT=2",
+            "ost3_dev=/tmp/ltvm-ost3",
+            "ost4_dev=/tmp/ltvm-ost4",
             "fs2mds_DEV=/dev/vdc",
             "fs2ost_DEV=/dev/vdf",
             "fs3ost_DEV=/dev/vdg",
@@ -123,6 +130,8 @@ class TestShapes:
             "MDSCOUNT=2",
             "MGSDEV=/dev/vdd",
             "OSTCOUNT=2",
+            "ost3_dev=/tmp/ltvm-ost3",
+            "ost4_dev=/tmp/ltvm-ost4",
             "fs2mds_DEV=/dev/vde",
             "fs2ost_DEV=/dev/vdh",
             "fs3ost_DEV=/dev/vdi",
@@ -154,6 +163,56 @@ class TestShapes:
         assert argv[argv.index("--disk-size") + 1] == "3G"
         with pytest.raises(ss.ShapeError):
             ss.parse("single:disk=big", CFG)
+
+    @pytest.mark.parametrize("kind", ["single", "cluster"])
+    @pytest.mark.parametrize(
+        "size",
+        ["3000", "1T", "200G", "101G", "4096K", "1M", "0G"]
+        + ["64M", "100G", "3g"],
+    )
+    def test_a_shape_takes_the_disk_sizes_create_takes(
+        self, kind: str, size: str
+    ) -> None:
+        from ltvm_pkg import disk_floor, vm_commands
+
+        try:
+            want = vm_commands._parse_disk_size(size)
+        except SystemExit:
+            with pytest.raises(ss.ShapeError, match="disk"):
+                ss.parse(f"{kind}:disk={size}", CFG)
+            with pytest.raises(ss.ShapeError, match="disk"):
+                ss.shapes_from_args([], {**CFG, "disk_size": size})
+            return
+        shape = ss.parse(f"{kind}:disk={size}", CFG)
+        assert ss._disk_bytes(shape["disk"]) == want
+        assert disk_floor.disk_size(shape) == want
+
+    def test_resuming_a_queue_with_a_refused_disk_size_says_so(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(sq, "_run", lambda q, held: 0)
+        shapes = ss.shapes_from_args([], CFG)
+        shapes["old"] = {**shapes["single"], "disk": "3000"}
+        shapes["unused"] = {**shapes["single"], "disk": "1T"}
+        job = _cjob("a", ["1"], 60, "old")
+        state = {"config": {**CFG, "shapes": shapes}, "jobs": [job], "vms": []}
+        (tmp_path / sq.STATE).write_text(json.dumps(state))
+        with pytest.raises(SystemExit):
+            sq.cmd_suite_queue(
+                _args(resume=str(tmp_path), suites=[], json=False, max_vms=None)
+            )
+        err = capsys.readouterr().err
+        assert "'old'" in err and "not 3000" in err
+        with pytest.raises(ss.ShapeError):
+            ss._disk_bytes("3000")
+
+    def test_a_disk_need_wants_a_suffix(self) -> None:
+        assert ss.parse_need("disk>=5G") == [("disk", ">=", "5G")]
+        with pytest.raises(ss.ShapeError):
+            ss.parse_need("disk>=3000")
 
     def test_slow_and_nics_key_their_own_timings(self) -> None:
         s = ss.parse("single:slow=1,nics=2", CFG)
@@ -263,7 +322,7 @@ class TestClusterOps:
             "--vcpus",
             "2",
             "--mem",
-            "2048",
+            "1536",
             "--disk-size",
             "3G",
             "--pin",
@@ -516,7 +575,7 @@ class TestSelinuxShapes:
         assert argv[2] == "rocky9"
         assert ss.tag(ops.spec("se"), CFG) == "single:selinux=1"
         assert ss.env(ops.spec("se")) == []
-        assert ss.variant_args("q1", ops.spec("single")) == []
+        assert ss.build_args("q1", ops.spec("single")) == []
 
     def test_a_shape_on_the_queues_own_target_keeps_its_kernel(self) -> None:
         ops = self._ops("se=cluster:selinux=1,target=rocky9")
@@ -1132,7 +1191,7 @@ class TestCommandWithShapes:
                 "--lustre-tree",
                 str(tmp_path),
                 "--shape",
-                "single-mem3072=single:osts=4",
+                "single-mem2560=single:osts=4",
                 "--mem",
                 "4096",
                 f"--create-opt={option}=2048",
@@ -1148,16 +1207,16 @@ class TestCommandWithShapes:
         jobs = out["jobs"]
         assert [(j["only"], j["shape"], j["env"]) for j in jobs] == [
             (["398d"], "single", []),
-            (["51f"], "single-mem3072-2", []),
+            (["51f"], "single-mem2560-2", []),
         ]
         assert {
             row["subtest"]: row["shape_gb"] for row in out["dial_table"]
         } == {
-            "51f": 3.0,
+            "51f": 2.5,
             "398d": 2.0,
         }
         ops = sq.Ops(out["config"], tmp_path)
-        for job, mem in zip(jobs, (2048, 3072), strict=True):
+        for job, mem in zip(jobs, (2048, 2560), strict=True):
             argv = ops.create_argv("test-q1", job["shape"])
             assert argv[argv.index("--mem") + 1] == str(mem)
             assert not any(a.startswith(f"{option}=") for a in argv)
@@ -1165,12 +1224,13 @@ class TestCommandWithShapes:
     @pytest.mark.parametrize(
         ("layout", "big_shape", "mem"),
         [
-            ("single:mem=2048,mgs=1", "chosen-mem3072", 3072),
+            ("single:mem=2048,mgs=1", "chosen-mem2560", 2560),
             ("single:mem=4096,mgs=1", "chosen", 4096),
-            ("cluster:mem=2048", "chosen", 2048),
+            ("cluster:mem=2048", "chosen-mem2560", 2560),
+            ("cluster:mem=4096", "chosen", 4096),
         ],
     )
-    def test_memory_floor_for_selected_single_vm_subtests(
+    def test_memory_floor_for_selected_subtests(
         self,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
@@ -1250,12 +1310,12 @@ class TestCommandWithShapes:
         out = json.loads(capsys.readouterr().out)
         assert [(j["only"], j["shape"], j["placed"]) for j in out["jobs"]] == [
             (["50", "51g", "400"], "single", False),
-            (["51f", "398c"], "single-mem3072", True),
+            (["51f", "398c"], "single-mem2560", True),
         ]
         assert [bool(j.get("fresh")) for j in out["jobs"]] == [False, True]
         shapes = out["config"]["shapes"]
-        assert shapes["single"]["mem"] == (2560 if zfs else 2048)
-        assert shapes["single-mem3072"]["mem"] == 3072
+        assert shapes["single"]["mem"] == (2048 if zfs else 1792)
+        assert shapes["single-mem2560"]["mem"] == 2560
 
     def test_dry_run_split(
         self,
@@ -1530,7 +1590,7 @@ class TestReviewFixes2:
             specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
         )
         assert asked == ["rs"]
-        assert jobs[0]["sources"] == {"ci": 1}
+        assert jobs[0]["sources"] == {"local": 1}
         assert jobs[1]["sources"] == {"ci": 1}
 
     def test_one_cluster_create_at_a_time(self, tmp_path: Path) -> None:
@@ -1562,7 +1622,9 @@ class TestChildren:
                 "x",
             ],
         )
-        monkeypatch.setattr(sq, "kill_group", lambda pg: sq.os.killpg(pg, 9))
+        monkeypatch.setattr(
+            sq, "kill_group", lambda pg, child: sq.os.killpg(pg, 9)
+        )
         seen: list[Any] = []
         ops = sq.Ops({}, tmp_path)
         ops.on_child = lambda name, child: seen.append(child)
@@ -1579,6 +1641,89 @@ class TestChildren:
             time.sleep(0.1)
         else:
             raise AssertionError("the per-node create outlived the timeout")
+
+    def test_a_cancelled_child_can_stop_its_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stopped = tmp_path / "stopped"
+        ready = tmp_path / "ready"
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_cluster._ltvm",
+            lambda: [
+                "bash",
+                "-c",
+                f"trap 'sleep 3; touch {stopped}; exit 1' TERM;"
+                f" touch {ready}; while :; do sleep 0.1; done",
+                "x",
+            ],
+        )
+        ops = sq.Ops({}, tmp_path)
+        ops.cancel = cancel = threading.Event()
+
+        def stop() -> None:
+            while not ready.exists():
+                time.sleep(0.05)
+            cancel.set()
+
+        threading.Thread(target=stop, daemon=True).start()
+        assert not ops._ltvm("tt-q-1", [], 60)
+        assert stopped.exists()
+
+    def test_a_child_that_ends_on_sigterm_costs_no_grace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_cluster._ltvm", lambda: ["sleep", "300"]
+        )
+        ops = sq.Ops({}, tmp_path)
+        t0 = time.monotonic()
+        assert not ops._ltvm("tt-q-1", [], 0.1)
+        assert time.monotonic() - t0 < 10
+
+    def test_a_cancelled_child_that_ends_on_sigterm_costs_no_grace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kills: list[int] = []
+        killpg = os.killpg
+
+        def spy(pgid: int, sig: int) -> None:
+            kills.append(sig)
+            killpg(pgid, sig)
+
+        monkeypatch.setattr(sq.os, "killpg", spy)
+        p = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        ops = sq.Ops({}, tmp_path)
+        ops.cancel = threading.Event()
+        ops.cancel.set()
+        assert ops._wait_child(p, 60) is None
+        assert signal.SIGKILL not in kills
+
+    def test_the_grace_outlasts_a_build_stopping_its_container(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # podman_run's handler: podman exec at most _STOP_SECONDS + 5,
+        # podman rm at most 30, then _GRACE_SECONDS.
+        stop = podman_run._STOP_SECONDS + 5 + 30 + podman_run._GRACE_SECONDS
+        clock = [0.0]
+        sent: list[int] = []
+
+        def killpg(pgid: int, sig: int) -> None:
+            if clock[0] > stop:
+                raise ProcessLookupError
+            sent.append(sig)
+
+        monkeypatch.setattr(sq.os, "killpg", killpg)
+        monkeypatch.setattr(
+            sq,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: clock[0],
+                sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+            ),
+        )
+        sq.kill_group(4242)
+        assert clock[0] > stop
+        assert signal.SIGKILL not in sent
 
     def test_failover_clusters_get_two_waits(self) -> None:
         cfg = {**CFG, "create_wait": 100}
@@ -1647,7 +1792,7 @@ class TestCombinedServers:
             "client:x-c1",
         ]
         assert ss.node_names("x", c2) == ["x-srv", "x-c1"]
-        assert ss.size(c2) == (2, 4, 4096)
+        assert ss.size(c2) == (2, 4, 3072)
         assert ss.tag(c2) == "cluster:clients=1,servers=combined"
         assert "1 server x 2 MDT + 4 OST, 1 client" in ss.describe(c2)
         c3 = ss.parse("cluster:servers=combined", CFG)
@@ -1739,27 +1884,40 @@ class TestQueueDefaults:
         assert ss.tag(shapes["cluster"], cfg) == "cluster"
 
     def test_memory_defaults(self) -> None:
-        assert ss.single_default({})["mem"] == 2048
-        assert ss.single_default({"zfs": False})["mem"] == 2048
-        assert ss.single_default({"zfs": True})["mem"] == 2560
-        assert ss.cluster_default({})["mem"] == 2048
-        assert ss.cluster_default({"zfs": True})["mem"] == 2048
+        assert ss.single_default({})["mem"] == 1792
+        assert ss.single_default({"zfs": False})["mem"] == 1792
+        assert ss.single_default({"zfs": True})["mem"] == 2048
+        assert ss.cluster_default({})["mem"] == 1536
+        assert ss.cluster_default({"zfs": True})["mem"] == 1536
         for spec in (
             "cluster:clients=3",
             "cluster:servers=combined,clients=1",
             "cluster:servers=combined,clients=2,mgs=separate",
         ):
-            assert ss.parse(spec, {})["mem"] == 2048
-        # 1536 passed the memory trial, but is not a default.
+            assert ss.parse(spec, {})["mem"] == 1536
+        assert ss.parse("cluster:mem=2048", {})["mem"] == 2048
+
+    def test_kdump_hosts_get_the_crash_kernels_memory_back(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ss.host_dump, "site_kdump", lambda: True)
+        assert ss.single_default({})["mem"] == 2304
+        assert ss.single_default({"zfs": True})["mem"] == 2560
+        assert ss.single_default({"mem": 4096})["mem"] == 4096
+        assert ss.cluster_default({})["mem"] == 2048
         assert ss.parse("cluster:mem=1536", {})["mem"] == 1536
+        shapes = {"single": ss.single_default({})}
+        big = ss.fit_need("single", ss.parse_need("mem>=2560"), shapes)
+        assert big is not None and shapes[big]["mem"] == 3072
+        assert ss.subtest_shape("sanity", "51f", "single", shapes) == big
 
     def test_explicit_memory_wins(self) -> None:
         args = self._parse("--mem", "4096", "--zfs")
         cfg = {"mem": args.mem, "zfs": args.zfs}
         assert ss.single_default(cfg)["mem"] == 4096
         # --mem is per single VM; a cluster node takes its shape's mem=.
-        assert ss.cluster_default(cfg)["mem"] == 2048
-        assert ss.parse("cluster:mem=1536", cfg)["mem"] == 1536
+        assert ss.cluster_default(cfg)["mem"] == 1536
+        assert ss.parse("cluster:mem=1024", cfg)["mem"] == 1024
         assert ss.parse("single:mem=2048", cfg)["mem"] == 2048
         assert self._parse().mem is None
 
@@ -1768,11 +1926,11 @@ class TestQueueDefaults:
         cfg["shapes"] = ss.shapes_from_args(
             ["c2=cluster:servers=combined,clients=1"], cfg
         )
-        assert sq._default_size(cfg, "single") == (1, 4, 2560)
-        assert sq._default_size(cfg, "cluster") == (4, 16, 8192)
-        assert sq._default_size(cfg, "c2") == (2, 8, 4096)
-        assert sq._default_size({}, "cluster") == (4, 16, 8192)
-        assert sq._default_size({}, "single") == (1, 4, 2048)
+        assert sq._default_size(cfg, "single") == (1, 4, 2048)
+        assert sq._default_size(cfg, "cluster") == (4, 16, 6144)
+        assert sq._default_size(cfg, "c2") == (2, 8, 3072)
+        assert sq._default_size({}, "cluster") == (4, 16, 6144)
+        assert sq._default_size({}, "single") == (1, 4, 1792)
 
     def test_cluster_nodes_take_the_queue_vcpus(self) -> None:
         assert ss.DEFAULT_VCPUS == 4
@@ -2051,7 +2209,7 @@ class TestFileShapes:
         cfg = _config(tmp_path, subtests_file=str(f), subtests_key="split")
         assert cfg["shapes"]["c2"]["servers"] == "combined"
         assert cfg["shapes"]["c2"]["clients"] == 1
-        assert ss.size(cfg["shapes"]["c2"]) == (2, 8, 4096)
+        assert ss.size(cfg["shapes"]["c2"]) == (2, 8, 3072)
 
     def test_a_shape_flag_of_the_same_name_wins(self, tmp_path: Path) -> None:
         f = self._file(tmp_path, {"c2": "cluster:servers=combined,clients=1"})
@@ -2133,3 +2291,83 @@ class TestFileShapes:
         specs, _ = sq.selections_from_args(args, cfg)
         assert {x.shape for x in specs} == named | {"single", "cluster"}
         assert all(x.kind == cfg["shapes"][x.shape]["kind"] for x in specs)
+
+
+@pytest.mark.parametrize(
+    ("suite", "options", "expected"),
+    [
+        (
+            "sanity",
+            [],
+            {
+                "60": "single",
+                **dict.fromkeys(("77k", "77l", "77m", "77n", "77o"), "pi"),
+            },
+        ),
+        (
+            "sanity",
+            ["--timewarp"],
+            {
+                "60": "single",
+                **dict.fromkeys(("77k", "77l", "77m", "77n", "77o"), "pi"),
+            },
+        ),
+        (
+            "sanity@pi512",
+            [],
+            dict.fromkeys(("60", "77k", "77l", "77m", "77n", "77o"), "pi512"),
+        ),
+        (
+            "sanity@pi4096",
+            ["--subtests", "sanity=77k..77n"],
+            dict.fromkeys(("77k", "77l", "77m", "77n"), "pi4096"),
+        ),
+        (
+            "sanity",
+            ["--zfs"],
+            dict.fromkeys(("60", "77k", "77l", "77m", "77n", "77o"), "single"),
+        ),
+    ],
+)
+def test_pi_subtest_routing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    suite: str,
+    options: list[str],
+    expected: dict[str, str],
+) -> None:
+    from tests.test_parser_coverage import ltvm
+
+    tests_dir = tmp_path / "lustre" / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "sanity.sh").write_text(
+        "".join(
+            f"run_test {n} example\n"
+            for n in ("60", "77k", "77l", "77m", "77n", "77o")
+        )
+    )
+    args = ltvm.build_parser().parse_args(
+        [
+            "suite",
+            "queue",
+            suite,
+            "--lustre-tree",
+            str(tmp_path),
+            "--dry-run",
+            "--no-ci",
+            "--json",
+            *options,
+        ]
+    )
+    assert sq.cmd_suite_queue(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert {n: j["shape"] for j in data["jobs"] for n in j["tests"]} == expected
+    ops = sq.Ops(data["config"], tmp_path)
+    for shape in set(expected.values()) - {"single"}:
+        argv = ops.create_argv("sample-vm", shape)
+        assert argv[argv.index("--ost-pi") + 1] == ops.spec(shape)["ost_pi"]
+        assert "--timewarp" not in argv
+        assert (
+            sq.snapshot_shape_refusal(data["config"], ops.spec(shape))
+            == "NVMe PI disks"
+        )

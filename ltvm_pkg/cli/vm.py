@@ -136,6 +136,10 @@ def cmd_vm_record(args: argparse.Namespace) -> int:
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
     use_json = args.json
+    if getattr(args, "memory", False) or getattr(args, "list", False):
+        from ltvm_pkg.cli.snapshot import cmd_vm_snapshot_memory
+
+        return cmd_vm_snapshot_memory(args)
     from ltvm_pkg.vm_commands import cmd_snapshot as _snapshot
 
     return _vm_call(_snapshot, args, use_json)
@@ -143,6 +147,10 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
     use_json = args.json
+    if getattr(args, "memory", False):
+        from ltvm_pkg.cli.snapshot import cmd_vm_restore_memory
+
+        return cmd_vm_restore_memory(args)
     from ltvm_pkg.vm_commands import cmd_restore as _restore
 
     return _vm_call(_restore, args, use_json)
@@ -153,6 +161,25 @@ def cmd_vm_set(args: argparse.Namespace) -> int:
     from ltvm_pkg.vm_commands import cmd_set as _set
 
     return _vm_call(_set, args, use_json)
+
+
+def cmd_vm_reimage(args: argparse.Namespace) -> int:
+    use_json = args.json
+    names = [args.name]
+    err = _claim_error(names, "reimage", use_json)
+    if err is not None:
+        return err
+    err = _vm_privileges(
+        "ltvm vm reimage needs root for tap setup",
+        use_json,
+        passthrough=_uses_passthrough(names),
+        drop=lambda: _drop_to_vm_owner(names),
+    )
+    if err is not None:
+        return err
+    from ltvm_pkg.vm_commands import cmd_reimage as _reimage
+
+    return _vm_call(_reimage, args, use_json)
 
 
 def cmd_vm_link(args: argparse.Namespace) -> int:

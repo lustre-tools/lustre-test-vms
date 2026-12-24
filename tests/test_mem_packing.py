@@ -43,11 +43,12 @@ class TestSettings:
         site.write_text("[memory]\npacking = reserved\n")
         assert mem_packing.settings() is None
 
-    def test_macos_keeps_the_reserved_count(
+    def test_macos_is_pooled_too(
         self, site: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(mem_packing, "is_macos", lambda: True)
-        assert mem_packing.settings() is None
+        got = mem_packing.settings()
+        assert got is not None and got.pooled
 
     def test_measured_defaults(self, site: Path) -> None:
         site.write_text("[memory]\npacking = measured\n")
@@ -87,12 +88,6 @@ class TestSettings:
         site.write_text("[memory]\npacking = dense\n")
         assert mem_packing.settings() is None
         assert "packing must be one of" in capsys.readouterr().err
-
-    def test_macos_is_reserved(
-        self, measured: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(mem_packing, "is_macos", lambda: True)
-        assert mem_packing.settings() is None
 
     @pytest.mark.parametrize("ksm", [False, None])
     def test_no_ksm_is_reserved(
@@ -196,7 +191,10 @@ class TestAdmission:
         )
 
     def test_budget_takes_the_cap(self, measured: Path) -> None:
-        with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
+        with (
+            patch.object(qemu_run, "_read_meminfo_mb", return_value=16384),
+            patch.object(qemu_run, "_cgroup_memory_limit_mb", return_value=0),
+        ):
             budget = qemu_run.memory_budget()
         assert budget is not None
         assert budget.packing == mem_packing.Packing(0.5, 3.0, 5.0)
@@ -349,6 +347,48 @@ class TestAdmission:
             vm_cluster._require_cluster_memory(nodes, 2048, {}, None, 0)
             with pytest.raises(SystemExit):
                 vm_cluster._require_cluster_memory(nodes, 2560, {}, None, 0)
+
+
+def test_a_recent_pss_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    held = iter([500, 650])
+    monkeypatch.setattr(mem_packing.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mem_packing, "pss_mb", lambda pid: next(held))
+    assert mem_packing.recent_pss_mb(7) == 500
+    clock[0] += mem_packing.PSS_AGE_S
+    assert mem_packing.recent_pss_mb(7) == 500
+    clock[0] += 1
+    assert mem_packing.recent_pss_mb(7) == 650
+
+
+@pytest.mark.parametrize(
+    "cpus, busy, fits",
+    [
+        (8, 0.45, True),
+        (8, 0.6, False),
+        # Too small for all four nodes at once: they start when it is idle.
+        (2, 0.0, True),
+        (2, 0.6, False),
+    ],
+)
+def test_cpu_admission_counts_every_node(
+    monkeypatch: pytest.MonkeyPatch, cpus: int, busy: float, fits: bool
+) -> None:
+    packing = mem_packing.Packing(
+        0.5, 4.0, 5.0, vcpu_ratio=8, mode="pooled", cpu_target=0.85
+    )
+    monkeypatch.setattr(mem_packing, "settings", lambda: packing)
+    monkeypatch.setattr(mem_packing, "host_cpus", lambda: cpus)
+    monkeypatch.setattr(mem_packing, "cpu_psi_some_avg10", lambda: 0.0)
+    nodes = [VMInfo(f"cl1-n{i}", "", vcpus=4) for i in range(4)]
+    monkeypatch.setattr(qemu_run, "_running_vms", lambda skip="": [])
+    monkeypatch.setattr(
+        qemu_run, "_cluster_nodes", lambda: {n.name for n in nodes}
+    )
+    got = qemu_run._cpu_shortfall(nodes[0], busy, True, nodes[1:])
+    assert (got is None) == fits
 
 
 class TestCpu:

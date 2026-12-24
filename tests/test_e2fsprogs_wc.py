@@ -42,7 +42,12 @@ class TestTargets:
         )
         if TargetConfig(target).os_family in ("rhel", "suse"):
             assert runs_install and not runs_build
-            assert "COPY common/install-e2fsprogs-wc.sh /tmp/" in text
+            # opensuse160 has an installer of its own (Whamcloud's
+            # sles16 RPMs need rpm --excludepath on a merged /usr).
+            assert (
+                "COPY common/install-e2fsprogs-wc.sh /tmp/" in text
+                or f"COPY {target}/install-e2fsprogs-wc.sh /tmp/" in text
+            )
         else:
             assert runs_build and not runs_install
 

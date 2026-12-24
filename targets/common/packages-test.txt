@@ -63,6 +63,14 @@ sssd-kcm
 #               pjdfstest from source in build-tools.sh, so the suite
 #               is otherwise ready to run.
 perl-Test-Harness
+# cvs           sanity 99: `which cvs || skip_env`
+cvs
+# iptables      sanity-lnet 239 drops LNet connections with it
+iptables
+# samba, cifs-utils  parallel-scale-cifs: the MDS serves the file system
+#               over SMB and the clients mount it
+samba
+cifs-utils
 # lz4, lzop     sanity-compr 1007 and 1008 probe for lz4, lzop and gzip
 #               and only test the compression types whose userspace
 #               tool is present (lzop is the CLI for lzo).  Without
@@ -106,6 +114,8 @@ rsync
 jq
 lsof
 psmisc
+# netstat: sanity test_100 of 2.15 and 2.16 clients (master uses ss)
+net-tools
 
 # Source-built tools (not in repos, built during image creation):
 # - IOR + mdtest (from github.com/hpc/ior)

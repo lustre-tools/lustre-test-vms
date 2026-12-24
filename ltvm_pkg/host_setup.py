@@ -23,8 +23,24 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from . import build_budget
+from .qemu_config import (
+    DEFAULT_QEMU_PREFIX,
+    LINUX_BUILD_IMAGES,
+    LINUX_CURRENT,
+    QEMU_LINUX_SHA256,
+    QEMU_MACOS_VERSION,
+    QEMU_PACKAGE,
+    QEMU_PREFIX,
+    QEMU_SOURCE_VERSION,
+    QEMU_VERSION,
+    linux_asset,
+    qemu_bin_dir,
+)
 
 
 def is_macos() -> bool:
@@ -64,7 +80,8 @@ def check_podman_machine_macos() -> None:
             "Install it with:\n"
             "  brew install podman\n"
             "Then run:\n"
-            "  podman machine init      # first time only\n"
+            "  podman machine init --memory "
+            f"{podman_machine_target_mib()}      # first time only\n"
             "  podman machine start"
         )
 
@@ -91,7 +108,7 @@ def check_podman_machine_macos() -> None:
         raise PodmanMachineError(
             "no podman machine configured.\n"
             "Run:\n"
-            "  podman machine init\n"
+            f"  podman machine init --memory {podman_machine_target_mib()}\n"
             "Then retry."
         )
 
@@ -403,8 +420,6 @@ _handler.setFormatter(logging.Formatter("==> %(message)s"))
 log.addHandler(_handler)
 log.propagate = False
 
-QEMU_VERSION = "9.2.2"
-QEMU_PREFIX = Path(os.environ.get("LTVM_QEMU_PREFIX", "/opt/qemu"))
 VM_DIR = Path(os.environ.get("LTVM_VM_DIR", "/opt/qemu-vms"))
 DEFAULT_SUBNET = "192.168.100"
 
@@ -804,257 +819,163 @@ def check_kvm(require: bool = True) -> bool:
 # ------------------------------------------------------------------
 
 
-def _qemu_installed_version(arch: str = "x86_64") -> str | None:
+def _qemu_installed_version(
+    arch: str = "x86_64", *, binary: str | None = None
+) -> str | None:
     """Return installed QEMU version string, or None."""
-    _BINARY_MAP = {
-        "x86_64": "qemu-system-x86_64",
-        "aarch64": "qemu-system-aarch64",
-    }
-    binary_name = _BINARY_MAP.get(arch, f"qemu-system-{arch}")
-    qemu = QEMU_PREFIX / "bin" / binary_name
+    qemu = (
+        Path(binary)
+        if binary is not None
+        else qemu_bin_dir(QEMU_PREFIX) / f"qemu-system-{arch}"
+    )
     if not qemu.exists():
         return None
     try:
         r = _run_quiet([str(qemu), "--version"], check=False)
         m = re.search(r"version (\d+\.\d+\.\d+)", r.stdout)
-        return m.group(1) if m else "unknown"
+        if m is None:
+            return "unknown"
+        base = m.group(1)
+        revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", r.stdout)
+        return f"{base}-{revision.group(1)}" if revision else base
     except OSError:
         return None
 
 
 def _install_qemu_path_profile() -> None:
-    """Ensure /opt/qemu/bin is in PATH for all users."""
+    if QEMU_PREFIX != DEFAULT_QEMU_PREFIX:
+        return
     profile = Path("/etc/profile.d/qemu-vms.sh")
     profile.write_text(
-        f'# Added by ltvm setup\nexport PATH="{QEMU_PREFIX}/bin:$PATH"\n'
+        f'# Added by ltvm setup\nexport PATH="{QEMU_PREFIX}/{LINUX_CURRENT}/bin:$PATH"\n'
     )
 
 
-# GitHub release tag and asset names for pre-built QEMU binaries
 _QEMU_RELEASE_TAG = f"qemu-{QEMU_VERSION}"
 _QEMU_GITHUB_REPO = "lustre-tools/lustre-test-vms"
-# EL major versions for which we publish prebuilt QEMU tarballs on the
-# GitHub release `qemu-<QEMU_VERSION>`.  Keep in sync with the assets
-# actually uploaded -- running `gh release view qemu-<ver>` should list
-# one `qemu-<ver>-el<N>.tar.gz` for each entry here.  EL8 is intentionally
-# absent: building QEMU 9.2.2 needs Rocky 8 podman tooling that the CI
-# publisher doesn't currently have set up (see CLAUDE.md "Rebuilding
-# Pre-built QEMU Binaries" for the manual recipe).
-_QEMU_PUBLISHED_EL_MAJORS = frozenset({"9", "10"})
 
 
-def _is_el_host(host: HostInfo) -> bool:
-    return host.id in ("rocky", "rhel", "centos", "almalinux")
+def _host_qemu_arch() -> str:
+    arch = platform.machine()
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
 
 
-def _fetch_prebuilt_qemu(host: HostInfo) -> bool:
-    """Try to download pre-built QEMU binaries from GitHub.
-
-    Returns True if installed successfully, False if not available.
-
-    On EL hosts where no prebuilt asset is published (see
-    _QEMU_PUBLISHED_EL_MAJORS) this raises RuntimeError with a clear
-    message, rather than returning False and letting the caller fall
-    through to a source build.  QEMU 9.2.2 fails to build on EL8 (glib,
-    pixman, etc. too old -- see beads lustre_test_vms_v2-47m), so
-    silently falling through produces a confusing compile failure far
-    from the real problem.
-    """
-    if not _is_el_host(host):
-        # No pre-built binary for non-EL hosts; apt path handles its own
-        # QEMU via the system package, and source build is viable there.
-        return False
-
+def _linux_qemu_distro(host: HostInfo, arch: str) -> str | None:
+    if arch not in ("x86_64", "aarch64"):
+        return None
     major = host.version.split(".")[0]
-    asset = f"qemu-{QEMU_VERSION}-el{major}.tar.gz"
+    if host.id in ("rocky", "rhel", "centos", "almalinux", "ol"):
+        distro = f"el{major}"
+    elif host.id == "ubuntu":
+        distro = f"ubuntu{host.version.replace('.', '')}"
+    else:
+        distro = f"{host.id}{major}"
+    return distro if distro in LINUX_BUILD_IMAGES else None
 
-    if major not in _QEMU_PUBLISHED_EL_MAJORS:
-        published = ", ".join(
-            f"el{m}" for m in sorted(_QEMU_PUBLISHED_EL_MAJORS)
-        )
+
+def linux_qemu_update() -> str | None:
+    """Return the selected native QEMU's version if we package a newer one."""
+    if platform.system() != "Linux":
+        return None
+    try:
+        host = HostInfo()
+    except (OSError, RuntimeError):
+        return None
+    arch = _host_qemu_arch()
+    if _linux_qemu_distro(host, arch) is None:
+        return None
+
+    from .vm_state import qemu_binary_for_arch
+
+    binary = qemu_binary_for_arch(arch, bin_dir=qemu_bin_dir(QEMU_PREFIX))
+    version = _qemu_installed_version(arch, binary=binary)
+    if version is None or version == "unknown":
+        return None
+
+    def key(value: str) -> tuple[int, ...]:
+        source, _, revision = value.partition("-")
+        return (*map(int, source.split(".")), int(revision or "0"))
+
+    if key(version) < key(QEMU_VERSION):
+        return version
+    return None
+
+
+def _validate_linux_qemu(prefix: Path) -> None:
+    for tool, machine in (
+        ("qemu-system-x86_64", "q35"),
+        ("qemu-system-aarch64", "virt"),
+        ("qemu-img", None),
+    ):
+        binary = prefix / "bin" / tool
+        try:
+            version = _run_quiet([str(binary), "--version"], check=False)
+            if version.returncode:
+                raise RuntimeError(
+                    f"Cannot run packaged {tool}: {version.stderr.strip()}"
+                )
+            if not re.search(
+                rf"version {re.escape(QEMU_SOURCE_VERSION)}\b.*\({re.escape(QEMU_PACKAGE)}\)",
+                version.stdout,
+            ):
+                raise RuntimeError(
+                    f"Packaged {tool} is not QEMU {QEMU_VERSION}"
+                )
+            if machine:
+                machines = _run_quiet([str(binary), "-machine", "help"])
+                if not re.search(
+                    rf"^{machine}\s", machines.stdout, re.MULTILINE
+                ):
+                    raise RuntimeError(
+                        f"Packaged {tool} lacks machine type {machine}"
+                    )
+        except OSError as e:
+            raise RuntimeError(f"Cannot run packaged {tool}: {e}") from e
+
+    for relative in (
+        "share/qemu/bios-256k.bin",
+        "share/qemu/linuxboot_dma.bin",
+        "share/qemu/efi-virtio.rom",
+        "libexec/qemu-bridge-helper",
+    ):
+        if not (prefix / relative).is_file():
+            raise RuntimeError(f"QEMU package is missing {relative}")
+
+
+def _fetch_prebuilt_qemu(asset: str, stage: Path) -> None:
+    pins = QEMU_LINUX_SHA256.get(QEMU_VERSION)
+    if pins is None:
         raise RuntimeError(
-            f"No pre-built QEMU {QEMU_VERSION} asset published for "
-            f"EL{major} (have: {published}).\n"
-            f"\n"
-            f"QEMU {QEMU_VERSION} cannot be built from source on EL{major} "
-            f"(system glib2/pixman/etc. are too old).\n"
-            f"\n"
-            f"Ask a maintainer to build and publish {asset}:\n"
-            f"  - Follow the 'Rebuilding Pre-built QEMU Binaries' recipe "
-            f"in lustre-test-vms-v2/CLAUDE.md\n"
-            f"  - Publish with: gh release upload {_QEMU_RELEASE_TAG} "
-            f"{asset} --clobber\n"
-            f"\n"
-            f"Tracking: beads lustre_test_vms_v2-47m"
+            f"ltvm's Linux QEMU {QEMU_VERSION} is not published yet: "
+            "ltvm_pkg/qemu_config.py has no pinned SHA-256 for any of its "
+            f"archives. Nothing was installed into {QEMU_PREFIX}."
         )
-
+    expected = pins.get(asset)
+    if expected is None:
+        raise RuntimeError(
+            f"No pinned SHA-256 for {asset} in ltvm_pkg/qemu_config.py; "
+            f"refusing to install it into {QEMU_PREFIX}."
+        )
     url = (
         f"https://github.com/{_QEMU_GITHUB_REPO}/releases/download/"
         f"{_QEMU_RELEASE_TAG}/{asset}"
     )
-
-    log.info("Downloading pre-built QEMU %s for EL%s...", QEMU_VERSION, major)
-    tmpdir = Path(tempfile.mkdtemp(prefix="qemu-fetch."))
-    try:
-        r = _run(
-            ["curl", "-fsSL", url, "-o", str(tmpdir / asset)],
-            check=False,
-            quiet=True,
-        )
-        if r.returncode != 0:
-            # EL major is in the published set but the download failed
-            # (network, transient GitHub error, asset removed, ...).  Do
-            # NOT silently fall through to a source build on EL: hard-fail
-            # so the user knows to retry or investigate, instead of
-            # watching an unrelated compile error.
-            raise RuntimeError(
-                f"Failed to download pre-built QEMU asset {asset} from "
-                f"{url} (curl rc={r.returncode}).\n"
-                f"Check network access to github.com, or retry.  "
-                f"Do not fall back to a source build on EL hosts -- "
-                f"required build deps may be too old."
-            )
-
-        # Verify the download before unpacking it as root.  Every other
-        # artifact ltvm fetches is checked against a sha256 in its
-        # manifest (release_package.fetch_target); this one was fetched
-        # over curl and extracted straight into /opt as uid 0 with no
-        # integrity check at all, and the post-extraction checks are
-        # existence-only -- a truncated or substituted tarball that
-        # still contains the binary and two firmware files passes them.
-        _verify_qemu_asset(url, tmpdir / asset, asset)
-
-        # Tarball is structured as a /opt/qemu overlay: bin/qemu-system-*,
-        # bin/qemu-img, share/qemu/<firmware>.  Extract directly into
-        # QEMU_PREFIX so firmware lands at the path QEMU was configured to
-        # look for it (--prefix=/opt/qemu => looks at /opt/qemu/share/qemu/).
-        QEMU_PREFIX.mkdir(parents=True, exist_ok=True)
+    log.info("Downloading %s...", asset)
+    with tempfile.TemporaryDirectory(prefix="qemu-fetch.") as temporary:
+        archive = Path(temporary) / asset
+        _run(["curl", "-fsSL", url, "-o", str(archive)])
+        _verify_qemu_asset(archive, asset, expected)
         _run(
             [
                 "tar",
                 "xf",
-                str(tmpdir / asset),
+                str(archive),
                 "-C",
-                str(QEMU_PREFIX),
-                # We are uid 0 here: without this, tar restores the
-                # uid/gid recorded in the archive.
+                str(stage),
                 "--no-same-owner",
-            ],
-            check=True,
+                "--no-same-permissions",
+            ]
         )
-
-        # Verify the x86_64 binary is present and supports microvm.
-        qemu = QEMU_PREFIX / "bin" / "qemu-system-x86_64"
-        if not qemu.exists():
-            raise RuntimeError(
-                f"Pre-built QEMU tarball is missing bin/qemu-system-x86_64 -- "
-                f"GitHub release asset {asset} may be malformed"
-            )
-        r = _run_quiet([str(qemu), "-machine", "help"], check=False)
-        if "microvm" not in r.stdout:
-            raise RuntimeError(
-                "Downloaded pre-built QEMU lacks microvm machine type -- "
-                "this should not happen; the GitHub release asset may be corrupt"
-            )
-
-        # Verify firmware files are present.  QEMU was configured with
-        # --prefix=/opt/qemu so it looks for firmware at share/qemu/.  Without
-        # these files, microvm boots fail with cryptic "could not load PC
-        # BIOS 'bios-microvm.bin'" errors at runtime, far from the install.
-        firmware_dir = QEMU_PREFIX / "share" / "qemu"
-        required_firmware = ("bios-microvm.bin", "linuxboot_dma.bin")
-        missing = [
-            f for f in required_firmware if not (firmware_dir / f).exists()
-        ]
-        if missing:
-            raise RuntimeError(
-                f"Pre-built QEMU tarball is missing firmware files: "
-                f"{', '.join(missing)} (expected under {firmware_dir}). "
-                f"The GitHub release asset {asset} was built without running "
-                f"`make install` -- rebuild and re-upload using the updated "
-                f"build instructions in CLAUDE.md."
-            )
-
-        log.info("Installed pre-built QEMU %s to %s", QEMU_VERSION, QEMU_PREFIX)
-        return True
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-def _system_qemu_has_machine(
-    binaries: tuple[str, ...],
-    machine: str,
-) -> str | None:
-    """Return the first qemu binary in `binaries` that supports `machine`.
-
-    Used to detect whether the system QEMU has microvm (x86_64) or
-    virt (aarch64) machine support before falling back to a source build.
-    """
-    for binary in binaries:
-        path = shutil.which(binary) or binary
-        try:
-            r = _run_quiet([path, "-machine", "help"], check=False)
-            if r.returncode == 0 and machine in r.stdout:
-                return path
-        except (FileNotFoundError, OSError):
-            continue
-    return None
-
-
-def _system_qemu_has_microvm() -> str | None:
-    """Check if the system-packaged QEMU x86_64 has microvm support."""
-    return _system_qemu_has_machine(
-        ("qemu-system-x86_64", "qemu-kvm", "/usr/libexec/qemu-kvm"),
-        "microvm",
-    )
-
-
-def _system_qemu_has_virt() -> str | None:
-    """Check if the system-packaged QEMU aarch64 has virt machine support."""
-    binaries: tuple[str, ...] = ("qemu-system-aarch64",)
-    if _host_qemu_arch() == "aarch64":
-        # EL's qemu-kvm is the host's own arch.  Not asked on x86_64,
-        # where "virt" could match text in its machine list.
-        binaries += ("/usr/libexec/qemu-kvm",)
-    return _system_qemu_has_machine(binaries, "virt")
-
-
-def _host_qemu_arch() -> str:
-    """The guest arch this host's KVM runs: aarch64 on an arm64 host,
-    x86_64 on any other.  The other arch is emulated (TCG)."""
-    return "aarch64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
-
-
-# The machine type ltvm boots each guest arch on.
-_QEMU_MACHINE = {"x86_64": "microvm", "aarch64": "virt"}
-
-
-def _find_system_qemu(arch: str) -> str | None:
-    """A system QEMU that boots *arch* guests on ltvm's machine type."""
-    if arch == "aarch64":
-        return _system_qemu_has_virt()
-    return _system_qemu_has_microvm()
-
-
-def _system_qemu_package(host: HostInfo, arch: str) -> str:
-    """The package with the system QEMU for *arch* guests."""
-    if host.pkg_mgr == "dnf":
-        # qemu-kvm is the host's own arch only.
-        if arch == _host_qemu_arch():
-            return "qemu-kvm"
-        return f"qemu-system-{arch}"
-    return "qemu-system-arm" if arch == "aarch64" else "qemu-system-x86"
-
-
-def _pkg_available(host: HostInfo, pkg: str) -> bool:
-    """Can the host's package manager install *pkg*?
-
-    EL has no QEMU package for a foreign arch, even with EPEL.
-    """
-    if host.pkg_mgr != "dnf":
-        return True
-    r = _run(["dnf", "-q", "list", "--available", pkg], check=False, quiet=True)
-    return r.returncode == 0
 
 
 def _brew_qemu_prefix() -> Path | None:
@@ -1295,8 +1216,13 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
     `ltvm install`, so laptops that never do pay nothing.
     """
     desired = _render_socket_vmnet_plist()
+    socket_dir = socket_vmnet_socket_path().parent
+    dir_missing = not socket_dir.is_dir()
     needs_write = True
-    if SOCKET_VMNET_PLIST_PATH.exists() and not force:
+    # Without its directory the job is loaded again too.  `brew upgrade`
+    # moves the keg and leaves the plist as it was; a daemon still
+    # running then has its socket in the old keg, where no VM looks.
+    if SOCKET_VMNET_PLIST_PATH.exists() and not dir_missing and not force:
         try:
             if SOCKET_VMNET_PLIST_PATH.read_text() == desired:
                 needs_write = False
@@ -1310,11 +1236,18 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
         # but the daemon binds its Unix socket there -- without this
         # mkdir the plist boots, fails ENOENT on bind(), and respawns
         # forever ("ERROR| socket_bindlisten: No such file or directory").
-        _sudo_run(["mkdir", "-p", str(socket_vmnet_socket_path().parent)])
+        _sudo_run(["mkdir", "-p", str(socket_dir)])
         _sudo_install_text(
             desired, SOCKET_VMNET_PLIST_PATH, "0644", *_ROOT_WHEEL
         )
         log.info("Installed %s", SOCKET_VMNET_PLIST_PATH)
+        if dir_missing and _socket_vmnet_daemon_loaded():
+            log.warning(
+                "%s was missing, so %s is loaded again; running VMs may "
+                "lose their network until they are restarted",
+                socket_dir,
+                SOCKET_VMNET_PLIST_LABEL,
+            )
         _launchd_replace(SOCKET_VMNET_PLIST_LABEL, SOCKET_VMNET_PLIST_PATH)
         log.info("Loaded %s", SOCKET_VMNET_PLIST_LABEL)
     elif not _socket_vmnet_daemon_loaded():
@@ -1614,15 +1547,88 @@ def _podman_machine_list_macos() -> list[dict[str, Any]]:
     return parsed
 
 
-PODMAN_MACHINE_MEMORY_MIB = 4096
-"""Floor for podman machine memory (MiB).
+def _mac_memory_mib() -> int:
+    """The Mac's own memory, or 0 when it cannot be read."""
+    from .qemu_run import _read_meminfo_mb
 
-Cross-compiling a RHEL kernel with module BTF runs pahole on every .ko
-in parallel; peak RSS easily clears 3 GB on the largest modules
-(amdgpu.ko in particular).  At podman's 2 GB default the OOM killer
-takes out the BTF step and the build fails with cryptic Error 137.
-4 GB has headroom for parallel pahole + ld + cc1 without thrashing.
-"""
+    return _read_meminfo_mb("MemTotal")
+
+
+def podman_machine_target_mib() -> int:
+    """The memory `ltvm install` gives a podman machine, at least.
+
+    What a kernel build is charged (build_budget), whose pahole alone
+    passes 5 GiB on some kernels, but no more than half of the Mac's
+    memory.
+    """
+    total = _mac_memory_mib()
+    want = build_budget.KERNEL_BUILD_MB
+    return min(want, total // 2) if total else want
+
+
+@dataclass(frozen=True)
+class SmallMachine:
+    """A podman machine with less memory than a kernel build needs."""
+
+    name: str
+    memory: int  # MiB, as are the others
+    target: int  # what `ltvm install` would give it on this Mac
+
+    def problem(self) -> str:
+        return (
+            f"podman machine '{self.name}' has {self.memory} MiB of memory "
+            f"and a kernel build needs {build_budget.KERNEL_BUILD_MB} MiB"
+        )
+
+    def advice(self) -> str:
+        lines = []
+        if self.memory < self.target:
+            lines.append(
+                f"Enlarge it (it keeps its images; nothing may be building "
+                f"in it):\n"
+                f"  podman machine stop {self.name}\n"
+                f"  podman machine set --memory {self.target} {self.name}\n"
+                f"or run `ltvm install`, which does the same."
+            )
+        if self.target < build_budget.KERNEL_BUILD_MB:
+            lines.append(
+                f"This Mac has {_mac_memory_mib()} MiB, so ltvm gives the "
+                f"machine {self.target} MiB at most.  `ltvm target fetch` "
+                f"gets kernels already built."
+            )
+        return "\n".join(lines)
+
+
+def small_podman_machine() -> SmallMachine | None:
+    """The podman machine builds run in, when it is too small for a
+    kernel build.  None off macOS, and when podman does not say.  Never
+    starts the machine."""
+    if not is_macos():
+        return None
+    machines = _podman_machine_list_macos()
+    m = _default_or_first(
+        [m for m in machines if m.get("VMType") != "libkrun"]
+    ) or _default_or_first(machines)
+    if m is None:
+        return None
+    name = m.get("Name") or "podman-machine-default"
+    memory = _podman_machine_memory(name)
+    if memory is None or memory >= build_budget.KERNEL_BUILD_MB:
+        return None
+    return SmallMachine(name, memory, podman_machine_target_mib())
+
+
+def podman_machine_report() -> tuple[list[str], list[str]]:
+    """(issues, notes) about the podman machine's memory, for doctor."""
+    small = small_podman_machine()
+    if small is None:
+        return [], []
+    text = f"{small.problem()}\n" + "\n".join(
+        f"  {line}" for line in small.advice().splitlines()
+    )
+    if small.memory < small.target:
+        return [text], []
+    return [], [f"note: {text}"]
 
 
 def _podman_machine_memory(name: str) -> int | None:
@@ -1721,11 +1727,12 @@ def _podman_provider_env(
 
 
 def _podman_machine_init_applehv() -> None:
+    memory = podman_machine_target_mib()
     log.info(
         "Initializing podman machine on the %s backend "
         "(podman machine init --memory=%s)...",
         LTVM_PODMAN_PROVIDER,
-        PODMAN_MACHINE_MEMORY_MIB,
+        memory,
     )
     _run(
         [
@@ -1733,10 +1740,65 @@ def _podman_machine_init_applehv() -> None:
             "machine",
             "init",
             "--memory",
-            str(PODMAN_MACHINE_MEMORY_MIB),
+            str(memory),
         ],
         env=_podman_provider_env(),
     )
+    if memory < build_budget.KERNEL_BUILD_MB:
+        log.warning(
+            "This Mac has %d MiB of memory, so the podman machine got %d "
+            "MiB, and a kernel build needs %d.  `ltvm target fetch` gets "
+            "kernels already built.",
+            _mac_memory_mib(),
+            memory,
+            build_budget.KERNEL_BUILD_MB,
+        )
+
+
+def _enlarge_podman_machine(m: dict[str, Any]) -> None:
+    """Give machine *m* the memory a kernel build needs, in place.
+
+    A running one is stopped for it and started again, unless something
+    is using it: then the user is told how to.
+    """
+    name = m.get("Name") or "podman-machine-default"
+    mem = _podman_machine_memory(name)
+    if mem is None or mem >= build_budget.KERNEL_BUILD_MB:
+        return
+    small = SmallMachine(name, mem, podman_machine_target_mib())
+    if mem >= small.target:
+        log.warning("%s\n%s", small.problem(), small.advice())
+        return
+    env = _podman_provider_env()
+    resize = [
+        "podman",
+        "machine",
+        "set",
+        name,
+        "--memory",
+        str(small.target),
+    ]
+    log.info(
+        "Raising podman machine %s's memory from %d to %d MiB, for kernel "
+        "builds",
+        name,
+        mem,
+        small.target,
+    )
+    if not m.get("Running"):
+        _run(resize, env=env)
+        return
+    with podman_idle_lock() as idle:
+        if not idle or not should_stop_podman_machine_macos():
+            log.warning(
+                "Not now: something is using it.\n%s\n%s",
+                small.problem(),
+                small.advice(),
+            )
+            return
+        _run(["podman", "machine", "stop", name], env=env)
+        _run(resize, env=env)
+        _run(["podman", "machine", "start", name], env=env)
 
 
 def _default_or_first(
@@ -1804,39 +1866,8 @@ def install_podman_macos(force: bool = False) -> bool:
         machines = _podman_machine_list_macos()
         usable = [m for m in machines if m.get("VMType") != "libkrun"]
     else:
-        # Bump under-provisioned machines so cross kernel builds don't OOM.
         for m in usable:
-            name = m.get("Name") or "podman-machine-default"
-            mem = _podman_machine_memory(name)
-            if mem is None or mem >= PODMAN_MACHINE_MEMORY_MIB:
-                continue
-            log.info(
-                f"Bumping {name} memory: {mem} -> "
-                f"{PODMAN_MACHINE_MEMORY_MIB} MiB (kernel BTF needs headroom)"
-            )
-            running = bool(m.get("Running"))
-            if running:
-                _run(
-                    ["podman", "machine", "stop", name],
-                    env=_podman_provider_env(),
-                )
-            _run(
-                [
-                    "podman",
-                    "machine",
-                    "set",
-                    name,
-                    "--memory",
-                    str(PODMAN_MACHINE_MEMORY_MIB),
-                ],
-                env=_podman_provider_env(),
-            )
-            if running:
-                _run(
-                    ["podman", "machine", "start", name],
-                    env=_podman_provider_env(),
-                )
-                m["Running"] = True
+            _enlarge_podman_machine(m)
 
     target = _default_or_first(usable)
     if target is not None and target.get("Running"):
@@ -2076,9 +2107,8 @@ def podman_idle_lock() -> Iterator[bool]:
 # qemu-macos-<version>; bump this with a new one,
 # and the tarball's sha256 with it: it is unpacked as root, so its sum
 # is pinned here rather than read from the release it came with.
-QEMU_MACOS_VERSION = "11.1.3-2"
 _QEMU_MACOS_SHA256 = (
-    "513b073974f7940a7cc14ed3050ae98adec18383e0615a56188379e24fcc5791"
+    "69b2d50d90465f7dbb4b26cdde5c8c3594b6c17de0d8ce7d12649b9d376ae64f"
 )
 _QEMU_MACOS_TAG = f"qemu-macos-{QEMU_MACOS_VERSION}"
 _QEMU_MACOS_ASSET = f"qemu-{QEMU_MACOS_VERSION}-macos-arm64.tar.gz"
@@ -2110,6 +2140,74 @@ def qemu_macos_installed() -> bool:
         return False
 
 
+def _qemu_macos_release(binary: Path) -> str | None:
+    """The release of ltvm's macOS QEMU that *binary* resolves into, or
+    None for another QEMU or a file that is gone."""
+    try:
+        rel = binary.resolve(strict=True).relative_to(QEMU_PREFIX.resolve())
+    except (OSError, ValueError):
+        return None
+    top = rel.parts[0] if rel.parts else ""
+    return top.removeprefix("macos-") if top.startswith("macos-") else None
+
+
+def _release_key(release: str) -> tuple[int, ...]:
+    """A macOS QEMU release, "11.1.3-2", as numbers to compare."""
+    return tuple(int(n) for n in re.findall(r"\d+", release))
+
+
+def _is_homebrew_qemu(binary: Path) -> bool:
+    return "/Cellar/qemu/" in str(binary.resolve())
+
+
+def qemu_macos_outdated() -> str | None:
+    """What an Apple Silicon Mac runs aarch64 guests on, when this
+    release of ltvm's QEMU should replace it: an older release, or
+    Homebrew's QEMU, unless that is in a prefix the user chose."""
+    if not is_macos() or platform.machine() != "arm64":
+        return None
+    binary = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
+    release = _qemu_macos_release(binary)
+    if release:
+        # A newer one is another checkout's.
+        older = _release_key(release) < _release_key(QEMU_MACOS_VERSION)
+        return f"ltvm's {release}" if older else None
+    if "LTVM_QEMU_PREFIX" in os.environ or not binary.exists():
+        return None
+    return str(binary.resolve()) if _is_homebrew_qemu(binary) else None
+
+
+def qemu_macos_users_own() -> Path | None:
+    """The aarch64 QEMU in QEMU_PREFIX on an Apple Silicon Mac, when it
+    is neither ltvm's nor Homebrew's: one the user put there."""
+    if not is_macos() or platform.machine() != "arm64":
+        return None
+    binary = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
+    if (
+        not binary.exists()
+        or _qemu_macos_release(binary)
+        or _is_homebrew_qemu(binary)
+    ):
+        return None
+    return binary
+
+
+def _qemu_macos_problem(binary: Path) -> str | None:
+    """Why *binary* is not a working QEMU of ltvm's, or None if it is."""
+    try:
+        r = _run_quiet(
+            [str(binary), "-M", "none", "-device", "help"], check=False
+        )
+    except OSError as e:
+        return str(e)
+    if '"vhost-user-fs-pci"' in r.stdout:
+        return None
+    return (
+        f"{binary} does not run, or lacks vhost-user-fs-pci: "
+        f"{(r.stderr or r.stdout).strip()[:300]}"
+    )
+
+
 def install_qemu_macos_vhost(force: bool = False) -> None:
     """Install ltvm's macOS QEMU and make it QEMU_PREFIX's aarch64 QEMU.
 
@@ -2125,14 +2223,15 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
             "Homebrew's (no --shmrdma or --nic shmnet on this Mac)"
         )
         return
-    if qemu_macos_installed() and not force:
+    dest = qemu_macos_dir()
+    target = dest / "bin" / "qemu-system-aarch64"
+    works = target.is_file() and _qemu_macos_problem(target) is None
+    if qemu_macos_installed() and works and not force:
         log.info(
             "ltvm's QEMU %s for macOS already installed", QEMU_MACOS_VERSION
         )
         return
-    dest = qemu_macos_dir()
-    target = dest / "bin" / "qemu-system-aarch64"
-    if force or not target.is_file():
+    if force or not works:
         url = (
             f"https://github.com/{_QEMU_GITHUB_REPO}/releases/download/"
             f"{_QEMU_MACOS_TAG}/{_QEMU_MACOS_ASSET}"
@@ -2142,6 +2241,10 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
         # Hashed and extracted from a copy in QEMU_PREFIX, which the
         # user's other processes cannot change once root owns it.
         staged = QEMU_PREFIX / f".{_QEMU_MACOS_ASSET}.{os.getpid()}"
+        # Unpacked and tried here, and only then moved into place: dest
+        # may be the QEMU in use.
+        fresh = QEMU_PREFIX / f".{dest.name}.{os.getpid()}.new"
+        previous = QEMU_PREFIX / f".{dest.name}.{os.getpid()}.old"
         try:
             local = tmpdir / _QEMU_MACOS_ASSET
             r = _run(
@@ -2165,21 +2268,23 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
                     f"  actual   {actual}\n"
                     f"Refusing to extract it into {QEMU_PREFIX}."
                 )
-            _prefix_run(["rm", "-rf", str(dest)])
-            _prefix_run(["mkdir", "-p", str(dest)])
+            _prefix_run(["mkdir", "-p", str(fresh)])
             _prefix_run(
-                ["tar", "xf", str(staged), "-C", str(dest), "--no-same-owner"]
+                ["tar", "xf", str(staged), "-C", str(fresh), "--no-same-owner"]
             )
+            problem = _qemu_macos_problem(fresh / target.relative_to(dest))
+            if problem:
+                raise RuntimeError(problem)
+            if dest.exists():
+                _prefix_run(["mv", str(dest), str(previous)])
+            _prefix_run(["mv", str(fresh), str(dest)])
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-            if staged.exists():
-                _prefix_run(["rm", "-f", str(staged)])
-    r = _run_quiet([str(target), "-M", "none", "-device", "help"], check=False)
-    if '"vhost-user-fs-pci"' not in r.stdout:
-        raise RuntimeError(
-            f"{target} does not run, or lacks vhost-user-fs-pci: "
-            f"{(r.stderr or r.stdout).strip()[:300]}"
-        )
+            if previous.exists() and not dest.exists():
+                _prefix_run(["mv", str(previous), str(dest)])
+            for left in (staged, fresh, previous):
+                if left.exists():
+                    _prefix_run(["rm", "-rf", str(left)])
     _prefix_run(["mkdir", "-p", str(QEMU_PREFIX / "bin")])
     _prefix_run(
         [
@@ -2241,8 +2346,10 @@ def _install_brew_qemu_macos() -> None:
 
     for tool in ("qemu-system-x86_64", "qemu-system-aarch64", "qemu-img"):
         src = brew_prefix / "bin" / tool
-        if src.exists():
-            link = QEMU_PREFIX / "bin" / tool
+        link = QEMU_PREFIX / "bin" / tool
+        # ltvm's own QEMU stays until install_qemu_macos_vhost has its
+        # replacement, whose download may fail.
+        if src.exists() and not _qemu_macos_release(link):
             _sudo_run(["rm", "-f", str(link)], quiet=True)
             _sudo_run(["ln", "-s", str(src), str(link)], quiet=True)
 
@@ -2336,208 +2443,90 @@ def install_image_tools_macos(force: bool = False) -> None:
         log.info("%s symlinked at %s -> %s", tool, link, src)
 
 
-def _ensure_qemu_img(host: HostInfo) -> None:
-    """Link the system qemu-img into QEMU_PREFIX, installing it if needed.
-
-    Ubuntu's qemu-system-x86 does not pull in qemu-utils.  A prefix with
-    its own qemu-img (a prebuilt or source build) is left alone.
-    """
-    link = QEMU_PREFIX / "bin" / "qemu-img"
-    if link.exists() and not link.is_symlink():
-        return
-    sys_img = shutil.which("qemu-img")
-    if not sys_img:
-        log.info("Installing qemu-img...")
-        _pkg_install(
-            host, "qemu-img" if host.pkg_mgr == "dnf" else "qemu-utils"
-        )
-        sys_img = shutil.which("qemu-img")
-    if not sys_img:
-        log.warning("qemu-img not found after install: VM creation will fail")
-        return
-    if link.is_symlink() and link.resolve() == Path(sys_img).resolve():
-        return
-    (QEMU_PREFIX / "bin").mkdir(parents=True, exist_ok=True)
-    link.unlink(missing_ok=True)
-    link.symlink_to(sys_img)
-
-
 def install_qemu(host: HostInfo, force: bool = False) -> None:
-    """Install QEMU for the host's own arch, and the other for cross-arch.
-
-    The host's arch is the one KVM runs: x86_64 guests need microvm,
-    aarch64 ones virt.  Tries the system package first (fast).  Falls
-    back to building from source only if the packaged QEMU lacks it.
-    """
-    native = _host_qemu_arch()
-    cross = "x86_64" if native == "aarch64" else "aarch64"
-    existing = _qemu_installed_version(native)
-    if existing and not force:
-        log.info("QEMU %s already installed", existing)
-        _ensure_qemu_img(host)
-        return
-
-    # Step 1: check if a system QEMU for the host's arch is there
-    sys_qemu = _find_system_qemu(native)
-
-    # Step 2: if not, try installing the system package
-    if not sys_qemu and not force:
-        log.info("Installing system QEMU package...")
-        if host.pkg_mgr == "apt":
-            _run(["apt-get", "update", "-qq"])
-        _pkg_install(host, _system_qemu_package(host, native))
-        sys_qemu = _find_system_qemu(native)
-
-    # Step 3: if the system QEMU has the machine type, symlink it, and
-    # the other arch's for cross-arch targets.
-    if sys_qemu and not force:
-        QEMU_PREFIX.mkdir(parents=True, exist_ok=True)
-        (QEMU_PREFIX / "bin").mkdir(exist_ok=True)
-        sys_cross = _find_system_qemu(cross)
-        pkg = _system_qemu_package(host, cross)
-        if not sys_cross and not _pkg_available(host, pkg):
-            log.info("No %s package here: no %s targets", pkg, cross)
-        elif not sys_cross:
-            log.info(
-                "Installing qemu-system-%s for cross-arch support...", cross
-            )
-            _pkg_install(host, pkg)
-            sys_cross = _find_system_qemu(cross)
-        tools = {
-            f"qemu-system-{native}": sys_qemu,
-            f"qemu-system-{cross}": sys_cross,
-        }
-        for tool, sys_tool in tools.items():
-            if sys_tool:
-                link = QEMU_PREFIX / "bin" / tool
-                link.unlink(missing_ok=True)
-                link.symlink_to(sys_tool)
-        _ensure_qemu_img(host)
-        ver_r = _run_quiet([sys_qemu, "--version"], check=False)
-        ver_m = re.search(r"version (\d+\.\d+\.\d+)", ver_r.stdout)
-        ver = ver_m.group(1) if ver_m else "unknown"
-        log.info(
-            "Using system QEMU %s (%s) -- has %s",
-            ver,
-            sys_qemu,
-            _QEMU_MACHINE[native],
-        )
-        _install_qemu_path_profile()
-        return
-
-    # Step 4: try pre-built QEMU binary from GitHub (x86_64 builds only)
-    if native == "x86_64" and _fetch_prebuilt_qemu(host):
-        _install_qemu_path_profile()
-        return
-
-    # Step 5: build from source -- installs to QEMU_PREFIX (/opt/qemu),
-    # does not replace the system QEMU.
-    log.info(
-        "System QEMU lacks microvm support and no pre-built binary "
-        "available. Building QEMU %s from source into %s.",
-        QEMU_VERSION,
-        QEMU_PREFIX,
-    )
-
-    if existing:
-        log.info("QEMU %s installed, rebuilding to %s", existing, QEMU_VERSION)
-
-    # Build from source
-    log.info("Installing QEMU build dependencies...")
-    if host.pkg_mgr == "dnf":
-        _enable_epel(host)
-        _pkg_install(
-            host,
-            "gcc",
-            "make",
-            "glib2-devel",
-            "pixman-devel",
-            "python3",
-            "python3-pip",
-            "flex",
-            "bison",
-            "ninja-build",
-        )
-    elif host.pkg_mgr == "apt":
-        _run(["apt-get", "update", "-qq"])
-        _pkg_install(
-            host,
-            "gcc",
-            "make",
-            "libglib2.0-dev",
-            "libpixman-1-dev",
-            "python3",
-            "python3-pip",
-            "flex",
-            "bison",
-            "ninja-build",
-            "pkg-config",
-        )
-
-    _run(["pip3", "install", "tomli"])
-
-    tmpdir = Path(tempfile.mkdtemp(prefix="qemu-build."))
-    try:
-        log.info("Downloading QEMU %s...", QEMU_VERSION)
-        url = f"https://download.qemu.org/qemu-{QEMU_VERSION}.tar.xz"
-        _run(["curl", "-fsSL", url, "-o", str(tmpdir / "qemu.tar.xz")])
-        _run(["tar", "xJf", str(tmpdir / "qemu.tar.xz"), "-C", str(tmpdir)])
-
-        srcdir = tmpdir / f"qemu-{QEMU_VERSION}"
-
-        log.info("Configuring...")
-        _run(
-            [
-                str(srcdir / "configure"),
-                "--target-list=x86_64-softmmu,aarch64-softmmu",
-                "--disable-docs",
-                "--disable-user",
-                "--disable-gtk",
-                "--disable-sdl",
-                "--disable-vnc",
-                "--disable-spice",
-                "--disable-opengl",
-                "--disable-xen",
-                "--disable-curl",
-                "--disable-rbd",
-                "--disable-libssh",
-                "--disable-capstone",
-                "--disable-dbus-display",
-                f"--prefix={QEMU_PREFIX}",
-            ],
-            check=True,
-            cwd=srcdir,
-        )
-
-        ncpu = os.cpu_count() or 4
-        log.info("Building (this takes a few minutes)...")
-        _run(["make", f"-j{ncpu}"], check=True, cwd=srcdir)
-        _run(["make", "install"], check=True, cwd=srcdir)
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-    # Verify microvm support (x86_64)
-    qemu_x86 = QEMU_PREFIX / "bin" / "qemu-system-x86_64"
-    r = _run_quiet([str(qemu_x86), "-machine", "help"])
-    if "microvm" not in r.stdout:
-        raise RuntimeError("QEMU built but microvm machine type not available")
-
-    # Verify virt support (aarch64)
-    qemu_arm = QEMU_PREFIX / "bin" / "qemu-system-aarch64"
-    if qemu_arm.exists():
-        r = _run_quiet([str(qemu_arm), "-machine", "help"])
-        if "virt" not in r.stdout:
-            raise RuntimeError(
-                "QEMU aarch64 built but virt machine type not available"
-            )
-    else:
+    """Validate a Linux release in a new directory, then switch future launches."""
+    arch = _host_qemu_arch()
+    distro = _linux_qemu_distro(host, arch)
+    if distro is None:
         raise RuntimeError(
-            f"qemu-system-aarch64 not found after build at {qemu_arm}"
+            f"No packaged QEMU {QEMU_VERSION} for {host.pretty_name} ({arch}). "
+            f"Linux packages are built for {', '.join(LINUX_BUILD_IMAGES)}."
         )
+    asset = linux_asset(distro, arch)
+    release = asset.removesuffix(".tar.gz")
+    QEMU_PREFIX.mkdir(parents=True, exist_ok=True)
+    current = QEMU_PREFIX / LINUX_CURRENT
 
+    # Serialize the download and switch. Each installed tree remains usable
+    # by processes that started with its binaries or firmware.
+    with (QEMU_PREFIX / ".linux-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (
+            not force
+            and current.is_symlink()
+            and current.resolve().name.startswith(release + "-")
+        ):
+            _validate_linux_qemu(current.resolve())
+            if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+                _setup_bridge_helper(host)
+            _install_qemu_path_profile()
+            log.info("QEMU %s already installed", QEMU_VERSION)
+            return
+
+        with tempfile.TemporaryDirectory(
+            prefix=".qemu-", dir=QEMU_PREFIX
+        ) as temp:
+            work = Path(temp)
+            stage = work / "package"
+            stage.mkdir(mode=0o755)
+            if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+                missing = [
+                    tool for tool in ("curl", "tar") if not shutil.which(tool)
+                ]
+                if missing:
+                    _pkg_install(host, *missing, no_recommends=True)
+            _fetch_prebuilt_qemu(asset, stage)
+            if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+                if host.pkg_mgr == "apt":
+                    glib = (
+                        "libglib2.0-0"
+                        if distro in ("ubuntu2204", "debian12")
+                        else "libglib2.0-0t64"
+                    )
+                    _pkg_install(
+                        host,
+                        glib,
+                        "libpixman-1-0",
+                        "libfdt1",
+                        "libcap-ng0",
+                        "libslirp0",
+                        "libnuma1",
+                        no_recommends=True,
+                    )
+                else:
+                    _pkg_install(
+                        host,
+                        "glib2",
+                        "pixman",
+                        "libfdt",
+                        "libcap-ng",
+                        "libslirp",
+                        "numactl-libs",
+                        no_recommends=True,
+                    )
+            _validate_linux_qemu(stage)
+            destination = (
+                QEMU_PREFIX / f"{release}-{work.name.removeprefix('.qemu-')}"
+            )
+            stage.rename(destination)
+            switch = work / LINUX_CURRENT
+            switch.symlink_to(destination.name)
+            switch.replace(current)
+
+        if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
+            _setup_bridge_helper(host)
     _install_qemu_path_profile()
-
-    log.info("QEMU %s installed at %s", QEMU_VERSION, QEMU_PREFIX)
+    log.info("Installed QEMU %s at %s", QEMU_VERSION, destination)
 
 
 # ------------------------------------------------------------------
@@ -3146,26 +3135,46 @@ def setup_network(
 # ------------------------------------------------------------------
 
 
+def _admin_link_target(d: Path) -> Path:
+    """*d*, or the directory it links to when root made the link.
+
+    An admin may move a VM directory to a bigger disk with a symlink
+    (Sookie's overlays, 2026-12-17).  A link anyone else owns could
+    point root's chown anywhere, so it is refused.
+    """
+    if not d.is_symlink():
+        return d
+    target = d.resolve()
+    if d.lstat().st_uid != 0 or not target.is_dir() or target.is_symlink():
+        raise RuntimeError(f"{d} is a symlink; refusing to share it")
+    return target
+
+
 def _setup_shared_vm_dirs() -> None:
     """Give the ltvm group the VM directories (see ltvm_pkg.rootless)."""
     import grp
     import pwd
 
-    from ltvm_pkg import rootless
+    from ltvm_pkg import bridge_addresses, rootless
 
     _run(["groupadd", "-f", rootless.GROUP])
     gid = grp.getgrnam(rootless.GROUP).gr_gid
-    for d in (
-        VM_DIR,
-        VM_DIR / "overlays",
-        VM_DIR / "sockets",
-        VM_DIR / "hosts.d",
+    for d in dict.fromkeys(
+        (
+            bridge_addresses.HOST_STATE,
+            VM_DIR,
+            VM_DIR / "overlays",
+            VM_DIR / "sockets",
+            VM_DIR / "hosts.d",
+        )
     ):
         d.mkdir(parents=True, exist_ok=True)
-        if d.is_symlink():
-            raise RuntimeError(f"{d} is a symlink; refusing to share it")
+        d = _admin_link_target(d)
         os.chown(d, 0, gid, follow_symlinks=False)
         d.chmod(rootless.SHARED_DIR_MODE)
+    bridge_addresses.install_registry(
+        _admin_link_target(bridge_addresses.HOST_STATE), gid
+    )
 
     name = os.environ.get("SUDO_USER")
     if not name or name == "root":
@@ -3222,7 +3231,11 @@ def _setup_bridge_helper(host: HostInfo) -> None:
         log.warning("qemu-bridge-helper not found: VMs will keep needing sudo")
         return
     if not rootless.is_setuid_root(helper):
-        if host.pkg_mgr == "apt" and shutil.which("dpkg-statoverride"):
+        if (
+            helper in rootless.HELPER_CANDIDATES
+            and host.pkg_mgr == "apt"
+            and shutil.which("dpkg-statoverride")
+        ):
             listed = _run_quiet(
                 ["dpkg-statoverride", "--list", str(helper)], check=False
             )
@@ -3797,35 +3810,8 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
-    """Check a downloaded QEMU tarball against its published sha256.
-
-    Publishers upload ``<asset>.sha256`` next to the tarball (see
-    docs/RELEASING.md).  When it is present the digest must match --
-    we are about to extract this archive into /opt as root.  When it
-    is absent (assets published before the companion file existed) say
-    so loudly rather than failing: refusing outright would strand
-    every host whose EL release predates it.
-    """
-    sha_url = url + ".sha256"
-    sha_file = local.with_suffix(local.suffix + ".sha256")
-    r = _run(
-        ["curl", "-fsSL", sha_url, "-o", str(sha_file)],
-        check=False,
-        quiet=True,
-    )
-    if r.returncode != 0 or not sha_file.is_file():
-        log.warning(
-            "no published sha256 for %s -- extracting an unverified "
-            "archive into %s as root.  Ask a maintainer to upload "
-            "%s.sha256 alongside the asset.",
-            asset,
-            QEMU_PREFIX,
-            asset,
-        )
-        return
-
-    expected = sha_file.read_text().split()[0].strip().lower()
+def _verify_qemu_asset(local: Path, asset: str, expected: str) -> None:
+    """Require the pinned digest before extracting a Linux release."""
     actual = _sha256_file(local)
     if actual != expected:
         raise RuntimeError(
@@ -3836,7 +3822,7 @@ def _verify_qemu_asset(url: str, local: Path, asset: str) -> None:
             f"retry the download; if it persists, the published asset "
             f"may have been corrupted or replaced."
         )
-    log.info("Verified %s against published sha256", asset)
+    log.info("Verified %s against its pinned sha256", asset)
 
 
 def _current_secure_path() -> list[str]:
@@ -3860,6 +3846,48 @@ def _current_secure_path() -> list[str]:
     return ["/sbin", "/bin", "/usr/sbin", "/usr/bin"]
 
 
+def _write_sudoers_fragment(path: Path, lines: list[str]) -> bool:
+    """Replace ``path`` with ``lines`` if visudo accepts them.
+
+    A parse error in /etc/sudoers.d disables sudo altogether.
+    """
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text("\n".join(lines) + "\n")
+        tmp.chmod(0o440)
+        check = subprocess.run(
+            ["visudo", "-cf", str(tmp)], capture_output=True, text=True
+        )
+        if check.returncode != 0:
+            log.warning(
+                "refusing to install %s: visudo rejected it: %s",
+                path,
+                (check.stderr or check.stdout or "").strip(),
+            )
+            return False
+        tmp.replace(path)
+        path.chmod(0o440)
+    except OSError as e:
+        log.warning("could not install sudoers fragment %s: %s", path, e)
+        return False
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
+
+
+def _fragment_secure_path(path: Path) -> str | None:
+    """The secure_path an earlier install wrote to ``path``, or None."""
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = re.search(r'^Defaults\S* secure_path="([^"]+)"$', text, re.M)
+    return m.group(1) if m else None
+
+
 def _install_sudoers_fragment(path: Path) -> None:
     """Make `sudo ltvm` work without clobbering the distro's secure_path.
 
@@ -3876,48 +3904,34 @@ def _install_sudoers_fragment(path: Path) -> None:
 
     Derive the value from the secure_path in force, add only what is
     missing, and skip the directive entirely when nothing is missing.
-    Validate with visudo before installing: a parse error in
-    /etc/sudoers.d disables sudo altogether.
     """
-    wanted = ["/usr/local/sbin", "/usr/local/bin"]
-    current = _current_secure_path()
-    missing = [d for d in wanted if d not in current]
-
     # The session identity VM claims use (ltvm_pkg.vm_claim) must survive
     # `sudo ltvm ...`, or a session's own claim would refuse it.
     lines = [
         'Defaults env_keep += "LTVM_OWNER_ID LTVM_OWNER_PID'
         ' CLAUDE_CODE_SESSION_ID CLAUDE_PID"'
     ]
-    if missing:
-        merged = ":".join(current + missing)
-        lines.insert(0, f'Defaults secure_path="{merged}"')
-    body = "\n".join(lines) + "\n"
+    # A secure_path line left by an earlier install would be read back as
+    # the host's own.  Lift it for root alone, which is who asks: were it
+    # removed, an install killed here would leave `sudo ltvm` not found.
+    ours = _fragment_secure_path(path)
+    if ours:
+        scoped = f'Defaults:ALL,!root secure_path="{ours}"'
+        _write_sudoers_fragment(path, [scoped, *lines])
 
-    tmp = path.with_name(f".{path.name}.tmp")
-    try:
-        tmp.write_text(body)
-        tmp.chmod(0o440)
-        check = subprocess.run(
-            ["visudo", "-cf", str(tmp)], capture_output=True, text=True
-        )
-        if check.returncode != 0:
-            log.warning(
-                "refusing to install %s: visudo rejected it: %s",
-                path,
-                (check.stderr or check.stdout or "").strip(),
-            )
-            return
-        tmp.replace(path)
-        path.chmod(0o440)
-    except OSError as e:
-        log.warning("could not install sudoers fragment %s: %s", path, e)
+    wanted = ["/usr/local/sbin", "/usr/local/bin"]
+    current = _current_secure_path()
+    if ours and current == ours.split(":"):
+        # Still ours, so it does not tell whether the host needs it.
+        missing = [d for d in wanted if d in current]
+        merged = ours
+    else:
+        missing = [d for d in wanted if d not in current]
+        merged = ":".join(current + missing)
+    if missing:
+        lines.insert(0, f'Defaults secure_path="{merged}"')
+    if not _write_sudoers_fragment(path, lines):
         return
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     if missing:
         log.info(
@@ -4030,6 +4044,8 @@ def _run_setup_macos(
         else:
             log.info("ltvm launcher already current at %s", link)
 
+    _install_completion()
+
     if all_steps:
         _record_host_setup()
         log.info("")
@@ -4045,6 +4061,47 @@ def _run_setup_macos(
         log.info("  ltvm target fetch rocky9")
 
 
+def _install_completion() -> None:
+    """Install tab completion for every shell this host has.
+
+    The shellcode is baked into the system completion directory rather
+    than loaded via `register-python-argcomplete` at shell startup:
+    that script lives in the venv's bin/, which `sudo ltvm install`
+    does not have on PATH, and baking it keeps completion working if
+    the venv is later rebuilt or moved.
+
+    Never fatal.  Tab completion is a convenience, and an install
+    that otherwise succeeded should not report failure because a
+    completion directory was read-only.
+    """
+    from ltvm_pkg import shell_completion
+
+    advice = shell_completion.argcomplete_missing()
+    if advice:
+        # One line of advice beats one raw ImportError per shell.
+        log.warning(
+            "Tab completion needs argcomplete: %s (then: ltvm doctor --fix)",
+            advice,
+        )
+    else:
+        for result in shell_completion.install():
+            if result.status in ("installed", "unchanged"):
+                log.info("Tab completion (%s): %s", result.shell, result.path)
+            elif result.status == "failed":
+                log.warning(
+                    "Tab completion (%s) failed at %s: %s",
+                    result.shell,
+                    result.path,
+                    result.detail,
+                )
+            else:
+                log.debug(
+                    "Tab completion (%s) skipped: %s",
+                    result.shell,
+                    result.detail,
+                )
+
+
 def _record_host_setup() -> None:
     """Note that this host now has every install step this ltvm knows.
 
@@ -4052,7 +4109,10 @@ def _record_host_setup() -> None:
     they were.  A failure costs a stale-host notice, not the install.
     """
     from ltvm_pkg import host_setup_version as hsv
+    from ltvm_pkg.cli.setup import _bake_build_info
 
+    # A failed update left the old version there.
+    _bake_build_info(REPO_ROOT)
     try:
         hsv.write_record()
     except Exception as e:  # noqa: BLE001
@@ -4081,6 +4141,11 @@ def run_setup(
         _run_setup_macos(steps=steps, force=force)
         return
 
+    if steps == ["qemu"]:
+        if QEMU_PREFIX == DEFAULT_QEMU_PREFIX and os.geteuid() != 0:
+            raise RuntimeError("Must run as root")
+        install_qemu(HostInfo(), force=force)
+        return
     if os.geteuid() != 0:
         raise RuntimeError("Must run as root")
 
@@ -4128,46 +4193,13 @@ def run_setup(
         if sudoers_d.is_dir():
             _install_sudoers_fragment(sudoers_d / "ltvm")
 
-    # Install tab completion for every shell this host has.  The
-    # shellcode is baked into the system completion directory rather
-    # than loaded via `register-python-argcomplete` at shell startup:
-    # that script lives in the venv's bin/, which `sudo ltvm install`
-    # does not have on PATH, and baking it keeps completion working if
-    # the venv is later rebuilt or moved.
-    #
-    # Never fatal.  Tab completion is a convenience, and an install
-    # that otherwise succeeded should not report failure because a
-    # completion directory was read-only.
-    from ltvm_pkg import shell_completion
-
-    advice = shell_completion.argcomplete_missing()
-    if advice:
-        # One line of advice beats one raw ImportError per shell.
-        log.warning(
-            "Tab completion needs argcomplete: %s (then: ltvm doctor --fix)",
-            advice,
-        )
-    else:
-        for result in shell_completion.install():
-            if result.status in ("installed", "unchanged"):
-                log.info("Tab completion (%s): %s", result.shell, result.path)
-            elif result.status == "failed":
-                log.warning(
-                    "Tab completion (%s) failed at %s: %s",
-                    result.shell,
-                    result.path,
-                    result.detail,
-                )
-            else:
-                log.debug(
-                    "Tab completion (%s) skipped: %s",
-                    result.shell,
-                    result.detail,
-                )
+    _install_completion()
 
     from ltvm_pkg import host_cpufreq, site_config
 
-    if host_cpufreq.slow_cpus() and not host_cpufreq.left_alone():
+    if host_cpufreq.wanted() and (why := host_cpufreq.left_alone()):
+        log.info("cpufreq governor: left as is (%s)", why)
+    elif host_cpufreq.wanted():
         ok, done = host_cpufreq.apply()
         if ok:
             log.info(
@@ -4180,7 +4212,9 @@ def run_setup(
 
     from ltvm_pkg import host_ksm
 
-    if host_ksm.wanted():
+    if host_ksm.wanted() and (why := host_ksm.left_alone()):
+        log.info("KSM: left as is (%s)", why)
+    elif host_ksm.wanted():
         ok, done = host_ksm.apply()
         if ok:
             log.info(

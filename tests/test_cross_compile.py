@@ -5,6 +5,7 @@ image_build) and the shell helper in targets/common/cross-compile-env.sh.
 
 from __future__ import annotations
 
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -385,3 +386,139 @@ def test_a_rebuilt_container_gets_a_new_sysroot(tmp_path, monkeypatch) -> None:
         second = lb.cross_sysroot_dir("ltvm-build-rocky9-aarch64", "x86_64")
     assert first.name == "ltvm-build-rocky9-aarch64-aaaaaaaaaaaa-x86_64"
     assert second.is_dir() and not first.exists()
+
+
+def test_a_new_sysroot_leaves_other_containers_alone(
+    tmp_path, monkeypatch
+) -> None:
+    """One container's tag can be the start of another's."""
+    from ltvm_pkg import lustre_build as lb
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    with patch(
+        "ltvm_pkg.release_package.container_image_id",
+        return_value="sha256:" + "a" * 64,
+    ):
+        mofed = lb.cross_sysroot_dir(
+            "ltvm-build-rocky9-aarch64-mofed-24", "x86_64"
+        )
+    with patch(
+        "ltvm_pkg.release_package.container_image_id",
+        return_value="sha256:" + "b" * 64,
+    ):
+        lb.cross_sysroot_dir("ltvm-build-rocky9-aarch64", "x86_64")
+    assert mofed.is_dir()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="runs the container's script, whose sed -i needs GNU sed",
+)
+class TestDebianSysrootFill:
+    """The apt branch run for real, with the package tools and the
+    e2fsprogs build stubbed out."""
+
+    def _run(self, tmp_path, interrupt: bool = False) -> int:
+        """Returns how many e2fsprogs builds have run in this sysroot."""
+        import subprocess
+
+        from tests.test_zfs_wiring import _capture_container_build
+
+        with patch("platform.machine", return_value="x86_64"):
+            cmd = _capture_container_build(tmp_path / "build", arch="aarch64")
+        script = cmd[-1]
+        apt = script[script.index("elif command -v apt-get") :]
+        apt = apt[: apt.index("cross-host-tools.sh")].rsplit("\n", 1)[0]
+        etc = tmp_path / "etc"
+        (etc / "apt" / "sources.list.d").mkdir(parents=True, exist_ok=True)
+        (etc / "os-release").write_text("ID=debian\nVERSION_CODENAME=trixie\n")
+        sysroot = tmp_path / "sysroot"
+        apt = apt.replace("/sysroot-aarch64", str(sysroot))
+        apt = apt.replace("/etc/", f"{etc}/")
+        # The first thing done to the finished .pc files is the sed.
+        sed = "sed() { kill -9 $$; }" if interrupt else ""
+        stubs = f"""\
+set -e
+apt-get() {{ :; }}
+dpkg() {{ :; }}
+flock() {{ echo "$@" >> {tmp_path}/locks; }}
+{sed}
+bash() {{
+  echo built >> {tmp_path}/builds
+  mkdir -p {sysroot}/usr/lib/pkgconfig
+  echo prefix=/usr > {sysroot}/usr/lib/pkgconfig/ext2fs.pc
+  ln -sf /lib/libext2fs.so.2 {sysroot}/usr/lib/libext2fs.so
+}}
+if false; then :
+"""
+        r = subprocess.run(["bash", "-c", stubs + apt])
+        assert (r.returncode == 0) is not interrupt
+        return len((tmp_path / "builds").read_text().split())
+
+    def _assert_corrected(self, tmp_path) -> None:
+        import os
+
+        lib = tmp_path / "sysroot" / "usr" / "lib"
+        assert (
+            lib / "pkgconfig" / "ext2fs.pc"
+        ).read_text().strip() == f"prefix={tmp_path}/sysroot/usr"
+        assert (
+            os.readlink(lib / "libext2fs.so")
+            == f"{tmp_path}/sysroot/lib/libext2fs.so.2"
+        )
+
+    def test_an_interrupted_fill_is_done_again(self, tmp_path) -> None:
+        self._run(tmp_path, interrupt=True)
+        assert self._run(tmp_path) == 2
+        self._assert_corrected(tmp_path)
+
+    def test_a_finished_sysroot_is_kept(self, tmp_path) -> None:
+        assert self._run(tmp_path) == 1
+        assert self._run(tmp_path) == 1
+        self._assert_corrected(tmp_path)
+
+    def test_one_build_fills_it_at_a_time(self, tmp_path) -> None:
+        self._run(tmp_path)
+        assert (tmp_path / "locks").read_text().split() == ["9"]
+
+
+def test_an_interrupted_rpm_sysroot_is_not_marked_ready(tmp_path) -> None:
+    """A fill cut short in the e2fsprogs install leaves its ext2fs.pc,
+    which must not stand for the libraries installed after it."""
+    import subprocess
+
+    from tests.test_zfs_wiring import _capture_container_build
+
+    with patch("platform.machine", return_value="x86_64"):
+        cmd = _capture_container_build(tmp_path / "build", arch="aarch64")
+    script = cmd[-1]
+    dnf = script[script.index("if command -v dnf") :]
+    dnf = dnf[: dnf.index("elif command -v zypper")] + "fi"
+    sysroot = tmp_path / "sysroot"
+    dnf = dnf.replace("/sysroot-aarch64", str(sysroot))
+    lib = sysroot / "usr" / "lib"
+
+    def run(after_pc: str) -> int:
+        stubs = f"""\
+set -e
+dnf() {{ :; }}
+rpm() {{ echo 9; }}
+flock() {{ :; }}
+bash() {{
+  mkdir -p {lib}/pkgconfig
+  touch {lib}/pkgconfig/ext2fs.pc
+  {after_pc}
+  touch {lib}/libext2fs.so
+}}
+"""
+        return subprocess.run(["bash", "-c", stubs + dnf]).returncode
+
+    ready = sysroot / ".ltvm-ready"
+    assert run("kill -9 $$; exit") != 0
+    assert (lib / "pkgconfig" / "ext2fs.pc").exists() and not ready.exists()
+    assert run("") == 0
+    assert (lib / "libext2fs.so").exists() and ready.exists()
+    # and a finished one is not built again
+    (lib / "libext2fs.so").unlink()
+    assert run("") == 0
+    assert not (lib / "libext2fs.so").exists()

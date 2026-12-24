@@ -1,0 +1,52 @@
+From 5a2cf7983826f502b6b3a534dbe60037bf000d89 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 00:57:24 -0600
+Subject: [PATCH 02/23] target/i386/whpx: deliver external NMIs
+
+WORKING MESSAGE, to be rewritten by a person before this is
+sent to qemu-devel (docs/devel/llm-usage.rst).
+
+whpx_apic_external_nmi() was empty, so with the hypervisor's
+APIC (the default) "inject-nmi" and the HMP "nmi" command did
+nothing: the guest's NMI counters stayed at zero. Setting
+CPU_INTERRUPT_NMI does not help, because the pending NMI that
+whpx_vcpu_pre_run() prepares is only written when the APIC is
+emulated in user space. Ask the hypervisor for the interrupt
+with WHvRequestInterrupt(), as whpx_send_msi() does for MSIs.
+
+Tested on Windows 11 with a Linux 5.14 guest booted with
+unknown_nmi_panic: inject-nmi now panics the guest, and kdump
+saves a vmcore and reboots.
+
+Assisted-by: ClaudeCode:claude-fable-5-2
+---
+ target/i386/whpx/whpx-apic.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/target/i386/whpx/whpx-apic.c b/target/i386/whpx/whpx-apic.c
+index cc272f8..951b0ea 100644
+--- a/target/i386/whpx/whpx-apic.c
++++ b/target/i386/whpx/whpx-apic.c
+@@ -249,6 +249,19 @@ static void whpx_apic_post_load(APICCommonState *s)
+ 
+ static void whpx_apic_external_nmi(APICCommonState *s)
+ {
++    WHV_INTERRUPT_CONTROL interrupt = {
++        .Type = WHvX64InterruptTypeNmi,
++        .DestinationMode = WHvX64InterruptDestinationModePhysical,
++        .TriggerMode = WHvX64InterruptTriggerModeEdge,
++        .Destination = s->initial_apic_id,
++    };
++    HRESULT hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
++                     &interrupt, sizeof(interrupt));
++
++    if (FAILED(hr)) {
++        error_report("WHPX: NMI for APIC %u was not delivered, hr=%08lx",
++                     s->initial_apic_id, hr);
++    }
+ }
+ 
+ static void whpx_send_msi(MSIMessage *msg)
+-- 
+2.43.0
+

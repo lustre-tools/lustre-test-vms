@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -107,6 +108,42 @@ class TestClaims:
         assert again.tree == "/t"
         vm_claim.check("vm1", "deploy to")
 
+    def test_refresh_without_a_pid_keeps_the_process(
+        self, session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Or the claim would outlive it, with nothing left to end it."""
+        session("a")
+        first, _ = vm_claim.claim("vm1", pid=os.getpid())
+        new, _ = vm_claim.claim("vm1", tree="/t")
+        assert (new.pid, new.pid_start, new.pid_ticks) == (
+            os.getpid(),
+            first.pid_start,
+            first.pid_ticks,
+        )
+        assert vm_claim.load("vm1") == new
+        monkeypatch.setattr(vm_claim, "_pid_alive", lambda *a: False)
+        assert not new.live()
+        # The process is gone: a new claim is not tied to it.
+        new, _ = vm_claim.claim("vm1")
+        assert new.pid is None and new.live()
+
+    def test_refresh_with_a_ttl_drops_the_process(self, session) -> None:
+        """The time asked for ends the claim, not the old process."""
+        session("a")
+        vm_claim.claim("vm1", pid=os.getpid())
+        new, _ = vm_claim.claim("vm1", ttl=3600)
+        assert new.pid is None and new.pid_start is None
+        assert new.expires is not None and new.live()
+        # And a plain refresh of that keeps the time.
+        again, _ = vm_claim.claim("vm1")
+        assert (again.pid, again.expires) == (None, new.expires)
+
+    def test_refresh_with_a_pid_replaces_the_process(self, session) -> None:
+        session("a")
+        vm_claim.claim("vm1", pid=os.getpid())
+        new, _ = vm_claim.claim("vm1", pid=os.getppid())
+        assert new.pid == os.getppid() and new.live()
+
     def test_force_breaks_live_claim(self, session) -> None:
         session("a", os.getpid())
         vm_claim.claim("vm1")
@@ -124,14 +161,90 @@ class TestClaims:
         assert replaced is not None and not replaced.live()
         assert new.owner == "b"
 
-    def test_reused_pid_is_stale(self, session) -> None:
+    @pytest.mark.parametrize("source", ["_pid_ticks", "_pid_start"])
+    def test_reused_pid_is_stale(
+        self, session, source: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """By ticks, or by ps for a claim without them (macOS, older ltvm)."""
         session("a", os.getpid())
-        with patch.object(vm_claim, "_pid_start", return_value="then"):
-            vm_claim.claim("vm1")
+        monkeypatch.setattr(vm_claim, "_pid_ticks", lambda pid: None)
+        monkeypatch.setattr(vm_claim, source, lambda pid: "then")
+        vm_claim.claim("vm1")
         c = vm_claim.load("vm1")
-        assert c is not None
-        with patch.object(vm_claim, "_pid_start", return_value="now"):
-            assert not c.live()
+        assert c is not None and c.live()
+        monkeypatch.setattr(vm_claim, source, lambda pid: "now")
+        assert not c.live()
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+    def test_a_wall_clock_step_leaves_a_claim_live(
+        self, session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ps derives lstart from the boot time, which moves with the
+        wall clock: a running process then reports another start."""
+        session("a", os.getpid())
+        lstart = "Wed Dec 16 07:33:00 2026"
+
+        def ps(argv, **kw):
+            assert argv[0] == "ps"
+            return subprocess.CompletedProcess(argv, 0, lstart + "\n", "")
+
+        monkeypatch.setattr(vm_claim.subprocess, "run", ps)
+        vm_claim.claim("vm1")
+        lstart = "Thu Dec 17 22:50:00 2026"
+        c = vm_claim.load("vm1")
+        assert c is not None and c.live()
+        session("b")
+        with pytest.raises(vm_claim.ClaimHeld):
+            vm_claim.claim("vm1")
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+    def test_same_pid_and_ticks_after_a_reboot_is_stale(
+        self, session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ticks count from boot, so a service can start at the same one."""
+        boot = tmp_path / "boot_id"
+        boot.write_text("before\n")
+        monkeypatch.setattr(vm_claim, "BOOT_ID", boot, raising=False)
+        session("a", os.getpid())
+        vm_claim.claim("vm1")
+        session("a")
+        vm_claim.claim("vm1")  # a refresh keeps it
+        c = vm_claim.load("vm1")
+        assert c is not None and c.live()
+        boot.write_text("after\n")
+        assert not c.live()
+        # No boot id to compare with: as before there was one.
+        boot.unlink()
+        assert c.live()
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+    @pytest.mark.parametrize("ticks", [True, False])
+    def test_a_claim_from_an_older_ltvm_is_still_read(
+        self, session, ticks: bool
+    ) -> None:
+        me = os.getpid()
+        old = {
+            "owner": "a",
+            "user": "u",
+            "pid": me,
+            "pid_start": vm_claim._pid_start(me),
+            "since": 1.0,
+            "expires": None,
+            "tree": "/t",
+        }
+        if ticks:
+            old["pid_ticks"] = vm_claim._pid_ticks(me)
+        path = vm_claim.CLAIMS_DIR / "vm1"
+        path.write_text(json.dumps(old))
+        c = vm_claim.load("vm1")
+        assert c is not None and c.owner == "a" and c.live()
+        session("b")
+        with pytest.raises(vm_claim.ClaimHeld):
+            vm_claim.claim("vm1")
+        old["pid_ticks" if ticks else "pid_start"] = "1"
+        path.write_text(json.dumps(old))
+        c = vm_claim.load("vm1")
+        assert c is not None and not c.live()
 
     def test_ttl_expires(self, session) -> None:
         session("a")
@@ -376,7 +489,7 @@ class TestDeployLock:
         path = vm_claim.deploy_lock_path("co9-mds")
         with vm_claim.deploy_lock("co9-mds"):
             assert not _lock_is_free(path)
-            assert path.read_text().strip() == str(os.getpid())
+            assert path.read_text().split() == [str(os.getpid()), "deploy"]
         assert _lock_is_free(path)
 
     def _other_deploy(self, path: Path) -> subprocess.Popen[str]:

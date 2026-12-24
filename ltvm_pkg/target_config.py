@@ -15,6 +15,7 @@ import re
 import sys
 import tempfile
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -42,14 +43,45 @@ REPO_ROOT = find_ltvm_root()
 TARGETS_DIR = REPO_ROOT / "targets"
 
 
+def main_checkout(root: Path) -> Path:
+    """The main checkout of *root*, when *root* is a linked git worktree.
+
+    Worktrees share the main checkout's artifacts, so a new one does not
+    start with nothing built.  Images are never replaced in place
+    (image_store), so a branch that rebuilds one cannot move the base
+    of another checkout's VMs.
+    """
+    try:
+        text = (root / ".git").read_text()
+    except OSError:
+        return root
+    if not text.startswith("gitdir:"):
+        return root
+    gitdir = Path(text[len("gitdir:") :].strip())
+    if not gitdir.is_absolute():
+        gitdir = root / gitdir
+    try:
+        common = (gitdir / "commondir").read_text().strip()
+    except OSError:
+        return root
+    common_dir = Path(common)
+    if not common_dir.is_absolute():
+        common_dir = gitdir / common_dir
+    main = common_dir.resolve().parent
+    if common_dir.resolve().name != ".git" or not (main / "targets").is_dir():
+        return root
+    return main
+
+
 def _resolve_artifacts_dir() -> Path:
     """Resolve the artifacts-cache directory.
 
     ``LTVM_ARTIFACTS_DIR`` (one user or one command), then ``[storage]
-    hot`` in /etc/ltvm.conf (the host), then ``<repo>/artifacts``; see
-    storage.py.  If the legacy ``<repo>/output`` directory exists and
-    the default location does not, it is renamed in place so prior
-    caches are preserved across the rename.
+    hot`` in /etc/ltvm.conf (the host), then ``<repo>/artifacts`` of the
+    main checkout (main_checkout); see storage.py.  If the legacy
+    ``<repo>/output`` directory exists and the default location does
+    not, it is renamed in place so prior caches are preserved across the
+    rename.
     """
     if "LTVM_ARTIFACTS_DIR" in os.environ:
         return Path(os.environ["LTVM_ARTIFACTS_DIR"])
@@ -58,8 +90,9 @@ def _resolve_artifacts_dir() -> Path:
     hot = storage.configured("hot")
     if hot is not None:
         return hot
-    new = REPO_ROOT / "artifacts"
-    legacy = REPO_ROOT / "output"
+    root = main_checkout(REPO_ROOT)
+    new = root / "artifacts"
+    legacy = root / "output"
     if not new.exists() and legacy.is_dir():
         try:
             legacy.rename(new)
@@ -566,9 +599,8 @@ def local_target_dirs() -> list[Path]:
 
     layers: list[tuple[str, str]] = []
     site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         layers.append(
             (
                 parser.get("targets", "local", fallback="").strip(),
@@ -807,6 +839,11 @@ class TargetConfig:
             self._data["arch"] = arch
 
         self.output_dir = ARTIFACTS_DIR / name / str(self._data["arch"])
+        # What note_build_inputs took, by its arguments, for write_meta.
+        self._noted_inputs: dict[
+            tuple[str, str | None, bytes, str],
+            tuple[_HashParts, dict[str, Any]],
+        ] = {}
 
         # Gate on the same 'working' fallback the status property uses
         # (previously the gate said 'working' while the property said
@@ -1444,7 +1481,11 @@ class TargetConfig:
             if common_frag.exists():
                 h.label("common/kernel-config.fragment")
                 h.update(common_frag.read_bytes())
-            for name in ("kernel-config.overlay", "kernel-config-overlay.sh"):
+            for name in (
+                "kernel-config.overlay",
+                "kernel-config-overlay.sh",
+                "kernel-build-common.sh",
+            ):
                 path = TARGETS_DIR / "common" / name
                 if path.exists():
                     h.label(f"common/{name}")
@@ -1693,6 +1734,38 @@ class TargetConfig:
             return image is not None and ext4_whole(image)
         return True
 
+    def _read_build_inputs(
+        self, artifact: str, kernel: str | None, extra: bytes, variant: str
+    ) -> tuple[_HashParts, dict[str, Any]]:
+        """An artifact's hashed inputs, and the build container's, as
+        they are on disk now."""
+        parts = self._hash_parts(artifact, kernel, extra, variant)
+        if artifact not in GENERATION_ARTIFACTS:
+            return parts, {}
+        # A kernel is built in the base variant's container whatever
+        # variant asked for it (kernel_build._ensure_kernel_builder).
+        return parts, self._built_in_container(
+            DEFAULT_VARIANT if artifact == "kernel" else variant
+        )
+
+    def note_build_inputs(
+        self,
+        artifact: str,
+        kernel: str | None = None,
+        extra_hash: bytes = b"",
+    ) -> None:
+        """Take the inputs write_meta will record, as a build starts.
+
+        One edited while the build runs is not in what it builds, so
+        hashing them at the end would record the edit as built.  Called
+        before the build reads any of them, with the ``kernel`` and
+        ``extra_hash`` is_stale() gets.
+        """
+        v = self.variant_name
+        self._noted_inputs[(artifact, kernel, extra_hash, v)] = (
+            self._read_build_inputs(artifact, kernel, extra_hash, v)
+        )
+
     def write_meta(
         self,
         artifact: str,
@@ -1734,38 +1807,27 @@ class TargetConfig:
             out_dir = self.output_dir / artifact
         out_dir.mkdir(parents=True, exist_ok=True)
         hash_kernel_arg = hash_kernel if hash_kernel is not None else kernel
+        key = (artifact, hash_kernel_arg, extra_hash, v)
+        if key in self._noted_inputs:
+            parts, built_in = self._noted_inputs.pop(key)
+        else:
+            parts, built_in = self._read_build_inputs(*key)
         meta = {
             "target": self.name,
-            "input_hash": self.input_hash(
-                artifact,
-                kernel=hash_kernel_arg,
-                extra=extra_hash,
-                variant=v,
-            ),
+            "input_hash": parts.digest(),
             # The per-input digests behind that hash, so `build status
             # --why` can name which one moved rather than reporting only
-            # that the total did.  Computed from the same arguments,
+            # that the total did.  Computed from the same inputs,
             # necessarily: a breakdown over different inputs than the
             # hash would explain the wrong thing.
-            "input_components": self.input_components(
-                artifact,
-                kernel=hash_kernel_arg,
-                extra=extra_hash,
-                variant=v,
-            ),
+            "input_components": parts.components(),
             **extra,
         }
         if v != DEFAULT_VARIANT:
             meta["variant"] = v
         if artifact in GENERATION_ARTIFACTS:
             meta["build_generation"] = build_generation()
-            # A kernel is built in the base variant's container whatever
-            # variant asked for it (kernel_build._ensure_kernel_builder).
-            meta.update(
-                self._built_in_container(
-                    DEFAULT_VARIANT if artifact == "kernel" else v
-                )
-            )
+            meta.update(built_in)
         # Atomic write via tempfile + rename so a concurrent reader
         # (load_meta_safe) can't see a half-written JSON blob -- which
         # would fail to parse, return None, and trigger a spurious
@@ -1800,7 +1862,19 @@ class TargetConfig:
         return "\n".join(parts)
 
 
+@lru_cache(maxsize=8)
+def _target_names(_revision: tuple[tuple[Path, int], ...]) -> tuple[str, ...]:
+    return tuple(_load_registry().get("targets", {}))
+
+
 def list_targets() -> list[str]:
-    """Return names of all targets declared in targets.yaml."""
-    registry = _load_registry()
-    return list(registry.get("targets", {}).keys())
+    """Return the declared names, refreshing when a registry changes."""
+    paths = [TARGETS_YAML, *(d / "targets.yaml" for d in local_target_dirs())]
+    revision = []
+    for path in paths:
+        try:
+            stamp = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            stamp = -1
+        revision.append((path, stamp))
+    return list(_target_names(tuple(revision)))

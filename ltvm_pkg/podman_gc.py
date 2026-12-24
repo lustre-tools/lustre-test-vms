@@ -11,7 +11,9 @@ them are dead weight, a few GB each:
 - tags of a target, arch or variant no longer in targets.yaml.
 
 Builds drop the first two themselves (:class:`Superseded`,
-:func:`remove_tag`); ``ltvm clean`` offers all three (:func:`dead_tags`).
+:func:`discard`), or put them on a list for the next one while another
+ltvm uses the store (podman_store).  ``ltvm clean`` offers all three,
+the first from that list (:func:`dead_tags`).
 """
 
 from __future__ import annotations
@@ -22,12 +24,17 @@ import re
 import secrets
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from . import podman_store
 
 log = logging.getLogger(__name__)
 
 _PREFIXES = ("ltvm-build-", "ltvm-image-")
 _ARCHES = ("x86_64", "aarch64")
 _FINAL_RE = re.compile(r"-final(-[0-9a-f]{8})?$")
+_ID_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _podman(*args: str) -> str | None:
@@ -53,9 +60,64 @@ def final_image_tag(tag: str) -> str:
     return f"{tag}-final-{secrets.token_hex(4)}"
 
 
-def remove_tag(tag: str) -> bool:
-    """``podman rmi`` *tag*; False, quietly, when podman refuses."""
-    return _podman("rmi", tag) is not None
+def _inspect(ref: str) -> dict[str, Any] | None:
+    try:
+        rows = json.loads(_podman("image", "inspect", ref) or "[]")
+    except ValueError:
+        return None
+    return rows[0] if rows and isinstance(rows[0], dict) else None
+
+
+def _rmi(ref: str) -> bool:
+    if not _ID_RE.fullmatch(ref):
+        if _podman("rmi", ref) is not None:
+            return True
+        repos = _podman("images", "--format", "{{.Repository}}")
+        return repos is not None and f"localhost/{ref}" not in repos.split()
+    image = _inspect(ref)
+    if image is None:
+        # Gone already, unless podman could not be asked.
+        ids = _podman("images", "--all", "--quiet", "--no-trunc")
+        return ids is not None and ref not in ids
+    # `podman rmi ID` takes an image's only tag with it, and a rebuild
+    # from cache can have given a superseded image a tag again.
+    if image.get("RepoTags"):
+        return True
+    if _podman("rmi", ref) is None:
+        return False
+    log.info("Removed superseded image %s", ref[:12])
+    return True
+
+
+def remove_tag(ref: str) -> bool:
+    """``podman rmi`` a tag, or an image id that no tag names; False,
+    quietly, when podman refuses.  Under :func:`podman_store.removing`."""
+    if not _rmi(ref):
+        return False
+    podman_store.update_pending(drop=[ref])
+    return True
+
+
+def discard(*refs: str) -> None:
+    """Remove *refs* and what earlier calls left.  Once another ltvm
+    uses the store, leave the rest for a later call or `ltvm clean`."""
+    pending = podman_store.update_pending(add=refs)
+    tried: set[str] = set()
+    while todo := [r for r in pending if r not in tried]:
+        with podman_store.removing() as why_not:
+            if why_not:
+                log.info(
+                    "Left %d podman image(s) to remove later: another ltvm "
+                    "is building, loading or removing some",
+                    len(todo),
+                )
+                return
+            remove_tag(todo[0])
+        tried.add(todo[0])
+        # With what others left meanwhile because of this removal.
+        pending = list(
+            dict.fromkeys([*pending, *podman_store.update_pending()])
+        )
 
 
 class Superseded:
@@ -77,19 +139,21 @@ class Superseded:
             self._noted.append((tag, old))
 
     def drop(self) -> None:
-        for tag, old in reversed(self._noted):
-            if image_id(tag) == old:
-                continue
-            if remove_tag(old):
-                log.info("Removed %s's previous image %s", tag, old[:12])
+        discard(
+            *(old for tag, old in reversed(self._noted) if image_id(tag) != old)
+        )
         self._noted.clear()
 
 
 @dataclass
 class TagInfo:
-    tag: str  # without localhost/ and :latest
+    tag: str  # without localhost/ and :latest; the id of an untagged image
     size: int
     created: float  # epoch seconds
+
+    @property
+    def label(self) -> str:
+        return self.tag[:12] if _ID_RE.fullmatch(self.tag) else self.tag
 
 
 def ltvm_tags() -> list[TagInfo]:
@@ -143,13 +207,33 @@ def expected_tags() -> set[str]:
     return tags
 
 
+def left_behind() -> list[tuple[TagInfo, str]]:
+    """The untagged images that :func:`discard` left for later."""
+    left: list[tuple[TagInfo, str]] = []
+    for ref in podman_store.update_pending():
+        image = _inspect(ref) if _ID_RE.fullmatch(ref) else None
+        if image is None or image.get("RepoTags"):
+            continue
+        try:
+            # UTC, to the nanosecond, which Python 3.10 cannot parse.
+            created = datetime.fromisoformat(
+                image["Created"][:19] + "+00:00"
+            ).timestamp()
+        except (KeyError, TypeError, ValueError):
+            created = 0.0
+        info = TagInfo(ref, int(image.get("Size") or 0), created)
+        left.append((info, "a rebuild replaced it"))
+    return left
+
+
 def dead_tags() -> list[tuple[TagInfo, str]]:
-    """The ltvm tags nothing builds on or from, with the reason."""
+    """The ltvm tags nothing builds on or from, and the replaced images
+    a build left behind, with the reason."""
+    dead = left_behind()
     tags = ltvm_tags()
     if not tags:
-        return []
+        return dead
     expected = expected_tags()
-    dead: list[tuple[TagInfo, str]] = []
     for t in tags:
         if t.tag.startswith("ltvm-image-") and _FINAL_RE.search(t.tag):
             dead.append(

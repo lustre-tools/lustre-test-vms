@@ -16,6 +16,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -333,6 +334,26 @@ class TestDoBuildContainer:
         assert meta["target"] == "rocky9"
         assert "input_hash" in meta
 
+    def test_dockerfile_edited_during_the_build(
+        self, tmp_targets: Path
+    ) -> None:
+        import ltvm_pkg.target_config as cfg
+        from ltvm_pkg import cli as cli_mod
+
+        tc = _make_tc(tmp_targets)
+        with (
+            patch.object(cfg, "TARGETS_DIR", tmp_targets / "targets"),
+            patch("ltvm_pkg.kernel_build.Superseded"),
+            patch("ltvm_pkg.kernel_build.subprocess.run") as podman,
+        ):
+            want = tc.input_hash("container")
+            podman.side_effect = lambda *a, **kw: (
+                tc.target_dir / "container.Dockerfile"
+            ).write_text("FROM edited\n")
+            cli_mod._do_build_container(tc)
+        meta = json.loads((tc.container_output_dir() / "meta.json").read_text())
+        assert meta["input_hash"] == want
+
 
 # ---------------------------------------------------------------------------
 # cmd_build_kernel -- happy path + missing-tree error
@@ -573,6 +594,42 @@ class TestCmdBuildLustre:
         assert "ltvm build kernel rocky9" in err
         assert not bl.called
 
+    @pytest.mark.parametrize(
+        ("flag", "mode"),
+        [(None, None), ("--disable-server", "client")],
+    )
+    def test_gate_checks_the_mode_built(
+        self,
+        tmp_targets: Path,
+        lustre_tree: Path,
+        flag: str | None,
+        mode: str | None,
+    ) -> None:
+        """--disable-server is gated as a client build, not by the
+        target's lustre.mode."""
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.lustre_compat import ValidationResult
+
+        tc = _make_tc(tmp_targets)
+        vr = ValidationResult(
+            status="ok",
+            mode=None,
+            kernel_version=None,
+            matched_in=None,
+            message="ok",
+        )
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(cli_mod, "validate_target", return_value=vr) as vt,
+            patch.object(cli_mod, "build_lustre"),
+        ):
+            _run_main(
+                ["build", "lustre", "rocky9", "--lustre-tree", str(lustre_tree)]
+                + ([flag] if flag else [])
+            )
+        got = vt.call_args.kwargs.get("mode")
+        assert (got.value if got else None) == mode
+
     def test_missing_container_distinctive_error(
         self,
         capsys: pytest.CaptureFixture[str],
@@ -654,6 +711,69 @@ class TestCmdBuildLustre:
             )
         assert rc == EXIT_ERROR
         assert "Lustre build failed" in capsys.readouterr().err
+
+    def test_json_is_all_of_stdout(
+        self,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_targets: Path,
+        lustre_tree: Path,
+    ) -> None:
+        """What the ZFS, LND and Lustre builds print goes to stderr."""
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.cli import build as build_mod
+        from ltvm_pkg.lustre_compat import ValidationResult
+
+        tc = _make_tc(tmp_targets)
+        bt = tc.kernel_output_dir() / "build-tree"
+        bt.mkdir(parents=True, exist_ok=True)
+        vr = ValidationResult(
+            status="ok",
+            mode=None,
+            kernel_version=None,
+            matched_in=None,
+            message="ok",
+        )
+
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+
+        def says(what: str, result: object) -> Any:
+            def build(*a: object, **kw: object) -> object:
+                print(f"{what} progress")
+                os.write(1, f"{what} container\n".encode())
+                return result
+
+            return build
+
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(cli_mod, "validate_target", return_value=vr),
+            patch("subprocess.run", return_value=_ok_proc()),
+            patch.object(
+                build_mod, "_resolve_zfs", says("zfs", (None, None, None))
+            ),
+            patch.object(build_mod, "_resolve_lnds", says("lnd", (None, None))),
+            patch.object(
+                cli_mod, "build_lustre", says("lustre", {"staging": "/s"})
+            ),
+        ):
+            rc = _run_main(
+                [
+                    "build",
+                    "lustre",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                    "--json",
+                ]
+            )
+        assert rc == EXIT_OK
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        assert json.loads(out) == {"staging": "/s"}
+        for what in ("zfs", "lnd", "lustre"):
+            assert f"{what} progress" in err and f"{what} container" in err
 
     def test_disable_server_overrides_mode(
         self,
@@ -1161,6 +1281,58 @@ class TestCmdStatusFormat:
         # The single configured target shows up as a row.
         assert "rocky9" in out
 
+    @pytest.mark.parametrize(
+        ("recorded", "image"),
+        [
+            ({"packages": "abc"}, "built (baked-in modules not compared)"),
+            (None, "built (inputs not recorded)"),
+        ],
+    )
+    def test_unknown_staleness_says_what_was_not_compared(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        tmp_targets: Path,
+        recorded: dict[str, str] | None,
+        image: str,
+    ) -> None:
+        import ltvm_pkg.target_config as cfg
+        from ltvm_pkg import cli as cli_mod
+
+        with (
+            patch.object(cfg, "TARGETS_DIR", tmp_targets / "targets"),
+            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
+            patch.object(
+                cfg,
+                "TARGETS_YAML",
+                tmp_targets / "targets" / "targets.yaml",
+            ),
+        ):
+            tc = cfg.TargetConfig("rocky9")
+
+        with (
+            patch("ltvm_pkg.cli.list_targets", return_value=["rocky9"]),
+            patch("ltvm_pkg.cli.TargetConfig", return_value=tc),
+            patch(
+                "ltvm_pkg.cli.build.kernel_status",
+                return_value={"built": True, "stale": None},
+            ),
+            patch(
+                "ltvm_pkg.cli.build.image_status",
+                return_value={
+                    "built": True,
+                    "stale": None,
+                    "kernel": "5.14-rhel9.7",
+                    "variant": "base",
+                    "input_components": recorded,
+                },
+            ),
+        ):
+            assert cli_mod.cmd_status(argparse.Namespace(json=False)) == EXIT_OK
+        out = capsys.readouterr().out
+        assert "built (Lustre tree not compared) " in out
+        assert image in out
+        assert "(?)" not in out
+
     def test_status_emits_variant_image_rows(
         self,
         capsys: pytest.CaptureFixture[str],
@@ -1530,6 +1702,84 @@ class TestCmdStatusInvalidTarget:
         out = capsys.readouterr().out
         assert "CONFIG ERROR" in out
         assert "configure_arg" in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "ran"),
+    [
+        (
+            ["all", "--yes", "--lustre-tree", "TREE"],
+            ["machine", "container", "kernel", "zfs", "lustre", "snapshot"]
+            + ["image"],
+        ),
+        (["container"], ["machine", "container"]),
+        (["kernel", "--lustre-tree", "TREE"], ["machine", "kernel"]),
+        (["image", "--no-lustre"], ["machine", "image"]),
+        (["image", "--base-only"], ["machine", "base"]),
+        (["zfs", "--zfs-version", "2.3.4"], ["machine", "zfs"]),
+        (["mofed-kmods", "--variant", "mofed-24"], ["machine", "mofed"]),
+    ],
+    ids=lambda v: v[0] if v[0] != "machine" else "",
+)
+def test_json_is_all_of_stdout_of_every_build(
+    argv: list[str],
+    ran: list[str],
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_targets: Path,
+    lustre_tree: Path,
+) -> None:
+    """What a build and its containers print goes to stderr."""
+    from ltvm_pkg import cli as cli_mod
+    from ltvm_pkg import mofed_kmod_build, zfs_build
+    from ltvm_pkg.cli import build as build_mod
+
+    tc = _make_tc(tmp_targets)
+    if argv[0] == "mofed-kmods":
+        tc.variant_name = "mofed-24"
+        monkeypatch.setattr(tc, "resolve_kernel", lambda k=None: "k")
+
+    # capfd's own sys.stdout does not go through fd 1.
+    monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+
+    def says(what: str, result: object) -> Any:
+        def build(*a: object, **kw: object) -> object:
+            print(f"{what} progress")
+            sys.stdout.flush()
+            os.write(1, f"{what} container\n".encode())
+            return result
+
+        return build
+
+    for where, name, what, result in (
+        (build_mod, "check_podman_machine_macos", "machine", None),
+        (cli_mod, "_do_build_container", "container", "tag"),
+        (cli_mod, "build_kernel", "kernel", {"ok": True}),
+        (cli_mod, "build_lustre", "lustre", {"ok": True}),
+        (cli_mod, "snapshot_lustre", "snapshot", None),
+        (cli_mod, "build_image", "image", tmp_targets / "i"),
+        (cli_mod, "build_image_base", "base", "tag"),
+        (zfs_build, "build_zfs", "zfs", tmp_targets / "z"),
+        (mofed_kmod_build, "build_mofed_kmods", "mofed", tmp_targets / "m"),
+    ):
+        monkeypatch.setattr(where, name, says(what, result))
+    if argv[0] == "all":
+        monkeypatch.setattr(
+            build_mod, "_resolve_zfs", says("zfs", (None, None, None))
+        )
+    monkeypatch.setattr(build_mod, "_warn_low_disk", lambda check_store: None)
+    monkeypatch.setattr(build_mod, "_preflight_container", lambda *a: None)
+    monkeypatch.setattr(cli_mod, "_gate_lustre_validation", MagicMock())
+    monkeypatch.setattr(cli_mod, "TargetConfig", lambda *a, **kw: tc)
+
+    argv = [str(lustre_tree) if a == "TREE" else a for a in argv]
+    rc = _run_main(["build", argv[0], "rocky9", *argv[1:], "--json"])
+    sys.stdout.flush()
+    out, err = capfd.readouterr()
+    assert rc == EXIT_OK, err
+    json.loads(out)
+    for what in ran:
+        assert f"{what} progress" in err and f"{what} container" in err
 
 
 # ---------------------------------------------------------------------------

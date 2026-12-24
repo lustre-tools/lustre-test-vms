@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -182,6 +183,7 @@ def _staging_matches_kernel_and_flags(
     want_zfs: bool,
     zfs_version: str | None,
     quiet: bool,
+    want_dkms: bool = False,
 ) -> bool:
     """Was this staging built against the kernel and flags in play now?
 
@@ -250,6 +252,11 @@ def _staging_matches_kernel_and_flags(
                 )
             return False
 
+    if want_dkms and not meta.get("dkms"):
+        if not quiet:
+            print("  Staging was built without DKMS")
+        return False
+
     recorded_cfg = meta.get("configure_sha256")
     if not isinstance(recorded_cfg, str) or not recorded_cfg:
         return False
@@ -266,6 +273,15 @@ def _staging_matches_kernel_and_flags(
     return True
 
 
+def dkms_note(meta: Any) -> str | None:
+    """What a deploy says when it ships modules that dkms built."""
+    built = meta.get("dkms") if isinstance(meta, dict) else None
+    if not built:
+        return None
+    pkgs = [built[k] for k in ("zfs", "package") if built.get(k)]
+    return f"  Shipping DKMS modules: {', '.join(pkgs)}"
+
+
 def staging_is_fresh(
     staging: Path,
     src: Path,
@@ -276,6 +292,7 @@ def staging_is_fresh(
     want_zfs: bool,
     zfs_version: str | None,
     quiet: bool,
+    want_dkms: bool = False,
 ) -> bool:
     """Check if the staging dir is newer than all source files.
 
@@ -306,6 +323,7 @@ def staging_is_fresh(
         want_zfs=want_zfs,
         zfs_version=zfs_version,
         quiet=quiet,
+        want_dkms=want_dkms,
     ):
         return False
     newer = _sources_newer_than(src, stamp, first_only=True)
@@ -330,6 +348,15 @@ def _bundled_kernels(tc: Any, variant: str | None) -> list[str]:
     except OSError:
         return []
     return [n for n in names if _bundled_snapshot(tc, n, variant) is not None]
+
+
+def _warn_version(tree: Path, use_json: bool) -> None:
+    """Say when the tree's version is unknown or older than the tree
+    says it is (missing tags); the build says it when it runs."""
+    from ltvm_pkg.lustre_version import version_warning
+
+    if warning := version_warning(tree):
+        print(warning, file=sys.stderr if use_json else sys.stdout, flush=True)
 
 
 def cmd_deploy(args: argparse.Namespace) -> int:
@@ -390,19 +417,26 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         return _error(
             f"Unknown target '{target}' for VM '{args.vm}': {e}",
             use_json,
-            hint="Check `ltvm status` for valid targets.",
+            hint="Check `ltvm target list` for valid targets.",
         )
-    resolved_kernel = tc.resolve_kernel(kernel)
     os_family = tc.os_family
 
     # The kernel the VM boots, falling back to the target's default:
     # both the staging and a bundled snapshot are per kernel, and modules
     # built for any other kernel will not load.
-    deploy_kernel = resolved_kernel
-    if vm.kernel:
-        vm_kernel_name = Path(vm.kernel).parent.name
-        if vm_kernel_name:
-            deploy_kernel = tc.resolve_kernel(vm_kernel_name)
+    vm_kernel_name = Path(vm.kernel).parent.name if vm.kernel else ""
+    deploy_kernel = tc.resolve_kernel(vm_kernel_name or kernel)
+    if (
+        vm_kernel_name
+        and kernel
+        and not f"{deploy_kernel}-".startswith(f"{kernel}-")
+    ):
+        return _error(
+            f"VM '{args.vm}' boots kernel {deploy_kernel}, not {kernel}: "
+            f"modules for another kernel would not load",
+            use_json,
+            hint="Drop --kernel, or create a VM with that kernel",
+        )
 
     # Resolve build path:
     #   1. Explicit --lustre-tree PATH wins (including --lustre-tree .)
@@ -500,8 +534,10 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     zfs_source = getattr(args, "zfs_source", None)
     if zfs_source and getattr(args, "zfs_version", None):
         return _error("pass --zfs-version or --zfs-source, not both", use_json)
+    dkms = bool(getattr(args, "dkms", False))
     ship_zfs = (
         bool(getattr(args, "zfs", False))
+        or dkms
         or bool(getattr(args, "zfs_version", None))
         or bool(zfs_source)
     )
@@ -519,6 +555,25 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         except ZfsBuildError as e:
             return _error(str(e), use_json)
 
+    zfs_arc_max = getattr(args, "zfs_arc_max", None)
+    if zfs_arc_max is not None:
+        from ltvm_pkg.deploy import parse_zfs_arc_max
+
+        try:
+            zfs_arc_max = parse_zfs_arc_max(zfs_arc_max)
+        except ValueError as e:
+            return _error(f"--zfs-arc-max: {e}", use_json)
+
+    e2fsprogs = getattr(args, "e2fsprogs", None)
+    if e2fsprogs:
+        from ltvm_pkg.e2fsprogs import E2fsprogsError
+        from ltvm_pkg.e2fsprogs import check as check_e2fsprogs
+
+        try:
+            e2fsprogs = check_e2fsprogs(e2fsprogs)
+        except E2fsprogsError as e:
+            return _error(str(e), use_json)
+
     # --userspace-only ships no modules, so it cannot install ZFS.  It
     # can still pin --fstype zfs on a VM that has ZFS already, which
     # deploy_to_vm checks.
@@ -531,6 +586,14 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         )
 
     ost_count = getattr(args, "ost_count", None)
+    if vm.ost_pi and (
+        fstype == "zfs"
+        or getattr(args, "ram_osts", 0)
+        or ost_count not in (None, 0)
+    ):
+        return _error(
+            "--ost-pi requires ldiskfs and the VM's configured OSTs", use_json
+        )
     if ost_count is not None:
         if ost_count < 0:
             return _error("--ost-count must be 0 or more", use_json)
@@ -570,6 +633,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             want_zfs=want_zfs,
             zfs_version=zfs_version_arg,
             quiet=use_json,
+            want_dkms=dkms,
         )
 
     if userspace_only:
@@ -585,6 +649,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             )
         if not use_json:
             print("  Userspace-only deploy (skipping kernel modules)")
+        _warn_version(build_path, use_json)
     elif bundled_snapshot is not None:
         # Bundled snapshot: staging was either just mirrored or already
         # populated.  Don't run _staging_is_fresh -- build_path here is
@@ -611,6 +676,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             if staging_fresh:
                 if not use_json:
                     print("  Staging up to date, skipping build")
+                _warn_version(build_path, use_json)
             else:
                 _cli_attr("_gate_lustre_validation")(
                     tc,
@@ -619,6 +685,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                     kernel_build_tree=tc.kernel_output_dir(kernel=deploy_kernel)
                     / "build-tree",
                     kernel=deploy_kernel,
+                    use_json=use_json,
                 )
                 build_cmd = [
                     "ltvm",
@@ -673,6 +740,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                         build_cmd += ["--zfs-source", zfs_source]
                     elif zfs_version_arg:
                         build_cmd += ["--zfs-version", zfs_version_arg]
+                if dkms:
+                    build_cmd += ["--dkms"]
                 sudo_user = os.environ.get("SUDO_USER")
                 if sudo_user:
                     build_cmd = ["sudo", "-u", sudo_user] + build_cmd
@@ -721,13 +790,16 @@ def cmd_deploy(args: argparse.Namespace) -> int:
 
     # Shared from here to the end of the stream: other deploys of this
     # staging may stream alongside, but none may rebuild or refresh it.
-    # Nothing rewrites a bundled snapshot but `ltvm fetch`.
+    # What `ltvm fetch` replaces, a bundled snapshot and a built ZFS, is
+    # under artifact_lock instead.
+    from ltvm_pkg import artifact_lock
+
     stream_lock = (
-        contextlib.nullcontext()
+        artifact_lock.using(staging)
         if bundled_snapshot is not None
         else staging_lock(staging, exclusive=False)
     )
-    with stream_lock:
+    with stream_lock, contextlib.ExitStack() as held:
         # Which ZFS to ship is the staged build's decision, not the
         # command line's: osd_zfs.ko is linked against one specific ZFS
         # build, so shipping any other would produce a module that won't
@@ -746,6 +818,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 rebuild_flag,
             )
 
+            held.enter_context(artifact_lock.using(tc.output_dir))
             try:
                 zfs_staging = find_zfs_staging(
                     tc,
@@ -768,6 +841,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 )
             if not use_json:
                 print(f"  Shipping ZFS {staged_zfs_version}")
+                if note := dkms_note(staged_meta):
+                    print(note)
         elif want_zfs and not userspace_only:
             return _error(
                 "ZFS was requested but the Lustre staging being deployed "
@@ -792,9 +867,24 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 ost_count=ost_count,
                 lnet=True,
                 lnet_required=bool(args.mount),
+                zfs_arc_max=zfs_arc_max,
             )
+            if e2fsprogs:
+                from ltvm_pkg.e2fsprogs import install as install_e2fsprogs
+
+                now = install_e2fsprogs(vm, e2fsprogs)
+                if not use_json:
+                    print(f"  Installed {now} from {e2fsprogs}")
         except RuntimeError as e:
             return _error(str(e), use_json)
+
+        if vm.fork_ram:
+            from ltvm_pkg.vm_fork import DEPLOY_STAMP, staging_id
+
+            if stamp := os.environ.get(DEPLOY_STAMP):
+                Path(stamp).write_text(
+                    json.dumps([str(staging), staging_id(staging)])
+                )
 
     # Record successful deploy.  Swallow VMNotFound: the deploy itself
     # already succeeded, so a concurrent `ltvm destroy` racing with the

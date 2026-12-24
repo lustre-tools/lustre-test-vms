@@ -44,11 +44,12 @@ how an admin says how much KSM saves (see ``qemu_run.memory_budget``).
 
 from __future__ import annotations
 
-import configparser
 import math
 import os
 import shutil
 import subprocess
+import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from . import site_config
@@ -99,6 +100,19 @@ def _page_size() -> int:
     return os.sysconf("SC_PAGE_SIZE")
 
 
+# Runs a command with all its anonymous memory open to KSM, mapped now or
+# later (PR_SET_MEMORY_MERGE).  Page reporting maps a fork's freed RAM
+# anew, without the MADV_MERGEABLE its memory backend asked for.  Linux
+# before 6.7 drops the setting at the exec, or does not have it.
+MERGE_ALL = (
+    sys.executable,
+    "-ISc",
+    "import ctypes, os, sys\n"
+    "ctypes.CDLL(None).prctl(67, 1, 0, 0, 0)\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])",
+)
+
+
 def running() -> bool | None:
     """Whether KSM is merging; None when the kernel has no KSM."""
     run = _read(KSM_DIR / "run")
@@ -138,11 +152,16 @@ def host_pages() -> int:
     return 0
 
 
-def guest_pages() -> int:
-    """Resident pages of every QEMU on the host, ltvm's or not."""
+def guest_pages(qemus: Iterable[int] | None = None) -> int:
+    """Resident pages of every QEMU on the host, ltvm's or not (*qemus*,
+    when the caller has their pids)."""
     total_kb = 0
     try:
-        pids = [p for p in PROC.iterdir() if p.name.isdigit()]
+        pids = (
+            [p for p in PROC.iterdir() if p.name.isdigit()]
+            if qemus is None
+            else [PROC / str(pid) for pid in qemus]
+        )
     except OSError:
         return 0
     for pid in pids:
@@ -310,14 +329,9 @@ def ksmtuned_active() -> bool:
     return r.returncode == 0
 
 
-def left_alone() -> bool:
-    """Whether /etc/ltvm.conf says ``[host] ksm = leave``."""
-    parser = configparser.ConfigParser()
-    try:
-        parser.read(site_config.path())
-        return parser.get("host", "ksm", fallback="").strip() == "leave"
-    except configparser.Error:
-        return False
+def left_alone() -> str | None:
+    """Why /etc/ltvm.conf keeps ltvm from changing KSM, or None."""
+    return site_config.leave_reason("ksm")
 
 
 def _settings(values: dict[str, str]) -> str:
@@ -339,8 +353,8 @@ def ksmtuned_note() -> str | None:
 
 
 def wanted() -> bool:
-    """Whether install should change KSM here."""
-    if running() is None or left_alone() or ksmtuned_active():
+    """Whether KSM here is not as install would set it."""
+    if running() is None or ksmtuned_active():
         return False
     want = desired()
     return bool(live_gaps(want) or boot_gaps(want))
@@ -379,7 +393,7 @@ def apply() -> tuple[bool, str]:
     if any(not _equivalent(n, v, have.get(n)) for n, v in ours.items()):
         try:
             atomic_write(TMPFILES, tmpfiles_text(ours))
-        except (OSError, subprocess.CalledProcessError) as e:
+        except (OSError, RuntimeError) as e:
             return False, f"could not write {TMPFILES}: {e}"
     done = f"set {_settings(want)}, now and at boot"
     if conflicts:
@@ -483,15 +497,8 @@ def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
             "identical pages"
         ]
         hint = "turns it on"
-    if left_alone():
-        return (
-            [],
-            [
-                f"note: {line}; left as is ([host] ksm = leave)"
-                for line in found
-            ],
-            0,
-        )
+    if why := left_alone():
+        return [], [f"note: {line}; left as is ({why})" for line in found], 0
     if not fix:
         return [f"{line}; --fix {hint}" for line in found], _tuned_note(), 0
     ok, done = apply()

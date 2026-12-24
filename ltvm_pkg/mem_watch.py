@@ -1,5 +1,5 @@
 """The suite queue's escape hatch under ``[memory] packing = pooled``,
-the default on Linux.
+the default.
 
 Pooled admission (mem_pool) leaves a small chance that the guests'
 holds, a build or another tenant outgrow the host.  A thread in the
@@ -59,6 +59,7 @@ MiB, NG or N% of MemTotal.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -66,6 +67,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import mac_host, resource_estimate
+from .host_setup import is_macos
 from .mem_packing import Packing
 
 POLL_S = 2.0
@@ -110,6 +113,8 @@ class Reading:
     psi_some: float | None = None
     psi_full: float | None = None
     swapout: int = 0  # pages, cumulative (pswpout + zswpout)
+    page_kb: int = 4  # the size of those pages
+    critical: bool = False  # macOS's own critical memory pressure
 
 
 @dataclass(frozen=True)
@@ -158,6 +163,8 @@ class Watch:
             return KILL, f"MemAvailable {r.available} MiB < kill {ln.kill}"
         if r.available < ln.hard:
             return HARD, f"MemAvailable {r.available} MiB < hard {ln.hard}"
+        if r.critical:
+            return HARD, "critical memory pressure"
         if r.psi_full is not None and r.psi_full > p.psi_hard:
             return HARD, f"memory PSI full avg10 {r.psi_full:g}%"
         if r.available < ln.soft:
@@ -173,7 +180,7 @@ class Watch:
         if self._prev is not None and r.t > self._prev.t:
             self.swap_mb_s = (
                 max(0, r.swapout - self._prev.swapout)
-                * 4
+                * r.page_kb
                 / 1024
                 / (r.t - self._prev.t)
             )
@@ -269,6 +276,8 @@ def _read(path: Path) -> str:
 
 
 def read_host(t: float) -> Reading | None:
+    if is_macos():
+        return _read_macos(t)
     m = re.search(r"^MemAvailable:\s+(\d+) kB", _read(MEMINFO), re.M)
     if not m:
         return None
@@ -286,6 +295,21 @@ def read_host(t: float) -> Reading | None:
         float(some.group(1)) if some else None,
         float(full.group(1)) if full else None,
         out,
+    )
+
+
+def _read_macos(t: float) -> Reading | None:
+    from .qemu_run import REFUSING_PRESSURE, live_memory
+
+    live = live_memory()
+    if live is None:
+        return None
+    return Reading(
+        t,
+        live.available_mb,
+        swapout=mac_host.swapped_out(),
+        page_kb=os.sysconf("SC_PAGE_SIZE") // 1024,
+        critical=live.pressure == REFUSING_PRESSURE,
     )
 
 
@@ -309,6 +333,9 @@ FRESH_S = 30.0
 
 
 def _proc_start(pid: int) -> str | None:
+    if is_macos():
+        at = mac_host.started(pid)
+        return None if at is None else f"{at[0]}.{at[1]:06d}"
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
         return stat.rsplit(")", 1)[1].split()[19]
@@ -322,6 +349,58 @@ def queue_dir(owner: str | None) -> Path | None:
         return None
     path = owner[len(QUEUE_OWNER) :]
     return Path(path) if path.startswith("/") else None
+
+
+@dataclass(frozen=True)
+class Forecast:
+    memory: resource_estimate.Estimate | None = None
+    cpu: resource_estimate.Estimate | None = None
+    forked: bool = False
+
+
+def forecasts(
+    owner: str | None,
+    cache: dict[Path, dict[str, Forecast]] | None = None,
+) -> dict[str, Forecast]:
+    """The active queue's per-guest forecasts, indexed by guest name."""
+    from .disk_reserve import SharedBase
+
+    qdir = queue_dir(owner)
+    if qdir is None:
+        return {}
+    if cache is not None and qdir in cache:
+        return cache[qdir]
+    out = {}
+    try:
+        state = json.loads((qdir / "queue.json").read_text())
+        for rec in state.get("vms", []):
+            if rec.get("destroyed") is not None:
+                continue
+            names = rec.get("resource_nodes") or [rec["name"]]
+            metrics = {}
+            for metric in (resource_estimate.MEMORY, resource_estimate.CPU):
+                row = rec.get("resource_forecast", {}).get(metric)
+                estimate = resource_estimate.Estimate.of(row)
+                if estimate is not None:
+                    n = len(names)
+                    metrics[metric] = resource_estimate.Estimate(
+                        estimate.mean / n,
+                        estimate.spread / math.sqrt(n),
+                        estimate.peak / n,
+                    )
+            forked = SharedBase.of(rec) is not None
+            if metrics or forked:
+                for name in [rec["name"], *names]:
+                    out[name] = Forecast(
+                        metrics.get(resource_estimate.MEMORY),
+                        metrics.get(resource_estimate.CPU),
+                        forked,
+                    )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        out = {}
+    if cache is not None:
+        cache[qdir] = out
+    return out
 
 
 def write_watching(

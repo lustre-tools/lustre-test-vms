@@ -17,6 +17,7 @@ the cluster block in ``ltvm``), which is why these are short.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from typing import Any
 
@@ -24,7 +25,9 @@ from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
     _error,
+    _json_errors,
     _qemu_ns,
+    _stdout_to_stderr,
 )
 from ltvm_pkg.vm_state import ClusterNotFound
 
@@ -49,7 +52,8 @@ def _call(fn: Any, ns: argparse.Namespace, use_json: bool) -> int:
     # The handlers read args.json, which _qemu_ns does not carry over.
     ns.json = use_json
     try:
-        fn(ns)
+        with _json_errors(use_json):
+            fn(ns)
         return EXIT_OK
     except SystemExit as e:
         return int(e.code) if e.code is not None else EXIT_ERROR
@@ -107,6 +111,15 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             parse(args.p2pmem)
         except P2PMemError as e:
             return _error(str(e), use_json)
+
+    image_lustre = bool(getattr(args, "image_lustre", False))
+    mount = bool(getattr(args, "mount", False))
+    if mount and not image_lustre:
+        return _error(
+            "--mount goes with --image-lustre; to mount a tree's Lustre, "
+            "give it to `ltvm cluster deploy --build <tree> --mount`",
+            use_json,
+        )
 
     # A dry run only reads, so it must not demand root: prompting for a
     # password nothing will spend is the surest way to stop people using
@@ -246,6 +259,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             node_nics=node_nics,
             cluster_subnet=getattr(args, "cluster_subnet", None),
             failover=failover,
+            mgt_disk=getattr(args, "mgt_disk", False),
             vcpus=args.vcpus,
             # mem=None means "let cmd_create resolve the target's
             # default_mem" (rocky10 needs 4096), rather than silently
@@ -259,11 +273,14 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             disk_size=args.disk_size,
             root_size=args.root_size,
             disk_dir=args.disk_dir,
+            disk_floor=getattr(args, "disk_floor", None),
             disk_cache=args.disk_cache,
             disk_prealloc=args.disk_prealloc,
+            ost_pi=getattr(args, "ost_pi", None),
             client_nvme=getattr(args, "client_nvme", None),
             node_nvme=getattr(args, "node_nvme", None),
             eth0_speed=args.eth0_speed,
+            backend=getattr(args, "backend", None),
             nic=list(args.nic or []),
             kernel_args=args.kernel_args,
             disable_nesting=getattr(args, "disable_nesting", False),
@@ -274,12 +291,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             shmrdma=args.shmrdma,
             host_node=args.host_node,
             pin=getattr(args, "pin", None),
+            l3_bind=getattr(args, "l3_bind", None),
             page_reporting=getattr(args, "page_reporting", None),
             guest_reclaim=getattr(args, "guest_reclaim", None),
+            kdump=getattr(args, "kdump", None),
             p2pmem=args.p2pmem,
             owner_id=args.owner_id,
             dry_run=args.dry_run,
             wait=args.wait,
+            image_lustre=image_lustre,
+            mount=mount,
         ),
         use_json,
     )
@@ -362,8 +383,9 @@ def cmd_cluster_stop(args: argparse.Namespace) -> int:
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> int:
     """Build and deploy Lustre to every node in a cluster, or to its
-    servers or its pure clients only."""
+    servers, its pure clients or the named nodes only."""
     use_json = args.json
+    only_nodes = getattr(args, "only_nodes", None)
     if args.server_only and args.client_only:
         return _error(
             "--server-only and --client-only exclude each other", use_json
@@ -373,17 +395,25 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
         _qemu_ns(
             name=args.name,
             lustre_source=args.lustre_source,
+            image_lustre=getattr(args, "image_lustre", False),
             mount=args.mount,
             mount_timeout=args.mount_timeout,
             server_only=args.server_only,
             client_only=args.client_only,
+            only_nodes=only_nodes,
             userspace_only=args.userspace_only,
             force_compat=args.force_compat,
             configure=args.configure,
             zfs=args.zfs,
             zfs_version=args.zfs_version,
             zfs_source=getattr(args, "zfs_source", None),
+            dkms=getattr(args, "dkms", False),
+            e2fsprogs=getattr(args, "e2fsprogs", None),
+            zfs_arc_max=getattr(args, "zfs_arc_max", None),
             fstype=args.fstype,
+            mdt_fstype=getattr(args, "mdt_fstype", None),
+            ost_fstype=getattr(args, "ost_fstype", None),
+            mgt_fstype=getattr(args, "mgt_fstype", None),
             ip_family=args.ip_family,
             ost_count=args.ost_count,
             mdt_placement=args.mdt_placement,
@@ -397,16 +427,25 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> int:
     use_json = args.json
     if args.cleanup and args.server_only:
         return _error("--server-only has no effect with --cleanup", use_json)
-    return _call(
-        _handler("cmd_cluster_llmount"),
-        _qemu_ns(
-            name=args.name,
-            cleanup=args.cleanup,
-            server_only=args.server_only,
-            timeout=args.timeout,
-        ),
-        use_json,
-    )
+    no_format = getattr(args, "no_format", False)
+    if args.cleanup and no_format:
+        return _error("--no-format has no effect with --cleanup", use_json)
+    with _stdout_to_stderr(use_json):
+        rc = _call(
+            _handler("cmd_cluster_llmount"),
+            _qemu_ns(
+                name=args.name,
+                cleanup=args.cleanup,
+                server_only=args.server_only,
+                timeout=args.timeout,
+                no_format=no_format,
+            ),
+            use_json,
+        )
+    if use_json and rc == EXIT_OK:
+        action = "unmount" if args.cleanup else "mount"
+        print(json.dumps({"cluster": args.name, "action": action, "rc": rc}))
+    return rc
 
 
 def cmd_cluster_krb5(args: argparse.Namespace) -> int:

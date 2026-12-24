@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
 from . import build_budget, build_timeout
+from .artifact_lock import uses_artifacts
 from .paths import load_meta_safe
 from .podman_run import run_podman_with_cleanup
 
@@ -55,12 +56,14 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 INNER_SCRIPT = Path(__file__).parent / "zfs-build-inner.sh"
+# Written into the source tree once the inner script has succeeded.
+BUILT_MARKER = ".ltvm-built"
 
 # What lustre/ChangeLog's newest entry lists under "Recommended ZFS
 # version".  Only the fallback: a target may name its own under a
 # `zfs: {version: ...}` block in targets.yaml, and --zfs-version
 # overrides both.
-DEFAULT_ZFS_VERSION = "2.4.0"
+DEFAULT_ZFS_VERSION = "2.4.4"
 
 _RELEASE_URL = (
     "https://github.com/openzfs/zfs/releases/download/"
@@ -445,6 +448,7 @@ def fresh_zfs_dir(
 # publishes for the release assets (and the signed zfs-<ver>.sha256.asc).
 # Other versions take their sum from that .sha256.asc.
 _PINNED_SHA256 = {
+    "2.4.4": "2a3c70d55a37cc71618a95a60e81ad66530201eb118d37741dc92efcf848c8b1",
     "2.4.0": "7bdf13de0a71d95554c0e3e47d5e8f50786c30d4f4b63b7c593b1d11af75c9ee",
     "2.3.4": "9ec397cf360133161a1180035f3e7d6962186ed2b3457953a28d45aa883fa495",
 }
@@ -700,6 +704,7 @@ def _chown_to_sudo_user(path: Path) -> None:
         pass
 
 
+@uses_artifacts("tc")
 def build_zfs(
     tc: TargetConfig,
     kernel: str | None = None,
@@ -928,20 +933,27 @@ def _run_build(
         "bash",
         tc.container_tag,
     ]
-    if (src_dir / "configure").is_file():
-        cmd.append("/zfs-build-inner.sh")
-    else:
+    # A --zfs-source tree may bring one along.
+    marker = src_dir / BUILT_MARKER
+    marker.unlink(missing_ok=True)
+    # Outside zfs-build-inner.sh, whose bytes are in every ZFS
+    # artifact's input hash.
+    script = f"bash /zfs-build-inner.sh && touch /zfs-src/{BUILT_MARKER}"
+    if not (src_dir / "configure").is_file():
         # A git checkout, not a release: generate configure first.
-        # Outside zfs-build-inner.sh, whose bytes are in every ZFS
-        # artifact's input hash.
-        cmd += [
-            "-c",
-            "cd /zfs-src && ./autogen.sh && exec bash /zfs-build-inner.sh",
-        ]
+        script = f"cd /zfs-src && ./autogen.sh && {script}"
+    cmd += ["-c", script]
     with build_budget.slot("zfs", what=f"{ver} {kver}", want=jobs) as slot:
         t0 = time.monotonic()
         r = slot.run(cmd, run_podman_with_cleanup)
-    if r.returncode != 0:
+    if getattr(r, "cleanup_eof", False) and marker.exists():
+        log.warning(
+            "ZFS build finished but podman cleanup exited %d with an EOF "
+            "(macOS podman-machine socket drop).  Artifacts are on disk; "
+            "treating as success.",
+            r.returncode,
+        )
+    elif r.returncode != 0:
         why = build_timeout.explain(timeout, time.monotonic() - t0)
         if r.returncode == build_budget.OOM_EXIT:
             why = slot.out_of_memory()

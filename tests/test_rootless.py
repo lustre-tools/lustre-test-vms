@@ -519,7 +519,7 @@ class TestHelperLaunch:
         h = self._launch(vm, _ready())
         assert h.qemu_args is not None
         assert h.qemu_args[0] == "sudo"
-        assert "tap,id=net0,ifname=tap-co1-pt,script=no,downscript=no" in (
+        assert "tap,id=net0,ifname=tap-co1-pt,script=,downscript=" in (
             h.qemu_args
         )
 
@@ -566,6 +566,88 @@ class TestMacosLaunch:
         h = self._launch(vm, _not_ready())
         assert h.qemu_args is not None
         assert h.qemu_args[0] == "sudo"
+
+
+class TestAnotherDirectorysTap:
+    """Regression: a VM refused for the TAP of a running VM in another VM
+    directory deleted that TAP when it was rolled back or destroyed."""
+
+    @pytest.fixture(params=["sudo", "helper"])
+    def deleted(
+        self, request: pytest.FixtureRequest, tmp_vmdir: Path
+    ) -> Iterator[list[str]]:
+        taps: list[str] = []
+
+        def sudo(argv: list[str], **kw: Any) -> MagicMock:
+            if argv[:3] == ["ip", "link", "del"]:
+                taps.append(argv[3])
+            return MagicMock(returncode=0)
+
+        real_exists = Path.exists
+        ready = _ready() if request.param == "helper" else _not_ready()
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.qemu_run.sudo_run", side_effect=sudo),
+            patch.object(rootless, "readiness", return_value=ready),
+            patch.object(
+                Path,
+                "exists",
+                lambda p: (
+                    str(p).startswith("/sys/class/net/") or real_exists(p)
+                ),
+            ),
+            patch("ltvm_pkg.vm_commands.unregister_ssh_name"),
+            patch("ltvm_pkg.vm_commands.SOCKETS", tmp_vmdir / "sockets"),
+            patch("ltvm_pkg.vm_commands.OVERLAYS", tmp_vmdir / "overlays"),
+        ):
+            yield taps
+
+    def _vm(self, tmp_vmdir: Path, running_qemu: Any) -> Any:
+        vm = _make_vm(tmp_vmdir)
+        vm.nics = [NicSpec("tcp")]
+        vm.pid = 0
+        vm.save()
+        running_qemu("other", f"tap,id=net0,ifname={vm.tap},script=")
+        return vm
+
+    def test_create_rollback(
+        self, tmp_vmdir: Path, running_qemu: Any, deleted: list[str]
+    ) -> None:
+        vm = self._vm(tmp_vmdir, running_qemu)
+        vm_commands._rollback_launch_failure(vm)
+        assert not vm.info_path.exists()
+        # The extra NIC's TAP is nobody else's.
+        assert deleted == [vm.extra_nics()[0][2]]
+
+    def test_destroy(
+        self, tmp_vmdir: Path, running_qemu: Any, deleted: list[str]
+    ) -> None:
+        vm = self._vm(tmp_vmdir, running_qemu)
+        vm_commands.cmd_destroy(argparse.Namespace(names=[vm.name]))
+        assert not vm.info_path.exists()
+        assert deleted == [vm.extra_nics()[0][2]]
+
+    def test_start_is_refused_only_where_ltvm_makes_the_taps(
+        self,
+        tmp_vmdir: Path,
+        running_qemu: Any,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vm = self._vm(tmp_vmdir, running_qemu)
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch.object(rootless, "readiness", return_value=_ready()),
+        ):
+            _run_launch(vm, h := _LaunchHarness())
+        assert h.qemu_args is not None
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch.object(rootless, "readiness", return_value=_not_ready()),
+            pytest.raises(SystemExit),
+        ):
+            _run_launch(vm, h := _LaunchHarness())
+        assert not any(c[:3] == ["ip", "link", "del"] for c in h.run_calls)
+        assert f"TAP device {vm.tap}" in capsys.readouterr().err
 
 
 class TestHelperStop:
@@ -670,6 +752,17 @@ class TestSharedRegistration:
             vm_net.register_ssh_name("co1-a", "192.168.100.7")
         assert f"{MARKER}:co1-a" in paths["etc"].read_text()
         paths["reload"].assert_called_once()
+
+    def test_unregister_leaves_another_address_alone(
+        self, paths: dict, hosts_dir: Path
+    ) -> None:
+        vm_net.register_ssh_name("co1-a", "192.168.100.7")
+        vm_net.unregister_ssh_name("co1-a", "192.168.100.8")
+        assert (hosts_dir / "co1-a").exists()
+        assert f"{MARKER}:co1-a" in paths["etc"].read_text()
+        vm_net.unregister_ssh_name("co1-a", "192.168.100.7")
+        assert not (hosts_dir / "co1-a").exists()
+        assert f"{MARKER}:co1-a" not in paths["etc"].read_text()
 
     def test_unregister_removes_the_entry(
         self, paths: dict, hosts_dir: Path
@@ -940,24 +1033,89 @@ class TestInstall:
     ) -> None:
         monkeypatch.setenv("SUDO_USER", "alice")
         vm_dir = tmp_path / "vm"
+        bridge_state = tmp_path / "bridge-state"
         group = MagicMock(gr_gid=os.getgid())
         user = MagicMock(pw_gid=os.getgid())
         with (
             patch.object(host_setup, "VM_DIR", vm_dir),
+            patch("ltvm_pkg.bridge_addresses.HOST_STATE", bridge_state),
             patch.object(host_setup, "_run") as run,
             patch("grp.getgrnam", return_value=group),
             patch("pwd.getpwnam", return_value=user),
             patch.object(host_setup.os, "chown"),
+            patch.object(host_setup.os, "fchown"),
             patch.object(host_setup.os, "getgrouplist", return_value=[]),
         ):
             host_setup._setup_shared_vm_dirs()
-        for d in (vm_dir, vm_dir / "overlays", vm_dir / "sockets"):
+        for d in (
+            bridge_state,
+            vm_dir,
+            vm_dir / "overlays",
+            vm_dir / "sockets",
+        ):
             assert stat.S_IMODE(d.stat().st_mode) == rootless.SHARED_DIR_MODE
         assert (vm_dir / "hosts.d").is_dir()
+        registry = bridge_state / ".fcbr0-addresses"
+        assert stat.S_IMODE(registry.stat().st_mode) == 0o2770
         assert ["groupadd", "-f", "ltvm"] in [c.args[0] for c in run.mock_calls]
         assert ["usermod", "-aG", "ltvm,kvm", "alice"] in [
             c.args[0] for c in run.mock_calls
         ]
+
+    @pytest.mark.parametrize("kind", ["dir", "link", "file"])
+    def test_install_repairs_the_bridge_registry(
+        self, tmp_path: Path, kind: str
+    ) -> None:
+        """Regression: made with the group of a root:root parent, it was
+        refused once install gave the parent to the ltvm group."""
+        from ltvm_pkg import bridge_addresses
+
+        registry = tmp_path / ".fcbr0-addresses"
+        if kind == "dir":
+            registry.mkdir(mode=0o700)
+            (registry / "192.168.100.9").symlink_to("/x.info")
+        elif kind == "link":
+            registry.symlink_to(tmp_path)
+        else:
+            registry.touch()
+        with patch.object(bridge_addresses.os, "fchown") as chown:
+            if kind != "dir":
+                with pytest.raises(RuntimeError, match="not a directory"):
+                    bridge_addresses.install_registry(tmp_path, 1234)
+                chown.assert_not_called()
+                return
+            bridge_addresses.install_registry(tmp_path, 1234)
+        assert chown.call_args.args[1:] == (0, 1234)
+        assert stat.S_IMODE(registry.stat().st_mode) == 0o2770
+        assert (registry / "192.168.100.9").is_symlink()
+
+    def test_admin_link_shares_its_target(self, tmp_path: Path) -> None:
+        target = tmp_path / "nvme" / "overlays"
+        target.mkdir(parents=True)
+        link = tmp_path / "overlays"
+        link.symlink_to(target)
+        real_lstat = Path.lstat
+
+        def root_lstat(self: Path) -> os.stat_result:
+            st = real_lstat(self)
+            if self != link:
+                return st
+            return os.stat_result((st.st_mode, *st[1:4], 0, *st[5:]))
+
+        with patch.object(Path, "lstat", root_lstat):
+            assert host_setup._admin_link_target(link) == target
+
+    def test_link_not_owned_by_root_is_refused(self, tmp_path: Path) -> None:
+        if os.getuid() == 0:
+            pytest.skip("the link would be root's")
+        (tmp_path / "t").mkdir()
+        link = tmp_path / "overlays"
+        link.symlink_to(tmp_path / "t")
+        with pytest.raises(RuntimeError, match="refusing to share"):
+            host_setup._admin_link_target(link)
+
+    def test_plain_dir_is_itself(self, tmp_path: Path) -> None:
+        assert host_setup._admin_link_target(tmp_path) == tmp_path
 
     def test_macos_shared_dirs_and_membership(self, tmp_path: Path) -> None:
         vm_dir = tmp_path / "vm"

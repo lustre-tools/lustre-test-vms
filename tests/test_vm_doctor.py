@@ -14,15 +14,19 @@ can't accidentally drop a case or mis-cite which --fix action was run.
 from __future__ import annotations
 
 import argparse
+import json
 import platform
+import sys
 from collections import namedtuple
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_commands
+from ltvm_pkg import host_setup, update_check, vm_commands
+from ltvm_pkg.cli import setup
 from ltvm_pkg.vm_state import MARKER, VMInfo
 from tests.host_marks import x86_host  # noqa: F401
 
@@ -45,9 +49,12 @@ def tmp_vmdir(tmp_path: Path) -> Iterator[Path]:
 
 
 @pytest.fixture
-def doctor_env(tmp_vmdir: Path, tmp_path: Path) -> Iterator[dict]:
+def doctor_env(
+    tmp_vmdir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict]:
     """Isolate cmd_doctor from host /etc/hosts, ssh config, and
     `ip link`, and from every other checker it would trip on."""
+    monkeypatch.delenv("CI", raising=False)
     fake_hosts = tmp_path / "hosts"
     fake_hosts.write_text("")
     fake_ssh_dir = tmp_path / ".ssh"
@@ -81,7 +88,12 @@ def doctor_env(tmp_vmdir: Path, tmp_path: Path) -> Iterator[dict]:
             "ltvm_pkg.vm_commands._check_completion",
             return_value=([], [], 0),
         ),
+        # It starts the host's QEMU, on a Mac.
+        patch("ltvm_pkg.suite_fork.host_problem", return_value=None),
         patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=False),
+        # The host's own QEMU, on a Mac.
+        patch("ltvm_pkg.host_setup.qemu_macos_outdated", return_value=None),
+        patch("ltvm_pkg.host_setup.qemu_macos_users_own", return_value=None),
         patch("ltvm_pkg.vm_commands.is_running", return_value=False),
         patch("shutil.disk_usage", return_value=plenty),
     ):
@@ -97,6 +109,189 @@ def doctor_env(tmp_vmdir: Path, tmp_path: Path) -> Iterator[dict]:
 
 def _make_args(fix: bool = False) -> argparse.Namespace:
     return argparse.Namespace(fix=fix, json=False)
+
+
+@pytest.fixture
+def qemu_offer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    prefix = tmp_path / "qemu"
+    packaged = prefix / "old-package" / "bin"
+    packaged.mkdir(parents=True)
+    (prefix / "linux-current").symlink_to("old-package")
+    (packaged / "qemu-system-aarch64").touch()
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(host_setup, "QEMU_PREFIX", prefix)
+    monkeypatch.setattr(host_setup, "DEFAULT_QEMU_PREFIX", prefix)
+    monkeypatch.setattr(host_setup.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        host_setup, "HostInfo", lambda: MagicMock(id="ubuntu", version="24.04")
+    )
+    monkeypatch.setattr(
+        host_setup,
+        "_run_quiet",
+        MagicMock(return_value=MagicMock(stdout="QEMU emulator version 9.2.2")),
+    )
+    # Only the version probe runs here. Both repairs and existing doctor
+    # checks are covered elsewhere without involving the real host.
+    monkeypatch.setattr(vm_commands, "cmd_doctor", lambda args: 0)
+    monkeypatch.setattr("ltvm_pkg.priv.sudo_prime", MagicMock())
+    monkeypatch.setattr(update_check, "_CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("LTVM_NO_UPDATE", raising=False)
+    install = MagicMock(return_value=True)
+    monkeypatch.setattr(update_check, "run_install", install)
+    return install
+
+
+def _run_doctor_with_tty(
+    args: argparse.Namespace, *, stdin: bool = True, stdout: bool = True
+) -> int:
+    with (
+        patch.object(sys.stdin, "isatty", return_value=stdin),
+        patch.object(sys.stdout, "isatty", return_value=stdout),
+    ):
+        return setup.cmd_doctor(args)
+
+
+@pytest.mark.parametrize("answer", ["", "yes", "n"])
+def test_doctor_offers_packaged_qemu(
+    qemu_offer: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+    answer: str,
+) -> None:
+    with patch("builtins.input", return_value=answer) as ask:
+        assert _run_doctor_with_tty(_make_args()) == 0
+
+    host_setup._run_quiet.assert_called_once_with(
+        [
+            str(host_setup.QEMU_PREFIX / "old-package/bin/qemu-system-aarch64"),
+            "--version",
+        ],
+        check=False,
+    )
+    version = host_setup.QEMU_VERSION
+    ask.assert_called_once_with(f"Update QEMU to {version} now? [Y/n] ")
+    out = capsys.readouterr().out
+    assert "QEMU 9.2.2 is out of date" in out
+    assert f"QEMU {version} with newer q35 and virt machine types" in out
+    if answer == "n":
+        qemu_offer.assert_not_called()
+        assert "sudo ltvm install --qemu" in out
+    else:
+        qemu_offer.assert_called_once_with(
+            setup._ltvm_repo_root(), qemu_only=True
+        )
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        f"{host_setup.QEMU_SOURCE_VERSION} ({host_setup.QEMU_PACKAGE})",
+        "11.10.0",
+    ],
+)
+def test_doctor_qemu_current(
+    qemu_offer: MagicMock, capsys: pytest.CaptureFixture[str], version: str
+) -> None:
+    host_setup._run_quiet.return_value = MagicMock(
+        stdout=f"QEMU emulator version {version}"
+    )
+    with patch("builtins.input") as ask:
+        assert _run_doctor_with_tty(_make_args()) == 0
+    ask.assert_not_called()
+    qemu_offer.assert_not_called()
+    assert "QEMU" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "noninteractive",
+    ["stdin", "stdout", "ci", "json", "no_update", "env", "fix", "never"],
+)
+def test_doctor_qemu_advice_only(
+    qemu_offer: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    noninteractive: str,
+) -> None:
+    # Even auto mode leaves a scripted invocation to the caller.
+    mode = "never" if noninteractive == "never" else "auto"
+    update_check._CONFIG_FILE.write_text(
+        json.dumps({"update_check": {"mode": mode}})
+    )
+    args = _make_args()
+    if noninteractive == "ci":
+        monkeypatch.setenv("CI", "true")
+    elif noninteractive == "env":
+        monkeypatch.setenv("LTVM_NO_UPDATE", "1")
+    elif noninteractive in ("json", "no_update", "fix"):
+        setattr(args, noninteractive, True)
+
+    with patch("builtins.input") as ask:
+        assert (
+            _run_doctor_with_tty(
+                args,
+                stdin=noninteractive != "stdin",
+                stdout=noninteractive != "stdout",
+            )
+            == 0
+        )
+    ask.assert_not_called()
+    qemu_offer.assert_not_called()
+    captured = capsys.readouterr()
+    advice = captured.err if args.json else captured.out
+    assert "QEMU 9.2.2 is out of date" in advice
+    assert "sudo ltvm install --qemu" in advice
+
+
+def test_doctor_qemu_auto(
+    qemu_offer: MagicMock,
+) -> None:
+    update_check._CONFIG_FILE.write_text('{"update_check":{"mode":"auto"}}')
+    with patch("builtins.input") as ask:
+        assert _run_doctor_with_tty(_make_args()) == 0
+    ask.assert_not_called()
+    qemu_offer.assert_called_once_with(setup._ltvm_repo_root(), qemu_only=True)
+
+
+def test_doctor_qemu_install_failure(
+    qemu_offer: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    qemu_offer.return_value = False
+    with patch("builtins.input", return_value="y"):
+        assert _run_doctor_with_tty(_make_args()) != 0
+    out = capsys.readouterr().out
+    assert "sudo ltvm install --qemu" in out
+    assert "Updated to QEMU" not in out
+
+
+@pytest.mark.parametrize(
+    ("system", "distro", "arch"),
+    [
+        ("Darwin", "ubuntu", "arm64"),
+        ("Windows", "ubuntu", "arm64"),
+        ("Linux", "fedora", "arm64"),
+        ("Linux", "ubuntu", "riscv64"),
+    ],
+)
+def test_doctor_qemu_unsupported_host(
+    qemu_offer: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    system: str,
+    distro: str,
+    arch: str,
+) -> None:
+    monkeypatch.setattr(platform, "system", lambda: system)
+    monkeypatch.setattr(platform, "machine", lambda: arch)
+    monkeypatch.setattr(
+        host_setup, "HostInfo", lambda: MagicMock(id=distro, version="24.04")
+    )
+    with patch("builtins.input") as ask:
+        assert _run_doctor_with_tty(_make_args()) == 0
+    ask.assert_not_called()
+    qemu_offer.assert_not_called()
+    host_setup._run_quiet.assert_not_called()
+    assert "QEMU" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -136,6 +331,82 @@ def test_doctor_checks_and_repairs_selected_qemu_for_nesting(
     assert (rc == 0) is supported_after_fix
 
 
+@pytest.mark.parametrize(
+    ("problem", "said"),
+    [
+        (None, "note: suite queue forks its aarch64 VMs"),
+        ("no HVF", "note: suite queue boots every VM here, no forks: no HVF"),
+    ],
+)
+def test_doctor_says_whether_a_mac_can_fork(
+    doctor_env: dict,
+    capsys: pytest.CaptureFixture[str],
+    problem: str | None,
+    said: str,
+) -> None:
+    with (
+        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        patch("ltvm_pkg.suite_fork.host_problem", return_value=problem),
+    ):
+        assert vm_commands.cmd_doctor(_make_args(fix=False)) == 0
+    assert said in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("fix", "after_fix", "ok"),
+    [
+        (False, "ltvm's 0.0.0-1", False),
+        (True, None, True),
+        (True, "ltvm's 0.0.0-1", False),
+    ],
+)
+def test_doctor_reports_and_updates_an_outdated_macos_qemu(
+    doctor_env: dict,
+    capsys: pytest.CaptureFixture[str],
+    fix: bool,
+    after_fix: str | None,
+    ok: bool,
+) -> None:
+    """Regression: doctor asked only for 11.1 or newer, so a Mac on an
+    older build of ltvm's QEMU, without ivshmem, had "no issues"."""
+    with (
+        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        patch(
+            "ltvm_pkg.host_setup.qemu_macos_outdated",
+            side_effect=["ltvm's 0.0.0-1", after_fix],
+        ),
+        patch("ltvm_pkg.host_setup.install_qemu_macos_vhost") as install,
+    ):
+        rc = vm_commands.cmd_doctor(_make_args(fix=fix))
+    output = capsys.readouterr().out
+    assert "ltvm's 0.0.0-1" in output
+    assert host_setup.QEMU_MACOS_VERSION in output
+    assert install.call_count == int(fix)
+    assert (rc == 0) is ok
+
+
+@pytest.mark.parametrize("nesting", [False, True])
+def test_doctor_fix_leaves_the_users_own_macos_qemu(
+    doctor_env: dict, capsys: pytest.CaptureFixture[str], nesting: bool
+) -> None:
+    """Regression: --fix replaced a QEMU the user built into ltvm's
+    prefix.  Too old for nested KVM is an issue; not ltvm's is not."""
+    own = Path("/opt/qemu/bin/qemu-system-aarch64")
+    with (
+        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=nesting),
+        patch(
+            "ltvm_pkg.vm_commands.qemu_supports_hvf_vgic", return_value=False
+        ),
+        patch("ltvm_pkg.host_setup.qemu_macos_users_own", return_value=own),
+        patch("ltvm_pkg.host_setup.install_qemu_macos_vhost") as install,
+    ):
+        rc = vm_commands.cmd_doctor(_make_args(fix=True))
+    install.assert_not_called()
+    assert f"{own} is not one ltvm installed" in capsys.readouterr().out
+    assert (rc == 0) is not nesting
+
+
 # ── clean ─────────────────────────────────────────────────
 
 
@@ -151,6 +422,24 @@ class TestDoctorClean:
         rc = vm_commands.cmd_doctor(_make_args(fix=False))
         assert rc == 0
         assert "no issues found" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("fix", [False, True])
+    def test_json_is_all_of_stdout(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+        fix: bool,
+    ) -> None:
+        """--json printed the same plain text as without it."""
+        (tmp_vmdir / "sockets" / "gone.pid").write_text("1\n")
+        args = _make_args(fix=fix)
+        args.json = True
+        rc = vm_commands.cmd_doctor(args)
+        got = json.loads(capsys.readouterr().out)
+        assert rc == (0 if fix else 1)
+        assert (got["issues"], got["fix"], got["fix_failures"]) == (1, fix, 0)
+        assert "orphan pid: gone.pid" in got["report"]
 
 
 # ── stale PID ─────────────────────────────────────────────
@@ -260,6 +549,30 @@ class TestDoctorOrphanSocketFiles:
         assert f"orphan {ext}: deadvm.{ext}" in out
         assert rc != 0
 
+    def test_watch_socket_of_a_live_vm_is_not_an_orphan(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        sockets = tmp_vmdir / "sockets"
+        (sockets / "livevm.info").write_text("NAME=livevm\nIP=192.168.100.9\n")
+        watch = sockets / "livevm.watch.qmp"
+        watch.write_text("")
+        vm_commands.cmd_doctor(_make_args(fix=True))
+        assert "livevm.watch.qmp" not in capsys.readouterr().out
+        assert watch.exists()
+
+    def test_watch_socket_of_a_gone_vm_is_an_orphan(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        (tmp_vmdir / "sockets" / "deadvm.watch.qmp").write_text("")
+        vm_commands.cmd_doctor(_make_args(fix=False))
+        assert "orphan qmp: deadvm.watch.qmp" in capsys.readouterr().out
+
     def test_orphan_info_lock_reported(
         self,
         tmp_vmdir: Path,
@@ -312,6 +625,28 @@ class TestDoctorStaleHosts:
         with patch("ltvm_pkg.vm_commands.unregister_ssh_name") as mock_unreg:
             vm_commands.cmd_doctor(_make_args(fix=True))
         mock_unreg.assert_called_with("dead2")
+
+    @pytest.mark.parametrize("where", ["hosts", "ssh config"])
+    def test_a_running_vm_of_another_directory_keeps_its_entry(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        running_qemu: Any,
+        capsys: pytest.CaptureFixture[str],
+        where: str,
+    ) -> None:
+        """Regression: --fix removed it, as this directory has no such
+        VM."""
+        running_qemu("theirs", "bridge,id=net0,br=fcbr0")
+        files = {
+            "hosts": doctor_env["hosts"],
+            "ssh config": doctor_env["ssh_dir"] / "config",
+        }
+        files[where].write_text(f"10.0.0.99 theirs {MARKER}:theirs\n")
+        with patch("ltvm_pkg.vm_commands.unregister_ssh_name") as mock_unreg:
+            vm_commands.cmd_doctor(_make_args(fix=True))
+        mock_unreg.assert_not_called()
+        assert "theirs" not in capsys.readouterr().out
 
 
 # ── stale ssh config ──────────────────────────────────────
@@ -430,6 +765,34 @@ class TestDoctorOrphanTaps:
         # All run calls here are `ip -o link show` probes.
         assert mock_run.called
 
+    def test_a_running_vm_of_another_directory_keeps_its_tap(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        running_qemu: Any,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Regression: --fix deleted it and cut that VM off."""
+        running_qemu("theirs")
+        doctor_env["run"].return_value = MagicMock(
+            returncode=0,
+            stdout="3: tap-theirs: <BROADCAST>\n4: tap-gone: <BROADCAST>\n",
+            stderr="",
+        )
+        ok = MagicMock(returncode=0)
+        with (
+            patch("ltvm_pkg.vm_commands.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_commands.sudo_run", return_value=ok) as sudo,
+        ):
+            vm_commands.cmd_doctor(_make_args(fix=True))
+        deleted = [
+            c.args[0][3]
+            for c in sudo.call_args_list
+            if c.args[0][:3] == ["ip", "link", "del"]
+        ]
+        assert deleted == ["tap-gone"]
+        assert "tap-theirs" not in capsys.readouterr().out
+
 
 # ── missing export tools ──────────────────────────────────
 
@@ -488,7 +851,7 @@ class TestCheckExportTools:
 
     def test_qemu_img_missing(self) -> None:
         def which(t: str) -> str | None:
-            return None if t == "qemu-img" else f"/usr/bin/{t}"
+            return None if t == vm_commands.QEMU_IMG else f"/usr/bin/{t}"
 
         with patch("shutil.which", side_effect=which):
             warnings = vm_commands._check_export_tools()
@@ -993,3 +1356,16 @@ class TestDoctorShmrdmad:
         assert rc != 0
         out = capsys.readouterr().out
         assert "the shmrdmad co1-a started against is gone" in out
+
+
+@pytest.mark.parametrize(
+    ("value", "interactive"),
+    [("", True), ("0", True), ("false", True), ("true", False), ("1", False)],
+)
+def test_ci_values_that_mean_unset(
+    monkeypatch: pytest.MonkeyPatch, value: str, interactive: bool
+) -> None:
+    monkeypatch.setenv("CI", value)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert update_check._is_interactive() is interactive

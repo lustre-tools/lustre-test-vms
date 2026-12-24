@@ -229,6 +229,7 @@ if __name__ == "__main__" and _VENV_PY.exists():
 # which case any imports here are wasted in the doomed parent process.
 # E402 (module level import not at top) is suppressed for that reason.
 import argparse  # noqa: E402
+import copy  # noqa: E402
 import logging  # noqa: E402
 from typing import Any, NoReturn  # noqa: E402
 
@@ -264,7 +265,13 @@ from ltvm_pkg import __version__ as LTVM_VERSION  # noqa: E402
 try:
     from ltvm_pkg.cli import (  # noqa: E402
         EXIT_ERROR,
+        cmd_bisect_commits,
+        cmd_bisect_resume,
+        cmd_bisect_status,
+        cmd_bisect_stop,
+        cmd_bisect_subtests,
         cmd_build_all,
+        cmd_build_check,
         cmd_build_container,
         cmd_build_image,
         cmd_build_kernel,
@@ -284,6 +291,8 @@ try:
         cmd_cluster_krb5,
         cmd_cluster_list,
         cmd_cluster_llmount,
+        cmd_cluster_restore,
+        cmd_cluster_snapshot,
         cmd_cluster_ssh,
         cmd_cluster_start,
         cmd_cluster_status,
@@ -316,10 +325,14 @@ try:
         cmd_status,
         cmd_suite_collect,
         cmd_suite_dial,
+        cmd_suite_flake,
+        cmd_suite_needs,
         cmd_suite_queue,
         cmd_suite_run,
         cmd_suite_status,
         cmd_suite_timings,
+        cmd_suite_upgrade,
+        cmd_suite_waits,
         cmd_target_archive,
         cmd_target_export,
         cmd_target_restore,
@@ -331,6 +344,7 @@ try:
         cmd_validate,
         cmd_vm_link,
         cmd_vm_record,
+        cmd_vm_reimage,
         cmd_vm_set,
         cmd_vm_shmrdmad,
         cmd_vm_start,
@@ -344,6 +358,7 @@ try:
         complete_directories,
         complete_fetch_filter,
         complete_kernels,
+        complete_mem_snapshot_tags,
         complete_mofed_versions,
         complete_node_nvme,
         complete_nvme_sizes,
@@ -354,6 +369,7 @@ try:
         complete_vms,
         complete_zfs_versions,
     )
+    from ltvm_pkg.deploy import FSTYPES  # noqa: E402
     from ltvm_pkg.nic_spec import (  # noqa: E402
         DEFAULT_SPEED,
         NicSpecError,
@@ -452,6 +468,7 @@ _COMPLETERS_BY_OPTION: dict[str, Any] = {
     "--node-nvme": complete_node_nvme,
     "--nvme": complete_nvme_sizes,
     "--outdir": complete_directories,
+    "--server-tree": complete_directories,
     "--variant": complete_variants,
     "--zfs-version": complete_zfs_versions,
 }
@@ -462,26 +479,39 @@ def _add_disk_option_args(
 ) -> None:
     """--disk-dir, --disk-cache and --disk-prealloc, for create and
     cluster create."""
-    each = " on every node with its own disks" if every_node else ""
+    each = "  Applies to every node with its own disks." if every_node else ""
     disk_dir = parser.add_argument(
         "--disk-dir",
         dest="disk_dir",
         default=None,
         metavar="DIR",
         help="Create MDT/OST and NVMe disks in DIR (absolute, existing) "
-        "instead of the overlays directory, e.g. on another filesystem" + each,
+        "instead of the overlays directory, e.g. on another filesystem." + each,
     )
     disk_dir.completer = complete_directories  # type: ignore[attr-defined]
+    parser.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="Refuse (or with --wait, wait) while the filesystem for the "
+        "VM's overlay or data disks would keep less than SIZE free once "
+        "the VM has grown (its root overlay and half its data disks); 0 "
+        "turns the check off (default [storage] vm_free_floor in "
+        "/etc/ltvm.conf, else 15G)." + each,
+    )
     parser.add_argument(
         "--disk-cache",
         dest="disk_cache",
         choices=DISK_CACHE_MODES,
         default=None,
         metavar="MODE",
-        help="QEMU cache= mode for the MDT/OST and NVMe disks: "
+        help="QEMU cache= mode for the root overlay and the MDT/OST and "
+        "NVMe disks: "
         + ", ".join(DISK_CACHE_MODES)
-        + ".  Unset, QEMU uses its own default (writeback); 'none' "
-        "bypasses the host page cache" + each,
+        + ".  Unset is unsafe (no host fsync on guest flushes), or "
+        "/etc/ltvm.conf's [storage] disk_cache; 'none' bypasses the host "
+        "page cache.  Shared failover disks are always none." + each,
     )
     parser.add_argument(
         "--disk-prealloc",
@@ -491,10 +521,10 @@ def _add_disk_option_args(
         choices=DISK_PREALLOC_MODES,
         default=None,
         metavar="MODE",
-        help="Create MDT/OST and NVMe disks fully allocated: "
-        "falloc (the default; full when the filesystem will not) or "
-        "--disk-prealloc=full to write them out.  The guest's discards "
-        "then leave them allocated" + each,
+        help="Create MDT/OST and NVMe disks fully allocated (without this "
+        "option they are sparse): falloc, when no MODE is given (full when "
+        "the filesystem will not), or --disk-prealloc=full to write them "
+        "out.  The guest's discards then leave them allocated." + each,
     )
 
 
@@ -519,6 +549,55 @@ def _attach_completers(parser: argparse.ArgumentParser) -> None:
             if completer is not None:
                 action.completer = completer  # type: ignore[attr-defined]
                 break
+
+
+# What --arch does on the commands where it does not default to the arch
+# the target declares, else this host's.
+_ARCH_HELP: dict[tuple[str, ...], str] = {
+    ("clean",): "Prune only this CPU architecture (default: every one on disk)",
+    ("target", "archive"): "Move only this CPU architecture (default: every "
+    "one on disk)",
+    ("target", "restore"): "Move only this CPU architecture (default: every "
+    "one on disk)",
+    ("target", "list"): "List only this CPU architecture (default: this "
+    "host's, and with --json or --all-arches every one)",
+    ("target", "promote"): "Promote only releases for this CPU architecture "
+    "(default: every one)",
+    ("doctor",): "With --shmrdma, the target's CPU architecture (default: "
+    "the one it declares, else this host's)",
+    ("build", "status"): "CPU architecture to report on (default: this "
+    "host's, whatever the target declares)",
+    ("build", "release"): "CPU architecture to build (default: this host's, "
+    "whatever the target declares)",
+}
+
+
+def _set_arch_help(
+    parser: argparse.ArgumentParser, path: tuple[str, ...] = ()
+) -> None:
+    """Give each command its own --arch help, and leave it out of the
+    help of those that refuse it."""
+    text = _ARCH_HELP.get(path[1:] if path[:1] == ("vm",) else path)
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                _set_arch_help(sub, (*path, name))
+            text = "Target CPU architecture for the action, whose own help "
+            text += "gives the default"
+    if path and not _reads_arch(*path[:2]):
+        text = argparse.SUPPRESS
+    arch = parser._option_string_actions.get("--arch")
+    if arch is None or text is None:
+        return
+    # `parents=[common]` puts one Action object in every parser.
+    own = copy.copy(arch)
+    own.help = text
+    parser._option_string_actions["--arch"] = own
+    for actions in (
+        parser._actions,
+        *(g._group_actions for g in parser._action_groups),
+    ):
+        actions[:] = [own if a is arch else a for a in actions]
 
 
 class _HideSuppressedSubcommands(argparse.HelpFormatter):
@@ -625,6 +704,30 @@ def _add_ignored_confirm_flags(sp: argparse.ArgumentParser) -> None:
     )
 
 
+def _mem_floor_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="With a memory snapshot, refuse it when the snapshot "
+        "directory's filesystem would keep less than SIZE free after it "
+        "(default [storage] vm_free_floor in /etc/ltvm.conf, else 15G; 0 "
+        "turns the check off)",
+    )
+
+
+def _mem_wait_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--wait",
+        type=_wait_seconds,
+        default=0,
+        metavar="SECONDS",
+        help="With a memory snapshot, when the host's VM memory budget is "
+        "full, wait up to SECONDS for room to start each node (default: 0)",
+    )
+
+
 def _wait_seconds(value: str) -> int:
     """argparse type for --wait: a whole, non-negative number of seconds."""
     try:
@@ -652,9 +755,9 @@ _NO_UPDATE_KWARGS: dict[str, Any] = {
 
 def _update_check_disabled(args: argparse.Namespace) -> bool:
     """True when --no-update or LTVM_NO_UPDATE turns the check off."""
-    if getattr(args, "no_update", False):
-        return True
-    return os.environ.get("LTVM_NO_UPDATE", "") not in ("", "0")
+    from ltvm_pkg.update_check import is_disabled
+
+    return is_disabled(bool(getattr(args, "no_update", False)))
 
 
 def _speed_arg(value: str) -> int:
@@ -730,6 +833,25 @@ class _LtvmParser(argparse.ArgumentParser):
         return ns, extras
 
 
+def _budget_seconds(value: str) -> int:
+    """argparse type for --timewarp-budget: whole seconds, 0 for none."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a whole number of seconds: {value!r}"
+        ) from None
+    if seconds < 0:
+        raise argparse.ArgumentTypeError(f"negative budget {seconds}s")
+    return seconds
+
+
+def _random_seed(text: str) -> int:
+    from ltvm_pkg.random_order import parse_seed
+
+    return parse_seed(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Common flags accepted by all subcommands
     common = argparse.ArgumentParser(add_help=False)
@@ -755,7 +877,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--arch",
         default=argparse.SUPPRESS,
         help="Target CPU architecture override (e.g. aarch64). "
-        "Defaults to the target's configured arch (usually x86_64).",
+        "Defaults to the arch the target declares, else this host's.",
     )
 
     # Shared --kernel flag for subcommands that operate on
@@ -861,9 +983,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Install ltvm: QEMU, network, scripts, SSH, ltvm to PATH",
     )
-    sp.add_argument(
-        "--qemu", action="store_true", help="Build and install QEMU only"
-    )
+    sp.add_argument("--qemu", action="store_true", help="Install QEMU only")
     sp.add_argument(
         "--network", action="store_true", help="Configure bridge + dnsmasq only"
     )
@@ -996,11 +1116,13 @@ def build_parser() -> argparse.ArgumentParser:
     tsp.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
     tel.set_defaults(func=cmd_telemetry)
 
-    # -- build (all | container | kernel | image | lustre | shell | status) --
+    # -- build (all | check | container | kernel | image | lustre | ...) --
     build_parser = sub.add_parser(
         "build",
         parents=[common],
-        help="Build artifacts (all/container/kernel/image/lustre/shell/status)",
+        help="Build artifacts "
+        "(all/check/container/kernel/image/release/lustre/zfs/mofed-kmods/"
+        "shell/status)",
     )
     build_sub = build_parser.add_subparsers(
         dest="build_action", metavar="<action>"
@@ -1207,9 +1329,112 @@ def build_parser() -> argparse.ArgumentParser:
         "network: both need hardware.",
     )
     blp.add_argument(
-        "--jobs", type=int, default=None, help="Parallel jobs (default: nproc)"
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel jobs (default: this build's share of the host build "
+        "budget)",
+    )
+    blp.add_argument(
+        "--dkms",
+        action="store_true",
+        default=False,
+        help="Replace the staged modules, ZFS's too, with ones dkms built "
+        "from Lustre's and ZFS's DKMS packages (RHEL family targets).  "
+        "Implies --zfs for a server build.",
+    )
+    blp.add_argument(
+        "--compile-only",
+        action="store_true",
+        default=False,
+        help="Configure and make, and stop: no `make install`, nothing "
+        "staged for deploy or an image (what `build check` runs)",
     )
     blp.set_defaults(func=cmd_build_lustre)
+
+    bchk = build_sub.add_parser(
+        "check",
+        parents=[common, force_compat_arg],
+        help="Compile a Lustre tree against several targets and report "
+        "pass or fail with the errors, for CI; makes no image or staging",
+    )
+    bchk.add_argument(
+        "--targets",
+        action="append",
+        metavar="TARGET[:KERNEL],...",
+        help="Targets to compile against, comma-separated, each with an "
+        "optional kernel (default: the target's); repeatable",
+    )
+    bchk.add_argument(
+        "--lustre-tree", help="Path to Lustre source tree (default: cwd)"
+    )
+    srv = bchk.add_mutually_exclusive_group()
+    srv.add_argument(
+        "--enable-server",
+        action="store_true",
+        default=False,
+        help="Build server and client for every target "
+        "(default: per targets.yaml lustre.mode)",
+    )
+    srv.add_argument(
+        "--disable-server",
+        action="store_true",
+        default=False,
+        help="Build the client only, for every target",
+    )
+    bchk.add_argument(
+        "--configure",
+        help="Extra configure arguments (quoted string), added after the "
+        "target's own.  The = form works too: --configure=--with-o2ib=no",
+    )
+    bchk.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Most targets to build at once (default: one per 4 CPUs; "
+        "fewer when memory is short)",
+    )
+    bchk.add_argument(
+        "--make-jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="make -j for each build (default: the CPUs shared out)",
+    )
+    bchk.add_argument(
+        "--prepare",
+        action="store_true",
+        default=False,
+        help="Build a missing build container or kernel first, instead "
+        "of reporting the target not ready.  Never builds an image",
+    )
+    bchk.add_argument(
+        "--max-errors",
+        type=int,
+        default=10,
+        metavar="N",
+        help="Errors to report per target (default 10)",
+    )
+    bchk.add_argument(
+        "--work-dir",
+        metavar="DIR",
+        help="Where the per-target tree copies go, and the logs unless "
+        "--log-dir (default: <artifacts>/.build-check/<user>)",
+    )
+    bchk.add_argument(
+        "--log-dir",
+        metavar="DIR",
+        help="Per-target build logs and summary.json "
+        "(default: <work-dir>/logs/<run>)",
+    )
+    bchk.add_argument(
+        "--keep-trees",
+        action="store_true",
+        default=False,
+        help="Keep each target's built tree copy (default: removed "
+        "once its build ends)",
+    )
+    bchk.set_defaults(func=cmd_build_check)
 
     bshp = build_sub.add_parser(
         "shell",
@@ -1248,7 +1473,11 @@ def build_parser() -> argparse.ArgumentParser:
         "<META version>-src-<digest of its files>",
     )
     bzp.add_argument(
-        "--jobs", type=int, default=None, help="Parallel jobs (default: nproc)"
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel jobs (default: this build's share of the host build "
+        "budget)",
     )
     bzp.set_defaults(func=cmd_build_zfs)
 
@@ -1284,7 +1513,8 @@ def build_parser() -> argparse.ArgumentParser:
         "target",
         parents=[common],
         help="Target OS management "
-        "(list/show/clean/archive/restore/validate/fetch/publish/promote)",
+        "(list/show/build/clean/delete/archive/restore/validate/fetch/export/"
+        "publish/promote)",
     )
     target_sub = target_parser.add_subparsers(
         dest="target_action", metavar="<action>"
@@ -1384,7 +1614,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tag",
         default=None,
         help="(--remote) Explicit release tag to delete "
-        "(default: resolve from target/--kernel/--variant/--image)",
+        "(default: resolve from target/--kernel/--variant)",
     )
     _tdp_kernel = tdp.add_argument(
         "--kernel",
@@ -1398,13 +1628,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="(--remote) Variant to select when resolving tag (default: base)",
     )
     _tdp_variant.completer = complete_variants  # type: ignore[attr-defined]
-    tdp.add_argument(
-        "--image",
-        action="store_true",
-        default=False,
-        help="(--remote) Target the bootable release namespace "
-        "rather than the ecosystem one",
-    )
     tdp.add_argument(
         "--cleanup-tag",
         dest="cleanup_tag",
@@ -1526,12 +1749,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _tfp_variant.completer = complete_variants  # type: ignore[attr-defined]
     tfp.add_argument(
-        "--image",
-        action="store_true",
-        help="Fetch only a standalone bootable qcow2 (ignores the "
-        "ecosystem assets).  Lands under artifacts/<target>/<arch>/bootable/.",
-    )
-    tfp.add_argument(
         "--dry-run",
         dest="dry_run",
         action="store_true",
@@ -1541,11 +1758,6 @@ def build_parser() -> argparse.ArgumentParser:
     tfp.set_defaults(func=cmd_fetch)
 
     # export (bootable-disk packaging for non-ltvm users)
-    # variant_arg: `target publish --image --variant X` tells the user
-    # to run `ltvm target export <t> --variant X --format qcow2`, which
-    # argparse then rejected as an unrecognized argument -- there was
-    # no way to satisfy the error message, and no way to produce a
-    # bootable image for any non-base variant.
     tep = target_sub.add_parser(
         "export",
         parents=[common, kernel_arg, variant_arg],
@@ -1584,9 +1796,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="ssh_key",
         default=None,
         help="Public key file to append to root's authorized_keys "
-        "inside the image.  Recommended for --format gce: GCE's "
-        "metadata key injection needs a guest agent the image "
-        "doesn't ship.",
+        "inside the image.  Recommended for --format gce, whose metadata "
+        "key injection needs the guest agent that only the gce variant "
+        "(--variant gce) ships.",
     )
     tep.add_argument(
         "--force",
@@ -1609,13 +1821,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_target_arg(tpbp, required=True)
     tpbp.add_argument(
-        "--tag",
-        default=None,
-        help="Release tag for --image (default: derived from the image "
-        "name); an ecosystem release is always tagged from its kernel "
-        "and key",
-    )
-    tpbp.add_argument(
         "--tarball",
         default=None,
         help="(Deprecated; unused by the split-asset publish flow.)",
@@ -1626,12 +1831,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target variant to publish (default: base). E.g. 'mofed'.",
     )
     _tpbp_variant.completer = complete_variants  # type: ignore[attr-defined]
-    tpbp.add_argument(
-        "--image",
-        action="store_true",
-        help="Publish only a standalone bootable qcow2 produced by "
-        "`ltvm target export` (separate release from the ecosystem).",
-    )
     tpbp.add_argument(
         "--no-lustre",
         action="store_true",
@@ -1735,8 +1934,8 @@ def build_parser() -> argparse.ArgumentParser:
     _nesting_args.add_argument(
         "--disable-nesting",
         action="store_true",
-        help="Keep Arm EL2 unavailable to guests on macOS HVF. "
-        "Fixed at create time.",
+        help="Keep Arm EL2 unavailable on macOS HVF or disable nested "
+        "virtualization on WHPX. Fixed at create time.",
     )
     _vm_create_args = argparse.ArgumentParser(
         add_help=False, parents=[_nesting_args]
@@ -1803,6 +2002,12 @@ def build_parser() -> argparse.ArgumentParser:
         "Repeat for more drives.",
     )
     _vm_create_args.add_argument(
+        "--ost-pi",
+        choices=("512", "4096", "mixed"),
+        help="Put ldiskfs OST disks on NVMe with T10 PI at this interval in "
+        "bytes. Mixed alternates 4096 and 512, starting at 4096.",
+    )
+    _vm_create_args.add_argument(
         "--share-disks",
         dest="share_disks",
         action="store_true",
@@ -1855,7 +2060,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(bind a PCI device to vfio-pci and hand it to the guest; "
             "needs a host IOMMU).  Options follow the ':' as "
             "comma-separated key=value pairs; passthrough's BDF may "
-            "omit its 'bdf=' key.  node=N (tcp, softroce) puts the NIC "
+            "omit its 'bdf=' key.  node=N (not passthrough) puts the NIC "
             "on guest NUMA node N of --numa-nodes. net= groups NICs on "
             "one LNet network; subnet= and subnet6= choose their IPv4 "
             "and IPv6 data networks (not passthrough).  "
@@ -1894,6 +2099,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_numa_dist_args(_vm_create_args, "for --numa-nodes")
     _vm_create_args.add_argument(
+        "--backend",
+        choices=["native", "whpx"],
+        default=None,
+        help=(
+            "How the VM runs. whpx uses Windows QEMU on the "
+            "Windows Hypervisor Platform from WSL2. The default is "
+            "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
+        ),
+    )
+    _vm_create_args.add_argument(
         "--no-ksm",
         dest="no_ksm",
         action="store_true",
@@ -1902,6 +2117,7 @@ def build_parser() -> argparse.ArgumentParser:
             "for timing runs: a merged page costs a host fault when the "
             "guest writes it.  Costs host memory: the VM counts in full "
             "against the memory budget, [memory] overcommit or not.  "
+            "WHPX guests always run without page merging. "
             "`ltvm vm set --ksm on|off` changes it on a stopped VM."
         ),
     )
@@ -1916,7 +2132,8 @@ def build_parser() -> argparse.ArgumentParser:
             "there and QEMU runs on that node's CPUs.  On a multi-node "
             "host, VMs that talk to each other (and shmrdmad, see "
             "[shmrdma] nodes in /etc/ltvm.conf) on one node move data "
-            "several times faster.  `ltvm vm set` changes it."
+            "several times faster.  WHPX accepts node 0 on a single-node "
+            "Windows host.  `ltvm vm set` changes it."
         ),
     )
     _vm_create_args.add_argument(
@@ -1927,11 +2144,25 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Have the guest give back the memory it has free: free page "
             "reporting down to 32 KiB blocks, and freed pages zeroed for "
-            "KSM (guest kernel arguments; --kernel-args can override "
+            "KSM on native Linux (guest kernel arguments; --kernel-args can override "
             "each).  On by "
             "default; --no-guest-reclaim overrides [memory] guest_reclaim "
             "in /etc/ltvm.conf.  Linux only; `ltvm vm set "
             "--guest-reclaim` changes it on a stopped VM."
+        ),
+    )
+    _vm_create_args.add_argument(
+        "--kdump",
+        dest="kdump",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Collect crashes with kdump in the guest, as before: "
+            "crashkernel memory reserved and a crash kernel loaded.  "
+            "Off by default: QEMU dumps the guest's memory from the host "
+            "when it panics.  --kdump overrides [crash] kdump in "
+            "/etc/ltvm.conf; `ltvm vm set --kdump` changes it on a "
+            "stopped VM."
         ),
     )
     _vm_create_args.add_argument(
@@ -1965,7 +2196,23 @@ def build_parser() -> argparse.ArgumentParser:
             "unpinned, with a warning.  Pinned cores are not reserved "
             "against unpinned VMs or other processes, which may still "
             "run on them.  --no-pin overrides [host] pin = on in "
-            "/etc/ltvm.conf.  Linux only; `ltvm vm set --pin` changes it."
+            "/etc/ltvm.conf.  Linux and WHPX; `ltvm vm set --pin` changes it."
+        ),
+    )
+    _vm_create_args.add_argument(
+        "--l3-bind",
+        dest="l3_bind",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Run all of QEMU's threads on the CPUs of one L3 cache group "
+            "(an EPYC CCX), the one with the fewest bound vCPUs, so the "
+            "vCPUs keep their cache.  On by default on bare-metal Linux "
+            "and WHPX hosts with more than one L3 group; on a dual EPYC "
+            "7551 it cut host CPU 9%% and test time 5%%.  Not done for "
+            "a --pin VM or one with more vCPUs than a group has CPUs.  "
+            "--no-l3-bind overrides [host] l3_bind in /etc/ltvm.conf; "
+            "`ltvm vm set --l3-bind` changes it."
         ),
     )
     _vm_create_args.add_argument(
@@ -1998,6 +2245,12 @@ def build_parser() -> argparse.ArgumentParser:
             "PCIe switch, which an Intel host needs for P2P; near=none "
             "leaves it on the root bus."
         ),
+    )
+    _vm_create_args.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Boot with tickless idle and kernel IBT disabled. "
+        "Only suite run --timewarp enables jumps.",
     )
     _vm_create_args.add_argument(
         "--kernel-args",
@@ -2052,8 +2305,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, wait up to SECONDS "
-            "for running VMs to free it instead of failing at once "
+            "When the host has no room for the VM (memory, CPU or disk "
+            "space), wait up to SECONDS for it instead of failing at once "
             "(default: 0)"
         ),
     )
@@ -2084,9 +2337,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, wait up to SECONDS "
-            "for running VMs to free it instead of failing at once "
-            "(default: 0)"
+            "When the host has no room for the VM (memory or CPU), wait up "
+            "to SECONDS for it instead of failing at once (default: 0)"
         ),
     )
     sp.set_defaults(func=cmd_vm_start)
@@ -2215,8 +2467,10 @@ def build_parser() -> argparse.ArgumentParser:
     vccp.add_argument(
         "--wait",
         type=int,
-        default=120,
-        help="Seconds to wait for VM to come back (default: 120)",
+        default=None,
+        help="Seconds to wait for the VM to come back after --trigger "
+        "(default: 120, or 600 when the guest writes the dump itself, with "
+        "kdump, before it reboots)",
     )
     vccp.add_argument(
         "--mod-dir",
@@ -2255,7 +2509,7 @@ def build_parser() -> argparse.ArgumentParser:
     vnp = vm_sub.add_parser(
         "nmi",
         parents=[common],
-        help="Inject NMI into a VM (triggers kernel panic + kdump)",
+        help="Inject NMI into a VM (kernel panic, then a dump and a reboot)",
     )
     _vnp_name = vnp.add_argument("name", help="VM name")
     _vnp_name.completer = complete_vms  # type: ignore[attr-defined]
@@ -2294,6 +2548,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delete the named snapshot instead of creating one",
     )
     _vsp_delete.completer = complete_snapshot_tags  # type: ignore[attr-defined]
+    vsp.add_argument(
+        "--memory",
+        action="store_true",
+        help="Save RAM and device state with the disks, while the VM keeps "
+        "running after a short pause (see docs/CLUSTER_SNAPSHOTS.md)",
+    )
+    vsp.add_argument(
+        "--list",
+        action="store_true",
+        help="List the VM's memory snapshots",
+    )
+    _mem_floor_arg(vsp)
     vsp.set_defaults(func=cmd_snapshot)
 
     vrp = vm_sub.add_parser(
@@ -2310,19 +2576,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Snapshot tag to restore (omit to list snapshots)",
     )
     _vrp_tag.completer = complete_snapshot_tags  # type: ignore[attr-defined]
+    vrp.add_argument(
+        "--memory",
+        action="store_true",
+        help="Restore a memory snapshot: the VM resumes where it was",
+    )
+    _mem_wait_arg(vrp)
     vrp.set_defaults(func=cmd_restore)
+
+    vrip = vm_sub.add_parser(
+        "reimage",
+        parents=[common],
+        help="Give a VM a new root disk from an OS target's image, keeping "
+        "its name, addresses and data disks, and start it",
+    )
+    _vrip_name = vrip.add_argument("name", help="VM name")
+    _vrip_name.completer = complete_vms  # type: ignore[attr-defined]
+    _vrip_target = vrip.add_argument(
+        "--target", required=True, help="OS target whose image it boots"
+    )
+    _vrip_target.completer = complete_targets  # type: ignore[attr-defined]
+    vrip.add_argument(
+        "--kernel",
+        default=None,
+        help="One of the target's kernels (default: the target's default)",
+    )
+    vrip.set_defaults(func=cmd_vm_reimage)
 
     vsetp = vm_sub.add_parser(
         "set",
         parents=[common],
-        help="Change the vCPUs, memory, NUMA layout, data disk cache or "
-        "kernel of a stopped VM (next start)",
+        help="Change the vCPUs, memory, NUMA layout, disk cache or "
+        "kernel of a stopped VM, or balloon a running WHPX VM",
     )
     _vsetp_name = vsetp.add_argument("name", help="VM name")
     _vsetp_name.completer = complete_vms  # type: ignore[attr-defined]
     vsetp.add_argument("--vcpus", type=int, default=None, help="New vCPU count")
     vsetp.add_argument(
         "--mem", type=int, default=None, help="New memory size in MB"
+    )
+    vsetp.add_argument(
+        "--live",
+        action="store_true",
+        help="Use --mem as a balloon target for this running WHPX VM",
     )
     vsetp.add_argument(
         "--numa-nodes",
@@ -2346,8 +2642,9 @@ def build_parser() -> argparse.ArgumentParser:
         dest="disk_cache",
         choices=[*DISK_CACHE_MODES, "default"],
         default=None,
-        help="New QEMU cache mode for the data disks; 'default' drops "
-        "cache= and leaves QEMU's own (writeback)",
+        help="New QEMU cache mode for the root overlay and data disks; "
+        "'default' is ltvm's (unsafe, or [storage] disk_cache in "
+        "/etc/ltvm.conf)",
     )
     vsetp.add_argument(
         "--host-node",
@@ -2366,6 +2663,14 @@ def build_parser() -> argparse.ArgumentParser:
         "in /etc/ltvm.conf), as `ltvm create --guest-reclaim`",
     )
     vsetp.add_argument(
+        "--kdump",
+        dest="kdump",
+        choices=["on", "off", "default"],
+        default=None,
+        help="In-guest kdump ('default' for [crash] kdump in "
+        "/etc/ltvm.conf), as `ltvm create --kdump`",
+    )
+    vsetp.add_argument(
         "--page-reporting",
         dest="page_reporting",
         choices=["on", "off", "default"],
@@ -2380,6 +2685,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Pin each vCPU to a host core of its own ('default' for "
         "[host] pin in /etc/ltvm.conf), as `ltvm create --pin`",
+    )
+    vsetp.add_argument(
+        "--l3-bind",
+        dest="l3_bind",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Bind QEMU to one L3 cache group ('default' for [host] "
+        "l3_bind in /etc/ltvm.conf), as `ltvm create --l3-bind`",
     )
     vsetp.add_argument(
         "--shmrdma",
@@ -2427,6 +2740,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="status",
         choices=["status", "start", "stop"],
+        help="What to do (default: status)",
     )
     vshp.add_argument(
         "--force",
@@ -2458,6 +2772,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="show",
         choices=["show", "down", "up", "set"],
+        help="What to do with the link (default: show)",
     )
     vlinkp.add_argument(
         "--delay", type=float, metavar="MS", help="added one-way latency"
@@ -2565,8 +2880,9 @@ def build_parser() -> argparse.ArgumentParser:
     hcp.add_argument(
         "--mem",
         type=int,
-        default=2048,
-        help="MiB per VM for the admit counts (default 2048)",
+        default=1792,
+        help="MiB per VM for the admit counts (default 1792, the suite "
+        "queue's single VM)",
     )
     hcp.add_argument(
         "--vcpus",
@@ -2589,7 +2905,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser(
         "clean",
         parents=[common],
-        help="Prune stale per-target artifacts (default: dry-run preview)",
+        help="Prune stale artifacts and Windows store copies (default: dry-run)",
     )
     _clean_target = sp.add_argument(
         "target",
@@ -2649,8 +2965,14 @@ def build_parser() -> argparse.ArgumentParser:
     # -- deploy-lustre --
     sp = sub.add_parser(
         "deploy-lustre",
-        parents=[common, kernel_arg, force_compat_arg],
+        parents=[common, force_compat_arg],
         help="Deploy Lustre to a VM",
+    )
+    sp.add_argument(
+        "--kernel",
+        default=None,
+        help="Kernel to deploy for; it must be the one the VM boots, which "
+        "is the default",
     )
     _dep_vm = sp.add_argument("vm", help="VM name")
     _dep_vm.completer = complete_vms  # type: ignore[attr-defined]
@@ -2753,6 +3075,23 @@ def build_parser() -> argparse.ArgumentParser:
         "and ship it.  Implies --zfs.",
     )
     sp.add_argument(
+        "--dkms",
+        action="store_true",
+        default=False,
+        help="Ship modules that dkms built from Lustre's and ZFS's DKMS "
+        "packages (RHEL family targets).  Implies --zfs.",
+    )
+    sp.add_argument(
+        "--zfs-arc-max",
+        dest="zfs_arc_max",
+        default=None,
+        metavar="SIZE",
+        help="Cap on the ZFS ARC for a ZFS deploy: auto (default: a "
+        "quarter of the VM's memory, at least 640M), off (ZFS's own "
+        "default, most of memory), a size (768M, 1G) or a share of "
+        "memory (30%%).  LTVM_ZFS_ARC_MAX sets it when this is not given.",
+    )
+    sp.add_argument(
         "--configure",
         help="Extra configure arguments for the build, as for `build "
         "lustre` (e.g. --configure=--enable-crypto).  The build always "
@@ -2767,8 +3106,16 @@ def build_parser() -> argparse.ArgumentParser:
         "build always runs when this is given.",
     )
     sp.add_argument(
+        "--e2fsprogs",
+        default=None,
+        metavar="BUILD",
+        help="Install this e2fsprogs over the image's own: a directory of "
+        "RPMs, a Whamcloud release (1.47.4-wc2), a Jenkins build "
+        "(e2fsprogs-reviews/1612) or the URL of a page linking the RPMs",
+    )
+    sp.add_argument(
         "--fstype",
-        choices=["ldiskfs", "zfs"],
+        choices=FSTYPES,
         default=None,
         help="Pin FSTYPE in the VM's cfg/local.sh, which is what "
         "llmount.sh and auster read (default: keep what an earlier "
@@ -2976,7 +3323,7 @@ def build_parser() -> argparse.ArgumentParser:
     ccp = cluster_sub.add_parser(
         "create",
         parents=[common, _nesting_args],
-        help="Create a cluster from node specs (needs root)",
+        help="Create a cluster from node specs",
     )
     ccp.add_argument("name", help="Cluster name (e.g. co2)")
     # One nargs="+" rather than an optional TARGET positional followed by
@@ -3069,6 +3416,13 @@ def build_parser() -> argparse.ArgumentParser:
         "Repeat for more pairs.",
     )
     ccp.add_argument(
+        "--mgt-disk",
+        dest="mgt_disk",
+        action="store_true",
+        help="Give the MGS that shares its host with an MDS (mgs+mds) an "
+        "MGT on a disk of its own, instead of MDT0 holding it",
+    )
+    ccp.add_argument(
         "--node-kernel",
         dest="node_kernel",
         action="append",
@@ -3115,6 +3469,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Per-disk size with suffix M or G (e.g. 500M, 2G)",
     )
     ccp.add_argument(
+        "--ost-pi",
+        choices=("512", "4096", "mixed"),
+        help="Put every OSS's ldiskfs OST disks on NVMe with T10 PI. "
+        "Same intervals as create --ost-pi.",
+    )
+    ccp.add_argument(
         "--client-nvme",
         action="append",
         metavar="SIZE",
@@ -3156,6 +3516,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_numa_dist_args(ccp, "for every node")
     ccp.add_argument(
+        "--backend",
+        choices=["native", "whpx"],
+        default=None,
+        help=(
+            "How the nodes run. whpx uses Windows QEMU on the "
+            "Windows Hypervisor Platform from WSL2. The default is "
+            "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
+        ),
+    )
+    ccp.add_argument(
         "--no-ksm",
         dest="no_ksm",
         action="store_true",
@@ -3180,6 +3550,13 @@ def build_parser() -> argparse.ArgumentParser:
         "`ltvm create --guest-reclaim`",
     )
     ccp.add_argument(
+        "--kdump",
+        dest="kdump",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="In-guest kdump on every node, as `ltvm create --kdump`",
+    )
+    ccp.add_argument(
         "--page-reporting",
         dest="page_reporting",
         action=argparse.BooleanOptionalAction,
@@ -3194,6 +3571,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Pin every node's vCPUs to host cores of their own, as "
         "`ltvm create --pin`",
+    )
+    ccp.add_argument(
+        "--l3-bind",
+        dest="l3_bind",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Bind each node's QEMU to one L3 cache group, as "
+        "`ltvm create --l3-bind`",
     )
     ccp.add_argument(
         "--shmrdma",
@@ -3229,6 +3614,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opaque lifecycle owner/session ID, applied to every node",
     )
     ccp.add_argument(
+        "--image-lustre",
+        dest="image_lustre",
+        action="store_true",
+        help="Then configure the cluster to run its images' Lustre, with "
+        "no tree or build: `ltvm cluster deploy NAME --image-lustre`",
+    )
+    ccp.add_argument(
+        "--mount",
+        action="store_true",
+        help="With --image-lustre, mount Lustre too",
+    )
+    ccp.add_argument(
         "--dry-run",
         "-n",
         dest="dry_run",
@@ -3241,9 +3638,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, each node waits up "
-            "to SECONDS for running VMs to free it instead of failing at "
-            "once (default: 0)"
+            "When the host has no room for a node (memory, CPU or disk "
+            "space), the node waits up to SECONDS for it instead of failing "
+            "at once (default: 0)"
         ),
     )
     ccp.set_defaults(func=cmd_cluster_create)
@@ -3251,7 +3648,7 @@ def build_parser() -> argparse.ArgumentParser:
     cdp = cluster_sub.add_parser(
         "destroy",
         parents=[common],
-        help="Destroy one or more clusters and every node in them (needs root)",
+        help="Destroy one or more clusters and every node in them",
     )
     _cdp_names = cdp.add_argument("names", nargs="+", help="Cluster name(s)")
     _cdp_names.completer = complete_clusters  # type: ignore[attr-defined]
@@ -3273,9 +3670,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         metavar="SECONDS",
         help=(
-            "When the host's VM memory budget is full, wait up to SECONDS "
-            "for running VMs to free it instead of failing at once "
-            "(default: 0)"
+            "When the host has no room for the VM (memory or CPU), wait up "
+            "to SECONDS for it instead of failing at once (default: 0)"
         ),
     )
     cstartp.set_defaults(func=cmd_cluster_start)
@@ -3308,10 +3704,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--build",
         "--lustre-tree",
         dest="lustre_source",
-        default=".",
+        default=None,
         help="Lustre source tree to build and deploy (default: cwd)",
     )
     _cdpl_build.completer = complete_directories  # type: ignore[attr-defined]
+    cdpl.add_argument(
+        "--image-lustre",
+        dest="image_lustre",
+        action="store_true",
+        help="Build and install nothing: run the Lustre each node's image "
+        "was built with (a fetched image's packaged Lustre), and only make "
+        "the nodes one cluster (hosts, pdsh, cfg/local.sh).  ldiskfs only",
+    )
     cdpl.add_argument(
         "--mount", action="store_true", help="Mount Lustre after deploying"
     )
@@ -3340,6 +3744,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Build for and deploy to the pure client nodes only, leaving "
         "the servers as they are",
     )
+    _cdpl_node = cdpl.add_argument(
+        "--node",
+        dest="only_nodes",
+        action="append",
+        default=None,
+        metavar="VM",
+        help="Build for and deploy to this node only (repeatable), leaving "
+        "the rest as they are",
+    )
+    _cdpl_node.completer = complete_vms  # type: ignore[attr-defined]
     cdpl.add_argument(
         "--userspace-only",
         dest="userspace_only",
@@ -3380,12 +3794,48 @@ def build_parser() -> argparse.ArgumentParser:
         "and ship it (implies --zfs)",
     )
     cdpl.add_argument(
+        "--dkms",
+        action="store_true",
+        help="Ship modules that dkms built from Lustre's and ZFS's DKMS "
+        "packages (implies --zfs)",
+    )
+    cdpl.add_argument(
+        "--zfs-arc-max",
+        dest="zfs_arc_max",
+        default=None,
+        metavar="SIZE",
+        help="Cap on the ZFS ARC of each ZFS node: auto (default: a "
+        "quarter of the node's memory, at least 640M), off, a size or "
+        "a share of memory (30%%), as for deploy-lustre",
+    )
+    cdpl.add_argument(
+        "--e2fsprogs",
+        default=None,
+        metavar="BUILD",
+        help="Install this e2fsprogs over the image's own on every node "
+        "with RPM packages, as for deploy-lustre: a directory of RPMs, a "
+        "release (1.47.4-wc2), a Jenkins build (e2fsprogs-reviews/1612) or "
+        "a URL",
+    )
+    cdpl.add_argument(
         "--fstype",
-        choices=["ldiskfs", "zfs"],
+        choices=FSTYPES,
         default=None,
         help="OSD backend written into the cluster's cfg/local.sh "
-        "(default: the backend of the last deploy, else ldiskfs)",
+        "(default: the backend of the last deploy, else ldiskfs).  wbcfs "
+        "is Lustre's experimental in-memory one: a target is empty again "
+        "after each mount",
     )
+    for _role, _what in (("mdt", "MDTs"), ("ost", "OSTs"), ("mgt", "MGT")):
+        cdpl.add_argument(
+            f"--{_role}-fstype",
+            dest=f"{_role}_fstype",
+            choices=FSTYPES,
+            default=None,
+            help=f"OSD backend of the {_what} where it is not --fstype's, "
+            f"e.g. --fstype ldiskfs --ost-fstype zfs.  Kept by later deploys "
+            f"until one gives --fstype or --zfs",
+        )
     cdpl.add_argument(
         "--ip-family",
         dest="ip_family",
@@ -3434,6 +3884,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="server_only",
         action="store_true",
         help="Mount the servers only, no clients",
+    )
+    cllm.add_argument(
+        "--no-format",
+        dest="no_format",
+        action="store_true",
+        help="Mount the file system the disks already hold, without "
+        "formatting them",
     )
     cllm.add_argument(
         "--timeout",
@@ -3489,10 +3946,61 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait-recovery",
         type=int,
         metavar="SECS",
-        help="Wait up to SECS for every target to end recovery; exit 1 "
-        "if one has not",
+        help="Wait up to SECS for the cluster to be ready after a "
+        "failover: every target mounted once and out of recovery, every "
+        "client and MDT import FULL or IDLE, and no node unreachable "
+        "but a failed primary whose partner holds its targets.  Exit 1, "
+        "with what blocked it and when, if it is not",
     )
     csp.set_defaults(func=cmd_cluster_status)
+
+    csnp = cluster_sub.add_parser(
+        "snapshot",
+        parents=[common],
+        help="Save a running cluster whole (RAM, devices, disks), list "
+        "its snapshots, or delete one",
+        description="Pause every node, save each one's RAM, device state "
+        "and disks, and resume them.  `cluster restore` brings the cluster "
+        "back to that moment, as often as wanted.  See "
+        "docs/CLUSTER_SNAPSHOTS.md.",
+    )
+    _csnp_name = csnp.add_argument("name", help="Cluster name")
+    _csnp_name.completer = complete_clusters  # type: ignore[attr-defined]
+    csnp.add_argument(
+        "tag",
+        nargs="?",
+        default=None,
+        help="Snapshot tag (default: snap-<date>-<time>)",
+    )
+    csnp.add_argument(
+        "--list", action="store_true", help="List the cluster's snapshots"
+    )
+    _csnp_delete = csnp.add_argument(
+        "--delete",
+        metavar="TAG",
+        default=None,
+        help="Delete the named snapshot instead of creating one",
+    )
+    _csnp_delete.completer = complete_mem_snapshot_tags  # type: ignore[attr-defined]
+    _mem_floor_arg(csnp)
+    csnp.set_defaults(func=cmd_cluster_snapshot)
+
+    crsp = cluster_sub.add_parser(
+        "restore",
+        parents=[common],
+        help="Restore a cluster to a snapshot (or list them if no tag)",
+    )
+    _crsp_name = crsp.add_argument("name", help="Cluster name")
+    _crsp_name.completer = complete_clusters  # type: ignore[attr-defined]
+    _crsp_tag = crsp.add_argument(
+        "tag",
+        nargs="?",
+        default=None,
+        help="Snapshot tag to restore (omit to list snapshots)",
+    )
+    _crsp_tag.completer = complete_mem_snapshot_tags  # type: ignore[attr-defined]
+    _mem_wait_arg(crsp)
+    crsp.set_defaults(func=cmd_cluster_restore)
 
     cfop = cluster_sub.add_parser(
         "failover",
@@ -3622,7 +4130,7 @@ def build_parser() -> argparse.ArgumentParser:
         "suite",
         parents=[common],
         help="Run Lustre test suites on VMs or clusters "
-        "(run/status/collect/queue/timings)",
+        "(run/status/collect/queue/upgrade/needs/flake/dial/timings/waits)",
     )
     suite_sub = suite_parser.add_subparsers(
         dest="suite_action", metavar="<action>"
@@ -3687,11 +4195,54 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the slow subtests too (auster -s, SLOW=yes); CI does not",
     )
     srp.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Skip idle guest time during tests (single x86_64 Rocky 8/9/10, "
+        "Debian 13, mainline or Ubuntu 26.04 server VMs, or aarch64 Rocky "
+        "9/10 ones on arm64 Linux or a Mac; requires the "
+        "kernel build tree and build container)",
+    )
+    srp.add_argument(
+        "--timewarp-budget",
+        dest="timewarp_budget",
+        type=_budget_seconds,
+        metavar="SECONDS",
+        help="With --timewarp: guest seconds one setup, subtest or cleanup "
+        "may skip before the clock returns to ordinary time (default 1800, "
+        "0 for no limit)",
+    )
+    srp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",
         action="store_true",
         help="Patch-level timeouts: ldlm_enqueue_min=20 on every node and "
         "RECOVERY_TIMEOUT=5; the recovery suites run 20-35%% faster",
+    )
+    srp.add_argument(
+        "--real-nids",
+        dest="real_nids",
+        action="store_true",
+        help="Send each node's traffic to itself through its LND (socklnd, "
+        "o2iblnd) instead of 0@lo, so a single VM tests the network code; "
+        "works with --timewarp. Fails if the deployed Lustre still uses "
+        "0@lo (docs/REAL_NIDS.md)",
+    )
+    srp.add_argument(
+        "--random-order",
+        dest="random_order",
+        action="store_true",
+        help="Run the selected subtests (or the whole suite) in a random "
+        "order; ltvm picks a seed, records it and prints the command that "
+        "replays the same order",
+    )
+    srp.add_argument(
+        "--random-seed",
+        dest="random_seed",
+        type=_random_seed,
+        default=None,
+        metavar="SEED",
+        help="Random order from SEED (implies --random-order): the same "
+        "seed puts the same subtests in the same order",
     )
     srp.add_argument(
         "--no-reformat",
@@ -3713,6 +4264,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --wait, stop waiting after SECONDS (the suite keeps "
         "running)",
     )
+    srp.add_argument(
+        "--require",
+        nargs="?",
+        const="pass",
+        default=None,
+        choices=("pass", "ran", "none"),
+        help="With --wait and an explicit selection (--only, ONLY=), the "
+        "run exits 5 unless every requested subtest passed (pass, the "
+        "default) or ran without failing, a skip allowed (ran); a "
+        "missing subtest fails both.  none only reports them",
+    )
     _srp_results = srp.add_argument(
         "--results-dir",
         dest="results_dir",
@@ -3728,6 +4290,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --wait, also copy the Lustre debug logs "
         "(*.debug_log.*), which are left behind by default",
+    )
+    srp.add_argument(
+        "--wait-census",
+        dest="wait_census",
+        action="store_true",
+        help="Log every sleep the suite's shells run, and each node's "
+        "CPU use once a second, for `ltvm suite waits`",
     )
     srp.set_defaults(func=cmd_suite_run)
 
@@ -3765,7 +4334,128 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also copy the Lustre debug logs (*.debug_log.*), which "
         "are left behind by default",
     )
+    scp.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Collect a timewarp run with terminal verification",
+    )
     scp.set_defaults(func=cmd_suite_collect)
+
+    sup = suite_sub.add_parser(
+        "upgrade",
+        parents=[common],
+        help="Move a cluster from one Lustre build to another and back on "
+        "the same disks, testing it after each step",
+        description=(
+            "Make a cluster, then for each step of CHAIN move some nodes to "
+            "the old or the new build, mount the file system the disks "
+            "hold, check the files earlier steps wrote, write more, run the "
+            "suites, and unmount.  Each step is reported apart.  A step "
+            "that cannot move its nodes or mount ends the chain, and the "
+            "steps after it are reported as not run.  Exits 1 unless every "
+            "step passed."
+        ),
+    )
+    sup.add_argument(
+        "chain",
+        help="clean (all old, all new, all old), rolling (all old; the OSS, "
+        "the MDS and each client to new; then back in the opposite order), "
+        "or steps as NODES=old|new,... with NODES all, servers, clients, "
+        "mds, oss, client1... or some joined by + "
+        "(all=old,servers=new,clients=new)",
+    )
+    for _side in ("old", "new"):
+        _sup_tree = sup.add_argument(
+            f"--{_side}",
+            required=True,
+            metavar="DIR",
+            help=f"Lustre tree of the {_side} build",
+        )
+        _sup_tree.completer = complete_directories  # type: ignore[attr-defined]
+        _sup_target = sup.add_argument(
+            f"--{_side}-target",
+            dest=f"{_side}_target",
+            default=None,
+            help="OS target the old build runs on (default: create's)"
+            if _side == "old"
+            else "OS target the new build runs on (default: --old-target); "
+            "a node that changes target or kernel gets a new root disk",
+        )
+        _sup_target.completer = complete_targets  # type: ignore[attr-defined]
+        sup.add_argument(
+            f"--{_side}-kernel",
+            dest=f"{_side}_kernel",
+            default=None,
+            help=f"Kernel of the {_side} build's target (default: "
+            + (
+                "the target's)"
+                if _side == "old"
+                else "the target's, or --old-kernel on the same target)"
+            ),
+        )
+    sup.add_argument(
+        "--suite",
+        dest="suites",
+        action="append",
+        default=None,
+        metavar="SUITE[=SUBTESTS]",
+        help="Suite to run in every step, whole or the subtests given "
+        "('sanity=0a 1 17'); repeatable (default: sanity for rolling, "
+        "none for the others)",
+    )
+    sup.add_argument("--zfs", action="store_true", help="ZFS targets")
+    sup.add_argument(
+        "--shape",
+        default=None,
+        metavar="SPEC",
+        help="The cluster, as for suite queue --shape (default "
+        "cluster:mdts=1,osts=7: an MDS, an OSS and two clients)",
+    )
+    sup.add_argument(
+        "--name", default="ltvmu", help="Cluster name (default ltvmu)"
+    )
+    _sup_dir = sup.add_argument(
+        "--dir",
+        default=None,
+        metavar="DIR",
+        help="Where the report and logs go (default "
+        "./ltvm-suite/upgrade-<time>)",
+    )
+    _sup_dir.completer = complete_directories  # type: ignore[attr-defined]
+    sup.add_argument(
+        "--keep",
+        action="store_true",
+        help="Leave the cluster at the end instead of destroying it",
+    )
+    sup.set_defaults(func=cmd_suite_upgrade)
+
+    snp = suite_sub.add_parser(
+        "needs",
+        parents=[common],
+        help="Inspect subtest requirements and placement",
+    )
+    snp.add_argument(
+        "suite",
+        nargs="?",
+        metavar="SUITE",
+        help="Suite to inspect (default: all)",
+    )
+    snp.add_argument(
+        "subtests",
+        nargs="*",
+        metavar="SUBTEST",
+        help="Names or ranges to inspect",
+    )
+    snp.add_argument(
+        "--lustre-tree", required=True, metavar="DIR", help="Lustre source tree"
+    )
+    snp.add_argument("--zfs", action="store_true", help="Use ZFS by default")
+    snp.add_argument("--target", help="OS target to inspect")
+    snp.add_argument("--kernel", help="Kernel to inspect")
+    snp.add_argument(
+        "--parallel", action="store_true", help="Check PARALLEL=yes"
+    )
+    snp.set_defaults(func=cmd_suite_needs)
 
     sqp = suite_sub.add_parser(
         "queue",
@@ -3775,7 +4465,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Cut each suite into contiguous jobs of about --chunk-minutes "
             "(local timings, else CI's scaled, else a flat guess), and run "
-            "them on up to --max-vms VMs and --max-clusters clusters made "
+            "them on VMs and clusters admitted to a host resource target, made "
             "for the purpose: each worker makes a machine of the shape the "
             "longest pending job wants, runs the jobs of that shape, and "
             "destroys it when none is left.  A machine that crashes or "
@@ -3799,8 +4489,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--review",
         action="store_true",
         help="Also queue every suite Autotest's review testing runs on a "
-        "patch for the backend: the full groups less the optional "
-        "performance and scale suites (bundled suite-data/full-suites.json)",
+        "patch for the backend (the review lists in the bundled "
+        "suite-data/full-suites.json)",
     )
     sqp.add_argument(
         "--lustre-tree",
@@ -3810,6 +4500,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="Built Lustre tree to deploy, as for deploy-lustre",
     )
+    sqp.add_argument(
+        "--image-lustre",
+        dest="image_lustre",
+        action="store_true",
+        help="Instead of --lustre-tree: run the Lustre the target's image "
+        "was built with, deploying nothing (a cluster gets `cluster deploy "
+        "--image-lustre`); the plan reads the image's own test scripts",
+    )
     _sqp_target = sqp.add_argument(
         "--target",
         dest="os_target",
@@ -3818,6 +4516,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sqp_target.completer = complete_targets  # type: ignore[attr-defined]
     sqp.add_argument("--kernel", default=None, help="Kernel for the VMs")
+    sqp.add_argument(
+        "--server-tree",
+        dest="server_tree",
+        action="append",
+        default=None,
+        metavar="[ROLE=]DIR",
+        help="Interop run: the servers run this tree's Lustre and the "
+        "clients --lustre-tree's, whose test scripts run the suites; every "
+        "job runs on a cluster (default shape interop: one server, one "
+        "client), and --max-clusters defaults to --max-vms.  mds=DIR, "
+        "oss=DIR and mgs=DIR name the tree of one role's nodes "
+        "(repeatable; default shape cluster); a role left out runs the "
+        "plain DIR, or --lustre-tree without one",
+    )
+    _sqp_server_target = sqp.add_argument(
+        "--server-target",
+        dest="server_target",
+        action="append",
+        default=None,
+        metavar="[ROLE=]TARGET",
+        help="OS target for an interop run's servers (default: --target), "
+        "or for one role's, as in --server-tree",
+    )
+    _sqp_server_target.completer = complete_targets  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--server-kernel",
+        dest="server_kernel",
+        action="append",
+        default=None,
+        metavar="[ROLE=]KERNEL",
+        help="Kernel for an interop run's servers, one of --server-target's, "
+        "or for one role's, as in --server-tree",
+    )
     sqp.add_argument(
         "--vcpus",
         type=int,
@@ -3829,9 +4560,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--mem",
         type=int,
         default=None,
-        help="MiB per single VM (default 2048, 2560 with --zfs; some "
+        help="MiB per single VM (default 1792, 2048 with --zfs; some "
         "subtests have a higher floor; a cluster node takes its shape's "
-        "mem=, default 2048)",
+        "mem=, default 1536; 512 more each on a host with [crash] "
+        "kdump = on)",
     )
     sqp.add_argument(
         "--mdt-disks",
@@ -3849,15 +4581,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="OSTs per single VM (default 4; subtests that need more get "
         "their own jobs)",
     )
-    sqp.add_argument("--disk-size", dest="disk_size", default=None)
-    sqp.add_argument("--root-size", dest="root_size", default=None)
+    sqp.add_argument(
+        "--disk-size",
+        dest="disk_size",
+        default=None,
+        help="Size of each MDT and OST disk, suffix M or G (a shape's disk= "
+        "overrides it)",
+    )
+    sqp.add_argument(
+        "--root-size",
+        dest="root_size",
+        default=None,
+        help="Root (OS) disk size per VM, suffix M or G",
+    )
     sqp.add_argument(
         "--disk-cache",
         dest="disk_cache",
         default=None,
         choices=["none", "writeback", "writethrough", "directsync", "unsafe"],
+        help="QEMU cache= mode for the VMs' disks, as `ltvm create "
+        "--disk-cache`",
     )
-    sqp.add_argument("--no-ksm", dest="no_ksm", action="store_true")
+    sqp.add_argument(
+        "--no-ksm",
+        dest="no_ksm",
+        action="store_true",
+        help="Keep the VMs' memory out of the host's page merging (KSM), as "
+        "`ltvm create --no-ksm`",
+    )
     sqp.add_argument(
         "--create-opt",
         dest="create_opt",
@@ -3884,7 +4635,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="VMs at once (default 4; never more than there are jobs)",
+        help="Optional cap on single VMs; "
+        "with --set, the new limit for a queue that is running",
     )
     sqp.add_argument(
         "--max-clusters",
@@ -3892,8 +4644,25 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="Clusters at once (default 1; never more than there are "
-        "cluster jobs)",
+        help="Optional cap on clusters; with --set, the new limit",
+    )
+    sqp.add_argument(
+        "--resource-target",
+        type=float,
+        metavar="PERCENT",
+        help="Percent of the host admission room in memory and CPU to aim "
+        "to fill (default 85); with --set, the new target",
+    )
+    sqp.add_argument(
+        "--disk-floor",
+        dest="disk_floor",
+        default=None,
+        metavar="SIZE",
+        help="Free space to keep on the filesystems holding the VMs' disks "
+        "(the VM directory's overlays/ and any --disk-dir): a machine is "
+        "made only while each keeps SIZE after it and the running machines "
+        "have grown to what they are expected to hold (default [storage] "
+        "vm_free_floor in /etc/ltvm.conf, else 15G)",
     )
     sqp.add_argument(
         "--shape",
@@ -3907,7 +4676,7 @@ def build_parser() -> argparse.ArgumentParser:
         "fo=cluster:failover=mds+oss, slow=single:slow=1 (SLOW=yes) or "
         "v6=cluster:ipv6=1 (NIDs on IPv6); "
         "cluster defaults to 1 MGS+MDS host (2 MDTs), 1 OSS host "
-        "(4 OSTs), 2 clients, 4 vCPU and 2048 MB per node; ipv6 and "
+        "(4 OSTs), 2 clients, 4 vCPU and 1536 MB per node; ipv6 and "
         "dne-selinux-ssk are defined already, as Autotest's "
         "review-dne-ipv6 and review-dne-selinux-ssk.  With "
         "--subtests-key split the subtests file's _shapes come first",
@@ -3949,9 +4718,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="M",
-        help="Aim to finish in M minutes: jobs as long as that allows on "
-        "--max-vms VMs and --max-clusters clusters, so fewer jobs pay the "
-        "setup (instead of --chunk-minutes)",
+        help="Try cuts up to the default chunk length (40 minutes). Choose "
+        "the first projected to finish within M minutes, or the fastest cut "
+        "if none meets M. Use separately from --chunk-minutes.",
     )
     sqp.add_argument(
         "--prefix",
@@ -4013,11 +4782,80 @@ def build_parser() -> argparse.ArgumentParser:
         "--slow", action="store_true", help="Run slow subtests (auster -s)"
     )
     sqp.add_argument(
+        "--timewarp",
+        action="store_true",
+        help="Skip idle guest time on single x86_64 Rocky 8/9/10, Debian 13, "
+        "mainline or Ubuntu 26.04 server VMs, or aarch64 Rocky 9/10 ones on "
+        "arm64 Linux or a Mac (requires the kernel build tree "
+        "and build container). "
+        "Other jobs run in ordinary time",
+    )
+    sqp.add_argument(
+        "--timewarp-budget",
+        dest="timewarp_budget",
+        type=_budget_seconds,
+        metavar="SECONDS",
+        help="With --timewarp: guest seconds one setup, subtest or cleanup "
+        "may skip before the clock returns to ordinary time (default 1800, "
+        "0 for no limit)",
+    )
+    sqp.add_argument(
+        "--timewarp-vcpus",
+        dest="timewarp_vcpus",
+        type=int,
+        metavar="N",
+        help="With --timewarp: vCPUs for the VMs of jobs that run under "
+        "time warp (default --vcpus). 2 uses about a third less host CPU "
+        "than 4 at nearly the same speed, but fewer vCPUs can hide races",
+    )
+    sqp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",
         action="store_true",
         help="Patch-level timeouts for every job (see `suite run "
         "--short-timeouts`); --resume keeps it",
+    )
+    sqp.add_argument(
+        "--real-nids",
+        dest="real_nids",
+        action="store_true",
+        help="Run every job with each node's own NIDs instead of 0@lo (see "
+        "`suite run --real-nids`); --resume keeps it",
+    )
+    sqp.add_argument(
+        "--random-order",
+        dest="random_order",
+        action="store_true",
+        help="Run each job's subtests in a random order (within the job: "
+        "chunking, --dial and --must-run choose the subtests first); ltvm "
+        "picks one seed for the queue, records it and prints the command "
+        "that replays it; --resume keeps it",
+    )
+    sqp.add_argument(
+        "--random-seed",
+        dest="random_seed",
+        type=_random_seed,
+        default=None,
+        metavar="SEED",
+        help="Random order from SEED (implies --random-order)",
+    )
+    sqp.add_argument(
+        "--no-fork",
+        action="store_true",
+        help="Use ordinary VMs for all jobs (the default uses mounted "
+        "templates where supported)",
+    )
+    sqp.add_argument(
+        "--fork",
+        action="store_true",
+        help="Accepted for compatibility. New queues already try to fork.",
+    )
+    sqp.add_argument(
+        "--snapshots",
+        action="store_true",
+        help="Save each machine's first mount as a memory snapshot and "
+        "restore it before every later job, instead of cleaning up and "
+        "formatting (see docs/CLUSTER_SNAPSHOTS.md); --resume keeps it",
     )
     sqp.add_argument(
         "--no-keep-mounted",
@@ -4031,6 +4869,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="debug_logs",
         action="store_true",
         help="Also collect the Lustre debug logs",
+    )
+    sqp.add_argument(
+        "--wait-census",
+        dest="wait_census",
+        action="store_true",
+        help="Log every sleep the suite's shells run, and each node's "
+        "CPU use once a second, for `ltvm suite waits`",
     )
     sqp.add_argument(
         "--job-timeout",
@@ -4092,6 +4937,36 @@ def build_parser() -> argparse.ArgumentParser:
         "value, decision) to FILE as TSV and beside it as JSON; a queue "
         "always writes it to dial-table.tsv in its directory",
     )
+    sqp.add_argument(
+        "--changed-since",
+        dest="changed_since",
+        default=None,
+        metavar="REV",
+        help="Make mandatory the subtests the Lustre tree changed since its "
+        "merge base with REV (a changed .ltsh file, or test_ function or "
+        "run_test line of a suite script; the working tree included) and "
+        "those named by ONLY in the Test-Parameters of its commits; --dial "
+        "ranks only the rest.  The plan says which and why, and lists "
+        "changed helpers without making their callers mandatory",
+    )
+    sqp.add_argument(
+        "--require",
+        default=None,
+        choices=("pass", "ran", "none"),
+        help="What the mandatory subtests (--changed-since, --must-run) "
+        "must do: pass (the default), or run without failing, a skip "
+        "allowed (ran); none only reports them.  One that does not fails "
+        "the queue (exit 5 when nothing else failed)",
+    )
+    sqp.add_argument(
+        "--must-run",
+        dest="must_run",
+        action="append",
+        default=[],
+        metavar="SUITE=LIST",
+        help="Subtests that run whatever --dial does; a group number (56) "
+        "names its subtests (repeatable)",
+    )
     _sqp_qdir = sqp.add_argument(
         "--queue-dir",
         dest="queue_dir",
@@ -4134,7 +5009,280 @@ def build_parser() -> argparse.ArgumentParser:
         "this host; --json for the scheduler's form",
     )
     _sqp_status.completer = complete_directories  # type: ignore[attr-defined]
+    _sqp_set = sqp.add_argument(
+        "--set",
+        dest="set_dir",
+        default=None,
+        metavar="DIR",
+        help="Change --max-vms, --max-clusters, --resource-target or --disk-floor of the queue "
+        "in DIR while it runs.  A raised limit makes machines at once; a "
+        "lowered one makes no new machine, lets running jobs finish and "
+        "then destroys the machines over it.  With no runner, the values "
+        "are saved for --resume",
+    )
+    _sqp_set.completer = complete_directories  # type: ignore[attr-defined]
+    _sqp_stop = sqp.add_argument(
+        "--stop",
+        default=None,
+        metavar="DIR",
+        help="Stop the runner of the queue in DIR, as Ctrl-C would: runs "
+        "in the guests and ltvm children making or removing machines go "
+        "on, and --resume DIR follows them.  Signals only the process "
+        "recorded in DIR's lock, so no pkill is needed",
+    )
+    _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
     sqp.set_defaults(func=cmd_suite_queue)
+
+    sfp = suite_sub.add_parser(
+        "flake",
+        parents=[common],
+        help="Run a subtest over and over on many VMs until it fails, "
+        "and keep the failing machine frozen for debugging",
+        description=(
+            "Run SUITE's SUBTESTS on --workers machines made for the "
+            "purpose (or --on machines already deployed), in batches of "
+            "--batch iterations (auster ONLY_REPEAT, no remount between "
+            "them), until the stop rule is met.  A machine that fails or "
+            "crashes stops at once: its run, lctl dk, dmesg and any crash "
+            "are saved, it is paused (QMP stop) and, with --dump, each "
+            "node's memory is written to a vmcore.  A machine that dies or "
+            "loses ssh is infrastructure trouble, counted apart and "
+            "remade.  --status, --collect, --stop, --thaw and --release "
+            "act on a farm's directory."
+        ),
+    )
+    sfp.add_argument("suite", nargs="?", help="Suite (sanity)")
+    sfp.add_argument(
+        "subtests",
+        nargs="*",
+        metavar="SUBTEST",
+        help="Subtests to repeat (56x, or 56x,56y); a list runs each "
+        "--batch times in turn",
+    )
+    _sfp_tree = sfp.add_argument(
+        "--lustre-tree",
+        "--build",
+        dest="lustre_tree",
+        default=None,
+        metavar="DIR",
+        help="Built Lustre tree to deploy on the machines the farm makes",
+    )
+    _sfp_tree.completer = complete_directories  # type: ignore[attr-defined]
+    sfp.add_argument(
+        "--on",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="Run on this deployed VM or cluster instead of making "
+        "machines (repeatable; one worker each).  Never destroyed: "
+        "--release thaws it",
+    )
+    sfp.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        metavar="N",
+        help="Machines at once (default 2); each made with create --wait, "
+        "so the host memory budget applies",
+    )
+    sfp.add_argument(
+        "--shape",
+        default=None,
+        metavar="SHAPE",
+        help="single (default), cluster, a preset (ipv6, interop...) or a "
+        "SPEC as for suite queue --shape: cluster:clients=1,servers=combined",
+    )
+    sfp.add_argument(
+        "--failures",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Stop after N reproductions over all workers (default 1); "
+        "until then the others run on, and a new machine takes the place "
+        "of each one frozen.  0: no failure limit",
+    )
+    sfp.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Stop after N iterations in total",
+    )
+    sfp.add_argument(
+        "--time",
+        type=float,
+        default=None,
+        metavar="MIN",
+        help="Stop after MIN minutes",
+    )
+    sfp.add_argument(
+        "--batch",
+        type=int,
+        default=20,
+        metavar="N",
+        help="Iterations per batch, as ONLY_REPEAT (default 20)",
+    )
+    sfp.add_argument(
+        "--batch-minutes",
+        dest="batch_minutes",
+        type=int,
+        default=10,
+        metavar="M",
+        help="Bound a batch to M minutes per subtest (ONLY_MINUTES, "
+        "default 10)",
+    )
+    sfp.add_argument(
+        "--hang-minutes",
+        dest="hang_minutes",
+        type=float,
+        default=30,
+        metavar="M",
+        help="A batch in which no iteration ends for M minutes is a hang: "
+        "a reproduction, frozen like a failure (default 30; 0: off)",
+    )
+    sfp.add_argument(
+        "--dump",
+        nargs="?",
+        const="elf",
+        default=None,
+        choices=["elf", "kdump-zlib"],
+        help="Also write each frozen node's memory to a vmcore with QMP "
+        "dump-guest-memory (default format elf, which drgn and lustre-crash "
+        "open directly; kdump-zlib is smaller and needs drgn --architecture)",
+    )
+    sfp.add_argument(
+        "--no-pause",
+        dest="no_pause",
+        action="store_true",
+        help="Leave a failing machine running instead of pausing it",
+    )
+    sfp.add_argument(
+        "--prep",
+        default=None,
+        metavar="SCRIPT",
+        help="A bash script run as root on every node before the first "
+        "batch (install a test, set a fail_loc hook)",
+    )
+    sfp.add_argument(
+        "--env",
+        action="append",
+        default=None,
+        metavar="VAR=VAL",
+        help="Environment for auster (repeatable)",
+    )
+    sfp.add_argument("--slow", action="store_true", help="SLOW=yes")
+    sfp.add_argument(
+        "--short-timeouts",
+        dest="short_timeouts",
+        action="store_true",
+        help="As for suite run",
+    )
+    sfp.add_argument(
+        "--real-nids",
+        dest="real_nids",
+        action="store_true",
+        help="As for suite run",
+    )
+    sfp.add_argument(
+        "--max-remakes",
+        dest="max_remakes",
+        type=int,
+        default=2,
+        metavar="N",
+        help="Remake a worker's machine after infrastructure trouble up "
+        "to N times (default 2)",
+    )
+    sfp.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="Confidence of the rate's interval (default 0.95)",
+    )
+    _sfp_dir = sfp.add_argument(
+        "--dir",
+        default=None,
+        metavar="DIR",
+        help="Farm directory (default ./ltvm-suite/flake-SUITE-<time>)",
+    )
+    _sfp_dir.completer = complete_directories  # type: ignore[attr-defined]
+    sfp.add_argument(
+        "--prefix",
+        default=None,
+        help="Machine names: PREFIX1... or PREFIX-cl1... (default ltvmf)",
+    )
+    _sfp_target = sfp.add_argument(
+        "--target", dest="os_target", default=None, help="OS target"
+    )
+    _sfp_target.completer = complete_targets  # type: ignore[attr-defined]
+    sfp.add_argument("--kernel", default=None, help="Kernel for the VMs")
+    sfp.add_argument(
+        "--vcpus", type=int, default=None, help="As for suite queue"
+    )
+    sfp.add_argument("--mem", type=int, default=None, help="MiB per VM")
+    sfp.add_argument(
+        "--mdt-disks",
+        dest="mdt_disks",
+        type=int,
+        default=None,
+        help="MDTs per single VM (default 2)",
+    )
+    sfp.add_argument(
+        "--ost-disks",
+        dest="ost_disks",
+        type=int,
+        default=None,
+        help="OSTs per single VM (default 4)",
+    )
+    sfp.add_argument(
+        "--disk-size",
+        dest="disk_size",
+        default=None,
+        help="As for suite queue",
+    )
+    sfp.add_argument(
+        "--no-ksm",
+        dest="no_ksm",
+        action="store_true",
+        help="As for suite queue",
+    )
+    sfp.add_argument(
+        "--zfs", action="store_true", help="Targets on ZFS (deploy --zfs)"
+    )
+    sfp.add_argument(
+        "--create-wait",
+        dest="create_wait",
+        type=int,
+        default=1800,
+        metavar="S",
+        help="How long create waits for host memory (default 1800)",
+    )
+    for flag, dest in (
+        ("--create-opt", "create_opt"),
+        ("--deploy-opt", "deploy_opt"),
+        ("--cluster-create-opt", "cluster_create_opt"),
+        ("--cluster-deploy-opt", "cluster_deploy_opt"),
+    ):
+        sfp.add_argument(
+            flag,
+            dest=dest,
+            action="append",
+            default=None,
+            metavar="OPT",
+            help="As for suite queue",
+        )
+    for flag, what in (
+        ("--status", "Print where the farm in DIR stands"),
+        ("--collect", "Write and print the farm's summary.json again"),
+        (
+            "--stop",
+            "Stop the farm in DIR: runs stop, machines go, frozen ones stay",
+        ),
+        ("--thaw", "QMP cont the farm's frozen machines, to ssh in"),
+        ("--release", "Destroy the farm's frozen machines (thaw --on ones)"),
+    ):
+        a = sfp.add_argument(flag, default=None, metavar="DIR", help=what)
+        a.completer = complete_directories  # type: ignore[attr-defined]
+    sfp.set_defaults(func=cmd_suite_flake)
 
     sdp = suite_sub.add_parser(
         "dial",
@@ -4179,11 +5327,450 @@ def build_parser() -> argparse.ArgumentParser:
     _stp_import.completer = complete_directories  # type: ignore[attr-defined]
     stp.set_defaults(func=cmd_suite_timings)
 
+    swp = suite_sub.add_parser(
+        "waits",
+        parents=[common],
+        help="Where runs taken with --wait-census spent their time: "
+        "sleeps by call site, idle and busy time by subtest",
+    )
+    _swp_dirs = swp.add_argument(
+        "dirs",
+        nargs="+",
+        metavar="DIR",
+        help="Collected runs, or directories holding them (a queue's)",
+    )
+    _swp_dirs.completer = complete_directories  # type: ignore[attr-defined]
+    _swp_src = swp.add_argument(
+        "--source",
+        default=None,
+        metavar="DIR",
+        help="The Lustre tests directory the runs used, to show and "
+        "classify each call site's line",
+    )
+    _swp_src.completer = complete_directories  # type: ignore[attr-defined]
+    swp.add_argument(
+        "--idle-cpu",
+        dest="idle_cpu",
+        type=float,
+        default=0.1,
+        metavar="CPUS",
+        help="A second is idle when every node used less than this many "
+        "CPUs in it (default 0.1)",
+    )
+    swp.add_argument(
+        "--top",
+        type=int,
+        default=25,
+        metavar="N",
+        help="Rows in each table (default 25)",
+    )
+    swp.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        metavar="FILE",
+        help="Also write the full report as JSON to FILE",
+    )
+    swp.set_defaults(func=cmd_suite_waits)
+
     def _suite_no_action(args: argparse.Namespace) -> int:
         suite_parser.print_help()
         return EXIT_ERROR
 
     suite_parser.set_defaults(func=_suite_no_action)
+
+    # -- bisect: N-way bisect of Lustre commits over VMs and hosts --
+    def _bisect_run_args(bp: argparse.ArgumentParser) -> None:
+        """The options `bisect commits` and `bisect subtests` share."""
+        bp.add_argument(
+            "--env",
+            action="append",
+            default=None,
+            metavar="VAR=VAL",
+            help="Environment for auster (repeatable)",
+        )
+        bp.add_argument(
+            "--iterations",
+            type=int,
+            default=1,
+            metavar="N",
+            help="Repeat the subtests N times within each run (ONLY_REPEAT); "
+            "a run passes only if every iteration does, and still counts as "
+            "one run (its iterations share a boot)",
+        )
+        bp.add_argument(
+            "--repeats",
+            type=int,
+            default=None,
+            metavar="N",
+            help="Runs per commit or case (default 1, or what --fail-rate "
+            "needs); they may share a VM unless each gets a fresh one",
+        )
+        bp.add_argument(
+            "--fail-rate",
+            dest="fail_rate",
+            type=float,
+            default=None,
+            metavar="P",
+            help="How often one run fails on a bad commit, or on a case "
+            "holding what the subtest needs (0.5 for half the runs): a "
+            "commit or case passes only after enough passing runs that a "
+            "failing one would have failed with --confidence; each run gets "
+            "a fresh VM",
+        )
+        bp.add_argument(
+            "--confidence",
+            type=float,
+            default=0.95,
+            metavar="C",
+            help="For --fail-rate: the chance the answer is right (for "
+            "commits, given a single regression in the range; default 0.95)",
+        )
+        bp.add_argument(
+            "--infra-retries",
+            dest="infra_retries",
+            type=int,
+            default=1,
+            metavar="N",
+            help="Runs lost to infrastructure a commit may have before it "
+            "counts as could-not-tell (default 1)",
+        )
+        bp.add_argument(
+            "--setup-fail-is-bad",
+            dest="setup_fail_is_bad",
+            action="store_true",
+            help="bisect commits only: count a run whose auster setup failed "
+            "(nothing mounted) as a failure of the commit rather than "
+            "infrastructure",
+        )
+        _bp_target = bp.add_argument(
+            "--target",
+            dest="os_target",
+            default=None,
+            help="OS target to build for and boot (default rocky9)",
+        )
+        _bp_target.completer = complete_targets  # type: ignore[attr-defined]
+        bp.add_argument("--kernel", default=None, help="Kernel of the target")
+        bp.add_argument("--zfs", action="store_true", help="Targets on ZFS")
+        bp.add_argument(
+            "--configure",
+            default=None,
+            help="Extra configure arguments for the builds",
+        )
+        bp.add_argument(
+            "--shape",
+            default=None,
+            metavar="SPEC",
+            help="Machine the test runs on, as suite queue's --shape SPEC "
+            "(cluster:servers=combined,clients=1); default a single VM",
+        )
+        bp.add_argument("--vcpus", type=int, default=None, help="vCPUs a VM")
+        bp.add_argument("--mem", type=int, default=None, help="MiB a VM")
+        bp.add_argument(
+            "--mdt-disks",
+            dest="mdt_disks",
+            type=int,
+            default=None,
+            help="MDTs per single VM (default 2)",
+        )
+        bp.add_argument(
+            "--ost-disks",
+            dest="ost_disks",
+            type=int,
+            default=None,
+            help="OSTs per single VM (default 4)",
+        )
+        bp.add_argument(
+            "--disk-size",
+            dest="disk_size",
+            default=None,
+            help="Size of each MDT and OST disk, suffix M or G",
+        )
+        bp.add_argument(
+            "--slow",
+            action="store_true",
+            help="Run the slow subtests too (SLOW=yes)",
+        )
+        bp.add_argument(
+            "--short-timeouts",
+            dest="short_timeouts",
+            action="store_true",
+            help="suite queue's --short-timeouts",
+        )
+        bp.add_argument(
+            "--real-nids",
+            dest="real_nids",
+            action="store_true",
+            help="suite queue's --real-nids",
+        )
+        bp.add_argument(
+            "--debug-logs",
+            dest="debug_logs",
+            action="store_true",
+            help="Also collect the Lustre debug logs",
+        )
+        bp.add_argument(
+            "--job-timeout",
+            dest="job_timeout",
+            type=float,
+            default=None,
+            metavar="MINUTES",
+            help="Limit on one run; a decisive subtest still running then is a "
+            "failure (default 70)",
+        )
+        bp.add_argument(
+            "--disk-floor",
+            dest="disk_floor",
+            default=None,
+            metavar="SIZE",
+            help="suite queue's --disk-floor",
+        )
+        bp.add_argument(
+            "--host",
+            action="append",
+            default=None,
+            metavar="NAME[:KEY=VAL,...]",
+            help="A host to run on (repeatable; default local).  local is "
+            "this one; another needs ssh=USER@HOST, dir=DIR and ltvm=PATH "
+            "(an ltvm with bisect), and takes port=, vms=, clusters=, "
+            "builds= (at once, default 2), prefix=, repo= and seed=URL",
+        )
+        bp.add_argument(
+            "--max-vms",
+            dest="max_vms",
+            type=int,
+            default=2,
+            metavar="N",
+            help="VMs at once on a host that gives no vms= (default 2)",
+        )
+        bp.add_argument(
+            "--prefix",
+            default=None,
+            help="VM name prefix on a host that gives no prefix= (ltvmb)",
+        )
+        _bp_dir = bp.add_argument(
+            "--dir",
+            default=None,
+            metavar="DIR",
+            help="The bisect's directory (default ./ltvm-suite/bisect-<time>)",
+        )
+        _bp_dir.completer = complete_directories  # type: ignore[attr-defined]
+        bp.add_argument(
+            "--worktree-dir",
+            dest="worktree_dir",
+            default=None,
+            metavar="DIR",
+            help="Where this host's worktrees go (default: beside the checkout)",
+        )
+        bp.add_argument(
+            "--keep-worktrees",
+            dest="keep_worktrees",
+            action="store_true",
+            help="Leave the worktrees when done",
+        )
+        bp.add_argument(
+            "--no-snapshots",
+            dest="no_snapshots",
+            action="store_true",
+            help="Create, deploy and mount a VM for every fresh run, rather "
+            "than restore a memory snapshot of the commit's first mount "
+            "(the default where the shape and host allow it)",
+        )
+        bp.add_argument(
+            "--dry-run",
+            dest="dry_run",
+            action="store_true",
+            help="Show the plan, the policy and the first round, and stop",
+        )
+
+    bisect_parser = sub.add_parser(
+        "bisect",
+        parents=[common],
+        help="Find the commit that broke a test, several commits a round "
+        "on VMs here and on other hosts",
+    )
+    bisect_sub = bisect_parser.add_subparsers(
+        dest="bisect_action", metavar="<action>"
+    )
+    bcp = bisect_sub.add_parser(
+        "commits",
+        parents=[common],
+        help="Bisect a range of commits: N a round, each built in its own "
+        "worktree and tested on its own VMs",
+        description=(
+            "Each round picks --ways commits that cut the range into equal "
+            "parts, builds each in a worktree of its own (reused, so later "
+            "builds are incremental) and runs the test on VMs made by one "
+            "`ltvm suite queue` per host.  A run is pass, fail, skip, "
+            "missing (no result for the subtest) or infra (says nothing); "
+            "a commit is bad on a failure and good after enough passes "
+            "(--repeats, or --fail-rate and --confidence).  The first "
+            "round also tests the good and bad commits.  Exit 0 when one "
+            "first bad commit is found, 4 when commits that could not be "
+            "tested leave a range, 3 when the endpoints do not bound a "
+            "regression."
+        ),
+    )
+    bcp.add_argument(
+        "--lustre-tree",
+        dest="lustre_tree",
+        required=True,
+        metavar="DIR",
+        help="Lustre git checkout holding the commits; only worktrees are "
+        "added to it",
+    )
+    bcp.add_argument(
+        "--good",
+        required=True,
+        metavar="REV",
+        help="A commit the test passes on, on the first-parent line of --bad",
+    )
+    bcp.add_argument(
+        "--bad",
+        required=True,
+        metavar="REV",
+        help="A later commit the test fails on",
+    )
+    bcp.add_argument("--suite", default=None, help="Test suite (sanity)")
+    bcp.add_argument(
+        "--only",
+        action="append",
+        default=None,
+        metavar="TESTS",
+        help="Subtests to run, space-separated (repeatable)",
+    )
+    bcp.add_argument(
+        "--judge",
+        action="append",
+        default=None,
+        metavar="TESTS",
+        help="Of --only, the subtests whose result decides (default: all); "
+        "the rest only set the stage (--only '64d 64e' --judge 64e)",
+    )
+    bcp.add_argument(
+        "--script",
+        default=None,
+        metavar="FILE",
+        help="Instead of a suite: a bash script run in the guest on the "
+        "mounted Lustre (as test-framework's subtest 1, so $MOUNT and "
+        "friends are set); exit 0 passes, 125 cannot test the commit, "
+        "anything else fails",
+    )
+    bcp.add_argument(
+        "--ways",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Commits tested per round (default 4)",
+    )
+    bcp.add_argument(
+        "--no-check-ends",
+        dest="no_check_ends",
+        action="store_true",
+        help="Take --good as good and --bad as bad without running them",
+    )
+    bcp.add_argument(
+        "--fresh-vm",
+        dest="fresh_vm",
+        action="store_true",
+        help="Run every run on a VM that has run nothing before",
+    )
+    _bisect_run_args(bcp)
+    bcp.set_defaults(func=cmd_bisect_commits)
+
+    bsp = bisect_sub.add_parser(
+        "subtests",
+        parents=[common],
+        help="Find the earlier subtests a failing subtest needs (it fails "
+        "after them and passes alone), several cases a round",
+        description=(
+            "Delta debugging over the subtests that run before --subtest: "
+            "each case runs some of them and then --subtest, in the "
+            "suite's order, on a VM of its own; it fails or passes on "
+            "--subtest alone.  The first round checks that --subtest "
+            "fails after all of them and passes alone.  Then each round "
+            "cuts the set into parts and keeps one that still fails, until "
+            "no single subtest can be dropped.  Runs are judged as for "
+            "`bisect commits`.  Exit 0 when a set is found, 3 when there "
+            "is nothing to find (it fails alone, or never after them)."
+        ),
+    )
+    bsp.add_argument(
+        "--lustre-tree",
+        dest="lustre_tree",
+        required=True,
+        metavar="DIR",
+        help="Lustre git checkout; --commit of it is built in a worktree",
+    )
+    bsp.add_argument(
+        "--commit",
+        default="HEAD",
+        metavar="REV",
+        help="The commit to test (default HEAD; uncommitted changes are "
+        "not used)",
+    )
+    bsp.add_argument("--suite", required=True, help="Test suite (sanity)")
+    bsp.add_argument(
+        "--subtest",
+        required=True,
+        metavar="NAME",
+        help="The subtest that fails after others (857)",
+    )
+    bsp.add_argument(
+        "--candidates",
+        action="append",
+        default=None,
+        metavar="TESTS",
+        help="The earlier subtests to search, names or ranges A..B of the "
+        "suite's order (repeatable; default every subtest before "
+        "--subtest).  Those after --subtest cannot matter and are dropped",
+    )
+    bsp.add_argument(
+        "--reuse-vm",
+        dest="reuse_vm",
+        action="store_true",
+        help="Let a VM run more than one case (default: a fresh VM each, "
+        "so nothing is left from the case before); not with --fail-rate",
+    )
+    _bisect_run_args(bsp)
+    bsp.set_defaults(func=cmd_bisect_subtests)
+
+    for action, helptext, fn in (
+        ("resume", "Continue a stopped bisect", cmd_bisect_resume),
+        ("status", "Where a bisect stands, and its report", cmd_bisect_status),
+        (
+            "stop",
+            "Stop a bisect's runner (its round's queues go on)",
+            cmd_bisect_stop,
+        ),
+    ):
+        bxp = bisect_sub.add_parser(action, parents=[common], help=helptext)
+        _p_dir = bxp.add_argument(
+            "dir", metavar="DIR", help="The bisect's directory"
+        )
+        _p_dir.completer = complete_directories  # type: ignore[attr-defined]
+        if action == "resume":
+            bxp.add_argument(
+                "--ways",
+                type=int,
+                default=None,
+                metavar="N",
+                help="Commits per round from now on",
+            )
+        if action == "stop":
+            bxp.add_argument(
+                "--queues",
+                action="store_true",
+                help="Stop the round's queues too (their VMs are left for "
+                "resume)",
+            )
+        bxp.set_defaults(func=fn)
+
+    def _bisect_no_action(args: argparse.Namespace) -> int:
+        bisect_parser.print_help()
+        return EXIT_ERROR
+
+    bisect_parser.set_defaults(func=_bisect_no_action)
 
     # -- completion (shell registration) --
     sp = sub.add_parser(
@@ -4221,6 +5808,7 @@ def build_parser() -> argparse.ArgumentParser:
     _alias_subcommands(sub, vm_sub, _VM_ALIASES)
 
     _attach_completers(p)
+    _set_arch_help(p)
     return p
 
 
@@ -4329,6 +5917,36 @@ def _join_dash_valued_options(
     return out
 
 
+# The commands that read --arch, by subcommand action (None: every
+# action).  The rest refuse it: a VM keeps the arch it was created with.
+_ARCH_COMMANDS: dict[str, frozenset[str] | None] = {
+    "build": None,
+    "target": None,
+    "clean": None,
+    "create": None,
+    "doctor": None,
+    "vm": frozenset({"create", "doctor"}),
+    "cluster": frozenset({"create"}),
+}
+
+
+def _reads_arch(command: str, action: str | None = None) -> bool:
+    """Whether the command, or without *action* any of a group's, does."""
+    if command not in _ARCH_COMMANDS:
+        return False
+    actions = _ARCH_COMMANDS[command]
+    return actions is None or action is None or action in actions
+
+
+def _takes_arch(args: argparse.Namespace) -> bool:
+    action = getattr(args, f"{args.command}_action", None)
+    if not _reads_arch(args.command, action):
+        return False
+    if "doctor" in (args.command, action):
+        return bool(args.shmrdma)
+    return True
+
+
 def parse_cli(
     parser: argparse.ArgumentParser, argv: list[str]
 ) -> argparse.Namespace:
@@ -4355,6 +5973,17 @@ def parse_cli(
         _invoked_parser(parser, args).error(
             "unrecognized arguments: " + " ".join(extras)
         )
+    if args.command and args.arch and not _takes_arch(args):
+        if hasattr(args, "shmrdma"):
+            msg = "--arch is taken only with --shmrdma"
+        else:
+            msg = "this command does not take --arch"
+            if args.command in ("vm", "cluster", *_VM_ALIASES):
+                msg += (
+                    ": a VM keeps the architecture `ltvm create` or `ltvm "
+                    "cluster create` gave it"
+                )
+        _invoked_parser(parser, args).error(msg)
     return args
 
 
@@ -4365,7 +5994,16 @@ def parse_cli(
 # not become group-writable.
 _ARTIFACT_WRITERS: dict[str, frozenset[str] | None] = {
     "build": frozenset(
-        {"all", "container", "kernel", "image", "zfs", "mofed-kmods", "release"}
+        {
+            "all",
+            "check",
+            "container",
+            "kernel",
+            "image",
+            "zfs",
+            "mofed-kmods",
+            "release",
+        }
     ),
     "target": frozenset(
         {"build", "fetch", "clean", "delete", "archive", "restore"}

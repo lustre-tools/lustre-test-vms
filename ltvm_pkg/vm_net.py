@@ -6,17 +6,18 @@ import fcntl
 import hashlib
 import logging
 import os
-import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import IO
 
-from . import rootless
+from . import bridge_addresses, rootless, vm_state
 from .nic_allocation import alloc_vm_addresses as alloc_vm_addresses
 from .nic_allocation import nic_network_problem as nic_network_problem
 from .priv import atomic_write as _priv_atomic_write
@@ -30,7 +31,7 @@ from .vm_state import (
     VM_DIR,
     VMInfo,
     VMNotFound,
-    qemu_machine_for_arch,
+    accel_for,
     subnet_for_nic,
 )
 
@@ -43,6 +44,16 @@ _HOSTS_LOCK_PATH = VM_DIR / ".hosts.lock"
 # tmp file instead of the real system file.  All readers/writers in
 # this package import HOSTS_FILE rather than hard-coding the literal.
 HOSTS_FILE = Path("/etc/hosts")
+
+# Shell for a guest whose image has no /etc/hosts, or an empty one:
+# write targets/common/hosts there.
+GUEST_HOSTS_DEFAULT_SCRIPT = (
+    "[ -s /etc/hosts ] || printf '%s\\n' "
+    "'127.0.0.1\tlocalhost' "
+    "'::1\tlocalhost ip6-localhost ip6-loopback' "
+    "'ff02::1\tip6-allnodes' "
+    "'ff02::2\tip6-allrouters' > /etc/hosts"
+)
 
 # Shared SSH client options for all sshpass-driven ssh/scp calls.
 # Kept here so call sites can't diverge (one was omitting
@@ -68,6 +79,42 @@ SSH_KEEPALIVE_OPTS = [
 ]
 
 
+_DEPLOY_CONTROL: ContextVar[tuple[str, str] | None] = ContextVar(
+    "deploy_control", default=None
+)
+
+
+@contextmanager
+def fork_source_ssh(vm: VMInfo) -> Iterator[None]:
+    """Share SSH authentication across the deploy of a disposable source."""
+    if not vm.fork_ram or vm.fork_mb:
+        yield
+        return
+    with tempfile.TemporaryDirectory(prefix="ltvm-ssh-", dir="/tmp") as tmp:
+        endpoint, opts = ssh_endpoint(vm.ssh_host)
+        control = str(Path(tmp) / "ssh")
+        token = _DEPLOY_CONTROL.set((vm.ssh_host, control))
+        try:
+            yield
+        finally:
+            _DEPLOY_CONTROL.reset(token)
+            if Path(control).exists():
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        [
+                            "ssh",
+                            *opts,
+                            "-S",
+                            control,
+                            "-O",
+                            "exit",
+                            f"root@{endpoint}",
+                        ],
+                        timeout=2,
+                        capture_output=True,
+                    )
+
+
 def sshpass_argv() -> list[str]:
     """The ``sshpass`` prefix of an ssh or scp command line.
 
@@ -80,6 +127,52 @@ def sshpass_argv() -> list[str]:
     return ["sshpass", "-e"]
 
 
+def ssh_endpoint(host: str) -> tuple[str, list[str]]:
+    """The address and ssh options that reach a VM's ssh_host.
+
+    A fork is a forward on this host with a pinned key.  A cluster node
+    on another host, IP~HOST (remote_host.join), is reached through HOST.
+    """
+    if not host.startswith("ltvm-fork/"):
+        from . import remote_host
+
+        ip, via = remote_host.split(host)
+        return ip, SSH_OPTS + remote_host.proxy_opts(via) if via else SSH_OPTS
+    control = _DEPLOY_CONTROL.get()
+    vm = VMInfo.load(host.removeprefix("ltvm-fork/"))
+    if not vm.fork_ram or not 0 < vm.ssh_port < 65536:
+        raise ValueError(f"{vm.name} has no fork SSH endpoint")
+    opts = [
+        "-F",
+        "/dev/null",
+        "-o",
+        f"Port={vm.ssh_port}",
+        "-o",
+        f"HostKeyAlias={vm.name}",
+    ]
+    if vm.fork_mb:
+        opts += [
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            f"UserKnownHostsFile={vm.fork_key_path}",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "HostKeyAlgorithms=ssh-ed25519",
+        ]
+    if control is not None and control[0] == host:
+        opts += [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={control[1]}",
+            "-o",
+            "ControlPersist=30",
+        ]
+    return "127.0.0.1", opts + SSH_OPTS
+
+
 def sshpass_ssh_argv(
     ip: str,
     command: str,
@@ -88,15 +181,10 @@ def sshpass_ssh_argv(
 ) -> list[str]:
     """argv for `sshpass ssh [opts] root@<ip> <command>`.
 
-    *ip* may be a node on another host, IP~HOST (remote_host.join):
-    ssh then goes through HOST.
+    *ip* is anything ssh_endpoint() resolves: a VM's ssh_host.
     """
-    from . import remote_host
-
-    opts = SSH_OPTS + (extra_opts or [])
-    ip, host = remote_host.split(ip)
-    if host:
-        opts = opts + remote_host.proxy_opts(host)
+    ip, opts = ssh_endpoint(ip)
+    opts = opts + (extra_opts or [])
     return [
         *sshpass_argv(),
         "ssh",
@@ -117,33 +205,22 @@ def sshpass_scp_argv(
     Either src or dst may be a `root@host:/path` remote spec; scp
     figures out the direction itself.
     """
-    from . import remote_host
-
-    opts = SSH_OPTS + (extra_opts or [])
-    hosts = set()
-    ends = []
-    for end in (src, dst):
-        m = _SCP_REMOTE.match(end)
-        if m:
-            ip, host = remote_host.split(m.group(2))
-            if host:
-                hosts.add(host)
-                end = f"{m.group(1)}{ip}:{m.group(3)}"
-        ends.append(end)
-    if len(hosts) > 1:
-        raise ValueError("scp between VMs on two other hosts")
-    for host in hosts:
-        opts = opts + remote_host.proxy_opts(host)
+    if src.startswith("root@") and dst.startswith("root@"):
+        raise ValueError("scp copies to or from one VM, not between two")
+    remote = src if src.startswith("root@") else dst
+    host, sep, path = remote.partition(":")
+    ip, opts = ssh_endpoint(host.removeprefix("root@"))
+    if host.startswith("root@") and sep:
+        target = f"root@{ip}:{path}"
+        src, dst = (target, dst) if remote == src else (src, target)
+    opts = opts + (extra_opts or [])
     return [
         *sshpass_argv(),
         "scp",
         *opts,
-        *ends,
+        src,
+        dst,
     ]
-
-
-# root@IP~HOST:/path, the remote end of an scp to a node on another host.
-_SCP_REMOTE = re.compile(r"^([^@/:]+@)([^:/]+~[^:/]+):(.*)$", re.S)
 
 
 def _open_lock_file(path: Path) -> IO[str]:
@@ -302,6 +379,8 @@ def check_tap_collision(name: str, extra_nics: int) -> None:
             vm = VMInfo.load(other)
         except (VMNotFound, ValueError):
             continue
+        if vm.fork_ram:
+            continue
         theirs = taps_for_vm(other, len(vm.nics))
         clash = mine & theirs
         if clash:
@@ -316,6 +395,9 @@ def check_tap_collision(name: str, extra_nics: int) -> None:
 
 
 def mac_for_name(name: str) -> str:
+    # Every VM directory of a host shares one bridge.
+    if VM_DIR != bridge_addresses.HOST_STATE:
+        name = f"{VM_DIR}|{name}"
     h = hashlib.md5(name.encode()).hexdigest()
     return f"AA:FC:00:{h[0:2]}:{h[2:4]}:{h[4:6]}"
 
@@ -370,6 +452,8 @@ def _used_ips_by_net(exclude_name: str) -> dict[str, set[str]]:
                 "skipping corrupt VM state for %r during IP scan: %s", n, e
             )
             continue
+        if vm.fork_ram:
+            continue
         for ip in [vm.ip, *vm.nic_ips]:
             if ip:
                 used.setdefault(_net_of(ip), set()).add(ip)
@@ -403,11 +487,23 @@ def _validate_explicit_ip(ip: str) -> None:
         die(f"--ip {ip} is a network/broadcast address")
 
 
+def _candidates(name: str, subnet: str) -> Iterator[str]:
+    """Every address *name* may get in *subnet*, in order of preference.
+
+    From a starting octet that is the name's own, so that a VM created
+    again gets the same address when it is free."""
+    first = int(hashlib.md5(name.encode()).hexdigest()[:4], 16)
+    for delta in range(244):
+        yield f"{subnet}.{(first + delta) % 244 + 10}"
+
+
 @contextmanager
 def alloc_ip(
     name: str,
     count: int = 1,
     explicit_ip: str | None = None,
+    *,
+    private_nics: tuple[int, ...] = (),
 ) -> Iterator[list[str]]:
     """Context manager that allocates *count* unique IPs for *name* under
     an exclusive lock held until the ``with`` block exits.
@@ -433,34 +529,44 @@ def alloc_ip(
     """
     if count < 1:
         raise ValueError(f"alloc_ip count must be >= 1, got {count}")
-    with _ip_alloc_lock():
+    # The addresses it will take, unless another create gets there first.
+    used = _used_ips_by_net(name)
+    bridge_addresses.probe(
+        [
+            next(
+                (
+                    ip
+                    for ip in _candidates(name, subnet_for_nic(idx))
+                    if ip not in used.get(subnet_for_nic(idx), set())
+                ),
+                "",
+            )
+            if idx or not explicit_ip
+            else explicit_ip
+            for idx in range(count)
+            if idx not in private_nics
+        ]
+    )
+    with (
+        _ip_alloc_lock(),
+        bridge_addresses.reserve(vm_state.SOCKETS / f"{name}.info") as bridge,
+    ):
         used = _used_ips_by_net(name)
         ips: list[str] = []
         if explicit_ip:
             _validate_explicit_ip(explicit_ip)
-            if explicit_ip in used.get(_net_of(explicit_ip), set()):
+            if explicit_ip in used.get(
+                _net_of(explicit_ip), set()
+            ) or not bridge.take(explicit_ip):
                 die(f"IP {explicit_ip} already used by another VM")
             ips.append(explicit_ip)
             used.setdefault(_net_of(explicit_ip), set()).add(explicit_ip)
 
-        # Deterministic starting octet so ltvm create returns a stable
-        # IP for the same name across re-creates (matches pre-multi-IP
-        # behaviour).  Scan forward until we find a free octet on this
-        # NIC's network.
-        base_octet = (
-            int(hashlib.md5(name.encode()).hexdigest()[:4], 16) % 244
-        ) + 10
         for idx in range(len(ips), count):
             subnet = subnet_for_nic(idx)
             taken = used.setdefault(subnet, set())
-            # Wider scan window than 244 deltas is pointless -- the /24
-            # only has 244 usable host addresses -- but we walk the full
-            # range so a heavily-populated host still finds free slots
-            # (including wrap-around past the hash seed).
-            for delta in range(244):
-                octet = ((base_octet - 10 + delta) % 244) + 10
-                ip = f"{subnet}.{octet}"
-                if ip not in taken:
+            for ip in _candidates(name, subnet):
+                if ip not in taken and (idx in private_nics or bridge.take(ip)):
                     ips.append(ip)
                     taken.add(ip)
                     break
@@ -696,13 +802,17 @@ def _register_ssh_config(name: str, ip: str) -> None:
     _chown_to_real_user(ssh_cfg)
 
 
-def unregister_ssh_name(name: str) -> None:
-    """Remove /etc/hosts and ~/.ssh/config entries for a VM."""
+def unregister_ssh_name(name: str, own_ip: str | None = None) -> None:
+    """Remove /etc/hosts and ~/.ssh/config entries for a VM.
+
+    With *own_ip*, only those for that address: a VM of the same name in
+    another VM directory may have replaced them with its own.
+    """
     with _hosts_lock():
-        _unregister_ssh_name_locked(name)
+        _unregister_ssh_name_locked(name, own_ip)
 
 
-def _unregister_ssh_name_locked(name: str) -> None:
+def _unregister_ssh_name_locked(name: str, own_ip: str | None = None) -> None:
     marker = f"{MARKER}:{name}"
 
     # Capture the IP from /etc/hosts BEFORE we strip the entry, so we
@@ -714,7 +824,7 @@ def _unregister_ssh_name_locked(name: str) -> None:
     shared = rootless.hosts_dir_writable()
     ip: str | None = rootless.read_hosts_ip(name) if shared else None
     unpublished = False
-    if shared:
+    if shared and own_ip in (None, ip):
         try:
             rootless.remove_hosts_entry(name)
             unpublished = True
@@ -732,7 +842,9 @@ def _unregister_ssh_name_locked(name: str) -> None:
             log.warning(
                 "could not remove %s from %s: %s", name, rootless.HOSTS_DIR, e
             )
-    if ip is None and hosts.exists():
+    if own_ip is not None:
+        ip = own_ip
+    elif ip is None and hosts.exists():
         for line in hosts.read_text().splitlines():
             stripped = line.rstrip("\r\n")
             if stripped.endswith(marker):
@@ -749,6 +861,7 @@ def _unregister_ssh_name_locked(name: str) -> None:
         line
         for line in hosts_text.splitlines(keepends=True)
         if not line.rstrip("\r\n").endswith(marker)
+        or (own_ip is not None and line.split()[0] != own_ip)
     ]
     stale = "".join(lines) != hosts_text
     if stale and shared and not _may_edit_etc_hosts():
@@ -784,8 +897,10 @@ def _unregister_ssh_name_locked(name: str) -> None:
         lines = ssh_cfg.read_text().splitlines()
         out: list[str] = []
         skip = False
-        for line in lines:
-            if f"Host {name} {marker}" in line:
+        for line, following in zip(lines, [*lines[1:], ""]):
+            if f"Host {name} {marker}" in line and (
+                own_ip is None or following.split() == ["HostName", own_ip]
+            ):
                 skip = True
                 if out and out[-1] == "":
                     out.pop()
@@ -821,6 +936,18 @@ def _unregister_ssh_name_locked(name: str) -> None:
             _chown_to_real_user(backup)
 
 
+# Shell that adds the key on stdin to root's authorized_keys unless the
+# file has it already: create, start and snapshot restore all call
+# deploy_ssh_key on a guest that may keep the file.
+ADD_KEY_COMMAND = (
+    "mkdir -p ~/.ssh && chmod 700 ~/.ssh && k=$(cat) && "
+    "f=~/.ssh/authorized_keys && touch $f && "
+    '{ grep -qxF -- "$k" $f || { '
+    'if [ -n "$(tail -c1 $f)" ]; then echo >> $f; fi; '
+    "printf '%s\\n' \"$k\" >> $f; }; } && chmod 600 $f"
+)
+
+
 def deploy_ssh_key(ip: str) -> None:
     """Copy the invoking user's SSH public key to the VM."""
     _, ssh_dir = _real_user_ssh_dir()
@@ -835,9 +962,7 @@ def deploy_ssh_key(ip: str) -> None:
     key_data = pubkey.read_text().rstrip("\n") + "\n"
     ssh_cmd = sshpass_ssh_argv(
         ip,
-        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
-        "cat >> ~/.ssh/authorized_keys && "
-        "chmod 600 ~/.ssh/authorized_keys",
+        ADD_KEY_COMMAND,
         extra_opts=["-o", "ConnectTimeout=5"],
     )
     try:
@@ -972,6 +1097,9 @@ def provision_vm_ssh(
     /etc/hosts populated even if wait_for_ssh times out, so the user
     can `ssh root@<name>` to diagnose a stalled boot.
     """
+    if vm.fork_ram:
+        wait_for_ssh(vm.ssh_host, timeout, vm=vm)
+        return
     if register_before_wait:
         register_ssh_name(vm.name, vm.ip)
         wait_for_ssh(vm.ip, timeout, vm=vm)
@@ -1057,7 +1185,7 @@ TCG_SSH_WAIT_FACTOR = 5
 
 def emulated(arch: str) -> bool:
     """True when QEMU runs an *arch* guest under TCG, not KVM or HVF."""
-    return "accel=tcg" in qemu_machine_for_arch(arch)
+    return accel_for(arch) == "tcg"
 
 
 def ssh_wait_budget(max_wait: int, arch: str) -> int:
@@ -1159,11 +1287,14 @@ def wait_for_ssh(
                     flush=True,
                 )
         probed = time.monotonic()
+        # Slirp accepts the host connection while the guest is still
+        # booting, so an early probe can otherwise wait for a banner.
+        timeout = 1 if ip.startswith("ltvm-fork/") and probed - start < 5 else 5
         try:
             # retry_connect=False: this loop is the retry.  run_ssh's own
             # backoff (2+5+10s) slept through the moment sshd came up, on
             # every probe a booting guest refused.
-            r = run_ssh(ip, "true", timeout=5, retry_connect=False)
+            r = run_ssh(ip, "true", timeout=timeout, retry_connect=False)
             if r.returncode == 0:
                 return
             err = _one_line(r.stderr or "")
@@ -1176,7 +1307,7 @@ def wait_for_ssh(
                 )
             last = f"rc={r.returncode}: {err}" if err else f"rc={r.returncode}"
         except subprocess.TimeoutExpired:
-            last = "ssh probe timed out after 5s"
+            last = f"ssh probe timed out after {timeout}s"
         except FileNotFoundError as e:
             die(
                 f"required command missing on host ({e}); is sshpass installed?"

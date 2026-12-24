@@ -44,9 +44,17 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import host_setup, rootless
+from . import (
+    host_cpufreq,
+    host_ksm,
+    host_setup,
+    host_setup_version,
+    rootless,
+    vhost_net,
+)
 from .host_setup import QEMU_PREFIX, VM_DIR
 from .priv import atomic_write, sudo_run, which
+from .qemu_config import DEFAULT_QEMU_PREFIX as _DEFAULT_QEMU_PREFIX
 
 log = logging.getLogger("ltvm")
 
@@ -66,7 +74,6 @@ MACOS_LOG_DIRS = (Path("/var/log/ltvm-dnsmasq"), Path("/var/log/socket_vmnet"))
 # The default locations; a path the user moved with LTVM_VM_DIR or
 # LTVM_QEMU_PREFIX is removed only when it passes _removable_tree().
 _DEFAULT_VM_DIR = Path("/opt/qemu-vms")
-_DEFAULT_QEMU_PREFIX = Path("/opt/qemu")
 # With the users' homes, what _removable_tree() never lets those go.
 _PROTECTED_DIRS = (
     "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin",
@@ -108,10 +115,21 @@ class Survey:
     podman_machine_running: bool = False
     podman_tags: list[str] = field(default_factory=list)
     podman_volumes: list[str] = field(default_factory=list)
+    # Untagged images that a rebuild replaced and could not remove.
+    podman_left: list[str] = field(default_factory=list)
     # False when podman could not be asked (a stopped podman machine).
     podman_checked: bool = True
     subnet: str | None = None
     launchers: list[Path] = field(default_factory=list)
+
+    @property
+    def podman_count(self) -> int:
+        """The images and volumes of ltvm's in podman's store."""
+        return (
+            len(self.podman_tags)
+            + len(self.podman_volumes)
+            + len(self.podman_left)
+        )
 
 
 @dataclass
@@ -236,7 +254,7 @@ def _survey_vms(s: Survey) -> None:
 def _survey_podman(s: Survey) -> None:
     if not shutil.which("podman"):
         return
-    from . import build_volumes, podman_gc
+    from . import build_volumes, podman_gc, podman_store
 
     if s.macos:
         machines = host_setup._podman_machine_list_macos()
@@ -251,6 +269,8 @@ def _survey_podman(s: Survey) -> None:
             s.podman_checked = False
             return
     s.podman_tags = sorted(t.tag for t in podman_gc.ltvm_tags())
+    if podman_store.any_pending():
+        s.podman_left = [t.tag for t, _why in podman_gc.left_behind()]
     vols = build_volumes.list_volumes()
     if vols is None:
         s.podman_checked = False
@@ -300,8 +320,7 @@ def questions(s: Survey) -> list[tuple[str, str]]:
                 f"in it goes, not only ltvm's images",
             )
         )
-    if s.podman_tags or s.podman_volumes:
-        n = len(s.podman_tags) + len(s.podman_volumes)
+    if n := s.podman_count:
         out.append(
             ("podman_images", f"Delete ltvm's {n} podman images and volumes?")
         )
@@ -335,12 +354,14 @@ def describe(s: Survey, c: Choices) -> list[str]:
         )
         lines.append(
             "  ltvm's files in /etc (dnsmasq, sysctl, sudoers, profile, "
-            "bridge.conf line, root's ssh config block)"
+            "cpufreq, KSM and vhost-net at boot, bridge.conf line, root's "
+            "ssh config block)"
         )
         lines.append(f"  {QEMU_PREFIX}, {DK_FILTER}")
     lines.append(f"  {VM_DIR} and the '{rootless.GROUP}' group")
     lines.append(
-        "  tab completion, the agent skill links, ltvm's config and state"
+        "  tab completion, the agent skill links, ltvm's config and state, "
+        "and the record of the installed setup"
     )
     for p in s.launchers:
         lines.append(f"  the launcher {p}")
@@ -358,9 +379,8 @@ def describe(s: Survey, c: Choices) -> list[str]:
         lines.append(
             f"  [{fate(c.podman_machine)}] podman machine {s.podman_machine}"
         )
-    if s.podman_tags or s.podman_volumes:
+    if n := s.podman_count:
         asked = True
-        n = len(s.podman_tags) + len(s.podman_volumes)
         lines.append(
             f"  [{fate(c.podman_images)}] {n} ltvm podman images and volumes"
         )
@@ -472,6 +492,10 @@ def left_in_place(s: Survey, c: Choices | None = None) -> list[str]:
         "...): other software may use them",
         "/etc/modules-load.d/br_netfilter.conf, and net.ipv4.ip_forward "
         "until the next reboot",
+        "the CPU governor, the KSM settings, the vhost_net module and the "
+        "group of /dev/vhost-net as install set them, until the next reboot",
+        "the subordinate uid and gid ranges in /etc/subuid and /etc/subgid, "
+        "which rootless podman uses",
         "membership of the kvm group",
         "this ltvm checkout",
     ]
@@ -676,16 +700,24 @@ def _forget_stray_names(s: Survey) -> str | None:
 
 
 def _remove_podman_images(s: Survey, c: Choices) -> str | None:
-    if not (s.podman_tags or s.podman_volumes) or not c.podman_images:
+    if not s.podman_count or not c.podman_images:
         return None
     if machine_goes(s, c):
         return "went with the podman machine"
+    from . import podman_gc, podman_store
+
     kept: list[str] = []
-    for tag in s.podman_tags:
-        if subprocess.run(
-            ["podman", "rmi", tag], capture_output=True, text=True
-        ).returncode:
-            kept.append(tag)
+    with podman_store.removing() as why_not:
+        if why_not:
+            raise RuntimeError(why_not)
+        for tag in s.podman_tags:
+            if subprocess.run(
+                ["podman", "rmi", tag], capture_output=True, text=True
+            ).returncode:
+                kept.append(tag)
+        for ref in podman_store.update_pending():
+            if not podman_gc.remove_tag(ref) and ref not in kept:
+                kept.append(ref[:12] if ref in s.podman_left else ref)
     for vol in s.podman_volumes:
         # No -f: that would remove the containers using it too.
         if subprocess.run(
@@ -694,7 +726,8 @@ def _remove_podman_images(s: Survey, c: Choices) -> str | None:
             kept.append(vol)
     if kept:
         raise RuntimeError(f"podman refused (in use?): {' '.join(kept)}")
-    return f"{len(s.podman_tags)} images, {len(s.podman_volumes)} volumes"
+    images = len(s.podman_tags) + len(s.podman_left)
+    return f"{images} images, {len(s.podman_volumes)} volumes"
 
 
 def _remove_podman_machine(s: Survey, c: Choices) -> str | None:
@@ -874,7 +907,13 @@ def _linux_files() -> str | None:
         QEMU_PROFILE,
         SUDOERS_FRAGMENT,
         DK_FILTER,
+        host_cpufreq.TMPFILES,
+        host_ksm.TMPFILES,
+        vhost_net.MODULES_LOAD,
+        vhost_net.UDEV_RULE,
     )
+    if str(vhost_net.UDEV_RULE) in removed and which("udevadm"):
+        _quiet(["udevadm", "control", "--reload"])
     removed += _rmdir_if_empty(host_setup.LTVM_DNSMASQ_CONF.parent)
     return " ".join(removed) or None
 
@@ -978,8 +1017,15 @@ def _crashes(s: Survey, c: Choices) -> str | None:
     return str(s.crashes)
 
 
-def _user_state() -> str | None:
-    """ltvm's config and state, but not suite results kept there."""
+def _user_state(podman_gone: bool = False) -> str | None:
+    """ltvm's config and state, but not suite results kept there, nor the
+    list of podman images still to be removed: they have no tag, so only
+    the `ltvm clean` of a later install would find them, by that list."""
+    from . import podman_store
+
+    keep = {"suite"}
+    if podman_store.any_pending() and not podman_gone:
+        keep.add("podman")
     removed: list[str] = []
     cfg = config_dir()
     if cfg.is_dir():
@@ -987,7 +1033,7 @@ def _user_state() -> str | None:
         removed.append(str(cfg))
     state = state_dir()
     if state.is_dir():
-        gone = [e for e in state.iterdir() if e.name != "suite"]
+        gone = [e for e in state.iterdir() if e.name not in keep]
         for entry in gone:
             if entry.is_dir() and not entry.is_symlink():
                 _user_rm_tree(entry)
@@ -998,6 +1044,16 @@ def _user_state() -> str | None:
             removed.append(str(state))
         else:
             removed.extend(str(e) for e in gone)
+    return " ".join(removed) or None
+
+
+def _setup_record() -> str | None:
+    """The record that every install step has been applied here."""
+    record = host_setup_version.record_path()
+    removed = _rm(record)
+    # On macOS the reload script may still be in it; _macos_files
+    # removes both.
+    removed += _rmdir_if_empty(record.parent)
     return " ".join(removed) or None
 
 
@@ -1020,6 +1076,9 @@ def steps(
         ("vm names", lambda: _forget_stray_names(s)),
         ("podman images", lambda: _remove_podman_images(s, c)),
         ("podman machine", lambda: _remove_podman_machine(s, c)),
+        # Before the setup itself, so that one removed in part does not
+        # read as complete.
+        ("setup record", _setup_record),
     ]
     if s.macos:
         out += [
@@ -1048,7 +1107,7 @@ def steps(
         ("skills", _skills),
         ("artifacts", lambda: _artifacts(s, c)),
         ("crashes", lambda: _crashes(s, c)),
-        ("config and state", _user_state),
+        ("config and state", lambda: _user_state(machine_goes(s, c))),
         ("launcher", lambda: _launchers(s)),
     ]
     return out
@@ -1063,10 +1122,8 @@ def kept(s: Survey, c: Choices) -> list[Step]:
         out.append(Step("crashes", KEPT, str(s.crashes)))
     if s.podman_machine is not None and not c.podman_machine:
         out.append(Step("podman machine", KEPT, s.podman_machine))
-    if (s.podman_tags or s.podman_volumes) and not (
-        c.podman_images or machine_goes(s, c)
-    ):
-        n = len(s.podman_tags) + len(s.podman_volumes)
+    n = s.podman_count
+    if n and not (c.podman_images or machine_goes(s, c)):
         out.append(Step("podman images", KEPT, f"{n} images and volumes"))
     return out
 

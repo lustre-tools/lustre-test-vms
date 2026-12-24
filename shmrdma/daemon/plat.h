@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * shmrdmad's platform layer: everything that differs between Linux and
- * macOS, or between x86_64 and aarch64.  shmrdmad.c and shmnet.c call
- * only this; they contain no platform code of their own.
+ * Platform primitives for shmrdmad's worker and copy paths. Windows uses
+ * Win32 events and the device transport in win32-transport.c.
  *
- * By OS, in plat_linux.h or plat_macos.h (one is included below):
+ * On Unix, in plat_linux.h or plat_macos.h:
  *   - poller: a set of fds that wakes one thread (epoll / kqueue);
  *   - notifiers: the kick and call fds QEMU passes, and each worker's
  *     wake fd.  An eventfd on Linux; on macOS QEMU uses non-blocking
@@ -30,9 +29,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -43,6 +40,14 @@ struct plat_event {
 	void *tag;		/* what plat_poller_add() was given */
 	bool hup;		/* the peer hung up, or the fd is in error */
 };
+
+#ifdef _WIN32
+#include "plat_win32.h"
+#else
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef int plat_notifier_t;
 
 #if defined(__linux__)
 #include "plat_linux.h"
@@ -94,6 +99,8 @@ static inline bool plat_notifier_drain(int rfd)
 	} while (n == (ssize_t)sizeof(buf) || (n < 0 && errno == EINTR));
 	return n == 0;
 }
+
+#endif /* !_WIN32 */
 
 /* ---------------------------------------------------------------- */
 /* by arch                                                          */

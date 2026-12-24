@@ -15,7 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from . import whpx_state
 from .nic_spec import NicSpec, NicSpecError, load_stored, parse_speed
+from .qemu_config import QEMU_PREFIX, qemu_bin_dir
 
 
 def _atomic_write(
@@ -45,63 +47,57 @@ def _atomic_write(
 VM_DIR = Path(os.environ.get("LTVM_VM_DIR", "/opt/qemu-vms"))
 
 log = logging.getLogger(__name__)
-QEMU_PREFIX = Path(os.environ.get("LTVM_QEMU_PREFIX", "/opt/qemu"))
-# x86_64 qemu binary path -- non-x86_64 callers use qemu_binary_for_arch().
-QEMU_IMG = str(QEMU_PREFIX / "bin" / "qemu-img")
+QEMU_BIN = qemu_bin_dir(QEMU_PREFIX)
+QEMU_IMG = str(QEMU_BIN / "qemu-img")
 
 
-def qemu_binary_for_arch(arch: str = "x86_64") -> str:
-    """Return the full path to qemu-system-<arch>.
-
-    x86_64 uses our custom-built binary under QEMU_PREFIX.
-    Other arches fall back to the system binary (e.g. from qemu-system-arm
-    package) since we only ship x86_64 in the release tarball.
-    """
+def qemu_binary_for_arch(
+    arch: str = "x86_64", *, bin_dir: Path | None = None
+) -> str:
+    """Find the emulator in the selected installation."""
     import shutil
 
+    if bin_dir is None:
+        bin_dir = QEMU_BIN
     name = f"qemu-system-{arch}"
-    if arch == "x86_64":
-        return str(QEMU_PREFIX / "bin" / name)
-    # For non-x86_64, prefer QEMU_PREFIX if it has the binary, else system PATH
-    candidate = QEMU_PREFIX / "bin" / name
-    if candidate.exists():
-        return str(candidate)
-    found = shutil.which(name)
-    if found:
-        return found
-    return str(candidate)  # will fail with a clear FileNotFoundError
+    candidate = bin_dir / name
+    if (
+        arch != "x86_64"
+        and not candidate.exists()
+        and "LTVM_QEMU_PREFIX" not in os.environ
+        and bin_dir == QEMU_PREFIX / "bin"
+    ):
+        return shutil.which(name) or str(candidate)
+    return str(candidate)
 
 
-def qemu_machine_for_arch(arch: str = "x86_64") -> str:
-    """Return the -machine argument for a given arch.
+def accel_for(arch: str) -> str:
+    """The accelerator QEMU runs an *arch* guest with: kvm, hvf or tcg.
 
-    Uses the host's native accelerator only when the host arch matches
-    the guest (accelerators can't run a different ISA): KVM on Linux,
-    HVF on macOS.  Cross-arch VMs fall back to TCG emulation.
+    The host's native one only when the host arch matches the guest
+    (accelerators can't run a different ISA): KVM on Linux, HVF on
+    macOS.  Cross-arch VMs fall back to TCG emulation.
 
     LTVM_FORCE_TCG=1 forces software emulation regardless of arch.
     Needed for guest kernels whose translation granule the host
     hypervisor cannot provide (Apple Silicon HVF has no 64 KiB granule,
     so a CONFIG_ARM64_64K_PAGES guest dies in early MMU setup with no
-    console output at all).  It is not arch-specific: launch_qemu reads
-    the same variable to pick a concrete -cpu, and "-cpu host" is
-    invalid under TCG on x86_64 just as it is on aarch64.
+    console output at all).
     """
     import platform
 
-    host_arch = platform.machine()
-    # Normalise: aarch64 == arm64, x86_64 == amd64
-    host_is_x86 = host_arch in ("x86_64", "amd64")
-    host_is_arm64 = host_arch in ("aarch64", "arm64")
-    native_accel = "hvf" if platform.system() == "Darwin" else "kvm"
-    force_tcg = os.environ.get("LTVM_FORCE_TCG") == "1"
+    names = {"x86_64": ("x86_64", "amd64"), "aarch64": ("aarch64", "arm64")}
+    if os.environ.get("LTVM_FORCE_TCG") == "1":
+        return "tcg"
+    if platform.machine() not in names.get(arch, ()):
+        return "tcg"
+    return "hvf" if platform.system() == "Darwin" else "kvm"
 
+
+def qemu_machine_for_arch(arch: str = "x86_64") -> str:
+    """Return the -machine argument for a given arch."""
+    accel = accel_for(arch)
     if arch == "x86_64":
-        accel = (
-            "accel=tcg"
-            if force_tcg or not host_is_x86
-            else f"accel={native_accel}"
-        )
         # q35 matches the aarch64 'virt' path: PCIe root complex, full
         # device set, virtio-*-pci drivers.  Benchmarked against microvm
         # at ~+300 ms create-to-ssh (within create-path noise) with no
@@ -112,25 +108,16 @@ def qemu_machine_for_arch(arch: str = "x86_64") -> str:
         #   * QEMU version floor drops (microvm needs 4.0+; q35 is older)
         # Kernel cmdline and root=/dev/vda are unchanged; virtio-blk-pci
         # still presents as /dev/vda to the guest.
-        return f"q35,{accel}"
+        return f"q35,accel={accel}"
     if arch == "aarch64":
-        accel = (
-            "accel=tcg"
-            if force_tcg or not host_is_arm64
-            else f"accel={native_accel}"
-        )
         # its=off under nested KVM on Apple Silicon (see
         # _nested_kvm_on_apple): MSIs routed through the emulated ITS
         # lose wakeups there, and the guest sits in cpu_do_idle forever
         # a few seconds after init.  Without an ITS, virtio-pci falls
         # back to wired INTx interrupts, which are delivered reliably.
-        its = (
-            ",its=off"
-            if accel == "accel=kvm" and _nested_kvm_on_apple()
-            else ""
-        )
-        return f"virt,{accel},gic-version=max{its}"
-    return "virt,accel=tcg"
+        its = ",its=off" if accel == "kvm" and _nested_kvm_on_apple() else ""
+        return f"virt,accel={accel},gic-version=max{its}"
+    return f"virt,accel={accel}"
 
 
 def _nested_kvm_on_apple(cpuinfo: Path = Path("/proc/cpuinfo")) -> bool:
@@ -159,9 +146,51 @@ def _nested_kvm_on_apple(cpuinfo: Path = Path("/proc/cpuinfo")) -> bool:
 
 DISK_SIZE_BYTES = 500 * 1024 * 1024  # 500 MiB default
 
-# QEMU cache modes a data disk may take (--disk-cache).  Unset leaves
-# QEMU's default, writeback.
+# QEMU cache modes a VM's disks may take (--disk-cache).
 DISK_CACHE_MODES = ("none", "writeback", "writethrough", "directsync", "unsafe")
+# The mode of a VM that names none, unless /etc/ltvm.conf's `[storage]
+# disk_cache` names another.  unsafe drops QEMU's host fdatasync on each
+# guest flush: the guest still sees its flushes complete in order, and
+# only a host crash can lose what it wrote, which a test VM can afford.
+DEFAULT_DISK_CACHE = "unsafe"
+# The cache mode of a disk that two QEMUs open at once.  Both must use
+# the same one: a write one process holds in the host page cache is
+# invisible to the other's O_DIRECT reads, and the MMP block is exactly
+# such a write.  "none" bypasses the host cache on both sides, as a
+# shared SAN LUN would.
+SHARED_DISK_CACHE = "none"
+DISK_CACHE_SITE_SECTION = "storage"
+DISK_CACHE_SITE_KEY = "disk_cache"
+_disk_cache_warned: set[str] = set()
+
+
+def default_disk_cache() -> str:
+    """`[storage] disk_cache` from /etc/ltvm.conf, else unsafe.  A bad
+    value warns once and is ignored, as the other site settings are."""
+    import configparser
+
+    from . import site_config
+
+    site = site_config.path()
+    try:
+        parser = site_config.load()
+        mode = parser.get(
+            DISK_CACHE_SITE_SECTION, DISK_CACHE_SITE_KEY, fallback=""
+        ).strip()
+    except configparser.Error as e:
+        problem = f"ignoring [{DISK_CACHE_SITE_SECTION}] in {site}: {e}"
+    else:
+        if not mode or mode in DISK_CACHE_MODES:
+            return mode or DEFAULT_DISK_CACHE
+        problem = (
+            f"ignoring [{DISK_CACHE_SITE_SECTION}] {DISK_CACHE_SITE_KEY} "
+            f"in {site}: {mode!r} is not one of {', '.join(DISK_CACHE_MODES)}"
+        )
+    if problem not in _disk_cache_warned:
+        _disk_cache_warned.add(problem)
+        print(f"warning: {problem}", file=sys.stderr)
+    return DEFAULT_DISK_CACHE
+
 
 # qemu-img preallocation modes for the data disks (--disk-prealloc).
 # Unset makes them sparse, as truncate does.
@@ -586,6 +615,10 @@ EXIT_ERROR = 1
 EXIT_NOT_FOUND = 2
 EXIT_TIMEOUT = 3
 EXIT_UNREACHABLE = 4
+# suite run with a selection, or a queue's mandatory subtests: nothing
+# failed, but a requested subtest did not pass (or, with --require ran,
+# did not run).
+EXIT_UNMET = 5
 
 
 # ── VM data ──────────────────────────────────────────────
@@ -607,6 +640,9 @@ class VMInfo:
     mem: int = 2048
     mdt_disks: int = 0
     ost_disks: int = 0
+    # Data disks after those, which the VM's layout does not use: a fork of
+    # a base template keeps the template's whole set (vm_fork.Template).
+    spare_disks: int = 0
     disk_size: int = DISK_SIZE_BYTES  # per-disk size in bytes
     root_size: int = ROOT_SIZE_BYTES  # root (OS) disk size in bytes
     image: str = ""  # base image path; empty = default (rocky9)
@@ -684,6 +720,9 @@ class VMInfo:
     # --guest-reclaim / --no-guest-reclaim, the same way ([memory]
     # guest_reclaim).  See guest_reclaim.py.
     guest_reclaim: bool | None = None
+    # --kdump / --no-kdump: True or False as the VM asked, None for the
+    # host's default ([crash] kdump in /etc/ltvm.conf).  See host_dump.py.
+    kdump: bool | None = None
 
     # shmrdma (--shmrdma): "auto" for the daemon ltvm runs for this
     # user, or the vhost-user socket of one run by hand.  Guest RAM is
@@ -706,6 +745,13 @@ class VMInfo:
     # The host CPUs this VM's QEMU was pinned to at its last start, a
     # cpulist.  They are held only while that QEMU runs.
     pin_cpus: str = ""
+    # --l3-bind / --no-l3-bind: True or False as the VM asked, None for
+    # the host's default ([host] l3_bind in /etc/ltvm.conf).  See
+    # l3_bind.py.
+    l3_bind: bool | None = None
+    # The L3 group's CPUs this VM's QEMU was bound to at its last start,
+    # a cpulist.  Held only while that QEMU runs.
+    l3_cpus: str = ""
 
     # P2PDMA memory (--p2pmem SIZE[:near=NIC]): an ivshmem device whose
     # BAR the guest's ltvm_p2pmem.ko publishes as P2P memory.  Empty is
@@ -727,14 +773,22 @@ class VMInfo:
     share_disks: bool = False
     disks_from: str = ""
 
-    # Where the data disks live (--disk-dir), their QEMU cache mode
-    # (--disk-cache) and how they were preallocated (--disk-prealloc).
-    # Empty is the overlays directory, QEMU's default cache and sparse
-    # files, which is what older .info files load as.
+    # Where the data disks live (--disk-dir), the QEMU cache mode of
+    # the root overlay and the disks (--disk-cache) and how the data
+    # disks were preallocated (--disk-prealloc).  Empty is the overlays
+    # directory, ltvm's default cache (default_disk_cache(), read at
+    # each start) and sparse files, which is what older .info files
+    # load as.
     disk_dir: str = ""
     disk_cache: str = ""
     disk_prealloc: str = ""
     nvme_sizes: list[int] = field(default_factory=list)  # bytes, in drive order
+    ost_pi: str = ""
+
+    # QEMU's versioned machine type, set at create (qemu_run.machine_for).
+    # Empty for a VM made before ltvm recorded it: it keeps the command
+    # line it was made with, which its memory snapshots depend on.
+    machine: str = ""
 
     # Link speed in Mbps eth0 advertises (--eth0-speed); None is
     # nic_spec.DEFAULT_SPEED, 0 none.  Extra NICs carry their own.
@@ -745,6 +799,29 @@ class VMInfo:
     # SOCKETS/remote/ so nothing that manages local QEMU processes sees
     # it, and its IP is spelled IP~HOST, which ssh reaches through HOST.
     remote_host: str = ""
+
+    # "" is the host's native accelerator (KVM, HVF); "whpx" is a
+    # Windows QEMU started from WSL2 (whpx.py).
+    backend: str = ""
+    backend_state: whpx_state.State = field(default_factory=whpx_state.State)
+
+    fork_ram: str = ""
+    fork_network: str = ""
+    fork_hostname: str = ""
+    fork_mb: int = 0
+    ssh_port: int = 0
+
+    @property
+    def ssh_host(self) -> str:
+        return f"ltvm-fork/{self.name}" if self.fork_ram else self.ip
+
+    @property
+    def fork_key_path(self) -> Path:
+        return SOCKETS / f"{self.name}.hostkey"
+
+    @property
+    def identity_path(self) -> Path:
+        return SOCKETS / f"{self.name}.identity"
 
     @property
     def info_path(self) -> Path:
@@ -765,12 +842,18 @@ class VMInfo:
         return SOCKETS / f"{self.name}.qmp"
 
     @property
+    def _overlays(self) -> Path:
+        if self.backend:
+            return whpx_state.overlays_of(self)
+        return OVERLAYS
+
+    @property
     def overlay_path(self) -> Path:
-        return OVERLAYS / f"{self.name}.qcow2"
+        return self._overlays / f"{self.name}.qcow2"
 
     @property
     def disk_dir_path(self) -> Path:
-        return Path(self.disk_dir) if self.disk_dir else OVERLAYS
+        return Path(self.disk_dir) if self.disk_dir else self._overlays
 
     def disk_path(self, n: int) -> Path:
         return self.disk_dir_path / f"{self.name}-disk{n}.img"
@@ -779,7 +862,9 @@ class VMInfo:
         """This VM's own data disks, vdb onwards."""
         return [
             self.disk_path(n)
-            for n in range(1, self.mdt_disks + self.ost_disks + 1)
+            for n in range(
+                1, self.mdt_disks + self.ost_disks + self.spare_disks + 1
+            )
         ]
 
     def nvme_paths(self) -> list[Path]:
@@ -789,14 +874,32 @@ class VMInfo:
         ]
 
     @property
+    def cache_mode(self) -> str:
+        """The cache mode of the root overlay, NVMe disks and unshared
+        data disks.  Shared data disks are always none (qemu_run)."""
+        return self.disk_cache or default_disk_cache()
+
+    @property
+    def data_cache_mode(self) -> str:
+        """The cache mode of the data disks: none when they are shared."""
+        if self.share_disks or self.disks_from:
+            return SHARED_DISK_CACHE
+        return self.cache_mode
+
+    @property
     def shared_ram(self) -> bool:
         """Guest RAM is a shared memfd: a shmrdma device or shmnet NIC."""
         return bool(self.shmrdma) or any(n.on_switch for n in self.nics)
 
     @property
     def unmerged_ram(self) -> bool:
-        """KSM cannot merge the guest's RAM, so overcommit does not cover it."""
-        return self.shared_ram or self.no_ksm
+        """Overcommit does not cover the guest's RAM: KSM cannot merge it,
+        or it is a fork's, whose measured budget has no slack to share."""
+        return self.shared_ram or self.no_ksm or bool(self.fork_ram)
+
+    @property
+    def first_extra_nic(self) -> int:
+        return 2 if self.fork_network else 1
 
     def extra_nics(self) -> list[tuple[int, NicSpec, str, str]]:
         """Return ``(index, nic, tap_name, mac)`` tuples for extra NICs.
@@ -804,7 +907,8 @@ class VMInfo:
         The mgmt NIC (index 0, eth0, type 'tcp', stored in ``self.tap`` /
         ``self.mac``) is *not* included -- that one is wired by the
         existing single-NIC path.  Extra NICs start at index 1, the
-        first entry of ``self.nics``.
+        first entry of ``self.nics``, or at 2 in a cluster fork, whose
+        eth1 is its private segment.
 
         TAP names use the ``-<idx>`` suffix (tap-<vm>-1, tap-<vm>-2, ...)
         so destroy/doctor can find them with a prefix match against the
@@ -812,14 +916,16 @@ class VMInfo:
         """
         from .vm_net import extra_mac_for_name, extra_tap_for_name
 
+        # A fork's devices keep the MACs its guest was saved with.
+        mac_name = self.fork_hostname or self.name
         return [
             (
                 idx,
                 nic,
                 extra_tap_for_name(self.name, idx),
-                extra_mac_for_name(self.name, idx),
+                extra_mac_for_name(mac_name, idx),
             )
-            for idx, nic in enumerate(self.nics, start=1)
+            for idx, nic in enumerate(self.nics, start=self.first_extra_nic)
         ]
 
     def save(self) -> None:
@@ -833,14 +939,22 @@ class VMInfo:
         text = (
             f"NAME={self.name}\n"
             f"IP={self.ip}\n"
-            f"PID={self.pid}\n"
+            + (
+                f"FORK_RAM={self.fork_ram}\nFORK_MB={self.fork_mb}\n"
+                f"SSH_PORT={self.ssh_port}\n"
+                f"FORK_NETWORK={self.fork_network}\nFORK_HOSTNAME={self.fork_hostname}\n"
+                if self.fork_ram
+                else ""
+            )
+            + f"PID={self.pid}\n"
             f"TAP={self.tap}\n"
             f"MAC={self.mac}\n"
             f"VCPUS={self.vcpus}\n"
             f"MEM={self.mem}\n"
             f"MDT_DISKS={self.mdt_disks}\n"
             f"OST_DISKS={self.ost_disks}\n"
-            f"DISK_SIZE={self.disk_size}\n"
+            + (f"SPARE_DISKS={self.spare_disks}\n" if self.spare_disks else "")
+            + f"DISK_SIZE={self.disk_size}\n"
             f"ROOT_SIZE={self.root_size}\n"
             f"IMAGE={self.image}\n"
             f"KERNEL={self.kernel}\n"
@@ -878,11 +992,14 @@ class VMInfo:
             f"NO_KSM={int(self.no_ksm)}\n"
             f"PAGE_REPORTING={'' if self.page_reporting is None else int(self.page_reporting)}\n"
             f"GUEST_RECLAIM={'' if self.guest_reclaim is None else int(self.guest_reclaim)}\n"
+            f"KDUMP={'' if self.kdump is None else int(self.kdump)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
             f"HOST_NODE={'' if self.host_node < 0 else self.host_node}\n"
             f"PIN={'' if self.pin is None else int(self.pin)}\n"
             f"PIN_CPUS={self.pin_cpus}\n"
+            f"L3_BIND={'' if self.l3_bind is None else int(self.l3_bind)}\n"
+            f"L3_CPUS={self.l3_cpus}\n"
             f"P2PMEM={self.p2pmem}\n"
             f"SHM_SOCKETS={'|'.join(self.shm_sockets)}\n"
             f"SHM_DAEMON={self.shm_daemon}\n"
@@ -892,7 +1009,11 @@ class VMInfo:
             f"DISK_CACHE={self.disk_cache}\n"
             f"DISK_PREALLOC={self.disk_prealloc}\n"
             f"NVME_SIZES={','.join(str(size) for size in self.nvme_sizes)}\n"
+            f"OST_PI={self.ost_pi}\n"
+            f"MACHINE={self.machine}\n"
             f"ETH0_SPEED={'' if self.eth0_speed is None else self.eth0_speed}\n"
+            f"BACKEND={self.backend}\n"
+            f"{whpx_state.dump(self.backend_state)}"
             + (f"REMOTE_HOST={self.remote_host}\n" if self.remote_host else "")
         )
         if self.remote_host:
@@ -989,6 +1110,10 @@ class VMInfo:
         self.pin_cpus = cpus
         self._update_field("PIN_CPUS", cpus)
 
+    def update_l3_cpus(self, cpus: str) -> None:
+        self.l3_cpus = cpus
+        self._update_field("L3_CPUS", cpus)
+
     def update_last_boot(self, epoch: int) -> None:
         self.last_boot = epoch
         self._update_field("LAST_BOOT", epoch)
@@ -1013,8 +1138,8 @@ class VMInfo:
         )
 
     @staticmethod
-    def load(name: str) -> VMInfo:
-        path = SOCKETS / f"{name}.info"
+    def load(name: str, *, sockets: Path | None = None) -> VMInfo:
+        path = (sockets or SOCKETS) / f"{name}.info"
         if not path.exists():
             path = remote_dir() / f"{name}.info"
         if not path.exists():
@@ -1056,6 +1181,11 @@ class VMInfo:
         return VMInfo(
             name=vals.get("NAME", name),
             ip=vals.get("IP", ""),
+            fork_ram=vals.get("FORK_RAM", ""),
+            fork_network=vals.get("FORK_NETWORK", ""),
+            fork_hostname=vals.get("FORK_HOSTNAME", ""),
+            fork_mb=_int("FORK_MB", 0),
+            ssh_port=_int("SSH_PORT", 0),
             pid=_int("PID", 0),
             tap=vals.get("TAP", ""),
             mac=vals.get("MAC", ""),
@@ -1063,6 +1193,7 @@ class VMInfo:
             mem=_int("MEM", 2048),
             mdt_disks=_int("MDT_DISKS", 0),
             ost_disks=_int("OST_DISKS", 0),
+            spare_disks=_int("SPARE_DISKS", 0),
             disk_size=_int("DISK_SIZE", DISK_SIZE_BYTES),
             root_size=_int("ROOT_SIZE", ROOT_SIZE_BYTES),
             image=vals.get("IMAGE", ""),
@@ -1099,6 +1230,7 @@ class VMInfo:
                 if vals.get("GUEST_RECLAIM")
                 else None
             ),
+            kdump=vals["KDUMP"] == "1" if vals.get("KDUMP") else None,
             shmrdma=vals.get("SHMRDMA", ""),
             shmrdma_kmod=(
                 vals["SHMRDMA_KMOD"] == "1"
@@ -1108,6 +1240,8 @@ class VMInfo:
             host_node=int(vals.get("HOST_NODE") or -1),
             pin=vals["PIN"] == "1" if vals.get("PIN") else None,
             pin_cpus=vals.get("PIN_CPUS", ""),
+            l3_bind=vals["L3_BIND"] == "1" if vals.get("L3_BIND") else None,
+            l3_cpus=vals.get("L3_CPUS", ""),
             p2pmem=vals.get("P2PMEM", ""),
             shm_sockets=[
                 s for s in vals.get("SHM_SOCKETS", "").split("|") if s
@@ -1123,8 +1257,12 @@ class VMInfo:
                 for size in vals.get("NVME_SIZES", "").split(",")
                 if size
             ],
+            ost_pi=vals.get("OST_PI", ""),
+            machine=vals.get("MACHINE", ""),
             eth0_speed=_load_speed(vals.get("ETH0_SPEED", "")),
             remote_host=vals.get("REMOTE_HOST", ""),
+            backend=vals.get("BACKEND", ""),
+            backend_state=whpx_state.load(vals),
         )
 
     @staticmethod
@@ -1197,6 +1335,9 @@ class ClusterNode:
     # In a cluster that mixes fabrics, where addr is on the hosts'
     # Ethernet: the node's address on InfiniBand, when it has a VF.
     ib_addr: str = ""
+    # `cluster create --mgt-disk`: the MGS shares its host with an MDS,
+    # and the MGT is a disk of its own after that host's MDTs.
+    mgt_disk: bool = False
 
     @property
     def is_server(self) -> bool:
@@ -1209,6 +1350,11 @@ class ClusterNode:
     @property
     def is_mgs(self) -> bool:
         return "mgs" in self.roles
+
+    @property
+    def own_mgt(self) -> bool:
+        """True for an MGS whose MGT is a disk of its own, not MDT0."""
+        return self.is_mgs and (self.mgt_disk or not self.is_mds)
 
     @property
     def is_mds(self) -> bool:
@@ -1240,6 +1386,9 @@ class ClusterInfo:
     # The backend the last `cluster deploy` ran it on; "" before that
     # was recorded.
     fstype: str = ""
+    # The backend of the MDTs, OSTs or MGT ("mdt", "ost", "mgt") that it
+    # ran on another one, by --mdt-fstype and the like.
+    fstypes: dict[str, str] = field(default_factory=dict)
     # How the last `cluster deploy` placed MDTs on the MDS hosts: ""
     # for round-robin (Autotest's), "consecutive" for each host's MDTs
     # in a run.
@@ -1268,6 +1417,8 @@ class ClusterInfo:
             data["ost_count"] = self.ost_count
         if self.fstype:
             data["fstype"] = self.fstype
+        if self.fstypes:
+            data["fstypes"] = self.fstypes
         if self.mdt_placement:
             data["mdt_placement"] = self.mdt_placement
         text = json.dumps(data, indent=2) + "\n"
@@ -1304,6 +1455,7 @@ class ClusterInfo:
             ip_family=data.get("ip_family", ""),
             ost_count=int(data.get("ost_count", 0) or 0),
             fstype=str(data.get("fstype", "") or ""),
+            fstypes=dict(data.get("fstypes") or {}),
             mdt_placement=str(data.get("mdt_placement", "") or ""),
         )
 

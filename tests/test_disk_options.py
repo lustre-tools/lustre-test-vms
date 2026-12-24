@@ -1,9 +1,10 @@
-"""Data disk options: --disk-dir, --disk-cache and --disk-prealloc.
+"""Disk options: --disk-dir, --disk-cache and --disk-prealloc.
 
 A VM may keep its MDT/OST disks outside the overlays directory, give
-them a QEMU cache mode, and have them preallocated.  None of it may
-change a VM that does not ask for it: its .info loads as before and its
-QEMU command line is the same, byte for byte.
+its disks a QEMU cache mode, and have them preallocated.  The disk
+options but the cache may not change a VM that does not ask for them:
+its .info loads as before.  The cache is unsafe unless the VM or the
+site names another, but shared disks are always none.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qemu_run, vm_cluster, vm_commands
+from ltvm_pkg import qemu_run, vm_cluster, vm_commands, whpx_create
 from ltvm_pkg.cli import clean as _clean_mod
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
 from tests.test_qemu_run import (  # noqa: F401
@@ -118,12 +119,50 @@ def _drives(vm: VMInfo) -> list[str]:
 
 
 class TestDataDiskArgs:
-    def test_plain_vm_has_no_cache(self, vm_dirs: Any) -> None:
+    def test_plain_vm_is_unsafe(self, vm_dirs: Any) -> None:
         vm = _vm("d-a", ost=1)
         assert _drives(vm) == [
             f"id=disk1,file={vm.disk_path(1)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap"
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe"
         ]
+
+    def test_site_default(
+        self,
+        vm_dirs: Any,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        site = tmp_path / "ltvm.conf"
+        site.write_text("[storage]\ndisk_cache = writeback\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
+        vm = _vm("d-a", ost=1)
+        assert _drives(vm)[0].endswith(",cache=writeback")
+        # The VM's own mode wins over the site's.
+        vm.disk_cache = "none"
+        assert _drives(vm)[0].endswith(",cache=none")
+
+    def test_bad_site_default_warns(
+        self,
+        vm_dirs: Any,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        site = tmp_path / "ltvm.conf"
+        site.write_text("[storage]\ndisk_cache = fast\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
+        vm = _vm("d-a", ost=1)
+        assert _drives(vm)[0].endswith(",cache=unsafe")
+        assert "'fast' is not one of" in capsys.readouterr().err
+
+    def test_shared_disks_stay_none_by_default(self, vm_dirs: Any) -> None:
+        a = _vm("d-a", mdt=1, share_disks=True)
+        b = _vm("d-b", disks_from="d-a")
+        for vm in (a, b):
+            (drive,) = _drives(vm)
+            assert drive.count("cache=") == 1
+            assert drive.endswith(",cache=none")
+            assert (vm.cache_mode, vm.data_cache_mode) == ("unsafe", "none")
 
     @pytest.mark.parametrize(
         "mode", ["none", "writeback", "writethrough", "directsync", "unsafe"]
@@ -200,6 +239,49 @@ class TestDataDiskArgs:
             "discard=unmap,detect-zeroes=unmap,cache=none"
         ) in argv
 
+    def _launch_argv(self, vm_dirs: Any, **kw: Any) -> list[str]:
+        _, overlays, _ = vm_dirs
+        kernel = overlays / "vmlinuz"
+        kernel.touch()
+        vm = _vm(
+            "d-a",
+            kernel=str(kernel),
+            tap="tap-d-a",
+            mac="AA:FC:00:01:02:03",
+            **kw,
+        )
+        vm.overlay_path.write_text("")
+        h = _LaunchHarness()
+        _run_launch(VMInfo.load(vm.name), h)
+        return h.qemu_argv or []
+
+    def _root_drive(self, argv: list[str]) -> str:
+        (drive,) = [a for a in argv if a.startswith("id=rootfs,")]
+        return drive
+
+    def test_root_overlay_is_unsafe_by_default(self, vm_dirs: Any) -> None:
+        argv = self._launch_argv(vm_dirs, ost=1)
+        assert self._root_drive(argv).endswith(
+            ",format=qcow2,if=none,discard=unmap,cache=unsafe"
+        )
+        assert "rootflags=discard" in argv[argv.index("-append") + 1].split()
+        assert any(
+            a.startswith("id=disk1,") and a.endswith(",cache=unsafe")
+            for a in argv
+        )
+
+    def test_root_overlay_takes_the_mode(self, vm_dirs: Any) -> None:
+        argv = self._launch_argv(vm_dirs, ost=1, disk_cache="none")
+        assert self._root_drive(argv).endswith(",cache=none")
+
+    def test_shared_vm_root_is_unsafe(self, vm_dirs: Any) -> None:
+        argv = self._launch_argv(vm_dirs, mdt=1, share_disks=True)
+        assert self._root_drive(argv).endswith(",cache=unsafe")
+        assert any(
+            a.startswith("id=disk1,") and a.endswith(",cache=none")
+            for a in argv
+        )
+
     def test_launch_nvme_after_virtio_disks(self, vm_dirs: Any) -> None:
         _, overlays, disks = vm_dirs
         kernel = overlays / "vmlinuz"
@@ -237,6 +319,11 @@ class TestDataDiskArgs:
                 f"id=nvme{n},file={path},format=raw,if=none,"
                 "discard=ignore,detect-zeroes=off,cache=none"
             ) in argv
+
+    def test_nvme_is_unsafe_by_default(self, vm_dirs: Any) -> None:
+        vm = _vm("d-a", nvme_sizes=[1 << 30])
+        vm.nvme_paths()[0].touch()
+        assert qemu_run.nvme_disk_args(vm)[1].endswith(",cache=unsafe")
 
     def test_long_vm_names_get_distinct_nvme_serials(
         self, vm_dirs: Any
@@ -477,6 +564,57 @@ class TestCreateDisks:
         assert [c[0] for c in sudo.cmds] == ["truncate"]
         assert all(c[0] != "truncate" for c in rec.cmds)
 
+    def test_windows_pi_preallocation_keeps_extended_l2(
+        self, tmp_path: Path
+    ) -> None:
+        vm = VMInfo(
+            name="d-a",
+            ip="",
+            backend="whpx",
+            ost_pi="mixed",
+            ost_disks=2,
+            disk_dir=str(tmp_path),
+            disk_prealloc="falloc",
+        )
+        calls: list[list[str]] = []
+        size = 4096
+        disk = vm.disk_path(1)
+
+        def make(cmd: list[str]) -> None:
+            calls.append(cmd)
+            disk.write_bytes(bytes(size))
+
+        whpx_create.data_disk(vm, disk, size, make)
+        assert calls[0][4:7] == [
+            "qcow2",
+            "-o",
+            "preallocation=metadata,extended_l2=on,cluster_size=16384",
+        ]
+
+    def test_windows_pi_preallocation_falls_back_to_writing(
+        self, tmp_path: Path
+    ) -> None:
+        vm = VMInfo(
+            name="d-a",
+            ip="",
+            backend="whpx",
+            ost_pi="mixed",
+            ost_disks=2,
+            disk_dir=str(tmp_path),
+            disk_prealloc="falloc",
+        )
+        size = 4096
+        disk = vm.disk_path(2)
+        modes: list[str] = []
+
+        def make(cmd: list[str]) -> None:
+            modes.append(cmd[cmd.index("-o") + 1].split(",")[0])
+            disk.write_bytes(bytes(size if len(modes) > 1 else 0))
+
+        whpx_create.data_disk(vm, disk, size, make)
+        assert modes == ["preallocation=metadata", "preallocation=full"]
+        assert vm.disk_prealloc == "full"
+
     def test_prealloc_uses_qemu_img(self, vm_dirs: Any) -> None:
         vm = VMInfo(name="d-a", ip="", ost_disks=1, disk_prealloc="falloc")
         rec = _Recorder()
@@ -599,6 +737,82 @@ def test_clean_counts_disks_in_the_disk_dir(vm_dirs: Any) -> None:
     assert idle["bytes"] >= 8192
 
 
+# ── reporting the cache mode ─────────────────────────────
+
+
+class TestCacheReport:
+    def test_create_report(self, vm_dirs: Any) -> None:
+        assert vm_commands._cache_desc(_vm("d-a", ost=1)) == "unsafe (default)"
+        assert (
+            vm_commands._cache_desc(_vm("d-b", ost=1, disk_cache="none"))
+            == "none"
+        )
+        assert vm_commands._cache_desc(_vm("d-c", mdt=1, share_disks=True)) == (
+            "unsafe (default), none on the shared data disks"
+        )
+        assert vm_commands._cache_desc(_vm("d-d", disks_from="d-c")) == (
+            "unsafe (default), none on the shared data disks"
+        )
+
+    def test_create_dry_run(
+        self, vm_dirs: Any, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = argparse.Namespace(
+            name="d-a",
+            json=False,
+            vcpus=2,
+            mem=2048,
+            mdt_disks=1,
+            ost_disks=2,
+            disk_cache="",
+            share_disks=True,
+            arch="x86_64",
+        )
+        vm_commands._print_create_plan(
+            args,
+            exists=False,
+            tap="tap-d-a",
+            mac="AA:FC:00:01:02:03",
+            image="/img",
+            kernel="/vmlinuz",
+            kver="5.14",
+            os_target="rocky9",
+            variant="base",
+            extra_nic_types=[],
+            disk_size=500 << 20,
+            root_size=10 << 30,
+        )
+        out = capsys.readouterr().out
+        assert (
+            "  cache:   unsafe (default), none on the shared data disks\n"
+            in out
+        )
+
+    def test_list_json(
+        self, vm_dirs: Any, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import json
+
+        from ltvm_pkg.qemu_run import MemoryBudget
+
+        _vm("d-a", ost=1)
+        _vm("d-b", mdt=1, share_disks=True)
+        _vm("d-c", ost=1, disk_cache="none")
+        budget = MemoryBudget(11264, "MemTotal", 1024, 2.0)
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=False),
+            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+        ):
+            vm_commands.cmd_list(argparse.Namespace(json=True))
+        data = json.loads(capsys.readouterr().out)
+        modes = {v["name"]: v["disk_cache"] for v in data["vms"]}
+        assert modes == {
+            "d-a": {"root": "unsafe", "data": "unsafe"},
+            "d-b": {"root": "unsafe", "data": "none"},
+            "d-c": {"root": "none", "data": "none"},
+        }
+
+
 # ── vm set --disk-cache ──────────────────────────────────
 
 
@@ -620,7 +834,9 @@ class TestVmSet:
         assert self._set("none").disk_cache == "none"
 
     def test_default_clears_it(self, vm_dirs: Any) -> None:
-        assert self._set("default", disk_cache="unsafe").disk_cache == ""
+        vm = self._set("default", disk_cache="none")
+        assert vm.disk_cache == ""
+        assert vm.cache_mode == "unsafe"
 
     def test_shared_disks_refuse_another_mode(self, vm_dirs: Any) -> None:
         with pytest.raises(SystemExit):
@@ -735,6 +951,24 @@ class TestCluster:
         assert f"disks:   in {disks}" in out
         assert "cache:   none" in out
         assert "prealloc: falloc" in out
+
+    def test_dry_run_names_the_default(
+        self, vm_dirs: Any, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = argparse.Namespace(
+            name="d",
+            nodes=["mgs+mds:d-mds1:1", "client:d-c"],
+            vcpus=2,
+            mem=None,
+            os=None,
+            arch=None,
+            disk_size=None,
+            nic=None,
+            dry_run=True,
+            owner_id="test",
+        )
+        vm_cluster.cmd_cluster_create(args)
+        assert "cache:   unsafe (default)\n" in capsys.readouterr().out
 
 
 # ── parser ───────────────────────────────────────────────

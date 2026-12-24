@@ -33,7 +33,7 @@ def _read(vm: VMInfo, command: str, deadline: float | None = None) -> str:
         if remaining < 1:
             raise TimeoutError(f"{vm.name}: timed out waiting for NIC setup")
         timeout = min(timeout, int(remaining))
-    result = run_ssh(vm.ip, command, timeout=timeout, retry_connect=False)
+    result = run_ssh(vm.ssh_host, command, timeout=timeout, retry_connect=False)
     if result.returncode:
         # An unreadable guest state must not look like a valid layout.
         raise ValueError(
@@ -94,7 +94,7 @@ def _members(body: str) -> dict[str, set[str]]:
 def _check_networks(vm: VMInfo, deadline: float | None = None) -> None:
     """Reject an old image or saved config that ignored explicit LNet names."""
     wanted: dict[str, set[str]] = {}
-    for index, nic in enumerate(vm.nics, start=1):
+    for index, nic, _tap, _mac in vm.extra_nics():
         if nic.net:
             wanted.setdefault(nic.net, set()).add(f"eth{index}")
     if not wanted:

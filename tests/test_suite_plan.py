@@ -336,16 +336,16 @@ class TestTimingStore:
 
 
 class TestEstimate:
-    def test_ci_then_local_then_default(self) -> None:
+    def test_local_then_ci_then_default(self) -> None:
         secs, src = sp.estimate(
             ["1", "2", "3"], {"1": [10, 30, 20], "2": [7]}, {"1": 100.0}
         )
         assert secs == {
-            "1": 100 * sp.CI_SCALE,
+            "1": 20.0,
             "2": 7.0,
             "3": sp.DEFAULT_SUBTEST_SECONDS,
         }
-        assert src == {"1": "ci", "2": "local", "3": "default"}
+        assert src == {"1": "local", "2": "local", "3": "default"}
 
     def test_scale_learned_from_the_suite(self) -> None:
         local = {str(i): [10] for i in range(5)}
@@ -409,14 +409,41 @@ class TestPlan:
         ids = [j["id"] for j in jobs]
         assert ids == ["sanity.1of3", "sanity.2of3", "sanity.3of3", "pfl"]
         assert [t for j in jobs[:3] for t in j["only"]] == names
-        assert jobs[0]["est"] == 400 + sp.JOB_OVERHEAD_SECONDS
+        # The suite's first job mounts; the next two run on its mount.
+        assert jobs[0]["est"] == 400 + sp.MOUNT_JOB_SECONDS
+        assert [j["setup"] for j in jobs] == [
+            sp.MOUNT_JOB_SECONDS,
+            sp.KEPT_MOUNT_JOB_SECONDS,
+            sp.KEPT_MOUNT_JOB_SECONDS,
+            sp.MOUNT_JOB_SECONDS,
+        ]
+        assert jobs[1]["est"] == 400 + sp.KEPT_MOUNT_JOB_SECONDS
         assert jobs[0]["sources"] == {"local": 4}
         # A suite run whole passes no --only, so nothing the parse
         # missed is left out.
         assert jobs[3]["only"] is None and jobs[3]["tests"] == ["1"]
         assert jobs[3]["kind"] == "single"
 
-    def test_ci_comes_first_and_is_asked_once(self, tmp_path: Path) -> None:
+    def test_every_job_mounts_where_mounts_are_not_kept(
+        self, tmp_path: Path
+    ) -> None:
+        names = [str(i) for i in range(1, 7)]
+        tree = _tree(tmp_path, {"sanity.sh": _script(names)})
+        store = self._store(tmp_path, {n: 100 for n in names})
+        jobs = sp.plan(
+            [sp.SuiteSpec("sanity")],
+            tree,
+            200,
+            store=store,
+            ci=None,
+            keeps_mount=lambda shape: False,
+        )
+        assert len(jobs) == 3
+        assert {j["setup"] for j in jobs} == {sp.MOUNT_JOB_SECONDS}
+
+    def test_local_comes_first_and_ci_is_asked_once(
+        self, tmp_path: Path
+    ) -> None:
         tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3"])})
         asked: list[str] = []
 
@@ -429,10 +456,43 @@ class TestPlan:
         assert asked == ["sanity"]
         assert jobs[0]["weights"] == {
             "1": 5.0,
-            "2": 60.0 * sp.CI_SCALE,
+            "2": 5.0,
             "3": sp.DEFAULT_SUBTEST_SECONDS,
         }
-        assert jobs[0]["sources"] == {"local": 1, "ci": 1, "default": 1}
+        assert jobs[0]["sources"] == {"local": 2, "default": 1}
+
+    def test_wall_clock_factor_changes_slice_lengths(
+        self, tmp_path: Path
+    ) -> None:
+        tree = _tree(tmp_path, {"sanity.sh": _script(["1", "2", "3", "4"])})
+        specs = [sp.SuiteSpec("sanity")]
+
+        def ci(suite: str) -> dict[str, float]:
+            return dict.fromkeys(["1", "2", "3", "4"], 120.0)
+
+        ordinary = sp.plan(specs, tree, 90, ci=ci)
+        warp = sp.plan(
+            specs, tree, 90, ci=ci, wall_factor=lambda suite, shape: 0.5
+        )
+        assert len(ordinary) == 3
+        assert len(warp) == 2
+        assert sum(sum(j["weights"].values()) for j in warp) == 120
+
+    def test_a_suite_moved_whole_leaves_no_job_behind(
+        self, tmp_path: Path
+    ) -> None:
+        """An empty `only` would run every subtest of the suite."""
+        tree = _tree(tmp_path, {"sanity": _script(["1", "2", "3"])})
+        jobs = sp.plan(
+            [sp.SuiteSpec("sanity")],
+            tree,
+            600,
+            selections={"sanity": sp.Selection(["2"])},
+            store=sp.TimingStore(tmp_path / "t.json"),
+            ci=lambda suite: {},
+            subtest_shape=lambda spec, test: ("mdt4", "single"),
+        )
+        assert [(j["shape"], j["only"]) for j in jobs] == [("mdt4", ["2"])]
 
     def test_selection_keeps_order_and_passes_only(
         self, tmp_path: Path

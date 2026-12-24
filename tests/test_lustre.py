@@ -436,6 +436,40 @@ class TestTreeClaim:
         )
         assert "distclean" in self._run(lustre, kernel)
 
+    def test_other_target_claim_removes_module_common(
+        self, tmp_path: Path
+    ) -> None:
+        """.module-common.o holds the last kernel's vermagic, distclean
+        leaves it, and the next kernel's build would keep it."""
+        lustre, kernel = self._tree(tmp_path)
+        self._claim(
+            lustre,
+            _tree_claim("rocky10", "x86_64", "base", "6.12.0-el10_lustre"),
+        )
+        stale = [
+            lustre / d / name
+            for d in (".", "lnet/klnds/o2iblnd")
+            for name in (".module-common.o", "..module-common.o.cmd")
+        ]
+        staged = lustre / ".ltvm-staging/rocky10/lustre.ko"
+        source = lustre / "module-common.c"
+        for f in [*stale, staged, source]:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("")
+
+        script = self._run(lustre, kernel)
+        sweep = next(
+            ln
+            for ln in script.splitlines()
+            if ln.startswith("find .") and "'*.ko'" in ln
+        )
+        assert script.index("distclean") < script.index(sweep)
+        assert script.index(sweep) < script.index("\nmake ")
+        subprocess.run(["bash", "-c", sweep], cwd=lustre, check=True)
+
+        assert [f for f in stale if f.exists()] == []
+        assert staged.exists() and source.exists()
+
     def test_stale_sibling_stamp_does_not_force_distclean(
         self, tmp_path: Path
     ) -> None:

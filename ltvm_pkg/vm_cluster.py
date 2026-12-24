@@ -12,13 +12,15 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import guest_reclaim as _reclaim
-from . import numa_dist, shmrdma_req, vm_claim
+from . import host_dump, numa_dist, shmrdma_req, vm_claim, whpx_create
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
@@ -28,6 +30,7 @@ from .qemu_run import (
     shared_numa_problem,
 )
 from .vm_net import (
+    GUEST_HOSTS_DEFAULT_SCRIPT,
     SSH_KEEPALIVE_OPTS,
     SSH_OPTS,
     nic_network_problem,
@@ -44,6 +47,7 @@ from .vm_state import (
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
     MDT_PLACEMENTS,
+    SHARED_DISK_CACHE,
     SOCKETS,
     ClusterInfo,
     ClusterNode,
@@ -51,6 +55,7 @@ from .vm_state import (
     VMInfo,
     VMNotFound,
     cluster_ssh_timeout,
+    default_disk_cache,
     lustre_libdir,
     mdt_layout,
 )
@@ -316,11 +321,19 @@ def _net_lnet(
     raise ValueError(f"no {family} address on {where}, which carries {net}")
 
 
+def _node_ssh(name: str, ip: str) -> str:
+    try:
+        vm = VMInfo.load(name)
+    except VMNotFound:
+        return ip
+    return vm.ssh_host if vm.fork_ram else ip
+
+
 def _probe_node_lnet(
     node: ClusterNode, ip_family: str, all_nets: bool = False
 ) -> ClusterLnet:
     """Ask *node* which net and address its NID is on."""
-    r = run_ssh(node.ip, LNET_PROBE, timeout=30)
+    r = run_ssh(_node_ssh(node.name, node.ip), LNET_PROBE, timeout=30)
     if r.returncode != 0:
         die(
             f"cannot read the LNet config of {node.name}: "
@@ -430,6 +443,8 @@ def generate_local_sh(
     ost_count: int = 0,
     ost_files: OstFilePlan | None = None,
     shared_nfs: bool = False,
+    ost_pi: dict[str, str] | None = None,
+    fstypes: dict[str, str] | None = None,
 ) -> str:
     """Generate the cluster block for cfg/local.sh.
 
@@ -442,7 +457,8 @@ def generate_local_sh(
     ``fstype`` selects the OSD backend.  Only this line changes for
     ZFS: the MDSDEV*/OSTDEV* written above are the *vdevs* ZFS builds
     its pools on (test-framework.sh's mdsvdevname/ostvdevname), and the
-    dataset names default to ``$FSNAME-mdt<n>/mdt<n>``.
+    dataset names default to ``$FSNAME-mdt<n>/mdt<n>``.  ``fstypes``
+    names another backend for the "mdt", "ost" or "mgt" targets.
 
     ``lnet`` is the net the MGS runs, from probe_mgs_lnet().  Without
     it, the MGS NID is its mgmt address on tcp.
@@ -457,10 +473,18 @@ def generate_local_sh(
 
     ``shared_nfs`` means every client has mounted the cluster share.
     """
-    from ltvm_pkg.deploy import env_count, fstype_line, ost_file_path
+    from . import nvme_pi
+    from .deploy import (
+        FSTYPES,
+        env_count,
+        fstype_line,
+        ost_file_path,
+        role_fstype_line,
+    )
 
-    if fstype not in ("ldiskfs", "zfs"):
-        raise ValueError(f"unsupported fstype: {fstype!r}")
+    for fs in (fstype, *(fstypes or {}).values()):
+        if fs not in FSTYPES:
+            raise ValueError(f"unsupported fstype: {fs!r}")
     mgs = cluster.mgs_node()
     if lnet is None:
         lnet = ClusterLnet(nettype="tcp", mgsnid=f"{mgs.ip}@tcp")
@@ -496,9 +520,10 @@ def generate_local_sh(
         lines.append(f"mgsfailover_HOST={partner_of[mgs.name]}")
     lines.append(f"MGSNID={lnet.mgsnid}")
 
-    combined = mgs.is_mds
-    if not combined:
-        lines.append("MGSDEV=/dev/vdb")
+    if mgs.own_mgt:
+        # After the MDTs where the host has some, so they keep their names.
+        letter = chr(ord("b") + (mgs.mdt_disks if mgs.is_mds else 0))
+        lines.append(f"MGSDEV=/dev/vd{letter}")
     lines.append("")
 
     if mds_list:
@@ -510,8 +535,8 @@ def generate_local_sh(
             lines.append(f"MDSSIZE={mds_kb}")
 
         # MDS disks always start at /dev/vdb on the MDS node: a
-        # combined MGS uses the first MDT, and a separate one has its
-        # disk on its own node.
+        # combined MGS uses the first MDT, and an MGT of its own is
+        # after the MDTs or on another node.
         layout = mdt_layout(mds_list, cluster.mdt_placement)
         for mdt_idx, (mds_node, d) in enumerate(layout, 1):
             lines.append(f"MDSDEV{mdt_idx}=/dev/vd{chr(ord('b') + d)}")
@@ -534,22 +559,26 @@ def generate_local_sh(
         if ost_kb:
             lines.append(f"OSTSIZE={ost_kb}")
 
+        if ost_pi:
+            lines.extend(("LTVM_PI_INTERVAL=()", *nvme_pi.FLAKEY_CONFIG))
         ost_idx = 1
         for oss_node in oss_list:
-            disk_offset = 1
-            if oss_node.is_mgs and not oss_node.is_mds:
-                disk_offset = 2
+            # OST disks come after the node's MDTs and its MGT.
+            disk_offset = 1 + int(oss_node.own_mgt)
             if oss_node.is_mds:
-                # If this OSS node is also the MDS, OST disks come
-                # after the MDT disks.  Note: an OSS+MDS+MGS node has
-                # `combined=True` (mgs.is_mds is True for it), so the
-                # extra-MGS-disk offset only applies in the standalone
-                # MGS case which lives on a different node entirely.
-                disk_offset = 1 + oss_node.mdt_disks
+                disk_offset += oss_node.mdt_disks
 
             for d in range(oss_node.ost_disks):
-                letter = chr(ord("a") + disk_offset + d)
-                lines.append(f"OSTDEV{ost_idx}=/dev/vd{letter}")
+                mode = (ost_pi or {}).get(oss_node.name)
+                if mode:
+                    lines.extend(
+                        nvme_pi.config_lines(
+                            oss_node.name, d + 1, mode, ost_idx
+                        )
+                    )
+                else:
+                    letter = chr(ord("a") + disk_offset + d)
+                    lines.append(f"OSTDEV{ost_idx}=/dev/vd{letter}")
                 lines.append(f"ost{ost_idx}_HOST={oss_node.name}")
                 if oss_node.name in partner_of:
                     lines.append(
@@ -594,6 +623,9 @@ def generate_local_sh(
         lines.append(f"SHARED_DIRECTORY=${{SHARED_DIRECTORY:-{SHARED_MOUNT}}}")
     lines.append("")
 
+    # FSTYPE last: the suite runner records the last one in the file.
+    for role, fs in (fstypes or {}).items():
+        lines.append(role_fstype_line(role, fs))
     lines.append(fstype_line(fstype))
     lines.append("OSTSEQWIDTH=${OSTSEQWIDTH:-0x20000}")
     lines.append("")
@@ -605,6 +637,8 @@ def generate_local_sh(
     # FAILURE_MODE=HARD calls these with a node name; see ltvm-power.sh.
     lines.append(f'POWER_DOWN="{POWER_HELPER} off"')
     lines.append(f'POWER_UP="{POWER_HELPER} on"')
+    # What recovery-*-scale runs on the clients, as cfg/ncli.sh sets it.
+    lines.append("CLIENT_LOADS=(${LOADS:-dd tar dbench iozone})")
     # A failover partner must reread the partitions before an import;
     # see ltvm-zpool.sh.
     lines.append(f"ZPOOL={ZPOOL_HELPER}")
@@ -661,14 +695,19 @@ def _create_one_node(
     disk_dir: str = "",
     disk_cache: str = "",
     disk_prealloc: str = "",
+    disk_floor: str | None = None,
     eth0_speed: int | None = None,
+    backend: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
+    ost_pi: str = "",
     pin: bool | None = None,
+    l3_bind: bool | None = None,
     page_reporting: bool | None = None,
     guest_reclaim: bool | None = None,
     host: str = "",
+    kdump: bool | None = None,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -687,7 +726,7 @@ def _create_one_node(
     `nics` is an optional list of canonical `--nic` spec strings that get
     applied uniformly to every node; cmd_cluster_create has parsed them.
     """
-    mgs_disk = 1 if (node.is_mgs and not node.is_mds) else 0
+    mgs_disk = int(node.own_mgt)
     # No `sudo` prefix when already root: cluster create requires root, so
     # a nested sudo would reset SUDO_USER to "root" in the child and the
     # child's ~/.ssh bookkeeping would target root's home instead of the
@@ -729,6 +768,8 @@ def _create_one_node(
     cmd += ["--ost-disks", str(node.ost_disks)]
     for nic in nics or []:
         cmd += ["--nic", nic]
+    if ost_pi and node.ost_disks:
+        cmd += ["--ost-pi", ost_pi]
     if nvme_sizes:
         from .vm_commands import _size_label
 
@@ -738,6 +779,8 @@ def _create_one_node(
         cmd += ["--share-disks"]
     if node.failover_for:
         cmd += ["--disks-from", node.failover_for]
+    if disk_floor is not None:
+        cmd += ["--disk-floor", str(disk_floor)]
     if not node.failover_for or nvme_sizes:
         if disk_dir:
             cmd += ["--disk-dir", disk_dir]
@@ -752,6 +795,8 @@ def _create_one_node(
         cmd.append("--disable-nesting")
     if no_ksm:
         cmd.append("--no-ksm")
+    if backend:
+        cmd += ["--backend", backend]
     if numa_nodes:
         cmd += ["--numa-nodes", str(numa_nodes)]
     if numa_dist:
@@ -762,12 +807,16 @@ def _create_one_node(
         cmd += ["--host-node", str(host_node)]
     if pin is not None:
         cmd.append("--pin" if pin else "--no-pin")
+    if l3_bind is not None:
+        cmd.append("--l3-bind" if l3_bind else "--no-l3-bind")
     if page_reporting is not None:
         cmd.append(
             "--page-reporting" if page_reporting else "--no-page-reporting"
         )
     if guest_reclaim is not None:
         cmd.append("--guest-reclaim" if guest_reclaim else "--no-guest-reclaim")
+    if kdump is not None:
+        cmd.append("--kdump" if kdump else "--no-kdump")
     if p2pmem and node.is_client:
         cmd += ["--p2pmem", p2pmem]
     if eth0_speed is not None:
@@ -1316,6 +1365,7 @@ def _print_cluster_plan(
     node_kernels: dict[str, str | None],
     node_nvme: dict[str, list[int]],
     node_variants: dict[str, str | None] | None = None,
+    ost_pi: str = "",
     arch: str | None,
     kernel: str | None,
     variant: str,
@@ -1327,8 +1377,10 @@ def _print_cluster_plan(
     disk_dir: str = "",
     disk_cache: str = "",
     disk_prealloc: str = "",
+    disk_floor: str | None = None,
     disable_nesting: bool = False,
     no_ksm: bool = False,
+    backend: str = "",
 ) -> None:
     """Report what `cluster create` would do, for --dry-run.
 
@@ -1344,6 +1396,8 @@ def _print_cluster_plan(
         disks = []
         if node.mdt_disks:
             disks.append(f"{node.mdt_disks} MDT")
+        if node.own_mgt:
+            disks.append("1 MGT")
         if node.ost_disks:
             disks.append(f"{node.ost_disks} OST")
         if node.failover_for:
@@ -1356,6 +1410,7 @@ def _print_cluster_plan(
             f"  {node.name:<20} roles={'+'.join(node.roles):<16} "
             f"disks={', '.join(disks) or 'none'}"
             + (f"  nvme={nvme}" if nvme else "")
+            + (f"  OST PI={ost_pi}" if ost_pi and node.ost_disks else "")
             + (f"  target={own}" if own else "")
             + (f"  kernel={own_kernel}" if own_kernel else "")
             + (f"  variant={own_variant}" if own_variant else "")
@@ -1369,6 +1424,8 @@ def _print_cluster_plan(
     )
     variant_desc = f" variant={variant}" if variant != "base" else ""
     print(f"  target:  {os_target or 'default'}{arch_desc}{variant_desc}")
+    if backend:
+        print(f"  backend: {backend}")
     print(f"  kernel:  {kernel or 'target default'}")
     print(f"  cpu/mem: {vcpus} vcpus, {mem_desc}")
     if disk_size:
@@ -1377,10 +1434,14 @@ def _print_cluster_plan(
         print(f"  root:    {root_size} each")
     if disk_dir:
         print(f"  disks:   in {disk_dir}")
-    if disk_cache:
-        print(f"  cache:   {disk_cache}")
+    cache = disk_cache or f"{default_disk_cache()} (default)"
+    if any(n.failover_for for n in node_specs):
+        cache += f", {SHARED_DISK_CACHE} on the failover pairs' shared disks"
+    print(f"  cache:   {cache}")
     if disk_prealloc:
         print(f"  prealloc: {disk_prealloc}")
+    if disk_floor is not None:
+        print(f"  floor:   {disk_floor} kept free")
     if nics:
         print(f"  nics:    eth0 (mgmt) + {', '.join(nics)}")
     if kernel_args:
@@ -1393,6 +1454,56 @@ def _print_cluster_plan(
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
 
+def _require_cluster_disk(
+    cluster_name: str,
+    node_specs: list[ClusterNode],
+    node_nvme: dict[str, list[int]],
+    disk_size: str | None,
+    disk_dir: str | None,
+    floor_arg: str | None,
+    wait_seconds: int,
+    *,
+    preallocate: bool = False,
+    room: dict[str, Any] | None = None,
+) -> None:
+    """Admit the cluster's disk growth as one unit (disk_reserve), or
+    wait up to *wait_seconds* for it: each node's create then finds its
+    VM reserved and adds nothing of its own, so no cluster is left half
+    made for want of disk space."""
+    from . import disk_floor
+    from .vm_commands import _parse_disk_size, wait_for_disk_room
+
+    try:
+        floor = disk_floor.floor_of({"disk_floor": floor_arg})
+    except disk_floor.SizeError as e:
+        die(f"--disk-floor: {e}")
+    size = _parse_disk_size(disk_size)
+    data = 0
+    for n in node_specs:
+        disks = 0
+        if not n.failover_for:
+            disks = n.mdt_disks + int(n.own_mgt) + n.ost_disks
+        data += disks * size + sum(node_nvme.get(n.name) or [])
+    room = room or {}
+    data_dir = Path(
+        disk_dir or room.get("root_dir") or disk_floor.overlays_dir()
+    )
+    nodes = [n.name for n in node_specs]
+    wait_for_disk_room(
+        cluster_name,
+        lambda: disk_floor.create_shortfall(
+            floor,
+            data_dir,
+            len(nodes) * disk_floor.ROOT_GROWTH,
+            data if preallocate else int(data * disk_floor.DATA_FILL),
+            nodes=nodes,
+            name=cluster_name,
+            **room,
+        ),
+        wait_seconds,
+    )
+
+
 def _require_cluster_memory(
     node_specs: list[ClusterNode],
     mem: int | None,
@@ -1402,6 +1513,8 @@ def _require_cluster_memory(
     unmerged_ram: bool = False,
     owner_id: str | None = None,
     reclaim: bool = False,
+    backend: str = "",
+    p2pmem: str = "",
 ) -> None:
     """Refuse a cluster whose nodes cannot all start, before any does.
 
@@ -1413,13 +1526,20 @@ def _require_cluster_memory(
     from .qemu_run import (
         PODMAN_LABEL,
         charged_mb,
+        fixed_count,
         guest_memory_budget,
         live_admits,
+        macos_fixed,
         podman_machine_memory,
         running_vm_memory,
     )
     from .target_config import TargetConfig
 
+    if backend:
+        whpx_create.cluster_memory(
+            node_specs, mem, node_targets, os_target, p2pmem, wait_seconds
+        )
+        return
     budget = guest_memory_budget()
     if budget is None:
         return
@@ -1443,8 +1563,17 @@ def _require_cluster_memory(
         else running_vm_memory(overcommit=budget.overcommit)
     )
     used = sum(m for _, m in running)
+    limit = budget.limit_mb
+    describe = budget.describe()
+    fixed = budget.packing is not None and macos_fixed(budget.packing, owner_id)
+    if fixed:
+        describe = f"{budget.source} {budget.total_mb} MiB less the reserve"
+        limit, counted = fixed_count(budget)
+        need = sum(sizes.values())
+        if not wait_seconds:
+            running, used = counted, sum(m for _, m in counted)
     biggest = max(sizes.values(), default=0)
-    if biggest <= budget.budget_mb and used + need <= budget.limit_mb:
+    if biggest <= budget.budget_mb and used + need <= limit:
         # Each node's create checks live memory for itself only, so
         # without --wait the last nodes found no room and rolled the
         # first back.
@@ -1469,7 +1598,8 @@ def _require_cluster_memory(
             f"{len(node_specs)} nodes now\n"
             f"  requested:    {total} MiB\n"
             f"  room:         {max(0, headroom)} MiB of "
-            f"{live.available_mb} MiB available"
+            f"{(live.compressible_mb if fixed else 0) or live.available_mb} "
+            "MiB available"
             + (
                 f"\n  memory pressure: {live.describe_pressure()}"
                 if live.pressure
@@ -1481,10 +1611,10 @@ def _require_cluster_memory(
     lines = [
         f"not enough memory for the cluster's {len(node_specs)} nodes",
         f"  requested:    {need} MiB ({', '.join(f'{n} {m}' for n, m in sizes.items())})",
-        f"  host budget:  {budget.limit_mb} MiB ({budget.describe()}"
+        f"  host budget:  {limit} MiB ({describe}"
         + (
             f", overcommit {budget.overcommit:g}"
-            if budget.overcommit != 1.0
+            if budget.overcommit != 1.0 and not fixed
             else ""
         )
         + ")",
@@ -1535,7 +1665,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             orphaned = False
         if orphaned is False:
             die(f"cluster '{cluster_name}' already exists")
-        if orphaned:
+        if orphaned and not getattr(args, "dry_run", False):
             record.unlink(missing_ok=True)
             print(
                 f"removed stale cluster record {cluster_name}: "
@@ -1599,6 +1729,28 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     if not any(n.is_mds for n in node_specs):
         die("cluster needs at least one node with mds role")
 
+    if getattr(args, "mgt_disk", False):
+        mgs = next(n for n in node_specs if n.is_mgs)
+        if not mgs.is_mds:
+            die(
+                f"--mgt-disk: {mgs.name} is no MDS, so its MGT has a disk "
+                f"of its own already"
+            )
+        mgs.mgt_disk = True
+
+    ost_pi = getattr(args, "ost_pi", None) or ""
+    if ost_pi:
+        from . import nvme_pi
+
+        if partners:
+            die("--ost-pi cannot be used with --failover")
+        oss_nodes = [n for n in node_specs if n.is_oss]
+        if not oss_nodes:
+            die("--ost-pi requires an OSS")
+        for node in oss_nodes:
+            if problem := nvme_pi.layout_problem(ost_pi, node.ost_disks):
+                die(f"{node.name}: {problem}")
+
     node_nvme = _node_nvme_sizes(
         node_specs,
         getattr(args, "client_nvme", None) or [],
@@ -1648,6 +1800,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         "disk_dir": args.disk_dir,
         "disk_cache": args.disk_cache,
         "disk_prealloc": args.disk_prealloc,
+        "disk_floor": getattr(args, "disk_floor", None),
     }
     # Multi-NIC: same list of --nic specs applies to every node in the
     # cluster.  The CLI layer (cli.py::cmd_cluster) collects them into
@@ -1675,13 +1828,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     shmrdma_flag = getattr(args, "shmrdma", "") or ""
     host_node = getattr(args, "host_node", -1)
     shared_ram = bool(shmrdma_flag) or any(n.on_switch for n in nic_specs)
+    backend = whpx_create.backend_for(args)
+    if backend:
+        whpx_create.check_shared(args, nic_specs)
     # What every node's create would refuse alike; the image checks stay
     # with the nodes, whose targets differ.
     problem = (
-        host_node_problem(host_node)
+        host_node_problem(host_node, backend=backend)
         or (
             shared_numa_problem(numa_nodes, _node_arch(os_target, arch))
-            if shared_ram
+            if shared_ram and not backend
             else None
         )
         or shmrdma_req.refusal(
@@ -1692,6 +1848,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 getattr(args, "p2pmem", "") or "",
             ),
             arch=_node_arch(os_target, arch),
+            backend=backend,
         )
     )
     if problem:
@@ -1726,6 +1883,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             node_kernels=node_kernels,
             node_nvme=node_nvme,
             node_variants=node_variants,
+            ost_pi=ost_pi,
             arch=arch,
             kernel=kernel,
             variant=variant,
@@ -1736,6 +1894,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             owner_id=owner_id,
             disable_nesting=disable_nesting,
             no_ksm=no_ksm,
+            backend=backend,
             **disk_opts,
         )
         if node_hosts or node_nics:
@@ -1769,6 +1928,25 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 page_reporting=getattr(args, "page_reporting", None),
                 guest_reclaim=getattr(args, "guest_reclaim", None),
             )
+        ),
+        backend=backend,
+        p2pmem=getattr(args, "p2pmem", "") or "",
+    )
+
+    _require_cluster_disk(
+        cluster_name,
+        node_specs,
+        node_nvme,
+        disk_size,
+        args.disk_dir,
+        disk_opts["disk_floor"],
+        wait_seconds,
+        preallocate=bool(args.disk_prealloc),
+        room=whpx_create.disk_room(
+            backend,
+            lambda: whpx_create.cluster_sizes(
+                node_specs, mem, node_targets, os_target
+            ),
         ),
     )
 
@@ -1818,13 +1996,17 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     or ("base" if node_targets[node.name] else variant),
                     share_disks=node.name in shared,
                     eth0_speed=getattr(args, "eth0_speed", None),
+                    backend=whpx_create.node_option(backend),
                     disable_nesting=disable_nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],
+                    ost_pi=ost_pi,
                     pin=getattr(args, "pin", None),
+                    l3_bind=getattr(args, "l3_bind", None),
                     page_reporting=getattr(args, "page_reporting", None),
                     guest_reclaim=getattr(args, "guest_reclaim", None),
                     host=node_hosts.get(node.name, ""),
+                    kdump=getattr(args, "kdump", None),
                     **disk_opts,
                 ): node
                 for node in wave
@@ -1909,6 +2091,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 **({"host": n.host} if n.host else {}),
                 **({"addr": n.addr} if n.addr else {}),
                 **({"ib_addr": n.ib_addr} if n.ib_addr else {}),
+                **({"mgt_disk": True} if n.mgt_disk else {}),
             }
             for n in node_specs
         ],
@@ -1936,9 +2119,21 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     for n in node_specs:
         partner = f" of {n.failover_for}" if n.failover_for else ""
         print(f"  {n.name:<20} {n.ip:<18} {'+'.join(n.roles)}{partner}")
+    if getattr(args, "image_lustre", False):
+        print()
+        _deploy_image_lustre(
+            argparse.Namespace(
+                name=cluster_name,
+                image_lustre=True,
+                mount=getattr(args, "mount", False),
+            )
+        )
+        return
     print(
         f"\nNext: ltvm cluster deploy {cluster_name} "
-        f"--build /path/to/lustre-release [--mount]"
+        f"--build /path/to/lustre-release [--mount]\n"
+        f"  or, with no tree: ltvm cluster deploy {cluster_name} "
+        f"--image-lustre [--mount]"
     )
 
 
@@ -1949,10 +2144,14 @@ def _deploy_one_node(
     zfs_staging: Path | None = None,
     userspace_only: bool = False,
     need_zfs: bool = False,
+    zfs_arc_max: str | None = None,
+    e2fsprogs: str | None = None,
 ) -> tuple[str, int, str]:
     """Deploy Lustre to one cluster node.
 
     ``need_zfs`` refuses a node that has no ZFS to run its targets on.
+    ``zfs_arc_max`` is --zfs-arc-max (deploy.configure_zfs_arc) and
+    ``e2fsprogs`` --e2fsprogs, which a Debian family node goes without.
 
     Returns (node_name, returncode, output_message).
 
@@ -1960,6 +2159,7 @@ def _deploy_one_node(
     pointed at; it determines where the per-tree staging dir lives.
     """
     from ltvm_pkg.deploy import (
+        configure_zfs_arc,
         configure_zfs_mmp,
         deploy_to_vm,
         require_zfs_modules,
@@ -1996,6 +2196,7 @@ def _deploy_one_node(
         if need_zfs:
             require_zfs_modules(vm)
             configure_zfs_mmp(vm)
+            configure_zfs_arc(vm, zfs_arc_max)
         # No fstype here: the cluster block written further down
         # (generate_local_sh) sets FSTYPE for every node, after anything
         # written here.
@@ -2005,7 +2206,17 @@ def _deploy_one_node(
             os_family=os_family,
             zfs_staging=zfs_staging,
             userspace_only=userspace_only,
+            zfs_arc_max=zfs_arc_max,
         )
+        if e2fsprogs:
+            from ltvm_pkg.e2fsprogs import OS_FAMILIES
+            from ltvm_pkg.e2fsprogs import install as install_e2fsprogs
+
+            if os_family in OS_FAMILIES:
+                now = install_e2fsprogs(vm, e2fsprogs)
+                print(f"    {node_name}: installed {now} from {e2fsprogs}")
+            else:
+                print(f"    {node_name}: keeps its e2fsprogs (no packages)")
         return node_name, 0, "ok"
     except RuntimeError as e:
         return node_name, 1, str(e)
@@ -2017,14 +2228,42 @@ def _deployed_fstype(cluster: ClusterInfo, os_family: str) -> str | None:
     from ltvm_pkg.deploy import read_kept_blocks
 
     try:
-        ip = VMInfo.load(cluster.local_node().name).ip
+        ip = VMInfo.load(cluster.local_node().name).ssh_host
         block = read_kept_blocks(ip, os_family).get(CLUSTER_BLOCK_BEGIN, "")
-    except (VMNotFound, OSError, subprocess.SubprocessError):
+    except (VMNotFound, OSError, RuntimeError, subprocess.SubprocessError):
         return None
-    m = re.search(
-        r"^FSTYPE=(?:\$\{_ltvm_env_FSTYPE:-)?(ldiskfs|zfs)\b", block, re.M
-    )
+    m = re.search(r"^FSTYPE=(?:\$\{_ltvm_env_FSTYPE:-)?(\w+)", block, re.M)
     return m.group(1) if m else None
+
+
+def _backends(
+    args: argparse.Namespace,
+    cluster: ClusterInfo,
+    fstype: str | None,
+    os_family: str,
+) -> tuple[str, dict[str, str]]:
+    """The cluster's FSTYPE, *fstype* or that of its last deploy, and the
+    backend of each kind of target that has another."""
+    given = {
+        role: fs
+        for role in ("mdt", "ost", "mgt")
+        if (fs := getattr(args, f"{role}_fstype", None))
+    }
+    roles = given
+    if fstype is None:
+        roles = {**cluster.fstypes, **given}
+        fstype = (
+            cluster.fstype or _deployed_fstype(cluster, os_family) or "ldiskfs"
+        )
+    mgs = cluster.mgs_node()
+    if "mgt" in given and not mgs.own_mgt:
+        die("--mgt-fstype: this cluster's MGT is MDT0 (see --mdt-fstype)")
+    # The framework tells a wbcfs MDT0 on the MGS's host to be the MGS.
+    if roles.get("mdt", fstype) == "wbcfs" and mgs.own_mgt and mgs.is_mds:
+        die("a wbcfs MDT0 holds the MGT; this cluster's has its own disk")
+    if "wbcfs" in (fstype, *roles.values()) and cluster.failover_partners():
+        die("wbcfs keeps a target in its node's memory: no failover")
+    return fstype, {r: fs for r, fs in roles.items() if fs != fstype}
 
 
 def _write_cluster_local_sh(
@@ -2208,6 +2447,7 @@ GUEST_HOSTS_END = "# --- END ltvm cluster"
 # new file, so /etc/hosts keeps its inode and mode; a file with no
 # trailing newline gets one, or the first entry would join its last line.
 _GUEST_HOSTS_SCRIPT = (
+    f"{{ {GUEST_HOSTS_DEFAULT_SCRIPT}; }} && "
     f"sed -i '/^{GUEST_HOSTS_BEGIN}/,/^{GUEST_HOSTS_END}/d' /etc/hosts && "
     '{ [ -z "$(tail -c 1 /etc/hosts)" ] || echo; cat; } >> /etc/hosts'
 )
@@ -2263,7 +2503,9 @@ def _distribute_cluster_hosts(
     )
     return _parallel_cluster_op(
         nodes,
-        lambda node: _write_cluster_hosts(node.name, ips[node.name], block),
+        lambda node: _write_cluster_hosts(
+            node.name, _node_ssh(node.name, ips[node.name]), block
+        ),
         success_verb="/etc/hosts written",
         failure_verb="/etc/hosts FAILED",
     )
@@ -2315,6 +2557,7 @@ command -v exportfs >/dev/null || {
     exit 1
 }
 install -d -m 1777 "$1"
+[ -L "$3" ] || { rmdir "$3" 2>/dev/null || :; ln -sT "$1" "$3"; }
 mkdir -p /etc/exports.d
 printf '%s\\n' "$2" > /etc/exports.d/ltvm-shared.exports
 systemctl enable --now nfs-server.service
@@ -2339,6 +2582,11 @@ elif findmnt --fstab --mountpoint "$target" >/dev/null; then
     exit 1
 fi
 
+if findmnt -M "$target" >/dev/null &&
+    ! timeout 20s stat -t "$target" >/dev/null 2>&1; then
+    # The server was given a new root disk (`ltvm vm reimage`).
+    umount -f -l "$target"
+fi
 if findmnt -M "$target" >/dev/null; then
     if ! findmnt -M "$target" -S "$source" -t nfs,nfs4 -O rw >/dev/null; then
         echo "$target is already mounted and is not a writable $source" >&2
@@ -2358,23 +2606,28 @@ fi
 
 
 def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
-    """Make the test share available on all clients, or warn and omit it."""
-    clients = cluster.client_nodes()
-    if len(clients) < 2:
+    """Make the test share available on all nodes, or warn and omit it.
+
+    The node the suites start on serves it: recovery-*-scale powers the
+    servers off, and parallel-scale-nfsv3 stops the MDS's NFS server."""
+    if len(cluster.client_nodes()) < 2:
         return False
-    server = cluster.mgs_node()
+    server = cluster.local_node()
+    others = [n for n in cluster.get_nodes() if n.name != server.name]
     export_line = " ".join(
         [SHARED_EXPORT]
         + [
             f"{n.addr or node_ips[n.name]}(rw,sync,no_root_squash,no_subtree_check)"
-            for n in clients
+            for n in others
         ]
     )
 
     def run_on(n: ClusterNode, script: str, *args: str) -> tuple[str, int, str]:
         cmd = shlex.join(["bash", "-ec", script, "ltvm-shared-nfs", *args])
         try:
-            result = run_ssh(node_ips[n.name], cmd, timeout=60)
+            result = run_ssh(
+                _node_ssh(n.name, node_ips[n.name]), cmd, timeout=60
+            )
         except (OSError, subprocess.SubprocessError) as e:
             return n.name, 1, str(e)
         return (
@@ -2384,7 +2637,7 @@ def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
         )
 
     _, rc, output = run_on(
-        server, _NFS_EXPORT_SCRIPT, SHARED_EXPORT, export_line
+        server, _NFS_EXPORT_SCRIPT, SHARED_EXPORT, export_line, SHARED_MOUNT
     )
     if rc:
         print(
@@ -2395,7 +2648,7 @@ def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
         return False
 
     failed = _parallel_cluster_op(
-        clients,
+        others,
         lambda n: run_on(
             n, _NFS_MOUNT_SCRIPT, f"{server.name}:{SHARED_EXPORT}", SHARED_MOUNT
         ),
@@ -2467,6 +2720,7 @@ def _cluster_staging_fresh(
     zfs_version: str | None,
     zfs_source: str | None,
     configure: str | None,
+    want_dkms: bool = False,
 ) -> bool:
     """Can cluster deploy ship this staging without a build?
 
@@ -2496,6 +2750,7 @@ def _cluster_staging_fresh(
         want_zfs=want_zfs,
         zfs_version=zfs_version,
         quiet=False,
+        want_dkms=want_dkms,
     )
 
 
@@ -2543,13 +2798,208 @@ def _staged_zfs(
             f"{rebuild_flag(staged_zfs)} --force"
         )
     print(f"    ZFS: {staged_zfs} ({target})")
+    from .cli.deploy import dkms_note
+
+    if note := dkms_note(meta):
+        print(f"  {note}")
     return zfs_staging
 
 
-def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+def _node_vm_family(cluster: ClusterInfo, name: str) -> tuple[VMInfo, str]:
+    """A node's VM record and the OS family of its target."""
+    try:
+        vm = VMInfo.load(name)
+    except VMNotFound as e:
+        die(f"cluster {cluster.name!r}: cannot load node: {e}")
+    if not vm.os_id:
+        return vm, "rhel"
+    from .target_config import TargetConfig
+
+    # Not DEFAULT_TARGET on a bad target: that deployed rocky9 modules
+    # onto whatever the cluster ran.
+    try:
+        return vm, TargetConfig(vm.os_id, arch=vm.arch or None).os_family
+    except ValueError as e:
+        die(f"cluster {cluster.name!r}: target {vm.os_id!r}: {e}")
+
+
+# Run on each node by --image-lustre: the Lustre its image holds, or
+# why it cannot run its roles from it.  argv: libdir, server (0 or 1),
+# the deploy record.
+_IMAGE_LUSTRE_PROBE = r"""
+libdir=$1 server=$2 deployed=$3
+if [ -e "$deployed" ]; then echo "a deploy installed Lustre over it"; exit 3; fi
+v=$(modinfo -F version lustre 2>/dev/null)
+if [ -z "$v" ]; then echo "no lustre.ko in its image"; exit 2; fi
+missing=
+[ -f "$libdir/tests/test-framework.sh" ] || missing="$missing $libdir/tests"
+if [ "$server" = 1 ]; then
+	for m in mgs mdt ofd osd_ldiskfs; do
+		modinfo -F filename "$m" >/dev/null 2>&1 || missing="$missing $m.ko"
+	done
+fi
+if [ -n "$missing" ]; then echo "its image lacks$missing"; exit 2; fi
+echo "$v"
+"""
+
+
+def image_lustre_versions(
+    cluster: ClusterInfo,
+    nodes: list[ClusterNode],
+    node_ips: dict[str, str],
+    node_families: dict[str, str],
+) -> dict[str, str]:
+    """The Lustre version each node's image holds; dies naming every
+    node that cannot run its roles from its image."""
+    from .deploy import DEPLOYED_FILES
+
+    def probe(n: ClusterNode) -> tuple[str, int, str]:
+        cmd = shlex.join(
+            [
+                "bash",
+                "-c",
+                _IMAGE_LUSTRE_PROBE,
+                "ltvm-image-lustre",
+                lustre_libdir(node_families[n.name]),
+                "1" if n.is_server else "0",
+                DEPLOYED_FILES,
+            ]
+        )
+        try:
+            r = run_ssh(node_ips[n.name], cmd, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            return n.name, 1, str(e)
+        out = (r.stdout or "").strip().splitlines()
+        return (
+            n.name,
+            r.returncode,
+            out[-1] if out else (r.stderr or "").strip(),
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as ex:
+        results = list(ex.map(probe, nodes))
+    bad = [f"  {name}: {msg}" for name, rc, msg in results if rc]
+    if bad:
+        die(
+            f"cluster {cluster.name!r} cannot run on its images' Lustre:\n"
+            + "\n".join(bad)
+            + "\n  a node whose image has no Lustre needs `ltvm target fetch "
+            "<target>`; one deployed to needs recreating, or `ltvm cluster "
+            "deploy --build <tree>`"
+        )
+    return {name: msg for name, _, msg in results}
+
+
+@contextlib.contextmanager
+def _nodes_in_hand(names: list[str]) -> Iterator[None]:
+    """Hold the deploy lock of every node in *names*; die naming a busy
+    one."""
+    try:
+        with vm_claim.deploy_locks(names):
+            yield
+    except vm_claim.DeployInProgress as e:
+        die(str(e))
+
+
+def _deploy_image_lustre(args: argparse.Namespace) -> None:
+    """`cluster deploy --image-lustre`: configure the cluster to run the
+    Lustre its images were built with, building and installing nothing."""
+    given = [
+        opt
+        for opt, dest in (
+            ("--build", "lustre_source"),
+            ("--userspace-only", "userspace_only"),
+            ("--server-only", "server_only"),
+            ("--client-only", "client_only"),
+            ("--zfs", "zfs"),
+            ("--zfs-version", "zfs_version"),
+            ("--zfs-source", "zfs_source"),
+            ("--dkms", "dkms"),
+            ("--e2fsprogs", "e2fsprogs"),
+            ("--configure", "configure"),
+            ("--force-compat", "force_compat"),
+        )
+        if getattr(args, dest, None)
+    ]
+    if given:
+        die(f"--image-lustre builds and installs nothing; drop {given[0]}")
+    if getattr(args, "fstype", None) == "zfs":
+        die("--image-lustre runs on ldiskfs: the published images have no ZFS")
+    if getattr(args, "zfs_arc_max", None) is not None:
+        die(
+            "--image-lustre runs on ldiskfs: the published images have no "
+            "ZFS; drop --zfs-arc-max"
+        )
     cluster = ClusterInfo.load(args.name)
     nodes = cluster.get_nodes()
-    src = Path(args.lustre_source).expanduser().resolve()
+    names = [n.name for n in nodes]
+    vm_claim.require_all(names, "deploy to")
+    try:
+        for name in names:
+            vm_claim.auto_claim(name)
+    except vm_claim.ClaimHeld as e:
+        die(str(e))
+    try:
+        vm_claim.require_no_deploy(sorted(names))
+    except vm_claim.DeployInProgress as e:
+        die(str(e))
+    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
+    lnet = probe_mgs_lnet(cluster, ip_family)
+    node_families: dict[str, str] = {}
+    node_ips: dict[str, str] = {}
+    for n in nodes:
+        vm, node_families[n.name] = _node_vm_family(cluster, n.name)
+        node_ips[n.name] = vm.ssh_host
+    os_family = _cluster_os_family(node_families)
+
+    print(
+        f"=== Configuring cluster '{cluster.name}' to run its images' "
+        f"Lustre (nothing built or installed) ===",
+        flush=True,
+    )
+    versions = image_lustre_versions(cluster, nodes, node_ips, node_families)
+    for n in nodes:
+        print(f"    {n.name:<20} {versions[n.name]}  ({'+'.join(n.roles)})")
+
+    ost_count_arg = getattr(args, "ost_count", None)
+    if ost_count_arg is not None and ost_count_arg < 0:
+        die("--ost-count must be 0 or more")
+    ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
+    recorded_placement = cluster.mdt_placement
+    placement_arg = getattr(args, "mdt_placement", None)
+    if placement_arg is not None:
+        cluster.mdt_placement = (
+            "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
+        )
+    with _nodes_in_hand(names):
+        _configure_cluster(
+            cluster,
+            nodes,
+            node_families,
+            os_family,
+            fstype="ldiskfs",
+            lnet=lnet,
+            ip_family=ip_family,
+            ost_count=ost_count,
+            ost_count_arg=ost_count_arg,
+            recorded_placement=recorded_placement,
+            prune=True,
+            mount=args.mount,
+            mount_timeout=getattr(args, "mount_timeout", None),
+        )
+    print(
+        f"\n=== Cluster '{cluster.name}' runs its images' Lustre "
+        f"({', '.join(sorted(set(versions.values())))}) ==="
+    )
+
+
+def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+    if getattr(args, "image_lustre", False):
+        _deploy_image_lustre(args)
+        return
+    cluster = ClusterInfo.load(args.name)
+    nodes = cluster.get_nodes()
+    src = Path(args.lustre_source or ".").expanduser().resolve()
     _validate_lustre_source(src)
     build = str(src)
     vm_claim.require_all([n.name for n in nodes], "deploy to")
@@ -2565,20 +3015,26 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     # local.sh, /etc/hosts and pdsh.
     server_only = bool(getattr(args, "server_only", False))
     client_only = bool(getattr(args, "client_only", False))
-    if server_only and client_only:
-        die("--server-only and --client-only exclude each other")
+    chosen = list(getattr(args, "only_nodes", None) or [])
+    if server_only + client_only + bool(chosen) > 1:
+        die("--server-only, --client-only and --node exclude each other")
     deploy_nodes = nodes
     if server_only:
         deploy_nodes = [n for n in nodes if n.is_server]
     elif client_only:
         # A node that is also a server would lose its server build.
         deploy_nodes = [n for n in nodes if n.is_client and not n.is_server]
+    elif chosen:
+        if unknown := sorted(set(chosen) - {n.name for n in nodes}):
+            die(f"cluster {cluster.name!r} has no node {', '.join(unknown)}")
+        deploy_nodes = [n for n in nodes if n.name in chosen]
     if not deploy_nodes:
         die(
             f"cluster {cluster.name!r} has no "
             f"{'server' if server_only else 'client-only'} nodes to deploy to"
         )
     deploying = {n.name for n in deploy_nodes}
+    to_servers = any(n.is_server for n in deploy_nodes)
     # Before the build, not after it: deploy_to_vm would refuse these.
     try:
         vm_claim.require_no_deploy(sorted(deploying))
@@ -2598,26 +3054,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     groups: dict[tuple[str, str | None, str, str], list[str]] = {}
     node_families: dict[str, str] = {}
     for n in nodes:
-        try:
-            vm = VMInfo.load(n.name)
-        except VMNotFound as e:
-            die(f"cluster {cluster.name!r}: cannot load node: {e}")
+        vm, node_families[n.name] = _node_vm_family(cluster, n.name)
         target = vm.os_id or DEFAULT_TARGET
-        # Let ValueError from TargetConfig propagate up with a clear
-        # error.  Previously a broad `except (..., ValueError, ...): pass`
-        # silently fell back to DEFAULT_TARGET, which deployed rocky9 .ko
-        # files onto whatever the cluster actually ran.
-        if vm.os_id:
-            from .target_config import TargetConfig
-
-            try:
-                node_families[n.name] = TargetConfig(
-                    target, arch=vm.arch or None
-                ).os_family
-            except ValueError as e:
-                die(f"cluster {cluster.name!r}: target {target!r}: {e}")
-        else:
-            node_families[n.name] = "rhel"
         # vm.kernel points at .../kernels/<name>/vmlinuz; extract <name>
         kernel_name = Path(vm.kernel).parent.name if vm.kernel else None
         key = (target, kernel_name, vm.arch or "x86_64", vm.variant)
@@ -2629,10 +3067,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     print(f"    Build: {build}")
     if len(deploy_nodes) < len(nodes):
         kept = [n.name for n in nodes if n.name not in deploying]
+        which = (
+            "Servers" if server_only else "Clients" if client_only else "Nodes"
+        )
         print(
-            f"    {'Servers' if server_only else 'Clients'} only: "
-            f"{', '.join(sorted(deploying))}; leaving {', '.join(kept)} as "
-            f"they are"
+            f"    {which} only: {', '.join(sorted(deploying))}; leaving "
+            f"{', '.join(kept)} as they are"
         )
 
     # Build Lustre from source before deploying, once per distinct
@@ -2649,10 +3089,29 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     zfs_source = getattr(args, "zfs_source", None)
     if zfs_source and zfs_version_arg:
         die("pass --zfs-version or --zfs-source, not both")
+    zfs_arc_max = getattr(args, "zfs_arc_max", None)
+    if zfs_arc_max is not None:
+        from ltvm_pkg.deploy import parse_zfs_arc_max
+
+        try:
+            zfs_arc_max = parse_zfs_arc_max(zfs_arc_max)
+        except ValueError as e:
+            die(f"--zfs-arc-max: {e}")
     if zfs_source:
         zfs_source = str(Path(zfs_source).expanduser().resolve())
+    e2fsprogs = getattr(args, "e2fsprogs", None)
+    if e2fsprogs:
+        from ltvm_pkg.e2fsprogs import E2fsprogsError
+        from ltvm_pkg.e2fsprogs import check as check_e2fsprogs
+
+        try:
+            e2fsprogs = check_e2fsprogs(e2fsprogs)
+        except E2fsprogsError as e:
+            die(str(e))
+    dkms = bool(getattr(args, "dkms", False))
     ship_zfs = (
         bool(getattr(args, "zfs", False))
+        or dkms
         or bool(zfs_version_arg)
         or bool(zfs_source)
     )
@@ -2663,22 +3122,23 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             "userspace-only deploy ships no kernel modules (--fstype zfs "
             "alone keeps a cluster that already has ZFS on it)"
         )
-    if ship_zfs and client_only:
+    if ship_zfs and not to_servers:
         die(
-            "--zfs ships ZFS for the servers' targets, and --client-only "
-            "deploys to no server"
+            "--zfs ships ZFS for the servers' targets, and "
+            f"{'--client-only' if client_only else '--node'} deploys to no "
+            "server"
         )
     if ship_zfs and fstype is None:
         fstype = "zfs"
-    if fstype is None:
-        fstype = cluster.fstype or _deployed_fstype(cluster, os_family)
-    if fstype is None:
-        fstype = "ldiskfs"
+    fstype, fstypes = _backends(args, cluster, fstype, os_family)
+    on_zfs = "zfs" in (fstype, *fstypes.values())
     # A pure client never mounts a ZFS target.
-    want_zfs = ship_zfs or (
-        fstype == "zfs" and not userspace_only and not client_only
-    )
+    want_zfs = ship_zfs or (on_zfs and not userspace_only and to_servers)
     ost_count_arg = getattr(args, "ost_count", None)
+    if (fstypes.get("ost", fstype) != "ldiskfs" or ost_count_arg) and any(
+        VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()
+    ):
+        die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
     if ost_count_arg is not None and ost_count_arg < 0:
         die("--ost-count must be 0 or more")
     ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
@@ -2690,11 +3150,16 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
         )
 
+    from . import artifact_lock
     from .lustre_build import build_turn, staging_lock
     from .lustre_build import staging_path as _staging_path
+    from .lustre_version import version_warning
+    from .target_config import ARTIFACTS_DIR
 
     if userspace_only:
         print("--- Userspace-only deploy (skipping build and kernel modules)")
+        if warning := version_warning(src):
+            print(warning, flush=True)
     for (target, kernel_name, arch, variant), members in groups.items():
         which = f" for {', '.join(members)}" if len(groups) > 1 else ""
         if userspace_only:
@@ -2746,12 +3211,15 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     zfs_version=zfs_version_arg,
                     zfs_source=zfs_source,
                     configure=getattr(args, "configure", None),
+                    want_dkms=dkms,
                 )
             ):
                 print(
                     f"--- Staging up to date{which}, skipping build",
                     flush=True,
                 )
+                if warning := version_warning(src):
+                    print(warning, flush=True)
                 _refresh_fresh_staging(built, src)
                 continue
             build_cmd = [
@@ -2785,6 +3253,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     build_cmd += ["--zfs-source", zfs_source]
                 elif zfs_version_arg:
                     build_cmd += ["--zfs-version", zfs_version_arg]
+            if dkms:
+                build_cmd += ["--dkms"]
             sudo_user = os.environ.get("SUDO_USER")
             if sudo_user:
                 build_cmd = ["sudo", "-u", sudo_user] + build_cmd
@@ -2798,106 +3268,194 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             if rb.returncode != 0:
                 die(f"Lustre build failed (rc={rb.returncode})")
 
-    # Shared from here to the end of the streams: they may run beside
-    # another deploy's, but no other build or refresh may rewrite these
-    # stagings under them.  No kernel means that group's nodes fail anyway.
-    zfs_by_node: dict[str, Path | None] = {}
-    with contextlib.ExitStack() as stream_locks:
-        for (target, kernel_name, arch, variant), members in groups.items():
-            if kernel_name:
-                stream_locks.enter_context(
-                    staging_lock(
-                        _staging_path(
-                            build,
-                            target,
-                            arch=arch,
-                            kernel=kernel_name,
-                            variant=variant,
-                        ),
-                        exclusive=False,
+    # The deployed nodes stay locked until their cluster block and the
+    # cluster record are written: a snapshot between the two would save
+    # the new Lustre under the old record.
+    with _nodes_in_hand(sorted(deploying)):
+        # Shared from here to the end of the streams: they may run beside
+        # another deploy's, but no other build or refresh may rewrite these
+        # stagings under them.  No kernel means that group's nodes fail anyway.
+        zfs_by_node: dict[str, Path | None] = {}
+        with contextlib.ExitStack() as stream_locks:
+            for (target, kernel_name, arch, variant), members in groups.items():
+                if want_zfs:
+                    stream_locks.enter_context(
+                        artifact_lock.using(ARTIFACTS_DIR / target / arch)
                     )
-                )
-            # Which ZFS to ship is the staged build's decision (osd_zfs.ko
-            # is linked against one specific build), so resolve it once
-            # per build rather than per node.
-            zfs_staging: Path | None = None
-            if want_zfs:
-                zfs_staging = _staged_zfs(
-                    build, target, kernel_name, arch, variant, zfs_version_arg
-                )
-            for m in members:
-                zfs_by_node[m] = zfs_staging
+                if kernel_name:
+                    stream_locks.enter_context(
+                        staging_lock(
+                            _staging_path(
+                                build,
+                                target,
+                                arch=arch,
+                                kernel=kernel_name,
+                                variant=variant,
+                            ),
+                            exclusive=False,
+                        )
+                    )
+                # Which ZFS to ship is the staged build's decision (osd_zfs.ko
+                # is linked against one specific build), so resolve it once
+                # per build rather than per node.
+                zfs_staging: Path | None = None
+                if want_zfs:
+                    zfs_staging = _staged_zfs(
+                        build,
+                        target,
+                        kernel_name,
+                        arch,
+                        variant,
+                        zfs_version_arg,
+                    )
+                for m in members:
+                    zfs_by_node[m] = zfs_staging
 
-        print(f"    Deploying to {len(deploy_nodes)} nodes in parallel...")
+            print(f"    Deploying to {len(deploy_nodes)} nodes in parallel...")
 
-        # Deploy to the nodes in parallel -- same as single-node deploy,
-        # just run concurrently.
-        failed = _parallel_cluster_op(
-            deploy_nodes,
-            lambda node: _deploy_one_node(
-                node.name,
-                build,
-                node_families[node.name],
-                zfs_by_node.get(node.name),
-                userspace_only=userspace_only,
-                need_zfs=(
-                    userspace_only and fstype == "zfs" and node.is_server
+            # Deploy to the nodes in parallel -- same as single-node deploy,
+            # just run concurrently.
+            failed = _parallel_cluster_op(
+                deploy_nodes,
+                lambda node: _deploy_one_node(
+                    node.name,
+                    build,
+                    node_families[node.name],
+                    zfs_by_node.get(node.name),
+                    userspace_only=userspace_only,
+                    need_zfs=(userspace_only and on_zfs and node.is_server),
+                    zfs_arc_max=zfs_arc_max,
+                    e2fsprogs=e2fsprogs,
                 ),
-            ),
-            success_verb="deployed",
-            failure_verb="FAILED",
+                success_verb="deployed",
+                failure_verb="FAILED",
+            )
+            if not failed and (
+                stamp := os.environ.get("LTVM_FORK_DEPLOY_STAMP")
+            ):
+                from .vm_fork import staging_id
+
+                for target, kernel_name, arch, variant in groups:
+                    if kernel_name is None:
+                        continue
+                    staging = _staging_path(
+                        build,
+                        target,
+                        arch=arch,
+                        kernel=kernel_name,
+                        variant=variant,
+                    )
+                    Path(stamp).write_text(
+                        json.dumps([str(staging), staging_id(staging)])
+                    )
+
+        if failed:
+            die(f"deploy failed for: {', '.join(failed)}")
+
+        # Record successful deploys on each VMInfo so `ltvm list` shows
+        # last_deploy/build_path/kver -- single-node cmd_deploy does this
+        # at the end of its flow; cluster deploy was missing it.
+        import time as _time
+
+        _now = int(_time.time())
+        unrecorded: list[str] = []
+        for node in deploy_nodes:
+            try:
+                vm = VMInfo.load(node.name)
+                vm.update_deploy(_now, build, vm.kver)
+            except VMNotFound:
+                pass
+            except PermissionError:
+                # Same as single-node deploy: cluster deploy is unprivileged
+                # and update_deploy never prompts, so a root-owned sockets/
+                # without cached sudo costs only the bookkeeping.
+                unrecorded.append(node.name)
+        if unrecorded:
+            print(
+                f"  Warning: deploy metadata not recorded for "
+                f"{', '.join(unrecorded)} (sockets dir is root-owned and "
+                f"sudo needs a password); the deploy itself succeeded.",
+                file=sys.stderr,
+            )
+
+        _configure_cluster(
+            cluster,
+            nodes,
+            node_families,
+            os_family,
+            fstype=fstype,
+            fstypes=fstypes,
+            lnet=lnet,
+            ip_family=ip_family,
+            ost_count=ost_count,
+            ost_count_arg=ost_count_arg,
+            recorded_placement=recorded_placement,
+            prune=not userspace_only,
+            server_only=server_only,
+            mount=args.mount,
+            mount_timeout=getattr(args, "mount_timeout", None),
         )
 
-    if failed:
-        die(f"deploy failed for: {', '.join(failed)}")
+    print(f"\n=== Cluster '{cluster.name}' deployed ===")
 
-    # Record successful deploys on each VMInfo so `ltvm list` shows
-    # last_deploy/build_path/kver -- single-node cmd_deploy does this
-    # at the end of its flow; cluster deploy was missing it.
-    import time as _time
 
-    _now = int(_time.time())
-    unrecorded: list[str] = []
-    for node in deploy_nodes:
-        try:
-            vm = VMInfo.load(node.name)
-            vm.update_deploy(_now, build, vm.kver)
-        except VMNotFound:
-            pass
-        except PermissionError:
-            # Same as single-node deploy: cluster deploy is unprivileged
-            # and update_deploy never prompts, so a root-owned sockets/
-            # without cached sudo costs only the bookkeeping.
-            unrecorded.append(node.name)
-    if unrecorded:
-        print(
-            f"  Warning: deploy metadata not recorded for "
-            f"{', '.join(unrecorded)} (sockets dir is root-owned and "
-            f"sudo needs a password); the deploy itself succeeded.",
-            file=sys.stderr,
-        )
-
+def _configure_cluster(
+    cluster: ClusterInfo,
+    nodes: list[ClusterNode],
+    node_families: dict[str, str],
+    os_family: str,
+    *,
+    fstype: str,
+    lnet: ClusterLnet,
+    ip_family: str,
+    ost_count: int,
+    ost_count_arg: int | None,
+    recorded_placement: str,
+    prune: bool,
+    server_only: bool = False,
+    mount: bool = False,
+    mount_timeout: int | None = None,
+    fstypes: dict[str, str] | None = None,
+) -> None:
+    """The half of a deploy that makes the nodes one cluster, whatever
+    Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
+    the Lustre directory links and every node's cluster block, then the
+    record and, with ``mount``, the mount."""
     # After each node's own disk block, so the cluster topology wins.
+    from . import nvme_pi
+
+    fstypes = fstypes or {}
     disk_sizes = {}
+    ost_pi = {}
     for node in nodes:
         try:
-            disk_sizes[node.name] = VMInfo.load(node.name).disk_size
+            vm = VMInfo.load(node.name)
         except VMNotFound:
-            pass
+            continue
+        disk_sizes[node.name] = vm.disk_size
+        if node.is_oss and vm.ost_pi:
+            ost_pi[node.name] = vm.ost_pi
+            try:
+                nvme_pi.require_devices(vm.ssh_host, node.name, vm.ost_disks)
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                die(str(e))
+    if ost_pi and (fstypes.get("ost", fstype) != "ldiskfs" or ost_count):
+        die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
     ssh_opts = SSH_OPTS
     try:
         node_ips = {node.name: VMInfo.load(node.name).ip for node in nodes}
     except VMNotFound as e:
         die(f"cluster node missing: {e}")
+    ssh_hosts = {name: _node_ssh(name, ip) for name, ip in node_ips.items()}
     # Also when going back to 0, to remove the files.
     ost_files = None
     if ost_count or ost_count_arg is not None:
         ost_files = plan_ost_files(
             cluster,
             ost_count,
-            node_ips,
+            ssh_hosts,
             disk_sizes,
-            prune=not userspace_only,
+            prune=prune,
         )
     # Again on every deploy: a cluster made before create wrote it, or a
     # node whose write failed then, gets it here.
@@ -2907,7 +3465,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     failed_pdsh = _parallel_cluster_op(
         nodes,
         lambda node: _ensure_pdsh(
-            node.name, node_ips[node.name], node_families[node.name]
+            node.name, ssh_hosts[node.name], node_families[node.name]
         ),
         success_verb="pdsh ready",
         failure_verb="pdsh install FAILED",
@@ -2921,13 +3479,13 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         )
     failed_helpers = _parallel_cluster_op(
         nodes,
-        lambda node: _install_guest_helpers(node.name, node_ips[node.name]),
+        lambda node: _install_guest_helpers(node.name, ssh_hosts[node.name]),
         success_verb="helpers installed",
         failure_verb="helper install FAILED",
     )
     if failed_helpers:
         die(f"guest helper install failed for: {', '.join(failed_helpers)}")
-    failed_links = _link_lustre_libdirs(nodes, node_ips, node_families)
+    failed_links = _link_lustre_libdirs(nodes, ssh_hosts, node_families)
     if failed_links:
         die(f"Lustre directory links failed for: {', '.join(failed_links)}")
     local_sh = generate_local_sh(
@@ -2939,6 +3497,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         ost_count=ost_count,
         ost_files=ost_files,
         shared_nfs=_setup_shared_nfs(cluster, node_ips),
+        **({"ost_pi": ost_pi} if ost_pi else {}),
+        **({"fstypes": fstypes} if fstypes else {}),
     )
     print("\n--- Distributing cluster config (local.sh)...")
     print(local_sh)
@@ -2946,7 +3506,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         nodes,
         lambda node: _write_cluster_local_sh(
             node.name,
-            node_ips[node.name],
+            ssh_hosts[node.name],
             local_sh,
             ssh_opts,
             node_families[node.name],
@@ -2964,11 +3524,13 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         cluster.ip_family != ip_family
         or cluster.ost_count != ost_count
         or cluster.fstype != fstype
+        or cluster.fstypes != fstypes
         or cluster.mdt_placement != recorded_placement
     ):
         cluster.ip_family = ip_family
         cluster.ost_count = ost_count
         cluster.fstype = fstype
+        cluster.fstypes = fstypes
         try:
             cluster.save()
         except OSError as e:
@@ -2978,16 +3540,18 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                 f"mdt_placement={mdt_placement_name(cluster)}: {e}"
             )
 
-    if args.mount:
+    if mount:
         print("=== Mounting Lustre filesystem ===")
-        timeout = getattr(args, "mount_timeout", None)
+        timeout = mount_timeout
         if timeout is None:
             from ltvm_pkg.deploy import llmount_timeout
 
             targets = sum(n.mdt_disks for n in cluster.mds_nodes()) + (
                 ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
             )
-            timeout = llmount_timeout(targets, zfs=fstype == "zfs")
+            timeout = llmount_timeout(
+                targets, zfs="zfs" in (fstype, *fstypes.values())
+            )
         _run_llmount(
             cluster,
             os_family,
@@ -3001,8 +3565,6 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             else "=== Lustre mounted ==="
         )
 
-    print(f"\n=== Cluster '{cluster.name}' deployed ===")
-
 
 def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
     """Refuse to mount from a node whose cfg/local.sh does not describe
@@ -3012,15 +3574,18 @@ def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
 
     node = cluster.local_node()
     try:
-        blocks = read_kept_blocks(VMInfo.load(node.name).ip, os_family)
+        blocks = read_kept_blocks(VMInfo.load(node.name).ssh_host, os_family)
     except subprocess.TimeoutExpired:
         return
+    except RuntimeError as e:
+        die(f"{node.name} is unreachable: {e}", EXIT_UNREACHABLE)
     if CLUSTER_BLOCK_BEGIN not in blocks:
         die(
             f"{node.name}'s cfg/local.sh has no cluster configuration, so "
             f"llmount.sh would format a single-node filesystem on it.  "
             f"Write it first: ltvm cluster deploy {cluster.name} --build "
-            f"<lustre tree> --userspace-only"
+            f"<lustre tree> --userspace-only, or --image-lustre to run the "
+            f"images' Lustre"
         )
 
 
@@ -3049,10 +3614,10 @@ _COUNT_MOUNTS = (
 
 def expected_targets(cluster: ClusterInfo, ost_count: int = 0) -> int:
     """How many targets llmount.sh mounts, as the cluster block counts
-    them: the MDTs, the OSTs, and an MGS that is not on the MDS."""
+    them: the MDTs, the OSTs, and an MGT that is not MDT0."""
     mdts = sum(n.mdt_disks for n in cluster.mds_nodes())
     osts = ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
-    return mdts + osts + (0 if cluster.mgs_node().is_mds else 1)
+    return mdts + osts + int(cluster.mgs_node().own_mgt)
 
 
 def _check_mounted(
@@ -3077,10 +3642,16 @@ def _check_mounted(
     for name in sorted(servers | {node.name}):
         try:
             r = run(
-                sshpass_ssh_argv(VMInfo.load(name).ip, _COUNT_MOUNTS),
+                sshpass_ssh_argv(VMInfo.load(name).ssh_host, _COUNT_MOUNTS),
                 capture_output=True,
                 timeout=60,
             )
+            if r.returncode != 0:
+                die(
+                    f"cannot read the Lustre mounts on {name} "
+                    f"(rc={r.returncode}): "
+                    f"{(r.stderr or '').strip() or '(no stderr)'}"
+                )
             t, c = (int(x) for x in r.stdout.split())
         except (subprocess.TimeoutExpired, ValueError) as e:
             die(f"cannot read the Lustre mounts on {name}: {e}")
@@ -3103,6 +3674,61 @@ def _check_mounted(
         )
 
 
+class _NodeWatch:
+    """Ends a cluster-wide script when a node dies.
+
+    The scripts wait on a node that stopped answering for as long as they
+    are let, and ssh does not notice that its own guest rebooted.
+    """
+
+    def __init__(self, names: list[str]) -> None:
+        self.nodes = []
+        for name in names:
+            vm = VMInfo.load(name)
+            try:
+                size = vm.log_path.stat().st_size
+            except OSError:
+                size = 0
+            self.nodes.append((vm, host_dump.Console(vm.log_path, size)))
+
+    def check(self, script: str) -> None:
+        """Die if a node panicked since the watch began, or its QEMU
+        exited."""
+        for vm, console in self.nodes:
+            if console.saw(host_dump.PANIC_MARKER):
+                die(
+                    f"{vm.name} panicked during {script}\n"
+                    f"  `ltvm vm console-log {vm.name}` shows the panic and "
+                    f"`ltvm vm crash-collect {vm.name}` collects the vmcore"
+                )
+            if not is_running(vm):
+                die(
+                    f"{vm.name}'s QEMU exited during {script}\n"
+                    f"  `ltvm vm console-log {vm.name}` shows its last output"
+                )
+
+    def run(
+        self, argv: list[str], script: str, timeout: int, *, quiet: bool = False
+    ) -> int:
+        """Run *argv* and return its status; raises TimeoutExpired."""
+        out = subprocess.DEVNULL if quiet else None
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(argv, stdout=out, stderr=out) as p:
+            try:
+                while True:
+                    left = deadline - time.monotonic()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=max(0, min(1, left)))
+                    self.check(script)
+                    if p.returncode is not None:
+                        return p.returncode
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+            except BaseException:
+                p.kill()
+                raise
+
+
 def _run_llmount(
     cluster: ClusterInfo,
     os_family: str,
@@ -3111,6 +3737,7 @@ def _run_llmount(
     server_only: bool = False,
     timeout: int = 300,
     ost_count: int | None = None,
+    no_format: bool = False,
 ) -> None:
     """Run llmount.sh, or with ``cleanup`` llmountcleanup.sh, for the cluster.
 
@@ -3121,7 +3748,7 @@ def _run_llmount(
     llmountcleanup.sh never unmounts, and lustre_rmmod then fails on it.
     A servers-only mount mounts no client, so it runs on the MGS node
     with the servers' own scripts: the clients may hold another Lustre,
-    or none yet.
+    or none yet.  ``no_format`` mounts the targets as the disks hold them.
     """
     from .cluster_failover import require_no_moved_facets
 
@@ -3141,6 +3768,11 @@ def _run_llmount(
             f"{shlex.quote(_SERVER_ONLY_MOUNT)} llmount.sh"
         )
 
+    if no_format:
+        # The variable, not llmount.sh --no-format, which 2.15 has not.
+        cmd = f"export NOFORMAT=true; {cmd}"
+
+    watch = _NodeWatch([n.name for n in cluster.get_nodes()])
     if not cleanup:
         # A mounted cluster first comes down as llumount takes it down,
         # from the same node; then every node is swept for what that
@@ -3151,32 +3783,30 @@ def _run_llmount(
         down = cluster.local_node()
         print(f"Cleaning up previous Lustre state from {down.name}...")
         with contextlib.suppress(subprocess.TimeoutExpired):
-            run(
+            watch.run(
                 sshpass_ssh_argv(
-                    VMInfo.load(down.name).ip,
+                    VMInfo.load(down.name).ssh_host,
                     f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} "
                     "bash llmountcleanup.sh; true",
                 ),
-                capture_output=True,
-                timeout=timeout,
+                "llmountcleanup.sh",
+                timeout,
+                quiet=True,
             )
         for n in cluster.get_nodes():
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run(
                     sshpass_ssh_argv(
-                        VMInfo.load(n.name).ip, premount_sweep_script()
+                        VMInfo.load(n.name).ssh_host, premount_sweep_script()
                     ),
                     capture_output=True,
                     timeout=180,
                 )
+            watch.check(f"the sweep before {script}")
 
     print(f"Running {script} from {node.name}...", flush=True)
     try:
-        r = run(
-            sshpass_ssh_argv(node_vm.ip, cmd),
-            capture_output=False,
-            timeout=timeout,
-        )
+        rc = watch.run(sshpass_ssh_argv(node_vm.ssh_host, cmd), script, timeout)
     except subprocess.TimeoutExpired as e:
         die(
             f"{script} timed out after {e.timeout}s on {node.name}\n"
@@ -3186,14 +3816,35 @@ def _run_llmount(
             f"`ltvm cluster llmount {cluster.name} --timeout <seconds>`",
             EXIT_TIMEOUT,
         )
-    if r.returncode != 0:
-        die(f"{script} failed (rc={r.returncode})")
+    if rc != 0:
+        die(f"{script} failed (rc={rc})")
     if not cleanup:
         _check_mounted(
             cluster,
             node,
             server_only=server_only,
             ost_count=cluster.ost_count if ost_count is None else ost_count,
+        )
+        if any(VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()):
+            from . import nvme_pi
+
+            try:
+                print(
+                    nvme_pi.verify_mount(
+                        node_vm.ssh_host, lustre_dir, server_only=server_only
+                    )
+                )
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                die(str(e))
+        from .deploy import drop_page_cache
+
+        # A servers-only mount leaves the clients to whatever they hold.
+        drop_page_cache(
+            {
+                n.name: VMInfo.load(n.name).ssh_host
+                for n in cluster.get_nodes()
+                if not server_only or n.is_mgs or n.is_mds or n.is_oss
+            }
         )
 
 
@@ -3223,6 +3874,7 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> None:
         cleanup=args.cleanup,
         server_only=args.server_only,
         timeout=args.timeout,
+        no_format=getattr(args, "no_format", False),
     )
 
 
@@ -3257,6 +3909,9 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
                 f"{', '.join(failed)} on their hosts; the record stays"
             )
         cluster.path.unlink(missing_ok=True)
+        from . import mem_snapshot
+
+        mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cluster.name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 
@@ -3339,15 +3994,17 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     nodes = cluster.get_nodes()
     from .cluster_lustre_state import (
         lustre_state,
+        print_history,
         print_lustre_state,
         wait_recovery,
     )
 
     wait = getattr(args, "wait_recovery", None)
+    history: list[dict[str, Any]] = []
     if wait is None:
         lustre, recovered = lustre_state(cluster), None
     else:
-        lustre, recovered = wait_recovery(cluster, wait)
+        lustre, recovered, history = wait_recovery(cluster, wait)
 
     states = [_node_status(node.name) for node in nodes]
     facets: dict[str, list[str]] = {}
@@ -3372,7 +4029,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "mdt_facets": facets.get(node.name, []),
                             "ost_disks": node.ost_disks,
                             "nvme_sizes": sizes,
-                            "mgs_disk": bool(node.is_mgs and not node.is_mds),
+                            "mgs_disk": node.own_mgt,
                             "failover_for": node.failover_for or None,
                             "host": node.host or None,
                             "addr": node.addr or None,
@@ -3380,7 +4037,11 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                         for node, (state, sizes) in zip(nodes, states)
                     ],
                     "lustre": lustre,
-                    **({} if recovered is None else {"recovered": recovered}),
+                    **(
+                        {}
+                        if recovered is None
+                        else {"recovered": recovered, "history": history}
+                    ),
                 },
                 indent=2,
             )
@@ -3410,7 +4071,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
             disks += f" ost={node.ost_disks}"
         if sizes:
             disks += f" nvme={nvme_summary(sizes)}"
-        if node.is_mgs and not node.is_mds:
+        if node.own_mgt:
             disks += " mgs=1"
         if node.failover_for:
             disks += f" disks of {node.failover_for}"
@@ -3420,7 +4081,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
         )
     print_lustre_state(lustre)
     if recovered is False:
-        die(f"recovery did not end in {wait}s")
+        print_history(history)
+        die(f"cluster not ready after {wait}s")
 
 
 def cmd_cluster_ssh(args: argparse.Namespace) -> None:
@@ -3448,11 +4110,14 @@ def cmd_cluster_ssh(args: argparse.Namespace) -> None:
         raise AssertionError("unreachable")
 
     vm = VMInfo.load(matched.name)
+    from .vm_net import ssh_endpoint
+
+    host, opts = ssh_endpoint(vm.ssh_host)
     ssh_args = [
         *sshpass_argv(),
         "ssh",
-        *SSH_OPTS,
-        f"root@{vm.ip}",
+        *opts,
+        f"root@{host}",
         *args.command,
     ]
     os.execvp("sshpass", ssh_args)
@@ -3512,7 +4177,7 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
         if multi and not use_json:
             print(f"--- {node.name} ---")
         try:
-            r = run_ssh(vm.ip, command, timeout=args.timeout)
+            r = run_ssh(vm.ssh_host, command, timeout=args.timeout)
         except subprocess.TimeoutExpired:
             if not multi and not use_json:
                 die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)

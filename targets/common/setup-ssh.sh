@@ -72,6 +72,61 @@ Host *
 SSHCFG
 chmod 600 /root/.ssh/config
 
+# Connection sharing for guest-to-guest ssh.  On a cluster the test
+# framework sends each remote command as a new pdsh ssh, and a new
+# connection and login cost the receiving node over ten times what a
+# session on a shared connection does.  The options live in a wrapper
+# ahead of /usr/bin/ssh on PATH rather than in /root/.ssh/config,
+# because the master ssh keeps the working directory it started in: one
+# started under a Lustre mount makes its umount fail with EBUSY, so the
+# wrapper starts ssh from /.  Interactive use (a tty on stdin) and a
+# caller that sets Control* options itself (Lustre change 69318) get
+# plain ssh, as does scp, which runs /usr/bin/ssh by path.
+# ltvm-power closes a node's master before powering it off; the
+# keepalive closes one to a node that went away some other way.
+cat > /usr/local/bin/ssh <<'SSHWRAP'
+#!/bin/bash
+# Written by ltvm's setup-ssh.sh: share one connection per node.
+shopt -s nocasematch
+if [[ -t 0 || " $* " == *control* ]] || ! cd /; then
+	exec /usr/bin/ssh "$@"
+fi
+exec /usr/bin/ssh -o ControlMaster=auto -o ControlPath=/tmp/.ltvm-ssh-%i-%C \
+	-o ControlPersist=120 -o ServerAliveInterval=15 \
+	-o ServerAliveCountMax=4 "$@"
+SSHWRAP
+chmod 755 /usr/local/bin/ssh
+
+# Each remote command runs in `bash -c`, which reads root's .bashrc, and
+# on EL /etc/bashrc then sources every /etc/profile.d script.  These
+# took 74 ms of guest CPU per command (modules.sh alone starts tclsh)
+# and nothing in the tests needs them; lustre-tests-path.sh stays.  EL8
+# and EL9's openmpi requires environment-modules, so there only its
+# scripts go.
+for pkg in environment-modules scl-utils; do
+	if command -v rpm >/dev/null && rpm -q --quiet "$pkg"; then
+		rpm -e "$pkg" 2>/dev/null || true
+	fi
+done
+for script in modules scl-init debuginfod which2 colorgrep colorzgrep \
+	colorxzgrep; do
+	rm -f "/etc/profile.d/$script.sh" "/etc/profile.d/$script.csh"
+done
+
+# No logind session per ssh login: pam_systemd registers each one, with
+# a session scope and its journal lines, and nothing in the tests uses
+# them.  sshd gets a copy of the session stack it includes, without
+# pam_systemd; the other services keep theirs.
+pamdir=/etc/pam.d
+sed -i '/pam_systemd\.so/d' "$pamdir/sshd"
+while read -r inc; do
+	grep -q pam_systemd "$pamdir/$inc" 2>/dev/null || continue
+	grep -v pam_systemd "$pamdir/$inc" > "$pamdir/$inc-ltvm-sshd"
+	sed -i -E "s/^((session[[:space:]]+(include|substack)|@include)[[:space:]]+)$inc[[:space:]]*\$/\1$inc-ltvm-sshd/" \
+		"$pamdir/sshd"
+done < <(sed -n -E 's/^(session[[:space:]]+(include|substack)|@include)[[:space:]]+([^[:space:]]+)[[:space:]]*$/\3/p' \
+	"$pamdir/sshd")
+
 # Users required by the Lustre test framework.  sanityusr is uid 500,
 # the default RUNAS_ID, and sanityusr1 is 501, as in Lustre's own test
 # systems: sanity-sec sets files up as $USER0 and then uses them as
@@ -90,3 +145,26 @@ useradd -m -s /bin/bash mpiuser    2>/dev/null || true
 install -d -m 700 -o mpiuser -g mpiuser /home/mpiuser/.ssh
 install -m 600 -o mpiuser -g mpiuser /root/.ssh/id_ed25519 \
 	/root/.ssh/authorized_keys /root/.ssh/config /home/mpiuser/.ssh/
+
+# sudo replaces PATH with secure_path, which on EL lacks /usr/local/bin
+# (mdtest, IOR, this ssh wrapper) and openmpi's bin, so under `sudo -E
+# auster` cfg/local.sh's `which mdtest` and `which mpirun` come out
+# empty and large-scale skips "mdtest not found".  Extend the distro's
+# value with what is missing; the last Defaults wins.
+sudo_path() {
+	local root=${1:-} cur d add=
+	cur=$(sed -n -E 's/^Defaults[[:space:]]+secure_path[[:space:]]*=[[:space:]]*"?([^"[:space:]]+)"?.*/\1/p' \
+		"$root/etc/sudoers" 2>/dev/null | tail -n 1)
+	[[ -n "$cur" && -d "$root/etc/sudoers.d" ]] || return 0
+	for d in /usr/local/sbin /usr/local/bin /usr/lib64/openmpi/bin \
+		/usr/lib64/mpi/gcc/openmpi4/bin; do
+		if [[ -d "$root$d" && ":$cur:" != *":$d:"* ]]; then
+			cur+=":$d"
+			add=1
+		fi
+	done
+	[[ -n "$add" ]] || return 0
+	printf 'Defaults secure_path="%s"\n' "$cur" > "$root/etc/sudoers.d/ltvm-path"
+	chmod 440 "$root/etc/sudoers.d/ltvm-path"
+}
+sudo_path

@@ -72,6 +72,68 @@ def _output(data: Any, use_json: bool) -> None:
                 print(item)
 
 
+@contextlib.contextmanager
+def _stdout_to_stderr(on: bool) -> Iterator[None]:
+    """Send stdout, the fd that child processes inherit too, to stderr."""
+    if not on:
+        yield
+        return
+    sys.stdout.flush()
+    saved = os.dup(1)
+    os.dup2(2, 1)
+    try:
+        yield
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+class _HeldError:
+    """A stderr that holds back an "error: ..." print until the next
+    write, so that _json_errors can replace the one a handler exits on."""
+
+    def __init__(self, err: Any) -> None:
+        self._err = err
+        self.held = ""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._err, name)
+
+    def release(self) -> None:
+        held, self.held = self.held, ""
+        self._err.write(held)
+
+    def write(self, text: str) -> int:
+        # print() writes its newline separately.
+        if self.held and text != "\n":
+            self.release()
+        if self.held or text.startswith("error: "):
+            self.held += text
+        else:
+            self._err.write(text)
+        return len(text)
+
+
+@contextlib.contextmanager
+def _json_errors(on: bool) -> Iterator[None]:
+    """Print the error that a handler's die() exits on as JSON."""
+    if not on:
+        yield
+        return
+    err: Any = _HeldError(sys.stderr)
+    try:
+        with contextlib.redirect_stderr(err):
+            yield
+    except SystemExit:
+        msg, err.held = err.held, ""
+        if msg:
+            _emit_error(msg.removeprefix("error: ").rstrip("\n"), True)
+        raise
+    finally:
+        err.release()
+
+
 def _emit_error(
     msg: str,
     use_json: bool,
@@ -255,21 +317,27 @@ def _container_status(target_config: _TargetConfig) -> dict[str, Any]:
     return {"built": True, "stale": stale, **meta}
 
 
-def _artifact_label(status_dict: dict[str, Any]) -> str:
+# What `build status` leaves uncompared when an artifact's staleness is
+# unknown.
+KERNEL_UNKNOWN = "Lustre tree not compared"
+IMAGE_UNKNOWN = "baked-in modules not compared"
+
+
+def _artifact_label(status_dict: dict[str, Any], unknown: str = "?") -> str:
     """Produce a human label like 'current', 'stale (config changed)',
     or 'not built'.
 
     `stale` may be None for kernel artifacts when called from cmd_status,
     which has no Lustre tree on hand to recompute the round-17
     Lustre-inputs hash -- in that case we can't honestly say whether the
-    cached vmlinuz is stale, so we render "built (?)" rather than lying
-    in either direction.
+    cached vmlinuz is stale, so we render "built (<unknown>)", which says
+    what was not compared, rather than lying in either direction.
     """
     if not status_dict.get("built", False):
         return "not built"
     stale = status_dict.get("stale", False)
     if stale is None:
-        return "built (?)"
+        return f"built ({unknown})"
     if stale:
         return "stale"
     return "current"
@@ -277,7 +345,7 @@ def _artifact_label(status_dict: dict[str, Any]) -> str:
 
 # Components whose inputs a given caller cannot reconstruct, and so
 # cannot honestly compare.  `build status` has no Lustre tree on hand,
-# which is the same reason kernel staleness itself shows as "built (?)"
+# which is the same reason kernel staleness itself shows as unknown
 # there (see kernel_status's extra_hash note).
 _UNCHECKABLE = {"kernel": ("lustre-tree-inputs",), "image": ("extra-inputs",)}
 

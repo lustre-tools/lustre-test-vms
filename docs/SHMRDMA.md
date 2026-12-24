@@ -53,7 +53,8 @@ ltvm vm link co1-d eth2 up
   per user, started when a VM that needs it starts. Its sockets, pid
   file and log are in `/opt/qemu-vms/shmrdma-<uid>/`, a 0700 directory
   of the user's (or `~/.local/state/ltvm/shmrdma-<host>/` when that
-  cannot be used), so it survives logout, and a QEMU running as the user or as
+  cannot be used, as with `LTVM_VM_DIR` below a directory a group
+  shares), so it survives logout, and a QEMU running as the user or as
   root can reach it. The sockets are 0600: they hand over guest RAM,
   so no other user may connect, and ltvm only trusts a daemon that runs
   as the user from the binary its pid file names. A QEMU run through
@@ -106,6 +107,16 @@ ltvm vm link co1-d eth2 up
   included).  A
   sender that looks idle in a profile while its peer's `rx_hold_ns`
   climbs is waiting for the peer to post RX buffers.
+- **Test suites.** `ltvm suite queue sanity@o2ib ...` runs a suite on
+  the `o2ib` shape: one server, one client, LNet on o2ib.  `rdma=1` does
+  it for any other shape.  On a single VM LNet carries all of Lustre's
+  own traffic over 0@lo, so `single:rdma=1` has o2ib NIDs but does not
+  exercise o2iblnd.
+- **Forked clusters.** `ltvm suite queue` forks clusters that use the
+  daemon (README.md, "Forked suite workers"). Each fork has its own
+  daemon, in its network's `/opt/qemu-vms/sockets/.fn-*/` directory.
+  `ltvm vm link` works on a fork's nodes; `ltvm vm shmrdmad status`
+  shows only the daemon of the ordinary VMs.
 - **It is never restarted behind a VM's back.** QEMU's vhost-user
   devices do not reconnect, so a daemon restart breaks every attached
   guest's device until that VM restarts. `ltvm vm shmrdmad stop`
@@ -124,7 +135,8 @@ ltvm vm link co1-d eth2 up
   A start also refuses a socket another user could replace before QEMU
   connects: every directory on its path, symlinks followed, must be
   root's or the VM owner's and not writable by others unless sticky
-  (`/tmp` itself is fine, a shared group-writable directory is not),
+  (`/tmp` itself is fine, a shared group-writable directory is not,
+  one writable by its owner's private group alone is),
   and so must every symlink on it, since its owner can repoint it.
 - **The guest module** is built per kernel in the target's build
   container and baked into the image (`/lib/modules/<kver>/extra/`,
@@ -133,8 +145,9 @@ ltvm vm link co1-d eth2 up
   mainline. A kernel with virtiofs built in (Debian's) binds the device
   first, which the softdep cannot prevent, so the boot hook moves it
   to shmrdma. Where the module does not build, the image build warns
-  and goes on, and `create --shmrdma` refuses that image. Fetched
-  images predate it: rebuild with `ltvm build image <target>`.  An
+  and goes on, and `create --shmrdma` refuses that image. An image
+  built or released before the module has none: fetch a newer one, or
+  rebuild it with `ltvm build image <target>`.  An
   image cross-built for another arch (`--arch aarch64` on an x86_64
   host) has it too: the module is cross-compiled in the host-arch build
   container, as Lustre is. One cross-built by an older ltvm does not,
@@ -237,7 +250,10 @@ ltvm vm set co1-c --p2pmem none                   # drop it (stopped VM)
 from `kmod/ltvm_p2pmem.c`, on kernels with `CONFIG_PCI_P2PDMA`: not
 EL8) registers that BAR with the P2PDMA core and publishes it.  A
 process then mmaps it from `/sys/bus/pci/devices/<bdf>/p2pmem/allocate`,
-as from an NVMe CMB.  The BAR is fd-backed RAM, so QEMU sends it to
+as from an NVMe CMB.  ltvm boots such a VM with `nokaslr`: QEMU puts
+the BAR at the top of the guest's 64-bit window (about 14 TiB), past the
+direct map that KASLR sizes from RAM, and the P2PDMA core refuses memory
+there ("exceeds maximum addressable range").  The BAR is fd-backed RAM, so QEMU sends it to
 shmrdmad in `SET_MEM_TABLE` along with guest RAM (its log shows it as
 one more region, at the BAR's address), and an RDMA transfer from or
 into that memory is a real copy.  An emulated BAR such as QEMU's NVMe
@@ -270,6 +286,9 @@ O_DIRECT I/O through it and checks the data.
 
 ## Requirements
 
+These requirements cover native Linux and macOS VMs. For Windows
+QEMU, see [Windows (WHPX)](#windows-whpx).
+
 `ltvm doctor --shmrdma [TARGET] [--kernel K]` checks everything these
 features need and `--fix` sets up what it can.  `create` and `start`
 refuse a VM whose features lack one, naming what is missing and that
@@ -278,13 +297,13 @@ command; they never build anything themselves.
 | requirement | needed by | fixed by `doctor --fix` |
 |---|---|---|
 | a C compiler (shmrdmad is built on the host) | shmrdma, shmnet | installs gcc |
-| QEMU with vhost-user-fs-pci | shmrdma | Linux: no, `sudo ltvm setup --qemu --force`; macOS: installs ltvm's QEMU |
+| QEMU with vhost-user-fs-pci | shmrdma | Linux: no, `sudo ltvm install --qemu --force`; macOS: installs ltvm's QEMU |
 | QEMU with memory-backend-memfd (memory-backend-shm on macOS) | shmrdma, shmnet | as above |
 | QEMU with the vhost-user netdev | shmnet | as above |
 | a private runtime directory for the daemon | shmrdma, shmnet | creates it |
 | taskset (Linux) | --host-node | installs util-linux |
 | QEMU with libnuma, or numactl (Linux; optional: pinned vCPUs place most memory anyway) | --host-node | installs numactl |
-| TARGET's image built with the guest module (a fetched one is not) | shmrdma | `ltvm build image --force` |
+| TARGET's image built with the guest module (an old one may not be) | shmrdma | `ltvm build image --force` |
 | TARGET's kernel built with SMC (optional: without it SMC falls back to TCP) | SMC | `ltvm build kernel` with `--lustre-tree`, then the image |
 
 `ltvm install` installs gcc and numactl with its other prerequisites.
@@ -295,9 +314,9 @@ The daemon's node list (`[shmrdma] nodes`), when set, is checked too.
 Homebrew's QEMU has no vhost-user, so ltvm publishes its own
 qemu-system-aarch64 for Apple Silicon (GitHub release
 `qemu-macos-<version>`, built by `shmrdma/macos/build-qemu.sh`, which
-lists the configure flags and the one QEMU patch).  `ltvm install` and
+lists the configure flags and the two QEMU patches).  `ltvm install` and
 `ltvm doctor --fix --shmrdma` download it, check it against the sha256
-pinned beside `QEMU_MACOS_VERSION` in `ltvm_pkg/host_setup.py`, unpack it
+pinned in `ltvm_pkg/host_setup.py` (`_QEMU_MACOS_SHA256`), unpack it
 under `/opt/qemu/macos-<version>` and point
 `/opt/qemu/bin/qemu-system-aarch64` at it; Homebrew's QEMU stays for
 x86_64 guests and `qemu-img`.  It carries the few Homebrew libraries
@@ -306,6 +325,63 @@ it loads, so it runs without them.  Guest RAM is POSIX shared memory
 kqueue and pipes (`shmrdma/daemon/plat_macos.h`).  `--host-node` does
 not apply: macOS has no NUMA nodes.  Intel Macs keep Homebrew's QEMU
 and cannot use these features.
+
+### Windows (WHPX)
+
+Use ltvm's Windows QEMU bundle and its
+matching `shmrdmad.exe`. The WHPX launch path starts a daemon for the
+user and bundle automatically. It logs under the WHPX store's `log/`
+and exits on its next 30-second idle check after the VMs disconnect. Management NICs still connect to
+`ltvm-vswitch`. Shared-memory switch ports and RDMA peers must use the
+same Windows daemon. A native VM on the WSL side can reach a WHPX VM's
+ordinary NICs but cannot join these shared-memory fabrics.
+
+`--nic shmnet` exposes a virtio-net NIC on the daemon's switch.
+`--nic shmrdma` adds the same NIC plus a `shmrdma@ethN` device.
+`--shmrdma` adds an RDMA device bound to the ordinary eth0. Both RDMA
+forms use the same guest module and verbs provider as native VMs.
+
+WHPX shares guest RAM through a Windows pagefile-backed section.
+QEMU gives the Windows daemon the section handle, the address ranges
+within that section, and handles for kick and call events. The control
+pipe accepts the current Windows user. The daemon maps the section in
+its own process and uses the same ring, Ethernet switch and RDMA code
+as the native daemon. RDMA copies go directly between registered guest
+buffers.
+
+The Windows bundle supports `shmnet:queues=N` up to eight pairs,
+`tso=off`, guest NUMA, and P2P BAR memory next to an RDMA device.
+These require the matching `shmnet-mq` or `shmrdma-regions` QEMU
+feature. The daemon maps each section once per QEMU and knows where
+its guest physical ranges, including the P2P BAR, appear. Windows
+supports up to 24 guest NUMA nodes with shared RAM. The remaining
+mapping slots cover the Q35 address splits and the P2P BAR.
+
+With `shmrdma-control`, `ltvm vm link` controls faults and shared
+Ethernet carrier. A custom daemon listens on a local named pipe, for
+example `shmrdmad.exe \\.\pipe\vm-lab` from the QEMU bundle.
+Use `--nic shmnet:socket=//./pipe/vm-lab` or
+`--shmrdma=//./pipe/vm-lab` to connect to it. The process must come
+from the same Windows QEMU bundle. ltvm starts its default daemon
+automatically and looks up a custom daemon when the VM starts. Link
+commands use the daemon client and pipe recorded at that start.
+
+The `shmrdma-reclaim` feature discards pages in QEMU's view and tells
+each daemon which ranges to trim from its working set. Reclaim reduces
+resident memory. Windows keeps the section's commit reservation until
+all handles and views close.
+
+The daemon keeps the live RDMA queue, registration and switch state.
+Restart the attached VMs if it exits unexpectedly. Unlike the native
+daemon, it cannot save its devices, so memory snapshots of VMs attached
+to it are refused.
+
+The named pipe grants access to the Windows user who ran the daemon.
+The default name includes the ltvm user and bundle, so distinct WSL
+users normally get separate switches. WSL users who launch Windows
+processes under the same account share the Windows permission
+boundary. Different Windows accounts have separate pipe permissions.
+
 
 ## SMC sockets over shmrdma
 
@@ -458,7 +534,7 @@ reset returns the daemon no longer touches the guest's memory.  The
 price is that the reset holds QEMU until the daemon answers: a daemon
 that is stopped or stuck freezes the whole VM, every vCPU and its ssh
 included, until it answers again, and on x86 a freeze that long trips
-the guest's watchdog, which panics it into kdump once the daemon comes
+the guest's watchdog, which panics it (and the host dumps it) once the daemon comes
 back.  A daemon that has died has closed its socket, and QEMU fails the
 reset at once instead of waiting.  The guest then completes everything outstanding, and
 anything posted later, with a flush error in software (as mlx5 does
@@ -546,7 +622,8 @@ bash /usr/local/share/shmrdma-provider/build-provider.sh /usr/local/share/shmrdm
 
 ### Limits
 
-- One host; no live migration.
+- One host; no live migration.  Memory snapshots work
+  (docs/CLUSTER_SNAPSHOTS.md, "shmrdma and shmnet").
 - The daemon can read and write all guest memory of the VMs attached
   to it. That is acceptable only because every VM is the user's own.
 - The VMs on one daemon trust each other as hosts on one Ethernet
@@ -691,6 +768,26 @@ the same devices is unaffected.
 - lnet_selftest with `check=full` in both directions: no errors.
 - A 256 MB file written on one client and read on the other over o2ib:
   checksums match.
+- Suites on the `o2ib` shape (Lustre 2.17.90, rocky9, Sookie, 2026-12-23):
+
+  | Suite | Pass | Fail | Skip |
+  |---|---|---|---|
+  | sanity-lnet | 130 | 0 | 73 |
+  | lnet-selftest | 7 | 0 | 0 |
+  | sanity | 1127 | 2, and 51f | 52 |
+  | recovery-small | 133 | 0 | 9 |
+  | replay-single | 182 | 0 | 18 |
+  | sanityn | 266 | 0 | 3 |
+  | sanity-sec | 119 | 0 | 27 |
+  | conf-sanity | 252 | 11 | 32 |
+
+  sanity 0d and 255e fail on tcp too. 51f ran the 1536 MiB client out of
+  memory; it passes with the memory floor clusters have since. conf-sanity
+  153b needs tcp. 73c and 73e ran the server out of memory, and the other
+  eight failures (73d, 73f, 73m, 74, 75, 76a to 76c) came after a panic in
+  the same job, which did not finish 76d or reach 77 (SKIPPED_TESTS.md).
+  The 16 replay-single subtests that need 3 or 4 MDTs passed on the same
+  shape with `mdts=4`.
 - `sanity` on a three-node o2ib cluster: 396 passed, 3 failed from the
   cluster's shape (small OSTs, too few MDTs), none from the transport.
 - Guest reboot (the device is reset under a running QEMU) and VM

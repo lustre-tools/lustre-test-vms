@@ -114,7 +114,9 @@ class TestBuild:
         with patch.object(
             kernel_store, "referenced_kernels", return_value=(set(), set())
         ):
-            second = _build(d, b"two")
+            # Another size: both can be written in one clock tick, and a
+            # kernel is known by its size and mtime.
+            second = _build(d, b"second")
         assert not first.exists()
         assert versioned_files(d) == [second]
 
@@ -142,6 +144,52 @@ class TestBuild:
             raise RuntimeError("build died")
         assert current_kernel(d) == first
         assert (d / CURRENT).read_bytes() == b"one"
+
+    def test_failed_build_drops_its_partial_vmlinuz(
+        self, tmp_path: Path
+    ) -> None:
+        d = tmp_path / "k"
+        first = _build(d, b"the whole kernel")
+        with pytest.raises(RuntimeError), replacing(d):
+            _cp(d, b"the w")
+            raise RuntimeError("disk full")
+        assert (d / CURRENT).read_bytes() == b"the whole kernel"
+        assert current_kernel(d) == first
+
+    def test_failed_first_build_leaves_no_kernel(self, tmp_path: Path) -> None:
+        with pytest.raises(RuntimeError), replacing(tmp_path):
+            _cp(tmp_path, b"the w")
+            raise RuntimeError("disk full")
+        assert current_kernel(tmp_path) is None
+
+    def test_failed_first_build_leaves_no_vmlinux_to_boot(
+        self, tmp_path: Path
+    ) -> None:
+        # the inner scripts copy vmlinux out before vmlinuz
+        with pytest.raises(RuntimeError), replacing(tmp_path):
+            (tmp_path / "vmlinux").write_bytes(b"elf")
+            raise RuntimeError("disk full")
+        assert current_kernel(tmp_path) is None
+
+    def test_failed_build_leaves_an_earlier_vmlinux(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "vmlinux").write_bytes(b"mine")
+        with pytest.raises(RuntimeError), replacing(tmp_path):
+            raise RuntimeError("build died")
+        assert current_kernel(tmp_path) == tmp_path / "vmlinux"
+
+    def test_failed_build_leaves_the_users_symlink(
+        self, tmp_path: Path
+    ) -> None:
+        d = tmp_path / "k"
+        d.mkdir()
+        mine = tmp_path / "my-bzImage"
+        mine.write_bytes(b"mine")
+        (d / CURRENT).symlink_to(mine)
+        with pytest.raises(RuntimeError), replacing(d):
+            raise RuntimeError("build died")
+        assert (d / CURRENT).is_symlink()
 
     def test_a_symlinked_vmlinuz_is_the_users(self, tmp_path: Path) -> None:
         d = tmp_path / "k"
@@ -539,6 +587,8 @@ class TestPublish:
             )
         (kern,) = [c for c in cmds if any("kernel-" in a for a in c)]
         assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz-*" in kern
+        # what kernel_build keeps for crash dumps on this host
+        assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinux-*" in kern
 
 
 @needs_host_tools

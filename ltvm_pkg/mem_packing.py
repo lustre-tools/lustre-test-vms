@@ -1,6 +1,6 @@
 """``[memory] packing``: how ``create`` and ``start`` admit guests.
 
-``packing = pooled`` is the default on Linux.  Set ``reserved`` or
+``packing = pooled`` is the default.  Set ``reserved`` or
 ``measured`` in ``[memory]`` to choose one of the others.
 
 ``pooled`` (mem_pool, mem_watch) counts each guest by whether a suite
@@ -53,7 +53,9 @@ running and uses the reserved count without it.  In measured mode:
   times the host's CPUs, and nothing is admitted while CPU PSI's
   ``some avg10`` is above ``packing_cpu_psi`` (``qemu_run._cpu_shortfall``).
 
-Linux only: macOS keeps the reserved count.
+measured is Linux only, since it needs KSM.  pooled covers a suite
+queue's guests on macOS; the rest keep the reserved count there
+(qemu_run.macos_fixed), and mac_host reads what /proc says on Linux.
 """
 
 from __future__ import annotations
@@ -63,11 +65,12 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import host_ksm, site_config
+from . import host_ksm, mac_host, site_config
 from .host_setup import is_macos
 
 MODES = ("reserved", "measured", "pooled")
@@ -101,6 +104,12 @@ DEFAULT_CPU_TARGET = 0.85
 DEFAULT_POOLED_CPU_PSI = 20.0
 DEFAULT_POOLED_VCPU_RATIO = 8.0
 CPU_WINDOW_S = 2.0
+# How old a PSS that admission counts may be.  The kernel walks the whole
+# guest for one (30 ms each on a busy Sookie), and admission wants every
+# fork's under the host's launch lock.  An old one errs to the safe side:
+# what the guest has grown since is out of MemAvailable and is still
+# counted as growth to come.
+PSS_AGE_S = 10.0
 
 PSI_PATH = Path("/proc/pressure/memory")
 MEMINFO = Path("/proc/meminfo")
@@ -125,6 +134,9 @@ class Packing:
     # The share of -m another session's ltvm guest is expected to reach;
     # None takes the most a test guest was seen to hold (mem_pool.PEAKS).
     others: float | None = None
+    # [memory] overcommit: divides the worst case of a guest nobody may
+    # evict (mem_pool.fixed_share), as it stretches the reserved count.
+    overcommit: float = 1.0
     build_mb: int = DEFAULT_BUILD_MB
     react: float = DEFAULT_REACT
     stagger: float = DEFAULT_STAGGER
@@ -179,11 +191,8 @@ def settings() -> Packing | None:
     """The measured or pooled mode's settings (pooled unless
     ``[memory] packing`` says otherwise), or None for the reserved
     count."""
-    if is_macos():
-        return None
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         mode = parser.get("memory", "packing", fallback=DEFAULT_MODE).strip()
     except configparser.Error as e:
         _warn(str(e))
@@ -237,6 +246,7 @@ def settings() -> Packing | None:
             if parser.has_option("memory", "packing_others")
             else None
         ),
+        overcommit=_number(parser, "overcommit", 1.0, 1.0, 100.0),
         build_mb=int(
             _number(parser, "packing_build_mb", DEFAULT_BUILD_MB, 0, 1 << 22)
         ),
@@ -284,6 +294,8 @@ def _size(parser: configparser.ConfigParser, key: str) -> int:
 
 
 def _meminfo_mb(key: str) -> int:
+    if is_macos() and key == "MemTotal":
+        return mac_host.sysctl_int("hw.memsize") >> 20
     try:
         for line in MEMINFO.read_text().splitlines():
             if line.startswith(key + ":"):
@@ -294,9 +306,13 @@ def _meminfo_mb(key: str) -> int:
 
 
 def pss_mb(pid: int) -> int | None:
-    """*pid*'s proportional set size in MiB, or None if unreadable."""
+    """*pid*'s proportional set size in MiB, or None if unreadable.  On
+    macOS, which merges no pages, all it holds; a fork's pages that are
+    still its template's belong to the page cache there."""
     if pid <= 0:
         return None
+    if is_macos():
+        return mac_host.held_mb(pid)
     try:
         text = Path(f"/proc/{pid}/smaps_rollup").read_text()
     except OSError:
@@ -305,10 +321,26 @@ def pss_mb(pid: int) -> int | None:
     return int(m.group(1)) // 1024 if m else None
 
 
+_pss: dict[int, tuple[float, int | None]] = {}
+_pss_lock = threading.Lock()
+
+
+def recent_pss_mb(pid: int) -> int | None:
+    """pss_mb, or what this process read at most PSS_AGE_S ago."""
+    with _pss_lock:
+        at, held = _pss.get(pid, (-math.inf, None))
+        if time.monotonic() - at > PSS_AGE_S:
+            held = pss_mb(pid)
+            _pss[pid] = (time.monotonic(), held)
+        return held
+
+
 def rss_mb(pid: int) -> int | None:
     """*pid*'s resident set in MiB: anyone may read it, unlike its PSS."""
     if pid <= 0:
         return None
+    if is_macos():
+        return mac_host.held_mb(pid)
     try:
         fields = Path(f"/proc/{pid}/statm").read_text().split()
         return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
@@ -333,6 +365,8 @@ def cpu_psi_some_avg10() -> float | None:
 
 def cpu_ticks() -> tuple[int, int] | None:
     """The host's (busy, total) CPU ticks from /proc/stat, or None."""
+    if is_macos():
+        return mac_host.cpu_ticks()
     try:
         first = STAT.read_text().split("\n", 1)[0].split()
     except OSError:

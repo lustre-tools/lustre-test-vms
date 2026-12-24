@@ -1,12 +1,12 @@
 # lustre-test-vms
 
-Build infrastructure for Lustre development and testing using QEMU microVMs.
+Build infrastructure for Lustre development and testing using QEMU VMs.
 
 Produces four independent, cacheable artifacts per target OS:
 
 1. **Build container** -- cross-compilation environment (GCC, e2fsprogs-wc, etc.)
 2. **Kernel** -- custom-built kernel + full source build tree for Lustre module builds
-3. **VM base image** -- minimal root filesystem for QEMU microvm boot (Lustre baked in)
+3. **VM base image** -- minimal root filesystem QEMU boots with the kernel (Lustre baked in)
 4. **Lustre staging** -- userland + modules installed to a per-kernel DESTDIR
 
 Multiple kernel versions per target are supported (e.g., Rocky 9.5 and 9.7).
@@ -21,6 +21,8 @@ sudo ./ltvm install                              # one-time host setup; macOS: n
 ./ltvm target fetch rocky9                       # container + kernel + image + Lustre
 ltvm create co1-single --vcpus 2 --mem 4096 --mdt-disks 1 --ost-disks 3
 ltvm llmount co1-single                          # mount Lustre inside the VM
+sudo ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 \
+    client:co2-c --image-lustre --mount          # a mounted cluster, no build
 ```
 
 **Build everything from scratch:**
@@ -68,6 +70,13 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   `LTVM_MACOS_BUILD_VOLUMES=0` goes back to bind mounts.  A kernel's
   volume goes with the kernel (`ltvm clean`, `ltvm target clean`), and
   `ltvm doctor` shows what they take inside the podman machine.
+- **The podman machine gets 8192 MiB of memory**, or half of the Mac's
+  if that is less, because a kernel build needs 8192.  `./ltvm install`
+  raises a smaller machine to that and keeps its images; it leaves one
+  that something is using alone and prints the commands.  `ltvm doctor`
+  reports a small machine, and a kernel build in one under 6144 MiB
+  stops before it starts.  On a Mac with less than 16 GB, use
+  `ltvm target fetch` for kernels.
 - **The podman machine stops once ltvm has left it idle** for 30
   minutes after a build, to give its memory back; the next build then
   pays ~12 s and the page cache to start it.  `LTVM_PODMAN_IDLE_STOP`
@@ -81,6 +90,18 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   to a Linux VM, run ltvm inside that guest or inside a UTM Linux guest
   with nested virtualization enabled on the Apple Virtualization backend. See
   [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#apple-silicon----aarch64).
+
+```bash
+git clone git@github.com:lustre-tools/lustre-test-vms.git
+cd lustre-test-vms
+
+./ltvm install                          # NO sudo -- prompts internally
+ltvm doctor                             # sanity-check the host
+
+ltvm target fetch rocky9 --arch aarch64 --kernel 5.14-rhel9.5
+ltvm create co1-single --kernel 5.14-rhel9.5   # no sudo once installed
+ltvm llmount co1-single                 # mount Lustre inside the VM
+```
 
 ## Running on Windows (WSL2)
 
@@ -103,6 +124,13 @@ install` included. WSL2 needs a few settings first:
   (see [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#wsl2-windows)).
   Windows 10's WSL2 has no nested virtualization, so VMs there would run
   without KVM and are too slow to use.
+- **Faster guests, optionally.** `--backend whpx` runs a guest as a
+  Windows QEMU instead of nesting it in WSL, about twice as fast on
+  sanity; see [docs/WHPX.md](docs/WHPX.md) for the setup and its limits.
+  Use it for one VM or a small cluster during development.  For the
+  most tests per hour from a host, nested KVM with forks packs more
+  guests ([when to use it](docs/WHPX.md#when-to-use-it)).
+  This backend is experimental, and no CI job runs a Windows guest.
 - **Enough memory.** WSL2 gets half of Windows' RAM by default, and every
   VM's memory comes out of that. Raise it with `memory=` under `[wsl2]`
   in `.wslconfig`.
@@ -114,19 +142,8 @@ install` included. WSL2 needs a few settings first:
 After changing `.wslconfig` or `/etc/wsl.conf`, run `wsl --shutdown` from
 Windows and open the distribution again. `ltvm install` switches WSL2 to
 `iptables-legacy` itself, and `ltvm doctor` checks the rest. vCPU pinning
-(`--pin`) does nothing on WSL2, whose CPUs are virtual processors.
-
-```bash
-git clone git@github.com:lustre-tools/lustre-test-vms.git
-cd lustre-test-vms
-
-./ltvm install                          # NO sudo -- prompts internally
-ltvm doctor                             # sanity-check the host
-
-ltvm target fetch rocky9 --arch aarch64 --kernel 5.14-rhel9.5
-ltvm create co1-single --kernel 5.14-rhel9.5   # no sudo once installed
-ltvm llmount co1-single                 # mount Lustre inside the VM
-```
+(`--pin`) and L3 binding (`--l3-bind`) do nothing on WSL2, whose CPUs are
+virtual processors.
 
 ## Uninstalling
 
@@ -170,11 +187,12 @@ with `ltvm target list --all-kernels`.
 | Target | Arch | Lustre | Default kernel | Fetchable |
 |--------|------|--------|----------------|-----------|
 | rocky8 | aarch64, x86_64 | server (ldiskfs) + client | 4.18-rhel8.10 | rhel8.10 (aarch64: built before the kernel config overlay) |
-| rocky9 | aarch64 | server (ldiskfs) + client | 5.14-rhel9.7 | rhel9.5, 9.7, 9.8 |
-| rocky9 | x86_64 | server (ldiskfs) + client | 5.14-rhel9.7 | rhel9.7, 9.8 |
-| rocky10 | aarch64 | server (ldiskfs) + client | 6.12-rhel10.0 | rhel10.0, 10.1 |
-| rocky10 | x86_64 | server (ldiskfs) + client | 6.12-rhel10.0 | rhel10.0, 10.1, 10.2 |
+| rocky9 | aarch64 | server (ldiskfs) + client | 5.14-rhel9.9 | rhel9.5, 9.7, 9.8 |
+| rocky9 | x86_64 | server (ldiskfs) + client | 5.14-rhel9.9 | rhel9.7, 9.8 |
+| rocky10 | aarch64 | server (ldiskfs) + client | 6.12-rhel10.3 | rhel10.0, 10.1 |
+| rocky10 | x86_64 | server (ldiskfs) + client | 6.12-rhel10.3 | rhel10.0, 10.1, 10.2 |
 | ubuntu2404 | aarch64, x86_64 | client only | 6.8-ubuntu2404 | 6.8-ubuntu2404 |
+| ubuntu2204* | x86_64 | client only | 5.15-ubuntu2204 | no -- build locally |
 | rocky9-64k | aarch64 | server (ldiskfs) + client | 5.14-rhel9.7 | no -- build locally |
 | rocky10-16k* | aarch64 | server (ldiskfs) + client | 6.12-rhel10.2 | no -- build locally |
 | mainline* | x86_64 | server (ldiskfs) + client | see below | no -- build locally |
@@ -206,6 +224,18 @@ Apple Silicon has only the 4K and 16K translation granules, so
 `ubuntu2604` (experimental) is Ubuntu 26.04 with a kernel configured
 for nested KVM, nftables, cgroup-BPF and ext4/XFS project quota: a
 guest for testing services that run their own VMs and firewalls.
+
+`ubuntu2204` (experimental) is Ubuntu 22.04 with its 5.15 kernel, as a
+Lustre client.  Autotest runs it as a b2_15 client of master servers.
+
+**RHEL minor releases.**  `rocky8`, `rocky9` and `rocky10` declare a
+kernel for each minor release (`5.14-rhel9.4`, `5.14-rhel9.6`,
+`6.12-rhel10.1`, ...), which is what stands for RHEL 9.4, 9.6 or 10.1
+in a test: `--kernel 5.14-rhel9.6`.  The userspace stays the target's
+current Rocky one.  Lustre's userspace is built in the matching
+container either way, and what differs between minor releases for
+Lustre is the kernel.  `ltvm build all rocky9 --kernel 5.14-rhel9.6`
+builds one that has no release.
 
 `opensuse156` (experimental) runs SLES 15 kernels (`6.4-sles15sp7`,
 `6.4-sles15sp6`) on an openSUSE Leap 15.6 userspace, as a Lustre
@@ -265,13 +295,16 @@ ltvm cluster    <action> ...    Multi-node cluster management (see below)
 ltvm create     <name>          Create a VM (idempotent; --root-size sets
                                 the OS disk, --disk-size the MDT/OST ones,
                                 --nvme adds local NVMe drives,
-                                --disk-dir/--disk-cache/--disk-prealloc
-                                apply to MDT/OST and NVMe disks,
+                                --disk-dir/--disk-prealloc apply to
+                                MDT/OST and NVMe disks, --disk-cache to
+                                those and the root disk (default unsafe),
                                 --kernel-args adds boot parameters,
                                 --no-ksm keeps its memory unmerged,
                                 --wait SECONDS waits for host memory)
 ltvm start|stop|destroy <name>  VM power / removal (start takes --wait)
 ltvm list                       Show all VMs
+ltvm claim|release <vm>...      Claim VMs for this session, or let them go
+ltvm host capacity              What this host would admit now
 ltvm deploy-lustre <vm>         Deploy Lustre into a running VM
 ltvm make-install               Build + install Lustre onto THIS machine
                                 (run inside an ltvm VM or cloud node)
@@ -279,6 +312,14 @@ ltvm make-uninstall             Remove what make-install put here
 ltvm make-reinstall             make-uninstall + make-install
 ltvm llmount <vm>               Mount Lustre in a VM
 ltvm llumount <vm>              Unmount (same as llmount --cleanup)
+ltvm suite      <action> ...    Run Lustre test suites on VMs or clusters
+                                (run, status, collect, queue, flake, dial,
+                                timings, waits)
+ltvm bisect     <action> ...    Find the commit that broke a test, several
+                                commits a round, on VMs here and on other
+                                hosts, or the earlier subtests a failing
+                                one needs (commits, subtests, status,
+                                resume, stop)
 ltvm clean                      Prune superseded artifacts and dead podman
                                 images, list idle VMs (dry-run by default)
 ltvm completion                 Print/install shell tab completion
@@ -305,9 +346,13 @@ ltvm build container <target>   Rebuild the build container
 ltvm build kernel <target>      Kernel (+ --kernel, --lustre-tree)
 ltvm build image <target>       Per-kernel VM image (+ --kernel)
 ltvm build lustre <target>      Lustre against target kernel (+ --lustre-tree, --kernel,
-                                --lnds kfi,efa to compile kfilnd/efalnd too)
+                                --lnds kfi,efa to compile kfilnd/efalnd too,
+                                --compile-only to stop after make)
+ltvm build check --targets T,T  Compile a tree against several targets at once and
+                                report pass/fail with the errors (CI); no image
 ltvm build mofed-kmods <t>      Per-kernel MOFED kernel modules
 ltvm build zfs <target>         ZFS against the target kernel (see --zfs)
+ltvm build release              Rebuild every published release for this arch
 ltvm build shell <target>       Interactive shell in build container
 ltvm build status               Staleness table (one row per built kernel)
                                 --why names the input that went stale
@@ -373,6 +418,8 @@ ltvm target export <target>     Bake a bootable qcow2/raw, or a Google Cloud
                                 image (--format gce); no ltvm runtime needed
 ltvm target publish <target>    Bundle artifacts and upload to GitHub release
                                 (use --no-upload to produce tarballs locally)
+ltvm target promote             Make public the drafts `target publish` uploaded
+                                from a branch, after the merge
 ```
 
 A fetch pulls several hundred-MB tarballs, so it draws two lines: the
@@ -388,20 +435,25 @@ Off a TTY (CI, a pipe, a log file) it prints one line per asset instead.
 `cluster` sub-actions (each takes `--help`):
 
 ```
-ltvm cluster create <name> [TARGET] <roles:vm[:disks[:osts]]> ... (needs root)
-ltvm cluster destroy <name>...  Destroy clusters and every node (root)
+ltvm cluster create <name> [TARGET] <roles:vm[:disks[:osts]]> ...
+ltvm cluster destroy <name>...  Destroy clusters and every node
 ltvm cluster start <name>...    Start every node, as `ltvm start` does
 ltvm cluster stop <name>...     Stop every node
 ltvm cluster deploy <name>      Build + deploy Lustre to every node
+                                (--image-lustre: run the images' own)
 ltvm cluster llmount <name>     Mount Lustre across the cluster
 ltvm cluster llumount <name>    Unmount it and unload the modules
 ltvm cluster status <name>      Nodes, targets, recovery and client imports
-                                (--wait-recovery SECS waits for recovery)
+                                (--wait-recovery SECS waits until ready)
+ltvm cluster snapshot <name> [tag]  Save the running cluster whole (RAM,
+                                devices, disks); --list, --delete TAG
+ltvm cluster restore <name> <tag>   Bring it back to that moment, mounted
 ltvm cluster failover <name> <node> [--how H]   Fault a server, mount on partner
 ltvm cluster failback <name> <node>             Restore it, move targets back
 ltvm cluster exec <name> <role> <cmd>...   Run on every node with that role
 ltvm cluster ssh  <name> <role> Interactive ssh to one node
 ltvm cluster list               List all clusters
+ltvm cluster krb5 <name>        Set up Kerberos on the cluster (see --help)
 ```
 
 A cluster command takes its single-VM counterpart's flags where they
@@ -413,6 +465,20 @@ deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
 as local.
 
+`cluster deploy --image-lustre` builds and installs nothing: the nodes
+run the Lustre their images were built with (a fetched image's packaged
+Lustre), and the deploy only makes them one cluster: `/etc/hosts`,
+pdsh, the guest helpers and the cluster block in `cfg/local.sh`. It
+first checks that each node's image has the Lustre its roles need and
+that no deploy replaced it, and prints each node's version. It is
+ldiskfs only, since the published images carry no ZFS. `cluster create
+--image-lustre [--mount]` does the same after creating, so one command
+gives a mounted reference cluster with no checkout. A suite run's
+summary then names the Lustre it ran, and its `inputs.json` records
+`lustre_from` (`image`, `deploy` or `mixed`) for the run and each node.
+`suite queue --image-lustre` runs a queue this way, planning from the
+image's own test scripts.
+
 With more than one MDS node, `cluster deploy` places the MDTs
 round-robin across them, as Autotest does: with two MDS nodes of two
 MDTs each, mds1 and mds3 are on the first and mds2 and mds4 on the
@@ -420,8 +486,8 @@ second. `--mdt-placement consecutive` puts each node's MDTs in a run
 instead (mds1 and mds2 on the first node); later deploys keep it.
 
 For clusters with at least two clients, `cluster deploy` exports
-`/export/shared` from the MGS, mounts it at `/mnt/shared` on every
-client with a persistent NFS mount, and sets the default
+`/export/shared` from the first client, mounts it at `/mnt/shared` on
+every other node with a persistent NFS mount, and sets the default
 `SHARED_DIRECTORY` in `cfg/local.sh`. This lets `sanity-pcc` and
 `sanity-hsm` run without a `--env` override. If setup fails, deploy
 warns and leaves the default unset. Rebuild the Ubuntu 26.04 and
@@ -465,8 +531,8 @@ a data disk that shows none before a `zpool import`.
 
 A cluster can run `FAILURE_MODE=HARD`. Its `local.sh` sets `POWER_DOWN` and
 `POWER_UP` to `/usr/sbin/ltvm-power`. `off` crashes the node with kdump
-unloaded, and the kernel reboots it after `LTVM_POWER_OFF_SECS` (30 by
-default). `on` waits for ssh. `off` logs the node in `/root/ltvm-suite/power`
+unloaded and tells the host not to dump it, and the kernel reboots it
+after `LTVM_POWER_OFF_SECS` (30 by default). `on` waits for ssh. `off` logs the node in `/root/ltvm-suite/power`
 on the node that drives the suite, so `suite status` does not report that
 reboot as a crash:
 
@@ -488,13 +554,18 @@ framework on the first client. Thus the framework's record of the
 active node stays correct for `cluster failback` and the next failover.
 It returns when the mounts finish or fail. It does not wait for
 recovery, because in a test recovery may never end. To wait, use
-`cluster status --wait-recovery SECS`:
+`cluster status --wait-recovery SECS`. It waits until every target is
+mounted on one node and out of recovery, and every client and MDT
+import is FULL or IDLE. A node that does not answer passes only as the
+failed primary whose partner holds its targets. If SECS pass first, it
+prints what blocked the cluster at each change, with the time, and
+exits 1:
 
 | `--how` | The primary | After the takeover |
 |---------|-------------|--------------------|
 | `umount` | Unmounts its targets | Runs |
 | `kill` | QEMU gets SIGKILL: power loss | Is down |
-| `panic` | Crashes; kdump saves a vmcore | Reboots |
+| `panic` | Crashes; the host saves a vmcore | Reboots |
 | `freeze` | QEMU gets SIGSTOP: a hung node (Linux hosts only) | Resumes (`--hold`: stays frozen) |
 | `split-brain` | QMP `set_link off`: still runs, and MMP must refuse the takeover | Gets its link back (`--hold`: stays cut off) |
 
@@ -534,15 +605,31 @@ failback` command to run.
 ```
 ltvm vm console-log   <name>    Show QEMU serial log (-f to keep streaming;
                                 picks up the new log when the VM reboots)
-ltvm vm crash-collect <name>    Pull vmcore + run lustre_triage
+ltvm vm crash-collect <name>    Collect the newest vmcore + run lustre_triage
 ltvm vm exec          <name> CMD  Run a command in the VM (ssh; its exit status)
-ltvm vm nmi           <name>    Inject NMI (panic + kdump)
-ltvm vm snapshot      <name>    Snapshot overlay disk
-ltvm vm restore       <name>    Restore to a snapshot
+ltvm vm nmi           <name>    Inject NMI (panic, dump, reboot)
+ltvm vm snapshot      <name>    Snapshot overlay disk (--memory: RAM too)
+ltvm vm restore       <name>    Restore to a snapshot (--memory for one
+                                with RAM)
 ltvm vm set           <name>    Change --vcpus/--mem/--numa-nodes/
-                                --numa-dist/--disk-cache/--ksm of a
-                                stopped VM
+                                --numa-dist/--disk-cache/--ksm and more
+                                (see --help) of a stopped VM
+ltvm vm link          <name>    Take a link down or up, or add delay, loss
+                                or a rate limit (shmrdmad links)
+ltvm vm shmrdmad                Show, start or stop the --shmrdma daemon
 ```
+
+When a guest panics, QEMU dumps its memory from the host: the guest
+reserves no crashkernel memory and runs no kdump, which gives a 2 GB
+guest 512 MB more RAM.  A watcher started with the VM sees the panic (a
+pvpanic event on x86, the console elsewhere), writes the vmcore to
+`/opt/qemu-vms/crash/<vm>/<date>/` and reboots the guest; `vm
+crash-collect` copies the newest one out, even from a stopped VM, and
+the dumps go when the VM is destroyed.  The dump opens in crash, drgn
+and lustre-crash.  `--kdump` on `create` or `cluster create`, `ltvm vm
+set <vm> --kdump on`, or `[crash] kdump = on` in /etc/ltvm.conf boots a
+guest the old way instead: `crashkernel=512M` (256M for a guest under
+2 GB) and kdump writing to the guest's `/var/crash`.
 
 `vm` also answers for the top-level VM commands -- `create`, `destroy`,
 `start`, `stop`, `list`, `deploy-lustre`, `llmount`, `llumount` and
@@ -574,9 +661,59 @@ in a report says which machine the VM is on and two hosts never hand out
 the same one: `bl1-single`, `ts2-mds`, `ts2-oss`.  The number need only
 be unused on that host.  Never bare names like `testvm`.
 
+### NVMe OSTs with T10 protection information
+
+Use `--ost-pi 512`, `--ost-pi 4096`, or `--ost-pi mixed` when
+creating a VM or cluster for ldiskfs. Mixed alternates 4096-byte and
+512-byte intervals and requires at least two OSTs per OSS. `--ost-disks`
+and the cluster node specs still set the counts. The namespace uses a
+small part of each backing file for its eight metadata bytes per block.
+
+```bash
+ltvm create bl42-pi rocky9 --ost-disks 2 --ost-pi mixed
+ltvm llmount bl42-pi
+ltvm cluster create bl43 rocky9 mgs+mds+oss:bl43-srv:1:2 client:bl43-c1 \
+    --ost-pi 4096 --image-lustre --mount
+```
+
+The guest config names each namespace by serial and namespace ID and
+disables dm-flakey for the shape. After mounting, ltvm checks the mount
+source, the kernel's Type 1 CRC protection profile and interval, and
+each OST's active client checksum type. Replay and recovery suites
+require dm-flakey and are refused. A subtest that calls the Lustre
+framework's replay barrier reports a skip. Memory snapshots are
+unavailable for NVMe devices. See the [QEMU NVMe protection documentation](https://www.qemu.org/docs/master/system/devices/nvme.html#end-to-end-data-protection).
+
+Same-version ldiskfs suite queues route the checksum and PI subtests listed in
+`ltvm_pkg/suite_shape.py` to the `pi` preset, one OST with 4096-byte
+intervals. Use `SUITE@pi` or `SUITE@pi512` to select the shape for a
+whole suite or combine it with `--subtests` to select a range. The
+`ost_pi` shape setting also works with custom single and cluster shapes.
+sanity 77f, 77l, 77n and 810 set one OST's T10 checksum type on every
+OST, so they fail on a mixed layout.
+
+```bash
+ltvm suite queue --image-lustre --target rocky9 --subtests sanity=77k..77n sanity
+ltvm suite queue --image-lustre --target rocky9 --subtests sanity=0a..60 sanity@pi512
+```
+
+### Memory snapshots: skip setup
+
+`ltvm cluster snapshot co2 mounted` pauses every node, saves its RAM,
+device state and disks, and resumes it; `ltvm cluster restore co2
+mounted` brings the whole cluster back to that moment, Lustre still
+mounted, in a few seconds (about 1 s per VM on QEMU 9, 6 to 8 s for a
+two node cluster on QEMU 8.2), against about 70 s for a cleanup and
+setup.  A snapshot can be restored any number of times, so take one
+after `cluster deploy --mount` and restore it before each run.
+`ltvm vm snapshot NAME TAG --memory` does the same for a single VM.
+VMs with shmrdma, shmnet, p2pmem, passthrough or `--ost-pi` devices are
+refused, and `--nvme` disks need QEMU 11.1 or later.  Design, clocks, limits and timings:
+[docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md).
+
 ### Host memory
 
-On Linux, ltvm admits guests by pooled packing unless `/etc/ltvm.conf`
+ltvm admits guests by pooled packing unless `/etc/ltvm.conf`
 chooses another mode (`[memory] packing = reserved` or `measured`,
 under [Packing modes](#packing-modes)). It counts each guest by whether
 a suite queue can evict it:
@@ -597,7 +734,8 @@ says), holds what the running guests may still grow to and the new
 one. `--wait SECONDS` waits for
 room instead. On 100 GB after the reserve that is 46 VMs of 2.5 GB
 with KSM merging and 40 without, where the reserved count admits 40;
-a queue fits 78 and 52 there.
+a queue fits about 135 there with KSM merging (78 without guest reclaim)
+and 52 without KSM.
 
 Pooled packing holds the reserve back from the memory available now.
 The reserved count held it back from the host's RAM (up to 8 GiB),
@@ -607,16 +745,26 @@ memory is what limits, pooled admits up to the reserve less 1 GiB
 fewer: at most 3 GiB, about one VM of 2 GB on a host of 16 GB or more.
 `packing = reserved` in `[memory]` brings the old count back.
 
-The rest of this section, up to Packing modes, is the reserved count,
-which macOS always uses. `create` and `start` refuse a VM when the
+A Mac differs in one way. Only a suite queue's guests are pooled there.
+A VM you make yourself is still held to the reserved count, against the
+other VMs like it and the podman machine. macOS merges no memory, so such
+a VM can come to hold all of its `--mem`. A queue's guest counts at what
+those guests were seen to hold on a Mac: about 940 MB for a single VM and
+530 MB for a cluster node, with ltvm's own QEMU. The reserve is a sixteenth
+of RAM. On a 24 GB Mac the queue ran nine VMs at once with nothing
+swapped, where the reserved count admits five and no build.
+`ltvm host capacity` shows how many more of each kind fit now.
+
+The rest of this section, up to Packing modes, is the reserved count.
+`create` and `start` refuse a VM when the
 running guests' memory (each one's `--mem`) plus the new one would
 exceed the host's RAM less the reserve.
 
 On macOS the podman machine counts too, at its configured memory,
 whether it runs or not.  A build can start it after the guests are up.
 `ltvm list` shows its share.  A smaller machine leaves more for guests:
-`podman machine stop; podman machine set --memory 8192`.  ltvm does not
-make it smaller than 4096 MiB, which a kernel build needs.
+`podman machine stop; podman machine set --memory 8192`.  Below 8192 MiB
+a kernel build may not fit.
 
 A VM must also fit what the host has free now, because other programs
 use memory that ltvm does not count.  Some guest memory is not in use
@@ -701,7 +849,9 @@ back within ten seconds. On a host with KSM on, a queue of sanity,
 sanityn and recovery-small held the same with it or without, because
 KSM already merges most freed guest memory as zero pages; with KSM off,
 a guest running sanity held 63% of its `--mem` with it against 72%
-without. It did not slow the tests.
+without. It did not slow the tests. A Mac needs ltvm's own QEMU for it
+(`ltvm doctor` says when it is out of date); there a forked VM running
+recovery-small held a fifth less.
 `--no-page-reporting` leaves the device off
 (`create` and `cluster create`), and an admin can turn it off for
 every VM that does not ask for it:
@@ -735,7 +885,7 @@ ltvm vm set co1-single --guest-reclaim off    # on, off or default
 
 #### Packing modes
 
-`[memory] packing` is `pooled` by default on Linux; `reserved` is the
+`[memory] packing` is `pooled` by default; `reserved` is the
 count above. The reserved count keeps a developer's machine safe, and
 it leaves a host that runs nothing but test VMs (a CI host, a shared
 build box) mostly empty: with KSM merging, a guest running the review
@@ -757,9 +907,9 @@ VM with `--no-ksm` or shared memory is expected to take all of its
 `--mem`. Nothing starts while the kernel reports memory pressure (PSI
 `some avg10` above `packing_psi`, 5% unless set), and the running VMs'
 `--mem` together never passes `packing_cap` times the budget (3 unless
-set, or `overcommit` if that is larger), whatever they hold. A VM the
-reserved count would admit is always admitted, short of memory
-pressure, so the mode never packs tighter than the default.
+set, or `overcommit` if that is larger), whatever they hold. Without
+memory pressure, the memory check admits every VM the reserved count
+would admit.
 
 The hold only holds with KSM merging, so the mode needs KSM running on
 the host; without it ltvm says so and uses the reserved count.
@@ -784,7 +934,7 @@ three standard deviations of their summed hold, plus what they may
 grow in the few seconds before anything can react. On 100 GB, that is
 about 78 queue guests of 2.5 GB, 98 of 2 GB or 104 cluster nodes of
 2 GB with KSM merging, and 52 of 2.5 GB without KSM, where measured
-would fall back to 40. Guests booted with guest reclaim (see below)
+would fall back to 40. Guests booted with guest reclaim (see above)
 hold less, so a queue of them fits about 135 of 2.5 GB, 170 of 2 GB or
 209 cluster nodes of 2 GB with KSM merging. Every other guest counts
 at its worst case, as above, reclaim or not: 46 of 2.5 GB, 58 of 2 GB
@@ -801,8 +951,8 @@ what they hold plus a quarter of the rest of their `-m`
 (`packing_foreign`). A running guest nobody evicts can be counted at
 a share of its `-m` instead of its worst case (`packing_others`, 0 for
 what it holds now). Build containers (`ltvm build`, a deploy that
-rebuilds) count at what they hold plus room to grow to their memory
-limit, or `packing_build_mb` (8 GiB) without one.
+rebuilds) count at `packing_build_mb` (8 GiB), or at what they hold
+plus a quarter once that is more, and never over their memory limit.
 
 What it adds over measured is a watcher in `ltvm suite queue`, which
 reads MemAvailable, memory PSI and swap-out every 2 seconds:
@@ -847,6 +997,94 @@ with KSM merging, where the CPU rule would allow about 150. Any other
 VM is held only to that vCPU ceiling, so a busy host does not stop a
 person's `ltvm create`, as under the reserved count.
 
+### Forked suite workers
+
+New `ltvm suite queue` runs use mounted templates for eligible single-VM
+and cluster ldiskfs jobs. The queue checks the selected QEMU for KVM,
+private RAM, device migration, private networking, and the private
+page reporting patch. The ltvm Linux QEMU package provides
+these capabilities. Each fork gets private disk overlays, private RAM
+writes, an isolated network and fresh SSH host keys. Memory admission
+uses the template's measured working set for the first launch, then
+uses the measured memory of that worker with room for growth.
+
+A Linux host forks guests of its own architecture, x86_64 or aarch64.
+
+On an Apple silicon Mac aarch64 targets fork too, with ltvm's QEMU. Each
+fork counts at its whole `--mem` there: macOS does not merge equal
+memory, and a guest running tests soon writes to nearly all of its own.
+So forks save a Mac the time to boot, deploy and mount, not memory.
+Templates and forks boot without nested virtualization, which QEMU cannot
+restore reliably. A suite that needs `/dev/kvm` in the guest runs with
+`--no-fork`. Clusters on `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
+use ordinary VMs on a Mac.
+
+A `--timewarp` queue forks its jobs too, from templates of its own
+([Timewarp](docs/TIMEWARP.md#forked-workers)). `--snapshots` turns
+forking off.
+
+A queue uses ordinary VMs on hosts that fail the capability check
+and for jobs whose VMs a fork cannot stand in for: ZFS, NVMe or
+protection information disks, IPv6, a shared network and extra NICs
+other than those of a cluster on ltvm's own shmrdmad. Any suite can fork, those that format, mount or reboot nodes
+for themselves included. The queue explains the fallback once. `--dry-run` shows
+which jobs can fork on a mixed plan. Use `--no-fork` to run the whole
+queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
+queue keeps its saved setting unless given `--no-fork`. Standalone
+`ltvm suite run` continues to run on the VM or cluster you supply.
+
+Single VM shapes with only a few jobs share one base template, which has
+Lustre deployed but not mounted and the disks of every shape. Each of
+their jobs mounts its own layout, so `lsblk` there shows disks the
+job does not use.
+
+On a cold queue, eligible jobs wait for their template.
+The queue builds the needed templates in parallel within its VM and
+cluster limits and reserves each source's full RAM, ordinary disks
+and the additional template files. Once the template is ready,
+worker disk forecasts cover its private overlay writes.
+A failed restore returns the job to admission as an ordinary VM.
+The queue cancels preparation when no remaining job needs the template.
+A cluster fork gives all its nodes one private Ethernet segment with
+the template's internal addresses and NIDs. A single fork keeps its
+template address inside its own network and gets a separate loopback
+SSH forwarding port.
+
+A worker's clocks resume at the values its template was saved with, so
+its uptime starts there. The wall clock is then set to the host's
+before the job starts, to within about a second. Where Lustre has a
+`ping_interval` parameter, the step waits about 2 seconds for client
+pings, so the server does not evict them for the time they were saved.
+
+A cluster created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
+(through `--cluster-create-opt`) forks too. Each fork gets a `shmrdmad`
+of its own, which ends with it, because all forks of a template have the
+same addresses. The daemon needs RAM it can share with the guests, so
+each node starts with a full copy of the template's RAM instead of a
+private mapping of it, and counts at its whole `--mem`. In the guest the
+private segment is eth1, which `--shmrdma` uses in place of eth0, and
+the extra NICs start at eth2.
+
+KSM merges the memory a fork has written, unless the queue was given
+`--no-ksm`. Pages it has not written stay shared with the template.
+
+One thing differs in a forked guest. It boots without `init_on_free=1`,
+which ordinary VMs get on a host with KSM: in a fork it costs guest CPU
+and saves little memory. So a test that reads freed memory may see its
+old contents in a fork and zeroes in an ordinary VM.
+
+Templates are stored in a per-user cache under the VM overlays directory.
+Later queues can reuse a template with matching QEMU, kernel, image,
+Lustre build and mount settings, made by the same ltvm code on the same
+host kernel and CPU with the same `/etc/ltvm.conf` settings for guests.
+A template is not used after its Lustre tree was edited: a new one is
+made, which builds the tree first. A fork-enabled queue prunes templates
+that no longer match once no workers use them.
+The cache limit defaults to a quarter of its filesystem size, up to
+128 GiB. Set `LTVM_FORK_CACHE_LIMIT` to a size such as `64G` to change
+the limit. The queue evicts the least recently used idle templates to
+make room for new templates or to satisfy disk admission.
+
 ### Several suite queues on one host
 
 Suite queues running on the same host share it by weight. Each running
@@ -885,6 +1123,91 @@ ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
                               # its current machines; target if set
 ltvm suite queue --status     # every queue running on this host
 ```
+
+A queue strips the debug info from the modules it deploys to its own
+machines, forked or not. Tests that reload Lustre would otherwise keep
+about 300 MB of module files in each guest's page cache. The staging and
+the build tree keep theirs, which is what crash analysis reads.
+`ltvm deploy-lustre` by itself does not strip.
+
+### Chasing a flaky subtest: suite flake
+
+`ltvm suite flake SUITE SUBTEST --lustre-tree DIR --workers N` runs a
+subtest over and over on N short-lived VMs or clusters until it fails,
+then keeps the failing machine paused with its logs, its Lustre debug
+buffer and, with `--dump`, a memory dump of every node.  It reports the
+iterations to the first failure with an interval for the rate, or, run
+for a fixed number of iterations, the failure rate with a confidence
+interval, and counts VMs that die or lose ssh apart from the failures.  See
+[docs/FLAKE_FARM.md](docs/FLAKE_FARM.md).
+
+### Bisecting a regression: ltvm bisect
+
+`ltvm bisect commits` finds the first commit a test fails on. Each
+round it tests `--ways` commits that cut the remaining range into equal
+parts, so 8 a round finds one commit in 3,000 in about 4 rounds instead
+of 12. Each commit is built in a git worktree of its own beside your
+checkout (your checkout is not touched; later builds are incremental and
+ccache shares objects between worktrees) and runs on VMs that one `ltvm
+suite queue` per host makes and destroys, so memory and disk admission
+and crash capture work as for any queue.
+
+```bash
+ltvm bisect commits --lustre-tree ~/lustre-release --good v2_17_50 \
+    --bad master --suite sanity --only 56c --ways 4 --dry-run
+ltvm bisect commits ... --fail-rate 0.5   # a flaky test: more runs a commit
+ltvm bisect commits ... --script check.sh # run a script on the mount instead
+ltvm bisect commits ... --host local:vms=2 \
+    --host big:ssh=me@big,dir=/scratch/bisect,ltvm=/scratch/ltvm/ltvm,vms=8
+ltvm bisect status DIR                    # verdicts so far, the report
+ltvm bisect stop DIR; ltvm bisect resume DIR
+ltvm bisect subtests --lustre-tree ~/lustre-release --suite sanity \
+    --subtest 857 --candidates '51a..56c'  # which earlier ones it needs
+```
+
+A run is a pass, a failure, a skip, a missing subtest or an
+infrastructure failure, and only passes and failures decide a commit. A
+commit that does not compile is skipped, as `git bisect skip` does, and
+the report says when skipped commits leave a range rather than one
+commit. The good and bad commits are run first, and the bisect stops if
+the test fails on the good one or passes on the bad one. With
+`--fail-rate` (how often one run fails on a bad commit), a commit is
+good only after enough passes, each on a fresh VM, and the last good
+commit gets more runs at the end so that the answer holds with
+`--confidence` (0.95) over the whole search, given one regression in
+the range. A fresh run after a commit's first starts from a memory
+snapshot of that commit's machine, saved right after its first mount,
+rather than creating, deploying and mounting a new VM (see
+[docs/CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md));
+`--no-snapshots` turns that off, and shapes or hosts that cannot take
+snapshots run as before. Everything goes in the
+bisect directory: `bisect.json`, `bisect.log`, `builds/`, each round's
+queue under `rounds/`, and `report.json` (`ltvm bisect status DIR
+--json`). Exit 0 means one first bad commit was found; 4 a range, or a
+commit that passed above the first failure (not one regression); 3 that
+the endpoints did not hold; 1 that a host stopped answering mid-round,
+to be resumed.
+
+`ltvm bisect subtests` answers a different question with the same
+machinery: a subtest fails in a long run and passes alone, so which
+earlier subtests does it need? It runs cases (some of the earlier
+subtests, then the failing one, in the suite's order, each on a fresh
+VM or a restore of the commit's snapshot), several a round, and narrows the set by delta debugging until no
+single subtest can be dropped. It first checks that the subtest fails
+after all the candidates and passes alone. The answer is an `ONLY` list
+to rerun.
+
+### Timewarp for single VM tests
+
+`ltvm suite run co1-clock recovery-small --timewarp --wait` skips
+idle time while auster runs on an x86_64 Rocky 8, Rocky 9, Rocky 10,
+Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX, or
+on an aarch64 Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac.
+The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
+allows tickless idle and disables kernel IBT (x86_64) in this disposable guest.
+`ltvm suite queue --timewarp` sets both options for single VM jobs.
+See [Timewarp](docs/TIMEWARP.md) for the build requirements,
+network holds, timing limits and run counters.
 
 ### Fast networking between VMs: shmrdma
 
@@ -935,6 +1258,30 @@ vhost_net = off
 ```
 
 or `LTVM_VHOST_NET=off` for one command.
+
+### Disk cache mode
+
+Every VM disk ltvm attaches (the root overlay, the MDT/OST disks and
+the NVMe disks) is opened with QEMU's `cache=unsafe` unless asked
+otherwise.  Under the other modes QEMU turns each guest flush (fsync,
+a journal commit) into an fdatasync on the host, and a sanity run spent
+7% of its time waiting in them.  With unsafe the guest still issues its
+flushes and sees them complete in order; only a host crash can lose
+what it wrote, and a test VM is thrown away anyway.  A failover pair's
+shared disks are the exception: two QEMUs open them, so they are
+always `cache=none`.
+
+`--disk-cache MODE` on `create` or `cluster create`, or `ltvm vm set
+NAME --disk-cache MODE` on a stopped VM, picks another mode (none,
+writeback, writethrough, directsync); `--disk-cache none` keeps the
+host page cache out entirely, for measuring a real device.  To change
+the default for every VM on a host:
+
+```ini
+# /etc/ltvm.conf
+[storage]
+disk_cache = writeback
+```
 
 ### Shared host: hot and cold artifact storage
 
@@ -999,7 +1346,8 @@ Why setgid and group-writable, and not the sticky bit that
 `/opt/qemu-vms` uses: rebuilding a kernel or image, pruning with `ltvm
 clean`, fetching a newer release and archiving all replace or delete
 files another member made, which the sticky bit forbids.  Commands that
-write artifacts (`build all/container/kernel/image/zfs/mofed-kmods`,
+write artifacts (`build
+all/check/container/kernel/image/zfs/mofed-kmods/release`,
 `target build/fetch/clean/delete/archive/restore`, `clean`) leave the group bits out of their umask when the hot or cold
 directory is shared, and run build containers with `--umask 0002` and
 `CCACHE_UMASK=002`, so this holds even without the default ACL.  VM
@@ -1021,6 +1369,13 @@ individual host operations through sudo.  The sticky bit on the VM
 directories stops one member from deleting another's VM files.  A
 passthrough VM still runs QEMU as root, so only trusted users belong in
 the group on a host that uses passthrough.
+
+Linux VMs on `fcbr0` reserve their IPv4 addresses in shared host state
+under `/opt/qemu-vms`, including when their VM directories differ. ltvm
+checks the bridge for address conflicts during creation and before a
+guest starts. A stopped guest keeps its addresses until it is destroyed.
+If you cannot use that state, for example before `ltvm install` has made
+it, ltvm warns once and picks an address that no running guest answers on.
 
 An unprivileged QEMU starts in a systemd user scope of its own,
 `ltvm-<name>-<time>-<random>.scope` in `ltvm-guests.slice`, when the
@@ -1060,7 +1415,8 @@ ltvm release co1-single
 ```
 
 `deploy-lustre`, `llmount`, `start`/`stop`/`destroy`, `vm
-snapshot/restore/nmi/crash-collect/set` and the cluster commands refuse a VM
+exec/link/snapshot/restore/nmi/crash-collect/set`, `suite run` and the
+cluster commands refuse a VM
 that another live session claimed; `ltvm release --force` breaks a claim.
 An agent session's `deploy-lustre` claims an unclaimed VM.  Claims live in
 `/opt/qemu-vms/claims` (mode 1777), which `ltvm install` and `ltvm doctor
@@ -1124,7 +1480,8 @@ anyone is using it, and which parts. It carries:
 | the ltvm version | so we know when an old code path can go |
 | host facts | OS + version, arch, WSL or not, Python, QEMU, and RAM as a *bucket* rather than an exact number |
 | usage counts | which commands ran, against which targets, with which options, and how many of each succeeded or failed |
-| who ran them | how many runs came from a terminal (`human`), an AI coding agent (`agent`), or neither (`script`) |
+| who ran them | how many runs came from a terminal (`human`), an AI coding agent (`agent`), a CI job (`ci`), or none of these (`script`) |
+| CI system | for CI runs, how many came from each CI system, named from a fixed list (`github`, `gitlab`, `jenkins`, ..., `other`) |
 
 No hostnames, usernames, paths, VM or cluster names, Lustre tree
 identity, git branches, environment variables, command lines, or IP
@@ -1151,12 +1508,13 @@ Three ways to turn it off, in precedence order:
 
 | | scope |
 |---|---|
-| `LTVM_TELEMETRY=0` in the environment | one command or one CI job |
+| `LTVM_TELEMETRY=0` (or `off`, `no`, `false`) in the environment | one command or one CI job |
 | `/etc/ltvm.conf` with `[telemetry]` / `enabled = false` | every user on the host |
 | `ltvm telemetry off` | you |
 
 The site-wide file can only ever disable, and a user cannot override
-it -- an opt-out someone could silently undo would not be one.
+it -- an opt-out someone could silently undo would not be one. If the
+file cannot be read or parsed, telemetry is off.
 
 The first check-in goes out on the first run, alongside the notice.
 
@@ -1183,6 +1541,10 @@ it each user keeps their own schedule, as before.
 See [CLAUDE.md](CLAUDE.md) for the full developer reference. Agents get
 what they need from the `ltvm` skill above, which `ltvm install` links
 into their skill directories.
+
+ltvm carries patches to QEMU.
+[docs/UPSTREAMING.md](docs/UPSTREAMING.md) lists the ones that could
+go upstream.
 
 ## License
 

@@ -21,8 +21,12 @@ import socket
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .vm_state import VMInfo
+
+if TYPE_CHECKING:
+    from .whpx_shm import WindowsControl
 
 
 class LinkError(RuntimeError):
@@ -65,6 +69,7 @@ def link_of(vm: VMInfo, nic: str) -> Link:
     idx = int(nic[3:])
     if idx == 0:
         # The bridge carries eth0; only the RDMA device on it is ours.
+        # A cluster fork's is on eth1, which has the same address.
         return Link(
             vm.name, nic, vm.ip if vm.shmrdma else "", "", "", bool(vm.shmrdma)
         )
@@ -72,8 +77,9 @@ def link_of(vm: VMInfo, nic: str) -> Link:
     if idx not in extras:
         raise LinkError(f"{vm.name} has no {nic}")
     spec, mac = extras[idx]
-    ip = vm.nic_ips[idx - 1] if idx - 1 < len(vm.nic_ips) else ""
-    ip6 = vm.nic_ip6s[idx - 1] if idx - 1 < len(vm.nic_ip6s) else ""
+    n = idx - vm.first_extra_nic
+    ip = vm.nic_ips[n] if n < len(vm.nic_ips) else ""
+    ip6 = vm.nic_ip6s[n] if n < len(vm.nic_ip6s) else ""
     return Link(
         vm.name,
         nic,
@@ -107,10 +113,14 @@ def _own_socket(vm: VMInfo, nic: str) -> str:
     return sock
 
 
-def control_socket(vm: VMInfo, link: Link) -> Path:
+def control_socket(vm: VMInfo, link: Link) -> Path | WindowsControl:
     """The control socket of the daemon carrying *link*."""
     from . import shmrdma
 
+    if vm.backend:
+        from . import whpx_shm
+
+        return whpx_shm.control(vm, _own_socket(vm, link.nic))
     d = shmrdma.daemon_for(vm)
     sock = _own_socket(vm, link.nic)
     if sock and sock not in (str(d.rdma_socket), str(d.net_socket)):
@@ -131,8 +141,14 @@ def change_lock(vm: VMInfo) -> Iterator[None]:
         yield
 
 
-def request(ctl: Path, line: str, timeout: float = 5.0) -> list[str]:
+def request(
+    ctl: Path | WindowsControl, line: str, timeout: float = 5.0
+) -> list[str]:
     """Send one request; return the reply's lines before ``ok``."""
+    if not isinstance(ctl, Path):
+        from . import whpx_shm
+
+        return whpx_shm.request(ctl, line, timeout)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
@@ -173,6 +189,11 @@ def set_carrier(vm: VMInfo, link: Link, up: bool) -> None:
             else f"{vm.name} {link.nic} is a passthrough NIC: QEMU has no "
             f"carrier for it"
         )
+    if vm.backend and link.on_switch:
+        from . import whpx_shm
+
+        whpx_shm.set_carrier(vm, link, up)
+        return
     try:
         qmp_execute(vm.socket_path, "set_link", {"name": link.netdev, "up": up})
     except (OSError, RuntimeError) as e:
@@ -225,21 +246,19 @@ def clear_fault(vm: VMInfo, link: Link) -> bool:
 
 def rules(vm: VMInfo) -> dict[str, dict[str, str]]:
     """The rules on *vm*'s links, by NIC name."""
-    mine = []
-    ctl = None
+    endpoints: dict[Path | WindowsControl, list[Link]] = {}
     for link in links_of(vm):
         try:
             ctl = control_socket(vm, link)
         except LinkError:
             continue
-        mine.append(link)
+        endpoints.setdefault(ctl, []).append(link)
     out: dict[str, dict[str, str]] = {}
-    if ctl is None:
-        return out
-    for line in request(ctl, "list"):
+    replies = [(ctl, x) for ctl in endpoints for x in request(ctl, "list")]
+    for ctl, line in replies:
         r = parse_rule(line)
         ip, mac = _addr(r.get("ip", "-")), r.get("mac", "-").lower()
-        for link in mine:
+        for link in endpoints[ctl]:
             # the daemon matches a rule naming any of them
             if (
                 (link.ip and _addr(link.ip) == ip)

@@ -49,6 +49,14 @@ RUN apt-get update \
         | xargs apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
+# 26.04 ships the Rust uutils coreutils by default.  Lustre's test
+# scripts assume GNU behaviour: uutils dd, for one, stat()s its output
+# file, which glimpses every OST and hangs on one a test has stopped.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --allow-remove-essential \
+           coreutils-from-gnu coreutils-from-uutils- \
+    && rm -rf /var/lib/apt/lists/*
+
 # Copy shared setup scripts
 COPY common/build-e2fsprogs.sh /tmp/build-e2fsprogs.sh
 COPY common/build-tools.sh     /tmp/build-tools.sh
@@ -105,6 +113,13 @@ RUN bash /tmp/setup-serial.sh
 RUN bash /tmp/setup-network.sh
 RUN bash /tmp/setup-kdump.sh
 RUN bash /tmp/setup-services.sh unattended-upgrades.service snapd.service snapd.socket
+# The KDC packages enable krb5-kdc and kadmind, which fail every boot
+# without a realm; `ltvm cluster krb5` enables krb5-kdc on the KDC node.
+RUN systemctl disable krb5-kdc.service krb5-admin-server.service \
+        2>/dev/null || true
+
+# A RUN cannot write this file: podman bind mounts its own over it.
+COPY common/hosts /etc/hosts
 
 # Clean up
 RUN apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/*

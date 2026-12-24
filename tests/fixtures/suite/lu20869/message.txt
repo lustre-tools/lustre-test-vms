@@ -1,0 +1,30 @@
+LU-20869 tests: shorten sanity 123ac and 123ad
+
+Pass 2 of sanity 123ac ran "statx --cached=always -D", which
+only lists names and never calls statx(). It always timed as
+0 seconds, so its loop never stopped early, and every run
+created and unlinked 100000 files without checking anything:
+about 540 seconds of 620. Add -l so that the pass really does
+stat each file, which gives AT_STATX_DONT_SYNC its first test,
+and cap it at 1000 files.
+
+Most of 123ad went on running the base test twice, for a speed
+check that only logs in a VM. Drop those runs and use one set
+of files for both statahead settings. The hit count and RPC
+checks are unchanged.
+
+Quote the format in pass 1 of 123ac, so that its fields are no
+longer passed as file names, and print the batched RPC count,
+which was always empty.
+
+With the CI debug mask on one ldiskfs node, 123ac goes from
+640 to 44 seconds and 123ad from 309 to 58 seconds.
+
+Fixes: 3f7853b31ef6 ("LU-10934 llite: integrate statx() API with Lustre")
+Test-Parameters: trivial testlist=sanity env=ONLY="123ac 123ad"
+Test-Parameters: testlist=sanity env=ONLY="123ac 123ad" fstype=zfs
+Test-Parameters: testlist=sanity env=ONLY="123ac 123ad" mdscount=2 mdtcount=4
+Test-Parameters: testlist=sanity env=ONLY="123ac 123ad" clientarch=aarch64 clientdistro=rocky9.8
+Test-Parameters: testlist=sanity env=ONLY="123ac 123ad" clientdistro=ubuntu2404
+Assisted-by: ClaudeCode:claude-opus-5-5
+Signed-off-by: Patrick Farrell <patrick@thelustrecollective.com>

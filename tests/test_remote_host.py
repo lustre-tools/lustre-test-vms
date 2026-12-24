@@ -436,7 +436,7 @@ def test_suite_rsync_goes_through_the_nodes_host(monkeypatch):
     monkeypatch.setattr(
         suite_run.VMInfo,
         "load",
-        lambda name: SimpleNamespace(ip="192.168.100.5~cluster4.local"),
+        lambda name: SimpleNamespace(ssh_host="192.168.100.5~cluster4.local"),
     )
     t = suite_run.SuiteTarget("mh", "cluster", "mh-c1", ["mh-c1"])
     argv = suite_run.rsync_argv(t, "run1", Path("/tmp/x"))

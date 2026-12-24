@@ -66,6 +66,14 @@ unless that one can no longer be downloaded, when the newest available
 one stands in; mainline's series names take the newest point release.
 So a rebuild can move to a newer kernel.
 
+The slots share podman's storage, where a build that looks for a cached
+layer fails ("layer not known") if an image is removed meanwhile.  So a
+slot removes the images it replaced only when no other is in `podman
+build`, and otherwise leaves them to the next one to finish; `ltvm
+clean` lists what a stopped run left.  Processes with different `HOME`
+or `XDG_STATE_HOME` do not hold each other off this way.  Do not run `podman rmi` or
+`podman image prune` by hand during a run.
+
 Podman's cached package layers are not rebuilt by either.  Targets
 with the same image Dockerfile share them, so to refresh them remove
 every `ltvm-image-*` image (`podman images`), not just one target's.
@@ -81,9 +89,12 @@ one per user runs at all (see below for why); a second is refused.
 
 - **x86_64** on a large Linux host.  One with 128 threads in 8 NUMA
   nodes runs four slots, each on two nodes.
-- **aarch64** on an Apple Silicon Mac, one slot.  Give its podman
-  machine 8 GiB of memory: BTF generation for the SLES 6.4 kernels
-  (pahole) needs about 3.5 GiB, and is killed in a 4 GiB machine.
+- **aarch64** on an Apple Silicon Mac, one slot.  Its podman machine
+  needs at least 8 GiB of memory, which `ltvm install` gives it on a Mac
+  with 16 GiB or more; give it more if the Mac has it to spare
+  (`podman machine set --memory`): BTF generation (pahole) for the SLES 6.4 and Ubuntu 6.8
+  kernels needs more than 5 GiB in one process, and was killed at a
+  5120 MB limit.  A kernel build's limit at -j4 is 8192 MB.
   The run holds the Mac out of idle sleep with `caffeinate` while it
   lasts; a closed lid still sleeps it, so leave the lid open.
 
@@ -213,10 +224,8 @@ moves every release key, and no input hash.
 Releases published before keys existed are tagged
 `<target>-<arch>-<kver>[-<variant>]`.  Fetch reads both kinds, and
 those old releases are never pruned or replaced: they are what an ltvm
-older than keyed tags fetches.  An ecosystem release's tag is always
-derived from its kernel and key; `--tag` names `--image` releases
-only, and must start with `bootable-` and name no release holding an
-ecosystem manifest.  A tag given by hand could carry a key the
+older than keyed tags fetches.  A release's tag is always derived from
+its kernel and key.  A tag given by hand could carry a key the
 artifacts were not built with, or be an unprefixed one, which older
 ltvm would fetch and could not load the container archive of.
 
@@ -284,8 +293,7 @@ Publish refuses:
 `--dry-run` shows the tag, runs these checks, including that the
 Lustre snapshot, or the `--lustre-tree` staging, is there, and says
 whether the release would be public or a draft, and what a public one would prune,
-without packaging, uploading or deleting anything; with `--image` it
-shows the bootable release's tag.
+without packaging, uploading or deleting anything.
 
 Before publish changes any asset of a release, new or existing, draft
 or public, it rewrites the release's notes without their last line,
@@ -389,9 +397,9 @@ whose version moved (a new minor update of the same declared kernel)
 is the same declared kernel.  Drafts are never pruned, nor are
 old-scheme releases, releases whose notes do not name their contents
 or that hold more than one manifest, or anything outside the target's
-releases (bootable images, QEMU builds).  Each release is listed as
-deleted or kept, with the reason.  A failed upload prunes nothing, and
-a failed delete is a warning.  `--no-prune` skips it.
+releases (QEMU builds).  Each release is listed as deleted or kept,
+with the reason.  A failed upload prunes nothing, and a failed delete
+is a warning.  `--no-prune` skips it.
 
 A checkout further back on the default branch may still publish and
 promote, but does not prune, and says so: its releases are not what
@@ -400,56 +408,67 @@ the tip fetches.  Whether it is at the tip is asked again just before
 each prune, as the branch may have moved on while an upload or a
 promote ran.
 
-## Rebuilding Pre-built QEMU Binaries
+## Rebuilding Linux QEMU Packages
 
-Rocky Linux ships QEMU without microvm support, so we publish
-pre-built binaries to GitHub.  `ltvm install` downloads these
-automatically.  The tarball must contain `bin/qemu-system-x86_64`,
-`bin/qemu-img`, and `share/qemu/<firmware files>` (bios-microvm.bin,
-linuxboot_dma.bin, etc.).
-
-To rebuild:
+Linux setup uses the QEMU release and distro images listed in
+`ltvm_pkg/qemu_config.py`. Rocky builds supply the packages for the other
+EL distributions with the same major version. Each archive contains both
+guest emulators, `qemu-img`, the bridge helper and the firmware. The
+architecture in the filename is the **host** architecture. Build both
+host architectures, using native builders where available.
 
 ```bash
-for target in rocky9 rocky10; do
-    suffix="el${target#rocky}"
-    rm -rf /tmp/qemu-out && mkdir -p /tmp/qemu-out
-    podman run --rm -v /tmp/qemu-out:/output:Z ltvm-build-${target} -c '
-        dnf -y install glib2-devel pixman-devel flex bison ninja-build \
-            python3-pip xz pkg-config
-        pip3 install tomli
-        curl -fsSL https://download.qemu.org/qemu-9.2.2.tar.xz | tar xJ -C /tmp
-        cd /tmp/qemu-9.2.2
-        ./configure --target-list=x86_64-softmmu --disable-docs --disable-user \
-            --disable-gtk --disable-sdl --disable-vnc --disable-spice \
-            --disable-opengl --disable-xen --disable-curl --disable-rbd \
-            --disable-libssh --disable-capstone --disable-dbus-display \
-            --prefix=/opt/qemu
-        make -j$(nproc)
-        make install DESTDIR=/output/install
-    '
-    tar czf "/tmp/qemu-9.2.2-${suffix}.tar.gz" \
-        -C /tmp/qemu-out/install/opt/qemu bin share
+for distro in el8 el9 el10 ubuntu2204 ubuntu2404 ubuntu2604 debian12 debian13; do
+    python3 scripts/build-linux-qemu.py "$distro" ./qemu-release --jobs 12
 done
-
-# Publish a sha256 next to each tarball.  `ltvm install` fetches
-# <asset>.sha256 and refuses to unpack a tarball whose digest does not
-# match -- it extracts into /opt as root, so this is the only thing
-# standing between a corrupted or substituted asset and the host.
-for suffix in el9 el10; do
-    ( cd /tmp && sha256sum "qemu-9.2.2-${suffix}.tar.gz" \
-        > "qemu-9.2.2-${suffix}.tar.gz.sha256" )
-done
-
-gh release upload qemu-9.2.2 /tmp/qemu-9.2.2-el9.tar.gz --clobber
-gh release upload qemu-9.2.2 /tmp/qemu-9.2.2-el9.tar.gz.sha256 --clobber
-gh release upload qemu-9.2.2 /tmp/qemu-9.2.2-el10.tar.gz --clobber
-gh release upload qemu-9.2.2 /tmp/qemu-9.2.2-el10.tar.gz.sha256 --clobber
 ```
 
-Notes:
-- The `.sha256` companion is required for new uploads.  Assets
-  published before it existed still install, with a warning.
-- Rocky 8 needs `dnf install python38` (system python too old)
-- Ubuntu uses system QEMU package (has microvm)
-- Bump `QEMU_VERSION` in `ltvm_pkg/host_setup.py` when updating
+Pass `--source /path/to/qemu-source.tar.xz` to reuse a download. The build
+checks the source digest and writes the archive and its SHA-256 companion
+to the output directory. `--arch` selects a different container platform
+when the builder can run it. The build runs inside Podman. EL8 links GLib and PCRE2 built in the container
+because the system libraries are older than QEMU and GLib require.
+
+Upload both files for each distro and host architecture to the
+`qemu-<version>` GitHub release before shipping the ltvm update. When
+bumping Linux QEMU, update the version and the upstream tarball digest
+together in `ltvm_pkg/qemu_config.py`, and add an entry for the new
+version to `QEMU_LINUX_SHA256` there with the SHA-256 of every archive.
+Take the digests from the build output, not from the GitHub release.
+The installer checks each download against that table, refuses an
+archive with no entry, and tests the staged binaries before activating
+the package. Rebuilding an archive changes its digest, so never replace
+one under a published version. The `.sha256` companions are still
+needed by older ltvm versions, which check against them.
+
+Bump the package revision (the `-2` in `11.2.0-2`) for changes to the
+Linux patches or build options. The private RAM page reporting patch is
+Linux specific and is enabled only for forked suite workers.
+
+## Rebuilding the macOS QEMU Package
+
+On an Apple Silicon Mac, setup installs ltvm's own
+`qemu-system-aarch64` as well as Homebrew's QEMU.  It is released
+separately from the Linux packages, from the same QEMU version.  Build
+it on an Apple Silicon Mac; the header of `shmrdma/macos/build-qemu.sh` lists
+the Homebrew packages the build needs.
+
+1. `QEMU_MACOS_VERSION` in `ltvm_pkg/qemu_config.py`, which the script
+   reads, is `QEMU_SOURCE_VERSION` and a package revision of its own, so
+   every host runs the same QEMU version: move both packages together.
+   Bump the revision for changes to the patches or configure flags, and
+   set it back to 1 for a new source version.
+2. Create an output directory and run
+   `shmrdma/macos/build-qemu.sh <output directory>`.  It clones and
+   builds QEMU in the current directory; `QEMU_SRC` names an existing
+   source tree instead.
+3. Set `_QEMU_MACOS_SHA256` in `ltvm_pkg/host_setup.py` to the digest of
+   the archive built.  The installer refuses a download that does not
+   match it.
+4. Before shipping the ltvm update, upload to the
+   `qemu-macos-<version>` GitHub release:
+   - the archive and its `.sha256`;
+   - the QEMU source tarball and the patches in `shmrdma/macos/`;
+   - the source of each LGPL library in the archive (glib, gettext),
+     with Homebrew's patch and formula for it.  The notes of release
+     `qemu-macos-11.1.3-1` show how.

@@ -24,7 +24,8 @@
 #define VNET_F_MRG_RXBUF	(1ull << 15)
 #define VNET_F_MQ		(1ull << 22)
 
-#define NET_FEATURES (F_VERSION_1 | F_PROTOCOL_FEATURES | VNET_F_CSUM | \
+#define NET_FEATURES (F_VERSION_1 | F_PROTOCOL_FEATURES | F_LOG_ALL | \
+		      VNET_F_CSUM | \
 		      VNET_F_GUEST_CSUM | VNET_F_GUEST_TSO4 | \
 		      VNET_F_GUEST_TSO6 | VNET_F_GUEST_ECN | VNET_F_HOST_TSO4 | \
 		      VNET_F_HOST_TSO6 | VNET_F_HOST_ECN | VNET_F_MRG_RXBUF | \
@@ -515,7 +516,8 @@ static int net_deliver(struct netport *dp, int rqi, const struct vnet_hdr *th,
 	uint8_t gso = h.gso_type & ~VNET_HDR_GSO_ECN;
 	uint16_t nbufs;
 	bool fill = false;
-	int rc, fd;
+	int rc;
+	plat_notifier_t fd;
 	uint8_t hb[NET_HDR_MAX];
 	uint32_t hlen = 0;
 
@@ -933,7 +935,7 @@ static int net_deliver_segs(struct netport *dp, int rqi,
 	STAT_ADD(dp->rx_bytes, bytes);
 	if (gso != VNET_HDR_GSO_NONE)
 		STAT_ADD(dp->rx_segs, nseg);
-	int fd = vq_need_signal(q);
+	plat_notifier_t fd = vq_need_signal(q);
 
 	plat_spin_unlock(&dp->rx_lock[rqi]);
 	if (fd >= 0)
@@ -1326,12 +1328,13 @@ static void net_port_free(struct vdev *d)
  * Every port's counters, one line each, in <net socket>.stats.  Run
  * on the main thread, which alone changes the port list.
  */
+#ifndef _WIN32
 static void net_write_stats(void)
 {
 	/* a socket path fits in sun_path */
 	char path[160], tmp[168];
 	FILE *f;
-	int fd;
+	plat_notifier_t fd;
 
 	if (!*g_net_sock_path ||
 	    snprintf(path, sizeof(path), "%s.stats", g_net_sock_path) >=
@@ -1383,3 +1386,5 @@ static void net_write_stats(void)
 	if (fclose(f) || rename(tmp, path))
 		unlink(tmp);
 }
+
+#endif /* !_WIN32 */

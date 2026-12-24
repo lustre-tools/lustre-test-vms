@@ -12,7 +12,8 @@ The work is split three ways because each part has different rules:
     everyone else gets one line on stderr, at most daily while an
     update is pending.
   * **act** -- ``git pull`` + reinstall.  Only ever from an
-    interactive prompt, or an explicit ``sudo ltvm update``.
+    interactive prompt in the installed copy, or an explicit ``sudo
+    ltvm update``.
 
 Splitting them is what makes the check useful to non-TTY callers --
 scripts, CI, and agents driving ltvm through a subprocess.  Those
@@ -77,12 +78,12 @@ CHECK_INTERVAL = timedelta(days=7)
 NOTICE_INTERVAL = timedelta(hours=24)
 
 _CONFIG_DIR = (
-    Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ltvm"
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ltvm"
 )
 _CONFIG_FILE = _CONFIG_DIR / "config.json"
 
 _STATE_DIR = (
-    Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     / "ltvm"
 )
 _STATE_FILE = _STATE_DIR / "update_cache.json"
@@ -113,21 +114,25 @@ def _load_config() -> dict[str, Any]:
         return _default_config()
     try:
         data = json.loads(_CONFIG_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         log.warning(
             "ltvm config at %s is unreadable; using defaults", _CONFIG_FILE
         )
         return _default_config()
     # Merge defaults so a partial config still works.
     out = _default_config()
-    uc = data.get("update_check")
+    uc = data.get("update_check") if isinstance(data, dict) else None
     if isinstance(uc, dict):
         out["update_check"].update(uc)
     return out
 
 
 def _save_config(cfg: dict[str, Any]) -> None:
-    """Persist the config, keeping it owned by the human.
+    """Merge *cfg* into config.json, keeping it owned by the human.
+
+    telemetry keeps its own block, the opt-out included, in this file.
+    One that cannot be read may have held an opt-out, so what replaces
+    it does.
 
     maybe_check_for_updates() runs on invocations that need root
     (`sudo ltvm cluster create`).  On a distro that preserves HOME
@@ -139,16 +144,21 @@ def _save_config(cfg: dict[str, Any]) -> None:
     single command, and an update prompt with it.  _save_state carries
     the same hazard and the same chown.
     """
-    _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        _CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
-    except PermissionError:
-        log.debug("cannot write %s (owned by another user?)", _CONFIG_FILE)
-        return
-    from .priv import chown_to_invoking_user
+    from .telemetry import (
+        read_shared_config,
+        shared_config_lock,
+        write_shared_config,
+    )
 
-    chown_to_invoking_user(_CONFIG_DIR)
-    chown_to_invoking_user(_CONFIG_FILE)
+    with shared_config_lock(_CONFIG_FILE):
+        data = read_shared_config(_CONFIG_FILE)
+        if data is None:
+            data = {"telemetry": {"enabled": False}}
+        data.update(cfg)
+        try:
+            write_shared_config(_CONFIG_FILE, data)
+        except (OSError, RuntimeError) as e:
+            log.debug("cannot write %s: %s", _CONFIG_FILE, e)
 
 
 # ---------------------------------------------------------------------------
@@ -228,12 +238,16 @@ def _clear_pending(state: dict[str, Any]) -> None:
 
 
 def _is_interactive() -> bool:
-    """True if stdin+stdout are TTYs and we're not in --json mode.
+    """Check for a terminal outside CI. The caller handles CLI flags."""
+    return (
+        os.environ.get("CI", "").lower() in ("", "0", "false")
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
 
-    The --json check is done by the caller (we don't reach into argv
-    from here), but stdin/stdout TTYs we can check directly.
-    """
-    return sys.stdin.isatty() and sys.stdout.isatty()
+
+def is_disabled(no_update: bool) -> bool:
+    return no_update or os.environ.get("LTVM_NO_UPDATE", "") not in ("", "0")
 
 
 def _elapsed_since(stamp: Any, interval: timedelta) -> bool:
@@ -265,19 +279,20 @@ def _local_hash() -> str | None:
 
     Prefers the baked BUILD_HASH so we work even when the install
     isn't a git checkout.  Falls back to `git rev-parse` if the
-    baked file is missing.
+    baked file is missing, or in a checkout that is not the installed
+    one, where a pull is not followed by the install that bakes it.
     """
-    try:
-        # By name: the module is generated and gitignored, and mypy in a
-        # tree without it reports `from . import _build_info` as an error.
-        _build_info = importlib.import_module("ltvm_pkg._build_info")
-        h = getattr(_build_info, "BUILD_HASH", None)
-        if isinstance(h, str) and h:
-            return h
-    except ImportError:
-        pass
     repo = Path(__file__).resolve().parent.parent
-    if not (repo / ".git").exists():
+    has_git = (repo / ".git").exists()
+    if not (has_git and _is_second_copy()):
+        with contextlib.suppress(ImportError):
+            # By name: the module is generated and gitignored, and mypy in a
+            # tree without it reports `from . import _build_info` as an error.
+            _build_info = importlib.import_module("ltvm_pkg._build_info")
+            h = getattr(_build_info, "BUILD_HASH", None)
+            if isinstance(h, str) and h:
+                return h
+    if not has_git:
         return None
     try:
         r = subprocess.run(
@@ -373,7 +388,9 @@ A newer ltvm is available (local={local}, remote={remote}).
 Your choice [y/a/N/x]: """
 
 
-def run_install(repo: Path, *, stdout: Any = None) -> bool:
+def run_install(
+    repo: Path, *, stdout: Any = None, qemu_only: bool = False
+) -> bool:
     """Run ``ltvm install`` from *repo* in a fresh process.  True on success.
 
     A new process, so the freshly pulled code does the installing.  The
@@ -385,17 +402,21 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
 
     macOS install runs as the invoking user (Homebrew refuses root) and
     sudos for the operations that need it, so under ``sudo ltvm update``
-    it drops back to ``SUDO_UID``.  Linux install needs root throughout:
-    root runs it directly, anyone else through sudo.
+    it drops back to ``SUDO_UID``. Linux install runs as root except for
+    QEMU-only installs at a private prefix.
     """
     import platform
+
+    from .qemu_config import DEFAULT_QEMU_PREFIX, QEMU_PREFIX
 
     installer = repo / "ltvm"
     if not installer.exists():
         return False
-    cmd = [sys.executable, str(installer), "install"]
+    install_args = ["install", "--qemu"] if qemu_only else ["install"]
+    cmd = [sys.executable, str(installer), *install_args]
+    operation = " ".join(install_args)
     kwargs: dict[str, Any] = {}
-    say = f"  Running {installer} install..."
+    say = f"  Running {installer} {operation}..."
     if platform.system() == "Darwin":
         if os.geteuid() == 0:
             from .priv import invoking_user
@@ -422,21 +443,33 @@ def run_install(repo: Path, *, stdout: Any = None) -> bool:
             # Not subprocess's extra_groups: it setgroups() the whole
             # list, and macOS refuses more than 16.
             kwargs = {"preexec_fn": functools.partial(become, pw), "env": env}
-    elif os.geteuid() != 0:
-        say = f"  Running {installer} install (will sudo)..."
-        cmd = ["sudo", *cmd]
+    elif os.geteuid() != 0 and (
+        not qemu_only or QEMU_PREFIX == DEFAULT_QEMU_PREFIX
+    ):
+        say = f"  Running {installer} {operation} (will sudo)..."
+        preserve = (
+            ["--preserve-env=LTVM_QEMU_PREFIX"]
+            if "LTVM_QEMU_PREFIX" in os.environ
+            else []
+        )
+        cmd = ["sudo", *preserve, *cmd]
     print(say, file=stdout or sys.stdout)
     try:
         subprocess.run(cmd, check=True, stdout=stdout, **kwargs)
     except (subprocess.CalledProcessError, OSError):
-        print("  `ltvm install` failed; update incomplete.", file=sys.stderr)
+        print(
+            f"  `ltvm {operation}` failed"
+            + ("." if qemu_only else "; update incomplete."),
+            file=sys.stderr,
+        )
         return False
     return True
 
 
-def _apply_update() -> bool:
+def _apply_update() -> bool | None:
     """Attempt `git pull` + `sudo ./ltvm install` in the checkout
-    this package was loaded from.  Returns True on success.
+    this package was loaded from.  Returns True on success, None when
+    there was nothing to pull and so this process runs the current code.
     """
     repo = Path(__file__).resolve().parent.parent
     if not (repo / ".git").exists():
@@ -446,17 +479,41 @@ def _apply_update() -> bool:
             file=sys.stderr,
         )
         return False
+    # As the checkout's owner under sudo, like `ltvm update`.
+    from . import host_setup_version
+    from .cli.setup import _bake_build_info, _git
+
     print(f"  Updating {repo}...")
     try:
-        subprocess.run(
-            ["git", "-C", str(repo), "pull", "--ff-only"],
-            check=True,
-        )
-    except subprocess.CalledProcessError:
-        print("  git pull failed; aborting update.", file=sys.stderr)
+        before = _git(repo, "rev-parse", "HEAD").stdout
+        pull = _git(repo, "pull", "--ff-only")
+        head = _git(repo, "rev-parse", "HEAD").stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        why = (getattr(e, "stderr", None) or str(e)).strip()
+        print(f"  git pull failed; aborting update: {why}", file=sys.stderr)
         return False
-    if not run_install(repo):
+    if pull.stdout.strip():
+        print(pull.stdout.strip())
+    pulled = head != before
+    # The baked hash is old after a plain `git pull` or a failed install.
+    needed = (
+        pulled
+        or host_setup_version.is_stale()
+        or not head.startswith(_local_hash() or "")
+    )
+    if needed and not run_install(repo):
         return False
+    # Only now: the baked hash is what offers a failed install again.
+    _bake_build_info(repo)
+    if not pulled:
+        names = _git(
+            repo, "rev-parse", "--abbrev-ref", "HEAD", "@{u}", check=False
+        ).stdout.split()
+        if len(names) == 2:
+            print(f"  Nothing to pull: {names[0]} has all of {names[1]}.")
+        else:
+            print("  Nothing to pull.")
+        return None
     print("  ltvm updated.  Re-run your command.")
     return True
 
@@ -477,6 +534,16 @@ def _exit_after_update() -> None:
     raise SystemExit(0)
 
 
+def _update_now(state: dict[str, Any]) -> None:
+    """Update; return only if this process can go on with its command."""
+    updated = _apply_update()
+    if updated is False:
+        return
+    _clear_pending(state)
+    if updated:
+        _exit_after_update()
+
+
 def _prompt_choice(local: str, remote: str) -> str:
     """Ask the user which of y/a/n/x they want; default is n."""
     try:
@@ -494,7 +561,44 @@ def _prompt_choice(local: str, remote: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-_NOTICE = "ltvm: update available ({local} -> {remote}).  Run: sudo ltvm update"
+_NOTICE = "ltvm: update available ({local} -> {remote}).  {advice}"
+
+
+def _is_second_copy() -> bool:
+    """Whether the ltvm on PATH runs some other checkout that is there.
+
+    `ltvm install` run from this one would point it here.
+    """
+    from . import host_setup_version as hsv
+
+    installed = hsv.installed_script()
+    if installed is None or installed == hsv.this_script():
+        return False
+    try:
+        installed.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass  # there, in a directory this user cannot search
+    return True
+
+
+def _pull_advice() -> str:
+    """How to update a checkout that is not the installed one."""
+    repo = Path(__file__).resolve().parent.parent
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref", "--short", "-q", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        branch = r.stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        branch = ""
+    if branch == "master":
+        return f"Run: git -C {repo} pull --ff-only"
+    return f"{repo} is not on master."
 
 
 def _refresh_cache(state: dict[str, Any]) -> None:
@@ -529,7 +633,9 @@ def _pending_if_current(state: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(pending, dict):
         return None
     if _local_hash() != pending.get("local"):
-        _clear_pending(state)
+        # A second copy may be looking at the installed one's verdict.
+        if not _is_second_copy():
+            _clear_pending(state)
         return None
     return pending
 
@@ -544,9 +650,20 @@ def _emit_notice(state: dict[str, Any], pending: dict[str, Any]) -> None:
     so suppressing there would hide the notice from the audience that
     most needs it.
     """
+    from . import host_setup_version as hsv
+
+    if _is_second_copy():
+        # `ltvm update` would update the installed copy, not this one.
+        advice = _pull_advice()
+    else:
+        # In full: sudo's own path may lack /usr/local/bin.
+        script = hsv.LAUNCHER if hsv.is_installed_copy() else hsv.this_script()
+        advice = f"Run: sudo {script} update"
     print(
         _NOTICE.format(
-            local=pending.get("local", "?"), remote=pending.get("remote", "?")
+            local=pending.get("local", "?"),
+            remote=pending.get("remote", "?"),
+            advice=advice,
         ),
         file=sys.stderr,
     )
@@ -566,29 +683,24 @@ def _handle_interactive(
     if mode == "auto":
         _mark_noticed(state)
         print(f"ltvm: auto-updating ({local} -> {remote})...", file=sys.stderr)
-        if _apply_update():
-            _clear_pending(state)
-            _exit_after_update()
+        _update_now(state)
         return
 
     choice = _prompt_choice(local, remote)
     _mark_noticed(state)  # always: we DID tell them, regardless of answer
     if choice == "y":
-        if _apply_update():
-            _clear_pending(state)
-            _exit_after_update()
+        _update_now(state)
     elif choice == "a":
         cfg["update_check"]["mode"] = "auto"
         _save_config(cfg)
-        if _apply_update():
-            _clear_pending(state)
-            _exit_after_update()
+        _update_now(state)
     elif choice == "x":
         cfg["update_check"]["mode"] = "never"
         _save_config(cfg)
         print(
             "  ltvm will not check for updates again.  "
-            "Re-enable with: rm ~/.config/ltvm/config.json",
+            'Re-enable by setting the update_check mode to "prompt" in '
+            f"{_CONFIG_FILE}",
             file=sys.stderr,
         )
     # choice == "n" (or unrecognized): nothing further.
@@ -625,8 +737,9 @@ def maybe_check_for_updates(
     if pending is None:
         return
 
-    if _is_interactive() and not use_json:
+    if _is_interactive() and not use_json and not _is_second_copy():
         _handle_interactive(cfg, state, mode, pending)
     elif force or _due_for_notice(state):
-        # No human on the far end: say it once and act on nothing.
+        # No human on the far end, or not the installed copy: say it
+        # once and act on nothing.
         _emit_notice(state, pending)

@@ -1,0 +1,234 @@
+# host: macos (Darwin arm64)
+> ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
+$ ltvm create co2-mds --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 1 --ost-disks 0 --share-disks
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-mds.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-mds.qcow2 8589934592
+$ truncate -s 524288000 @ROOT@/vms/overlays/co2-mds-disk1.img
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co2-mds
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.39 fc_gw=192.168.105.1 fc_name=co2-mds quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-mds.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:77:41:c6,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-mds.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1,share-rw=on
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+watcher co2-mds 0
+exit 0
+$ ltvm create co2-oss --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 2
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-oss.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-oss.qcow2 8589934592
+$ truncate -s 524288000 @ROOT@/vms/overlays/co2-oss-disk1.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/co2-oss-disk2.img
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co2-oss
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.66 fc_gw=192.168.105.1 fc_name=co2-oss quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-oss.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:ce:18:ea,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-oss.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-oss.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-oss.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co2-oss-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/co2-oss-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+watcher co2-oss 0
+exit 0
+$ ltvm create co2-c1 --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 0
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-c1.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-c1.qcow2 8589934592
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co2-c1
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.200 fc_gw=192.168.105.1 fc_name=co2-c1 quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-c1.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:d5:4a:e5,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-c1.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-c1.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-c1.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+watcher co2-c1 0
+exit 0
+$ ltvm create co2-mds-fo --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 0 --disks-from co2-mds
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-mds-fo.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-mds-fo.qcow2 8589934592
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  co2-mds-fo
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,virtualization=on
+  -cpu
+  host
+  -smp
+  2
+  -m
+  2048
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.209 fc_gw=192.168.105.1 fc_name=co2-mds-fo quiet page_reporting.page_reporting_order=3 init_on_free=1
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/co2-mds-fo.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  stream,id=net0,addr.type=unix,addr.path=/opt/homebrew/opt/socket_vmnet/var/run/socket_vmnet,server=off
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:28:cf:c4,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/co2-mds-fo.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds-fo.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/co2-mds-fo.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1,share-rw=on
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+watcher co2-mds-fo 0
+exit 0
+exit 0

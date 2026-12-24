@@ -21,21 +21,26 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, build_timeout, build_volumes
+from .artifact_lock import uses_artifacts
 from .lustre_version import (
     check_configured,
     configure_is_stale,
     pin_version,
     refresh_configured_version,
+    stale_tags_warning,
     undetermined_warning,
 )
 from .podman_run import run_podman_with_cleanup
@@ -397,7 +402,8 @@ class BuildResult(TypedDict):
     kernel_version: str
     ko_count: int
     container: str | None
-    staging: str
+    # None for a compile_only build, which installs nothing
+    staging: str | None
 
 
 def _kernel_release(build_tree: str | Path) -> str:
@@ -437,6 +443,9 @@ def configure_builds_modules(cfg: str) -> bool:
     """
     builds = True
     for word in shlex.split(cfg):
+        # autoconf takes -disable-modules as well
+        if word.startswith("-"):
+            word = "--" + word.lstrip("-")
         if word in ("--disable-modules", "--enable-modules=no"):
             builds = False
         elif word in ("--enable-modules", "--enable-modules=yes"):
@@ -693,6 +702,16 @@ def _needs_reconfigure(
     ):
         print("  Kernel config changed, reconfiguring")
         return True
+    # Nor does the config show an edited kernel patch, which can change
+    # the exports the probes look for.
+    symvers = _hash_file(Path(build_tree) / "Module.symvers")
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    if symvers and (
+        not stamp_symvers.exists()
+        or stamp_symvers.read_text().strip() != symvers
+    ):
+        print("  Kernel ABI changed, reconfiguring")
+        return True
     if stamp_server.exists():
         prev_server = stamp_server.read_text().strip()
         if prev_server != str(enable_server):
@@ -722,8 +741,13 @@ def cross_sysroot_dir(container_tag: str, host_machine: str) -> Path:
     root = cache_dir() / "cross-sysroot"
     path = root / f"{container_tag}-{image_id[:12] or 'unknown'}-{host_machine}"
     if root.is_dir():
-        for old in root.glob(f"{container_tag}-*-{host_machine}"):
-            if old != path and old.is_dir():
+        # Exactly an image id: other containers' tags start with this one.
+        mine = re.compile(
+            f"{re.escape(container_tag)}-([0-9a-f]{{12}}|unknown)-"
+            f"{re.escape(host_machine)}"
+        )
+        for old in root.iterdir():
+            if old != path and mine.fullmatch(old.name) and old.is_dir():
                 rmtree(old)
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -761,6 +785,7 @@ def cross_host_tools_script(
     )
 
 
+@uses_artifacts("build_tree")
 def build_lustre(
     lustre_tree: str | Path,
     build_tree: str | Path,
@@ -777,6 +802,8 @@ def build_lustre(
     zfs_src: str | Path | None = None,
     zfs_version: str | None = None,
     lnd_dirs: dict[str, Path] | None = None,
+    compile_only: bool = False,
+    dkms: bool = False,
 ) -> BuildResult:
     """Build a Lustre source tree.
 
@@ -801,6 +828,12 @@ def build_lustre(
     lnd_dirs:       {"kfi": dir, "efa": dir} or None -- the
                     lnd_deps.ensure() result for the hardware LNDs to
                     build (kfilnd, efalnd), mounted at /kfi and /efa
+    compile_only:   bool -- configure and make, and stop there: no
+                    `make install`, nothing written to or locked in
+                    the staging dir, so no deploy or image build can
+                    pick the result up (``ltvm build check``)
+    dkms:           bool -- replace the staged modules with ones dkms
+                    built from Lustre's DKMS packages (dkms_build)
 
     Raises RuntimeError on build failure.
     """
@@ -853,7 +886,9 @@ def build_lustre(
     )
     with (
         _tree_build_lock(lustre_tree),
-        staging_lock(host_staging, exclusive=True),
+        contextlib.nullcontext()
+        if compile_only
+        else staging_lock(host_staging, exclusive=True),
     ):
         return _build_in_container(
             lustre_tree,
@@ -871,6 +906,8 @@ def build_lustre(
             zfs_src=zfs_src,
             zfs_version=zfs_version,
             lnd_dirs=lnd_dirs,
+            compile_only=compile_only,
+            dkms=dkms,
         )
 
 
@@ -933,6 +970,19 @@ def _kernel_changed(
 # cleanup that establishes the claim, so it can never vouch for a
 # distclean that didn't run.
 CLAIM_STAMP = ".ltvm-last-build"
+# Touched by a compile_only build once make has succeeded.
+COMPILED_MARKER = ".ltvm-compiled"
+
+# Holds a build's start time, in ns, until the build's own shell ends,
+# whatever the result.  A time still in it means the container was
+# killed.  Emptied, not deleted: that would touch the tree's directory,
+# which deploy takes for an edit.
+UNFINISHED_MARKER = ".ltvm-unfinished"
+# On a build's container: the tree it builds.
+TREE_LABEL = "ltvm.lustre-tree"
+_COMPILER_OUTPUT = (
+    ".a", ".cmd", ".ko", ".la", ".lo", ".mod", ".o", ".so",
+)  # fmt: skip
 
 
 def _tree_claim(target: str, arch: str, variant: str, kver: str) -> str:
@@ -971,6 +1021,109 @@ def _tree_claim_changed(
     return _kernel_changed(lustre_tree, build_tree)
 
 
+def _remove_orphan_build(lustre_tree: Path) -> None:
+    """Remove a build container of this tree whose ltvm was killed.
+
+    Call with the tree's build lock held: any container still running
+    then has no ltvm, and nothing would use what it builds.
+    """
+    label = f"{TREE_LABEL}={lustre_tree}"
+    try:
+        r = subprocess.run(
+            ["podman", "ps", "--quiet", "--filter", f"label={label}"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"Cannot tell whether another build of {lustre_tree} is "
+                f"running: {r.stderr.strip()}"
+            )
+        for cid in r.stdout.split():
+            print(
+                f"  Removing container {cid}, left by a build that was killed"
+            )
+            r = subprocess.run(
+                ["podman", "rm", "-f", "--time", "0", cid],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"Container {cid} is still building {lustre_tree} and "
+                    f"could not be removed: {r.stderr.strip()}"
+                )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(
+            f"Cannot stop an earlier build of {lustre_tree}: {e}"
+        ) from e
+
+
+def _discard_unfinished(lustre_tree: Path) -> None:
+    """Delete what the compilers wrote in a build that was killed.
+
+    A killed make leaves files half written and newer than their
+    sources: a cut .cmd stops every later make, and a cut or partly
+    processed object is taken as up to date.  Nothing tells those from
+    the good ones, so all that build's go.  Only files git ignores do.
+    """
+    from .staging_sources import _git_ls
+
+    try:
+        since_ns = int((lustre_tree / UNFINISHED_MARKER).read_text())
+    except (OSError, ValueError):
+        return
+    ignored = _git_ls(
+        lustre_tree, "--others", "--ignored", "--exclude-standard"
+    )
+    if ignored is None:
+        print(
+            "  WARNING: the last build was killed, and git could not say "
+            "which files are its output, so none were deleted.  If this "
+            "build fails on a damaged file, delete that file."
+        )
+        return
+    n = 0
+    kept = []
+    for rel in sorted(ignored):
+        if not rel.endswith(_COMPILER_OUTPUT):
+            continue
+        path = lustre_tree / rel
+        try:
+            if path.lstat().st_mtime_ns >= since_ns:
+                path.unlink()
+                n += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            kept.append(str(e))
+    if n:
+        print(f"  The last build was killed; deleted {n} files it compiled")
+    if kept:
+        print(
+            f"  WARNING: {len(kept)} files the killed build may have left "
+            f"damaged could not be deleted: {kept[0]}"
+        )
+
+
+def _mark_unfinished(lustre_tree: Path, since_ns: int) -> None:
+    marker = lustre_tree / UNFINISHED_MARKER
+    try:
+        try:
+            marker.write_text(f"{since_ns}\n")
+        except PermissionError:
+            # A sudo build that failed leaves root's.
+            marker.unlink()
+            marker.write_text(f"{since_ns}\n")
+    except OSError as e:
+        print(
+            f"  WARNING: if this build is killed, the next one will not "
+            f"repair the tree: {e}"
+        )
+
+
 def _invalidate_stale_ldiskfs(lustre_tree: Path) -> None:
     """ldiskfs's `sources` stamp depends on the series file and the
     kernel headers but NOT on the individual patches under
@@ -993,6 +1146,48 @@ def _invalidate_stale_ldiskfs(lustre_tree: Path) -> None:
                 return
     except OSError:
         pass
+
+
+def _source_edited_since(lustre_tree: Path, since_ns: int) -> str | None:
+    """A source file modified after *since_ns*, if any.  Only files git
+    tracks count: the build writes many others in the tree."""
+    from .staging_sources import tracked_files
+
+    for rel in sorted(tracked_files(lustre_tree) or ()):
+        try:
+            st = (lustre_tree / rel).lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) and st.st_mtime_ns > since_ns:
+            return rel
+    return None
+
+
+@contextlib.contextmanager
+def _edits_outdate_output(lustre_tree: Path, since_ns: int) -> Iterator[None]:
+    """Keep make from passing over a source saved during the build.
+
+    An object whose compiler had read the old text can still be written
+    after the save, so it looks up to date.  When a source was edited,
+    the ignored files written since are dated back to *since_ns*, before
+    the edit.  The sources' own times are left alone.
+    """
+    from .staging_sources import _git_ls
+
+    try:
+        yield
+    finally:
+        if _source_edited_since(lustre_tree, since_ns):
+            ignored = ("--others", "--ignored", "--exclude-standard")
+            for rel in _git_ls(lustre_tree, *ignored) or ():
+                path = lustre_tree / rel
+                with contextlib.suppress(OSError):
+                    if path.lstat().st_mtime_ns > since_ns:
+                        os.utime(
+                            path,
+                            ns=(since_ns, since_ns),
+                            follow_symlinks=False,
+                        )
 
 
 def _hit_clock_skew(lustre_tree: Path, since: float) -> bool:
@@ -1279,6 +1474,50 @@ def genksyms_cache_mounts(
     ]
 
 
+def _verify_install(host_staging: Path, cfg: str) -> None:
+    """Post-install verification.  `make install` can return rc=0 even
+    when the install was partial (e.g. a failed sub-make under a
+    trap, or a missing DESTDIR component silently skipped).  If we
+    stamp a half-populated staging dir, `ltvm deploy` will happily
+    rsync near-empty trees into the VM and fail mysteriously at
+    mount time.  Assert the baseline artifacts exist before stamping:
+    the .ko unless configure was told --disable-modules.
+    RHEL/Rocky DESTDIR installs lay modules under extra/; Debian/Ubuntu
+    puts them directly under net/ and fs/.  Accept either layout.
+    """
+    ko_probe = list((host_staging / "lib" / "modules").rglob("*.ko"))
+    mount_lustre = None
+    for candidate in (
+        host_staging / "sbin" / "mount.lustre",
+        host_staging / "usr" / "sbin" / "mount.lustre",
+    ):
+        if candidate.exists():
+            mount_lustre = candidate
+            break
+    if not ko_probe and configure_builds_modules(cfg):
+        raise RuntimeError(
+            f"Lustre install verification failed: no .ko files under "
+            f"{host_staging}/lib/modules/ -- `make install` may have "
+            f"silently partial-failed.  Not writing stamps."
+        )
+    if mount_lustre is None:
+        raise RuntimeError(
+            f"Lustre install verification failed: mount.lustre not "
+            f"found under {host_staging}/sbin or usr/sbin -- "
+            f"`make install` may have silently partial-failed.  "
+            f"Not writing stamps."
+        )
+
+
+def built_modules(lustre_tree: Path) -> list[Path]:
+    """The .ko files make left in the tree, staging aside."""
+    return [
+        ko
+        for ko in lustre_tree.rglob("*.ko")
+        if ".ltvm-staging" not in ko.relative_to(lustre_tree).parts
+    ]
+
+
 def _build_in_container(
     lustre_tree: Path,
     build_tree: Path,
@@ -1295,6 +1534,8 @@ def _build_in_container(
     zfs_src: Path | None = None,
     zfs_version: str | None = None,
     lnd_dirs: dict[str, Path] | None = None,
+    compile_only: bool = False,
+    dkms: bool = False,
 ) -> BuildResult:
     """Build Lustre inside the build container.
 
@@ -1309,6 +1550,7 @@ def _build_in_container(
 
     lnd_dirs = lnd_dirs or {}
     lnds = tuple(sorted(lnd_dirs))
+    _remove_orphan_build(lustre_tree)
     print(f"  Container: {container_tag}")
     print(f"  Lustre:    {lustre_tree}")
     print(f"  Kernel:    {build_tree}")
@@ -1319,7 +1561,10 @@ def _build_in_container(
     else:
         src = "git" if version.source == "git" else "LUSTRE-VERSION-FILE"
         print(f"  Lustre version: {version.version} (from {src})")
+        if warning := stale_tags_warning(lustre_tree, version):
+            print(warning)
     kconfig_used = _hash_file(build_tree / ".config")
+    symvers_hash = _hash_file(build_tree / "Module.symvers")
     vmlinux = _vmlinux_for_btf(build_tree)
     vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""
     stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{_stamp_suffix(target, arch)}"
@@ -1370,7 +1615,12 @@ def _build_in_container(
     cross_compiling = xinfo.crossing
 
     # Build the shell script to run inside the container
-    script_parts = ["set -e", "cd /lustre"]
+    script_parts = [
+        "set -e",
+        "cd /lustre",
+        # An unwritable marker must not become the build's exit status.
+        f"trap '{{ : > {UNFINISHED_MARKER}; }} 2>/dev/null || :' EXIT",
+    ]
 
     # Install cross-compiler and cross-arch dev libraries if needed.
     #
@@ -1441,11 +1691,13 @@ def _build_in_container(
             # time.  For cross-arch we have to repeat that build into the
             # cross sysroot so configure's `pkg-config ext2fs >= 1.47.3-wc2`
             # check finds the .pc file under {sysroot}/usr/lib64/pkgconfig.
-            # Skip if already present (incremental Lustre rebuilds).
+            # Skip in a finished sysroot (incremental Lustre rebuilds); an
+            # ext2fs.pc an interrupted fill left must not pass for one.
             # e2fsprogs's autotools default puts .pc under lib/pkgconfig
             # (not lib64) regardless of host arch.
-            f"if [ ! -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ]; then "
+            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
             f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
             f"SYSROOT={sysroot} bash /ltvm-common/build-e2fsprogs.sh "
             f"2>&1 | tail -5; "
@@ -1534,7 +1786,7 @@ def _build_in_container(
             f"libselinux1-dev:{xinfo.deb_arch} zlib1g-dev:{xinfo.deb_arch} "
             f"libnl-3-dev:{xinfo.deb_arch} libnl-genl-3-dev:{xinfo.deb_arch} "
             f"libaio-dev:{xinfo.deb_arch} libkeyutils-dev:{xinfo.deb_arch} "
-            f"2>&1 | tail -5 && "
+            f"2>&1 | tail -5 && " + sysroot_lock +
             # The WhamCloud e2fsprogs again, as for RHEL.  Debian's
             # cross gcc needs no --sysroot, so the .pc files are pointed
             # at {sysroot} instead of setting PKG_CONFIG_SYSROOT_DIR,
@@ -1543,17 +1795,21 @@ def _build_in_container(
             # gives it, and the lib*.so links, which e2fsprogs makes
             # absolute, must point inside {sysroot} rather than at the
             # host's own libraries.
-            f"if [ ! -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ]; then "
+            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
             f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+            # One an interrupted fill left must not pass for this build's.
+            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
             f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
             f"bash /ltvm-common/build-e2fsprogs.sh 2>&1 | tail -5 && "
+            f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
             f"sed -i -E 's#^(prefix|exec_prefix|libdir|includedir)=/usr#"
             f"\\1={sysroot}/usr#' {sysroot}/usr/lib/pkgconfig/*.pc && "
             f"for l in {sysroot}/usr/lib/lib*.so; do "
-            f't=$(readlink "$l") && case "$t" in '
+            f't=$(readlink "$l") || continue; case "$t" in '
+            f"{sysroot}/*) ;; "
             f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
-            f"done; "
-            f"fi; "
+            f"done && touch {sysroot}/{SYSROOT_READY}; "
+            f"fi; exec 9>&-; "
             f'export CROSS_CC_FLAGS="-L{sysroot}/usr/lib" '
             f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/pkgconfig:'
             f'/usr/lib/{xinfo.multiarch_triple}/pkgconfig" '
@@ -1661,6 +1917,8 @@ def _build_in_container(
     if not need_reconf and not force:
         # configure is skipped, so it will not bring the version along
         need_reconf = refresh_configured_version(lustre_tree, version)
+    # After the refresh, which touches sources itself.
+    sources_read = time.time_ns()
     if need_reconf:
         # Drop the stamp before any run that will reconfigure: if the
         # build dies between configure and the success-path stamp
@@ -1680,7 +1938,9 @@ def _build_in_container(
         # Remove stale .ko files from any previous build before
         # reconfiguring.  distclean only cleans dirs the current
         # Makefile knows about, so server .ko files survive a
-        # client-only reconfigure (and vice versa).
+        # client-only reconfigure (and vice versa).  .module-common.o
+        # holds the vermagic, and make keeps one newer than the next
+        # kernel's headers.
         #
         # Excluding .ltvm-staging is load-bearing: staging lives INSIDE
         # the Lustre tree, one directory per (target, arch, kernel), and
@@ -1693,8 +1953,9 @@ def _build_in_container(
         # -not -path rather than -prune: -delete turns on -depth, which
         # makes -prune a no-op.
         script_parts.append(
-            "find . -name '*.ko' -not -path './.ltvm-staging/*' "
-            "-delete 2>/dev/null || true"
+            "find . \\( -name '*.ko' -o -name '.module-common.o'"
+            " -o -name '..module-common.o.cmd' \\)"
+            " -not -path './.ltvm-staging/*' -delete 2>/dev/null || true"
         )
         # Remove configure residue that poisons re-runs: conftest dirs/files
         # and the parallel kconftest/lpb directories.  confdefs.h joins
@@ -1787,9 +2048,13 @@ fi""")
     # the outer `set -e` directly -- pipefail interacts badly with the
     # `libtool --version | head -1` check above, which SIGPIPEs libtool
     # by design.
+    #
+    # The filter ignores SIGINT because an interrupted make writes there
+    # before each target it deletes, and a SIGPIPE would stop it.
     libtool_silent = " LIBTOOLFLAGS=--silent"
     noise_filter = (
-        " 2> >(awk '!/libtool: warning: .* has not been installed/' >&2)"
+        " 2> >(trap '' INT; "
+        "awk '!/libtool: warning: .* has not been installed/' >&2)"
     )
     # With the genksyms cache mounted (genksyms_cache_mounts), kbuild's
     # CPP goes through genksyms-cpp.sh, which skips the -D__GENKSYMS__
@@ -1798,6 +2063,8 @@ fi""")
         "GKCPP=; [ -f /ltvm-genksyms.real ] && "
         "GKCPP=CPP=/ltvm-common/genksyms-cpp.sh"
     )
+    if compile_only:
+        script_parts.append(f"rm -f {COMPILED_MARKER}")
     script_parts.append(
         f'make{make_cross} -j"$JOBS" $GKCPP{libtool_silent}{noise_filter}'
     )
@@ -1806,12 +2073,23 @@ fi""")
     # stay outside the autotools tree but still inside the user's lustre
     # tree -- which means they're naturally per-user on a multi-user
     # host with no extra namespacing.
-    script_parts.append("rm -rf /staging/*")
-    script_parts.append(
-        f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
-        f"{libtool_silent}{noise_filter}"
-    )
-    if "kfi" in lnds:
+    # A compile-only build stops after make: no /staging is mounted.
+    # This build's own token: a marker an earlier build left, or one
+    # dated ahead by a clock that moved, is not this build's success.
+    compiled_token = secrets.token_hex(8)
+    if compile_only:
+        script_parts.append(f"echo {compiled_token} > {COMPILED_MARKER}")
+    else:
+        # The glob misses the dotfiles that call this staging good.
+        script_parts.append(
+            "rm -rf /staging/.ltvm-staging-stamp "
+            "/staging/.ltvm-staging-meta.json /staging/*"
+        )
+        script_parts.append(
+            f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
+            f"{libtool_silent}{noise_filter}"
+        )
+    if "kfi" in lnds and not compile_only:
         # kkfilnd needs kfabric.ko to load; ship it where its own
         # `make install` puts it (INSTALL_MOD_DIR=kfabric).
         script_parts.append(
@@ -1832,14 +2110,15 @@ fi""")
     resolved_kernel, host_staging = _resolve_staging(
         lustre_tree, target, arch, kernel, kver, variant
     )
-    host_staging.mkdir(parents=True, exist_ok=True)
+    if not compile_only:
+        host_staging.mkdir(parents=True, exist_ok=True)
     # When invoked via sudo, chown the staging dir to the real user so
     # the user can read their own modules and `rm -rf` their tree
     # without sudo.  The container side runs as root inside the
     # container and writes to the bind mount, but the host-side dir
     # we just created is owned by whoever ran ltvm.
     sudo_user_env = os.environ.get("SUDO_USER")
-    if sudo_user_env and os.getuid() == 0:
+    if sudo_user_env and os.getuid() == 0 and not compile_only:
         try:
             import pwd
 
@@ -1898,6 +2177,8 @@ fi""")
         "--rm",
         "--security-opt",
         "label=disable",
+        "--label",
+        f"{TREE_LABEL}={lustre_tree}",
         *build_timeout.podman_args(timeout),
         "-v",
         f"{lustre_tree}:/lustre",
@@ -1913,8 +2194,7 @@ fi""")
             if sysroot_dir
             else []
         ),
-        "-v",
-        f"{host_staging}:/staging",
+        *([] if compile_only else ["-v", f"{host_staging}:/staging"]),
         "-v",
         f"{ccache_src}:/ccache",
         *(
@@ -1965,26 +2245,44 @@ fi""")
     # to host root in rootful podman.  We chown the whole tree back to
     # SUDO_USER after the build so the user can git pull, edit, and
     # rerun the build without sudo if they want.
-    with build_budget.slot(
-        "lustre", what=str(lustre_tree), want=jobs
-    ) as build_slot:
+    def run_container(argv: list[str]) -> subprocess.CompletedProcess[Any]:
+        # Here because the slot runs a killed build again by itself.
+        _discard_unfinished(lustre_tree)
+        _mark_unfinished(lustre_tree, sources_read)
+        return run_podman_with_cleanup(argv)
+
+    with (
+        _edits_outdate_output(lustre_tree, sources_read),
+        build_budget.slot(
+            "lustre", what=str(lustre_tree), want=jobs
+        ) as build_slot,
+    ):
         print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
         build_start = time.time()
         skew_retried = False
         while True:
             attempt_start = time.time()
-            r = build_slot.run(cmd, run_podman_with_cleanup)
+            r = build_slot.run(cmd, run_container)
             if r.returncode == 0:
                 break
-            # installed by this attempt, not left from an earlier build
-            has_ko = (
-                any(
-                    ko.stat().st_mtime >= attempt_start
-                    for ko in (host_staging / "lib" / "modules").rglob("*.ko")
+            if compile_only:
+                try:
+                    done = (lustre_tree / COMPILED_MARKER).read_text().strip()
+                except OSError:
+                    done = ""
+                has_ko = done == compiled_token
+            else:
+                # installed by this attempt, not left from an earlier build
+                has_ko = (
+                    any(
+                        ko.stat().st_mtime >= attempt_start
+                        for ko in (host_staging / "lib" / "modules").rglob(
+                            "*.ko"
+                        )
+                    )
+                    if (host_staging / "lib" / "modules").is_dir()
+                    else False
                 )
-                if (host_staging / "lib" / "modules").is_dir()
-                else False
-            )
             if getattr(r, "cleanup_eof", False) and has_ko:
                 print(
                     f"--- WARNING: Lustre build finished but podman cleanup "
@@ -2040,37 +2338,23 @@ fi""")
         except (KeyError, OSError):
             pass
 
-    # Post-install verification.  `make install` can return rc=0 even
-    # when the install was partial (e.g. a failed sub-make under a
-    # trap, or a missing DESTDIR component silently skipped).  If we
-    # stamp a half-populated staging dir, `ltvm deploy` will happily
-    # rsync near-empty trees into the VM and fail mysteriously at
-    # mount time.  Assert the baseline artifacts exist before stamping:
-    # the .ko unless configure was told --disable-modules.
-    # RHEL/Rocky DESTDIR installs lay modules under extra/; Debian/Ubuntu
-    # puts them directly under net/ and fs/.  Accept either layout.
-    ko_probe = list((host_staging / "lib" / "modules").rglob("*.ko"))
-    mount_lustre = None
-    for candidate in (
-        host_staging / "sbin" / "mount.lustre",
-        host_staging / "usr" / "sbin" / "mount.lustre",
-    ):
-        if candidate.exists():
-            mount_lustre = candidate
-            break
-    if not ko_probe and configure_builds_modules(cfg):
-        raise RuntimeError(
-            f"Lustre install verification failed: no .ko files under "
-            f"{host_staging}/lib/modules/ -- `make install` may have "
-            f"silently partial-failed.  Not writing stamps."
-        )
-    if mount_lustre is None:
-        raise RuntimeError(
-            f"Lustre install verification failed: mount.lustre not "
-            f"found under {host_staging}/sbin or usr/sbin -- "
-            f"`make install` may have silently partial-failed.  "
-            f"Not writing stamps."
-        )
+    dkms_built: dict[str, object] | None = None
+    if not compile_only:
+        _verify_install(host_staging, cfg)
+        if dkms:
+            from . import dkms_build
+
+            dkms_built = dkms_build.build(
+                lustre_tree,
+                build_tree,
+                host_staging,
+                container_tag=container_tag,
+                kver=kver,
+                enable_server=enable_server,
+                zfs_src=zfs_src,
+                jobs=jobs,
+                version=version.version,
+            )
 
     # Record per-(target, arch) stamps on the host filesystem so a
     # subsequent build for the OTHER arch sees them as missing and
@@ -2078,15 +2362,20 @@ fi""")
     suffix = _stamp_suffix(target, arch)
     (lustre_tree / f".ltvm-kernel-{suffix}").write_text(kver + "\n")
     stamp_kconfig = lustre_tree / f".ltvm-kconfig-{suffix}"
-    if kconfig_used != _hash_file(build_tree / ".config") or (
-        vmlinux_used and vmlinux_used != vmlinux_id(build_tree)
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    if (
+        kconfig_used != _hash_file(build_tree / ".config")
+        or symvers_hash != _hash_file(build_tree / "Module.symvers")
+        or (vmlinux_used and vmlinux_used != vmlinux_id(build_tree))
     ):
         stamp_kconfig.unlink(missing_ok=True)
+        stamp_symvers.unlink(missing_ok=True)
         stamp_vmlinux.unlink(missing_ok=True)
-        # it was installed over: nothing may ship or take it as fresh
-        (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
-        (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
-        shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
+        if not compile_only:
+            # it was installed over: nothing may ship or take it as fresh
+            (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
+            (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
+            shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
         raise RuntimeError(
             f"The kernel at {build_tree} was rebuilt during this build; "
             f"build again"
@@ -2095,6 +2384,10 @@ fi""")
         stamp_kconfig.write_text(kconfig_used + "\n")
     else:
         stamp_kconfig.unlink(missing_ok=True)
+    if symvers_hash:
+        stamp_symvers.write_text(symvers_hash + "\n")
+    else:
+        stamp_symvers.unlink(missing_ok=True)
     if vmlinux_used:
         stamp_vmlinux.write_text(vmlinux_used + "\n")
     else:
@@ -2103,12 +2396,38 @@ fi""")
         str(enable_server) + "\n"
     )
     (lustre_tree / f".ltvm-configure-{suffix}").write_text(cfg_hash + "\n")
+    if compile_only:
+        for line in check_configured(lustre_tree, version):
+            print(line)
+        n_ko = len(built_modules(lustre_tree))
+        if not n_ko and configure_builds_modules(cfg):
+            raise RuntimeError(
+                "Lustre compile check failed: make succeeded but built "
+                "no kernel modules"
+            )
+        print(f"--- Compile complete: {n_ko} kernel modules, nothing installed")
+        return {
+            "lustre_tree": str(lustre_tree),
+            "kernel_tree": str(build_tree),
+            "kernel_version": kver,
+            "ko_count": n_ko,
+            "container": container_tag,
+            "staging": None,
+        }
     # Drop a build stamp at the staging root.  cmd_deploy uses it as
     # the reference mtime for the source-tree freshness check, so an
     # in-place rewrite of an existing .ko file under
     # lib/modules/.../extra/ (which doesn't update the staging dir's
     # own mtime) still gets a fresh "newer than this" comparison.
-    (host_staging / ".ltvm-staging-stamp").write_text(kver + "\n")
+    # A source saved while the build ran may have missed its compile, so
+    # the stamp must then be older than it.
+    stamp = host_staging / ".ltvm-staging-stamp"
+    stamp.write_text(kver + "\n")
+    if edited := _source_edited_since(lustre_tree, sources_read):
+        print(
+            f"  {edited} was saved during the build; the next deploy rebuilds"
+        )
+        os.utime(stamp, ns=(sources_read, sources_read))
     # Per-kernel meta so build-image --with-lustre can invalidate its
     # cache when a rebuilt Lustre lands new modules.  Two separate
     # signals, because they answer different questions:
@@ -2117,7 +2436,6 @@ fi""")
     #   lustre_modules_sha256 -- the *Lustre* modules just staged.
     #     Changes when Lustre source is rebuilt against an unchanged
     #     kernel, which the symvers hash cannot see.
-    symvers_hash = _hash_file(build_tree / "Module.symvers")
     lustre_hash = _hash_staged_modules(host_staging)
     meta_text = json.dumps(
         {
@@ -2148,6 +2466,8 @@ fi""")
             "zfs_dir": str(Path(zfs_src).parent) if zfs_src else None,
             # The hardware LNDs built (--lnds), and their pinned deps.
             **({"lnds": lnd_deps.identity(lnds)} if lnds else {}),
+            # The packages the modules came from (--dkms).
+            **({"dkms": dkms_built} if dkms_built else {}),
         },
         indent=2,
     )

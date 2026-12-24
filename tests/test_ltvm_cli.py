@@ -881,6 +881,31 @@ class TestValidationGating:
         err = capsys.readouterr().err
         assert "parse failure" in err
 
+    @pytest.mark.parametrize("status", ["refuse", "error"])
+    @pytest.mark.parametrize("command", ["all", "kernel", "lustre"])
+    def test_gate_error_is_json_under_json(
+        self,
+        command: str,
+        status: str,
+        capsys: pytest.CaptureFixture[str],
+        tmp_targets: Path,
+        lustre_tree: Path,
+    ) -> None:
+        cli_mod, tc = self._common_patches(tmp_targets, lustre_tree)
+        argv = ["build", command, "rocky9", "--json", "--lustre-tree"]
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(
+                cli_mod, "validate_target", return_value=self._vr(status, "no")
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            _run_main([*argv, str(lustre_tree)], capsys)
+        assert exc.value.code == EXIT_ERROR
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err)["error"] == "no"
+
     # --- per-command gating ------------------------------------------
 
     def _common_patches(self, tmp_targets: Path, lustre_tree: Path) -> Any:
@@ -1960,6 +1985,8 @@ class TestFetchKernelFlag:
         assert _kernel_release_signature("5.14-rhel9.5") == "el9_5"
         assert _kernel_release_signature("4.18-rhel8.10") == "el8_10"
         assert _kernel_release_signature("6.8-ubuntu2404") == "6.8"
+        assert _kernel_release_signature("6.4-sles15sp7") == "-150700."
+        assert _kernel_release_signature("6.12-sles16.0") == "-160000."
         assert _kernel_release_signature("weird-no-version") is None
 
     def test_find_release_url_filters_by_kernel_signature(self) -> None:
@@ -2125,7 +2152,6 @@ class TestFetchPrefersTheDefaultKernel:
             list=False,
             json=False,
             variant="base",
-            image=False,
             dry_run=True,
         )
         base.update(kw)

@@ -365,6 +365,7 @@ class TestDeployToVm:
                 2,
                 12345,
                 os_family="rhel",
+                pi_vm=None,
             )
 
     def test_userspace_only_skips_modules_and_depmod(
@@ -681,6 +682,36 @@ class TestUnloadLustre:
 # ── lustre_mount_vm ──────────────────────────────────────
 
 
+class TestDropPageCache:
+    """drop_page_cache: every node at once; a failure is a warning."""
+
+    def test_drops_on_every_node_and_warns_for_a_failure(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        seen = []
+
+        def fake_ssh(ip, cmd, timeout=0):
+            seen.append((ip, cmd))
+            if ip == "10.0.0.2":
+                return _fail(stderr="Permission denied")
+            if ip == "10.0.0.3":
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return _ok()
+
+        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
+            deploy.drop_page_cache(
+                {"n1": "10.0.0.1", "n2": "10.0.0.2", "n3": "10.0.0.3"}
+            )
+        assert sorted(seen) == [
+            (ip, deploy.DROP_PAGE_CACHE)
+            for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+        ]
+        out, err = capsys.readouterr()
+        assert "Dropped the page cache on n1 (" in out
+        assert "n2: Permission denied" in err
+        assert "page cache on n3" in err
+
+
 class TestLustreMountVm:
     """lustre_mount_vm cleans up state then runs llmount.sh."""
 
@@ -714,11 +745,26 @@ class TestLustreMountVm:
 
         with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
             deploy.lustre_mount_vm("mount-order", os_family="rhel")
-        assert len(calls) == 2
+        assert len(calls) == 3
         assert "llmountcleanup.sh" in calls[0]
         assert "dmsetup remove_all" in calls[0]
         assert "llmount.sh" in calls[1]
         assert "llmountcleanup.sh" not in calls[1]
+        assert calls[2] == deploy.DROP_PAGE_CACHE
+
+    def test_failed_mount_keeps_the_page_cache(self, tmp_sockets: Path) -> None:
+        vm = _make_vm(name="mount-fail", ip="10.0.0.7")
+        vm.save()
+        calls = []
+
+        def fake_ssh(ip, cmd, timeout=0, stream=None):
+            calls.append(cmd)
+            return _ok() if "llmount.sh" not in cmd else _fail()
+
+        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
+            rc = deploy.lustre_mount_vm("mount-fail", os_family="rhel")
+        assert rc != 0
+        assert deploy.DROP_PAGE_CACHE not in calls
 
     @pytest.mark.parametrize(
         ("loaded", "mounted", "runs"),
@@ -779,9 +825,10 @@ class TestLustreMountVm:
                 "mount-stream", os_family="rhel", quiet=quiet
             )
         assert rc == 0
-        cleanup, mount = ssh.call_args_list
+        cleanup, mount, drop = ssh.call_args_list
         # The cleanup's output is noise; only llmount.sh streams.
         assert "stream" not in cleanup.kwargs
+        assert "stream" not in drop.kwargs
         assert mount.kwargs["stream"] is (sys.stderr if quiet else sys.stdout)
 
     def test_llmount_limit_scales_with_targets(self, tmp_sockets: Path) -> None:
@@ -835,6 +882,7 @@ class TestLustreMountVm:
 
         with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
             deploy.lustre_mount_vm("mount-deb", os_family="debian")
+        calls.remove(deploy.DROP_PAGE_CACHE)
         assert all("/usr/lib/lustre" in c for c in calls)
         assert all("/usr/lib64/lustre" not in c for c in calls)
 
@@ -1155,6 +1203,31 @@ class TestCmdDeployErrorPaths:
         ):
             rc = cli_mod.cmd_deploy(args)
         assert rc == 1
+
+    def test_kernel_the_vm_does_not_boot_errors(
+        self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """--kernel was checked, then replaced by the VM's own kernel."""
+        from ltvm_pkg import cli as cli_mod
+
+        vm = _make_vm(name="co1-kern", ip="10.0.0.15")
+        vm.os_id = "rocky9"
+        vm.kernel = "/a/kernels/5.14-rhel9.7-5.14.0-611.el9_7/vmlinuz"
+        vm.save()
+
+        def deploy(kernel: str) -> str:
+            args = _deploy_args(vm="co1-kern", lustre_tree="/no/such/tree")
+            args.kernel = kernel
+            with patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()):
+                assert cli_mod.cmd_deploy(args) == 1
+            return capsys.readouterr().err
+
+        err = deploy("5.14-rhel9.5")
+        assert "boots kernel 5.14-rhel9.7-5.14.0-611.el9_7" in err
+        assert "5.14-rhel9.5" in err
+        # Its own, by either name, goes on to the missing tree.
+        for own in ("5.14-rhel9.7", "5.14-rhel9.7-5.14.0-611.el9_7"):
+            assert "boots kernel" not in deploy(own)
 
     def test_build_path_missing_errors(
         self, tmp_sockets: Path, tmp_path: Path
@@ -1744,7 +1817,13 @@ class TestCmdDeployForceCompat:
         gate_calls: list = []
 
         def fake_gate(
-            tc, lustre_tree, *, force, kernel_build_tree=None, kernel=None
+            tc,
+            lustre_tree,
+            *,
+            force,
+            kernel_build_tree=None,
+            kernel=None,
+            use_json=False,
         ):
             gate_calls.append({"force": force, "kernel": kernel})
 
@@ -1809,6 +1888,43 @@ class TestCmdDeployForceCompat:
 
         assert exc.value.code == 1
         deploy_mock.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["refuse", "error"])
+    def test_a_refusal_is_json_under_json(
+        self,
+        tmp_sockets: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        status: str,
+    ) -> None:
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.lustre_compat import ValidationResult
+
+        build_path = tmp_path / "lustre-release"
+        _setup_lustre_tree(build_path)
+        vm = _make_vm(name="co1-fc-json", ip="10.0.0.25")
+        vm.os_id = "rocky9"
+        vm.save()
+        result = ValidationResult(
+            status=status,
+            mode=None,
+            kernel_version=None,
+            matched_in=None,
+            message="no such series",
+        )
+        args = _deploy_args(
+            vm="co1-fc-json", lustre_tree=str(build_path), json=True
+        )
+        with (
+            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(cli_mod, "validate_target", return_value=result),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli_mod.cmd_deploy(args)
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err)["error"] == "no such series"
 
 
 class TestCmdDeployMountAndKver:
@@ -2224,11 +2340,7 @@ class TestVerifyDeployedModules:
         return d
 
     def _vm(self):
-        class V:
-            ip = "10.0.0.1"
-            name = "co1-test"
-
-        return V()
+        return VMInfo("co1-test", "10.0.0.1")
 
     def test_warns_on_mismatch(self, tmp_path, capsys):
         from unittest.mock import MagicMock, patch
@@ -2867,6 +2979,15 @@ class TestKeptBlocks:
         assert body.count(deploy.OST_COUNT_BEGIN) == 1
         assert body.count(deploy.FSTYPE_BEGIN) == 1
 
+    def test_a_failed_read_does_not_lose_them(self) -> None:
+        """Taken as no blocks, a deploy would go on and drop them."""
+        r = subprocess.CompletedProcess([], 255, "", "No route to host")
+        with (
+            patch("ltvm_pkg.deploy.run_ssh", return_value=r),
+            pytest.raises(RuntimeError, match="No route to host"),
+        ):
+            deploy.read_kept_blocks(self.IP)
+
     def test_what_the_deploy_set_is_not_put_back(
         self, sandbox: _Sandbox
     ) -> None:
@@ -3325,3 +3446,36 @@ class TestCheckBtfBase:
     def test_no_btf_or_no_build_id(self, tmp_path: Path) -> None:
         self._check(tmp_path, "", "bb" * 20)
         self._check(tmp_path, "12:34", "bb" * 20)
+
+
+class TestStripModules:
+    def test_strips_what_was_staged(self, tmp_path: Path) -> None:
+        extra = tmp_path / "lib" / "modules" / "5.14" / "extra"
+        extra.mkdir(parents=True)
+        for name in ("lnet.ko", "a b.ko", "Module.symvers"):
+            (extra / name).touch()
+        vm = MagicMock(ssh_host="10.0.0.1")
+        with patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()) as ssh:
+            deploy.strip_modules(vm, [tmp_path])
+        assert ssh.call_args.args[1] == (
+            "strip --strip-debug '/lib/modules/5.14/extra/a b.ko' "
+            "/lib/modules/5.14/extra/lnet.ko"
+        )
+
+    def test_nothing_staged_runs_nothing(self, tmp_path: Path) -> None:
+        with patch("ltvm_pkg.deploy.run_ssh") as ssh:
+            deploy.strip_modules(MagicMock(), [tmp_path])
+        ssh.assert_not_called()
+
+    def test_a_guest_without_strip_keeps_them(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ko = tmp_path / "lib" / "modules" / "k" / "lnet.ko"
+        ko.parent.mkdir(parents=True)
+        ko.touch()
+        vm = MagicMock(ssh_host="10.0.0.1")
+        vm.name = "co1-single"
+        failed = MagicMock(returncode=127, stdout="", stderr="no strip")
+        with patch("ltvm_pkg.deploy.run_ssh", return_value=failed):
+            deploy.strip_modules(vm, [tmp_path])
+        assert "co1-single: could not strip" in capsys.readouterr().err

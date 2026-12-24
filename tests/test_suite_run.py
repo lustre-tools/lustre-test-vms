@@ -5,6 +5,7 @@ is run here only against a scratch directory standing in for the guest."""
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import shutil
 import subprocess
@@ -15,8 +16,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_run
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNotFound, VMNotFound
+from ltvm_pkg import suite_run, suite_trim
+from ltvm_pkg.vm_state import (
+    ClusterInfo,
+    ClusterNotFound,
+    VMInfo,
+    VMNotFound,
+)
 from tests.host_marks import needs_gnu_sed
 
 FIXTURE = Path(__file__).parent / "fixtures" / "suite" / "results.yml"
@@ -24,7 +30,96 @@ RID = "sanity-20261008-120000"
 
 
 def _auster_line(script: str) -> str:
-    return next(x for x in script.splitlines() if "./auster" in x)
+    return next(x for x in script.splitlines() if "/auster -k" in x)
+
+
+def test_trim_hook_preserves_the_logger_and_only_trims_after_fill(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "cfg").mkdir()
+    local = tmp_path / "cfg/local.sh"
+    local.write_text("# layout remains here\n")
+    assert suite_trim.enabled("sanity", "51")
+    assert not suite_trim.enabled("sanity", "1 2 3")
+    assert suite_trim.enabled("sanity-quota", "96")
+    assert not suite_trim.enabled("quota", "96")
+    for _ in range(2):
+        subprocess.run(
+            ["bash", "-ec", "\n".join(suite_trim.install_lines())],
+            cwd=tmp_path,
+            check=True,
+        )
+    assert local.read_text().count(suite_trim.MARK) == 1
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+LTVM_TRIM_TARGETS=1
+log_sub_test_end() { return 7; }
+comma_list() { echo "$1"; }
+all_server_nodes() { echo server; }
+findmnt() { echo '/dev/vdb /mnt/mdt rw,osd=osd-ldiskfs'; }
+timeout() { shift; printf '%s\\n' "$*"; }
+export -f findmnt timeout
+do_nodes() { printf '%s %s\\n' "$1" "$2"; eval "$3"; }
+. cfg/local.sh
+. cfg/local.sh
+TESTSUITE=sanity TESTNAME=test_1
+log_sub_test_end PASS; echo "rc=$?"
+TESTNAME=test_51b
+log_sub_test_end SKIP; echo "rc=$?"
+log_sub_test_end PASS; echo "rc=$?"
+""",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "rc=7",
+        "rc=7",
+        "--quiet server",
+        "fstrim /mnt/mdt",
+        "rc=7",
+    ]
+
+
+def _bash4() -> bool:
+    r = subprocess.run(
+        ["bash", "-c", "echo ${BASH_VERSINFO[0]}"],
+        capture_output=True,
+        text=True,
+    )
+    return r.stdout.strip().isdigit() and int(r.stdout) >= 4
+
+
+@pytest.mark.skipif(not _bash4(), reason="associative arrays need bash 4")
+def test_trim_targets_uses_one_native_trim_per_zfs_pool() -> None:
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+findmnt() {
+	printf '%s\\n' 'n@tcp:/lustre /mnt/lustre rw' \\
+		'/dev/vdb /mnt/mdt rw,osd=osd-ldiskfs' \\
+		'pool/ost0 /mnt/ost0 rw,osd=osd-zfs' \\
+		'pool/ost1 /mnt/ost1 rw,osd=osd-zfs'
+}
+timeout() { shift; printf '%s\\n' "$*"; }
+"""
+            + suite_trim.TARGETS,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "fstrim /mnt/mdt",
+        "zpool trim -w pool",
+    ]
 
 
 # -- run.sh ---------------------------------------------------------------
@@ -39,8 +134,25 @@ class TestRunScript:
         assert lines[1] == f"echo $$ > {d}/pid"
         assert lines[2].startswith("cd /usr/lib64/lustre/tests ||")
         assert "export LUSTRE=/usr/lib64/lustre" in lines
-        assert _auster_line(s) == (f"./auster -k -v -r -H -d {d}/logs sanity")
+        assert _auster_line(s) == (
+            f"bash {d}/auster -k -v -r -H -d {d}/logs sanity"
+        )
         assert lines[-1] == f"echo rc=$? > {d}/done"
+
+    def test_disk_trim_leaves_config_owned_by_the_suite(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            trim_targets=True,
+            env=["CONFIG=cfg/site.sh"],
+        )
+        assert _auster_line(s).startswith(
+            "CONFIG=cfg/site.sh LTVM_TRIM_TARGETS=1 bash "
+        )
+        assert "cat >> cfg/local.sh" in s
+        assert "export CONFIG=" not in s
+        assert "timeout 10 fstrim /" in s
 
     def test_unmounts_and_clears_cleanup_dm_dev_before_auster(self) -> None:
         lines = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
@@ -49,7 +161,7 @@ class TestRunScript:
         cleanup = next(
             i for i, x in enumerate(lines_l) if "llmountcleanup.sh" in x
         )
-        auster = next(i for i, x in enumerate(lines_l) if "./auster" in x)
+        auster = next(i for i, x in enumerate(lines_l) if "auster -k" in x)
         assert sed < cleanup < auster
         assert "CLEANUP_DM_DEV=false" in lines_l[sed]
         assert "cfg/local.sh" in lines_l[sed]
@@ -80,6 +192,218 @@ class TestRunScript:
         assert "setup_if_needed" in out
         subprocess.run(["bash", "-n", str(tmp_path / "out")], check=True)
 
+    def test_mount_only_stops_auster_after_its_setup(
+        self, tmp_path: Path
+    ) -> None:
+        needs_gnu_sed()
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            keep_mounted=True,
+            mount_only=True,
+        )
+        d = f"/root/ltvm-suite/{RID}"
+        assert "llmountcleanup.sh" in s
+        assert s.splitlines()[-2].startswith(f"bash {d}/auster -k -v -r")
+        sed = next(x for x in s.splitlines() if x.startswith("sed -E"))
+        (tmp_path / "auster").write_text(
+            "setup_if_needed\nrun_suites\nRC=$?\n"
+            "if [[ $RC -eq 0 ]]; then\n    cleanup_if_needed\nfi\n"
+        )
+        subprocess.run(
+            ["bash", "-c", sed.replace(f"{d}/auster", "out")],
+            cwd=tmp_path,
+            check=True,
+        )
+        first = (tmp_path / "out").read_text().splitlines()[0]
+        assert first == (
+            f". {d}/exports.sh names {d}/exports.names; "
+            f"setup_if_needed; . {d}/state.sh {d}/state.start; "
+            f"if grep -qsx yes {d}/reused; then . {d}/exports.sh load; "
+            f"else . {d}/exports.sh save {d}/exports.names; fi; "
+            f". {d}/drop-cache.sh {d}/drop-cache; exit 0"
+        )
+        with pytest.raises(ValueError):
+            suite_run.run_script(RID, "/x", "sanity", mount_only=True)
+
+    @pytest.mark.skipif(not _bash4(), reason="extglob in [[ ]] needs bash 4")
+    def test_a_run_on_a_kept_mount_inherits_what_setup_exported(
+        self, tmp_path: Path
+    ) -> None:
+        # conf-sanity 71a raced differently on a fork: with ost2_FSTRIM
+        # unset, the first start of ost2 trims it.
+        (tmp_path / "h").write_text(
+            suite_run.MOUNT_EXPORTS_HOOK.replace(
+                suite_run.MOUNT_EXPORTS, str(tmp_path / "saved")
+            )
+        )
+        setup = (
+            "set -e; export OLD=1 HOST=template; . ./h names n; "
+            "export ost1_FSTRIM=yes mds1_opt='-o a,b  c' EMPTY= HOST=x\n"
+            "export LINES2=$'a\\nb' svc=setup; declare -ax ARR=(1 2)\n"
+            ". ./h save n"
+        )
+        run = (
+            "set -e; export svc=own; plain=1; . ./h load; "
+            "bash -c 'for v in OLD HOST ost1_FSTRIM mds1_opt EMPTY LINES2 "
+            'svc ARR ltvm_name; do printf "%s=%q\\n" $v "${!v-unset}"; '
+            "done'"
+        )
+        env = {"PATH": "/usr/bin:/bin"}
+        subprocess.run(["bash", "-c", setup], cwd=tmp_path, env=env, check=True)
+        out = subprocess.run(
+            ["bash", "-c", run],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        assert out == [
+            "OLD=unset",
+            "HOST=unset",
+            "ost1_FSTRIM=yes",
+            r"mds1_opt=-o\ a\,b\ \ c",
+            "EMPTY=''",
+            r"LINES2=$'a\nb'",
+            "svc=own",
+            "ARR=unset",
+            "ltvm_name=unset",
+        ]
+
+    def test_a_mount_without_its_exports_is_not_reused(self) -> None:
+        need = f"[[ -r {suite_run.MOUNT_EXPORTS} ]] &&\n"
+        for fork_mount in (None, "export mds1_dev=x\n"):
+            assert need in suite_run.run_script(
+                RID,
+                "/usr/lib64/lustre",
+                "sanity",
+                reuse=True,
+                fork_mount=fork_mount,
+            )
+        # It is made only where the suite runs, and a fork checks the
+        # mount on every client.
+        assert suite_run.MOUNT_EXPORTS not in suite_run.REUSE_CHECK
+
+    def test_fork_reuses_the_checked_mount(self) -> None:
+        exports = "export mds1_dev=/dev/mapper/mds1_flakey\n"
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", reuse=True, fork_mount=exports
+        )
+        assert exports in s
+        assert "mounted.env" in s
+        assert "check servers" not in s
+        assert "llmountcleanup.sh" not in s
+
+    def test_fresh_template_formats_and_mounts_once(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            keep_mounted=True,
+            mount_only=True,
+            fresh_mount=True,
+        )
+        assert "llmountcleanup.sh" not in s
+        assert "state.start" not in s
+        assert "/auster -k -v -r" in s
+        assert "/drop-cache; exit 0" in s
+
+    @pytest.mark.parametrize(
+        ("options", "written"),
+        [
+            ({}, True),
+            # A template of an image's own Lustre is never deployed to.
+            (
+                {
+                    "keep_mounted": True,
+                    "mount_only": True,
+                    "fresh_mount": True,
+                },
+                True,
+            ),
+            ({"reuse": True, "fork_mount": "export A=1\n"}, False),
+        ],
+        ids=["ordinary", "template", "fork"],
+    )
+    def test_start_writes_the_disk_layout_before_formatting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        options: dict[str, Any],
+        written: bool,
+    ) -> None:
+        class Launched(Exception):
+            pass
+
+        def launch(*_a: Any, **_kw: Any) -> str:
+            raise Launched
+
+        target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
+        vm = suite_run.VMInfo("vm", "10.0.0.1", os_id="rocky9")
+        monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+        layouts = []
+        monkeypatch.setattr(
+            suite_run, "_ensure_layout", lambda t, *_a: layouts.append(t.name)
+        )
+        monkeypatch.setattr(suite_run, "run_script", launch)
+        with pytest.raises(Launched):
+            suite_run.start(target, RID, "sanity", **options)
+        assert layouts == (["vm"] if written else [])
+
+    def test_every_run_drops_the_page_cache_after_its_setup(
+        self, tmp_path: Path
+    ) -> None:
+        needs_gnu_sed()
+        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
+        d = f"/root/ltvm-suite/{RID}"
+        assert suite_run.DROP_CACHE_HOOK.rstrip("\n") in s
+        sed = next(x for x in s.splitlines() if x.startswith("sed -E"))
+        (tmp_path / "auster").write_text(
+            "setup_if_needed\nrun_suites\nRC=$?\n"
+            "if [[ $RC -eq 0 ]]; then\n    cleanup_if_needed\nfi\n"
+        )
+        subprocess.run(
+            ["bash", "-c", sed.replace(f"{d}/auster", "out")],
+            cwd=tmp_path,
+            check=True,
+        )
+        out = (tmp_path / "out").read_text().splitlines()
+        assert out[0] == (
+            f"setup_if_needed; . {d}/drop-cache.sh {d}/drop-cache"
+        )
+        assert "    cleanup_if_needed" in out
+
+    @pytest.mark.parametrize("rc", [0, 1])
+    def test_drop_cache_hook_never_fails_auster(
+        self, tmp_path: Path, rc: int
+    ) -> None:
+        """Sourced under set -e, it reaches every node through do_nodes,
+        records how that went, and auster carries on either way."""
+        hook = tmp_path / "drop-cache.sh"
+        hook.write_text(suite_run.DROP_CACHE_HOOK)
+        script = (
+            "set -e\n"
+            "all_nodes() { echo n1,n2; }\n"
+            'comma_list() { echo "$*"; }\n'
+            f"do_nodes() {{ printf '%s\\n' \"$@\" > {tmp_path}/args; "
+            f"return {rc}; }}\n"
+            f". {hook} {tmp_path}/result\n"
+            "echo after\n"
+        )
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, timeout=30
+        )
+        assert r.returncode == 0 and r.stdout == "after\n"
+        nodes, command = (tmp_path / "args").read_text().split("\n", 1)
+        assert nodes == "n1,n2"
+        assert "[[ ! -e /run/ltvm-root-trimmed ]]" in command
+        assert "timeout 10 fstrim /" in command
+        assert "sync -f /; echo 1 > /proc/sys/vm/drop_caches" in command
+        assert re.fullmatch(
+            rf"rc={rc} ms=\d+\n", (tmp_path / "result").read_text()
+        )
+
     def test_reuse_checks_then_falls_back_to_the_cleanup(self) -> None:
         s = suite_run.run_script(
             RID,
@@ -98,7 +422,9 @@ class TestRunScript:
         assert check < cleanup < auster
         assert lines[cleanup].lstrip().startswith("{ echo no >")
         # the check sees the suite's environment
-        assert any(x.startswith("SHARED_KEY=true bash -c") for x in lines)
+        assert any(
+            x.lstrip().startswith("SHARED_KEY=true bash -c") for x in lines
+        )
 
     @pytest.mark.parametrize(
         "kw",
@@ -207,7 +533,15 @@ class TestRunScript:
     def test_slow_is_a_flag_and_the_suite_stays_positional(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", slow=True)
         argv = shlex.split(_auster_line(s))
-        assert argv[:6] == ["./auster", "-k", "-v", "-s", "-r", "-H"]
+        assert argv[:7] == [
+            "bash",
+            f"/root/ltvm-suite/{RID}/auster",
+            "-k",
+            "-v",
+            "-s",
+            "-r",
+            "-H",
+        ]
         assert argv[argv.index("-s") + 1] != "sanity"
         assert argv[-1] == "sanity"
 
@@ -219,6 +553,23 @@ class TestRunScript:
         assert line.endswith("sanity --only '42a 39r'")
         argv = shlex.split(line)
         assert argv[-2:] == ["--only", "42a 39r"]
+
+    def test_stop_on_error_follows_the_suite(self) -> None:
+        s = suite_run.run_script(
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            only="56x 56y",
+            stop_on_error="56x,56y",
+        )
+        argv = shlex.split(_auster_line(s))
+        assert argv[-5:] == [
+            "sanity",
+            "--only",
+            "56x 56y",
+            "--stop-on-error",
+            "56x,56y",
+        ]
 
     def test_range_and_except_are_auster_options(self) -> None:
         s = suite_run.run_script(
@@ -271,7 +622,9 @@ class TestRunScript:
             env=["SHARED_KEY=true", "ODD=a b;c"],
         )
         line = _auster_line(s)
-        assert line.startswith("SHARED_KEY=true ODD='a b;c' ./auster ")
+        assert line.startswith(
+            f"SHARED_KEY=true ODD='a b;c' bash /root/ltvm-suite/{RID}/auster "
+        )
 
     def test_debian_libdir(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib/lustre", "sanity")
@@ -399,7 +752,7 @@ class TestTarget:
 
         monkeypatch.setattr(suite_run.ClusterInfo, "load", no_cluster)
         monkeypatch.setattr(
-            suite_run.VMInfo, "load", lambda name: SimpleNamespace(ip="x")
+            suite_run.VMInfo, "load", lambda name: suite_run.VMInfo(name, "x")
         )
         t = suite_run.resolve_target("co1-single")
         assert (t.kind, t.exec_node, t.nodes) == (
@@ -461,7 +814,9 @@ class TestResults:
         logs.mkdir(parents=True)
         shutil.copy(FIXTURE, logs / "results.yml")
         s = suite_run.summarize(tmp_path)
-        assert s["counts"] == {"PASS": 6, "FAIL": 1, "SKIP": 2}
+        # setup and cleanup rows, the nested suite's included, apart.
+        assert s["counts"] == {"PASS": 2, "FAIL": 1, "SKIP": 2}
+        assert s["framework"] == {"PASS": 4}
         assert [(f["suite"], f["name"]) for f in s["failures"]] == [
             ("sanity", "test_39r")
         ]
@@ -480,7 +835,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         t = suite_run.SuiteTarget("co1", "vm", "co1", ["co1"])
         argv = suite_run.rsync_argv(t, RID, tmp_path)
@@ -489,6 +844,27 @@ class TestResults:
         assert argv[-1] == f"{tmp_path}/"
         argv = suite_run.rsync_argv(t, RID, tmp_path, debug_logs=True)
         assert "--exclude" not in argv
+
+    def test_collect_rsync_has_an_io_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Without an overall timeout too: the queue's usual copy."""
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
+        )
+        argvs: list[list[str]] = []
+
+        def run(argv: list[str], **kw: Any) -> Any:
+            argvs.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(suite_run.subprocess, "run", run)
+        t = suite_run.SuiteTarget("co1", "vm", "co1", ["co1"])
+        suite_run.collect(t, RID, tmp_path, count=False)
+        suite_run.collect(t, RID, tmp_path, count=False, timeout=60)
+        assert [a.count("--timeout=300") for a in argvs] == [1, 1]
 
     def test_collect_counts_the_debug_logs_it_left(
         self,
@@ -499,7 +875,7 @@ class TestResults:
         monkeypatch.setattr(
             suite_run.VMInfo,
             "load",
-            lambda name: SimpleNamespace(ip="10.0.0.9"),
+            lambda name: suite_run.VMInfo(name, "10.0.0.9"),
         )
         monkeypatch.setattr(
             suite_run.subprocess,
@@ -529,6 +905,8 @@ class TestResults:
 
         finds.clear()
         assert suite_run.collect(t, RID, tmp_path, debug_logs=True) is None
+        assert finds == []
+        assert suite_run.collect(t, RID, tmp_path, count=False) is None
         assert finds == []
 
 
@@ -565,7 +943,7 @@ class TestClassify:
         s = suite_run.classify(_run(), 2000, {"co1": 300})
         assert s.state == "died"
         assert s.rebooted == ["co1"]
-        assert "/var/crash" in s.warnings()[0]
+        assert "crash-collect co1" in s.warnings()[0]
 
     def test_a_server_rebooted_under_a_running_suite(self) -> None:
         s = suite_run.classify(
@@ -589,6 +967,30 @@ class TestClassify:
             {"co2-mds": "x", "co2-oss": "y"},
         )
         assert s.rebooted == ["co2-oss"]
+
+    def test_a_forked_node_is_powered_by_its_guests_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The guests of a cluster fork keep the template's names.
+        for node, guest in (("vf1-c1", "t-c1"), ("vf1-mds", "t-mds")):
+            VMInfo(
+                node, "10.77.0.100", fork_ram="ram", fork_hostname=guest
+            ).save()
+
+        def ssh(node: str, command: str, **kw: Any) -> Any:
+            out = "9000\nnew\n"
+            if node == "vf1-c1":
+                out = (
+                    "node\t2000\t9000\tc\npower\t1500\tt-mds\n"
+                    f"run\t{RID}\t\t1\t1000\t\tvf1-c1=c vf1-mds=old\n"
+                )
+            return subprocess.CompletedProcess([], 0, out, "")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        t = suite_run.SuiteTarget(
+            "vf1", "cluster", "vf1-c1", ["vf1-c1", "vf1-mds"]
+        )
+        assert suite_run.query(t, RID)[0].rebooted == []
 
     def test_power_lines_count_from_the_start_of_the_run(self) -> None:
         out = (
@@ -619,6 +1021,7 @@ class TestClassify:
             "started": 1000,
             "current": "== sanity test 42a: x ===",
             "boots": {},
+            "clock_stopped": False,
             "powered": set(),
         }
         assert runs[1]["rc"] == "0" and not runs[1]["alive"]
@@ -790,11 +1193,14 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         suite_run.VMInfo,
         "load",
-        lambda name: SimpleNamespace(
+        lambda name: suite_run.VMInfo(
+            name,
             ip="10.0.0.5",
             os_id="rocky9",
             mdt_disks=2,
             ost_disks=4,
+            ost_pi="",
+            disk_prealloc="",
             disk_size=3 << 30,
         ),
     )
@@ -807,8 +1213,8 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         dp,
         "configure_test_disks",
-        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel": disks.append(
-            (ip, mdt, ost, disk_size_bytes, os_family)
+        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", before="", pi_vm=None: (
+            disks.append((ip, mdt, ost, disk_size_bytes, os_family))
         ),
     )
     t.disks = disks  # type: ignore[attr-defined]
@@ -852,12 +1258,15 @@ class TestCmdRun:
         )
         assert rc == 0
         assert claimed == [["co1-single"]]
-        node, cmd, stdin = guest.calls[-1]
+        node, cmd, stdin = next(c for c in guest.calls if "keyctl" in c[1])
         assert node == "co1-single"
         assert "keyctl session -" in cmd
         assert stdin is not None
         line = _auster_line(stdin)
-        assert line.startswith("SHARED_KEY=true ./auster -k -v -r -H -d ")
+        assert re.match(
+            r"SHARED_KEY=true bash /root/ltvm-suite/\S+/auster -k -v -r -H -d ",
+            line,
+        )
         assert line.endswith(" sanity --only '42a 39r'")
         run_id = capsys.readouterr().out.strip()
         assert run_id.startswith("sanity-") and run_id in cmd
@@ -875,6 +1284,109 @@ class TestCmdRun:
         assert vm_target.disks == [  # type: ignore[attr-defined]
             ("10.0.0.5", 2, 4, 3 << 30, "rhel")
         ]
+
+    @pytest.mark.parametrize(
+        ("rc", "status", "said"),
+        [
+            (
+                255,
+                suite_run.EXIT_UNREACHABLE,
+                "co2-c1 is unreachable: No route",
+            ),
+            (1, suite_run.EXIT_ERROR, "has no cluster block"),
+        ],
+    )
+    def test_an_unreachable_node_is_not_one_without_a_cluster_block(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        rc: int,
+        status: int,
+        said: str,
+    ) -> None:
+        target = suite_run.SuiteTarget("co2", "cluster", "co2-c1", ["co2-c1"])
+        r = subprocess.CompletedProcess([], rc, "", "No route to host\n")
+        monkeypatch.setattr(suite_run, "_ssh", lambda *a, **kw: r)
+        with pytest.raises(SystemExit) as exc:
+            suite_run._ensure_layout(target, SimpleNamespace(), "rhel", "/l")  # type: ignore[arg-type]
+        assert exc.value.code == status
+        assert said in capsys.readouterr().err
+
+    def test_cluster_trim_keeps_rpc_config_available_on_each_node(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import cluster_failover, vm_commands
+
+        nodes = ["co2-c1", "co2-mds", "co2-oss"]
+        target = suite_run.SuiteTarget("co2", "cluster", nodes[0], nodes)
+        monkeypatch.setattr(suite_run.ClusterInfo, "load", lambda _: object())
+        monkeypatch.setattr(
+            cluster_failover, "require_no_moved_facets", lambda *_: None
+        )
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: SimpleNamespace(
+                name=name, ost_pi="", disk_prealloc=""
+            ),
+        )
+        monkeypatch.setattr(
+            vm_commands, "_os_family_for_vm", lambda vm, _: vm.name
+        )
+        monkeypatch.setattr(
+            suite_run, "lustre_libdir", lambda name: str(tmp_path / name)
+        )
+        hook = "\n".join(suite_trim.install_lines())
+        for node in nodes:
+            cfg = tmp_path / node / "tests/cfg"
+            cfg.mkdir(parents=True)
+            (cfg / "site.sh").write_text(". cfg/local.sh\n")
+            (cfg / "local.sh").write_text(f"NODE_ROLE={node}\n")
+
+        def ssh(
+            node: str,
+            command: str,
+            *,
+            stdin: str | None = None,
+            timeout: int = 60,
+        ) -> subprocess.CompletedProcess:
+            if stdin is not None:
+                assert node == target.exec_node
+                assert hook in stdin
+                assert _auster_line(stdin).startswith(
+                    "CONFIG=cfg/site.sh LTVM_TRIM_TARGETS=1 bash "
+                )
+                assert "export CONFIG=" not in stdin
+                command = hook
+            if hook in command:
+                return subprocess.run(
+                    ["bash", "-ec", command],
+                    cwd=tmp_path / node / "tests",
+                    capture_output=True,
+                    text=True,
+                )
+            return subprocess.CompletedProcess([], 0, "boot-id\n", "")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        suite_run.start(
+            target, RID, "sanity", only="51b", env=["CONFIG=cfg/site.sh"]
+        )
+
+        for node in nodes:
+            tests = tmp_path / node / "tests"
+            assert suite_trim.MARK in (tests / "cfg/local.sh").read_text()
+            rpc = subprocess.run(
+                [
+                    "bash",
+                    "-ec",
+                    'CONFIG=cfg/site.sh; . "$CONFIG"; printf "%s\n" "$NODE_ROLE"',
+                ],
+                cwd=tests,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert rpc.stdout.strip() == node
 
     def test_refuses_a_cluster_never_deployed(
         self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch
@@ -993,7 +1505,11 @@ class TestCmdRun:
         dests: list[Path] = []
 
         def fake_collect(
-            t: Any, run_id: str, dest: Path, debug_logs: bool = False
+            t: Any,
+            run_id: str,
+            dest: Path,
+            debug_logs: bool = False,
+            dest_checked: bool = False,
         ) -> None:
             dests.append(dest)
             logs = dest / "logs" / "x"
@@ -1005,7 +1521,7 @@ class TestCmdRun:
         assert rc == suite_run.EXIT_ERROR
         out = capsys.readouterr().out
         assert "== t 1 ==" in out
-        assert "6 pass, 1 fail, 2 skip" in out
+        assert "2 pass, 1 fail, 2 skip" in out
         assert "FAIL sanity test_39r (12s): atime not updated on disk" in out
         # Under the working directory, named in full at both ends.
         (dest,) = dests
@@ -1035,7 +1551,9 @@ class TestCmdRun:
         monkeypatch.setattr(
             suite_run,
             "collect",
-            lambda t, rid, dest, debug_logs=False: dests.append(dest),
+            lambda t, rid, dest, debug_logs=False, dest_checked=False, final=True: (
+                dests.append(dest)
+            ),
         )
         mine = tmp_path / "mine"
         rc = suite_run.cmd_suite_run(
@@ -1172,7 +1690,7 @@ class TestCmdStatus:
         assert "sanity-a" in out and "done rc=0" in out
         b = next(x for x in out.splitlines() if x.startswith("sanity-b"))
         assert "died" in b
-        assert "co1-single rebooted" in out and "/var/crash" in out
+        assert "co1-single rebooted" in out and "crash-collect" in out
         assert "collected to" not in out
 
     def test_names_where_runs_were_collected(
@@ -1268,7 +1786,7 @@ class TestCmdCollect:
         cap = capsys.readouterr()
         data = json.loads(cap.out)
         assert data["status"]["state"] == "done"
-        assert data["counts"] == {"PASS": 6, "FAIL": 1, "SKIP": 2}
+        assert data["counts"] == {"PASS": 2, "FAIL": 1, "SKIP": 2}
         assert data["failures"][0]["name"] == "test_39r"
         assert data["dest"] == str(dest)
         assert f"collecting {RID} to {dest}" in cap.err
@@ -1289,7 +1807,9 @@ class TestCmdCollect:
         monkeypatch.setattr(
             suite_run,
             "collect",
-            lambda t, rid, dest, debug_logs=False: dests.append(dest),
+            lambda t, rid, dest, debug_logs=False, dest_checked=False, final=True: (
+                dests.append(dest)
+            ),
         )
         cwd = tmp_path / "work"
         cwd.mkdir()
@@ -1379,3 +1899,86 @@ class TestWaitFor:
     def test_run_sh_records_the_fstype(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
         assert f"> /root/ltvm-suite/{RID}/fstype" in s
+
+
+class TestClusterRaceEnv:
+    def test_adds_the_suites_except(self) -> None:
+        env = suite_run.cluster_race_env("replay-single", ["A=1"], None)
+        assert env == ["A=1", "REPLAY_SINGLE_EXCEPT=20b"]
+
+    def test_other_suites_unchanged(self) -> None:
+        assert suite_run.cluster_race_env("sanity", ["A=1"], None) == ["A=1"]
+
+    def test_callers_own_except_wins(self) -> None:
+        env = ["REPLAY_SINGLE_EXCEPT="]
+        assert suite_run.cluster_race_env("replay-single", env, None) == env
+
+    def test_only_naming_the_subtest_runs_it(self) -> None:
+        assert (
+            suite_run.cluster_race_env("replay-single", None, "20a 20b") == []
+        )
+
+    def test_only_naming_others_still_skips(self) -> None:
+        env = suite_run.cluster_race_env("replay-single", None, "0a,1")
+        assert env == ["REPLAY_SINGLE_EXCEPT=20b"]
+
+
+class TestMdtSkipNote:
+    """A hand-made VM with one MDT: say how many subtests skip for it."""
+
+    def _setup(
+        self, monkeypatch: pytest.MonkeyPatch, mdts: int, count: str
+    ) -> list[str]:
+        seen: list[str] = []
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: SimpleNamespace(
+                name=name, mdt_disks=mdts, os_id="rocky9"
+            ),
+        )
+        monkeypatch.setattr(
+            "ltvm_pkg.vm_commands._os_family_for_vm", lambda vm, why: "rhel"
+        )
+
+        def ssh(node: str, command: str, **kw: Any) -> Any:
+            seen.append(command)
+            return SimpleNamespace(returncode=0, stdout=count, stderr="")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        return seen
+
+    def _target(self) -> suite_run.SuiteTarget:
+        return suite_run.SuiteTarget("v1", "vm", "v1", ["v1"])
+
+    def test_one_mdt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._setup(monkeypatch, 1, "67\n")
+        note = suite_run.mdt_skip_note(self._target(), "replay-single", [])
+        assert note is not None
+        assert "v1 has 1 MDT: about 67 of replay-single's" in note
+        assert "--mdt-disks 2" in note
+        assert "replay-single.sh" in seen[0]
+        assert "/usr/lib64/lustre/tests" in seen[0]
+
+    def test_no_guards(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._setup(monkeypatch, 1, "0\n")
+        assert (
+            suite_run.mdt_skip_note(self._target(), "sanity-lnet", []) is None
+        )
+
+    def test_two_mdts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen = self._setup(monkeypatch, 2, "67\n")
+        assert (
+            suite_run.mdt_skip_note(self._target(), "replay-single", []) is None
+        )
+        assert seen == []
+
+    def test_mdscount_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._setup(monkeypatch, 1, "67\n")
+        env = ["MDSCOUNT=2"]
+        assert suite_run.mdt_skip_note(self._target(), "x", env) is None
+
+    def test_cluster(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._setup(monkeypatch, 1, "67\n")
+        t = suite_run.SuiteTarget("c", "cluster", "c-c1", ["c-mds", "c-c1"])
+        assert suite_run.mdt_skip_note(t, "replay-single", []) is None

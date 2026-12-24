@@ -258,9 +258,8 @@ class TestCliPreflight:
         rc = _run_main(
             ["build", "mofed-kmods", "rocky9", "--variant", "mofed-24"]
         )
-        # Either the preflight fires (EXIT_ERROR) or an earlier arg
-        # validation path does; in both cases we should NOT reach EXIT_OK.
-        assert rc != EXIT_OK
+        assert rc == EXIT_ERROR
+        assert "need podman machine" in capsys.readouterr().err
 
 
 class TestPreflightContainerHelper:
@@ -275,6 +274,7 @@ class TestPreflightContainerHelper:
         tc.container_tag = tag
         tc.name = "rocky9"
         tc.arch = arch
+        tc.container_variant.return_value = "base"
         tc.container_output_dir.return_value = self.container_dir
         return tc
 
@@ -384,6 +384,35 @@ class TestPreflightContainerHelper:
         rc = _real_preflight_container(self._tc(), False)
         assert rc == EXIT_ERROR
         assert "podman not found" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("variant", "options"),
+        [("mofed-24", " --variant mofed-24"), ("selinux", "")],
+    )
+    def test_missing_container_hint_uses_container_variant(
+        self,
+        variant: str,
+        options: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ltvm_pkg.cli import build as build_mod
+        from ltvm_pkg.target_config import TargetConfig
+        from tests.conftest import _returns
+
+        monkeypatch.setattr(
+            build_mod.subprocess,
+            "run",
+            _returns(subprocess.CompletedProcess([], 1)),
+        )
+        monkeypatch.setattr(build_mod, "load_saved_container", _returns(False))
+        tc = TargetConfig("rocky9", arch="x86_64", variant=variant)
+
+        assert _real_preflight_container(tc, False) == EXIT_ERROR
+        assert (
+            f"Run: ltvm build container rocky9 --arch x86_64{options}\n"
+            in capsys.readouterr().err
+        )
 
     def test_error_when_cached_image_is_not_host_native(
         self,

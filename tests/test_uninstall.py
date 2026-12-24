@@ -9,6 +9,7 @@ tmp_path, and a bare ``subprocess.run`` from the module fails the test.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -20,11 +21,15 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import (
+    host_cpufreq,
     host_firewall,
+    host_ksm,
     host_setup,
+    host_setup_version,
     host_uninstall,
     rootless,
     shmrdma,
+    vhost_net,
 )
 from ltvm_pkg.host_uninstall import Choices, Survey
 
@@ -145,6 +150,22 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSudo:
         rootless,
         "DNSMASQ_RELOAD_SCRIPT",
         root / "Library/Application Support/ltvm/ltvm-dnsmasq-reload",
+    )
+    # Where install records its version; conftest points it elsewhere.
+    monkeypatch.delenv("LTVM_HOST_SETUP_RECORD", raising=False)
+    for name in ("_LINUX_RECORD", "_MACOS_RECORD"):
+        m(host_setup_version, name, root / "var/lib/ltvm/host-setup.json")
+    m(host_cpufreq, "TMPFILES", root / "etc/tmpfiles.d/ltvm-cpufreq.conf")
+    m(host_ksm, "TMPFILES", root / "etc/tmpfiles.d/ltvm-ksm.conf")
+    m(
+        vhost_net,
+        "MODULES_LOAD",
+        root / "etc/modules-load.d/ltvm-vhost-net.conf",
+    )
+    m(
+        vhost_net,
+        "UDEV_RULE",
+        root / "etc/udev/rules.d/70-ltvm-vhost-net.rules",
     )
     m(rootless, "BRIDGE_ACL", root / "etc/qemu/bridge.conf")
     m(rootless, "HOSTS_DIR", vm_dir / "hosts.d")
@@ -463,6 +484,11 @@ def test_macos_removes_what_install_made(
     host: FakeSudo, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _macos_host(host)
+    # On macOS the record shares the reload script's directory.
+    record = rootless.DNSMASQ_RELOAD_SCRIPT.parent / "host-setup.json"
+    for name in ("_LINUX_RECORD", "_MACOS_RECORD"):
+        monkeypatch.setattr(host_setup_version, name, record)
+    _touch(record, '{"version": 8}')
     loaded = {
         rootless.DNSMASQ_RELOAD_LABEL,
         host_setup.DNSMASQ_PLIST_LABEL,
@@ -487,7 +513,8 @@ def test_macos_removes_what_install_made(
     assert not host_setup.DNSMASQ_PLIST_PATH.exists()
     assert not host_setup.SOCKET_VMNET_PLIST_PATH.exists()
     assert not rootless.DNSMASQ_RELOAD_PLIST.exists()
-    # The job's program and the directory install made for it.
+    # The job's program, the setup record and the directory install made
+    # for them.
     assert not rootless.DNSMASQ_RELOAD_SCRIPT.parent.exists()
     assert not host_setup.DNSMASQ_CONF_PATH.exists()
     assert not host_uninstall.MACOS_LOG_DIRS[0].exists()
@@ -516,6 +543,7 @@ def test_linux_removes_what_install_made(
         host_uninstall.DK_FILTER,
         host_setup.HOST_DNSMASQ_EXCEPT,
         host_setup.LEGACY_DNSMASQ_CONF,
+        host_setup_version.record_path(),
     ):
         _touch(p)
     _touch(rootless.BRIDGE_ACL, "allow virbr0\nallow fcbr0\n")
@@ -562,12 +590,35 @@ def test_linux_removes_what_install_made(
     assert not host_uninstall.SUDOERS_FRAGMENT.exists()
     assert not host_setup.LEGACY_DNSMASQ_CONF.exists()
     assert not host_setup.LTVM_DNSMASQ_CONF.parent.exists()
+    assert not host_setup_version.record_path().parent.exists()
     assert written[rootless.BRIDGE_ACL] == ("allow virbr0\n", 0o644)
     assert written[host_uninstall.ROOT_SSH_CONFIG] == (
         "Host x\n    User y\n\n",
         0o600,
     )
     assert host.ran("groupdel", "ltvm")
+
+
+def test_linux_removes_what_acts_at_boot(host: FakeSudo) -> None:
+    """Left behind, they set the governor and KSM, load vhost_net and
+    name a group that is gone, at every boot."""
+    ours = [
+        _touch(p)
+        for p in (
+            host_cpufreq.TMPFILES,
+            host_ksm.TMPFILES,
+            vhost_net.MODULES_LOAD,
+            vhost_net.UDEV_RULE,
+        )
+    ]
+    other = _touch(host_ksm.TMPFILES.parent / "other.conf")
+    report = host_uninstall.run(Survey(macos=False), Choices())
+    assert host_uninstall.FAILED not in _statuses(report).values(), report
+    assert [p for p in ours if p.exists()] == []
+    assert other.exists()
+    # What they set stays until a reboot, which the user is told.
+    left = " ".join(host_uninstall.left_in_place(Survey(macos=False)))
+    assert "KSM" in left and "governor" in left and "vhost_net" in left
 
 
 def test_a_failed_step_does_not_stop_the_rest(
@@ -816,6 +867,96 @@ def test_images_removed_without_force(
     ]
 
 
+def test_images_stay_while_a_podman_build_runs(
+    host: FakeSudo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ltvm_pkg import podman_store
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(
+        host_uninstall.subprocess, "run", lambda cmd, **kw: ran.append(cmd)
+    )
+    s = Survey(macos=False, podman_tags=["ltvm-build-a"])
+    with (
+        podman_store.building(),
+        pytest.raises(RuntimeError, match="is building"),
+    ):
+        host_uninstall._remove_podman_images(s, Choices(podman_images=True))
+    assert ran == []
+
+
+OLD_IMAGE = "ab" * 32
+
+
+def _uninstall_with_one_left(
+    monkeypatch: pytest.MonkeyPatch, choices: Choices, refuse: bool = False
+) -> tuple[Survey, list[tuple[str, ...]], str]:
+    """Survey and run the two podman and state steps on a host whose only
+    image of ltvm's is one that a rebuild left behind."""
+    from ltvm_pkg import build_volumes, podman_gc, podman_store
+
+    ran: list[tuple[str, ...]] = []
+
+    def podman(*args: str) -> str | None:
+        ran.append(args)
+        if args[:2] == ("image", "inspect"):
+            return json.dumps([{"Id": OLD_IMAGE, "RepoTags": [], "Size": 7}])
+        if args[0] == "rmi" and refuse:
+            return None
+        return "[]" if args[0] == "images" else ""
+
+    monkeypatch.setattr(podman_gc, "_podman", podman)
+    monkeypatch.setattr(build_volumes, "list_volumes", lambda: [])
+    monkeypatch.setattr(host_uninstall.shutil, "which", lambda _c: "/podman")
+    podman_store.update_pending(add=[OLD_IMAGE])
+    s = Survey(macos=False)
+    host_uninstall._survey_podman(s)
+    did = dict(host_uninstall.steps(s, choices))
+    said = ""
+    try:
+        did["podman images"]()
+    except RuntimeError as e:
+        said = str(e)
+    did["config and state"]()
+    return s, ran, said
+
+
+def test_an_image_left_by_a_rebuild_is_asked_about_and_goes(
+    host: FakeSudo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = Choices(podman_images=True)
+    s, ran, said = _uninstall_with_one_left(monkeypatch, c)
+    assert [q for q, _ in host_uninstall.questions(s)] == ["podman_images"]
+    assert ("rmi", OLD_IMAGE) in ran
+    assert said == ""
+    assert not host_uninstall.state_dir().exists()
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_the_list_stays_with_the_images(
+    host: FakeSudo, monkeypatch: pytest.MonkeyPatch, refuse: bool
+) -> None:
+    from ltvm_pkg import podman_store
+
+    c = Choices(podman_images=refuse)
+    s, ran, said = _uninstall_with_one_left(monkeypatch, c, refuse)
+    assert (("rmi", OLD_IMAGE) in ran) is refuse
+    assert (OLD_IMAGE[:12] in said) is refuse
+    assert podman_store.update_pending() == [OLD_IMAGE]
+    names = [k.name for k in host_uninstall.kept(s, c)]
+    assert names == ([] if refuse else ["podman images"])
+
+
+def test_the_list_goes_with_the_podman_machine(host: FakeSudo) -> None:
+    from ltvm_pkg import podman_store
+
+    podman_store.update_pending(add=[OLD_IMAGE])
+    s = Survey(macos=True, podman_machine="pm")
+    steps = dict(host_uninstall.steps(s, Choices(podman_machine=True)))
+    steps["config and state"]()
+    assert not host_uninstall.state_dir().exists()
+
+
 def test_user_state_keeps_suite_results(host: FakeSudo) -> None:
     _touch(host_uninstall.config_dir() / "config.json", "{}")
     _touch(host_uninstall.state_dir() / "telemetry.json", "{}")
@@ -1013,6 +1154,22 @@ def test_socket_dir_in_the_keg_goes(
     assert not (keg / "var").exists()
     assert not sock.exists()
     assert (keg / "bin" / "socket_vmnet").exists()
+
+
+def test_setup_record_goes_so_the_host_reads_as_not_installed(
+    host: FakeSudo,
+) -> None:
+    """Left behind, it says every install step is applied to a host that
+    has none of them.  make-install's manifest shares the directory."""
+    version = host_setup_version.HOST_SETUP_VERSION
+    record = _touch(
+        host_setup_version.record_path(), f'{{"version": {version}}}'
+    )
+    other = _touch(record.parent / "lustre-install.json")
+    assert not host_setup_version.is_stale()
+    host_uninstall.run(Survey(macos=False), Choices())
+    assert host_setup_version.is_stale()
+    assert other.exists()
 
 
 def test_reload_script_dir_with_other_files_stays(host: FakeSudo) -> None:

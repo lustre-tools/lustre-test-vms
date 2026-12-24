@@ -15,3 +15,6 @@ python3.11
 python3.11-pyyaml
 # common/build-tools.sh applies patches to the tools it builds
 patch
+
+# `service`, which parallel-scale-cifs runs
+initscripts

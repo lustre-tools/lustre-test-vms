@@ -7,26 +7,44 @@ path to more advanced setups.
 
 - Linux host, or WSL2 on Windows 11 (see "Running on Windows
   (WSL2)" in README.md for the settings it needs)
+  or an Apple Silicon Mac (see "Running on macOS" there)
 - podman installed
 - Python 3.10+.  EL8/EL9 ship an older `python3`; there `sudo
   ./ltvm install` installs python3.11 and its PyYAML, and ltvm
   restarts itself under that Python from then on
 - Root access (for VM lifecycle)
 
-Run the one-time host setup:
+Run the one-time host setup from the checkout (no sudo on macOS):
 
 ```bash
-sudo ltvm install
+sudo ./ltvm install
 ```
 
-This installs QEMU (with microvm support), configures the
-network bridge + dnsmasq, sets up SSH keys, and puts `ltvm`
-on your PATH.
+This installs ltvm's Linux QEMU package, configures the network bridge
+and dnsmasq, sets up SSH keys, and puts `ltvm` on your PATH.
 
-It also sets the host up so VMs need no sudo: it creates an
-`ltvm` group, adds you to it (and to `kvm`), and makes QEMU's
+`ltvm update` reruns setup when needed. On supported Linux hosts, `ltvm
+doctor` offers to install the recommended QEMU package when the emulator
+is older. Press Enter to accept. Doctor uses the existing `update_check`
+mode. The `auto` mode applies the update at a terminal and `never` gives
+the manual command. In CI, without a terminal, or with `--json`, `--fix`
+or `--no-update`, the QEMU offer gives the manual command.
+
+A QEMU upgrade activates a separate installation for future launches, so
+guests that are already running keep their current QEMU. On their next
+start they use the new QEMU and boot from their existing disks. Memory
+snapshots of a VM that records its machine type (`MACHINE=` in its
+`.info`, set by `ltvm create`) restore on the new QEMU. Those of a VM
+made before ltvm recorded it require the QEMU build that saved them:
+restore with the old installation, or cold boot and take a new one. For a private installation,
+run `LTVM_QEMU_PREFIX=/your/qemu/prefix ./ltvm install --qemu` and set the
+same prefix when running ltvm. The directory must be writable, and the
+host must already have the package's runtime libraries.
+
+A full `ltvm install` also sets the host up so VMs need no sudo. It creates
+an `ltvm` group, adds you to it (and to `kvm`), and makes QEMU's
 bridge helper usable by that group.  **Log in again** for the
-group to take effect.  Add other users the same way:
+group to take effect. Add other users the same way:
 
 ```bash
 sudo usermod -aG ltvm,kvm <user>
@@ -68,8 +86,8 @@ GitHub, optionally build Lustre from source, and run a VM.
 ltvm target fetch rocky9
 ```
 
-This downloads a tarball containing the kernel (vmlinux,
-vmlinuz, build-tree, modules) and VM base image
+This downloads the build container, kernel (vmlinux,
+vmlinuz, build-tree, modules), VM base image and Lustre
 into `artifacts/rocky9/x86_64/`.
 
 Check what you have:
@@ -92,8 +110,8 @@ of the base image.
 
 ### 3. Deploy and mount Lustre
 
-If the fetched artifacts include a pre-built Lustre snapshot,
-you can deploy directly:
+The fetched artifacts include a pre-built Lustre, so you can
+deploy directly:
 
 ```bash
 ltvm deploy-lustre co1-single --mount
@@ -108,7 +126,7 @@ ltvm build lustre rocky9 --lustre-tree ~/lustre-release
 ltvm deploy-lustre co1-single --lustre-tree ~/lustre-release --mount
 ```
 
-`build-lustre` runs inside the build container against the
+`ltvm build lustre` runs inside the build container against the
 pre-built kernel's build-tree. Incremental builds are fast --
 only changed files recompile.
 
@@ -125,11 +143,13 @@ Edit Lustre source, then:
 
 ```bash
 ltvm build lustre rocky9 --lustre-tree ~/lustre-release
-ltvm deploy-lustre co1-single --mount
+ltvm deploy-lustre co1-single --lustre-tree ~/lustre-release --mount
 ```
 
 The build is incremental (make sees previous .o files).
-Deploy is idempotent (cleans existing state, rsyncs, remounts).
+Deploy is idempotent (cleans existing state, copies the staging
+tree, remounts).  Without `--lustre-tree` it deploys the fetched
+Lustre, not your build.
 
 
 ## Intermediate Flow: Build Everything from Scratch
@@ -163,21 +183,21 @@ Output: `artifacts/rocky9/x86_64/kernels/<name>/` with vmlinux,
 vmlinuz, modules, and a full build-tree for Lustre module
 compilation.
 
-### 3. Build the VM base image
+### 3. Build Lustre
 
 ```bash
-ltvm build image rocky9
+ltvm build lustre rocky9 --lustre-tree ~/lustre-release
+```
+
+### 4. Build the VM base image
+
+```bash
+ltvm build image rocky9 --lustre-tree ~/lustre-release
 ```
 
 Builds a container image with all packages, exports it
 to a raw ext4 filesystem via `mke2fs -d` under fakeroot
 (no loop-mount, no root).  Takes ~10 minutes.
-
-### 4. Build Lustre
-
-```bash
-ltvm build lustre rocky9 --lustre-tree ~/lustre-release
-```
 
 ### 5. Create VM, deploy, test
 
@@ -188,9 +208,9 @@ ltvm create co1-single \
 ltvm deploy-lustre co1-single --lustre-tree ~/lustre-release --mount
 ```
 
-### Shortcut: build-all
+### Shortcut: `ltvm build all`
 
-Steps 1-3 can be combined:
+Steps 1-4 can be combined:
 
 ```bash
 ltvm build all rocky9 --lustre-tree ~/lustre-release
@@ -200,16 +220,17 @@ ltvm build all rocky9 --lustre-tree ~/lustre-release
 ## Advanced Flow: Multiple Kernels
 
 A single target supports multiple kernel versions. Rocky 9
-ships with two:
+has one for each minor release from 9.1 to 9.9:
 
 ```yaml
 # targets/targets.yaml
 rocky9:
   kernels:
-    default: 5.14-rhel9.7
+    default: 5.14-rhel9.9
     available:
-      - 5.14-rhel9.7
-      - 5.14-rhel9.5
+      - 5.14-rhel9.9
+      - 5.14-rhel9.8
+      ...
 ```
 
 Build a non-default kernel:
@@ -225,10 +246,13 @@ Build Lustre against it:
 ltvm build lustre rocky9 --lustre-tree ~/lustre-release --kernel 5.14-rhel9.5
 ```
 
-Deploy with it:
+Build its image, then create a VM on that kernel and deploy.
+`deploy-lustre` always uses the kernel the VM boots:
 
 ```bash
-ltvm deploy-lustre co1-single --kernel 5.14-rhel9.5 --mount
+ltvm build image rocky9 --lustre-tree ~/lustre-release --kernel 5.14-rhel9.5
+ltvm create co1-rhel95 --kernel 5.14-rhel9.5
+ltvm deploy-lustre co1-rhel95 --lustre-tree ~/lustre-release --mount
 ```
 
 Each kernel gets its own directory under
@@ -260,6 +284,16 @@ ltvm cluster llmount co2
 
 # Tear down
 ltvm cluster destroy co2
+```
+
+With a fetched image, a cluster can run the image's own Lustre with no
+tree or build: `--image-lustre` configures the nodes as one cluster and
+installs nothing, and `--mount` mounts it.
+
+```bash
+ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3 \
+    client:co2-c --image-lustre --mount
+ltvm suite run co2 sanity --only 1 --wait   # "the image's on every node"
 ```
 
 `cluster create` and `cluster destroy` need `sudo` in front when this
@@ -360,7 +394,8 @@ ltvm build status          # shows current/stale for each artifact
 
 The Lustre source tree is bind-mounted into the container, so
 .o files persist between builds. Configure is only re-run when
-the kernel version, kernel path, or server flag changes. A
+the kernel or its config, the configure flags, or Lustre's
+autoconf files change. A
 libtool version check prevents stale autotools state.
 
 ### VM Lifecycle
@@ -372,22 +407,18 @@ debugging cleanup issues.
 
 ### Deploy is Idempotent
 
-`ltvm deploy` always:
+`ltvm deploy-lustre` always:
 1. Unmounts Lustre and unloads modules
 2. Clears dm devices
-3. Rsyncs the staging tree
+3. Streams the staging tree into the VM (tar over ssh)
 4. Reconfigures disk mappings in cfg/local.sh
 5. Optionally runs llmount.sh to format and mount
 
-### One Staging Dir Per Target
+### Staging Lives in the Lustre Tree
 
-`ltvm build lustre` installs to `artifacts/<target>/lustre/staging/`.
-The last build wins. If you need two Lustre versions simultaneously,
-use two source trees:
-
-```bash
-ltvm build lustre rocky9 --lustre-tree ~/lustre-v1    # staging overwritten
-ltvm build lustre rocky9 --lustre-tree ~/lustre-v2    # staging overwritten again
-```
+`ltvm build lustre` installs to
+`<lustre-tree>/.ltvm-staging/<target>/<arch>/<kernel>/`, so builds
+from two source trees, or for two kernels, do not overwrite each
+other.  `deploy-lustre --lustre-tree` picks the tree to deploy.
 
 In practice: build, deploy, test, iterate.

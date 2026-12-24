@@ -86,6 +86,13 @@ RUN bash /tmp/setup-serial.sh
 RUN bash /tmp/setup-network.sh
 RUN bash /tmp/setup-kdump.sh
 RUN bash /tmp/setup-services.sh unattended-upgrades.service snapd.service snapd.socket
+# The KDC packages enable krb5-kdc and kadmind, which fail every boot
+# without a realm; `ltvm cluster krb5` enables krb5-kdc on the KDC node.
+RUN systemctl disable krb5-kdc.service krb5-admin-server.service \
+        2>/dev/null || true
+
+# A RUN cannot write this file: podman bind mounts its own over it.
+COPY common/hosts /etc/hosts
 
 # Clean up
 RUN apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/*

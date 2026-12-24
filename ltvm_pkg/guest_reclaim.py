@@ -25,8 +25,8 @@ ignores what it does not know.  The user's --kernel-args come after
 these, so either can be overridden there (``init_on_free=0``).
 
 ``[memory] guest_reclaim = off`` in /etc/ltvm.conf turns it off for
-every VM that does not say otherwise (``--guest-reclaim``).  Linux
-only, like the reporting balloon: it has not been measured on macOS.
+every VM that does not say otherwise (``--guest-reclaim``).  On macOS
+it is only the reporting order, and like the balloon needs ltvm's QEMU.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import configparser
 import sys
 from pathlib import Path
 
-from . import host_ksm, page_reporting, site_config
+from . import host_ksm, mac_host, page_reporting, site_config
 from .host_setup import is_macos
 from .vm_state import VMInfo
 
@@ -51,9 +51,8 @@ _HAS_ORDER = b"page_reporting.parm=page_reporting_order"
 
 def site_default() -> bool:
     """``[memory] guest_reclaim`` in /etc/ltvm.conf, or DEFAULT."""
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         return parser.getboolean("memory", "guest_reclaim", fallback=DEFAULT)
     except (configparser.Error, ValueError):
         return DEFAULT
@@ -66,16 +65,18 @@ def label(value: bool | None) -> str:
 def wanted(vm: VMInfo) -> bool:
     """Whether *vm* gets the reclaim arguments at this start.
 
-    A VM that asked for it by name gets a note on macOS; one that only
-    inherits the site default does not.
+    On macOS it follows the reporting balloon, which needs ltvm's own
+    QEMU there.  A VM that asked for it by name gets a note when that is
+    missing; one that only inherits the site default does not.
     """
     on = site_default() if vm.guest_reclaim is None else vm.guest_reclaim
     if not on:
         return False
-    if is_macos():
+    if is_macos() and not page_reporting.macos_qemu_releases(vm.arch):
         if vm.guest_reclaim:
             print(
-                "note: --guest-reclaim does nothing on macOS",
+                "note: --guest-reclaim needs ltvm's own QEMU on macOS "
+                "(ltvm doctor --fix)",
                 file=sys.stderr,
             )
         return False
@@ -108,7 +109,8 @@ def _ksm_may_run() -> bool:
 def active(cmdline: str) -> bool:
     """Whether a kernel command line gives the guest both arguments, at
     their value or a stronger one; the last of each wins, as in the
-    kernel."""
+    kernel.  On macOS, which merges no zero pages, the reporting order
+    alone is guest reclaim."""
     last = {}
     for word in cmdline.split():
         key, eq, value = word.partition("=")
@@ -119,6 +121,8 @@ def active(cmdline: str) -> bool:
     except ValueError:
         return False
     zero = last.get(INIT_ON_FREE.partition("=")[0], "").lower()
+    if is_macos():
+        return order <= 3
     return order <= 3 and (zero[:1] in ("1", "y", "t") or zero == "on")
 
 
@@ -133,10 +137,13 @@ def expected(vm: VMInfo) -> bool:
 def booted_with(pid: int, proc: Path = Path("/proc")) -> bool:
     """Whether the QEMU *pid* booted its guest with both arguments and
     the reporting balloon."""
-    try:
-        argv = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return False
+    if is_macos():
+        argv = [a.encode() for a in mac_host.argv(pid)]
+    else:
+        try:
+            argv = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            return False
     if page_reporting.DEVICE.encode() not in argv:
         return False
     for flag, value in zip(argv, argv[1:]):
@@ -154,6 +161,6 @@ def kernel_args(vm: VMInfo) -> str:
         info = _modinfo(vm)
         if info is None or _HAS_ORDER in info:
             parts.append(REPORTING_ORDER)
-    if not vm.unmerged_ram and _ksm_may_run():
+    if not vm.backend and not vm.unmerged_ram and _ksm_may_run():
         parts.append(INIT_ON_FREE)
     return "".join(f" {p}" for p in parts)

@@ -1,0 +1,220 @@
+# host: macos, shape: single
+> create the template
+$ ltvm create tpl rocky9 --vcpus 4 --mem 1792 --mdt-disks 2 --ost-disks 4 --wait 1800
+$ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/tpl.qcow2
+$ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/tpl.qcow2 8589934592
+$ truncate -s 524288000 @ROOT@/vms/overlays/tpl-disk1.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/tpl-disk2.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/tpl-disk3.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/tpl-disk4.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/tpl-disk5.img
+$ truncate -s 524288000 @ROOT@/vms/overlays/tpl-disk6.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+env QEMU_TEMPLATE_ANON_RECLAIM=0
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  tpl
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,memory-backend=pc.ram
+  -cpu
+  host
+  -smp
+  4
+  -m
+  1792
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=tpl quiet page_reporting.page_reporting_order=3
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/tpl.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/tpl.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,ipv6=off,dhcpstart=10.77.0.15,hostfwd=tcp:127.0.0.1:40001-10.77.0.15:22
+  -device
+  virtio-net-pci,netdev=net0,mac=AA:FC:00:4f:2a:fc,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/tpl.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/tpl.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/tpl.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/tpl-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/tpl-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk3
+  -drive
+  id=disk3,file=@ROOT@/vms/overlays/tpl-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk4
+  -drive
+  id=disk4,file=@ROOT@/vms/overlays/tpl-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk5
+  -drive
+  id=disk5,file=@ROOT@/vms/overlays/tpl-disk5.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk6
+  -drive
+  id=disk6,file=@ROOT@/vms/overlays/tpl-disk6.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+  -object
+  memory-backend-file,id=pc.ram,size=1792M,mem-path=@ROOT@/forks/.new/tpl/guest.ram,merge=off,share=on
+  -uuid
+  00000000-0000-0000-0000-000000000001
+  -chardev
+  socket,id=identity,path=@ROOT@/vms/sockets/tpl.identity,server=on,wait=off
+  -device
+  virtio-serial-pci,id=forkserial
+  -device
+  virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork
+watcher tpl 0
+exit 0
+> freeze the template
+ssh root@127.0.0.1 umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
+qmp tpl stop
+qmp tpl migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
+qmp tpl migrate-set-parameters {"max-bandwidth": 10737418240}
+qmp tpl query-migrate-capabilities
+qmp tpl migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
+qmp tpl migrate {"uri": "file:@ROOT@/forks/.new/tpl/devices.state"}
+qmp tpl query-migrate
+qmp tpl query-migrate
+$ cp -c @ROOT@/vms/overlays/tpl.qcow2 @ROOT@/forks/.new/tpl/root.qcow2
+$ @ROOT@/qemu/bin/qemu-img rebase -u -f qcow2 -F raw -b @ROOT@/forks/template/base1.ext4 @ROOT@/forks/.new/tpl/root.qcow2
+$ cp -c @ROOT@/vms/overlays/tpl-disk1.img @ROOT@/forks/.new/tpl/disk1.raw
+$ cp -c @ROOT@/vms/overlays/tpl-disk2.img @ROOT@/forks/.new/tpl/disk2.raw
+$ cp -c @ROOT@/vms/overlays/tpl-disk3.img @ROOT@/forks/.new/tpl/disk3.raw
+$ cp -c @ROOT@/vms/overlays/tpl-disk4.img @ROOT@/forks/.new/tpl/disk4.raw
+$ cp -c @ROOT@/vms/overlays/tpl-disk5.img @ROOT@/forks/.new/tpl/disk5.raw
+$ cp -c @ROOT@/vms/overlays/tpl-disk6.img @ROOT@/forks/.new/tpl/disk6.raw
+signal SIGTERM tpl
+> launch a worker
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl/root.qcow2 @ROOT@/vms/overlays/wrk.qcow2
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk1.raw @ROOT@/vms/overlays/wrk-disk1.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk2.raw @ROOT@/vms/overlays/wrk-disk2.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk3.raw @ROOT@/vms/overlays/wrk-disk3.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk4.raw @ROOT@/vms/overlays/wrk-disk4.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk5.raw @ROOT@/vms/overlays/wrk-disk5.img
+$ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk6.raw @ROOT@/vms/overlays/wrk-disk6.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+env QEMU_TEMPLATE_ANON_RECLAIM=1
+QEMU
+  @ROOT@/qemu/bin/qemu-system-aarch64
+  -name
+  wrk
+  -machine
+  virt-11.2,accel=hvf,gic-version=max,memory-backend=pc.ram
+  -cpu
+  host
+  -smp
+  4
+  -m
+  1792
+  -kernel
+  @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
+  -append
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=wrk quiet page_reporting.page_reporting_order=3
+  -nodefaults
+  -no-user-config
+  -nographic
+  -object
+  rng-random,id=rng0,filename=/dev/urandom
+  -device
+  virtio-rng-pci,rng=rng0
+  -device
+  vmcoreinfo
+  -serial
+  chardev:serial0
+  -chardev
+  file,id=serial0,path=@ROOT@/vms/sockets/wrk.log
+  -device
+  virtio-blk-pci,drive=rootfs
+  -drive
+  id=rootfs,file=@ROOT@/vms/overlays/wrk.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  -netdev
+  user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,ipv6=off,dhcpstart=10.77.0.15,hostfwd=tcp:127.0.0.1:40002-10.77.0.15:22
+  -device
+  virtio-net-pci,netdev=net0,mac=02:02:02:02:02:02,romfile=,speed=100000,duplex=full
+  -daemonize
+  -pidfile
+  @ROOT@/vms/sockets/wrk.pid
+  -qmp
+  unix:@ROOT@/vms/sockets/wrk.qmp,server,nowait
+  -qmp
+  unix:@ROOT@/vms/sockets/wrk.watch.qmp,server=on,wait=off
+  -action
+  panic=none
+  -device
+  virtio-blk-pci,drive=disk1
+  -drive
+  id=disk1,file=@ROOT@/vms/overlays/wrk-disk1.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk2
+  -drive
+  id=disk2,file=@ROOT@/vms/overlays/wrk-disk2.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk3
+  -drive
+  id=disk3,file=@ROOT@/vms/overlays/wrk-disk3.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk4
+  -drive
+  id=disk4,file=@ROOT@/vms/overlays/wrk-disk4.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk5
+  -drive
+  id=disk5,file=@ROOT@/vms/overlays/wrk-disk5.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-blk-pci,drive=disk6
+  -drive
+  id=disk6,file=@ROOT@/vms/overlays/wrk-disk6.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
+  -object
+  memory-backend-file,id=pc.ram,size=1792M,mem-path=@ROOT@/forks/template/tpl/guest.ram,merge=off,share=off,readonly=on,rom=off
+  -uuid
+  00000000-0000-0000-0000-000000000003
+  -chardev
+  socket,id=identity,path=@ROOT@/vms/sockets/wrk.identity,server=on,wait=off
+  -device
+  virtio-serial-pci,id=forkserial
+  -device
+  virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork
+  -S
+  -incoming
+  defer
+watcher wrk 0
+qmp wrk migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
+qmp wrk query-migrate-capabilities
+qmp wrk migrate-set-capabilities {"capabilities": [{"capability": "multifd", "state": false}, {"capability": "mapped-ram", "state": false}]}
+qmp wrk migrate-incoming {"uri": "file:@ROOT@/forks/template/tpl/devices.state"}
+qmp wrk query-status
+qmp wrk query-status
+qmp wrk cont
+identity wrk wrk 10.77.0.15 02:02:02:02:02:02 BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA== 1700000000000000000

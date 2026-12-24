@@ -20,13 +20,18 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg import build_budget
+from ltvm_pkg.artifact_lock import uses_artifacts, using
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
+    IMAGE_UNKNOWN,
+    KERNEL_UNKNOWN,
     StepTimer,
     _artifact_label,
     _container_status,
@@ -35,6 +40,7 @@ from ltvm_pkg.cli.util import (
     _load_target_args,
     _output,
     _print_target_header,
+    _stdout_to_stderr,
     has_recorded_components,
     resolve_arch,
     staleness_reasons,
@@ -55,6 +61,7 @@ from ltvm_pkg.image_build import image_status
 from ltvm_pkg.image_store import current_image
 from ltvm_pkg.kernel_build import kernel_status
 from ltvm_pkg.lustre_build import staging_path
+from ltvm_pkg.release_package import load_saved_container
 from ltvm_pkg.target_config import LustreMode, TargetConfig
 
 # A kernel build writes its debug-info objects into podman's storage,
@@ -105,31 +112,12 @@ def _preflight_podman(use_json: bool, check_store: bool = True) -> int | None:
     podman's store, so those pass *check_store* False.
     """
     try:
-        check_podman_machine_macos()
+        with _stdout_to_stderr(use_json):
+            check_podman_machine_macos()
     except PodmanMachineError as e:
         return _error(str(e), use_json)
     _warn_low_disk(check_store)
     return None
-
-
-def _load_saved_container(tc: TargetConfig) -> bool:
-    """Load the build container a fetch or publish saved in artifacts.
-
-    podman storage is per user, so on a shared host a container someone
-    else fetched is on disk but not in this user's store.
-    """
-    image_tar = tc.container_output_dir() / "image.tar"
-    if not image_tar.is_file():
-        return False
-    from ltvm_pkg.release_package import load_container_archive
-
-    print(f"Loading build container from {image_tar}", file=sys.stderr)
-    try:
-        load_container_archive(image_tar, tc.container_tag)
-    except RuntimeError as e:
-        print(str(e), file=sys.stderr)
-        return False
-    return True
 
 
 def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
@@ -142,8 +130,13 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
     present but still be impossible to run locally.
     """
     from ltvm_pkg.cross_compile import normalize_arch
+    from ltvm_pkg.target_config import DEFAULT_VARIANT
 
     tag = tc.container_tag
+    command = f"ltvm build container {tc.name} --arch {tc.arch}"
+    variant = tc.container_variant()
+    if variant != DEFAULT_VARIANT:
+        command += f" --variant {variant}"
 
     def inspect() -> subprocess.CompletedProcess[str]:
         # Fails for a missing image, so it doubles as `image exists`.
@@ -162,7 +155,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
 
     try:
         inspected = inspect()
-        if inspected.returncode != 0 and _load_saved_container(tc):
+        if inspected.returncode != 0 and load_saved_container(tc):
             inspected = inspect()
     except FileNotFoundError:
         return _error(
@@ -174,7 +167,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
         return _error(
             f"build container {tag} not found",
             use_json,
-            hint=f"Run: ltvm build container {tc.name}",
+            hint=f"Run: {command}",
         )
 
     actual_arch = inspected.stdout.strip()
@@ -182,7 +175,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
         return _error(
             f"could not determine architecture for build container {tag}",
             use_json,
-            hint=f"Rebuild it: ltvm build container {tc.name} --arch {tc.arch}",
+            hint=f"Rebuild it: {command}",
         )
 
     host_arch = normalize_arch(platform.machine())
@@ -194,7 +187,7 @@ def _preflight_container(tc: TargetConfig, use_json: bool) -> int | None:
             use_json,
             hint=(
                 "Build containers must run natively even for cross builds. "
-                f"Rebuild it: ltvm build container {tc.name} --arch {tc.arch}"
+                f"Rebuild it: {command}"
             ),
         )
     return None
@@ -296,6 +289,7 @@ def _resolve_lustre_tree(
 # ------------------------------------------------------------------
 
 
+@uses_artifacts("target_config")
 def _do_build_container(target_config: TargetConfig) -> str:
     """Run podman build for the build container and write meta.
 
@@ -393,15 +387,18 @@ def cmd_build_all(args: argparse.Namespace) -> int:
     if err is not None:
         return err
 
-    with _podman_machine_autostop() as autostop:
-        rc = _cmd_build_all_body(args, tc, use_json)
+    with _podman_machine_autostop() as autostop, ExitStack() as held:
+        rc = _cmd_build_all_body(args, tc, use_json, held)
         if rc == EXIT_OK:
             autostop.success = True
         return rc
 
 
 def _cmd_build_all_body(
-    args: argparse.Namespace, tc: TargetConfig, use_json: bool
+    args: argparse.Namespace,
+    tc: TargetConfig,
+    use_json: bool,
+    held: ExitStack,
 ) -> int:
     lustre_tree, err_msg = _cli_attr("_resolve_lustre_tree")(args.lustre_tree)
     if err_msg:
@@ -428,6 +425,7 @@ def _cmd_build_all_body(
         tc,
         lustre_tree,
         force=args.force_compat,
+        use_json=use_json,
         kernel_build_tree=tc.kernel_output_dir(kernel=resolved_kernel)
         / "build-tree",
         kernel=resolved_kernel,
@@ -458,6 +456,17 @@ def _cmd_build_all_body(
                 print("aborted")
                 return EXIT_ERROR
 
+    # The kernel step checks too, but the container build comes first.
+    if args.force or not tc.outputs_complete("kernel", kernel=resolved_kernel):
+        try:
+            build_budget.check_kernel_machine()
+        except build_budget.MachineTooSmall as e:
+            return _error(str(e), use_json)
+
+    # Across the steps, not in each: a fetch between two of them would
+    # pair one kernel's Lustre with another's image.
+    held.enter_context(using(tc.output_dir))
+
     results: dict[str, Any] = {}
 
     # Times each step and, at the end, prints where the time went and
@@ -469,7 +478,7 @@ def _cmd_build_all_body(
     if not use_json:
         print(f"==> Building container for {args.target}...")
     try:
-        with timer.step("container"):
+        with timer.step("container"), _stdout_to_stderr(use_json):
             _cli_attr("_do_build_container")(tc)
         results["container"] = "ok"
     except Exception as e:
@@ -479,7 +488,7 @@ def _cmd_build_all_body(
     if not use_json:
         print(f"==> Building kernel {resolved_kernel} for {args.target}...")
     try:
-        with timer.step("kernel"):
+        with timer.step("kernel"), _stdout_to_stderr(use_json):
             kmeta = _cli_attr("build_kernel")(
                 tc,
                 lustre_tree,
@@ -518,15 +527,16 @@ def _cmd_build_all_body(
         print(f"==> Building Lustre against {full_kernel} kernel tree...")
     build_tree = tc.kernel_output_dir(kernel=full_kernel) / "build-tree"
     if not skip_lustre:
-        zfs_src, zfs_version, zfs_err = _resolve_zfs(
-            tc, args, full_kernel, use_json
-        )
+        with _stdout_to_stderr(use_json):
+            zfs_src, zfs_version, zfs_err = _resolve_zfs(
+                tc, args, full_kernel, use_json
+            )
         if zfs_err is not None:
             return _error(zfs_err, use_json)
         results["zfs"] = zfs_version or "skipped"
         try:
             container_tag = tc.container_tag
-            with timer.step("lustre"):
+            with timer.step("lustre"), _stdout_to_stderr(use_json):
                 lmeta = _cli_attr("build_lustre")(
                     lustre_tree,
                     build_tree,
@@ -553,7 +563,7 @@ def _cmd_build_all_body(
         if not use_json:
             print("==> Snapshotting Lustre staging into artifacts...")
         try:
-            with timer.step("snapshot"):
+            with timer.step("snapshot"), _stdout_to_stderr(use_json):
                 _cli_attr("snapshot_lustre")(
                     lustre_tree,
                     tc.output_dir,
@@ -571,7 +581,7 @@ def _cmd_build_all_body(
     if not use_json:
         print(f"==> Building image for {args.target} (kernel={full_kernel})...")
     try:
-        with timer.step("image"):
+        with timer.step("image"), _stdout_to_stderr(use_json):
             _cli_attr("build_image")(
                 tc,
                 force=args.force,
@@ -616,7 +626,8 @@ def cmd_build_container(args: argparse.Namespace) -> int:
     timer = StepTimer(f"build container {args.target}", quiet=use_json)
     with _podman_machine_autostop() as autostop:
         try:
-            tag = _cli_attr("_do_build_container")(tc)
+            with _stdout_to_stderr(use_json):
+                tag = _cli_attr("_do_build_container")(tc)
         except Exception as e:
             return _error(f"Container build failed: {e}", use_json)
 
@@ -671,6 +682,7 @@ def cmd_build_kernel(args: argparse.Namespace) -> int:
                 tc,
                 lustre_tree,
                 force=args.force_compat,
+                use_json=use_json,
                 kernel=tc.resolve_kernel(kernel),
             )
 
@@ -683,12 +695,13 @@ def cmd_build_kernel(args: argparse.Namespace) -> int:
             )
 
         try:
-            meta = _cli_attr("build_kernel")(
-                tc,
-                lustre_tree,
-                force=args.force,
-                kernel=kernel,
-            )
+            with _stdout_to_stderr(use_json):
+                meta = _cli_attr("build_kernel")(
+                    tc,
+                    lustre_tree,
+                    force=args.force,
+                    kernel=kernel,
+                )
         except _cli_attr("SrpmNotFoundError") as e:
             return _error(str(e), use_json)
         except Exception as e:
@@ -723,6 +736,11 @@ def _resolve_zfs(
         bool(getattr(args, "zfs", False))
         or bool(getattr(args, "zfs_version", None))
         or bool(source)
+        or (
+            bool(getattr(args, "dkms", False))
+            and tc.lustre_mode != LustreMode.CLIENT
+            and not getattr(args, "disable_server", False)
+        )
     )
     if not want:
         return None, None, None
@@ -830,14 +848,15 @@ def cmd_build_zfs(args: argparse.Namespace) -> int:
         )
 
     try:
-        out_dir = build_zfs(
-            tc,
-            kernel=kernel,
-            version=version,
-            force=getattr(args, "force", False),
-            jobs=getattr(args, "jobs", None),
-            source=Path(source) if source else None,
-        )
+        with _stdout_to_stderr(use_json):
+            out_dir = build_zfs(
+                tc,
+                kernel=kernel,
+                version=version,
+                force=getattr(args, "force", False),
+                jobs=getattr(args, "jobs", None),
+                source=Path(source) if source else None,
+            )
     except (ZfsBuildError, FileNotFoundError, ValueError) as e:
         return _error(f"ZFS build failed: {e}", use_json)
 
@@ -895,11 +914,12 @@ def cmd_build_mofed_kmods(args: argparse.Namespace) -> int:
         )
 
     try:
-        out_dir = build_mofed_kmods(
-            tc,
-            kernel=getattr(args, "kernel", None),
-            force=getattr(args, "force", False),
-        )
+        with _stdout_to_stderr(use_json):
+            out_dir = build_mofed_kmods(
+                tc,
+                kernel=getattr(args, "kernel", None),
+                force=getattr(args, "force", False),
+            )
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         return _error(f"MOFED kmod build failed: {e}", use_json)
 
@@ -940,7 +960,8 @@ def cmd_build_image(args: argparse.Namespace) -> int:
     if getattr(args, "base_only", False):
         with _podman_machine_autostop() as autostop:
             try:
-                tag = _cli_attr("build_image_base")(tc)
+                with _stdout_to_stderr(use_json):
+                    tag = _cli_attr("build_image_base")(tc)
             except Exception as e:
                 return _error(f"Image build failed: {e}", use_json)
             _output({"target": args.target, "base_tag": tag}, use_json)
@@ -1007,6 +1028,7 @@ def cmd_build_image(args: argparse.Namespace) -> int:
                 tc,
                 lustre_tree,
                 force=args.force_compat,
+                use_json=use_json,
                 kernel_build_tree=build_tree,
                 kernel=resolved_kernel,
             )
@@ -1023,12 +1045,13 @@ def cmd_build_image(args: argparse.Namespace) -> int:
                 print(f"  with_lustre: {with_lustre}")
 
         try:
-            path = _cli_attr("build_image")(
-                tc,
-                force=args.force,
-                kernel=kernel,
-                with_lustre=with_lustre,
-            )
+            with _stdout_to_stderr(use_json):
+                path = _cli_attr("build_image")(
+                    tc,
+                    force=args.force,
+                    kernel=kernel,
+                    with_lustre=with_lustre,
+                )
         except Exception as e:
             return _error(f"Image build failed: {e}", use_json)
 
@@ -1209,7 +1232,8 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
         return err
 
     timer = StepTimer(f"build lustre {args.target}", quiet=use_json)
-    with _podman_machine_autostop() as autostop:
+    # ZFS, the LND dependencies and Lustre against one kernel build.
+    with _podman_machine_autostop() as autostop, using(tc.output_dir):
         lustre_tree_arg = getattr(args, "lustre_tree_pos", None) or getattr(
             args, "lustre_tree", None
         )
@@ -1228,12 +1252,23 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
         resolved_kernel = tc.resolve_kernel(kernel)
         build_tree = tc.kernel_output_dir(kernel=resolved_kernel) / "build-tree"
 
+        # The gate checks what --enable/--disable-server builds.
+        gate_mode = None
+        if getattr(args, "disable_server", False):
+            gate_mode = LustreMode.CLIENT
+        elif (
+            getattr(args, "enable_server", False)
+            and tc.lustre_mode == LustreMode.CLIENT
+        ):
+            gate_mode = LustreMode.SERVER_LDISKFS
         _cli_attr("_gate_lustre_validation")(
             tc,
             lustre_tree,
             force=args.force_compat,
+            use_json=use_json,
             kernel_build_tree=build_tree,
             kernel=resolved_kernel,
+            **({"mode": gate_mode} if gate_mode else {}),
         )
 
         if not build_tree.is_dir():
@@ -1257,6 +1292,19 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
 
         jobs = getattr(args, "jobs", None)
 
+        dkms = bool(getattr(args, "dkms", False))
+        if dkms:
+            from ltvm_pkg import dkms_build
+
+            if getattr(args, "compile_only", False):
+                return _error(
+                    "--dkms replaces the installed modules, and "
+                    "--compile-only installs none",
+                    use_json,
+                )
+            if why := dkms_build.problem(tc.os_family, str(tc.arch)):
+                return _error(why, use_json)
+
         if not use_json:
             _print_target_header(
                 tc,
@@ -1267,9 +1315,10 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
             srv = "server+client" if enable_server else "client-only"
             print(f"  scope: {srv}")
 
-        zfs_src, zfs_version, zfs_err = _resolve_zfs(
-            tc, args, resolved_kernel, use_json
-        )
+        with _stdout_to_stderr(use_json):
+            zfs_src, zfs_version, zfs_err = _resolve_zfs(
+                tc, args, resolved_kernel, use_json
+            )
         if zfs_err is not None:
             return _error(zfs_err, use_json)
         if zfs_src is not None and not enable_server:
@@ -1279,29 +1328,35 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
                 hint="Drop --disable-server, or drop --zfs",
             )
 
-        lnd_dirs, lnd_err = _resolve_lnds(tc, args, resolved_kernel, use_json)
+        with _stdout_to_stderr(use_json):
+            lnd_dirs, lnd_err = _resolve_lnds(
+                tc, args, resolved_kernel, use_json
+            )
         if lnd_err is not None:
             return _error(lnd_err, use_json)
 
         container_tag = tc.container_tag
 
         try:
-            meta = _cli_attr("build_lustre")(
-                lustre_tree,
-                build_tree,
-                container_tag=container_tag,
-                target=args.target,
-                enable_server=enable_server,
-                extra_configure=extra,
-                jobs=jobs,
-                force=getattr(args, "force", False),
-                arch=tc.arch,
-                kernel=resolved_kernel,
-                variant=tc.variant_name,
-                zfs_src=zfs_src,
-                zfs_version=zfs_version,
-                lnd_dirs=lnd_dirs,
-            )
+            with _stdout_to_stderr(use_json):
+                meta = _cli_attr("build_lustre")(
+                    lustre_tree,
+                    build_tree,
+                    container_tag=container_tag,
+                    target=args.target,
+                    enable_server=enable_server,
+                    extra_configure=extra,
+                    jobs=jobs,
+                    force=getattr(args, "force", False),
+                    arch=tc.arch,
+                    kernel=resolved_kernel,
+                    variant=tc.variant_name,
+                    zfs_src=zfs_src,
+                    zfs_version=zfs_version,
+                    lnd_dirs=lnd_dirs,
+                    compile_only=getattr(args, "compile_only", False),
+                    dkms=dkms,
+                )
         except Exception as e:
             return _error(f"Lustre build failed: {e}", use_json)
 
@@ -1485,7 +1540,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         # Table output: one row per (target, kernel, variant) image.
         hdr = (
-            f"{'Target':<12} {'Container':<14} {'Kernel':<26} "
+            f"{'Target':<12} {'Container':<14} {'Kernel':<32} "
             f"{'Image-Kernel':<44} {'Variant':<10} {'Image':<14}"
         )
         print(hdr)
@@ -1495,13 +1550,18 @@ def cmd_status(args: argparse.Namespace) -> int:
                 print(f"{name:<12} CONFIG ERROR: {st['error']}")
                 continue
             c = _artifact_label(st["container"])
-            k = _artifact_label(st["kernel"])
+            k = _artifact_label(st["kernel"], KERNEL_UNKNOWN)
             for ims in st["images"]:
-                i = _artifact_label(ims)
+                i = _artifact_label(
+                    ims,
+                    IMAGE_UNKNOWN
+                    if has_recorded_components(ims)
+                    else "inputs not recorded",
+                )
                 image_kernel = ims.get("kernel", "")
                 variant = ims.get("variant", "base")
                 print(
-                    f"{name:<12} {c:<14} {k:<26} "
+                    f"{name:<12} {c:<14} {k:<32} "
                     f"{image_kernel:<44} {variant:<10} {i:<14}"
                 )
                 if explain:
@@ -1582,6 +1642,8 @@ def _gate_lustre_validation(
     force: bool,
     kernel_build_tree: Path | None = None,
     kernel: str | None = None,
+    mode: LustreMode | None = None,
+    use_json: bool = False,
 ) -> None:
     """Run validate_target as a gate before producing Lustre artifacts.
 
@@ -1598,7 +1660,11 @@ def _gate_lustre_validation(
     kernel lists).
     """
     result = _cli_attr("validate_target")(
-        tc, lustre_tree, kernel_build_tree=kernel_build_tree, kernel=kernel
+        tc,
+        lustre_tree,
+        kernel_build_tree=kernel_build_tree,
+        kernel=kernel,
+        **({"mode": mode} if mode else {}),
     )
     if result.status == "ok":
         return
@@ -1612,13 +1678,17 @@ def _gate_lustre_validation(
                 file=sys.stderr,
             )
             return
-        print(f"[refuse] {result.message}", file=sys.stderr)
-        print(
-            "  Rerun with --force-compat to build anyway, or use a "
-            "Lustre tree that supports this kernel.",
-            file=sys.stderr,
+        hint = (
+            "Rerun with --force-compat to build anyway, or use a "
+            "Lustre tree that supports this kernel."
         )
+        if use_json:
+            raise SystemExit(_error(result.message, use_json, hint=hint))
+        print(f"[refuse] {result.message}", file=sys.stderr)
+        print(f"  {hint}", file=sys.stderr)
         raise SystemExit(EXIT_ERROR)
     # "error": parse / IO problems.  Not force-able.
+    if use_json:
+        raise SystemExit(_error(result.message, use_json))
     print(f"[error] {result.message}", file=sys.stderr)
     raise SystemExit(EXIT_ERROR)

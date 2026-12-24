@@ -13,7 +13,6 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <inttypes.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -22,14 +21,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include "../include/win32-shm-protocol.h"
+#else
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <arpa/inet.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 
 #include "../include/shmrdma_abi.h"
@@ -77,7 +85,8 @@ enum {
 	VU_SET_VRING_CALL = 13, VU_SET_VRING_ERR = 14,
 	VU_GET_PROTOCOL_FEATURES = 15, VU_SET_PROTOCOL_FEATURES = 16,
 	VU_GET_QUEUE_NUM = 17, VU_SET_VRING_ENABLE = 18,
-	VU_RESET_DEVICE = 34,
+	VU_RESET_DEVICE = 34, VU_SET_DEVICE_STATE_FD = 42,
+	VU_CHECK_DEVICE_STATE = 43,
 };
 
 #define VU_VERSION	0x1
@@ -87,6 +96,8 @@ enum {
 #define VU_MAX_REGIONS	8
 
 #define F_VERSION_1		(1ull << 32)
+/* offered because QEMU saves no VM without it; see VU_SET_FEATURES */
+#define F_LOG_ALL		(1ull << 26)
 #define F_PROTOCOL_FEATURES	(1ull << 30)
 #define F_RING_INDIRECT_DESC	(1ull << 28)
 #define F_RING_EVENT_IDX	(1ull << 29)
@@ -94,8 +105,10 @@ enum {
 #define NET_MAX_QP		8	/* virtio-net queue pairs per port */
 #define MAX_VQS			(2 * NET_MAX_QP)
 #define PF_MQ			(1ull << 0)
+#define PF_LOG_SHMFD		(1ull << 1)
 #define PF_REPLY_ACK		(1ull << 3)
 #define PF_RESET_DEVICE		(1ull << 13)
+#define PF_DEVICE_STATE		(1ull << 19)
 
 struct vu_hdr {
 	uint32_t request;
@@ -121,6 +134,11 @@ struct vu_state {
 	uint32_t num;
 };
 
+struct vu_transfer {
+	uint32_t direction;	/* 0 save, 1 load */
+	uint32_t phase;		/* 0 stopped, the only one */
+};
+
 struct vu_addr {
 	uint32_t index;
 	uint32_t flags;
@@ -135,6 +153,7 @@ union vu_payload {
 	struct vu_state state;
 	struct vu_addr addr;
 	struct vu_memtab mem;
+	struct vu_transfer transfer;
 	uint8_t raw[4096];
 };
 
@@ -214,7 +233,7 @@ struct vq {
 	uint16_t last_avail;
 	uint16_t used_idx;
 	int kickfd;
-	int callfd;
+	plat_notifier_t callfd;
 	bool enabled;
 	bool started;
 	bool event_idx;		/* VIRTIO_RING_F_EVENT_IDX negotiated */
@@ -334,10 +353,19 @@ struct vdev {
 	/* QEMU stopped it (GET_VRING_BASE): nothing touches its memory
 	 * until its rings come back as they were */
 	bool stopped;
+	/* state.c: a transfer under way, and a loaded state whose guest's
+	 * memory QEMU has not sent yet */
+	struct state_xfer *xfer;
+	uint8_t *loaded;
+	size_t loaded_len;
 	uint64_t features;
 	uint64_t pfeatures;
 	int nmap;
+#ifdef _WIN32
+	struct mapping map[WIN_SHM_REGIONS];
+#else
 	struct mapping map[VU_MAX_REGIONS];
+#endif
 	/* old mappings kept until teardown: cached pointers may use them */
 	int nold;
 	struct mapping old[64];
@@ -376,9 +404,11 @@ struct worker {
 	int idx;
 	pthread_t thr;
 	pthread_mutex_t mtx;
-	int evfd;		/* wake notifier, read end */
-	int evfd_w;		/* and its write end (the same fd on Linux) */
-	int epfd;		/* poller: evfd and the doorbells of its devices */
+	plat_notifier_t evfd;
+	plat_notifier_t evfd_w;
+#ifndef _WIN32
+	int epfd;		/* poller: wake fd and the doorbells of its devices */
+#endif
 	int sleeping;
 	struct qp **qps;
 	int nqps, cap;
@@ -394,19 +424,23 @@ static int g_next_dev_id;
 static uint64_t g_gen = 1;		/* bumped when any QP/dev goes away */
 static int g_nworkers = 2;
 static struct worker *g_workers;
+#ifndef _WIN32
 static int g_epfd;
+#endif
 static uint64_t g_spin_ns = 200000;	/* spin before sleeping */
 static uint64_t g_rnr_timeout_ns = 2000000000ull;
+#ifndef _WIN32
 static const char *g_sock_path = "/tmp/shmrdma.sock";
 static const char *g_net_sock_path = "/tmp/shmnet.sock";
 static int g_lsock_net = -1;
+static int g_lsock;
+#endif
 static int g_ncopiers = 0;		/* helper threads for large copies */
 static uint64_t g_split_min = 256 << 10;	/* split copies at least this big */
 static uint64_t g_part_min = 128 << 10;	/* into parts at least this big */
 static uint64_t g_nt_min = 64 << 10;	/* non-temporal stores from here */
 static uint64_t g_net_nt_min = 16 << 10;	/* the same for shmnet frames */
 static uint64_t g_net_part_min = 30 << 10;	/* split frames into these */
-static int g_lsock;
 /* bumped when a fault rule, a GID or a port's MAC changes (fault.c) */
 static uint64_t g_fault_gen = 1;
 #define FAULT_GEN_BUMP() __atomic_add_fetch(&g_fault_gen, 1, __ATOMIC_SEQ_CST)
@@ -485,28 +519,35 @@ static void wake_workers(void)
  */
 static void worker_watch(struct worker *w, int fd)
 {
+#ifndef _WIN32
 	if (fd < 0 || PLAT_NOTIFIER_DRAIN)
 		return;
 	if (plat_poller_add(w->epfd, fd, (void *)(intptr_t)fd, true))
 		LOG("worker%d: watch fd %d: %s", w->idx, fd, strerror(errno));
+#endif
 }
 
 static void worker_unwatch(struct worker *w, int fd)
 {
+#ifndef _WIN32
 	if (fd < 0 || PLAT_NOTIFIER_DRAIN)
 		return;
 	plat_poller_del(w->epfd, fd);
+#endif
 }
 
 /*
  * Before closing a kick fd: a watch lives as long as the file, which
  * QEMU still holds, not as long as our fd.
  */
+#ifndef _WIN32
 static void worker_unwatch_all(int fd)
 {
 	for (int i = 0; i < g_nworkers; i++)
 		worker_unwatch(&g_workers[i], fd);
 }
+
+#endif
 
 #define GLOG_BURST	20
 
@@ -549,7 +590,11 @@ static void unmap_all(struct mapping *m, int n)
 {
 	for (int i = 0; i < n; i++)
 		if (m[i].map_base)
+#ifdef _WIN32
+			UnmapViewOfFile(m[i].map_base);
+#else
 			munmap(m[i].map_base, m[i].map_len);
+#endif
 }
 
 /* hva of gpa, and how many bytes are contiguous from there */
@@ -599,9 +644,9 @@ static void *uaddr_hva(struct vdev *d, uint64_t ua, uint64_t len)
  * signalled_used must move with the used index, or two publishers can
  * each decide the other signals.  Signalling the fd may come after.
  */
-static int vq_need_signal(struct vq *q)
+static plat_notifier_t vq_need_signal(struct vq *q)
 {
-	int fd = RLX(&q->callfd);
+	plat_notifier_t fd = RLX(&q->callfd);
 
 	if (fd < 0)
 		return -1;
@@ -624,7 +669,7 @@ static int vq_need_signal(struct vq *q)
 
 static void vq_signal(struct vq *q)
 {
-	int fd = vq_need_signal(q);
+	plat_notifier_t fd = vq_need_signal(q);
 
 	if (fd >= 0)
 		plat_notifier_signal(fd);
@@ -2080,6 +2125,11 @@ static void *worker_main(void *arg)
 {
 	struct worker *w = arg;
 	uint64_t idle_since = now_ns();
+#ifdef _WIN32
+	HANDLE timer = CreateWaitableTimerExW(NULL, NULL,
+					     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+					     TIMER_MODIFY_STATE | SYNCHRONIZE);
+#endif
 
 	for (;;) {
 		bool stalled = false;
@@ -2130,6 +2180,16 @@ static void *worker_main(void *arg)
 		worker_yield();
 
 		if (!work) {
+#ifdef _WIN32
+			LARGE_INTEGER tick = { .QuadPart = -10000 };
+			HANDLE events[] = { (HANDLE)w->evfd, timer };
+
+			if (stalled && timer &&
+			    SetWaitableTimer(timer, &tick, 0, NULL, NULL, FALSE))
+				WaitForMultipleObjects(2, events, FALSE, INFINITE);
+			else
+				WaitForSingleObject(events[0], stalled ? 1 : 1000);
+#else
 			struct plat_event evs[16];
 			int ne = plat_poller_wait(w->epfd, evs, 16,
 						  stalled ? 1 : 1000);
@@ -2138,6 +2198,7 @@ static void *worker_main(void *arg)
 			for (int i = 0; i < ne; i++)
 				if ((int)(intptr_t)evs[i].tag == w->evfd)
 					plat_notifier_drain(w->evfd);
+#endif
 		}
 		__atomic_store_n(&w->sleeping, 0, __ATOMIC_SEQ_CST);
 		pthread_mutex_lock(&w->mtx);
@@ -2300,6 +2361,8 @@ static void dev_reset_state(struct vdev *d)
 	d->eq_prod = 0;
 	d->irq_pending = false;
 	d->stopped = false;
+	free(d->loaded);
+	d->loaded = NULL;
 	for (int i = 0; i < MAX_VQS; i++)
 		d->vq[i].mark = false;
 	__atomic_add_fetch(&g_gen, 1, __ATOMIC_SEQ_CST);
@@ -2684,6 +2747,58 @@ static void ctrl_process(struct vdev *d)
 		vq_signal(q);
 }
 
+static int start_workers(void)
+{
+	g_workers = calloc(g_nworkers, sizeof(*g_workers));
+	if (!g_workers) {
+		LOG("out of memory");
+		return 1;
+	}
+	for (int i = 0; i < g_nworkers; i++) {
+		struct worker *w = &g_workers[i];
+
+		w->idx = i;
+		pthread_mutex_init(&w->mtx, NULL);
+		w->evfd = plat_notifier_new(&w->evfd_w);
+#ifdef _WIN32
+		if (w->evfd < 0) {
+#else
+		w->epfd = plat_poller_new();
+		if (w->evfd < 0 || w->epfd < 0 ||
+		    plat_poller_add(w->epfd, w->evfd,
+				    (void *)(intptr_t)w->evfd, false)) {
+#endif
+			LOG("worker %d: %s", i, strerror(errno));
+			return 1;
+		}
+	}
+	/* before the sockets exist: ltvm takes them as the daemon ready */
+	for (int i = 0; i < g_nworkers; i++) {
+		int rc = pthread_create(&g_workers[i].thr, NULL, worker_main,
+					&g_workers[i]);
+
+		if (rc) {
+			LOG("worker %d: %s", i, strerror(rc));
+			return 1;
+		}
+	}
+	for (int i = 0; i < g_ncopiers; i++) {
+		pthread_t t;
+		int rc = pthread_create(&t, NULL, copier_main, NULL);
+
+		if (rc) {
+			LOG("copier %d: %s", i, strerror(rc));
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+#ifndef _WIN32
+
+#include "state.c"
+
 /* ---------------------------------------------------------------- */
 /* vhost-user message handling                                      */
 
@@ -2738,6 +2853,7 @@ static void vq_reset(struct vdev *d, int idx)
 static void dev_destroy(struct vdev *d)
 {
 	LOG("dev%d: disconnected", d->id);
+	xfer_finish(d, false);
 	wlock();
 	d->dead = true;
 	dev_reset_state(d);
@@ -2817,7 +2933,7 @@ static void dev_resume(struct vdev *d)
 	bool resumed = false;
 
 	wlock();
-	if (d->stopped) {
+	if (d->stopped && !d->loaded) {
 		resumed = true;
 		for (int i = 0; i < MAX_VQS; i++)
 			if (d->vq[i].mark && !vq_ready(&d->vq[i]))
@@ -2847,6 +2963,7 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 {
 	struct mapping nm[VU_MAX_REGIONS];
 	bool same;
+	int rc = 0;
 
 	if (mt->nregions > VU_MAX_REGIONS || (int)mt->nregions != nfds) {
 		LOG("dev%d: bad mem table (%u regions, %d fds)", d->id,
@@ -2872,7 +2989,12 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 	if (same) {
 		for (int i = 0; i < nfds; i++)
 			close(fds[i]);
-		return 0;
+		if (d->loaded) {
+			wlock();
+			rc = state_map(d);
+			wunlock();
+		}
+		return rc;
 	}
 	memset(nm, 0, sizeof(nm));
 	for (uint32_t i = 0; i < mt->nregions; i++) {
@@ -2931,9 +3053,13 @@ static int set_mem_table(struct vdev *d, struct vu_memtab *mt, int *fds, int nfd
 	for (int i = 0; i < MAX_VQS; i++)
 		if (d->vq[i].desc_ua)
 			vq_map(d, &d->vq[i]);
+	if (d->loaded)
+		rc = state_map(d);
 	wunlock();
-	return 0;
+	return rc;
 }
+
+#endif /* !_WIN32 */
 
 /* a vring that cannot be mapped whole is left with no pointers at all */
 static int vq_map(struct vdev *d, struct vq *q)
@@ -2951,6 +3077,8 @@ static int vq_map(struct vdev *d, struct vq *q)
 	q->used = NULL;
 	return -1;
 }
+
+#ifndef _WIN32
 
 static int handle_msg(struct vdev *d)
 {
@@ -3025,21 +3153,29 @@ static int handle_msg(struct vdev *d)
 	switch (h.request) {
 	case VU_GET_FEATURES: {
 		uint64_t f = d->kind == KIND_NET ? NET_FEATURES :
-			     F_VERSION_1 | F_PROTOCOL_FEATURES;
+			     F_VERSION_1 | F_PROTOCOL_FEATURES | F_LOG_ALL;
 
 		rc = vu_reply(d, h.request, &f, 8);
 		need_ack = false;
 		break;
 	}
 	case VU_SET_FEATURES:
+		/* Nothing here logs the pages it writes, so a running VM
+		 * cannot be migrated; a stopped one has none to log. */
+		if (pl->u64 & F_LOG_ALL) {
+			LOG("dev%d: live migration refused", d->id);
+			ack = 1;
+			break;
+		}
 		d->features = pl->u64;
 		for (int i = 0; i < MAX_VQS; i++)
 			d->vq[i].event_idx = d->features & F_RING_EVENT_IDX;
 		break;
 	case VU_GET_PROTOCOL_FEATURES: {
 		/* RESET_DEVICE tells a guest's reset from a VM stop */
-		uint64_t f = PF_MQ | PF_REPLY_ACK |
-			     (d->kind == KIND_RDMA ? PF_RESET_DEVICE : 0);
+		uint64_t f = PF_MQ | PF_REPLY_ACK | PF_LOG_SHMFD |
+			     (d->kind == KIND_RDMA ?
+			      PF_RESET_DEVICE | PF_DEVICE_STATE : 0);
 
 		rc = vu_reply(d, h.request, &f, 8);
 		need_ack = false;
@@ -3259,8 +3395,34 @@ static int handle_msg(struct vdev *d)
 			wake_workers_for(d);
 		break;
 	case VU_SET_LOG_BASE:
+		if (d->pfeatures & PF_LOG_SHMFD) {
+			rc = vu_reply(d, h.request, &ack, 8);
+			need_ack = false;
+		}
+		break;
 	case VU_SET_LOG_FD:
 		break;
+	case VU_SET_DEVICE_STATE_FD: {
+		/* "no fd": the one QEMU sent is used; the low byte is an error */
+		uint64_t r = VU_VRING_NOFD | 1;
+
+		if (d->kind == KIND_RDMA && nfds == 1 && !pl->transfer.phase &&
+		    pl->transfer.direction <= 1) {
+			if (!xfer_start(d, pl->transfer.direction, fds[0]))
+				r = VU_VRING_NOFD;
+			fds[0] = -1;
+		}
+		rc = vu_reply(d, h.request, &r, 8);
+		need_ack = false;
+		break;
+	}
+	case VU_CHECK_DEVICE_STATE: {
+		uint64_t r = !!xfer_finish(d, true);
+
+		rc = vu_reply(d, h.request, &r, 8);
+		need_ack = false;
+		break;
+	}
 	default:
 		LOG("dev%d: unhandled vhost-user request %u", d->id, h.request);
 		if (h.flags & VU_FLAG_NEED_REPLY)
@@ -3408,7 +3570,7 @@ static void dump_stats(void)
 		for (int i = 0; i < SHMRDMA_MAX_QP; i++) {
 			struct qp *qp = d->qps[i];
 
-			if (!qp)
+			if (!qp || !qp->rec)
 				continue;
 			gid_str(qp->dgid, gs, sizeof(gs));
 			LOG("  qp%u type %u state %u -> %s/%u sq %u/%u rq %u/%u "
@@ -3492,44 +3654,8 @@ int main(int argc, char **argv)
 	signal(SIGUSR1, on_usr1);
 	setvbuf(stderr, NULL, _IOLBF, 0);
 
-	g_workers = calloc(g_nworkers, sizeof(*g_workers));
-	if (!g_workers) {
-		LOG("out of memory");
+	if (start_workers())
 		return 1;
-	}
-	for (int i = 0; i < g_nworkers; i++) {
-		struct worker *w = &g_workers[i];
-
-		w->idx = i;
-		pthread_mutex_init(&w->mtx, NULL);
-		w->evfd = plat_notifier_new(&w->evfd_w);
-		w->epfd = plat_poller_new();
-		if (w->evfd < 0 || w->epfd < 0 ||
-		    plat_poller_add(w->epfd, w->evfd,
-				    (void *)(intptr_t)w->evfd, false)) {
-			LOG("worker %d: %s", i, strerror(errno));
-			return 1;
-		}
-	}
-	/* before the sockets exist: ltvm takes them as the daemon ready */
-	for (int i = 0; i < g_nworkers; i++) {
-		int rc = pthread_create(&g_workers[i].thr, NULL, worker_main,
-					&g_workers[i]);
-
-		if (rc) {
-			LOG("worker %d: %s", i, strerror(rc));
-			return 1;
-		}
-	}
-	for (int i = 0; i < g_ncopiers; i++) {
-		pthread_t t;
-		int rc = pthread_create(&t, NULL, copier_main, NULL);
-
-		if (rc) {
-			LOG("copier %d: %s", i, strerror(rc));
-			return 1;
-		}
-	}
 
 	struct sockaddr_un sa = { .sun_family = AF_UNIX };
 	static struct ep_tag listen_tag, listen_net_tag, listen_ctl_tag;
@@ -3640,3 +3766,7 @@ int main(int argc, char **argv)
 		}
 	}
 }
+
+#else
+#include "win32-transport.c"
+#endif

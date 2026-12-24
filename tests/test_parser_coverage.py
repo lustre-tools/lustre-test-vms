@@ -20,6 +20,7 @@ import importlib.machinery
 import importlib.util
 import inspect
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -84,9 +85,180 @@ def test_common_flags_survive_on_either_side_of_the_action(
     assert (args.arch, args.json, args.verbose) == ("aarch64", True, True)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        "suite queue --lustre-tree . sanity",
+        "suite flake --lustre-tree . sanity 1",
+        "suite run co1 sanity",
+        "suite status co1",
+        "suite timings",
+        "cluster deploy co1",
+        "cluster start co1",
+        "cluster llmount co1",
+        "cluster list",
+        "bisect status dir",
+        "deploy-lustre co1",
+        "start co1",
+        "vm start co1",
+        "vm nmi co1",
+        "list",
+        "doctor",
+        "host capacity",
+    ],
+)
+def test_arch_is_refused_where_nothing_reads_it(
+    argv: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`suite queue --arch aarch64` once planned the host's arch without
+    a word."""
+    parser = ltvm.build_parser()
+    ltvm.parse_cli(parser, argv.split())
+    with pytest.raises(SystemExit) as e:
+        ltvm.parse_cli(parser, [*argv.split(), "--arch", "aarch64"])
+    assert e.value.code == 2
+    assert "--arch" in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    "argv,about_vms",
+    [
+        ("suite queue --lustre-tree . sanity", False),
+        ("update", False),
+        ("install", False),
+        ("host capacity", False),
+        ("completion", False),
+        ("cluster stop co1", True),
+        ("vm start co1", True),
+        ("start co1", True),
+    ],
+)
+def test_arch_refusal_speaks_of_vms_only_for_them(
+    argv: str, about_vms: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        ltvm.parse_cli(
+            ltvm.build_parser(), [*argv.split(), "--arch", "aarch64"]
+        )
+    err = capsys.readouterr().err.rstrip()
+    assert err.endswith("does not take --arch") is not about_vms
+    assert ("a VM keeps" in err) is about_vms
+
+
+def test_arch_help_is_only_where_it_is_taken() -> None:
+    shown = {
+        path.removeprefix("ltvm ")
+        for path, p in _leaf_and_group_parsers(ltvm.build_parser())
+        if "--arch " in p.format_help()
+    }
+    assert {"build", "build lustre", "target list", "clean"} <= shown
+    assert {p for p in shown if p.split()[0] not in ("build", "target")} == {
+        "clean",
+        "create",
+        "doctor",
+        "vm",
+        "vm create",
+        "vm doctor",
+        "cluster",
+        "cluster create",
+    }
+
+
+def test_arch_is_refused_when_given_to_the_group() -> None:
+    with pytest.raises(SystemExit):
+        ltvm.parse_cli(
+            ltvm.build_parser(),
+            ["cluster", "--arch", "aarch64", "stop", "co1"],
+        )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        "build lustre rocky9",
+        "build status",
+        "target list",
+        "target archive rocky9",
+        "clean",
+        "create co1 rocky9",
+        "vm create co1 rocky9",
+        "cluster create co1 mgs+mds:co1-mds:1",
+        "doctor --shmrdma rocky9",
+        "vm doctor --shmrdma rocky9",
+    ],
+)
+def test_arch_is_taken_where_it_is_read(argv: str) -> None:
+    args = ltvm.parse_cli(
+        ltvm.build_parser(), [*argv.split(), "--arch", "aarch64"]
+    )
+    assert args.arch == "aarch64"
+
+
 def test_common_flags_default_when_not_given() -> None:
     args = ltvm.build_parser().parse_args(["build", "lustre", "rocky9"])
     assert (args.arch, args.json, args.verbose) == (None, False, False)
+
+
+def _leaf_and_group_parsers(
+    parser: argparse.ArgumentParser, path: str = "ltvm"
+) -> Iterator[tuple[str, argparse.ArgumentParser]]:
+    yield path, parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sub in action.choices.items():
+                yield from _leaf_and_group_parsers(sub, f"{path} {name}")
+
+
+def test_every_argument_has_help() -> None:
+    bare = [
+        f"{path} {'/'.join(a.option_strings) or a.dest}"
+        for path, parser in _leaf_and_group_parsers(ltvm.build_parser())
+        for a in parser._actions
+        if not isinstance(a, argparse._SubParsersAction)
+        and not (a.help or "").strip()
+    ]
+    assert bare == []
+
+
+@pytest.mark.parametrize(
+    "path,default",
+    [
+        ("clean", "default: every one on disk"),
+        ("target archive", "default: every one on disk"),
+        ("target restore", "default: every one on disk"),
+        ("target list", "with --json or --all-arches every one"),
+        ("target promote", "default: every one"),
+        ("build status", "default: this host's, whatever the target"),
+        ("build release", "default: this host's, whatever the target"),
+        ("build lustre", "Defaults to the arch the target declares"),
+        ("create", "Defaults to the arch the target declares"),
+    ],
+)
+def test_arch_help_gives_the_commands_own_default(
+    path: str, default: str
+) -> None:
+    """`clean` said one arch, and `clean --apply` prunes every one."""
+    parsers = dict(_leaf_and_group_parsers(ltvm.build_parser()))
+    text = " ".join(parsers[f"ltvm {path}"].format_help().split())
+    assert default in text
+
+
+@pytest.mark.parametrize("group", ["build", "target", "suite"])
+def test_group_help_names_every_action(group: str) -> None:
+    """`suite` left out flake, dial and waits, `target` delete, ..."""
+    top = next(
+        a
+        for a in ltvm.build_parser()._actions
+        if isinstance(a, argparse._SubParsersAction)
+    )
+    text = next(a.help for a in top._choices_actions if a.dest == group)
+    sub = next(
+        a
+        for a in top.choices[group]._actions
+        if isinstance(a, argparse._SubParsersAction)
+    )
+    named = text[text.index("(") + 1 : text.index(")")].split("/")
+    assert sorted(named) == sorted(sub.choices)
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +447,9 @@ _CLUSTER_ARGS: dict[str, list[str]] = {
     "llmount": ["co1"],
     "llumount": ["co1"],
     "status": ["co1"],
+    # The listing forms: they read the snapshot directory and nothing else.
+    "snapshot": ["co1", "--list"],
+    "restore": ["co1"],
     "exec": ["co1", "oss", "lctl dl"],
     "list": [],
     "ssh": ["co1", "oss"],
@@ -342,9 +517,13 @@ _SUITE_ARGS: dict[str, list[str]] = {
     "run": ["co1-single", "sanity", "--only", "42a 42b", "--env", "A=b"],
     "status": ["co1-single"],
     "collect": ["co1-single", "sanity-20261008-120000"],
+    "needs": ["sanity", "--lustre-tree", "/tree"],
     "queue": ["sanity", "sanity-pfl", "--lustre-tree", "/t", "--max-vms", "2"],
+    "flake": ["sanity", "56x", "--lustre-tree", "/t", "--workers", "2"],
     "timings": ["sanity"],
     "dial": ["--zfs"],
+    "waits": ["/runs"],
+    "upgrade": ["clean", "--old", "/old", "--new", "/new"],
 }
 
 
@@ -391,7 +570,12 @@ class TestSuiteActionsDispatch:
             ["suite", action, *_SUITE_ARGS[action]]
         )
         name = f"cmd_suite_{action}"
-        with patch(f"ltvm_pkg.suite_run.{name}", return_value=0) as fn:
+        target = (
+            "ltvm_pkg.suite_inspect.command"
+            if action == "needs"
+            else f"ltvm_pkg.suite_run.{name}"
+        )
+        with patch(target, return_value=0) as fn:
             assert args.func(args) == 0
         fn.assert_called_once_with(args)
 

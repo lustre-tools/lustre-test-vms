@@ -75,12 +75,12 @@ class TestDataDiskArgs:
             "virtio-blk-pci,drive=disk1",
             "-drive",
             f"id=disk1,file={vm.disk_path(1)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap",
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe",
             "-device",
             "virtio-blk-pci,drive=disk2",
             "-drive",
             f"id=disk2,file={vm.disk_path(2)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap",
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe",
         ]
 
     def test_shared_disks_allow_a_second_writer(self, vm_dirs: Any) -> None:
@@ -451,6 +451,7 @@ class TestGuestHelpers:
     def test_local_sh_names_the_power_helper(self) -> None:
         text = self._text()
         assert f'POWER_DOWN="{vm_cluster.POWER_HELPER} off"' in text
+        assert "CLIENT_LOADS=(${LOADS:-dd tar dbench iozone})" in text
         assert f'POWER_UP="{vm_cluster.POWER_HELPER} on"' in text
 
     def test_every_helper_has_a_source(self) -> None:

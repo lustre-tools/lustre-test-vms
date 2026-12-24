@@ -37,7 +37,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeVar, cast
+
+from . import artifact_lock, target_config
+from .build_budget import RUN_CPUS_ENV
 
 GIB = 1024**3
 # Measured on the #60 rebuild: about 5.4 GiB of artifacts per build,
@@ -169,7 +172,7 @@ def published_builds(
     groups: dict[tuple[str, str], list[tuple[dict[str, Any], str]]] = {}
     for rel in selectable(releases):
         # The notes, or else the manifest, name the target, arch and
-        # kernel; the tag is whatever publish was given (`--tag`).
+        # kernel; the tag may be any: older publishes took a `--tag`.
         tag = rel.get("tag_name", "")
         named = Publisher.of(rel).identity()
         # One manifest per release, as fetch requires: notes name one
@@ -413,11 +416,12 @@ def _platform() -> str:
 # ------------------------------------------------------------------
 
 
-def podman_store() -> Path | None:
+def ask_podman_store() -> Path | None:
     """Where podman keeps images and build layers for this user.
     CONTAINERS_STORAGE_CONF can move it off the home filesystem.  None
     when it is not on this host's filesystems: on macOS, inside the
-    podman machine, and with a remote podman service."""
+    podman machine, and with a remote podman service.  RuntimeError when
+    podman does not say."""
     if _platform() == "darwin":
         return None
     try:
@@ -432,14 +436,25 @@ def podman_store() -> Path | None:
             text=True,
             timeout=60,
         )
-        remote, _, root = r.stdout.strip().partition(" ")
-        if r.returncode == 0 and remote == "true":
-            return None
-        if r.returncode == 0 and root:
-            return Path(root)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return Path.home() / ".local/share/containers"
+    except OSError as e:
+        raise RuntimeError(f"cannot run podman info ({e.strerror})") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("podman info did not answer in 60 s") from e
+    remote, _, root = r.stdout.strip().partition(" ")
+    if r.returncode == 0 and remote == "true":
+        return None
+    if r.returncode == 0 and root:
+        return Path(root)
+    raise RuntimeError(f"podman info failed (exit status {r.returncode})")
+
+
+def podman_store() -> Path | None:
+    """:func:`ask_podman_store`, or the usual place when podman does not
+    say: good enough for a look at the free space."""
+    try:
+        return ask_podman_store()
+    except RuntimeError:
+        return Path.home() / ".local/share/containers"
 
 
 def _existing(p: Path) -> Path:
@@ -906,7 +921,8 @@ class Runner:
     """Runs ltvm commands in slots, each pinned to its CPU set."""
 
     ltvm: list[str]
-    arch: str
+    # Appended as --arch to every command; None leaves it to argv.
+    arch: str | None
     cpus: list[list[int] | None]
     say: Callable[[str], None]
     env: dict[str, str] = field(default_factory=dict)
@@ -918,13 +934,20 @@ class Runner:
     # holds the run forever).  None never stops one.
     stall_seconds: float | None = 3600
     poll_seconds: float = 30
+    # Who stopped a stalled command, for its log.
+    name: str = "ltvm build release"
 
     def run(self, slot: int, argv: list[str], log: Path) -> int:
-        cmd = list(self.ltvm) + argv + ["--arch", self.arch, "--no-update"]
+        arch = ["--arch", self.arch] if self.arch else []
+        cmd = list(self.ltvm) + argv + arch + ["--no-update"]
         cpus = self.cpus[slot]
         if cpus is not None:
             cmd = ["taskset", "-c", format_cpulist(cpus)] + cmd
-        env = {**os.environ, "LTVM_NO_UPDATE": "1", **self.env}
+        env = {**os.environ, "LTVM_NO_UPDATE": "1"}
+        if cpus is not None:
+            union = {c for s in self.cpus for c in s or ()}
+            env[RUN_CPUS_ENV] = str(len(union))
+        env.update(self.env)
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "ab") as f:
             f.write(f"$ {' '.join(cmd)}\n".encode())
@@ -981,7 +1004,7 @@ class Runner:
             )
             try:
                 f.write(
-                    f"\nltvm build release: no output for {mins} min; "
+                    f"\n{self.name}: no output for {mins} min; "
                     f"stopped\n".encode()
                 )
                 f.flush()
@@ -1036,21 +1059,32 @@ def _mins(s: float) -> str:
     return f"{s / 60:.0f}m"
 
 
+class _Item(Protocol):
+    @property
+    def target(self) -> str: ...
+
+
+_T = TypeVar("_T", bound=_Item)
+_R = TypeVar("_R")
+
+
 def run_parallel(
-    items: list[Build],
+    items: list[_T],
     jobs: int,
-    work: Callable[[int, Build], Result],
+    work: Callable[[int, _T], _R],
     runner: Runner,
     one_per_target: bool,
-) -> dict[Build, Result]:
+    failed: Callable[[_T, str], _R] | None = None,
+) -> dict[_T, _R]:
     """Run ``work(slot, item)`` over ``items`` in order with ``jobs``
     slots; with ``one_per_target``, never two items of one target at
     once.  Ctrl-C stops the running commands and returns what finished,
-    with ``runner.stopping`` set.
+    with ``runner.stopping`` set.  An item whose work raises gets
+    ``failed(item, why)``, by default a failed release :class:`Result`.
     """
     pending = list(items)
     busy: set[str] = set()
-    results: dict[Build, Result] = {}
+    results: dict[_T, _R] = {}
     cond = threading.Condition()
     # An interrupted join can leave a thread looking finished while its
     # worker still runs, so the workers say when they are done.
@@ -1084,9 +1118,13 @@ def run_parallel(
             try:
                 res = work(slot, item)
             except Exception as e:  # noqa: BLE001 -- one build, not the run
-                res = Result(
-                    item, "failed", problems=[f"{type(e).__name__}: {e}"]
-                )
+                why = f"{type(e).__name__}: {e}"
+                if failed is not None:
+                    res = failed(item, why)
+                else:
+                    res = cast(
+                        _R, Result(cast(Build, item), "failed", problems=[why])
+                    )
             with cond:
                 busy.discard(item.target)
                 results[item] = res
@@ -1125,6 +1163,23 @@ def run_parallel(
         return dict(results)
 
 
+def _holding(
+    work: Callable[[int, Build], Result], runner: Runner
+) -> Callable[[int, Build], Result]:
+    """*work* with the target's artifacts held (artifact_lock) from its
+    first command to its last."""
+
+    def held(slot: int, b: Build) -> Result:
+        # a release Runner always names its arch
+        assert runner.arch is not None
+        with artifact_lock.using(
+            target_config.ARTIFACTS_DIR / b.target / runner.arch
+        ):
+            return work(slot, b)
+
+    return held
+
+
 def preflight(
     builds: list[Build], jobs: int, runner: Runner, log_dir: Path
 ) -> dict[str, Result]:
@@ -1150,7 +1205,9 @@ def preflight(
         runner.say(f"{_clock()} preflight {b.target}: ok")
         return Result(b, "ok", None, time.monotonic() - t0, str(log))
 
-    res = run_parallel(firsts, jobs, work, runner, one_per_target=True)
+    res = run_parallel(
+        firsts, jobs, _holding(work, runner), runner, one_per_target=True
+    )
     return {b.target: r for b, r in res.items()}
 
 
@@ -1213,6 +1270,8 @@ def build_all(
             kdir = built_kernel_dir(log.read_text(errors="replace"))
         except OSError:
             kdir = None
+        # a release Runner always names its arch
+        assert runner.arch is not None
         if kdir is None:
             problems = ["the log does not say which kernel the image is on"]
         else:
@@ -1227,7 +1286,9 @@ def build_all(
         runner.say(f"{_clock()} ok {b.name} in {_mins(secs)}")
         return Result(b, "ok", None, secs, str(log), kernel_dir=kdir)
 
-    return run_parallel(builds, jobs, work, runner, one_per_target=True)
+    return run_parallel(
+        builds, jobs, _holding(work, runner), runner, one_per_target=True
+    )
 
 
 def summary_table(results: list[Result]) -> str:

@@ -13,6 +13,9 @@
 # fails).  qemu-ivshmem-non-linux.patch builds ivshmem-plain where there
 # is no eventfd: it maps a memory backend into a BAR and rings no
 # doorbells, so it needs none (ivshmem-doorbell refuses its peers' fds).
+# qemu-migration-zero-pages.patch keeps a guest restored from a file from
+# holding its empty flash (128 MB), and qemu-hvf-release-ram.patch makes
+# free page reporting give a guest's free memory back to macOS.
 #
 #   build-qemu.sh [OUTDIR]       default OUTDIR: .
 #
@@ -21,7 +24,7 @@
 # dylibs it loads (glib, pixman, libslirp, zstd and theirs), so it runs
 # without Homebrew.  share/doc/ltvm-qemu/ lists each component's
 # version, license and source, with the license files and the patches.
-# The release should also carry the QEMU source tarball, the patch, and
+# The release should also carry the QEMU source tarball, the patches, and
 # the source of each LGPL library (glib, gettext) with Homebrew's patch
 # and formula for it; see the release notes of qemu-macos-11.1.3-1.
 #
@@ -32,18 +35,20 @@
 #   gh release create qemu-macos-$VERSION-$REVISION \
 #       -R lustre-tools/lustre-test-vms <tarball> <tarball>.sha256
 #
-# then, in ltvm_pkg/host_setup.py, bump QEMU_MACOS_VERSION and set
-# _QEMU_MACOS_SHA256 to the digest in <tarball>.sha256: ltvm refuses a
-# download that does not match it.  Bump REVISION whenever the patch or
-# the configure flags change.
+# The version is QEMU_MACOS_VERSION in ltvm_pkg/qemu_config.py, the
+# same source version as Linux.  Bump its revision when the patches or
+# configure flags change.  Set _QEMU_MACOS_SHA256 in
+# ltvm_pkg/host_setup.py to the built digest.
 #
 # Needs: Xcode command line tools, and from Homebrew ninja, pkg-config,
 # glib, pixman, libslirp and zstd (at build time only).
 set -eu
 
-VERSION=v11.1.3
-REVISION=2
 here=$(cd "$(dirname "$0")" && pwd)
+release=$(PYTHONPATH="$here/../.." python3 -c \
+	'from ltvm_pkg.qemu_config import QEMU_MACOS_VERSION; print(QEMU_MACOS_VERSION)')
+VERSION=v${release%-*}
+REVISION=${release##*-}
 outdir=$(cd "${1:-.}" && pwd)
 src=${QEMU_SRC:-$PWD/qemu-$VERSION}
 name=qemu-${VERSION#v}-$REVISION-macos-arm64
@@ -53,7 +58,9 @@ if [ ! -d "$src" ]; then
 		https://gitlab.com/qemu-project/qemu.git "$src"
 fi
 cd "$src"
-set -- "$here/qemu-vhost-user-non-linux.patch" "$here/qemu-ivshmem-non-linux.patch"
+set -- "$here/qemu-vhost-user-non-linux.patch" "$here/qemu-ivshmem-non-linux.patch" \
+	"$here/qemu-migration-zero-pages.patch" \
+	"$here/qemu-hvf-release-ram.patch"
 for p in "$@"; do
 	if ! git apply --reverse --check "$p" 2>/dev/null; then
 		git apply "$p"

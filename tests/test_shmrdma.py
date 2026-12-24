@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -362,6 +363,44 @@ class TestReplaceable:
         assert why == f"{d.resolve()} is writable by other users"
         d.chmod(0o1777)
         assert shmrdma.replaceable(str(d / "s.sock"), {0, os.geteuid()}) is None
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="listxattr")
+    def test_the_owners_private_group(self, tmp_path: Path) -> None:
+        """Ubuntu's umask of 002 leaves ~/.local writable by the user's
+        own group, which holds nobody else."""
+        d = tmp_path / "d"
+        d.mkdir()
+        d.chmod(0o775)
+        gid = os.lstat(d).st_gid
+        me = SimpleNamespace(pw_uid=os.geteuid(), pw_gid=gid, pw_name="me")
+        other = SimpleNamespace(pw_uid=4242, pw_gid=gid, pw_name="other")
+
+        def why(
+            members: list[str],
+            users: list[SimpleNamespace],
+            *,
+            group: str = "me",
+            xattrs: tuple[str, ...] = (),
+        ) -> str | None:
+            g = SimpleNamespace(gr_name=group, gr_mem=members)
+            with (
+                patch("ltvm_pkg.shmrdma.pwd.getpwuid", return_value=me),
+                patch("ltvm_pkg.shmrdma.pwd.getpwall", return_value=users),
+                patch("ltvm_pkg.shmrdma.grp.getgrgid", return_value=g),
+                patch(
+                    "ltvm_pkg.shmrdma.os.listxattr", return_value=list(xattrs)
+                ),
+            ):
+                return shmrdma._dir_problem(str(d), {os.geteuid()})
+
+        assert why([], [me]) is None
+        assert why(["me"], [me]) is None
+        assert why(["other"], [me])
+        assert why([], [me, other])
+        assert why([], [me], group="staff")
+        assert why([], [me], xattrs=("system.posix_acl_access",))
+        d.chmod(0o777)
+        assert why([], [me])
 
     def test_foreign_dir(self, tmp_path: Path) -> None:
         d = tmp_path / "d"
@@ -787,6 +826,27 @@ class TestPrivateDir:
             assert shmrdma.run_dir(os.geteuid()) != d
             # status, stop and doctor look where create would put it
             assert shmrdma.run_dir(os.geteuid(), create=False) != d
+
+    def test_shared_parent_passed_over(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        monkeypatch,
+    ) -> None:
+        """A VM directory under one others can write (LTVM_VM_DIR on a
+        shared disk): verify_sockets refuses a socket there."""
+        shared = tmp_vmdir / "shared"
+        (shared / "v").mkdir(parents=True)
+        shared.chmod(0o777)
+        monkeypatch.setattr(shmrdma.vm_state, "VM_DIR", shared / "v")
+        monkeypatch.setattr(
+            shmrdma, "_state_home", lambda uid: tmp_vmdir / "state"
+        )
+        uid = os.geteuid()
+        first, state = shmrdma._candidate_dirs(uid)
+        first.mkdir(mode=0o700)
+        assert shmrdma.run_dir(uid, create=False) == state
+        assert shmrdma.run_dir(uid) == state
+        assert shmrdma.run_dir(uid) == state
 
     def test_live_daemon_wins(self, tmp_vmdir: Path, monkeypatch) -> None:  # noqa: F811
         monkeypatch.setattr(
@@ -2033,16 +2093,23 @@ class TestRequirements:
         (tmp_path / "build-tree" / ".config").write_text("#\nCONFIG_SMC=m\n")
         t = sr.Target("rocky10", image=tmp_path / NEW_IMG, kernel_dir=tmp_path)
         assert all(r.ok for r in sr.target_checks(t))
+        assert not any("predates" in r.detail for r in sr.target_checks(t))
         (tmp_path / "build-tree" / ".config").write_text(
             "# CONFIG_SMC is not set\n"
         )
         smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
         assert not smc.ok and not smc.hard
 
-    def test_nic_tags_refuse_only_new_vms(self, tmp_path: Path) -> None:
+    def test_nic_tags_refuse_only_new_vms(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """An image from before --nic shmrdma refuses a VM with one; a
         VM already made on it (its own record) is let start."""
         from ltvm_pkg import shmrdma_req as sr
+
+        monkeypatch.setattr(
+            sr, "_qemu_has_vhost_user_netdev", lambda qemu: False
+        )
 
         _image_dir(tmp_path, {"shmrdma_kmod": True})
         (tmp_path / "build-tree").mkdir()
@@ -2051,7 +2118,7 @@ class TestRequirements:
         why = sr.refusal({sr.SHMRDMA, sr.SHMRDMA_NIC}, t, arch="x86_64")
         assert why and "binds --nic shmrdma devices" in why
         tags = [r for r in sr.target_checks(t) if "--nic shmrdma" in r.name]
-        assert tags and not tags[0].ok
+        assert tags and not tags[0].ok and "predates" in tags[0].detail
         t.has_kmod = True
         assert not [r for r in sr.target_checks(t) if "--nic shmrdma" in r.name]
 
@@ -2096,9 +2163,15 @@ class TestRequirements:
         (r,) = sr.target_checks(t)
         assert not r.ok and r.detail == "No kernel matching 'x'"
 
-    def test_repairs_keep_the_arch(self, tmp_path: Path) -> None:
+    def test_repairs_keep_the_arch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """doctor --fix --arch builds the artifacts it was asked about."""
         from ltvm_pkg import shmrdma_req as sr
+
+        monkeypatch.setattr(
+            sr, "_qemu_has_vhost_user_netdev", lambda qemu: False
+        )
 
         arch = sr._native_arch()
         calls: list[tuple[str, ...]] = []
@@ -2266,6 +2339,33 @@ class TestRequirements:
             caps["ivshmem-plain"] = False
             why = sr.refusal(feats, arch="aarch64")
         assert why is not None and "ivshmem-plain" in why
+
+    @pytest.mark.parametrize(
+        ("setting", "flag"),
+        [
+            (("auto", [], -1), "--shmrdma"),
+            (("/run/r.sock", [], -1), "--shmrdma"),
+            (("", ["shmrdma"], -1), "--nic shmrdma"),
+            (("", ["shmnet"], -1), "--nic shmnet"),
+            (("", ["shmnet:socket=/run/x.sock"], -1), "--nic shmnet"),
+            (("", [], 0), "--host-node"),
+            (("", [], -1, "64M"), "--p2pmem"),
+        ],
+    )
+    def test_refusal_names_the_flag(self, setting, flag) -> None:
+        from ltvm_pkg import shmrdma_req as sr
+
+        shm, nics, *rest = setting
+        feats = sr.features_of(shm, [NicSpec.parse(n) for n in nics], *rest)
+        reqs = [self._req("thing", feats, False)]
+        with (
+            patch("ltvm_pkg.shmrdma_req.host_checks", return_value=reqs),
+            patch("ltvm_pkg.shmrdma_req._root_daemon_check", return_value=None),
+        ):
+            why = sr.refusal(feats)
+        assert why is not None
+        asked = why.splitlines()[0].partition(" needs what")[0]
+        assert flag in asked
 
     def test_failed_probe_not_cached(self, tmp_path: Path) -> None:
         from ltvm_pkg import shmrdma_req as sr
@@ -2551,7 +2651,7 @@ def test_cluster_create_refuses_before_any_node(
         patch.object(vm_cluster, "SOCKETS", tmp_path),
         patch(
             "ltvm_pkg.vm_cluster.host_node_problem",
-            side_effect=lambda n: "host_node_problem" if n >= 0 else None,
+            side_effect=lambda n, **k: "host_node_problem" if n >= 0 else None,
         ),
         patch(
             "ltvm_pkg.shmrdma_req.refusal",
@@ -3287,13 +3387,260 @@ def real_daemon(tmp_path: Path) -> Iterator[Path]:
         stderr=subprocess.DEVNULL,
     )
     ctl = tmp_path / "r.sock.ctl"
+    # bind() makes the file before listen(): wait for a connection.
     for _ in range(100):
-        if ctl.exists():
-            break
-        time.sleep(0.05)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            try:
+                probe.connect(str(ctl))
+                break
+            except OSError:
+                time.sleep(0.05)
     yield ctl
     proc.terminate()
     proc.wait(5)
+
+
+_STATE_HARNESS = r"""
+#define main shmrdmad_main
+#include "shmrdmad.c"
+#undef main
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d\n", __LINE__); \
+	fails++; } } while (0)
+
+#define MEM	(1 << 20)
+#define GPA	0x40000000ull
+static uint8_t mem[2][MEM] __attribute__((aligned(4096)));
+
+static struct vdev *mkdev(int id, uint8_t *m, uint64_t uaddr)
+{
+	struct vdev *d = calloc(1, sizeof(*d));
+
+	d->id = id;
+	d->kind = KIND_RDMA;
+	for (int i = 0; i < MAX_VQS; i++)
+		d->vq[i].kickfd = d->vq[i].callfd = -1;
+	plat_spin_init(&d->log_lock);
+	plat_spin_init(&d->evq_lock);
+	d->next = g_devs;
+	g_devs = d;
+	d->nmap = 1;
+	d->map[0].gpa = GPA;
+	d->map[0].size = MEM;
+	d->map[0].uaddr = uaddr;
+	d->map[0].hva = m;
+	return d;
+}
+
+static struct ring mkring(uint8_t *m, uint32_t entries, uint32_t esz, int pg)
+{
+	struct ring r = { .entries = entries, .esz = esz };
+
+	r.npages = (entries * esz + 4095) / 4096;
+	r.pages = calloc(r.npages, sizeof(*r.pages));
+	/* not in order, as a guest's pages are not */
+	for (uint32_t i = 0; i < r.npages; i++)
+		r.pages[i] = m + 4096ul * (pg + r.npages - 1 - i);
+	return r;
+}
+
+/* a stopped device with every kind of object */
+static struct vdev *mkfull(uint8_t *m)
+{
+	struct vdev *d = mkdev(1, m, 0x7000000);
+	struct cq *cq = calloc(1, sizeof(*cq));
+	struct qp *qp = calloc(1, sizeof(*qp));
+	struct mr *mr = calloc(1, sizeof(*mr));
+
+	d->shared = (void *)m;
+	d->eq = (void *)(m + 4096);
+	d->eq_entries = 64;
+	d->eq_prod = 77;
+	d->quiet_errs = d->irq_pending = true;
+	d->gid_valid[2] = true;
+	memset(d->gids[2], 0xab, 16);
+	plat_spin_init(&cq->lock);
+	cq->dev = d;
+	cq->cqn = 3;
+	cq->rec = (void *)(m + 8192);
+	cq->ring = mkring(m, 512, sizeof(struct shmrdma_cqe), 8);
+	cq->prod = 0xfffffff0u;
+	d->cqs[3] = cq;
+	plat_spin_init(&qp->rq_lock);
+	qp->dev = d;
+	qp->qpn = 5;
+	qp->type = SHMRDMA_QPT_RC;
+	qp->state = QPS_RTS;
+	qp->scq = qp->rcq = cq;
+	qp->rec = (void *)(m + 12288);
+	qp->sq = mkring(m, 64, 256, 32);
+	qp->rq = mkring(m, 128, 64, 48);
+	qp->sq_cons = 9;
+	qp->rq_cons = 11;
+	qp->dqpn = 6;
+	qp->timeout_known = true;
+	qp->timeout = 14;
+	qp->retry_cnt = 7;
+	qp->user = true;
+	memset(qp->dgid, 0xcd, 16);
+	d->qps[5] = qp;
+	d->ring_pages = cq->ring.npages + qp->sq.npages + qp->rq.npages;
+	d->mrs = calloc(SHMRDMA_MAX_MR, sizeof(*d->mrs));
+	mr->key = 4 << 8 | 0x5a;
+	mr->iova = 0x123000;
+	mr->length = 3 * 4096;
+	mr->page_shift = 12;
+	mr->npages = 3;
+	mr->cap = 8;
+	mr->valid = true;
+	mr->pages = calloc(8, 8);
+	for (int i = 0; i < 3; i++)
+		mr->pages[i] = GPA + 4096ull * (60 + i);
+	d->mr_pages = 8;
+	d->mrs[4] = mr;
+	d->vq[0] = (struct vq){ .num = 64, .last_avail = 21,
+		.desc_ua = 0x7000000 + 0x90000, .avail_ua = 0x7000000 + 0x91000,
+		.used_ua = 0x7000000 + 0x92000, .kickfd = -1, .callfd = -1 };
+	d->initialized = true;
+	dev_stop(d, &d->vq[0]);
+	return d;
+}
+
+static uint8_t *copy(const struct st_buf *b, size_t len)
+{
+	uint8_t *p = malloc(len ? len : 1);
+
+	memcpy(p, b->p, len);
+	return p;
+}
+
+int main(void)
+{
+	struct st_buf b = {0}, b2 = {0}, b3 = {0};
+	struct vdev *a, *n;
+
+	g_nworkers = 1;
+	g_workers = calloc(1, sizeof(*g_workers));
+	pthread_mutex_init(&g_workers[0].mtx, NULL);
+	a = mkfull(mem[0]);
+	a->stopped = false;
+	CHECK(state_save(a, &b));	/* never of a running device */
+	free(b.p);
+	b = (struct st_buf){0};
+	a->stopped = true;
+	CHECK(!state_save(a, &b));
+
+	/* the same GID cannot be on two devices */
+	n = mkdev(2, mem[1], 0x9000000);
+	n->nmap = 0;
+	CHECK(state_load(n, copy(&b, b.len), b.len));
+	CHECK(!n->initialized && !n->qps[5] && !n->mr_pages);
+	a->dead = true;
+
+	CHECK(!state_load(n, copy(&b, b.len), b.len));
+	CHECK(n->initialized && n->stopped && n->qps[5] && !n->qps[5]->rec);
+	CHECK(dev_has_gid(n, a->gids[2]));
+	dev_resume(n);			/* no memory yet */
+	CHECK(n->stopped);
+	CHECK(!state_save(n, &b2));	/* saved again before it ran */
+	CHECK(b2.len == b.len && !memcmp(b.p, b2.p, b.len));
+
+	n->nmap = 1;
+	CHECK(!state_map(n));
+	CHECK(!n->loaded && n->stopped);
+	CHECK((uint8_t *)n->shared == mem[1]);
+	CHECK((uint8_t *)n->qps[5]->rec == mem[1] + 12288);
+	CHECK(n->qps[5]->sq.pages[0] == mem[1] + 4096 * 35);
+	CHECK(n->cqs[3]->ring.esz == sizeof(struct shmrdma_cqe));
+	CHECK(n->cqs[3]->prod == 0xfffffff0u && n->eq_prod == 77);
+	CHECK(n->mrs[4]->pages[2] == GPA + 4096ull * 62);
+	CHECK(n->ring_pages == a->ring_pages && n->mr_pages == 8);
+	CHECK(n->vq[0].mark && n->vq[0].mark_desc == 0x9000000 + 0x90000);
+	CHECK(n->qps[5]->w == &g_workers[0] && g_workers[0].nqps == 1);
+	CHECK(!state_save(n, &b3));
+	CHECK(b3.len == b.len && !memcmp(b.p, b3.p, b.len));
+
+	/* its rings come back as they were: kept; otherwise dropped */
+	struct vq q = n->vq[0];
+
+	q.num = q.mark_num;
+	q.last_avail = q.mark_base;
+	q.desc_ua = q.mark_desc;
+	q.avail_ua = q.mark_avail;
+	q.used_ua = q.mark_used;
+	dev_restart(n, &q);
+	CHECK(n->initialized);
+	q.last_avail++;
+	dev_restart(n, &q);
+	CHECK(!n->initialized && !g_workers[0].nqps && !n->ring_pages);
+
+	/* a guest smaller than the saved one */
+	CHECK(!state_load(n, copy(&b, b.len), b.len));
+	n->map[0].size = 16384;
+	CHECK(state_map(n));
+	CHECK(!n->initialized && !n->loaded && !g_workers[0].nqps);
+	n->map[0].size = MEM;
+
+	/* damage never crashes the daemon, which serves other VMs */
+	for (size_t len = 0; len < b.len; len += 1 + len / 64)
+		CHECK(state_load(n, copy(&b, len), len));
+	srand(1);
+	for (int it = 0; it < 1500; it++) {
+		uint8_t *p = copy(&b, b.len);
+
+		for (int k = rand() % 4; k >= 0; k--)
+			p[rand() % b.len] = rand();
+		if (!state_load(n, p, b.len) && n->loaded)
+			state_map(n);
+		dev_reset_state(n);
+		CHECK(!g_workers[0].nqps && !n->ring_pages && !n->nold);
+	}
+
+	/* a device whose driver never came up has nothing to save */
+	struct st_buf e = {0};
+
+	CHECK(!state_save(n, &e));
+	CHECK(!state_load(n, copy(&e, e.len), e.len));
+	CHECK(!n->initialized && !n->stopped);
+	printf("fails=%d\n", fails);
+	return fails != 0;
+}
+"""
+
+
+def test_device_state_round_trip(tmp_path: Path) -> None:
+    """What a memory snapshot keeps of an RDMA device, in C."""
+    cc = _cc()
+    if cc is None:
+        pytest.skip("no C compiler")
+    src = tmp_path / "state.c"
+    src.write_text(_STATE_HARNESS)
+    exe = tmp_path / "state"
+    cmd = [
+        cc,
+        "-O1",
+        "-g",
+        "-pthread",
+        "-Wno-unused-function",
+        "-I",
+        str(shmrdma.SRC_DIR / "daemon"),
+        "-o",
+        str(exe),
+        str(src),
+    ]
+    san = [*cmd, "-fsanitize=address,undefined", "-fno-sanitize-recover"]
+    r = subprocess.run(san, capture_output=True, text=True)
+    if r.returncode:  # no sanitizer runtime here
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run(
+        [str(exe)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"},
+    )
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
 
 
 def test_daemon_link_rules(real_daemon: Path) -> None:
@@ -3387,3 +3734,35 @@ class TestCheckShmrdmaNics:
         with patch.object(vm_commands, "run_ssh") as ssh:
             vm_commands._check_shmrdma_nics(vm)
         ssh.assert_not_called()
+
+
+def test_the_qemu_fix_names_a_command_that_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ltvm_pkg import host_setup_version as hsv
+    from ltvm_pkg import shmrdma_req
+
+    monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
+    monkeypatch.setattr(hsv, "_is_macos", lambda: False)
+    monkeypatch.setattr(hsv, "LAUNCHER", Path("/usr/local/bin/ltvm"))
+    caps = dict.fromkeys(shmrdma_req._CAPS, False)
+    with patch("ltvm_pkg.shmrdma_req._qemu_caps", return_value=caps):
+        reqs = shmrdma_req.host_checks()
+    how = next(r.how for r in reqs if r.name == "QEMU vhost-user-fs-pci")
+    assert "`sudo /usr/local/bin/ltvm install --qemu --force`" in how
+
+
+def test_a_fetched_image_is_not_said_to_lack_the_module(
+    tmp_path: Path,
+) -> None:
+    from ltvm_pkg import shmrdma_req
+
+    target = shmrdma_req.Target(
+        "rocky9",
+        image=tmp_path / "base.ext4",
+        kernel_dir=tmp_path,
+        has_kmod=False,
+    )
+    how = shmrdma_req.target_checks(target)[0].how
+    assert "fetched image predates" not in how
+    assert "fetch a newer one" in how

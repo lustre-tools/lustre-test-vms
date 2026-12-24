@@ -20,18 +20,23 @@ inner script bytes.  Same kernel + same mofed = cached.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import subprocess
+import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import build_timeout
+from . import build_budget, build_timeout
+from .artifact_lock import uses_artifacts
 from .paths import load_meta_safe
 from .podman_run import run_podman_with_cleanup
 
@@ -41,6 +46,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 INNER_SCRIPT = Path(__file__).parent / "mofed-kmod-build-inner.sh"
+# Written beside the RPMs once the inner script has succeeded.
+BUILT_MARKER = ".ltvm-built"
+LOCK_NAME = ".ltvm-lock"
 
 
 def mofed_kmod_dir(tc: TargetConfig, kernel: str | None = None) -> Path:
@@ -140,12 +148,13 @@ def is_stale(tc: TargetConfig, kernel: str | None = None) -> bool:
         meta, load_meta_safe(tc.meta_path("kernel", kernel))
     ):
         return True
-    # A failed build wipes the RPMs but leaves the matching meta.json,
-    # so the hash alone would report "up to date" over an empty
-    # directory and hand the caller no RPMs while exiting 0.
+    # The RPMs can be gone from under a matching meta.json; the hash
+    # alone would report "up to date" over an empty directory and hand
+    # the caller no RPMs while exiting 0.
     return not any(out_dir.glob("*.rpm"))
 
 
+@uses_artifacts("tc")
 def build_mofed_kmods(
     tc: TargetConfig,
     kernel: str | None = None,
@@ -169,7 +178,8 @@ def build_mofed_kmods(
     if not build_tree.is_dir():
         raise FileNotFoundError(
             f"Kernel build-tree not found: {build_tree} -- "
-            f"run: ltvm build kernel {tc.name}"
+            f"run: ltvm build kernel {tc.name} --arch {tc.arch} "
+            f"--kernel {build_tree.parent.name} --variant {tc.variant_name}"
         )
 
     container_tag = tc.container_tag
@@ -184,9 +194,6 @@ def build_mofed_kmods(
 
     kver = _kver_from_build_tree(build_tree)
     mofed_version = _mofed_version(tc)
-    expected_hash = _input_hash(
-        kver, mofed_version, _kernel_input_hash(tc, kernel)
-    )
 
     out_dir = mofed_kmod_dir(tc, kernel)
     if not force and not is_stale(tc, kernel):
@@ -199,11 +206,51 @@ def build_mofed_kmods(
         return out_dir
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Wipe stale RPMs from a prior incompatible build before we drop
-    # new ones in -- otherwise dnf could pick up an old kmod for a
-    # mismatched kernel.
-    for rpm in out_dir.glob("*.rpm"):
-        rpm.unlink()
+    with kmod_dir_lock(out_dir):
+        # The build this one waited for may have done the work.
+        if force or is_stale(tc, kernel):
+            _locked_build(tc, kernel, out_dir)
+    return out_dir
+
+
+@contextlib.contextmanager
+def kmod_dir_lock(out_dir: Path) -> Iterator[None]:
+    """Hold the lock on one kmod dir, to build it or to copy its RPMs.
+
+    In the directory, not beside it as for ZFS: a build under sudo gives
+    only the directory itself back to the user.  Goes on without the
+    lock where there can be none.
+    """
+    fd = -1
+    try:
+        try:
+            # Read only: the lock file may be another user's.
+            fd = os.open(out_dir / LOCK_NAME, os.O_RDONLY | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(
+                    f"  MOFED: waiting for another build of {out_dir}...",
+                    file=sys.stderr,
+                )
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as e:
+            log.warning("cannot lock %s, going on without: %s", out_dir, e)
+        yield
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _locked_build(tc: TargetConfig, kernel: str | None, out_dir: Path) -> None:
+    """Run the container build into ``out_dir``, under its lock."""
+    build_tree = tc.kernel_output_dir(kernel) / "build-tree"
+    container_tag = tc.container_tag
+    kver = _kver_from_build_tree(build_tree)
+    mofed_version = _mofed_version(tc)
+    expected_hash = _input_hash(
+        kver, mofed_version, _kernel_input_hash(tc, kernel)
+    )
 
     log.info(
         "Building MOFED kmods for %s (kernel=%s, mofed=%s)...",
@@ -211,7 +258,6 @@ def build_mofed_kmods(
         kver,
         mofed_version,
     )
-    t0 = time.monotonic()
 
     # Bind-mount the inner script + the kernel build-tree + the output
     # directory.  Run as bash because the inner script uses bash-isms.
@@ -234,12 +280,29 @@ def build_mofed_kmods(
         "--entrypoint",
         "bash",
         container_tag,
-        "/mofed-kmod-build-inner.sh",
+        # rpm's %_smp_mflags, which mlnx-ofa_kernel builds with, counts
+        # the host's CPUs unless told otherwise.  Outside the inner
+        # script, whose bytes are in every MOFED kmod input hash.
+        "-c",
+        "export RPM_BUILD_NCPUS=$JOBS; bash /mofed-kmod-build-inner.sh"
+        f" && touch /mofed-kmods-out/{BUILT_MARKER}",
     ]
-    r = run_podman_with_cleanup(cmd)
+    marker = out_dir / BUILT_MARKER
+    with build_budget.slot("mofed", what=f"{mofed_version} {kver}") as slot:
+        # Only once the wait is over: stopping it must not cost the last
+        # good set.  meta.json first: a build cut short must not leave
+        # it vouching for part of a set.
+        (out_dir / "meta.json").unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        # Wipe stale RPMs from a prior incompatible build before we drop
+        # new ones in -- otherwise dnf could pick up an old kmod for a
+        # mismatched kernel.
+        for rpm in out_dir.glob("*.rpm"):
+            rpm.unlink()
+        t0 = time.monotonic()
+        r = slot.run(cmd, run_podman_with_cleanup)
     if r.returncode != 0:
-        have_rpms = any(out_dir.glob("*.rpm"))
-        if getattr(r, "cleanup_eof", False) and have_rpms:
+        if getattr(r, "cleanup_eof", False) and marker.exists():
             log.warning(
                 "MOFED kmod build finished but podman cleanup exited %d "
                 "with an EOF (macOS podman-machine socket drop).  RPMs "
@@ -248,6 +311,8 @@ def build_mofed_kmods(
             )
         else:
             why = build_timeout.explain(timeout, time.monotonic() - t0)
+            if r.returncode == build_budget.OOM_EXIT:
+                why = slot.out_of_memory()
             raise RuntimeError(
                 f"MOFED kmod build failed (rc={r.returncode})"
                 + (f": {why}" if why else "")
@@ -270,6 +335,12 @@ def build_mofed_kmods(
                 ["chown", "-R", f"{pw.pw_uid}:{pw.pw_gid}", str(out_dir)],
                 check=False,
             )
+            # The next MOFED version's directory goes in it.
+            if os.stat(out_dir.parent).st_uid == 0:
+                subprocess.run(
+                    ["chown", f"{pw.pw_uid}:{pw.pw_gid}", str(out_dir.parent)],
+                    check=False,
+                )
         except (KeyError, OSError):
             pass
 
@@ -291,7 +362,6 @@ def build_mofed_kmods(
         out_dir,
         elapsed,
     )
-    return out_dir
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:

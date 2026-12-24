@@ -74,6 +74,17 @@ def _write_tag(
     return p
 
 
+def _write_fetched_files(target_dir: Path, kver: str) -> None:
+    """The files fetch looks for before it calls a tag up to date."""
+    for d in ("container", f"kernels/{kver}", f"images/{kver}"):
+        (target_dir / d).mkdir(parents=True, exist_ok=True)
+    (target_dir / "container" / "image.tar").write_bytes(b"")
+    (target_dir / "images" / kver / "base.ext4").write_bytes(b"")
+    (target_dir / "kernels" / kver / "meta.json").write_text(
+        json.dumps({"kernel_version": kver})
+    )
+
+
 def _ns(**kwargs: Any) -> argparse.Namespace:
     """Build an argparse.Namespace with sensible cli defaults."""
     defaults: dict[str, Any] = {
@@ -90,7 +101,7 @@ def _ns(**kwargs: Any) -> argparse.Namespace:
 
 
 # ---------------------------------------------------------------------------
-# _find_release_url -- pin variant + kernel + bootable filtering rules
+# _find_release_url -- pin variant + kernel filtering rules
 # ---------------------------------------------------------------------------
 
 
@@ -104,46 +115,6 @@ class TestFindReleaseUrl:
                 for n in names
             ],
         }
-
-    def test_bootable_variant_asset_is_found(self) -> None:
-        """A published variant bootable image must be fetchable.
-
-        package_bootable names it
-        bootable-<t>-<arch>-<kver>-<variant>.qcow2.zst, so the variant
-        is not adjacent to the trailing .zst.  Matching a
-        `-<variant>.zst` tail meant these could never be located --
-        publish would succeed and fetch would report none published.
-        """
-        name = (
-            "bootable-rocky9-x86_64-5.14.0-611.13.1.el9_7_lustre"
-            "-mofed-24.qcow2.zst"
-        )
-        releases = [
-            self._rel("bootable-rocky9-x86_64-5.14.0-611.13.1.el9_7", name)
-        ]
-        with patch("ltvm_pkg.cli._gh_api", return_value=releases):
-            url = _find_release_url(
-                "rocky9", arch="x86_64", variant="mofed-24", mode="bootable"
-            )
-        assert url.endswith(name)
-
-    def test_bootable_base_rejects_variant_asset(self) -> None:
-        """mofed-24's trailing '24' must not read as a kver.
-
-        The base-variant guard asked whether the last dashed segment
-        held a digit; for `-mofed-24` that segment is `24`, so a base
-        bootable lookup accepted the MOFED image.
-        """
-        releases = [
-            self._rel(
-                "bootable-rocky9-x86_64-5.14.0-611.13.1.el9_7",
-                "bootable-rocky9-x86_64-5.14.0-611.13.1.el9_7_lustre"
-                "-mofed-24.qcow2.zst",
-            )
-        ]
-        with patch("ltvm_pkg.cli._gh_api", return_value=releases):
-            with pytest.raises(RuntimeError, match="No published"):
-                _find_release_url("rocky9", arch="x86_64", mode="bootable")
 
     def test_base_picks_manifest_without_variant_suffix(self) -> None:
         """A base lookup must not silently grab a -mofed manifest."""
@@ -194,38 +165,6 @@ class TestFindReleaseUrl:
         with patch("ltvm_pkg.cli._gh_api", return_value=releases):
             url = _find_release_url("rocky9", arch="x86_64", variant="mofed")
         assert url.endswith("-mofed.json")
-
-    def test_bootable_mode_uses_bootable_prefix(self) -> None:
-        """bootable mode looks for ``bootable-<target>-<arch>-`` assets
-        under a release tagged ``bootable-<target>-<arch>-<kver>[-<variant>]``.
-        This matches what ``cmd_publish --image`` actually emits.
-        """
-        releases = [
-            self._rel(
-                "bootable-rocky9-x86_64-5.14.0-611",
-                "bootable-rocky9-x86_64-5.14.0-611.qcow2.zst",
-            ),
-        ]
-        with patch("ltvm_pkg.cli._gh_api", return_value=releases):
-            url = _find_release_url("rocky9", arch="x86_64", mode="bootable")
-        assert url.endswith(".qcow2.zst")
-
-    def test_bootable_mode_rejects_ecosystem_tag(self) -> None:
-        """Ecosystem tags (``<target>-<arch>-...``) must NOT match a
-        bootable fetch or we'd grab a manifest when the user asked
-        for a qcow2.
-        """
-        releases = [
-            self._rel(
-                "rocky9-x86_64-5.14.0-611.13.1.el9_7_lustre",
-                "manifest-rocky9-x86_64-5.14.0-611.13.1.el9_7_lustre.json",
-            ),
-        ]
-        with patch("ltvm_pkg.cli._gh_api", return_value=releases):
-            with pytest.raises(
-                RuntimeError, match="No published bootable image"
-            ):
-                _find_release_url("rocky9", arch="x86_64", mode="bootable")
 
     def test_filter_string_filters_tag(self) -> None:
         releases = [
@@ -776,7 +715,6 @@ class TestCmdFetch:
             list=False,
             replace=False,
             force=False,
-            image=False,
         )
         rc = cmd_fetch(args)
         assert rc == EXIT_ERROR
@@ -796,7 +734,6 @@ class TestCmdFetch:
             list=False,
             replace=False,
             force=False,
-            image=False,
         )
         rc = cmd_fetch(args)
         assert rc == EXIT_ERROR
@@ -831,7 +768,6 @@ class TestCmdFetch:
                 list=True,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
         assert rc == EXIT_OK
@@ -858,7 +794,6 @@ class TestCmdFetch:
                 list=True,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
         assert rc == EXIT_OK
@@ -884,7 +819,6 @@ class TestCmdFetch:
                 list=True,
                 replace=False,
                 force=False,
-                image=False,
                 json=True,
             )
             rc = cmd_fetch(args)
@@ -897,8 +831,11 @@ class TestCmdFetch:
         capsys: pytest.CaptureFixture[str],
         tmp_targets: Path,
     ) -> None:
+        import ltvm_pkg.target_config as cfg
+
         with (
             patch.object(cli_mod, "TargetConfig", _tc_factory(tmp_targets)),
+            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
             patch.object(cli_mod, "_gh_api", return_value=[]),
         ):
             args = _ns(
@@ -911,7 +848,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
         assert rc == EXIT_ERROR
@@ -947,7 +883,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -975,6 +910,7 @@ class TestCmdFetch:
         target_dir = out / "rocky9" / "x86_64"
         target_dir.mkdir(parents=True, exist_ok=True)
         (target_dir / ".ltvm-release-tag").write_text("rocky9-x86_64-cached\n")
+        _write_fetched_files(target_dir, "cached")
         url = "https://x/releases/download/rocky9-x86_64-cached/manifest.json"
 
         with (
@@ -993,7 +929,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1012,6 +947,7 @@ class TestCmdFetch:
         target_dir = out / "rocky9" / "x86_64"
         target_dir.mkdir(parents=True, exist_ok=True)
         _write_tag(out, "rocky9", "x86_64", "rocky9-x86_64-same")
+        _write_fetched_files(target_dir, "same")
         url = "https://x/releases/download/rocky9-x86_64-same/manifest.json"
         rel = {"assets": [{"updated_at": "2099-01-01T00:00:00Z"}]}
 
@@ -1031,7 +967,6 @@ class TestCmdFetch:
                 list=False,
                 replace=replace,
                 force=False,
-                image=False,
             )
             return cmd_fetch(args), ft
 
@@ -1067,6 +1002,7 @@ class TestCmdFetch:
         target_dir = out / "rocky9" / "x86_64"
         target_dir.mkdir(parents=True, exist_ok=True)
         (target_dir / ".ltvm-release-tag").write_text("rocky9-x86_64-same\n")
+        _write_fetched_files(target_dir, "same")
         url = "https://x/releases/download/rocky9-x86_64-same/manifest.json"
 
         with (
@@ -1085,7 +1021,6 @@ class TestCmdFetch:
                 list=False,
                 replace=True,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1121,6 +1056,7 @@ class TestCmdFetch:
         url = "https://x/releases/download/rocky9-x86_64-same/manifest.json"
 
         def _fake_fetch(target, url, base, **kw):  # type: ignore[no-untyped-def]
+            kw["clear"]()
             # Recreate the dir as fetch_target would after extraction.
             (Path(base) / target / kw["arch"]).mkdir(
                 parents=True, exist_ok=True
@@ -1145,7 +1081,6 @@ class TestCmdFetch:
                 list=False,
                 replace=True,
                 force=True,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1175,6 +1110,7 @@ class TestCmdFetch:
         tag_file = _tag_path(out, "rocky9", "x86_64", "5.14.0-600.el9_7")
         tag_file.parent.mkdir(parents=True, exist_ok=True)
         tag_file.write_text("rocky9-x86_64-5.14.0-500.el9_5\n")
+        _write_fetched_files(target_dir, "5.14.0-600.el9_7")
         url = (
             "https://x/releases/download/"
             "rocky9-x86_64-5.14.0-600.el9_7/manifest.json"
@@ -1200,7 +1136,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1252,7 +1187,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1284,6 +1218,7 @@ class TestCmdFetch:
         url = "https://x/releases/download/rocky9-x86_64-new/manifest.json"
 
         def _fake_fetch(target, url, base, **kw):  # type: ignore[no-untyped-def]
+            kw["clear"]()
             (Path(base) / target / kw["arch"]).mkdir(
                 parents=True, exist_ok=True
             )
@@ -1306,7 +1241,6 @@ class TestCmdFetch:
                 list=False,
                 replace=True,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1341,7 +1275,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1393,7 +1326,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1401,119 +1333,6 @@ class TestCmdFetch:
         assert called == [True], (
             "schema mismatch must escalate to a forced update-check"
         )
-
-    def test_image_mode_calls_fetch_bootable(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-    ) -> None:
-        import ltvm_pkg.target_config as cfg
-
-        with (
-            patch.object(cli_mod, "TargetConfig", _tc_factory(tmp_targets)),
-            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
-            patch(
-                "ltvm_pkg.release_package.fetch_bootable",
-                return_value=Path("/fake/disk.qcow2"),
-            ) as fb,
-            patch.object(
-                cli_mod,
-                "_find_release_url",
-                return_value="https://x/y/disk.qcow2.zst",
-            ) as fr,
-        ):
-            args = _ns(
-                target="rocky9",
-                url=None,
-                filter=None,
-                arch=None,
-                kernel=None,
-                variant="base",
-                list=False,
-                replace=False,
-                force=False,
-                image=True,
-            )
-            rc = cmd_fetch(args)
-
-        assert rc == EXIT_OK
-        # _find_release_url was invoked in bootable mode.
-        _, kwargs = fr.call_args
-        assert kwargs.get("mode") == "bootable"
-        assert fb.called
-
-    def test_image_mode_with_explicit_url_skips_lookup(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-    ) -> None:
-        import ltvm_pkg.target_config as cfg
-
-        with (
-            patch.object(cli_mod, "TargetConfig", _tc_factory(tmp_targets)),
-            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
-            patch(
-                "ltvm_pkg.release_package.fetch_bootable",
-                return_value=Path("/fake/disk.qcow2"),
-            ) as fb,
-            patch.object(cli_mod, "_find_release_url") as fr,
-        ):
-            args = _ns(
-                target="rocky9",
-                url="https://x/already-known.qcow2.zst",
-                filter=None,
-                arch=None,
-                kernel=None,
-                variant="base",
-                list=False,
-                replace=False,
-                force=False,
-                image=True,
-            )
-            rc = cmd_fetch(args)
-
-        assert rc == EXIT_OK
-        assert not fr.called
-        assert fb.called
-
-    def test_image_mode_fetch_failure_surfaces(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-    ) -> None:
-        import ltvm_pkg.target_config as cfg
-
-        with (
-            patch.object(cli_mod, "TargetConfig", _tc_factory(tmp_targets)),
-            patch.object(cfg, "ARTIFACTS_DIR", tmp_targets / "artifacts"),
-            patch(
-                "ltvm_pkg.release_package.fetch_bootable",
-                side_effect=RuntimeError("disk corrupt"),
-            ),
-            patch.object(
-                cli_mod,
-                "_find_release_url",
-                return_value="https://x/d.qcow2.zst",
-            ),
-        ):
-            args = _ns(
-                target="rocky9",
-                url=None,
-                filter=None,
-                arch=None,
-                kernel=None,
-                variant="base",
-                list=False,
-                replace=False,
-                force=False,
-                image=True,
-            )
-            rc = cmd_fetch(args)
-
-        assert rc == EXIT_ERROR
-        err = capsys.readouterr().err
-        assert "Fetch bootable failed" in err
-        assert "disk corrupt" in err
 
     @pytest.mark.parametrize(
         "reported_machine,expected_arch",
@@ -1558,7 +1377,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1599,7 +1417,6 @@ class TestCmdFetch:
                 list=False,
                 replace=False,
                 force=False,
-                image=False,
             )
             rc = cmd_fetch(args)
 
@@ -1647,7 +1464,7 @@ def _tc_factory(tmp_targets: Path):
 
 
 # ---------------------------------------------------------------------------
-# cmd_publish -- ecosystem and bootable modes
+# cmd_publish
 # ---------------------------------------------------------------------------
 
 
@@ -1709,8 +1526,6 @@ class TestCmdPublish:
                 target="rocky9",
                 no_lustre=True,
                 output=None,
-                tag=None,
-                image=False,
             )
             rc = cmd_publish(args)
 
@@ -1751,8 +1566,6 @@ class TestCmdPublish:
                 target="rocky9",
                 no_lustre=True,
                 output=None,
-                tag=None,
-                image=False,
             )
             rc = cmd_publish(args)
 
@@ -1788,8 +1601,6 @@ class TestCmdPublish:
                 target="rocky9",
                 no_lustre=True,
                 output=None,
-                tag=None,
-                image=False,
             )
             rc = cmd_publish(args)
 
@@ -1797,222 +1608,6 @@ class TestCmdPublish:
         assert "gh upload boom" in capsys.readouterr().err
         # A failed publish prunes nothing.
         assert not delete.called
-
-    def test_explicit_tag_is_refused_for_the_ecosystem(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-    ) -> None:
-        """An ecosystem release is always tagged from its kernel and
-        key; --tag names --image releases only (tested below)."""
-        tc = _tc(tmp_targets)
-        with (
-            _publishable(),
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch.object(cli_mod, "package_target") as pt,
-            patch.object(cli_mod, "_gh_release_upload") as up,
-        ):
-            args = _ns(
-                target="rocky9",
-                no_lustre=True,
-                output=None,
-                tag="rel-my-explicit-tag",
-                image=False,
-            )
-            rc = cmd_publish(args)
-
-        assert rc == EXIT_ERROR
-        assert "--image releases only" in capsys.readouterr().err
-        assert not pt.called and not up.called
-
-    def test_explicit_tag_names_a_bootable_release(
-        self,
-        tmp_targets: Path,
-        tmp_path: Path,
-    ) -> None:
-        tc = _tc(tmp_targets)
-        asset = tmp_path / "bootable-rocky9-x86_64-5.14.0-611.qcow2.zst"
-        asset.write_bytes(b"z")
-        with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch(
-                "ltvm_pkg.release_package.package_bootable",
-                return_value=asset,
-            ),
-            patch.object(
-                cli_mod, "_gh_release_upload", return_value=(None, None)
-            ) as up,
-        ):
-            args = _ns(
-                target="rocky9",
-                no_lustre=True,
-                output=None,
-                tag="bootable-mine",
-                image=True,
-            )
-            rc = cmd_publish(args)
-        assert rc == EXIT_OK
-        assert up.call_args.args[0] == "bootable-mine"
-
-    @pytest.mark.parametrize(
-        "tag,assets,why",
-        [
-            (
-                "rel-rocky9-x86_64-5.14.0-1-aaaaaaaaaa",
-                [],
-                "must start with bootable-",
-            ),
-            ("rocky9-x86_64-5.14.0-1", [], "must start with bootable-"),
-            (
-                "bootable-odd",
-                ["manifest-rocky9-x86_64-5.14.0-1.json"],
-                "holds an ecosystem manifest",
-            ),
-        ],
-    )
-    def test_a_bootable_tag_never_names_an_ecosystem_release(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-        tag: str,
-        assets: list[str],
-        why: str,
-    ) -> None:
-        """The ecosystem's tags are the ecosystem's: a bootable publish
-        would rewrite such a release's notes without their completion
-        mark."""
-        tc = _tc(tmp_targets)
-        for dry_run in (False, True):
-            with (
-                patch.object(cli_mod, "TargetConfig", return_value=tc),
-                patch.object(
-                    cli_mod,
-                    "_gh_release_info",
-                    return_value={
-                        "state": "published",
-                        "body": "",
-                        "assets": assets,
-                    },
-                ),
-                patch("ltvm_pkg.release_package.package_bootable") as pb,
-                patch.object(cli_mod, "_gh_release_upload") as up,
-            ):
-                args = _ns(
-                    target="rocky9",
-                    no_lustre=True,
-                    output=None,
-                    tag=tag,
-                    image=True,
-                    dry_run=dry_run,
-                )
-                rc = cmd_publish(args)
-            assert rc == EXIT_ERROR
-            assert why in capsys.readouterr().err
-            assert not pb.called and not up.called
-
-    def test_image_mode_packages_bootable_and_uploads(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-        tmp_path: Path,
-    ) -> None:
-        tc = _tc(tmp_targets)
-        asset = tmp_path / "bootable-rocky9-x86_64-5.14.0-611.qcow2.zst"
-        asset.write_bytes(b"z")
-        captured_tag: list[str] = []
-
-        def _record_upload(tag, paths, notes, use_json):  # type: ignore[no-untyped-def]
-            captured_tag.append(tag)
-            return None, None
-
-        with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch(
-                "ltvm_pkg.release_package.package_bootable",
-                return_value=asset,
-            ) as pb,
-            patch.object(
-                cli_mod, "_gh_release_upload", side_effect=_record_upload
-            ),
-            patch.object(cli_mod, "package_target") as pt,
-            patch.object(cli_mod, "snapshot_lustre") as snap,
-        ):
-            args = _ns(
-                target="rocky9",
-                no_lustre=False,  # ignored in image mode
-                output=None,
-                tag=None,
-                image=True,
-            )
-            rc = cmd_publish(args)
-
-        assert rc == EXIT_OK
-        assert pb.called
-        # Image mode must NOT call ecosystem package_target / snapshot.
-        assert not pt.called
-        assert not snap.called
-        # Tag derived by stripping the .qcow2.zst suffix.
-        assert captured_tag == ["bootable-rocky9-x86_64-5.14.0-611"]
-
-    def test_image_mode_package_failure_surfaces(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-    ) -> None:
-        tc = _tc(tmp_targets)
-        with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch(
-                "ltvm_pkg.release_package.package_bootable",
-                side_effect=FileNotFoundError("missing qcow2"),
-            ),
-            patch.object(cli_mod, "_gh_release_upload") as up,
-        ):
-            args = _ns(
-                target="rocky9",
-                no_lustre=True,
-                output=None,
-                tag=None,
-                image=True,
-            )
-            rc = cmd_publish(args)
-
-        assert rc == EXIT_ERROR
-        assert not up.called
-        assert "Package bootable failed" in capsys.readouterr().err
-
-    def test_image_mode_upload_failure_surfaces(
-        self,
-        capsys: pytest.CaptureFixture[str],
-        tmp_targets: Path,
-        tmp_path: Path,
-    ) -> None:
-        tc = _tc(tmp_targets)
-        asset = tmp_path / "bootable.qcow2.zst"
-        asset.write_bytes(b"z")
-        with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch(
-                "ltvm_pkg.release_package.package_bootable",
-                return_value=asset,
-            ),
-            patch.object(
-                cli_mod,
-                "_gh_release_upload",
-                return_value=(EXIT_ERROR, "gh said no"),
-            ),
-        ):
-            args = _ns(
-                target="rocky9",
-                no_lustre=True,
-                output=None,
-                tag=None,
-                image=True,
-            )
-            rc = cmd_publish(args)
-
-        assert rc == EXIT_ERROR
-        assert "gh said no" in capsys.readouterr().err
 
     def test_unknown_target_returns_not_found(
         self, capsys: pytest.CaptureFixture[str]
@@ -2025,8 +1620,6 @@ class TestCmdPublish:
                 target="not_a_real_target",
                 no_lustre=True,
                 output=None,
-                tag=None,
-                image=False,
             )
             rc = cmd_publish(args)
 

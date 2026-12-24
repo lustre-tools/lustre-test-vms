@@ -1,0 +1,98 @@
+From ef74957570090a4dbea8c7f46a5f4a598344ad8b Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sat, 19 Dec 2026 23:01:42 -0600
+Subject: [PATCH 01/23] system/physmem: discard RAM on Windows
+
+WORKING MESSAGE, to be rewritten by a person before this is
+sent to qemu-devel (docs/devel/llm-usage.rst).
+
+ram_block_discard_range() returned -ENOSYS on Windows, so
+virtio-balloon free page reporting gave nothing back to the
+host. Zero the range and call DiscardVirtualMemory(), which
+lets Windows drop the pages without changing the mapping. The
+range is zeroed first because a discarded page reads back as
+either its old contents or zeroes, and callers expect zeroes.
+
+DiscardVirtualMemory() is in Windows 8.1 and later, and QEMU
+builds for Windows 8, so it is looked up at run time. Without
+it the function reports -ENOSYS as before.
+
+Measured with a 2 GB WHPX guest booted with init_on_free=1: the
+QEMU working set after boot is about 350 MB, against 2.1 GB.
+
+Known problem: DiscardVirtualMemory() on WHPX guest memory is
+slow, and the balloon calls this from the main loop. While a
+2 GB guest freed 700 MB at a time, about 8% of pings from the
+guest to the slirp gateway took over 50 ms (up to 230 ms),
+against none on a build without this change. Skipping the
+memset does not help. Larger free page reports (2 MB instead
+of 32 KB) cut it to about 2%.
+
+Assisted-by: ClaudeCode:claude-fable-5-2
+---
+ system/physmem.c | 42 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/system/physmem.c b/system/physmem.c
+index a7300bb..ddc50be 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4147,6 +4147,25 @@ int qemu_ram_foreach_block(RAMBlockIterFunc func, void *opaque)
+  * Returns: 0 on success, none-0 on failure
+  *
+  */
++#ifdef CONFIG_WIN32
++typedef DWORD (WINAPI *DiscardVirtualMemoryFn)(PVOID, SIZE_T);
++
++/* DiscardVirtualMemory() is in Windows 8.1 and later */
++static DiscardVirtualMemoryFn win32_discard_virtual_memory(void)
++{
++    static DiscardVirtualMemoryFn fn;
++    static gsize once;
++
++    if (g_once_init_enter(&once)) {
++        fn = (DiscardVirtualMemoryFn)(void *)
++            GetProcAddress(GetModuleHandle("kernel32"),
++                           "DiscardVirtualMemory");
++        g_once_init_leave(&once, 1);
++    }
++    return fn;
++}
++#endif
++
+ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
+ {
+     int ret = -1;
+@@ -4245,6 +4264,29 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
+                              __func__, rb->idstr, offset, length, ret);
+                 goto err;
+             }
++#elif defined(CONFIG_WIN32)
++            DiscardVirtualMemoryFn discard = win32_discard_virtual_memory();
++
++            if (!discard) {
++                ret = -ENOSYS;
++                error_report("%s: DiscardVirtualMemory not available "
++                             "%s:%" PRIx64 " +%zx (%d)",
++                             __func__, rb->idstr, offset, length, ret);
++                goto err;
++            }
++            /*
++             * A discarded page reads back as its old contents or as
++             * zeroes, so zero it first.
++             */
++            memset(host_startaddr, 0, length);
++            ret = discard(host_startaddr, length);
++            if (ret) {
++                error_report("%s: Failed to discard range "
++                             "%s:%" PRIx64 " +%zx (error %d)",
++                             __func__, rb->idstr, offset, length, ret);
++                ret = -EIO;
++                goto err;
++            }
+ #else
+             ret = -ENOSYS;
+             error_report("%s: MADVISE not available %s:%" PRIx64 " +%zx (%d)",
+-- 
+2.43.0
+

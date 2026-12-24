@@ -14,7 +14,7 @@ import pytest
 
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg.suite_run import RunStatus, Unreachable
+from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
 from tests.test_suite_plan import results_yml
 
 
@@ -129,11 +129,18 @@ class FakeOps(sq.Ops):
         return 2, 3072, None, 1
 
     def start(
-        self, vm: str, job: dict[str, Any], run_id: str, reuse: bool = False
+        self,
+        vm: str,
+        job: dict[str, Any],
+        run_id: str,
+        reuse: bool = False,
+        fork_mount: str | None = None,
     ) -> None:
         self._call(f"start {job['id']}", vm)
         if reuse:
             self._call(f"reuse {job['id']}", vm)
+        if fork_mount is not None:
+            self._call(f"fork {job['id']}", vm)
         self.started.set()
         with self.cond:
             self.n_started += 1
@@ -163,7 +170,15 @@ class FakeOps(sq.Ops):
         if v == "lost":
             raise Unreachable(f"{vm}: no answer")
         if v == "done":
-            return RunStatus(run_id, "done", rc=s.get("rc", 0))
+            return RunStatus(
+                run_id,
+                "done",
+                rc=s.get("rc", 0),
+                clock_stopped=bool(
+                    sq.suite_run.is_timewarp_run_id(run_id)
+                    and s.get("clock_stopped", True)
+                ),
+            )
         if v == "crash":
             return RunStatus(run_id, "died", rebooted=[vm])
         if v == "server-crash":
@@ -175,9 +190,24 @@ class FakeOps(sq.Ops):
             return RunStatus(run_id, "died")
         return RunStatus(run_id, "running", current=s.get("current", ""))
 
-    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+    def collect(
+        self,
+        vm: str,
+        run_id: str,
+        dest: Path,
+        terminal: RunStatus | None = None,
+    ) -> bool:
+        """A script's collect_fails fails the copy, after a partial one
+        if it also has partial; done_rc is the done file the copy
+        brings back (the run ended between the last poll and it)."""
         _, s = self.runs[run_id]
+        if vm in self.unreachable or (
+            s.get("collect_fails") and not s.get("partial")
+        ):
+            return False
         (dest / "logs").mkdir(parents=True, exist_ok=True)
+        if s.get("done_rc") is not None:
+            (dest / "done").write_text(f"rc={s['done_rc']}\n")
         rows = s.get("results", [])
         text = results_yml(s.get("suite", "sanity"), rows, run_id)
         if s.get("suite_status"):
@@ -187,7 +217,20 @@ class FakeOps(sq.Ops):
         if s.get("unfinished"):
             text += f"        -\n            name: test_{s['unfinished']}\n"
         (dest / "logs" / "results.yml").write_text(text)
-        return True
+        return not s.get("collect_fails")
+
+    def record(
+        self, vm: str, run_id: str, dest: Path, probe: bool = True
+    ) -> dict[str, Any] | None:
+        _, s = self.runs[run_id]
+        rec = s.get("record")
+        if rec is not None:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "inputs.json").write_text(json.dumps(rec))
+        return rec
+
+    def remove_run(self, vm: str, run_id: str) -> None:
+        self._call(f"remove {run_id}", vm)
 
     def save_crash(self, vm: str, dest: Path) -> None:
         self._call("save_crash", vm)
@@ -268,6 +311,24 @@ class TestKeepMounted:
         assert starts == ["sanity.1of2", "sanityn.1of1", "sanity.2of2"]
         assert reused == []
 
+    def test_a_filling_group_reuses_the_vm_without_keeping_either_mount(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [
+            _job("sanity.before", ["1"], 600),
+            _job("sanity.fills", ["2", "3"], 500),
+            _job("sanity.after", ["4"], 400),
+        ]
+        jobs[1].update(fills={"2": ["ost"], "3": ["ost"]}, reformat=True)
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        queue = _queue(tmp_path, jobs, ops, max_vms=1)
+        queue.run()
+        assert len(ops.made) == 1
+        assert not [call for call, _ in ops.calls if call.startswith("reuse")]
+        assert [job["attempts"][0]["start"]["from"] for job in jobs] == [
+            "format"
+        ] * 3
+
     def test_not_after_a_failure(self, tmp_path: Path) -> None:
         jobs = [
             _job("sanity.fail", ["1"], 600),
@@ -291,6 +352,47 @@ class TestKeepMounted:
             _job("sanity.2of2", ["2"], 500),
         ]
         assert self._run(tmp_path, jobs, keep_mounted=False)[1] == []
+
+
+class TestRemoveRun:
+    """A passed job's run directory goes from the guest once its results
+    are in; a failed one stays for whoever looks into it."""
+
+    def test_only_passed_runs(self, tmp_path: Path) -> None:
+        jobs = [_job("sanity", ["1"], 600), _job("sanityn", ["1"], 500)]
+        ops = FakeOps(
+            {
+                "sanity": [_pass(["1"])],
+                "sanityn": [{"verdict": "done", "results": [("1", "FAIL", 3)]}]
+                * 3,
+            }
+        )
+        _queue(tmp_path, jobs, ops, max_vms=1).run()
+        removed = [w.split()[1] for w, _ in ops.calls if w.startswith("remove")]
+        assert removed == [jobs[0]["attempts"][0]["run_id"]]
+        assert jobs[0]["state"] == "done"
+
+    def test_the_guest_command(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        got: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            sq.suite_run,
+            "_ssh",
+            lambda node, cmd, **kw: got.append((node, cmd)),
+        )
+        ops = sq.Ops({}, tmp_path)
+        monkeypatch.setattr(
+            ops, "_t", lambda vm: SuiteTarget(vm, "cluster", "c1", ["c1", "s1"])
+        )
+        ops.remove_run("tt-q1", "sanity.1")
+        assert got == [("c1", "rm -rf /root/ltvm-suite/sanity.1")]
+
+        def unreachable(*a: Any, **kw: Any) -> None:
+            raise sq.Unreachable("no answer")
+
+        monkeypatch.setattr(sq.suite_run, "_ssh", unreachable)
+        ops.remove_run("tt-q1", "sanity.1")
 
 
 class TestFreshJobs:
@@ -360,43 +462,269 @@ class TestFreshJobs:
         assert [w for w, _ in ops.calls].count("create") == 2
 
 
-class TestChunkForTarget:
-    def _jobs(self, n: int, est: float) -> list[dict[str, Any]]:
-        return [_job(f"s.{i}", ["1"], int(est)) for i in range(n)]
+@pytest.mark.parametrize(
+    "target, finish, selected",
+    [
+        (None, [5000, 4900, 4880, 4890], 2),
+        (80.0, [5000, 4700, 4300, 4500], 1),
+        (70.0, [5000, 4700, 4300, 4500], 2),
+    ],
+)
+def test_target_prefers_first_meeting_it_and_untargeted_picks_fastest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: float | None,
+    finish: list[int],
+    selected: int,
+) -> None:
+    q = _queue(
+        tmp_path,
+        [],
+        FakeOps({}),
+        resource_target=85,
+        chunk_minutes=40,
+        target_minutes=target,
+    )
+    q.capacity = sq.suite_schedule.Host(32, 4, 10, {}, {})
+    indices: dict[tuple[tuple[str, float], ...], int] = {}
 
-    def test_spare_machines_get_long_jobs(self) -> None:
-        # 2 h of work on 12 VMs is 10 min each: a 60 min target leaves
-        # 47 min for the longest job.
-        jobs = self._jobs(24, 300)
-        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 12}, 3600)
-        assert chunk == 3600 - sq.BRING_UP_SECONDS - 600
-        assert notes == []
+    def cut(limits: dict[str, float]) -> list[dict[str, Any]]:
+        i = indices.setdefault(tuple(sorted(limits.items())), len(indices))
+        return [_job(str(i), ["1"], 60)]
 
-    def test_a_tight_target_cuts_short_and_says_what_it_needs(self) -> None:
-        jobs = self._jobs(40, 600)  # 400 min of work
-        chunk, notes = sq.chunk_for_target(jobs, {"max_vms": 4}, 2400)
-        assert chunk is None
-        assert len(notes) == 1
-        # 24000 s over (2400 - 180 - 300) s per VM
-        assert notes[0].endswith("that needs about 13")
+    monkeypatch.setattr(
+        sq,
+        "project_queue",
+        lambda q, jobs: {"finish_s": finish[int(jobs[0]["id"])]},
+    )
+    chosen = sq.cut_for_resources(cut, cut({}), q)
+    assert int(chosen[0]["id"]) == selected
 
-    def test_clusters_count_against_their_own_slots(self) -> None:
-        jobs = self._jobs(2, 600)
-        c = _job("c.1", ["1"], 3000)
-        c["shape"] = "cl"
-        cfg = {
-            "max_vms": 2,
-            "max_clusters": 1,
-            "shapes": {
-                "single": {"kind": "single"},
-                "cl": {"kind": "cluster"},
-            },
-        }
-        chunk, _ = sq.chunk_for_target(jobs + [c], cfg, 3600)
-        assert chunk == 3600 - sq.BRING_UP_SECONDS - 3000
+
+def test_cut_shortens_the_tail_behind_an_indivisible_job(tmp_path):
+    q = _queue(tmp_path, [], FakeOps({}), resource_target=85, chunk_minutes=40)
+    q.capacity = sq.suite_schedule.Host(60000, 90, 256, {}, {})
+    fixed = _job("large-scale", ["1"], 2500)
+    fixed["kind"] = "cluster"
+    coarse = _job("sanity", ["1", "2"], 2000)
+    halves = [_job("sanity.1", ["1"], 1000), _job("sanity.2", ["2"], 1000)]
+
+    def cut(limits):
+        if limits == {"single": 1200.0}:
+            return [fixed, *halves]
+        if len(limits) == 2:
+            return [
+                fixed,
+                *[_job(f"tiny.{i}", [str(i)], 500) for i in range(4)],
+            ]
+        return [fixed, coarse]
+
+    assert sq.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
+    assert q.cfg["chunk_by_kind"] == {"single": 20.0}
 
 
 class TestWorkers:
+    def test_fork_demand_uses_pss_forecast_and_respects_live_growth(
+        self, tmp_path
+    ):
+        job = _job("sanity", ["1"], 100)
+        job["fork_group"] = "group"
+        q = _queue(tmp_path, [job], FakeOps({}), resource_target=85, mem=1792)
+        q.disk = sq.DiskWatch(q, 0)
+        q.disk.page_reporting = True
+        q.fork_ready["group"] = "digest"
+        packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
+        pool = sq.mem_pool.plan(10000, 2000, [], [], [], packing, True)
+        q.capacity = sq.suite_schedule.Host(
+            8000, 4, 10, {}, {}, packing, pool, held={"tt-q1": 940}
+        )
+
+        demand = q.scheduled_job(job).demand
+        assert demand.mem == 680
+        assert demand.spreads == (260.0,)
+
+        rec = q.vm_record("tt-q1", 1)
+        rec.update(fork_key="digest", fork_path=str(tmp_path / "digest"))
+        assert q.scheduled_job(job, active="tt-q1").demand.mem == 940
+
+    def test_resource_forecast_follows_the_ready_fork_kind(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _job("sanity", ["1"], 100)
+        job["fork_group"] = "group"
+        q = _queue(tmp_path, [job], FakeOps({}), resource_target=85)
+        q.disk = sq.DiskWatch(q, 0)
+        key = sq.disk_usage.profile(q.ops.spec("single"), q.cfg)
+        estimate = sq.resource_estimate.Estimate
+        for mode, cpu in (("ordinary", 0.9), ("fork", 0.3)):
+            q.disk.history.record_job(
+                key, "sanity", {"cpu": estimate(cpu, 0, cpu)}, kind=mode
+            )
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        q.refresh_resources()
+        assert q.scheduled_job(job).demand.cpu == 0.9
+
+        monkeypatch.setattr(q, "fork_ready", {"group": "digest"}, raising=False)
+        assert q.scheduled_job(job).demand.cpu == 0.3
+
+        vm = q.vm_record("tt-q1", 1)
+        vm.update(fork_key="digest", fork_path=str(tmp_path / "digest"))
+        monkeypatch.setattr(q, "fork_ready", {}, raising=False)
+        assert q.scheduled_job(job, active="tt-q1").demand.cpu == 0.3
+
+    def test_resource_room_moves_from_singles_to_clusters(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jobs = [_job("single", ["1"], 800), _job("cluster", ["2"], 400)]
+        jobs[1].update(kind="cluster", shape="cluster")
+        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        q = _queue(tmp_path, jobs, ops, resource_target=85)
+        q.disk = sq.DiskWatch(q, 0)
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        q.run()
+        assert [j["state"] for j in jobs] == ["done", "done"]
+        assert ops.made == [("tt-q1", "single"), ("tt-q-cl1", "cluster")]
+        assert ops.vms == set()
+        assert q.allocations == {}
+
+    @pytest.mark.parametrize("recovers", [True, False])
+    def test_resource_queue_retries_a_shape_after_setup_failures(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovers: bool
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 800)]
+        ops = FakeOps({"sanity": [_pass(["1"])]})
+        ops.fail_create.add("tt-q1")
+        create = ops.create
+
+        def recover(vm: str, shape: str) -> bool:
+            if recovers and len(ops.made) == sq.MAX_SETUP_FAILURES:
+                ops.fail_create.clear()
+            return create(vm, shape)
+
+        monkeypatch.setattr(ops, "create", recover)
+        monkeypatch.setattr(sq, "SHAPE_RETRY_SECONDS", 0)
+        q = _queue(tmp_path, jobs, ops, resource_target=85)
+        q.disk = sq.DiskWatch(q, 0)
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        q.run()
+        attempts = sq.MAX_SETUP_FAILURES
+        assert len(ops.made) == (attempts + 1 if recovers else 2 * attempts)
+        assert jobs[0]["state"] == ("done" if recovers else "pending")
+        log = (tmp_path / sq.LOG).read_text()
+        assert "retrying in" in log
+        assert (
+            "1 pending jobs left after create or deploy failed" in log
+        ) is not recovers
+        assert not q.allocations
+
+    def test_generic_worker_errors_do_not_block_the_shape(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _job("sanity", ["1"], 60)
+        ops = FakeOps({"sanity": [_pass(["1"])]})
+        create = ops.create
+        remaining = sq.MAX_SETUP_FAILURES
+
+        def transient_error(vm: str, shape: str) -> bool:
+            nonlocal remaining
+            if remaining:
+                remaining -= 1
+                raise ValueError("worker bookkeeping error")
+            return create(vm, shape)
+
+        monkeypatch.setattr(ops, "create", transient_error)
+        q = _queue(tmp_path, [job], ops, resource_target=85)
+        q.disk = sq.DiskWatch(q, 0)
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        q.run()
+        assert job["state"] == "done"
+        assert not q.unavailable
+        assert "retrying in" not in (tmp_path / sq.LOG).read_text()
+
+    @pytest.mark.parametrize("memory, keeps", [(16000, True), (8000, False)])
+    def test_idle_worker_reuses_its_shape_if_the_head_can_still_start(
+        self, tmp_path: Path, memory: int, keeps: bool
+    ) -> None:
+        ended, next_job, head = [
+            _job(name, ["1"], est)
+            for name, est in (("ended", 60), ("next", 300), ("head", 900))
+        ]
+        ended["state"] = "done"
+        head.update(kind="cluster", shape="cluster")
+        q = _queue(
+            tmp_path, [ended, next_job, head], FakeOps({}), resource_target=85
+        )
+        q.capacity = sq.suite_schedule.Host(memory, 12, 24, {}, {})
+        vm = "tt-q1"
+        q.vm_record(vm, 1)
+        q.allocations[vm] = (ended, sq.now())
+        assert q.take_ready(vm, "single") is (next_job if keeps else None)
+        if keeps:
+            selected = q.select_job()
+            assert selected is not None and selected.entry is head
+
+    def test_a_queue_with_no_disk_for_another_machine_says_so(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        running, waiting = _job("a", ["1"], 60), _job("b", ["1"], 60)
+        q = _queue(
+            tmp_path, [running, waiting], FakeOps({}), resource_target=85
+        )
+        q.capacity = sq.suite_schedule.Host(64000, 64, 64, {"/d": -1}, {})
+        q.vm_record("tt-q1", 1)
+        q.reserve_job("tt-q1", running)
+        t = 1000.0
+        monkeypatch.setattr(sq, "now", lambda: t)
+        log = tmp_path / sq.LOG
+
+        def look() -> str:
+            assert q.select_job() is None
+            q.note_short()
+            return log.read_text() if log.exists() else ""
+
+        assert "no room" not in look()
+        t += sq.SHORT_LOG_SECONDS
+        look()
+        assert look().count("no room for another machine: ") == 1
+        assert q.state["short"]["since"] == 1000.0
+        assert list(q.state["short"]["reasons"]) == ["disk"]
+        q.capacity = sq.suite_schedule.Host(64000, 64, 64, {}, {})
+        assert q.select_job() is not None
+        q.note_short()
+        assert q.state["short"] is None
+
+    @pytest.mark.parametrize("state", ["done", "failed"])
+    def test_launch_leaves_terminal_job_untouched(
+        self, tmp_path: Path, state: str
+    ) -> None:
+        job = _job("sanity", ["1"], 60)
+        job["state"] = state
+        ops = FakeOps({})
+        q = _queue(tmp_path, [job], ops)
+        dest = q.dest(job, 1)
+        dest.mkdir(parents=True)
+        marker = dest / "saved"
+        marker.touch()
+        assert q.launch("tt-q1", job) == sq.Outcome(state, rebuild=False)
+        assert marker.exists()
+        assert job["state"] == state and not job["attempts"] and not ops.calls
+
     def test_all_pass_and_every_vm_is_destroyed(self, tmp_path: Path) -> None:
         jobs = [
             _job("sanity.1of3", ["1", "2"], 300),
@@ -471,6 +799,40 @@ class TestWorkers:
         assert s["suites"][0]["pass"] == 4
         assert s["suites"][0]["unfinished"] == 0
         assert s["jobs"][0]["result"] == "pass"
+
+    def test_retry_logs_how_its_inputs_differ(self, tmp_path: Path) -> None:
+        def rec(image: str, lustre: str) -> dict[str, Any]:
+            return {
+                "nodes": {"tt-q1": {"modules": {"lustre": {"loaded": lustre}}}},
+                "random_inputs": {
+                    "T32IMAGE": {
+                        "tests": {"conf-sanity 32d": {"images": [image]}}
+                    }
+                },
+            }
+
+        jobs = [_job("conf-sanity", ["32c", "32d"], 60)]
+        ops = FakeOps(
+            {
+                "conf-sanity": [
+                    {
+                        "verdict": "crash",
+                        "results": [("32c", "PASS", 3)],
+                        "unfinished": "32d",
+                        "record": rec("disk2_12.tar.bz2", "aa"),
+                    },
+                    {**_pass(["32d"]), "record": rec("disk2_7.tar.bz2", "bb")},
+                ]
+            }
+        )
+        _queue(tmp_path, jobs, ops, max_vms=1).run()
+        log = (tmp_path / "queue.log").read_text()
+        assert "conf-sanity attempt 2 inputs differ from attempt 1" in log
+        assert (
+            "T32IMAGE.conf-sanity 32d: disk2_12.tar.bz2 -> disk2_7.tar.bz2"
+            in log
+        )
+        assert "module build ids differ: 1 (lustre)" in log
 
     def test_second_crash_fails_the_job(self, tmp_path: Path) -> None:
         crash = {"verdict": "crash", "results": [], "unfinished": "2"}
@@ -815,6 +1177,56 @@ class TestResume:
         assert [j["state"] for j in jobs] == ["done", "done", "done"]
         assert ops.vms == set()
 
+    def test_resource_queue_cli_resume_does_not_relaunch_adopted_job(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.test_parser_coverage import ltvm
+
+        job = _job("sanity", ["1"], 60)
+        ops = FakeOps({"sanity": [_pass(["1"])]})
+        q = _queue(tmp_path, [job], ops, resource_target=85)
+        vm = "tt-q1"
+        rec = q.vm_record(vm, 1)
+        rec.update(up=sq.now(), result="up")
+        ops.vms.add(vm)
+        job.update(
+            state="running",
+            vm=vm,
+            attempts=[
+                {
+                    "n": 1,
+                    "vm": vm,
+                    "run_id": "sanity.original",
+                    "only": ["1"],
+                    "started": sq.now(),
+                    "ended": None,
+                    "verdict": None,
+                    "dest": "jobs/sanity",
+                }
+            ],
+        )
+        ops.runs["sanity.original"] = (vm, _pass(["1"]))
+        q.save()
+        monkeypatch.setattr(sq, "Ops", lambda cfg, qdir: ops)
+        monkeypatch.setattr(sq.QueueWatch, "for_queue", lambda q: None)
+        monkeypatch.setattr(
+            sq.DiskWatch, "for_queue", lambda q: sq.DiskWatch(q, 0)
+        )
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
+        )
+        args = ltvm.build_parser().parse_args(
+            ["suite", "queue", "--resume", str(tmp_path)]
+        )
+        assert sq.cmd_suite_queue(args) == 0
+        saved = json.loads((tmp_path / sq.STATE).read_text())["jobs"][0]
+        assert saved["state"] == "done"
+        assert [a["run_id"] for a in saved["attempts"]] == ["sanity.original"]
+        assert not any(w.startswith("start") for w, _ in ops.calls)
+        assert not ops.vms
+
     def test_running_job_on_a_gone_vm_goes_back(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60)]
         ops = FakeOps({})
@@ -824,6 +1236,156 @@ class TestResume:
         sq.prepare_resume(q)
         assert jobs[0]["state"] == "pending"
         assert jobs[0]["attempts"] == []
+
+
+class TestCollection:
+    """A result counts only if this attempt's copy brought it back."""
+
+    def test_a_failed_copy_does_not_score_an_old_result(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        # Left by an attempt a dead runner dropped.
+        stale = tmp_path / "jobs" / "sanity" / "logs"
+        stale.mkdir(parents=True)
+        (stale / "results.yml").write_text(
+            results_yml("sanity", [("1", "PASS", 3)], "old")
+        )
+        failed = {"verdict": "done", "collect_fails": True, "record": {}}
+        ops = FakeOps({"sanity": [dict(failed), dict(failed)]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "collection-failed",
+            "collection-failed",
+        ]
+        assert jobs[0]["state"] == "failed"
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "collection-failed"
+        assert s["suites"][0]["pass"] == 0
+        assert not (tmp_path / "jobs" / "sanity" / "inputs.json").exists()
+        assert not sp.TimingStore().durations("ldiskfs", "sanity")
+
+    def test_a_partial_copy_is_not_scored_and_the_job_retries(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1", "2"], 60)]
+        partial = {
+            "verdict": "done",
+            "collect_fails": True,
+            "partial": True,
+            "results": [("1", "PASS", 3)],
+        }
+        ops = FakeOps({"sanity": [partial, _pass(["1", "2"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "collection-failed",
+            "done",
+        ]
+        assert jobs[0]["attempts"][1]["only"] == ["1", "2"]
+        assert not (tmp_path / "jobs" / "sanity").exists()
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "pass"
+        assert sp.TimingStore().durations("ldiskfs", "sanity") == {
+            "1": [3],
+            "2": [3],
+        }
+
+    def test_an_uncollected_failed_run_is_not_retried(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("sanity", ["1"], 60)]
+        failed = {"verdict": "done", "rc": 1, "collect_fails": True}
+        ops = FakeOps({"sanity": [failed, _pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+            "collection-failed"
+        ]
+        assert jobs[0]["attempts"][0]["rc"] == 1
+        assert jobs[0]["state"] == "failed"
+        assert len(ops.scripts["sanity"]) == 1
+
+    def test_a_run_that_ends_after_the_timeout_poll_is_done(
+        self, tmp_path: Path
+    ) -> None:
+        job = _job("sanity", [], 60, only=False)
+        job["tests"] = None
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {
+                        "verdict": "hang",
+                        "results": [("1", "FAIL", 3)],
+                        "done_rc": 1,
+                    },
+                    _pass(["1"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, [job], ops, max_vms=1, job_timeout=0.0001)
+        q.run()
+        assert [a["verdict"] for a in job["attempts"]] == ["done"]
+        assert job["attempts"][0]["rc"] == 1
+        s = sq.summarize(tmp_path, q.state)
+        assert s["jobs"][0]["result"] == "fail"
+        assert ("save_crash", "tt-q1") not in ops.calls
+
+    def test_an_adopted_run_keeps_its_rc_after_contact_is_lost(
+        self, tmp_path: Path
+    ) -> None:
+        jobs = [_job("a", ["1"], 60)]
+        ops = FakeOps({"a": [_pass(["1"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q.lost_seconds = -1
+        t0 = sq.now()
+        q.state["vms"] = [
+            {
+                "name": "tt-q1",
+                "index": 1,
+                "created": t0,
+                "up": t0,
+                "destroyed": None,
+                "vcpus": 2,
+                "mem": 3072,
+                "result": "up",
+            }
+        ]
+        ops.vms = {"tt-q1"}
+        jobs[0].update(state="running", vm="tt-q1")
+        jobs[0]["attempts"] = [
+            {
+                "n": 1,
+                "vm": "tt-q1",
+                "run_id": "a.1",
+                "only": ["1"],
+                "started": t0 - 7200,
+                "ended": None,
+                "verdict": None,
+                "dest": "jobs/a",
+            }
+        ]
+        ops.runs["a.1"] = (
+            "tt-q1",
+            {"verdict": "done", "rc": 1, "results": [("1", "FAIL", 1)]},
+        )
+        sq.prepare_resume(q)
+        ops.unreachable = {"tt-q1"}
+        destroy = ops.destroy
+
+        def remade(vm: str, shape: str = "single") -> bool:
+            # The retry's machine answers.
+            ops.unreachable.discard(vm)
+            return destroy(vm, shape)
+
+        ops.destroy = remade  # type: ignore[method-assign]
+        q.run()
+        att = jobs[0]["attempts"]
+        assert [a["verdict"] for a in att] == ["collection-failed"]
+        assert att[0]["rc"] == 1
+        assert jobs[0]["state"] == "failed"
+        assert len(ops.scripts["a"]) == 1
 
 
 class TestSummary:
@@ -1055,17 +1617,29 @@ class TestCommand:
         assert sq.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["jobs"][0]["only"] == ["2", "3"]
-        assert out["config"]["max_vms"] == sq.DEFAULT_MAX_VMS
+        assert out["config"]["max_vms"] is None
+        assert out["config"]["max_clusters"] is None
+        assert out["config"]["resource_target"] == 85
+        assert out["schedule"]["finish_s"] > 0
+        assert out["schedule"]["timeline"][0]["shapes"] == {"single": 1}
 
     def test_refuses_an_existing_vm_name(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         from tests.test_suite_plan import _script, _tree
 
         tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
         monkeypatch.setattr(
-            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q2"
+            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q1"
         )
+
+        def unexpected_run(*args):
+            pytest.fail("Queue started despite a conflicting initial VM")
+
+        monkeypatch.setattr(sq, "_run", unexpected_run)
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(
@@ -1084,8 +1658,22 @@ class TestCommand:
                 str(tmp_path / "q"),
             ]
         )
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exc:
             sq.cmd_suite_queue(args)
+        assert exc.value.code == 1
+        assert "VM or cluster tt-q1 exists already" in capsys.readouterr().err
+        assert not (tmp_path / "q" / sq.STATE).exists()
+
+    @pytest.mark.parametrize(
+        "argv, error",
+        [
+            (["/missing/ltvm", "create", "unused"], "ltvm guest launch"),
+            (["/missing/qemu-system-x86_64", "-nographic"], "QEMU launch"),
+        ],
+    )
+    def test_unit_guest_launch_guard(self, argv: list[str], error: str) -> None:
+        with pytest.raises(AssertionError, match=error):
+            sq.subprocess.run(argv, check=True)
 
     def test_create_argv_passes_the_shape_through(self) -> None:
         ops = sq.Ops(
@@ -1249,6 +1837,20 @@ class TestReviewFixes:
         ops.start("tt-q1", job, "sanity.1")
         assert got[1]["only"] == "185 186" and got[1]["except_"] == "185a"
         assert got[1]["start_at"] is None
+
+    def test_collect_does_not_count_debug_logs(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The queue drops the count, so it costs no ssh to make."""
+        got: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            sq.suite_run, "collect", lambda *a, **kw: got.append(kw)
+        )
+        ops = sq.Ops({}, tmp_path)
+        monkeypatch.setattr(ops, "_t", lambda vm: vm)
+        assert ops.collect("tt-q1", "sanity.1", tmp_path)
+        assert ops.collect("tt-q1", "sanity.2-timewarp", tmp_path)
+        assert [kw["count"] for kw in got] == [False, False]
 
     def test_a_worker_error_drops_the_attempt_and_goes_on(
         self, tmp_path: Path
@@ -1415,8 +2017,8 @@ class TestDial:
         cfg = sq.config_from_args(args)
         dial = sq.dial_from_args(args, cfg)
         assert dial is not None
-        # A 3072 MB VM; 4 and 5 nodes of 2048 MB.
-        assert dial.shape_gb == {"single": 3.0, "cluster": 8.0, "c3": 10.0}
+        # A 3072 MB VM; 4 and 5 nodes of 1536 MB.
+        assert dial.shape_gb == {"single": 3.0, "cluster": 6.0, "c3": 7.5}
 
     def test_rotation_key_and_refusals(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

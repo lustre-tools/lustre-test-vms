@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import subprocess
+import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_cluster, vm_commands
+from ltvm_pkg import qmp, vm_cluster, vm_commands
 from ltvm_pkg.deploy import premount_cleanup_script
 from ltvm_pkg.nic_spec import NicSpec
+from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_state import (
     DISK_SIZE_BYTES,
     ROOT_SIZE_BYTES,
@@ -453,6 +457,7 @@ def _seed_vm_files(
     *,
     mdt: int = 0,
     ost: int = 0,
+    kdump: bool | None = None,
 ) -> VMInfo:
     """Create overlay, data disks, and info file for *name*."""
     vm = VMInfo(
@@ -462,6 +467,7 @@ def _seed_vm_files(
         tap=f"tap-{name}",
         mdt_disks=mdt,
         ost_disks=ost,
+        kdump=kdump,
     )
     vm.save()
     vm.overlay_path.write_text("")
@@ -560,6 +566,17 @@ class TestCmdCreateValidation:
         out = capsys.readouterr().out
         assert "already running" in out
 
+    def test_existing_fork_does_not_register_its_private_ip(self, tmp_vmdir):
+        VMInfo("forked", "10.77.0.15", fork_ram="/ram", ssh_port=1234).save()
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.wait_for_ssh") as wait,
+            patch("ltvm_pkg.vm_commands.register_ssh_name") as register,
+        ):
+            vm_commands.cmd_create(_create_args(name="forked"))
+        assert wait.call_args.args[0] == "ltvm-fork/forked"
+        register.assert_not_called()
+
     def test_existing_stopped_vm_starts(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -621,6 +638,21 @@ class TestCmdDestroy:
         mock_kill.assert_not_called()
         assert "destroy: ghost not found" in capsys.readouterr().out
 
+    def test_destroy_missing_leaves_a_running_vm_its_name(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """One of that name runs from another VM directory."""
+        with (
+            patch.object(
+                vm_commands.bridge_addresses,
+                "running_nics",
+                return_value={"tap-x": "ghost"},
+            ),
+            patch("ltvm_pkg.vm_commands.unregister_ssh_name") as mock_unreg,
+        ):
+            vm_commands.cmd_destroy(argparse.Namespace(names=["ghost"]))
+        mock_unreg.assert_not_called()
+
     def test_destroy_live_vm_kills_and_unregisters(
         self,
         tmp_vmdir: Path,
@@ -633,7 +665,7 @@ class TestCmdDestroy:
         ):
             vm_commands.cmd_destroy(args)
         mock_kill.assert_called_once()
-        mock_unreg.assert_called_once_with("live")
+        mock_unreg.assert_called_once_with("live", vm.ip)
         assert not vm.info_path.exists()
         assert not vm.overlay_path.exists()
 
@@ -677,10 +709,12 @@ class TestOrphanClusterRecord:
         assert other.path.exists()
 
     @staticmethod
-    def _create(name: str, sockets: Path) -> None:
+    def _create(name: str, sockets: Path, dry_run: bool = False) -> None:
         # The same node twice dies right after the existing-record check.
         args = argparse.Namespace(
-            name=name, nodes=["client:co9-x", "client:co9-x"]
+            name=name,
+            nodes=["client:co9-x", "client:co9-x"],
+            dry_run=dry_run,
         )
         with (
             patch("ltvm_pkg.vm_cluster.SOCKETS", sockets),
@@ -697,6 +731,14 @@ class TestOrphanClusterRecord:
         captured = capsys.readouterr()
         assert "removed stale cluster record co9" in captured.out
         assert "listed more than once" in captured.err
+
+    def test_a_dry_run_keeps_an_orphan_record(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = self._record("co9", ["co9-gone"])
+        self._create("co9", cluster.path.parent, dry_run=True)
+        assert cluster.path.exists()
+        assert "removed" not in capsys.readouterr().out
 
     def test_create_refuses_a_live_cluster(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
@@ -1172,11 +1214,130 @@ _CLEANUP_CMD = f"cd {LIBDIR}/tests && LUSTRE={LIBDIR} bash llmountcleanup.sh && 
 class TestCmdLlmount:
     """cmd_llmount runs the correct remote commands and forwards exit codes."""
 
+    @pytest.fixture(autouse=True)
+    def drops(self) -> Iterator[list[dict[str, str]]]:
+        got: list[dict[str, str]] = []
+        with patch(
+            "ltvm_pkg.deploy.drop_page_cache",
+            side_effect=lambda nodes, out=None: got.append(nodes),
+        ):
+            yield got
+
+    @pytest.mark.parametrize(
+        ("cleanup", "rc", "dropped"),
+        [(False, 0, True), (False, 1, False), (True, 0, False)],
+    )
+    def test_a_mount_that_worked_drops_the_page_cache(
+        self,
+        tmp_vmdir: Path,
+        drops: list[dict[str, str]],
+        cleanup: bool,
+        rc: int,
+        dropped: bool,
+    ) -> None:
+        _seed_vm_files(tmp_vmdir, "live")
+        r = MagicMock(returncode=rc, stdout="", stderr="")
+        args = argparse.Namespace(name="live", timeout=300, cleanup=cleanup)
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.configure_test_disks"),
+            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
+            pytest.raises(SystemExit),
+        ):
+            vm_commands.cmd_llmount(args)
+        assert [list(d) for d in drops] == ([["live"]] if dropped else [])
+
     def test_missing_vm_dies(self, tmp_vmdir: Path) -> None:
         args = argparse.Namespace(name="ghost", timeout=300, cleanup=False)
         with pytest.raises(SystemExit) as exc:
             vm_commands.cmd_llmount(args)
         assert exc.value.code == 2  # EXIT_NOT_FOUND
+
+    @pytest.mark.parametrize("cleanup", [False, True])
+    def test_json_is_all_of_stdout(
+        self,
+        tmp_vmdir: Path,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        cleanup: bool,
+    ) -> None:
+        """--json was ignored: the script's output was all of stdout."""
+        _seed_vm_files(tmp_vmdir, "live")
+        args = argparse.Namespace(vm="live", cleanup=cleanup, json=True)
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+
+        def ssh(*a: Any, stream: Any, **kw: Any) -> MagicMock:
+            print("script output", file=stream)
+            return MagicMock(returncode=3)
+
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.configure_test_disks"),
+            patch("ltvm_pkg.vm_commands.run_ssh", ssh),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 3
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        action = "unmount" if cleanup else "mount"
+        assert json.loads(out) == {"vm": "live", "action": action, "rc": 3}
+        assert "script output" in err
+
+    def test_json_error_goes_to_stderr(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = argparse.Namespace(vm="ghost", json=True)
+        with pytest.raises(SystemExit) as exc:
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 2
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "VM 'ghost' not found"}
+
+    def test_json_error_for_a_vm_another_session_claimed(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _seed_vm_files(tmp_vmdir, "live")
+        args = argparse.Namespace(vm="live", json=True)
+        held = vm_commands.vm_claim.ClaimHeld("live is claimed")
+        with (
+            patch("ltvm_pkg.vm_claim.check", side_effect=held),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "live is claimed"}
+
+    def test_json_error_for_a_failed_pi_check(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _seed_vm_files(tmp_vmdir, "live")
+        vm = vm_commands.VMInfo.load("live")
+        vm.ost_pi = "512"
+        args = argparse.Namespace(vm="live", json=True)
+        with (
+            patch.object(vm_commands.VMInfo, "load", return_value=vm),
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_commands.configure_test_disks"),
+            patch(
+                "ltvm_pkg.vm_commands.run_ssh",
+                return_value=MagicMock(returncode=0),
+            ),
+            patch(
+                "ltvm_pkg.nvme_pi.verify_mount",
+                side_effect=RuntimeError("no PI"),
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_commands.cmd_llmount(args)
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": "no PI"}
 
     def test_not_running_dies(self, tmp_vmdir: Path) -> None:
         _seed_vm_files(tmp_vmdir, "stopped")
@@ -1406,6 +1567,7 @@ class TestSeedKdumpBoot:
             kernel=str(kdir / "vmlinux"),
             kver="5.14.0-test",
             os_id=os_id,
+            kdump=True,
         )
 
     def _ssh_results(self, present: bool):
@@ -1444,12 +1606,16 @@ class TestSeedKdumpBoot:
         (cmd,) = [c.args[1] for c in mock_ssh.call_args_list]
         assert cmd.startswith("test -f /boot/vmlinuz-5.14.0-test")
         assert "systemctl --no-block start kdump " in cmd
-        assert "restart" not in cmd
+        assert "restart kdump" not in cmd
         assert "dracut" not in cmd
         # NMI panic for every later boot too, for kernels older than
         # sysctl.* on the cmdline.
         assert "kernel.panic_on_unrecovered_nmi = 1" in cmd
         assert f"sysctl -q -p {vm_commands.NMI_SYSCTL_CONF}" in cmd
+        # io_uring on, where the kernel can turn it off.
+        assert vm_commands.IO_URING_SYSCTL_CONF in cmd
+        # journald's info messages off the console from here on.
+        assert vm_commands.JOURNALD_CONSOLE_CONF in cmd
 
     def test_fast_path_script_runs(self, tmp_path: Path) -> None:
         """The probe script itself, run by a real shell: the exit status
@@ -1546,6 +1712,79 @@ class TestSeedKdumpBoot:
         else:
             assert conf.read_text() == want
             assert log.read_text() == f"-q -p {conf}\n"
+
+    @pytest.mark.parametrize("has_sysctl", [True, False])
+    def test_io_uring_is_enabled(
+        self, tmp_path: Path, has_sysctl: bool
+    ) -> None:
+        """The script itself, in a shell: where the kernel has
+        kernel.io_uring_disabled (EL9 and EL10 default it to 2) the
+        drop-in sets it to 0 and is applied now; a kernel without the
+        sysctl gets no drop-in and no error."""
+        knob = tmp_path / "io_uring_disabled"
+        if has_sysctl:
+            knob.write_text("2\n")
+        conf = tmp_path / "io-uring.conf"
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        log = tmp_path / "sysctl.log"
+        (bindir / "sysctl").write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+        (bindir / "sysctl").chmod(0o755)
+        script = (
+            vm_commands._io_uring_script()
+            .replace(vm_commands._IO_URING_SYSCTL, str(knob))
+            .replace(vm_commands.IO_URING_SYSCTL_CONF, str(conf))
+        )
+        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        if has_sysctl:
+            assert conf.read_text() == "kernel.io_uring_disabled = 0\n"
+            assert log.read_text() == f"-q -p {conf}\n"
+        else:
+            assert not conf.exists()
+            assert not log.exists()
+
+    def test_journald_console_level(self, tmp_path: Path) -> None:
+        """The script itself, in a shell: a runtime drop-in, gone at the
+        next boot so its progress shows, and journald restarted without
+        waiting for it."""
+        conf = tmp_path / "run" / "journald.conf.d" / "90-ltvm-console.conf"
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        log = tmp_path / "systemctl.log"
+        (bindir / "systemctl").write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+        (bindir / "systemctl").chmod(0o755)
+        assert vm_commands.JOURNALD_CONSOLE_CONF.startswith("/run/")
+        script = vm_commands._journald_console_script().replace(
+            os.path.dirname(vm_commands.JOURNALD_CONSOLE_CONF),
+            str(conf.parent),
+        )
+        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        assert conf.read_text() == "[Journal]\nMaxLevelConsole=notice\n"
+        assert log.read_text() == "--no-block restart systemd-journald\n"
+
+    @pytest.mark.parametrize("before", [None, "", "10.0.0.9 mine\n"])
+    def test_missing_etc_hosts_is_written(
+        self, tmp_path: Path, before: str | None
+    ) -> None:
+        """An image without /etc/hosts gets the one new images ship; a
+        file with anything in it is left alone."""
+        with patch(
+            "ltvm_pkg.vm_commands.run_ssh",
+            side_effect=self._ssh_results(present=True),
+        ) as mock_ssh:
+            vm_commands._seed_kdump_boot(self._vm(tmp_path))
+        script = vm_commands.GUEST_HOSTS_DEFAULT_SCRIPT
+        assert script in mock_ssh.call_args_list[0].args[1]
+        hosts = tmp_path / "hosts"
+        if before is not None:
+            hosts.write_text(before)
+        subprocess.run(
+            ["sh", "-c", script.replace("/etc/hosts", str(hosts))], check=True
+        )
+        stock = (TARGETS_DIR / "common" / "hosts").read_text()
+        assert hosts.read_text() == (before or stock)
 
     def test_fast_path_debian_uses_kdump_config(self, tmp_path: Path) -> None:
         vm = self._vm(tmp_path, os_id="ubuntu24")
@@ -2192,7 +2431,7 @@ class TestCmdNmi:
     def test_success_path(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        _seed_vm_files(tmp_vmdir, "nmi-ok")
+        _seed_vm_files(tmp_vmdir, "nmi-ok", kdump=True)
         args = argparse.Namespace(name="nmi-ok", json=False)
         r = MagicMock(returncode=0, stdout="", stderr="")
         with (
@@ -2376,6 +2615,34 @@ class TestQmpNmi:
             pytest.raises(RuntimeError, match="inject-nmi not supported"),
         ):
             vm_commands._qmp_nmi(qmp)
+
+    def test_skips_a_stale_reply_and_negotiation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """QEMU busy loading a snapshot can run a request another client
+        gave up on after this connection opened: its reply comes here,
+        and its qmp_capabilities leaves this one negotiated already."""
+        monkeypatch.setattr(qmp, "_IDS", itertools.count(7))
+        monkeypatch.setattr(vm_commands.os, "getpid", lambda: 1)
+        frames = [
+            b'{"QMP": {"version": "8"}}\n',
+            b'{"return": {}, "id": "ltvm-9-1-caps"}\n',
+            b'{"event": "RESUME"}\n',
+            b'{"error": {"class": "CommandNotFound", "desc": "Capabilities '
+            b'negotiation is already complete, command ignored"}, '
+            b'"id": "ltvm-1-7-caps"}\n',
+            b'{"return": {"status": "running"}, "id": "ltvm-9-1"}\n',
+            b'{"return": {"status": "paused"}, "id": "ltvm-1-7"}\n',
+        ]
+        sock = self._fake_socket(frames)
+        with patch("socket.socket", return_value=sock):
+            got = vm_commands.qmp_execute(tmp_path / "q.qmp", "query-status")
+        assert got == {"status": "paused"}
+        sent = [json.loads(c.args[0]) for c in sock.sendall.call_args_list]
+        assert [m["execute"] for m in sent] == [
+            "qmp_capabilities",
+            "query-status",
+        ]
 
     def test_socket_closed_before_greeting_raises(self, tmp_path: Path) -> None:
         qmp = tmp_path / "q.qmp"

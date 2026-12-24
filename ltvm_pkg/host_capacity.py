@@ -25,12 +25,15 @@ mem_pool.plan) and reports, under stable JSON keys (version 1):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
 from typing import Any
 
-from . import mem_packing, mem_pool, queue_share
+from . import guest_reclaim, mem_packing, mem_pool, queue_share
+from .qemu_run import LiveMemory
+from .vm_state import VMInfo
 
 VERSION = 1
 # Past this many, the count is reported as at least it.
@@ -64,11 +67,13 @@ def admit_counts(
     cpus: int,
     busy: float | None,
     vcpus_used: int,
+    reclaim: bool = False,
 ) -> dict[str, int]:
     """How many more guests of *mem* MiB and *vcpus* vCPUs pooled
     admission would take now, by kind and evictability: memory by
     mem_pool.plan, CPU for queue guests by the busy share and
-    packing_cpu_target, and for every guest the vCPU ceiling."""
+    packing_cpu_target, and for every guest the vCPU ceiling.
+    *reclaim* says they boot with guest reclaim."""
     ceiling = max(0, int(cpus * packing.vcpu_ratio) - vcpus_used)
     by_vcpu = ceiling // max(1, vcpus)
     out = {}
@@ -88,7 +93,13 @@ def admit_counts(
                 [(mem, kind, False, evict)] * n,
                 packing,
                 room.ksm,
+                reclaim,
+                limits=room.limits,
             )
+            if room.ceiling_room is not None:
+                # What room.margin already took off, r.margin replaces.
+                left = room.ceiling_room + room.margin - r.margin
+                return r.fits and r.need <= left
             return r.fits
 
         n = min(_count(fits), by_vcpu)
@@ -99,7 +110,27 @@ def admit_counts(
     return out
 
 
-def report(mem: int = 2048, vcpus: int = 4) -> dict[str, Any]:
+def fixed_admits(
+    packing: mem_packing.Packing, live: LiveMemory, mem: int
+) -> int | None:
+    """How many guests of *mem* MiB that no queue may evict macOS takes
+    now (qemu_run.macos_fixed); None where admit_counts says."""
+    from . import qemu_run
+
+    if not qemu_run.macos_fixed(packing, None):
+        return None
+    budget = qemu_run.memory_budget()
+    if budget is None:
+        return None
+    limit, counted = qemu_run.fixed_count(budget)
+    left = min(
+        limit - sum(mb for _, mb in counted),
+        qemu_run._reserved_room(live, "", 1, fixed=True),
+    )
+    return max(0, left) // max(1, mem)
+
+
+def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
     """The capacity report; ``{"version", "packing", "error"}`` when
     the host's packing is not pooled or its memory cannot be read."""
     from . import qemu_run
@@ -119,20 +150,24 @@ def report(mem: int = 2048, vcpus: int = 4) -> dict[str, Any]:
     queues = queue_share.running()
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
-        live = qemu_run.LiveMemory(
-            live.available_mb, qemu_run.REFUSING_PRESSURE, psi
+        live = dataclasses.replace(
+            live, pressure=qemu_run.REFUSING_PRESSURE, psi=psi
         )
     guests, tenants, ksm = qemu_run.pooled_inputs(packing)
     total = qemu_run._read_meminfo_mb("MemTotal")
-    pool = mem_pool.plan(
-        live.available_mb,
-        qemu_run._memory_reserve(total, pooled=True),
-        guests,
-        tenants,
-        [],
-        packing,
-        ksm,
+    pool = qemu_run.pooled_ceiling(
+        mem_pool.plan(
+            live.available_mb,
+            qemu_run._memory_reserve(total, pooled=True),
+            guests,
+            tenants,
+            [],
+            packing,
+            ksm,
+            limits=live.limits,
+        )
     )
+    ordinary = fixed_admits(packing, live, mem)
     cap, room_cpus = qemu_run.fill_queues(pool, queues, packing, busy)
     cpus = mem_packing.host_cpus()
     vcpus_used = sum(o.vcpus for o in qemu_run._running_vms())
@@ -192,6 +227,12 @@ def report(mem: int = 2048, vcpus: int = 4) -> dict[str, Any]:
                     cpus,
                     busy,
                     vcpus_used,
+                    guest_reclaim.expected(VMInfo(name="ltvm-new", ip="")),
+                ),
+                **(
+                    {}
+                    if ordinary is None
+                    else {"single": ordinary, "node": ordinary}
                 ),
             },
             "queue_capacity": {

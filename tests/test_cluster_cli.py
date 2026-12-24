@@ -24,18 +24,22 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_cluster
+from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.vm_state import (
+    EXIT_UNREACHABLE,
     ClusterInfo,
     ClusterNotFound,
+    VMInfo,
     VMNotFound,
 )
 
@@ -74,6 +78,16 @@ def cmd_cluster(args: argparse.Namespace) -> int:
     """Dispatch a parsed namespace the way main() does."""
     rc = args.func(args)
     return int(rc) if isinstance(rc, int) else EXIT_OK
+
+
+def test_deploy_dispatch_passes_zfs_arc_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = []
+    monkeypatch.setattr(vm_cluster, "cmd_cluster_deploy", seen.append)
+    args = _ns("deploy", "co4", "--zfs", "--zfs-arc-max", "256M")
+    assert cmd_cluster(args) == EXIT_OK
+    assert seen[0].zfs_arc_max == "256M"
 
 
 def _expect_usage_error(action: str, *cargs: str) -> str:
@@ -729,8 +743,10 @@ class TestClusterDeployArgs:
         assert rc == EXIT_OK
         ns = self._ns_call()
         assert ns.name == "co1"
-        # Default --build is "." (cwd).
-        assert ns.lustre_source == "."
+        # No --build: cmd_cluster_deploy builds the cwd, and
+        # --image-lustre can tell that none was given.
+        assert ns.lustre_source is None
+        assert ns.image_lustre is False
         assert ns.mount is False
         assert ns.server_only is False
         assert ns.force_compat is False
@@ -1315,6 +1331,10 @@ class TestCmdClusterDestroyBehavior:
         assert not (tmp_sockets / "co1.cluster").exists()
 
 
+# TestCmdClusterLlmountBehavior stubs it; keep the real one.
+_REAL_READ_KEPT_BLOCKS = deploy.read_kept_blocks
+
+
 class TestCmdClusterLlmountBehavior:
     """llmount runs from the first client, and only on a running cluster."""
 
@@ -1334,9 +1354,7 @@ class TestCmdClusterLlmountBehavior:
             patch.object(
                 vm_cluster.VMInfo,
                 "load",
-                side_effect=lambda n: MagicMock(
-                    ip=self._IPS[n], os_id="rocky9"
-                ),
+                side_effect=lambda n: VMInfo(n, self._IPS[n], os_id="rocky9"),
             ),
             patch.object(vm_cluster, "run") as run,
             patch(
@@ -1347,9 +1365,48 @@ class TestCmdClusterLlmountBehavior:
             run.return_value = MagicMock(returncode=0)
             self.run = run
             self.kept = kept
-            with patch.object(vm_cluster, "_check_mounted") as checked:
+            self.drops: list[dict[str, str]] = []
+            with (
+                patch.object(vm_cluster, "_check_mounted") as checked,
+                patch.object(vm_cluster, "is_running", return_value=True),
+                patch.object(
+                    vm_cluster._NodeWatch,
+                    "run",
+                    lambda self, argv, *a, **kw: run(argv).returncode,
+                ),
+                patch(
+                    "ltvm_pkg.deploy.drop_page_cache",
+                    side_effect=lambda nodes, out=None: self.drops.append(
+                        nodes
+                    ),
+                ),
+            ):
                 self.checked = checked
                 yield
+
+    @pytest.mark.parametrize(
+        ("kw", "nodes"),
+        [
+            (
+                {},
+                {
+                    "co1-mds": "10.0.0.10",
+                    "co1-cli": "10.0.0.12",
+                    "co1-cli2": "x",
+                },
+            ),
+            ({"server_only": True}, {"co1-mds": "10.0.0.10"}),
+            ({"cleanup": True}, None),
+        ],
+    )
+    def test_a_mount_drops_the_page_cache(
+        self, kw: dict[str, Any], nodes: dict[str, str] | None
+    ) -> None:
+        """Every node once mounted; a servers-only mount leaves the
+        clients alone, and an unmount drops nothing."""
+        with patch.object(vm_cluster, "_node_state", return_value="up"):
+            vm_cluster.cmd_cluster_llmount(self._ns(**kw))
+        assert self.drops == ([nodes] if nodes else [])
 
     def test_refuses_without_the_cluster_block(self) -> None:
         """Regression: with no cluster block in the first client's
@@ -1361,6 +1418,26 @@ class TestCmdClusterLlmountBehavior:
                 vm_cluster.cmd_cluster_llmount(self._ns())
         assert exc.value.code == EXIT_ERROR
         assert self.kept.call_args.args[0] == "10.0.0.12"
+        assert not self.run.called
+
+    def test_an_unreachable_node_is_reported_as_one(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """It was said to have no cluster configuration, with advice to
+        deploy again."""
+        self.kept.side_effect = _REAL_READ_KEPT_BLOCKS
+        refused = "ssh: connect to host 10.0.0.12 port 22: No route to host"
+        r = subprocess.CompletedProcess([], 255, "", refused)
+        with (
+            patch.object(vm_cluster, "_node_state", return_value="up"),
+            patch.object(deploy, "run_ssh", return_value=r),
+            pytest.raises(SystemExit) as exc,
+        ):
+            vm_cluster.cmd_cluster_llmount(self._ns())
+        assert exc.value.code == EXIT_UNREACHABLE
+        err = capsys.readouterr().err
+        assert "co1-cli" in err and refused in err
+        assert "no cluster configuration" not in err
         assert not self.run.called
 
     def test_cleanup_needs_no_cluster_block(self) -> None:
@@ -1461,6 +1538,16 @@ class TestCmdClusterLlmountBehavior:
             vm_cluster.cmd_cluster_llmount(self._ns())
         assert "root@10.0.0.10" in self.run.call_args.args[0]
 
+    def test_no_format_mounts_what_the_disks_hold(self) -> None:
+        with patch.object(vm_cluster, "_node_state", return_value="up"):
+            vm_cluster.cmd_cluster_llmount(self._ns())
+            assert "NOFORMAT" not in self.run.call_args.args[0][-1]
+            vm_cluster.cmd_cluster_llmount(self._ns(no_format=True))
+        # In the environment: 2.15's llmount.sh ignores --no-format.
+        cmd = self.run.call_args.args[0][-1]
+        assert cmd.startswith("export NOFORMAT=true; ")
+        assert cmd.endswith("bash llmount.sh")
+
     def test_script_failure_is_an_error(self) -> None:
         self.run.return_value = MagicMock(returncode=5)
         with patch.object(vm_cluster, "_node_state", return_value="up"):
@@ -1491,6 +1578,106 @@ class TestCmdClusterLlmountBehavior:
         assert "llmountcleanup.sh" in calls[0][-1]
         assert calls[-1][-2] == "root@10.0.0.10"
         assert "setupall server_only" in calls[-1][-1]
+
+
+class TestLlmountWatchesTheNodes:
+    """The scripts wait on a node that died, and ssh on a guest that
+    rebooted, so a panic used to show as a timeout."""
+
+    @pytest.fixture(autouse=True)
+    def _cluster(self, tmp_sockets: Path) -> Any:
+        self.sockets = tmp_sockets
+        self.cluster = ClusterInfo(
+            name="co1",
+            nodes=[
+                {"name": "co1-oss", "roles": ["mgs", "mds", "oss"]},
+                {"name": "co1-cli", "roles": ["client"]},
+            ],
+        )
+        self.scripts = {"llmountcleanup.sh": "true", "llmount.sh": "true"}
+        self.running = True
+        (tmp_sockets / "co1-oss.log").write_text(
+            "Kernel panic - not syncing: an earlier one\n"
+        )
+
+        def argv(host: str, cmd: str, **kw: Any) -> list[str]:
+            for script, body in self.scripts.items():
+                if f"bash {script}" in cmd:
+                    return ["bash", "-c", body]
+            return ["true"]
+
+        with (
+            patch.object(
+                vm_cluster.VMInfo, "load", side_effect=lambda n: VMInfo(n, n)
+            ),
+            patch.object(vm_cluster, "sshpass_ssh_argv", side_effect=argv),
+            patch.object(
+                vm_cluster, "is_running", side_effect=lambda vm: self.running
+            ),
+            patch.object(vm_cluster, "_check_mounted"),
+            patch("ltvm_pkg.deploy.drop_page_cache"),
+        ):
+            yield
+
+    def _mount(self, timeout: int = 5) -> None:
+        vm_cluster._run_llmount(self.cluster, "rhel", timeout=timeout)
+
+    @pytest.mark.parametrize("script", ["llmount.sh", "llmountcleanup.sh"])
+    def test_a_panic_ends_the_wait(
+        self, script: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        log = shlex.quote(str(self.sockets / "co1-oss.log"))
+        self.scripts[script] = (
+            f"echo 'Kernel panic - not syncing: LBUG' >> {log}; exec sleep 30"
+        )
+        with pytest.raises(SystemExit) as exc:
+            self._mount()
+        assert exc.value.code == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"co1-oss panicked during {script}" in err
+        assert "crash-collect co1-oss" in err
+
+    def test_a_panic_in_the_sweep_is_reported_as_one(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: it was blamed on llmount.sh, or missed when the
+        reboot printed more than the watch keeps."""
+
+        def sweep(*a: Any, **kw: Any) -> MagicMock:
+            with open(self.sockets / "co1-oss.log", "a") as log:
+                log.write("Kernel panic - not syncing: LBUG\n")
+            return MagicMock(returncode=0)
+
+        with (
+            patch.object(vm_cluster, "run", side_effect=sweep) as run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            self._mount()
+        assert exc.value.code == EXIT_ERROR
+        assert run.call_count == 1
+        err = capsys.readouterr().err
+        assert "co1-oss panicked during the sweep before llmount.sh" in err
+
+    def test_a_dead_qemu_ends_the_wait(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.running = False
+        self.scripts["llmount.sh"] = "exec sleep 30"
+        with pytest.raises(SystemExit) as exc:
+            self._mount()
+        assert exc.value.code == EXIT_ERROR
+        assert "co1-oss's QEMU exited" in capsys.readouterr().err
+
+    def test_the_timeout_still_holds(self) -> None:
+        from ltvm_pkg.vm_state import EXIT_TIMEOUT
+
+        self.scripts["llmount.sh"] = "exec sleep 30"
+        with pytest.raises(SystemExit) as exc:
+            self._mount(timeout=1)
+        assert exc.value.code == EXIT_TIMEOUT
+
+    def test_an_earlier_panic_is_not_this_mounts(self) -> None:
+        self._mount()
 
 
 class TestServerOnlyMountScript:
@@ -1569,7 +1756,7 @@ class TestCheckMounted:
             patch.object(
                 vm_cluster.VMInfo,
                 "load",
-                side_effect=lambda n: MagicMock(ip=ips[n]),
+                side_effect=lambda n: VMInfo(n, ips[n]),
             ),
             patch.object(vm_cluster, "run", side_effect=fake_run),
         ):
@@ -1591,6 +1778,25 @@ class TestCheckMounted:
         with pytest.raises(SystemExit):
             self._check()
         assert "2 of 3 targets" in capsys.readouterr().err
+
+    def test_an_ssh_failure_is_reported_as_one(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: the empty output of a failed ssh was parsed, and
+        reported as "not enough values to unpack"."""
+        failed = subprocess.CompletedProcess(
+            [], 255, "", "ssh: connect to host 10.0.0.1 port 22: No route\n"
+        )
+        with (
+            patch.object(vm_cluster, "run", return_value=failed),
+            pytest.raises(SystemExit),
+        ):
+            self._check()
+        err = capsys.readouterr().err
+        assert "on co1-cli" in err
+        assert "rc=255" in err
+        assert "No route" in err
+        assert "unpack" not in err
 
     def test_no_client(self, capsys: pytest.CaptureFixture[str]) -> None:
         self.mounts["co1-cli"] = "0 0"
@@ -1633,6 +1839,7 @@ class TestCmdClusterDeployMountLimit:
             ],
         )
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -1649,7 +1856,7 @@ class TestCmdClusterDeployMountLimit:
                 vm_cluster,
                 "_deploy_one_node",
                 side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
+            ) as node_deploy,
             patch.object(vm_cluster, "probe_mgs_lnet"),
             patch.object(vm_cluster, "generate_local_sh", return_value=""),
             patch.object(
@@ -1672,7 +1879,24 @@ class TestCmdClusterDeployMountLimit:
                     **args,
                 )
             )
+        self.node_deploy = node_deploy
         return int(llmount.call_args.kwargs["timeout"])
+
+    def test_zfs_arc_max_reaches_every_node(self, tmp_path: Path) -> None:
+        with patch.object(vm_cluster, "_staged_zfs", return_value=None):
+            self._deploy(tmp_path, fstype="zfs", zfs_arc_max="768m")
+        got = {c.kwargs["zfs_arc_max"] for c in self.node_deploy.call_args_list}
+        assert got == {"768M"}
+
+    def test_zfs_arc_max_refused_before_deploying(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            patch.object(vm_cluster, "_staged_zfs", return_value=None),
+            pytest.raises(SystemExit),
+        ):
+            self._deploy(tmp_path, fstype="zfs", zfs_arc_max="lots")
+        assert "--zfs-arc-max" in capsys.readouterr().err
 
     def test_scales_with_the_targets(self, tmp_path: Path) -> None:
         from ltvm_pkg.deploy import llmount_timeout
@@ -1704,6 +1928,7 @@ class TestCmdClusterDeployBuildsForTheNodes:
             name="co3", nodes=[{"name": "co3-mds", "roles": ["mgs", "mds"]}]
         )
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="mofed",
@@ -1760,6 +1985,7 @@ class TestCmdClusterDeployBuildsForTheNodes:
             ],
         )
         srv = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="aarch64",
             variant="base",
@@ -1767,6 +1993,7 @@ class TestCmdClusterDeployBuildsForTheNodes:
             ip="10.0.0.5",
         )
         cli = MagicMock(
+            ost_pi="",
             os_id="rocky10-16k",
             arch="aarch64",
             variant="base",
@@ -1829,6 +2056,7 @@ class TestCmdClusterDeployIpFamily:
             os_family = "rhel"
 
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -1899,6 +2127,7 @@ class TestCmdClusterDeployOstCount:
             os_family = "rhel"
 
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -2009,6 +2238,7 @@ class TestCmdClusterDeployMdtPlacement:
             os_family = "rhel"
 
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -2115,6 +2345,7 @@ class TestCmdClusterDeployFstype:
             str(tree), "rocky9", arch="x86_64", kernel="k", variant="base"
         ).mkdir(parents=True, exist_ok=True)
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -2242,6 +2473,7 @@ class TestCmdClusterDeployUserspaceOnly:
             ],
         )
         node = MagicMock(
+            ost_pi="",
             os_id="rocky9",
             arch="x86_64",
             variant="base",
@@ -2332,7 +2564,7 @@ class TestCmdClusterExecBehavior:
 
     def test_target_by_role(self, tmp_sockets: Path) -> None:
         _save_cluster(name="co1")
-        fake_vm = MagicMock(ip="10.0.0.11")
+        fake_vm = VMInfo("co1-oss", "10.0.0.11")
         completed = MagicMock(stdout="ok\n", stderr="", returncode=0)
         with (
             patch.object(vm_cluster, "VMInfo") as mock_vm,
@@ -2364,7 +2596,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed),
         ):
-            mock_vm.load.return_value = MagicMock(ip="1.2.3.4")
+            mock_vm.load.return_value = VMInfo("co1-mds", "1.2.3.4")
             with pytest.raises(SystemExit):
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2393,7 +2625,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed) as ssh,
         ):
-            mock_vm.load.return_value = MagicMock(ip="10.0.0.11")
+            mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             with pytest.raises(SystemExit):
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2420,7 +2652,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed) as ssh,
         ):
-            mock_vm.load.return_value = MagicMock(ip="10.0.0.11")
+            mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             with pytest.raises(SystemExit):
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2452,7 +2684,7 @@ class TestCmdClusterExecBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster, "run_ssh", return_value=completed),
         ):
-            mock_vm.load.return_value = MagicMock(ip="1.2.3.4")
+            mock_vm.load.return_value = VMInfo("co1-mds", "1.2.3.4")
             with pytest.raises(SystemExit) as exc:
                 vm_cluster.cmd_cluster_exec(
                     argparse.Namespace(
@@ -2485,7 +2717,7 @@ class TestCmdClusterSshBehavior:
             patch.object(vm_cluster, "VMInfo") as mock_vm,
             patch.object(vm_cluster.os, "execvp") as ev,
         ):
-            mock_vm.load.return_value = MagicMock(ip="10.0.0.11")
+            mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             vm_cluster.cmd_cluster_ssh(
                 argparse.Namespace(
                     name="co1",
@@ -3016,6 +3248,7 @@ class TestCmdClusterDeployServersOrClients:
         def vm(name: str) -> MagicMock:
             client = name.endswith("c1")
             return MagicMock(
+                ost_pi="",
                 os_id="rocky9" if client else "rocky8",
                 arch="x86_64",
                 variant="base",
@@ -3095,6 +3328,26 @@ class TestCmdClusterDeployServersOrClients:
         ]
         assert sorted(deployed) == ["co3-c1", "co3-mds", "co3-oss"]
 
+    def test_named_nodes_only(self, tmp_path: Path) -> None:
+        builds, deployed, written = self._deploy(
+            tmp_path, only_nodes=["co3-oss", "co3-c1"]
+        )
+        assert sorted(b[b.index("lustre") + 1] for b in builds) == [
+            "rocky8",
+            "rocky9",
+        ]
+        assert sorted(deployed) == ["co3-c1", "co3-oss"]
+        assert sorted(written) == ["co3-c1", "co3-mds", "co3-oss"]
+
+    def test_named_nodes_refusals(self, tmp_path: Path) -> None:
+        for flags in (
+            {"only_nodes": ["co3-nope"]},
+            {"only_nodes": ["co3-oss"], "server_only": True},
+            {"only_nodes": ["co3-c1"], "zfs": True},
+        ):
+            with pytest.raises(SystemExit):
+                self._deploy(tmp_path, **flags)
+
     def test_both_or_zfs_for_clients_is_refused(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):
             self._deploy(tmp_path, server_only=True, client_only=True)
@@ -3158,3 +3411,50 @@ class TestClusterSshTimeoutDefault:
         monkeypatch.setenv("LTVM_SSH_TIMEOUT", "77")
         r = _RUN_PREFIXED([sys.executable, "-c", code], "n", timeout=60)
         assert r.stdout.split()[-1] == "77"
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_llmount_json_is_all_of_stdout(
+    cleanup: bool,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--json was ignored: the script's output was all of stdout."""
+    from ltvm_pkg.cli import cluster
+
+    # capfd's own sys.stdout does not go through fd 1.
+    monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+    args = argparse.Namespace(
+        name="co1", cleanup=cleanup, server_only=False, timeout=9, json=True
+    )
+
+    def mount(ns: argparse.Namespace) -> None:
+        print("Running the script...", flush=True)
+        subprocess.run(["echo", "script output"], check=True)
+
+    with patch("ltvm_pkg.vm_cluster.cmd_cluster_llmount", mount):
+        assert cluster.cmd_cluster_llmount(args) == 0
+    sys.stdout.flush()
+    out, err = capfd.readouterr()
+    action = "unmount" if cleanup else "mount"
+    assert json.loads(out) == {"cluster": "co1", "action": action, "rc": 0}
+    assert "script output" in err
+
+
+def test_llmount_json_error_is_all_there_is(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ltvm_pkg.cli import cluster
+    from ltvm_pkg.qemu_run import die
+
+    args = argparse.Namespace(
+        name="co1", cleanup=False, server_only=False, timeout=9, json=True
+    )
+    with patch(
+        "ltvm_pkg.vm_cluster.cmd_cluster_llmount",
+        lambda ns: die("llmount.sh failed (rc=2)"),
+    ):
+        assert cluster.cmd_cluster_llmount(args) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert json.loads(err) == {"error": "llmount.sh failed (rc=2)"}

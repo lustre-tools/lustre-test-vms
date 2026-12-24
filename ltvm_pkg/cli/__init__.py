@@ -22,6 +22,13 @@ from pathlib import Path
 from typing import Any
 
 from ltvm_pkg import host_setup
+from ltvm_pkg.cli.bisect import (
+    cmd_bisect_commits,
+    cmd_bisect_resume,
+    cmd_bisect_status,
+    cmd_bisect_stop,
+    cmd_bisect_subtests,
+)
 from ltvm_pkg.cli.build import (
     _do_build_container,
     _gate_lustre_validation,
@@ -96,6 +103,7 @@ GITHUB_REPO = os.environ.get("LTVM_GITHUB_REPO", "lustre-tools/lustre-test-vms")
 # _cli_attr indirection at call time, so order here is mostly a
 # style issue -- but keep it consistent with the "constants first,
 # submodule re-exports second" pattern.
+from ltvm_pkg.cli.check import cmd_build_check  # noqa: E402
 from ltvm_pkg.cli.cluster import (  # noqa: E402
     cmd_cluster_create,
     cmd_cluster_deploy,
@@ -159,13 +167,21 @@ from ltvm_pkg.cli.setup import (  # noqa: E402
     cmd_uninstall,
     cmd_update,
 )
+from ltvm_pkg.cli.snapshot import (  # noqa: E402
+    cmd_cluster_restore,
+    cmd_cluster_snapshot,
+)
 from ltvm_pkg.cli.suite import (  # noqa: E402
     cmd_suite_collect,
     cmd_suite_dial,
+    cmd_suite_flake,
+    cmd_suite_needs,
     cmd_suite_queue,
     cmd_suite_run,
     cmd_suite_status,
     cmd_suite_timings,
+    cmd_suite_upgrade,
+    cmd_suite_waits,
 )
 from ltvm_pkg.cli.targets import (  # noqa: E402
     _VALIDATE_EXIT,
@@ -192,6 +208,7 @@ from ltvm_pkg.cli.vm import (  # noqa: E402
     cmd_snapshot,
     cmd_vm_link,
     cmd_vm_record,
+    cmd_vm_reimage,
     cmd_vm_set,
     cmd_vm_shmrdmad,
     cmd_vm_start,
@@ -262,6 +279,7 @@ __all__ = [
     "build_kernel",
     "build_lustre",
     "cmd_build_all",
+    "cmd_build_check",
     "cmd_build_release",
     "cmd_build_container",
     "cmd_build_image",
@@ -282,6 +300,8 @@ __all__ = [
     "cmd_cluster_llmount",
     "cmd_cluster_ssh",
     "cmd_cluster_start",
+    "cmd_cluster_restore",
+    "cmd_cluster_snapshot",
     "cmd_cluster_status",
     "cmd_cluster_stop",
     "cmd_completion",
@@ -296,6 +316,11 @@ __all__ = [
     "cmd_fetch",
     "cmd_list",
     "cmd_llmount",
+    "cmd_bisect_commits",
+    "cmd_bisect_resume",
+    "cmd_bisect_status",
+    "cmd_bisect_stop",
+    "cmd_bisect_subtests",
     "cmd_make_install",
     "cmd_make_reinstall",
     "cmd_make_uninstall",
@@ -313,10 +338,14 @@ __all__ = [
     "cmd_status",
     "cmd_suite_collect",
     "cmd_suite_dial",
+    "cmd_suite_flake",
+    "cmd_suite_upgrade",
+    "cmd_suite_needs",
     "cmd_suite_queue",
     "cmd_suite_run",
     "cmd_suite_status",
     "cmd_suite_timings",
+    "cmd_suite_waits",
     "cmd_target_archive",
     "cmd_target_export",
     "cmd_target_restore",
@@ -327,6 +356,7 @@ __all__ = [
     "cmd_validate",
     "cmd_vm_set",
     "cmd_vm_link",
+    "cmd_vm_reimage",
     "cmd_vm_shmrdmad",
     "cmd_vm_start",
     "cmd_vm_stop",

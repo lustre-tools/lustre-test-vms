@@ -1,4 +1,4 @@
-.PHONY: lint fix format typecheck test test-fast test-e2e test-sh coverage check hooks install uninstall
+.PHONY: lint fix format typecheck test test-fast test-e2e test-sh shellcheck coverage check hooks install uninstall
 
 # Lint only (report errors, don't fix)
 lint:
@@ -21,15 +21,19 @@ typecheck:
 # Tests run in parallel (pytest-xdist): one worker per core, at most
 # eight, past which this suite gets no faster.  A plain `uv run pytest`
 # stays serial, which suits running one file.
-PYTEST_PARALLEL = -n auto --maxprocesses=16
+PYTEST_PARALLEL = -n auto --maxprocesses=8
+
+# Agent shells set PYTHONDONTWRITEBYTECODE, and then every worker of
+# every run compiles all the test files again.
+PYTEST = env -u PYTHONDONTWRITEBYTECODE uv run pytest
 
 # Run tests (with coverage summary in terminal)
 test:
-	uv run pytest $(PYTEST_PARALLEL)
+	$(PYTEST) $(PYTEST_PARALLEL)
 
 # Run tests without coverage (faster iteration during development)
 test-fast:
-	uv run pytest $(PYTEST_PARALLEL) --no-cov -q
+	$(PYTEST) $(PYTEST_PARALLEL) --no-cov -q
 
 # Run end-to-end tests (requires root, KVM, and a built rocky9 image).
 # These drive the real `ltvm` binary; they skip cleanly when the host
@@ -37,18 +41,35 @@ test-fast:
 # holds the three root-filesystem scripts, which write to / and must
 # only be run inside a throwaway machine (see CLAUDE.md).
 test-e2e:
-	uv run pytest tests/test_e2e/ -v --no-cov
+	$(PYTEST) tests/test_e2e/ -v --no-cov
 
 # Shell-level tests for the LNet setup scripts baked into every image.
-# Plain bash, no pytest -- 44 assertions over targets/common/setup-*.sh.
+# Plain bash, no pytest: they run targets/common/setup-*.sh.
 test-sh:
 	@for t in tests/test_setup_*.sh; do \
 		echo "== $$t"; bash "$$t" || exit 1; \
 	done
 
+# shellcheck at warning level.  SC2034 (unused variable) and SC2148 (no
+# shebang) misread files that are sourced.  The files skipped have
+# reports of their own; some feed artifact input hashes, so cleaning one
+# of those up makes what is built from it stale.
+SHELLCHECK_SKIP = \
+	ltvm_pkg/mofed-kmod-build-inner.sh \
+	ltvm_pkg/wait-census.sh \
+	scripts/build-linux-qemu-inner.sh \
+	shmrdma/bench/bench-matrix.sh \
+	targets/common/setup-ssh.sh
+
+shellcheck:
+	@git ls-files '*.sh' .githooks targets/common/rc.local \
+		ltvm_pkg/host-config/ltvm-dnsmasq-reload \
+		$(SHELLCHECK_SKIP:%=':!%') ':!tests/fixtures' | \
+		xargs shellcheck -S warning -e SC2034,SC2148
+
 # Run tests + open HTML coverage report
 coverage:
-	uv run pytest $(PYTEST_PARALLEL) --cov-report=html
+	$(PYTEST) $(PYTEST_PARALLEL) --cov-report=html
 	@echo "Coverage report: htmlcov/index.html"
 
 # CI-friendly check (non-zero exit on any issue)

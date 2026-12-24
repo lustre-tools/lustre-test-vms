@@ -1,0 +1,165 @@
+From 408b005b65538f60a1dff83ca702a013002c6eb1 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 11:01:26 -0600
+Subject: [PATCH 19/23] backends: record discarded Windows shared RAM pages
+
+---
+ backends/hostmem-win32-shared.c        | 41 ++++++++++++++++++++++++--
+ include/hw/virtio/win32-shm-protocol.h |  8 +++++
+ include/system/hostmem-win32-shared.h  |  2 ++
+ system/physmem.c                       |  4 +++
+ 4 files changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/backends/hostmem-win32-shared.c b/backends/hostmem-win32-shared.c
+index bfa4921..b42ed18 100644
+--- a/backends/hostmem-win32-shared.c
++++ b/backends/hostmem-win32-shared.c
+@@ -3,6 +3,10 @@
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
+ #include "qemu/module.h"
++#include "qemu/atomic.h"
++#include "qemu/lockable.h"
++#include "qemu/thread.h"
++#include "hw/virtio/win32-shm-protocol.h"
+ #include "system/hostmem-win32-shared.h"
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(Win32SharedMemory, MEMORY_BACKEND_WIN32_SHARED)
+@@ -11,6 +15,7 @@ struct Win32SharedMemory {
+     HostMemoryBackend parent;
+     HANDLE section;
+     void *view;
++    QemuMutex trim_lock;
+ };
+ 
+ static Win32SharedMemory *win32_shared_owner(MemoryRegion *mr)
+@@ -28,25 +33,48 @@ HANDLE win32_shared_memory_handle(MemoryRegion *mr)
+     return s ? s->section : NULL;
+ }
+ 
++void win32_shared_memory_discarded(MemoryRegion *mr, uint64_t offset,
++                                   size_t length)
++{
++    Win32SharedMemory *s = win32_shared_owner(mr);
++    uint64_t first = offset / WIN_SHM_PAGE_SIZE;
++    uint64_t count = length / WIN_SHM_PAGE_SIZE;
++    WinShmTrim *trim;
++    uint64_t seq, record = 0;
++
++    if (!s) {
++        return;
++    }
++    if (first <= UINT32_MAX && count <= UINT32_MAX) {
++        record = (first << 32) | count;
++    }
++    trim = (void *)((uint8_t *)s->view + s->parent.size);
++    QEMU_LOCK_GUARD(&s->trim_lock);
++    seq = qatomic_read(&trim->sequence);
++    qatomic_set(&trim->records[seq % WIN_SHM_TRIM_RECORDS], record);
++    qatomic_store_release(&trim->sequence, seq + 1);
++}
++
+ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
+ {
+     Win32SharedMemory *s = MEMORY_BACKEND_WIN32_SHARED(backend);
+     g_autofree char *name = host_memory_backend_get_name(backend);
+     uint64_t size = backend->size;
++    uint64_t allocation = size + sizeof(WinShmTrim);
+ 
+-    if (!size || size % qemu_real_host_page_size()) {
++    if (!size || size % qemu_real_host_page_size() || allocation < size) {
+         error_setg(errp, "memory size must be a multiple of host page size");
+         return false;
+     }
+ 
+     s->section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+-                                    size >> 32, (DWORD)size, NULL);
++                                    allocation >> 32, (DWORD)allocation, NULL);
+     if (!s->section) {
+         error_setg_win32(errp, GetLastError(),
+                          "cannot create guest RAM section");
+         return false;
+     }
+-    s->view = MapViewOfFile(s->section, FILE_MAP_ALL_ACCESS, 0, 0, size);
++    s->view = MapViewOfFile(s->section, FILE_MAP_ALL_ACCESS, 0, 0, allocation);
+     if (!s->view) {
+         error_setg_win32(errp, GetLastError(), "cannot map guest RAM section");
+         return false;
+@@ -57,10 +85,16 @@ static bool win32_shared_alloc(HostMemoryBackend *backend, Error **errp)
+     return true;
+ }
+ 
++static void win32_shared_init(Object *obj)
++{
++    qemu_mutex_init(&MEMORY_BACKEND_WIN32_SHARED(obj)->trim_lock);
++}
++
+ static void win32_shared_finalize(Object *obj)
+ {
+     Win32SharedMemory *s = MEMORY_BACKEND_WIN32_SHARED(obj);
+ 
++    qemu_mutex_destroy(&s->trim_lock);
+     if (s->view) {
+         UnmapViewOfFile(s->view);
+     }
+@@ -78,6 +112,7 @@ static const TypeInfo win32_shared_info = {
+     .name = TYPE_MEMORY_BACKEND_WIN32_SHARED,
+     .parent = TYPE_MEMORY_BACKEND,
+     .instance_size = sizeof(Win32SharedMemory),
++    .instance_init = win32_shared_init,
+     .instance_finalize = win32_shared_finalize,
+     .class_init = win32_shared_class_init,
+ };
+diff --git a/include/hw/virtio/win32-shm-protocol.h b/include/hw/virtio/win32-shm-protocol.h
+index 762a829..283b8c5 100644
+--- a/include/hw/virtio/win32-shm-protocol.h
++++ b/include/hw/virtio/win32-shm-protocol.h
+@@ -58,4 +58,12 @@ typedef struct WinShmRequest {
+ 
+ _Static_assert(sizeof(WinShmRequest) == 2352, "WinShmRequest wire size");
+ 
++#define WIN_SHM_PAGE_SIZE 4096
++#define WIN_SHM_TRIM_RECORDS 4096
++
++typedef struct WinShmTrim {
++    uint64_t sequence;
++    uint64_t records[WIN_SHM_TRIM_RECORDS];
++} WinShmTrim;
++
+ #endif
+diff --git a/include/system/hostmem-win32-shared.h b/include/system/hostmem-win32-shared.h
+index 96bd4a8..e7e386d 100644
+--- a/include/system/hostmem-win32-shared.h
++++ b/include/system/hostmem-win32-shared.h
+@@ -7,4 +7,6 @@
+ #define TYPE_MEMORY_BACKEND_WIN32_SHARED "memory-backend-win32-shared"
+ 
+ HANDLE win32_shared_memory_handle(MemoryRegion *mr);
++void win32_shared_memory_discarded(MemoryRegion *mr, uint64_t offset, size_t length);
++
+ #endif
+diff --git a/system/physmem.c b/system/physmem.c
+index ddc50be..a5d5845 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -45,6 +45,9 @@
+ #include "system/qtest.h"
+ #include "system/physmem.h"
+ #include "system/ramblock.h"
++#ifdef CONFIG_WIN32
++#include "system/hostmem-win32-shared.h"
++#endif
+ #include "qemu/timer.h"
+ #include "qemu/config-file.h"
+ #include "qemu/error-report.h"
+@@ -4287,6 +4290,7 @@ int ram_block_discard_shared_range(RAMBlock *rb, uint64_t offset, size_t length)
+                 ret = -EIO;
+                 goto err;
+             }
++            win32_shared_memory_discarded(rb->mr, offset, length);
+ #else
+             ret = -ENOSYS;
+             error_report("%s: MADVISE not available %s:%" PRIx64 " +%zx (%d)",
+-- 
+2.43.0
+

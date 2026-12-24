@@ -4,6 +4,7 @@ by hand (no thread, no host reads)."""
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -62,10 +63,16 @@ class WatchOps(FakeOps):
             return RunStatus(run_id, "running", current="")
         return super().status(vm, run_id)
 
-    def collect(self, vm: str, run_id: str, dest: Path) -> bool:
+    def collect(
+        self,
+        vm: str,
+        run_id: str,
+        dest: Path,
+        terminal: RunStatus | None = None,
+    ) -> bool:
         _, s = self.runs[run_id]
         assert not s.get("evict"), "collect from an evicted guest"
-        return super().collect(vm, run_id, dest)
+        return super().collect(vm, run_id, dest, terminal=terminal)
 
 
 def _watched(
@@ -112,7 +119,7 @@ class TestEviction:
         # from the one it stopped in, and it still had its retry.
         assert job["attempts"][1]["only"] == ["1", "2", "3"]
         assert job["attempts"][2]["only"] == ["2", "3"]
-        assert [a["dest"] for a in job["attempts"]] == [
+        assert [a.get("dest") for a in job["attempts"]] == [
             "jobs/sanity",
             "jobs/sanity.retry",
             "jobs/.attempts/sanity/3",
@@ -316,6 +323,39 @@ class TestGate:
         assert len(released) == 2
         assert released[1] - released[0] >= 0.199
 
+    @pytest.mark.parametrize("scheduled", [False, True])
+    def test_a_fork_is_not_staggered(
+        self, tmp_path: Path, scheduled: bool
+    ) -> None:
+        packing = mem_packing.Packing(
+            0.5, 4.0, 5.0, mode="pooled", stagger=100.0
+        )
+        q = _watched(tmp_path, [], WatchOps({}), packing=packing)
+        q.fork_scheduling = scheduled
+        t = sq.now()
+        q.gate("tt-1", "single")
+        assert q.next_create - t == pytest.approx(100, abs=5)
+        turn = q.next_create
+        q.gate("tt-2", "single", [512])
+        assert sq.now() - t < 5
+        assert q.next_create == turn
+
+    @pytest.mark.parametrize("scheduled", [False, True])
+    def test_a_fork_waits_while_the_host_is_short(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        scheduled: bool,
+    ) -> None:
+        q = _watched(tmp_path, [], WatchOps({}))
+        q.fork_scheduling = scheduled
+        assert q.watch is not None
+        answers = iter([False, False, True])
+        monkeypatch.setattr(q.watch, "admitting", lambda: next(answers))
+        monkeypatch.setattr(sq.mem_watch, "POLL_S", 0.01)
+        q.gate("tt-1", "single", [512])
+        assert next(answers, None) is None
+
     def test_a_build_killed_in_setup_is_not_a_failure(
         self, tmp_path: Path
     ) -> None:
@@ -338,6 +378,39 @@ class TestGate:
         # watcher's doing.
         assert jobs[0]["state"] == "done"
         assert len(deploys) == 3
+
+
+def test_stagger_grants_ready_creates_in_dispatch_order(tmp_path: Path) -> None:
+    jobs = [_job("early", ["1"], 120), _job("late", ["1"], 60)]
+    q = _queue(tmp_path, jobs, FakeOps({}), fork=True, resource_target=85)
+    q.allocations = {"tt-1": (jobs[0], 1.0), "tt-2": (jobs[1], 2.0)}
+    q.next_create = sq.now() + 10
+    waiting = {name: threading.Event() for name in q.allocations}
+    finished = []
+
+    def hold(name: str, reason: str):
+        waiting[name].set()
+        return q_held(name, reason)
+
+    q_held = q.held
+    q.held = hold  # type: ignore[method-assign]
+
+    def start(name: str) -> None:
+        q.stagger_scheduled_create(name, 0.05)
+        finished.append(name)
+
+    late = threading.Thread(target=start, args=("tt-2",), daemon=True)
+    early = threading.Thread(target=start, args=("tt-1",), daemon=True)
+    late.start()
+    assert waiting["tt-2"].wait(2)
+    early.start()
+    assert waiting["tt-1"].wait(2)
+    with q.stagger:
+        q.next_create = 0
+        q.stagger.notify_all()
+    early.join(2)
+    late.join(2)
+    assert finished == ["tt-1", "tt-2"]
 
 
 class TestTick:

@@ -13,3 +13,6 @@ epel-release
 # optional and only affects tab completion.
 python3.11
 python3.11-pyyaml
+
+# `service`, which parallel-scale-cifs runs
+initscripts-service

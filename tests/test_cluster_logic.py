@@ -13,7 +13,8 @@ import pytest
 
 from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
+from ltvm_pkg.target_config import TARGETS_DIR
+from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 from tests.host_marks import needs_gnu_sed
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 
@@ -1018,6 +1019,19 @@ class TestGuestHostsBlock:
         assert lines[0] == "127.0.0.1 localhost"
         assert lines[1].startswith(vm_cluster.GUEST_HOSTS_BEGIN)
 
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_a_node_without_hosts_gets_localhost_too(
+        self, tmp_path: Path, empty: bool
+    ) -> None:
+        """debian13 images had no /etc/hosts; sed -i failed the deploy."""
+        hosts = tmp_path / "hosts"
+        if empty:
+            hosts.touch()
+        block = vm_cluster.cluster_hosts_block("co2", self.MEMBERS)
+        self._write(hosts, block)
+        stock = (TARGETS_DIR / "common" / "hosts").read_text()
+        assert hosts.read_text() == stock + block
+
 
 class TestClusterJsonOutput:
     """`--json` was accepted on every `cluster` subcommand and read by
@@ -1183,7 +1197,9 @@ class TestDeployedFstype:
         )
         with (
             patch.object(
-                vm_cluster.VMInfo, "load", return_value=MagicMock(ip="10.0.0.9")
+                vm_cluster.VMInfo,
+                "load",
+                return_value=VMInfo("co3-c1", "10.0.0.9"),
             ),
             patch(
                 "ltvm_pkg.deploy.run_ssh",
@@ -1268,8 +1284,8 @@ class TestSharedNfs:
             assert not _SETUP_SHARED_NFS(cluster, {})
         ssh.assert_not_called()
 
-    @pytest.mark.parametrize("failed_ip", [None, "10.0.0.1", "10.0.0.4"])
-    def test_exports_before_mounting_all_clients(
+    @pytest.mark.parametrize("failed_ip", [None, "10.0.0.3", "10.0.0.4"])
+    def test_first_client_exports_before_the_others_mount(
         self, failed_ip: str | None, capsys: pytest.CaptureFixture[str]
     ) -> None:
         cluster = self._cluster()
@@ -1283,20 +1299,23 @@ class TestSharedNfs:
         with patch.object(vm_cluster, "run_ssh", side_effect=run) as ssh:
             ready = _SETUP_SHARED_NFS(cluster, ips)
 
-        server, *clients = [c.args for c in ssh.call_args_list]
-        assert server[0] == ips["co2-mgs"]
-        assert shlex.split(server[1])[-1].split() == [
+        server, *others = [c.args for c in ssh.call_args_list]
+        assert server[0] == ips["co2-c1"]
+        *_, exports, link = shlex.split(server[1])
+        assert link == "/mnt/shared"
+        assert exports.split() == [
             "/export/shared",
-            "10.0.0.3(rw,sync,no_root_squash,no_subtree_check)",
+            "10.0.0.1(rw,sync,no_root_squash,no_subtree_check)",
+            "10.0.0.2(rw,sync,no_root_squash,no_subtree_check)",
             "10.0.0.4(rw,sync,no_root_squash,no_subtree_check)",
         ]
         if failed_ip == server[0]:
-            assert not clients
+            assert not others
         else:
-            assert {ip for ip, _ in clients} == {ips["co2-c1"], ips["co2-c2"]}
-            for _, command in clients:
+            assert {ip for ip, _ in others} == set(ips.values()) - {server[0]}
+            for _, command in others:
                 assert shlex.split(command)[-2:] == [
-                    "co2-mgs:/export/shared",
+                    "co2-c1:/export/shared",
                     "/mnt/shared",
                 ]
         assert ready == (failed_ip is None)
@@ -1334,6 +1353,29 @@ systemctl() { echo "$@" >> calls; }
             original,
             "srv:/export/shared shared nfs nofail,_netdev 0 0",
         ]
+
+    def test_a_share_whose_server_was_reimaged_is_mounted_again(
+        self, tmp_path: Path
+    ) -> None:
+        fstab = tmp_path / "fstab"
+        fstab.write_text("srv:/export/shared shared nfs nofail,_netdev 0 0\n")
+        (tmp_path / "mounted").touch()
+        (tmp_path / "stale").touch()
+        script = """
+mount.nfs() { return 0; }
+flock() { return 0; }
+findmnt() { [[ $1 == --fstab ]] || test -f mounted; }
+stat() { ! test -f stale; }
+umount() { echo umount >> calls; rm mounted stale; }
+mount() { echo mount >> calls; touch mounted; }
+timeout() { shift; "$@"; }
+""" + vm_cluster._NFS_MOUNT_SCRIPT.replace(
+            "/etc/fstab", shlex.quote(str(fstab))
+        )
+        cmd = ["bash", "-ec", script, "nfs", "srv:/export/shared", "shared"]
+        for _ in range(2):
+            subprocess.run(cmd, cwd=tmp_path, check=True)
+        assert (tmp_path / "calls").read_text() == "umount\nmount\n"
 
 
 class TestMixedFamilies:

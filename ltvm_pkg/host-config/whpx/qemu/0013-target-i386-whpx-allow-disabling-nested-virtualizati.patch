@@ -1,0 +1,70 @@
+From 2c775b8defd9c6b34b91b510aa51e0764cc3dcec Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:32:47 -0600
+Subject: [PATCH 13/23] target/i386/whpx: allow disabling nested virtualization
+
+Leave nested virtualization enabled by default when the partition
+can expose it. Add an accelerator option that skips enabling
+the nested virtualization partition property.
+---
+ include/system/whpx-internal.h |  1 +
+ target/i386/whpx/whpx-all.c    | 17 ++++++++++++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/include/system/whpx-internal.h b/include/system/whpx-internal.h
+index 9e051d0..9722a48 100644
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -42,6 +42,7 @@ struct whpx_state {
+ 
+     bool kernel_irqchip_allowed;
+     bool kernel_irqchip_required;
++    bool nested_virt_disabled;
+ 
+     bool hyperv_enlightenments_allowed;
+     bool hyperv_enlightenments_required;
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index b72e3a7..bb6a58a 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -3746,6 +3746,16 @@ static bool whpx_get_snapshot(Object *obj, Error **errp)
+     return whpx_global.snapshot;
+ }
+ 
++static bool whpx_get_nested_virt(Object *obj, Error **errp)
++{
++    return !whpx_global.nested_virt_disabled;
++}
++
++static void whpx_set_nested_virt(Object *obj, bool enabled, Error **errp)
++{
++    whpx_global.nested_virt_disabled = !enabled;
++}
++
+ void whpx_arch_accel_class_init(ObjectClass *oc)
+ {
+     object_class_property_add_enum(oc, "snapshot", "OnOffAuto",
+@@ -3767,6 +3777,10 @@ void whpx_arch_accel_class_init(ObjectClass *oc)
+                                    &OnOffAuto_type_info, NULL, whpx_set_ssd);
+     object_class_property_set_description(oc, "ssd",
+         "Separate security domain");
++    object_class_property_add_bool(oc, "nested-virt", whpx_get_nested_virt,
++                                   whpx_set_nested_virt);
++    object_class_property_set_description(oc, "nested-virt",
++        "Expose nested virtualization when supported by WHPX");
+ }
+ 
+ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3968,7 +3982,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+     whpx_rdtsc_cap = processor_features.Bank0.RdtscpSupport;
+     whpx_invpcid_cap = processor_features.Bank0.InvpcidSupport;
+ 
+-    if (whpx_irqchip_in_kernel() && processor_features.Bank1.NestedVirtSupport) {
++    if (!whpx->nested_virt_disabled && whpx_irqchip_in_kernel() &&
++        processor_features.Bank1.NestedVirtSupport) {
+         memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
+         prop.NestedVirtualization = 1;
+         hr = whp_dispatch.WHvSetPartitionProperty(
+-- 
+2.43.0
+

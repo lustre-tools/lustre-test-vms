@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -37,6 +40,17 @@ os.environ.update(
         "GIT_COMMITTER_EMAIL": "test@example.invalid",
     }
 )
+
+# Past eight workers the suite gets no faster, only dearer: each one
+# loads every test file.
+_MAX_AUTO_WORKERS = 8
+
+
+@pytest.hookimpl(wrapper=True, optionalhook=True)
+def pytest_xdist_auto_num_workers() -> Generator[None, int, int]:
+    """Cap `-n auto`; an explicit `-n 12` does not come through here."""
+    return min((yield), _MAX_AUTO_WORKERS)
+
 
 _ROCKY9_YAML: dict = {
     "defaults": {"arch": "x86_64", "os_family": "rhel"},
@@ -153,6 +167,139 @@ def _scratch(base: Path, name: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{name}-", dir=base))
 
 
+class _PlentyFree:
+    """statvfs for disk_floor: a petabyte free wherever it is asked."""
+
+    f_bavail = 1 << 38
+    f_frsize = 4096
+
+
+def _plenty_free(path: str) -> _PlentyFree:
+    return _PlentyFree()
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create and the suite queue keep a disk floor (disk_floor): no
+    test may depend on the free space of the machine it runs on.  Tests
+    of the floor pass their own statvfs."""
+    from ltvm_pkg import disk_floor
+
+    monkeypatch.setattr(disk_floor, "_statvfs", _plenty_free)
+
+
+@pytest.fixture(autouse=True)
+def _block_guest_launches(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require unit tests to fake VM launches at the subprocess boundary."""
+    if {"e2e", "test_e2e"}.intersection(request.node.path.parts):
+        return
+    monkeypatch.setattr(
+        "ltvm_pkg.suite_fork.host_problem",
+        lambda: "unit tests do not probe QEMU",
+    )
+    popen_init = subprocess.Popen.__init__
+
+    def guarded(popen, args, *pos, **kw):
+        if isinstance(args, str):
+            argv = shlex.split(args) if kw.get("shell") else [args]
+        elif isinstance(args, (bytes, os.PathLike)):
+            argv = [os.fsdecode(args)]
+        else:
+            argv = [os.fsdecode(arg) for arg in args]
+        if kw.get("executable"):
+            argv = [os.fsdecode(kw["executable"]), *argv[1:]]
+        launcher = Path(argv[0]).name if argv else ""
+        wrapped = launcher.startswith("python") or launcher in {
+            "bash",
+            "sh",
+            "sudo",
+            "systemd-run",
+            "numactl",
+            "taskset",
+            "timeout",
+            "env",
+        }
+        for idx, arg in enumerate(argv if wrapped else argv[:1]):
+            tool = Path(arg).name
+            rest = argv[idx + 1 :]
+            if tool == "ltvm" and not {"--help", "--dry-run"}.intersection(
+                rest
+            ):
+                if {"create", "ensure", "start"}.intersection(rest) or {
+                    "suite",
+                    "queue",
+                }.issubset(rest):
+                    raise AssertionError(
+                        "Unit test attempted a real ltvm guest launch"
+                    )
+            if tool.startswith("qemu-system-") and rest not in (
+                ["--version"],
+                ["-version"],
+                ["--help"],
+                ["-help"],
+                ["-machine", "help"],
+                ["-accel", "help"],
+                ["-device", "help"],
+                ["-M", "none", "-device", "help"],
+                ["-M", "none", "-object", "help"],
+                ["-M", "none", "-netdev", "help"],
+            ):
+                raise AssertionError("Unit test attempted a real QEMU launch")
+        return popen_init(popen, args, *pos, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """create records the installed QEMU's machine type, and a launch
+    asks which types it has: no test may depend on which QEMU the
+    machine it runs on has, or on an earlier test having asked."""
+    monkeypatch.setattr("ltvm_pkg.qemu_run.machine_types", _returns({}))
+    monkeypatch.setattr("ltvm_pkg.qemu_run.newest_machine", _returns(""))
+    monkeypatch.setattr("ltvm_pkg.vm_commands.newest_machine", _returns(""))
+
+
+@pytest.fixture(autouse=True)
+def _real_artifacts_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test that did not move ARTIFACTS_DIR must not hold off, or wait
+    for, a fetch or a build of the machine it runs on."""
+    from ltvm_pkg import artifact_lock, target_config
+
+    real_dir, real_open = target_config.ARTIFACTS_DIR, artifact_lock.open_lock
+
+    def open_lock(path: Path, risk: str, shared: bool = True) -> int | None:
+        if path.parent == real_dir:
+            return None
+        return real_open(path, risk, shared)
+
+    monkeypatch.setattr(artifact_lock, "open_lock", open_lock)
+
+
+@pytest.fixture(autouse=True)
+def _restore_umask() -> object:
+    """Contain the group umask used by artifact-writing commands."""
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+@pytest.fixture(autouse=True)
+def _no_own_reservation_left() -> Iterator[None]:
+    """A create reserves its disk until the process exits: drop that
+    after each test, or the next one starts with it."""
+    from ltvm_pkg import disk_reserve
+
+    yield
+    for r in disk_reserve._mine.values():
+        r.release()
+    disk_reserve._mine.clear()
+
+
 @pytest.fixture(autouse=True)
 def _portable_proc_start(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give the queue watcher a process start time off Linux.
@@ -200,7 +347,23 @@ def _isolate_user_state(
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
     monkeypatch.setenv("LTVM_TELEMETRY", "0")
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(root / "no-such-ltvm.conf"))
+    # [host] clock = auto follows the host's clock, so no host has one.
+    from ltvm_pkg import qemu_run
+
+    monkeypatch.setattr(
+        qemu_run, "HOST_CLOCKSOURCE", root / "no-such-clocksource"
+    )
     monkeypatch.delenv("LTVM_LOCAL_TARGETS", raising=False)
+    # Pruning must only inspect a test's Windows store.
+    from ltvm_pkg import whpx
+
+    for var in os.environ.copy():
+        if var.startswith("LTVM_WHPX_"):
+            monkeypatch.delenv(var)
+    monkeypatch.delenv("LTVM_BACKEND", raising=False)
+    monkeypatch.setattr(whpx, "DEFAULT_STORE", str(root / "whpx"))
+    # Memory snapshots: destroy deletes a VM's, so never the host's.
+    monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(root / "snapshots"))
     # Whether the host has /dev/vhost-net must not change QEMU's args;
     # tests/test_vhost_net.py turns it on where it is the subject.
     monkeypatch.setenv("LTVM_VHOST_NET", "off")
@@ -262,6 +425,8 @@ def _isolate_user_state(
         f'{{"version": {host_setup_version.HOST_SETUP_VERSION}}}\n'
     )
     monkeypatch.setenv("LTVM_HOST_SETUP_RECORD", str(record))
+    # Nor this host's launcher, which may run another checkout.
+    monkeypatch.setattr(host_setup_version, "LAUNCHER", root / "launcher")
     monkeypatch.setattr(
         "ltvm_pkg.update_check.run_install", lambda *a, **kw: True
     )
@@ -288,6 +453,37 @@ def _isolate_user_state(
 
 
 @pytest.fixture(autouse=True)
+def running_qemu(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> object:
+    """Hide the host's QEMUs from the bridge checks, and return a function
+    that adds one of another VM directory: ``add(name, netdev, mac)``."""
+    proc = tmp_path_factory.mktemp("proc")
+    monkeypatch.setattr("ltvm_pkg.bridge_addresses.PROC", proc)
+
+    def add(
+        name: str, netdev: str = "", mac: str = "AA:FC:00:FF:FF:FF"
+    ) -> None:
+        netdev = netdev or f"tap,id=net0,ifname=tap-{name},script="
+        argv = [
+            "/usr/bin/qemu-system-x86_64",
+            "-name",
+            name,
+            "-append",
+            "fc_ip=192.168.100.78",
+            "-netdev",
+            netdev,
+            "-device",
+            f"virtio-net-pci,netdev=net0,mac={mac},romfile=",
+        ]
+        pid = proc / str(100 + len(list(proc.iterdir())))
+        pid.mkdir()
+        (pid / "cmdline").write_text("\0".join(argv))
+
+    return add
+
+
+@pytest.fixture(autouse=True)
 def _isolate_vm_state(_scratch_base: Path) -> object:
     """Keep VM and cluster records out of the host's real sockets dir.
 
@@ -298,6 +494,7 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
     """
     with (
         patch("ltvm_pkg.vm_state.SOCKETS", _scratch(_scratch_base, "sockets")),
+        patch("ltvm_pkg.bridge_addresses.enabled", return_value=False),
         # `ltvm clean` reads every overlay's backing file
         # (image_store.referenced_images); the host's VMs must not
         # decide what a test may prune.
@@ -306,6 +503,27 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
         ),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_dumps(
+    _scratch_base: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, int, list[str]]]:
+    """Keep the host's crash dumps out of the real VM_DIR, and start no
+    real watcher process from a test that launches a VM.  The calls the
+    watcher would have had are returned; tests/test_host_dump.py runs
+    the real one."""
+    from ltvm_pkg import host_dump
+
+    root = _scratch(_scratch_base, "crash")
+    monkeypatch.setattr(host_dump, "crash_root", lambda: root)
+    started: list[tuple[str, int, list[str]]] = []
+    monkeypatch.setattr(
+        host_dump,
+        "start_watcher",
+        lambda vm, offset, prefix: started.append((vm.name, offset, prefix)),
+    )
+    return started
 
 
 @pytest.fixture(autouse=True)
@@ -364,11 +582,11 @@ def _isolate_cpufreq(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_cpuinfo(_scratch_base: Path) -> object:
-    """Read every host as bare metal, so a guest's boot arguments do not
-    depend on whether the suite runs on a VM (WSL2) or not."""
-    tmp = _scratch(_scratch_base, "cpuinfo")
-    with patch("ltvm_pkg.qemu_run.CPUINFO", tmp / "cpuinfo"):
+def _isolate_l3(_scratch_base: Path) -> object:
+    """An empty cache sysfs: no L3 groups, so no launch is L3 bound
+    and none samples /proc/stat, whatever host runs the suite."""
+    tmp = _scratch(_scratch_base, "l3")
+    with patch("ltvm_pkg.l3_bind.SYS_CPU", tmp):
         yield
 
 
@@ -397,9 +615,12 @@ def _neutralize_podman_preflight() -> object:
 
     On Darwin, build commands call ``check_podman_machine_macos`` which
     would fail tests that don't mock podman. The tests already stub the
-    actual build functions, so the preflight is orthogonal.
+    actual build functions, so the preflight is orthogonal.  So is the
+    machine's memory, which doctor and kernel builds ask podman for;
+    tests/test_podman_machine_memory.py puts that back.
     """
     with (
+        patch("ltvm_pkg.host_setup.small_podman_machine", new=_returns(None)),
         patch(
             "ltvm_pkg.cli.build.check_podman_machine_macos",
             new=_returns(None),
@@ -444,6 +665,14 @@ def _isolate_podman_usage_lock(
     if hs._usage_fd is not None:
         os.close(hs._usage_fd)
         hs._usage_fd = None
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_podman_graph_root() -> object:
+    """Keep podman_store from asking the real podman where its store is.
+    Its lock is in the state directory, which is scratch already."""
+    with patch("ltvm_pkg.podman_store._graph_root", new=_returns("/store")):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -665,6 +894,17 @@ def _neutralize_live_host_memory() -> object:
         patch("ltvm_pkg.qemu_run.podman_machine_memory", new=_returns([])),
         patch("ltvm_pkg.qemu_run.live_memory", new=_returns(None)),
         patch("ltvm_pkg.mem_packing.cpu_busy", new=_returns(None)),
+        patch(
+            "ltvm_pkg.page_reporting.macos_qemu_releases", new=_returns(False)
+        ),
+        patch.dict("ltvm_pkg.mem_packing._pss", clear=True),
+        # The readers of /proc, which tests give a /proc of their own:
+        # tests/test_mac_host.py covers what macOS reads instead.
+        patch("ltvm_pkg.mem_packing.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.mem_pool.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.mem_watch.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.disk_usage.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.resource_estimate.is_macos", new=_returns(False)),
     ):
         yield
 
@@ -722,6 +962,16 @@ def _neutralize_podman_gc() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_orphan_builds() -> object:
+    """Keep Lustre builds from asking real podman for a killed build's
+    container.  tests/test_staging_stamp.py covers the real function."""
+    with patch(
+        "ltvm_pkg.lustre_build._remove_orphan_build", new=_returns(None)
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_host_clean_state() -> object:
     """Keep the host's VMs, disk and image files out of clean and builds.
 
@@ -759,6 +1009,37 @@ def _neutralize_default_branch_check() -> object:
         ),
     ):
         yield
+
+
+def _no_real_github(event: str, args: tuple) -> None:
+    """Fail a test that starts a real `gh`, or fetches from GitHub.
+
+    An audit hook sees the process or the request itself, so it holds
+    whatever name the code under test calls it by.  pytest.fail is no
+    Exception, so the code cannot take it for a network error.
+    """
+    if event == "subprocess.Popen":
+        argv = args[1] if isinstance(args[1], (list, tuple)) else [args[1]]
+        words = [os.fsdecode(a) for a in argv]
+        tool = Path(words[0]).name
+        if tool != "gh" and not (
+            tool == "curl" and any("github" in w for w in words)
+        ):
+            return
+        # A stand-in a test wrote under its own temporary directory.
+        found = shutil.which(words[0])
+        if found and Path(found).resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()
+        ):
+            return
+    elif event == "urllib.Request" and "github" in args[0]:
+        words = [args[0]]
+    else:
+        return
+    pytest.fail(f"a unit test reached for the real GitHub: {words}")
+
+
+sys.addaudithook(_no_real_github)
 
 
 @pytest.fixture

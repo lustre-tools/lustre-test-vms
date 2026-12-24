@@ -23,6 +23,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import getpass
+import grp
 import hashlib
 import json
 import logging
@@ -44,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import vm_state
+from . import launch_hold, vm_state
 from .nic_spec import socket_path_problem, sun_path_problem
 from .paths import load_meta_safe
 
@@ -62,6 +63,9 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "shmrdma"
 _LINUX = sys.platform.startswith("linux")
 SHARED_RAM_BACKEND = "memory-backend-memfd" if _LINUX else "memory-backend-shm"
 
+# The layout of the device state shmrdmad saves for a memory snapshot
+# (ST_FORMAT in state.c).
+STATE_FORMAT = 1
 _DAEMON_FILES = (
     "daemon/shmrdmad.c",
     "daemon/plat.h",
@@ -69,6 +73,7 @@ _DAEMON_FILES = (
     "daemon/plat_macos.h",
     "daemon/shmnet.c",
     "daemon/fault.c",
+    "daemon/state.c",
     "include/shmrdma_abi.h",
 )
 KMOD_FILES = (
@@ -489,13 +494,21 @@ def creatable(d: Path) -> bool:
     return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
 
 
+def _parents_safe(d: Path, uid: int) -> bool:
+    """Would verify_sockets take a socket in *d*, once it is made?"""
+    while not os.path.lexists(d.parent):
+        d = d.parent
+    return replaceable(str(d), {0, uid}) is None
+
+
 def run_dir(uid: int, create: bool = True) -> Path:
     """The private directory of *uid*'s daemon: sockets, pid, log, lock.
 
     ``/opt/qemu-vms/shmrdma-<uid>`` (mode 0700, owned by the user), which
     outlives a login and which both a QEMU running as the user and one
     running as root reach; the user's state directory when that one
-    cannot be used, or someone else made it first.
+    cannot be used, someone else made it first, or others can write a
+    directory above it (verify_sockets would refuse its sockets).
 
     Lookup and create agree: a candidate the user owns that holds a live
     daemon wins, then the first the user owns.  Only the user creates
@@ -506,8 +519,10 @@ def run_dir(uid: int, create: bool = True) -> Path:
     cands = _candidate_dirs(uid)
     mine = [d for d in cands if _is_users_dir(d, uid)]
     chosen = next((d for d in mine if Daemon("", uid, d).pid()), None)
-    if chosen is None and mine:
-        chosen = mine[0]
+    if chosen is None:
+        safe = [d for d in cands if _parents_safe(d, uid)]
+        cands = safe or cands
+        chosen = next((d for d in mine if d in cands), None)
     if chosen is not None:
         if create:
             _check_private(chosen, uid)
@@ -684,11 +699,24 @@ def _vm_uid(vm: VMInfo) -> int | None:
 def daemon_for(vm: VMInfo, create: bool = False) -> Daemon:
     """The daemon *vm*'s ``auto`` sockets name: its owner's, whoever runs
     ltvm.  A VM root owns (a classic ``sudo ltvm cluster create``) uses
-    the invoking user's."""
+    the invoking user's.  A cluster fork has one of its own, since every
+    fork of a template has the same addresses."""
+    if vm.fork_network:
+        return fork_daemon(Path(vm.fork_network))
     uid = _vm_uid(vm)
     if uid is None or uid in (0, _owner()[1]):
         return daemon(create)
     return Daemon(_passwd(uid).pw_name, uid, run_dir(uid, create))
+
+
+def fork_daemon(network: Path) -> Daemon:
+    """The daemon of the fork network at *network*, which fork_net starts
+    and which ends with it."""
+    try:
+        uid = os.stat(network.parent).st_uid
+    except FileNotFoundError:
+        uid = os.geteuid()
+    return Daemon(_passwd(uid).pw_name, uid, network.parent)
 
 
 def _cache_dir(uid: int | None = None) -> Path:
@@ -818,7 +846,8 @@ def vm_sockets(vm: VMInfo, d: Daemon) -> list[str]:
 
 
 def attached_vms(d: Daemon) -> list[str]:
-    """Running VMs of *d*'s user (or root's) that use daemon *d*.
+    """VMs of *d*'s user (or root's), running or being started, that use
+    daemon *d*.
 
     Anyone can write a socket path into a ``.info`` of their own, so
     another user's VM never counts.
@@ -832,6 +861,7 @@ def _attached(d: Daemon) -> list[VMInfo]:
 
     vms = []
     for name in VMInfo.all_names():
+        starting = launch_hold.held(name)
         try:
             vm = VMInfo.load(name)
             owner = os.stat(vm.info_path).st_uid
@@ -839,7 +869,14 @@ def _attached(d: Daemon) -> list[VMInfo]:
             continue
         if owner not in (d.uid, 0):
             continue
-        if vm.shared_ram and vm_uses(vm, d) and is_running(vm):
+        if not vm.shared_ram:
+            continue
+        # A VM being started has yet to record its sockets.
+        if vm_uses(vm, d) and is_running(vm):
+            vms.append(vm)
+        elif starting and {str(d.rdma_socket), str(d.net_socket)} & set(
+            vm_sockets(vm, d)
+        ):
             vms.append(vm)
     return vms
 
@@ -997,9 +1034,8 @@ def daemon_nodes() -> list[int]:
 
         from . import site_config
 
-        parser = configparser.ConfigParser()
         try:
-            parser.read(site_config.path())
+            parser = site_config.load()
             raw = parser.get("shmrdma", "nodes", fallback="")
         except configparser.Error:
             raw = ""
@@ -1028,8 +1064,8 @@ def stop_daemon(force: bool = False) -> str:
     from .qemu_run import _launch_lock
 
     d = daemon(create=False)
-    # Under the launch lock: a VM whose launch found the sockets there
-    # (verify_sockets) has no QEMU pid recorded until it is released.  Then the
+    # Under the launch lock, no start can take its hold (launch_hold)
+    # between the count of the daemon's VMs and the kill.  Then the
     # daemon's lock, in the order a launch takes them, so a `vm shmrdmad
     # start` cannot slip a new daemon in before the files are removed.
     with _launch_lock():
@@ -1210,6 +1246,10 @@ def start_for(vm: VMInfo) -> None:
     if not _needs_own(vm):
         return
     try:
+        if vm.fork_network:
+            # Its network starts it (fork_net.rejoin).
+            build_daemon()
+            return
         ensure_daemon(daemon_for(vm, create=True))
     except (RuntimeError, OSError, KeyError) as e:
         die(f"{vm.name}: {e}")
@@ -1220,7 +1260,7 @@ def verify_sockets(vm: VMInfo) -> list[str]:
     belong to the VM's owner (root's VMs: root or the invoking user), and
     to sit where nobody else could replace it.
 
-    Run under the launch lock, after ``start_for``: a socket given by
+    Run while the VM is held (launch_hold), after ``start_for``: a socket given by
     hand belongs to a daemon run by hand, so it must already be there.
     A QEMU run through sudo is not held back by a socket's 0600 mode,
     so the owner is checked here.
@@ -1294,9 +1334,10 @@ def replaceable(path: str, uids: set[int]) -> str | None:
     """Why a uid outside *uids* could replace the entry at *path*, or None.
 
     The path is walked as the kernel resolves it.  Every directory on the
-    way must belong to one of *uids* and be writable by nobody else,
-    unless it is sticky; so must every symlink, whose owner can repoint
-    it, before its target is walked in turn.
+    way must belong to one of *uids* and be writable by nobody else
+    (the owner's private group aside), unless it is sticky; so must every
+    symlink, whose owner can repoint it, before its target is walked in
+    turn.
     """
     parts = path.split("/")
     if not path.startswith("/"):
@@ -1346,9 +1387,34 @@ def _dir_problem(d: str, uids: set[int]) -> str | None:
         return f"{d} cannot be checked ({e.strerror})"
     if st.st_uid not in uids:
         return f"{d} belongs to uid {st.st_uid}"
-    if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
-        return f"{d} is writable by other users"
-    return None
+    if st.st_mode & stat.S_ISVTX or not st.st_mode & 0o022:
+        return None
+    if not st.st_mode & 0o002 and _group_is_owners(d, st):
+        return None
+    return f"{d} is writable by other users"
+
+
+def _group_is_owners(d: str, st: os.stat_result) -> bool:
+    """Is *d*'s group its owner's private one, as a umask of 002 (Ubuntu's
+    default) leaves ~/.local?  With an ACL the group bits are its mask,
+    which may let another user write."""
+    try:
+        if "system.posix_acl_access" in os.listxattr(d, follow_symlinks=False):
+            return False
+        owner = pwd.getpwuid(st.st_uid)
+        group = grp.getgrgid(st.st_gid)
+    except (AttributeError, KeyError, OSError):
+        return False  # macOS has no listxattr
+    return (
+        owner.pw_gid == st.st_gid
+        and group.gr_name == owner.pw_name
+        and not set(group.gr_mem) - {owner.pw_name}
+        and all(
+            u.pw_uid == st.st_uid
+            for u in pwd.getpwall()
+            if u.pw_gid == st.st_gid
+        )
+    )
 
 
 def daemon_identity(vm: VMInfo, socks: list[str]) -> str:

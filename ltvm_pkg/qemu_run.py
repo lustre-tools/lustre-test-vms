@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import fcntl
 import functools
 import hashlib
@@ -15,18 +16,28 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Iterator
+import uuid
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from . import (
+    bridge_addresses,
+    fork_net,
     guest_reclaim,
+    host_dump,
     host_ksm,
+    l3_bind,
+    launch_hold,
+    launch_waits,
+    mac_host,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -38,15 +49,17 @@ from . import (
     site_config,
     vcpu_pin,
     vm_state,
+    whpx_qmp,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
-from .nic_cmdline import network_names, prefixes
+from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import speed_device_opts
 from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
 from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
     GATEWAY,
+    SHARED_DISK_CACHE,
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
@@ -54,6 +67,9 @@ from .vm_state import (
     qemu_binary_for_arch,
     qemu_machine_for_arch,
 )
+
+if TYPE_CHECKING:
+    from . import whpx_launch
 
 
 def run(
@@ -136,6 +152,63 @@ def _read_meminfo_mb(key: str) -> int:
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
+def _cgroup_dirs(
+    proc_cgroup: Path, root: Path, relative: str | None
+) -> list[Path]:
+    """The directories of a cgroup and its parents, up to ``root``: the
+    one ``relative`` to ``root`` when given, else this process's own."""
+    if relative is None:
+        try:
+            text = proc_cgroup.read_text()
+        except OSError:
+            return []
+        relative = next(
+            (line[3:] for line in text.splitlines() if line.startswith("0::")),
+            None,
+        )
+    if relative is None:
+        return []
+    directory = root / relative.strip().lstrip("/")
+    dirs = [directory]
+    while directory != root and root in directory.parents:
+        directory = directory.parent
+        dirs.append(directory)
+    return dirs
+
+
+# What the kernel drops from a cgroup at its memory.max.
+_CGROUP_RECLAIMABLE = re.compile(
+    r"^(?:active_file|inactive_file|slab_reclaimable) (\d+)$", re.MULTILINE
+)
+
+
+def _cgroup_limits(
+    relative: str | None, total_mb: int
+) -> tuple[mem_pool.Limit, ...]:
+    """The cgroup (as for _cgroup_memory_limit_mb) and its parents that
+    have a memory.max under ``total_mb``, with what each may still take."""
+    limits = []
+    for d in _cgroup_dirs(_PROC_SELF_CGROUP, _CGROUP_ROOT, relative):
+        try:
+            top = int((d / "memory.max").read_text())
+            used = int((d / "memory.current").read_text())
+            stat = (d / "memory.stat").read_text()
+        except (OSError, ValueError):  # no limit reads "max"
+            continue
+        if top >> 20 >= total_mb:
+            continue
+        used -= sum(int(n) for n in _CGROUP_RECLAIMABLE.findall(stat))
+        path = d.relative_to(_CGROUP_ROOT).as_posix()
+        limits.append(
+            mem_pool.Limit(
+                "/" if path == "." else f"/{path}",
+                top >> 20,
+                (top - max(0, used)) >> 20,
+            )
+        )
+    return tuple(limits)
+
+
 def _cgroup_memory_limit_mb(
     proc_cgroup: Path = Path("/proc/self/cgroup"),
     root: Path = _CGROUP_ROOT,
@@ -148,29 +221,14 @@ def _cgroup_memory_limit_mb(
     In a container MemTotal is the host's, not what the container's QEMU
     may use: past its limit the kernel kills a guest instead.
     """
-    if relative is None:
-        try:
-            text = proc_cgroup.read_text()
-        except OSError:
-            return 0
-        relative = next(
-            (line[3:] for line in text.splitlines() if line.startswith("0::")),
-            None,
-        )
-    if relative is None:
-        return 0
-    directory = root / relative.strip().lstrip("/")
     limits = []
-    while True:
+    for directory in _cgroup_dirs(proc_cgroup, root, relative):
         try:
             value = (directory / "memory.max").read_text().strip()
         except OSError:
             value = "max"
         if value.isdigit():
             limits.append(int(value))
-        if directory == root or root not in directory.parents:
-            break
-        directory = directory.parent
     return min(limits) // (1024 * 1024) if limits else 0
 
 
@@ -188,6 +246,12 @@ _HOST_MEM_RESERVE_CAP_MB = 8192
 # much on top of what its other programs already hold.
 _POOLED_RESERVE_CAP_MB = 4096
 _HOST_MEM_RESERVE_PERCENT = 25
+# On macOS pooled packing holds back a sixteenth.  What it counts as
+# available there leaves out all that could be compressed, and macOS
+# compresses idle memory to keep several GiB of file cache: with nine
+# guests on a 24 GiB Mac that never fell under 4.5 GiB and nothing was
+# swapped (2026-12-23), where 4 GiB held back would have stopped at two.
+_MACOS_POOLED_RESERVE_PERCENT = 6.25
 
 # ``[memory] reserve``: MiB, or with a M/G suffix, or a percentage.
 _RESERVE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(%|[mMgG](?:i?[bB])?)?")
@@ -209,10 +273,8 @@ _site_config_warned: set[str] = set()
 
 def _memory_overcommit() -> float:
     """/etc/ltvm.conf's ``[memory] overcommit``, or 1.0 if unset or bad."""
-    site = site_config.path()
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site)
+        parser = site_config.load()
         ratio = parser.getfloat("memory", "overcommit", fallback=1.0)
     except (configparser.Error, ValueError) as e:
         problem = str(e)
@@ -236,8 +298,10 @@ def _warn_site_config(problem: str) -> None:
 def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
     """/etc/ltvm.conf's ``[memory] reserve`` for a host of ``total_mb``,
     or the default: 25%, at least 1 GiB and at most 8 GiB, or at most
-    4 GiB when *pooled* (None: when ``[memory] packing`` is pooled).
-    The pooled watcher's lines take the 8 GiB default (watch_reserve).
+    4 GiB when *pooled* (None: when ``[memory] packing`` is pooled),
+    from 6.25% on macOS.
+    The pooled watcher's lines take the 8 GiB default (watch_reserve),
+    except on macOS.
 
     A desktop host -- a Mac running a podman machine, a browser and the
     agents' apps beside its VMs -- needs a good share for itself;
@@ -252,12 +316,19 @@ def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
         _POOLED_RESERVE_CAP_MB if pooled else _HOST_MEM_RESERVE_CAP_MB,
         max(
             _HOST_MEM_RESERVE_FLOOR_MB,
-            total_mb * _HOST_MEM_RESERVE_PERCENT // 100,
+            int(
+                total_mb
+                * (
+                    _MACOS_POOLED_RESERVE_PERCENT
+                    if pooled and is_macos()
+                    else _HOST_MEM_RESERVE_PERCENT
+                )
+                // 100
+            ),
         ),
     )
-    parser = configparser.ConfigParser()
     try:
-        parser.read(site_config.path())
+        parser = site_config.load()
         value = parser.get("memory", "reserve", raw=True, fallback=None)
     except configparser.Error as e:
         _warn_site_config(str(e))
@@ -288,8 +359,11 @@ def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
 def watch_reserve(total_mb: int) -> int:
     """The reserve the pooled watcher's lines come from: ``[memory]
     reserve``, or the default without pooled admission's 4 GiB cap, so
-    a large host keeps its 8 GiB soft, 4 GiB hard and 2 GiB kill lines."""
-    return _memory_reserve(total_mb, pooled=False)
+    a large host keeps its 8 GiB soft, 4 GiB hard and 2 GiB kill lines.
+    macOS compresses idle memory to keep a few GiB of file cache, so what
+    is available there settles just above pooled admission's reserve
+    however little is running, and the lines come from that one."""
+    return _memory_reserve(total_mb, pooled=is_macos())
 
 
 @dataclass(frozen=True)
@@ -380,44 +454,21 @@ def resident_mb(pid: int) -> int | None:
 
     QEMU faults guest RAM in lazily, so a VM configured with 8G may be
     holding a fraction of that.  On Linux this is the resident set.  On
-    macOS it is phys_footprint, which counts the process's compressed
-    pages too: the RSS leaves them out, so a guest the compressor had
-    squeezed looked as if it had memory still to fault in, which the
-    host's available figure had already taken off (on 2026-12-02 each
-    4 GiB guest held about 700 MiB more than its RSS).
+    macOS it is footprint(1)'s figure (mac_host.footprints), which counts
+    the process's compressed pages too: the RSS leaves them out, so a
+    guest the compressor had squeezed looked as if it had memory still to
+    fault in, which the host's available figure had already taken off (on
+    2026-12-02 each 4 GiB guest held about 700 MiB more than its RSS).
     """
     if pid <= 0:
         return None
     if is_macos():
-        return _macos_footprint_mb(pid)
+        return mac_host.held_mb(pid)
     try:
         fields = Path(f"/proc/{pid}/statm").read_text().split()
         return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
     except (OSError, IndexError, ValueError):
         return None
-
-
-# struct rusage_info_v0 (<sys/resource.h>): a 16-byte uuid, then 10
-# uint64_t, of which ri_phys_footprint is the eighth.
-_RUSAGE_INFO_V0 = 0
-_RUSAGE_INFO_V0_SIZE = 16 + 10 * 8
-_RI_PHYS_FOOTPRINT = 16 + 7 * 8
-
-
-def _macos_footprint_mb(pid: int) -> int | None:
-    """proc_pid_rusage's ri_phys_footprint for *pid*, in MiB, or None
-    (another user's process, a pid that is gone)."""
-    import ctypes
-
-    try:
-        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    except OSError:
-        return None
-    buf = ctypes.create_string_buffer(_RUSAGE_INFO_V0_SIZE)
-    if libproc.proc_pid_rusage(pid, _RUSAGE_INFO_V0, buf) != 0:
-        return None
-    end = _RI_PHYS_FOOTPRINT + 8
-    return int.from_bytes(buf.raw[_RI_PHYS_FOOTPRINT:end], "little") >> 20
 
 
 # How running_vm_memory names a podman machine.
@@ -468,6 +519,48 @@ def podman_machine_memory() -> list[tuple[str, int]]:
     return found
 
 
+def podman_tenants(share: float) -> list[mem_pool.Tenant]:
+    """The running podman machines, as pooled packing counts them on
+    macOS: like another program's QEMU, at what they hold and *share* of
+    what they may still take.  A suite queue's watcher makes room when a
+    machine starts or grows past that, and guests nobody may evict leave
+    it all it is configured for, running or not (_fixed_shortfall)."""
+    machines = podman_machine_memory()
+    if not machines:
+        return []
+    helpers = {}
+    guests = {}
+    for pid in mac_host.pids():
+        name = os.path.basename(mac_host.exe(pid))
+        if name in ("vfkit", "krunkit"):
+            helpers[pid] = " ".join(mac_host.argv(pid))
+        elif name == "com.apple.Virtualization.VirtualMachine":
+            guests[pid] = mac_host.started(pid) or (0, 0)
+    out = []
+    for label, mem in machines:
+        machine = label.removeprefix(PODMAN_LABEL)
+        for pid, command in helpers.items():
+            if machine not in command:
+                continue
+            # vfkit's guest is a process of the system's that starts just
+            # after it and does not say whose it is.
+            start = (mac_host.started(pid) or (0, 0))[0]
+            mine = sorted(
+                (at[0] - start, g)
+                for g, at in guests.items()
+                if 0 <= at[0] - start <= 30
+            )
+            theirs = {guest for _, guest in mine[:1]}
+            for guest in theirs:
+                del guests[guest]
+            held = min(mem, sum(mac_host.footprints({pid, *theirs}).values()))
+            out.append(
+                mem_pool.Tenant(label, "qemu", held, int(share * (mem - held)))
+            )
+            break
+    return out
+
+
 def _inspect_podman_machines() -> list[tuple[str, int]]:
     """(label, MiB) of the user's podman machines, as podman reports
     them, or [] when there is no podman or no machine."""
@@ -496,12 +589,24 @@ def _inspect_podman_machines() -> list[tuple[str, int]]:
     return found
 
 
+def _memory_vms(skip: str = "") -> list[VMInfo]:
+    """The running VMs but ``skip`` whose memory is this host's.
+
+    A whpx guest's memory is Windows', outside the WSL virtual machine
+    whose numbers the budget reads.
+    """
+    return [vm for vm in _running_vms(skip) if not vm.backend]
+
+
 def _running_vms(skip: str = "") -> list[VMInfo]:
-    """Every running ltvm VM but ``skip``."""
+    """Every running ltvm VM but ``skip``, and those being started
+    (launch_hold), which have pid 0."""
     running: list[VMInfo] = []
     for name in VMInfo.all_names():
         if name == skip:
             continue
+        # Before the load: see launch_hold.
+        starting = launch_hold.held(name)
         try:
             other = VMInfo.load(name)
         except VMNotFound:
@@ -524,7 +629,24 @@ def _running_vms(skip: str = "") -> list[VMInfo]:
             continue
         if is_running(other):
             running.append(other)
+        elif starting:
+            other.pid = 0
+            running.append(other)
     return running
+
+
+def _cgroup_of(vm: VMInfo) -> str:
+    """The cgroup of *vm*'s QEMU, or the one it is about to start in."""
+    if vm.pid:
+        return mem_pool.cgroup_of(vm.pid)
+    return _guest_cgroup(vm) or mem_pool.cgroup_of(os.getpid())
+
+
+def working_mb(vm: VMInfo) -> int:
+    if not vm.fork_mb:
+        return vm.mem
+    held = mem_packing.recent_pss_mb(vm.pid) or 0
+    return max(vm.fork_mb, held)
 
 
 def running_vm_memory(
@@ -533,8 +655,8 @@ def running_vm_memory(
     """(name, MiB) of every running VM but ``skip``, as charged, and of
     the podman machine on macOS."""
     return [
-        (vm.name, charged_mb(vm.mem, vm.unmerged_ram, overcommit))
-        for vm in _running_vms(skip)
+        (vm.name, charged_mb(working_mb(vm), vm.unmerged_ram, overcommit))
+        for vm in _memory_vms(skip)
     ] + podman_machine_memory()
 
 
@@ -554,8 +676,13 @@ class LiveMemory:
     available_mb: int
     # The kernel's own pressure level when it is not normal, else "".
     pressure: str = ""
+    # macOS: what the kernel counts as available, all it could compress
+    # included, when available_mb is what is unused (pooled packing).
+    compressible_mb: int = 0
     # Memory PSI's some avg10 when it made the pressure critical.
     psi: float | None = None
+    # The limited cgroups a new guest will live in.
+    limits: tuple[mem_pool.Limit, ...] = ()
 
     def describe_pressure(self) -> str:
         if self.psi is None:
@@ -563,40 +690,82 @@ class LiveMemory:
         return f"{self.pressure} (PSI some avg10 {self.psi:g}%)"
 
 
-def live_memory() -> LiveMemory | None:
+def live_memory(vm: VMInfo | None = None) -> LiveMemory | None:
     """The host's available memory and pressure now, or None.
 
-    On Linux, MemAvailable.  On macOS, kern.memorystatus_level (the
-    percentage of RAM the kernel counts as available) and the pressure
-    level.  vm_stat's free pages are no use there: macOS keeps few pages
-    free, 88 MiB of 48 GiB with 82% available.
+    On Linux, MemAvailable, and the limits of the cgroup the QEMU of
+    *vm* (None: of a plain VM) will live in.  On macOS,
+    kern.memorystatus_level (the percentage of RAM the kernel counts as
+    available, which includes what it could compress) and the pressure
+    level; under pooled packing, which needs to know what is unused, what
+    can be had without compressing anything (mac_host.available_mb).
+    vm_stat's free pages are no use there: macOS keeps few pages free,
+    88 MiB of 48 GiB with 82% available.
     """
     if not is_macos():
         available = _read_meminfo_mb("MemAvailable")
-        return LiveMemory(available) if available > 0 else None
+        if available <= 0:
+            return None
+        cgroup = _guest_cgroup(vm or VMInfo(name="ltvm-live", ip=""))
+        return LiveMemory(
+            available,
+            limits=_cgroup_limits(cgroup, _read_meminfo_mb("MemTotal")),
+        )
     total = _read_meminfo_mb("MemTotal")
     try:
-        r = subprocess.run(
-            [
-                "sysctl",
-                "-n",
-                "kern.memorystatus_level",
-                "kern.memorystatus_vm_pressure_level",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        percent, level = (int(v) for v in r.stdout.split())
-    except (OSError, subprocess.SubprocessError, ValueError):
+        percent = mac_host.sysctl_int("kern.memorystatus_level")
+        level = mac_host.sysctl_int("kern.memorystatus_vm_pressure_level")
+    except OSError:
         return None
     if total <= 0:
         return None
-    return LiveMemory(total * percent // 100, _MACOS_PRESSURE.get(level, ""))
+    unused = kernels = total * percent // 100
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        found = mac_host.available_mb(total)
+        if found is None:
+            return None
+        return LiveMemory(
+            found, _MACOS_PRESSURE.get(level, ""), compressible_mb=kernels
+        )
+    return LiveMemory(unused, _MACOS_PRESSURE.get(level, ""))
 
 
-def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
-    """MiB a new guest may take now by the host's live numbers, and
+def _within_limits(
+    room: int,
+    live: LiveMemory,
+    new: int,
+    growth: list[tuple[VMInfo, int, float]],
+) -> int:
+    """*room*, or the least left in one of the *new* guests' cgroups
+    after the growth of the running guests in it: *growth* has each one,
+    what it is expected to hold and how much of that is to come.  Every
+    QEMU uses QEMU_EXTRA_MB more."""
+    if not live.limits:
+        return room
+    extra = mem_pool.QEMU_EXTRA_MB
+    inside = [
+        (
+            _cgroup_of(o),
+            up + min(extra, max(0, want + extra - (resident_mb(o.pid) or 0))),
+        )
+        for o, want, up in growth
+    ]
+    return min(
+        room,
+        *(
+            limit.room_mb
+            - extra * new
+            - math.ceil(sum(up for c, up in inside if limit.holds(c)))
+            for limit in live.limits
+        ),
+    )
+
+
+def live_headroom(
+    skip: str = "", vm: VMInfo | None = None, new: int = 1
+) -> tuple[int, LiveMemory] | None:
+    """MiB *new* guests may take now by the host's live numbers, and
     those numbers; None when the host cannot say.
 
     The running guests have not all touched their ``-m`` yet, so what
@@ -607,7 +776,7 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
     still to come counts at ``1 / overcommit``, except for a guest whose
     RAM is not merged (shared memory, --no-ksm).
     """
-    live = live_memory()
+    live = live_memory(vm)
     if live is None:
         return None
     packing = mem_packing.settings()
@@ -615,21 +784,38 @@ def live_headroom(skip: str = "") -> tuple[int, LiveMemory] | None:
         found = pooled_room([], False, skip, packing, live)
         return found[0].room, found[1]
     if packing is not None:
-        return _measured_headroom(live, packing, skip)
-    return _reserved_room(live, skip), live
+        return _measured_headroom(live, packing, skip, new)
+    return _reserved_room(live, skip, new), live
 
 
-def _reserved_room(live: LiveMemory, skip: str) -> int:
-    """live_headroom's room under the reserved count."""
+def _reserved_room(
+    live: LiveMemory, skip: str, new: int, fixed: bool = False
+) -> int:
+    """live_headroom's room under the reserved count, or for *fixed*
+    guests under pooled packing (macos_fixed), where a guest that a
+    suite queue may evict grows only to its expected hold."""
+    seen: dict[Path, dict[str, object] | None] = {}
+    now = time.time()
     untouched = 0.0
+    growth = []
     overcommit = _memory_overcommit()
-    for other in _running_vms(skip=skip):
+    for other in _memory_vms(skip=skip):
         # Unknown (another user's root QEMU, hidepid): assume it may
         # yet fault in all of its -m.
         resident = resident_mb(other.pid) or 0
-        left = max(0, other.mem - resident)
-        untouched += left if other.unmerged_ram else left / overcommit
-    return live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+        want = other.mem
+        if fixed and mem_watch.evictable(other.owner_id, other.name, now, seen):
+            share, _ = mem_pool.prior(
+                mem_pool.SINGLE, False, guest_reclaim.expected(other)
+            )
+            want = math.ceil(mem_pool.expected_share(share, want) * want)
+        left = max(0, want - resident)
+        up = left if other.unmerged_ram else left / overcommit
+        untouched += up
+        growth.append((other, other.mem, up))
+    available = live.compressible_mb or live.available_mb
+    room = available - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+    return _within_limits(room, live, new, growth)
 
 
 def live_admits(
@@ -639,24 +825,33 @@ def live_admits(
     kind: str = "single",
     owner: str | None = None,
     reclaim: bool = False,
+    vm: VMInfo | None = None,
 ) -> tuple[bool, int, int, LiveMemory] | None:
     """Whether guests of *mems* MiB fit the host's live numbers now,
     with what they must find room for, the room and those numbers; None
     when the host cannot say.  Measured packing admits whatever the
     reserved count would, unless memory pressure stops everything.
     Under pooled packing *owner* (the new guests' owner id) says
-    whether a suite queue may evict them (mem_watch.evictable)."""
+    whether a suite queue may evict them (mem_watch.evictable); on
+    macOS guests none may are held to the reserved count's live check
+    (macos_fixed).  *vm*
+    is the new guest, for its cgroup (live_memory)."""
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
-        live = live_memory()
+        live = live_memory(vm)
         if live is None:
             return None
+        if macos_fixed(packing, owner, skip):
+            need = sum(mems)
+            headroom = _reserved_room(live, skip, len(mems), fixed=True)
+            fits = need <= headroom and live.pressure != REFUSING_PRESSURE
+            return fits, need, headroom, live
         pool, live = pooled_room(
             mems, unmerged, skip, packing, live, kind, owner, reclaim
         )
         headroom, need = pool.room, pool.need
     else:
-        room = live_headroom(skip=skip)
+        room = live_headroom(skip=skip, vm=vm, new=len(mems))
         if room is None:
             return None
         headroom, live = room
@@ -671,26 +866,33 @@ def live_admits(
     fits = (
         packing is not None
         and not packing.pooled
-        and sum(mems) <= _reserved_room(live, skip)
+        and sum(mems) <= _reserved_room(live, skip, len(mems))
     )
     return fits, need, headroom, live
 
 
 def _measured_headroom(
-    live: LiveMemory, packing: mem_packing.Packing, skip: str
+    live: LiveMemory, packing: mem_packing.Packing, skip: str, new: int
 ) -> tuple[int, LiveMemory]:
     """live_headroom under ``[memory] packing = measured``: what is
     available, less what the running guests may yet grow into and the
     reserve; critical pressure when memory PSI is over packing_psi."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
-        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
-    growth = sum(
-        mem_packing.growth_mb(o.mem, o.unmerged_ram, o.pid, packing)
-        for o in _running_vms(skip=skip)
-    )
+        live = replace(live, pressure=REFUSING_PRESSURE, psi=psi)
+    growth = [
+        (
+            o,
+            mem_packing.expected_mb(working_mb(o), o.unmerged_ram, packing),
+            mem_packing.growth_mb(
+                working_mb(o), o.unmerged_ram, o.pid, packing
+            ),
+        )
+        for o in _memory_vms(skip=skip)
+    ]
     reserve = _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=False)
-    return live.available_mb - growth - reserve, live
+    room = live.available_mb - sum(up for _, _, up in growth) - reserve
+    return _within_limits(room, live, new, list(growth)), live
 
 
 def pooled_room(
@@ -711,9 +913,11 @@ def pooled_room(
     other QEMUs and build containers at what they may grow."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
-        live = LiveMemory(live.available_mb, REFUSING_PRESSURE, psi)
+        live = replace(live, pressure=REFUSING_PRESSURE, psi=psi)
     guests, tenants, ksm = pooled_inputs(packing, skip)
     evict = mem_watch.evictable(owner, skip)
+    forecast = mem_watch.forecasts(owner).get(skip) if evict else None
+    unmerged = unmerged and not _forecast_counts(forecast)
     room = mem_pool.plan(
         live.available_mb,
         _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
@@ -723,40 +927,85 @@ def pooled_room(
         packing,
         ksm,
         reclaim,
+        new_memory=forecast.memory if forecast else None,
+        limits=live.limits,
     )
-    return room, live
+    return pooled_ceiling(room), live
+
+
+def pooled_ceiling(room: mem_pool.Room) -> mem_pool.Room:
+    """*room* under macOS's ceiling: the memory the reserved count hands
+    out, for what the guests, the podman machine and other QEMUs are
+    counted at.  Linux needs none: MemAvailable falls as guests grow."""
+    if not is_macos():
+        return room
+    total = _read_meminfo_mb("MemTotal")
+    return room.with_ceiling(total - _memory_reserve(total, pooled=False))
+
+
+def _forecast_counts(forecast: mem_watch.Forecast | None) -> bool:
+    """Whether a queue guest whose RAM KSM cannot merge (a fork, a fork
+    template) counts at its forecast instead of its whole size: on
+    macOS, where no guest's is merged and the forecasts are of that."""
+    return is_macos() and forecast is not None and forecast.memory is not None
 
 
 def pooled_inputs(
     packing: mem_packing.Packing, skip: str = ""
 ) -> tuple[list[mem_pool.Guest], list[mem_pool.Tenant], bool]:
-    """What pooled packing counts: every running ltvm guest but *skip*,
-    the other QEMUs and build containers, and whether KSM merges."""
+    """What pooled packing counts: every ltvm guest running or being
+    started but *skip*, the other QEMUs and build containers, and
+    whether KSM merges."""
     counters = mem_pool.ksm_counters()
     nodes = _cluster_nodes()
     guests = []
     pids = {os.getpid()}
+    starting = []
     now = time.time()
     seen: dict[Path, dict[str, object] | None] = {}
-    for o in _running_vms(skip=skip):
-        pids.add(o.pid)
+    forecasts: dict[Path, dict[str, mem_watch.Forecast]] = {}
+    for o in _memory_vms(skip=skip):
+        if o.pid:
+            pids.add(o.pid)
+        else:
+            starting.append(str(o.pid_path))
+        evict = mem_watch.evictable(o.owner_id, o.name, now, seen)
+        forecast = (
+            mem_watch.forecasts(o.owner_id, forecasts).get(o.name)
+            if evict
+            else None
+        )
+        pss = mem_packing.recent_pss_mb(o.pid) if o.fork_mb else None
+        held = mem_pool.held_mb(o.pid, counters) if pss is None else pss
         guests.append(
             mem_pool.Guest(
                 o.name,
-                o.mem,
-                mem_pool.held_mb(o.pid, counters),
+                # A fork nobody may evict may fill all of its memory
+                # where nothing is merged.
+                max(o.fork_mb, held)
+                if o.fork_mb and (evict or not is_macos())
+                else o.mem,
+                held,
                 mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
-                mem_watch.evictable(o.owner_id, o.name, now, seen),
-                o.unmerged_ram,
-                now - float(o.last_boot or now),
+                evict,
+                o.unmerged_ram and not _forecast_counts(forecast),
+                now - float(o.last_boot or now) if o.pid else 0.0,
                 o.owner_id or "",
-                reclaim=guest_reclaim.booted_with(o.pid),
+                reclaim=guest_reclaim.booted_with(o.pid)
+                if o.pid
+                else guest_reclaim.expected(o),
+                memory=forecast.memory if forecast else None,
+                cpu=forecast.cpu if forecast else None,
+                forked=bool(forecast and forecast.forked),
+                cgroup=_cgroup_of(o),
             )
         )
-    tenants = mem_pool.foreign_qemus(pids, packing.foreign) + mem_pool.builds(
-        packing.build_mb
-    )
-    guests_mb = host_ksm.guest_pages() * os.sysconf("SC_PAGE_SIZE") >> 20
+    qemus = mem_pool.qemu_pids()
+    tenants = mem_pool.foreign_qemus(
+        pids, packing.foreign, qemus, starting
+    ) + mem_pool.builds(packing.build_mb)
+    tenants += podman_tenants(packing.foreign)
+    guests_mb = host_ksm.guest_pages(qemus) * os.sysconf("SC_PAGE_SIZE") >> 20
     return guests, tenants, mem_pool.ksm_merging(counters, guests_mb)
 
 
@@ -825,7 +1074,7 @@ def fill_queues(
 
 def _cluster_started(vm: VMInfo) -> bool:
     """Whether another node of the queue machine *vm* is part of (named
-    by queue_share.MACHINE_ENV) already runs."""
+    by queue_share.MACHINE_ENV) already runs or is being started."""
     machine = os.environ.get(queue_share.MACHINE_ENV, "")
     if not machine or machine == vm.name:
         return False
@@ -836,7 +1085,10 @@ def _cluster_started(vm: VMInfo) -> bool:
 
 
 def _share_shortfall(
-    vm: VMInfo, busy: float | None, evictable: bool
+    vm: VMInfo,
+    busy: float | None,
+    evictable: bool,
+    others: Sequence[VMInfo] = (),
 ) -> _Shortfall | None:
     """Under pooled packing, hold a suite queue's guest while another
     queue waiting for room is further below its fair share and the room
@@ -852,7 +1104,7 @@ def _share_shortfall(
         return None
     kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
     view = share_view(
-        [vm.mem],
+        [v.fork_mb or v.mem for v in (vm, *others)],
         kind,
         vm.owner_id,
         vm.name,
@@ -867,7 +1119,7 @@ def _share_shortfall(
         view.cap,
         me,
         view.pool.need,
-        mem_pool.CPU_PRIORS[kind],
+        mem_pool.CPU_PRIORS[kind] * (1 + len(others)),
         view.pool.room,
         view.room_cpus,
         queues,
@@ -892,6 +1144,7 @@ def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
     """What a queue's new guest of *mem* MiB waits for: its expected
     hold with KSM merging (all of it unmerged) and its expected CPU."""
     share, _ = mem_pool.prior(kind, True)
+    share = mem_pool.expected_share(share, mem)
     mb = mem if unmerged else math.ceil(share * mem)
     return mb, mem_pool.CPU_PRIORS.get(kind, mem_pool.CPU_PRIORS["single"])
 
@@ -917,7 +1170,7 @@ def admitted_mb(mem: int, unmerged: bool) -> int:
     return mem_packing.expected_mb(mem, unmerged, packing)
 
 
-def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
+def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     """Why the host has no room for ``vm`` now, whatever ltvm counts.
 
     The committed count sees only ltvm's guests and podman machine.  A
@@ -927,12 +1180,17 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     the available figure.
     """
     reclaim = guest_reclaim.expected(vm)
+    packing = mem_packing.settings()
+    fixed = packing is not None and macos_fixed(packing, vm.owner_id, vm.name)
+    mems = [v.mem if fixed else v.fork_mb or v.mem for v in (vm, *others)]
+    asked = sum(v.mem for v in (vm, *others))
     verdict = live_admits(
-        [vm.mem],
+        mems,
         vm.unmerged_ram,
         skip=vm.name,
         owner=vm.owner_id,
         reclaim=reclaim,
+        vm=vm,
     )
     if verdict is None:
         return None
@@ -942,11 +1200,10 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     lines = [f"not enough free host memory to start VM '{vm.name}' now"]
     if live.pressure:
         lines.append(f"  memory pressure: {live.describe_pressure()}")
-    lines.append(f"  requested:    {vm.mem} MiB")
-    packing = mem_packing.settings()
-    if packing is not None and packing.pooled:
+    lines.append(f"  requested:    {asked} MiB")
+    if packing is not None and packing.pooled and not fixed:
         pool, _ = pooled_room(
-            [vm.mem],
+            mems,
             vm.unmerged_ram,
             vm.name,
             packing,
@@ -955,18 +1212,20 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
             reclaim=reclaim,
         )
         lines += pool.describe()
-    elif need != vm.mem:
+    elif need != asked:
         lines.append(
             f"  expected:     {need} MiB at its peak ([memory] packing = "
             "measured)"
         )
     less = (
         "may yet grow into and the reserve"
-        if mem_packing.settings()
+        if packing is not None and not fixed
         else f"may yet fault in and {_HOST_MEM_RESERVE_FLOOR_MB} MiB"
     )
     lines += [
-        f"  available:    {live.available_mb} MiB",
+        f"  available:    "
+        f"{(live.compressible_mb if fixed else 0) or live.available_mb} MiB",
+        *(limit.describe() for limit in live.limits),
         f"  room:         {max(0, headroom)} MiB, less what running VMs {less}",
         "",
         "running VMs and other programs hold this memory; close "
@@ -976,8 +1235,76 @@ def _live_shortfall(vm: VMInfo) -> _Shortfall | None:
     return _Shortfall("\n".join(lines), True)
 
 
-def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
-    """Why the host can't accommodate ``vm``'s RAM now, or None if it can.
+def macos_fixed(
+    packing: mem_packing.Packing, owner: str | None, name: str = ""
+) -> bool:
+    """Whether a new guest is one the reserved count still decides on
+    although packing is pooled: on macOS, any that no suite queue may
+    evict.
+
+    Nothing can make room once such guests are in, and a build may start
+    the podman machine later (podman_machine_memory).  macOS has no
+    cgroup to hold a build to, nor KSM to shrink an ordinary guest."""
+    return (
+        packing.pooled and is_macos() and not mem_watch.evictable(owner, name)
+    )
+
+
+def fixed_count(
+    budget: MemoryBudget, skip: str = ""
+) -> tuple[int, list[tuple[str, int]]]:
+    """macos_fixed guests' limit in MiB, and what counts against it: the
+    running guests like them at all of their ``-m``, and the podman
+    machine at its configured size, running or not.  A suite queue's
+    guests are left out: its watcher evicts them when memory runs
+    short."""
+    seen: dict[Path, dict[str, object] | None] = {}
+    now = time.time()
+    counted = [
+        (o.name, o.mem)
+        for o in _memory_vms(skip=skip)
+        if not mem_watch.evictable(o.owner_id, o.name, now, seen)
+    ] + podman_machine_memory()
+    reserve = _memory_reserve(budget.total_mb, pooled=False)
+    return int((budget.total_mb - reserve) * _memory_overcommit()), counted
+
+
+def _fixed_shortfall(
+    vm: VMInfo, budget: MemoryBudget, others: Sequence[VMInfo]
+) -> _Shortfall | None:
+    """Why ``vm`` does not fit fixed_count's limit, if it is held to it."""
+    if budget.packing is None or not macos_fixed(
+        budget.packing, vm.owner_id, vm.name
+    ):
+        return None
+    limit, counted = fixed_count(budget, vm.name)
+    need = sum(v.mem for v in (vm, *others))
+    used = sum(mb for _, mb in counted)
+    if used + need <= limit:
+        return None
+    lines = [
+        f"not enough host memory to start VM '{vm.name}'",
+        f"  requested:    {need} MiB",
+        f"  already used: {used} MiB by VMs no suite queue may evict and "
+        "the podman machine",
+        f"  host budget:  {limit} MiB ({budget.source} {budget.total_mb} "
+        "MiB less the reserve)",
+        "",
+        "counted (largest first):",
+        *(
+            f"  {name:<24} {mb} MiB"
+            for name, mb in sorted(counted, key=lambda x: (-x[1], x[0]))
+        ),
+        "",
+        "stop VMs, give the podman machine less, or --wait SECONDS",
+    ]
+    podman = sum(mb for n, mb in counted if n.startswith(PODMAN_LABEL))
+    return _Shortfall("\n".join(lines), podman + need <= limit)
+
+
+def _memory_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
+    """Why the host can't accommodate ``vm``'s RAM now, with that of the
+    *others* that must start beside it, or None if it can.
 
     /proc/meminfo's MemAvailable alone is not a safe signal: QEMU
     allocates guest RAM lazily, so a 4 GiB VM that just booted may
@@ -994,7 +1321,7 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     VMs together commit that multiple of the budget; a single VM must
     still fit the budget itself.
     """
-    needed_mb = vm.mem
+    needed_mb = sum(v.fork_mb or v.mem for v in (vm, *others))
     budget = memory_budget(_guest_cgroup(vm))
     if budget is None:
         # Can't read /proc/meminfo (non-Linux test host?); skip the
@@ -1008,7 +1335,9 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
     committed_mb = sum(m for _, m in running)
     charged = charged_mb(needed_mb, vm.unmerged_ram, overcommit)
     if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
-        return _live_shortfall(vm)
+        return _fixed_shortfall(vm, budget, others) or _live_shortfall(
+            vm, *others
+        )
 
     shortfall_mb = max(committed_mb + charged - limit_mb, needed_mb - budget_mb)
     # Stopping VMs does not shrink the podman machine's count.
@@ -1073,7 +1402,10 @@ def _memory_shortfall(vm: VMInfo) -> _Shortfall | None:
 
 
 def _cpu_shortfall(
-    vm: VMInfo, busy: float | None = None, evictable: bool | None = None
+    vm: VMInfo,
+    busy: float | None = None,
+    evictable: bool | None = None,
+    others: Sequence[VMInfo] = (),
 ) -> _Shortfall | None:
     """Why the host has no CPU for ``vm`` now, under ``[memory] packing
     = measured`` or ``pooled``; None in the reserved mode, which leaves
@@ -1091,13 +1423,14 @@ def _cpu_shortfall(
     if packing.pooled:
         if evictable is None:
             evictable = mem_watch.evictable(vm.owner_id, vm.name)
-        return _pooled_cpu_shortfall(vm, packing, busy, evictable)
+        return _pooled_cpu_shortfall(vm, packing, busy, evictable, others)
     cpus = mem_packing.host_cpus()
+    vcpus = sum(v.vcpus for v in (vm, *others))
     limit = int(cpus * packing.vcpu_ratio)
     used = sum(o.vcpus for o in _running_vms(skip=vm.name))
     psi = mem_packing.cpu_psi_some_avg10()
     busy = psi is not None and psi > packing.cpu_psi
-    if used + vm.vcpus <= limit and not busy:
+    if used + vcpus <= limit and not busy:
         return None
     lines = [f"not enough host CPU to start VM '{vm.name}' now"]
     if busy:
@@ -1106,13 +1439,39 @@ def _cpu_shortfall(
             f"(packing_cpu_psi {packing.cpu_psi:g}%)"
         )
     lines += [
-        f"  requested:    {vm.vcpus} vCPUs",
+        f"  requested:    {vcpus} vCPUs",
         f"  running VMs:  {used} vCPUs of {limit} "
         f"(packing_vcpu_ratio {packing.vcpu_ratio:g} x {cpus} CPUs)",
         "",
         "stop VMs, or --wait SECONDS",
     ]
-    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
+    return _Shortfall("\n".join(lines), vcpus <= limit)
+
+
+def _expected_cpus(vm: VMInfo, evictable: bool) -> float:
+    """The host CPUs *vm* is expected to burn, under pooled packing."""
+    forecast = (
+        mem_watch.forecasts(vm.owner_id).get(vm.name) if evictable else None
+    )
+    if forecast is not None and forecast.cpu is not None:
+        return min(forecast.cpu.mean, vm.vcpus)
+    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    return mem_pool.CPU_PRIORS[kind]
+
+
+def _with_new_guests(busy: float, since: float, skip: str) -> float:
+    """The host's *busy* share with what the guests started after the
+    time *since*, when it was sampled, are expected to burn."""
+    new = [
+        vm
+        for vm in _running_vms(skip=skip)
+        if not vm.pid or int(vm.last_boot or 0) >= int(since)
+    ]
+    burn = sum(
+        _expected_cpus(vm, mem_watch.evictable(vm.owner_id, vm.name))
+        for vm in new
+    )
+    return busy + burn / mem_packing.host_cpus()
 
 
 def _pooled_cpu_shortfall(
@@ -1120,6 +1479,7 @@ def _pooled_cpu_shortfall(
     packing: mem_packing.Packing,
     busy: float | None,
     evictable: bool = True,
+    others: Sequence[VMInfo] = (),
 ) -> _Shortfall | None:
     """Under pooled packing, CPU is what the host burns: for a guest a
     suite queue may evict, its busy share (*busy*, read before the
@@ -1129,8 +1489,11 @@ def _pooled_cpu_shortfall(
     count, so only the ceiling holds it: the running guests' vCPUs
     under packing_vcpu_ratio times the CPUs, far above the others."""
     cpus = mem_packing.host_cpus()
-    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
-    expect = mem_pool.CPU_PRIORS[kind]
+    expect = _expected_cpus(vm, evictable)
+    vcpus = sum(v.vcpus for v in (vm, *others))
+    # A host too small for all of a cluster's nodes takes them when idle.
+    if expect * (1 + len(others)) <= packing.cpu_target * cpus:
+        expect *= 1 + len(others)
     burned = None if busy is None or not evictable else busy * cpus
     over_busy = (
         burned is not None and burned + expect > packing.cpu_target * cpus
@@ -1139,7 +1502,7 @@ def _pooled_cpu_shortfall(
     used = sum(o.vcpus for o in _running_vms(skip=vm.name))
     psi = mem_packing.cpu_psi_some_avg10() if evictable else None
     pressed = psi is not None and psi > packing.cpu_psi
-    if not over_busy and not pressed and used + vm.vcpus <= limit:
+    if not over_busy and not pressed and used + vcpus <= limit:
         return None
     lines = [f"not enough host CPU to start VM '{vm.name}' now"]
     if burned is not None:
@@ -1159,20 +1522,35 @@ def _pooled_cpu_shortfall(
         "",
         "stop VMs, or --wait SECONDS",
     ]
-    return _Shortfall("\n".join(lines), vm.vcpus <= limit)
+    return _Shortfall("\n".join(lines), vcpus <= limit)
 
 
 @contextmanager
 def _launch_lock() -> Iterator[None]:
-    """Serialise the memory check with the launch it lets through.
+    """Serialise the check for room with the count of what it lets
+    through.
 
     Two launches that each find room in the same free memory would
     otherwise both start and overcommit the host, and memory freed by a
     stopping VM wakes every waiting ``--wait`` at once.  Held until the
-    new QEMU's pid is recorded, which is when ``is_running`` counts it,
-    and its pinned cores (vcpu_pin), which no other start may take.
+    new VMs are (launch_hold), with the CPUs they take recorded, or
+    their pids are.
+
+    Two files, for an older ltvm in the same VM directory.  It starts
+    its QEMU under ``.launch.lock`` alone and knows no holds, so every
+    start shares that one (_older_kept_out) until its pids are recorded.
     """
-    path = vm_state.VM_DIR / ".launch.lock"
+    with _older_kept_out(), _flock(".admit.lock", fcntl.LOCK_EX):
+        yield
+
+
+def _older_kept_out() -> contextlib.AbstractContextManager[None]:
+    return _flock(".launch.lock", fcntl.LOCK_SH)
+
+
+@contextmanager
+def _flock(name: str, mode: int) -> Iterator[None]:
+    path = vm_state.VM_DIR / name
     ensure_dir(path.parent)
     try:
         ensure_lock_file(path)
@@ -1183,7 +1561,7 @@ def _launch_lock() -> Iterator[None]:
     except PermissionError:
         fh = open(path)
     with fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        fcntl.flock(fh, mode)
         try:
             yield
         finally:
@@ -1296,6 +1674,140 @@ def ksmtuned_visible(qemu_bin: str, kvm: bool) -> list[str]:
     return ["bash", "-c", 'exec -a "${0##*/}" "$0" "$@"', qemu_bin]
 
 
+_MACHINE_RE = re.compile(r"^(?:pc-q35|virt)-(\d+)\.(\d+)$")
+
+
+@functools.cache
+def machine_types(qemu_bin: str) -> dict[str, bool]:
+    """The machine types *qemu_bin* has, and whether each is current
+    (not deprecated)."""
+    try:
+        r = subprocess.run(
+            [qemu_bin, "-machine", "help"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return {
+        line.split()[0]: "(deprecated)" not in line
+        for line in r.stdout.splitlines()[1:]
+        if line.strip()
+    }
+
+
+def newest_machine(arch: str, qemu_bin: str = "") -> str:
+    """The newest upstream machine type of *qemu_bin* (the installed
+    QEMU), such as pc-q35-11.2, or "" when it has none.
+
+    A distro's own alias (Ubuntu's pc-q35-noble) is passed over: no other
+    QEMU has it.
+    """
+    prefix = "virt-" if arch == "aarch64" else "pc-q35-"
+    qemu_bin = qemu_bin or qemu_binary_for_arch(arch)
+    found = [
+        (int(m[1]), int(m[2]), name)
+        for name, current in machine_types(qemu_bin).items()
+        if current
+        and name.startswith(prefix)
+        and (m := _MACHINE_RE.match(name))
+    ]
+    return max(found)[2] if found else ""
+
+
+def bound_node(vm: VMInfo, qemu_bin: str) -> int:
+    """The host node QEMU itself binds *vm*'s RAM to, or -1."""
+    bind = vm.host_node >= 0 and qemu_binds_numa(qemu_bin)
+    return vm.host_node if bind else -1
+
+
+def machine_for(vm: VMInfo) -> str:
+    """The -machine value for *vm*, before the options its RAM adds."""
+    arch = vm.arch or "x86_64"
+    machine = qemu_machine_for_arch(arch)
+    if not vm.machine:
+        return machine
+    options = machine.partition(",")[2]
+    # The guest never uses the HPET, and QEMU 9.2 and later wake the host
+    # 1000 times a second to run it.
+    hpet = ",hpet=off" if arch == "x86_64" else ""
+    return f"{vm.machine},{options}{hpet}"
+
+
+@dataclass(frozen=True)
+class Accel:
+    """How QEMU runs a guest: the accelerator's name, its arguments, the
+    -machine value before the options its RAM adds, and the -cpu model."""
+
+    name: str
+    args: list[str]
+    machine: str
+    cpu: str
+
+
+def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
+    """The accelerator *vm* starts with, and what it asks of QEMU."""
+    arch = vm.arch or "x86_64"
+    name = vm_state.accel_for(arch)
+    machine = machine_for(vm)
+    args = []
+    if name == "kvm":
+        # ksmtuned starts KSM only for processes whose command line
+        # starts with "qemu-system" and holds -enable-kvm.
+        args = ["-enable-kvm"]
+    elif name == "hvf" and arch == "aarch64":
+        macos_major = int(platform.mac_ver()[0].partition(".")[0] or 0)
+        if macos_major < 15:
+            if qemu_supports_hvf_vgic(qemu_bin):
+                # Newer QEMU defaults to a GIC that needs macOS 15.
+                machine = machine.replace(",accel=hvf", "")
+                args = ["-accel", "hvf,kernel-irqchip=off"]
+        elif (
+            not vm.disable_nesting
+            # A guest at EL2 hangs after its saved state is loaded.
+            and not vm.fork_ram
+            and hvf_el2_supported()
+            and qemu_supports_hvf_vgic(qemu_bin)
+        ):
+            machine += ",virtualization=on"
+    # "-cpu host" is only valid with a hardware accelerator; TCG needs a
+    # real model.
+    #
+    # For x86_64 TCG we use Nehalem rather than the default qemu64.  Rocky
+    # 9 (and any EL9-derived userspace) ships glibc compiled for the
+    # x86-64-v2 microarchitecture level, which requires CMPXCHG16B, LAHF
+    # /SAHF, POPCNT, SSE3/SSSE3/SSE4.1/SSE4.2.  qemu64 exposes none of
+    # those, so /sbin/init aborts with "Fatal glibc error: CPU does not
+    # support x86-64-v2" and the kernel panics.  Nehalem (Intel 2008) is
+    # the baseline CPU model that satisfies v2 in full.
+    if name != "tcg":
+        cpu = "host"
+    else:
+        cpu = "cortex-a57" if arch == "aarch64" else "Nehalem"
+    return Accel(name, args, machine, cpu)
+
+
+def _settle_machine(vm: VMInfo, qemu_bin: str) -> None:
+    """Move a cold-starting *vm* to a machine type *qemu_bin* has, after
+    a change to an older QEMU or one that dropped the recorded type."""
+    types = machine_types(qemu_bin)
+    if not vm.machine or not types or vm.machine in types:
+        return
+    new = newest_machine(vm.arch or "x86_64", qemu_bin)
+    if not new:
+        die(f"'{vm.name}' needs machine type {vm.machine}, not in {qemu_bin}")
+    print(
+        f"note: {qemu_bin} has no machine type {vm.machine}; "
+        f"'{vm.name}' now uses {new}, and its memory snapshots no longer "
+        f"restore",
+        file=sys.stderr,
+    )
+    vm.machine = new
+    vm._update_fields({"MACHINE": new})
+
+
 def qemu_binds_numa(qemu_bin: str) -> bool:
     """Whether *qemu_bin* can bind memory backends to host nodes.
 
@@ -1323,8 +1835,12 @@ def host_node_prefix(node: int, qemu_binds: bool) -> list[str]:
     return ["taskset", "-c", host_node_cpus(node)]
 
 
-def host_node_problem(node: int) -> str | None:
+def host_node_problem(node: int, *, backend: str = "") -> str | None:
     """Why *node* cannot hold a VM on this host, or None if it can."""
+    if backend:
+        from . import whpx_placement
+
+        return whpx_placement.host_node_problem(node)
     if node < 0:
         return None
     if not host_node_cpus(node):
@@ -1346,6 +1862,11 @@ def smp_args(
     dist: str = "",
     shared: bool = False,
     host_node: int = -1,
+    shared_backend: str = "",
+    host_policy: str = "bind",
+    ram_backend: str = "memory-backend-ram",
+    ram_options: str = "",
+    ram_id: str = "ram0",
 ) -> list[str]:
     """-smp, -m and, for a simulated NUMA layout, -numa arguments.
 
@@ -1357,22 +1878,24 @@ def smp_args(
 
     *shared* backs guest RAM with a shared memfd (POSIX shm on macOS),
     which a vhost-user backend (shmrdmad) can map.  *host_node* binds
-    guest RAM to that host NUMA node.  Either makes, without NUMA nodes,
-    the backend ``ram0``, which -machine must name.
+    guest RAM to that host NUMA node. Without guest NUMA nodes, -machine
+    must name the explicit backend using *ram_id*.
     """
-    backend = shmrdma.SHARED_RAM_BACKEND if shared else "memory-backend-ram"
+    shared_backend = shared_backend or shmrdma.SHARED_RAM_BACKEND
+    backend = shared_backend if shared else ram_backend
     share = ",share=on" if shared else ""
+    options = share + ram_options
     if host_node >= 0:
-        share += f",host-nodes={host_node},policy=bind"
+        options += f",host-nodes={host_node},policy={host_policy}"
     if nodes <= 1:
-        if shared or host_node >= 0:
+        if shared or ram_options or host_node >= 0:
             return [
                 "-smp",
                 str(vcpus),
                 "-m",
                 str(mem),
                 "-object",
-                f"{backend},id=ram0,size={mem}M{share}",
+                f"{backend},id={ram_id},size={mem}M{options}",
             ]
         return ["-smp", str(vcpus), "-m", str(mem)]
     per_cpu = vcpus // nodes
@@ -1389,7 +1912,7 @@ def smp_args(
         cpus = f"{first}-{first + per_cpu - 1}" if per_cpu > 1 else f"{first}"
         args += [
             "-object",
-            f"{backend},id=numa{i},size={size}M{share}",
+            f"{backend},id=numa{i},size={size}M{options}",
             "-numa",
             f"node,nodeid={i},cpus={cpus},memdev=numa{i}",
         ]
@@ -1398,22 +1921,16 @@ def smp_args(
     return args
 
 
-# The cache mode of a disk that two QEMUs open at once.  Both must use
-# the same one: a write one process holds in the host page cache is
-# invisible to the other's O_DIRECT reads, and the MMP block is exactly
-# such a write.  "none" bypasses the host cache on both sides, as a
-# shared SAN LUN would.
-SHARED_DISK_CACHE = "none"
-
-
-def _raw_disk_arg(drive_id: str, disk: Path, cache: str, prealloc: str) -> str:
+def _disk_arg(
+    drive_id: str, disk: Path, cache: str, prealloc: str, fmt: str = "raw"
+) -> str:
     # Discard and zero writes would punch holes in a preallocated disk.
     zeroes = (
         "discard=ignore,detect-zeroes=off"
         if prealloc
         else "discard=unmap,detect-zeroes=unmap"
     )
-    drive = f"id={drive_id},file={disk},format=raw,if=none,{zeroes}"
+    drive = f"id={drive_id},file={disk},format={fmt},if=none,{zeroes}"
     return f"{drive},cache={cache}" if cache else drive
 
 
@@ -1427,9 +1944,10 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
     primary (``share_disks``) and the partner both do.  A VM with
     neither gets its own disks exactly as before.
 
-    ``disk_cache`` adds cache=MODE.  Preallocated disks ignore the
-    guest's discards and zero writes, which would otherwise punch holes
-    in them (mkfs discards the whole device).
+    Each takes the VM's cache mode, or SHARED_DISK_CACHE when shared.
+    Preallocated disks ignore the guest's discards and zero writes,
+    which would otherwise punch holes in them (mkfs discards the whole
+    device).
     """
     if vm.disks_from:
         try:
@@ -1438,6 +1956,11 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
             die(
                 f"'{vm.name}' attaches the disks of '{vm.disks_from}', "
                 f"which does not exist"
+            )
+        if vm.backend != owner.backend:
+            die(
+                f"'{vm.name}' and '{owner.name}' use different backends: "
+                "Windows and native QEMU cannot share the data disks"
             )
         if not owner.share_disks:
             die(
@@ -1449,8 +1972,10 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
     else:
         source = vm
         shared = vm.share_disks
-    cache = SHARED_DISK_CACHE if shared else vm.disk_cache
+    cache = SHARED_DISK_CACHE if shared else vm.cache_mode
     disks = source.disk_paths()
+    if source.ost_pi:
+        disks = disks[: source.mdt_disks]
     if disks and source.disk_dir and not source.disk_dir_path.is_dir():
         die(
             f"the data disk directory of '{source.name}', "
@@ -1463,7 +1988,9 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
         device = f"{blk_driver},drive=disk{n}"
         if shared:
             device += ",share-rw=on"
-        drive = _raw_disk_arg(f"disk{n}", disk, cache, source.disk_prealloc)
+        # Two QEMUs cannot both write a qcow2, so a pair has raw copies.
+        fmt = "qcow2" if vm.fork_mb and not shared else "raw"
+        drive = _disk_arg(f"disk{n}", disk, cache, source.disk_prealloc, fmt)
         args += ["-device", device, "-drive", drive]
     return args
 
@@ -1482,13 +2009,38 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
                 "ltvm"
                 + hashlib.blake2s(serial.encode(), digest_size=8).hexdigest()
             )
-        drive = _raw_disk_arg(drive_id, disk, vm.disk_cache, vm.disk_prealloc)
+        drive = _disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
         args += [
             "-drive",
             drive,
             "-device",
             f"nvme,drive={drive_id},serial={serial}",
         ]
+    if vm.ost_pi:
+        from . import nvme_pi
+
+        for n in range(1, vm.ost_disks + 1):
+            drive_id = f"pi-ost{n}"
+            disk = vm.disk_path(vm.mdt_disks + n)
+            if not disk.exists():
+                die(f"{drive_id} missing for '{vm.name}': {disk}")
+            drive = _disk_arg(
+                drive_id,
+                disk,
+                vm.cache_mode,
+                vm.disk_prealloc,
+                "qcow2" if vm.backend else "raw",
+            )
+            args += [
+                "-drive",
+                drive,
+                "-device",
+                f"nvme,id={drive_id},serial={nvme_pi.serial(vm.name, n)}",
+                "-device",
+                f"nvme-ns,bus={drive_id},drive={drive_id},nsid=1,ms=8,mset=0,pi=1,"
+                f"logical_block_size={nvme_pi.interval(vm.ost_pi, n)},"
+                "physical_block_size=4096",
+            ]
     return args
 
 
@@ -1651,7 +2203,7 @@ def _guest_cgroup(vm: VMInfo) -> str | None:
 
     A guest that gets a user scope of its own (``_guest_scope``) leaves the
     caller's cgroup, so a memory.max on that -- a tool's transient scope, a
-    service -- does not bound it, and the user manager's app.slice does.
+    service -- does not bound it, and GUEST_SLICE does.
     ``None`` means the caller's cgroup, as for a root QEMU.
     """
     if os.geteuid() == 0 or any(n.needs_root for n in vm.nics):
@@ -1659,7 +2211,12 @@ def _guest_cgroup(vm: VMInfo) -> str | None:
     if not _guest_scope(vm) or not rootless.readiness().ok:
         return None
     uid = os.geteuid()
-    return f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+    # systemd puts a-b.slice inside a.slice.
+    parts = GUEST_SLICE.removesuffix(".slice").split("-")
+    nested = "/".join(
+        "-".join(parts[: i + 1]) + ".slice" for i in range(len(parts))
+    )
+    return f"/user.slice/user-{uid}.slice/user@{uid}.service/{nested}"
 
 
 VHOST_NET = Path("/dev/vhost-net")
@@ -1670,9 +2227,8 @@ def vhost_net_setting() -> str:
     ``[network] vhost_net``, else auto."""
     value = os.environ.get("LTVM_VHOST_NET")
     if value is None:
-        parser = configparser.ConfigParser()
         try:
-            parser.read(site_config.path())
+            parser = site_config.load()
             value = parser.get("network", "vhost_net", fallback="auto")
         except configparser.Error as e:
             _warn_site_config(str(e))
@@ -1818,7 +2374,7 @@ def bridge_netdev(
         if vhost:
             return f"tap,id={netdev_id},helper={helper},br={BRIDGE}{on}"
         return f"bridge,id={netdev_id},br={BRIDGE},helper={helper}"
-    return f"tap,id={netdev_id},ifname={tap},script=no,downscript=no{on}"
+    return f"tap,id={netdev_id},ifname={tap},script=,downscript={on}"
 
 
 def _guest_scope(vm: VMInfo) -> list[str]:
@@ -1869,15 +2425,30 @@ def _scope_refused(log_path: Path, offset: int) -> bool:
     return any(refusal in text for refusal in _SCOPE_REFUSALS)
 
 
-def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
+def launch_qemu(
+    vm: VMInfo,
+    *,
+    wait_seconds: int = 0,
+    incoming: bool = False,
+    plans: dict[str, whpx_launch.Launch] | None = None,
+) -> None:
     """Launch QEMU for an existing VM. Recreates TAP device.
 
     A host whose memory budget cannot take the VM is refused at once, or
-    with ``wait_seconds`` waited on for up to that long.
+    with ``wait_seconds`` waited on for up to that long.  ``incoming``
+    starts it paused, waiting for a memory snapshot to be loaded
+    (mem_snapshot).
     """
+    launch_together(
+        [vm], wait_seconds=wait_seconds, incoming=incoming, plans=plans
+    )
+
+
+def _launchable(vm: VMInfo, incoming: bool) -> bool:
+    """Check *vm* before the launch lock; False when it already runs."""
     if is_running(vm):
         print(f"VM '{vm.name}' is already running", file=sys.stderr)
-        return
+        return False
 
     if not vm.overlay_path.exists():
         die(f"overlay missing for '{vm.name}'")
@@ -1897,33 +2468,195 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
         except RuntimeError as e:
             die(str(e))
 
+    if vm.backend:
+        return True
+
+    if vm.fork_mb and not incoming:
+        # Nothing of the template's RAM is left to share.
+        vm.fork_mb = vm.mem
+        vm._update_fields({"FORK_MB": str(vm.fork_mb)})
+
     # Outside the launch lock, which every user's starts share: the
     # daemon may have to be built first.
     _shmrdma_preflight(vm)
+    return True
+
+
+def _read_working_sets() -> None:
+    """Read what every fork holds, and find the host's QEMUs, before the
+    launch lock is taken, for the memory check under it."""
+    for vm in _running_vms():
+        working_mb(vm)
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        mem_pool.qemu_pids()
+
+
+@dataclass(frozen=True)
+class _Place:
+    """The host CPUs a VM's QEMU goes on."""
+
+    pin: vcpu_pin.Plan | None = None
+    l3: l3_bind.Choice | None = None
+
+
+def _cpu_loads(vms: Sequence[VMInfo]) -> dict[int, float]:
+    """Each CPU's load, where the placement of *vms* needs it."""
+    if any(vcpu_pin.wanted(vm, note=False) for vm in vms):
+        return vcpu_pin.cpu_busy()
+    if any(l3_bind.wanted(vm, note=False) for vm in vms):
+        return vcpu_pin.cpu_busy(l3_bind.LOAD_INTERVAL)
+    return {}
+
+
+def _refuse_started(vms: Sequence[VMInfo]) -> None:
+    """Refuse a VM another ltvm started since _launchable looked."""
+    for vm in vms:
+        with contextlib.suppress(VMNotFound):
+            if is_running(VMInfo.load(vm.name)):
+                die(f"VM '{vm.name}' is already running")
+
+
+def _claim(vm: VMInfo, loads: dict[int, float]) -> _Place:
+    """Choose what no other start may choose too, and record it, under
+    the launch lock with *vm* held."""
+    pin = vcpu_pin.plan_for(vm, loads)
+    l3 = l3_bind.plan_for(vm, loads) if pin is None else None
+    pin_cpus = vcpu_pin.format_cpulist(pin.cpus) if pin else ""
+    l3_cpus = vcpu_pin.format_cpulist(l3.cpus) if l3 else ""
+    fields = {}
+    if vm.pid:
+        # Of a QEMU that is gone: with 0, is_running finds the new one by
+        # its pidfile if this process dies before it records the pid.
+        vm.pid = 0
+        fields["PID"] = "0"
+    if pin_cpus != vm.pin_cpus:
+        vm.pin_cpus = fields["PIN_CPUS"] = pin_cpus
+    if l3_cpus != vm.l3_cpus:
+        vm.l3_cpus = fields["L3_CPUS"] = l3_cpus
+    if vm.fork_ram:
+        vm.ssh_port = _free_port(
+            {o.ssh_port for o in _running_vms(skip=vm.name) if not o.pid}
+        )
+        fields["SSH_PORT"] = str(vm.ssh_port)
+    if fields:
+        vm._update_fields(fields)
+    return _Place(pin, l3)
+
+
+def _free_port(taken: set[int]) -> int:
+    """A free TCP port but *taken*, which starting QEMUs have yet to bind."""
+    while True:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = int(listener.getsockname()[1])
+        if port not in taken:
+            return port
+
+
+def launch_together(
+    vms: Sequence[VMInfo],
+    *,
+    wait_seconds: int = 0,
+    incoming: bool = False,
+    waits: dict[str, float] | None = None,
+    plans: dict[str, whpx_launch.Launch] | None = None,
+    ram: dict[str, Path] | None = None,
+) -> None:
+    """launch_qemu for all of *vms* or, while the host has no room for
+    all of them, none: clusters that each held some of their nodes would
+    wait on each other for the rest.  Adds the seconds spent waiting to
+    *waits*, by reason.  *ram* names, by VM, the file that is the RAM of a
+    fork with shared RAM."""
+    vms = [vm for vm in vms if _launchable(vm, incoming)]
+    if any(vm.backend for vm in vms):
+        from . import whpx_launch
+
+        vms = whpx_launch.launch_ours(vms, wait_seconds, incoming, plans or {})
+    if not vms:
+        return
+    vm, *others = vms
+    waits = {} if waits is None else waits
 
     deadline = time.monotonic() + wait_seconds
     waited = False
     marker: queue_share.Held | None = None
+    held_for: str | None = None
     try:
         while True:
+            since = time.monotonic()
+            sampled = time.time()
             # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
             # only a guest a suite queue may evict is held to it.
             packing = mem_packing.settings()
             evict = (
                 packing is not None
                 and packing.pooled
-                and mem_watch.evictable(vm.owner_id, vm.name)
+                and all(mem_watch.evictable(v.owner_id, v.name) for v in vms)
             )
-            busy = mem_packing.cpu_busy() if evict else None
-            with _launch_lock():
-                shortfall = (
-                    _memory_shortfall(vm)
-                    or _cpu_shortfall(vm, busy, evict)
-                    or _share_shortfall(vm, busy, evict)
+            busy = None
+            loads: dict[int, float] = {}
+            if evict:
+                reader = threading.Thread(target=_read_working_sets)
+                reader.start()
+                placer = threading.Thread(
+                    target=lambda out=loads: out.update(_cpu_loads(vms))
                 )
+                placer.start()
+                busy = mem_packing.cpu_busy()
+                reader.join()
+                placer.join()
+            else:
+                _read_working_sets()
+                loads.update(_cpu_loads(vms))
+            asked = time.monotonic()
+            if held_for:
+                _add_wait(waits, held_for, asked - since)
+            with contextlib.ExitStack() as holds:
+                with _launch_lock():
+                    _add_wait(waits, "launch_lock", time.monotonic() - asked)
+                    reason = "memory"
+                    shortfall = _memory_shortfall(vm, *others)
+                    if shortfall is None:
+                        if busy is not None:
+                            busy = _with_new_guests(busy, sampled, vm.name)
+                        reason = "cpu"
+                        shortfall = _cpu_shortfall(vm, busy, evict, others)
+                    if shortfall is None:
+                        reason = "share"
+                        shortfall = _share_shortfall(vm, busy, evict, others)
+                    if shortfall is None:
+                        holds.enter_context(_older_kept_out())
+                        try:
+                            holds.enter_context(
+                                launch_hold.hold(v.name for v in vms)
+                            )
+                        except launch_hold.Starting as exc:
+                            die(str(exc))
+                        _refuse_started(vms)
+                        places = [_claim(v, loads) for v in vms]
                 if shortfall is None:
-                    _start_qemu(vm)
+                    if held_for:
+                        launch_waits.note(vm.name, None)
+                        held_for = None
+                    for v, place in zip(vms, places, strict=True):
+                        with (
+                            fork_net.rejoin(
+                                Path(v.fork_network), shared=v.shared_ram
+                            )
+                            if v.fork_network and v.fork_mb and not incoming
+                            else contextlib.nullcontext()
+                        ):
+                            _start_qemu(
+                                v,
+                                incoming=incoming,
+                                ram=(ram or {}).get(v.name),
+                                place=place,
+                            )
                     return
+            if reason != held_for:
+                launch_waits.note(vm.name, reason)
+                held_for = reason
             if evict and marker is None and wait_seconds and vm.owner_id:
                 # Other queues' creates hold back for this one while it
                 # is further below its share (queue_share).
@@ -1932,15 +2665,28 @@ def launch_qemu(vm: VMInfo, *, wait_seconds: int = 0) -> None:
                     if vm.name in _cluster_nodes()
                     else mem_pool.SINGLE
                 )
-                want_mb, want_cpus = queue_want(vm.mem, kind, vm.unmerged_ram)
+                wants = [
+                    queue_want(v.fork_mb or v.mem, kind, v.unmerged_ram)
+                    for v in vms
+                ]
                 marker = queue_share.wait_marker(
-                    vm.owner_id, want_mb, want_cpus
+                    vm.owner_id,
+                    sum(mb for mb, _ in wants),
+                    sum(cpus for _, cpus in wants),
                 )
+            since = time.monotonic()
             _launch_wait(vm, shortfall, wait_seconds, deadline, waited)
+            _add_wait(waits, reason, time.monotonic() - since)
             waited = True
     finally:
+        if held_for:
+            launch_waits.note(vm.name, None)
         if marker is not None:
             marker.close()
+
+
+def _add_wait(waits: dict[str, float], reason: str, seconds: float) -> None:
+    waits[reason] = waits.get(reason, 0.0) + seconds
 
 
 def _launch_wait(
@@ -1992,10 +2738,11 @@ def _shmrdma_preflight(vm: VMInfo) -> None:
         feats,
         target if rdma and vm.image else None,
         arch=vm.arch or None,
+        backend=vm.backend,
     )
     if why:
         die(f"{vm.name}: {why}")
-    if vm.shared_ram:
+    if vm.shared_ram and not vm.backend:
         shmrdma.start_for(vm)
 
 
@@ -2011,69 +2758,108 @@ NMI_PANIC_ARGS = (
     " sysctl.kernel.panic_on_io_nmi=1"
 )
 
-# A tickless guest reprograms its TSC deadline timer, a trapped MSR
-# write, on every idle entry and exit (docs/VM_EXIT_OVERHEAD.md).
+# With [host] tick = periodic (docs/VM_EXIT_OVERHEAD.md).
 KVM_TICK_ARGS = " nohz=off"
-CPUINFO = Path("/proc/cpuinfo")
 TICK_SETTINGS = ("auto", "periodic", "tickless")
 
+# The TSC as the guest's clock (docs/VM_EXIT_OVERHEAD.md).  tsc=reliable
+# because the guest cannot see that the host's TSC is invariant: an AMD
+# guest with several CPUs otherwise takes the TSC out of the running.
+KVM_TSC_CLOCK_ARGS = " clocksource=tsc tsc=reliable"
+CLOCK_SETTINGS = ("auto", "tsc", "kvm-clock")
+HOST_CLOCKSOURCE = Path(
+    "/sys/devices/system/clocksource/clocksource0/current_clocksource"
+)
 
-def host_is_vm() -> bool:
-    """Whether this host is itself a virtual machine.
 
-    Every x86 hypervisor sets the CPUID hypervisor bit for its guests
-    (Hyper-V under WSL2 among them) and bare metal never has it.
-    """
+def _host_setting(key: str, settings: tuple[str, ...]) -> str:
+    """``[host] key`` from /etc/ltvm.conf: one of *settings*, the first
+    when the file does not say or says something else."""
     try:
-        with CPUINFO.open() as f:
-            for line in f:
-                if line.startswith("flags"):
-                    return "hypervisor" in line.split()
-    except OSError:
-        pass
-    return False
+        parser = site_config.load()
+        setting = parser.get("host", key, fallback=settings[0]).strip()
+    except configparser.Error as e:
+        _warn_host_setting(key, str(e))
+        return settings[0]
+    if setting not in settings:
+        _warn_host_setting(
+            key,
+            f"{key} must be one of {', '.join(settings)}, not {setting!r}",
+        )
+        return settings[0]
+    return setting
+
+
+def _warn_host_setting(key: str, problem: str) -> None:
+    if (warned := f"{key}: {problem}") not in _site_config_warned:
+        _site_config_warned.add(warned)
+        print(
+            f"warning: ignoring [host] {key} in {site_config.path()}: "
+            f"{problem}",
+            file=sys.stderr,
+        )
 
 
 def periodic_tick() -> bool:
     """Whether an x86_64 KVM guest boots with ``nohz=off``.
 
-    On bare metal it saves exits on every wake-up of a busy guest.
-    Nested, each tick is a nested exit, and on a loaded host an idle
-    guest's tick costs up to a host CPU, so ``auto`` leaves it tickless.
-    ``[host] tick = periodic | tickless`` in /etc/ltvm.conf forces one.
+    Whole suites ran as fast tickless as with the tick and took 8% less
+    host CPU (docs/VM_EXIT_OVERHEAD.md), so ``auto`` is tickless.
+    ``[host] tick = periodic`` in /etc/ltvm.conf turns the tick on.
     """
-    parser = configparser.ConfigParser()
+    return _host_setting("tick", TICK_SETTINGS) == "periodic"
+
+
+def tsc_clock() -> bool:
+    """Whether an x86_64 KVM guest boots with the TSC as its clock.
+
+    QEMU's ``-cpu host`` leaves out the invariant TSC flag, so a guest
+    chooses kvm-clock and every time read goes through the paravirtual
+    clock (docs/VM_EXIT_OVERHEAD.md).  ``auto`` gives it the TSC when
+    the host's own clock is the TSC, which is the host kernel saying
+    the counter is stable and the same on every CPU.  ``[host] clock =
+    kvm-clock`` in /etc/ltvm.conf keeps the guest kernel's choice, and
+    ``tsc`` does not look at the host.
+    """
+    setting = _host_setting("clock", CLOCK_SETTINGS)
+    if setting != "auto":
+        return setting == "tsc"
     try:
-        parser.read(site_config.path())
-        setting = parser.get("host", "tick", fallback="auto").strip()
-    except configparser.Error as e:
-        _warn_tick(str(e))
-        setting = "auto"
-    if setting not in TICK_SETTINGS:
-        _warn_tick(
-            f"tick must be one of {', '.join(TICK_SETTINGS)}, not {setting!r}"
-        )
-        setting = "auto"
-    if setting == "auto":
-        return not host_is_vm()
-    return setting == "periodic"
+        return HOST_CLOCKSOURCE.read_text().strip() == "tsc"
+    except OSError:
+        return False
 
 
-def _warn_tick(problem: str) -> None:
-    if problem not in _site_config_warned:
-        _site_config_warned.add(problem)
-        print(
-            f"warning: ignoring [host] tick in {site_config.path()}: {problem}",
-            file=sys.stderr,
-        )
+def _boot_address(vm: VMInfo) -> tuple[str, str, str]:
+    """The IP, MAC and gateway eth0 boots with."""
+    if vm.fork_network:
+        # Images put LNet on the extra TCP interface.
+        ip = vm.ip.replace("10.77.", "10.78.", 1)
+        return ip, "52:54:00:78:00:15", "10.78.0.2"
+    return vm.ip, vm.mac, "10.77.0.2" if vm.fork_ram else GATEWAY
 
 
-def _start_qemu(vm: VMInfo) -> None:
-    """Launch QEMU for ``vm``, under the launch lock, its memory admitted."""
+def _clock_args(vm: VMInfo) -> str:
+    """The guest kernel's tick and clock arguments under KVM."""
+    if vm.arch not in ("", "x86_64") or vm_state.accel_for("x86_64") != "kvm":
+        return ""
+    args = KVM_TICK_ARGS if periodic_tick() else ""
+    if vm.fork_ram:
+        args += " clocksource=kvm-clock"
+    elif tsc_clock():
+        args += KVM_TSC_CLOCK_ARGS
+    return args
+
+
+def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
+    """The guest's kernel command line.
+
+    *clock* and *memory* are the arguments that depend on the host and
+    its accelerator, each empty or starting with a space.
+    """
     # aarch64 virt uses PL011 UART (ttyAMA0); x86 uses 8250 (ttyS0)
     console = "ttyAMA0" if vm.arch == "aarch64" else "ttyS0"
 
-    crashkernel = "512M" if vm.mem >= 2048 else "256M"
     # Thread the list of extra NIC *types* onto the kernel cmdline as
     # fc_nics=<csv>.  rc.local uses this to drive per-type setup for
     # each extra interface (eth1, eth2, ...).  The mgmt NIC (eth0) is
@@ -2132,25 +2918,30 @@ def _start_qemu(vm: VMInfo) -> None:
                 "" if nic.node is None else str(nic.node)
                 for (_i, nic, _t, _m) in extra_nics
             )
+    boot_ip, _, gateway = _boot_address(vm)
     boot_args = (
-        f"console={console} reboot=k panic=1 crashkernel={crashkernel} "
+        f"console={console} reboot=k {host_dump.boot_args(vm)} "
         f"net.ifnames=0 biosdevname=0 "
         f"systemd.journald.forward_to_console=1 systemd.log_target=console "
-        f"root=/dev/vda rw fc_ip={vm.ip} fc_gw={GATEWAY} "
-        f"fc_name={vm.name}"
-        f"{fc_nics_fragment}"
-        f"{fc_nic_ips_fragment}"
-        f"{fc_nic_prefixes_fragment}"
-        f"{fc_nic_ip6s_fragment}"
-        f"{fc_nic_ip6_prefixes_fragment}"
-        f"{fc_nic_numa_fragment}"
-        f"{network_names(vm)}"
-        f"{' fc_shmrdma=1' if vm.shmrdma else ''}"
+        f"root=/dev/vda rootflags=discard rw fc_ip={boot_ip} fc_gw={gateway} "
+        f"fc_name={vm.fork_hostname or vm.name}"
     )
+    if vm.fork_network:
+        boot_args += fork_nics(vm)
+    else:
+        boot_args += (
+            f"{fc_nics_fragment}"
+            f"{fc_nic_ips_fragment}"
+            f"{fc_nic_prefixes_fragment}"
+            f"{fc_nic_ip6s_fragment}"
+            f"{fc_nic_ip6_prefixes_fragment}"
+            f"{fc_nic_numa_fragment}"
+            f"{network_names(vm)}"
+            f"{' fc_shmrdma=1' if vm.shmrdma else ''}"
+        )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
-        if "accel=kvm" in qemu_machine_for_arch("x86_64") and periodic_tick():
-            boot_args += KVM_TICK_ARGS
+    boot_args += clock
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
     # every create.  journald still forwards to the console, so a boot
@@ -2160,7 +2951,11 @@ def _start_qemu(vm: VMInfo) -> None:
     # Lustre console messages during tests are logged as before.
     # Before the user's arguments, so loglevel= or debug there wins.
     boot_args += " quiet"
-    boot_args += guest_reclaim.kernel_args(vm)
+    boot_args += memory
+    # QEMU places the P2P BAR at the top of the 64-bit window, above the
+    # direct map KASLR sizes from RAM, and the P2PDMA core then refuses it.
+    if vm.p2pmem:
+        boot_args += " nokaslr"
     # Last, so that a parameter whose last occurrence wins
     # (crashkernel=, panic=) takes the user's value.
     if vm.kernel_args:
@@ -2177,11 +2972,30 @@ def _start_qemu(vm: VMInfo) -> None:
             f"guest kernel command line is {boot_size} bytes; "
             "the limit is 2047 bytes"
         )
+    return boot_args
+
+
+def _start_qemu(
+    vm: VMInfo,
+    *,
+    incoming: bool = False,
+    ram: Path | None = None,
+    place: _Place = _Place(),
+) -> None:
+    """Launch QEMU for ``vm``, held (launch_hold) with its memory
+    admitted.  Other VMs start at the same time."""
+    try:
+        bridge_addresses.verify_start(vm)
+    except bridge_addresses.AddressError as exc:
+        die(str(exc))
+    boot_args = _boot_args(vm, _clock_args(vm), guest_reclaim.kernel_args(vm))
+    boot_ip, boot_mac, gateway = _boot_address(vm)
+    extra_nics = vm.extra_nics()
 
     # Every refusal comes before the TAPs below: nothing removes them
     # if launch dies before QEMU starts.
     if not vm.kernel:
-        die(f"VM '{vm.name}' has no kernel path set — recreate with --target")
+        die(f"VM '{vm.name}' has no kernel path set. Recreate with --target")
     kernel = Path(vm.kernel)
 
     shm_socks = shmrdma.verify_sockets(vm) if vm.shared_ram else []
@@ -2210,10 +3024,11 @@ def _start_qemu(vm: VMInfo) -> None:
     # needs a root QEMU for the vfio device, and a NIC on a host
     # interface (lan=) one for its TAP or macvtap.
     helper: Path | None = None
-    as_user = False
+    as_user = bool(vm.fork_ram)
     if macos and any(n.lan for n in vm.nics):
         die(f"{vm.name}: --nic tcp:lan= works on Linux hosts only")
-    if not any(n.needs_root for n in vm.nics) and os.geteuid() != 0:
+    needs_root = any(n.needs_root for n in vm.nics)
+    if not as_user and not needs_root and os.geteuid() != 0:
         ready = rootless.readiness()
         if ready.ok:
             helper = ready.helper
@@ -2223,13 +3038,17 @@ def _start_qemu(vm: VMInfo) -> None:
     vmnet_socket: str | None = None
     if macos:
         vmnet_socket = str(socket_vmnet_socket_path())
-    elif helper is None:
+    elif helper is None and not vm.fork_ram:
         # On Linux the TAP is created with ``user $LOGNAME`` so QEMU can
         # attach to it without root via TUNSETIFF; the ``ip`` calls
         # themselves still need sudo for CAP_NET_ADMIN.
         import getpass as _getpass
 
         _user = _getpass.getuser()
+        try:
+            bridge_addresses.refuse_running("TAP device", all_taps)
+        except bridge_addresses.AddressError as exc:
+            die(str(exc))
         for _tap in all_taps:
             sudo_run(["ip", "link", "del", _tap], check=False, quiet=True)
         sudo_run(
@@ -2326,21 +3145,10 @@ def _start_qemu(vm: VMInfo) -> None:
 
     arch = vm.arch
     qemu_bin = qemu_binary_for_arch(arch)
-    machine = qemu_machine_for_arch(arch)
-    accel_args = []
-    if arch == "aarch64" and "accel=hvf" in machine:
-        macos_major = int(platform.mac_ver()[0].partition(".")[0] or 0)
-        if macos_major < 15:
-            if qemu_supports_hvf_vgic(qemu_bin):
-                # Newer QEMU defaults to a GIC that needs macOS 15.
-                machine = machine.replace(",accel=hvf", "")
-                accel_args = ["-accel", "hvf,kernel-irqchip=off"]
-        elif (
-            not vm.disable_nesting
-            and hvf_el2_supported()
-            and qemu_supports_hvf_vgic(qemu_bin)
-        ):
-            machine += ",virtualization=on"
+    if not incoming:
+        _settle_machine(vm, qemu_bin)
+    accel = accel_options(vm, qemu_bin)
+    machine = accel.machine
 
     # q35 (x86) and virt (aarch64) both have a PCI bus, so virtio
     # devices attach as virtio-*-pci.  Previously x86 used microvm and
@@ -2349,60 +3157,59 @@ def _start_qemu(vm: VMInfo) -> None:
     blk_driver = "virtio-blk-pci"
     net_driver = "virtio-net-pci"
     rng_driver = "virtio-rng-pci"
+    # The guest boots from -kernel, never from a NIC, and a boot ROM whose
+    # size differs between QEMU builds stops a memory snapshot loading.
+    nic_opts = ",romfile=" if vm.machine else ""
 
-    # KVM allows -cpu host; TCG (cross-arch emulation) needs a real model.
-    #
-    # For x86_64 TCG we use Nehalem rather than the default qemu64.  Rocky
-    # 9 (and any EL9-derived userspace) ships glibc compiled for the
-    # x86-64-v2 microarchitecture level, which requires CMPXCHG16B, LAHF
-    # /SAHF, POPCNT, SSE3/SSSE3/SSE4.1/SSE4.2.  qemu64 exposes none of
-    # those, so /sbin/init aborts with "Fatal glibc error: CPU does not
-    # support x86-64-v2" and the kernel panics.  Nehalem (Intel 2008) is
-    # the baseline CPU model that satisfies v2 in full.
-    host_arch = platform.machine()
-    import os as _os
-
-    _force_tcg = _os.environ.get("LTVM_FORCE_TCG") == "1"
-    if not _force_tcg and (
-        (arch == "x86_64" and host_arch in ("x86_64", "amd64"))
-        or (arch == "aarch64" and host_arch in ("aarch64", "arm64"))
-    ):
-        # "-cpu host" is only valid with a hardware accelerator; under
-        # TCG it must be a concrete model.
-        cpu_model = "host"
-    elif arch == "aarch64":
-        cpu_model = "cortex-a57"
-    else:
-        cpu_model = "Nehalem"
-
-    bind_node = (
-        vm.host_node if vm.host_node >= 0 and qemu_binds_numa(qemu_bin) else -1
-    )
-    if (vm.shared_ram or bind_node >= 0) and vm.numa_nodes <= 1:
+    bind_node = bound_node(vm, qemu_bin)
+    # A fork's RAM is the pc.ram backend below.
+    shared = vm.shared_ram and not vm.fork_ram
+    if (shared or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
+    if vm.fork_ram:
+        machine += ",memory-backend=pc.ram"
     machine += mem_merge_arg(vm.no_ksm)
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
-    vhost = not macos and vhost_net_usable(as_user)
+    vhost = not (macos or vm.fork_ram) and vhost_net_usable(as_user)
 
-    if "accel=kvm" in machine:
-        # ksmtuned starts KSM only for processes whose command line
-        # starts with "qemu-system" and holds -enable-kvm.
-        accel_args = ["-enable-kvm", *accel_args]
+    network_args = []
+    if vm.fork_ram:
+        subnet = "10.78.0.0" if vm.fork_network else "10.77.0.0"
+        netdev = (
+            f"user,id=net0,restrict=on,net={subnet}/24,host={gateway},"
+            f"ipv6=off,dhcpstart={boot_ip},"
+            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{boot_ip}:22"
+        )
+        if vm.fork_network:
+            network_args = [
+                "-netdev",
+                "stream,id=forklan,addr.type=unix,server=off,addr.path="
+                + vm.fork_network.replace(",", ",,"),
+                "-device",
+                f"{net_driver},netdev=forklan,mac={vm.mac}{nic_opts}"
+                + speed_device_opts(vm.eth0_speed),
+            ]
+    elif macos:
+        netdev = (
+            f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"
+        )
+    else:
+        netdev = bridge_netdev("net0", vm.tap, helper, vhost)
     qemu_args = [
-        *ksmtuned_visible(qemu_bin, "accel=kvm" in machine),
+        *ksmtuned_visible(qemu_bin, accel.name == "kvm"),
         "-name",
         vm.name,
-        *accel_args,
+        *accel.args,
         "-machine",
         machine,
         "-cpu",
-        cpu_model,
+        accel.cpu,
         *smp_args(
             vm.vcpus,
             vm.mem,
             vm.numa_nodes,
             vm.numa_dist,
-            shared=vm.shared_ram,
+            shared=shared,
             host_node=bind_node,
         ),
         "-kernel",
@@ -2416,6 +3223,10 @@ def _start_qemu(vm: VMInfo) -> None:
         "rng-random,id=rng0,filename=/dev/urandom",
         "-device",
         f"{rng_driver},rng=rng0",
+        # Puts the guest's VMCOREINFO in dump-guest-memory output, which
+        # drgn and crash need to read the dump.
+        "-device",
+        "vmcoreinfo",
         "-serial",
         "chardev:serial0",
         "-chardev",
@@ -2423,16 +3234,14 @@ def _start_qemu(vm: VMInfo) -> None:
         "-device",
         f"{blk_driver},drive=rootfs",
         "-drive",
-        f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none",
+        f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
+        f"discard=unmap,cache={vm.cache_mode}",
         "-netdev",
-        (
-            f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"
-            if macos
-            else bridge_netdev("net0", vm.tap, helper, vhost)
-        ),
+        netdev,
         "-device",
-        f"{net_driver},netdev=net0,mac={vm.mac}"
-        + speed_device_opts(vm.eth0_speed),
+        f"{net_driver},netdev=net0,mac={boot_mac}{nic_opts}"
+        + ("" if vm.fork_network else speed_device_opts(vm.eth0_speed)),
+        *network_args,
         "-daemonize",
         "-pidfile",
         str(vm.pid_path),
@@ -2498,7 +3307,7 @@ def _start_qemu(vm: VMInfo) -> None:
                 "-netdev",
                 _netdev_arg,
                 "-device",
-                f"{net_driver},netdev={_netdev_id},mac={_mac}"
+                f"{net_driver},netdev={_netdev_id},mac={_mac}{nic_opts}"
                 + speed_device_opts(_nic.speed),
             ]
         elif _base_type in ("shmnet", "shmrdma"):
@@ -2522,7 +3331,7 @@ def _start_qemu(vm: VMInfo) -> None:
                 f"vhost-user,id={_netdev_id},chardev=char{_netdev_id}{_mq}",
                 "-device",
                 f"{net_driver},netdev={_netdev_id},mac={_mac},mrg_rxbuf=on"
-                f"{_dev_mq}{_tso}",
+                f"{_dev_mq}{_tso}{nic_opts}",
             ]
             if _base_type == "shmrdma":
                 # The RDMA device bound to this NIC: the guest driver
@@ -2561,28 +3370,92 @@ def _start_qemu(vm: VMInfo) -> None:
             # QEMU will not create its generic vhost-user-device from
             # the command line, so shmrdma rides on vhost-user-fs: three
             # vqs, and the guest driver claims the "shmrdma" tag.
-            "vhost-user-fs-pci,chardev=shmrdma0,tag=shmrdma,"
+            "vhost-user-fs-pci,chardev=shmrdma0,"
+            # A cluster fork's nodes only reach each other on eth1.
+            f"tag=shmrdma{'@eth1' if vm.fork_network else ''},"
             "num-request-queues=2,queue-size=256" + _rdma_bus("eth0"),
         ]
 
+    qemu_args += host_dump.qemu_args(vm)
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
+    if vm.fork_ram:
+        vm.identity_path.unlink(missing_ok=True)
+        if vm.fork_mb and not incoming:
+            # Never the template's file, which a boot would write to.
+            backend = f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
+            if vm.shared_ram:
+                backend = (
+                    f"{SHARED_RAM_BACKEND},id=pc.ram,size={vm.mem}M,share=on"
+                )
+        elif incoming and vm.shared_ram:
+            # A private mapping of the template's file would hide the
+            # guest's writes from shmrdmad.
+            assert ram is not None
+            backend = (
+                f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
+                f"mem-path={ram},merge=off,share=on"
+            )
+        else:
+            merge = "on" if incoming and not (vm.no_ksm or macos) else "off"
+            backend = (
+                f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
+                f"mem-path={vm.fork_ram.replace(',', ',,')},merge={merge},"
+            )
+            backend += (
+                "share=off,readonly=on,rom=off" if incoming else "share=on"
+            )
+        qemu_args += [
+            "-object",
+            backend,
+            "-uuid",
+            str(uuid.uuid4()),
+            # An aarch64 guest boots without ACPI, which describes it.
+            *(
+                ["-device", f"vmgenid,guid={uuid.uuid4()}"]
+                if arch in ("", "x86_64")
+                else []
+            ),
+            "-chardev",
+            f"socket,id=identity,path={vm.identity_path},server=on,wait=off",
+            "-device",
+            "virtio-serial-pci,id=forkserial",
+            "-device",
+            "virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork",
+        ]
+    if incoming:
+        qemu_args += ["-S", "-incoming", "defer"]
 
-    pin_plan = vcpu_pin.plan_for(vm)
-    if vm.host_node >= 0:
-        # QEMU's threads inherit the affinity across -daemonize.
+    pin_plan, l3 = place.pin, place.l3
+    # QEMU's threads inherit the affinity across -daemonize.
+    l3_prefix = l3_bind.launch_prefix(l3, vm.host_node, bind_node >= 0)
+    if l3_prefix:
+        qemu_args = [*l3_prefix, *qemu_args]
+    elif vm.host_node >= 0:
         qemu_args = [
             *host_node_prefix(vm.host_node, bind_node >= 0),
             *qemu_args,
         ]
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
+    private = bool(vm.fork_ram) and incoming and not vm.shared_ram
+    if private and not (vm.no_ksm or macos):
+        qemu_args = [*host_ksm.MERGE_ALL, *qemu_args]
 
     if macvtaps:
         opens = " ".join(f"{fd}<>{dev}" for fd, dev in macvtaps.values())
         qemu_args = ["sh", "-c", f'exec "$@" {opens}', "qemu", *qemu_args]
 
+    env = None
+    if vm.fork_ram:
+        env = dict(
+            os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0"
+        )
+        if macos:
+            # Saving the GIC's state uses Objective-C, which otherwise
+            # aborts a process that -daemonize forked.
+            env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
     try:
         _prepare_log(vm)
         with open(vm.log_path, "a") as log:
@@ -2594,13 +3467,14 @@ def _start_qemu(vm: VMInfo) -> None:
             scope = _guest_scope(vm) if as_user else []
             log.flush()
             logged = os.fstat(log.fileno()).st_size
-            r = subprocess.run([*scope, *argv], stdout=log, stderr=log)
+            r = subprocess.run([*scope, *argv], stdout=log, stderr=log, env=env)
             if (
                 r.returncode != 0
                 and scope
                 and _scope_refused(vm.log_path, logged)
             ):
-                r = subprocess.run(argv, stdout=log, stderr=log)
+                r = subprocess.run(argv, stdout=log, stderr=log, env=env)
+                scope = []
         if r.returncode != 0:
             die(
                 f"QEMU failed to start for '{vm.name}' "
@@ -2639,13 +3513,19 @@ def _start_qemu(vm: VMInfo) -> None:
         # for a VM created under sudo), so a world-writable socket in
         # the 0755 SOCKETS dir is local code execution as that owner.
         try:
+            sockets = [vm.socket_path]
+            if vm.fork_ram:
+                sockets.append(vm.identity_path)
+            if host_dump.watch_socket(vm.name).exists():
+                sockets.append(host_dump.watch_socket(vm.name))
             if owner is not None:
                 sudo_run(
-                    ["chown", f"{owner[0]}:{owner[1]}", str(vm.socket_path)],
+                    ["chown", f"{owner[0]}:{owner[1]}", *map(str, sockets)],
                     check=False,
                     quiet=True,
                 )
-            os.chmod(vm.socket_path, 0o600)
+            for sock in sockets:
+                os.chmod(sock, 0o600)
         except OSError:
             pass
     except BaseException:
@@ -2657,7 +3537,7 @@ def _start_qemu(vm: VMInfo) -> None:
         # catches SystemExit raised by die() so cleanup runs before
         # the process exits.  macOS has no TAPs -- socket_vmnet owns
         # the L2 fabric and no per-VM host state was created here.
-        if not macos and helper is None:
+        if not (macos or vm.fork_ram) and helper is None:
             for _tap in all_taps:
                 sudo_run(
                     ["ip", "link", "del", _tap],
@@ -2668,8 +3548,15 @@ def _start_qemu(vm: VMInfo) -> None:
 
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
+    if not host_dump.kdump_wanted(vm):
+        # QEMU's file chardev truncated the console log, so from 0.
+        host_dump.start_watcher(vm, 0, _guest_scope(vm) if scope else [])
     if pin_plan is not None:
         vcpu_pin.apply(vm, pin_plan)
+    elif l3 is not None and l3_prefix:
+        print(f"{vm.name}: QEMU bound to {l3_bind.describe(l3.cpus, l3.node)}")
+    elif l3 is not None:
+        vm.update_l3_cpus("")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2765,6 +3652,8 @@ def kill_qemu(vm: VMInfo) -> None:
         vm.update_pid(0)
         if vm.pin_cpus:
             vm.update_pin_cpus("")
+        if vm.l3_cpus:
+            vm.update_l3_cpus("")
     except VMNotFound:
         # Race with cmd_destroy: the .info file was removed between
         # VMInfo.load and now.  We're tearing the VM down anyway, so
@@ -2776,9 +3665,15 @@ def kill_qemu(vm: VMInfo) -> None:
     # VM that failed partway through its own launch).  On macOS there
     # are no per-VM TAPs -- socket_vmnet multiplexes every guest onto
     # one Unix socket -- so teardown is a no-op there.
-    if is_macos():
+    if vm.backend:
+        whpx_qmp.remove_credentials(vm.socket_path, vm.backend_state.qmp_tls)
         return
+    if is_macos() or vm.fork_ram:
+        return
+    # This VM's QEMU is gone, so one in use is another VM directory's.
+    in_use = bridge_addresses.running_nics()
     taps = [vm.tap] + [t for (_i, _n, t, _m) in vm.extra_nics()]
+    taps = [t for t in taps if t not in in_use]
     if os.geteuid() != 0 and rootless.readiness().ok:
         # A helper-attached tap closes with QEMU.  Only one left by an
         # earlier privileged start can still be here, and removing it

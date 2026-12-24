@@ -22,16 +22,24 @@
 # leftover /tmp scratch.  Does NOT modify ltvm_pkg/*.py, touch host
 # VMs, or rebuild images.
 #
+# The outer VM downloads its packages and QEMU.  To run offline, set
+# INNER_RPM_DIR to a directory with the RPMs of sshpass, python3.11,
+# python3.11-pyyaml, dnsmasq and QEMU's libraries (glib2, pixman, libfdt,
+# libcap-ng, libslirp, numactl-libs) and their dependencies, and INNER_QEMU_TARBALL to a packaged
+# Linux QEMU for the outer VM's distro (qemu-<version>-<distro>-x86_64.tar.gz).
+#
 # Exit 0 on full pass; non-zero with "FAIL: <what>" on any assertion.
 set -euo pipefail
 
-REPO="${REPO:-/home/paf/lustre-test-vms-v2}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${REPO:-$(dirname "$HERE")}"
 TARGET="${TARGET:-rocky9}"
-KVER="${KVER:-5.14-rhel9.7-5.14.0-611.13.1.el9_7}"
-OUT="$REPO/artifacts/$TARGET/x86_64"
-VMLINUZ="$OUT/kernels/$KVER/vmlinuz"
-BASE_IMG="$OUT/images/$KVER/base.ext4"
-QEMU=/opt/qemu/bin/qemu-system-x86_64
+KVER="${KVER:-}"            # default: the target's default kernel
+BACKEND="${BACKEND:-native}" # or whpx, see docs/WHPX.md
+source "$HERE/test-nested-pci-common.sh"
+nested_artifacts
+QEMU_BIN=$(nested_qemu_bin)
+QEMU="$QEMU_BIN/qemu-system-x86_64"
 
 WORK="${WORK:-/tmp/nested-pt-e2e}"
 OUTER_IP="${OUTER_IP:-192.168.100.99}"
@@ -48,6 +56,7 @@ NUMVFS="${NUMVFS:-2}"
 cleanup() {
     rc=$?
     set +e
+    [[ "$BACKEND" == whpx ]] && { nested_whpx_cleanup; exit $rc; }
     echo "[cleanup] tearing down outer VM + tap"
     if sudo test -f "$WORK/qemu.pid"; then
         sudo kill "$(sudo cat "$WORK/qemu.pid")" 2>/dev/null
@@ -66,53 +75,57 @@ pass() { echo; echo "PASS: $*"; }
 mkdir -p "$WORK"
 
 echo "[1/7] preflight"
-[[ -e /dev/kvm ]]                           || fail "no /dev/kvm"
-[[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
-                                            || fail "nested KVM disabled"
-[[ -r "$VMLINUZ" ]]                         || fail "no vmlinuz: $VMLINUZ"
-[[ -r "$BASE_IMG" ]]                        || fail "no base.ext4: $BASE_IMG"
-[[ -x "$QEMU" ]]                            || fail "no qemu at $QEMU"
-"$QEMU" -device igb,help 2>&1 | grep -q '^igb options' \
-                                            || fail "qemu has no igb model"
-command -v sshpass >/dev/null               || fail "need sshpass on host"
-ip -br link show "$HOST_BRIDGE" >/dev/null 2>&1 \
-                                            || fail "host bridge $HOST_BRIDGE missing (run ltvm install)"
+if [[ "$BACKEND" == whpx ]]; then
+    nested_whpx_start 1536 8G
+else
+    [[ -e /dev/kvm ]]                           || fail "no /dev/kvm"
+    [[ "$(cat /sys/module/kvm_intel/parameters/nested 2>/dev/null)" = Y ]] \
+                                                || fail "nested KVM disabled"
+    [[ -r "$VMLINUZ" ]]                         || fail "no vmlinuz: $VMLINUZ"
+    [[ -r "$BASE_IMG" ]]                        || fail "no base.ext4: $BASE_IMG"
+    [[ -x "$QEMU" ]]                            || fail "no qemu at $QEMU"
+    "$QEMU" -device igb,help 2>&1 | grep -q '^igb options' \
+                                                || fail "qemu has no igb model"
+    command -v sshpass >/dev/null               || fail "need sshpass on host"
+    ip -br link show "$HOST_BRIDGE" >/dev/null 2>&1 \
+                                                || fail "host bridge $HOST_BRIDGE missing (run ltvm install)"
 
-echo "[2/7] clone base.ext4 -> $WORK/root.ext4"
-cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
-# Grow the rootfs so dnf installs + /opt/qemu copy fit.  qemu-img on raw
-# is just truncate; e2fsck + resize2fs expand the inner ext4.
-qemu-img resize -f raw "$WORK/root.ext4" 6G
-e2fsck -fy "$WORK/root.ext4" >/dev/null 2>&1 || true
-resize2fs "$WORK/root.ext4" >/dev/null 2>&1
+    echo "[2/7] clone base.ext4 -> $WORK/root.ext4"
+    cp --reflink=auto "$BASE_IMG" "$WORK/root.ext4"
+    # Grow the rootfs so dnf installs + /opt/qemu copy fit.  qemu-img on raw
+    # is just truncate; e2fsck + resize2fs expand the inner ext4.
+    "$QEMU_BIN/qemu-img" resize -f raw "$WORK/root.ext4" 6G
+    e2fsck -fy "$WORK/root.ext4" >/dev/null 2>&1 || true
+    resize2fs "$WORK/root.ext4" >/dev/null 2>&1
 
-echo "[3/7] create TAP $OUTER_TAP on $HOST_BRIDGE"
-sudo ip link del "$OUTER_TAP" 2>/dev/null || true
-sudo ip tuntap add dev "$OUTER_TAP" mode tap
-sudo ip link set "$OUTER_TAP" master "$HOST_BRIDGE"
-sudo ip link set "$OUTER_TAP" up
+    echo "[3/7] create TAP $OUTER_TAP on $HOST_BRIDGE"
+    sudo ip link del "$OUTER_TAP" 2>/dev/null || true
+    sudo ip tuntap add dev "$OUTER_TAP" mode tap
+    sudo ip link set "$OUTER_TAP" master "$HOST_BRIDGE"
+    sudo ip link set "$OUTER_TAP" up
 
-echo "[4/7] launch outer VM (q35 + guest IOMMU + igb PF, 4 GB RAM)"
-sudo "$QEMU" \
-    -name "$OUTER_NAME" \
-    -machine q35,kernel-irqchip=split \
-    -cpu host -accel kvm \
-    -smp 2 -m 4096 \
-    -kernel "$VMLINUZ" \
-    -append "console=ttyS0 reboot=k panic=1 root=/dev/vda rw \
+    echo "[4/7] launch outer VM (q35 + guest IOMMU + igb PF, 4 GB RAM)"
+    sudo "$QEMU" \
+        -name "$OUTER_NAME" \
+        -machine q35,kernel-irqchip=split \
+        -cpu host -accel kvm \
+        -smp 2 -m 4096 \
+        -kernel "$VMLINUZ" \
+        -append "console=ttyS0 reboot=k panic=1 root=/dev/vda rw \
 intel_iommu=on iommu=pt net.ifnames=0 biosdevname=0 \
 fc_ip=$OUTER_IP fc_gw=192.168.100.1 fc_name=$OUTER_NAME" \
-    -nodefaults -no-user-config -nographic \
-    -serial "file:$WORK/console.log" \
-    -device intel-iommu,caching-mode=on,intremap=on \
-    -device virtio-blk-pci,drive=rootfs \
-    -drive "id=rootfs,file=$WORK/root.ext4,format=raw,if=none" \
-    -netdev "tap,id=net0,ifname=$OUTER_TAP,script=no,downscript=no" \
-    -device "virtio-net-pci,netdev=net0,mac=$OUTER_MAC" \
-    -device pcie-root-port,id=rp1,chassis=1 \
-    -device "igb,bus=rp1,id=igb0" \
-    -daemonize -pidfile "$WORK/qemu.pid" \
-    -monitor none
+        -nodefaults -no-user-config -nographic \
+        -serial "file:$WORK/console.log" \
+        -device intel-iommu,caching-mode=on,intremap=on \
+        -device virtio-blk-pci,drive=rootfs \
+        -drive "id=rootfs,file=$WORK/root.ext4,format=raw,if=none" \
+        -netdev "tap,id=net0,ifname=$OUTER_TAP,script=no,downscript=no" \
+        -device "virtio-net-pci,netdev=net0,mac=$OUTER_MAC" \
+        -device pcie-root-port,id=rp1,chassis=1 \
+        -device "igb,bus=rp1,id=igb0" \
+        -daemonize -pidfile "$WORK/qemu.pid" \
+        -monitor none
+fi
 
 echo "  waiting for SSH on $OUTER_IP ..."
 for i in {1..60}; do
@@ -141,48 +154,44 @@ echo "[5/7] inside outer VM: install deps, stage repo + /opt/qemu, configure bri
 # artifacts we need) and /opt/qemu into the outer VM.  tar-over-ssh is
 # fast enough (~10s for 500 MB over the host bridge).
 $SSH "mkdir -p /ltvm /opt/qemu /opt/qemu-vms/overlays /opt/qemu-vms/sockets"
+# The default reserve leaves no room for the inner VM in a 1.5 GiB guest.
+$SSH "printf '[memory]\nreserve = 256M\n' > /etc/ltvm.conf"
 
 echo "  staging repo -> /ltvm (excluding artifacts/, .git)"
 (cd "$REPO" && tar --exclude=./artifacts --exclude=./.git --exclude=./.venv -cf - .) \
     | $SSH "tar -xf - -C /ltvm"
 
 echo "  staging kernel + base image for inner VM"
-# Inner VM still needs the rocky9 artifacts.  Place them under the
+# Inner VM still needs the target's artifacts.  Place them under the
 # exact artifacts/<target>/<arch> layout ltvm expects.
 $SSH "mkdir -p /ltvm/artifacts/$TARGET/x86_64/kernels/$KVER \
                /ltvm/artifacts/$TARGET/x86_64/images/$KVER"
 $SCP "$VMLINUZ"  "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/kernels/$KVER/vmlinuz"
-$SCP "$OUT/kernels/$KVER/meta.json" \
+$SCP "$(dirname "$VMLINUZ")/meta.json" \
      "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/kernels/$KVER/meta.json"
 $SCP "$BASE_IMG" "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/images/$KVER/base.ext4"
-$SCP "$OUT/images/$KVER/meta.json" \
+$SCP "$(dirname "$BASE_IMG")/meta.json" \
      "root@$OUTER_IP:/ltvm/artifacts/$TARGET/x86_64/images/$KVER/meta.json"
 
-echo "  downloading el9 QEMU pre-built tarball inside outer VM"
-# Host's /opt/qemu is linked against Debian/Ubuntu libs (host is WSL2),
-# so it won't run inside rocky9.  Pull the el9-built QEMU from the
-# published release instead -- same one ltvm install would fetch.
-$SSH '
-set -eu
-mkdir -p /opt/qemu
-cd /opt/qemu
-if [ ! -x bin/qemu-system-x86_64 ]; then
-    curl -fsSL -o /tmp/qemu-el9.tar.gz \
-        https://github.com/lustre-tools/lustre-test-vms/releases/download/qemu-9.2.2/qemu-9.2.2-el9.tar.gz
-    tar -xzf /tmp/qemu-el9.tar.gz -C /opt/qemu
-    rm /tmp/qemu-el9.tar.gz
+echo "  installing QEMU, sshpass, PyYAML and dnsmasq inside outer VM"
+# dnsmasq must be running when inner VM provisioning registers its name.
+packages="sshpass python3.11 python3.11-pyyaml dnsmasq"
+if [[ -n "${INNER_RPM_DIR:-}" ]]; then
+    tar -C "$INNER_RPM_DIR" -cf - . \
+        | $SSH 'mkdir -p /tmp/nested-rpms && tar -xf - -C /tmp/nested-rpms'
+    packages="--disablerepo='*' /tmp/nested-rpms/*.rpm"
 fi
-/opt/qemu/bin/qemu-img --version | head -1
-' >"$WORK/outer-qemu-fetch.log" 2>&1 \
-    || fail "failed to fetch el9 QEMU inside outer VM (see $WORK/outer-qemu-fetch.log)"
-
-echo "  installing sshpass + python3-pyyaml + dnsmasq (via host NAT)"
-# dnsmasq is needed because provision_vm_ssh -> register_ssh_name ->
-# reload_dns() sends SIGHUP to dnsmasq; without it that raises and
-# the whole create rolls back before we get to assert anything.
-$SSH 'dnf install -y --setopt=install_weak_deps=False sshpass python3-pyyaml dnsmasq' \
+install_qemu='python3.11 -c "from ltvm_pkg.host_setup import HostInfo, install_qemu; install_qemu(HostInfo())"'
+if [[ -n "${INNER_QEMU_TARBALL:-}" ]]; then
+    $SSH 'cat > /tmp/nested-qemu.tar.gz' < "$INNER_QEMU_TARBALL"
+    install_qemu='tar -xzf /tmp/nested-qemu.tar.gz -C /opt/qemu'
+fi
+$SSH "dnf install -y --setopt=install_weak_deps=False \
+        $packages &&
+    cd /ltvm &&
+    $install_qemu" \
     >"$WORK/outer-dnf.log" 2>&1 \
-    || fail "dnf install inside outer VM failed (see $WORK/outer-dnf.log)"
+    || fail "install inside outer VM failed (see $WORK/outer-dnf.log)"
 
 echo "  creating inner fcbr0 bridge on $INNER_SUBNET.0/24 + dnsmasq"
 $SSH "
@@ -195,7 +204,7 @@ mkdir -p /root/.ssh
 # Start dnsmasq bound to fcbr0 so reload_dns() has something to SIGHUP.
 # No DHCP range needed -- inner VMs use static IPs via fc_ip cmdline.
 # bind-dynamic = bind to fcbr0 even if it changes; pid-file must be at
-# /run/dnsmasq.pid because ltvm looks there first.
+# /run/ltvm-dnsmasq.pid because ltvm looks there.
 pkill -x dnsmasq 2>/dev/null || true
 # Some default /etc/dnsmasq.conf ships with bind-interfaces which
 # conflicts with bind-dynamic.  Comment it out first (same fix ltvm's
@@ -207,12 +216,12 @@ cat > /etc/dnsmasq.d/ltvm-nested.conf <<'EOF'
 interface=fcbr0
 bind-dynamic
 no-resolv
-pid-file=/run/dnsmasq.pid
+pid-file=/run/ltvm-dnsmasq.pid
 EOF
 # Start dnsmasq by hand.
-dnsmasq -x /run/dnsmasq.pid
+dnsmasq -x /run/ltvm-dnsmasq.pid
 sleep 1
-test -s /run/dnsmasq.pid || { echo 'dnsmasq failed to start'; exit 1; }
+test -s /run/ltvm-dnsmasq.pid || { echo 'dnsmasq failed to start'; exit 1; }
 "
 
 echo "[6/7] inside outer VM: spawn VFs, identify VF0, drive ltvm create"
@@ -264,23 +273,21 @@ INNER_SSH_TIMEOUT=45
 INNER_NAME="inner-pt"
 
 echo "  driving: ltvm create $INNER_NAME --nic passthrough:$VF0_BDF"
-# Export PATH to include /opt/qemu/bin so ltvm's qemu_binary_for_arch
-# picks up QEMU 9.2 with microvm.
 $SSH "
-export PATH=/opt/qemu/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PYTHONPATH=/ltvm
 export LTVM_VM_DIR=/opt/qemu-vms
 export LTVM_SUBNET=$INNER_SUBNET
 export LTVM_SSH_TIMEOUT=$INNER_SSH_TIMEOUT
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
 cd /ltvm
 # The ltvm script self-bootstraps into .venv if present; we deleted .venv
 # above by excluding it, so it runs directly under the system python.
-python3 /ltvm/ltvm create $INNER_NAME \\
-    --target rocky9 \\
+python3.11 /ltvm/ltvm create $INNER_NAME \\
+    --target $TARGET \\
     --kernel $KVER \\
     --ip $INNER_IP \\
     --vcpus 1 --mem 512 \\
-    --mdt-disks 0 --ost-disks 0 \\
+    --mdt-disks 0 --ost-disks 0 --disk-floor 0 \\
     --nic passthrough:$VF0_BDF \\
     2>&1
 " > "$WORK/inner-create.log" 2>&1 || true  # may non-zero on SSH-provision timeout
@@ -317,7 +324,8 @@ fi
 # --- A3: ltvm list shows inner-pt running --------------------------
 list_out=$($SSH "
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
-python3 /ltvm/ltvm list --json 2>/dev/null" || true)
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
+python3.11 /ltvm/ltvm list --json 2>/dev/null" || true)
 echo "$list_out" > "$WORK/inner-ltvm-list.json"
 if echo "$list_out" | grep -q "\"$INNER_NAME\""; then
     echo "  A3 OK: ltvm list shows $INNER_NAME"
@@ -366,9 +374,9 @@ fi
 # --- A6: ltvm destroy rebinds VF to igbvf --------------------------
 echo "  destroying inner VM"
 $SSH "
-export PATH=/opt/qemu/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PYTHONPATH=/ltvm LTVM_VM_DIR=/opt/qemu-vms LTVM_SUBNET=$INNER_SUBNET
-python3 /ltvm/ltvm destroy $INNER_NAME 2>&1" > "$WORK/inner-destroy.log" 2>&1 \
+export LTVM_NO_UPDATE=1 LTVM_TELEMETRY=0
+python3.11 /ltvm/ltvm destroy $INNER_NAME 2>&1" > "$WORK/inner-destroy.log" 2>&1 \
     || fail "ltvm destroy $INNER_NAME failed (see $WORK/inner-destroy.log)"
 
 drv_after=$($SSH "basename \$(readlink /sys/bus/pci/devices/$VF0_BDF/driver) 2>/dev/null || echo none")

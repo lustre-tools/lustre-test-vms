@@ -23,31 +23,56 @@ cluster's local.sh treats as local (ClusterInfo.local_node()).
 Collected results come back to ./ltvm-suite/<target>/<run-id>/ under the
 caller's working directory, unless the caller names another place with
 --results-dir.  `status` also finds runs collected to ltvm's state
-directory, ``$XDG_STATE_HOME/ltvm/suite/``, briefly the default.
+directory, ``$XDG_STATE_HOME/ltvm/suite/``, briefly the default.  A run
+collected once it has ended gets inputs.json there too (run_record):
+what it ran and with which build, scripts and inputs.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec
 
-from . import vm_claim
+from . import (
+    ltsh_header,
+    ltsh_preflight,
+    mount_state,
+    random_order,
+    run_record,
+    suite_require,
+    suite_trim,
+    vm_claim,
+    wait_census,
+)
 from .qemu_run import die, is_running
-from .vm_net import SSH_OPTS, sshpass_argv, sshpass_ssh_argv
+from .suite_nested import only_var
+from .vm_net import (
+    SSH_CONNECT_RETRY_DELAYS,
+    ssh_endpoint,
+    ssh_never_connected,
+    sshpass_argv,
+    sshpass_ssh_argv,
+)
 from .vm_state import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
     EXIT_OK,
     EXIT_TIMEOUT,
+    EXIT_UNMET,
     EXIT_UNREACHABLE,
     ClusterInfo,
     ClusterNotFound,
@@ -62,8 +87,8 @@ SUITE_ROOT = "/root/ltvm-suite"
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 POLL_SECONDS = 30
-# How long --wait keeps polling a node that does not answer.  A crash
-# with kdump is back well inside it; a hung node never is.
+# How long --wait keeps polling a node that does not answer.  A crash,
+# dumped and rebooted, is back well inside it; a hung node never is.
 LOST_SECONDS = 600
 _SSH_EXTRA = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]
 
@@ -109,7 +134,7 @@ def resolve_target(name: str) -> SuiteTarget:
 def _ssh(
     node: str, command: str, *, stdin: str | None = None, timeout: int = 60
 ) -> subprocess.CompletedProcess[str]:
-    ip = VMInfo.load(node).ip
+    ip = VMInfo.load(node).ssh_host
     try:
         return subprocess.run(
             sshpass_ssh_argv(ip, command, extra_opts=_SSH_EXTRA),
@@ -190,6 +215,10 @@ SHORT_TIMEOUTS_ENV = "RECOVERY_TIMEOUT=5"
 SHORT_TIMEOUTS_MARK = "# ltvm short timeouts"
 SHORT_TIMEOUTS_RC = 3
 
+# Guest seconds a timewarp run may skip between test-framework progress
+# lines before the clock returns to ordinary time.
+TIMEWARP_BUDGET = 1800
+
 
 def timeouts_command(short: bool) -> str:
     """Shell that sets the node's module options for the run's profile;
@@ -210,6 +239,77 @@ def short_timeouts_env(env: list[str] | None) -> list[str]:
     return env
 
 
+# --real-nids: a node reaches its own NIDs through their LND (socklnd,
+# o2iblnd) instead of 0@lo, so one VM's Lustre traffic runs the network
+# code.  The LNet option is set as the short timeouts are.  A Lustre
+# without LU-21736, which makes LNetDist() rank 0@lo last, still picks it
+# where the MGS shares the node, so every run checks its imports.
+REAL_NIDS_CONF = "/etc/modprobe.d/ltvm-real-nids.conf"
+REAL_NIDS_OPTIONS = "options lnet local_nid_dist_zero=0"
+REAL_NIDS_MARK = "# ltvm real nids"
+# Sourced by the run's copy of auster after setup_if_needed.  $1 is the
+# file to keep each node's connections in.
+REAL_NIDS_HOOK = r"""do_nodes $(comma_list $(all_nodes)) \
+	"lctl get_param -n '*.*.import' 2>/dev/null |
+		grep -o 'current_connection:.*' | sort | uniq -c" > $1 2>&1 || true
+if grep -q '0@lo' $1 || ! grep -q 'current_connection:.*@' $1; then
+	echo "ltvm: --real-nids: this Lustre still connects over 0@lo:" >&2
+	cat $1 >&2
+	echo "ltvm: it needs LU-21736, which ranks 0@lo last when lnet's" \
+		"local_nid_dist_zero=0 (docs/REAL_NIDS.md)" >&2
+	exit 1
+fi
+"""
+
+
+def real_nids_command(real: bool) -> str:
+    """Shell that sets or clears the node's LNet option for the run; it
+    exits SHORT_TIMEOUTS_RC if it cannot."""
+    if not real:
+        return f"rm -f {REAL_NIDS_CONF}"
+    return (
+        f"echo {shlex.quote(REAL_NIDS_OPTIONS)} > {REAL_NIDS_CONF}"
+        f" || exit {SHORT_TIMEOUTS_RC}"
+    )
+
+
+def real_nids_run(dest: Path) -> bool:
+    """Whether the collected run in *dest* ran with --real-nids."""
+    try:
+        return REAL_NIDS_MARK in (dest / "run.sh").read_text()
+    except OSError:
+        return False
+
+
+# Subtests skipped on clusters until their Lustre fix lands.  The image's
+# ssh connection sharing makes remote commands fast enough to expose
+# them.  replay-single 20b reads the OST's free space before orphan
+# cleanup has freed it (fix: change 73091, LU-14773, on top of 69318).
+CLUSTER_RACES = {"replay-single": "20b"}
+
+
+def cluster_race_env(
+    suite: str, env: list[str] | None, only: str | None
+) -> list[str]:
+    """*env* with <SUITE>_EXCEPT for *suite*'s CLUSTER_RACES, unless *env*
+    sets that variable itself or *only* names one of the subtests."""
+    env = list(env or [])
+    tests = CLUSTER_RACES.get(suite)
+    if not tests:
+        return env
+    var = suite.upper().replace("-", "_") + "_EXCEPT"
+    if any(e.startswith(var + "=") for e in env):
+        return env
+    if only and set(tests.split()) & set(only.replace(",", " ").split()):
+        return env
+    print(
+        f"note: skipping {suite} {tests} on a cluster (known race, see "
+        f"suite_run.CLUSTER_RACES); --env {var}= runs it",
+        file=sys.stderr,
+    )
+    return [*env, f"{var}={tests}"]
+
+
 def short_timeouts_run(dest: Path) -> bool:
     """Whether the collected run in *dest* ran with --short-timeouts."""
     try:
@@ -217,6 +317,10 @@ def short_timeouts_run(dest: Path) -> bool:
     except OSError:
         return False
 
+
+# Where the run that mounted Lustre leaves what its setup exported.  On
+# tmpfs, so that it goes with the mount when the node reboots.
+MOUNT_EXPORTS = "/run/ltvm-mount-exports"
 
 # Run in the guest before a suite that reuses the Lustre an earlier run of
 # it left mounted.  It fails unless the client is mounted and every
@@ -246,6 +350,36 @@ exit 0
 """
 
 
+# Sourced by the run's copy of auster around setup_if_needed.  Setup
+# exports variables the suite inherits (ost1_FSTRIM, mds1_svc, mgs_dev),
+# but only when it mounts, so a run on a kept or forked mount would go
+# without them.  $1 is names (before setup), save (after a setup that
+# mounted) or load (after one that found Lustre mounted), $2 the file of
+# names.  load leaves what the run has set itself.  auster runs set -e.
+MOUNT_EXPORTS_HOOK = rf"""case $1 in
+names)
+	compgen -e > $2 || true
+	;;
+save)
+	for ltvm_name in $(compgen -e | grep -Fvx -f $2 || true); do
+		# an array does not reach a child process
+		[[ $(declare -p $ltvm_name) == "declare -"*([!\ ])[aA]* ]] ||
+			printf 'export %s=%q\n' $ltvm_name "${{!ltvm_name}}"
+	done > {MOUNT_EXPORTS}
+	;;
+load)
+	while IFS= read -r ltvm_line; do
+		ltvm_name=${{ltvm_line#export }}
+		ltvm_name=${{ltvm_name%%=*}}
+		[[ $(declare -p $ltvm_name 2>/dev/null) == "declare -"*([!\ ])x* ]] ||
+			eval "$ltvm_line"
+	done < {MOUNT_EXPORTS}
+	;;
+esac
+unset ltvm_name ltvm_line
+"""
+
+
 # libcfs's default debug buffer, 5 MB per possible CPU, as DEBUG_SIZE:
 # with it empty test-framework restores only the debug flags, so a
 # test that sets 512 MB (sanity 63c) leaves it for the rest of the
@@ -257,6 +391,66 @@ DEBUG_SIZE_EXPORT = r"""n=$(awk -F, '{
 	}
 } END { print n + 0 }' /sys/devices/system/cpu/possible 2>/dev/null)
 (( n > 0 )) && export DEBUG_SIZE=$((5 * n))"""
+
+
+# Sourced by the run's copy of auster after setup_if_needed, before the
+# suite: the modules are loaded and Lustre mounted, so the deployed
+# files in the page cache are not read again (deploy.DROP_PAGE_CACHE).
+# Trim once per boot to reclaim root blocks freed before discard was enabled.
+# $1 is the file to write.  It never fails auster, which runs set -e.
+DROP_CACHE_HOOK = r"""(
+	t0=$(date +%s%N)
+	do_nodes $(comma_list $(all_nodes)) \
+		"if [[ ! -e /run/ltvm-root-trimmed ]]; then
+			timeout 10 fstrim / >/dev/null 2>&1 || true
+			touch /run/ltvm-root-trimmed
+		fi
+		sync -f /; echo 1 > /proc/sys/vm/drop_caches"
+	echo "rc=$? ms=$((($(date +%s%N) - t0) / 1000000))"
+) > $1 2>&1 || true
+"""
+
+
+def trim_root(vm: VMInfo) -> None:
+    """What DROP_CACHE_HOOK does to a guest before it is saved, for one
+    that has not mounted Lustre."""
+    r = _ssh(
+        vm.name,
+        "fstrim / && touch /run/ltvm-root-trimmed; "
+        "sync -f / && echo 1 > /proc/sys/vm/drop_caches",
+        timeout=60,
+    )
+    if r.returncode:
+        raise RuntimeError(f"could not trim {vm.name}: {r.stderr.strip()}")
+
+
+def check_inherited_mount(vm: VMInfo, env: list[str]) -> str:
+    from .vm_commands import _os_family_for_vm
+
+    libdir = lustre_libdir(_os_family_for_vm(vm, "libdir"))
+    cmd = " ".join(
+        [*env_assignments(env), "bash", "-c", shlex.quote(REUSE_CHECK)]
+    )
+    command = f"cd {shlex.quote(libdir)}/tests && export LUSTRE={shlex.quote(libdir)} && {cmd}"
+    r = _ssh(vm.name, command, timeout=30)
+    for delay in SSH_CONNECT_RETRY_DELAYS:
+        if not ssh_never_connected(r.returncode, r.stderr):
+            break
+        print(
+            f"{vm.name}: fork SSH not ready, retrying in {delay}s",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+        r = _ssh(vm.name, command, timeout=30)
+    if r.returncode:
+        raise RuntimeError(
+            f"{vm.name}: inherited mount check failed: {r.stderr.strip()}"
+        )
+    return "".join(
+        line
+        for line in r.stdout.splitlines(keepends=True)
+        if line.startswith("export ")
+    )
 
 
 def run_script(
@@ -272,24 +466,63 @@ def run_script(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
+    real_nids: bool = False,
+    timewarp: bool = False,
+    timewarp_budget: int = TIMEWARP_BUDGET,
+    layout: str = "",
     keep_mounted: bool = False,
     reuse: bool = False,
+    fork_mount: str | None = None,
+    stop_on_error: str | None = None,
+    mount_only: bool = False,
+    fresh_mount: bool = False,
+    check_pi: bool = False,
+    random_seed: int | None = None,
+    random_record: dict[str, Any] | None = None,
+    census: bool = False,
+    trim_targets: bool = False,
+    header_checks: dict[str, dict[str, str]] | None = None,
+    reformat_after: bool = False,
+    outer: tuple[str, str] | None = None,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
+    *outer*, a suite and its subtest that runs *suite*, runs the
+    subtests from inside that one.  Both selections go in the suites' own
+    ONLY variables, since auster's --only would reach both.
+
+    *census* logs its waits (wait_census).
+
+    *random_seed* runs the subtests in that seed's order (random_order),
+    and *random_record* is kept beside the results as
+    random_order.RECORD_FILE.
+
     *keep_mounted* leaves Lustre mounted when the suite passes, for the
     next run of the same suite to *reuse*, as Autotest runs a whole
-    suite on one setup.
+    suite on one setup.  *mount_only* stops auster right after its
+    setup has formatted and mounted Lustre and the settings are
+    sampled, running no suite: the mount the suite queue snapshots.
     """
+    if mount_only and not keep_mounted:
+        raise ValueError("mount_only needs keep_mounted")
+    if mount_only and random_seed is not None:
+        raise ValueError("mount_only runs no subtest to order")
+    if census and timewarp:
+        raise ValueError("the wait census cannot time a timewarp run")
     d = run_dir(run_id)
-    auster = [f"{d}/auster" if keep_mounted else "./auster", "-k", "-v"]
+    auster = [f"{d}/auster", "-k", "-v"]
     if slow:
         # auster's -s is SLOW=yes; the suite is a positional.
         auster.append("-s")
     if reformat:
         auster.append("-r")
-    auster += ["-H", "-d", f"{d}/logs", suite]
-    if only:
+    auster += ["-H", "-d", f"{d}/logs", outer[0] if outer else suite]
+    selected = []
+    if outer:
+        selected.append(f"{only_var(outer[0])}={outer[1]}")
+        if only:
+            selected.append(f"{only_var(suite)}={only}")
+    elif only:
         auster += ["--only", only]
     if except_:
         auster += ["--except", except_]
@@ -297,10 +530,45 @@ def run_script(
         auster += ["--start-at", start_at]
     if stop_at:
         auster += ["--stop-at", stop_at]
+    if stop_on_error:
+        # The suite exits at once, without cleanup, when one of these
+        # fails (auster's STOP_NOW_RC): the state stays for debugging.
+        auster += ["--stop-on-error", stop_on_error]
     lines = [
         "#!/bin/bash",
         *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
+        *([REAL_NIDS_MARK] if real_nids else []),
         f"echo $$ > {d}/pid",
+    ]
+    if timewarp:
+        # A snapshot may include a supervisor and its still running suite.
+        lines += [
+            "timewarp_python=",
+            "for candidate in python3 python3.11; do",
+            '  if "$candidate" -c \'import sys; '
+            "sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then",
+            '    timewarp_python="$candidate"',
+            "    break",
+            "  fi",
+            "done",
+            "[[ -n $timewarp_python ]] || { "
+            "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
+            f"echo rc=125 > {d}/done; exit 125; }}",
+            "exec 9>/run/ltvm-timewarp.lock",
+            "flock -n 9 || { echo 'another timewarp run is active' >&2; "
+            f"echo rc=125 > {d}/done; exit 125; }}",
+            "touch /run/ltvm-timewarp.active",
+            "(",
+            "set -e",
+            f'"$timewarp_python" {d}/guest.py --reset --keep-active',
+            layout,
+            timeouts_command(short_timeouts),
+            real_nids_command(real_nids),
+            ")",
+            f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
+            f"echo rc=125 > {d}/done; exit 125; }}",
+        ]
+    lines += [
         f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
         f"export LUSTRE={libdir}",
         "sed -i -E 's/^(export +)?CLEANUP_DM_DEV=.*/CLEANUP_DM_DEV=false/'"
@@ -310,30 +578,146 @@ def run_script(
         f" cut -d- -f2 > {d}/fstype",
         DEBUG_SIZE_EXPORT,
     ]
-    assigns = env_assignments(env or [])
+    if random_seed is not None:
+        lines += random_order.run_lines(d, random_record)
+    assigns = env_assignments([*(env or []), *selected])
+    if header_checks:
+        lines += ltsh_preflight.install(d, header_checks)
+        assigns += ltsh_preflight.env(d)
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
-    if reuse:
+    if fork_mount is not None:
         lines += [
-            " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
+            f"[[ -r {MOUNT_EXPORTS} ]] &&",
+            f"\tprintf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
+            f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
+            f"\t{{ echo rc=1 > {d}/done; exit 1; }}",
+        ]
+    elif reuse:
+        lines += [
+            f"[[ -r {MOUNT_EXPORTS} ]] &&",
+            "\t"
+            + " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
             + f" > {d}/mounted.env 2> {d}/reuse.log &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
         ]
-    else:
+    elif not fresh_mount:
         lines.append(cleanup)
-    if keep_mounted:
-        # auster without its last cleanupall; an auster that does not
-        # end that way cleans up as before.
-        lines.append(
-            "sed -E 's/^([[:space:]]*)cleanup_if_needed[[:space:]]*$/\\1:/'"
-            f" auster > {d}/auster"
+    setup_hooks = []
+    if check_pi:
+        from . import nvme_pi
+
+        lines += [
+            f"cat > {d}/check-pi.sh <<'LTVM_PI'",
+            nvme_pi.mount_check().rstrip("\n"),
+            "LTVM_PI",
+        ]
+        setup_hooks.append(f". {d}/check-pi.sh")
+    if real_nids:
+        lines += [
+            f"cat > {d}/real-nids.sh <<'LTVM_NIDS'",
+            REAL_NIDS_HOOK.rstrip("\n"),
+            "LTVM_NIDS",
+        ]
+        setup_hooks.append(f". {d}/real-nids.sh {d}/real-nids")
+    cleanup_hook = ""
+    if keep_mounted and not fresh_mount:
+        # Sample the mount settings after setup and before cleanup so
+        # mount_state can tell whether another run may reuse the mount.
+        start, end = f"{d}/{mount_state.START}", f"{d}/{mount_state.END}"
+        lines += [
+            f"cat > {d}/state.sh <<'LTVM_STATE'",
+            mount_state.SAMPLE.rstrip("\n"),
+            "LTVM_STATE",
+        ]
+        setup_hooks.append(f". {d}/state.sh {start}")
+        cleanup_hook = (
+            " -e 's|^([[:space:]]*)cleanup_if_needed[[:space:]]*$|"
+            f"\\1. {d}/state.sh {end}|'"
         )
-    run = [*assigns, *(["bash"] if keep_mounted else []), shlex.join(auster)]
-    lines += [" ".join(run), f"echo rc=$? > {d}/done"]
+    lines += [
+        f"cat > {d}/drop-cache.sh <<'LTVM_DROP'",
+        DROP_CACHE_HOOK.rstrip("\n"),
+        "LTVM_DROP",
+    ]
+    before_setup = ""
+    if keep_mounted or reuse or fork_mount is not None:
+        lines += [
+            f"cat > {d}/exports.sh <<'LTVM_EXPORTS'",
+            MOUNT_EXPORTS_HOOK.rstrip("\n"),
+            "LTVM_EXPORTS",
+        ]
+        before_setup = f". {d}/exports.sh names {d}/exports.names; "
+        setup_hooks.append(
+            f"if grep -qsx yes {d}/reused; then . {d}/exports.sh load; "
+            f"else . {d}/exports.sh save {d}/exports.names; fi"
+        )
+    setup_hooks.append(f". {d}/drop-cache.sh {d}/drop-cache")
+    if mount_only:
+        setup_hooks.append("exit 0")
+    post_format = ""
+    if reformat_after:
+        post_format = (
+            # The suite may have removed its dm-flakey devices in its own shell,
+            # which leaves their names in auster's: go back to the real ones.
+            r""" -e '/^echo "Finished at /i\ if declare -F unexport_dm_dev """
+            r""">/dev/null; then facets=$(get_facets); """
+            r"""for facet in ${facets//,/ }; do unexport_dm_dev $facet; done; fi; """
+            r"""if ! CLEANUP_DM_DEV=true formatall; then """
+            """echo "ltvm: unable to reformat filled targets" >&2; """
+            f""": > {d}/reformat-error; (( RC )) || RC=1; fi'"""
+        )
+    lines.append(
+        f"sed -E -e 's|^setup_if_needed[[:space:]]*$|{before_setup}&; "
+        + "; ".join(setup_hooks)
+        + f"|'{cleanup_hook}{post_format} auster > {d}/auster"
+    )
+    if check_pi:
+        lines.append(
+            f"grep -qF '. {d}/check-pi.sh' {d}/auster || "
+            f"{{ echo 'NVMe PI: cannot install auster mount check' >&2; "
+            f"echo rc=1 > {d}/done; exit 1; }}"
+        )
+    if real_nids:
+        lines.append(
+            f"grep -qF '. {d}/real-nids.sh' {d}/auster || "
+            f"{{ echo 'ltvm: cannot install the --real-nids check' >&2; "
+            f"echo rc=1 > {d}/done; exit 1; }}"
+        )
+    ordered = (
+        random_order.env(random_seed, suite, d)
+        if random_seed is not None
+        else []
+    )
+    if trim_targets and not mount_only and suite_trim.enabled(suite, only):
+        lines += suite_trim.install_lines()
+        assigns.append(f"{suite_trim.ENV}=1")
+    run = [*assigns, *ordered, shlex.join(["bash", *auster])]
+    if timewarp:
+        lines.append(
+            f'exec "$timewarp_python" {d}/guest.py --budget {int(timewarp_budget)} '
+            f"{d}/run.sh env " + " ".join(run)
+        )
+        return "\n".join(lines) + "\n"
+    if census:
+        lines += [
+            *wait_census.run_lines(run_id),
+            " ".join(run),
+            "rc=$?",
+            f": > {wait_census.run_dir(run_id)}/stop",
+            f"echo rc=$rc > {d}/done",
+        ]
+    else:
+        lines += [" ".join(run), f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"
 
 
-def launch_command(run_id: str, boots: dict[str, str] | None = None) -> str:
+def launch_command(
+    run_id: str,
+    boots: dict[str, str] | None = None,
+    *,
+    timewarp: bool = False,
+) -> str:
     """Install run.sh from stdin and start it detached.
 
     ``boots`` is each node's boot_id as the run starts, kept in the run
@@ -355,8 +739,11 @@ def launch_command(run_id: str, boots: dict[str, str] | None = None) -> str:
         [
             "set -e",
             f"mkdir -p {SUITE_ROOT}",
+            *(active_run_check().splitlines() if timewarp else []),
             f"mkdir {d}",
-            f"cat > {d}/run.sh",
+            f"base64 -d | tar -xz -C {d}\necho {run_id} > {d}/timewarp-requested"
+            if timewarp
+            else f"cat > {d}/run.sh",
             f"date +%s > {d}/started",
             *keep,
             f"setsid nohup keyctl session - bash {d}/run.sh"
@@ -371,19 +758,35 @@ def launch_command(run_id: str, boots: dict[str, str] | None = None) -> str:
     )
 
 
-def probe_script(run_id: str | None) -> str:
+def probe_script(run_id: str | None, *, timewarp: bool = False) -> str:
     """Shell that reports the node's clock, uptime and boot_id, then one
     tab-separated line per run: id, rc (empty until done), whether
     run.sh is alive, start time, the last `== test` line, and the
     nodes' boot_ids at the run's start."""
     ids = run_id if run_id else "*"
+    exists = (
+        "[[ -e $id/started || -e $id/run.sh || -e $id/pid || -e $id/done ]]"
+        if timewarp
+        else "[[ -d $id ]]"
+    )
+    stopped = (
+        "stopped=0\n\t[[ -e $id/clock-stopped ]] && stopped=1\n\t"
+        if timewarp
+        else ""
+    )
+    fmt = (
+        "run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n"
+        if timewarp
+        else "run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n"
+    )
+    ack = ' "$stopped"' if timewarp else ""
     return f"""\
 printf 'node\\t%s\\t%s\\t%s\\n' "$(date +%s)" "$(cut -d. -f1 /proc/uptime)" \\
 	"$(cat {BOOT_ID} 2>/dev/null)"
 cd {SUITE_ROOT} 2>/dev/null || exit 0
 [[ -f power ]] && awk '{{print "power\t" $1 "\t" $2}}' power
 for id in {ids}; do
-	[[ -d $id ]] || continue
+	{exists} || continue
 	rc=$(cat "$id/done" 2>/dev/null)
 	pid=$(cat "$id/pid" 2>/dev/null)
 	alive=0
@@ -393,14 +796,19 @@ for id in {ids}; do
 	(( alive )) || rc=$(cat "$id/done" 2>/dev/null)
 	cur=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ' |
 		cut -c1-100)
-	printf 'run\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "${{rc#rc=}}" \\
+	{stopped}printf '{fmt}' "$id" "${{rc#rc=}}" \\
 		"$alive" "$(cat "$id/started" 2>/dev/null)" "$cur" \\
-		"$(tr '\\n' ' ' < "$id/boots" 2>/dev/null)"
+		"$(tr '\\n' ' ' < "$id/boots" 2>/dev/null)"{ack}
 done
 """
 
 
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
+TIMEWARP_RUN_SUFFIX = "-timewarp"
+
+
+def is_timewarp_run_id(run_id: str) -> bool:
+    return run_id.endswith(TIMEWARP_RUN_SUFFIX)
 
 
 def _int(text: str) -> int | None:
@@ -435,6 +843,7 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
                         for w in (f[6] if len(f) > 6 else "").split()
                         if "=" in w
                     ),
+                    "clock_stopped": len(f) > 7 and f[7].strip() == "1",
                 }
             )
     for run in runs:
@@ -463,6 +872,7 @@ class RunStatus:
     current: str = ""
     rebooted: list[str] = field(default_factory=list)
     unreachable: list[str] = field(default_factory=list)
+    clock_stopped: bool = False
 
     def label(self) -> str:
         if self.state == "done":
@@ -474,8 +884,7 @@ class RunStatus:
         for n in self.rebooted:
             out.append(
                 f"{n} rebooted after the run started, so it crashed: "
-                f"look in /var/crash on {n} "
-                f"(ltvm vm crash-collect {n})"
+                f"`ltvm vm crash-collect {n}` collects its vmcore"
             )
         for n in self.unreachable:
             out.append(f"{n} does not answer (stopped, hung or rebooting)")
@@ -531,6 +940,7 @@ def classify(
         current=run.get("current", ""),
         rebooted=rebooted,
         unreachable=[n for n, u in uptimes.items() if u is None],
+        clock_stopped=run.get("clock_stopped", False),
     )
 
 
@@ -549,7 +959,8 @@ def _uptime_and_boot(node: str) -> tuple[int | None, str | None]:
 def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
     """Each node's boot_id, leaving out any that does not answer.
 
-    *before* runs first on each node in the same ssh (timeouts_command);
+    *before* runs first on each node in the same ssh (timeouts_command,
+    real_nids_command);
     RuntimeError if it exits SHORT_TIMEOUTS_RC there."""
     out = {}
     for n in nodes:
@@ -563,21 +974,40 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
             continue
         if r.returncode == SHORT_TIMEOUTS_RC:
             raise RuntimeError(
-                f"{n}: cannot write {SHORT_TIMEOUTS_CONF}: "
+                f"{n}: cannot write the run's options in /etc/modprobe.d: "
                 f"{(r.stderr or '').strip()}"
             )
+        if r.returncode == 125 and before:
+            raise RuntimeError(f"{n}: {(r.stderr or '').strip()}")
         b = (r.stdout or "").strip()
         if r.returncode == 0 and b:
             out[n] = b
     return out
 
 
+def _guest_names(nodes: list[str]) -> dict[str, str]:
+    """The node each guest hostname belongs to.  A cluster fork's nodes
+    keep the names of the template's, and the guests log those."""
+    out = {}
+    for n in nodes:
+        with contextlib.suppress(OSError, ValueError, VMNotFound):
+            out[VMInfo.load(n).fork_hostname or n] = n
+    return out
+
+
 def query(
-    t: SuiteTarget, run_id: str | None = None, report_done: bool = False
+    t: SuiteTarget,
+    run_id: str | None = None,
+    report_done: bool = False,
+    timewarp: bool = False,
 ) -> list[RunStatus]:
     """The state of one run, or of every run, on the target.
     *report_done* checks a finished run's nodes for a reboot too."""
-    r = _ssh(t.exec_node, probe_script(run_id), timeout=60)
+    r = _ssh(
+        t.exec_node,
+        probe_script(run_id, timewarp=timewarp),
+        timeout=60,
+    )
     if r.returncode != 0:
         raise Unreachable(
             f"{t.exec_node}: probe failed (rc={r.returncode}): "
@@ -590,6 +1020,10 @@ def query(
         for n in t.nodes:
             if n != t.exec_node:
                 uptimes[n], ids[n] = _uptime_and_boot(n)
+    if any(run["powered"] for run in runs):
+        names = _guest_names(t.nodes)
+        for run in runs:
+            run["powered"] = {names.get(n, n) for n in run["powered"]}
     return [classify(run, now, uptimes, ids, report_done) for run in runs]
 
 
@@ -613,7 +1047,8 @@ def parse_results(text: str) -> list[dict[str, Any]]:
     is the part worth reading.  A suite that runs another (sanity-compr's
     test_sanity) writes the inner subtests between the outer test's name
     and its status; a status arriving for a subtest that already has one
-    belongs to the outer test still waiting for it.
+    belongs to the outer test still waiting for it.  An inner subtest
+    gets "within", the outer one's name.
     """
     suites: list[dict[str, Any]] = []
     suite: dict[str, Any] | None = None
@@ -625,6 +1060,8 @@ def parse_results(text: str) -> list[dict[str, Any]]:
             if cur is not None and "status" not in cur:
                 waiting.append(cur)
             cur = {"name": m.group(1)}
+            if waiting:
+                cur["within"] = waiting[-1]["name"]
             suite["subtests"].append(cur)
             continue
         m = _SUB_FIELD.match(line)
@@ -650,17 +1087,115 @@ def _results_files(root: Path) -> list[Path]:
     return sorted(root.rglob("results.yml"))
 
 
-def summarize(root: Path) -> dict[str, Any]:
+_STAGE_PREFIX = ".ltvm-collect-"
+_STAGE_MARKER = ".ltvm-stage"
+RESULT_CLOCK_MARKER = ".ltvm-timewarp"
+
+
+def is_stage(path: Path) -> bool:
+    """A collection stage that an interrupted transfer left behind."""
+    return (
+        path.name.startswith(_STAGE_PREFIX) and (path / _STAGE_MARKER).is_file()
+    )
+
+
+def inside_stage(root: Path) -> bool:
+    path = Path(os.path.abspath(root))
+    return any(is_stage(p) for p in (path, *path.parents))
+
+
+def prune_stages(directory: str, dirs: list[str]) -> None:
+    dirs[:] = [d for d in dirs if not is_stage(Path(directory) / d)]
+
+
+def _discover_results(root: Path) -> tuple[list[Path], bool]:
+    files: list[Path] = []
+    warped = False
+    for directory, dirs, names in os.walk(root):
+        prune_stages(directory, dirs)
+        if "results.yml" in names:
+            files.append(Path(directory) / "results.yml")
+        warped |= "timewarp-requested" in names or "timewarp.json" in names
+    return sorted(files), warped
+
+
+def _clock_present(root: Path) -> bool:
+    return (root / "timewarp-requested").exists() or (
+        root / "timewarp.json"
+    ).exists()
+
+
+def clock_stats(root: Path, run_id: str | None = None) -> dict[str, Any]:
+    counters = (
+        "jumps",
+        "skipped_ns",
+        "longest_ns",
+        "vetoes",
+        "nudges",
+        "wall_ahead_ns",
+    )
+    try:
+        marker = (root / "timewarp-requested").read_text().strip()
+        stats = json.loads((root / "timewarp.json").read_text())
+        if (
+            marker
+            and (run_id is None or marker == run_id)
+            and isinstance(stats, dict)
+            and stats.get("run_id") == marker
+            and stats.get("enabled") is True
+            and type(stats.get("overflow")) is bool
+            and all(
+                type(stats.get(k)) is int and stats[k] >= 0 for k in counters
+            )
+        ):
+            return stats
+    except (OSError, ValueError):
+        pass
+    return {"incomplete": True}
+
+
+def guard_tripped(stats: dict[str, Any]) -> str | None:
+    """What the timewarp guard did, when it returned the run to
+    ordinary time; None when it did not."""
+    guard = stats.get("guard")
+    if not isinstance(guard, dict) or not isinstance(
+        guard.get("tripped"), dict
+    ):
+        return None
+    tripped = guard["tripped"]
+    return (
+        f"timewarp stopped in {tripped.get('phase')}: it skipped "
+        f"{tripped.get('skipped_ns', 0) / 1e9:.0f}s of guest time without "
+        f"test-framework progress (budget {guard.get('budget_ns', 0) / 1e9:.0f}s)"
+        "; the rest ran on ordinary time"
+    )
+
+
+def summarize(root: Path, *, timewarp: bool | None = None) -> dict[str, Any]:
     """Counts by status, the failures, and the subtests that never got
     a status (the suite stopped during them), from every results.yml
-    under *root*."""
+    under *root*.
+
+    The framework's setup and cleanup rows are counted apart, under
+    "framework", so a run of nothing but skips does not show passes;
+    a failed setup is still a failure.  A run that saved what it was
+    asked for (suite_require.REQUESTED_FILE) gets "requested": each
+    requested subtest's result; None otherwise."""
     counts: dict[str, int] = {}
+    framework: dict[str, int] = {}
     failures: list[dict[str, Any]] = []
     unfinished: list[dict[str, Any]] = []
     suites: list[dict[str, Any]] = []
-    files = _results_files(root)
+    parsed: list[dict[str, Any]] = []
+    if timewarp is None:
+        timewarp = _clock_present(root)
+    if timewarp:
+        files = [] if inside_stage(root) else _discover_results(root)[0]
+    else:
+        files = _results_files(root)
     for path in files:
         for s in parse_results(path.read_text(errors="replace")):
+            parsed.append(s)
             suites.append(
                 {
                     "name": s["name"],
@@ -674,16 +1209,30 @@ def summarize(root: Path) -> dict[str, Any]:
                 if not st:
                     unfinished.append(row)
                     continue
-                counts[st] = counts.get(st, 0) + 1
+                into = (
+                    framework
+                    if suite_require.is_framework(t["name"])
+                    else counts
+                )
+                into[st] = into.get(st, 0) + 1
                 if st not in ("PASS", "SKIP"):
                     failures.append(row)
-    return {
+    requested = suite_require.load(root)
+    summary: dict[str, Any] = {
         "counts": counts,
+        "framework": framework,
         "suites": suites,
         "failures": failures,
         "unfinished": unfinished,
+        "requested": (
+            suite_require.judge(requested, parsed) if requested else None
+        ),
         "results_files": [str(p) for p in files],
+        "random_order": random_order.report(root),
     }
+    if timewarp:
+        summary["timewarp"] = clock_stats(root)
+    return summary
 
 
 # -- collect ------------------------------------------------------------
@@ -695,10 +1244,7 @@ DEBUG_LOG_GLOB = "*.debug_log.*"
 def rsync_argv(
     t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool = False
 ) -> list[str]:
-    from .remote_host import via
-
-    ip, hop = via(VMInfo.load(t.exec_node).ip)
-    ssh = shlex.join([*sshpass_argv(), "ssh", *SSH_OPTS, *_SSH_EXTRA, *hop])
+    ip, ssh = rsync_transport(t.exec_node)
     exclude = [] if debug_logs else ["--exclude", DEBUG_LOG_GLOB]
     return [
         "rsync",
@@ -727,28 +1273,204 @@ def count_debug_logs(t: SuiteTarget, run_id: str) -> tuple[int, int] | None:
     return len(sizes), sum(sizes)
 
 
-def collect(
-    t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool = False
-) -> tuple[int, int] | None:
-    """Copy the run back; returns the debug logs left behind, if any
-    were and they could be counted."""
-    dest.mkdir(parents=True, exist_ok=True)
+def _publish_results(src: Path, dest: Path) -> None:
+    for path in src.iterdir():
+        if path.name == _STAGE_MARKER:
+            continue
+        target = dest / path.name
+        if (
+            path.is_dir()
+            and not path.is_symlink()
+            and target.is_dir()
+            and not target.is_symlink()
+        ):
+            _publish_results(path, target)
+        else:
+            path.replace(target)
+
+
+def _check_collection(src: Path, dest: Path, run_id: str) -> None:
+    incoming = _clock_present(src)
+    existing = [p for p in dest.iterdir() if p != src]
+    incoming_marker = src / "timewarp-requested"
+    if (
+        not incoming_marker.is_file()
+        or incoming_marker.read_text().strip() != run_id
+    ):
+        die(f"Collected timewarp results belong to another run, not {run_id}.")
+    owner = dest / "ltvm-run-id"
+    if owner.is_file():
+        if owner.read_text().strip() != run_id:
+            die(
+                f"{dest} contains results from another run. Use a fresh results directory."
+            )
+    elif (
+        _discover_results(dest)[0]
+        and not (dest / "timewarp-requested").is_file()
+    ):
+        die(f"{dest} contains ordinary results. Use a fresh results directory.")
+    if _clock_present(dest):
+        marker = dest / "timewarp-requested"
+        if (
+            not incoming
+            or not marker.is_file()
+            or marker.read_text().strip() != run_id
+        ):
+            die(
+                f"{dest} contains timewarp results. Use a fresh results directory."
+            )
+        if any(
+            not (src / p.relative_to(dest)).is_file()
+            for p in _discover_results(dest)[0]
+        ):
+            die(
+                f"{dest} contains results missing from this run. Use a fresh results directory."
+            )
+        if clock_stats(src, run_id).get("incomplete") and not clock_stats(
+            dest, run_id
+        ).get("incomplete"):
+            die(
+                f"Incomplete timewarp results for {run_id}. Use a fresh results directory."
+            )
+    elif incoming and owner.is_file() and any(p != owner for p in existing):
+        die(f"{dest} contains ordinary results. Use a fresh results directory.")
+    if owner.is_file() and any(
+        not (src / p.relative_to(dest)).is_file()
+        for p in _discover_results(dest)[0]
+    ):
+        die(
+            f"{dest} contains results missing from this run. Use a fresh results directory."
+        )
+    if incoming and clock_stats(src, run_id).get("incomplete"):
+        (src / "timewarp.json").write_text('{"incomplete": true}\n')
+
+
+class TerminalChanged(Exception):
+    """The run changed between its terminal probe and collection."""
+
+
+class CollectionRejected(SystemExit):
+    """An ordinary collection found timewarp results at its destination."""
+
+
+def _rsync(
+    t: SuiteTarget,
+    run_id: str,
+    dest: Path,
+    debug_logs: bool,
+    timeout: float | None,
+) -> None:
+    _run_rsync(rsync_argv(t, run_id, dest, debug_logs), t.exec_node, timeout)
+
+
+def _run_rsync(argv: list[str], node: str, timeout: float | None) -> None:
+    # An I/O timeout only: a stalled guest fails the copy, a long one does not.
+    argv.insert(1, "--timeout=300")
     try:
         r = subprocess.run(
-            rsync_argv(t, run_id, dest, debug_logs),
+            argv,
             capture_output=True,
             text=True,
             start_new_session=True,
+            timeout=timeout,
         )
     except FileNotFoundError:
         die("rsync is not installed on this host")
     # 24: files vanished while copying, which a running suite does.
     if r.returncode not in (0, 24):
-        die(
-            f"rsync from {t.exec_node} failed (rc={r.returncode}): "
-            f"{r.stderr.strip()}"
-        )
-    if debug_logs:
+        die(f"rsync from {node} failed (rc={r.returncode}): {r.stderr.strip()}")
+
+
+def rsync_transport(node: str) -> tuple[str, str]:
+    ip, opts = ssh_endpoint(VMInfo.load(node).ssh_host)
+    return ip, shlex.join([*sshpass_argv(), "ssh", *opts, *_SSH_EXTRA])
+
+
+def census_rsync_argv(node: str, run_id: str, dest: Path) -> list[str]:
+    ip, ssh = rsync_transport(node)
+    return [
+        "rsync",
+        "-a",
+        "-e",
+        ssh,
+        f"root@{ip}:{wait_census.run_dir(run_id)}/",
+        f"{dest}/waits/{node}/",
+    ]
+
+
+def collect_census(
+    t: SuiteTarget,
+    run_id: str,
+    dest: Path,
+    final: bool = True,
+    timeout: float | None = None,
+) -> None:
+    """Copy each node's wait census into dest/waits/<node>/; when the
+    run is over (*final*), stop its samplers first."""
+    for node in t.nodes:
+        if final:
+            try:
+                _ssh(node, wait_census.stop_command(run_id), timeout=30)
+            except Unreachable:
+                continue
+        (dest / "waits" / node).mkdir(parents=True, exist_ok=True)
+        _run_rsync(census_rsync_argv(node, run_id, dest), node, timeout)
+
+
+def collect(
+    t: SuiteTarget,
+    run_id: str,
+    dest: Path,
+    debug_logs: bool = False,
+    timeout: float | None = None,
+    terminal: RunStatus | None = None,
+    timewarp: bool = False,
+    final: bool = True,
+    count: bool = True,
+) -> tuple[int, int] | None:
+    """Copy the run back; returns the debug logs left behind, if any
+    were and they could be counted (*count*: one more ssh, for callers
+    that report them).  rsync gives up after 5 minutes without I/O,
+    and with *timeout* after that long (subprocess.TimeoutExpired).
+    A run with the wait census brings each node's back too; *final*
+    (the run is over) stops its samplers."""
+    dest.mkdir(parents=True, exist_ok=True)
+    if not timewarp:
+        if (dest / "timewarp-requested").is_file():
+            print(
+                f"error: {dest} contains timewarp results. "
+                "Use a fresh results directory.",
+                file=sys.stderr,
+            )
+            raise CollectionRejected(EXIT_ERROR)
+        _rsync(t, run_id, dest, debug_logs, timeout)
+        if wait_census.enabled(dest):
+            collect_census(t, run_id, dest, final, timeout)
+        if debug_logs or not count:
+            return None
+        skipped = count_debug_logs(t, run_id)
+        return skipped if skipped and skipped[0] else None
+    with tempfile.TemporaryDirectory(prefix=_STAGE_PREFIX, dir=dest) as tmp:
+        src = Path(tmp)
+        (src / _STAGE_MARKER).touch()
+        _rsync(t, run_id, src, debug_logs, timeout)
+        if terminal is not None:
+            done = src / "done"
+            if (
+                not done.is_file()
+                or done.read_text().strip() != f"rc={terminal.rc}"
+                or (
+                    terminal.clock_stopped
+                    and not (src / "clock-stopped").is_file()
+                )
+            ):
+                raise TerminalChanged(run_id)
+        for path in _discover_results(src)[0]:
+            (path.parent / RESULT_CLOCK_MARKER).write_text(run_id + "\n")
+        _check_collection(src, dest, run_id)
+        _publish_results(src, dest)
+        (dest / "ltvm-run-id").write_text(run_id + "\n")
+    if debug_logs or not count:
         return None
     skipped = count_debug_logs(t, run_id)
     return skipped if skipped and skipped[0] else None
@@ -798,7 +1520,13 @@ def collected_dir(target: str, run_id: str) -> Path | None:
     return None
 
 
-def check_dest(dest: Path) -> None:
+def check_dest(
+    dest: Path,
+    run_id: str | None = None,
+    timewarp: bool = False,
+    *,
+    check_marker: bool = True,
+) -> None:
     """Fail now, not after the suite, when *dest* cannot be written."""
     d = dest
     while not d.exists():
@@ -807,6 +1535,29 @@ def check_dest(dest: Path) -> None:
         die(f"results dir {dest}: {d} is not a directory")
     if not os.access(d, os.W_OK | os.X_OK):
         die(f"results dir {dest}: {d} is not writable")
+    if d != dest:
+        return
+    if not timewarp:
+        if check_marker and (dest / "timewarp-requested").is_file():
+            die(
+                f"{dest} contains timewarp results. Use a fresh results directory."
+            )
+        return
+    if run_id is None:
+        return
+    owner = dest / "ltvm-run-id"
+    if owner.is_file() and owner.read_text().strip() != run_id:
+        die(
+            f"{dest} contains results from another run. Use a fresh results directory."
+        )
+    if _discover_results(dest)[0] and not _clock_present(dest):
+        die(f"{dest} contains ordinary results. Use a fresh results directory.")
+    if _clock_present(dest):
+        marker = dest / "timewarp-requested"
+        if not marker.is_file() or marker.read_text().strip() != run_id:
+            die(
+                f"{dest} contains results from another run. Use a fresh results directory."
+            )
 
 
 def _note(msg: str, use_json: bool) -> None:
@@ -823,9 +1574,28 @@ def print_summary(
     print(f"{status.run_id}: {status.label()}, results in {dest}")
     for w in status.warnings():
         print(f"  warning: {w}")
+    clock = summary.get("timewarp")
+    if clock is not None:
+        if "skipped_ns" in clock:
+            print(
+                f"  timewarp skipped {clock['skipped_ns'] / 1e9:.3f}s "
+                f"in {clock['jumps']} jumps"
+            )
+            if clock.get("overflow"):
+                print(
+                    "  warning: clock stopped skipping after an I/O tracking allocation failed"
+                )
+            if tripped := guard_tripped(clock):
+                print(f"  warning: {tripped}")
+        else:
+            print("  timewarp statistics incomplete")
     c = summary["counts"]
     other = sum(n for s, n in c.items() if s not in ("PASS", "SKIP"))
     print(f"  {c.get('PASS', 0)} pass, {other} fail, {c.get('SKIP', 0)} skip")
+    rec = run_record.load(dest)
+    lustre = run_record.describe_lustre(rec) if rec else None
+    if lustre:
+        print(f"  {lustre}")
     for f in summary["failures"]:
         print(
             f"  {f['status']} {f['suite']} {f['name']} "
@@ -833,6 +1603,26 @@ def print_summary(
         )
     for u in summary["unfinished"]:
         print(f"  unfinished {u['suite']} {u['name']}")
+    req = summary.get("requested")
+    if req:
+        c = req["counts"]
+        total = sum(c.values())
+        print(
+            f"  requested: {c['passed']} of {total} passed ({req['selection']})"
+        )
+        if req["not_passed"]:
+            print(
+                f"  warning: {total - c['passed']} requested subtest(s) "
+                "did not pass:"
+            )
+        for t in req["not_passed"]:
+            print(f"    {suite_require.describe(t)}")
+    order = summary.get("random_order")
+    if order:
+        warn = "" if order["matches"] else "warning: "
+        print(f"  {warn}{random_order.describe(order)}")
+        if order.get("replay"):
+            print(f"  replay this order: {order['replay']}")
     if not summary["results_files"]:
         print(
             "  no results.yml: the suite never started a subtest; "
@@ -882,6 +1672,29 @@ def _emit(data: dict[str, Any]) -> None:
     print(json.dumps(data, indent=2))
 
 
+_CHECK_CLOCK = """\
+if [[ -e /run/ltvm-timewarp.json || -e /run/ltvm-timewarp.active ]]; then
+    echo 'Timewarp active or unrecovered.' >&2
+    echo 'Wait for the suite to exit, then use --timewarp to recover or recreate the VM.' >&2
+    exit 125
+fi
+"""
+
+
+def active_run_check() -> str:
+    return f"""\
+for other in {SUITE_ROOT}/*/pid; do
+    [[ -f $other ]] || continue
+    read -r other_pid < "$other" || continue
+    [[ $other_pid =~ ^[0-9]+$ ]] || continue
+    if grep -aqF "${{other%/pid}}/run.sh" "/proc/$other_pid/cmdline" 2>/dev/null; then
+        echo 'another suite is running on this VM' >&2
+        exit 125
+    fi
+done
+"""
+
+
 def _ensure_layout(
     t: SuiteTarget, exec_vm: VMInfo, os_family: str, libdir: str
 ) -> None:
@@ -898,11 +1711,13 @@ def _ensure_layout(
 
         try:
             configure_test_disks(
-                exec_vm.ip,
+                exec_vm.ssh_host,
                 exec_vm.mdt_disks,
                 exec_vm.ost_disks,
                 disk_size_bytes=exec_vm.disk_size,
+                before=_CHECK_CLOCK,
                 os_family=os_family,
+                pi_vm=exec_vm if exec_vm.ost_pi else None,
             )
         except RuntimeError as e:
             die(str(e))
@@ -915,15 +1730,42 @@ def _ensure_layout(
         f"grep -qF {shlex.quote(CLUSTER_BLOCK_BEGIN)} {cfg}",
         timeout=30,
     )
+    if r.returncode == 255:
+        die(
+            f"{t.exec_node} is unreachable: {r.stderr.strip()}",
+            EXIT_UNREACHABLE,
+        )
     if r.returncode != 0:
         die(
             f"{t.exec_node}'s {cfg} has no cluster block, so the suite "
             "would format one node's defaults\n"
-            f"  ltvm cluster deploy {t.name}   (with --build <tree>, or "
-            "without to use the image's Lustre)"
+            f"  ltvm cluster deploy {t.name} --build <tree>   (or "
+            "--image-lustre to run the images' Lustre)"
         )
 
 
+P = ParamSpec("P")
+
+
+def _timewarp_locked(
+    fn: Callable[Concatenate[SuiteTarget, P], None],
+) -> Callable[Concatenate[SuiteTarget, P], None]:
+    """*fn* under the VM's deploy lock when it starts a timewarp run."""
+
+    @functools.wraps(fn)
+    def locked(t: SuiteTarget, /, *args: P.args, **kwargs: P.kwargs) -> None:
+        lock = (
+            vm_claim.deploy_lock(t.exec_node, required=True)
+            if kwargs.get("timewarp")
+            else contextlib.nullcontext()
+        )
+        with lock:
+            fn(t, *args, **kwargs)
+
+    return locked
+
+
+@_timewarp_locked
 def start(
     t: SuiteTarget,
     run_id: str,
@@ -937,24 +1779,88 @@ def start(
     reformat: bool = True,
     slow: bool = False,
     short_timeouts: bool = False,
+    real_nids: bool = False,
+    timewarp: bool = False,
+    timewarp_budget: int | None = None,
     keep_mounted: bool = False,
     reuse: bool = False,
+    fork_mount: str | None = None,
+    stop_on_error: str | None = None,
+    mount_only: bool = False,
+    fresh_mount: bool = False,
+    random_seed: int | None = None,
+    random_record: dict[str, Any] | None = None,
+    census: bool = False,
+    header_checks: dict[str, dict[str, str]] | None = None,
+    reformat_after: bool = False,
+    outer: tuple[str, str] | None = None,
 ) -> None:
     """Write run.sh for *suite* and start it detached on the target.
+    *census* sets up the wait census on every node first.
 
     Raises Unreachable when the node does not answer and RuntimeError
     when the launch fails; a bad layout still dies, as for `suite run`.
     """
     from .vm_commands import _os_family_for_vm
 
+    if timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
+        raise RuntimeError("--timewarp requires a single VM, not a cluster")
+    if census and timewarp:
+        raise RuntimeError("--wait-census cannot be used with --timewarp")
     exec_vm = VMInfo.load(t.exec_node)
+    vms = {t.exec_node: exec_vm}
+    if t.kind == "cluster":
+        vms.update((n, VMInfo.load(n)) for n in t.nodes if n != t.exec_node)
+    check_pi = any(vm.ost_pi for vm in vms.values())
+    if check_pi:
+        from . import nvme_pi
+
+        if problem := nvme_pi.suite_problem(suite):
+            raise RuntimeError(problem)
+        if timewarp:
+            raise RuntimeError("--timewarp cannot be used on NVMe PI shapes")
+        if any(e == "FSTYPE=zfs" for e in env or []):
+            raise RuntimeError("NVMe PI shapes require ldiskfs")
+    if timewarp:
+        from .timewarp import check_guest, payload
+
+        check_guest(exec_vm)
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
-    _ensure_layout(t, exec_vm, os_family, libdir)
+    boots = {}
+    if timewarp:
+        boots = boot_ids(t.nodes, before=active_run_check())
+    layout = ""
+    # A fork inherits the layout its template mounted.
+    if timewarp and fork_mount is None:
+        from .deploy import test_disks_script
+
+        layout = test_disks_script(
+            exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
+        )
+    elif not timewarp and fork_mount is None:
+        _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
         from .cluster_failover import require_no_moved_facets
 
         require_no_moved_facets(ClusterInfo.load(t.name), "start a suite")
+    trim_targets = not any(vm.disk_prealloc for vm in vms.values())
+    if t.kind == "cluster":
+        env = cluster_race_env(suite, env, only)
+        if trim_targets and not mount_only and suite_trim.enabled(suite, only):
+            for node, vm in vms.items():
+                if node == t.exec_node:
+                    continue
+                family = _os_family_for_vm(vm, "libdir")
+                tests = shlex.quote(f"{lustre_libdir(family)}/tests")
+                hook = "\n".join(suite_trim.install_lines())
+                r = _ssh(
+                    node, f"{_CHECK_CLOCK}\ncd {tests} &&\n{hook}", timeout=30
+                )
+                if r.returncode:
+                    raise RuntimeError(
+                        f"could not install trim hook on {node}: {r.stderr.strip()}"
+                    )
     script = run_script(
         run_id,
         libdir,
@@ -967,13 +1873,42 @@ def start(
         reformat=reformat,
         slow=slow,
         short_timeouts=short_timeouts,
+        real_nids=real_nids,
+        timewarp=timewarp,
+        timewarp_budget=(
+            TIMEWARP_BUDGET if timewarp_budget is None else timewarp_budget
+        ),
+        layout=layout,
         keep_mounted=keep_mounted,
         reuse=reuse,
+        fork_mount=fork_mount,
+        stop_on_error=stop_on_error,
+        mount_only=mount_only,
+        fresh_mount=fresh_mount,
+        check_pi=check_pi,
+        random_seed=random_seed,
+        random_record=random_record,
+        census=census,
+        trim_targets=trim_targets,
+        header_checks=header_checks,
+        reformat_after=reformat_after,
+        outer=outer,
     )
-    boots = boot_ids(t.nodes, before=timeouts_command(short_timeouts))
+    if census:
+        start_census(t, run_id, libdir)
+    if timewarp:
+        script = payload(exec_vm, script)
+    else:
+        boots = boot_ids(
+            t.nodes,
+            before=(_CHECK_CLOCK if t.kind == "cluster" else "")
+            + timeouts_command(short_timeouts)
+            + "\n"
+            + real_nids_command(real_nids),
+        )
     r = _ssh(
         t.exec_node,
-        launch_command(run_id, boots),
+        launch_command(run_id, boots, timewarp=timewarp),
         stdin=script,
         timeout=60,
     )
@@ -981,6 +1916,195 @@ def start(
         raise RuntimeError(
             f"could not start {run_id} on {t.exec_node}: {r.stderr.strip()}"
         )
+
+
+def start_census(t: SuiteTarget, run_id: str, libdir: str) -> None:
+    """Install the wait census on every node and start its samplers."""
+    text = wait_census.script_text()
+    for node in t.nodes:
+        role = "exec" if node == t.exec_node else "node"
+        r = _ssh(
+            node,
+            wait_census.setup_command(run_id, libdir, role),
+            stdin=text,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"could not set up the wait census on {node}: "
+                f"{r.stderr.strip()}"
+            )
+
+
+_SCRIPT_MARK = "@@ltvm-script"
+_SCRIPT_PATH = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._+-]*(\.d/[A-Za-z0-9][A-Za-z0-9._+-]*\.ltsh)?$"
+)
+
+
+def scripts_command(libdir: str, suite: str) -> str:
+    """Print the suite's script and its .ltsh files, each after a
+    `_SCRIPT_MARK path` line."""
+    q = shlex.quote(suite)
+    return "\n".join(
+        [
+            f"cd {libdir}/tests || exit 1",
+            f"for f in {q}.sh {q} {q}.d/*.ltsh; do",
+            "\t[[ -f $f ]] || continue",
+            f"\tprintf '\\n{_SCRIPT_MARK} %s\\n' \"$f\"",
+            '\tcat -- "$f"',
+            "done",
+            "exit 0",
+        ]
+    )
+
+
+def parse_scripts(text: str, tests_dir: Path) -> int:
+    """Write the files scripts_command printed under *tests_dir*;
+    returns how many."""
+    files: dict[str, list[str]] = {}
+    cur: list[str] | None = None
+    for line in text.splitlines():
+        if line.startswith(_SCRIPT_MARK + " "):
+            name = line[len(_SCRIPT_MARK) + 1 :]
+            cur = (
+                files.setdefault(name, []) if _SCRIPT_PATH.match(name) else None
+            )
+            continue
+        if cur is not None:
+            cur.append(line)
+    for name, lines in files.items():
+        path = tests_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n")
+    return len(files)
+
+
+def deployed_subtests(
+    t: SuiteTarget,
+    suite: str,
+    headers: dict[str, ltsh_header.Header] | None = None,
+    boundaries: set[str] | None = None,
+) -> list[str] | None:
+    """The suite's subtests in run order, read from the test scripts
+    deployed on the target (suite_plan.list_subtests), or None when they
+    cannot be read or listed."""
+    import tempfile
+
+    from . import suite_plan
+    from .vm_commands import _os_family_for_vm
+
+    libdir = lustre_libdir(
+        _os_family_for_vm(VMInfo.load(t.exec_node), "libdir")
+    )
+    with tempfile.TemporaryDirectory(prefix="ltvm-scripts-") as d:
+        tree = Path(d)
+        tests_dir = tree / "lustre" / "tests"
+        tests_dir.mkdir(parents=True)
+        name: str | None = suite
+        seen: set[str] = set()
+        # A suite that runs another's script lists that one's subtests.
+        while name and name not in seen and len(seen) < 3:
+            seen.add(name)
+            try:
+                r = _ssh(t.exec_node, scripts_command(libdir, name))
+            except Unreachable:
+                return None
+            if r.returncode != 0:
+                return None
+            parse_scripts(r.stdout, tests_dir)
+            if headers is not None and not headers:
+                headers.update(ltsh_header.read(tree, name)[0])
+            if boundaries is not None:
+                path = suite_plan.suite_script(tree, name)
+                if path:
+                    boundaries.update(
+                        ltsh_header.script_boundaries(
+                            path.read_text(errors="replace")
+                        )
+                    )
+            name = suite_plan.wrapped_suite(tree, name)
+        return suite_plan.list_subtests(tree, suite)
+
+
+# A line in a suite script that skips when there are too few MDTs:
+# `[ $MDSCOUNT -lt 2 ] && skip "needs >= 2 MDTs"`.
+_MDT_SKIP = r"MDSCOUNT.*skip(_env)? +.needs"
+
+
+def mdt_skip_note(t: SuiteTarget, suite: str, env: list[str]) -> str | None:
+    """A note for a run on a single VM with one MDT, whose suite has
+    subtests that skip without more; None otherwise, or when the
+    scripts cannot be read."""
+    from .vm_commands import _os_family_for_vm
+
+    if t.kind != "vm" or any(e.startswith("MDSCOUNT=") for e in env):
+        return None
+    try:
+        vm = VMInfo.load(t.exec_node)
+    except VMNotFound:
+        return None
+    if vm.mdt_disks >= 2:
+        return None
+    libdir = lustre_libdir(_os_family_for_vm(vm, "libdir"))
+    q = shlex.quote(suite)
+    try:
+        r = _ssh(
+            t.exec_node,
+            f"cd {libdir}/tests || exit 1\n"
+            f"set -- {q}.d/*.ltsh\n"
+            "if [[ -f $1 ]]; then\n"
+            + scripts_command(libdir, suite)
+            + "\nelse\n"
+            f"grep -cE {shlex.quote(_MDT_SKIP)} {q}.sh\n"
+            "fi",
+            timeout=20,
+        )
+    except (Unreachable, OSError):
+        return None
+    n = _int(r.stdout.strip())
+    if r.stdout.lstrip().startswith(_SCRIPT_MARK):
+        import tempfile
+
+        from .ltsh_checks import OPS, require_value
+        from .suite_mdts import script_needs
+
+        with tempfile.TemporaryDirectory(prefix="ltvm-mdts-") as d:
+            tree = Path(d)
+            tests = tree / "lustre" / "tests"
+            tests.mkdir(parents=True)
+            parse_scripts(r.stdout, tests)
+            headers, _ = ltsh_header.read(tree, suite)
+            script = tests / f"{suite}.sh"
+            n = sum(
+                need > vm.mdt_disks
+                for need in script_needs(
+                    script.read_text(errors="replace")
+                    if script.is_file()
+                    else ""
+                ).values()
+            )
+            for header in headers.values():
+                if header.errors or not (
+                    value := header.values.get("requires.mdtcount")
+                ):
+                    continue
+                try:
+                    bound = require_value("mdtcount", value)
+                except ValueError:
+                    continue
+                assert isinstance(bound, tuple)
+                op, count = bound
+                n += not OPS[op](vm.mdt_disks, count)
+    if not n:
+        return None
+    return (
+        f"{t.name} has {vm.mdt_disks} MDT{'' if vm.mdt_disks == 1 else 's'}"
+        f": about {n} of {suite}'s subtests skip without more.  `ltvm suite "
+        "queue` makes its VMs with 2 MDTs, and 4 for the subtests that "
+        "need them; a VM of your own wants `ltvm create --mdt-disks 2` "
+        "(or 4)."
+    )
 
 
 def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
@@ -1039,6 +2163,7 @@ def learn(
     fstype: str | None = None,
     shape_tag: str = "",
     skip: set[str] | None = None,
+    timewarp: bool | None = None,
 ) -> int:
     """Add the durations in a collected run to the timing store.
 
@@ -1052,10 +2177,14 @@ def learn(
     """
     from .suite_plan import TimingStore
 
-    if short_timeouts_run(dest):
-        # Short timeouts shorten the recovery suites; the store keeps
-        # the durations of the default profile.
+    if short_timeouts_run(dest) or real_nids_run(dest):
         return 0
+    if timewarp is None:
+        timewarp = (dest / "timewarp-requested").is_file()
+    if timewarp:
+        # Keep the timing store on the default profile.
+        return 0
+    files = _results_files(dest)
     if fstype is None:
         try:
             fstype = (dest / "fstype").read_text().strip() or None
@@ -1063,7 +2192,7 @@ def learn(
             fstype = None
     suites = [
         s
-        for path in _results_files(dest)
+        for path in files
         for s in parse_results(path.read_text(errors="replace"))
     ]
     if skip:
@@ -1091,6 +2220,17 @@ def learn(
 
 
 def cmd_suite_run(args: argparse.Namespace) -> int:
+    if not getattr(args, "timewarp", False):
+        return _run_suite(args)
+    # An external timeout sends TERM. Stop the clock as on Ctrl-C.
+    old_term = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        return _run_suite(args)
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+
+
+def _run_suite(args: argparse.Namespace) -> int:
     check_name("suite", args.suite)
     if args.timeout is not None and not args.wait:
         die("--timeout only applies with --wait")
@@ -1105,6 +2245,10 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             "--debug-logs only applies with --wait; without it, give "
             "it to `ltvm suite collect`"
         )
+    # None is the default: "pass" for a run with an explicit selection.
+    asked = getattr(args, "require", None)
+    if asked not in (None, "none") and not args.wait:
+        die("--require only applies with --wait")
     chosen = {
         "only": " ".join(args.only) if args.only else None,
         "except_": " ".join(getattr(args, "except_", None) or []) or None,
@@ -1125,25 +2269,116 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             getattr(args, "json", False),
         )
         chosen[key] = value
+    sel = suite_require.selection(
+        args.suite,
+        chosen["only"],
+        chosen["except_"],
+        chosen["start_at"],
+        chosen["stop_at"],
+        env,
+    )
+    if asked not in (None, "none") and sel is None:
+        die(
+            f"--require needs subtests to require: --only, or ONLY= or "
+            f"{args.suite.replace('-', '_')}_ONLY= in --env"
+        )
+    require = (asked or suite_require.DEFAULT_MODE) if sel else None
 
     t = resolve_target(args.target)
+    timewarp = getattr(args, "timewarp", False)
+    budget = getattr(args, "timewarp_budget", None)
+    if budget is not None and not timewarp:
+        die("--timewarp-budget needs --timewarp")
+    if timewarp and t.kind != "vm":
+        die("--timewarp requires a single VM, not a cluster")
+    census = getattr(args, "wait_census", False)
+    if census and timewarp:
+        die("--wait-census cannot be used with --timewarp")
     vm_claim.require_all(t.nodes, "run a suite on")
     _require_up(t, t.nodes)
-    try:
-        busy = [s for s in query(t) if s.state == "running"]
-    except Unreachable as e:
-        die(str(e), EXIT_UNREACHABLE)
-    if busy:
-        die(
-            f"{busy[0].run_id} is still running on {t.exec_node}; two "
-            "suites on one filesystem break each other\n"
-            f"  ltvm suite status {t.name} {busy[0].run_id}"
-        )
+    if not timewarp:
+        try:
+            busy = [s for s in query(t) if s.state == "running"]
+        except Unreachable as e:
+            die(str(e), EXIT_UNREACHABLE)
+        if busy:
+            die(
+                f"{busy[0].run_id} is still running on {t.exec_node}; two "
+                "suites on one filesystem break each other\n"
+                f"  ltvm suite status {t.name} {busy[0].run_id}"
+            )
 
+    if note := mdt_skip_note(t, args.suite, env):
+        print(f"note: {note}", file=sys.stderr, flush=True)
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
+    if timewarp:
+        run_id += TIMEWARP_RUN_SUFFIX
     dest = results_dest(results_dir, t.name, run_id)
     if args.wait:
-        check_dest(dest)
+        if timewarp:
+            check_dest(dest, run_id, timewarp)
+        else:
+            check_dest(dest, run_id, check_marker=False)
+    seed = random_order.from_args(args)
+    # auster also accepts patterns and uses 0 as the default start.
+    bounds = {
+        key: bound
+        for key in ("start_at", "stop_at")
+        if (bound := chosen[key])
+        and bound != "0"
+        and ltsh_header.SUBTEST.fullmatch(bound)
+        and not suite_require.suite_vars(env, args.suite, key.upper())
+    }
+    headers: dict[str, ltsh_header.Header] = {}
+    boundaries: set[str] = set()
+    listed = (
+        deployed_subtests(t, args.suite, headers, boundaries)
+        if seed is not None
+        else deployed_subtests(t, args.suite)
+        if sel or bounds
+        else None
+    )
+    if listed:
+        for key, bound in bounds.items():
+            if bound not in listed:
+                flag = key.replace("_", "-")
+                die(f"--{flag} {bound} does not name a subtest in {args.suite}")
+    requested = requested_subtests(t, args.suite, sel, listed) if sel else None
+    order_rec = None
+    if seed is not None:
+        names = requested["tests"] if requested else listed
+        planned = None
+        if names is not None:
+            selected = set(names)
+            if not listed:
+                planned = random_order.order(seed, args.suite, names)
+            else:
+                planned = [
+                    n
+                    for n in random_order.header_order(
+                        seed, args.suite, listed, headers, boundaries
+                    )
+                    if n in selected
+                ]
+        order_rec = random_order.record(
+            seed,
+            args.suite,
+            planned,
+            random_order.replay_command(
+                sys.argv[1:], seed, drop=("--results-dir", "--dest")
+            ),
+        )
+        # stderr: without --wait, stdout carries only the run id.
+        print(
+            f"random order, seed {seed}; replay it with: {order_rec['replay']}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if names is None:
+            _warn(
+                f"cannot list {args.suite}'s subtests; the run is ordered "
+                "but its order cannot be checked"
+            )
     try:
         start(
             t,
@@ -1157,11 +2392,23 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             reformat=not args.no_reformat,
             slow=args.slow,
             short_timeouts=getattr(args, "short_timeouts", False),
+            real_nids=getattr(args, "real_nids", False),
+            timewarp=timewarp,
+            timewarp_budget=budget,
+            random_seed=seed,
+            random_record=order_rec,
+            census=census,
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
     except RuntimeError as e:
         die(str(e))
+    except KeyboardInterrupt:
+        if timewarp:
+            stop_clock(t.exec_node, run_id)
+        raise
+    if requested:
+        save_requested(t, run_id, requested)
 
     if not args.wait:
         if args.json:
@@ -1172,6 +2419,11 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
                     "node": t.exec_node,
                     "dir": run_dir(run_id),
                     "results_dir": str(dest),
+                    **(
+                        {"random_order": order_rec}
+                        if order_rec is not None
+                        else {}
+                    ),
                 }
             )
         else:
@@ -1179,7 +2431,8 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
             print(
                 f"started on {t.exec_node}:{run_dir(run_id)}; "
                 f"`ltvm suite status {t.name} {run_id}`, then "
-                f"`ltvm suite collect {t.name} {run_id}`, which puts "
+                f"`ltvm suite collect {t.name} {run_id}"
+                f"{' --timewarp' if timewarp else ''}`, which puts "
                 f"the results in {dest}",
                 file=sys.stderr,
             )
@@ -1187,14 +2440,94 @@ def cmd_suite_run(args: argparse.Namespace) -> int:
     if not args.json:
         print(f"{run_id} started on {t.exec_node}", flush=True)
     _note(f"results will be collected to {dest}", args.json)
-    return _wait_and_collect(
-        t,
-        run_id,
-        args.timeout,
-        args.json,
-        dest,
-        getattr(args, "debug_logs", False),
-    )
+    try:
+        return _wait_and_collect(
+            t,
+            run_id,
+            args.timeout,
+            args.json,
+            dest,
+            getattr(args, "debug_logs", False),
+            requested=requested,
+            require=require,
+            timewarp=timewarp,
+        )
+    except KeyboardInterrupt:
+        if timewarp:
+            stop_clock(t.exec_node, run_id)
+        raise
+
+
+def stop_clock(node: str, run_id: str) -> bool:
+    """Wait for final counters without cancelling the detached suite."""
+    try:
+        path = shlex.quote(run_dir(run_id))
+        # If cancellation beat launch, mkdir in launch_command must fail.
+        result = _ssh(
+            node,
+            f"mkdir -p {path} && cd {path} && touch clock-stop || exit 1\n"
+            "[[ -e started || -e run.sh ]] || exit 0\n"
+            "for ((i=0; i<100; i++)); do\n"
+            "    [[ -e clock-stopped ]] && exit 0\n"
+            "    sleep 0.1\n"
+            "done\n"
+            "echo 'no clock stop acknowledgement' >&2; exit 1",
+            timeout=15,
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        return True
+    except (OSError, RuntimeError, VMNotFound) as e:
+        print(
+            f"warning: could not stop timewarp on {node}: {e}",
+            file=sys.stderr,
+        )
+        return False
+
+
+def _warn(msg: str) -> None:
+    """A warning on stderr, which keeps stdout for the run id or JSON."""
+    print(f"warning: {msg}", file=sys.stderr, flush=True)
+
+
+def requested_subtests(
+    t: SuiteTarget, suite: str, sel: dict[str, str], listed: list[str] | None
+) -> dict[str, Any]:
+    """Resolve an explicit selection against the deployed scripts, and
+    say at once what names no subtest."""
+    requested = suite_require.resolve(suite, sel, listed)
+    if listed is None:
+        _warn(
+            f"cannot list {suite}'s subtests on {t.exec_node}; "
+            "requested subtests are matched to results by name",
+        )
+    if requested["unknown"]:
+        _warn(
+            f"{suite} has no subtest "
+            f"{' '.join(requested['unknown'])}: reported as missing",
+        )
+    return requested
+
+
+def save_requested(
+    t: SuiteTarget, run_id: str, requested: dict[str, Any]
+) -> None:
+    """Keep the selection in the run, so a later `suite collect` judges
+    it too; a run that cannot keep it still runs."""
+    try:
+        r = _ssh(
+            t.exec_node,
+            f"cat > {run_dir(run_id)}/{suite_require.REQUESTED_FILE}",
+            stdin=json.dumps(requested, indent=1) + "\n",
+        )
+        ok = r.returncode == 0
+    except Unreachable:
+        ok = False
+    if not ok:
+        _warn(
+            f"could not save the requested subtests in "
+            f"{run_dir(run_id)}; only `run --wait` will report them",
+        )
 
 
 def _wait_and_collect(
@@ -1204,6 +2537,10 @@ def _wait_and_collect(
     use_json: bool,
     dest: Path,
     debug_logs: bool = False,
+    *,
+    requested: dict[str, Any] | None = None,
+    require: str | None = None,
+    timewarp: bool = False,
 ) -> int:
     start = time.monotonic()
     lost_since: float | None = None
@@ -1212,7 +2549,11 @@ def _wait_and_collect(
     while True:
         now = time.monotonic()
         try:
-            found = query(t, run_id)
+            found = (
+                query(t, run_id, timewarp=True)
+                if timewarp
+                else query(t, run_id)
+            )
         except Unreachable as e:
             lost_since = lost_since or now
             if now - lost_since > LOST_SECONDS:
@@ -1244,16 +2585,41 @@ def _wait_and_collect(
                 file=sys.stderr,
             )
             return EXIT_TIMEOUT
-        _pause(t, run_id, POLL_SECONDS)
+        if timewarp:
+            # An open SSH connection holds the guest clock.
+            time.sleep(10)
+        else:
+            _pause(t, run_id, POLL_SECONDS)
 
-    skipped = collect(t, run_id, dest, debug_logs)
-    learn(dest)
-    summary = summarize(dest)
+    if timewarp:
+        skipped = collect(t, run_id, dest, debug_logs, timewarp=True)
+    else:
+        skipped = collect(t, run_id, dest, debug_logs)
+    run_record.write(t, run_id, dest)
+    if requested:
+        suite_require.save(dest, requested)
+    if not timewarp:
+        learn(dest, timewarp=False)
+    summary = summarize(dest, timewarp=timewarp)
+    unmet = (
+        suite_require.unmet(summary["requested"], require) if require else []
+    )
     if use_json:
-        _emit(_collect_json(t, status, summary, dest, skipped))
+        data = _collect_json(t, status, summary, dest, skipped, timewarp)
+        if require and summary["requested"]:
+            data["require"] = require
+            data["unmet"] = unmet
+        _emit(data)
     else:
         print_summary(status, summary, dest, skipped)
-    return EXIT_ERROR if failed(status, summary) else EXIT_OK
+        if unmet:
+            print(
+                f"  --require {require}: {len(unmet)} requested subtest(s) "
+                f"not met; exit {EXIT_UNMET}"
+            )
+    if failed(status, summary):
+        return EXIT_ERROR
+    return EXIT_UNMET if unmet else EXIT_OK
 
 
 def _collect_json(
@@ -1262,15 +2628,25 @@ def _collect_json(
     summary: dict[str, Any],
     dest: Path,
     skipped: tuple[int, int] | None = None,
+    timewarp: bool = False,
 ) -> dict[str, Any]:
+    rec = run_record.load(dest) or {}
     return {
         "target": t.name,
         "node": t.exec_node,
         "dest": str(dest),
-        "status": asdict(status),
+        "status": status_json(status, timewarp),
         "debug_logs_skipped": skipped[0] if skipped else 0,
+        "lustre_from": rec.get("lustre_from"),
         **summary,
     }
+
+
+def status_json(status: RunStatus, timewarp: bool = False) -> dict[str, Any]:
+    data = asdict(status)
+    if not timewarp:
+        data.pop("clock_stopped")
+    return data
 
 
 def cmd_suite_status(args: argparse.Namespace) -> int:
@@ -1279,7 +2655,11 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
     t = resolve_target(args.target)
     _require_up(t, [t.exec_node])
     try:
-        found = query(t, args.run_id)
+        found = (
+            query(t, args.run_id, timewarp=True)
+            if args.run_id and is_timewarp_run_id(args.run_id)
+            else query(t, args.run_id)
+        )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
     if args.run_id and not found:
@@ -1294,7 +2674,12 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
                 "results_root": str(root / t.name) if root else None,
                 "runs": [
                     {
-                        **asdict(s),
+                        **status_json(
+                            s,
+                            is_timewarp_run_id(s.run_id)
+                            if args.run_id
+                            else False,
+                        ),
                         "results_dir": (
                             str(collected[s.run_id])
                             if collected[s.run_id]
@@ -1325,22 +2710,49 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     check_name("run id", args.run_id)
     t = resolve_target(args.target)
     _require_up(t, [t.exec_node])
+    timewarp = getattr(args, "timewarp", False) or is_timewarp_run_id(
+        args.run_id
+    )
     try:
-        found = query(t, args.run_id)
+        found = (
+            query(t, args.run_id, timewarp=True)
+            if timewarp
+            else query(t, args.run_id)
+        )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)
     if not found:
         die(f"no run {args.run_id} on {t.exec_node}", EXIT_NOT_FOUND)
     status = found[0]
     dest = results_dest(args.results_dir, t.name, args.run_id)
-    check_dest(dest)
+    if timewarp:
+        check_dest(dest, args.run_id, timewarp)
+    else:
+        check_dest(dest, args.run_id, check_marker=False)
     _note(f"collecting {args.run_id} to {dest}", args.json)
-    skipped = collect(t, args.run_id, dest, getattr(args, "debug_logs", False))
+    if timewarp:
+        skipped = collect(
+            t,
+            args.run_id,
+            dest,
+            getattr(args, "debug_logs", False),
+            timewarp=True,
+        )
+    else:
+        skipped = collect(
+            t,
+            args.run_id,
+            dest,
+            getattr(args, "debug_logs", False),
+            final=status.state != "running",
+        )
     if status.state != "running":
-        learn(dest)
-    summary = summarize(dest)
+        run_record.write(t, args.run_id, dest)
+        if not timewarp:
+            learn(dest, timewarp=False)
+    summary = summarize(dest, timewarp=timewarp)
     if args.json:
-        _emit(_collect_json(t, status, summary, dest, skipped))
+        _emit(_collect_json(t, status, summary, dest, skipped, timewarp))
     else:
         print_summary(status, summary, dest, skipped)
         if status.state == "running":
@@ -1354,6 +2766,18 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     return run(args)
 
 
+def cmd_suite_upgrade(args: argparse.Namespace) -> int:
+    from . import suite_upgrade
+
+    return suite_upgrade.command(args)
+
+
+def cmd_suite_flake(args: argparse.Namespace) -> int:
+    from .suite_flake import cmd_suite_flake as flake
+
+    return flake(args)
+
+
 def cmd_suite_timings(args: argparse.Namespace) -> int:
     from .suite_queue import cmd_suite_timings as run
 
@@ -1362,5 +2786,11 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
 
 def cmd_suite_dial(args: argparse.Namespace) -> int:
     from .suite_queue import cmd_suite_dial as run
+
+    return run(args)
+
+
+def cmd_suite_waits(args: argparse.Namespace) -> int:
+    from .wait_report import cmd_suite_waits as run
 
     return run(args)

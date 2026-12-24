@@ -1,0 +1,32 @@
+From e453ae6bb255ee72b9fe1be6e5806aed4340dc47 Mon Sep 17 00:00:00 2001
+From: Patrick Farrell <patrick@thelustrecollective.com>
+Date: Sun, 20 Dec 2026 10:52:45 -0600
+Subject: [PATCH 17/23] block/win32-aio: release rejected requests
+
+Release the request context and any allocated bounce buffer if
+submission fails.
+
+AI-used-for: Codex separated the downstream fix.
+---
+ block/win32-aio.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/block/win32-aio.c b/block/win32-aio.c
+index 467ee40..f459136 100644
+--- a/block/win32-aio.c
++++ b/block/win32-aio.c
+@@ -178,7 +178,11 @@ BlockAIOCB *win32_aio_submit(BlockDriverState *bs,
+ 
+ out_dec_count:
+     aio->count--;
++    if (!waiocb->is_linear) {
++        qemu_vfree(waiocb->buf);
++    }
+ out:
++    aio_context_unref(waiocb->req_ctx);
+     qemu_aio_unref(waiocb);
+     return NULL;
+ }
+-- 
+2.43.0
+

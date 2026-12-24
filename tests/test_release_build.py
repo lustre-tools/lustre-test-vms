@@ -499,6 +499,36 @@ class TestScheduler:
         ]
         assert log.read_text().startswith("$ taskset -c 0-2 ltvm build all")
 
+    @pytest.mark.parametrize(
+        ("cpus", "want"),
+        [
+            ([[0, 1, 2, 3], [4, 5, 6, 7]], "8"),
+            ([[0, 1, 2, 3], [0, 1, 2, 3]], "4"),
+            ([None], None),
+        ],
+    )
+    def test_runner_tells_builds_the_runs_cpus(
+        self, tmp_path: Path, cpus: list[list[int] | None], want: str | None
+    ) -> None:
+        runner = rb.Runner(
+            ltvm=["ltvm"], arch=None, cpus=cpus, say=lambda m: None
+        )
+        envs: list[dict[str, str]] = []
+
+        class FakeProc:
+            def __init__(self, cmd: list[str], **kw: Any) -> None:
+                envs.append(kw["env"])
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def poll(self) -> int:
+                return 0
+
+        with patch.object(rb.subprocess, "Popen", FakeProc):
+            runner.run(0, ["build"], tmp_path / "b.log")
+        assert envs[0].get("LTVM_BUILD_RUN_CPUS") == want
+
 
 class TestBuildAll:
     def _run(
@@ -1035,6 +1065,31 @@ class TestCommand:
             )
         assert rc == 1
         prep.assert_not_called()
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_small_podman_machine_refuses(
+        self,
+        lustre_repo: Path,
+        tmp_path: Path,
+        dry_run: bool,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import host_setup
+        from ltvm_pkg.cli.release import cmd_build_release
+
+        small = host_setup.SmallMachine("pm", 4096, 8192)
+        with (
+            self._patches([]),
+            patch.object(rb, "disk_problems", return_value=[]),
+            patch.object(rb, "prepare_trees") as prep,
+            patch.object(host_setup, "small_podman_machine", lambda: small),
+        ):
+            rc = cmd_build_release(
+                self._args(lustre_repo, tmp_path, dry_run=dry_run)
+            )
+        assert rc == 1
+        prep.assert_not_called()
+        assert "machine set --memory 8192 pm" in "".join(capsys.readouterr())
 
     def test_run_skips_done_and_reports(
         self,
@@ -1660,6 +1715,18 @@ def test_remote_podman_store_is_not_checked() -> None:
             assert rb.podman_store() is None
         with patch.object(rb.subprocess, "run", return_value=local):
             assert rb.podman_store() == Path("/data/containers")
+
+
+def test_the_disk_check_guesses_where_podman_does_not_say() -> None:
+    failed = subprocess.CompletedProcess([], 125, "", "Error\n")
+    with (
+        patch.object(rb.sys, "platform", "linux"),
+        patch.object(rb.subprocess, "run", return_value=failed),
+    ):
+        guess = Path.home() / ".local/share/containers"
+        assert rb.podman_store() == guess
+        with pytest.raises(RuntimeError, match="exit status 125"):
+            rb.ask_podman_store()
 
 
 def test_a_release_candidate_is_unmatched() -> None:
