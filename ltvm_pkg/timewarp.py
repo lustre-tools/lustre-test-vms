@@ -48,7 +48,7 @@ X86_TARGETS = (
     "ubuntu2604-server",
 )
 # aarch64 guests, under KVM or on an Apple silicon Mac under HVF.
-ARM_TARGETS = ("rocky9", "rocky9-64k", "rocky10")
+ARM_TARGETS = ("rocky9", "rocky9-64k", "rocky10", "rocky10-64k")
 
 
 def check_platform(target: str, arch: str) -> None:

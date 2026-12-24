@@ -2633,7 +2633,7 @@ where it now skips 173 s.  [docs/REAL_NIDS.md](docs/REAL_NIDS.md).
 **Timewarp: `--timewarp`** on `create`, `suite run` and `suite
 queue` (single x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04
 server VMs, or aarch64 Rocky 9/10 ones on arm64 Linux or macOS,
-`rocky9-64k` included (tried on macOS only), off by
+the 64K targets included (tried on macOS only), off by
 default) skips guest time while every vCPU is
 idle and nothing is in flight, so sleeps and recovery windows cost
 little wall time while the guest sees them pass in full.  The guest

@@ -1,9 +1,9 @@
 # 64K-page guests on Apple silicon
 
-`rocky9-64k` runs on a Mac's own CPU, at the speed of `rocky9` or better.
-Apple's CPUs cannot use 64K pages, so before this the only way was
-software emulation, about ten times slower.
-`ltvm create <vm> rocky9-64k` is all it takes: ltvm sees the page size
+`rocky9-64k` and `rocky10-64k` run on a Mac's own CPU, about as fast as
+guests with 4K or 16K pages. Apple's CPUs cannot use 64K pages, so before
+this the only way was software emulation, 15 to 50 times slower.
+`ltvm create <vm> rocky10-64k` is all it takes: ltvm sees the page size
 in the kernel's own header and starts QEMU with
 `-accel hvf,kernel-irqchip=off,shadow-64k=on`. The kernel is the stock
 one. ltvm loads a small module into it that makes page faults cheap.
@@ -64,8 +64,9 @@ interrupting each other, which a 4K guest on QEMU's GIC has too.
 
 ltvm builds the module against the guest's kernel at the first `create` or
 `start` (a few seconds, then it is cached) and the guest loads it at every
-boot. It only helps: without it, or with an older QEMU, the guest works as
-before, and ltvm prints a warning. `rmmod ltvm_pt64k` is safe at any time,
+boot. One source serves both the 5.14 kernel of Rocky 9 and the 6.12 one of
+Rocky 10. It only helps: without it, or with an older QEMU, the guest works
+as before, and ltvm prints a warning. `rmmod ltvm_pt64k` is safe at any time,
 and each hook has a switch in `/sys/module/ltvm_pt64k/parameters`, next to
 `stats`.
 
@@ -201,6 +202,21 @@ The 4K guest uses Apple's GIC, which makes waking another vCPU slower than
 QEMU's does. Lustre in one VM is mostly such wakeups, so that is probably
 why 64K comes out ahead there.
 
+`rocky10-64k` against `rocky10-16k`, measured the same way (3 runs for
+Lustre), both on 6.12 kernels of RHEL 10.2:
+
+| | 64K | 64K, no module | 16K |
+|---|---|---|---|
+| Shell loop, 1,000,000 rounds | 707 | 699 | 704 |
+| Compile a small C program | 103 | 108 | 105 |
+| 400 forks | 43 | 78 | 39 |
+| 400 fork and exec | 69 | 121 | 62 |
+| The same in 4 shells at once | 77 | 184 | 61 |
+| Start Python 10 times | 94 | 101 | 101 |
+| 20,000 pipe round trips | 127 | 104 | 237 |
+| Lustre: create 3000 files | 200 | | 300 |
+| Lustre: untar /etc | 650 | | 740 |
+
 ### Fewer faults on files
 
 At a fault on a file, Linux also maps the pages around it that are in the
@@ -330,6 +346,9 @@ processes. Every value is a counter, so an old translation shows:
 ```bash
 gcc -O2 -pthread -o race hvf_64k_race.c && ./race 5
 ```
+
+On a 6.12 kernel its first two tests count millions of faults, where 5.14
+has thousands. That is the kernel: a 16K guest has them too.
 
 The races are nanoseconds wide, so passing once says little. Two changes
 for a test build make them common: random pauses of up to 10 us between

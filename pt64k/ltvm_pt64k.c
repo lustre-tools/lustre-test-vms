@@ -62,7 +62,7 @@ struct shared {
 
 #define FLUSHING_COUNT	0xffff
 
-#define DESC_TABLE	(PTE_VALID | PTE_TABLE_BIT)
+#define DESC_TABLE	PTE_TYPE_PAGE
 #define DESC_ADDR	GENMASK_ULL(47, 14)
 #define DESC_ATTRS	(GENMASK_ULL(11, 2) | PTE_GP | PTE_PXN | PTE_UXN)
 #define TABLE_NO_EL0	BIT_ULL(61)
@@ -702,23 +702,38 @@ static void __init add_flush_probes(void)
 
 static struct hook {
 	const char *name;
+	const char *new_name;	/* in later kernels, if it has another one */
 	void *to;		/* NULL: redirect() changes the arguments */
 	void *orig;		/* where to keep the address of the original */
 	bool *on;		/* NULL: as long as there are invalid entries */
 	unsigned long addr;
 } hooks[] = {
-	{ "handle_mm_fault", hook_fault, &orig_fault, NULL },
-	{ "ptep_clear_flush", hook_clear, &orig_clear, &cow },
-	{ "ptep_set_access_flags", hook_access, &orig_access, &access },
-	{ "cpu_do_switch_mm", hook_switch, &orig_switch, &sw },
-	{ "__purge_vmap_area_lazy", NULL, NULL, &purge },
+	{ "handle_mm_fault", NULL, hook_fault, &orig_fault, NULL },
+	{ "ptep_clear_flush", NULL, hook_clear, &orig_clear, &cow },
+	{ "ptep_set_access_flags", "__ptep_set_access_flags", hook_access,
+	  &orig_access, &access },
+	{ "cpu_do_switch_mm", NULL, hook_switch, &orig_switch, &sw },
+	{ "__purge_vmap_area_lazy", NULL, NULL, NULL, &purge },
 };
+
+/* Kernels from 6.2 on save only the registers with arguments, not all */
+#ifdef CONFIG_DYNAMIC_FTRACE_WITH_REGS
+#define SAVE_REGS	FTRACE_OPS_FL_SAVE_REGS
+#define SAVED(fregs)	ftrace_get_regs(fregs)
+#else
+#define SAVE_REGS	0
+#ifdef arch_ftrace_regs
+#define SAVED(fregs)	arch_ftrace_regs(fregs)
+#else
+#define SAVED(fregs)	(fregs)
+#endif
+#endif
 
 static notrace void redirect(unsigned long ip, unsigned long parent_ip,
 			     struct ftrace_ops *op, struct ftrace_regs *fregs)
 {
 	int i, now = READ_ONCE(mode);
-	struct pt_regs *regs;
+	typeof(SAVED(fregs)->regs[0]) *args = SAVED(fregs)->regs;
 
 	if (now == OFF || within_module(parent_ip, THIS_MODULE))
 		return;
@@ -728,17 +743,16 @@ static notrace void redirect(unsigned long ip, unsigned long parent_ip,
 			continue;
 		if (hooks[i].on && !(now == FULL && READ_ONCE(*hooks[i].on)))
 			return;
-		regs = ftrace_get_regs(fregs);
 		if (hooks[i].to) {
-			regs->pc = (unsigned long)hooks[i].to;
-		} else if (regs->regs[0] == ULONG_MAX && !regs->regs[1]) {
+			SAVED(fregs)->pc = (unsigned long)hooks[i].to;
+		} else if (args[0] == ULONG_MAX && !args[1]) {
 			/*
 			 * It flushes from the lowest to the highest address
 			 * that was freed, a page at a time, but all at once if
 			 * that is far.  Each fork frees a stack.
 			 */
-			regs->regs[0] = VMALLOC_START;
-			regs->regs[1] = VMALLOC_END;
+			args[0] = VMALLOC_START;
+			args[1] = VMALLOC_END;
 			count(purges);
 		}
 		return;
@@ -747,8 +761,7 @@ static notrace void redirect(unsigned long ip, unsigned long parent_ip,
 
 static struct ftrace_ops ops = {
 	.func = redirect,
-	.flags = FTRACE_OPS_FL_SAVE_REGS | FTRACE_OPS_FL_IPMODIFY |
-		 FTRACE_OPS_FL_PERMANENT,
+	.flags = SAVE_REGS | FTRACE_OPS_FL_IPMODIFY | FTRACE_OPS_FL_PERMANENT,
 };
 
 /* Parameters */
@@ -836,6 +849,13 @@ static int __init find_hooks(void)
 		};
 
 		rc = register_kprobe(&kp);
+		if (rc == -ENOENT && hooks[i].new_name) {
+			kp = (struct kprobe){
+				.symbol_name = hooks[i].new_name,
+				.flags = KPROBE_FLAG_DISABLED,
+			};
+			rc = register_kprobe(&kp);
+		}
 		if (rc && !hooks[i].to)
 			continue;	/* not needed, only good to have */
 		if (rc) {

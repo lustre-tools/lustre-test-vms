@@ -684,13 +684,16 @@ client, unmounted fails even when llmount.sh exits 0.
 
 `rocky10-16k` (aarch64, 6.12-rhel10.2) is rocky10 with
 `CONFIG_ARM64_16K_PAGES`, for finding Lustre `PAGE_SIZE > 4096` bugs.
-`rocky9-64k` is the same for 64K.  Both run under HVF on an Apple silicon
-Mac, `rocky9-64k` with ltvm's own QEMU (`docs/HVF_64K.md`); it needs no
-option, and nested virtualization is off in it.  Neither has a
-published release: `ltvm build all rocky10-16k --lustre-tree <tree>`.
+`rocky10-64k` and `rocky9-64k` are the same for 64K, the size that arm64
+sites run.  All run under HVF on an Apple silicon Mac, the 64K ones with
+ltvm's own QEMU (`docs/HVF_64K.md`); they need no option, and nested
+virtualization is off in them.  None has a published release: `ltvm build
+all rocky10-64k --lustre-tree <tree>`.
 Start with a 16K client against 4K servers (as above); move the servers
 to 16K once that passes.  Distro userspace needs nothing special: EL
 aarch64 binaries are built with 64K segment alignment.
+With 64K pages sanity 30d often fails with "No space left on device" on
+the default small OSTs (LU-14849); `--disk-size 2G` avoids it.
 
 ### SLES clients
 
@@ -1037,8 +1040,8 @@ docs/FLAKE_FARM.md has the details.
 
 `--timewarp` skips idle guest time on single x86_64 Rocky 8/9/10,
 Debian 13, mainline or Ubuntu 26.04 server VMs, and on aarch64 Rocky 9/10
-VMs on arm64 Linux or an Apple silicon Mac (`rocky9-64k` too, tried on a
-Mac only). Cluster jobs and single
+VMs on arm64 Linux or an Apple silicon Mac (`rocky9-64k` and
+`rocky10-64k` too, tried on a Mac only). Cluster jobs and single
 VMs on unsupported targets or with NVMe PI run in ordinary time. The option defaults to off.
 Try `ltvm suite queue --review --subtests-key split --timewarp
 --lustre-tree <tree> --dry-run` to see the clock mode of each job.

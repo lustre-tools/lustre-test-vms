@@ -12,8 +12,9 @@ on idle entry, block I/O, network traffic and time reads.
 Use a disposable x86_64 Rocky 8, Rocky 9, Rocky 10, Debian 13, mainline
 or Ubuntu 26.04 server guest under Linux KVM or WHPX, or an aarch64
 Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac
-([arm64 hosts](#arm64-hosts)). A 64K-page Rocky 9 guest (`rocky9-64k`)
-works too; it has been tried on a Mac only, not on arm64 Linux. Under WHPX,
+([arm64 hosts](#arm64-hosts)). The 64K-page guests (`rocky9-64k` and
+`rocky10-64k`) work too; they have been tried on a Mac only, not on arm64
+Linux. Under WHPX,
 mainline and Ubuntu 26.04 server need a kernel built with the Hyper-V
 drivers `targets.yaml` now enables. The measurements below are
 from Rocky 9 and 10. The guest needs Python 3.9 or newer, as `python3`
@@ -64,8 +65,8 @@ the same rate as on the host.
 
 The commands are the same on an arm64 Linux host and on an Apple
 silicon Mac. The guest is an aarch64 Rocky 9 or Rocky 10 VM, under KVM
-or HVF, single VMs only. `rocky9-64k` works as well, so far tried only on
-a Mac. These parts differ from x86_64:
+or HVF, single VMs only. `rocky9-64k` and `rocky10-64k` work as well,
+so far tried only on a Mac. These parts differ from x86_64:
 
 * The base clock is `arch_sys_counter` and the timer is the architected
   one, `arch_sys_timer`. There is no kvm-clock to switch to.

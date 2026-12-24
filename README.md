@@ -197,6 +197,7 @@ with `ltvm target list --all-kernels`.
 | ubuntu2204* | x86_64 | client only | 5.15-ubuntu2204 | no -- build locally |
 | rocky9-64k | aarch64 | server (ldiskfs) + client | 5.14-rhel9.7 | no -- build locally |
 | rocky10-16k* | aarch64 | server (ldiskfs) + client | 6.12-rhel10.2 | no -- build locally |
+| rocky10-64k* | aarch64 | server (ldiskfs) + client | 6.12-rhel10.2 | no -- build locally |
 | mainline* | x86_64 | server (ldiskfs) + client | see below | no -- build locally |
 | ubuntu2604* | aarch64, x86_64 | client only | 7.0-ubuntu2604 | 7.0-ubuntu2604 |
 | opensuse156* | aarch64, x86_64 | client only | 6.4-sles15sp7 | 6.4-sles15sp7, sles15sp6 |
@@ -204,18 +205,20 @@ with `ltvm target list --all-kernels`.
 | debian13* | aarch64, x86_64 | server (ldiskfs) + client | 6.12-debian13 | 6.12-debian13 |
 
 `ltvm target fetch` takes the host's arch, or the one a target
-declares in targets.yaml (rocky9-64k and rocky10-16k declare aarch64).
+declares in targets.yaml (rocky9-64k, rocky10-64k and rocky10-16k declare
+aarch64).
 The aarch64 releases, all but rocky8's, are cross-built on x86_64,
 and a cross-built image carries no IOR, mdtest, iozone or drgn.  On
 an x86_64 host an aarch64 VM runs emulated, which `ltvm create` waits
 out (a Debian or Ubuntu guest spends minutes in kdump-tools at boot).
 
-`rocky9-64k` is rocky9 with `CONFIG_ARM64_64K_PAGES`, for testing
-Lustre against a 64K page size.  It is aarch64-only: on an x86_64 host
-it cross-builds, and `ltvm target list` hides it behind
-`--all-arches` along with every other non-native target.
+`rocky9-64k` and `rocky10-64k` (experimental) are rocky9 and rocky10 with
+`CONFIG_ARM64_64K_PAGES`, for testing Lustre against a 64K page size.
+They are aarch64-only: on an x86_64 host they cross-build, and `ltvm
+target list` hides them behind `--all-arches` along with every other
+non-native target.
 
-On an Apple silicon Mac it runs under HVF too, with ltvm's own QEMU:
+On an Apple silicon Mac they run under HVF too, with ltvm's own QEMU:
 the CPU has no 64K pages, so QEMU keeps a 16K copy of the guest's page
 tables, and a kernel module that ltvm loads in the guest helps it
 ([docs/HVF_64K.md](docs/HVF_64K.md)).
@@ -1207,7 +1210,7 @@ to rerun.
 idle time while auster runs on an x86_64 Rocky 8, Rocky 9, Rocky 10,
 Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX, or
 on an aarch64 Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac
-(`rocky9-64k` too, tried on a Mac only).
+(`rocky9-64k` and `rocky10-64k` too, tried on a Mac only).
 The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
 allows tickless idle and disables kernel IBT (x86_64) in this disposable guest.
 `ltvm suite queue --timewarp` sets both options for single VM jobs.
