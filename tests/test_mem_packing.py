@@ -43,11 +43,12 @@ class TestSettings:
         site.write_text("[memory]\npacking = reserved\n")
         assert mem_packing.settings() is None
 
-    def test_macos_keeps_the_reserved_count(
+    def test_macos_is_pooled_too(
         self, site: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(mem_packing, "is_macos", lambda: True)
-        assert mem_packing.settings() is None
+        got = mem_packing.settings()
+        assert got is not None and got.pooled
 
     def test_measured_defaults(self, site: Path) -> None:
         site.write_text("[memory]\npacking = measured\n")
@@ -87,12 +88,6 @@ class TestSettings:
         site.write_text("[memory]\npacking = dense\n")
         assert mem_packing.settings() is None
         assert "packing must be one of" in capsys.readouterr().err
-
-    def test_macos_is_reserved(
-        self, measured: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(mem_packing, "is_macos", lambda: True)
-        assert mem_packing.settings() is None
 
     @pytest.mark.parametrize("ksm", [False, None])
     def test_no_ksm_is_reserved(

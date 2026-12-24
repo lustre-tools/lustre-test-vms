@@ -28,6 +28,7 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     conf = tmp_path / "ltvm.conf"
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
     monkeypatch.setattr(mem_packing, "is_macos", lambda: False)
+    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
     monkeypatch.setattr(mem_packing.host_ksm, "running", lambda: False)
     mem_packing._warned.clear()
     return conf
@@ -897,8 +898,14 @@ class TestReserve:
         ],
     )
     def test_default(
-        self, site: Path, total: int, pooled: int, watch: int
+        self,
+        site: Path,
+        total: int,
+        pooled: int,
+        watch: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
         site.write_text("[memory]\npacking = pooled\n")
         assert qemu_run._memory_reserve(total) == pooled
         assert qemu_run.watch_reserve(total) == watch
@@ -910,7 +917,16 @@ class TestReserve:
         assert qemu_run._memory_reserve(102400) == 10240
         assert qemu_run.watch_reserve(102400) == 10240
 
-    def test_sookies_lines_do_not_move(self, site: Path) -> None:
+    def test_macos_lines_come_from_the_pooled_reserve(
+        self, site: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: True)
+        assert qemu_run.watch_reserve(24576) == 1536
+
+    def test_sookies_lines_do_not_move(
+        self, site: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
         site.write_text("[memory]\npacking = pooled\n")
         p = mem_packing.settings()
         assert p is not None

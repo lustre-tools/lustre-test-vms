@@ -32,6 +32,7 @@ import os
 from typing import Any
 
 from . import guest_reclaim, mem_packing, mem_pool, queue_share
+from .qemu_run import LiveMemory
 from .vm_state import VMInfo
 
 VERSION = 1
@@ -95,6 +96,10 @@ def admit_counts(
                 reclaim,
                 limits=room.limits,
             )
+            if room.ceiling_room is not None:
+                # What room.margin already took off, r.margin replaces.
+                left = room.ceiling_room + room.margin - r.margin
+                return r.fits and r.need <= left
             return r.fits
 
         n = min(_count(fits), by_vcpu)
@@ -103,6 +108,26 @@ def admit_counts(
             n = min(n, max(0, math.floor(left / mem_pool.CPU_PRIORS[kind])))
         out[label] = n
     return out
+
+
+def fixed_admits(
+    packing: mem_packing.Packing, live: LiveMemory, mem: int
+) -> int | None:
+    """How many guests of *mem* MiB that no queue may evict macOS takes
+    now (qemu_run.macos_fixed); None where admit_counts says."""
+    from . import qemu_run
+
+    if not qemu_run.macos_fixed(packing, None):
+        return None
+    budget = qemu_run.memory_budget()
+    if budget is None:
+        return None
+    limit, counted = qemu_run.fixed_count(budget)
+    left = min(
+        limit - sum(mb for _, mb in counted),
+        qemu_run._reserved_room(live, "", 1, fixed=True),
+    )
+    return max(0, left) // max(1, mem)
 
 
 def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
@@ -130,16 +155,19 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
         )
     guests, tenants, ksm = qemu_run.pooled_inputs(packing)
     total = qemu_run._read_meminfo_mb("MemTotal")
-    pool = mem_pool.plan(
-        live.available_mb,
-        qemu_run._memory_reserve(total, pooled=True),
-        guests,
-        tenants,
-        [],
-        packing,
-        ksm,
-        limits=live.limits,
+    pool = qemu_run.pooled_ceiling(
+        mem_pool.plan(
+            live.available_mb,
+            qemu_run._memory_reserve(total, pooled=True),
+            guests,
+            tenants,
+            [],
+            packing,
+            ksm,
+            limits=live.limits,
+        )
     )
+    ordinary = fixed_admits(packing, live, mem)
     cap, room_cpus = qemu_run.fill_queues(pool, queues, packing, busy)
     cpus = mem_packing.host_cpus()
     vcpus_used = sum(o.vcpus for o in qemu_run._running_vms())
@@ -200,6 +228,11 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
                     busy,
                     vcpus_used,
                     guest_reclaim.expected(VMInfo(name="ltvm-new", ip="")),
+                ),
+                **(
+                    {}
+                    if ordinary is None
+                    else {"single": ordinary, "node": ordinary}
                 ),
             },
             "queue_capacity": {

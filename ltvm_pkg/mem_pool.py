@@ -1,4 +1,4 @@
-"""``[memory] packing = pooled``, the default on Linux: admit guests
+"""``[memory] packing = pooled``, the default: admit guests
 against the host's total.
 
 ``measured`` packing (mem_packing) leaves room for every guest's own
@@ -126,10 +126,11 @@ import statistics
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import host_ksm, resource_estimate
+from . import host_ksm, mac_host, resource_estimate
+from .host_setup import is_macos
 from .mem_packing import Packing
 
 SINGLE = "single"
@@ -147,6 +148,15 @@ PRIORS: dict[tuple[bool, str], tuple[float, float]] = {
 RECLAIM_PRIORS: dict[str, tuple[float, float]] = {
     SINGLE: (0.27, 0.07),
     NODE: (0.22, 0.06),
+}
+# The same on macOS, where nothing is merged but ltvm's own QEMU gives
+# back what the guest frees: rocky9 guests of the review suites on a
+# 24 GiB M5, eight or nine at once, forks and ordinary VMs, by
+# footprint(1) every 2 s (2026-12-23).  Cluster servers held 0.35 of
+# PRIOR_MEM, clients 0.17 to 0.25.
+MAC_PRIORS: dict[str, tuple[float, float]] = {
+    SINGLE: (0.46, 0.15),
+    NODE: (0.26, 0.09),
 }
 # The most of its -m a guest was seen to hold while its tests ran with
 # KSM merging: what a guest nobody may evict is counted at.  Without
@@ -279,10 +289,22 @@ class Room:
     # The room in the tightest of limits, after the growth and margin of
     # the guests in it; None without limits.
     limit_room: int | None = None
+    # What with_ceiling leaves; None without one.
+    ceiling_room: int | None = None
+
+    def with_ceiling(self, ceiling_mb: int) -> Room:
+        """This room, with everything counted held to *ceiling_mb* too.
+        For macOS: what is available there recovers as the host
+        compresses and swaps, so it alone would let guests in without
+        end, while what guests are counted at is uncompressed."""
+        counted = sum(b["counted_mb"] for b in self.breakdown.values())
+        return replace(self, ceiling_room=ceiling_mb - counted - self.margin)
 
     @property
     def room(self) -> int:
         room = self.available - self.reserve - self.growth - self.margin
+        if self.ceiling_room is not None:
+            room = min(room, self.ceiling_room)
         return room if self.limit_room is None else min(room, self.limit_room)
 
     @property
@@ -309,6 +331,14 @@ class Room:
             f"before the watcher acts, for the evictable guests); KSM "
             f"{'merging' if self.ksm else 'not merging'}, shares of -m "
             f"{mean}",
+            *(
+                [
+                    f"  ceiling:      {self.ceiling_room} MiB left for all "
+                    "guests, counted uncompressed"
+                ]
+                if self.ceiling_room is not None
+                else []
+            ),
         ]
 
 
@@ -316,10 +346,18 @@ def prior(kind: str, ksm: bool, reclaim: bool = False) -> tuple[float, float]:
     kind = kind if kind in (SINGLE, NODE) else SINGLE
     if ksm and reclaim:
         return RECLAIM_PRIORS[kind]
+    if reclaims(ksm, reclaim):
+        return MAC_PRIORS[kind]
     return PRIORS[(ksm, kind)]
 
 
-def _label(kind: str, reclaim: bool) -> str:
+def reclaims(ksm: bool, reclaim: bool) -> bool:
+    """Whether a guest booted with guest reclaim (*reclaim*) holds less
+    for it: where KSM merges what it zeroes, or on macOS."""
+    return reclaim and (ksm or is_macos())
+
+
+def label(kind: str, reclaim: bool) -> str:
     return f"{kind} reclaim" if reclaim else kind
 
 
@@ -363,7 +401,7 @@ def observed_shares(guests: Iterable[Guest]) -> dict[str, float]:
             and g.age >= SETTLED_S
             and g.mem
         ):
-            by.setdefault(_label(g.kind, g.reclaim), []).append(
+            by.setdefault(label(g.kind, g.reclaim), []).append(
                 g.held / basis(g.mem)
             )
     return {k: statistics.mean(v) for k, v in by.items() if len(v) >= 3}
@@ -425,14 +463,14 @@ def plan(
     shares = {}
     used = {False, reclaim} | {g.reclaim for g in guests}
     for kind in (SINGLE, NODE):
-        for r in used if ksm else {False}:
+        for r in {reclaims(ksm, u) for u in used}:
             mean, _ = prior(kind, ksm, r)
-            label = _label(kind, r)
-            shares[label] = max(mean, seen.get(label, 0.0))
+            name = label(kind, r)
+            shares[name] = max(mean, seen.get(name, 0.0))
 
     def share_of(kind: str, r: bool) -> float:
         kind = kind if kind in (SINGLE, NODE) else SINGLE
-        return shares[_label(kind, r and ksm)]
+        return shares[label(kind, reclaims(ksm, r))]
 
     spreads = []
     # (cgroup, growth, spread) of everything running, for limits.
@@ -600,6 +638,8 @@ def ksm_merging(counters: dict[str, int], guests_mb: int) -> bool:
 
 
 def rss_mb(pid: int) -> int:
+    if is_macos():
+        return mac_host.held_mb(pid) or 0
     fields = _read(PROC / str(pid) / "statm").split()
     try:
         return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") >> 20
@@ -655,12 +695,17 @@ def qemu_pids() -> set[int]:
     command line takes 0.1 s on a busy host, so for QEMUS_AGE_S after
     that only those of new processes are read."""
     global _qemus
+    if is_macos():
+        return mac_host.qemus()
     with _qemus_lock:
         at, proc, seen, qemus = _qemus
         now = time.monotonic()
         if proc != PROC or now - at > QEMUS_AGE_S:
             at, seen, qemus = now, set(), set()
-        pids = {int(name) for name in os.listdir(PROC) if name.isdigit()}
+        try:
+            pids = {int(name) for name in os.listdir(PROC) if name.isdigit()}
+        except OSError:
+            return set()
         found = qemus & pids
         for pid in pids - seen:
             argv0 = _read(PROC / str(pid) / "cmdline").split("\0", 1)[0]
@@ -686,7 +731,11 @@ def foreign_qemus(
         if pid in ours:
             continue
         d = PROC / str(pid)
-        argv = _read(d / "cmdline").split("\0")
+        argv = (
+            mac_host.argv(pid) or [mac_host.exe(pid)]
+            if is_macos()
+            else _read(d / "cmdline").split("\0")
+        )
         if not os.path.basename(argv[0]).startswith("qemu-system"):
             continue
         if any(

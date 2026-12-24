@@ -898,6 +898,13 @@ def _neutralize_live_host_memory() -> object:
             "ltvm_pkg.page_reporting.macos_qemu_releases", new=_returns(False)
         ),
         patch.dict("ltvm_pkg.mem_packing._pss", clear=True),
+        # The readers of /proc, which tests give a /proc of their own:
+        # tests/test_mac_host.py covers what macOS reads instead.
+        patch("ltvm_pkg.mem_packing.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.mem_pool.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.mem_watch.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.disk_usage.is_macos", new=_returns(False)),
+        patch("ltvm_pkg.resource_estimate.is_macos", new=_returns(False)),
     ):
         yield
 

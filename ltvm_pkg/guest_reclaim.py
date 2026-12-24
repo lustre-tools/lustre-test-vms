@@ -35,7 +35,7 @@ import configparser
 import sys
 from pathlib import Path
 
-from . import host_ksm, page_reporting, site_config
+from . import host_ksm, mac_host, page_reporting, site_config
 from .host_setup import is_macos
 from .vm_state import VMInfo
 
@@ -109,7 +109,8 @@ def _ksm_may_run() -> bool:
 def active(cmdline: str) -> bool:
     """Whether a kernel command line gives the guest both arguments, at
     their value or a stronger one; the last of each wins, as in the
-    kernel."""
+    kernel.  On macOS, which merges no zero pages, the reporting order
+    alone is guest reclaim."""
     last = {}
     for word in cmdline.split():
         key, eq, value = word.partition("=")
@@ -120,6 +121,8 @@ def active(cmdline: str) -> bool:
     except ValueError:
         return False
     zero = last.get(INIT_ON_FREE.partition("=")[0], "").lower()
+    if is_macos():
+        return order <= 3
     return order <= 3 and (zero[:1] in ("1", "y", "t") or zero == "on")
 
 
@@ -134,10 +137,13 @@ def expected(vm: VMInfo) -> bool:
 def booted_with(pid: int, proc: Path = Path("/proc")) -> bool:
     """Whether the QEMU *pid* booted its guest with both arguments and
     the reporting balloon."""
-    try:
-        argv = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return False
+    if is_macos():
+        argv = [a.encode() for a in mac_host.argv(pid)]
+    else:
+        try:
+            argv = (proc / str(pid) / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            return False
     if page_reporting.DEVICE.encode() not in argv:
         return False
     for flag, value in zip(argv, argv[1:]):

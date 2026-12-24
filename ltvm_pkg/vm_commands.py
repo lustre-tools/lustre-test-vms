@@ -2938,7 +2938,13 @@ def _cluster_rows() -> list[dict[str, Any]]:
 def cmd_list(args: argparse.Namespace) -> None:
     # What create and start admit against, which in a container is its
     # cgroup's memory.max rather than the host's RAM.
-    from .qemu_run import charged_mb, guest_memory_budget, podman_machine_memory
+    from .qemu_run import (
+        charged_mb,
+        fixed_count,
+        guest_memory_budget,
+        macos_fixed,
+        podman_machine_memory,
+    )
 
     budget = guest_memory_budget()
     # Counted against the budget like a VM (qemu_run.running_vm_memory).
@@ -3057,6 +3063,14 @@ def cmd_list(args: argparse.Namespace) -> None:
     host_mem_mb = _host_total_mem_mb()
     mem_limit_mb = budget.limit_mb if budget else host_mem_mb
     podman_mb = sum(mb for _, mb in podman) if budget else 0
+    mem_free_mb = mem_limit_mb - total_mem - podman_mb
+    mem_max_mb = budget.budget_mb if budget else host_mem_mb
+    if budget and budget.packing and macos_fixed(budget.packing, None):
+        # What a VM made by hand is held to; a suite queue's are not
+        # counted against it.
+        mem_limit_mb, counted = fixed_count(budget)
+        mem_free_mb = mem_limit_mb - sum(mb for _, mb in counted)
+        mem_max_mb = mem_limit_mb
 
     if args.json:
         print(
@@ -3074,13 +3088,9 @@ def cmd_list(args: argparse.Namespace) -> None:
                         # The running VMs may commit this much in all;
                         # mem_free_mb of it is left for new ones.
                         "mem_available_mb": mem_limit_mb,
-                        "mem_free_mb": max(
-                            0, mem_limit_mb - total_mem - podman_mb
-                        ),
+                        "mem_free_mb": max(0, mem_free_mb),
                         "mem_podman_mb": podman_mb,
-                        "mem_per_vm_max_mb": (
-                            budget.budget_mb if budget else host_mem_mb
-                        ),
+                        "mem_per_vm_max_mb": mem_max_mb,
                         "mem_budget": budget.describe() if budget else "",
                         "mem_host_mb": host_mem_mb,
                         **windows.as_json(),

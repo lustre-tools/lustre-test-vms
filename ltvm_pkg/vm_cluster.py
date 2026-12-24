@@ -1184,8 +1184,10 @@ def _require_cluster_memory(
     from .qemu_run import (
         PODMAN_LABEL,
         charged_mb,
+        fixed_count,
         guest_memory_budget,
         live_admits,
+        macos_fixed,
         podman_machine_memory,
         running_vm_memory,
     )
@@ -1219,8 +1221,17 @@ def _require_cluster_memory(
         else running_vm_memory(overcommit=budget.overcommit)
     )
     used = sum(m for _, m in running)
+    limit = budget.limit_mb
+    describe = budget.describe()
+    fixed = budget.packing is not None and macos_fixed(budget.packing, owner_id)
+    if fixed:
+        describe = f"{budget.source} {budget.total_mb} MiB less the reserve"
+        limit, counted = fixed_count(budget)
+        need = sum(sizes.values())
+        if not wait_seconds:
+            running, used = counted, sum(m for _, m in counted)
     biggest = max(sizes.values(), default=0)
-    if biggest <= budget.budget_mb and used + need <= budget.limit_mb:
+    if biggest <= budget.budget_mb and used + need <= limit:
         # Each node's create checks live memory for itself only, so
         # without --wait the last nodes found no room and rolled the
         # first back.
@@ -1245,7 +1256,8 @@ def _require_cluster_memory(
             f"{len(node_specs)} nodes now\n"
             f"  requested:    {total} MiB\n"
             f"  room:         {max(0, headroom)} MiB of "
-            f"{live.available_mb} MiB available"
+            f"{(live.compressible_mb if fixed else 0) or live.available_mb} "
+            "MiB available"
             + (
                 f"\n  memory pressure: {live.describe_pressure()}"
                 if live.pressure
@@ -1257,10 +1269,10 @@ def _require_cluster_memory(
     lines = [
         f"not enough memory for the cluster's {len(node_specs)} nodes",
         f"  requested:    {need} MiB ({', '.join(f'{n} {m}' for n, m in sizes.items())})",
-        f"  host budget:  {budget.limit_mb} MiB ({budget.describe()}"
+        f"  host budget:  {limit} MiB ({describe}"
         + (
             f", overcommit {budget.overcommit:g}"
-            if budget.overcommit != 1.0
+            if budget.overcommit != 1.0 and not fixed
             else ""
         )
         + ")",

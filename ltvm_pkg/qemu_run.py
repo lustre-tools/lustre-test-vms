@@ -37,6 +37,7 @@ from . import (
     l3_bind,
     launch_hold,
     launch_waits,
+    mac_host,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -245,6 +246,12 @@ _HOST_MEM_RESERVE_CAP_MB = 8192
 # much on top of what its other programs already hold.
 _POOLED_RESERVE_CAP_MB = 4096
 _HOST_MEM_RESERVE_PERCENT = 25
+# On macOS pooled packing holds back a sixteenth.  What it counts as
+# available there leaves out all that could be compressed, and macOS
+# compresses idle memory to keep several GiB of file cache: with nine
+# guests on a 24 GiB Mac that never fell under 4.5 GiB and nothing was
+# swapped (2026-12-23), where 4 GiB held back would have stopped at two.
+_MACOS_POOLED_RESERVE_PERCENT = 6.25
 
 # ``[memory] reserve``: MiB, or with a M/G suffix, or a percentage.
 _RESERVE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(%|[mMgG](?:i?[bB])?)?")
@@ -291,8 +298,10 @@ def _warn_site_config(problem: str) -> None:
 def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
     """/etc/ltvm.conf's ``[memory] reserve`` for a host of ``total_mb``,
     or the default: 25%, at least 1 GiB and at most 8 GiB, or at most
-    4 GiB when *pooled* (None: when ``[memory] packing`` is pooled).
-    The pooled watcher's lines take the 8 GiB default (watch_reserve).
+    4 GiB when *pooled* (None: when ``[memory] packing`` is pooled),
+    from 6.25% on macOS.
+    The pooled watcher's lines take the 8 GiB default (watch_reserve),
+    except on macOS.
 
     A desktop host -- a Mac running a podman machine, a browser and the
     agents' apps beside its VMs -- needs a good share for itself;
@@ -307,7 +316,15 @@ def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
         _POOLED_RESERVE_CAP_MB if pooled else _HOST_MEM_RESERVE_CAP_MB,
         max(
             _HOST_MEM_RESERVE_FLOOR_MB,
-            total_mb * _HOST_MEM_RESERVE_PERCENT // 100,
+            int(
+                total_mb
+                * (
+                    _MACOS_POOLED_RESERVE_PERCENT
+                    if pooled and is_macos()
+                    else _HOST_MEM_RESERVE_PERCENT
+                )
+                // 100
+            ),
         ),
     )
     try:
@@ -342,8 +359,11 @@ def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
 def watch_reserve(total_mb: int) -> int:
     """The reserve the pooled watcher's lines come from: ``[memory]
     reserve``, or the default without pooled admission's 4 GiB cap, so
-    a large host keeps its 8 GiB soft, 4 GiB hard and 2 GiB kill lines."""
-    return _memory_reserve(total_mb, pooled=False)
+    a large host keeps its 8 GiB soft, 4 GiB hard and 2 GiB kill lines.
+    macOS compresses idle memory to keep a few GiB of file cache, so what
+    is available there settles just above pooled admission's reserve
+    however little is running, and the lines come from that one."""
+    return _memory_reserve(total_mb, pooled=is_macos())
 
 
 @dataclass(frozen=True)
@@ -434,44 +454,21 @@ def resident_mb(pid: int) -> int | None:
 
     QEMU faults guest RAM in lazily, so a VM configured with 8G may be
     holding a fraction of that.  On Linux this is the resident set.  On
-    macOS it is phys_footprint, which counts the process's compressed
-    pages too: the RSS leaves them out, so a guest the compressor had
-    squeezed looked as if it had memory still to fault in, which the
-    host's available figure had already taken off (on 2026-12-02 each
-    4 GiB guest held about 700 MiB more than its RSS).
+    macOS it is footprint(1)'s figure (mac_host.footprints), which counts
+    the process's compressed pages too: the RSS leaves them out, so a
+    guest the compressor had squeezed looked as if it had memory still to
+    fault in, which the host's available figure had already taken off (on
+    2026-12-02 each 4 GiB guest held about 700 MiB more than its RSS).
     """
     if pid <= 0:
         return None
     if is_macos():
-        return _macos_footprint_mb(pid)
+        return mac_host.held_mb(pid)
     try:
         fields = Path(f"/proc/{pid}/statm").read_text().split()
         return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
     except (OSError, IndexError, ValueError):
         return None
-
-
-# struct rusage_info_v0 (<sys/resource.h>): a 16-byte uuid, then 10
-# uint64_t, of which ri_phys_footprint is the eighth.
-_RUSAGE_INFO_V0 = 0
-_RUSAGE_INFO_V0_SIZE = 16 + 10 * 8
-_RI_PHYS_FOOTPRINT = 16 + 7 * 8
-
-
-def _macos_footprint_mb(pid: int) -> int | None:
-    """proc_pid_rusage's ri_phys_footprint for *pid*, in MiB, or None
-    (another user's process, a pid that is gone)."""
-    import ctypes
-
-    try:
-        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    except OSError:
-        return None
-    buf = ctypes.create_string_buffer(_RUSAGE_INFO_V0_SIZE)
-    if libproc.proc_pid_rusage(pid, _RUSAGE_INFO_V0, buf) != 0:
-        return None
-    end = _RI_PHYS_FOOTPRINT + 8
-    return int.from_bytes(buf.raw[_RI_PHYS_FOOTPRINT:end], "little") >> 20
 
 
 # How running_vm_memory names a podman machine.
@@ -520,6 +517,48 @@ def podman_machine_memory() -> list[tuple[str, int]]:
     if not found and os.geteuid() != 0:
         found = _inspect_podman_machines()
     return found
+
+
+def podman_tenants(share: float) -> list[mem_pool.Tenant]:
+    """The running podman machines, as pooled packing counts them on
+    macOS: like another program's QEMU, at what they hold and *share* of
+    what they may still take.  A suite queue's watcher makes room when a
+    machine starts or grows past that, and guests nobody may evict leave
+    it all it is configured for, running or not (_fixed_shortfall)."""
+    machines = podman_machine_memory()
+    if not machines:
+        return []
+    helpers = {}
+    guests = {}
+    for pid in mac_host.pids():
+        name = os.path.basename(mac_host.exe(pid))
+        if name in ("vfkit", "krunkit"):
+            helpers[pid] = " ".join(mac_host.argv(pid))
+        elif name == "com.apple.Virtualization.VirtualMachine":
+            guests[pid] = mac_host.started(pid) or (0, 0)
+    out = []
+    for label, mem in machines:
+        machine = label.removeprefix(PODMAN_LABEL)
+        for pid, command in helpers.items():
+            if machine not in command:
+                continue
+            # vfkit's guest is a process of the system's that starts just
+            # after it and does not say whose it is.
+            start = (mac_host.started(pid) or (0, 0))[0]
+            mine = sorted(
+                (at[0] - start, g)
+                for g, at in guests.items()
+                if 0 <= at[0] - start <= 30
+            )
+            theirs = {guest for _, guest in mine[:1]}
+            for guest in theirs:
+                del guests[guest]
+            held = min(mem, sum(mac_host.footprints({pid, *theirs}).values()))
+            out.append(
+                mem_pool.Tenant(label, "qemu", held, int(share * (mem - held)))
+            )
+            break
+    return out
 
 
 def _inspect_podman_machines() -> list[tuple[str, int]]:
@@ -637,6 +676,9 @@ class LiveMemory:
     available_mb: int
     # The kernel's own pressure level when it is not normal, else "".
     pressure: str = ""
+    # macOS: what the kernel counts as available, all it could compress
+    # included, when available_mb is what is unused (pooled packing).
+    compressible_mb: int = 0
     # Memory PSI's some avg10 when it made the pressure critical.
     psi: float | None = None
     # The limited cgroups a new guest will live in.
@@ -654,9 +696,11 @@ def live_memory(vm: VMInfo | None = None) -> LiveMemory | None:
     On Linux, MemAvailable, and the limits of the cgroup the QEMU of
     *vm* (None: of a plain VM) will live in.  On macOS,
     kern.memorystatus_level (the percentage of RAM the kernel counts as
-    available) and the pressure level.  vm_stat's free pages are no use
-    there: macOS keeps few pages free, 88 MiB of 48 GiB with 82%
-    available.
+    available, which includes what it could compress) and the pressure
+    level; under pooled packing, which needs to know what is unused, what
+    can be had without compressing anything (mac_host.available_mb).
+    vm_stat's free pages are no use there: macOS keeps few pages free,
+    88 MiB of 48 GiB with 82% available.
     """
     if not is_macos():
         available = _read_meminfo_mb("MemAvailable")
@@ -669,23 +713,22 @@ def live_memory(vm: VMInfo | None = None) -> LiveMemory | None:
         )
     total = _read_meminfo_mb("MemTotal")
     try:
-        r = subprocess.run(
-            [
-                "sysctl",
-                "-n",
-                "kern.memorystatus_level",
-                "kern.memorystatus_vm_pressure_level",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        percent, level = (int(v) for v in r.stdout.split())
-    except (OSError, subprocess.SubprocessError, ValueError):
+        percent = mac_host.sysctl_int("kern.memorystatus_level")
+        level = mac_host.sysctl_int("kern.memorystatus_vm_pressure_level")
+    except OSError:
         return None
     if total <= 0:
         return None
-    return LiveMemory(total * percent // 100, _MACOS_PRESSURE.get(level, ""))
+    unused = kernels = total * percent // 100
+    packing = mem_packing.settings()
+    if packing is not None and packing.pooled:
+        found = mac_host.available_mb(total)
+        if found is None:
+            return None
+        return LiveMemory(
+            found, _MACOS_PRESSURE.get(level, ""), compressible_mb=kernels
+        )
+    return LiveMemory(unused, _MACOS_PRESSURE.get(level, ""))
 
 
 def _within_limits(
@@ -745,8 +788,14 @@ def live_headroom(
     return _reserved_room(live, skip, new), live
 
 
-def _reserved_room(live: LiveMemory, skip: str, new: int) -> int:
-    """live_headroom's room under the reserved count."""
+def _reserved_room(
+    live: LiveMemory, skip: str, new: int, fixed: bool = False
+) -> int:
+    """live_headroom's room under the reserved count, or for *fixed*
+    guests under pooled packing (macos_fixed), where a guest that a
+    suite queue may evict grows only to its expected hold."""
+    seen: dict[Path, dict[str, object] | None] = {}
+    now = time.time()
     untouched = 0.0
     growth = []
     overcommit = _memory_overcommit()
@@ -754,11 +803,18 @@ def _reserved_room(live: LiveMemory, skip: str, new: int) -> int:
         # Unknown (another user's root QEMU, hidepid): assume it may
         # yet fault in all of its -m.
         resident = resident_mb(other.pid) or 0
-        left = max(0, other.mem - resident)
+        want = other.mem
+        if fixed and mem_watch.evictable(other.owner_id, other.name, now, seen):
+            share, _ = mem_pool.prior(
+                mem_pool.SINGLE, False, guest_reclaim.expected(other)
+            )
+            want = math.ceil(mem_pool.expected_share(share, want) * want)
+        left = max(0, want - resident)
         up = left if other.unmerged_ram else left / overcommit
         untouched += up
         growth.append((other, other.mem, up))
-    room = live.available_mb - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
+    available = live.compressible_mb or live.available_mb
+    room = available - int(untouched) - _HOST_MEM_RESERVE_FLOOR_MB
     return _within_limits(room, live, new, growth)
 
 
@@ -776,13 +832,20 @@ def live_admits(
     when the host cannot say.  Measured packing admits whatever the
     reserved count would, unless memory pressure stops everything.
     Under pooled packing *owner* (the new guests' owner id) says
-    whether a suite queue may evict them (mem_watch.evictable).  *vm*
+    whether a suite queue may evict them (mem_watch.evictable); on
+    macOS guests none may are held to the reserved count's live check
+    (macos_fixed).  *vm*
     is the new guest, for its cgroup (live_memory)."""
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
         live = live_memory(vm)
         if live is None:
             return None
+        if macos_fixed(packing, owner, skip):
+            need = sum(mems)
+            headroom = _reserved_room(live, skip, len(mems), fixed=True)
+            fits = need <= headroom and live.pressure != REFUSING_PRESSURE
+            return fits, need, headroom, live
         pool, live = pooled_room(
             mems, unmerged, skip, packing, live, kind, owner, reclaim
         )
@@ -854,6 +917,7 @@ def pooled_room(
     guests, tenants, ksm = pooled_inputs(packing, skip)
     evict = mem_watch.evictable(owner, skip)
     forecast = mem_watch.forecasts(owner).get(skip) if evict else None
+    unmerged = unmerged and not _forecast_counts(forecast)
     room = mem_pool.plan(
         live.available_mb,
         _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
@@ -866,7 +930,24 @@ def pooled_room(
         new_memory=forecast.memory if forecast else None,
         limits=live.limits,
     )
-    return room, live
+    return pooled_ceiling(room), live
+
+
+def pooled_ceiling(room: mem_pool.Room) -> mem_pool.Room:
+    """*room* under macOS's ceiling: the memory the reserved count hands
+    out, for what the guests, the podman machine and other QEMUs are
+    counted at.  Linux needs none: MemAvailable falls as guests grow."""
+    if not is_macos():
+        return room
+    total = _read_meminfo_mb("MemTotal")
+    return room.with_ceiling(total - _memory_reserve(total, pooled=False))
+
+
+def _forecast_counts(forecast: mem_watch.Forecast | None) -> bool:
+    """Whether a queue guest whose RAM KSM cannot merge (a fork, a fork
+    template) counts at its forecast instead of its whole size: on
+    macOS, where no guest's is merged and the forecasts are of that."""
+    return is_macos() and forecast is not None and forecast.memory is not None
 
 
 def pooled_inputs(
@@ -899,11 +980,15 @@ def pooled_inputs(
         guests.append(
             mem_pool.Guest(
                 o.name,
-                max(o.fork_mb, held) if o.fork_mb else o.mem,
+                # A fork nobody may evict may fill all of its memory
+                # where nothing is merged.
+                max(o.fork_mb, held)
+                if o.fork_mb and (evict or not is_macos())
+                else o.mem,
                 held,
                 mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
                 evict,
-                o.unmerged_ram,
+                o.unmerged_ram and not _forecast_counts(forecast),
                 now - float(o.last_boot or now) if o.pid else 0.0,
                 o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid)
@@ -919,6 +1004,7 @@ def pooled_inputs(
     tenants = mem_pool.foreign_qemus(
         pids, packing.foreign, qemus, starting
     ) + mem_pool.builds(packing.build_mb)
+    tenants += podman_tenants(packing.foreign)
     guests_mb = host_ksm.guest_pages(qemus) * os.sysconf("SC_PAGE_SIZE") >> 20
     return guests, tenants, mem_pool.ksm_merging(counters, guests_mb)
 
@@ -1094,7 +1180,9 @@ def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     the available figure.
     """
     reclaim = guest_reclaim.expected(vm)
-    mems = [v.fork_mb or v.mem for v in (vm, *others)]
+    packing = mem_packing.settings()
+    fixed = packing is not None and macos_fixed(packing, vm.owner_id, vm.name)
+    mems = [v.mem if fixed else v.fork_mb or v.mem for v in (vm, *others)]
     asked = sum(v.mem for v in (vm, *others))
     verdict = live_admits(
         mems,
@@ -1113,8 +1201,7 @@ def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     if live.pressure:
         lines.append(f"  memory pressure: {live.describe_pressure()}")
     lines.append(f"  requested:    {asked} MiB")
-    packing = mem_packing.settings()
-    if packing is not None and packing.pooled:
+    if packing is not None and packing.pooled and not fixed:
         pool, _ = pooled_room(
             mems,
             vm.unmerged_ram,
@@ -1132,11 +1219,12 @@ def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
         )
     less = (
         "may yet grow into and the reserve"
-        if mem_packing.settings()
+        if packing is not None and not fixed
         else f"may yet fault in and {_HOST_MEM_RESERVE_FLOOR_MB} MiB"
     )
     lines += [
-        f"  available:    {live.available_mb} MiB",
+        f"  available:    "
+        f"{(live.compressible_mb if fixed else 0) or live.available_mb} MiB",
         *(limit.describe() for limit in live.limits),
         f"  room:         {max(0, headroom)} MiB, less what running VMs {less}",
         "",
@@ -1145,6 +1233,73 @@ def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     ]
     # Other programs may let go of it, so waiting can help.
     return _Shortfall("\n".join(lines), True)
+
+
+def macos_fixed(
+    packing: mem_packing.Packing, owner: str | None, name: str = ""
+) -> bool:
+    """Whether a new guest is one the reserved count still decides on
+    although packing is pooled: on macOS, any that no suite queue may
+    evict.
+
+    Nothing can make room once such guests are in, and a build may start
+    the podman machine later (podman_machine_memory).  macOS has no
+    cgroup to hold a build to, nor KSM to shrink an ordinary guest."""
+    return (
+        packing.pooled and is_macos() and not mem_watch.evictable(owner, name)
+    )
+
+
+def fixed_count(
+    budget: MemoryBudget, skip: str = ""
+) -> tuple[int, list[tuple[str, int]]]:
+    """macos_fixed guests' limit in MiB, and what counts against it: the
+    running guests like them at all of their ``-m``, and the podman
+    machine at its configured size, running or not.  A suite queue's
+    guests are left out: its watcher evicts them when memory runs
+    short."""
+    seen: dict[Path, dict[str, object] | None] = {}
+    now = time.time()
+    counted = [
+        (o.name, o.mem)
+        for o in _memory_vms(skip=skip)
+        if not mem_watch.evictable(o.owner_id, o.name, now, seen)
+    ] + podman_machine_memory()
+    reserve = _memory_reserve(budget.total_mb, pooled=False)
+    return int((budget.total_mb - reserve) * _memory_overcommit()), counted
+
+
+def _fixed_shortfall(
+    vm: VMInfo, budget: MemoryBudget, others: Sequence[VMInfo]
+) -> _Shortfall | None:
+    """Why ``vm`` does not fit fixed_count's limit, if it is held to it."""
+    if budget.packing is None or not macos_fixed(
+        budget.packing, vm.owner_id, vm.name
+    ):
+        return None
+    limit, counted = fixed_count(budget, vm.name)
+    need = sum(v.mem for v in (vm, *others))
+    used = sum(mb for _, mb in counted)
+    if used + need <= limit:
+        return None
+    lines = [
+        f"not enough host memory to start VM '{vm.name}'",
+        f"  requested:    {need} MiB",
+        f"  already used: {used} MiB by VMs no suite queue may evict and "
+        "the podman machine",
+        f"  host budget:  {limit} MiB ({budget.source} {budget.total_mb} "
+        "MiB less the reserve)",
+        "",
+        "counted (largest first):",
+        *(
+            f"  {name:<24} {mb} MiB"
+            for name, mb in sorted(counted, key=lambda x: (-x[1], x[0]))
+        ),
+        "",
+        "stop VMs, give the podman machine less, or --wait SECONDS",
+    ]
+    podman = sum(mb for n, mb in counted if n.startswith(PODMAN_LABEL))
+    return _Shortfall("\n".join(lines), podman + need <= limit)
 
 
 def _memory_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
@@ -1180,7 +1335,9 @@ def _memory_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     committed_mb = sum(m for _, m in running)
     charged = charged_mb(needed_mb, vm.unmerged_ram, overcommit)
     if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
-        return _live_shortfall(vm, *others)
+        return _fixed_shortfall(vm, budget, others) or _live_shortfall(
+            vm, *others
+        )
 
     shortfall_mb = max(committed_mb + charged - limit_mb, needed_mb - budget_mb)
     # Stopping VMs does not shrink the podman machine's count.
