@@ -1781,6 +1781,13 @@ class Accel:
     cpu: str
 
 
+def _warn_no_nesting(vm: VMInfo, why: str) -> None:
+    print(
+        f"warning: '{vm.name}' starts without nested virtualization: {why}",
+        file=sys.stderr,
+    )
+
+
 def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
     """The accelerator *vm* starts with, and what it asks of QEMU."""
     arch = vm.arch or "x86_64"
@@ -1806,19 +1813,23 @@ def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
                 )
             machine = machine.replace(",accel=hvf", "")
             args = ["-accel", "hvf,kernel-irqchip=off,shadow-64k=on"]
-        elif macos_major < 15:
-            if qemu_supports_hvf_vgic(qemu_bin):
-                # Newer QEMU defaults to a GIC that needs macOS 15.
+            if vm.nesting:
+                _warn_no_nesting(vm, "a 64K-page kernel cannot have it")
+        elif not qemu_supports_hvf_vgic(qemu_bin):
+            # It has no GIC but its own.
+            if vm.nesting:
+                _warn_no_nesting(vm, "it needs QEMU 11.1 (./ltvm install)")
+        elif vm.nesting and not vm.fork_ram and hvf_el2_supported():
+            # A guest at EL2 needs Apple's GIC, and hangs after its saved
+            # state is loaded, so a fork gets none.
+            machine += ",virtualization=on"
+        else:
+            if vm.nesting and not vm.fork_ram:
+                _warn_no_nesting(vm, "it needs an M3 or later and macOS 15")
+            # Apple's GIC needs macOS 15.
+            if macos_major < 15 or hvf_gic_setting() == "qemu":
                 machine = machine.replace(",accel=hvf", "")
                 args = ["-accel", "hvf,kernel-irqchip=off"]
-        elif (
-            not vm.disable_nesting
-            # A guest at EL2 hangs after its saved state is loaded.
-            and not vm.fork_ram
-            and hvf_el2_supported()
-            and qemu_supports_hvf_vgic(qemu_bin)
-        ):
-            machine += ",virtualization=on"
     # "-cpu host" is only valid with a hardware accelerator; TCG needs a
     # real model.
     #
@@ -2717,6 +2728,7 @@ TICK_SETTINGS = ("auto", "periodic", "tickless")
 # guest with several CPUs otherwise takes the TSC out of the running.
 KVM_TSC_CLOCK_ARGS = " clocksource=tsc tsc=reliable"
 CLOCK_SETTINGS = ("auto", "tsc", "kvm-clock")
+GIC_SETTINGS = ("apple", "qemu")
 HOST_CLOCKSOURCE = Path(
     "/sys/devices/system/clocksource/clocksource0/current_clocksource"
 )
@@ -2748,6 +2760,13 @@ def _warn_host_setting(key: str, problem: str) -> None:
             f"{problem}",
             file=sys.stderr,
         )
+
+
+def hvf_gic_setting() -> str:
+    """``[host] gic`` in /etc/ltvm.conf: whose GIC a 4K or 16K guest on a
+    Mac gets.  With QEMU's, vCPUs of ltvm's QEMU wake each other faster,
+    but whole suites took as long and 25% more CPU (docs/HVF_64K.md)."""
+    return _host_setting("gic", GIC_SETTINGS)
 
 
 def periodic_tick() -> bool:

@@ -241,6 +241,19 @@ class TestCreateDiskAllocation:
             )
         assert VMInfo.load("co1-noel2").disable_nesting
 
+    def test_nesting_persists(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            _create_env(tmp_vmdir),
+            patch("ltvm_pkg.vm_commands.is_macos", return_value=False),
+        ):
+            vm_commands.cmd_create(_create_args(name="co1-el2", nesting=True))
+            vm_commands.cmd_create(_create_args(name="co1-plain"))
+        assert VMInfo.load("co1-el2").nesting
+        assert not VMInfo.load("co1-plain").nesting
+        assert "--nesting is for Macs" in capsys.readouterr().err
+
     def test_refused_kernel_args_write_nothing(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir) as env, pytest.raises(SystemExit):
             vm_commands.cmd_create(

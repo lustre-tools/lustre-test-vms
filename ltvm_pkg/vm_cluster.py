@@ -677,6 +677,7 @@ def _create_one_node(
     eth0_speed: int | None = None,
     backend: str | None = None,
     disable_nesting: bool = False,
+    nesting: bool = False,
     no_ksm: bool = False,
     nvme_sizes: list[int] | None = None,
     ost_pi: str = "",
@@ -768,6 +769,8 @@ def _create_one_node(
         cmd += [f"--kernel-args={kernel_args}"]
     if disable_nesting:
         cmd.append("--disable-nesting")
+    if nesting:
+        cmd.append("--nesting")
     if no_ksm:
         cmd.append("--no-ksm")
     if backend:
@@ -1037,6 +1040,7 @@ def _print_cluster_plan(
     disk_prealloc: str = "",
     disk_floor: str | None = None,
     disable_nesting: bool = False,
+    nesting: bool = False,
     no_ksm: bool = False,
     backend: str = "",
 ) -> None:
@@ -1105,7 +1109,9 @@ def _print_cluster_plan(
     if kernel_args:
         print(f"  cmdline: + {kernel_args}")
     if disable_nesting:
-        print("  nesting: disabled for every node (macOS HVF)")
+        print("  nesting: disabled for every node")
+    if nesting:
+        print("  nesting: on for every node (macOS)")
     if no_ksm:
         print("  ksm:     off (memory not merged, counted in full)")
     print(f"  owner:   {owner_id}")
@@ -1474,6 +1480,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     nics = [str(n) for n in nic_specs]
     kernel_args = _validate_kernel_args(getattr(args, "kernel_args", None))
     disable_nesting = getattr(args, "disable_nesting", False)
+    nesting = getattr(args, "nesting", False)
     no_ksm = bool(getattr(args, "no_ksm", False))
     wait_seconds: int = getattr(args, "wait", 0)
     numa_nodes: int = getattr(args, "numa_nodes", 0) or 0
@@ -1548,6 +1555,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             kernel_args=kernel_args,
             owner_id=owner_id,
             disable_nesting=disable_nesting,
+            nesting=nesting,
             no_ksm=no_ksm,
             backend=backend,
             **disk_opts,
@@ -1641,6 +1649,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     eth0_speed=getattr(args, "eth0_speed", None),
                     backend=whpx_create.node_option(backend),
                     disable_nesting=disable_nesting,
+                    nesting=nesting,
                     no_ksm=no_ksm,
                     nvme_sizes=node_nvme[node.name],
                     ost_pi=ost_pi,
