@@ -114,7 +114,9 @@ class TestBuild:
         with patch.object(
             kernel_store, "referenced_kernels", return_value=(set(), set())
         ):
-            second = _build(d, b"two")
+            # Another size: both can be written in one clock tick, and a
+            # kernel is known by its size and mtime.
+            second = _build(d, b"second")
         assert not first.exists()
         assert versioned_files(d) == [second]
 
