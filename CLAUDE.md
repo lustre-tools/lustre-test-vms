@@ -2536,7 +2536,8 @@ flake` and `bisect` makes a node reach itself through its LND instead of
 lnet local_nid_dist_zero=0` to `/etc/modprobe.d/ltvm-real-nids.conf` on
 every node (a run without the option removes it).  The parameter alone
 still leaves imports on `0@lo` on a node that is its own MGS, so the
-Lustre needs the LNetDist() change that ranks `0@lo` last with it.
+Lustre needs the LNetDist() change that ranks `0@lo` last with it
+(LU-21736).
 `REAL_NIDS_HOOK`, sourced in the run's auster copy after
 `setup_if_needed`, reads `current_connection` of every import into
 `real-nids` in the run dir and exits 1 when one is `0@lo` or it read

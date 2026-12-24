@@ -242,7 +242,7 @@ def short_timeouts_env(env: list[str] | None) -> list[str]:
 # --real-nids: a node reaches its own NIDs through their LND (socklnd,
 # o2iblnd) instead of 0@lo, so one VM's Lustre traffic runs the network
 # code.  The LNet option is set as the short timeouts are.  A Lustre
-# without the LNetDist() change that ranks 0@lo last still picks 0@lo
+# without LU-21736, which makes LNetDist() rank 0@lo last, still picks it
 # where the MGS shares the node, so every run checks its imports.
 REAL_NIDS_CONF = "/etc/modprobe.d/ltvm-real-nids.conf"
 REAL_NIDS_OPTIONS = "options lnet local_nid_dist_zero=0"
@@ -255,8 +255,8 @@ REAL_NIDS_HOOK = r"""do_nodes $(comma_list $(all_nodes)) \
 if grep -q '0@lo' $1 || ! grep -q 'current_connection:.*@' $1; then
 	echo "ltvm: --real-nids: this Lustre still connects over 0@lo:" >&2
 	cat $1 >&2
-	echo "ltvm: it needs the LNetDist() change that ranks 0@lo last when" \
-		"lnet's local_nid_dist_zero=0 (docs/REAL_NIDS.md)" >&2
+	echo "ltvm: it needs LU-21736, which ranks 0@lo last when lnet's" \
+		"local_nid_dist_zero=0 (docs/REAL_NIDS.md)" >&2
 	exit 1
 fi
 """

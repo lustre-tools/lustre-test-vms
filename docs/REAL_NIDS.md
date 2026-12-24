@@ -20,7 +20,7 @@ The option loads LNet with `local_nid_dist_zero=0`. That parameter is
 old, but it is not enough on a node that is also the MGS: the node is
 registered under all its NIDs, `0@lo` included, and `LNetDist()` ranks
 `0@lo` first. The deployed Lustre must have the change that ranks it last
-when the parameter is 0. With a Lustre that lacks it, the run stops
+when the parameter is 0 (LU-21736, Gerrit 73312). With a Lustre that lacks it, the run stops
 before the suite and says so. It never tests `0@lo` by mistake.
 
 Without a patched Lustre, this gives the same path on a test VM:
