@@ -1713,6 +1713,54 @@ class TestSeedKdumpBoot:
             assert conf.read_text() == want
             assert log.read_text() == f"-q -p {conf}\n"
 
+    @pytest.mark.parametrize(
+        ("size", "accel", "wanted"),
+        [
+            ("64k", "hvf", True),
+            ("64k", "tcg", False),
+            ("16k", "hvf", False),
+            ("4k", "hvf", False),
+        ],
+    )
+    def test_fault_around_for_64k_guests_on_a_mac(
+        self, tmp_path: Path, size: str, accel: str, wanted: bool
+    ) -> None:
+        from tests.test_qemu_run import _arm64_image
+
+        kernel = tmp_path / "vmlinuz"
+        kernel.write_bytes(_arm64_image(size, False))
+        vm = VMInfo(name="co1", ip="", arch="aarch64", kernel=str(kernel))
+        with patch.object(vm_commands, "accel_for", return_value=accel):
+            assert bool(vm_commands._fault_around_script(vm)) is wanted
+
+    @pytest.mark.parametrize("own", [False, True])
+    def test_fault_around_keeps_the_guests_own_value(
+        self, tmp_path: Path, own: bool
+    ) -> None:
+        conf = tmp_path / "fault-around.conf"
+        if own:
+            conf.write_text("mine\n")
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        log = tmp_path / "tmpfiles.log"
+        tool = bindir / "systemd-tmpfiles"
+        tool.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+        tool.chmod(0o755)
+        with (
+            patch.object(vm_commands, "accel_for", return_value="hvf"),
+            patch.object(
+                vm_commands, "kernel_has_64k_pages", return_value=True
+            ),
+        ):
+            script = vm_commands._fault_around_script(
+                VMInfo(name="co1", ip="", arch="aarch64")
+            ).replace(vm_commands.FAULT_AROUND_CONF, str(conf))
+        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+        subprocess.run(["sh", "-c", script], env=env, check=True)
+        want = "w /sys/kernel/debug/fault_around_bytes - - - - 1048576\n"
+        assert conf.read_text() == ("mine\n" if own else want)
+        assert log.read_text() == f"--create {conf}\n"
+
     @pytest.mark.parametrize("has_sysctl", [True, False])
     def test_io_uring_is_enabled(
         self, tmp_path: Path, has_sysctl: bool

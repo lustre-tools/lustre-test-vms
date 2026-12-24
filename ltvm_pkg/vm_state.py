@@ -79,10 +79,6 @@ def accel_for(arch: str) -> str:
     macOS.  Cross-arch VMs fall back to TCG emulation.
 
     LTVM_FORCE_TCG=1 forces software emulation regardless of arch.
-    Needed for guest kernels whose translation granule the host
-    hypervisor cannot provide (Apple Silicon HVF has no 64 KiB granule,
-    so a CONFIG_ARM64_64K_PAGES guest dies in early MMU setup with no
-    console output at all).
     """
     import platform
 

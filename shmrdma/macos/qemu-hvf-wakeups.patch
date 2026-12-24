@@ -1,0 +1,176 @@
+hvf: wait a little before sleeping, with QEMU's GIC
+
+vCPUs that wake each other up all the time, as Lustre's threads do, spent
+most of it in the host's scheduler.  The woken vCPU's thread had to start
+running, and then went back to sleep on the big QEMU lock, which the
+thread that woke it still held.
+
+So an idle vCPU thread now watches for work for up to 20 us before it
+sleeps, and one that comes out of the guest tries the lock for up to
+10 us before it blocks.  A kick to a vCPU that is watching needs no
+system calls.  Only with kernel-irqchip=off: Apple's GIC does its own
+waiting.
+
+Unpacking a tar file on Lustre in one VM takes 0.34 s instead of 0.60,
+and 10,000 pipe round trips 0.10 s instead of 0.22, for the same or less
+host CPU time (M5, 4 vCPUs).
+
+diff --git a/include/qemu/main-loop.h b/include/qemu/main-loop.h
+index 533d4c2..1eb87e8 100644
+--- a/include/qemu/main-loop.h
++++ b/include/qemu/main-loop.h
+@@ -368,6 +368,13 @@ bool qemu_in_main_thread(void);
+ #define bql_lock() bql_lock_impl(__FILE__, __LINE__)
+ void bql_lock_impl(const char *file, int line);
+ 
++/**
++ * bql_trylock: Lock the Big QEMU Lock (BQL) if nobody holds it.
++ *
++ * Returns: true when the caller now holds it.
++ */
++bool bql_trylock(void);
++
+ /**
+  * bql_unlock: Unlock the Big QEMU Lock (BQL).
+  *
+diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
+index cae5420..68fd6f7 100644
+--- a/include/system/hvf_int.h
++++ b/include/system/hvf_int.h
+@@ -48,6 +48,7 @@ struct AccelCPUState {
+ #ifdef __aarch64__
+     hv_vcpu_exit_t *exit;
+     bool vtimer_masked;
++    bool wfi_spinning;
+     bool guest_debug_enabled;
+     struct QEMUTimer *wfi_timer;
+     unsigned ram_releases;
+diff --git a/system/cpus.c b/system/cpus.c
+index 9857322..799f9d1 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -521,6 +521,12 @@ void bql_lock_impl(const char *file, int line)
+     bql_lock_fn(&bql, file, line);
+ }
+ 
++bool bql_trylock(void)
++{
++    g_assert(!bql_locked());
++    return !qemu_mutex_trylock(&bql);
++}
++
+ void bql_unlock(void)
+ {
+     g_assert(bql_locked());
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index 4aeb5b6..41d6d42 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -1556,6 +1556,11 @@ void hvf_kick_vcpu_thread(CPUState *cpu)
+ {
+     hv_return_t ret;
+     trace_hvf_kick_vcpu_thread(cpu->cpu_index, cpu->stop);
++    /* What the kick is for is in memory by now: see hvf_wfi_spin() */
++    smp_mb();
++    if (qatomic_read(&cpu->accel->wfi_spinning)) {
++        return;
++    }
+     cpus_kick_thread(cpu);
+     ret = hv_vcpus_exit(&cpu->accel->fd, 1);
+     assert_hvf_ok(ret);
+@@ -2306,6 +2311,70 @@ static int hvf_arm_wfi_timer(CPUState *cpu, uint64_t ctl, uint64_t cval)
+     return 0;
+ }
+ 
++/*
++ * With QEMU's GIC, vCPUs that wake each other up all the time spend most
++ * of it in the host's scheduler: the woken thread has to start running,
++ * and then finds the BQL still held by the thread that woke it.  So wait
++ * for either a little before sleeping.  A limit near the price of a sleep
++ * and wakeup costs at most about twice what sleeping at once would.
++ */
++#define WFI_SPIN_NS 20000
++#define BQL_SPIN_NS 10000
++
++static void spin_pause(void)
++{
++    for (int i = 0; i < 8; i++) {
++        asm volatile("isb");
++    }
++}
++
++static void hvf_bql_lock(void)
++{
++    if (!hvf_irqchip_in_kernel()) {
++        int64_t end = get_clock() + BQL_SPIN_NS;
++
++        do {
++            for (int i = 0; i < 8; i++) {
++                if (bql_trylock()) {
++                    return;
++                }
++                spin_pause();
++            }
++        } while (get_clock() < end);
++    }
++    bql_lock();
++}
++
++/*
++ * Wait for work without the BQL.  Returns true if qemu_process_cpu_events()
++ * is wanted: stop, unplug and queued work all come with an exit_request.
++ *
++ * hvf_kick_vcpu_thread() does nothing while wfi_spinning is set.  No kick
++ * is lost: the kicker sets one of the two requests and then reads the flag,
++ * we clear the flag and then read the requests, with a full barrier in
++ * between on both sides.
++ */
++static bool hvf_wfi_spin(CPUState *cpu)
++{
++    int64_t end = get_clock() + WFI_SPIN_NS;
++
++    qatomic_set_mb(&cpu->accel->wfi_spinning, true);
++    bql_unlock();
++    do {
++        for (int i = 0; i < 4; i++) {
++            if (qatomic_read(&cpu->interrupt_request) ||
++                qatomic_read(&cpu->exit_request)) {
++                end = 0;
++                break;
++            }
++            spin_pause();
++        }
++    } while (get_clock() < end);
++    qatomic_set_mb(&cpu->accel->wfi_spinning, false);
++    hvf_bql_lock();
++    return qatomic_read(&cpu->exit_request);
++}
++
+ static int hvf_wfi(CPUState *cpu)
+ {
+     if (cpu_has_work(cpu)) {
+@@ -2336,6 +2405,15 @@ static int hvf_wfi(CPUState *cpu)
+             /* vtimer already expired, don't halt */
+             return 0;
+         }
++
++        if (hvf_wfi_spin(cpu)) {
++            timer_del(cpu->accel->wfi_timer);
++            return EXCP_INTERRUPT;
++        }
++        if (cpu_has_work(cpu)) {
++            timer_del(cpu->accel->wfi_timer);
++            return 0;
++        }
+     }
+ 
+     cpu->halted = 1;
+@@ -2679,7 +2757,7 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
+             r = hv_vcpu_run(cpu->accel->fd);
+         }
+         cpu_exec_end(cpu);
+-        bql_lock();
++        hvf_bql_lock();
+         switch (r) {
+         case HV_SUCCESS:
+             ret = hvf_handle_vmexit(cpu, cpu->accel->exit);
