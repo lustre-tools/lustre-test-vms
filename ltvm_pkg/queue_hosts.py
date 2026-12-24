@@ -175,6 +175,8 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
         from .mem_snapshot import host_problems
 
         problems += [f"--snapshots: {p}" for p in host_problems()[:1]]
+    boots, missing = _boots(cfg, jobs)
+    problems += missing
     here = Path(".")
     q = suite_queue.Queue(
         here,
@@ -195,34 +197,40 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
         "cpu": room.cpu,
         "vcpus": None if math.isinf(room.vcpus) else room.vcpus,
         "caps": room.caps,
-        "boots": _boots(cfg, jobs),
+        "boots": boots,
         "dir": str(state_root() / "queue-hosts"),
         "image_lustre": cfg.get("image_lustre"),
     }
 
 
-def _boots(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, str]:
+def _boots(
+    cfg: dict[str, Any], jobs: list[dict[str, Any]]
+) -> tuple[dict[str, str], list[str]]:
     """The kernel this host boots for each target, kernel and variant the
-    jobs' machines ask for."""
+    jobs' machines ask for, and which of them it has no image for."""
     from .cli.util import arch_for
     from .vm_state import DEFAULT_TARGET, resolve_os_artifacts
 
-    out = {}
+    out: dict[str, str] = {}
+    missing: dict[str, None] = {}
     for shape in sorted({job_shape(j) for j in jobs}):
         for guest in suite_shape.guests(cfg, cfg["shapes"][shape]).values():
             target, kernel, variant = guest
             target = target or DEFAULT_TARGET
-            with contextlib.suppress(FileNotFoundError, ValueError):
+            try:
                 got = resolve_os_artifacts(
                     target,
                     arch=arch_for(target, None),
                     kernel=kernel,
                     variant=variant,
                 )
-                out[f"{target} {kernel or 'default'} {variant}"] = (
-                    got.kernel.parent.name
-                )
-    return out
+            except (FileNotFoundError, ValueError) as e:
+                missing["; ".join(str(e).splitlines())] = None
+                continue
+            out[f"{target} {kernel or 'default'} {variant}"] = (
+                got.kernel.parent.name
+            )
+    return out, list(missing)
 
 
 def answer_probe(text: str) -> int:
@@ -387,7 +395,7 @@ def assign(
             if (got := s.with_suite(suite)) is not None
         ]
         if not options:
-            die(f"--host: no host has room for a machine of {tag}")
+            die(f"--host: no host has room now for a machine of {tag}")
         _, _, i = min(options)
         got = shares[i].with_suite(suite)
         assert got is not None

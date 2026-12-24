@@ -1360,18 +1360,24 @@ ltvm suite queue --review --lustre-tree ~/lustre-release --kernel 5.14-rhel9.9 \
 The queue is planned here, and every suite then runs whole on one host,
 as a queue of that host's own: give it several suites, since one long
 suite takes as long as it did.  Suites go, longest first, to the host
-that would finish them earliest by its free memory and CPUs, and
+that would finish them earliest by the memory and CPUs it has free at
+the start (a host too full for one machine gets none), and
 `--dry-run` shows the split.  `vms=`, `clusters=` and `prefix=` are that
 host's `--max-vms`, `--max-clusters` and `--prefix`, `dir=` is where its
 trees and results go (default under `~/.local/state/ltvm`), and `ltvm=`
-its ltvm when that is not on PATH.  Leave out `local` and nothing runs
-here.
+its ltvm when that is not on PATH.  A `--max-vms` given for the queue
+holds for each host without a `vms=`.  Leave out `local` and nothing
+runs here.
 
 Each host needs the target's image, and is asked before anything starts:
 it must be able to make the VMs, and boot the same kernel as the others.
 The Lustre trees are copied there with what `ltvm build` staged, and are
 built there only if the host's kernel build differs.  A path in another
 option (`--create-opt`, a shape's) names a file on each host.
+
+The tree's copy (about 1 GB) stays on the host for the next queue from
+the same tree, and so do each queue's results there: delete them under
+`dir=` when they are no longer wanted.
 
 This host follows the queues, brings the results back and prints one
 report, with machines named `HOST:VM`.  Ctrl-C only stops the following.

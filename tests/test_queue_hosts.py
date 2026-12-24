@@ -16,9 +16,11 @@ import pytest
 from ltvm_pkg import (
     bisect_hosts,
     queue_hosts,
+    rootless,
     suite_queue,
     suite_schedule,
     suite_shape,
+    vm_state,
 )
 from ltvm_pkg.bisect_hosts import Host, HostError
 from ltvm_pkg.queue_hosts import Share, Spread
@@ -246,6 +248,40 @@ def test_starting_a_queue_does_not_wait_for_it(
     )
     assert time.monotonic() - began < 3
     assert (tmp_path / "runner.out").exists()
+
+
+class TestReport:
+    """What a host answers about itself."""
+
+    def _ask(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, image: Any
+    ) -> dict[str, Any]:
+        monkeypatch.setattr(rootless, "ready", lambda: True)
+        monkeypatch.setattr(queue_hosts.shutil, "which", lambda t: f"/bin/{t}")
+        monkeypatch.setattr(vm_state, "resolve_os_artifacts", image)
+        job = _job("sanity.1", ["1"], 60)
+        q = _queue(tmp_path, [job], FakeOps({}), resource_target=85)
+        cfg = q.state["config"]
+        cfg["shapes"] = {"single": suite_shape.single_default(cfg)}
+        return queue_hosts.report(cfg, [job])
+
+    def test_the_kernel_it_boots(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        arts = argparse.Namespace(kernel=Path("/a/k1/vmlinuz"))
+        got = self._ask(monkeypatch, tmp_path, lambda *_a, **_kw: arts)
+        assert got["problems"] == []
+        assert list(got["boots"].values()) == ["k1"]
+
+    def test_a_missing_image_is_a_problem(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def none(*_a: Any, **_kw: Any) -> Any:
+            raise FileNotFoundError("No kernels built\nRun: ltvm target fetch")
+
+        got = self._ask(monkeypatch, tmp_path, none)
+        assert got["problems"] == ["No kernels built; Run: ltvm target fetch"]
+        assert got["boots"] == {}
 
 
 class World:
