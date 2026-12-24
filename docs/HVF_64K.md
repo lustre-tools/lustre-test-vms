@@ -194,8 +194,8 @@ Lustre in one VM with 2 MDTs and 4 OSTs, its debug log off:
 | Untar /etc | 450 | 640 |
 
 The write times vary by a factor of 3 on both. Now and then a write or an
-untar stalls for 3 to 11 s, in either guest and without the module too. That
-happens when the 500 MB OSTs are nearly full, and has not been looked into.
+untar stalls for 3 to 11 s, in either guest and without the module too. The
+one that was looked at waited for an OST with little space left.
 
 The 4K guest uses Apple's GIC, which makes waking another vCPU slower than
 QEMU's does. Lustre in one VM is mostly such wakeups, so that is probably
