@@ -315,7 +315,7 @@ class TestDeploy:
         seen: dict = {}
 
         def run(cmd, *a, **kw):
-            if cmd[:3] == ["ltvm", "build", "lustre"]:
+            if cmd[2:4] == ["build", "lustre"]:
                 seen["build"] = _lock_state(staging)
                 return MagicMock(returncode=0)
             return MagicMock(returncode=0, stdout="", stderr="")
@@ -362,7 +362,7 @@ class TestBuildTurn:
             return real_fresh(*a, **kw)
 
         def run(cmd, *a, **kw):
-            if cmd[:3] == ["ltvm", "build", "lustre"]:
+            if cmd[2:4] == ["build", "lustre"]:
                 builds.append((self._turn(staging), _lock_state(staging)))
                 _mark_staging_fresh(staging, tree, tc)
                 return MagicMock(returncode=0)

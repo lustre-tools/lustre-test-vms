@@ -679,7 +679,7 @@ class TestCliFlagSemantics:
         built: list[list[str]] = []
 
         def build(cmd: list[str], **kw: object) -> SimpleNamespace:
-            if cmd[0] != "ltvm":  # git, asked for the tree's version
+            if "build" not in cmd:  # git, asked for the tree's version
                 return SimpleNamespace(returncode=1, stdout="", stderr="")
             built.append(cmd)
             staging.mkdir(parents=True)

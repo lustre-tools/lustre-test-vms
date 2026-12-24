@@ -611,6 +611,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     from ltvm_pkg.lustre_build import build_turn, staging_lock
     from ltvm_pkg.lustre_build import staging_path as _staging_path
     from ltvm_pkg.staging_sources import needs_refresh
+    from ltvm_pkg.vm_cluster import _ltvm
 
     if bundled_snapshot is not None:
         staging = bundled_snapshot
@@ -687,8 +688,10 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                     kernel=deploy_kernel,
                     use_json=use_json,
                 )
+                # This checkout's ltvm, not the first in PATH: another one
+                # may not know the target.
                 build_cmd = [
-                    "ltvm",
+                    *_ltvm(),
                     "build",
                     "lustre",
                     target,

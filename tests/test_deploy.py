@@ -1054,7 +1054,7 @@ class TestCmdDeployPerKernelStaging:
         # unrelated reason -- which is what makes the assertion above
         # evidence that legacy modules are not shipped.
         assert any(
-            call.args[0][:3] == ["ltvm", "build", "lustre"]
+            call.args[0][2:4] == ["build", "lustre"]
             for call in run_mock.call_args_list
         )
 
@@ -1722,26 +1722,19 @@ class TestCmdDeployKernelMismatch:
             rc = cli_mod.cmd_deploy(args)
 
         assert rc == 1
-        # find the ltvm build lustre subprocess
-        build_calls = [
-            c
-            for c in run_calls
-            if isinstance(c, list)
-            and len(c) >= 3
-            and c[0:3] == ["ltvm", "build", "lustre"]
-        ]
-        # Could also be sudo-prefixed
-        if not build_calls:
-            build_calls = [
-                c
-                for c in run_calls
-                if isinstance(c, list)
-                and "ltvm" in c
-                and "build" in c
-                and "lustre" in c
-            ]
+        build_calls = [c for c in run_calls if "build" in c and "lustre" in c]
         assert build_calls, f"build subprocess not found in {run_calls}"
         cmd = build_calls[0]
+        # This checkout's ltvm: the one in PATH may be another version,
+        # without the target.
+        own = Path(cli_mod.__file__).resolve().parents[2] / "ltvm"
+        at = cmd.index("build")  # sudo -u USER can come first
+        assert cmd[at - 2 : at + 2] == [
+            sys.executable,
+            str(own),
+            "build",
+            "lustre",
+        ]
         assert "--kernel" in cmd
         idx = cmd.index("--kernel")
         assert cmd[idx + 1] == "5.14-rhel9.5"
