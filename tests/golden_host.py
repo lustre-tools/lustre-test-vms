@@ -43,7 +43,8 @@ from typing import Any
 
 import pytest
 
-# The conftest stubs both; bound here, before any test.
+# The conftest stubs both functions; bound here, before any test.
+from ltvm_pkg import mac_host
 from ltvm_pkg.qemu_run import machine_types, newest_machine
 from tests.conftest import _returns, fake_ext4
 
@@ -927,6 +928,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         l3_bind,
         mem_snapshot,
         mem_snapshot_qmp,
+        page_reporting,
         priv,
         qemu_run,
         rootless,
@@ -985,6 +987,16 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     )
     mp.setattr(host_setup, "is_macos", _returns(kind.macos))
     _everywhere(mp, "is_macos", _returns(kind.macos))
+    # What pooled packing would read of a real Mac: no other process.
+    mp.setattr(mac_host, "pids", _returns([]))
+    mp.setattr(mac_host, "argv", _returns([]))
+    mp.setattr(mac_host, "footprints", _returns({}))
+    mp.setattr(mac_host, "started", _returns((0, 0)))
+    mp.setattr(mac_host, "cpu_ticks", _returns(None))
+    # A Mac with ltvm's own QEMU, which builds only aarch64.
+    mp.setattr(
+        page_reporting, "macos_qemu_releases", lambda arch: arch == "aarch64"
+    )
     _everywhere(mp, "is_wsl2", _returns(False))
     fake_sys = _Proxy(sys, platform="darwin" if kind.macos else "linux")
     for mod in (qemu_run, cluster_failover):

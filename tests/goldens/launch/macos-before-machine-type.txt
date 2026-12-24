@@ -20,7 +20,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.242 fc_gw=192.168.105.1 fc_name=co1-old fc_nics=tcp fc_nic_ips=172.16.100.242 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f242 fc_nic_ip6_prefixes=64 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.242 fc_gw=192.168.105.1 fc_name=co1-old fc_nics=tcp fc_nic_ips=172.16.100.242 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f242 fc_nic_ip6_prefixes=64 quiet page_reporting.page_reporting_order=3 init_on_free=1
   -nodefaults
   -no-user-config
   -nographic
@@ -67,6 +67,8 @@ QEMU
   virtio-blk-pci,drive=disk3
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co1-old 0
 exit 0
 > ltvm stop co1-old
@@ -90,7 +92,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.242 fc_gw=192.168.105.1 fc_name=co1-old fc_nics=tcp fc_nic_ips=172.16.100.242 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f242 fc_nic_ip6_prefixes=64 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.242 fc_gw=192.168.105.1 fc_name=co1-old fc_nics=tcp fc_nic_ips=172.16.100.242 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f242 fc_nic_ip6_prefixes=64 quiet page_reporting.page_reporting_order=3 init_on_free=1
   -nodefaults
   -no-user-config
   -nographic
@@ -137,6 +139,8 @@ QEMU
   virtio-blk-pci,drive=disk3
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co1-old 0
 exit 0
 > ltvm create co1-new rocky9 --owner golden --nic tcp
@@ -160,7 +164,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.205 fc_gw=192.168.105.1 fc_name=co1-new fc_nics=tcp fc_nic_ips=172.16.100.205 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f205 fc_nic_ip6_prefixes=64 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.205 fc_gw=192.168.105.1 fc_name=co1-new fc_nics=tcp fc_nic_ips=172.16.100.205 fc_nic_prefixes=24 fc_nic_ip6s=fd17:2016:1000:f100:f172:f016:f100:f205 fc_nic_ip6_prefixes=64 quiet page_reporting.page_reporting_order=3 init_on_free=1
   -nodefaults
   -no-user-config
   -nographic
@@ -207,5 +211,7 @@ QEMU
   virtio-blk-pci,drive=disk3
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co1-new-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co1-new 0
 exit 0

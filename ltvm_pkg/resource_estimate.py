@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import mac_host
+from .host_setup import is_macos
+
 ROOT = "root"
 DATA = "data"
 MEMORY = "memory"
@@ -87,6 +90,8 @@ def process_cpu(
     pids: list[int],
 ) -> tuple[tuple[tuple[int, str], ...], float] | None:
     """Process identities and cumulative user plus system CPU seconds."""
+    if is_macos():
+        return _process_cpu_macos(pids)
     identities = []
     ticks = 0
     try:
@@ -99,3 +104,17 @@ def process_cpu(
     except (OSError, IndexError, ValueError):
         return None
     return tuple(identities), ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _process_cpu_macos(
+    pids: list[int],
+) -> tuple[tuple[tuple[int, str], ...], float] | None:
+    identities = []
+    seconds = 0.0
+    for pid in pids:
+        start, used = mac_host.started(pid), mac_host.cpu_seconds(pid)
+        if start is None or used is None:
+            return None
+        identities.append((pid, f"{start[0]}.{start[1]:06d}"))
+        seconds += used
+    return tuple(identities), seconds

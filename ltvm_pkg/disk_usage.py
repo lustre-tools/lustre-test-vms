@@ -12,6 +12,7 @@ from typing import Any
 
 from . import disk_floor, resource_estimate, suite_plan, suite_shape
 from .disk_floor import Growth
+from .host_setup import is_macos
 
 KEEP = 64
 JOB_SAMPLES = "resource_samples"
@@ -23,7 +24,11 @@ TEMPLATE = "template"
 def queue_memory(
     spec: dict[str, Any], cfg: dict[str, Any], kind: str
 ) -> resource_estimate.Estimate | None:
-    """PSS, including resident template pages, for standard queue guests."""
+    """PSS, including resident template pages, for standard queue guests.
+
+    On macOS those pages are file cache, and nothing is merged: what the
+    guests held there while mem_pool.MAC_PRIORS were measured.
+    """
     cluster = spec["kind"] == suite_shape.CLUSTER
     nodes, _, memory = suite_shape.size(spec)
     if (
@@ -41,6 +46,13 @@ def queue_memory(
         FORK: (400, 100) if cluster else (680, 260),
         TEMPLATE: (1152, 180),
     }[kind]
+    if is_macos():
+        # A template is a guest still booting, deploying and mounting; its
+        # shared RAM is not given back.
+        mean, spread = {
+            True: (450, 100) if kind == TEMPLATE else (530, 190),
+            False: (1550, 100) if kind == TEMPLATE else (940, 300),
+        }[cluster]
     return resource_estimate.Estimate(
         mean * nodes, spread * math.sqrt(nodes), memory
     )

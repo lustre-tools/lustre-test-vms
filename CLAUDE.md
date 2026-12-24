@@ -1209,9 +1209,10 @@ installed state.  It refuses a running VM, whose QEMU would keep the
 old size while `list` showed the new one.  The host memory check runs
 at the next `start`, as for any VM.
 
-**Host memory:** on Linux the default is pooled packing (below;
+**Host memory:** the default is pooled packing (below;
 `mem_packing.DEFAULT_MODE`); `[memory] packing = reserved` or
-`measured` chooses another, and macOS always uses the reserved count.
+`measured` (Linux) chooses another.  On macOS pooled packing covers the
+suite queues' guests only (Pooled packing on macOS, below).
 Under the reserved count, `create` and `start` admit a VM only when the
 running VMs' `-m` plus its own fit MemTotal less a reserve
 (`qemu_run._memory_shortfall`): 25%, at least 1 GiB and at most 8 GiB
@@ -1248,8 +1249,8 @@ count passes, `_live_shortfall` checks the host's live numbers
 `kern.memorystatus_vm_pressure_level` on macOS): pressure must be
 below critical (warning lasts hours on a busy Mac), and available less
 what the running guests may still fault in (`-m` less resident,
-`resident_mb`: phys_footprint on macOS, which counts compressed pages
-that RSS leaves out; divided by `[memory] overcommit`; a guest whose
+`resident_mb`: footprint(1)'s figure on macOS, which counts compressed
+pages that RSS leaves out; divided by `[memory] overcommit`; a guest whose
 size cannot be read counts whole)
 less 1 GiB must hold the new `-m` (`live_headroom`).  The reserve is not
 taken off again there: what is in use is already out of the available
@@ -1290,7 +1291,7 @@ only.  The defaults come from the design docs'
 running sanity, sanityn and recovery-small with KSM, where tests slowed
 past about one vCPU per host thread.
 
-**Pooled packing:** `[memory] packing = pooled`, the default on Linux
+**Pooled packing:** `[memory] packing = pooled`, the default
 (`mem_pool.py` for admission, `mem_watch.py` for the watcher's state
 machine and the evictability file, `suite_queue.QueueWatch` for its
 actions).  Guests are counted by whether a queue may evict them
@@ -1403,6 +1404,51 @@ that while the host stays under the resume line.  Jobs at `no_evict`, ending
 guest clock too, so a resumed suite sees no lost time; the follow loop
 adds paused time to the deadline and does not count a paused guest as
 unreachable.
+
+**Pooled packing on macOS.**  `mac_host.py` has the readers, through
+ctypes: Mach host statistics, libproc, and `footprint --vmObjectDirty`
+for what a QEMU holds (0.15 s for five, one call for all of them, kept
+HELD_AGE_S).  `phys_footprint`, which `top` and Activity Monitor show,
+is wrong for a guest: it counts guest RAM once for QEMU and once for the
+guest, and not what `hvf_release_ram` gave back (1664 MiB for a fork
+whose exit gave the host 963; vmObjectDirty said 989).  Available memory
+is `mac_host.available_mb`, what is unused without compressing anything;
+`kern.memorystatus_level` counts all that could be compressed, 57% of a
+24 GiB Mac with 6 GiB unused, and stays in `LiveMemory.compressible_mb`
+for the reserved rule.  What differs from Linux:
+
+- **Guests nobody may evict** (`qemu_run.macos_fixed`) keep the reserved
+  count: `fixed_count` sums the `-m` of the running guests like them and
+  the podman machine at its configured size, against MemTotal less the
+  reserved count's reserve, and `_reserved_room` is their live check.
+  Nothing can make room for the podman machine once they are in, and no
+  KSM shrinks them.  Queue guests are left out of the sum, since their
+  watcher evicts them.
+- **Shares**: `mem_pool.MAC_PRIORS`, for a guest whose QEMU gives memory
+  back (`mem_pool.reclaims`; the reporting order alone is guest reclaim
+  there), and `disk_usage.queue_memory`.  With another QEMU the no-KSM
+  priors apply.
+- **Reserve**: 6.25%, 1 to 4 GiB, for admission and for the watcher's
+  lines (`watch_reserve`).  macOS compresses idle memory to keep several
+  GiB of file cache: with nine guests on a 24 GiB Mac available memory
+  stayed above 4.5 GiB and nothing was swapped (2026-12-23).
+- **Ceiling** (`qemu_run.pooled_ceiling`): what is available recovers as
+  the host compresses and swaps, so it cannot stop admission alone.  What
+  the guests, the podman machine and other QEMUs are counted at, which is
+  uncompressed, must also fit MemTotal less the reserved count's reserve.
+- **Watcher**: no PSI; macOS's critical pressure level counts as hard,
+  and `packing_swap_soft` reads its swapouts.  Build containers are
+  inside the podman machine, so it freezes none; `podman_tenants` counts
+  a running machine as a foreign QEMU.
+- **Forks**: pages a fork still shares with its template are file cache
+  and count in nobody's hold, so a new fork holds almost nothing.  Its
+  budget comes from the priors (`vm_fork._budget`), and no worker is
+  measured.
+
+Merging guests' memory in QEMU, as KSM does, is not worth building:
+between two forks running sanity and recovery-small, equal 16 KiB pages
+beyond what forking shares were 4% of what they held, nearly all of it
+inside one guest (18% at 4 KiB).
 
 **Fair share between queues** (`queue_share.py`).  Under pooled
 packing the running suite queues share the host by weighted max-min
@@ -1544,8 +1590,11 @@ compatible.  `PAGE_REPORTING` in the `.info` file: `1`/`0` as
 `--page-reporting`/`--no-page-reporting` asked (`create`, `cluster
 create`; `vm set --page-reporting on|off|default` on a stopped VM),
 empty for the host's default, `[memory] page_reporting` in
-`/etc/ltvm.conf`, which is on unless set.  macOS gets nothing: it has
-not been measured there.  On test queues it saved nothing with host
+`/etc/ltvm.conf`, which is on unless set.  On macOS QEMU's discard frees
+nothing, so it takes ltvm's own QEMU (`macos_qemu_releases` looks for a
+string of `shmrdma/macos/qemu-hvf-release-ram.patch`), which swaps the
+range for fresh memory; there a 1792 MiB fork running recovery-small
+held 824 MiB on average against 1017.  On test queues it saved nothing with host
 KSM on (KSM already merges freed guest memory as zero pages) and cut a
 guest's hold from 72% to 63% of `-m` with KSM off; it cost no test
 time either way.  A test guest frees little, because it keeps its
@@ -1565,7 +1614,7 @@ also keeps its stale contents, which KSM cannot merge; zeroed, KSM's
 zero page merging takes it. `GUEST_RECLAIM` in the `.info` file works
 like `PAGE_REPORTING` (`--guest-reclaim`/`--no-guest-reclaim`, `vm set
 --guest-reclaim on|off|default`, `[memory] guest_reclaim`, on unless
-set; nothing on macOS). Measured on Sookie with KSM on, 2 GiB guests,
+set; on macOS only the reporting order, with ltvm's QEMU). Measured on Sookie with KSM on, 2 GiB guests,
 the review suites (`plans/ltvm-test-time/data/sookie-reclaim-1214`): a
 single VM's PSS fell from 0.47 to 0.27 of `-m` (sd 0.11 to 0.07, p95
 0.67 to 0.38) and a cluster node's from 0.28 to 0.22, with the same test

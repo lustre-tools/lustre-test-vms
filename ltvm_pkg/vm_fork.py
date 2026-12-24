@@ -30,6 +30,7 @@ from . import (
     guest_reclaim,
     host_dump,
     mem_packing,
+    mem_pool,
     mem_snapshot_qmp,
     qemu_run,
     suite_run,
@@ -585,6 +586,19 @@ def _check_layout(vm: VMInfo) -> None:
         raise ValueError(f"{vm.name}: NVMe disks cannot be forked")
 
 
+def _budget(vm: VMInfo, nodes: int) -> int:
+    """What a fork of the template *vm* is expected to hold, in MiB,
+    until its first worker is measured."""
+    mb = math.ceil((mem_packing.pss_mb(vm.pid) or vm.mem) * 1.25)
+    if is_macos():
+        # An idle template there holds less than its suites will, and
+        # no worker is measured (measure_workers).
+        kind = mem_pool.NODE if nodes > 1 else mem_pool.SINGLE
+        share, _ = mem_pool.prior(kind, False, guest_reclaim.expected(vm))
+        mb = max(mb, math.ceil(share * mem_pool.basis(vm.mem)))
+    return min(vm.mem, mb)
+
+
 def _parallel(vms: list[VMInfo], operation: Callable[[VMInfo], object]) -> None:
     results = mem_snapshot_qmp.run_parallel(vms, operation)
     if any(results.values()):
@@ -663,7 +677,10 @@ class Template:
 
     def measure_workers(self, vms: list[VMInfo]) -> None:
         for i, vm in enumerate(vms):
-            held = mem_packing.pss_mb(vm.pid)
+            # On macOS the pages a fork still shares with its template are
+            # file cache, so it holds almost nothing until its suite has
+            # run a while: the template's budget stands.
+            held = None if is_macos() else mem_packing.pss_mb(vm.pid)
             if held and not vm.shared_ram:
                 # The first measured worker is mounted and idle. Allow it
                 # to double its working set as the suite faults in pages.
@@ -919,15 +936,8 @@ def freeze(
         check_cancelled()
         mem_snapshot_qmp.pause_all(vms)
         # A fork with shared RAM has a copy of it that KSM cannot merge.
-        # macOS has no PSS and no KSM, and a fork there soon holds all of
-        # its memory, so it counts in full.
         budgets = [
-            vm.mem
-            if vm.shared_ram
-            else min(
-                vm.mem, math.ceil((mem_packing.pss_mb(vm.pid) or vm.mem) * 1.25)
-            )
-            for vm in vms
+            vm.mem if vm.shared_ram else _budget(vm, len(vms)) for vm in vms
         ]
 
         def save(vm: VMInfo) -> None:

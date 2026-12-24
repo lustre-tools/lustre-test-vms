@@ -23,7 +23,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -66,6 +66,8 @@ QEMU
   virtio-blk-pci,drive=disk2
   -drive
   id=disk2,file=@ROOT@/vms/overlays/tpl-mds1-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/.new/tpl-mds1/guest.ram,merge=off,share=on
   -uuid
@@ -102,7 +104,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -153,6 +155,8 @@ QEMU
   virtio-blk-pci,drive=disk4
   -drive
   id=disk4,file=@ROOT@/vms/overlays/tpl-oss1-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/.new/tpl-oss1/guest.ram,merge=off,share=on
   -uuid
@@ -185,7 +189,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -220,6 +224,8 @@ QEMU
   unix:@ROOT@/vms/sockets/tpl-c1.watch.qmp,server=on,wait=off
   -action
   panic=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/.new/tpl-c1/guest.ram,merge=off,share=on
   -uuid
@@ -252,7 +258,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -287,6 +293,8 @@ QEMU
   unix:@ROOT@/vms/sockets/tpl-c2.watch.qmp,server=on,wait=off
   -action
   panic=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/.new/tpl-c2/guest.ram,merge=off,share=on
   -uuid
@@ -384,7 +392,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=tcp fc_nic_ips=10.77.0.100 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -427,6 +435,8 @@ QEMU
   virtio-blk-pci,drive=disk2
   -drive
   id=disk2,file=@ROOT@/vms/overlays/wrk-mds1-disk2.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-mds1/guest.ram,merge=off,share=off,readonly=on,rom=off
   -uuid
@@ -458,7 +468,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=tcp fc_nic_ips=10.77.0.101 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -509,6 +519,8 @@ QEMU
   virtio-blk-pci,drive=disk4
   -drive
   id=disk4,file=@ROOT@/vms/overlays/wrk-oss1-disk4.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-oss1/guest.ram,merge=off,share=off,readonly=on,rom=off
   -uuid
@@ -540,7 +552,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=tcp fc_nic_ips=10.77.0.102 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -575,6 +587,8 @@ QEMU
   unix:@ROOT@/vms/sockets/wrk-c1.watch.qmp,server=on,wait=off
   -action
   panic=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-c1/guest.ram,merge=off,share=off,readonly=on,rom=off
   -uuid
@@ -606,7 +620,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=tcp fc_nic_ips=10.77.0.103 fc_nic_prefixes=24 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -641,6 +655,8 @@ QEMU
   unix:@ROOT@/vms/sockets/wrk-c2.watch.qmp,server=on,wait=off
   -action
   panic=none
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1536M,mem-path=@ROOT@/forks/template/tpl-c2/guest.ram,merge=off,share=off,readonly=on,rom=off
   -uuid

@@ -1654,22 +1654,39 @@ class TestPodmanMachineMemory:
 class TestLiveMemory:
     """live_memory reads what the host has available now."""
 
+    @pytest.mark.usefixtures("reserved_packing")
     def test_macos_reads_the_kernel_level_and_pressure(self) -> None:
-        r = subprocess.CompletedProcess([], 0, stdout="82\n2\n", stderr="")
+        sysctl = [82, 2]
         with (
             patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=49152),
-            patch("ltvm_pkg.qemu_run.subprocess.run", return_value=r),
+            patch("ltvm_pkg.mac_host.sysctl_int", side_effect=sysctl),
         ):
             live = _real_live_memory()
         assert live == qemu_run.LiveMemory(49152 * 82 // 100, "warning")
 
+    @pytest.mark.parametrize("unused", [6000, None])
+    def test_macos_pooled_counts_what_is_unused(
+        self, unused: int | None
+    ) -> None:
+        sysctl = [57, 1]
+        with (
+            patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
+            patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=24576),
+            patch("ltvm_pkg.mac_host.sysctl_int", side_effect=sysctl),
+            patch("ltvm_pkg.mac_host.available_mb", return_value=unused),
+        ):
+            live = _real_live_memory()
+        want = qemu_run.LiveMemory(6000, compressible_mb=24576 * 57 // 100)
+        assert live == (want if unused else None)
+
+    @pytest.mark.usefixtures("reserved_packing")
     def test_macos_normal_pressure_is_no_pressure(self) -> None:
-        r = subprocess.CompletedProcess([], 0, stdout="50\n1\n", stderr="")
+        sysctl = [50, 1]
         with (
             patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=1000),
-            patch("ltvm_pkg.qemu_run.subprocess.run", return_value=r),
+            patch("ltvm_pkg.mac_host.sysctl_int", side_effect=sysctl),
         ):
             assert _real_live_memory() == qemu_run.LiveMemory(500, "")
 
@@ -1734,6 +1751,7 @@ class TestAdmissionInALimitedCgroup:
         monkeypatch.setattr(mem_pool, "ksm_counters", lambda: {"run": 0})
         # The host these tests describe, whatever they run on.
         monkeypatch.setattr(mem_packing, "is_macos", lambda: False)
+        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
         monkeypatch.setattr(host_ksm, "running", lambda: True)
 
         def mode(packing: str) -> None:

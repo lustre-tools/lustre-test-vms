@@ -713,7 +713,7 @@ refused, and `--nvme` disks need QEMU 11.1 or later.  Design, clocks, limits and
 
 ### Host memory
 
-On Linux, ltvm admits guests by pooled packing unless `/etc/ltvm.conf`
+ltvm admits guests by pooled packing unless `/etc/ltvm.conf`
 chooses another mode (`[memory] packing = reserved` or `measured`,
 under [Packing modes](#packing-modes)). It counts each guest by whether
 a suite queue can evict it:
@@ -745,8 +745,18 @@ memory is what limits, pooled admits up to the reserve less 1 GiB
 fewer: at most 3 GiB, about one VM of 2 GB on a host of 16 GB or more.
 `packing = reserved` in `[memory]` brings the old count back.
 
-The rest of this section, up to Packing modes, is the reserved count,
-which macOS always uses. `create` and `start` refuse a VM when the
+A Mac differs in one way. Only a suite queue's guests are pooled there.
+A VM you make yourself is still held to the reserved count, against the
+other VMs like it and the podman machine. macOS merges no memory, so such
+a VM can come to hold all of its `--mem`. A queue's guest counts at what
+those guests were seen to hold on a Mac: about 940 MB for a single VM and
+530 MB for a cluster node, with ltvm's own QEMU. The reserve is a sixteenth
+of RAM. On a 24 GB Mac the queue ran nine VMs at once with nothing
+swapped, where the reserved count admits five and no build.
+`ltvm host capacity` shows how many more of each kind fit now.
+
+The rest of this section, up to Packing modes, is the reserved count.
+`create` and `start` refuse a VM when the
 running guests' memory (each one's `--mem`) plus the new one would
 exceed the host's RAM less the reserve.
 
@@ -839,7 +849,9 @@ back within ten seconds. On a host with KSM on, a queue of sanity,
 sanityn and recovery-small held the same with it or without, because
 KSM already merges most freed guest memory as zero pages; with KSM off,
 a guest running sanity held 63% of its `--mem` with it against 72%
-without. It did not slow the tests.
+without. It did not slow the tests. A Mac needs ltvm's own QEMU for it
+(`ltvm doctor` says when it is out of date); there a forked VM running
+recovery-small held a fifth less.
 `--no-page-reporting` leaves the device off
 (`create` and `cluster create`), and an admin can turn it off for
 every VM that does not ask for it:
@@ -873,7 +885,7 @@ ltvm vm set co1-single --guest-reclaim off    # on, off or default
 
 #### Packing modes
 
-`[memory] packing` is `pooled` by default on Linux; `reserved` is the
+`[memory] packing` is `pooled` by default; `reserved` is the
 count above. The reserved count keeps a developer's machine safe, and
 it leaves a host that runs nothing but test VMs (a CI host, a shared
 build box) mostly empty: with KSM merging, a guest running the review

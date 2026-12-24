@@ -468,7 +468,7 @@ the Homebrew packages the build needs.
 4. Before shipping the ltvm update, upload to the
    `qemu-macos-<version>` GitHub release:
    - the archive and its `.sha256`;
-   - the QEMU source tarball and the two patches in `shmrdma/macos/`;
+   - the QEMU source tarball and the patches in `shmrdma/macos/`;
    - the source of each LGPL library in the archive (glib, gettext),
      with Homebrew's patch and formula for it.  The notes of release
      `qemu-macos-11.1.3-1` show how.

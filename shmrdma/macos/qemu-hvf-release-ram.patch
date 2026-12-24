@@ -1,0 +1,138 @@
+hvf: give the memory a guest reports free back to macOS
+
+Free page reporting discards a reported range with madvise(), and on
+macOS MADV_DONTNEED frees nothing.  MADV_FREE_REUSABLE does, but not for
+the pages a private file mapping has copied, which is what a guest
+restored on a template's RAM file holds.  Put fresh anonymous memory
+under the range instead, in QEMU and in the guest's stage 2 map.  The
+guest does not use a range while it is being reported; a load that runs
+on into one from the page before it is retried.
+
+Shared RAM is left alone, and so is everything while a migration tracks
+dirty pages, whose write protection a new mapping would lose.
+
+ltvm looks for the warning's text to tell whether a QEMU has this.
+
+diff --git a/accel/hvf/hvf-all.c b/accel/hvf/hvf-all.c
+index f233d86..5e6395f 100644
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -89,6 +89,39 @@ void hvf_unprotect_dirty_range(hwaddr addr, size_t size)
+                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+ }
+ 
++/*
++ * Give back guest RAM the guest has freed: put fresh anonymous memory
++ * under it, for QEMU and for the guest.  madvise() does not do this on
++ * macOS: MADV_DONTNEED frees nothing, and no advice drops the pages a
++ * private file mapping has copied.
++ *
++ * A vCPU can still reach the range while it is unmapped: a load that
++ * starts in the page before may run on into it.  The fault handler
++ * counts on the BQL being held here, and retries such an access.
++ */
++unsigned hvf_ram_releases;
++
++bool hvf_release_ram(hwaddr gpa, void *host, size_t size)
++{
++    size_t page = qemu_real_host_page_size();
++    hv_return_t ret;
++    bool ok;
++
++    if (!QEMU_IS_ALIGNED(gpa | (uintptr_t)host | size, page)) {
++        return false;
++    }
++    hvf_ram_releases++;
++    if (hv_vm_unmap(gpa, size) != HV_SUCCESS) {
++        return false;
++    }
++    ok = mmap(host, size, PROT_READ | PROT_WRITE,
++              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
++    ret = hv_vm_map(host, gpa, size,
++                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
++    assert_hvf_ok(ret);
++    return ok;
++}
++
+ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+ {
+     MemoryRegion *area = section->mr;
+diff --git a/hw/virtio/virtio-balloon.c b/hw/virtio/virtio-balloon.c
+index e47657a..0055396 100644
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -35,6 +35,9 @@
+ #include "trace.h"
+ #include "qemu/error-report.h"
+ #include "migration/misc.h"
++#ifdef CONFIG_DARWIN
++#include "system/hvf.h"
++#endif
+ #include "system/reset.h"
+ #include "hw/virtio/virtio-bus.h"
+ #include "hw/virtio/virtio-access.h"
+@@ -365,6 +368,17 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+                 continue;
+             }
+ 
++#ifdef CONFIG_DARWIN
++            if (hvf_enabled()) {
++                /* A page being tracked for migration must stay protected. */
++                if (size && !global_dirty_tracking &&
++                    !qemu_ram_is_shared(rb) &&
++                    !hvf_release_ram(elem->in_addr[i], addr, size)) {
++                    warn_report_once("hvf: could not release guest RAM");
++                }
++                continue;
++            }
++#endif
+             ram_block_discard_range(rb, ram_offset, size);
+         }
+ 
+diff --git a/include/system/hvf.h b/include/system/hvf.h
+index a961df8..b94fb90 100644
+--- a/include/system/hvf.h
++++ b/include/system/hvf.h
+@@ -44,4 +44,8 @@ typedef struct HVFState HVFState;
+ DECLARE_INSTANCE_CHECKER(HVFState, HVF_STATE,
+                          TYPE_HVF_ACCEL)
+ 
++/* Calls of hvf_release_ram(), under the BQL. */
++extern unsigned hvf_ram_releases;
++bool hvf_release_ram(hwaddr gpa, void *host, size_t size);
++
+ #endif
+diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
+index 1b419b5..a8892fe 100644
+--- a/include/system/hvf_int.h
++++ b/include/system/hvf_int.h
+@@ -50,6 +50,7 @@ struct AccelCPUState {
+     bool vtimer_masked;
+     bool guest_debug_enabled;
+     struct QEMUTimer *wfi_timer;
++    unsigned ram_releases;
+ #endif
+ };
+ 
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index 4334ff8..a9b801d 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -2444,6 +2444,17 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+                 /* Retry with page writes enabled. */
+                 break;
+             }
++        } else if (cpu->accel->ram_releases != hvf_ram_releases) {
++            hwaddr xlat;
++            MemoryRegion *mr = address_space_translate(as, ipa, &xlat,
++                                                       NULL, false,
++                                                       MEMTXATTRS_UNSPECIFIED);
++
++            /* hvf_release_ram() may have had it unmapped; look once more. */
++            cpu->accel->ram_releases = hvf_ram_releases;
++            if (memory_region_is_ram(mr)) {
++                break;
++            }
+         }
+ 
+         /*

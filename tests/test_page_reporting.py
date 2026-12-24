@@ -139,11 +139,43 @@ class TestLaunch:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         vm = VMInfo(name="m", ip="", page_reporting=True)
-        with patch.object(page_reporting, "is_macos", return_value=True):
+        with (
+            patch.object(page_reporting, "is_macos", return_value=True),
+            patch.object(
+                page_reporting, "macos_qemu_releases", return_value=False
+            ),
+        ):
             assert page_reporting.qemu_args(vm) == []
             vm.page_reporting = None
             assert page_reporting.qemu_args(vm) == []
-        assert capsys.readouterr().err.count("does nothing on macOS") == 1
+        assert capsys.readouterr().err.count("own QEMU on macOS") == 1
+
+    def test_macos_needs_the_patched_qemu(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name, content, has in (
+            ("ltvm", b"x" * 9000 + page_reporting._RELEASES + b"\0", True),
+            ("homebrew", b"x" * 9000, False),
+            ("empty", b"", False),
+        ):
+            (tmp_path / name).write_bytes(content)
+            assert page_reporting._has_release(str(tmp_path / name)) is has
+        assert not page_reporting._has_release("/no/such/qemu")
+        vm = VMInfo(name="m", ip="", arch="aarch64")
+        monkeypatch.setattr(page_reporting, "is_macos", lambda: True)
+        assert page_reporting.qemu_args(vm) == []
+        monkeypatch.setattr(
+            page_reporting, "macos_qemu_releases", lambda _arch: True
+        )
+        assert page_reporting.DEVICE in page_reporting.qemu_args(vm)
+
+    def test_marker_is_in_the_patch(self) -> None:
+        """The text looked for is the one the patched QEMU carries."""
+        patch_file = (
+            Path(__file__).parents[1]
+            / "shmrdma/macos/qemu-hvf-release-ram.patch"
+        )
+        assert page_reporting._RELEASES in patch_file.read_bytes()
 
 
 class TestVmSet:

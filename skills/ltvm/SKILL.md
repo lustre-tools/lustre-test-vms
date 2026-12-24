@@ -176,7 +176,7 @@ what an admin could set; the `margin:` line of a pooled refusal says
 whether KSM is merging. `ltvm install` and `ltvm doctor --fix` turn KSM
 on. Pass this to the user rather than act on it.
 
-On Linux the default admission is `[memory] packing = pooled`: a VM
+The default admission is `[memory] packing = pooled`: a VM
 you create counts at the most a test guest holds (0.86 of `--mem`,
 0.79 for a cluster node, with KSM merging; all of it without),
 divided by `[memory] overcommit` when the admin set it, and must fit the host's available memory less the reserve (25%, at most
@@ -185,6 +185,11 @@ divided by `[memory] overcommit` when the admin set it, and must fit the host's 
 pauses or evicts them when memory runs short; nothing ever pauses or
 destroys a VM you made. A refusal under pooled prints the pooled
 arithmetic (`pooled:`, `guests:`, `margin:` lines).
+
+On macOS only a suite queue's guests are packed that way. A VM you
+create counts at all of its `--mem`, with the other VMs like it and the
+podman machine, against RAM less 25%. `ltvm host capacity` says how many
+more of each kind fit now (`ordinary VMs` are yours).
 
 On a dedicated test host the admin may instead have set `[memory]
 packing = measured`: VMs are then admitted by the memory the running guests hold

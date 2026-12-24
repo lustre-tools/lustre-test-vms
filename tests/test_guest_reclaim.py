@@ -281,11 +281,16 @@ class TestKernelArgs:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         vm = VMInfo(name="m", ip="", guest_reclaim=True)
-        with patch.object(guest_reclaim, "is_macos", return_value=True):
+        with (
+            patch.object(guest_reclaim, "is_macos", return_value=True),
+            patch.object(
+                page_reporting, "macos_qemu_releases", return_value=False
+            ),
+        ):
             assert guest_reclaim.kernel_args(vm) == ""
             vm.guest_reclaim = None
             assert guest_reclaim.kernel_args(vm) == ""
-        assert capsys.readouterr().err.count("does nothing on macOS") == 1
+        assert capsys.readouterr().err.count("own QEMU on macOS") == 1
 
 
 def _append(vm: VMInfo) -> str:

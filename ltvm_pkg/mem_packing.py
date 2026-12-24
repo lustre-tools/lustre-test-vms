@@ -1,6 +1,6 @@
 """``[memory] packing``: how ``create`` and ``start`` admit guests.
 
-``packing = pooled`` is the default on Linux.  Set ``reserved`` or
+``packing = pooled`` is the default.  Set ``reserved`` or
 ``measured`` in ``[memory]`` to choose one of the others.
 
 ``pooled`` (mem_pool, mem_watch) counts each guest by whether a suite
@@ -53,7 +53,9 @@ running and uses the reserved count without it.  In measured mode:
   times the host's CPUs, and nothing is admitted while CPU PSI's
   ``some avg10`` is above ``packing_cpu_psi`` (``qemu_run._cpu_shortfall``).
 
-Linux only: macOS keeps the reserved count.
+measured is Linux only, since it needs KSM.  pooled covers a suite
+queue's guests on macOS; the rest keep the reserved count there
+(qemu_run.macos_fixed), and mac_host reads what /proc says on Linux.
 """
 
 from __future__ import annotations
@@ -68,7 +70,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import host_ksm, site_config
+from . import host_ksm, mac_host, site_config
 from .host_setup import is_macos
 
 MODES = ("reserved", "measured", "pooled")
@@ -189,8 +191,6 @@ def settings() -> Packing | None:
     """The measured or pooled mode's settings (pooled unless
     ``[memory] packing`` says otherwise), or None for the reserved
     count."""
-    if is_macos():
-        return None
     try:
         parser = site_config.load()
         mode = parser.get("memory", "packing", fallback=DEFAULT_MODE).strip()
@@ -294,6 +294,8 @@ def _size(parser: configparser.ConfigParser, key: str) -> int:
 
 
 def _meminfo_mb(key: str) -> int:
+    if is_macos() and key == "MemTotal":
+        return mac_host.sysctl_int("hw.memsize") >> 20
     try:
         for line in MEMINFO.read_text().splitlines():
             if line.startswith(key + ":"):
@@ -304,9 +306,13 @@ def _meminfo_mb(key: str) -> int:
 
 
 def pss_mb(pid: int) -> int | None:
-    """*pid*'s proportional set size in MiB, or None if unreadable."""
+    """*pid*'s proportional set size in MiB, or None if unreadable.  On
+    macOS, which merges no pages, all it holds; a fork's pages that are
+    still its template's belong to the page cache there."""
     if pid <= 0:
         return None
+    if is_macos():
+        return mac_host.held_mb(pid)
     try:
         text = Path(f"/proc/{pid}/smaps_rollup").read_text()
     except OSError:
@@ -333,6 +339,8 @@ def rss_mb(pid: int) -> int | None:
     """*pid*'s resident set in MiB: anyone may read it, unlike its PSS."""
     if pid <= 0:
         return None
+    if is_macos():
+        return mac_host.held_mb(pid)
     try:
         fields = Path(f"/proc/{pid}/statm").read_text().split()
         return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
@@ -357,6 +365,8 @@ def cpu_psi_some_avg10() -> float | None:
 
 def cpu_ticks() -> tuple[int, int] | None:
     """The host's (busy, total) CPU ticks from /proc/stat, or None."""
+    if is_macos():
+        return mac_host.cpu_ticks()
     try:
         first = STAT.read_text().split("\n", 1)[0].split()
     except OSError:

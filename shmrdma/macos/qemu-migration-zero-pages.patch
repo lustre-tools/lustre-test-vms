@@ -1,0 +1,66 @@
+migration: leave untouched zero pages alone on macOS
+
+Loading a zero page reads the destination first, to see whether it has
+to be cleared.  Linux maps its shared zero page for that read, but macOS
+allocates memory, so every guest restored from a file came to hold the
+virt machine's two empty 64 MB flash areas.  A page of private anonymous
+memory that nothing has touched is zero already, and mincore() says
+which those are.
+
+diff --git a/migration/ram.c b/migration/ram.c
+index e6db3bf..8b2434d 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -3697,6 +3697,25 @@ void ram_handle_zero(void *host, uint64_t size)
+     }
+ }
+ 
++/*
++ * True when @host is in anonymous memory that nothing has touched, so it
++ * reads as zero.  Reading it to find that out would make macOS allocate
++ * the page, where Linux maps its shared zero page.
++ */
++static bool ram_zero_page_untouched(RAMBlock *block, void *host)
++{
++#ifdef CONFIG_DARWIN
++    size_t size = qemu_real_host_page_size();
++    char state = 0;
++
++    return block->fd < 0 && !qemu_ram_is_shared(block) &&
++           !mincore(QEMU_ALIGN_PTR_DOWN(host, size), size, &state) &&
++           (unsigned char)state == MINCORE_ANONYMOUS;
++#else
++    return false;
++#endif
++}
++
+ static void colo_init_ram_state(void)
+ {
+     Error *local_err = NULL;
+@@ -4403,6 +4422,7 @@ static int ram_load_precopy(QEMUFile *f)
+ 
+     while (!ret && !(flags & RAM_SAVE_FLAG_EOS)) {
+         ram_addr_t addr;
++        RAMBlock *block = NULL;
+         void *host = NULL, *host_bak = NULL;
+         uint8_t ch;
+ 
+@@ -4436,7 +4456,7 @@ static int ram_load_precopy(QEMUFile *f)
+ 
+         if (flags & (RAM_SAVE_FLAG_ZERO | RAM_SAVE_FLAG_PAGE |
+                      RAM_SAVE_FLAG_XBZRLE)) {
+-            RAMBlock *block = ram_block_from_stream(mis, f, flags,
++            block = ram_block_from_stream(mis, f, flags,
+                                                     RAM_CHANNEL_PRECOPY);
+ 
+             host = host_from_ram_block_offset(block, addr);
+@@ -4497,6 +4517,9 @@ static int ram_load_precopy(QEMUFile *f)
+                 ret = -EINVAL;
+                 break;
+             }
++            if (ram_zero_page_untouched(block, host)) {
++                break;
++            }
+             ram_handle_zero(host, TARGET_PAGE_SIZE);
+             break;
+ 

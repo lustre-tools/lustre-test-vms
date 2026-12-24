@@ -13,6 +13,9 @@
 # fails).  qemu-ivshmem-non-linux.patch builds ivshmem-plain where there
 # is no eventfd: it maps a memory backend into a BAR and rings no
 # doorbells, so it needs none (ivshmem-doorbell refuses its peers' fds).
+# qemu-migration-zero-pages.patch keeps a guest restored from a file from
+# holding its empty flash (128 MB), and qemu-hvf-release-ram.patch makes
+# free page reporting give a guest's free memory back to macOS.
 #
 #   build-qemu.sh [OUTDIR]       default OUTDIR: .
 #
@@ -21,7 +24,7 @@
 # dylibs it loads (glib, pixman, libslirp, zstd and theirs), so it runs
 # without Homebrew.  share/doc/ltvm-qemu/ lists each component's
 # version, license and source, with the license files and the patches.
-# The release should also carry the QEMU source tarball, the patch, and
+# The release should also carry the QEMU source tarball, the patches, and
 # the source of each LGPL library (glib, gettext) with Homebrew's patch
 # and formula for it; see the release notes of qemu-macos-11.1.3-1.
 #
@@ -55,7 +58,9 @@ if [ ! -d "$src" ]; then
 		https://gitlab.com/qemu-project/qemu.git "$src"
 fi
 cd "$src"
-set -- "$here/qemu-vhost-user-non-linux.patch" "$here/qemu-ivshmem-non-linux.patch"
+set -- "$here/qemu-vhost-user-non-linux.patch" "$here/qemu-ivshmem-non-linux.patch" \
+	"$here/qemu-migration-zero-pages.patch" \
+	"$here/qemu-hvf-release-ram.patch"
 for p in "$@"; do
 	if ! git apply --reverse --check "$p" 2>/dev/null; then
 		git apply "$p"

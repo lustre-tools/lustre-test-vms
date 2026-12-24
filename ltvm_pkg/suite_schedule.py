@@ -77,7 +77,7 @@ class Host:
         spreads: tuple[float, ...] = ()
         if self.pool is not None and (not unmerged or pool_unmerged):
             ksm = self.pool.ksm
-            label = f"{node} reclaim" if ksm and self.reclaim else node
+            label = mem_pool.label(node, mem_pool.reclaims(ksm, self.reclaim))
             memory = forecast.get(resource_estimate.MEMORY)
             if memory is not None:
                 memory = resource_estimate.Estimate(
@@ -178,23 +178,25 @@ def host(
         mine = [g for g in guests if owner and g.owner == owner]
         held = {g.name: g.held for g in mine}
         others = [g for g in guests if not owner or g.owner != owner]
-        pool = mem_pool.plan(
-            live.available_mb + sum(g.held for g in mine),
-            qemu_run.watch_reserve(qemu_run._read_meminfo_mb("MemTotal")),
-            others,
-            tenants,
-            [],
-            packing,
-            ksm,
-            reclaim,
-            limits=tuple(
-                replace(
-                    x,
-                    room_mb=x.room_mb
-                    + sum(g.held for g in mine if x.holds(g.cgroup)),
-                )
-                for x in live.limits
-            ),
+        pool = qemu_run.pooled_ceiling(
+            mem_pool.plan(
+                live.available_mb + sum(g.held for g in mine),
+                qemu_run.watch_reserve(qemu_run._read_meminfo_mb("MemTotal")),
+                others,
+                tenants,
+                [],
+                packing,
+                ksm,
+                reclaim,
+                limits=tuple(
+                    replace(
+                        x,
+                        room_mb=x.room_mb
+                        + sum(g.held for g in mine if x.holds(g.cgroup)),
+                    )
+                    for x in live.limits
+                ),
+            )
         )
         for label, share in mem_pool.observed_shares(guests).items():
             pool.shares[label] = max(share, pool.shares.get(label, 0.0))

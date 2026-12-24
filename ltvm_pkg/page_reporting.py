@@ -16,23 +16,32 @@ rocky9 and rocky10 guest kernels have ``CONFIG_PAGE_REPORTING=y`` and
 appears.
 
 ``[memory] page_reporting = off`` in /etc/ltvm.conf turns it off for
-every VM that does not say otherwise (``--page-reporting``).  Linux
-only: it has not been measured on macOS.
+every VM that does not say otherwise (``--page-reporting``).
+
+On macOS the discard frees nothing, so ltvm's QEMU there swaps the
+range for fresh memory instead (shmrdma/macos/qemu-hvf-release-ram.patch),
+and a VM on any other QEMU goes without.  recovery-small 1 to 28 on a
+1792 MiB fork held 824 MiB on average with it and 1017 without, and 847
+against 1193 at the end.
 """
 
 from __future__ import annotations
 
 import configparser
+import functools
+import mmap
 import sys
 
 from . import site_config
 from .host_setup import is_macos
-from .vm_state import VMInfo
+from .vm_state import VMInfo, qemu_binary_for_arch
 
 DEFAULT = True
 DEVICE = (
     "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on"
 )
+# A message of the patch that makes it work on macOS; it has no property.
+_RELEASES = b"hvf: could not release guest RAM"
 
 
 def site_default() -> bool:
@@ -44,6 +53,23 @@ def site_default() -> bool:
         return DEFAULT
 
 
+@functools.cache
+def _has_release(qemu: str) -> bool:
+    try:
+        with (
+            open(qemu, "rb") as f,
+            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image,
+        ):
+            return image.find(_RELEASES) != -1
+    except (OSError, ValueError):
+        return False
+
+
+def macos_qemu_releases(arch: str) -> bool:
+    """Whether a Mac's QEMU for *arch* gives reported memory back."""
+    return _has_release(qemu_binary_for_arch(arch))
+
+
 def label(value: bool | None) -> str:
     return "default" if value is None else ("on" if value else "off")
 
@@ -51,18 +77,20 @@ def label(value: bool | None) -> str:
 def wanted(vm: VMInfo) -> bool:
     """Whether *vm* gets the reporting balloon at this start.
 
-    A VM that asked for it by name gets a note on macOS; one that only
-    inherits the site default does not.
+    On macOS it takes ltvm's own QEMU, since QEMU's discard frees
+    nothing there.  A VM that asked for it by name gets a note when that
+    is missing; one that only inherits the site default does not.
     """
     on = site_default() if vm.page_reporting is None else vm.page_reporting
     if not on:
         return False
     if vm.backend:
         return True
-    if is_macos():
+    if is_macos() and not macos_qemu_releases(vm.arch):
         if vm.page_reporting:
             print(
-                "note: --page-reporting does nothing on macOS",
+                "note: --page-reporting needs ltvm's own QEMU on macOS "
+                "(ltvm doctor --fix)",
                 file=sys.stderr,
             )
         return False
