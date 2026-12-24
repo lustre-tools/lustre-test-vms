@@ -462,7 +462,8 @@ BASE_OSTS = 8
 SUITE_SHAPE: dict[str, str] = {
     "lfsck-performance": "single:slow=1",
     "parallel-scale": CLUSTER,
-    "parallel-scale-cifs": CLUSTER,
+    # iozone fails with ENOMEM on nodes with 2048 MB.
+    "parallel-scale-cifs": "cluster:mem=3072",
     "parallel-scale-nfsv3": CLUSTER,
     "parallel-scale-nfsv4": CLUSTER,
     # Two hosts, each with a partner, for each role the suite fails.

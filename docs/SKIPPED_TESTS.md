@@ -141,12 +141,18 @@ These have failures. "Not explained" means that nobody has found the cause:
   converted to .ltsh passed once with 300 s. Autotest
   failed this test in 50 of 60 runs in the 30 days before, also with
   "returned 1" (EX-11211); whether for the same reason is not known.
-- parallel-scale-cifs (35 minutes) needs an image with Samba, which no
-  release has yet. compilebench and fsx pass. dbench fails because the test
-  waits for "dbench PID" and rundbench has printed "dbench pid" since
-  LU-15495; the private-bugs branch `cifs-dbench-pid-text` changes the
-  test, and has not been run. iozone failed once with "fsync: Remote I/O
-  error" on one client, not explained.
+- parallel-scale-cifs (35 minutes) needs an image with Samba. Every target's
+  package list has it since 2026-12-23, so the next release will. On Rocky 8,
+  Rocky 10 and Ubuntu 26.04 server images built that day, dbench, fsx and
+  iozone pass, and compilebench passes on the two Rocky ones. Ubuntu skips
+  compilebench: the image has it, but the suite's shell there does not get
+  `cbench_DIR`. dbench needs the test change on the private-bugs branch
+  `cifs-dbench-pid-text`; without it the test waits for "dbench PID", and
+  rundbench has printed "dbench pid" since LU-15495. iozone needs 3 GB nodes,
+  which the suite's shape now asks for: with 1.5 or 2 GB its fsync mostly
+  failed with "Remote I/O error", the client's name for the server's "no
+  memory". Which allocation fails is not known. No write or fsync call on the
+  Samba node returned ENOMEM.
 - sanity-hsm 40, which a review does run, failed once in one run on a
   cluster with a remote client: `rm` of the copytool's archive directory
   said "Directory not empty". Not explained, and not run again. The other
