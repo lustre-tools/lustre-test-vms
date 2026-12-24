@@ -63,5 +63,7 @@ QEMU
   virtio-blk-pci,drive=disk3
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co1-vm-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co1-vm 0
 exit 0

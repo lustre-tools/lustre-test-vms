@@ -927,6 +927,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         l3_bind,
         mem_snapshot,
         mem_snapshot_qmp,
+        page_reporting,
         priv,
         qemu_run,
         rootless,
@@ -985,6 +986,10 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     )
     mp.setattr(host_setup, "is_macos", _returns(kind.macos))
     _everywhere(mp, "is_macos", _returns(kind.macos))
+    # A Mac with ltvm's own QEMU, which builds only aarch64.
+    mp.setattr(
+        page_reporting, "macos_qemu_releases", lambda arch: arch == "aarch64"
+    )
     _everywhere(mp, "is_wsl2", _returns(False))
     fake_sys = _Proxy(sys, platform="darwin" if kind.macos else "linux")
     for mod in (qemu_run, cluster_failover):

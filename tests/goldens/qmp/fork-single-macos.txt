@@ -26,7 +26,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=tpl quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=tpl quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -81,6 +81,8 @@ QEMU
   virtio-blk-pci,drive=disk6
   -drive
   id=disk6,file=@ROOT@/vms/overlays/tpl-disk6.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1792M,mem-path=@ROOT@/forks/.new/tpl/guest.ram,merge=off,share=on
   -uuid
@@ -137,7 +139,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=wrk quiet
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.77.0.15 fc_gw=10.77.0.2 fc_name=wrk quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -192,6 +194,8 @@ QEMU
   virtio-blk-pci,drive=disk6
   -drive
   id=disk6,file=@ROOT@/vms/overlays/wrk-disk6.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
   memory-backend-file,id=pc.ram,size=1792M,mem-path=@ROOT@/forks/template/tpl/guest.ram,merge=off,share=off,readonly=on,rom=off
   -uuid

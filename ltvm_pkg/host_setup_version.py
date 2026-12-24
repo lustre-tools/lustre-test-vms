@@ -24,6 +24,7 @@ History:
   7: KSM on, now and at boot, where ksmtuned does not manage it.
   8: ltvm-packaged QEMU on Linux.
   9: shared IPv4 reservations for the Linux bridge.
+  10: QEMU 11.2.0-2 on macOS, which gives guest memory back.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-HOST_SETUP_VERSION = 9
+HOST_SETUP_VERSION = 10
 
 NOTICE_INTERVAL = timedelta(hours=24)
 

@@ -1544,8 +1544,11 @@ compatible.  `PAGE_REPORTING` in the `.info` file: `1`/`0` as
 `--page-reporting`/`--no-page-reporting` asked (`create`, `cluster
 create`; `vm set --page-reporting on|off|default` on a stopped VM),
 empty for the host's default, `[memory] page_reporting` in
-`/etc/ltvm.conf`, which is on unless set.  macOS gets nothing: it has
-not been measured there.  On test queues it saved nothing with host
+`/etc/ltvm.conf`, which is on unless set.  On macOS QEMU's discard frees
+nothing, so it takes ltvm's own QEMU (`macos_qemu_releases` looks for a
+string of `shmrdma/macos/qemu-hvf-release-ram.patch`), which swaps the
+range for fresh memory; there a 1792 MiB fork running recovery-small
+held 824 MiB on average against 1017.  On test queues it saved nothing with host
 KSM on (KSM already merges freed guest memory as zero pages) and cut a
 guest's hold from 72% to 63% of `-m` with KSM off; it cost no test
 time either way.  A test guest frees little, because it keeps its
@@ -1565,7 +1568,7 @@ also keeps its stale contents, which KSM cannot merge; zeroed, KSM's
 zero page merging takes it. `GUEST_RECLAIM` in the `.info` file works
 like `PAGE_REPORTING` (`--guest-reclaim`/`--no-guest-reclaim`, `vm set
 --guest-reclaim on|off|default`, `[memory] guest_reclaim`, on unless
-set; nothing on macOS). Measured on Sookie with KSM on, 2 GiB guests,
+set; on macOS only the reporting order, with ltvm's QEMU). Measured on Sookie with KSM on, 2 GiB guests,
 the review suites (`plans/ltvm-test-time/data/sookie-reclaim-1214`): a
 single VM's PSS fell from 0.47 to 0.27 of `-m` (sd 0.11 to 0.07, p95
 0.67 to 0.38) and a cluster node's from 0.28 to 0.22, with the same test

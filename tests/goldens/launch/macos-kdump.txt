@@ -20,7 +20,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=1 crashkernel=512M net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.40 fc_gw=192.168.105.1 fc_name=co1-vm quiet
+  console=ttyAMA0 reboot=k panic=1 crashkernel=512M net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=192.168.105.40 fc_gw=192.168.105.1 fc_name=co1-vm quiet page_reporting.page_reporting_order=3 init_on_free=1
   -nodefaults
   -no-user-config
   -nographic
@@ -59,4 +59,6 @@ QEMU
   virtio-blk-pci,drive=disk3
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co1-vm-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  -device
+  virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 exit 0

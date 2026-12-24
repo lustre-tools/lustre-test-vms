@@ -25,8 +25,8 @@ ignores what it does not know.  The user's --kernel-args come after
 these, so either can be overridden there (``init_on_free=0``).
 
 ``[memory] guest_reclaim = off`` in /etc/ltvm.conf turns it off for
-every VM that does not say otherwise (``--guest-reclaim``).  Linux
-only, like the reporting balloon: it has not been measured on macOS.
+every VM that does not say otherwise (``--guest-reclaim``).  On macOS
+it is only the reporting order, and like the balloon needs ltvm's QEMU.
 """
 
 from __future__ import annotations
@@ -65,16 +65,18 @@ def label(value: bool | None) -> str:
 def wanted(vm: VMInfo) -> bool:
     """Whether *vm* gets the reclaim arguments at this start.
 
-    A VM that asked for it by name gets a note on macOS; one that only
-    inherits the site default does not.
+    On macOS it follows the reporting balloon, which needs ltvm's own
+    QEMU there.  A VM that asked for it by name gets a note when that is
+    missing; one that only inherits the site default does not.
     """
     on = site_default() if vm.guest_reclaim is None else vm.guest_reclaim
     if not on:
         return False
-    if is_macos():
+    if is_macos() and not page_reporting.macos_qemu_releases(vm.arch):
         if vm.guest_reclaim:
             print(
-                "note: --guest-reclaim does nothing on macOS",
+                "note: --guest-reclaim needs ltvm's own QEMU on macOS "
+                "(ltvm doctor --fix)",
                 file=sys.stderr,
             )
         return False

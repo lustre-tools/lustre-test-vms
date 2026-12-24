@@ -839,7 +839,9 @@ back within ten seconds. On a host with KSM on, a queue of sanity,
 sanityn and recovery-small held the same with it or without, because
 KSM already merges most freed guest memory as zero pages; with KSM off,
 a guest running sanity held 63% of its `--mem` with it against 72%
-without. It did not slow the tests.
+without. It did not slow the tests. A Mac needs ltvm's own QEMU for it
+(`ltvm doctor` says when it is out of date); there a forked VM running
+recovery-small held a fifth less.
 `--no-page-reporting` leaves the device off
 (`create` and `cluster create`), and an admin can turn it off for
 every VM that does not ask for it:
