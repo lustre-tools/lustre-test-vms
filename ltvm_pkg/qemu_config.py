@@ -9,7 +9,7 @@ QEMU_SOURCE_VERSION = "11.2.0"
 QEMU_VERSION = f"{QEMU_SOURCE_VERSION}-2"
 QEMU_PACKAGE = f"ltvm-{QEMU_VERSION}"
 # Built from the same source; only the package revision is its own.
-QEMU_MACOS_VERSION = f"{QEMU_SOURCE_VERSION}-2"
+QEMU_MACOS_VERSION = f"{QEMU_SOURCE_VERSION}-3"
 QEMU_SOURCE_SHA256 = (
     "baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5"
 )

@@ -1,0 +1,1464 @@
+hvf: run arm64 guests with a 64K translation granule
+
+Apple's CPUs translate with 4K and 16K granules only, so a kernel built
+for 64K pages could only be emulated.  With -accel hvf,shadow-64k=on the
+CPU walks a second set of stage 1 tables, in the 16K granule, that QEMU
+fills from the guest's as they are used and empties when the guest
+invalidates its TLB.  Everything else about the guest stays the same,
+and nothing changes without the option or while the guest uses another
+granule.
+
+It relies on Hypervisor.framework calls that are not in its headers,
+looked up at run time, and needs kernel-irqchip=off and
+virtualization=off.  ltvm's docs/HVF_64K.md has the design.
+
+ltvm looks for the option's name to tell whether a QEMU has this.
+
+diff --git a/accel/hvf/hvf-accel-ops.c b/accel/hvf/hvf-accel-ops.c
+index 65db99c..bffe34f 100644
+--- a/accel/hvf/hvf-accel-ops.c
++++ b/accel/hvf/hvf-accel-ops.c
+@@ -136,7 +136,8 @@ static int hvf_init_vcpu(CPUState *cpu)
+     cpu->accel->guest_debug_enabled = false;
+ 
+     r = hv_vcpu_create(&cpu->accel->fd,
+-                       (hv_vcpu_exit_t **)&cpu->accel->exit, NULL);
++                       (hv_vcpu_exit_t **)&cpu->accel->exit,
++                       hvf_shadow_64k_vcpu_config());
+ #else
+     r = hv_vcpu_create(&cpu->accel->fd, HV_VCPU_DEFAULT);
+ #endif
+diff --git a/accel/hvf/hvf-all.c b/accel/hvf/hvf-all.c
+index 5e6395f..471e1d0 100644
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -293,6 +293,18 @@ static void hvf_set_kernel_irqchip(Object *obj, int value,
+     }
+ }
+ 
++#ifdef HOST_AARCH64
++static bool hvf_get_shadow_64k(Object *obj, Error **errp)
++{
++    return hvf_shadow_64k;
++}
++
++static void hvf_set_shadow_64k(Object *obj, bool value, Error **errp)
++{
++    hvf_shadow_64k = value;
++}
++#endif
++
+ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
+ {
+     AccelClass *ac = ACCEL_CLASS(oc);
+@@ -307,6 +319,12 @@ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
+                                    hvf_set_kernel_irqchip);
+     object_class_property_set_description(oc, "kernel-irqchip",
+         "Configure HVF irqchip");
++#ifdef HOST_AARCH64
++    object_class_property_add_bool(oc, "shadow-64k", hvf_get_shadow_64k,
++                                   hvf_set_shadow_64k);
++    object_class_property_set_description(oc, "shadow-64k",
++        "Run guests with 64K translation granules on CPUs without them");
++#endif
+ }
+ 
+ static const TypeInfo hvf_accel_type = {
+diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
+index a8892fe..cae5420 100644
+--- a/include/system/hvf_int.h
++++ b/include/system/hvf_int.h
+@@ -51,6 +51,7 @@ struct AccelCPUState {
+     bool guest_debug_enabled;
+     struct QEMUTimer *wfi_timer;
+     unsigned ram_releases;
++    struct HVFShadow64k *shadow_64k;
+ #endif
+ };
+ 
+@@ -80,6 +81,13 @@ void hvf_arch_update_guest_debug(CPUState *cpu);
+ void hvf_protect_clean_range(hwaddr addr, size_t size);
+ void hvf_unprotect_dirty_range(hwaddr addr, size_t size);
+ 
++#ifdef __aarch64__
++/* Run guests that use a 64K translation granule on CPUs without one */
++extern bool hvf_shadow_64k;
++/* The vCPU configuration that needs, or NULL for the default */
++hv_vcpu_config_t hvf_shadow_64k_vcpu_config(void);
++#endif
++
+ struct hvf_sw_breakpoint {
+     vaddr pc;
+     vaddr saved_insn;
+diff --git a/target/arm/arm-powerctl.c b/target/arm/arm-powerctl.c
+index ef14a1f..8114ddd 100644
+--- a/target/arm/arm-powerctl.c
++++ b/target/arm/arm-powerctl.c
+@@ -15,6 +15,7 @@
+ #include "arm-powerctl.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
++#include "system/hw_accel.h"
+ #include "system/tcg.h"
+ #include "target/arm/multiprocessing.h"
+ #include "trace.h"
+@@ -80,6 +81,8 @@ static void arm_set_cpu_on_async_work(CPUState *target_cpu_state,
+ 
+     /* Start the new CPU at the requested address */
+     cpu_set_pc(target_cpu_state, info->entry);
++    /* HVF would go on with the registers it had at CPU_OFF */
++    cpu_synchronize_post_reset(target_cpu_state);
+ 
+     g_free(info);
+ 
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index a9b801d..4aeb5b6 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -38,6 +38,7 @@
+ #include "target/arm/gtimer.h"
+ #include "target/arm/trace.h"
+ #include "trace.h"
++#include "shadow64k.h"
+ #include "migration/vmstate.h"
+ 
+ #include "gdbstub/enums.h"
+@@ -797,6 +798,8 @@ int hvf_arch_get_registers(CPUState *cpu)
+ 
+     assert(!cpu->vcpu_dirty);
+ 
++    hvf_shadow_64k_expose(cpu);
++
+     for (i = 0; i < ARRAY_SIZE(hvf_reg_match); i++) {
+         ret = hv_vcpu_get_reg(cpu->accel->fd, hvf_reg_match[i].reg, &val);
+         *(uint64_t *)((void *)env + hvf_reg_match[i].offset) = val;
+@@ -933,6 +936,7 @@ int hvf_arch_get_registers(CPUState *cpu)
+         }
+     }
+     assert(write_list_to_cpustate(arm_cpu));
++    hvf_shadow_64k_adopt(cpu);
+ 
+     aarch64_restore_sp(env, arm_current_el(env));
+ 
+@@ -1075,6 +1079,7 @@ int hvf_arch_put_registers(CPUState *cpu)
+         ret = hv_vcpu_set_sys_reg(cpu->accel->fd, hvf_id, val);
+         assert_hvf_ok(ret);
+     }
++    hvf_shadow_64k_adopt(cpu);
+ 
+     ret = hv_vcpu_set_vtimer_offset(cpu->accel->fd, hvf_state->vtimer_offset);
+     assert_hvf_ok(ret);
+@@ -1206,6 +1211,10 @@ static bool hvf_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
+ 
+     clamp_id_aa64mmfr0_parange_to_ipa_size(&host_isar);
+ 
++    if (hvf_shadow_64k) {
++        FIELD_DP64_IDREG(&host_isar, ID_AA64MMFR0, TGRAN64, 0);
++    }
++
+     /*
+      * Windows wants at least the PMU's cycles counter to be available.
+      *
+@@ -1280,6 +1289,10 @@ uint32_t hvf_arch_get_max_ipa_bit_size(void)
+     uint32_t max_ipa_size;
+     hv_return_t ret = hv_vm_config_get_max_ipa_size(&max_ipa_size);
+     assert_hvf_ok(ret);
++    if (hvf_shadow_64k) {
++        /* Its tables go above the guest's address space */
++        max_ipa_size--;
++    }
+ 
+     /*
+      * We clamp any IPA size we want to back the VM with to a valid PARange
+@@ -1315,6 +1328,7 @@ void hvf_arm_set_cpu_features_from_host(ARMCPU *cpu)
+ 
+ void hvf_arch_vcpu_destroy(CPUState *cpu)
+ {
++    hvf_shadow_64k_destroy_vcpu(cpu);
+     if (!hvf_irqchip_in_kernel()) {
+         timer_free(cpu->accel->wfi_timer);
+         cpu->accel->wfi_timer = NULL;
+@@ -1338,8 +1352,13 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
+ {
+     hv_return_t ret;
+     hv_vm_config_t config = hv_vm_config_create();
++    uint32_t ipa_bits = hvf_shadow_64k_ipa_bits(pa_range);
+ 
+-    ret = hv_vm_config_set_ipa_size(config, pa_range);
++    if (!ipa_bits) {
++        ret = HV_UNSUPPORTED;
++        goto cleanup;
++    }
++    ret = hv_vm_config_set_ipa_size(config, ipa_bits);
+     if (ret != HV_SUCCESS) {
+         goto cleanup;
+     }
+@@ -1360,6 +1379,9 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
+     }
+ 
+     ret = hv_vm_create(config);
++    if (ret == HV_SUCCESS) {
++        hvf_shadow_64k_init();
++    }
+     if (hvf_irqchip_in_kernel()) {
+         if (__builtin_available(macOS 15.0, *)) {
+             /*
+@@ -1510,6 +1532,8 @@ int hvf_arch_init_vcpu(CPUState *cpu)
+                                              hvf_wfi_timer_cb, cpu);
+     }
+ 
++    hvf_shadow_64k_init_vcpu(cpu);
++
+     aarch64_add_sme_properties(OBJECT(cpu));
+     return 0;
+ }
+@@ -2356,6 +2380,12 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+     hv_return_t r;
+     int ret = 0;
+ 
++    if (hvf_shadow_64k_exit(cpu)) {
++        /* After a fault the guest has yet to run the instruction */
++        return ec == EC_SYSTEMREGISTERTRAP && cpu_single_stepping(cpu) ?
++               EXCP_DEBUG : 0;
++    }
++
+     switch (ec) {
+     case EC_SOFTWARESTEP: {
+         ret = EXCP_DEBUG;
+@@ -2642,6 +2672,12 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
+         bql_unlock();
+         cpu_exec_start(cpu);
+         r = hv_vcpu_run(cpu->accel->fd);
++        while (r == HV_SUCCESS && !cpu->accel->vtimer_masked &&
++               !cpu_single_stepping(cpu) && hvf_shadow_64k_exit(cpu)) {
++            /* A kick that came meanwhile makes this return at once */
++            hvf_inject_interrupts(cpu);
++            r = hv_vcpu_run(cpu->accel->fd);
++        }
+         cpu_exec_end(cpu);
+         bql_lock();
+         switch (r) {
+@@ -2677,6 +2713,7 @@ static void hvf_vm_state_change(void *opaque, bool running, RunState state)
+         /* Update vtimer offset on all CPUs */
+         hvf_state->vtimer_offset = mach_absolute_time() - s->vtimer_val;
+         cpu_synchronize_all_states();
++        hvf_shadow_64k_reset();
+ 
+         /*
+          * After migration restore (or any resume), the wfi_timer is not
+diff --git a/target/arm/hvf/meson.build b/target/arm/hvf/meson.build
+index afc509a..1324070 100644
+--- a/target/arm/hvf/meson.build
++++ b/target/arm/hvf/meson.build
+@@ -1,3 +1,4 @@
+ arm_system_ss.add(when: [hvf, 'CONFIG_HVF'], if_true: files(
+   'hvf.c',
++  'shadow64k.c',
+ ))
+diff --git a/target/arm/hvf/shadow64k.c b/target/arm/hvf/shadow64k.c
+new file mode 100644
+index 0000000..90efbf6
+--- /dev/null
++++ b/target/arm/hvf/shadow64k.c
+@@ -0,0 +1,1171 @@
++/*
++ * 64K-granule guests on CPUs without a 64K granule (Apple silicon)
++ *
++ * The CPU never sees the guest's stage 1 tables.  It walks a second set,
++ * in the 16K granule, that QEMU fills on demand: one 64K page is four
++ * consecutive 16K entries.  Stage 2 is untouched.
++ *
++ * The shadow is a big TLB.  An entry that has not been filled is
++ * "poison": a valid descriptor whose address has no stage 2 mapping, so
++ * using it exits to QEMU, which walks the guest's tables and fills the
++ * entry or gives the guest its fault.  The guest's TLB invalidates are
++ * trapped and turn entries back into poison.  Its tables are neither
++ * write protected nor watched: the architecture makes it invalidate
++ * before it relies on a changed entry, and never requires that for an
++ * entry that was invalid or had its access flag clear, so those are not
++ * kept.
++ *
++ * All of it is off, traps included, while a vCPU's TCR_EL1 does not
++ * select the 64K granule.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/bitops.h"
++#include "qemu/rcu.h"
++#include "qemu/processor.h"
++#include "system/hvf.h"
++#include "system/hvf_int.h"
++#include "system/address-spaces.h"
++#include "system/memory.h"
++#include "system/ram_addr.h"
++#include "cpu.h"
++#include "internals.h"
++#include "syndrome.h"
++#include "shadow64k.h"
++
++#include <dlfcn.h>
++#include <os/lock.h>
++#include <Hypervisor/Hypervisor.h>
++
++bool hvf_shadow_64k;
++
++/*
++ * Exported by Hypervisor.framework but not declared in its headers, so
++ * looked up by name.
++ */
++static hv_return_t (*set_control)(hv_vcpu_t, uint32_t, uint64_t);
++static hv_return_t (*get_control)(hv_vcpu_t, uint32_t, uint64_t *);
++static hv_return_t (*set_fgt_enabled)(hv_vcpu_config_t, bool);
++static hv_return_t (*stage1_tlb_op)(uint32_t space, uint32_t op, uint64_t xt);
++
++enum { CTL_HCR = 0, CTL_HFGRTR = 11, CTL_HFGWTR = 12, CTL_HFGITR = 13 };
++enum { OP_ASIDE1 = 0, OP_VMALLE1 = 5, OP_RVAE1 = 6 };
++
++#define HCR_TTLB_BIT    BIT_ULL(25)
++#define FGT_TCR         BIT_ULL(32)
++#define FGT_TTBRS       (BIT_ULL(36) | BIT_ULL(37))
++#define FGT_AT          MAKE_64BIT_MASK(12, 6)
++
++#define TCR_A1          BIT_ULL(22)
++#define TCR_HA_HD       (BIT_ULL(39) | BIT_ULL(40))
++#define TTBR_ASID       MAKE_64BIT_MASK(48, 16)
++
++/* Descriptors, the same in both granules */
++#define D_VALID         BIT_ULL(0)
++#define D_TABLE         BIT_ULL(1)      /* or page, at level 3 */
++#define D_AP_EL0        BIT_ULL(6)
++#define D_AP_RO         BIT_ULL(7)
++#define D_SH_INNER      (3ULL << 8)
++#define D_AF            BIT_ULL(10)
++#define D_NG            BIT_ULL(11)
++#define D_GP            BIT_ULL(50)
++#define D_PXN           BIT_ULL(53)
++#define D_UXN           BIT_ULL(54)
++#define D_ATTRS         (MAKE_64BIT_MASK(2, 10) | D_GP | D_PXN | D_UXN)
++/* Bits the CPU ignores in a table descriptor: how a level 3 table is used */
++#define D_SW_BLOCK      BIT_ULL(55)     /* filled from a guest block */
++#define D_SW_USER       BIT_ULL(56)     /* poisoned for user addresses */
++
++#define PAGE_16K        0x4000ULL
++#define PAGE_64K        0x10000ULL
++#define ENTRIES         2048
++#define L3_SPAN         (ENTRIES * PAGE_16K)        /* 32M */
++#define GUEST_BLOCK     (16 * L3_SPAN)              /* 512M */
++
++#define POOL_PAGES      4096                        /* 64M of tables */
++#define POOL_SIZE       (POOL_PAGES * PAGE_16K)
++
++/* Shadow tables for one guest table root, as used with one ASID */
++typedef struct Context {
++    uint64_t root;
++    unsigned bits;              /* VA size */
++    uint16_t asid;              /* 0 for TTBR1: shared by all of them */
++    bool high;                  /* TTBR1 */
++    bool table_perms;           /* see has_table_perms() */
++    bool odd;                   /* has global low or non-global high pages */
++    int top;                    /* pool page of the shadow root */
++    int pages;                  /* list of the tables below it */
++    QLIST_ENTRY(Context) next;
++} Context;
++
++struct HVFShadow64k {
++    bool on;
++    bool on_half[2];
++    uint64_t ttbr[2], tcr;      /* the guest's values, while on */
++    uint64_t hw_ttbr[2];
++    uint64_t retried;           /* address of a fault that had an entry */
++    uint64_t hcr, hfgrtr, hfgwtr, hfgitr;
++    Context *ctx[2];
++    QLIST_ENTRY(HVFShadow64k) next;
++};
++typedef struct HVFShadow64k Shadow;
++
++typedef struct Walk {
++    int fsc;                    /* fault status code, 0 for a valid page */
++    int level;
++    uint64_t pa;                /* of the 64K page */
++    uint64_t attrs;             /* D_ATTRS bits, table bits folded in */
++    uint64_t *ptes;             /* guest's level 3 table, NULL for a block */
++    uint64_t table_attrs;
++} Walk;
++
++/*
++ * Guards everything below, and the contents of the tables.  Held for
++ * about a microsecond, so sleeping for it costs more than it saves.
++ */
++static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++static uint64_t (*pool)[ENTRIES];
++static uint64_t pool_ipa, poison_ipa;
++static unsigned min_ips;        /* TCR_EL1.IPS that covers both */
++static int pool_next[POOL_PAGES], pool_free = -1;
++static int empty_root;          /* a root for tables nothing is filled from */
++static uint64_t filler[3][ENTRIES]; /* poison: tables, kernel, user pages */
++/*
++ * Entries poisoned whose flush is still to come: until it is done, a CPU
++ * may use what the tables no longer show.
++ */
++static unsigned flushing;
++static unsigned odd_contexts;
++#define BUCKETS 256
++static QLIST_HEAD(, Context) contexts[BUCKETS];     /* by ASID */
++static QLIST_HEAD(, Context) high_contexts;
++static QLIST_HEAD(, HVFShadow64k) shadows;
++
++
++static void lock_shadow(void)
++{
++    for (int i = 0; i < 2000; i++) {
++        if (os_unfair_lock_trylock(&lock)) {
++            return;
++        }
++        cpu_relax();
++    }
++    os_unfair_lock_lock(&lock);
++}
++
++static void unlock_shadow(void)
++{
++    os_unfair_lock_unlock(&lock);
++}
++
++/* ------------------------------------------------------------------ */
++/* Hardware TLB                                                        */
++
++static void table_sync(void)
++{
++    asm volatile("dsb ishst" : : : "memory");
++}
++
++static void flush_op(uint32_t op, uint64_t xt)
++{
++    hv_return_t r;
++
++    table_sync();
++    r = stage1_tlb_op(0, op, xt);
++    assert_hvf_ok(r);
++}
++
++static void flush_all(void)
++{
++    flush_op(OP_VMALLE1, 0);
++}
++
++/* Flush [va, va + len), a multiple of 64K, for one ASID and global pages */
++static void flush_range(uint64_t va, uint64_t len, uint16_t asid)
++{
++    uint64_t units = len / PAGE_16K / 2;    /* (NUM + 1) << (5 * SCALE) */
++    int scale = 0;
++
++    while (units > 32) {
++        units = DIV_ROUND_UP(units, 32);
++        scale++;
++    }
++    if (scale > 3) {
++        flush_all();
++        return;
++    }
++    flush_op(OP_RVAE1, (uint64_t)asid << 48 | 2ULL << 46 |
++             (uint64_t)scale << 44 | (units - 1) << 39 |
++             extract64(va, 14, 37));
++}
++
++/* ------------------------------------------------------------------ */
++/* Shadow tables                                                       */
++
++static inline bool is_poison(uint64_t desc)
++{
++    return extract64(desc, 14, 34) == poison_ipa >> 14;
++}
++
++static inline void set_desc(uint64_t *p, uint64_t desc)
++{
++    qatomic_set(p, desc);
++}
++
++/*
++ * At level 3 the poison has to pass the stage 1 permission check of
++ * whatever may touch it.  EL1 cannot execute what EL0 can access, nor
++ * read, with EPAN, what EL0 can execute, so it depends on whose
++ * addresses the table covers.
++ */
++static uint64_t poison_desc(int level, bool user)
++{
++    uint64_t desc = poison_ipa | D_VALID | D_TABLE;
++
++    if (level == 3) {
++        desc |= D_AF | D_SH_INNER | D_NG | (user ? D_AP_EL0 : D_UXN);
++    }
++    return desc;
++}
++
++static void poison(uint64_t *p, int n, uint64_t desc)
++{
++    for (int i = 0; i < n; i++) {
++        set_desc(&p[i], desc);
++    }
++}
++
++/* Level of a root table for a VA size, in the 16K granule */
++static int top_level(unsigned bits)
++{
++    return bits > 47 ? 0 : bits > 36 ? 1 : 2;
++}
++
++static uint64_t *entry(int page, int level, unsigned bits, uint64_t va)
++{
++    int shift = 14 + 11 * (3 - level);
++
++    return &pool[page][extract64(va, shift, MIN(11, (int)bits - shift))];
++}
++
++static int desc_page(uint64_t desc)
++{
++    return extract64(desc, 14, 34) - (pool_ipa >> 14);
++}
++
++static uint64_t table_desc(int page)
++{
++    return (pool_ipa + page * PAGE_16K) | D_VALID | D_TABLE;
++}
++
++/*
++ * Drop everything a context holds.  The caller flushes the TLB before it
++ * unlocks or allocates.
++ */
++static void empty_context(Context *c)
++{
++    Shadow *s;
++    int page;
++
++    while ((page = c->pages) >= 0) {
++        c->pages = pool_next[page];
++        pool_next[page] = pool_free;
++        pool_free = page;
++    }
++    if (c->odd) {
++        c->odd = false;
++        odd_contexts--;
++    }
++
++    QLIST_FOREACH(s, &shadows, next) {
++        if (s->ctx[c->high] == c) {
++            /* A vCPU is using it: keep the root */
++            poison(entry(c->top, top_level(c->bits), c->bits, 0),
++                   1 << (c->bits - 14 - 11 * (3 - top_level(c->bits))),
++                   poison_desc(0, false));
++            return;
++        }
++    }
++    pool_next[c->top] = pool_free;
++    pool_free = c->top;
++    QLIST_REMOVE(c, next);
++    g_free(c);
++}
++
++static void empty_all(void)
++{
++    Context *c, *tmp;
++
++    for (int i = 0; i < BUCKETS; i++) {
++        QLIST_FOREACH_SAFE(c, &contexts[i], next, tmp) {
++            empty_context(c);
++        }
++    }
++    QLIST_FOREACH_SAFE(c, &high_contexts, next, tmp) {
++        empty_context(c);
++    }
++    flush_all();
++}
++
++static int alloc_page(int level, bool user)
++{
++    int page = pool_free;
++
++    if (page >= 0) {
++        pool_free = pool_next[page];
++        /* No CPU can reach it yet */
++        memcpy(pool[page], filler[level < 3 ? 0 : 1 + user], PAGE_16K);
++    }
++    return page;
++}
++
++/*
++ * Poison what a context holds for [va, last].  Returns the size of what
++ * has to be flushed around each address: 0 if nothing was there.
++ */
++static uint64_t poison_range(Context *c, uint64_t va, uint64_t last)
++{
++    uint64_t group = va & -GUEST_BLOCK;
++    uint64_t hit = 0;
++
++    for (;;) {
++        uint64_t span = GUEST_BLOCK;
++        uint64_t *l2 = NULL;
++        int page = c->top;
++
++        for (int level = top_level(c->bits); ; level++) {
++            uint64_t *e = entry(page, level, c->bits, group);
++
++            if (level == 2) {
++                l2 = e;
++                break;
++            }
++            if (is_poison(*e)) {
++                span = 1ULL << (14 + 11 * (3 - level));
++                break;
++            }
++            page = desc_page(*e);
++        }
++
++        for (int i = 0; l2 && i < 16; i++) {
++            uint64_t start = group + i * L3_SPAN, end = start + L3_SPAN - 1;
++            uint64_t desc = l2[i], *l3, poisoned;
++
++            if (is_poison(desc)) {
++                continue;
++            }
++            if (!(desc & D_SW_BLOCK)) {
++                /* One address stands for all of a guest block, but not here */
++                if (start > last || end < va) {
++                    continue;
++                }
++                start = MAX(start, va);
++                end = MIN(end, last);
++            }
++            l3 = pool[desc_page(desc)];
++            poisoned = poison_desc(3, desc & D_SW_USER);
++            for (int j = extract64(start, 14, 11);
++                 j <= extract64(end, 14, 11); j++) {
++                if (l3[j] != poisoned) {
++                    set_desc(&l3[j], poisoned);
++                    hit |= desc & D_SW_BLOCK ? GUEST_BLOCK : PAGE_64K;
++                }
++            }
++        }
++
++        group = (group & -span) + span;
++        if (!group || group > last) {
++            return hit;
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Guest tables                                                        */
++
++static void *guest_table(uint64_t gpa, uint64_t len)
++{
++    hwaddr xlat, l = len;
++    MemoryRegion *mr = address_space_translate(&address_space_memory, gpa,
++                                               &xlat, &l, false,
++                                               MEMTXATTRS_UNSPECIFIED);
++
++    if (!memory_region_is_ram(mr) || l < len) {
++        return NULL;
++    }
++    return qemu_map_ram_ptr(mr->ram_block, xlat);
++}
++
++static uint64_t fold_attrs(uint64_t pte, uint64_t table)
++{
++    uint64_t attrs = pte & D_ATTRS;
++
++    if (table & BIT_ULL(62)) {
++        attrs |= D_AP_RO;
++    }
++    if (table & BIT_ULL(61)) {
++        attrs &= ~D_AP_EL0;
++    }
++    if (table & BIT_ULL(60)) {
++        attrs |= D_UXN;
++    }
++    if (table & BIT_ULL(59)) {
++        attrs |= D_PXN;
++    }
++    return attrs;
++}
++
++static unsigned va_bits(Shadow *s, bool high)
++{
++    return 64 - extract64(s->tcr, high ? 16 : 0, 6);
++}
++
++static uint64_t guest_root(Shadow *s, bool high)
++{
++    return s->ttbr[high] & MAKE_64BIT_MASK(6, 42);
++}
++
++/* Whether the permissions in table descriptors count */
++static bool has_table_perms(Shadow *s, bool high)
++{
++    return !(s->tcr & BIT_ULL(41 + high));      /* HPD0, HPD1 */
++}
++
++/* Walk the guest's own tables.  Call with the RCU read lock held. */
++static Walk guest_walk(Shadow *s, uint64_t va)
++{
++    bool high = extract64(va, 55, 1);
++    unsigned bits = va_bits(s, high);
++    int level = bits > 42 ? 1 : bits > 29 ? 2 : 3;
++    uint64_t table = guest_root(s, high);
++    Walk w = {};
++
++    for (;; level++) {
++        int shift = 16 + 13 * (3 - level);
++        int width = MIN(13, (int)bits - shift);
++        uint64_t *ptes = guest_table(table, 8ULL << width);
++        uint64_t desc;
++
++        w.level = level;
++        if (!ptes) {
++            w.fsc = 0x14 + level;       /* external abort on a walk */
++            return w;
++        }
++        desc = qatomic_read(&ptes[extract64(va, shift, width)]);
++        if (!(desc & D_VALID) || (level != 2 && !(desc & D_TABLE))) {
++            w.fsc = 0x04 + level;       /* translation fault */
++            return w;
++        }
++        w.pa = desc & MAKE_64BIT_MASK(shift, 48 - shift);
++        if (w.pa >= pool_ipa) {
++            w.fsc = level;              /* address size fault */
++            return w;
++        }
++        if (level == 3 || !(desc & D_TABLE)) {
++            w.attrs = fold_attrs(desc, w.table_attrs);
++            w.pa |= va & ((1ULL << shift) - PAGE_64K);
++            w.ptes = level == 3 ? ptes : NULL;
++            if (!(desc & D_AF)) {
++                w.fsc = 0x08 + level;   /* access flag fault */
++            }
++            return w;
++        }
++        table = desc & MAKE_64BIT_MASK(16, 32);
++        if (has_table_perms(s, high)) {
++            w.table_attrs |= desc & MAKE_64BIT_MASK(59, 4);
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Filling                                                             */
++
++static uint16_t current_asid(Shadow *s)
++{
++    return extract64(s->ttbr[!!(s->tcr & TCR_A1)], 48, 16);
++}
++
++static Context *find_context(Shadow *s, bool high)
++{
++    uint16_t asid = high ? 0 : current_asid(s);
++    uint64_t root = guest_root(s, high);
++    unsigned bits = va_bits(s, high);
++    Context *c;
++
++    if (high) {
++        c = QLIST_FIRST(&high_contexts);
++    } else {
++        c = QLIST_FIRST(&contexts[asid % BUCKETS]);
++    }
++    for (; c; c = QLIST_NEXT(c, next)) {
++        if (c->root == root && c->asid == asid && c->bits == bits &&
++            c->table_perms == has_table_perms(s, high)) {
++            break;
++        }
++    }
++    return c;
++}
++
++/* Point the CPU at the shadow of what the guest's TTBRs name */
++static void load_roots(CPUState *cpu, Shadow *s)
++{
++    for (int high = 0; high < 2; high++) {
++        uint64_t val = s->ttbr[high];
++
++        s->ctx[high] = s->on_half[high] ? find_context(s, high) : NULL;
++        if (s->on_half[high]) {
++            Context *c = s->ctx[high];
++
++            /* Without the guest's CnP bit */
++            val = (val & TTBR_ASID) |
++                  (pool_ipa + (c ? c->top : empty_root) * PAGE_16K);
++        }
++        if (val != s->hw_ttbr[high]) {
++            hv_return_t r = hv_vcpu_set_sys_reg(cpu->accel->fd,
++                                                high ? HV_SYS_REG_TTBR1_EL1
++                                                     : HV_SYS_REG_TTBR0_EL1,
++                                                val);
++            assert_hvf_ok(r);
++            s->hw_ttbr[high] = val;
++        }
++    }
++}
++
++/*
++ * The level 3 table for @va, made if need be; -1 when the pool is empty.
++ * @ptw: the CPU stopped before it got there.
++ */
++static int get_l3(CPUState *cpu, Shadow *s, uint64_t va, bool user, bool block,
++                  bool ptw)
++{
++    bool high = extract64(va, 55, 1);
++    uint64_t sw = (user ? D_SW_USER : 0) | (block ? D_SW_BLOCK : 0);
++    Context *c = s->ctx[high];
++    uint64_t *e;
++    int page;
++
++    if (!c) {
++        /* Another vCPU may have made it since this one's last TTBR write */
++        c = find_context(s, high);
++        if (!c) {
++            page = alloc_page(0, false);
++            if (page < 0) {
++                return -1;
++            }
++            c = g_new0(Context, 1);
++            c->root = guest_root(s, high);
++            c->bits = va_bits(s, high);
++            c->table_perms = has_table_perms(s, high);
++            c->asid = high ? 0 : current_asid(s);
++            c->high = high;
++            c->top = page;
++            c->pages = -1;
++            if (high) {
++                QLIST_INSERT_HEAD(&high_contexts, c, next);
++            } else {
++                QLIST_INSERT_HEAD(&contexts[c->asid % BUCKETS], c, next);
++            }
++        }
++        table_sync();
++        load_roots(cpu, s);
++    }
++
++    page = c->top;
++    for (int level = top_level(c->bits); level < 3; level++) {
++        e = entry(page, level, c->bits, va);
++        if (is_poison(*e)) {
++            page = alloc_page(level + 1, user);
++            if (page < 0) {
++                return -1;
++            }
++            pool_next[page] = c->pages;
++            c->pages = page;
++            table_sync();
++            set_desc(e, table_desc(page) | (level == 2 ? sw : 0));
++        } else {
++            page = desc_page(*e);
++        }
++    }
++    if ((*e & (D_SW_USER | D_SW_BLOCK)) != sw) {
++        /* Now used for something else: start it over */
++        poison(pool[page], ENTRIES, poison_desc(3, user));
++        set_desc(e, table_desc(page) | sw);
++        flush_all();
++    } else if (ptw) {
++        /* It keeps the table entries it has walked, poison too */
++        flush_range(va & -PAGE_64K, PAGE_64K, current_asid(s));
++    }
++    return page;
++}
++
++static void fill(CPUState *cpu, Shadow *s, uint64_t va, const Walk *w, bool ptw)
++{
++    bool high = extract64(va, 55, 1);
++    /* Execute-only pages are for EL0 too */
++    bool user = !high && (w->attrs & D_AP_EL0 ||
++                          (w->attrs & (D_PXN | D_UXN)) == D_PXN);
++    int fault = extract64(va, 16, 9);           /* in the 32M */
++    int first = extract64(va, 25, 4) * 512;     /* in the guest's table */
++    uint64_t *l3;
++    Context *c;
++    int page;
++
++    page = get_l3(cpu, s, va, user, !w->ptes, ptw);
++    if (page < 0) {
++        empty_all();
++        load_roots(cpu, s);
++        page = get_l3(cpu, s, va, user, !w->ptes, ptw);
++    }
++    c = s->ctx[high];
++    l3 = pool[page];
++
++    /*
++     * Take every valid page in the 32M that is not there yet, as a CPU
++     * may at any time.
++     */
++    for (int i = 0; i < 512; i++) {
++        uint64_t pa = w->pa + (i - fault) * PAGE_64K, attrs = w->attrs;
++        bool present;
++
++        if (w->ptes && i != fault) {
++            uint64_t pte = qatomic_read(&w->ptes[first + i]);
++
++            pa = pte & MAKE_64BIT_MASK(16, 32);
++            if ((pte & (D_VALID | D_TABLE | D_AF)) !=
++                (D_VALID | D_TABLE | D_AF) || pa >= pool_ipa) {
++                continue;
++            }
++            attrs = fold_attrs(pte, w->table_attrs);
++        }
++        present = !is_poison(l3[i * 4]);
++        if (present && i != fault) {
++            continue;
++        }
++        if (!!(attrs & D_NG) == high && !c->odd) {
++            c->odd = true;
++            odd_contexts++;
++        }
++        if (present && l3[i * 4] == (pa | attrs | D_VALID | D_TABLE) &&
++            s->retried != va) {
++            /* Another vCPU was faster */
++            s->retried = va;
++            continue;
++        }
++        for (int j = 0; j < 4; j++) {
++            set_desc(&l3[i * 4 + j],
++                     (pa + j * PAGE_16K) | attrs | D_VALID | D_TABLE);
++        }
++        if (present) {
++            /* The CPU has the poison, or an old value, cached */
++            s->retried = 0;
++            flush_range(va & -PAGE_64K, PAGE_64K, current_asid(s));
++        }
++    }
++    table_sync();
++}
++
++/* ------------------------------------------------------------------ */
++/* Exits                                                               */
++
++static uint64_t get_reg(CPUState *cpu, hv_reg_t reg)
++{
++    uint64_t val;
++    hv_return_t r = hv_vcpu_get_reg(cpu->accel->fd, reg, &val);
++
++    assert_hvf_ok(r);
++    return val;
++}
++
++static void set_reg(CPUState *cpu, hv_reg_t reg, uint64_t val)
++{
++    hv_return_t r = hv_vcpu_set_reg(cpu->accel->fd, reg, val);
++
++    assert_hvf_ok(r);
++}
++
++static uint64_t get_sysreg(CPUState *cpu, hv_sys_reg_t reg)
++{
++    uint64_t val;
++    hv_return_t r = hv_vcpu_get_sys_reg(cpu->accel->fd, reg, &val);
++
++    assert_hvf_ok(r);
++    return val;
++}
++
++static void set_sysreg(CPUState *cpu, hv_sys_reg_t reg, uint64_t val)
++{
++    hv_return_t r = hv_vcpu_set_sys_reg(cpu->accel->fd, reg, val);
++
++    assert_hvf_ok(r);
++}
++
++/* Take the abort the guest's own tables call for, at EL1 */
++static void inject_abort(CPUState *cpu, uint64_t syndrome, uint64_t va, int fsc)
++{
++    uint64_t pstate = get_reg(cpu, HV_REG_CPSR);
++    uint64_t sctlr = get_sysreg(cpu, HV_SYS_REG_SCTLR_EL1);
++    uint64_t vector = get_sysreg(cpu, HV_SYS_REG_VBAR_EL1);
++    uint64_t esr = syndrome & (R_SYNDROME_EC_MASK | R_SYNDROME_IL_MASK);
++    uint64_t new = pstate & (PSTATE_NZCV | PSTATE_DIT | PSTATE_PAN);
++
++    if (syn_get_ec(syndrome) == EC_DATAABORT) {
++        esr |= syndrome & (BIT_ULL(6) | BIT_ULL(8));    /* WnR, CM */
++    }
++    if (extract64(pstate, 2, 2)) {
++        esr += 1ULL << R_SYNDROME_EC_SHIFT;             /* from EL1 */
++        vector += pstate & 1 ? 0x200 : 0;
++    } else {
++        vector += 0x400;
++    }
++    if (!(sctlr & SCTLR_SPAN)) {
++        new |= PSTATE_PAN;
++    }
++    if (sctlr & SCTLR_DSSBS_64) {
++        new |= PSTATE_SSBS;
++    }
++
++    set_sysreg(cpu, HV_SYS_REG_ESR_EL1, esr | fsc);
++    set_sysreg(cpu, HV_SYS_REG_FAR_EL1, va);
++    set_sysreg(cpu, HV_SYS_REG_ELR_EL1, get_reg(cpu, HV_REG_PC));
++    set_sysreg(cpu, HV_SYS_REG_SPSR_EL1, pstate);
++    set_reg(cpu, HV_REG_CPSR, new | PSTATE_DAIF | PSTATE_MODE_EL1h);
++    set_reg(cpu, HV_REG_PC, vector);
++}
++
++static void handle_abort(CPUState *cpu, Shadow *s,
++                         const hv_vcpu_exit_exception_t *excp)
++{
++    uint64_t va = excp->virtual_address;
++    bool ptw = excp->syndrome & BIT_ULL(7);     /* S1PTW */
++    Walk w = guest_walk(s, va);
++
++    if (!w.fsc) {
++        fill(cpu, s, va, &w, ptw);
++        return;
++    }
++
++    if (syn_get_ec(excp->syndrome) == EC_DATAABORT && ptw &&
++        (va >= PAGE_64K || !extract64(get_reg(cpu, HV_REG_CPSR), 2, 2)) &&
++        get_l3(cpu, s, va, !extract64(va, 55, 1), false, true) >= 0) {
++        /*
++         * The CPU stopped at a table, and then does not say whether the
++         * access was a write.  With a level 3 table it will.  But not for
++         * the kernel's NULL pointers: PAN would turn the translation fault
++         * that Linux knows them by into a permission fault.
++         */
++        table_sync();
++        return;
++    }
++
++    inject_abort(cpu, excp->syndrome, va, w.fsc);
++}
++
++static void handle_tlbi(Shadow *s, uint32_t crm, uint32_t op2, uint64_t xt)
++{
++    uint16_t asid = extract64(xt, 48, 16);
++    uint64_t va, last, len = PAGE_64K;
++    bool any_asid = op2 & 2, all = false;
++    uint64_t hit = 0;
++    Context *c, *tmp;
++
++    if (op2 == 0 && crm != 2 && crm != 5 && crm != 6) {
++        empty_all();
++        return;
++    }
++
++    if (op2 == 2) {
++        QLIST_FOREACH_SAFE(c, &contexts[asid % BUCKETS], next, tmp) {
++            if (c->asid == asid) {
++                hit |= c->pages >= 0;
++                all |= c->odd;
++                empty_context(c);
++            }
++        }
++        QLIST_FOREACH_SAFE(c, &high_contexts, next, tmp) {
++            if (c->odd) {
++                empty_context(c);
++                all = true;
++            }
++        }
++        if (all || !s->on_half[0] || !s->on_half[1]) {
++            flush_all();
++        } else if (hit || flushing) {
++            flush_op(OP_ASIDE1, (uint64_t)asid << 48);
++        }
++        return;
++    }
++
++    if (crm == 2 || crm == 5 || crm == 6) {
++        /* A range: the unit is the page size it names */
++        int shift = 10 + 2 * extract64(xt, 46, 2);
++
++        va = (uint64_t)sextract64(xt, 0, 37) << shift;
++        len = (extract64(xt, 39, 5) + 1)
++              << (5 * extract64(xt, 44, 2) + 1 + shift);
++        len = ROUND_UP(len + (va & (PAGE_64K - 1)), PAGE_64K);
++    } else {
++        va = (uint64_t)sextract64(xt, 0, 44) << 12;
++    }
++    va &= -PAGE_64K;
++    last = va + len - 1 < va ? UINT64_MAX : va + len - 1;
++
++    if (extract64(va, 55, 1)) {
++        QLIST_FOREACH(c, &high_contexts, next) {
++            hit |= poison_range(c, va, last);
++            all |= c->odd;
++        }
++        all |= !s->on_half[1];
++    } else {
++        for (int i = 0; i < BUCKETS; i++) {
++            if (!any_asid && !odd_contexts) {
++                i = asid % BUCKETS;
++            }
++            QLIST_FOREACH(c, &contexts[i], next) {
++                if (any_asid || c->odd || c->asid == asid) {
++                    hit |= poison_range(c, va, last);
++                    all |= c->odd && c->asid != asid;
++                }
++            }
++            if (!any_asid && !odd_contexts) {
++                break;
++            }
++        }
++        all |= any_asid || !s->on_half[0];
++    }
++    if (!hit && !all && !flushing) {
++        return;
++    }
++
++    /* Nothing was freed, so the others need not wait for the flush */
++    flushing++;
++    unlock_shadow();
++    if (all) {
++        flush_all();
++    } else {
++        /* What another vCPU is flushing may have been a whole block */
++        uint64_t unit = hit == PAGE_64K ? PAGE_64K : GUEST_BLOCK;
++        uint64_t start = va & -unit;
++
++        len = ROUND_UP(va + len - start, unit);
++        flush_range(start, len, asid);
++    }
++    lock_shadow();
++    flushing--;
++}
++
++static uint64_t handle_at(CPUState *cpu, Shadow *s, uint32_t crm, uint32_t op2,
++                          uint64_t va)
++{
++    bool write = op2 & 1, el0 = op2 & 2, high = extract64(va, 55, 1);
++    Walk w = { .fsc = 0x04 };           /* translation fault */
++    uint64_t mair;
++
++    if (s->on_half[high] &&
++        sextract64(va, 0, 56) >> va_bits(s, high) == (high ? -1 : 0)) {
++        w = guest_walk(s, va);
++    }
++
++    if (!w.fsc &&
++        ((write && w.attrs & D_AP_RO) || (el0 && !(w.attrs & D_AP_EL0)) ||
++         (crm == 9 && w.attrs & D_AP_EL0 &&
++          get_reg(cpu, HV_REG_CPSR) & PSTATE_PAN))) {
++        w.fsc = 0x0c + w.level;         /* permission fault */
++    }
++    if (w.fsc) {
++        return BIT_ULL(11) | w.fsc << 1 | 1;
++    }
++    mair = get_sysreg(cpu, HV_SYS_REG_MAIR_EL1);
++    return extract64(mair, extract64(w.attrs, 2, 3) * 8, 8) << 56 |
++           w.pa | (va & (PAGE_64K - 1) & ~0xfffULL) | BIT_ULL(11) |
++           extract64(w.attrs, 8, 2) << 7;
++}
++
++/* Start, stop or adjust for the guest's TCR_EL1, now @tcr */
++static void load_tcr(CPUState *cpu, Shadow *s, uint64_t tcr)
++{
++    bool was_on = s->on;
++    hv_return_t r;
++
++    s->tcr = tcr;
++    s->on_half[0] = extract64(tcr, 14, 2) == 1;
++    s->on_half[1] = extract64(tcr, 30, 2) == 3;
++    for (int high = 0; high < 2; high++) {
++        if (s->on_half[high] && (va_bits(s, high) < 29 ||
++                                 va_bits(s, high) > 48)) {
++            warn_report_once("shadow-64k: unsupported TCR_EL1 0x%" PRIx64, tcr);
++            s->on_half[high] = false;
++        }
++    }
++    s->on = s->on_half[0] || s->on_half[1];
++
++    if (s->on != was_on) {
++        r = set_control(cpu->accel->fd, CTL_HCR,
++                        s->hcr | (s->on ? HCR_TTLB_BIT : 0));
++        assert_hvf_ok(r);
++        r = set_control(cpu->accel->fd, CTL_HFGRTR,
++                        s->hfgrtr | (s->on ? FGT_TCR | FGT_TTBRS : 0));
++        assert_hvf_ok(r);
++        r = set_control(cpu->accel->fd, CTL_HFGWTR,
++                        s->hfgwtr | FGT_TCR | (s->on ? FGT_TTBRS : 0));
++        assert_hvf_ok(r);
++        r = set_control(cpu->accel->fd, CTL_HFGITR,
++                        s->hfgitr | (s->on ? FGT_AT : 0));
++        assert_hvf_ok(r);
++    }
++    if (s->on && !was_on) {
++        /* Until now the registers held the guest's values */
++        for (int high = 0; high < 2; high++) {
++            s->ttbr[high] = s->hw_ttbr[high] =
++                get_sysreg(cpu, high ? HV_SYS_REG_TTBR1_EL1
++                                     : HV_SYS_REG_TTBR0_EL1);
++        }
++        /* and its TLB invalidates were not seen */
++        empty_all();
++    }
++    if (s->on || was_on) {
++        load_roots(cpu, s);
++    }
++    if (s->on_half[0]) {
++        tcr = deposit64(tcr, 14, 2, 2);
++    }
++    if (s->on_half[1]) {
++        tcr = deposit64(tcr, 30, 2, 1);
++    }
++    if (s->on) {
++        /* Reach the tables; no hardware updates of AF or dirty state */
++        tcr = deposit64(tcr, 32, 3, MAX(extract64(tcr, 32, 3), min_ips)) &
++              ~TCR_HA_HD;
++    }
++    set_sysreg(cpu, HV_SYS_REG_TCR_EL1, tcr);
++}
++
++static bool handle_sysreg(CPUState *cpu, Shadow *s, uint64_t syndrome)
++{
++    bool isread = syndrome & 1;
++    uint32_t rt = extract64(syndrome, 5, 5);
++    uint32_t op0 = extract64(syndrome, 20, 2), op1 = extract64(syndrome, 14, 3);
++    uint32_t crn = extract64(syndrome, 10, 4), crm = extract64(syndrome, 1, 4);
++    uint32_t op2 = extract64(syndrome, 17, 3);
++    uint64_t val = 0;
++
++    if (op1 != 0) {
++        return false;
++    }
++    if (!isread && rt < 31) {
++        val = get_reg(cpu, HV_REG_X0 + rt);
++    }
++
++    if (op0 == 3 && crn == 2 && crm == 0 && op2 <= 2) {
++        if (isread) {
++            if (rt < 31) {
++                set_reg(cpu, HV_REG_X0 + rt, op2 == 2 ? s->tcr : s->ttbr[op2]);
++            }
++        } else {
++            lock_shadow();
++            if (op2 == 2) {
++                load_tcr(cpu, s, val);
++            } else {
++                s->ttbr[op2] = val;
++                load_roots(cpu, s);
++            }
++            unlock_shadow();
++        }
++    } else if (op0 == 1 && (crn == 8 || crn == 9)) {
++        lock_shadow();
++        handle_tlbi(s, crm, op2, val);
++        unlock_shadow();
++    } else if (op0 == 1 && crn == 7 && (crm == 8 || crm == 9)) {
++        lock_shadow();
++        val = handle_at(cpu, s, crm, op2, val);
++        unlock_shadow();
++        set_sysreg(cpu, HV_SYS_REG_PAR_EL1, val);
++    } else {
++        return false;
++    }
++
++    set_reg(cpu, HV_REG_PC, get_reg(cpu, HV_REG_PC) + 4);
++    return true;
++}
++
++bool hvf_shadow_64k_exit(CPUState *cpu)
++{
++    const hv_vcpu_exit_t *exit = cpu->accel->exit;
++    const hv_vcpu_exit_exception_t *excp = &exit->exception;
++    Shadow *s = cpu->accel->shadow_64k;
++
++    if (!s || exit->reason != HV_EXIT_REASON_EXCEPTION) {
++        return false;
++    }
++
++    RCU_READ_LOCK_GUARD();
++    switch (syn_get_ec(excp->syndrome)) {
++    case EC_DATAABORT:
++    case EC_INSNABORT:
++        if (excp->physical_address >> 14 != poison_ipa >> 14 ||
++            !s->on_half[extract64(excp->virtual_address, 55, 1)]) {
++            return false;
++        }
++        lock_shadow();
++        handle_abort(cpu, s, excp);
++        unlock_shadow();
++        return true;
++    case EC_SYSTEMREGISTERTRAP:
++        return handle_sysreg(cpu, s, excp->syndrome);
++    default:
++        return false;
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* State                                                               */
++
++/* Give the registers the guest's values, for hvf_arch_get_registers() */
++void hvf_shadow_64k_expose(CPUState *cpu)
++{
++    Shadow *s = cpu->accel->shadow_64k;
++
++    if (s && s->on) {
++        set_sysreg(cpu, HV_SYS_REG_TTBR0_EL1, s->ttbr[0]);
++        set_sysreg(cpu, HV_SYS_REG_TTBR1_EL1, s->ttbr[1]);
++        set_sysreg(cpu, HV_SYS_REG_TCR_EL1, s->tcr);
++    }
++}
++
++/* The registers hold the guest's values: shadow them if they ask for it */
++void hvf_shadow_64k_adopt(CPUState *cpu)
++{
++    Shadow *s = cpu->accel->shadow_64k;
++
++    if (!s) {
++        return;
++    }
++    lock_shadow();
++    for (int high = 0; high < 2; high++) {
++        s->ttbr[high] = s->hw_ttbr[high] =
++            get_sysreg(cpu, high ? HV_SYS_REG_TTBR1_EL1
++                                 : HV_SYS_REG_TTBR0_EL1);
++    }
++    load_tcr(cpu, s, get_sysreg(cpu, HV_SYS_REG_TCR_EL1));
++    if (!(get_sysreg(cpu, HV_SYS_REG_SCTLR_EL1) & SCTLR_M)) {
++        empty_all();
++    }
++    unlock_shadow();
++}
++
++/* Memory may have changed behind the guest's back */
++void hvf_shadow_64k_reset(void)
++{
++    if (hvf_shadow_64k) {
++        lock_shadow();
++        empty_all();
++        unlock_shadow();
++    }
++}
++
++hv_vcpu_config_t hvf_shadow_64k_vcpu_config(void)
++{
++    hv_vcpu_config_t config = NULL;
++
++    if (hvf_shadow_64k) {
++        config = hv_vcpu_config_create();
++        assert_hvf_ok(set_fgt_enabled(config, true));
++    }
++    return config;
++}
++
++void hvf_shadow_64k_init_vcpu(CPUState *cpu)
++{
++    hv_vcpu_t fd = cpu->accel->fd;
++    Shadow *s;
++    hv_return_t r;
++
++    if (!hvf_shadow_64k) {
++        return;
++    }
++    s = g_new0(Shadow, 1);
++    r = get_control(fd, CTL_HCR, &s->hcr);
++    assert_hvf_ok(r);
++    r = get_control(fd, CTL_HFGRTR, &s->hfgrtr);
++    assert_hvf_ok(r);
++    r = get_control(fd, CTL_HFGWTR, &s->hfgwtr);
++    assert_hvf_ok(r);
++    r = get_control(fd, CTL_HFGITR, &s->hfgitr);
++    assert_hvf_ok(r);
++    r = set_control(fd, CTL_HFGWTR, s->hfgwtr | FGT_TCR);
++    assert_hvf_ok(r);
++
++    lock_shadow();
++    QLIST_INSERT_HEAD(&shadows, s, next);
++    unlock_shadow();
++    cpu->accel->shadow_64k = s;
++}
++
++void hvf_shadow_64k_destroy_vcpu(CPUState *cpu)
++{
++    Shadow *s = cpu->accel->shadow_64k;
++
++    if (s) {
++        lock_shadow();
++        QLIST_REMOVE(s, next);
++        unlock_shadow();
++        g_free(s);
++        cpu->accel->shadow_64k = NULL;
++    }
++}
++
++/*
++ * The tables and the poison address go just above the guest's address
++ * space, of @ipa_bits: returns the size the VM needs, 0 if there is no
++ * way to do this here.
++ */
++uint32_t hvf_shadow_64k_ipa_bits(uint32_t ipa_bits)
++{
++    if (!hvf_shadow_64k) {
++        return ipa_bits;
++    }
++
++    set_control = dlsym(RTLD_DEFAULT, "_hv_vcpu_set_control_field");
++    get_control = dlsym(RTLD_DEFAULT, "_hv_vcpu_get_control_field");
++    set_fgt_enabled = dlsym(RTLD_DEFAULT, "_hv_vcpu_config_set_fgt_enabled");
++    stage1_tlb_op = dlsym(RTLD_DEFAULT, "_hv_vm_stage1_tlb_op");
++    if (!set_control || !get_control || !set_fgt_enabled || !stage1_tlb_op) {
++        error_report("shadow-64k: this macOS lacks the Hypervisor.framework "
++                     "calls it needs");
++        return 0;
++    }
++    if (hvf_nested_virt_enabled() || hvf_irqchip_in_kernel()) {
++        /* With Apple's GIC none of the traps fire */
++        error_report("shadow-64k needs kernel-irqchip=off and "
++                     "virtualization=off");
++        return 0;
++    }
++    pool_ipa = 1ULL << ipa_bits;
++    poison_ipa = pool_ipa + POOL_SIZE;
++    min_ips = ipa_bits < 40 ? 2 : ipa_bits < 42 ? 3 : ipa_bits < 44 ? 4 : 5;
++    return ipa_bits + 1;
++}
++
++void hvf_shadow_64k_init(void)
++{
++    hv_return_t r;
++
++    if (!hvf_shadow_64k) {
++        return;
++    }
++    pool = mmap(NULL, POOL_SIZE, PROT_READ | PROT_WRITE,
++                MAP_ANON | MAP_PRIVATE, -1, 0);
++    assert(pool != MAP_FAILED);
++    r = hv_vm_map(pool, pool_ipa, POOL_SIZE, HV_MEMORY_READ);
++    assert_hvf_ok(r);
++    for (int i = POOL_PAGES - 1; i >= 0; i--) {
++        pool_next[i] = pool_free;
++        pool_free = i;
++    }
++    for (int i = 0; i < 3; i++) {
++        poison(filler[i], ENTRIES, poison_desc(i ? 3 : 0, i == 2));
++    }
++    empty_root = alloc_page(0, false);
++}
+diff --git a/target/arm/hvf/shadow64k.h b/target/arm/hvf/shadow64k.h
+new file mode 100644
+index 0000000..2df8221
+--- /dev/null
++++ b/target/arm/hvf/shadow64k.h
+@@ -0,0 +1,24 @@
++/*
++ * 64K-granule guests on CPUs without a 64K granule
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HVF_SHADOW64K_H
++#define HVF_SHADOW64K_H
++
++uint32_t hvf_shadow_64k_ipa_bits(uint32_t ipa_bits);
++void hvf_shadow_64k_init(void);
++void hvf_shadow_64k_init_vcpu(CPUState *cpu);
++void hvf_shadow_64k_destroy_vcpu(CPUState *cpu);
++void hvf_shadow_64k_expose(CPUState *cpu);
++void hvf_shadow_64k_adopt(CPUState *cpu);
++void hvf_shadow_64k_reset(void);
++
++/*
++ * Handle the exit just taken if it is the shadow's.  Needs no BQL.
++ * Returns true if the vCPU can go straight on.
++ */
++bool hvf_shadow_64k_exit(CPUState *cpu);
++
++#endif

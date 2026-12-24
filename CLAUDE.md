@@ -1954,6 +1954,19 @@ occurrence wins (`crashkernel=`) takes the user's value.  `root=`,
 ltvm's values, and rc.local configures the guest from `fc_*`.  Fixed at
 create time like the disks; `cluster create` applies it to every node.
 
+**64K pages on Apple Silicon:** `accel_options` reads the page size from
+the arm64 Image header (`kernel_has_64k_pages`, so a target's name does
+not matter) and gives a 64K kernel `-accel
+hvf,kernel-irqchip=off,shadow-64k=on`: ltvm's QEMU keeps a 16K-granule
+copy of the guest's page tables, since the CPU cannot walk 64K ones.  A
+QEMU without the option is refused, because the guest would die with no
+console output.  No EL2 in such a guest, and QEMU's own GIC: with
+Apple's, none of the traps it needs fire.  On QEMU's GIC an idle vCPU
+thread spins up to 20 us before it sleeps, and up to 10 us for the BQL
+(`qemu-hvf-wakeups.patch`), which is what brings Lustre to 4K speed.
+Design, limits and how to stress a change:
+[docs/HVF_64K.md](docs/HVF_64K.md).
+
 **Nested KVM on Apple Silicon:** on macOS, `qemu_run` checks the host's
 EL2 capability and the selected QEMU binary at boot. Native Arm HVF
 guests get EL2 on macOS 15+ with compatible hardware and QEMU 11.1+.
@@ -4820,6 +4833,8 @@ gh issue list / view <n> / create --title ... --body ...
 
 - [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) --
   first-time setup walkthrough.
+- [docs/HVF_64K.md](docs/HVF_64K.md) -- how 64K-page guests run on
+  Apple silicon, and what that costs.
 - [docs/IPV6.md](docs/IPV6.md) -- a cluster's NIDs on IPv6,
   with `cluster deploy --ip-family`, and the suite queue's `ipv6`
   shape for Autotest's review-dne-ipv6.
