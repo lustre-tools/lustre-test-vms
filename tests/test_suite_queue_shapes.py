@@ -13,6 +13,7 @@ import pytest
 from ltvm_pkg import suite_fork, suite_plan
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
+from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
 
@@ -238,6 +239,7 @@ def test_an_rdma_shape_is_refused_before_a_machine_is_made(
     ]
 
 
+@pytest.mark.usefixtures("x86_host")
 def test_an_rdma_cluster_forks_only_from_a_private_vm_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

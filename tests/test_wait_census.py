@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -16,22 +15,9 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import suite_run, wait_census, wait_report
-from tests.host_marks import needs_proc
+from tests.host_marks import needs_bash5, needs_proc
 
 RID = "sanity-20261213-120000"
-
-
-def _bash5() -> bool:
-    bash = shutil.which("bash")
-    if not bash:
-        return False
-    r = subprocess.run(
-        [bash, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True
-    )
-    return r.stdout.strip().isdigit() and int(r.stdout) >= 5
-
-
-needs_bash5 = pytest.mark.skipif(not _bash5(), reason="needs bash 5")
 
 
 # -- the guest script -------------------------------------------------
