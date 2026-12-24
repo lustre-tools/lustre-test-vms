@@ -1355,7 +1355,7 @@ ltvm host capacity --json              # room to admit now, and each
 
 ```bash
 ltvm suite queue --review --lustre-tree ~/lustre-release --kernel 5.14-rhel9.9 \
-    --host local --host big1 --host paf@big2:2222,vms=20,dir=/nvme/q
+    --host local --host big1 --host me@big2:2222,vms=20,dir=/nvme/q
 ```
 
 The queue is planned here, and every suite then runs whole on one host,
