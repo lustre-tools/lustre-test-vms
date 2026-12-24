@@ -10,7 +10,7 @@ QEMU
   -name
   co1-vm
   -machine
-  virt-11.2,accel=hvf,gic-version=max,virtualization=on,memory-backend=ram0
+  virt-11.2,accel=hvf,gic-version=max,memory-backend=ram0
   -cpu
   host
   -smp

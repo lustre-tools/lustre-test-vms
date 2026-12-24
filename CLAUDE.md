@@ -1967,11 +1967,20 @@ thread spins up to 20 us before it sleeps, and up to 10 us for the BQL
 Design, limits and how to stress a change:
 [docs/HVF_64K.md](docs/HVF_64K.md).
 
-**Nested KVM on Apple Silicon:** on macOS, `qemu_run` checks the host's
-EL2 capability and the selected QEMU binary at boot. Native Arm HVF
-guests get EL2 on macOS 15+ with compatible hardware and QEMU 11.1+.
-`create --disable-nesting` saves `DISABLE_NESTING=1` in the VM's
-`.info` file. Inside an Apple-hosted Linux VM, `qemu_machine_for_arch`
+**The GIC on Apple Silicon:** a 4K or 16K guest gets Apple's.  `[host]
+gic = qemu` in /etc/ltvm.conf (`hvf_gic_setting`) gives it QEMU's, whose
+idle vCPUs in ltvm's QEMU watch for work before they sleep.  That is not
+the default because whole suites took as long with it and 25% more host
+CPU ([docs/HVF_64K.md](docs/HVF_64K.md)).  A fork template's key has the
+setting, since the two GICs save different state.
+
+**Nested KVM on Apple Silicon:** off unless asked for, since with EL2
+sanity takes 40% longer and three times the host CPU.  `create --nesting`, `cluster create --nesting`
+and `vm set --nesting on` save `NESTING=1` in the VM's `.info` file;
+`DISABLE_NESTING` is the WHPX opt-out.  `accel_options` then checks the
+host's EL2 capability and the QEMU at boot (macOS 15+, M3 or later, QEMU
+11.1+) and warns when the guest cannot have it.  Such a guest runs on
+Apple's GIC.  Inside an Apple-hosted Linux VM, `qemu_machine_for_arch`
 gives KVM guests `its=off` (`vm_state._nested_kvm_on_apple`). This
 uses wired INTx to avoid a virtio interrupt hang observed under
 UTM's Apple Virtualization backend. See the setup and benchmarks in

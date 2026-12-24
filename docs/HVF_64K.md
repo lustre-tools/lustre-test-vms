@@ -106,7 +106,7 @@ exits, one to find that the page is missing and one to fill it in after
 the guest has mapped it. Milliseconds on an M5 with 4 vCPUs, the medians
 of 8 runs for 64K and 4 for 4K, with Lustre's default debug log on:
 
-| | 64K | 4K | 4K, `--disable-nesting` |
+| | 64K | 4K, `--nesting` | 4K |
 |---|---|---|---|
 | Shell loop, 1,000,000 rounds | 1050 | 1060 | 1030 |
 | Compile a small C program | 58 | 68 | 33 |
@@ -118,9 +118,9 @@ of 8 runs for 64K and 4 for 4K, with Lustre's default debug log on:
 | Lustre: create 3000 files | 378 | 932 | 452 |
 | Lustre: untar /etc | 646 | 1672 | 748 |
 
-The Lustre rows are one VM with 2 MDTs and 4 OSTs. The 4K guests use
-Apple's GIC. ltvm gives them nested virtualization unless told not to,
-and that makes every wakeup slower; a 64K guest never has it.
+The Lustre rows are one VM with 2 MDTs and 4 OSTs. The last column is
+what ltvm gives a 4K guest. Nested virtualization makes every wakeup
+slower, and a 64K guest never has it.
 
 ### Fewer faults on files
 
@@ -145,6 +145,23 @@ main lock, which the waking thread still held.
 idle vCPU thread watch for work for up to 20 us before it sleeps, and try
 that lock for up to 10 us. An untar on Lustre went from 825 to 577 ms,
 for no more host CPU time. It works for any guest on QEMU's GIC.
+
+### QEMU's GIC for 4K guests
+
+`[host] gic = qemu` in /etc/ltvm.conf gives 4K and 16K guests QEMU's GIC
+and with it the faster wakeups. It is not the default, because it is not
+faster where it counts. Parts of four suites, in three rocky9 guests side
+by side (4 vCPUs, M5, seconds of time and of host CPU):
+
+| | `--nesting` | Apple's GIC | QEMU's GIC |
+|---|---|---|---|
+| sanity to 33j | 528, CPU 333 | 375, CPU 107 | 374, CPU 134 |
+| sanityn to 20 | 374, CPU 448 | 307, CPU 256 | 214, CPU 335 |
+| replay-single to 12 | 226, CPU 27 | 223, CPU 23 | 220, CPU 29 |
+| recovery-small to 19c | 859, CPU 147 | 822, CPU 89 | 854, CPU 103 |
+
+All of the gain in sanityn is test 18, whose threads share mapped files:
+9 s and not 109.
 
 ### Tried, and not used
 

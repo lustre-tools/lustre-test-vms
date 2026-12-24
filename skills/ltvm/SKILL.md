@@ -29,11 +29,11 @@ root there and prompts for sudo itself where it must (README.md,
 the Linux commands; README.md "Running on Windows (WSL2)" lists the
 settings it needs (systemd, nested virtualization, memory).
 
-Native aarch64 VMs on macOS expose Arm EL2 by default on capable
-Apple Silicon (M3 or later), macOS 15+, and QEMU 11.1+. A Linux guest
-with KVM enabled gets `/dev/kvm` and can run its own accelerated VMs.
-Older setups boot with ordinary HVF. Pass `--disable-nesting` to
-`ltvm create` or `ltvm cluster create` to save a per-VM opt-out.
+A VM on a Mac has no `/dev/kvm` unless it was made with `ltvm create
+--nesting` (or `cluster create --nesting`), or `ltvm vm set <vm>
+--nesting on` while stopped. Ask for it only to run VMs inside the VM:
+it makes the guest much slower. It needs an M3 or later, macOS 15+ and
+QEMU 11.1+; without them the VM starts with a warning and no nesting.
 A kernel build on a Mac needs a podman machine with 8192 MiB of memory.
 `ltvm doctor` reports a smaller one with the commands that enlarge it, and
 `./ltvm install` does it when nothing is using the machine.

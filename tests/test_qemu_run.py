@@ -1386,28 +1386,39 @@ class TestLaunchQemuMacos:
             qemu_run.launch_qemu(vm)
 
     @pytest.mark.parametrize(
-        ("macos", "el2", "qemu", "disabled", "want_el2", "want_userspace_gic"),
+        ("macos", "el2", "vgic", "gic", "nesting", "want"),
         [
-            ("26.6", True, True, False, True, False),
-            ("26.6", True, True, True, False, False),
-            ("26.6", True, False, False, False, False),
-            ("15.7", False, True, False, False, False),
-            ("14.8", False, True, False, False, True),
-            ("14.8", False, False, False, False, False),
+            ("26.6", True, True, "apple", False, "apple"),
+            ("26.6", True, True, "qemu", False, "qemu"),
+            # EL2 only when asked for, and only with Apple's GIC
+            ("26.6", True, True, "apple", True, "el2"),
+            ("26.6", True, True, "qemu", True, "el2"),
+            ("15.7", False, True, "apple", True, "apple, warned"),
+            ("15.7", False, True, "qemu", True, "qemu, warned"),
+            # Before QEMU 11.1 there was no choice to make
+            ("26.6", True, False, "qemu", False, "apple"),
+            ("26.6", True, False, "apple", True, "apple, warned"),
+            # Apple's GIC needs macOS 15
+            ("14.8", False, True, "apple", False, "qemu"),
         ],
     )
-    def test_arm_hvf_nesting(
+    def test_arm_hvf_gic_and_nesting(
         self,
         tmp_vmdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
         macos: str,
         el2: bool,
-        qemu: bool,
-        disabled: bool,
-        want_el2: bool,
-        want_userspace_gic: bool,
+        vgic: bool,
+        gic: str,
+        nesting: bool,
+        want: str,
     ) -> None:
+        site = tmp_vmdir / "ltvm.conf"
+        site.write_text(f"[host]\ngic = {gic}\n")
+        monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
         vm = _make_vm(tmp_vmdir, arch="aarch64")
-        vm.disable_nesting = disabled
+        vm.nesting = nesting
         h = _LaunchHarness()
         with (
             patch("platform.system", return_value="Darwin"),
@@ -1415,20 +1426,23 @@ class TestLaunchQemuMacos:
             patch("platform.mac_ver", return_value=(macos, (), "arm64")),
             patch("ltvm_pkg.qemu_run.hvf_el2_supported", return_value=el2),
             patch(
-                "ltvm_pkg.qemu_run.qemu_supports_hvf_vgic", return_value=qemu
+                "ltvm_pkg.qemu_run.qemu_supports_hvf_vgic", return_value=vgic
             ),
         ):
             self._launch_macos(vm, h)
         args = h.qemu_args or []
         machine = args[args.index("-machine") + 1]
-        assert ("virtualization=on" in machine) is want_el2
-        if want_userspace_gic:
+        want, _, warned = want.partition(", ")
+        assert ("virtualization=on" in machine) is (want == "el2")
+        if want == "qemu":
             assert args[args.index("-accel") + 1] == "hvf,kernel-irqchip=off"
             assert machine == "virt,gic-version=max"
         else:
             assert "-accel" not in args
             assert "accel=hvf" in machine
         assert args[args.index("-cpu") + 1] == "host"
+        said = "without nested virtualization" in capsys.readouterr().err
+        assert said is bool(warned)
 
     @pytest.mark.parametrize("gzipped", [False, True])
     @pytest.mark.parametrize(
@@ -1456,7 +1470,7 @@ class TestLaunchQemuMacos:
         args = h.qemu_args or []
         machine = args[args.index("-machine") + 1]
         assert args[args.index("-cpu") + 1] == "host"
-        assert ("virtualization=on" in machine) is not shadow
+        assert "virtualization=on" not in machine
         if shadow:
             assert (
                 args[args.index("-accel") + 1]

@@ -247,7 +247,8 @@ def job_problem(
     ):
         return "extra network or storage devices"
     for opt in split_switch_opts(opts)[1] if cluster else opts:
-        # Every fork on a Mac runs without nesting.
+        # Every fork on a Mac runs without nesting (so --nesting, which
+        # is not in the list below, gets ordinary VMs).
         if opt == "--disable-nesting" and is_macos():
             continue
         if opt not in _LOCAL_CREATE_OPTS:
