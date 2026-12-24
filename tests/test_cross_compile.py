@@ -236,6 +236,13 @@ class TestCrossBuildScript:
         assert 'CROSS_CONFIGURE="--with-krb5=/sysroot-aarch64/usr"' in dnf
         apt = script[script.index("elif command -v apt-get") :]
         assert 'CROSS_CONFIGURE=""' in apt
+        assert "CROSS_LIBDIR=/usr/lib64 " in dnf
+        assert "make -C lustre/utils clean" in script
+        assert "CROSS_LIBDIR=/usr/lib " in apt
+        assert (
+            " --libdir=$CROSS_LIBDIR"
+            in script[script.index("bash autogen.sh") :]
+        )
         assert " $CROSS_CONFIGURE" in script[script.index("bash autogen.sh") :]
 
     def test_suse_builds_an_aarch64_sysroot_with_zypper(self, tmp_path) -> None:

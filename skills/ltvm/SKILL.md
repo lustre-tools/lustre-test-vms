@@ -685,9 +685,9 @@ client, unmounted fails even when llmount.sh exits 0.
 
 `rocky10-16k` (aarch64, 6.12-rhel10.2) is rocky10 with
 `CONFIG_ARM64_16K_PAGES`, for finding Lustre `PAGE_SIZE > 4096` bugs.
-It runs at full speed under Apple Silicon HVF, whose CPUs have only the
-4K and 16K translation granules; `rocky9-64k` cannot boot there except
-under `LTVM_FORCE_TCG=1` (emulated, very slow).  Neither has a
+`rocky9-64k` is the same for 64K.  Both run under HVF on an Apple silicon
+Mac, `rocky9-64k` with ltvm's own QEMU (`docs/HVF_64K.md`); it needs no
+option, and nested virtualization is off in it.  Neither has a
 published release: `ltvm build all rocky10-16k --lustre-tree <tree>`.
 Start with a 16K client against 4K servers (as above); move the servers
 to 16K once that passes.  Distro userspace needs nothing special: EL

@@ -1684,7 +1684,9 @@ def _build_in_container(
             # configure finds Kerberos under /usr and checks the library
             # path pkg-config gives against it, which here is the
             # sysroot's.
-            f'CROSS_CONFIGURE="--with-krb5={sysroot}/usr" && '
+            # The distro's config.site picks lib64 for a native build but
+            # skips a cross one.
+            f'CROSS_LIBDIR=/usr/lib64 CROSS_CONFIGURE="--with-krb5={sysroot}/usr" && '
             # Lustre's userspace links against the WhamCloud-patched
             # ext2fs / libcom_err, which has no RHEL package -- the build
             # container builds it natively from source at container-build
@@ -1813,7 +1815,8 @@ def _build_in_container(
             f'export CROSS_CC_FLAGS="-L{sysroot}/usr/lib" '
             f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/pkgconfig:'
             f'/usr/lib/{xinfo.multiarch_triple}/pkgconfig" '
-            f'CROSS_PKG_CONFIG_SYSROOT_DIR="" CROSS_CONFIGURE=""; '
+            f'CROSS_PKG_CONFIG_SYSROOT_DIR="" '
+            f'CROSS_LIBDIR=/usr/lib CROSS_CONFIGURE=""; '
             f"fi"
         )
 
@@ -1880,7 +1883,7 @@ def _build_in_container(
     if cross_compiling:
         # The container's mpicc builds for the host.
         cfg += " --disable-mpitests"
-        cfg += " $CROSS_CONFIGURE"
+        cfg += " --libdir=$CROSS_LIBDIR $CROSS_CONFIGURE"
     else:
         # Lustre's MPI test programs (mdsrate, cascading_rw,
         # write_disjoint...) build only when configure finds mpicc, and EL
@@ -2065,6 +2068,16 @@ fi""")
     )
     if compile_only:
         script_parts.append(f"rm -f {COMPILED_MARKER}")
+    if cross_compiling:
+        # The tools have libdir compiled in (PLUGIN_DIR), and libtool will
+        # not install a library linked for another one.
+        script_parts.append("""\
+if grep -rhs --include='*.la' "^libdir='/" lnet/utils lustre/utils |
+   grep -qvx "libdir='$CROSS_LIBDIR'"; then
+  echo "  library directory changed, rebuilding the tools"
+  make -C lnet/utils clean >/dev/null
+  make -C lustre/utils clean >/dev/null
+fi""")
     script_parts.append(
         f'make{make_cross} -j"$JOBS" $GKCPP{libtool_silent}{noise_filter}'
     )

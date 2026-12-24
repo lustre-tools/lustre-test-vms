@@ -6,9 +6,11 @@ import configparser
 import contextlib
 import fcntl
 import functools
+import gzip
 import hashlib
 import json
 import math
+import mmap
 import os
 import platform
 import pwd
@@ -22,6 +24,7 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -56,6 +59,7 @@ from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import speed_device_opts
 from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
+from .qemu_config import QEMU_MACOS_VERSION
 from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
@@ -119,6 +123,36 @@ def qemu_supports_hvf_vgic(binary: str) -> bool:
         1,
         0,
     )
+
+
+def qemu_shadows_64k(binary: str) -> bool:
+    """Whether *binary* is ltvm's QEMU with the shadow-64k option."""
+    try:
+        with (
+            open(binary, "rb") as f,
+            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image,
+        ):
+            return image.find(b"\0shadow-64k\0") != -1
+    except (OSError, ValueError):
+        return False
+
+
+def kernel_has_64k_pages(kernel: str) -> bool:
+    """Whether *kernel*, an arm64 Image or one gzipped, uses 64K pages.
+
+    Bits 1 and 2 of the flags in the image's header give the page size
+    (Documentation/arch/arm64/booting.rst).
+    """
+    try:
+        with open(kernel, "rb") as f:
+            header = f.read(64)
+            if header.startswith(b"\x1f\x8b"):
+                f.seek(0)
+                with gzip.GzipFile(fileobj=f) as image:
+                    header = image.read(64)
+    except (OSError, EOFError, zlib.error):
+        return False
+    return header[56:60] == b"ARM\x64" and header[24] >> 1 & 3 == 3
 
 
 def _read_meminfo_mb(key: str) -> int:
@@ -1760,7 +1794,20 @@ def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
         args = ["-enable-kvm"]
     elif name == "hvf" and arch == "aarch64":
         macos_major = int(platform.mac_ver()[0].partition(".")[0] or 0)
-        if macos_major < 15:
+        if kernel_has_64k_pages(vm.kernel):
+            # Apple's CPUs have no 64K granule: QEMU keeps 16K copies of
+            # the guest's page tables (docs/HVF_64K.md), which works with
+            # neither Apple's GIC nor EL2.
+            if not qemu_shadows_64k(qemu_bin):
+                die(
+                    f"'{vm.name}' has a 64K-page kernel, which this Mac runs "
+                    f"only with ltvm's own QEMU {QEMU_MACOS_VERSION} or "
+                    f"later; {qemu_bin} is not that.  Run ./ltvm install, or "
+                    f"set LTVM_FORCE_TCG=1 to emulate the CPU (slow)"
+                )
+            machine = machine.replace(",accel=hvf", "")
+            args = ["-accel", "hvf,kernel-irqchip=off,shadow-64k=on"]
+        elif macos_major < 15:
             if qemu_supports_hvf_vgic(qemu_bin):
                 # Newer QEMU defaults to a GIC that needs macOS 15.
                 machine = machine.replace(",accel=hvf", "")

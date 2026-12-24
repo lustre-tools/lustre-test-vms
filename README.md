@@ -213,11 +213,12 @@ Lustre against a 64K page size.  It is aarch64-only: on an x86_64 host
 it cross-builds, and `ltvm target list` hides it behind
 `--all-arches` along with every other non-native target.
 
-`rocky10-16k` (experimental) is rocky10 with `CONFIG_ARM64_16K_PAGES`.
-Apple Silicon has only the 4K and 16K translation granules, so
-`rocky9-64k` boots there only under `LTVM_FORCE_TCG=1`, while
-`rocky10-16k` runs natively under HVF and still exercises Lustre with
-`PAGE_SIZE > 4096`.  Mix it with 4K servers in one cluster with
+On an Apple silicon Mac it runs under HVF too, with ltvm's own QEMU:
+the CPU has no 64K pages, so QEMU keeps a 16K copy of the guest's page
+tables ([docs/HVF_64K.md](docs/HVF_64K.md)).
+
+`rocky10-16k` (experimental) is rocky10 with `CONFIG_ARM64_16K_PAGES`,
+which Apple silicon supports directly.  Mix it with 4K servers in one cluster with
 `--node-target`:
 `ltvm cluster create co7 rocky9 mgs+mds+oss:co7-srv:4 client:co7-c16k --node-target co7-c16k=rocky10-16k`.
 
