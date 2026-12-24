@@ -160,8 +160,10 @@ by side (4 vCPUs, M5, seconds of time and of host CPU):
 | replay-single to 12 | 226, CPU 27 | 223, CPU 23 | 220, CPU 29 |
 | recovery-small to 19c | 859, CPU 147 | 822, CPU 89 | 854, CPU 103 |
 
-All of the gain in sanityn is test 18, whose threads share mapped files:
-9 s and not 109.
+The times for sanityn differ by chance. Its test 18 takes 8 or 9 s in most
+runs and about 110 in some, on Apple's GIC as well (2 of 6 runs in one
+guest). It took 109 s in the first two guests here and 9 in the third.
+Without it they took 265, 198 and 205 s.
 
 ### Tried, and not used
 
