@@ -935,6 +935,7 @@ _RESOURCE_FLAGS = {
     "root_size": "--root-size",
     "kernel_args": "--kernel-args",
     "disable_nesting": "--disable-nesting",
+    "nesting": "--nesting",
     "numa_nodes": "--numa-nodes",
     "no_ksm": "--no-ksm",
     "numa_dist": "--numa-dist",
@@ -947,6 +948,10 @@ _RESOURCE_FLAGS = {
 }
 
 _NO_KSM_DESC = "off (memory not merged, counted in full)"
+_NESTING_MAC_ONLY = (
+    "note: --nesting is for Macs; elsewhere a guest has nested "
+    "virtualization when the host allows it"
+)
 _NO_KSM_MACOS = (
     "note: --no-ksm does nothing on macOS, which has no page merging (KSM)"
 )
@@ -1234,6 +1239,7 @@ def _allocate_and_persist_vm(
             kver=kver,
             arch=os_arts.arch,
             disable_nesting=getattr(args, "disable_nesting", False),
+            nesting=getattr(args, "nesting", False),
             # Track the invoking human.  SUDO_USER preserves the legacy
             # ``sudo ltvm create`` path; the unified privilege model runs
             # the command as the user and elevates only individual writes.
@@ -1376,6 +1382,7 @@ def _print_create_plan(
         "variant": variant,
         "arch": getattr(args, "arch", None) or os_arch_of(image),
         "disable_nesting": getattr(args, "disable_nesting", False),
+        "nesting": getattr(args, "nesting", False),
         "kernel": kernel,
         "kernel_version": kver,
         "image": image,
@@ -1426,7 +1433,9 @@ def _print_create_plan(
     print(f"  image:   {image}")
     print(f"  cpu/mem: {args.vcpus} vcpus, {args.mem} MB")
     if plan["disable_nesting"]:
-        print("  nesting: disabled (macOS HVF)")
+        print("  nesting: disabled")
+    if plan["nesting"]:
+        print("  nesting: on (macOS)")
     if getattr(args, "numa_nodes", 0):
         print(f"  numa:    {args.numa_nodes} nodes")
     if getattr(args, "numa_dist", ""):
@@ -2217,6 +2226,8 @@ def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
             die("--ost-pi cannot be used with --timewarp")
     if getattr(args, "no_ksm", False) and is_macos():
         print(_NO_KSM_MACOS, file=sys.stderr)
+    if getattr(args, "nesting", False) and not is_macos():
+        print(_NESTING_MAC_ONLY, file=sys.stderr)
     if (getattr(args, "numa_nodes", 0) or 0) < 0:
         die(f"--numa-nodes must be >= 0 (got {args.numa_nodes})")
     # Before the existing-VM check, which compares the stored table with
@@ -4303,6 +4314,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     l3 = getattr(args, "l3_bind", None)
     reporting = getattr(args, "page_reporting", None)
     reclaim = getattr(args, "guest_reclaim", None)
+    nesting = getattr(args, "nesting", None)
     kdump = getattr(args, "kdump", None)
     speed_arg = getattr(args, "eth0_speed", None)
     set_kernel = bool(getattr(args, "current_kernel", None))
@@ -4322,6 +4334,7 @@ def cmd_set(args: argparse.Namespace) -> None:
         and l3 is None
         and reporting is None
         and reclaim is None
+        and nesting is None
         and kdump is None
         and speed_arg is None
     ):
@@ -4329,7 +4342,7 @@ def cmd_set(args: argparse.Namespace) -> None:
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
             "--p2pmem, --ksm, --pin, --l3-bind, --page-reporting, "
-            "--guest-reclaim, --kdump, --eth0-speed and/or "
+            "--guest-reclaim, --nesting, --kdump, --eth0-speed and/or "
             "--current-kernel"
         )
     if shm == "none":
@@ -4427,6 +4440,11 @@ def cmd_set(args: argparse.Namespace) -> None:
                     f" -> {guest_reclaim.label(want)}"
                 )
                 vm.guest_reclaim = want
+        if nesting is not None and (nesting == "on") != vm.nesting:
+            changes.append(
+                f"nesting {'on' if vm.nesting else 'off'} -> {nesting}"
+            )
+            vm.nesting = nesting == "on"
         if kdump is not None:
             want = {"on": True, "off": False, "default": None}[kdump]
             if want != vm.kdump:

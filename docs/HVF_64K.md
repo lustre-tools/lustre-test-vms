@@ -225,6 +225,25 @@ idle vCPU thread watch for work for up to 20 us before it sleeps, and try
 that lock for up to 10 us. An untar on Lustre went from 825 to 577 ms,
 for no more host CPU time. It works for any guest on QEMU's GIC.
 
+### QEMU's GIC for 4K guests
+
+`[host] gic = qemu` in /etc/ltvm.conf gives 4K and 16K guests QEMU's GIC
+and with it the faster wakeups. It is not the default, because it is not
+faster where it counts. Parts of four suites, in three rocky9 guests side
+by side (4 vCPUs, M5, seconds of time and of host CPU):
+
+| | `--nesting` | Apple's GIC | QEMU's GIC |
+|---|---|---|---|
+| sanity to 33j | 528, CPU 333 | 375, CPU 107 | 374, CPU 134 |
+| sanityn to 20 | 374, CPU 448 | 307, CPU 256 | 214, CPU 335 |
+| replay-single to 12 | 226, CPU 27 | 223, CPU 23 | 220, CPU 29 |
+| recovery-small to 19c | 859, CPU 147 | 822, CPU 89 | 854, CPU 103 |
+
+The times for sanityn differ by chance. Its test 18 takes 8 or 9 s in most
+runs and about 110 in some, on Apple's GIC as well (2 of 6 runs in one
+guest). It took 109 s in the first two guests here and 9 in the third.
+Without it they took 265, 198 and 205 s.
+
 ### Tried, and not used
 
 | Idea | Result |

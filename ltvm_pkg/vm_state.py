@@ -652,7 +652,8 @@ class VMInfo:
     kernel_id: str = ""
     os_id: str = ""  # OS identifier (e.g. rocky9, ubuntu24)
     arch: str = "x86_64"  # CPU architecture (x86_64, aarch64)
-    disable_nesting: bool = False  # Keep EL2 off under macOS HVF.
+    disable_nesting: bool = False  # No nested virtualization under WHPX.
+    nesting: bool = False  # Arm EL2 under macOS HVF, off unless asked for.
     creator: str = (
         ""  # username that created the VM (SUDO_USER, or "" for legacy)
     )
@@ -952,6 +953,7 @@ class VMInfo:
             f"OS_ID={self.os_id}\n"
             f"ARCH={self.arch}\n"
             f"DISABLE_NESTING={int(self.disable_nesting)}\n"
+            f"NESTING={int(self.nesting)}\n"
             f"CREATOR={self.creator}\n"
             f"OWNER_ID={self.owner_id or ''}\n"
             f"VARIANT={self.variant}\n"
@@ -1187,6 +1189,7 @@ class VMInfo:
             os_id=vals.get("OS_ID", ""),
             arch=vals.get("ARCH", "x86_64"),
             disable_nesting=vals.get("DISABLE_NESTING") == "1",
+            nesting=vals.get("NESTING") == "1",
             creator=vals.get("CREATOR", ""),
             owner_id=vals.get("OWNER_ID") or None,
             variant=vals.get("VARIANT", "base"),

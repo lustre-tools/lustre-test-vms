@@ -442,6 +442,16 @@ class TestClusterCreateArgs:
             self._captured_ns().kernel_args == "slub_debug=FZPU page_owner=on"
         )
 
+    def test_nesting_parsed(self) -> None:
+        cmd_cluster(_ns("create", "co1", "--nesting", "mgs+mds:co1-mds:1"))
+        assert self._captured_ns().nesting
+
+    def test_nesting_and_disable_nesting_conflict(self) -> None:
+        err = _expect_usage_error(
+            "create", "co1", "--nesting", "--disable-nesting", "mgs+mds:m:1"
+        )
+        assert "not allowed with" in err
+
     def test_disable_nesting_parsed(self) -> None:
         cmd_cluster(
             _ns("create", "co1", "--disable-nesting", "mgs+mds:co1-mds:1")
@@ -2738,14 +2748,18 @@ class TestCmdClusterSshBehavior:
 class TestClusterNodeDiskArgs:
     """`cluster create` must state disk counts explicitly."""
 
-    def test_disable_nesting_reaches_each_node(self) -> None:
+    @pytest.mark.parametrize("option", ["nesting", "disable_nesting"])
+    def test_nesting_reaches_each_node(self, option: str) -> None:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
             vm_cluster._create_one_node(
-                node, vcpus=2, mem=None, disable_nesting=True
+                node, vcpus=2, mem=None, **{option: True}
             )
-        assert "--disable-nesting" in run.call_args.args[0]
+        argv = run.call_args.args[0]
+        assert [a for a in argv if "nesting" in a] == [
+            "--" + option.replace("_", "-")
+        ]
 
     def test_kernel_and_variant_reach_each_node(self) -> None:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")

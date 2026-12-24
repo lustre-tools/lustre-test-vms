@@ -153,6 +153,7 @@ COMMON = [
     one("p2pmem-near-none", "--shmrdma", "--p2pmem", "64M:near=none"),
     one("timewarp", "--timewarp"),
     one("disable-nesting", "--disable-nesting"),
+    one("nesting", "--nesting"),
     one("arch-x86_64", "--arch", "x86_64"),
     one("arch-aarch64", "--arch", "aarch64"),
     one("no-ksm", "--no-ksm"),

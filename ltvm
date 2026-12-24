@@ -1930,11 +1930,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     # -- VM lifecycle: create --
     _nesting_args = argparse.ArgumentParser(add_help=False)
-    _nesting_args.add_argument(
+    _nesting = _nesting_args.add_mutually_exclusive_group()
+    _nesting.add_argument(
+        "--nesting",
+        action="store_true",
+        help="On a Mac, give the guest nested virtualization (/dev/kvm), "
+        "to run VMs of its own. Off by default there, because it makes "
+        "the guest much slower. M3 or later. `ltvm vm set --nesting` "
+        "changes it.",
+    )
+    _nesting.add_argument(
         "--disable-nesting",
         action="store_true",
-        help="Keep Arm EL2 unavailable on macOS HVF or disable nested "
-        "virtualization on WHPX. Fixed at create time.",
+        help="No nested virtualization on WHPX. On a Mac, the default.",
     )
     _vm_create_args = argparse.ArgumentParser(
         add_help=False, parents=[_nesting_args]
@@ -2653,6 +2661,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="In-guest kdump ('default' for [crash] kdump in "
         "/etc/ltvm.conf), as `ltvm create --kdump`",
+    )
+    vsetp.add_argument(
+        "--nesting",
+        dest="nesting",
+        choices=["on", "off"],
+        default=None,
+        help="Nested virtualization on a Mac, as `ltvm create --nesting`",
     )
     vsetp.add_argument(
         "--page-reporting",

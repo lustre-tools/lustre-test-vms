@@ -157,25 +157,33 @@ gcloud compute instances update <name> \
 
 #### Expose KVM in a VM created by ltvm
 
-ltvm exposes Arm EL2 to native aarch64 guests by default on compatible
-Apple Silicon (M3 or later) with macOS 15+ and QEMU 11.1+. A Linux guest
-kernel with KVM enabled then provides `/dev/kvm`. On a capable Mac,
+`ltvm create --nesting` exposes Arm EL2 to a native aarch64 guest on
+compatible Apple Silicon (M3 or later) with macOS 15+ and QEMU 11.1+. A
+Linux guest kernel with KVM enabled then provides `/dev/kvm`. On a capable Mac,
 `ltvm doctor` flags an older QEMU. `ltvm doctor --fix` or
 `ltvm install --qemu` installs the signed Apple Silicon QEMU bundle
 from [ltvm's GitHub releases](https://github.com/lustre-tools/lustre-test-vms/releases).
 
 ```bash
 ltvm create nested-host --target rocky10 --arch aarch64 \
-    --mem 6144 --vcpus 4 --root-size 16G --mdt-disks 0 --ost-disks 0
+    --mem 6144 --vcpus 4 --root-size 16G --mdt-disks 0 --ost-disks 0 \
+    --nesting
 ltvm vm exec nested-host -- ls -l /dev/kvm
 ltvm vm exec nested-host -- dmesg | grep -E 'started at EL2|kvm \['
 ```
 
-ltvm checks support at each cold boot, including for existing VMs.
-On an older host or QEMU, the VM boots with ordinary HVF. To opt out,
-pass `--disable-nesting` to `ltvm create` or `ltvm cluster create`.
-ltvm saves the opt-out for each VM. QEMU suppresses Arm SME when it
-exposes EL2 through HVF, so opt out for workloads that need SME.
+ltvm saves the choice for each VM and checks support at each cold boot.
+On an older host or QEMU the VM starts without EL2, with a warning.
+`ltvm vm set <vm> --nesting on` or `off` changes a stopped VM. QEMU
+suppresses Arm SME when it exposes EL2 through HVF.
+
+It is off by default because it makes everything that wakes another vCPU
+slower. On an M5, an untar of `/etc` on Lustre in one VM took 1025 ms
+with it and 511 ms without, and 10,000 pipe round trips 427 and 157 ms.
+Sanity to 33j took 528 s and 333 s of host CPU with it, 375 s and 107 s
+without.
+It was on by default from 2026-11-17 to 2026-12-23, so a VM made then has
+to be given it again if it runs VMs of its own.
 
 The example allocates space for inner VMs and their images.
 For an inner QEMU, use

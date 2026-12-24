@@ -84,10 +84,12 @@ a podman-managed Linux VM + QEMU microvms. A few things differ from Linux:
   ends), and `export LTVM_PODMAN_AUTOSTOP=0` keeps it up for good.
   A machine that lists as running but does not answer -- a failed
   start leaves it so -- is restarted by the next build.
-- **Native Arm guests can run KVM by default** on a Mac with hardware
-  EL2 support, macOS 15+, and QEMU 11.1+ (included in `./ltvm install`).
-  Pass `--disable-nesting` at create time to opt out. To confine an agent
-  to a Linux VM, run ltvm inside that guest or inside a UTM Linux guest
+- **A guest can run KVM itself with `ltvm create --nesting`** on a Mac
+  with hardware EL2 support (M3 or later), macOS 15+, and QEMU 11.1+
+  (included in `./ltvm install`). It is off by default because it makes
+  the guest much slower: a part of sanity took 528 s with it and 375 s
+  without, for three times the host CPU. `ltvm vm set <vm> --nesting on` turns it on for a stopped VM. To
+  confine an agent to a Linux VM, run ltvm inside that guest or inside a UTM Linux guest
   with nested virtualization enabled on the Apple Virtualization backend. See
   [docs/NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md#apple-silicon----aarch64).
 
@@ -1017,8 +1019,8 @@ fork counts at its whole `--mem` there: macOS does not merge equal
 memory, and a guest running tests soon writes to nearly all of its own.
 So forks save a Mac the time to boot, deploy and mount, not memory.
 Templates and forks boot without nested virtualization, which QEMU cannot
-restore reliably. A suite that needs `/dev/kvm` in the guest runs with
-`--no-fork`. Clusters on `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
+restore reliably. For a suite that needs `/dev/kvm` in the guest, pass
+`--create-opt=--nesting`, which gives its jobs ordinary VMs. Clusters on `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
 use ordinary VMs on a Mac.
 
 A `--timewarp` queue forks its jobs too, from templates of its own
@@ -1261,6 +1263,20 @@ vhost_net = off
 ```
 
 or `LTVM_VHOST_NET=off` for one command.
+
+### Interrupt controller on a Mac
+
+A guest on a Mac uses Apple's interrupt controller.  With QEMU's, vCPUs
+wake each other faster, which helps some work a lot (an untar on Lustre
+takes 352 ms and not 508), but whole suites took as long and used 25%
+more host CPU.  To use QEMU's for every VM on the host, from its next
+start:
+
+```ini
+# /etc/ltvm.conf
+[host]
+gic = qemu
+```
 
 ### Disk cache mode
 
