@@ -53,7 +53,7 @@ X86_TARGETS = (
     "ubuntu2604-server",
 )
 # aarch64 guests, under KVM or on an Apple silicon Mac under HVF.
-ARM_TARGETS = ("rocky9", "rocky10")
+ARM_TARGETS = ("rocky9", "rocky9-64k", "rocky10")
 
 
 def check_platform(target: str, arch: str) -> None:
@@ -61,7 +61,7 @@ def check_platform(target: str, arch: str) -> None:
         if target not in ARM_TARGETS or accel_for(arch) != "hvf":
             raise RuntimeError(
                 "--timewarp on macOS requires an aarch64 Rocky 9/10 guest "
-                "on Apple silicon"
+                "(64K pages too) on Apple silicon"
             )
         return
     targets = {"x86_64": X86_TARGETS, "aarch64": ARM_TARGETS}
@@ -73,7 +73,7 @@ def check_platform(target: str, arch: str) -> None:
         raise RuntimeError(
             "--timewarp requires an x86_64 Rocky 8/9/10, Debian 13, "
             "mainline or Ubuntu 26.04 server KVM guest, or an aarch64 "
-            "Rocky 9/10 one"
+            "Rocky 9/10 one (64K pages too)"
         )
 
 
