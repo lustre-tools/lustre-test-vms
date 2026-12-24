@@ -9,28 +9,36 @@ llmount and the rest reach the node as they reach a local one.
 
 The two hosts' VM subnets are separate networks (both are usually
 192.168.100.0/24), so the nodes talk to each other on a network they
-share across hosts: for now the InfiniBand fabric of a passthrough NIC
-(`--node-nic NODE=passthrough:BDF`), whose IPoIB interface gets an
-address from --cluster-subnet.  /etc/hosts on every node names the
-others by those addresses, and LNet runs o2ib on that device.
+share across hosts, with addresses from --cluster-subnet: InfiniBand
+through a passthrough NIC (`--node-nic NODE=passthrough:BDF`), or the
+hosts' own Ethernet (`tcp:lan=IFACE`).  /etc/hosts on every node names
+the others by those addresses, and LNet runs there.
+
+Nothing here uses sudo on the other host.  What needs root there, `sudo
+ltvm install` did (rootless, host_nics).
 """
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import ipaddress
+import json
 import os
 import re
 import shlex
 import subprocess
+import sys
+import time
 
 # IP~HOST: a VM on HOST.  "~" appears in neither an IP nor an ssh
 # destination we accept.
 SEP = "~"
 
-# user@host or host: what `--node-host` accepts, and what ends up in an
+# [user@]host[:port]: what `--node-host` accepts, and what ends up in an
 # ssh command line and a ProxyCommand, so nothing shell- or ssh-special.
 _HOST_RE = re.compile(
-    r"^(?:[A-Za-z_][A-Za-z0-9_.-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9.-]{0,252}$"
+    r"^(?:[A-Za-z_][A-Za-z0-9_.-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9.-]{0,252}(?::[0-9]{1,5})?$"
 )
 
 SSH_HOST_OPTS = [
@@ -57,9 +65,22 @@ def check_host(host: str) -> str:
     if not valid_host(host):
         raise ValueError(
             f"{host!r} is not an ssh destination ltvm accepts "
-            f"(host or user@host)"
+            f"([user@]host[:port])"
         )
     return host
+
+
+def ssh_argv(host: str, *opts: str) -> list[str]:
+    """argv of ssh to *host*, up to and with the destination."""
+    dest, _, port = check_host(host).partition(":")
+    return [
+        *as_user(),
+        "ssh",
+        *SSH_HOST_OPTS,
+        *(["-p", port] if port else []),
+        *opts,
+        dest,
+    ]
 
 
 def join(ip: str, host: str) -> str:
@@ -109,9 +130,7 @@ def proxy_opts(host: str) -> list[str]:
     BatchMode: sshpass answers the VM's password prompt, and must never
     see one from the host.
     """
-    hop = shlex.join(
-        [*as_user(), "ssh", *SSH_HOST_OPTS, "-W", "%h:%p", check_host(host)]
-    )
+    hop = shlex.join(ssh_argv(host, "-W", "%h:%p"))
     return ["-o", f"ProxyCommand={hop}"]
 
 
@@ -129,66 +148,114 @@ def host_ltvm_argv(
     host: str,
     args: list[str],
     *,
-    sudo: bool = False,
     env: dict[str, str] | None = None,
+    tty: bool = False,
 ) -> list[str]:
-    """argv running `ltvm ARGS` on *host* over ssh.
+    """argv running `ltvm ARGS` on *host* over ssh, as the user there.
 
     The remote command line is quoted here: ssh hands it to the remote
-    shell.  With *sudo*, ltvm runs as root there (a passthrough NIC
-    needs it), found on the user's PATH as root's PATH may not hold it.
-    *env* is set for the remote ltvm.
+    shell.  *env* is set for the remote ltvm, besides who is asking, so
+    that claims there know this session, and no self-update.
     """
-    pre = ["env", *(f"{k}={v}" for k, v in sorted((env or {}).items()))]
-    if len(pre) == 1:
-        pre = []
-    for k in env or {}:
+    from . import vm_claim
+    from .vm_owner import OWNER_ID_ENV
+
+    env = {
+        OWNER_ID_ENV: vm_claim.current_owner(),
+        "LTVM_NO_UPDATE": "1",
+        **(env or {}),
+    }
+    for k in env:
         if not re.match(r"^[A-Z_][A-Z0-9_]*$", k):
             raise ValueError(f"bad environment name {k!r}")
-    if sudo:
-        cmd = (
-            "sudo -n "
-            + shlex.join(pre)
-            + ' "$(command -v ltvm)" '
-            + shlex.join(args)
-        )
-    else:
-        cmd = shlex.join([*pre, "ltvm", *args])
-    return [*as_user(), "ssh", *SSH_HOST_OPTS, check_host(host), cmd]
+    pre = ["env", *(f"{k}={v}" for k, v in sorted(env.items()))]
+    return [
+        *ssh_argv(host, *(["-t"] if tty else [])),
+        shlex.join([*pre, "ltvm", *args]),
+    ]
 
 
 def run_host_ltvm(
-    host: str, args: list[str], *, sudo: bool = False, timeout: int = 600
+    host: str, args: list[str], *, timeout: float = 600
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        host_ltvm_argv(host, args, sudo=sudo),
+        host_ltvm_argv(host, args),
         capture_output=True,
         text=True,
+        errors="replace",
+        stdin=subprocess.DEVNULL,
         timeout=timeout,
     )
 
 
+def _said(r: subprocess.CompletedProcess[str]) -> str:
+    return (r.stderr or r.stdout).strip()[-500:]
+
+
+def probe(host: str, name: str, nics: list[str]) -> str:
+    """Why *host* cannot create VM *name* with *nics*, or "".
+
+    Asked of every node before any is created: an ltvm there without
+    `vm record` would otherwise be found out once the VMs run.
+    """
+    args = ["vm", "record", name, "--probe"]
+    for nic in nics:
+        args += ["--nic", nic]
+    try:
+        r = run_host_ltvm(host, args, timeout=60)
+    except subprocess.TimeoutExpired:
+        return f"{host}: no answer in 60s"
+    if r.returncode == 255:
+        return f"{host}: cannot reach it over ssh: {_said(r)}"
+    try:
+        got = json.loads(r.stdout)
+        problems = [str(x) for x in got["problems"]]
+    except (ValueError, KeyError, TypeError):
+        return (
+            f"{host}: its ltvm is missing, or older than this one and "
+            f"without `ltvm vm record --probe`: {_said(r)}"
+        )
+    return "; ".join(f"{host}: {p}" for p in problems)
+
+
 def fetch_record(host: str, name: str) -> str:
     """The text of VM *name*'s record on *host*."""
-    r = run_host_ltvm(host, ["vm", "record", name], timeout=60)
-    if r.returncode != 0:
+    try:
+        r = run_host_ltvm(host, ["vm", "record", name], timeout=60)
+    except subprocess.TimeoutExpired:
         raise RemoteHostError(
-            f"{host}: ltvm vm record {name}: "
-            f"{(r.stderr or r.stdout).strip()[-500:]}"
-        )
+            f"{host}: ltvm vm record {name}: no answer in 60s"
+        ) from None
+    if r.returncode != 0:
+        raise RemoteHostError(f"{host}: ltvm vm record {name}: {_said(r)}")
     return r.stdout
 
 
-def mirror_record(host: str, name: str) -> None:
-    """Copy VM *name*'s record from *host* into this host's remote dir."""
-    from .vm_state import VMInfo, remote_dir
+# What a deploy from this host wrote into the copy; the VM's own host
+# does not know it.
+_DEPLOY_FIELDS = ("last_deploy", "build_path", "kver")
 
+
+def mirror_record(host: str, name: str, *, keep_deploy: bool = False) -> None:
+    """Copy VM *name*'s record from *host* into this host's remote dir.
+
+    *keep_deploy* keeps what the present copy says of the last deploy.
+    """
+    from .vm_state import SOCKETS, VMInfo, VMNotFound, remote_dir
+
+    if (SOCKETS / f"{name}.info").exists():
+        raise RemoteHostError(f"this host has a VM {name} of its own")
     text = fetch_record(host, name)
     vals = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     if vals.get("NAME") != name or not vals.get("IP"):
         raise RemoteHostError(f"{host}: no usable record for {name}")
     ip, _ = split(vals["IP"])
     ipaddress.ip_address(ip)  # a record is data: refuse anything else
+    kept = {}
+    if keep_deploy:
+        with contextlib.suppress(VMNotFound, ValueError):
+            old = VMInfo.load(name)
+            kept = {k: getattr(old, k) for k in _DEPLOY_FIELDS}
     remote_dir().mkdir(parents=True, exist_ok=True)
     path = remote_dir() / f"{name}.info"
     tmp = path.with_suffix(".tmp")
@@ -200,6 +267,8 @@ def mirror_record(host: str, name: str) -> None:
     vm.ip = join(ip, host)
     vm.remote_host = host
     vm.pid = 0
+    for k, v in kept.items():
+        setattr(vm, k, v)
     vm.save()
 
 
@@ -369,44 +438,201 @@ def remote_nodes(names: list[str]) -> tuple[list[str], dict[str, list[str]]]:
     return local, by_host
 
 
-def needs_root(name: str) -> bool:
-    """Does the VM's own host need root to run it (a passthrough NIC,
-    or one on a host interface)?"""
-    from .vm_state import VMInfo
-
-    try:
-        return any(n.needs_root for n in VMInfo.load(name).nics)
-    except Exception:
-        return False
-
-
 def on_hosts(
-    action: str, by_host: dict[str, list[str]], *extra: str
+    action: str, by_host: dict[str, list[str]], *extra: str, wait: int = 0
 ) -> list[str]:
-    """Run `ltvm ACTION [EXTRA] NAME...` on each host for its nodes.
+    """Run `ltvm ACTION [EXTRA] NAME...` on each host for its nodes, on
+    all the hosts at once.
 
     Prints each host's output; returns the names whose host failed.
     """
-    failed: list[str] = []
-    for host, names in by_host.items():
-        sudo = any(needs_root(n) for n in names)
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not by_host:
+        return []
+    if wait:
+        extra = (*extra, "--wait", str(wait))
+
+    def one(host: str) -> tuple[int, str]:
         try:
             r = run_host_ltvm(
-                host, [action, *extra, *names], sudo=sudo, timeout=1800
+                host, [action, *extra, *by_host[host]], timeout=1800 + wait
             )
-        except subprocess.TimeoutExpired:
-            failed += names
-            continue
-        out = (r.stdout + r.stderr).strip()
+        except subprocess.TimeoutExpired as e:
+            return 1, f"ltvm {action}: no answer in {e.timeout:.0f}s"
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    failed: list[str] = []
+    with ThreadPoolExecutor(max_workers=len(by_host)) as pool:
+        results = dict(zip(by_host, pool.map(one, by_host)))
+    for host, (rc, out) in results.items():
         for line in out.splitlines():
             print(f"  {host}: {line}")
         _LISTS.pop(host, None)
-        if r.returncode != 0:
-            failed += names
+        if rc != 0:
+            failed += by_host[host]
         elif action == "destroy":
-            for name in names:
+            for name in by_host[host]:
                 drop_record(name)
+        elif action == "start":
+            for name in by_host[host]:
+                _refresh(host, name)
     return failed
+
+
+def _refresh(host: str, name: str) -> None:
+    """Bring this host's copy of a record up to date; a warning if not."""
+    try:
+        mirror_record(host, name, keep_deploy=True)
+    except (RemoteHostError, ValueError, OSError) as e:
+        print(f"warning: record of {name} not refreshed: {e}", file=sys.stderr)
+
+
+# `ltvm vm ACTION NAME` that only the VM's own host can do: they use its
+# QEMU, its disks or its console log.  exec, llmount and deploy-lustre
+# reach the guest over ssh from here, and crash-collect does both.
+_ONE_VM = (
+    "console-log",
+    "nmi",
+    "snapshot",
+    "restore",
+    "set",
+    "link",
+)
+_CHANGES_RECORD = ("restore", "set")
+_MANY_VMS = ("start", "stop", "destroy")
+
+
+def forward(args: argparse.Namespace, argv: list[str]) -> int | None:
+    """Run a command about nodes on other hosts there.
+
+    *argv* is the command line as typed, which goes to the host as it is
+    for a command about one VM.  For one about several, the host's nodes
+    are done and dropped from ``args.names``.  Returns the exit code, or
+    None when this host has (the rest of) the command to run.
+    """
+    from .vm_state import remote_dir
+
+    if not remote_dir().is_dir():
+        return None
+    if args.command == "vm" and args.vm_action in _ONE_VM:
+        _, by_host = remote_nodes([args.name])
+        for host in by_host:
+            return _on_its_host(host, args.name, args.vm_action, argv)
+    if args.command in _MANY_VMS:
+        return _many_on_hosts(args)
+    return None
+
+
+def _on_its_host(host: str, name: str, action: str, argv: list[str]) -> int:
+    from . import vm_claim
+
+    if action != "console-log":
+        vm_claim.require(name, action)
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    rc = subprocess.run(host_ltvm_argv(host, argv, tty=tty)).returncode
+    if rc == 255:
+        print(f"error: cannot reach {host}, which runs {name}", file=sys.stderr)
+        return 1
+    _LISTS.pop(host, None)
+    if rc == 0 and action in _CHANGES_RECORD:
+        _refresh(host, name)
+    return rc
+
+
+def _many_on_hosts(args: argparse.Namespace) -> int | None:
+    from . import vm_claim
+    from .vm_state import drop_orphan_clusters
+
+    local, by_host = remote_nodes(args.names)
+    if not by_host:
+        return None
+    vm_claim.require_all(args.names, args.command)
+    force = args.command == "stop" and getattr(args, "force", False)
+    failed = on_hosts(
+        args.command,
+        by_host,
+        *(["--force"] if force else []),
+        wait=getattr(args, "wait", 0) or 0,
+    )
+    if failed:
+        print(
+            f"error: {args.command} failed on their hosts for "
+            f"{', '.join(failed)}",
+            file=sys.stderr,
+        )
+        return 1
+    if local:
+        args.names = local
+        return None
+    if args.command == "destroy":
+        for cname in drop_orphan_clusters(set(args.names)):
+            print(f"removed cluster record {cname}: all its VMs are gone")
+    return 0
+
+
+# -- claims -------------------------------------------------------------------
+# How long a claim made from here stands on the node's host.  The claim
+# here ends with its session's process, which that host cannot see.
+CLAIM_TTL = 12 * 3600
+
+
+def host_claim(name: str) -> dict | None:
+    """The live claim on VM *name* at its own host, as `ltvm list` there
+    gives it; None for a local VM, or when there is none to be seen."""
+    host = _host_by_name(name)
+    if not host:
+        return None
+    for vm in _host_vms(host) or []:
+        if vm.get("name") == name:
+            c = vm.get("claim")
+            return c if isinstance(c, dict) and c.get("live") else None
+    return None
+
+
+def claim_on_host(
+    name: str, owner: str, tree: str | None, stale: str | None, force: bool
+) -> str:
+    """Claim VM *name* at its own host too; why it was refused, or "".
+
+    *stale* is the owner of a dead claim just replaced here, whose copy
+    there may still stand.
+    """
+    host = _host_by_name(name)
+    if not host:
+        return ""
+    if stale:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run_host_ltvm(host, ["release", name, "--owner", stale], timeout=60)
+    args = ["claim", name, "--owner", owner, "--ttl", str(CLAIM_TTL)]
+    if tree:
+        args += ["--tree", tree]
+    if force:
+        args.append("--force")
+    _LISTS.pop(host, None)
+    try:
+        r = run_host_ltvm(host, args, timeout=60)
+    except subprocess.TimeoutExpired:
+        return f"{host}: no answer in 60s"
+    return "" if r.returncode == 0 else f"{host}: {_said(r)}"
+
+
+def release_on_host(name: str, owner: str) -> None:
+    host = _host_by_name(name)
+    if host:
+        _LISTS.pop(host, None)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run_host_ltvm(host, ["release", name, "--owner", owner], timeout=60)
+
+
+def _host_by_name(name: str) -> str:
+    from .vm_state import remote_dir
+
+    # Most hosts have no remote node: do not read every record for that.
+    if not (remote_dir() / f"{name}.info").exists():
+        return ""
+    _, by_host = remote_nodes([name])
+    return next(iter(by_host), "")
 
 
 _LISTS: dict[str, tuple[float, list[dict] | None]] = {}
@@ -415,9 +641,6 @@ _LIST_TTL = 20.0
 
 def _host_vms(host: str) -> list[dict] | None:
     """`ltvm list` on *host*, at most _LIST_TTL seconds old."""
-    import json
-    import time
-
     seen = _LISTS.get(host)
     if seen and time.monotonic() - seen[0] < _LIST_TTL:
         return seen[1]
@@ -449,3 +672,68 @@ def state(name: str, host: str) -> str:
         if vm.get("name") == name:
             return "up" if vm.get("status") == "running" else "down"
     return "missing"
+
+
+def node_gone(vm: object) -> bool:
+    """Is this VM's QEMU known to have ended?  A host that does not
+    answer says nothing about it."""
+    host = host_of(vm)
+    if host:
+        return state(getattr(vm, "name", ""), host) in ("down", "missing")
+    return not node_up(vm)
+
+
+def fetch_dir(host: str, there: str, here: object) -> str:
+    """Move directory *there* on *host* to *here*; why not, or ""."""
+    q = shlex.quote(there)
+    base = ssh_argv(host)
+    os.makedirs(str(here), exist_ok=True)
+    with subprocess.Popen(
+        [*base, f"tar -C {q} -cSf - ."], stdout=subprocess.PIPE
+    ) as src:
+        un = subprocess.run(
+            ["tar", "-C", str(here), "-xSf", "-"],
+            stdin=src.stdout,
+            capture_output=True,
+            text=True,
+        )
+    if src.returncode or un.returncode:
+        return un.stderr.strip() or f"tar on {host} exited {src.returncode}"
+    subprocess.run([*base, f"rm -rf -- {q}"], capture_output=True)
+    return ""
+
+
+def console_tail(vm: object, lines: int = 4000) -> bytes:
+    """The end of the console log of a VM on another host."""
+    host, name = host_of(vm), getattr(vm, "name", "")
+    try:
+        r = run_host_ltvm(
+            host, ["vm", "console-log", name, "--lines", str(lines)], timeout=60
+        )
+    except subprocess.TimeoutExpired:
+        return b""
+    return r.stdout.encode() if r.returncode == 0 else b""
+
+
+class ConsoleWatch:
+    """The console of a VM on another host, looked at now and then;
+    host_dump.Console's saw() for a log this host does not have."""
+
+    PERIOD = 20.0
+
+    def __init__(self, vm: object) -> None:
+        self.vm = vm
+        self.seen = console_tail(vm)[-400:]
+        self.due = time.monotonic() + self.PERIOD
+
+    def saw(self, marker: bytes) -> bool:
+        """Whether *marker* appeared since the last look."""
+        if time.monotonic() < self.due:
+            return False
+        text = console_tail(self.vm)
+        self.due = time.monotonic() + self.PERIOD
+        new = text
+        if self.seen and self.seen in text:
+            new = text.rpartition(self.seen)[2]
+        self.seen = text[-400:] or self.seen
+        return marker in new

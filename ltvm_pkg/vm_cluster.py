@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import ipaddress
 import json
 import os
 import re
@@ -20,7 +21,14 @@ from pathlib import Path
 from typing import Any
 
 from . import guest_reclaim as _reclaim
-from . import host_dump, numa_dist, shmrdma_req, vm_claim, whpx_create
+from . import (
+    host_dump,
+    numa_dist,
+    remote_host,
+    shmrdma_req,
+    vm_claim,
+    whpx_create,
+)
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
@@ -824,17 +832,10 @@ def _create_one_node(
     if wait_seconds:
         cmd += ["--wait", str(wait_seconds)]
     if host:
-        from . import remote_host
-
         env = {"LTVM_SSH_TIMEOUT_DEFAULT": str(CLUSTER_SSH_TIMEOUT)}
         if os.environ.get("LTVM_SSH_TIMEOUT", "").isdigit():
             env["LTVM_SSH_TIMEOUT"] = os.environ["LTVM_SSH_TIMEOUT"]
-        cmd = remote_host.host_ltvm_argv(
-            host,
-            cmd,
-            sudo=_root_nics(nics or []),
-            env=env,
-        )
+        cmd = remote_host.host_ltvm_argv(host, cmd, env=env)
     else:
         cmd = _sudo_prefix() + [*_ltvm(), *cmd]
 
@@ -877,7 +878,6 @@ def _placement(
     and ib_addrs holds their addresses there, from the subnet after
     --cluster-subnet.
     """
-    from . import remote_host
     from .vm_commands import parse_nics
 
     names = {n.name for n in spec_nodes}
@@ -1013,38 +1013,78 @@ def _placement(
     return node_hosts, node_nics, addrs, ib_addrs
 
 
-def _root_nics(nics: list[str]) -> bool:
-    """Do these NICs (as --nic spells them) need a root QEMU?"""
-    from .vm_commands import parse_nics
-
-    return any(n.needs_root for n in parse_nics(list(nics)))
-
-
-def _destroy_argv(name: str, host: str, nics: list[str]) -> list[str]:
+def _destroy_argv(name: str, host: str) -> list[str]:
     """argv destroying VM *name*, on its own host."""
     if host:
-        from . import remote_host
-
-        return remote_host.host_ltvm_argv(
-            host,
-            ["destroy", name],
-            sudo=_root_nics(nics),
-        )
+        return remote_host.host_ltvm_argv(host, ["destroy", name])
     return _sudo_prefix() + [*_ltvm(), "destroy", name]
 
 
-def _join_hosts_network(nodes: list[ClusterNode]) -> None:
+def _destroy_created(
+    nodes: list[ClusterNode], node_hosts: dict[str, str]
+) -> None:
+    """Destroy the nodes of a create that failed, each on its host.
+
+    ALL of them, the failed ones included: a failed `ltvm create` may
+    have left a TAP, overlay and .info file (e.g. SSH wait timed out),
+    and `ltvm destroy` of a missing VM is no error.  A partner goes
+    first: destroy refuses a primary whose partner stays.
+    """
+    for node in sorted(nodes, key=lambda n: not n.failover_for):
+        host = node_hosts.get(node.name, "")
+        r = subprocess.run(
+            _destroy_argv(node.name, host), capture_output=True, text=True
+        )
+        if r.returncode == 0:
+            if host:
+                remote_host.drop_record(node.name)
+            continue
+        where = f" on {host}" if host else ""
+        print(
+            f"warning: failed to destroy VM '{node.name}'{where} during "
+            f"cleanup: {(r.stderr or r.stdout).strip()[-300:]}",
+            file=sys.stderr,
+        )
+
+
+def _preflight_hosts(
+    nodes: list[ClusterNode],
+    node_hosts: dict[str, str],
+    nics: list[str],
+    node_nics: dict[str, list[str]],
+) -> None:
+    """Die, before any node exists, on what would stop one on its host."""
+    from . import host_nics
+    from .vm_commands import parse_nics
+
+    def why(node: ClusterNode) -> str:
+        specs = [*nics, *node_nics.get(node.name, [])]
+        host = node_hosts.get(node.name, "")
+        if host:
+            return remote_host.probe(host, node.name, specs)
+        return "; ".join(
+            p
+            for n in parse_nics(specs)
+            if n.lan and (p := host_nics.problem(n))
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as pool:
+        found = list(zip(nodes, pool.map(why, nodes)))
+    problems = [f"{node.name}: {p}" for node, p in found if p]
+    if problems:
+        die("no node was created:\n  " + "\n  ".join(problems))
+
+
+def _join_hosts_network(nodes: list[ClusterNode], prefix: int) -> None:
     """Make nodes on different hosts able to reach each other.
 
     Each node's NIC on the network the hosts share -- its passthrough
     InfiniBand VF, or its tcp:lan= NIC -- gets its address (node.addr),
     and LNet runs there.  Every node's root key goes into every node's
     authorized_keys: images built on different hosts have different
-    keys, and pdsh runs from any node to any other.
+    keys, and pdsh runs from any node to any other.  *prefix* is the
+    length of --cluster-subnet.
     """
-    from . import remote_host
-
-    prefix = 24
     macs = {n.name: _lan_mac(n.name) for n in nodes}
     mixed = any(n.ib_addr for n in nodes)
     fabric = (
@@ -1911,6 +1951,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 )
         return
 
+    if node_hosts or any(n.lan for n in nic_specs):
+        _preflight_hosts(node_specs, node_hosts, nics, node_nics)
+
     _require_cluster_memory(
         [n for n in node_specs if not node_hosts.get(n.name)],
         mem,
@@ -2039,24 +2082,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         failed = create_wave(partners)
 
     if failed:
-        # Clean up ALL nodes, including the failed ones.  A failed
-        # `ltvm create` may have already created the TAP, overlay,
-        # and .info file before erroring out (e.g. SSH wait timed out
-        # so the rollback in cmd_create couldn't run).  `ltvm destroy`
-        # is idempotent on missing VMs, so it's safe to call on every
-        # node and necessary to avoid leaking partial state.  A partner
-        # goes first: destroy refuses a primary whose partner stays.
-        for node in sorted(node_specs, key=lambda n: not n.failover_for):
-            host = node_hosts.get(node.name, "")
-            r = subprocess.run(
-                _destroy_argv(node.name, host, node_nics.get(node.name, [])),
-                capture_output=True,
-            )
-            if r.returncode != 0:
-                print(
-                    f"warning: failed to destroy VM '{node.name}' during cleanup",
-                    file=sys.stderr,
-                )
+        _destroy_created(node_specs, node_hosts)
         die(f"vm create failed for: {', '.join(failed)}")
 
     # Load IPs now that all VMs are running; a node on another host is
@@ -2066,11 +2092,13 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         node.addr = cluster_addrs.get(node.name, "")
         node.ib_addr = ib_addrs.get(node.name, "")
         if node.host:
-            from . import remote_host
-
             try:
                 remote_host.mirror_record(node.host, node.name)
-            except (remote_host.RemoteHostError, ValueError) as e:
+            except (remote_host.RemoteHostError, ValueError, OSError) as e:
+                # No cluster record names them yet: they would run on
+                # with nothing here to destroy them by.
+                print("destroying the cluster's nodes...", file=sys.stderr)
+                _destroy_created(node_specs, node_hosts)
                 die(f"{node.name}: {e}")
         vm = VMInfo.load(node.name)
         node.ip = vm.ip
@@ -2099,7 +2127,13 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     cluster.save()
 
     if cluster_addrs:
-        _join_hosts_network(node_specs)
+        subnet = getattr(args, "cluster_subnet", None)
+        _join_hosts_network(
+            node_specs,
+            ipaddress.ip_network(
+                subnet or remote_host.DEFAULT_CLUSTER_SUBNET
+            ).prefixlen,
+        )
 
     print("\n--- Writing the cluster's names into each node's /etc/hosts...")
     hosts_failed = _distribute_cluster_hosts(
@@ -3682,9 +3716,14 @@ class _NodeWatch:
     """
 
     def __init__(self, names: list[str]) -> None:
-        self.nodes = []
+        self.nodes: list[
+            tuple[VMInfo, host_dump.Console | remote_host.ConsoleWatch]
+        ] = []
         for name in names:
             vm = VMInfo.load(name)
+            if remote_host.host_of(vm):
+                self.nodes.append((vm, remote_host.ConsoleWatch(vm)))
+                continue
             try:
                 size = vm.log_path.stat().st_size
             except OSError:
@@ -3701,7 +3740,11 @@ class _NodeWatch:
                     f"  `ltvm vm console-log {vm.name}` shows the panic and "
                     f"`ltvm vm crash-collect {vm.name}` collects the vmcore"
                 )
-            if not is_running(vm):
+            if remote_host.host_of(vm):
+                gone = remote_host.node_gone(vm)
+            else:
+                gone = not is_running(vm)
+            if gone:
                 die(
                     f"{vm.name}'s QEMU exited during {script}\n"
                     f"  `ltvm vm console-log {vm.name}` shows its last output"
@@ -3893,8 +3936,6 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
             continue
         vm_claim.require_all([n.name for n in cluster.get_nodes()], "destroy")
         print(f"=== Destroying cluster '{cluster.name}' ===")
-        from . import remote_host
-
         local, by_host = remote_host.remote_nodes(
             [n.name for n in cluster.get_nodes()]
         )
@@ -3927,8 +3968,6 @@ def _node_status(name: str) -> tuple[str, list[int]]:
         return "missing", []
     except ValueError:
         return "corrupt", []
-    from . import remote_host
-
     host = remote_host.host_of(vm)
     if host:
         return remote_host.state(name, host), vm.nvme_sizes

@@ -486,8 +486,9 @@ script or CI (and which CI system). No paths, names or error text.
   owner.
 - **Otherwise** the single-VM lifecycle runs as the invoking user and
   prompts once for sudo, and `cluster create/destroy` need root.
-- **Always root:** `install`, `update`, and any VM with a `passthrough`
-  NIC.
+- **Always root:** `install` and `update`, and a VM with a `passthrough`
+  NIC whose device `ltvm install --allow-nic passthrough:BDF` has not
+  given to the group.
 - **Never:** `list`, `build *`, `target *` except `target export` (it
   asks for sudo to mount the image), `deploy-lustre`, `llmount`,
   `cluster deploy/exec/status/ssh`, and `vm *` except `vm
@@ -934,17 +935,32 @@ ltvm cluster deploy mh --build <tree>
 ltvm suite run mh sanity --wait
 ```
 
-- `--node-host NODE=HOST`: HOST is an ssh destination (`host` or
-  `user@host`) that this user reaches with a key (BatchMode), whose
-  user can `sudo -n` there (a VF or a `lan=` NIC needs a root QEMU).
-  ltvm on HOST creates, starts, stops and destroys the node.
+Creating them needs no sudo on any host.  An admin names the devices
+VMs may use once per host, and that lasts across reboots:
+
+```bash
+sudo ltvm install --allow-nic tcp:lan=eno1 \
+    --allow-nic passthrough:0000:02:00.1    # repeat for more
+```
+
+An interface gets 8 macvtap ports, one per running VM (`--nic-ports N`
+for more); a bridge gets a line in the bridge helper's ACL and has no
+limit; a PCI device is bound to vfio-pci from then on, so name a VF the
+host itself does not use.  `ltvm doctor` lists them and what is wrong
+with them, and `cluster create` asks every host before it creates any
+node, and says which command is missing where.
+
+- `--node-host NODE=HOST`: HOST is an ssh destination (`host`,
+  `user@host` or `user@host:port`) that this user reaches with a key
+  (BatchMode), and whose user is in the `ltvm` group there.  ltvm on
+  HOST creates, starts, stops and destroys the node.
 - `--node-nic NODE=SPEC`: an extra NIC for one node, in `--nic`'s
   syntax: a node's own VF, or `tcp:lan=IFACE` where a host names its
   port differently.  One VF goes to one node.  A VF that a stopped VM
   holds is still taken: `ltvm create` refuses it.
 - `tcp:lan=IFACE`: the NIC's TAP joins IFACE if it is a bridge (br0),
-  else the NIC is a macvtap on IFACE, which changes nothing on the
-  host.  Wired Ethernet only: Wi-Fi, and switches or clouds that allow
+  else the NIC is a macvtap port on IFACE, which leaves the host's own
+  use of it alone.  Wired Ethernet only: Wi-Fi, and switches or clouds that allow
   one MAC per port, drop the VMs' frames.  A macvtap VM cannot reach
   its own host through that NIC (it does not need to).
 - One port per host is enough: the port the host itself uses works,
@@ -976,8 +992,20 @@ ltvm suite run mh sanity --wait
   (`/opt/qemu-vms/sockets/remote/NODE.info`, copied with `ltvm vm
   record NODE` on that host) spells its IP as `IP~HOST`, and ssh to it
   goes through HOST.  `cluster exec`, `vm exec`, `cluster deploy`,
-  `llmount` and `suite run` work on it; `ltvm list` here does not show
-  it.
+  `llmount` and `suite run` work on it.
+- `start`, `stop`, `destroy`, `vm console-log`, `nmi`, `snapshot`,
+  `restore`, `set` and `link` on a remote node run on its host, and `vm
+  crash-collect` collects there and copies the dump here.  `ltvm list`
+  names the remote nodes and their hosts.  Destroy or start a node from
+  the host that created the cluster: its own host does not know the
+  cluster.
+- A claim made here is made on the node's host too, for 12 hours from
+  the last claim or deploy (that host cannot see this session end);
+  `ltvm release` ends both.
+- Not for a cluster across hosts: `ltvm vm reimage` of a node (its
+  address and keys for the other nodes are on the root disk), and
+  memory snapshots and forks of the cluster, which stop all nodes
+  together on one host.
 - Refused across hosts, as they cannot cross: `--failover` (the pair
   shares disks), shmnet/shmrdma NICs and `--shmrdma` (shared host
   memory), plain tcp/softroce NICs (each host's NAT'd network), a

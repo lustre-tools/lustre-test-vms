@@ -1011,6 +1011,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bridge subnet (default: 192.168.100, or the next free "
         "192.168.x when something else already uses it)",
     )
+    sp.add_argument(
+        "--allow-nic",
+        action="append",
+        default=None,
+        metavar="SPEC",
+        help="Let VMs use a device of this host with no root: "
+        "tcp:lan=IFACE (a host interface or bridge) or passthrough:BDF (a "
+        "PCI device, bound to vfio-pci). Kept across reboots; repeat for "
+        "more. Alone, it is the only step done",
+    )
+    sp.add_argument(
+        "--nic-ports",
+        type=int,
+        default=None,
+        metavar="N",
+        help="How many VMs can use each --allow-nic interface at once "
+        "(default: 8; a bridge has no limit)",
+    )
     sp.set_defaults(func=cmd_setup)
 
     # -- uninstall (undo install) --
@@ -2522,6 +2540,19 @@ def build_parser() -> argparse.ArgumentParser:
         "copies from the node's host)",
     )
     _vrecp_name = vrecp.add_argument("name", help="VM name")
+    vrecp.add_argument(
+        "--probe",
+        action="store_true",
+        help="Say in JSON what would stop `ltvm create NAME` here, "
+        "instead of printing a record",
+    )
+    vrecp.add_argument(
+        "--nic",
+        action="append",
+        default=None,
+        metavar="SPEC",
+        help="With --probe: a NIC the VM would have. Repeat for more.",
+    )
     _vrecp_name.completer = complete_vms  # type: ignore[attr-defined]
     vrecp.set_defaults(func=cmd_vm_record)
 
@@ -6104,7 +6135,10 @@ def main() -> int:
                 "host setup check skipped: %s", e
             )
 
-    result: int = args.func(args)
+    from ltvm_pkg import remote_host
+
+    forwarded = remote_host.forward(args, sys.argv[1:])
+    result: int = args.func(args) if forwarded is None else forwarded
 
     # Note what ran, then send if a week is up.  Skipped for `install`
     # (still in flight), for `uninstall` (which just removed the state

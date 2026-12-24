@@ -1651,9 +1651,8 @@ def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
     from . import remote_host
 
     def up(vm: VMInfo) -> bool:
-        host = remote_host.host_of(vm)
-        if host:  # a cluster node on another host: ask that host
-            return remote_host.state(vm.name, host) == "up"
+        if remote_host.host_of(vm):
+            return remote_host.node_up(vm)
         return is_running(vm)
 
     down = [n for n in nodes if not up(VMInfo.load(n))]

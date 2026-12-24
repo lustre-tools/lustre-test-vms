@@ -12,8 +12,8 @@ from ltvm_pkg.cli.util import (
     _claim_error,
     _error,
     _output,
-    _uses_passthrough,
     _vm_privileges,
+    _vms_root_nic,
 )
 
 
@@ -36,6 +36,13 @@ def _cluster_vms(name: str) -> tuple[Any, list[Any]]:
     from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
     cluster = ClusterInfo.load(name)
+    away = [n.name for n in cluster.get_nodes() if n.host]
+    if away:
+        # The nodes stop and go on as one, over QMP sockets on one host.
+        raise RuntimeError(
+            f"cluster {name} spans hosts ({', '.join(away)} elsewhere): "
+            f"its nodes cannot be saved or restored together"
+        )
     return cluster, [VMInfo.load(n.name) for n in cluster.get_nodes()]
 
 
@@ -111,7 +118,7 @@ def _restore(
     err = _vm_privileges(
         "ltvm restore needs root for tap setup",
         use_json,
-        passthrough=_uses_passthrough(names),
+        root_nic=_vms_root_nic(names),
     )
     if err is not None:
         return err

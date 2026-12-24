@@ -157,12 +157,6 @@ class NicSpec:
         """Whether the NIC is a port on shmrdmad's switch."""
         return self.type in SWITCH_NIC_TYPES
 
-    @property
-    def needs_root(self) -> bool:
-        """Whether QEMU must run as root for it: a host device, or a
-        TAP or macvtap on a host interface ltvm does not own."""
-        return self.type == "passthrough" or bool(self.lan)
-
 
 # Mbps a virtio-net NIC advertises when not told otherwise.  socklnd
 # picks its conns_per_peer from the NIC's ethtool speed (4 at 100G) and

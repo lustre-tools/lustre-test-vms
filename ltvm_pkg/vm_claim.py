@@ -34,10 +34,11 @@ import sys
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from . import remote_host
 from .vm_owner import OWNER_ID_ENV, validate_owner_id
 from .vm_state import VM_DIR
 
@@ -648,9 +649,16 @@ def claim(
             and not force
         ):
             raise ClaimHeld(_held_message(prev, "claim"))
+        replaced = prev if prev is not None and prev.owner != owner else None
+        # A cluster node on another host is claimed there as well: what
+        # that host's own users run asks only that host.
+        refused = remote_host.claim_on_host(
+            vm, owner, tree, replaced.owner if replaced else None, force
+        )
+        if refused:
+            raise ClaimHeld(refused)
         new = _new_claim(vm, owner, pid, ttl, tree, prev)
         _write(fd, new)
-    replaced = prev if prev is not None and prev.owner != owner else None
     return new, replaced
 
 
@@ -671,7 +679,8 @@ def release(
                 f"`ltvm release --force {vm}` to break the claim"
             )
         _write(fd, None)
-        return prev
+    remote_host.release_on_host(vm, prev.owner)
+    return prev
 
 
 def forget(vm: str) -> None:
@@ -699,10 +708,16 @@ def _held_message(c: Claim, verb: str) -> str:
 
 def holder(vm: str, owner: str | None = None) -> Claim | None:
     """The live claim on *vm* by someone other than *owner*, if any."""
+    me = current_owner(owner)
     c = load(vm)
-    if c is None or c.owner == current_owner(owner) or not c.live():
+    if c is not None and c.owner != me and c.live():
+        return c
+    there = remote_host.host_claim(vm)
+    # The copy of a claim from here whose session has ended is void.
+    if there is None or there["owner"] in (me, c.owner if c else me):
         return None
-    return c
+    known = {f.name for f in fields(Claim)}
+    return Claim(**{k: v for k, v in there.items() if k in known})
 
 
 def check(vm: str, verb: str) -> None:

@@ -4,17 +4,19 @@ remote VM records, and `cluster create --node-host` placement."""
 from __future__ import annotations
 
 import argparse
+import json
 import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import remote_host, vm_cluster
+from ltvm_pkg import remote_host, vm_claim, vm_cluster, vm_commands
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_net import sshpass_scp_argv, sshpass_ssh_argv
-from ltvm_pkg.vm_state import ClusterNode, VMInfo, remote_dir
+from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo, remote_dir
 
 
 class TestAddresses:
@@ -25,13 +27,26 @@ class TestAddresses:
         assert remote_host.split("192.168.100.7") == ("192.168.100.7", "")
         assert remote_host.join("10.0.0.1", "") == "10.0.0.1"
 
-    @pytest.mark.parametrize("host", ["h", "user@h.example", "a-b.c", "u_1@h1"])
+    @pytest.mark.parametrize(
+        "host", ["h", "user@h.example", "a-b.c", "u_1@h1", "u@h:2222"]
+    )
     def test_hosts_accepted(self, host: str) -> None:
         assert remote_host.check_host(host) == host
 
     @pytest.mark.parametrize(
         "host",
-        ["", "-oProxyCommand=x", "h;rm", "h x", "u@@h", "h~x", "$(id)", "h/x"],
+        [
+            "",
+            "-oProxyCommand=x",
+            "h;rm",
+            "h x",
+            "u@@h",
+            "h~x",
+            "$(id)",
+            "h/x",
+            "h:",
+            "h:x",
+        ],
     )
     def test_hosts_refused(self, host: str) -> None:
         with pytest.raises(ValueError):
@@ -54,6 +69,12 @@ class TestSsh:
         hop = shlex.split(proxy[0].split("=", 1)[1])
         assert hop[-3:] == ["-W", "%h:%p", "cluster1.local"]
         assert "BatchMode=yes" in hop
+
+    def test_host_with_a_port(self) -> None:
+        hop = remote_host.proxy_opts("u@h1:2222")[1]
+        assert "-p 2222" in hop and hop.endswith(" u@h1")
+        argv = remote_host.host_ltvm_argv("u@h1:2222", ["list"])
+        assert argv[argv.index("-p") + 1] == "2222" and argv[-2] == "u@h1"
 
     def test_ssh_to_a_local_node_is_unchanged(self) -> None:
         argv = sshpass_ssh_argv("192.168.100.9", "true")
@@ -86,14 +107,24 @@ class TestHostLtvm:
     def test_arguments_are_quoted_for_the_remote_shell(self) -> None:
         argv = remote_host.host_ltvm_argv("h1", ["create", "a b", "--x=$(id)"])
         assert argv[0] == "ssh" and argv[-2] == "h1"
-        assert shlex.split(argv[-1]) == ["ltvm", "create", "a b", "--x=$(id)"]
+        words = shlex.split(argv[-1])
+        assert words[0] == "env" and words[-4:] == [
+            "ltvm",
+            "create",
+            "a b",
+            "--x=$(id)",
+        ]
 
-    def test_sudo_and_environment(self) -> None:
+    def test_says_who_asks_and_uses_no_sudo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LTVM_OWNER_ID", "claude:abc")
         argv = remote_host.host_ltvm_argv(
-            "h1", ["create", "n1"], sudo=True, env={"LTVM_SSH_TIMEOUT": "300"}
+            "h1", ["create", "n1"], env={"LTVM_SSH_TIMEOUT": "300"}
         )
         assert argv[-1] == (
-            'sudo -n env LTVM_SSH_TIMEOUT=300 "$(command -v ltvm)" create n1'
+            "env LTVM_NO_UPDATE=1 LTVM_OWNER_ID=claude:abc "
+            "LTVM_SSH_TIMEOUT=300 ltvm create n1"
         )
 
     def test_bad_environment_name(self) -> None:
@@ -164,7 +195,7 @@ class TestRemoteRecord:
         assert vm.os_id == "rocky9"
         assert vm.info_path == remote_dir() / "s1.info"
         assert "s1" not in VMInfo.all_names()  # not one of this host's VMs
-        assert remote_host.needs_root("s1")
+        assert VMInfo.remote_names() == ["s1"]
         assert remote_host.remote_nodes(["s1", "c1"]) == (
             ["c1"],
             {"cluster1.local": ["s1"]},
@@ -390,7 +421,7 @@ class TestPlacement:
 
 
 def test_remote_create_argv() -> None:
-    """A node on another host is created by ltvm there, as root for a VF."""
+    """A node on another host is created by ltvm there, without sudo."""
     node = ClusterNode(name="s1", roles=["oss"], ost_disks=2)
     seen: list[list[str]] = []
 
@@ -415,8 +446,9 @@ def test_remote_create_argv() -> None:
         )
     argv = seen[0]
     assert argv[0] == "ssh" and argv[-2] == "cluster1.local"
-    assert argv[-1].startswith("sudo -n env LTVM_SSH_TIMEOUT_DEFAULT=")
-    assert '"$(command -v ltvm)" create s1 ' in argv[-1]
+    assert "sudo" not in argv[-1]
+    assert " LTVM_SSH_TIMEOUT_DEFAULT=" in argv[-1]
+    assert " ltvm create s1 " in argv[-1]
     assert "--nic passthrough:0000:02:00.1" in argv[-1]
 
 
@@ -448,15 +480,9 @@ def test_suite_rsync_goes_through_the_nodes_host(monkeypatch):
 class TestLanNic:
     def test_parse(self) -> None:
         nic = NicSpec.parse("tcp:lan=br0")
-        assert (nic.lan, nic.needs_root, str(nic)) == (
-            "br0",
-            True,
-            "tcp:lan=br0",
-        )
+        assert (nic.lan, str(nic)) == ("br0", "tcp:lan=br0")
         # The guest sees a plain tcp NIC.
         assert nic.cmdline_entry() == "tcp"
-        assert not NicSpec.parse("tcp").needs_root
-        assert NicSpec.parse("passthrough:0000:02:00.1").needs_root
 
     @pytest.mark.parametrize(
         "raw", ["softroce:lan=eno1", "tcp:lan=a/b", "tcp:lan=" + "x" * 16]
@@ -476,10 +502,6 @@ class TestLanNic:
             "",
         ]
 
-    def test_remote_create_runs_as_root(self) -> None:
-        assert vm_cluster._root_nics(["tcp:lan=eno1"])
-        assert not vm_cluster._root_nics(["tcp", "shmnet"])
-
     def test_link_script(self) -> None:
         eth = remote_host.link_script("10.9.0.1", 24, "AA:FC:00:01:02:03")
         assert "aa:fc:00:01:02:03" in eth
@@ -489,102 +511,343 @@ class TestLanNic:
         assert ib == remote_host.ipoib_script("10.9.0.1", 24)
 
 
-class TestLanPort:
-    def _host(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge: bool
-    ):
-        from ltvm_pkg import qemu_run
+class Host:
+    """Another host's ltvm: answers what a test gives it, and records."""
 
-        net, dev = tmp_path / "net", tmp_path / "dev"
-        (net / "eno1").mkdir(parents=True)
-        if bridge:
-            (net / "eno1" / "bridge").mkdir()
-        dev.mkdir()
-        cmds: list[list[str]] = []
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, list[str], float]] = []
+        self.vms: list[dict[str, object]] = [
+            {"name": "s1", "status": "running", "claim": None},
+        ]
+        self.rc: dict[str, int] = {}
+        self.out: dict[str, str] = {}
 
-        def fake_sudo_run(cmd: list[str], **_kw: object) -> None:
-            cmds.append(cmd)
-            if "macvtap" in cmd:
-                (net / cmd[cmd.index("name") + 1]).mkdir()
-                (net / cmd[cmd.index("name") + 1] / "ifindex").write_text(
-                    "17\n"
-                )
-                (dev / "tap17").touch()
+    def __call__(
+        self, host: str, args: list[str], *, timeout: float = 600
+    ) -> subprocess.CompletedProcess[str]:
+        self.calls.append((host, args, timeout))
+        out = self.out.get(args[0], "")
+        if args[0] == "list":
+            out = json.dumps({"vms": self.vms})
+        elif args[:2] == ["vm", "record"]:
+            out = f"NAME={args[2]}\nIP=192.168.100.40\nPID=9\nMEM=4096\n"
+        return subprocess.CompletedProcess(
+            args, self.rc.get(args[0], 0), out, ""
+        )
 
-        monkeypatch.setattr(qemu_run, "_SYS_NET", net)
-        monkeypatch.setattr(qemu_run, "_DEV", dev)
-        monkeypatch.setattr(qemu_run, "sudo_run", fake_sudo_run)
-        return qemu_run, cmds, dev
+    def ran(self, verb: str) -> list[list[str]]:
+        return [args for _h, args, _t in self.calls if args[0] == verb]
 
-    @pytest.mark.parametrize(
-        ("mark", "master", "says"),
-        [
-            (
-                "brport",
-                "br0",
-                "port of bridge br0; name the bridge: tcp:lan=br0",
-            ),
-            ("bonding_slave", "bond0", "port of bond bond0; name the bond"),
+
+@pytest.fixture
+def far(monkeypatch: pytest.MonkeyPatch) -> Host:
+    """Node s1 of cluster c runs on host h1, and c1 is a VM of this one."""
+    host = Host()
+    monkeypatch.setattr(remote_host, "run_host_ltvm", host)
+    monkeypatch.setattr(remote_host, "_LISTS", {})
+    remote_host.mirror_record("h1", "s1")
+    VMInfo(name="c1", ip="192.168.100.7").save()
+    ClusterInfo(
+        name="c",
+        nodes=[
+            {"name": "s1", "roles": ["mgs"], "host": "h1", "ip": "x"},
+            {"name": "c1", "roles": ["client"], "ip": "y"},
         ],
-    )
-    def test_member_port_is_refused(
+    ).save()
+    host.calls.clear()
+    return host
+
+
+def _ns(command: str, **kw: object) -> argparse.Namespace:
+    return argparse.Namespace(command=command, **kw)
+
+
+class TestForward:
+    def _one(
+        self, monkeypatch: pytest.MonkeyPatch, rc: int = 0
+    ) -> list[list[str]]:
+        seen: list[list[str]] = []
+
+        def run(argv: list[str], **_kw: object) -> object:
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, rc)
+
+        monkeypatch.setattr(remote_host.subprocess, "run", run)
+        return seen
+
+    @pytest.mark.parametrize("action", remote_host._ONE_VM)
+    def test_one_vm_command_runs_on_its_host(
+        self, far: Host, monkeypatch: pytest.MonkeyPatch, action: str
+    ) -> None:
+        seen = self._one(monkeypatch, rc=3)
+        argv = ["vm", action, "s1", "--x", "a b"]
+        args = _ns("vm", vm_action=action, name="s1")
+        assert remote_host.forward(args, argv) == 3
+        assert seen[0][-2] == "h1"
+        assert seen[0][-1].endswith(f"ltvm vm {action} s1 --x 'a b'")
+
+    def test_unreachable_host_is_an_error(
         self,
-        tmp_path: Path,
+        far: Host,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
-        mark: str,
-        master: str,
+    ) -> None:
+        self._one(monkeypatch, rc=255)
+        args = _ns("vm", vm_action="nmi", name="s1")
+        assert remote_host.forward(args, ["vm", "nmi", "s1"]) == 1
+        assert "cannot reach h1" in capsys.readouterr().err
+
+    def test_set_brings_the_record_up_to_date(
+        self, far: Host, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vm = VMInfo.load("s1")
+        vm.mem, vm.build_path = 1024, "/tree"
+        vm.save()
+        self._one(monkeypatch)
+        args = _ns("vm", vm_action="set", name="s1")
+        assert remote_host.forward(args, ["vm", "set", "s1"]) == 0
+        vm = VMInfo.load("s1")
+        assert (vm.mem, vm.build_path) == (4096, "/tree")
+
+    def test_local_vms_are_not_forwarded(self, far: Host) -> None:
+        args = _ns("vm", vm_action="nmi", name="c1")
+        assert remote_host.forward(args, ["vm", "nmi", "c1"]) is None
+        args = _ns("stop", names=["c1"], force=False)
+        assert remote_host.forward(args, ["stop", "c1"]) is None
+        assert args.names == ["c1"] and far.calls == []
+
+    def test_names_are_split_between_hosts(self, far: Host) -> None:
+        args = _ns("stop", names=["s1", "c1"], force=True)
+        assert remote_host.forward(args, []) is None
+        assert args.names == ["c1"]
+        assert far.ran("stop") == [["stop", "--force", "s1"]]
+
+    def test_failure_on_the_host_is_a_failure_here(
+        self, far: Host, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        far.rc["stop"] = 1
+        args = _ns("stop", names=["s1"], force=False)
+        assert remote_host.forward(args, []) == 1
+        assert "stop failed on their hosts for s1" in capsys.readouterr().err
+
+    def test_start_passes_wait_and_allows_for_it(self, far: Host) -> None:
+        args = _ns("start", names=["s1"], wait=7200)
+        assert remote_host.forward(args, []) == 0
+        [(_h, argv, timeout)] = [c for c in far.calls if c[1][0] == "start"]
+        assert argv == ["start", "--wait", "7200", "s1"]
+        assert timeout > 7200
+
+    def test_destroy_drops_the_node_not_the_cluster(self, far: Host) -> None:
+        assert remote_host.forward(_ns("destroy", names=["s1"]), []) == 0
+        assert VMInfo.remote_names() == []
+        assert ClusterInfo.load("c").get_nodes()  # c1 is still there
+
+    def test_failed_destroy_keeps_the_record(self, far: Host) -> None:
+        far.rc["destroy"] = 1
+        assert remote_host.forward(_ns("destroy", names=["s1"]), []) == 1
+        assert VMInfo.remote_names() == ["s1"]
+
+    def test_a_remote_node_keeps_its_cluster(self, far: Host) -> None:
+        VMInfo.load("c1").info_path.unlink()
+        assert not ClusterInfo.load("c").orphaned()
+
+    def test_nothing_acts_on_a_remote_vm_here(
+        self, far: Host, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            vm_commands._require_manageable(VMInfo.load("s1"), "stop")
+        assert "runs on h1" in capsys.readouterr().err
+
+    def test_cluster_snapshot_is_refused(self, far: Host) -> None:
+        from ltvm_pkg.cli import snapshot
+
+        with pytest.raises(RuntimeError, match="spans hosts"):
+            snapshot._cluster_vms("c")
+
+
+class TestHostClaims:
+    @pytest.fixture(autouse=True)
+    def _me(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LTVM_OWNER_ID", "claude:me")
+
+    def _held_there(self, far: Host, owner: str) -> None:
+        far.vms[0]["claim"] = {
+            "vm": "s1",
+            "owner": owner,
+            "user": "bob",
+            "live": True,
+        }
+
+    def test_claim_and_release_reach_the_host(self, far: Host) -> None:
+        vm_claim.claim("s1", tree="/t")
+        [argv] = far.ran("claim")
+        assert argv[:4] == ["claim", "s1", "--owner", "claude:me"]
+        assert "--ttl" in argv and argv[-2:] == ["--tree", "/t"]
+        vm_claim.release("s1")
+        assert far.ran("release") == [["release", "s1", "--owner", "claude:me"]]
+
+    def test_refusal_there_is_a_refusal_here(self, far: Host) -> None:
+        far.rc["claim"] = 1
+        far.out["claim"] = "s1 is claimed by bob"
+        with pytest.raises(vm_claim.ClaimHeld, match="claimed by bob"):
+            vm_claim.claim("s1")
+        assert vm_claim.load("s1") is None
+
+    def test_claim_made_there_is_respected(self, far: Host) -> None:
+        self._held_there(far, "claude:bob")
+        with pytest.raises(vm_claim.ClaimHeld, match="claude:bob"):
+            vm_claim.check("s1", "stop")
+
+    def test_our_own_claim_there_does_not_stop_us(self, far: Host) -> None:
+        self._held_there(far, "claude:me")
+        vm_claim.check("s1", "stop")
+
+    def test_local_vm_asks_no_host(self, far: Host) -> None:
+        vm_claim.claim("c1")
+        vm_claim.check("c1", "stop")
+        vm_claim.release("c1")
+        assert far.calls == []
+
+
+class TestPreflight:
+    def _check(self) -> None:
+        vm_cluster._preflight_hosts(
+            [
+                ClusterNode(name="n1", roles=["mgs"]),
+                ClusterNode(name="n2", roles=["client"]),
+            ],
+            {"n1": "h1"},
+            [],
+            {"n1": ["tcp:lan=eno1"]},
+        )
+
+    def _answer(self, monkeypatch: pytest.MonkeyPatch, rc: int, out: str):
+        calls: list[list[str]] = []
+
+        def run(_host: str, args: list[str], **_kw: object) -> object:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, rc, out, "")
+
+        monkeypatch.setattr(remote_host, "run_host_ltvm", run)
+        return calls
+
+    def test_good_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = self._answer(monkeypatch, 0, '{"problems": []}')
+        self._check()
+        assert calls == [
+            ["vm", "record", "n1", "--probe", "--nic", "tcp:lan=eno1"]
+        ]
+
+    @pytest.mark.parametrize(
+        ("rc", "out", "says"),
+        [
+            (0, '{"problems": ["it already has a VM n1"]}', "already has"),
+            (2, "invalid choice: 'record'", "older than this one"),
+            (127, "ltvm: command not found", "missing, or older"),
+            (255, "Connection refused", "cannot reach it over ssh"),
+        ],
+    )
+    def test_bad_host(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        rc: int,
+        out: str,
         says: str,
     ) -> None:
-        qemu_run, cmds, _dev = self._host(tmp_path, monkeypatch, bridge=False)
-        port = qemu_run._SYS_NET / "eno1"
-        (qemu_run._SYS_NET / master).mkdir()
-        (port / "master").symlink_to(f"../{master}")
-        (port / mark).mkdir()
+        self._answer(monkeypatch, rc, out)
         with pytest.raises(SystemExit):
-            qemu_run._lan_port("eno1", "tap-x-1", "AA:FC:00:01:02:03", "u")
-        assert says in capsys.readouterr().err
-        assert cmds == []
+            self._check()
+        err = capsys.readouterr().err
+        assert "no node was created" in err and says in err
 
-    def test_bridge_gets_a_tap(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        qemu_run, cmds, _dev = self._host(tmp_path, monkeypatch, bridge=True)
-        assert (
-            qemu_run._lan_port("eno1", "tap-x-1", "AA:FC:00:01:02:03", "u")
-            == ""
-        )
-        assert ["ip", "link", "set", "tap-x-1", "master", "eno1"] in cmds
 
-    def test_other_interface_gets_a_macvtap(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        qemu_run, cmds, dev = self._host(tmp_path, monkeypatch, bridge=False)
-        got = qemu_run._lan_port("eno1", "tap-x-1", "AA:FC:00:01:02:03", "u")
-        assert got == str(dev / "tap17")
-        assert cmds[0][:7] == [
-            "ip",
-            "link",
-            "add",
-            "link",
-            "eno1",
-            "name",
-            "tap-x-1",
-        ]
-        assert cmds[0][-3:] == ["macvtap", "mode", "bridge"]
-        assert [
-            "ip",
-            "link",
-            "set",
-            "tap-x-1",
-            "address",
-            "AA:FC:00:01:02:03",
-            "up",
-        ] in cmds
+@pytest.mark.parametrize(
+    "stderr,said",
+    [
+        (
+            'waiting....{"error": "\\nVM \'n1\' did not come back"}\n',
+            "error: h1: VM 'n1' did not come back",
+        ),
+        ("ssh: no route\n", "error: h1: collected no dump of 'n1' (rc=3)"),
+        ('{"error" broken', "error: h1: collected no dump of 'n1' (rc=3)"),
+    ],
+)
+def test_crash_collect_passes_on_the_hosts_error(
+    stderr: str,
+    said: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vm = VMInfo(name="n1", ip="10.0.0.1~h1", remote_host="h1")
+    args = argparse.Namespace(name="n1", trigger=True, wait=None, json=False)
+    far = subprocess.CompletedProcess([], 3, "", stderr)
+    with patch.object(remote_host, "run_host_ltvm", return_value=far):
+        rc = vm_commands._collect_from_host(args, vm, tmp_path, {})
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert err.splitlines()[-1] == said
+    assert ('{"error"' in err) == ("broken" in stderr)
 
-    def test_missing_interface(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        qemu_run, _cmds, _dev = self._host(tmp_path, monkeypatch, bridge=False)
-        with pytest.raises(SystemExit):
-            qemu_run._lan_port("eth9", "tap-x-1", "AA:FC:00:01:02:03", "u")
+
+def test_failed_create_destroys_each_node_on_its_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran: list[list[str]] = []
+
+    def run(argv: list[str], **_kw: object) -> object:
+        ran.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(vm_cluster.subprocess, "run", run)
+    vm_cluster._destroy_created(
+        [
+            ClusterNode(name="n1", roles=["mgs"]),
+            ClusterNode(name="n2", roles=["client"]),
+        ],
+        {"n1": "h1"},
+    )
+    assert ran[0][-2] == "h1" and ran[0][-1].endswith("ltvm destroy n1")
+    assert ran[1][-2:] == ["destroy", "n2"] and "ssh" not in ran[1]
+
+
+def test_link_addresses_have_the_subnets_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """10.9.0.1/25 and 10.9.0.129/25 are two networks; as /24 they were
+    one, on two links."""
+    scripts: list[str] = []
+
+    def step(_node: object, script: str, _what: str) -> object:
+        scripts.append(script)
+        raise SystemExit
+
+    monkeypatch.setattr(vm_cluster, "_lan_mac", lambda _n: "aa:fc:00:00:00:01")
+    monkeypatch.setattr(vm_cluster, "_node_step", step)
+    monkeypatch.setattr(
+        vm_cluster,
+        "_parallel_cluster_op",
+        lambda nodes, op, **_kw: [op(n) for n in nodes],
+    )
+    node = ClusterNode(
+        name="s1", roles=["mgs"], addr="10.9.0.1", ib_addr="10.9.0.129"
+    )
+    with pytest.raises(SystemExit):
+        vm_cluster._join_hosts_network([node], 25)
+    assert "10.9.0.1/25" in scripts[0] and "10.9.0.129/25" in scripts[0]
+
+
+def test_console_watch_sees_only_what_is_new(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logs = [b"boot panic one\nlogin:", b"boot panic one\nlogin:"]
+    monkeypatch.setattr(remote_host, "console_tail", lambda _vm: logs[-1])
+    watch = remote_host.ConsoleWatch(object())
+    watch.PERIOD = 0  # type: ignore[misc]
+    watch.due = 0
+    assert not watch.saw(b"panic")
+    logs.append(logs[-1] + b"\npanic two")
+    watch.due = 0
+    assert watch.saw(b"panic")
+    watch.due = 0
+    assert not watch.saw(b"panic")

@@ -173,6 +173,42 @@ def bridge_allowed(bridge: str = BRIDGE, acl: Path = BRIDGE_ACL) -> bool:
     )
 
 
+def allow_bridge(bridge: str) -> Path | None:
+    """Let the helper attach users to *bridge*; the ACL changed, or None.
+
+    As root.  Raises PermissionError when the host's ACL denies it.
+    """
+    acl = bridge_acl()
+    if bridge_allowed(bridge, acl):
+        return None
+    if bridge_denied(bridge, acl):
+        raise PermissionError(f"{acl} denies {bridge}")
+    acl.parent.mkdir(parents=True, exist_ok=True)
+    text = read_or_empty(acl)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    acl.write_text(text + f"allow {bridge}\n")
+    acl.chmod(0o644)
+    return acl
+
+
+def forbid_bridge(bridge: str) -> str | None:
+    """Undo allow_bridge(); says what went, or None."""
+    from .priv import atomic_write, sudo_run
+
+    acl = bridge_acl()
+    lines = read_or_empty(acl).splitlines()
+    ours = f"allow {bridge}"
+    kept = [ln for ln in lines if ln.strip() != ours]
+    if len(kept) == len(lines):
+        return None
+    if any(ln.strip() for ln in kept):
+        atomic_write(acl, "\n".join(kept) + "\n", 0o644)
+    else:
+        sudo_run(["rm", "-f", str(acl)], check=False, quiet=True)
+    return f"{ours} in {acl}"
+
+
 def _accessible(path: Path, mode: int) -> bool:
     if os.access in os.supports_effective_ids:
         return os.access(path, mode, effective_ids=True)

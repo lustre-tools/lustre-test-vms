@@ -1267,7 +1267,13 @@ class VMInfo:
 
     @staticmethod
     def all_names() -> list[str]:
+        """This host's VMs."""
         return [f.stem for f in sorted(SOCKETS.glob("*.info"))]
+
+    @staticmethod
+    def remote_names() -> list[str]:
+        """The cluster nodes on other hosts that this host drives."""
+        return [f.stem for f in sorted(remote_dir().glob("*.info"))]
 
 
 def _load_speed(raw: str) -> int | None:
@@ -1471,7 +1477,9 @@ class ClusterInfo:
         """
         nodes = self.get_nodes()
         return bool(nodes) and not any(
-            (SOCKETS / f"{n.name}.info").exists() for n in nodes
+            (d / f"{n.name}.info").exists()
+            for n in nodes
+            for d in (SOCKETS, remote_dir())
         )
 
     def get_nodes(self) -> list[ClusterNode]:

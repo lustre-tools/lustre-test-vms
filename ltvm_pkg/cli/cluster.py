@@ -337,7 +337,7 @@ def cmd_cluster_start(args: argparse.Namespace) -> int:
     from ltvm_pkg.cli.vm import cmd_vm_start
 
     nodes, by_host = remote_host.remote_nodes(nodes)
-    failed = remote_host.on_hosts("start", by_host)
+    failed = remote_host.on_hosts("start", by_host, wait=args.wait or 0)
     rc = (
         cmd_vm_start(_qemu_ns(names=nodes, wait=args.wait, json=args.json))
         if nodes

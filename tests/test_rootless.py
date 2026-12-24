@@ -893,8 +893,8 @@ class TestVmPrivileges:
             patch.object(rootless, "ready", return_value=True),
             patch.object(priv, "sudo_prime") as sp,
         ):
-            cli_util._vm_privileges("x", False, passthrough=True)
-        sp.assert_called_once()
+            cli_util._vm_privileges("x", False, root_nic="allow it first")
+        sp.assert_called_once_with("allow it first")
 
     def test_root_runs_the_drop(self) -> None:
         drop = MagicMock()

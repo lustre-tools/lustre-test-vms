@@ -84,6 +84,7 @@ from . import (
     qemu_run,
     queue_share,
     random_order,
+    remote_host,
     resource_estimate,
     run_record,
     suite_changes,
@@ -1116,7 +1117,13 @@ class Ops:
         for node, d in self._per_node(vm, dest):
             d.mkdir(parents=True, exist_ok=True)
             try:
-                path = VMInfo.load(node).log_path
+                info = VMInfo.load(node)
+                if info.remote_host:
+                    (d / "console-tail.log").write_bytes(
+                        remote_host.console_tail(info)
+                    )
+                    continue
+                path = info.log_path
                 with open(path, "rb") as f:
                     f.seek(max(0, path.stat().st_size - (256 << 10)))
                     (d / "console-tail.log").write_bytes(f.read())

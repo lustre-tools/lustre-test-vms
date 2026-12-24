@@ -25,8 +25,9 @@ from ltvm_pkg.cli.util import (
     _claim_error,
     _error,
     _output,
-    _uses_passthrough,
+    _root_nic,
     _vm_privileges,
+    _vms_root_nic,
 )
 
 log = logging.getLogger("ltvm.setup")
@@ -76,9 +77,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         err = _vm_privileges(
             "ltvm create needs root for bridge/tap/qemu-img writes",
             use_json,
-            passthrough=any(
-                str(n).split(":", 1)[0] == "passthrough" for n in nics
-            ),
+            root_nic=_root_nic(nics),
             drop=rootless.drop_to_sudo_user,
         )
         if err is not None:
@@ -96,7 +95,7 @@ def cmd_destroy(args: argparse.Namespace) -> int:
     err = _vm_privileges(
         "ltvm destroy needs root for tap teardown and VM_DIR cleanup",
         use_json,
-        passthrough=_uses_passthrough(list(args.names)),
+        root_nic=_vms_root_nic(list(args.names)),
     )
     if err is not None:
         return err
@@ -191,6 +190,12 @@ def cmd_setup(args: argparse.Namespace) -> int:
         explicit.append("install")
     if args.ssh:
         explicit.append("ssh")
+    allow_nics = getattr(args, "allow_nic", None) or []
+    nic_ports = getattr(args, "nic_ports", None)
+    if nic_ports is not None and not 1 <= nic_ports <= 256:
+        return _error("--nic-ports must be from 1 to 256", use_json)
+    if (allow_nics or nic_ports) and not explicit:
+        explicit.append("nics")
     steps = explicit or None  # None = all
 
     if args.verify:
@@ -217,8 +222,10 @@ def cmd_setup(args: argparse.Namespace) -> int:
             steps=steps,
             subnet=args.subnet,
             force=getattr(args, "force", False),
+            allow_nics=allow_nics,
+            nic_ports=nic_ports,
         )
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
         return _error(str(e), use_json)
     except Exception as e:
         return _error(f"Setup failed: {e}", use_json)
