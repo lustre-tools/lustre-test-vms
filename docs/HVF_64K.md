@@ -195,7 +195,7 @@ both would keep it. What was considered:
   MMU on. The result leaves out the shareability and non-secure bits.
 - Give a long sanity run `--mem 4096`. At 2560 MB the guest ran out of
   memory in 56Em, after a few hundred other tests.
-- `--kdump` and timewarp are untested here.
+- `--kdump` is untested here.
 
 ## Testing a change to it
 

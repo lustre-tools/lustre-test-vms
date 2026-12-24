@@ -262,6 +262,7 @@ def test_arm64_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(timewarp.platform, "machine", lambda: "aarch64")
     monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
     timewarp.check_platform("rocky10", "aarch64")
+    timewarp.check_platform("rocky9-64k", "aarch64")
     for target, arch in (("rocky9", "x86_64"), ("rocky8", "aarch64")):
         with pytest.raises(RuntimeError, match="Rocky 9/10 one"):
             timewarp.check_platform(target, arch)
@@ -273,6 +274,7 @@ def test_apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(timewarp, "is_macos", lambda: True)
     monkeypatch.setattr(timewarp, "accel_for", accel.get)
     timewarp.check_platform("rocky9", "aarch64")
+    timewarp.check_platform("rocky9-64k", "aarch64")
     for target, arch in (("rocky9", "x86_64"), ("opensuse156", "aarch64")):
         with pytest.raises(RuntimeError, match="Apple silicon"):
             timewarp.check_platform(target, arch)
