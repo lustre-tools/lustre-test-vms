@@ -128,9 +128,16 @@ def sshpass_argv() -> list[str]:
 
 
 def ssh_endpoint(host: str) -> tuple[str, list[str]]:
-    """Resolve a VM's isolated SSH forward and its pinned key."""
+    """The address and ssh options that reach a VM's ssh_host.
+
+    A fork is a forward on this host with a pinned key.  A cluster node
+    on another host, IP~HOST (remote_host.join), is reached through HOST.
+    """
     if not host.startswith("ltvm-fork/"):
-        return host, SSH_OPTS
+        from . import remote_host
+
+        ip, via = remote_host.split(host)
+        return ip, SSH_OPTS + remote_host.proxy_opts(via) if via else SSH_OPTS
     control = _DEPLOY_CONTROL.get()
     vm = VMInfo.load(host.removeprefix("ltvm-fork/"))
     if not vm.fork_ram or not 0 < vm.ssh_port < 65536:
@@ -172,7 +179,10 @@ def sshpass_ssh_argv(
     *,
     extra_opts: list[str] | None = None,
 ) -> list[str]:
-    """argv for `sshpass ssh [opts] root@<ip> <command>`."""
+    """argv for `sshpass ssh [opts] root@<ip> <command>`.
+
+    *ip* is anything ssh_endpoint() resolves: a VM's ssh_host.
+    """
     ip, opts = ssh_endpoint(ip)
     opts = opts + (extra_opts or [])
     return [
@@ -195,6 +205,8 @@ def sshpass_scp_argv(
     Either src or dst may be a `root@host:/path` remote spec; scp
     figures out the direction itself.
     """
+    if src.startswith("root@") and dst.startswith("root@"):
+        raise ValueError("scp copies to or from one VM, not between two")
     remote = src if src.startswith("root@") else dst
     host, sep, path = remote.partition(":")
     ip, opts = ssh_endpoint(host.removeprefix("root@"))

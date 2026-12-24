@@ -1180,7 +1180,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     mp.setattr(
         vm_cluster,
         "_run_prefixed",
-        lambda cmd, name, *, timeout: host._run(cmd),
+        lambda cmd, name, *, timeout, tied=False: host._run(cmd),
     )
 
     # -- every external command --

@@ -11,6 +11,7 @@ host operations that require it.
 from __future__ import annotations
 
 import argparse
+import sys
 from typing import Any
 
 from ltvm_pkg.cli.util import (
@@ -19,8 +20,8 @@ from ltvm_pkg.cli.util import (
     _claim_error,
     _drop_to_vm_owner,
     _error,
-    _uses_passthrough,
     _vm_privileges,
+    _vms_root_nic,
 )
 
 
@@ -52,7 +53,7 @@ def cmd_vm_start(args: argparse.Namespace) -> int:
     err = _vm_privileges(
         "ltvm start needs root for tap setup",
         use_json,
-        passthrough=_uses_passthrough(names),
+        root_nic=_vms_root_nic(names),
         drop=lambda: _drop_to_vm_owner(names),
     )
     if err is not None:
@@ -70,7 +71,7 @@ def cmd_vm_stop(args: argparse.Namespace) -> int:
     err = _vm_privileges(
         "ltvm stop needs root for tap teardown",
         use_json,
-        passthrough=_uses_passthrough(list(args.names)),
+        root_nic=_vms_root_nic(list(args.names)),
     )
     if err is not None:
         return err
@@ -114,6 +115,57 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     return _vm_call(_nmi, args, use_json)
 
 
+def _create_problems(name: str, nics: list[str] | None) -> list[str]:
+    """What would stop `ltvm create NAME --nic ...` on this host."""
+    from ltvm_pkg import host_nics, rootless
+    from ltvm_pkg.vm_commands import parse_nics
+    from ltvm_pkg.vm_state import SOCKETS
+
+    problems = []
+    # create of a VM that exists takes it over, as it is.
+    if (SOCKETS / f"{name}.info").exists():
+        problems.append(f"it already has a VM {name}")
+    if not rootless.ready():
+        problems.append(
+            "VMs need root there: "
+            + "; ".join(rootless.readiness().problems or ["this is root"])
+            + "; run `sudo ltvm install` there"
+        )
+    try:
+        parsed = parse_nics(list(nics or []))
+    except SystemExit:
+        return [*problems, f"its ltvm refuses --nic {' '.join(nics or [])}"]
+    for nic in parsed:
+        problem = host_nics.problem(nic)
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def cmd_vm_record(args: argparse.Namespace) -> int:
+    """Print VM *name*'s record as this host stores it.
+
+    The host that runs a cluster spanning hosts copies its remote
+    nodes' records with this (remote_host.mirror_record).
+    """
+    from ltvm_pkg.vm_commands import _validate_vm_name
+    from ltvm_pkg.vm_state import SOCKETS
+
+    _validate_vm_name(args.name)
+    path = SOCKETS / f"{args.name}.info"
+    if args.probe:
+        import json
+
+        print(json.dumps({"problems": _create_problems(args.name, args.nic)}))
+        return 0
+    try:
+        sys.stdout.write(path.read_text())
+    except FileNotFoundError:
+        print(f"error: VM {args.name!r} not found", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_snapshot(args: argparse.Namespace) -> int:
     use_json = args.json
     if getattr(args, "memory", False) or getattr(args, "list", False):
@@ -152,7 +204,7 @@ def cmd_vm_reimage(args: argparse.Namespace) -> int:
     err = _vm_privileges(
         "ltvm vm reimage needs root for tap setup",
         use_json,
-        passthrough=_uses_passthrough(names),
+        root_nic=_vms_root_nic(names),
         drop=lambda: _drop_to_vm_owner(names),
     )
     if err is not None:

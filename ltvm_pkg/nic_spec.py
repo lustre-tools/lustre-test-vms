@@ -60,6 +60,11 @@ class NicSpec:
     # Link speed in Mbps the virtio NIC advertises (speed=N); None is
     # DEFAULT_SPEED and 0 advertises none.
     speed: int | None = None
+    # Host interface a tcp NIC sits on instead of ltvm's NAT bridge
+    # (lan=IFACE): the NIC's TAP joins IFACE when it is a bridge, else
+    # the NIC is a macvtap on it.  Its VM is then on the host's own L2
+    # network, where VMs on other hosts of that network reach it.
+    lan: str = ""
 
     @classmethod
     def parse(cls, raw: str) -> NicSpec:
@@ -262,6 +267,16 @@ def _socket(value: str) -> str:
     return value
 
 
+_IFACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")
+
+
+def _iface(value: str) -> str:
+    """A host network interface name (lan=)."""
+    if not _IFACE_RE.fullmatch(value):
+        raise NicSpecError(f"lan={value!r} is not a network interface name")
+    return value
+
+
 def _node(value: str) -> int:
     """Read a bounded decimal NUMA node; topology checks run at create."""
     if not value.isdigit():
@@ -356,6 +371,7 @@ _KEYS: dict[str, _Key] = {
     "tso": _Key("tso", ("shmnet",), _on_off),
     # Not passthrough: a real device reports its own speed.
     "speed": _Key("speed", ("tcp", "softroce"), parse_speed),
+    "lan": _Key("lan", ("tcp",), _iface),
 }
 
 # The key a type's first item may give without "key=".

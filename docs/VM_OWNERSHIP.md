@@ -114,3 +114,8 @@ another user taking over a stale claim otherwise.  `ltvm install` and
 `ltvm doctor --fix` create the directory; without it nothing is refused and
 `deploy-lustre` warns that it could not claim.  The Linux sudoers fragment
 keeps the claim variables across `sudo ltvm`.
+
+A cluster node on another host (`--node-host`) is claimed and released on
+that host as well, since what its users run asks only there.  That copy
+stands for 12 hours from the last claim, as the host cannot see the
+session here end, and a live claim made there is respected here.

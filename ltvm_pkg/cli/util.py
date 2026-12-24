@@ -558,7 +558,7 @@ def _vm_privileges(
     reason: str,
     use_json: bool,
     *,
-    passthrough: bool = False,
+    root_nic: str = "",
     drop: Callable[[], object] | None = None,
 ) -> int | None:
     """Get privileges in order for a VM lifecycle command.
@@ -566,13 +566,15 @@ def _vm_privileges(
     On a host set up for unprivileged VMs a plain `ltvm` needs no sudo
     at all, and under `sudo ltvm` *drop* moves a command that creates
     VM files to the right user; one that only stops or removes a VM
-    stays root.  Otherwise sudo is primed once, as before.  A
-    passthrough NIC needs a root QEMU, so it always takes the sudo path.
+    stays root.  Otherwise sudo is primed once, as before.  *root_nic*
+    (_root_nic) says why a NIC needs a root QEMU, and takes the sudo path.
     Returns an exit code when sudo refuses.
     """
     from ltvm_pkg import priv, rootless
 
-    if not passthrough:
+    if root_nic:
+        reason = root_nic
+    else:
         if os.geteuid() == 0:
             if drop is not None:
                 drop()
@@ -595,8 +597,8 @@ def _drop_to_vm_owner(names: list[str]) -> None:
     rootless.drop_to_owner([SOCKETS / f"{n}.info" for n in names])
 
 
-def _uses_passthrough(names: list[str]) -> bool:
-    """Does any of these existing VMs have a passthrough NIC?"""
+def _vms_root_nic(names: list[str]) -> str:
+    """_root_nic() of these existing VMs' NICs."""
     from ltvm_pkg.vm_state import VMInfo
 
     for name in names:
@@ -604,9 +606,23 @@ def _uses_passthrough(names: list[str]) -> bool:
             nics = VMInfo.load(name).nics
         except Exception:
             continue
-        if any(n.type == "passthrough" for n in nics):
-            return True
-    return False
+        if why := _root_nic([str(n) for n in nics]):
+            return why
+    return ""
+
+
+def _root_nic(specs: list[str]) -> str:
+    """Why one of these --nic needs a root QEMU on this host, or ""."""
+    from ltvm_pkg import host_nics
+    from ltvm_pkg.nic_spec import NicSpec, NicSpecError
+
+    for spec in specs:
+        # A bad spec is refused, with its reason, by the command itself.
+        with contextlib.suppress(NicSpecError):
+            nic = NicSpec.parse(spec)
+            if host_nics.needs_root(nic):
+                return host_nics.problem(nic)
+    return ""
 
 
 def _qemu_ns(**kwargs: Any) -> argparse.Namespace:

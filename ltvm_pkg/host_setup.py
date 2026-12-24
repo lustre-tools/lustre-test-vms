@@ -3264,21 +3264,13 @@ def _setup_bridge_helper(host: HostInfo) -> None:
             helper.chmod(0o4755)
         log.info("Made %s setuid root", helper)
 
-    acl = rootless.bridge_acl(helper)
-    if rootless.bridge_allowed(rootless.BRIDGE, acl):
+    try:
+        acl = rootless.allow_bridge(rootless.BRIDGE)
+    except PermissionError as e:
+        log.warning("%s: VMs will keep needing sudo", e)
         return
-    if rootless.bridge_denied(rootless.BRIDGE, acl):
-        log.warning(
-            "%s denies %s: VMs will keep needing sudo", acl, rootless.BRIDGE
-        )
-        return
-    acl.parent.mkdir(parents=True, exist_ok=True)
-    text = acl.read_text() if acl.exists() else ""
-    if text and not text.endswith("\n"):
-        text += "\n"
-    acl.write_text(text + f"allow {rootless.BRIDGE}\n")
-    acl.chmod(0o644)
-    log.info("Allowed %s in %s", rootless.BRIDGE, acl)
+    if acl:
+        log.info("Allowed %s in %s", rootless.BRIDGE, acl)
 
 
 def install_scripts(host: HostInfo) -> None:
@@ -4127,16 +4119,33 @@ def _record_host_setup() -> None:
     )
 
 
+def _setup_host_nics(specs: list[str] | None, count: int | None) -> None:
+    """Host devices for VMs' NICs: those allowed before, and *specs*."""
+    from ltvm_pkg import host_nics, vhost_net
+
+    if not (specs or count or host_nics.allowed()[0]):
+        return
+    if vhost_net._group_gid() is None:
+        raise RuntimeError("run a full `sudo ltvm install` first")
+    for line in host_nics.install(specs or [], count):
+        log.info("%s", line)
+
+
 def run_setup(
     steps: list[str] | None = None,
     subnet: str | None = None,
     force: bool = False,
+    allow_nics: list[str] | None = None,
+    nic_ports: int | None = None,
 ) -> None:
     """Run host setup.
 
     steps: list of step names, or None for all.
-           Valid: "qemu", "network", "install", "ssh".
+           Valid: "qemu", "network", "install", "ssh", "nics".
+    allow_nics, nic_ports: host devices VMs may use (host_nics.install).
     """
+    if is_macos() and (allow_nics or nic_ports):
+        raise RuntimeError("--allow-nic works on Linux hosts only")
     if is_macos():
         _run_setup_macos(steps=steps, force=force)
         return
@@ -4148,6 +4157,9 @@ def run_setup(
         return
     if os.geteuid() != 0:
         raise RuntimeError("Must run as root")
+    if steps == ["nics"]:
+        _setup_host_nics(allow_nics, nic_ports)
+        return
 
     # Resolve once: setup_network and setup_ssh must agree on the range,
     # and so must the VM_DIR/subnet file vm_net reads later.
@@ -4159,7 +4171,9 @@ def run_setup(
     check_prerequisites(host)
 
     all_steps = steps is None
-    active: set[str] = set(steps or ["qemu", "network", "install", "ssh"])
+    active: set[str] = set(
+        steps or ["qemu", "network", "install", "ssh", "nics"]
+    )
 
     # KVM: hard-fail on full setup, warn on individual
     # steps
@@ -4176,6 +4190,8 @@ def run_setup(
         install_scripts(host)
     if "ssh" in active:
         setup_ssh(subnet=subnet)
+    if "nics" in active or allow_nics or nic_ports:
+        _setup_host_nics(allow_nics, nic_ports)
 
     # Always install the ltvm launcher in PATH
     ltvm_script = REPO_ROOT / "ltvm"

@@ -45,7 +45,7 @@ def complete_vms(
 ) -> list[str]:
     from .vm_state import VMInfo
 
-    return VMInfo.all_names()
+    return VMInfo.all_names() + VMInfo.remote_names()
 
 
 @_safe

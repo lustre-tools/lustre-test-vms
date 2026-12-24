@@ -37,7 +37,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         ttl = vm_claim.parse_ttl(args.ttl) if args.ttl else None
     except ValueError as e:
         return _error(str(e), use_json)
-    known = set(VMInfo.all_names())
+    known = {*VMInfo.all_names(), *VMInfo.remote_names()}
     tree = str(Path(args.tree).expanduser().resolve()) if args.tree else None
     results = []
     rc = EXIT_OK

@@ -47,6 +47,7 @@ from pathlib import Path
 from . import (
     host_cpufreq,
     host_ksm,
+    host_nics,
     host_setup,
     host_setup_version,
     rootless,
@@ -357,6 +358,8 @@ def describe(s: Survey, c: Choices) -> list[str]:
             "cpufreq, KSM and vhost-net at boot, bridge.conf line, root's "
             "ssh config block)"
         )
+        if nics := host_nics.allowed()[0]:
+            lines.append(f"  VMs' use of host devices: {' '.join(nics)}")
         lines.append(f"  {QEMU_PREFIX}, {DK_FILTER}")
     lines.append(f"  {VM_DIR} and the '{rootless.GROUP}' group")
     lines.append(
@@ -919,20 +922,11 @@ def _linux_files() -> str | None:
 
 
 def _linux_bridge_acl() -> str | None:
-    acl = rootless.bridge_acl()
-    try:
-        text = acl.read_text()
-    except OSError:
-        return None
-    ours = f"allow {rootless.BRIDGE}"
-    kept = [ln for ln in text.splitlines() if ln.strip() != ours]
-    if len(kept) == len(text.splitlines()):
-        return None
-    if any(ln.strip() for ln in kept):
-        atomic_write(acl, "\n".join(kept) + "\n", 0o644)
-    else:
-        _rm(acl)
-    return f"{ours} in {acl}"
+    return rootless.forbid_bridge(rootless.BRIDGE)
+
+
+def _linux_host_nics() -> str | None:
+    return " ".join(host_nics.remove()) or None
 
 
 def _linux_selinux() -> str | None:
@@ -1092,6 +1086,7 @@ def steps(
             ("network services", lambda: _linux_services(s)),
             ("firewall", _linux_firewall),
             ("host dnsmasq", _linux_host_dnsmasq),
+            ("host NICs", _linux_host_nics),
             ("bridge acl", _linux_bridge_acl),
             ("selinux label", _linux_selinux),
             ("root ssh config", _linux_root_ssh),

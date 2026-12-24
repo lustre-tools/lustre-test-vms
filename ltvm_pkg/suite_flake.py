@@ -51,7 +51,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import flake_capture, flake_stats, suite_queue, suite_run, suite_shape
+from . import (
+    flake_capture,
+    flake_stats,
+    remote_host,
+    suite_queue,
+    suite_run,
+    suite_shape,
+)
 from .flake_stats import StopRule, Tally
 from .qemu_run import die, is_running
 from .suite_run import SuiteTarget, Unreachable
@@ -433,7 +440,12 @@ class Farm:
         down = []
         for n in nodes:
             try:
-                if not is_running(VMInfo.load(n)):
+                vm = VMInfo.load(n)
+                if remote_host.host_of(vm):
+                    gone = remote_host.node_gone(vm)
+                else:
+                    gone = not is_running(vm)
+                if gone:
                     down.append(n)
             except VMNotFound:
                 down.append(n)

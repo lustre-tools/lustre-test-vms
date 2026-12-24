@@ -568,11 +568,12 @@ def test_linux_removes_what_install_made(
 
     written: dict[Path, tuple[str, int]] = {}
     monkeypatch.setattr(host_uninstall, "sudo_run", sudo)
-    monkeypatch.setattr(
-        host_uninstall,
-        "atomic_write",
-        lambda p, text, mode=0o644: written.__setitem__(p, (text, mode)),
-    )
+
+    def write(p: Path, text: str, mode: int = 0o644) -> None:
+        written[p] = (text, mode)
+
+    monkeypatch.setattr(host_uninstall, "atomic_write", write)
+    monkeypatch.setattr("ltvm_pkg.priv.atomic_write", write)
     monkeypatch.setattr(host_setup, "_systemctl_ok", lambda *a: True)
     monkeypatch.setattr(
         host_uninstall.shutil, "which", lambda n, **kw: f"/usr/sbin/{n}"

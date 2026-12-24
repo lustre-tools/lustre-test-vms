@@ -1366,11 +1366,23 @@ the group (log in again afterwards); add others with
 `sudo usermod -aG ltvm,kvm <user>`.
 
 `ltvm doctor` says whether this works for you.  Without a bridge helper,
-or for a VM with a `passthrough` NIC, ltvm falls back to elevating the
-individual host operations through sudo.  The sticky bit on the VM
-directories stops one member from deleting another's VM files.  A
-passthrough VM still runs QEMU as root, so only trusted users belong in
-the group on a host that uses passthrough.
+ltvm falls back to elevating the individual host operations through
+sudo.  The sticky bit on the VM directories stops one member from
+deleting another's VM files.
+
+A NIC on one of the host's own devices needs the admin to name the
+device once; VMs then use it without root, after reboots too:
+
+```bash
+sudo ltvm install --allow-nic tcp:lan=eno1               # an interface or bridge
+sudo ltvm install --allow-nic passthrough:0000:02:00.1   # a PCI device
+```
+
+The first puts VMs of the `ltvm` group on that network with any MAC
+address.  The second binds the device to vfio-pci, takes it away from
+the host, and lifts the group's limit on locked memory.  `ltvm
+uninstall` undoes both.  A `passthrough` device that was not named this
+way still works through sudo, with QEMU running as root.
 
 Linux VMs on `fcbr0` reserve their IPv4 addresses in shared host state
 under `/opt/qemu-vms`, including when their VM directories differ. ltvm

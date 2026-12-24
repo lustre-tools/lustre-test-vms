@@ -1648,7 +1648,14 @@ def failed(status: RunStatus, summary: dict[str, Any]) -> bool:
 
 
 def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
-    down = [n for n in nodes if not is_running(VMInfo.load(n))]
+    from . import remote_host
+
+    def up(vm: VMInfo) -> bool:
+        if remote_host.host_of(vm):
+            return remote_host.node_up(vm)
+        return is_running(vm)
+
+    down = [n for n in nodes if not up(VMInfo.load(n))]
     if not down:
         return
     if t.kind == "cluster":

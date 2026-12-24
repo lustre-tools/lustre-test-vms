@@ -195,6 +195,37 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
         per_node["--node-variant"].get(n) for n in names
     ]
 
+    # --node-host VM=HOST runs one node on another host; --node-nic
+    # VM=SPEC gives one node an extra NIC, and may repeat for a node.
+    node_hosts: dict[str, str] = {}
+    for item in getattr(args, "node_host", None) or []:
+        vm, sep, host = item.partition("=")
+        if not sep or not vm or not host:
+            return _error(f"--node-host {item!r}: expected VM=HOST", use_json)
+        if vm not in names:
+            return _error(
+                f"--node-host {item!r}: no node {vm!r} in the node specs",
+                use_json,
+            )
+        if node_hosts.get(vm, host) != host:
+            return _error(f"--node-host gives {vm!r} two hosts", use_json)
+        node_hosts[vm] = host
+    if host := getattr(args, "host", None):
+        node_hosts = {n: node_hosts.get(n, host) for n in names}
+    # "local" is this host, for a node that is not to go on --host.
+    node_hosts = {n: h for n, h in node_hosts.items() if h != "local"}
+    node_nics: dict[str, list[str]] = {}
+    for item in getattr(args, "node_nic", None) or []:
+        vm, sep, spec = item.partition("=")
+        if not sep or not vm or not spec:
+            return _error(f"--node-nic {item!r}: expected VM=SPEC", use_json)
+        if vm not in names:
+            return _error(
+                f"--node-nic {item!r}: no node {vm!r} in the node specs",
+                use_json,
+            )
+        node_nics.setdefault(vm, []).append(spec)
+
     # --failover PARTNER=PRIMARY: PARTNER is a new node, so it is not
     # among the spec names; vm_cluster checks the rest.
     failover: dict[str, str] = {}
@@ -228,6 +259,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             node_targets=node_targets,
             node_kernels=node_kernels,
             node_variants=node_variants,
+            node_hosts=node_hosts,
+            node_nics=node_nics,
+            cluster_subnet=getattr(args, "cluster_subnet", None),
             failover=failover,
             mgt_disk=getattr(args, "mgt_disk", False),
             vcpus=args.vcpus,
@@ -304,9 +338,21 @@ def cmd_cluster_start(args: argparse.Namespace) -> int:
     from ltvm_pkg import vm_claim
 
     vm_claim.require_all(nodes, "start")
+    from ltvm_pkg import remote_host
     from ltvm_pkg.cli.vm import cmd_vm_start
 
-    return cmd_vm_start(_qemu_ns(names=nodes, wait=args.wait, json=args.json))
+    nodes, by_host = remote_host.remote_nodes(nodes)
+    failed = remote_host.on_hosts("start", by_host, wait=args.wait or 0)
+    rc = (
+        cmd_vm_start(_qemu_ns(names=nodes, wait=args.wait, json=args.json))
+        if nodes
+        else 0
+    )
+    if failed:
+        return _error(
+            f"not started on their hosts: {', '.join(failed)}", args.json
+        )
+    return rc
 
 
 def cmd_cluster_stop(args: argparse.Namespace) -> int:
@@ -318,13 +364,26 @@ def cmd_cluster_stop(args: argparse.Namespace) -> int:
     from ltvm_pkg import vm_claim
 
     vm_claim.require_all(nodes, "stop")
+    from ltvm_pkg import remote_host
     from ltvm_pkg.cli.vm import cmd_vm_stop
 
-    return cmd_vm_stop(
-        _qemu_ns(
-            names=nodes, json=args.json, force=getattr(args, "force", False)
+    nodes, by_host = remote_host.remote_nodes(nodes)
+    force = ("--force",) if getattr(args, "force", False) else ()
+    failed = remote_host.on_hosts("stop", by_host, *force)
+    rc = (
+        cmd_vm_stop(
+            _qemu_ns(
+                names=nodes, json=args.json, force=getattr(args, "force", False)
+            )
         )
+        if nodes
+        else 0
     )
+    if failed:
+        return _error(
+            f"not stopped on their hosts: {', '.join(failed)}", args.json
+        )
+    return rc
 
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> int:

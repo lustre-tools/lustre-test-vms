@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import io
 import json
@@ -15,7 +16,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from . import (
     numa_dist,
     p2pmem,
     page_reporting,
+    remote_host,
     rootless,
     shmrdma,
     shmrdma_req,
@@ -2435,8 +2437,12 @@ def _require_manageable(vm: VMInfo, verb: str) -> None:
     needs root.  Starting it cannot work even then: its QEMU would run
     as this user, who cannot write the owner's disks.
 
-    A VM another session has claimed is refused outright (vm_claim).
+    A VM another session has claimed is refused outright (vm_claim), and
+    so is a cluster node on another host: this host has neither its QEMU
+    nor its disks, and "stopped" would be a lie.
     """
+    if remote_host.host_of(vm):
+        die(f"{vm.name} runs on {vm.remote_host}; {verb} it there")
     vm_claim.require(vm.name, verb)
     try:
         owner = vm.info_path.stat().st_uid
@@ -2802,7 +2808,7 @@ def _llmount(args: argparse.Namespace, name: str, use_json: bool) -> int:
     if err is not None:
         sys.exit(err)
 
-    if not is_running(vm):
+    if not remote_host.host_of(vm) and not is_running(vm):
         sys.exit(
             _emit_error(
                 f"VM '{name}' not running", use_json, code=EXIT_UNREACHABLE
@@ -3083,6 +3089,11 @@ def cmd_list(args: argparse.Namespace) -> None:
         mem_free_mb = mem_limit_mb - sum(mb for _, mb in counted)
         mem_max_mb = mem_limit_mb
 
+    remote = []
+    for name in VMInfo.remote_names():
+        with suppress(VMNotFound, ValueError):
+            remote.append(VMInfo.load(name))
+
     if args.json:
         print(
             json.dumps(
@@ -3106,12 +3117,20 @@ def cmd_list(args: argparse.Namespace) -> None:
                         "mem_host_mb": host_mem_mb,
                         **windows.as_json(),
                     },
+                    # Cluster nodes this host drives on others; what
+                    # they use is not in the totals.
+                    "remote": [
+                        {"name": vm.name, "host": vm.remote_host}
+                        for vm in remote
+                    ],
                 }
             )
         )
     else:
+        for vm in remote:
+            print(f"{vm.name} runs on {vm.remote_host}")
         if not entries:
-            print("(no VMs)")
+            print("(no VMs here)" if remote else "(no VMs)")
             return
         for e in entries:
             if e["status"] == "corrupt":
@@ -3435,7 +3454,10 @@ def cmd_exec(args: argparse.Namespace) -> int:
         return _handler_error(args, "vm exec requires a command to run")
     vm_claim.require(args.name, "run commands on")
     vm = VMInfo.load(args.name)
-    if not is_running(vm):
+
+    # A cluster node on another host has no QEMU here: ssh, which goes
+    # through that host, finds out whether it is up.
+    if not remote_host.host_of(vm) and not is_running(vm):
         return _handler_error(
             args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
         )
@@ -3701,6 +3723,8 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
     raw_outdir = getattr(args, "outdir", None)
     outdir = Path(raw_outdir) if raw_outdir else Path.home() / "ltvm-crashes"
     outdir.mkdir(parents=True, exist_ok=True)
+    if remote_host.host_of(vm):
+        return _collect_from_host(args, vm, outdir, result)
     running = is_running(vm)
     host = running and host_dump.booted_with(vm)
 
@@ -3806,6 +3830,58 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
         dir=str(local_dir), vmcore=str(local_vmcore), vmlinux=None, match=None
     )
     return _triage_vmcore(args, vm, local_dir, running_build_id, result)
+
+
+def _collect_from_host(
+    args: argparse.Namespace,
+    vm: VMInfo,
+    outdir: Path,
+    result: dict[str, Any],
+) -> int:
+    """Collect the dump of a cluster node on another host: that host's
+    ltvm triggers, waits and collects, and the result comes here."""
+    host = vm.remote_host
+    cmd = ["vm", "crash-collect", vm.name, "--json"]
+    if args.trigger:
+        cmd.append("--trigger")
+    if args.wait is not None:
+        cmd += ["--wait", str(args.wait)]
+    print(f"collecting on {host}...", flush=True)
+    limit = 2 * HOST_DUMP_WAIT + (args.wait or 0) + 600
+    try:
+        r = remote_host.run_host_ltvm(host, cmd, timeout=limit)
+    except subprocess.TimeoutExpired:
+        return _handler_error(
+            args, f"{host}: no answer in {limit}s", EXIT_TIMEOUT
+        )
+    # Under --json its error is an object, at the end of its progress.
+    progress, why = r.stderr, ""
+    at = progress.rfind('{"error"')
+    if at >= 0:
+        with contextlib.suppress(TypeError, ValueError):
+            why = str(json.loads(progress[at:])["error"]).strip()
+            progress = progress[:at]
+    if progress.strip():
+        print(progress.rstrip(), file=sys.stderr)
+    try:
+        there = json.loads(r.stdout.splitlines()[-1])["dir"]
+    except (IndexError, KeyError, TypeError, ValueError):
+        why = why or f"collected no dump of '{vm.name}' (rc={r.returncode})"
+        return _handler_error(args, f"{host}: {why}", r.returncode or 1)
+    local_dir = outdir / Path(there).name
+    copied = remote_host.fetch_dir(host, there, local_dir)
+    if copied:
+        return _handler_error(
+            args, f"the dump is in {there} on {host}; not copied here: {copied}"
+        )
+    print(f"vmcore: {local_dir / 'vmcore'}")
+    result.update(
+        dir=str(local_dir),
+        vmcore=str(local_dir / "vmcore"),
+        vmlinux=None,
+        match=None,
+    )
+    return _triage_vmcore(args, vm, local_dir, _vm_kernel_build_id(vm), result)
 
 
 def _fetch_guest_vmcore(
@@ -4194,6 +4270,25 @@ def cmd_restore(args: argparse.Namespace) -> None:
 # ── reimage ──────────────────────────────────────────────
 
 
+def refuse_spanning_node(name: str) -> None:
+    """A node of a cluster that spans hosts has its address on their
+    network, its LNet config and the other nodes' keys on its root disk,
+    and only `cluster create` puts them there."""
+    for cname in ClusterInfo.all_names():
+        try:
+            nodes = ClusterInfo.load(cname).get_nodes()
+        except (ClusterNotFound, RuntimeError, ValueError):
+            continue
+        if len({n.host for n in nodes}) < 2:
+            continue
+        if any(n.name == name for n in nodes):
+            die(
+                f"{name}: cluster {cname} spans hosts, and a new root disk "
+                f"would lose the node's link to the others; destroy and "
+                f"create the cluster instead"
+            )
+
+
 def cmd_reimage(args: argparse.Namespace) -> None:
     """Give a VM a new root disk, from another target's image or booting
     another kernel, and start it.
@@ -4209,6 +4304,7 @@ def cmd_reimage(args: argparse.Namespace) -> None:
     vm_claim.require(name, "reimage")
     with _in_hand([name], "reimage"), ExitStack() as held:
         vm = VMInfo.load(name)
+        refuse_spanning_node(name)
         _require_manageable(vm, "reimage")
         _require_signalable(vm, "reimage")
         if vm.backend or vm.fork_ram:
@@ -5595,6 +5691,13 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
             print(line)
         issues += vrep.issues
         fix_failures += vrep.failures
+
+        from . import host_nics
+
+        problems, notes = host_nics.doctor_lines()
+        for line in [*problems, *notes]:
+            print(line)
+        issues += len(problems)
 
     found, failed = _check_host_setup_version(args.fix)
     issues += found

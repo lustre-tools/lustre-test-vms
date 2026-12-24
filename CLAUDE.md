@@ -1991,9 +1991,30 @@ symlinks in, so under `sudo` a `create` continues as `$SUDO_USER` and a
 `start` as the VM's owner, whose QEMU it is; `stop` and `destroy` only
 signal and unlink, and stay root.  Root code that does write there opens
 files `O_NOFOLLOW` (`priv.chmod_regular`, `priv.ensure_lock_file`,
-`host_setup._write_root_file`).  A VM with a
-`passthrough` NIC still needs a root QEMU, so it takes the classic path
-below; on a shared host that trusts the group with root.
+`host_setup._write_root_file`).  A NIC on a
+host device (`tcp:lan=IFACE`, `passthrough:BDF`) needs root to set up, and
+`ltvm install --allow-nic` does that once
+([ltvm_pkg/host_nics.py](ltvm_pkg/host_nics.py)): macvtap ports whose
+`/dev/tapN` the group may open, a line in the bridge helper's ACL, or the
+device bound to vfio-pci with its `/dev/vfio/GROUP` given to the group.
+A systemd unit runs a root-owned script that repeats it at boot.  A
+`lan=` NIC the host was not told of is refused with the command to run;
+a `passthrough` one takes the classic path below, with a root QEMU.
+**No VM command may need sudo, on this host or a remote one: a new step
+that needs root goes into install.**
+
+*VMs on other hosts* (`create --host`, `cluster create --node-host`,
+[ltvm_pkg/remote_host.py](ltvm_pkg/remote_host.py)): the record here is a
+copy, so nothing may act on such a VM through `pid`, `log_path`, the QMP
+socket or the overlay.  `remote_host.forward()` runs the command on the
+node's host before the handler here sees it; a new VM command goes in its
+tables, or reaches the guest over ssh, or refuses.  Ask `host_of(vm)`,
+and `node_up()` or `node_gone()` in place of `is_running()`.  A create
+there is *tied* to its ssh (it ends when its stdin closes), because sshd
+leaves a command running when its client goes away.  Whatever makes VMs
+does it inside `interrupts.handled()`
+([ltvm_pkg/interrupts.py](ltvm_pkg/interrupts.py)) and undoes them when
+it does not finish.
 
 *Shared* on macOS: `ltvm install` makes the same directories and the
 `ltvm` group (`dseditgroup`), but there is no helper -- QEMU connects
@@ -2989,6 +3010,17 @@ dropped, the command line's refused.  A job runs with `--only` (and
 out, since ONLY=185 runs 185a too); for a suite run whole, the
 selection goes to auster as options, since auster clears those
 variables from the environment.
+
+**A queue over several hosts** (`--host`,
+[ltvm_pkg/queue_hosts.py](ltvm_pkg/queue_hosts.py)).  The plan is made
+once, here, and each host runs its suites as an ordinary queue, started
+as a bisect starts one ([bisect_hosts.py](ltvm_pkg/bisect_hosts.py)), so
+nothing in the runner knows of other hosts.  The follower only copies
+trees out and results back.  At the end `Spread.merged()` puts the hosts'
+job records into one state, with `dest` under `hosts/NAME/`, and
+`summarize()` reports it like any queue's: a new per-attempt path must be
+rewritten there too.  What a host needs is checked by `report()`, which
+runs on it (`--probe-host`, hidden).
 
 **Suites inside a subtest** (`suite_nested.py`).  sanity-compr's
 subtests sanity and sanityn, and sanity-dom's, each run that whole

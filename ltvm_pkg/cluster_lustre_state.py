@@ -77,7 +77,10 @@ def _probe(node: ClusterNode) -> dict[str, Any]:
     except (VMNotFound, ValueError):
         # The node table already says "missing" or "corrupt".
         return {"node": node.name, "reachable": False}
-    if not is_running(vm):
+    # A node on another host has no QEMU here; ssh tells whether it is up.
+    from .remote_host import host_of
+
+    if not host_of(vm) and not is_running(vm):
         return {"node": node.name, "reachable": False}
     cmd = (
         "lctl dl 2>/dev/null; echo @@; "

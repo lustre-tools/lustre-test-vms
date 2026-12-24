@@ -343,6 +343,7 @@ try:
         cmd_update,
         cmd_validate,
         cmd_vm_link,
+        cmd_vm_record,
         cmd_vm_reimage,
         cmd_vm_set,
         cmd_vm_shmrdmad,
@@ -1009,6 +1010,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Bridge subnet (default: 192.168.100, or the next free "
         "192.168.x when something else already uses it)",
+    )
+    sp.add_argument(
+        "--allow-nic",
+        action="append",
+        default=None,
+        metavar="SPEC",
+        help="Let VMs use a device of this host with no root: "
+        "tcp:lan=IFACE (a host interface or bridge) or passthrough:BDF (a "
+        "PCI device, bound to vfio-pci). Kept across reboots; repeat for "
+        "more. Alone, it is the only step done",
+    )
+    sp.add_argument(
+        "--nic-ports",
+        type=int,
+        default=None,
+        metavar="N",
+        help="How many VMs can use each --allow-nic interface at once "
+        "(default: 8; a bridge has no limit)",
     )
     sp.set_defaults(func=cmd_setup)
 
@@ -2082,7 +2101,12 @@ def build_parser() -> argparse.ArgumentParser:
             "speed=MBPS (tcp, softroce) is the link speed the "
             "NIC advertises, "
             f"default {DEFAULT_SPEED}; speed=0 or speed=none advertises "
-            "none, as upstream CI's VMs do."
+            "none, as upstream CI's VMs do.  lan=IFACE (tcp, Linux) "
+            "puts the NIC on the host's own network instead of ltvm's "
+            "NAT'd bridge: its TAP joins IFACE when that is a bridge, "
+            "else it is a macvtap on IFACE (no change to the host's "
+            "network; the VM cannot reach this host through it).  It "
+            "gets no automatic address, and QEMU runs as root."
         ),
     )
     _add_eth0_speed_arg(_vm_create_args)
@@ -2293,6 +2317,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="OS target (e.g. rocky9); also accepts --target",
     )
     _create_target.completer = complete_targets  # type: ignore[attr-defined]
+    sp.add_argument(
+        "--host",
+        default=None,
+        metavar="HOST",
+        help="Create the VM on another host, an ssh destination "
+        "([user@]host[:port]) with the same ltvm installed. Commands about "
+        "the VM then work from here: those on the VM itself go to its "
+        "host, and deploys, exec and suites reach it through that host",
+    )
     sp.add_argument(
         "--dry-run",
         "-n",
@@ -2516,6 +2549,29 @@ def build_parser() -> argparse.ArgumentParser:
     _vnp_name = vnp.add_argument("name", help="VM name")
     _vnp_name.completer = complete_vms  # type: ignore[attr-defined]
     vnp.set_defaults(func=cmd_nmi)
+
+    vrecp = vm_sub.add_parser(
+        "record",
+        parents=[common],
+        help="Print a VM's stored record (what a cluster spanning hosts "
+        "copies from the node's host)",
+    )
+    _vrecp_name = vrecp.add_argument("name", help="VM name")
+    vrecp.add_argument(
+        "--probe",
+        action="store_true",
+        help="Say in JSON what would stop `ltvm create NAME` here, "
+        "instead of printing a record",
+    )
+    vrecp.add_argument(
+        "--nic",
+        action="append",
+        default=None,
+        metavar="SPEC",
+        help="With --probe: a NIC the VM would have. Repeat for more.",
+    )
+    _vrecp_name.completer = complete_vms  # type: ignore[attr-defined]
+    vrecp.set_defaults(func=cmd_vm_record)
 
     vsp = vm_sub.add_parser(
         "snapshot",
@@ -3363,6 +3419,52 @@ def build_parser() -> argparse.ArgumentParser:
         "co7-c16k=rocky10-16k for 4K servers with a 16K client; that "
         "node boots its target's default kernel (or its --node-kernel) "
         "and base variant. Repeat for more nodes.",
+    )
+    ccp.add_argument(
+        "--host",
+        default=None,
+        metavar="HOST",
+        help="Run every node on HOST, but those --node-host puts "
+        "elsewhere (VM=local for this host). A cluster whole on one host "
+        "needs no NIC on a shared network",
+    )
+    ccp.add_argument(
+        "--node-host",
+        dest="node_host",
+        action="append",
+        default=None,
+        metavar="VM=HOST",
+        help="Run one node on another host: HOST is an ssh destination "
+        "(host or user@host) where the same ltvm is installed, which "
+        "creates the VM there; this host builds, deploys and runs the "
+        "cluster, reaching the node through HOST.  Each node needs one "
+        "NIC on a network the hosts share: a VF of its host's HCA "
+        "(--node-nic VM=passthrough:BDF, LNet o2ib), or a NIC on the "
+        "hosts' own Ethernet (--nic tcp:lan=IFACE, LNet tcp), or, to "
+        "mix them, a lan= NIC on every node and a VF on the servers "
+        "and the InfiniBand clients.  Repeat for more nodes.",
+    )
+    ccp.add_argument(
+        "--node-nic",
+        dest="node_nic",
+        action="append",
+        default=None,
+        metavar="VM=SPEC",
+        help="An extra NIC for one node, besides --nic, in --nic's "
+        "syntax, e.g. co1-s1=passthrough:0000:02:00.1 for a VF of its "
+        "host's HCA. Repeat for more NICs or nodes.",
+    )
+    ccp.add_argument(
+        "--cluster-subnet",
+        dest="cluster_subnet",
+        default=None,
+        metavar="CIDR",
+        help="With --node-host: the IPv4 subnet the nodes' links to "
+        "the other hosts (InfiniBand or lan=) get their addresses "
+        "from, in node order (default 10.199.0.0/24).  On a shared "
+        "Ethernet, pick one no other machine there uses.  A cluster "
+        "mixing InfiniBand and Ethernet takes its InfiniBand addresses "
+        "from the next subnet of the same size (10.199.1.0/24).",
     )
     ccp.add_argument(
         "--failover",
@@ -4937,6 +5039,25 @@ def build_parser() -> argparse.ArgumentParser:
         "./ltvm-suite/queue-<date>-<time>)",
     )
     _sqp_qdir.completer = complete_directories  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--host",
+        action="append",
+        default=None,
+        metavar="HOST[,KEY=VAL...]",
+        help="Spread the queue over hosts (repeat for each): every suite "
+        "runs whole on one of them, on VMs made there.  HOST is "
+        "[user@]host[:port] with the same ltvm and the target's image, or "
+        "local for this one; keys are vms=, clusters= and prefix= (that "
+        "host's --max-vms, --max-clusters and --prefix), dir= (where its "
+        "trees and results go) and ltvm= (its ltvm, when not on PATH).  "
+        "The Lustre trees are copied there, and the results back here",
+    )
+    sqp.add_argument(
+        "--probe-host",
+        dest="probe_host",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     _sqp_resume = sqp.add_argument(
         "--resume",
         default=None,
@@ -6065,7 +6186,10 @@ def main() -> int:
                 "host setup check skipped: %s", e
             )
 
-    result: int = args.func(args)
+    from ltvm_pkg import remote_host
+
+    forwarded = remote_host.forward(args, sys.argv[1:])
+    result: int = args.func(args) if forwarded is None else forwarded
 
     # Note what ran, then send if a week is up.  Skipped for `install`
     # (still in flight), for `uninstall` (which just removed the state

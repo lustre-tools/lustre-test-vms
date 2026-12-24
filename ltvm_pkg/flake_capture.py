@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import host_dump, suite_run
+from . import host_dump, remote_host, suite_run
 from .priv import invoking_user, sudo_run
 from .suite_run import Unreachable
 from .vm_commands import qmp_execute, run_state
@@ -280,7 +280,13 @@ def freeze(nodes: list[str]) -> dict[str, str]:
     """QMP stop on each node; {node: run state after, or "error: ..."}.
 
     A stopped guest's clock stops too, so it sees no gap when thawed.
+    With a node on another host none is stopped: that one would run on
+    and evict or time out the rest.
     """
+    away = remote_host.remote_nodes(nodes)[1]
+    if away:
+        why = f"error: not stopped: nodes on {', '.join(away)}"
+        return dict.fromkeys(nodes, why)
     return _qmp_all(nodes, "stop")
 
 
@@ -351,6 +357,12 @@ def dump_memory(
         info = VMInfo.load(node)
     except VMNotFound as e:
         errors.append(str(e))
+        return result
+    if host := remote_host.host_of(info):
+        errors.append(
+            f"{node} runs on {host}: `ltvm vm crash-collect {node} "
+            f"--trigger` collects its memory"
+        )
         return result
     if path.exists():
         errors.append(f"{path} exists; not overwriting it")
