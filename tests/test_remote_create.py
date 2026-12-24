@@ -257,6 +257,35 @@ def test_a_cluster_whole_on_one_host_needs_no_shared_network() -> None:
     assert hosts == {"s1": "h1", "c1": "h1"} and addrs == {}
 
 
+def test_its_nodes_know_each_other_by_that_hosts_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ips = {"s1": "192.168.100.5", "c1": "192.168.100.6"}
+
+    def mirror(host: str, name: str) -> None:
+        VMInfo(
+            name=name, ip=remote_host.join(ips[name], host), remote_host=host
+        ).save()
+
+    told: list[list[str]] = []
+    monkeypatch.setattr(remote_host, "mirror_record", mirror)
+    monkeypatch.setattr(vm_cluster, "_preflight_hosts", lambda *_a: None)
+    monkeypatch.setattr(
+        vm_cluster, "_create_one_node", lambda n, *_a, **_kw: (n.name, 0, "")
+    )
+    monkeypatch.setattr(
+        vm_cluster,
+        "_distribute_cluster_hosts",
+        lambda _name, nodes, *_a: told.append([n.addr for n in nodes]) or [],
+    )
+    hosts = {"node_hosts": {"s1": "h1", "c1": "h1"}}
+    args = argparse.Namespace(**TestUnmade.ARGS, **hosts)
+    vm_cluster.cmd_cluster_create(args)
+    assert told == [list(ips.values())]
+    nodes = ClusterInfo.load("cx").get_nodes()
+    assert [n.addr for n in nodes] == list(ips.values())
+
+
 class TestUnmade:
     """A cluster create that does not finish leaves nothing."""
 

@@ -3144,7 +3144,7 @@ def cmd_list(args: argparse.Namespace) -> None:
         for vm in remote:
             print(f"{vm.name} runs on {vm.remote_host}")
         if not entries:
-            print("(no VMs)")
+            print("(no VMs here)" if remote else "(no VMs)")
             return
         for e in entries:
             if e["status"] == "corrupt":

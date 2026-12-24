@@ -8856,9 +8856,19 @@ def cut_for_resources(
 
 
 def cmd_suite_queue(args: argparse.Namespace) -> int:
+    from . import queue_hosts
+
     use_json = args.json
+    if getattr(args, "probe_host", None):
+        return queue_hosts.answer_probe(args.probe_host)
     if getattr(args, "status", None) is not None:
         return cmd_queue_status(args.status, use_json)
+    if getattr(args, "host", None) and (
+        args.resume
+        or getattr(args, "stop", None)
+        or getattr(args, "set_dir", None)
+    ):
+        die("a queue keeps the hosts it was started with; drop --host")
     for flag, value in (
         ("--stop", getattr(args, "stop", None)),
         ("--set", getattr(args, "set_dir", None)),
@@ -8896,6 +8906,15 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 "--resume keeps the queue's own plan; give no "
                 "--changed-since or --must-run with it"
             )
+        if queue_hosts.is_spread(args.resume):
+            for flag, dest in _RESUME_CHANGES:
+                if getattr(args, dest, None) not in (None, False):
+                    die(
+                        f"{flag}: this queue runs on several hosts; change "
+                        f"its limits with --set {args.resume}, and give "
+                        "--resume alone"
+                    )
+            return queue_hosts.resume(args.resume, use_json)
         qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
         try:
             saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
@@ -9233,6 +9252,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     record = dial.record if dial else None
     cost = plan_cost(jobs, cfg, dial.rows if dial else None, needed)
     projection = project_queue(planning, jobs)
+    shares, found = (
+        queue_hosts.plan(args.host, cfg, jobs, planning)
+        if getattr(args, "host", None)
+        else (None, {})
+    )
     planning.close_forks()
     table = getattr(args, "dial_table", None)
     if dial and table:
@@ -9247,7 +9271,16 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 "unclassified": stray,
             }
             out["plan_cost"] = cost
-            out["schedule"] = projection
+            if shares is None:
+                out["schedule"] = projection
+            else:
+                out["hosts"] = {
+                    s.host.name: {
+                        "jobs": [j["id"] for j in s.jobs],
+                        "estimate_s": round(s.finish),
+                    }
+                    for s in shares
+                }
             if headers.exclusions:
                 out["excluded"] = headers.exclusions
             if needed:
@@ -9257,15 +9290,20 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
                 out["dial_table"] = dial.rows
             print(json.dumps(out, indent=2))
         else:
-            print_plan(jobs, cfg, record, needed, cost, projection)
+            print_plan(
+                jobs, cfg, record, needed, cost, None if shares else projection
+            )
+            for line in queue_hosts.share_lines(shares or []):
+                print(line)
         return (
             EXIT_ERROR
             if any(e["status"] == "FAIL" for e in headers.exclusions)
             else EXIT_OK
         )
-    check_variants(cfg, jobs)
-    check_rdma(cfg, jobs)
-    if jobs and cfg.get("snapshots"):
+    if shares is None:
+        check_variants(cfg, jobs)
+        check_rdma(cfg, jobs)
+    if shares is None and jobs and cfg.get("snapshots"):
         from .mem_snapshot import host_problems
 
         problems = host_problems()
@@ -9298,16 +9336,17 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         state["dial"] = record
     if needed:
         state["must_run"] = needed
+    if shares is not None:
+        del state["schedule"]
+        write_exclusions(qdir, headers.exclusions)
+        if not use_json:
+            print_plan(jobs, cfg, record, needed, cost)
+            for line in queue_hosts.share_lines(shares):
+                print(line)
+        return queue_hosts.start(shares, found, state, qdir, use_json)
     ops = Ops(cfg, qdir)
     q = Queue(qdir, state, ops, use_json)
-    used = {job_shape(j) for j in jobs}
-    taken = []
-    for kind in suite_shape.KINDS:
-        kinds = [x for x in used if q.kind_of(x) == kind]
-        for i in range(1, q.max_of(kind) + 1 if kinds else 1):
-            name = q.machine_name(kind, i)
-            if any(ops.exists(name, x) for x in kinds):
-                taken.append(name)
+    taken = machines_in_the_way(q)
     if taken:
         die(
             f"VM or cluster {taken[0]} exists already; give another "
@@ -9315,16 +9354,50 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         )
     held = _lock(qdir)
     q.save()
-    if headers.exclusions:
-        (qdir / "pre-run-results.json").write_text(
-            json.dumps(headers.exclusions, indent=2) + "\n"
-        )
+    write_exclusions(qdir, headers.exclusions)
     if not use_json:
         print_plan(jobs, cfg, record, needed, cost, projection)
     q.log(f"queue in {qdir}")
     if fork_note:
         q.log(fork_note)
     return _run(q, held)
+
+
+# What --resume may change of a queue of this host.
+_RESUME_CHANGES = (
+    ("--max-vms", "max_vms"),
+    ("--max-clusters", "max_clusters"),
+    ("--resource-target", "resource_target"),
+    ("--disk-floor", "disk_floor"),
+    ("--weight", "weight"),
+    ("--no-fork", "no_fork"),
+    ("--require", "require"),
+    ("--placed-skips-fail", "placed_skips_fail"),
+    ("--snapshots", "snapshots"),
+    ("--timewarp", "timewarp"),
+    ("--timewarp-budget", "timewarp_budget"),
+    ("--timewarp-vcpus", "timewarp_vcpus"),
+)
+
+
+def write_exclusions(qdir: Path, rows: list[dict[str, Any]]) -> None:
+    if rows:
+        (qdir / "pre-run-results.json").write_text(
+            json.dumps(rows, indent=2) + "\n"
+        )
+
+
+def machines_in_the_way(q: Queue) -> list[str]:
+    """The names the queue would give its machines that are taken."""
+    used = {job_shape(j) for j in q.jobs()}
+    taken = []
+    for kind in suite_shape.KINDS:
+        kinds = [x for x in used if q.kind_of(x) == kind]
+        for i in range(1, q.max_of(kind) + 1 if kinds else 1):
+            name = q.machine_name(kind, i)
+            if any(q.ops.exists(name, x) for x in kinds):
+                taken.append(name)
+    return taken
 
 
 def _run(q: Queue, held: Any) -> int:
@@ -9771,6 +9844,10 @@ def print_status(st: dict[str, Any]) -> None:
 def cmd_queue_status(where: str, use_json: bool) -> int:
     """``--status DIR``: one queue; ``--status`` alone: every queue in
     the host's registry."""
+    from . import queue_hosts
+
+    if queue_hosts.is_spread(where):
+        return queue_hosts.status(where, use_json)
     if where:
         dirs = [Path(os.path.abspath(os.path.expanduser(where)))]
     else:
@@ -9818,6 +9895,8 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
     """``--set DIR``: change the limits of a queue.  With a runner, ask
     it through CONTROL (it applies them within a second); without one,
     write them into queue.json under the runner lock, for --resume."""
+    from . import queue_hosts
+
     qdir = _qdir_of(args.set_dir)
     want = {
         "max_vms": args.max_vms,
@@ -9829,6 +9908,16 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
         new = control_values(want)
     except ValueError as e:
         die(f"--set: {e}")
+    if new and queue_hosts.is_spread(args.set_dir):
+        return queue_hosts.set_limits(
+            args.set_dir,
+            [
+                w
+                for k, v in want.items()
+                if v is not None
+                for w in (f"--{k.replace('_', '-')}", str(v))
+            ],
+        )
     if not new:
         die(
             "--set: give --max-vms, --max-clusters, --resource-target or --disk-floor"
@@ -9866,7 +9955,14 @@ def cmd_queue_stop(where: str, wait: float = 60) -> int:
     wrote into its lock (checked against the process's start time and
     the host), and wait for it to let the lock go.  The runner stops as
     on Ctrl-C: runs in the guests go on and --resume follows them."""
-    qdir = _qdir_of(where)
+    from . import queue_hosts
+
+    if queue_hosts.is_spread(where):
+        return queue_hosts.stop(where, wait)
+    return stop_runner(_qdir_of(where), wait)
+
+
+def stop_runner(qdir: Path, wait: float) -> int:
     if not runner_alive(qdir):
         print(f"no runner is working on {qdir}")
         return EXIT_OK

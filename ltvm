@@ -5024,6 +5024,25 @@ def build_parser() -> argparse.ArgumentParser:
         "./ltvm-suite/queue-<date>-<time>)",
     )
     _sqp_qdir.completer = complete_directories  # type: ignore[attr-defined]
+    sqp.add_argument(
+        "--host",
+        action="append",
+        default=None,
+        metavar="HOST[,KEY=VAL...]",
+        help="Spread the queue over hosts (repeat for each): every suite "
+        "runs whole on one of them, on VMs made there.  HOST is "
+        "[user@]host[:port] with the same ltvm and the target's image, or "
+        "local for this one; keys are vms=, clusters= and prefix= (that "
+        "host's --max-vms, --max-clusters and --prefix), dir= (where its "
+        "trees and results go) and ltvm= (its ltvm, when not on PATH).  "
+        "The Lustre trees are copied there, and the results back here",
+    )
+    sqp.add_argument(
+        "--probe-host",
+        dest="probe_host",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     _sqp_resume = sqp.add_argument(
         "--resume",
         default=None,

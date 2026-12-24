@@ -897,6 +897,29 @@ the new helper.
 
 A primary has one partner at most.
 
+### VMs on another host
+
+`--host HOST` makes a VM on another host, an ssh destination (`host`,
+`user@host`, `user@host:port`) that this user reaches with a key and
+where the same ltvm is on PATH:
+
+```bash
+ltvm create co3-single rocky9 --host big1            # one VM there
+ltvm deploy-lustre co3-single --build <tree> --mount # as if it were here
+ltvm cluster create co3 mgs+mds:co3-mds1:2 oss:co3-oss1:4 client:co3-c1 \
+    --host big1                                      # a whole cluster there
+```
+
+Every command about the VM works from here (what runs where is under
+the next heading), `vm reimage` too.  A cluster that is whole on one
+host needs no NIC on a shared network: its nodes meet on that host's
+own VM network.  `--host` with `--node-host NODE=OTHER` (or `=local`)
+puts some nodes elsewhere, and then the next heading's rules apply.
+
+An interrupted create, by Ctrl-C, a kill or a lost terminal, destroys
+what it had made, on every host.  `kill -9` cannot be caught: `ltvm
+list` here and on the host shows what it left.
+
 ### Clusters across hosts
 
 One cluster can span hosts: some nodes run on this host, others on
@@ -1002,7 +1025,7 @@ node, and says which command is missing where.
 - A claim made here is made on the node's host too, for 12 hours from
   the last claim or deploy (that host cannot see this session end);
   `ltvm release` ends both.
-- Not for a cluster across hosts: `ltvm vm reimage` of a node (its
+- Not for a cluster that spans hosts: `ltvm vm reimage` of a node (its
   address and keys for the other nodes are on the root disk), and
   memory snapshots and forks of the cluster, which stop all nodes
   together on one host.
@@ -1105,6 +1128,7 @@ ltvm suite queue --stop DIR           # stop the runner; guests' runs go on
 ltvm suite queue --full [--zfs] ...   # every suite Autotest's full groups run
 ltvm suite queue sanity sanityn@cluster --image-lustre [--target rocky9] ...
 ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patch
+ltvm suite queue ... --host local --host big1   # suites spread over hosts
 ```
 
 A suite inside a subtest (sanity-compr's and sanity-dom's sanity and
@@ -1325,6 +1349,36 @@ ltvm suite queue --status              # every queue running here
 ltvm host capacity --json              # room to admit now, and each
                                        # queue's weight, share and use
 ```
+
+**One queue over several hosts:** `--host`, once for each.
+
+```bash
+ltvm suite queue --review --lustre-tree ~/lustre-release --kernel 5.14-rhel9.9 \
+    --host local --host big1 --host paf@big2:2222,vms=20,dir=/nvme/q
+```
+
+The queue is planned here, and every suite then runs whole on one host,
+as a queue of that host's own: give it several suites, since one long
+suite takes as long as it did.  Suites go, longest first, to the host
+that would finish them earliest by its free memory and CPUs, and
+`--dry-run` shows the split.  `vms=`, `clusters=` and `prefix=` are that
+host's `--max-vms`, `--max-clusters` and `--prefix`, `dir=` is where its
+trees and results go (default under `~/.local/state/ltvm`), and `ltvm=`
+its ltvm when that is not on PATH.  Leave out `local` and nothing runs
+here.
+
+Each host needs the target's image, and is asked before anything starts:
+it must be able to make the VMs, and boot the same kernel as the others.
+The Lustre trees are copied there with what `ltvm build` staged, and are
+built there only if the host's kernel build differs.  A path in another
+option (`--create-opt`, a shape's) names a file on each host.
+
+This host follows the queues, brings the results back and prints one
+report, with machines named `HOST:VM`.  Ctrl-C only stops the following.
+`--status`, `--set`, `--stop` and `--resume` on the queue's directory act
+on every host.  A host out of reach for 30 minutes is given up on and
+the queue fails; `--resume` picks it up again, and its suites are not
+moved to another host.
 
 A cluster runs it from its first client.  `--wait` collects at the end
 and exits non-zero on any failure; `status` flags a node that rebooted

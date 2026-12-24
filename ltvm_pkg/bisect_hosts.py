@@ -147,24 +147,37 @@ class Host:
             raise HostError(f"host {self.name}: give ltvm=PATH")
         return shlex.split(self.ltvm)
 
-    def rsync_to(self, src: Path, dest: str) -> None:
+    def rsync_to(
+        self, src: Path, dest: str, options: list[str] | None = None
+    ) -> None:
         """Copy *src* (a directory's contents, or a file) to *dest* here
         or on the host."""
-        self._rsync(str(src) + ("/" if src.is_dir() else ""), dest, push=True)
+        self._rsync(
+            str(src) + ("/" if src.is_dir() else ""),
+            dest,
+            push=True,
+            options=options,
+        )
 
     def rsync_from(self, src: str, dest: Path) -> None:
         dest.mkdir(parents=True, exist_ok=True)
         self._rsync(src.rstrip("/") + "/", str(dest), push=False)
 
-    def _rsync(self, src: str, dest: str, push: bool) -> None:
+    def _rsync(
+        self,
+        src: str,
+        dest: str,
+        push: bool,
+        options: list[str] | None = None,
+    ) -> None:
         if not self.remote:
             if os.path.abspath(src.rstrip("/")) == os.path.abspath(dest):
                 return
-            cmd = ["rsync", "-a", src, dest]
+            cmd = ["rsync", "-a", *(options or []), src, dest]
         else:
             e = shlex.join(self.ssh_argv()[:-1])
             where = f"{self.ssh}:"
-            cmd = ["rsync", "-a", "-e", e]
+            cmd = ["rsync", "-a", "-e", e, *(options or [])]
             cmd += [src, where + dest] if push else [where + src, dest]
         try:
             p = subprocess.run(
@@ -622,8 +635,10 @@ def start_queue(host: Host, qdir: str) -> None:
             )
         return
     q = shlex.quote(qdir)
+    # Not `cd / && ...&`: that is a subshell, which would hold ssh's
+    # output open, and ssh with it, for as long as the queue runs.
     host.sh(
-        f"cd / && LTVM_NO_UPDATE=1 setsid nohup {shlex.join(cmd)} "
+        f"cd / || exit 1; LTVM_NO_UPDATE=1 setsid nohup {shlex.join(cmd)} "
         f">> {q}/runner.out 2>&1 < /dev/null &",
         timeout=120,
     )
