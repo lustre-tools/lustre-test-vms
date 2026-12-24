@@ -433,8 +433,9 @@ class TestProbe:
         with vm_net.alloc_ip("a") as ips:
             assert self.asked == [(ips[0], False)]
         self.asked.clear()
-        with vm_net.alloc_ip("a", explicit_ip="192.168.100.77"):
-            assert self.asked == [("192.168.100.77", False)]
+        ip = f"{vm_net.subnet_for_nic(0)}.77"
+        with vm_net.alloc_ip("a", explicit_ip=ip):
+            assert self.asked == [(ip, False)]
 
 
 def test_two_nodes_do_not_remake_one_network_twice(

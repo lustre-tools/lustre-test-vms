@@ -4162,8 +4162,9 @@ identity does (`test_payload_does_not_depend_on_the_machine_name`).
 The suite also runs on macOS on Apple Silicon, so a test that assumes a
 Linux x86_64 host says so with
 [tests/host_marks.py](tests/host_marks.py): the `x86_host` fixture for
-the x86_64 default targets, `needs_gnu_sed` for guest-side shell run on
-the host, `needs_proc` for /proc.  No test may reach the real `sudo`,
+the x86_64 default targets, `needs_gnu_sed`, `needs_bash4` and
+`needs_bash5` for guest-side shell run on the host (macOS has bash 3.2),
+`needs_proc` for /proc.  No test may reach the real `sudo`,
 which prompts in a terminal and fails without one: stub
 `_vm_privileges`, `sudo_prime` or `sudo_run` where the code under test
 elevates.

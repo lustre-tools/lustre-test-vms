@@ -37,7 +37,7 @@ from ltvm_pkg import (
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
-from tests.host_marks import x86_host  # noqa: F401
+from tests.host_marks import needs_bash4, x86_host  # noqa: F401
 
 _probe_host = suite_fork.host_problem
 
@@ -1213,7 +1213,7 @@ def test_a_loaded_template_has_its_nics(tmp_path):
     assert vm_fork.Template.load(tmp_path).sources == [source]
 
 
-def test_the_guest_finds_each_nic_where_the_fork_has_it():
+def _fork_with_nics():
     vm = VMInfo(
         "vf1-c1",
         "10.77.0.101",
@@ -1222,12 +1222,22 @@ def test_the_guest_finds_each_nic_where_the_fork_has_it():
         nics=[NicSpec.parse("shmrdma:net=o2ib1"), NicSpec.parse("shmnet")],
     )
     vm.nic_ips, vm.nic_ip6s = fork_net.nic_addresses(vm.ip, 2)
+    return vm
+
+
+def test_a_fork_has_each_nic_where_its_template_had_it():
+    vm = _fork_with_nics()
     template = replace(vm, name="t1-c1", fork_hostname="")
     assert [(i, mac) for i, _n, _t, mac in vm.extra_nics()] == [
         (i, mac) for i, _n, _t, mac in template.extra_nics()
     ]
     assert [i for i, *_ in vm.extra_nics()] == [2, 3]
     assert shmlink.link_of(vm, "eth2").ip == vm.nic_ips[0]
+
+
+@needs_bash4
+def test_the_guest_finds_each_nic_where_the_fork_has_it():
+    vm = _fork_with_nics()
 
     def lnet(node):
         return subprocess.run(
