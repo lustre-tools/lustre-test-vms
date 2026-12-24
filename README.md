@@ -215,13 +215,11 @@ Lustre against a 64K page size.  It is aarch64-only: on an x86_64 host
 it cross-builds, and `ltvm target list` hides it behind
 `--all-arches` along with every other non-native target.
 
-On an Apple silicon Mac it runs under HVF too, with ltvm's own QEMU:
-the CPU has no 64K pages, so QEMU keeps a 16K copy of the guest's page
-tables, and a kernel module that ltvm loads in the guest helps it
-([docs/HVF_64K.md](docs/HVF_64K.md)).
-
-`rocky10-16k` (experimental) is rocky10 with `CONFIG_ARM64_16K_PAGES`,
-which Apple silicon supports directly.  Mix it with 4K servers in one cluster with
+`rocky10-16k` (experimental) is rocky10 with `CONFIG_ARM64_16K_PAGES`.
+Apple Silicon has only the 4K and 16K translation granules, so
+`rocky9-64k` boots there only under `LTVM_FORCE_TCG=1`, while
+`rocky10-16k` runs natively under HVF and still exercises Lustre with
+`PAGE_SIZE > 4096`.  Mix it with 4K servers in one cluster with
 `--node-target`:
 `ltvm cluster create co7 rocky9 mgs+mds+oss:co7-srv:4 client:co7-c16k --node-target co7-c16k=rocky10-16k`.
 
@@ -1206,8 +1204,7 @@ to rerun.
 `ltvm suite run co1-clock recovery-small --timewarp --wait` skips
 idle time while auster runs on an x86_64 Rocky 8, Rocky 9, Rocky 10,
 Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX, or
-on an aarch64 Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac
-(`rocky9-64k` too, tried on a Mac only).
+on an aarch64 Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac.
 The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
 allows tickless idle and disables kernel IBT (x86_64) in this disposable guest.
 `ltvm suite queue --timewarp` sets both options for single VM jobs.
@@ -1263,20 +1260,6 @@ vhost_net = off
 ```
 
 or `LTVM_VHOST_NET=off` for one command.
-
-### Interrupt controller on a Mac
-
-A guest on a Mac uses Apple's interrupt controller.  With QEMU's, vCPUs
-wake each other faster, which helps some work a lot (an untar on Lustre
-takes 352 ms and not 508), but whole suites took as long and used 25%
-more host CPU.  To use QEMU's for every VM on the host, from its next
-start:
-
-```ini
-# /etc/ltvm.conf
-[host]
-gic = qemu
-```
 
 ### Disk cache mode
 

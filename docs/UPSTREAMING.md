@@ -160,12 +160,6 @@ with the Windows series.
   build and start where there is no eventfd (a Linux-only header in
   `hw/net/vhost_net.c`, and a kick written to the read end of a pipe).
   A candidate, not yet assessed.
-- `shmrdma/macos/qemu-hvf-shadow-64k.patch`: stays downstream. It
-  depends on Hypervisor.framework calls that Apple does not document,
-  and is about 1200 lines written by an AI.
-- `shmrdma/macos/qemu-hvf-wakeups.patch`: a candidate, since any HVF
-  guest on QEMU's GIC gains. It is about 100 lines and independent of the
-  64K patch, but QEMU's policy on code written with an AI applies.
 - `scripts/qemu-private-reporting.patch`, applied to the Linux build.
   Not assessed.
 

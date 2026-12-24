@@ -28,7 +28,6 @@ from . import (
     numa_dist,
     p2pmem,
     page_reporting,
-    pt64k,
     rootless,
     shmrdma,
     shmrdma_req,
@@ -55,7 +54,6 @@ from .qemu_run import (
     host_node_problem,
     hvf_el2_supported,
     is_running,
-    kernel_has_64k_pages,
     kill_qemu,
     launch_qemu,
     newest_machine,
@@ -109,7 +107,6 @@ from .vm_state import (
     ClusterNotFound,
     VMInfo,
     VMNotFound,
-    accel_for,
     default_disk_cache,
     drop_orphan_clusters,
     lustre_libdir,
@@ -187,7 +184,6 @@ def _with_vm_stopped(
                     provision_vm_ssh(vm, SSH_TIMEOUT)
                 check_layout(vm)
                 _seed_kdump_boot(vm)
-                pt64k.install(vm)
                 _check_nic_numa(vm)
                 _check_shmrdma_nics(vm)
                 _check_p2pmem(vm)
@@ -298,28 +294,6 @@ def _io_uring_script() -> str:
         f"if [ -e {_IO_URING_SYSCTL} ]; then "
         f"printf 'kernel.io_uring_disabled = 0\\n' > {IO_URING_SYSCTL_CONF} "
         f"&& sysctl -q -p {IO_URING_SYSCTL_CONF}; fi"
-    )
-
-
-FAULT_AROUND_CONF = "/etc/tmpfiles.d/ltvm-fault-around.conf"
-
-
-def _fault_around_script(vm: VMInfo) -> str:
-    """Shell that has a 64K-page guest on a Mac map 16 pages of a file at
-    each fault, now and every boot, or "" for any other guest.
-
-    The kernel's default is 64 KB, which is 16 pages of 4K and just one of
-    64K.  Faults are what such a guest pays for (docs/HVF_64K.md), and
-    this makes a fork 10 to 20% faster.  The setting has no boot parameter, only
-    a debugfs file.  A file already there is kept, so a guest can have
-    its own value.  Best effort, like _nmi_panic_script.
-    """
-    if accel_for(vm.arch) != "hvf" or not kernel_has_64k_pages(vm.kernel):
-        return ""
-    return (
-        f"[ -e {FAULT_AROUND_CONF} ] || "
-        "printf 'w /sys/kernel/debug/fault_around_bytes - - - - 1048576\n' "
-        f"> {FAULT_AROUND_CONF}; systemd-tmpfiles --create {FAULT_AROUND_CONF}"
     )
 
 
@@ -536,7 +510,6 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
             _nmi_panic_script(vm),
             _console_level_script(vm),
             _io_uring_script(),
-            _fault_around_script(vm),
             _journald_console_script(),
             GUEST_HOSTS_DEFAULT_SCRIPT,
         )
@@ -1098,7 +1071,6 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
     provision_vm_ssh(vm, SSH_TIMEOUT)
     check_layout(vm)
     _seed_kdump_boot(vm)
-    pt64k.install(vm)
     _check_nic_numa(vm)
     _check_shmrdma_nics(vm)
     _check_p2pmem(vm)
@@ -2106,7 +2078,6 @@ def _launch_and_wait(
     provision_vm_ssh(vm, SSH_TIMEOUT)
     check_layout(vm)
     _seed_kdump_boot(vm)
-    pt64k.install(vm)
     _check_nic_numa(vm)
     _check_shmrdma_nics(vm)
     _check_p2pmem(vm)
@@ -2559,7 +2530,6 @@ def _start_vms(vms: list[VMInfo], wait: int) -> None:
         provision_vm_ssh(vm, SSH_TIMEOUT, register_before_wait=True)
         check_layout(vm)
         _seed_kdump_boot(vm)
-        pt64k.install(vm)
         _check_nic_numa(vm)
         _check_shmrdma_nics(vm)
         _check_p2pmem(vm)

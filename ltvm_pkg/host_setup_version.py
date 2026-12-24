@@ -25,9 +25,7 @@ History:
   8: ltvm-packaged QEMU on Linux.
   9: shared IPv4 reservations for the Linux bridge.
   10: QEMU 11.2.0-2 on macOS, which gives guest memory back.
-  11: QEMU 11.2.0-3 on macOS, which runs guests with 64K pages.
-  12: QEMU 11.2.0-4 on macOS, which lets those guests handle their page
-     faults themselves.
+  13: back to QEMU 11.2.0-2 on macOS (11 and 12 were withdrawn).
 """
 
 from __future__ import annotations
@@ -44,7 +42,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-HOST_SETUP_VERSION = 12
+HOST_SETUP_VERSION = 13
 
 NOTICE_INTERVAL = timedelta(hours=24)
 

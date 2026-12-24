@@ -24,7 +24,6 @@ from unittest.mock import Mock
 import pytest
 
 from ltvm_pkg import (
-    guest_kmod,
     suite_queue,
     suite_run,
     timewarp,
@@ -185,11 +184,11 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     vm = VMInfo(
         "test", "", os_id="rocky9", kernel=str(kernel), kver="test-kernel"
     )
-    monkeypatch.setattr(guest_kmod, "user_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(timewarp, "user_cache_root", lambda: tmp_path)
     monkeypatch.setattr(timewarp, "is_macos", lambda: False)
-    monkeypatch.setattr(guest_kmod, "check_podman_machine_macos", lambda: None)
+    monkeypatch.setattr(timewarp, "check_podman_machine_macos", lambda: None)
     monkeypatch.setattr(
-        guest_kmod,
+        timewarp,
         "TargetConfig",
         lambda _, arch: SimpleNamespace(
             container_tag="builder", container_output_dir=lambda: tmp_path
@@ -206,12 +205,12 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     archive.touch()
 
     monkeypatch.setattr(
-        guest_kmod.release_package,
+        timewarp.release_package,
         "container_image_id",
         lambda _: "image-id" if loads else None,
     )
     monkeypatch.setattr(
-        guest_kmod.release_package,
+        timewarp.release_package,
         "load_container_archive",
         lambda path, tag: loads.append((path, tag)),
     )
@@ -263,7 +262,6 @@ def test_arm64_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(timewarp.platform, "machine", lambda: "aarch64")
     monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
     timewarp.check_platform("rocky10", "aarch64")
-    timewarp.check_platform("rocky9-64k", "aarch64")
     for target, arch in (("rocky9", "x86_64"), ("rocky8", "aarch64")):
         with pytest.raises(RuntimeError, match="Rocky 9/10 one"):
             timewarp.check_platform(target, arch)
@@ -275,7 +273,6 @@ def test_apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(timewarp, "is_macos", lambda: True)
     monkeypatch.setattr(timewarp, "accel_for", accel.get)
     timewarp.check_platform("rocky9", "aarch64")
-    timewarp.check_platform("rocky9-64k", "aarch64")
     for target, arch in (("rocky9", "x86_64"), ("opensuse156", "aarch64")):
         with pytest.raises(RuntimeError, match="Apple silicon"):
             timewarp.check_platform(target, arch)

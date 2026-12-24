@@ -18,7 +18,6 @@ from typing import Any
 
 from . import (
     disk_floor,
-    pt64k,
     shmrdma,
     staging_sources,
     suite_run,
@@ -462,10 +461,5 @@ def inputs(
         "short_timeouts": not base and bool(cfg.get("short_timeouts")),
         # Part of the key only when set, so other templates stay valid.
         **({"real_nids": True} if cfg.get("real_nids") and not base else {}),
-        **(
-            {"pt64k": pt64k.digest()}
-            if pt64k.wanted(arts.arch, str(arts.kernel))
-            else {}
-        ),
         "staging": staging,
     }

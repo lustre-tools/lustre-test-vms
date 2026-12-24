@@ -310,7 +310,6 @@ def host_inputs() -> dict[str, Any]:
             "tick": qemu_run.periodic_tick(),
             "guest_reclaim": guest_reclaim.site_default(),
             "disk_cache": vm_state.default_disk_cache(),
-            "gic": qemu_run.hvf_gic_setting(),
         },
     }
 

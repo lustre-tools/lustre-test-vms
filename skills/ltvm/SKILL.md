@@ -684,9 +684,9 @@ client, unmounted fails even when llmount.sh exits 0.
 
 `rocky10-16k` (aarch64, 6.12-rhel10.2) is rocky10 with
 `CONFIG_ARM64_16K_PAGES`, for finding Lustre `PAGE_SIZE > 4096` bugs.
-`rocky9-64k` is the same for 64K.  Both run under HVF on an Apple silicon
-Mac, `rocky9-64k` with ltvm's own QEMU (`docs/HVF_64K.md`); it needs no
-option, and nested virtualization is off in it.  Neither has a
+It runs at full speed under Apple Silicon HVF, whose CPUs have only the
+4K and 16K translation granules; `rocky9-64k` cannot boot there except
+under `LTVM_FORCE_TCG=1` (emulated, very slow).  Neither has a
 published release: `ltvm build all rocky10-16k --lustre-tree <tree>`.
 Start with a 16K client against 4K servers (as above); move the servers
 to 16K once that passes.  Distro userspace needs nothing special: EL
@@ -1037,8 +1037,7 @@ docs/FLAKE_FARM.md has the details.
 
 `--timewarp` skips idle guest time on single x86_64 Rocky 8/9/10,
 Debian 13, mainline or Ubuntu 26.04 server VMs, and on aarch64 Rocky 9/10
-VMs on arm64 Linux or an Apple silicon Mac (`rocky9-64k` too, tried on a
-Mac only). Cluster jobs and single
+VMs on arm64 Linux or an Apple silicon Mac. Cluster jobs and single
 VMs on unsupported targets or with NVMe PI run in ordinary time. The option defaults to off.
 Try `ltvm suite queue --review --subtests-key split --timewarp
 --lustre-tree <tree> --dry-run` to see the clock mode of each job.

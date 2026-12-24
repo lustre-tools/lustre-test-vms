@@ -6,11 +6,9 @@ import configparser
 import contextlib
 import fcntl
 import functools
-import gzip
 import hashlib
 import json
 import math
-import mmap
 import os
 import platform
 import pwd
@@ -24,7 +22,6 @@ import sys
 import threading
 import time
 import uuid
-import zlib
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -58,7 +55,6 @@ from .host_setup import is_macos, socket_vmnet_socket_path
 from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import speed_device_opts
 from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
-from .qemu_config import QEMU_MACOS_VERSION
 from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
@@ -122,36 +118,6 @@ def qemu_supports_hvf_vgic(binary: str) -> bool:
         1,
         0,
     )
-
-
-def qemu_shadows_64k(binary: str) -> bool:
-    """Whether *binary* is ltvm's QEMU with the shadow-64k option."""
-    try:
-        with (
-            open(binary, "rb") as f,
-            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image,
-        ):
-            return image.find(b"\0shadow-64k\0") != -1
-    except (OSError, ValueError):
-        return False
-
-
-def kernel_has_64k_pages(kernel: str) -> bool:
-    """Whether *kernel*, an arm64 Image or one gzipped, uses 64K pages.
-
-    Bits 1 and 2 of the flags in the image's header give the page size
-    (Documentation/arch/arm64/booting.rst).
-    """
-    try:
-        with open(kernel, "rb") as f:
-            header = f.read(64)
-            if header.startswith(b"\x1f\x8b"):
-                f.seek(0)
-                with gzip.GzipFile(fileobj=f) as image:
-                    header = image.read(64)
-    except (OSError, EOFError, zlib.error):
-        return False
-    return header[56:60] == b"ARM\x64" and header[24] >> 1 & 3 == 3
 
 
 def _read_meminfo_mb(key: str) -> int:
@@ -1800,22 +1766,7 @@ def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
         args = ["-enable-kvm"]
     elif name == "hvf" and arch == "aarch64":
         macos_major = int(platform.mac_ver()[0].partition(".")[0] or 0)
-        if kernel_has_64k_pages(vm.kernel):
-            # Apple's CPUs have no 64K granule: QEMU keeps 16K copies of
-            # the guest's page tables (docs/HVF_64K.md), which works with
-            # neither Apple's GIC nor EL2.
-            if not qemu_shadows_64k(qemu_bin):
-                die(
-                    f"'{vm.name}' has a 64K-page kernel, which this Mac runs "
-                    f"only with ltvm's own QEMU {QEMU_MACOS_VERSION} or "
-                    f"later; {qemu_bin} is not that.  Run ./ltvm install, or "
-                    f"set LTVM_FORCE_TCG=1 to emulate the CPU (slow)"
-                )
-            machine = machine.replace(",accel=hvf", "")
-            args = ["-accel", "hvf,kernel-irqchip=off,shadow-64k=on"]
-            if vm.nesting:
-                _warn_no_nesting(vm, "a 64K-page kernel cannot have it")
-        elif not qemu_supports_hvf_vgic(qemu_bin):
+        if not qemu_supports_hvf_vgic(qemu_bin):
             # It has no GIC but its own.
             if vm.nesting:
                 _warn_no_nesting(vm, "it needs QEMU 11.1 (./ltvm install)")
@@ -1827,7 +1778,7 @@ def accel_options(vm: VMInfo, qemu_bin: str) -> Accel:
             if vm.nesting and not vm.fork_ram:
                 _warn_no_nesting(vm, "it needs an M3 or later and macOS 15")
             # Apple's GIC needs macOS 15.
-            if macos_major < 15 or hvf_gic_setting() == "qemu":
+            if macos_major < 15:
                 machine = machine.replace(",accel=hvf", "")
                 args = ["-accel", "hvf,kernel-irqchip=off"]
     # "-cpu host" is only valid with a hardware accelerator; TCG needs a
@@ -2728,7 +2679,6 @@ TICK_SETTINGS = ("auto", "periodic", "tickless")
 # guest with several CPUs otherwise takes the TSC out of the running.
 KVM_TSC_CLOCK_ARGS = " clocksource=tsc tsc=reliable"
 CLOCK_SETTINGS = ("auto", "tsc", "kvm-clock")
-GIC_SETTINGS = ("apple", "qemu")
 HOST_CLOCKSOURCE = Path(
     "/sys/devices/system/clocksource/clocksource0/current_clocksource"
 )
@@ -2760,13 +2710,6 @@ def _warn_host_setting(key: str, problem: str) -> None:
             f"{problem}",
             file=sys.stderr,
         )
-
-
-def hvf_gic_setting() -> str:
-    """``[host] gic`` in /etc/ltvm.conf: whose GIC a 4K or 16K guest on a
-    Mac gets.  With QEMU's, vCPUs of ltvm's QEMU wake each other faster,
-    but whole suites took as long and 25% more CPU (docs/HVF_64K.md)."""
-    return _host_setting("gic", GIC_SETTINGS)
 
 
 def periodic_tick() -> bool:

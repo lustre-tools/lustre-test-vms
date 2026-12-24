@@ -16,8 +16,6 @@
 # qemu-migration-zero-pages.patch keeps a guest restored from a file from
 # holding its empty flash (128 MB), and qemu-hvf-release-ram.patch makes
 # free page reporting give a guest's free memory back to macOS.
-# qemu-hvf-shadow-64k.patch runs guests with 64K pages (docs/HVF_64K.md),
-# and qemu-hvf-wakeups.patch makes vCPUs wake each other faster there.
 #
 #   build-qemu.sh [OUTDIR]       default OUTDIR: .
 #
@@ -62,9 +60,7 @@ fi
 cd "$src"
 set -- "$here/qemu-vhost-user-non-linux.patch" "$here/qemu-ivshmem-non-linux.patch" \
 	"$here/qemu-migration-zero-pages.patch" \
-	"$here/qemu-hvf-release-ram.patch" \
-	"$here/qemu-hvf-shadow-64k.patch" \
-	"$here/qemu-hvf-wakeups.patch"
+	"$here/qemu-hvf-release-ram.patch"
 for p in "$@"; do
 	if ! git apply --reverse --check "$p" 2>/dev/null; then
 		git apply "$p"

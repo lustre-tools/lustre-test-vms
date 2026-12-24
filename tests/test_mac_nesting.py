@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from ltvm_pkg import vm_fork
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import _make_vm, tmp_vmdir  # noqa: F401
 
@@ -62,17 +61,3 @@ def test_a_vm_made_before_the_option_has_none(tmp_vmdir: Path) -> None:  # noqa:
     ]
     info.write_text("\n".join(kept) + "\n")
     assert VMInfo.load(vm.name).nesting is False
-
-
-def test_a_template_is_keyed_on_the_gic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The two GICs save different state."""
-    monkeypatch.setattr(vm_fork, "code_id", lambda checkout: "same")
-    monkeypatch.setattr(vm_fork, "_cpu_id", dict)
-    site = tmp_path / "ltvm.conf"
-    monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
-    saved = vm_fork.host_inputs()
-    assert not vm_fork.host_changed(saved)
-    site.write_text("[host]\ngic = qemu\n")
-    assert vm_fork.host_changed(saved)

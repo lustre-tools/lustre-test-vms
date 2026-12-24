@@ -1954,37 +1954,6 @@ occurrence wins (`crashkernel=`) takes the user's value.  `root=`,
 ltvm's values, and rc.local configures the guest from `fc_*`.  Fixed at
 create time like the disks; `cluster create` applies it to every node.
 
-**64K pages on Apple Silicon:** `accel_options` reads the page size from
-the arm64 Image header (`kernel_has_64k_pages`, so a target's name does
-not matter) and gives a 64K kernel `-accel
-hvf,kernel-irqchip=off,shadow-64k=on`: ltvm's QEMU keeps a 16K-granule
-copy of the guest's page tables, since the CPU cannot walk 64K ones.  A
-QEMU without the option is refused, because the guest would die with no
-console output.  No EL2 in such a guest, and QEMU's own GIC: with
-Apple's, none of the traps it needs fire.  On QEMU's GIC an idle vCPU
-thread spins up to 20 us before it sleeps, and up to 10 us for the BQL
-(`qemu-hvf-wakeups.patch`), which is what brings Lustre to 4K speed.
-`pt64k/ltvm_pt64k.c`, a guest module, fills in and empties user entries of
-that copy itself, which is what brings process starts to 4K speed.
-`pt64k.install` (create and every start, best effort with a warning)
-builds it with `guest_kmod.build`, as timewarp's is built, cached per user,
-and writes it to `/lib/modules/<kver>/extra` and
-`/etc/modules-load.d/ltvm-pt64k.conf`; a changed module is used from the
-next boot.  Its source is part of a fork template's key.  The structure it
-shares with QEMU is in both `ltvm_pt64k.c` and the patch: change them
-together, and `HELPER_CALL` with them if an old half could be fooled.  It
-allocates its per-CPU data, because modules share 8 KB of the static kind
-and timewarp's module no longer fitted.
-Design, limits and how to stress a change:
-[docs/HVF_64K.md](docs/HVF_64K.md).
-
-**The GIC on Apple Silicon:** a 4K or 16K guest gets Apple's.  `[host]
-gic = qemu` in /etc/ltvm.conf (`hvf_gic_setting`) gives it QEMU's, whose
-idle vCPUs in ltvm's QEMU watch for work before they sleep.  That is not
-the default because whole suites took as long with it and 25% more host
-CPU ([docs/HVF_64K.md](docs/HVF_64K.md)).  A fork template's key has the
-setting, since the two GICs save different state.
-
 **Nested KVM on Apple Silicon:** off unless asked for, since with EL2
 sanity takes 40% longer and three times the host CPU.  `create --nesting`, `cluster create --nesting`
 and `vm set --nesting on` save `NESTING=1` in the VM's `.info` file;
@@ -2632,8 +2601,7 @@ where it now skips 173 s.  [docs/REAL_NIDS.md](docs/REAL_NIDS.md).
 
 **Timewarp: `--timewarp`** on `create`, `suite run` and `suite
 queue` (single x86_64 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04
-server VMs, or aarch64 Rocky 9/10 ones on arm64 Linux or macOS,
-`rocky9-64k` included (tried on macOS only), off by
+server VMs, or aarch64 Rocky 9/10 ones on arm64 Linux or macOS, off by
 default) skips guest time while every vCPU is
 idle and nothing is in flight, so sleeps and recovery windows cost
 little wall time while the guest sees them pass in full.  The guest
@@ -4855,8 +4823,6 @@ gh issue list / view <n> / create --title ... --body ...
 
 - [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) --
   first-time setup walkthrough.
-- [docs/HVF_64K.md](docs/HVF_64K.md) -- how 64K-page guests run on
-  Apple silicon, and what that costs.
 - [docs/IPV6.md](docs/IPV6.md) -- a cluster's NIDs on IPv6,
   with `cluster deploy --ip-family`, and the suite queue's `ipv6`
   shape for Autotest's review-dne-ipv6.

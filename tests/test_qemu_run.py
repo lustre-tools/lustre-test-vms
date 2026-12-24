@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import gzip
 import itertools
 import os
 import re
@@ -206,14 +205,6 @@ class TestIsRunning:
 
 
 # ── launch_qemu: command construction ────────────────────
-
-
-def _arm64_image(page_size: str, gzipped: bool) -> bytes:
-    """The header of an arm64 kernel Image, and enough after it."""
-    flags = {"4k": 1, "16k": 2, "64k": 3}[page_size] << 1 | 1 << 3
-    image = b"MZ".ljust(24, b"\0") + flags.to_bytes(8, "little")
-    image = image.ljust(56, b"\0") + b"ARM\x64" + b"\0" * 4096
-    return gzip.compress(image) if gzipped else image
 
 
 class _LaunchHarness:
@@ -1386,37 +1377,29 @@ class TestLaunchQemuMacos:
             qemu_run.launch_qemu(vm)
 
     @pytest.mark.parametrize(
-        ("macos", "el2", "vgic", "gic", "nesting", "want"),
+        ("macos", "el2", "vgic", "nesting", "want"),
         [
-            ("26.6", True, True, "apple", False, "apple"),
-            ("26.6", True, True, "qemu", False, "qemu"),
-            # EL2 only when asked for, and only with Apple's GIC
-            ("26.6", True, True, "apple", True, "el2"),
-            ("26.6", True, True, "qemu", True, "el2"),
-            ("15.7", False, True, "apple", True, "apple, warned"),
-            ("15.7", False, True, "qemu", True, "qemu, warned"),
+            ("26.6", True, True, False, "apple"),
+            # EL2 only when asked for
+            ("26.6", True, True, True, "el2"),
+            ("15.7", False, True, True, "apple, warned"),
             # Before QEMU 11.1 there was no choice to make
-            ("26.6", True, False, "qemu", False, "apple"),
-            ("26.6", True, False, "apple", True, "apple, warned"),
+            ("26.6", True, False, False, "apple"),
+            ("26.6", True, False, True, "apple, warned"),
             # Apple's GIC needs macOS 15
-            ("14.8", False, True, "apple", False, "qemu"),
+            ("14.8", False, True, False, "qemu"),
         ],
     )
     def test_arm_hvf_gic_and_nesting(
         self,
         tmp_vmdir: Path,
-        monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
         macos: str,
         el2: bool,
         vgic: bool,
-        gic: str,
         nesting: bool,
         want: str,
     ) -> None:
-        site = tmp_vmdir / "ltvm.conf"
-        site.write_text(f"[host]\ngic = {gic}\n")
-        monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
         vm = _make_vm(tmp_vmdir, arch="aarch64")
         vm.nesting = nesting
         h = _LaunchHarness()
@@ -1443,71 +1426,6 @@ class TestLaunchQemuMacos:
         assert args[args.index("-cpu") + 1] == "host"
         said = "without nested virtualization" in capsys.readouterr().err
         assert said is bool(warned)
-
-    @pytest.mark.parametrize("gzipped", [False, True])
-    @pytest.mark.parametrize(
-        ("size", "shadow"), [("4k", False), ("16k", False), ("64k", True)]
-    )
-    def test_64k_kernel_gets_shadow_tables(
-        self, tmp_vmdir: Path, size: str, shadow: bool, gzipped: bool
-    ) -> None:
-        """The kernel's own header says it has 64K pages, whatever its
-        target is called; such a guest gets neither EL2 nor Apple's GIC."""
-        vm = _make_vm(tmp_vmdir, arch="aarch64")
-        Path(vm.kernel).write_bytes(_arm64_image(size, gzipped))
-        h = _LaunchHarness()
-        with (
-            patch("platform.system", return_value="Darwin"),
-            patch("platform.machine", return_value="arm64"),
-            patch("platform.mac_ver", return_value=("26.6", (), "arm64")),
-            patch("ltvm_pkg.qemu_run.hvf_el2_supported", return_value=True),
-            patch(
-                "ltvm_pkg.qemu_run.qemu_supports_hvf_vgic", return_value=True
-            ),
-            patch("ltvm_pkg.qemu_run.qemu_shadows_64k", return_value=True),
-        ):
-            self._launch_macos(vm, h)
-        args = h.qemu_args or []
-        machine = args[args.index("-machine") + 1]
-        assert args[args.index("-cpu") + 1] == "host"
-        assert "virtualization=on" not in machine
-        if shadow:
-            assert (
-                args[args.index("-accel") + 1]
-                == "hvf,kernel-irqchip=off,shadow-64k=on"
-            )
-            assert "accel=" not in machine
-        else:
-            assert "-accel" not in args
-
-    def test_64k_kernel_needs_our_qemu(
-        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """Any other QEMU would start it, and it would die in silence."""
-        vm = _make_vm(tmp_vmdir, arch="aarch64")
-        Path(vm.kernel).write_bytes(_arm64_image("64k", True))
-        qemu = tmp_vmdir / "qemu-system-aarch64"
-        qemu.write_bytes(b"\0kernel-irqchip\0")
-        with (
-            patch("platform.system", return_value="Darwin"),
-            patch("platform.machine", return_value="arm64"),
-            patch("platform.mac_ver", return_value=("26.6", (), "arm64")),
-            pytest.raises(SystemExit),
-        ):
-            qemu_run.accel_options(vm, str(qemu))
-        err = capsys.readouterr().err
-        assert "64K-page kernel" in err
-        assert "LTVM_FORCE_TCG=1" in err
-
-        qemu.write_bytes(b"\0kernel-irqchip\0shadow-64k\0")
-        assert qemu_run.qemu_shadows_64k(str(qemu))
-
-    def test_kernel_page_size_of_no_image(self, tmp_path: Path) -> None:
-        kernel = tmp_path / "vmlinuz"
-        assert not qemu_run.kernel_has_64k_pages(str(kernel))
-        for content in (b"", b"\x1f\x8b", b"\x1f\x8b\x08junk", b"MZ" * 99):
-            kernel.write_bytes(content)
-            assert not qemu_run.kernel_has_64k_pages(str(kernel))
 
     def test_mgmt_nic_uses_stream_unix(self, tmp_vmdir: Path) -> None:
         """-netdev stream,addr.type=unix,addr.path=<socket>,server=off."""
