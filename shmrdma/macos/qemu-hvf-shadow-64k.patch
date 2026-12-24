@@ -8,6 +8,11 @@ invalidates its TLB.  Everything else about the guest stays the same,
 and nothing changes without the option or while the guest uses another
 granule.
 
+A kernel module in the guest, ltvm's pt64k/ltvm_pt64k.c, can fill and
+empty entries for user addresses itself, without an exit.  It shares the
+start of the tables' memory with QEMU, which offers that by an HVC and
+trusts nothing it reads there.  Without the module nothing changes.
+
 It relies on Hypervisor.framework calls that are not in its headers,
 looked up at run time, and needs kernel-irqchip=off and
 virtualization=off.  ltvm's docs/HVF_64K.md has the design.
@@ -112,7 +117,7 @@ index ef14a1f..8114ddd 100644
      g_free(info);
  
 diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
-index a9b801d..4aeb5b6 100644
+index a9b801d..806f458 100644
 --- a/target/arm/hvf/hvf.c
 +++ b/target/arm/hvf/hvf.c
 @@ -38,6 +38,7 @@
@@ -148,18 +153,20 @@ index a9b801d..4aeb5b6 100644
  
      ret = hv_vcpu_set_vtimer_offset(cpu->accel->fd, hvf_state->vtimer_offset);
      assert_hvf_ok(ret);
-@@ -1206,6 +1211,10 @@ static bool hvf_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
+@@ -1206,6 +1211,12 @@ static bool hvf_arm_get_host_cpu_features(ARMHostCPUFeatures *ahcf)
  
      clamp_id_aa64mmfr0_parange_to_ipa_size(&host_isar);
  
 +    if (hvf_shadow_64k) {
 +        FIELD_DP64_IDREG(&host_isar, ID_AA64MMFR0, TGRAN64, 0);
++        /* The shadow has no use for it, and Linux writes TTBR0 more for it */
++        FIELD_DP64_IDREG(&host_isar, ID_AA64MMFR2, CNP, 0);
 +    }
 +
      /*
       * Windows wants at least the PMU's cycles counter to be available.
       *
-@@ -1280,6 +1289,10 @@ uint32_t hvf_arch_get_max_ipa_bit_size(void)
+@@ -1280,6 +1291,10 @@ uint32_t hvf_arch_get_max_ipa_bit_size(void)
      uint32_t max_ipa_size;
      hv_return_t ret = hv_vm_config_get_max_ipa_size(&max_ipa_size);
      assert_hvf_ok(ret);
@@ -170,7 +177,7 @@ index a9b801d..4aeb5b6 100644
  
      /*
       * We clamp any IPA size we want to back the VM with to a valid PARange
-@@ -1315,6 +1328,7 @@ void hvf_arm_set_cpu_features_from_host(ARMCPU *cpu)
+@@ -1315,6 +1330,7 @@ void hvf_arm_set_cpu_features_from_host(ARMCPU *cpu)
  
  void hvf_arch_vcpu_destroy(CPUState *cpu)
  {
@@ -178,7 +185,7 @@ index a9b801d..4aeb5b6 100644
      if (!hvf_irqchip_in_kernel()) {
          timer_free(cpu->accel->wfi_timer);
          cpu->accel->wfi_timer = NULL;
-@@ -1338,8 +1352,13 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
+@@ -1338,8 +1354,13 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
  {
      hv_return_t ret;
      hv_vm_config_t config = hv_vm_config_create();
@@ -193,7 +200,7 @@ index a9b801d..4aeb5b6 100644
      if (ret != HV_SUCCESS) {
          goto cleanup;
      }
-@@ -1360,6 +1379,9 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
+@@ -1360,6 +1381,9 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
      }
  
      ret = hv_vm_create(config);
@@ -203,7 +210,18 @@ index a9b801d..4aeb5b6 100644
      if (hvf_irqchip_in_kernel()) {
          if (__builtin_available(macOS 15.0, *)) {
              /*
-@@ -1510,6 +1532,8 @@ int hvf_arch_init_vcpu(CPUState *cpu)
+@@ -1504,12 +1528,19 @@ int hvf_arch_init_vcpu(CPUState *cpu)
+     ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ID_AA64MMFR0_EL1,
+                               GET_IDREG(&arm_cpu->isar, ID_AA64MMFR0));
+     assert_hvf_ok(ret);
++    if (hvf_shadow_64k) {
++        ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ID_AA64MMFR2_EL1,
++                                  GET_IDREG(&arm_cpu->isar, ID_AA64MMFR2));
++        assert_hvf_ok(ret);
++    }
+ 
+     if (!hvf_irqchip_in_kernel()) {
+         cpu->accel->wfi_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                               hvf_wfi_timer_cb, cpu);
      }
  
@@ -212,7 +230,7 @@ index a9b801d..4aeb5b6 100644
      aarch64_add_sme_properties(OBJECT(cpu));
      return 0;
  }
-@@ -2356,6 +2380,12 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+@@ -2356,6 +2387,12 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
      hv_return_t r;
      int ret = 0;
  
@@ -225,7 +243,7 @@ index a9b801d..4aeb5b6 100644
      switch (ec) {
      case EC_SOFTWARESTEP: {
          ret = EXCP_DEBUG;
-@@ -2642,6 +2672,12 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
+@@ -2642,6 +2679,12 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
          bql_unlock();
          cpu_exec_start(cpu);
          r = hv_vcpu_run(cpu->accel->fd);
@@ -238,7 +256,7 @@ index a9b801d..4aeb5b6 100644
          cpu_exec_end(cpu);
          bql_lock();
          switch (r) {
-@@ -2677,6 +2713,7 @@ static void hvf_vm_state_change(void *opaque, bool running, RunState state)
+@@ -2677,6 +2720,7 @@ static void hvf_vm_state_change(void *opaque, bool running, RunState state)
          /* Update vtimer offset on all CPUs */
          hvf_state->vtimer_offset = mach_absolute_time() - s->vtimer_val;
          cpu_synchronize_all_states();
@@ -257,10 +275,10 @@ index afc509a..1324070 100644
  ))
 diff --git a/target/arm/hvf/shadow64k.c b/target/arm/hvf/shadow64k.c
 new file mode 100644
-index 0000000..90efbf6
+index 0000000..c37b8b3
 --- /dev/null
 +++ b/target/arm/hvf/shadow64k.c
-@@ -0,0 +1,1171 @@
+@@ -0,0 +1,1639 @@
 +/*
 + * 64K-granule guests on CPUs without a 64K granule (Apple silicon)
 + *
@@ -278,6 +296,14 @@ index 0000000..90efbf6
 + * entry that was invalid or had its access flag clear, so those are not
 + * kept.
 + *
++ * With a helper module in the guest most of this needs no exit.  Once
++ * QEMU has seen that an address of a user is not mapped, its entry is
++ * really invalid: the fault goes straight to the guest, and the helper
++ * fills the entry when the kernel is done with it.  Such an entry holds a
++ * number that is never used twice, so the helper can fill it with a
++ * compare and swap: if the page was invalidated, or the table given to
++ * something else since it looked, the swap fails.  See Shared below.
++ *
 + * All of it is off, traps included, while a vCPU's TCR_EL1 does not
 + * select the 64K granule.
 + *
@@ -294,6 +320,7 @@ index 0000000..90efbf6
 +#include "system/address-spaces.h"
 +#include "system/memory.h"
 +#include "system/ram_addr.h"
++#include "system/reset.h"
 +#include "cpu.h"
 +#include "internals.h"
 +#include "syndrome.h"
@@ -321,6 +348,8 @@ index 0000000..90efbf6
 +#define FGT_TCR         BIT_ULL(32)
 +#define FGT_TTBRS       (BIT_ULL(36) | BIT_ULL(37))
 +#define FGT_AT          MAKE_64BIT_MASK(12, 6)
++#define FGT_TLBIS       MAKE_64BIT_MASK(18, 30)
++#define FGT_RVAALE1OS   BIT_ULL(27)
 +
 +#define TCR_A1          BIT_ULL(22)
 +#define TCR_HA_HD       (BIT_ULL(39) | BIT_ULL(40))
@@ -351,6 +380,39 @@ index 0000000..90efbf6
 +#define POOL_PAGES      4096                        /* 64M of tables */
 +#define POOL_SIZE       (POOL_PAGES * PAGE_16K)
 +
++/*
++ * The start of the pool, which the guest's helper reads and writes.  A guest
++ * can write anything here, and a helper that was stopped half way, by a
++ * snapshot or helper_off(), writes late.  So QEMU keeps its own record of
++ * what is in a slot, and the helper writes only its CPU's @stashed and the
++ * count in @flushing.
++ */
++#define STASH           24
++#define SHARED_CPUS     511
++typedef struct Shared {
++    uint64_t gen;               /* changes before a table is used again */
++    uint32_t on;
++    uint32_t emptying;          /* tables unhooked, but not yet flushed */
++    /*
++     * Entries emptied, by QEMU or the helper, whose flush is still to come:
++     * until it is done, a CPU may use what the tables no longer show.  A
++     * count in the low 16 bits.  The others are new after a reset or a
++     * restore, so that the helper knows whether it is counted.
++     */
++    uint64_t flushing;
++    uint32_t pad[26];
++    struct {
++        uint64_t root;          /* of the shadow of TTBR0, 0 for none */
++        uint64_t ready;         /* said HELLO */
++        uint32_t stashed;       /* so many of @stash are left */
++        uint32_t stash[STASH];  /* pages of invalid entries, to use as tables */
++        uint32_t pad[3];
++    } cpu[SHARED_CPUS];
++} Shared;
++
++#define SHARED_PAGES    4
++QEMU_BUILD_BUG_ON(sizeof(Shared) != SHARED_PAGES * PAGE_16K);
++
 +/* Shadow tables for one guest table root, as used with one ASID */
 +typedef struct Context {
 +    uint64_t root;
@@ -359,8 +421,9 @@ index 0000000..90efbf6
 +    bool high;                  /* TTBR1 */
 +    bool table_perms;           /* see has_table_perms() */
 +    bool odd;                   /* has global low or non-global high pages */
++    bool user;                  /* a process, so the helper takes its faults */
 +    int top;                    /* pool page of the shadow root */
-+    int pages;                  /* list of the tables below it */
++    int tables;                 /* the others: links[], to -1 */
 +    QLIST_ENTRY(Context) next;
 +} Context;
 +
@@ -371,17 +434,30 @@ index 0000000..90efbf6
 +    uint64_t hw_ttbr[2];
 +    uint64_t retried;           /* address of a fault that had an entry */
 +    uint64_t hcr, hfgrtr, hfgwtr, hfgitr;
++    bool helped;                /* the guest may use TLBI RVAALE1OS */
++    int index;
++    unsigned stashed;           /* pages that the helper here has for tables */
++    int stash[STASH];
 +    Context *ctx[2];
 +    QLIST_ENTRY(HVFShadow64k) next;
 +};
 +typedef struct HVFShadow64k Shadow;
++
++/*
++ * The helper's calls: HVC #0 with this in x0, and what it wants in x1.
++ * A helper that knows another Shared would corrupt the guest's memory, so
++ * take a new number whenever that or the calls change.
++ */
++#define HELPER_CALL     0xc6006402
++enum { HELPER_HELLO, HELPER_BYE, HELPER_FILL, HELPER_SWITCH, HELPER_NOP,
++       HELPER_FLUSH };
 +
 +typedef struct Walk {
 +    int fsc;                    /* fault status code, 0 for a valid page */
 +    int level;
 +    uint64_t pa;                /* of the 64K page */
 +    uint64_t attrs;             /* D_ATTRS bits, table bits folded in */
-+    uint64_t *ptes;             /* guest's level 3 table, NULL for a block */
++    uint64_t *ptes;             /* guest's level 3 table, if it got there */
 +    uint64_t table_attrs;
 +} Walk;
 +
@@ -393,20 +469,19 @@ index 0000000..90efbf6
 +static uint64_t (*pool)[ENTRIES];
 +static uint64_t pool_ipa, poison_ipa;
 +static unsigned min_ips;        /* TCR_EL1.IPS that covers both */
-+static int pool_next[POOL_PAGES], pool_free = -1;
++static int free_pages[POOL_PAGES], nfree;
++static int links[POOL_PAGES];   /* see Context.tables */
 +static int empty_root;          /* a root for tables nothing is filled from */
 +static uint64_t filler[3][ENTRIES]; /* poison: tables, kernel, user pages */
-+/*
-+ * Entries poisoned whose flush is still to come: until it is done, a CPU
-+ * may use what the tables no longer show.
-+ */
-+static unsigned flushing;
 +static unsigned odd_contexts;
 +#define BUCKETS 256
 +static QLIST_HEAD(, Context) contexts[BUCKETS];     /* by ASID */
 +static QLIST_HEAD(, Context) high_contexts;
 +static QLIST_HEAD(, HVFShadow64k) shadows;
-+
++static Shared *shared;
++static bool helper;             /* the guest fills its user entries */
++static uint64_t helper_root;    /* TTBR1 of the kernel that said so */
++static uint64_t version;        /* of invalid entries; the guest's are higher */
 +
 +static void lock_shadow(void)
 +{
@@ -470,7 +545,23 @@ index 0000000..90efbf6
 +
 +static inline bool is_poison(uint64_t desc)
 +{
-+    return extract64(desc, 14, 34) == poison_ipa >> 14;
++    return (desc & D_VALID) && extract64(desc, 14, 34) == poison_ipa >> 14;
++}
++
++/* At levels 0 to 2 */
++static inline bool is_table(uint64_t desc)
++{
++    return (desc & D_VALID) && !is_poison(desc);
++}
++
++static inline bool is_filled(uint64_t desc)
++{
++    return (desc & D_VALID) && !is_poison(desc);
++}
++
++static uint64_t new_invalid(void)
++{
++    return ++version << 1;
 +}
 +
 +static inline void set_desc(uint64_t *p, uint64_t desc)
@@ -516,7 +607,7 @@ index 0000000..90efbf6
 +
 +static int desc_page(uint64_t desc)
 +{
-+    return extract64(desc, 14, 34) - (pool_ipa >> 14);
++    return (extract64(desc, 14, 34) - (pool_ipa >> 14)) & (POOL_PAGES - 1);
 +}
 +
 +static uint64_t table_desc(int page)
@@ -524,38 +615,145 @@ index 0000000..90efbf6
 +    return (pool_ipa + page * PAGE_16K) | D_VALID | D_TABLE;
 +}
 +
++static void free_page(int page)
++{
++    free_pages[nfree++] = page;
++}
++
++static void add_page(Context *c, int page)
++{
++    links[page] = c->tables;
++    c->tables = page;
++}
++
 +/*
-+ * Drop everything a context holds.  The caller flushes the TLB before it
-+ * unlocks or allocates.
++ * Find out which pages the helper on a vCPU has used: all in its present
++ * context.  It says so before it links a table.  So even while that vCPU runs
++ * this finds every table that was linked before a barrier here.
 + */
-+static void empty_context(Context *c)
++static void take_used(Shadow *s)
++{
++    unsigned left;
++
++    if (!s->stashed) {
++        return;
++    }
++    left = qatomic_read(&shared->cpu[s->index].stashed);
++    while (s->stashed > left) {
++        int page = s->stash[--s->stashed];
++
++        if (s->ctx[0]) {
++            add_page(s->ctx[0], page);
++        } else {
++            free_page(page);
++        }
++    }
++}
++
++/* The helper on this vCPU will not use its pages any more */
++static void free_stash(Shadow *s)
++{
++    take_used(s);
++    while (s->stashed) {
++        free_page(s->stash[--s->stashed]);
++    }
++}
++
++static void take_all_used(Context *c)
 +{
 +    Shadow *s;
-+    int page;
 +
-+    while ((page = c->pages) >= 0) {
-+        c->pages = pool_next[page];
-+        pool_next[page] = pool_free;
-+        pool_free = page;
++    QLIST_FOREACH(s, &shadows, next) {
++        if (s->ctx[0] == c) {
++            take_used(s);
++        }
++    }
++}
++
++static bool in_use(Context *c)
++{
++    Shadow *s;
++
++    QLIST_FOREACH(s, &shadows, next) {
++        if (s->ctx[c->high] == c) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void free_context(Context *c)
++{
++    free_page(c->top);
++    QLIST_REMOVE(c, next);
++    g_free(c);
++}
++
++/*
++ * Drop everything a context holds.  Returns false if that was nothing.
++ * Otherwise the caller flushes the TLB before it unlocks or allocates.
++ * It calls emptied() after that, or at once.
++ */
++static bool empty_context(Context *c)
++{
++    bool hit;
++
++    qatomic_set(&shared->emptying, 1);
++    smp_mb();
++
++    take_all_used(c);
++    hit = c->tables >= 0;
++    while (c->tables >= 0) {
++        int page = c->tables;
++
++        c->tables = links[page];
++        free_page(page);
 +    }
 +    if (c->odd) {
 +        c->odd = false;
 +        odd_contexts--;
 +    }
 +
-+    QLIST_FOREACH(s, &shadows, next) {
-+        if (s->ctx[c->high] == c) {
-+            /* A vCPU is using it: keep the root */
-+            poison(entry(c->top, top_level(c->bits), c->bits, 0),
-+                   1 << (c->bits - 14 - 11 * (3 - top_level(c->bits))),
-+                   poison_desc(0, false));
-+            return;
-+        }
++    if (!in_use(c)) {
++        free_context(c);
++        return hit;
 +    }
-+    pool_next[c->top] = pool_free;
-+    pool_free = c->top;
-+    QLIST_REMOVE(c, next);
-+    g_free(c);
++    /*
++     * Keep the root until no vCPU uses it: see load_roots().  The pages that
++     * were freed above cannot get into it any more: the helper had read it
++     * before it used them.
++     */
++    smp_mb();
++    poison(entry(c->top, top_level(c->bits), c->bits, 0),
++           1 << (c->bits - 14 - 11 * (3 - top_level(c->bits))),
++           helper && c->user ? new_invalid() : poison_desc(0, false));
++    /*
++     * The helper may still be in one of these tables.  It looks at this again
++     * before it uses what it read: change it when the root no longer leads
++     * there, and before they are used again.
++     */
++    smp_mb();
++    qatomic_set(&shared->gen, shared->gen + 1);
++    smp_mb();
++    /*
++     * The helper may have added a table to the root before it was poisoned,
++     * or since.  Nobody can tell, so keep it until the next time.
++     */
++    take_all_used(c);
++    return hit || c->tables >= 0;
++}
++
++/* So many have emptied entries and not flushed yet */
++static unsigned flushing(void)
++{
++    return extract64(qatomic_read(&shared->flushing), 0, 16);
++}
++
++/* What empty_context() dropped is flushed */
++static void emptied(void)
++{
++    smp_mb();
++    qatomic_set(&shared->emptying, 0);
 +}
 +
 +static void empty_all(void)
@@ -571,18 +769,47 @@ index 0000000..90efbf6
 +        empty_context(c);
 +    }
 +    flush_all();
++    emptied();
 +}
 +
++/*
++ * A page for a table of addresses of a user, or not, without entries.
++ * The helper makes tables for users too, so then there is no poison there.
++ */
 +static int alloc_page(int level, bool user)
 +{
-+    int page = pool_free;
++    int page;
 +
-+    if (page >= 0) {
-+        pool_free = pool_next[page];
-+        /* No CPU can reach it yet */
++    if (!nfree) {
++        return -1;
++    }
++    page = free_pages[--nfree];
++    /* No CPU can reach it yet */
++    if (user && helper) {
++        uint64_t invalid = new_invalid();
++
++        memset_pattern8(pool[page], &invalid, PAGE_16K);
++    } else {
 +        memcpy(pool[page], filler[level < 3 ? 0 : 1 + user], PAGE_16K);
 +    }
 +    return page;
++}
++
++/* Give the helper on this vCPU, which is not running, pages for tables */
++static void refill_stash(Shadow *s)
++{
++    if (!helper || !s->helped || s->index >= SHARED_CPUS) {
++        return;
++    }
++    take_used(s);
++    while (s->stashed < STASH && nfree > POOL_PAGES / 16) {
++        int page = alloc_page(3, true);
++
++        shared->cpu[s->index].stash[s->stashed] = page;
++        s->stash[s->stashed++] = page;
++    }
++    table_sync();
++    qatomic_set(&shared->cpu[s->index].stashed, s->stashed);
 +}
 +
 +/*
@@ -606,7 +833,7 @@ index 0000000..90efbf6
 +                l2 = e;
 +                break;
 +            }
-+            if (is_poison(*e)) {
++            if (!is_table(*e)) {
 +                span = 1ULL << (14 + 11 * (3 - level));
 +                break;
 +            }
@@ -615,9 +842,9 @@ index 0000000..90efbf6
 +
 +        for (int i = 0; l2 && i < 16; i++) {
 +            uint64_t start = group + i * L3_SPAN, end = start + L3_SPAN - 1;
-+            uint64_t desc = l2[i], *l3, poisoned;
++            uint64_t desc = l2[i], *l3, empty;
 +
-+            if (is_poison(desc)) {
++            if (!is_table(desc)) {
 +                continue;
 +            }
 +            if (!(desc & D_SW_BLOCK)) {
@@ -629,11 +856,13 @@ index 0000000..90efbf6
 +                end = MIN(end, last);
 +            }
 +            l3 = pool[desc_page(desc)];
-+            poisoned = poison_desc(3, desc & D_SW_USER);
++            empty = helper && (desc & (D_SW_USER | D_SW_BLOCK)) == D_SW_USER ?
++                    new_invalid() : poison_desc(3, desc & D_SW_USER);
 +            for (int j = extract64(start, 14, 11);
 +                 j <= extract64(end, 14, 11); j++) {
-+                if (l3[j] != poisoned) {
-+                    set_desc(&l3[j], poisoned);
++                /* If the helper is filling it now, that has to fail */
++                if (qatomic_read(&l3[j]) != empty &&
++                    (qatomic_xchg(&l3[j], empty) & D_VALID)) {
 +                    hit |= desc & D_SW_BLOCK ? GUEST_BLOCK : PAGE_64K;
 +                }
 +            }
@@ -717,20 +946,20 @@ index 0000000..90efbf6
 +            w.fsc = 0x14 + level;       /* external abort on a walk */
 +            return w;
 +        }
++        w.ptes = level == 3 ? ptes : NULL;
 +        desc = qatomic_read(&ptes[extract64(va, shift, width)]);
 +        if (!(desc & D_VALID) || (level != 2 && !(desc & D_TABLE))) {
 +            w.fsc = 0x04 + level;       /* translation fault */
 +            return w;
 +        }
 +        w.pa = desc & MAKE_64BIT_MASK(shift, 48 - shift);
-+        if (w.pa >= pool_ipa) {
++        if (w.pa >= pool_ipa + POOL_SIZE) {
 +            w.fsc = level;              /* address size fault */
 +            return w;
 +        }
 +        if (level == 3 || !(desc & D_TABLE)) {
 +            w.attrs = fold_attrs(desc, w.table_attrs);
 +            w.pa |= va & ((1ULL << shift) - PAGE_64K);
-+            w.ptes = level == 3 ? ptes : NULL;
 +            if (!(desc & D_AF)) {
 +                w.fsc = 0x08 + level;   /* access flag fault */
 +            }
@@ -772,9 +1001,44 @@ index 0000000..90efbf6
 +    return c;
 +}
 +
++/*
++ * Stop the helper.  On other vCPUs it may be in the middle of using its pages,
++ * so they keep them until the next HELLO, unless it has @ended everywhere.
++ */
++static void helper_off(bool ended)
++{
++    Shadow *s;
++
++    if (helper) {
++        helper = false;
++        qatomic_set(&shared->on, 0);
++        for (int i = 0; i < SHARED_CPUS; i++) {
++            shared->cpu[i].ready = shared->cpu[i].root = 0;
++        }
++        /* Nobody else handles its invalid entries */
++        empty_all();
++    }
++    if (ended) {
++        QLIST_FOREACH(s, &shadows, next) {
++            free_stash(s);
++        }
++    }
++}
++
++/* A kernel other than the one with the helper would not know what to do */
++static void check_helper(Shadow *s)
++{
++    if (helper && s->on_half[1] && guest_root(s, true) != helper_root) {
++        helper_off(false);
++    }
++}
++
 +/* Point the CPU at the shadow of what the guest's TTBRs name */
 +static void load_roots(CPUState *cpu, Shadow *s)
 +{
++    Context *old = s->ctx[0], *low;
++
++    take_used(s);
 +    for (int high = 0; high < 2; high++) {
 +        uint64_t val = s->ttbr[high];
 +
@@ -795,6 +1059,51 @@ index 0000000..90efbf6
 +            s->hw_ttbr[high] = val;
 +        }
 +    }
++    low = s->ctx[0];
++    /* A process that exits empties its context while it still runs on it */
++    if (old && old != low && !in_use(old) && old->tables < 0) {
++        free_context(old);
++    }
++    if (helper && s->index < SHARED_CPUS) {
++        qatomic_set(&shared->cpu[s->index].root,
++                    low && low->bits == 48 ? pool_ipa + low->top * PAGE_16K
++                                           : 0);
++    }
++}
++
++/*
++ * The context for a TTBR, made if there is none.  NULL if out of memory.
++ * @user is false for the kernel's identity map in TTBR0: nobody would fill
++ * its entries if the guest got the faults.
++ */
++static Context *get_context(Shadow *s, bool high, bool user)
++{
++    Context *c = find_context(s, high);
++    int page;
++
++    if (c) {
++        return c;
++    }
++    page = alloc_page(0, user);
++    if (page < 0) {
++        return NULL;
++    }
++    c = g_new0(Context, 1);
++    c->root = guest_root(s, high);
++    c->bits = va_bits(s, high);
++    c->table_perms = has_table_perms(s, high);
++    c->asid = high ? 0 : current_asid(s);
++    c->high = high;
++    c->user = user;
++    c->top = page;
++    c->tables = -1;
++    if (high) {
++        QLIST_INSERT_HEAD(&high_contexts, c, next);
++    } else {
++        QLIST_INSERT_HEAD(&contexts[c->asid % BUCKETS], c, next);
++    }
++    table_sync();
++    return c;
 +}
 +
 +/*
@@ -812,45 +1121,35 @@ index 0000000..90efbf6
 +
 +    if (!c) {
 +        /* Another vCPU may have made it since this one's last TTBR write */
-+        c = find_context(s, high);
++        c = get_context(s, high, user);
 +        if (!c) {
-+            page = alloc_page(0, false);
-+            if (page < 0) {
-+                return -1;
-+            }
-+            c = g_new0(Context, 1);
-+            c->root = guest_root(s, high);
-+            c->bits = va_bits(s, high);
-+            c->table_perms = has_table_perms(s, high);
-+            c->asid = high ? 0 : current_asid(s);
-+            c->high = high;
-+            c->top = page;
-+            c->pages = -1;
-+            if (high) {
-+                QLIST_INSERT_HEAD(&high_contexts, c, next);
-+            } else {
-+                QLIST_INSERT_HEAD(&contexts[c->asid % BUCKETS], c, next);
-+            }
++            return -1;
 +        }
-+        table_sync();
 +        load_roots(cpu, s);
 +    }
 +
 +    page = c->top;
 +    for (int level = top_level(c->bits); level < 3; level++) {
++        uint64_t desc, old;
++
 +        e = entry(page, level, c->bits, va);
-+        if (is_poison(*e)) {
++        desc = qatomic_read(e);
++        if (!is_table(desc)) {
 +            page = alloc_page(level + 1, user);
 +            if (page < 0) {
 +                return -1;
 +            }
-+            pool_next[page] = c->pages;
-+            c->pages = page;
++            add_page(c, page);
 +            table_sync();
-+            set_desc(e, table_desc(page) | (level == 2 ? sw : 0));
-+        } else {
-+            page = desc_page(*e);
++            old = desc;
++            desc = table_desc(page) | (level == 2 ? sw : 0);
++            old = qatomic_cmpxchg(e, old, desc);
++            if (is_table(old)) {
++                /* The helper was faster */
++                desc = old;
++            }
 +        }
++        page = desc_page(desc);
 +    }
 +    if ((*e & (D_SW_USER | D_SW_BLOCK)) != sw) {
 +        /* Now used for something else: start it over */
@@ -864,23 +1163,64 @@ index 0000000..90efbf6
 +    return page;
 +}
 +
-+static void fill(CPUState *cpu, Shadow *s, uint64_t va, const Walk *w, bool ptw)
++/*
++ * Replace what an entry was when the guest's was read.  In tables that the
++ * helper changes too, not if it was filled: it may have been emptied and then
++ * filled with the same again, while the guest's went through other values.
++ */
++static void replace(uint64_t *e, uint64_t old, uint64_t desc, bool common)
++{
++    if (!common) {
++        set_desc(e, desc);
++    } else if (!is_filled(old)) {
++        qatomic_cmpxchg(e, old, desc);
++    }
++}
++
++/* Empty the entries of a page in such a table, to fill them again */
++static void empty_page(Shadow *s, uint64_t *e, uint64_t va)
++{
++    qatomic_inc(&shared->flushing);
++    smp_mb();
++    for (int j = 0; j < 4; j++) {
++        qatomic_xchg(&e[j], new_invalid());
++    }
++    flush_range(va & -PAGE_64K, PAGE_64K, current_asid(s));
++    smp_mb();
++    qatomic_dec(&shared->flushing);
++}
++
++/*
++ * Fill the entry for @va, from the walk @w.  With the helper this also takes
++ * a user address that the guest does not map, so that its next faults there
++ * need no exit.  Returns false if the guest has to handle this one.
++ *
++ * The helper takes no lock, so each entry is read before the guest's.
++ */
++static bool fill(CPUState *cpu, Shadow *s, uint64_t va, const Walk *w, bool ptw)
 +{
 +    bool high = extract64(va, 55, 1);
++    bool block = !w->fsc && !w->ptes;
 +    /* Execute-only pages are for EL0 too */
-+    bool user = !high && (w->attrs & D_AP_EL0 ||
++    bool user = !high && (w->fsc || w->attrs & D_AP_EL0 ||
 +                          (w->attrs & (D_PXN | D_UXN)) == D_PXN);
 +    int fault = extract64(va, 16, 9);           /* in the 32M */
 +    int first = extract64(va, 25, 4) * 512;     /* in the guest's table */
++    uint64_t invalid = helper && user ? new_invalid() : 0;
++    bool common = helper && user && !block;
++    bool done = false, again = true;
 +    uint64_t *l3;
 +    Context *c;
 +    int page;
 +
-+    page = get_l3(cpu, s, va, user, !w->ptes, ptw);
++    page = get_l3(cpu, s, va, user, block, ptw);
 +    if (page < 0) {
 +        empty_all();
 +        load_roots(cpu, s);
-+        page = get_l3(cpu, s, va, user, !w->ptes, ptw);
++        page = get_l3(cpu, s, va, user, block, ptw);
++        if (page < 0) {
++            return true;        /* the CPU comes back */
++        }
 +    }
 +    c = s->ctx[high];
 +    l3 = pool[page];
@@ -890,44 +1230,67 @@ index 0000000..90efbf6
 +     * may at any time.
 +     */
 +    for (int i = 0; i < 512; i++) {
++        uint64_t *e = &l3[i * 4], old[4];
 +        uint64_t pa = w->pa + (i - fault) * PAGE_64K, attrs = w->attrs;
-+        bool present;
++        bool valid = block, flush = false, same = true, filled = false;
 +
-+        if (w->ptes && i != fault) {
++        old[0] = qatomic_load_acquire(&e[0]);
++        if (i != fault && is_filled(old[0])) {
++            continue;
++        }
++        for (int j = 1; j < 4; j++) {
++            old[j] = qatomic_load_acquire(&e[j]);
++        }
++        if (w->ptes) {
 +            uint64_t pte = qatomic_read(&w->ptes[first + i]);
 +
 +            pa = pte & MAKE_64BIT_MASK(16, 32);
-+            if ((pte & (D_VALID | D_TABLE | D_AF)) !=
-+                (D_VALID | D_TABLE | D_AF) || pa >= pool_ipa) {
-+                continue;
-+            }
++            valid = (pte & (D_VALID | D_TABLE | D_AF)) ==
++                    (D_VALID | D_TABLE | D_AF) && pa < pool_ipa + POOL_SIZE;
 +            attrs = fold_attrs(pte, w->table_attrs);
 +        }
-+        present = !is_poison(l3[i * 4]);
-+        if (present && i != fault) {
-+            continue;
++        if (i == fault) {
++            done = valid;
++            /* The CPU has poison cached, or an old value.  See also get_l3() */
++            flush = !ptw && !is_poison(old[0]);
 +        }
-+        if (!!(attrs & D_NG) == high && !c->odd) {
-+            c->odd = true;
-+            odd_contexts++;
++        if (valid) {
++            uint64_t desc = pa | attrs | D_VALID | D_TABLE;
++
++            if (!!(attrs & D_NG) == high && !c->odd) {
++                c->odd = true;
++                odd_contexts++;
++            }
++            for (int j = 0; j < 4; j++) {
++                same &= old[j] == desc + j * PAGE_16K;
++                filled |= is_filled(old[j]);
++            }
++            if (same && s->retried != va) {
++                /* Another vCPU was faster */
++                s->retried = va;
++                continue;
++            }
++            if (common && filled && i == fault && again) {
++                empty_page(s, e, va);
++                again = false;
++                i--;            /* once more, with what the guest has now */
++                continue;
++            }
++            for (int j = 0; j < 4; j++) {
++                replace(&e[j], old[j], desc + j * PAGE_16K, common);
++            }
++        } else if (invalid && is_poison(old[0])) {
++            for (int j = 0; j < 4; j++) {
++                replace(&e[j], old[j], invalid, common);
++            }
 +        }
-+        if (present && l3[i * 4] == (pa | attrs | D_VALID | D_TABLE) &&
-+            s->retried != va) {
-+            /* Another vCPU was faster */
-+            s->retried = va;
-+            continue;
-+        }
-+        for (int j = 0; j < 4; j++) {
-+            set_desc(&l3[i * 4 + j],
-+                     (pa + j * PAGE_16K) | attrs | D_VALID | D_TABLE);
-+        }
-+        if (present) {
-+            /* The CPU has the poison, or an old value, cached */
++        if (flush) {
 +            s->retried = 0;
 +            flush_range(va & -PAGE_64K, PAGE_64K, current_asid(s));
 +        }
 +    }
 +    table_sync();
++    return done;
 +}
 +
 +/* ------------------------------------------------------------------ */
@@ -1005,7 +1368,18 @@ index 0000000..90efbf6
 +    bool ptw = excp->syndrome & BIT_ULL(7);     /* S1PTW */
 +    Walk w = guest_walk(s, va);
 +
++    /* Without a translation, or with the access flag clear */
++    if (helper && !extract64(va, 55, 1) &&
++        (w.fsc >> 2 == 1 || w.fsc >> 2 == 2)) {
++        /* If it stopped at a table, the CPU has more to say the next time */
++        if (fill(cpu, s, va, &w, ptw) || ptw) {
++            return;
++        }
++        inject_abort(cpu, excp->syndrome, va, w.fsc);
++        return;
++    }
 +    if (!w.fsc) {
++        /* If the guest's entry has just gone, look again */
 +        fill(cpu, s, va, &w, ptw);
 +        return;
 +    }
@@ -1042,9 +1416,8 @@ index 0000000..90efbf6
 +    if (op2 == 2) {
 +        QLIST_FOREACH_SAFE(c, &contexts[asid % BUCKETS], next, tmp) {
 +            if (c->asid == asid) {
-+                hit |= c->pages >= 0;
 +                all |= c->odd;
-+                empty_context(c);
++                hit |= empty_context(c);
 +            }
 +        }
 +        QLIST_FOREACH_SAFE(c, &high_contexts, next, tmp) {
@@ -1055,9 +1428,10 @@ index 0000000..90efbf6
 +        }
 +        if (all || !s->on_half[0] || !s->on_half[1]) {
 +            flush_all();
-+        } else if (hit || flushing) {
++        } else if (hit || flushing()) {
 +            flush_op(OP_ASIDE1, (uint64_t)asid << 48);
 +        }
++        emptied();
 +        return;
 +    }
 +
@@ -1074,6 +1448,13 @@ index 0000000..90efbf6
 +    }
 +    va &= -PAGE_64K;
 +    last = va + len - 1 < va ? UINT64_MAX : va + len - 1;
++
++    /*
++     * Say so first: where the helper finds an entry empty, it does not flush
++     * if nobody else is about to.
++     */
++    qatomic_inc(&shared->flushing);
++    smp_mb();
 +
 +    if (extract64(va, 55, 1)) {
 +        QLIST_FOREACH(c, &high_contexts, next) {
@@ -1098,12 +1479,14 @@ index 0000000..90efbf6
 +        }
 +        all |= any_asid || !s->on_half[0];
 +    }
-+    if (!hit && !all && !flushing) {
++    /* What someone else emptied may not be flushed yet.  Look after that */
++    smp_mb();
++    if (!hit && !all && flushing() == 1) {
++        qatomic_dec(&shared->flushing);
 +        return;
 +    }
 +
 +    /* Nothing was freed, so the others need not wait for the flush */
-+    flushing++;
 +    unlock_shadow();
 +    if (all) {
 +        flush_all();
@@ -1116,7 +1499,7 @@ index 0000000..90efbf6
 +        flush_range(start, len, asid);
 +    }
 +    lock_shadow();
-+    flushing--;
++    qatomic_dec(&shared->flushing);
 +}
 +
 +static uint64_t handle_at(CPUState *cpu, Shadow *s, uint32_t crm, uint32_t op2,
@@ -1146,11 +1529,29 @@ index 0000000..90efbf6
 +           extract64(w.attrs, 8, 2) << 7;
 +}
 +
++static void set_traps(CPUState *cpu, Shadow *s)
++{
++    uint64_t tlbis = s->helped ? FGT_TLBIS & ~FGT_RVAALE1OS : 0;
++    hv_return_t r;
++
++    r = set_control(cpu->accel->fd, CTL_HCR,
++                    s->hcr | (s->on && !s->helped ? HCR_TTLB_BIT : 0));
++    assert_hvf_ok(r);
++    r = set_control(cpu->accel->fd, CTL_HFGRTR,
++                    s->hfgrtr | (s->on ? FGT_TCR | FGT_TTBRS : 0));
++    assert_hvf_ok(r);
++    r = set_control(cpu->accel->fd, CTL_HFGWTR,
++                    s->hfgwtr | FGT_TCR | (s->on ? FGT_TTBRS : 0));
++    assert_hvf_ok(r);
++    r = set_control(cpu->accel->fd, CTL_HFGITR,
++                    s->hfgitr | (s->on ? FGT_AT | tlbis : 0));
++    assert_hvf_ok(r);
++}
++
 +/* Start, stop or adjust for the guest's TCR_EL1, now @tcr */
 +static void load_tcr(CPUState *cpu, Shadow *s, uint64_t tcr)
 +{
 +    bool was_on = s->on;
-+    hv_return_t r;
 +
 +    s->tcr = tcr;
 +    s->on_half[0] = extract64(tcr, 14, 2) == 1;
@@ -1165,18 +1566,12 @@ index 0000000..90efbf6
 +    s->on = s->on_half[0] || s->on_half[1];
 +
 +    if (s->on != was_on) {
-+        r = set_control(cpu->accel->fd, CTL_HCR,
-+                        s->hcr | (s->on ? HCR_TTLB_BIT : 0));
-+        assert_hvf_ok(r);
-+        r = set_control(cpu->accel->fd, CTL_HFGRTR,
-+                        s->hfgrtr | (s->on ? FGT_TCR | FGT_TTBRS : 0));
-+        assert_hvf_ok(r);
-+        r = set_control(cpu->accel->fd, CTL_HFGWTR,
-+                        s->hfgwtr | FGT_TCR | (s->on ? FGT_TTBRS : 0));
-+        assert_hvf_ok(r);
-+        r = set_control(cpu->accel->fd, CTL_HFGITR,
-+                        s->hfgitr | (s->on ? FGT_AT : 0));
-+        assert_hvf_ok(r);
++        s->helped = false;
++        if (s->index < SHARED_CPUS) {
++            shared->cpu[s->index].ready = 0;
++        }
++        free_stash(s);
++        set_traps(cpu, s);
 +    }
 +    if (s->on && !was_on) {
 +        /* Until now the registers held the guest's values */
@@ -1232,6 +1627,9 @@ index 0000000..90efbf6
 +                load_tcr(cpu, s, val);
 +            } else {
 +                s->ttbr[op2] = val;
++                if (op2 == 1) {
++                    check_helper(s);
++                }
 +                load_roots(cpu, s);
 +            }
 +            unlock_shadow();
@@ -1239,6 +1637,7 @@ index 0000000..90efbf6
 +    } else if (op0 == 1 && (crn == 8 || crn == 9)) {
 +        lock_shadow();
 +        handle_tlbi(s, crm, op2, val);
++        refill_stash(s);
 +        unlock_shadow();
 +    } else if (op0 == 1 && crn == 7 && (crm == 8 || crm == 9)) {
 +        lock_shadow();
@@ -1251,6 +1650,78 @@ index 0000000..90efbf6
 +
 +    set_reg(cpu, HV_REG_PC, get_reg(cpu, HV_REG_PC) + 4);
 +    return true;
++}
++
++/* Calls from the guest's helper */
++static void handle_helper(CPUState *cpu, Shadow *s)
++{
++    uint64_t arg = get_reg(cpu, HV_REG_X2);
++    bool ok = s->on_half[0] && s->on_half[1] && s->index < SHARED_CPUS;
++
++    switch (get_reg(cpu, HV_REG_X1)) {
++    case HELPER_HELLO:
++        if (!ok) {
++            break;
++        }
++        if (!helper) {
++            helper = true;
++            helper_root = guest_root(s, true);
++            qatomic_set(&shared->on, 1);
++        }
++        s->helped = true;
++        set_traps(cpu, s);
++        load_roots(cpu, s);
++        qatomic_set(&shared->cpu[s->index].ready, 1);
++        set_reg(cpu, HV_REG_X1, pool_ipa);
++        set_reg(cpu, HV_REG_X2, POOL_SIZE);
++        set_reg(cpu, HV_REG_X3, s->index);
++        break;
++    case HELPER_BYE:
++        helper_off(true);
++        load_roots(cpu, s);
++        break;
++    case HELPER_FILL:
++        if (ok && !extract64(arg, 55, 1)) {
++            Walk w = guest_walk(s, arg);
++
++            if (!w.fsc) {
++                fill(cpu, s, arg, &w, false);
++            }
++        }
++        break;
++    case HELPER_SWITCH:
++        s->ttbr[0] = arg;
++        s->ttbr[1] = deposit64(s->ttbr[1], 48, 16, get_reg(cpu, HV_REG_X3));
++        if (helper && s->on_half[0]) {
++            get_context(s, false, true);
++        }
++        load_roots(cpu, s);
++        break;
++    case HELPER_NOP:
++        break;
++    case HELPER_FLUSH:
++        flush_all();
++        break;
++    default:
++        ok = false;
++    }
++    refill_stash(s);
++    set_reg(cpu, HV_REG_X0, ok ? 1 : -1);
++}
++
++static void new_count(void)
++{
++    qatomic_set(&shared->flushing, (uint64_t)g_random_int() << 16 |
++                                   (uint64_t)g_random_int() << 48);
++}
++
++static void helper_reset(void *opaque)
++{
++    lock_shadow();
++    helper_off(true);
++    /* The helper may have been in the middle of something */
++    new_count();
++    unlock_shadow();
 +}
 +
 +bool hvf_shadow_64k_exit(CPUState *cpu)
@@ -1277,6 +1748,14 @@ index 0000000..90efbf6
 +        return true;
 +    case EC_SYSTEMREGISTERTRAP:
 +        return handle_sysreg(cpu, s, excp->syndrome);
++    case EC_AA64_HVC:
++        if (!s->on || get_reg(cpu, HV_REG_X0) != HELPER_CALL) {
++            return false;
++        }
++        lock_shadow();
++        handle_helper(cpu, s);
++        unlock_shadow();
++        return true;
 +    default:
 +        return false;
 +    }
@@ -1349,6 +1828,7 @@ index 0000000..90efbf6
 +        return;
 +    }
 +    s = g_new0(Shadow, 1);
++    s->index = cpu->cpu_index;
 +    r = get_control(fd, CTL_HCR, &s->hcr);
 +    assert_hvf_ok(r);
 +    r = get_control(fd, CTL_HFGRTR, &s->hfgrtr);
@@ -1372,6 +1852,7 @@ index 0000000..90efbf6
 +
 +    if (s) {
 +        lock_shadow();
++        free_stash(s);
 +        QLIST_REMOVE(s, next);
 +        unlock_shadow();
 +        g_free(s);
@@ -1421,16 +1902,21 @@ index 0000000..90efbf6
 +    pool = mmap(NULL, POOL_SIZE, PROT_READ | PROT_WRITE,
 +                MAP_ANON | MAP_PRIVATE, -1, 0);
 +    assert(pool != MAP_FAILED);
-+    r = hv_vm_map(pool, pool_ipa, POOL_SIZE, HV_MEMORY_READ);
++    r = hv_vm_map(pool, pool_ipa, POOL_SIZE, HV_MEMORY_READ | HV_MEMORY_WRITE);
 +    assert_hvf_ok(r);
-+    for (int i = POOL_PAGES - 1; i >= 0; i--) {
-+        pool_next[i] = pool_free;
-+        pool_free = i;
++    shared = (Shared *)pool;
++    for (int i = POOL_PAGES - 1; i >= SHARED_PAGES; i--) {
++        free_page(i);
 +    }
 +    for (int i = 0; i < 3; i++) {
 +        poison(filler[i], ENTRIES, poison_desc(i ? 3 : 0, i == 2));
 +    }
 +    empty_root = alloc_page(0, false);
++    /* Not those of the QEMU that a snapshot was made in */
++    version = (uint64_t)g_random_int() << 14;
++    shared->gen = (uint64_t)g_random_int() << 32;
++    new_count();
++    qemu_register_reset(helper_reset, NULL);
 +}
 diff --git a/target/arm/hvf/shadow64k.h b/target/arm/hvf/shadow64k.h
 new file mode 100644

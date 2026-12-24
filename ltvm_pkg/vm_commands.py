@@ -28,6 +28,7 @@ from . import (
     numa_dist,
     p2pmem,
     page_reporting,
+    pt64k,
     rootless,
     shmrdma,
     shmrdma_req,
@@ -186,6 +187,7 @@ def _with_vm_stopped(
                     provision_vm_ssh(vm, SSH_TIMEOUT)
                 check_layout(vm)
                 _seed_kdump_boot(vm)
+                pt64k.install(vm)
                 _check_nic_numa(vm)
                 _check_shmrdma_nics(vm)
                 _check_p2pmem(vm)
@@ -1091,6 +1093,7 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
     provision_vm_ssh(vm, SSH_TIMEOUT)
     check_layout(vm)
     _seed_kdump_boot(vm)
+    pt64k.install(vm)
     _check_nic_numa(vm)
     _check_shmrdma_nics(vm)
     _check_p2pmem(vm)
@@ -2094,6 +2097,7 @@ def _launch_and_wait(
     provision_vm_ssh(vm, SSH_TIMEOUT)
     check_layout(vm)
     _seed_kdump_boot(vm)
+    pt64k.install(vm)
     _check_nic_numa(vm)
     _check_shmrdma_nics(vm)
     _check_p2pmem(vm)
@@ -2544,6 +2548,7 @@ def _start_vms(vms: list[VMInfo], wait: int) -> None:
         provision_vm_ssh(vm, SSH_TIMEOUT, register_before_wait=True)
         check_layout(vm)
         _seed_kdump_boot(vm)
+        pt64k.install(vm)
         _check_nic_numa(vm)
         _check_shmrdma_nics(vm)
         _check_p2pmem(vm)

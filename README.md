@@ -215,7 +215,8 @@ it cross-builds, and `ltvm target list` hides it behind
 
 On an Apple silicon Mac it runs under HVF too, with ltvm's own QEMU:
 the CPU has no 64K pages, so QEMU keeps a 16K copy of the guest's page
-tables ([docs/HVF_64K.md](docs/HVF_64K.md)).
+tables, and a kernel module that ltvm loads in the guest helps it
+([docs/HVF_64K.md](docs/HVF_64K.md)).
 
 `rocky10-16k` (experimental) is rocky10 with `CONFIG_ARM64_16K_PAGES`,
 which Apple silicon supports directly.  Mix it with 4K servers in one cluster with

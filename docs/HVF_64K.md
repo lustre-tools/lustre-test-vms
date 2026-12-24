@@ -1,13 +1,12 @@
 # 64K-page guests on Apple silicon
 
-`rocky9-64k` runs on a Mac's own CPU, at the speed of `rocky9` for most
-work and for Lustre. Starting many small processes takes about twice as
-long. Apple's CPUs cannot use 64K pages, so before this the only way was
+`rocky9-64k` runs on a Mac's own CPU, at the speed of `rocky9` or better.
+Apple's CPUs cannot use 64K pages, so before this the only way was
 software emulation, about ten times slower.
 `ltvm create <vm> rocky9-64k` is all it takes: ltvm sees the page size
 in the kernel's own header and starts QEMU with
 `-accel hvf,kernel-irqchip=off,shadow-64k=on`. The kernel is the stock
-one.
+one. ltvm loads a small module into it that makes page faults cheap.
 
 It needs ltvm's own QEMU for macOS (`./ltvm install`), and does not work
 with nested virtualization. `LTVM_FORCE_TCG=1` still emulates.
@@ -40,9 +39,76 @@ The code is one file, `target/arm/hvf/shadow64k.c`, with small hooks in
 QEMU's HVF code. The patch is
 [shmrdma/macos/qemu-hvf-shadow-64k.patch](../shmrdma/macos/qemu-hvf-shadow-64k.patch).
 
+### Page faults without QEMU
+
+A page fault used to stop the guest twice: once to find that the page was
+missing, and once more to fill in the entry after the guest had mapped it.
+Copying a page after a fork, unmapping one and switching processes each
+took stops of their own. One stop costs 0.8 us, and starting a process
+took 140 of them. That made it twice as slow as on 4K pages.
+
+So QEMU shares its tables with the guest, and a module in the guest does
+this work itself. [pt64k/ltvm_pt64k.c](../pt64k/ltvm_pt64k.c) hooks a few
+functions of the stock kernel with ftrace and kprobes:
+
+| Hook | What it does |
+|---|---|
+| `handle_mm_fault` | after a fault, fills the entry and its neighbors |
+| `ptep_clear_flush`, `ptep_set_access_flags` | empties an entry after copy on write, and flushes it |
+| `tlb_flush` | the same after an `munmap` or `mprotect` of up to 16 pages |
+| `cpu_do_switch_mm` | switches processes with one call, not three register writes |
+| `__purge_vmap_area_lazy` | flushes all freed kernel stacks at once, not page by page |
+
+Starting a process now takes 27 stops. About 20 of those are vCPUs
+interrupting each other, which a 4K guest on QEMU's GIC has too.
+
+ltvm builds the module against the guest's kernel at the first `create` or
+`start` (a few seconds, then it is cached) and the guest loads it at every
+boot. It only helps: without it, or with an older QEMU, the guest works as
+before, and ltvm prints a warning. `rmmod ltvm_pt64k` is safe at any time,
+and each hook has a switch in `/sys/module/ltvm_pt64k/parameters`, next to
+`stats`.
+
+The module takes no lock. These rules keep it right while QEMU and other
+vCPUs change the same tables:
+
+- **An entry is only ever filled if it is still the one that was read.**
+  With the module, an empty entry for a user address is really invalid, so
+  the fault goes straight to the guest. Its other 63 bits hold a number
+  that is never used twice. A fill reads the entry, then the guest's own
+  table, and then swaps the new entry in only if the number is still there.
+  Whoever changes the guest's table puts in a new number afterwards, so a
+  fill from the old table fails.
+- **A table is counted as used before it goes into use.** QEMU gives each
+  vCPU a few empty tables in advance, and the module only counts down how
+  many are left. When QEMU takes everything from a process it looks at
+  those counts, so it cannot miss a table.
+- **QEMU never replaces a valid entry that the module may change.** Valid
+  entries have no number. One could be emptied and filled with the same
+  value again while the guest's table went through others. So QEMU empties
+  it first, and fills it from what the guest has then.
+- **A vCPU without a table of its own does not know.** Another vCPU may
+  have one for the same process, as after a snapshot restore. The module
+  then leaves the flush to QEMU.
+- **A flush is announced before the entries are emptied.** Whoever finds
+  an entry already empty then knows whether an old translation may still
+  be around, and flushes it too.
+- **A counter changes before a table is used for something else.** The
+  module looks at it again after reading, and starts over if it moved.
+- **QEMU trusts nothing that the guest writes.** A guest could write
+  anything, and a snapshot can catch the module between any two steps, which
+  then writes into a new QEMU's memory. QEMU keeps its own record of who has
+  which table.
+
+The one TLBI that QEMU leaves alone is `RVAALE1OS`, which Linux itself never
+uses. The rest still stop the guest. The calls to QEMU are an `HVC` with a
+number of its own in x0. A process cannot make them, and the guest's kernel
+can harm only itself with them.
+
 ### An empty entry is not an invalid one
 
-An invalid entry would fault to the guest, not to QEMU. So an entry with
+This is about kernel addresses, and all of them without the module. An
+invalid entry would fault to the guest, not to QEMU. So an entry with
 nothing in it is a valid descriptor whose address has no second stage
 mapping. Using it exits to QEMU with the address, whatever the guest was
 doing. The tables and that address sit just above the guest's physical
@@ -196,6 +262,14 @@ both would keep it. What was considered:
 - Give a long sanity run `--mem 4096`. At 2560 MB the guest ran out of
   memory in 56Em, after a few hundred other tests.
 - `--kdump` is untested here.
+- With the module, kernel code that reads user memory with page faults off
+  (`copy_from_user_nofault`, as BPF and perf use) can fail although the
+  page is there, when nothing has touched it since its entry was emptied.
+  Such code has to expect that anyway.
+- A 64K kernel's page tables are 64 KB each and wait for RCU before they
+  are freed. A program that does nothing but fork, 20,000 times a second,
+  can have 1 GB of them waiting. That was so before, but it could not fork
+  that fast.
 
 ## Testing a change to it
 
@@ -212,5 +286,29 @@ reused:
 gcc -O2 -pthread -o mm hvf_64k_mm.c && ./mm 5
 ```
 
-A pool of 120 tables instead of 4096 (`POOL_PAGES`) makes it run out
-hundreds of times in that test.
+[tests/e2e/hvf_64k_race.c](../tests/e2e/hvf_64k_race.c) goes after the
+module: more threads than CPUs read and write a few pages while others
+remap them, protect them, throw them away and share them with forked
+processes. Every value is a counter, so an old translation shows:
+
+```bash
+gcc -O2 -pthread -o race hvf_64k_race.c && ./race 5
+```
+
+The races are nanoseconds wide, so passing once says little. Two changes
+for a test build make them common: random pauses of up to 10 us between
+the steps of `fill()`, `drop()` and `link_table()`, and only 400 free
+tables in QEMU instead of 4096 (`hvf_shadow_64k_init()`), so that it takes
+tables away all the time. Then break something on purpose, to see that the
+tests notice. They found a missing flush, a fill without its check and a
+number used twice. They did not find a missing check of `flushing`,
+`emptying` or `gen`: those take two or three rare events on one page, and
+rest on the reasoning above.
+
+[tests/e2e/hvf_64k_restore.c](../tests/e2e/hvf_64k_restore.c) is for
+snapshots: save and restore the guest while it runs. It found a flush that
+was left out on a vCPU that had no table yet, which went wrong after every
+second restore. None of the other tests noticed.
+
+After a change, also try `rmmod` and `modprobe` in a loop, a CPU offline
+and online, and `kexec` while the tests run.
