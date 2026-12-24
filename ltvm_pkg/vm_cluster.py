@@ -23,6 +23,7 @@ from typing import Any
 from . import guest_reclaim as _reclaim
 from . import (
     host_dump,
+    interrupts,
     numa_dist,
     remote_host,
     shmrdma_req,
@@ -66,6 +67,7 @@ from .vm_state import (
     default_disk_cache,
     lustre_libdir,
     mdt_layout,
+    remote_dir,
 )
 
 # Guest helpers that local.sh names: POWER_DOWN/POWER_UP and ZPOOL.
@@ -832,10 +834,11 @@ def _create_one_node(
     if wait_seconds:
         cmd += ["--wait", str(wait_seconds)]
     if host:
-        env = {"LTVM_SSH_TIMEOUT_DEFAULT": str(CLUSTER_SSH_TIMEOUT)}
-        if os.environ.get("LTVM_SSH_TIMEOUT", "").isdigit():
-            env["LTVM_SSH_TIMEOUT"] = os.environ["LTVM_SSH_TIMEOUT"]
-        cmd = remote_host.host_ltvm_argv(host, cmd, env=env)
+        env = {
+            "LTVM_SSH_TIMEOUT_DEFAULT": str(CLUSTER_SSH_TIMEOUT),
+            **remote_host.ssh_timeout_env(),
+        }
+        cmd = remote_host.host_ltvm_argv(host, cmd, env=env, tied=True)
     else:
         cmd = _sudo_prefix() + [*_ltvm(), *cmd]
 
@@ -845,6 +848,7 @@ def _create_one_node(
             node.name,
             timeout=_node_create_timeout(_node_arch(os_target, arch))
             + wait_seconds,
+            tied=bool(host),
         )
     except subprocess.TimeoutExpired as e:
         # See _write_cluster_local_sh: don't propagate out of the parallel
@@ -871,7 +875,8 @@ def _placement(
     destination of each node placed on another host (`--node-host`),
     each node's extra NICs besides --nic (`--node-nic`), and, when the
     cluster spans hosts, every node's address on the network they all
-    share, from --cluster-subnet.  That network is InfiniBand (each
+    share, from --cluster-subnet (a cluster whole on one other host
+    needs none).  That network is InfiniBand (each
     node's passthrough VF, IPoIB) or the hosts' own Ethernet (each
     node's tcp:lan= NIC).  A cluster can mix them: then every node is on
     Ethernet, the servers and any client with a VF on InfiniBand too,
@@ -930,6 +935,15 @@ def _placement(
             "--shmrdma with --node-host: shmrdma shares the hosts' memory, "
             "which nodes on different hosts cannot"
         )
+    one_host = len(node_hosts) == len(spec_nodes) and (
+        len(set(node_hosts.values())) == 1
+    )
+    if one_host and not any(
+        x.type == "passthrough" or x.lan
+        for x in [*nic_specs, *(x for nics in parsed.values() for x in nics)]
+    ):
+        # They meet on that host's own VM network, as nodes here do.
+        return node_hosts, node_nics, {}, {}
     links: dict[str, set[str]] = {}
     for n in spec_nodes:
         nics = [*nic_specs, *parsed.get(n.name, [])]
@@ -1022,14 +1036,16 @@ def _destroy_argv(name: str, host: str) -> list[str]:
 
 def _destroy_created(
     nodes: list[ClusterNode], node_hosts: dict[str, str]
-) -> None:
-    """Destroy the nodes of a create that failed, each on its host.
+) -> list[str]:
+    """Destroy the nodes of a create that failed, each on its host;
+    returns those that would not go.
 
     ALL of them, the failed ones included: a failed `ltvm create` may
     have left a TAP, overlay and .info file (e.g. SSH wait timed out),
     and `ltvm destroy` of a missing VM is no error.  A partner goes
     first: destroy refuses a primary whose partner stays.
     """
+    left = []
     for node in sorted(nodes, key=lambda n: not n.failover_for):
         host = node_hosts.get(node.name, "")
         r = subprocess.run(
@@ -1039,12 +1055,14 @@ def _destroy_created(
             if host:
                 remote_host.drop_record(node.name)
             continue
+        left.append(node.name)
         where = f" on {host}" if host else ""
         print(
             f"warning: failed to destroy VM '{node.name}'{where} during "
             f"cleanup: {(r.stderr or r.stdout).strip()[-300:]}",
             file=sys.stderr,
         )
+    return left
 
 
 def _preflight_hosts(
@@ -1199,8 +1217,58 @@ def _node_step(
     return node.name, r.returncode, (r.stdout + r.stderr).strip()
 
 
+class _Creates:
+    """The node creates under way, so that an interrupt can end them."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.procs: dict[subprocess.Popen[str], bool] = {}
+        self.stopping = False
+
+    @contextlib.contextmanager
+    def running(
+        self, proc: subprocess.Popen[str], tied: bool
+    ) -> Iterator[None]:
+        with self.lock:
+            self.procs[proc] = tied
+            late = self.stopping
+        if late:
+            self.stop()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.procs.pop(proc, None)
+
+    @contextlib.contextmanager
+    def ended_by_interrupt(self) -> Iterator[None]:
+        """For inside a pool, which waits for its creates when left."""
+        self.stopping = False
+        try:
+            yield
+        except KeyboardInterrupt:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        """Have every create undo itself: a local one on SIGTERM, one on
+        another host (*tied*) when its stdin closes."""
+        with self.lock:
+            self.stopping = True
+            procs = dict(self.procs)
+        for proc, tied in procs.items():
+            with contextlib.suppress(OSError):
+                if tied and proc.stdin is not None:
+                    proc.stdin.close()
+                else:
+                    proc.terminate()
+
+
+_creates = _Creates()
+
+
 def _run_prefixed(
-    cmd: list[str], name: str, *, timeout: float
+    cmd: list[str], name: str, *, timeout: float, tied: bool = False
 ) -> subprocess.CompletedProcess[str]:
     """Run a node's child command, echoing each line it writes as
     ``  <name>: <line>`` as it comes, and return its whole output.
@@ -1208,7 +1276,8 @@ def _run_prefixed(
     Captured to the end, a five-node create printed nothing for minutes
     while the nodes booted, so a redirected log could not show which
     one was slow.  Raises TimeoutExpired, having killed the child, past
-    ``timeout``.
+    ``timeout``.  *tied*: a create on another host
+    (remote_host.host_ltvm_argv), which ends when its stdin does.
     """
     # The children wait for ssh as long as cluster_ssh_timeout() says,
     # unless the user set LTVM_SSH_TIMEOUT, which they inherit as is.
@@ -1219,14 +1288,20 @@ def _run_prefixed(
     )
     lines: list[str] = []
     expired = threading.Event()
-    with subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        env=env,
-    ) as proc:
+    with (
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if tied else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            env=env,
+            # A Ctrl-C must reach the ltvm on the host, not its ssh.
+            start_new_session=tied,
+        ) as proc,
+        _creates.running(proc, tied),
+    ):
 
         def _expire() -> None:
             expired.set()
@@ -1750,7 +1825,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     # terms, since an existing VM won't have the disk layout the role
     # implies.
     taken = [
-        n.name for n in node_specs if (SOCKETS / f"{n.name}.info").exists()
+        n.name
+        for n in node_specs
+        if any((d / f"{n.name}.info").exists() for d in (SOCKETS, remote_dir()))
     ]
     if taken:
         die(
@@ -2013,7 +2090,10 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
 
     def create_wave(wave: list[ClusterNode]) -> list[str]:
         failed: list[str] = []
-        with ThreadPoolExecutor(max_workers=len(wave)) as executor:
+        with (
+            ThreadPoolExecutor(max_workers=len(wave)) as executor,
+            _creates.ended_by_interrupt(),
+        ):
             futures = {
                 executor.submit(
                     _create_one_node,
@@ -2074,79 +2154,100 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     print(f"  {name}: up")
         return failed
 
-    failed = create_wave(spec_nodes)
-    # A partner's create reads its primary's .info and opens its disks,
-    # so the partners come up after every primary is up.
-    if partners and not failed:
-        print(f"    Creating {len(partners)} failover partner(s)...")
-        failed = create_wave(partners)
+    # Until it is whole, a cluster that fails or is interrupted leaves
+    # nothing: no node, on any host, and no record.
+    with interrupts.handled():
+        try:
+            failed = create_wave(spec_nodes)
+            # A partner's create reads its primary's .info and opens its disks,
+            # so the partners come up after every primary is up.
+            if partners and not failed:
+                print(f"    Creating {len(partners)} failover partner(s)...")
+                failed = create_wave(partners)
 
-    if failed:
-        _destroy_created(node_specs, node_hosts)
-        die(f"vm create failed for: {', '.join(failed)}")
+            if failed:
+                die(f"vm create failed for: {', '.join(failed)}")
 
-    # Load IPs now that all VMs are running; a node on another host is
-    # known here by a copy of that host's record.
-    for node in node_specs:
-        node.host = node_hosts.get(node.name, "")
-        node.addr = cluster_addrs.get(node.name, "")
-        node.ib_addr = ib_addrs.get(node.name, "")
-        if node.host:
-            try:
-                remote_host.mirror_record(node.host, node.name)
-            except (remote_host.RemoteHostError, ValueError, OSError) as e:
-                # No cluster record names them yet: they would run on
-                # with nothing here to destroy them by.
-                print("destroying the cluster's nodes...", file=sys.stderr)
-                _destroy_created(node_specs, node_hosts)
-                die(f"{node.name}: {e}")
-        vm = VMInfo.load(node.name)
-        node.ip = vm.ip
+            # Load IPs now that all VMs are running; a node on another host is
+            # known here by a copy of that host's record.
+            for node in node_specs:
+                node.host = node_hosts.get(node.name, "")
+                node.addr = cluster_addrs.get(node.name, "")
+                node.ib_addr = ib_addrs.get(node.name, "")
+                if node.host:
+                    try:
+                        remote_host.mirror_record(node.host, node.name)
+                    except (
+                        remote_host.RemoteHostError,
+                        ValueError,
+                        OSError,
+                    ) as e:
+                        die(f"{node.name}: {e}")
+                vm = VMInfo.load(node.name)
+                node.ip = vm.ip
+                if node.host and not node.addr:
+                    # All on one other host: they meet on its own VM network.
+                    node.addr = remote_host.split(vm.ip)[0]
 
-    cluster = ClusterInfo(
-        name=cluster_name,
-        owner_id=owner_id,
-        nodes=[
-            {
-                "name": n.name,
-                "roles": n.roles,
-                "mdt_disks": n.mdt_disks,
-                "ost_disks": n.ost_disks,
-                "ip": n.ip,
-                # Only when set, so a cluster without failover keeps
-                # the record an older ltvm reads without a warning.
-                **({"failover_for": n.failover_for} if n.failover_for else {}),
-                **({"host": n.host} if n.host else {}),
-                **({"addr": n.addr} if n.addr else {}),
-                **({"ib_addr": n.ib_addr} if n.ib_addr else {}),
-                **({"mgt_disk": True} if n.mgt_disk else {}),
-            }
-            for n in node_specs
-        ],
-    )
-    cluster.save()
+            cluster = ClusterInfo(
+                name=cluster_name,
+                owner_id=owner_id,
+                nodes=[
+                    {
+                        "name": n.name,
+                        "roles": n.roles,
+                        "mdt_disks": n.mdt_disks,
+                        "ost_disks": n.ost_disks,
+                        "ip": n.ip,
+                        # Only when set, so a cluster without failover keeps
+                        # the record an older ltvm reads without a warning.
+                        **(
+                            {"failover_for": n.failover_for}
+                            if n.failover_for
+                            else {}
+                        ),
+                        **({"host": n.host} if n.host else {}),
+                        **({"addr": n.addr} if n.addr else {}),
+                        **({"ib_addr": n.ib_addr} if n.ib_addr else {}),
+                        **({"mgt_disk": True} if n.mgt_disk else {}),
+                    }
+                    for n in node_specs
+                ],
+            )
+            cluster.save()
 
-    if cluster_addrs:
-        subnet = getattr(args, "cluster_subnet", None)
-        _join_hosts_network(
-            node_specs,
-            ipaddress.ip_network(
-                subnet or remote_host.DEFAULT_CLUSTER_SUBNET
-            ).prefixlen,
-        )
+            if cluster_addrs:
+                subnet = getattr(args, "cluster_subnet", None)
+                _join_hosts_network(
+                    node_specs,
+                    ipaddress.ip_network(
+                        subnet or remote_host.DEFAULT_CLUSTER_SUBNET
+                    ).prefixlen,
+                )
 
-    print("\n--- Writing the cluster's names into each node's /etc/hosts...")
-    hosts_failed = _distribute_cluster_hosts(
-        cluster_name, node_specs, {n.name: n.ip for n in node_specs}
-    )
-    if hosts_failed:
-        print(
-            f"  Warning: /etc/hosts not written on "
-            f"{', '.join(hosts_failed)}; those nodes resolve the others "
-            f"through the host's DNS until `ltvm cluster deploy` "
-            f"writes it.",
-            file=sys.stderr,
-        )
+            print(
+                "\n--- Writing the cluster's names into each node's /etc/hosts..."
+            )
+            hosts_failed = _distribute_cluster_hosts(
+                cluster_name, node_specs, {n.name: n.ip for n in node_specs}
+            )
+            if hosts_failed:
+                print(
+                    f"  Warning: /etc/hosts not written on "
+                    f"{', '.join(hosts_failed)}; those nodes resolve the others "
+                    f"through the host's DNS until `ltvm cluster deploy` "
+                    f"writes it.",
+                    file=sys.stderr,
+                )
+        except BaseException as e:
+            if isinstance(e, KeyboardInterrupt):
+                print("\ninterrupted", file=sys.stderr)
+            interrupts.ignore()
+            print("destroying the cluster's nodes...", file=sys.stderr)
+            # A node that would not go stays in the record, if there is one.
+            if not _destroy_created(node_specs, node_hosts):
+                ClusterInfo(cluster_name, []).path.unlink(missing_ok=True)
+            raise
 
     print(f"\n=== Cluster '{cluster_name}' created ===")
     print(f"  owner: {owner_id}")

@@ -210,6 +210,10 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
         if node_hosts.get(vm, host) != host:
             return _error(f"--node-host gives {vm!r} two hosts", use_json)
         node_hosts[vm] = host
+    if host := getattr(args, "host", None):
+        node_hosts = {n: node_hosts.get(n, host) for n in names}
+    # "local" is this host, for a node that is not to go on --host.
+    node_hosts = {n: h for n, h in node_hosts.items() if h != "local"}
     node_nics: dict[str, list[str]] = {}
     for item in getattr(args, "node_nic", None) or []:
         vm, sep, spec = item.partition("=")

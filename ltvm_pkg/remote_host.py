@@ -30,6 +30,7 @@ import shlex
 import subprocess
 import sys
 import time
+from typing import Any
 
 # IP~HOST: a VM on HOST.  "~" appears in neither an IP nor an ssh
 # destination we accept.
@@ -144,18 +145,30 @@ def via(addr: str) -> tuple[str, list[str]]:
     return ip, proxy_opts(host) if host else []
 
 
+# Runs its arguments with no stdin, and ends them when its own closes:
+# sshd leaves a command running when the ssh that started it goes away.
+_TIED = (
+    'exec 3<&0; "$@" </dev/null 3<&- & p=$!; '
+    "{ cat <&3; kill -TERM $p; } >/dev/null 2>&1 & w=$!; exec 3<&-; "
+    "wait $p; rc=$?; kill $w 2>/dev/null; exit $rc"
+)
+
+
 def host_ltvm_argv(
     host: str,
     args: list[str],
     *,
     env: dict[str, str] | None = None,
     tty: bool = False,
+    tied: bool = False,
 ) -> list[str]:
     """argv running `ltvm ARGS` on *host* over ssh, as the user there.
 
     The remote command line is quoted here: ssh hands it to the remote
     shell.  *env* is set for the remote ltvm, besides who is asking, so
-    that claims there know this session, and no self-update.
+    that claims there know this session, and no self-update.  *tied*
+    ends the remote ltvm (SIGTERM) when this ssh's stdin closes; give it
+    a pipe (Tied).
     """
     from . import vm_claim
     from .vm_owner import OWNER_ID_ENV
@@ -169,10 +182,25 @@ def host_ltvm_argv(
         if not re.match(r"^[A-Z_][A-Z0-9_]*$", k):
             raise ValueError(f"bad environment name {k!r}")
     pre = ["env", *(f"{k}={v}" for k, v in sorted(env.items()))]
+    if tied:
+        pre = ["sh", "-c", _TIED, "ltvm", *pre]
     return [
         *ssh_argv(host, *(["-t"] if tty else [])),
         shlex.join([*pre, "ltvm", *args]),
     ]
+
+
+def stop_tied(proc: subprocess.Popen[Any], timeout: float = 90) -> None:
+    """End a *tied* ltvm by closing its stdin, and wait for it to clean
+    up after itself."""
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def run_host_ltvm(
@@ -498,8 +526,9 @@ _ONE_VM = (
     "restore",
     "set",
     "link",
+    "reimage",
 )
-_CHANGES_RECORD = ("restore", "set")
+_CHANGES_RECORD = ("restore", "set", "reimage")
 _MANY_VMS = ("start", "stop", "destroy")
 
 
@@ -513,15 +542,123 @@ def forward(args: argparse.Namespace, argv: list[str]) -> int | None:
     """
     from .vm_state import remote_dir
 
+    if args.command == "create":
+        host = args.host or _host_by_name(args.name)
+        return create_on_host(host, args, argv) if host else None
     if not remote_dir().is_dir():
         return None
     if args.command == "vm" and args.vm_action in _ONE_VM:
         _, by_host = remote_nodes([args.name])
         for host in by_host:
+            if args.vm_action == "reimage":
+                from .vm_commands import refuse_spanning_node
+
+                refuse_spanning_node(args.name)
             return _on_its_host(host, args.name, args.vm_action, argv)
     if args.command in _MANY_VMS:
         return _many_on_hosts(args)
     return None
+
+
+def _without_host(argv: list[str]) -> list[str]:
+    """*argv* less `--host HOST`."""
+    out: list[str] = []
+    skip = False
+    for word in argv:
+        if skip:
+            skip = False
+        elif word == "--host":
+            skip = True
+        elif not word.startswith("--host="):
+            out.append(word)
+    return out
+
+
+def create_on_host(host: str, args: argparse.Namespace, argv: list[str]) -> int:
+    """`ltvm create NAME --host HOST`: *argv* on *host*, and a copy of
+    the VM's record here.  A VM already known to be there is started if
+    it is down, as a create here does."""
+    from .cli.util import _error
+    from .vm_commands import _validate_vm_name
+    from .vm_state import SOCKETS
+
+    name, use_json = args.name, bool(args.json)
+    _validate_vm_name(name)
+    try:
+        check_host(host)
+    except ValueError as e:
+        return _error(f"--host: {e}", use_json)
+    if (SOCKETS / f"{name}.info").exists():
+        return _error(f"this host has a VM {name} of its own", use_json)
+    known = _host_by_name(name)
+    if known and known != host:
+        return _error(f"{name} exists already, on {known}", use_json)
+    if getattr(args, "numa_dist_file", None):
+        return _error(
+            "--numa-dist-file names a file here; with --host give the "
+            "table itself, --numa-dist",
+            use_json,
+        )
+    if not known and (why := probe(host, name, list(args.nic or []))):
+        return _error(why, use_json)
+    argv = _without_host(argv)
+    if args.dry_run:
+        return subprocess.run(host_ltvm_argv(host, argv)).returncode
+    rc, out = _create_there(host, name, argv, use_json, undo=not known)
+    _LISTS.pop(host, None)
+    if rc != 0:
+        sys.stdout.write(out)
+        return 1 if rc == 255 else rc
+    try:
+        mirror_record(host, name, keep_deploy=True)
+    except (RemoteHostError, ValueError, OSError) as e:
+        if not known:
+            run_host_ltvm(host, ["destroy", name])
+        return _error(f"{name}: {e}", use_json)
+    if use_json:
+        with contextlib.suppress(TypeError, ValueError):
+            out = json.dumps({**json.loads(out), "host": host}) + "\n"
+        sys.stdout.write(out)
+    else:
+        print(f"  host:  {host} (commands about {name} go there from here)")
+    return 0
+
+
+def ssh_timeout_env() -> dict[str, str]:
+    """The user's LTVM_SSH_TIMEOUT, for an ltvm on another host."""
+    given = os.environ.get("LTVM_SSH_TIMEOUT", "")
+    return {"LTVM_SSH_TIMEOUT": given} if given.isdigit() else {}
+
+
+def _create_there(
+    host: str, name: str, argv: list[str], capture: bool, *, undo: bool
+) -> tuple[int, str]:
+    """Run the create on *host*; (rc, its stdout if *capture*).  When
+    interrupted, it is stopped there and, with *undo*, a VM it had made
+    by then is destroyed."""
+    from . import interrupts
+
+    with interrupts.handled():
+        # Not in this process group, or a Ctrl-C would end the ssh
+        # before the ltvm there has cleaned up.
+        proc = subprocess.Popen(
+            host_ltvm_argv(host, argv, env=ssh_timeout_env(), tied=True),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE if capture else None,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            # Not communicate(): it closes stdin, which ends the create.
+            out = proc.stdout.read() if proc.stdout else ""
+            return proc.wait(), out
+        except KeyboardInterrupt:
+            print(f"stopping the create on {host}...", file=sys.stderr)
+            stop_tied(proc)
+            if undo:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    run_host_ltvm(host, ["destroy", name], timeout=120)
+            raise
 
 
 def _on_its_host(host: str, name: str, action: str, argv: list[str]) -> int:

@@ -2310,6 +2310,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _create_target.completer = complete_targets  # type: ignore[attr-defined]
     sp.add_argument(
+        "--host",
+        default=None,
+        metavar="HOST",
+        help="Create the VM on another host, an ssh destination "
+        "([user@]host[:port]) with the same ltvm installed. Commands about "
+        "the VM then work from here: those on the VM itself go to its "
+        "host, and deploys, exec and suites reach it through that host",
+    )
+    sp.add_argument(
         "--dry-run",
         "-n",
         dest="dry_run",
@@ -3395,6 +3404,14 @@ def build_parser() -> argparse.ArgumentParser:
         "co7-c16k=rocky10-16k for 4K servers with a 16K client; that "
         "node boots its target's default kernel (or its --node-kernel) "
         "and base variant. Repeat for more nodes.",
+    )
+    ccp.add_argument(
+        "--host",
+        default=None,
+        metavar="HOST",
+        help="Run every node on HOST, but those --node-host puts "
+        "elsewhere (VM=local for this host). A cluster whole on one host "
+        "needs no NIC on a shared network",
     )
     ccp.add_argument(
         "--node-host",

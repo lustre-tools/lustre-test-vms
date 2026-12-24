@@ -4259,7 +4259,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
 # ── reimage ──────────────────────────────────────────────
 
 
-def _refuse_spanning_node(name: str) -> None:
+def refuse_spanning_node(name: str) -> None:
     """A node of a cluster that spans hosts has its address on their
     network, its LNet config and the other nodes' keys on its root disk,
     and only `cluster create` puts them there."""
@@ -4268,7 +4268,9 @@ def _refuse_spanning_node(name: str) -> None:
             nodes = ClusterInfo.load(cname).get_nodes()
         except (ClusterNotFound, RuntimeError, ValueError):
             continue
-        if any(n.name == name and n.addr for n in nodes):
+        if len({n.host for n in nodes}) < 2:
+            continue
+        if any(n.name == name for n in nodes):
             die(
                 f"{name}: cluster {cname} spans hosts, and a new root disk "
                 f"would lose the node's link to the others; destroy and "
@@ -4291,7 +4293,7 @@ def cmd_reimage(args: argparse.Namespace) -> None:
     vm_claim.require(name, "reimage")
     with _in_hand([name], "reimage"), ExitStack() as held:
         vm = VMInfo.load(name)
-        _refuse_spanning_node(name)
+        refuse_spanning_node(name)
         _require_manageable(vm, "reimage")
         _require_signalable(vm, "reimage")
         if vm.backend or vm.fork_ram:

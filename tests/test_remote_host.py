@@ -425,7 +425,10 @@ def test_remote_create_argv() -> None:
     node = ClusterNode(name="s1", roles=["oss"], ost_disks=2)
     seen: list[list[str]] = []
 
-    def fake_run(cmd: list[str], name: str, *, timeout: float) -> object:
+    def fake_run(
+        cmd: list[str], name: str, *, timeout: float, tied: bool
+    ) -> object:
+        assert tied
         seen.append(cmd)
 
         class R:
@@ -575,7 +578,9 @@ class TestForward:
         monkeypatch.setattr(remote_host.subprocess, "run", run)
         return seen
 
-    @pytest.mark.parametrize("action", remote_host._ONE_VM)
+    @pytest.mark.parametrize(
+        "action", [a for a in remote_host._ONE_VM if a != "reimage"]
+    )
     def test_one_vm_command_runs_on_its_host(
         self, far: Host, monkeypatch: pytest.MonkeyPatch, action: str
     ) -> None:
