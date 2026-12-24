@@ -154,6 +154,8 @@ def test_host_uses_observed_working_sets_for_its_own_guests(
     monkeypatch.setattr(
         qemu_run, "live_memory", lambda: qemu_run.LiveMemory(16384)
     )
+    # macOS also caps the room at a share of all of the host's memory
+    monkeypatch.setattr(qemu_run, "_read_meminfo_mb", lambda key: 32768)
     monkeypatch.setattr(qemu_run, "watch_reserve", lambda total: 4096)
     monkeypatch.setattr(qemu_run, "_running_vms", lambda: [])
     monkeypatch.setattr(mem_packing, "cpu_busy", lambda window: 0.0)
