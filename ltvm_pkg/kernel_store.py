@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .image_store import image_identity
+from .paths import load_meta_safe
 
 if TYPE_CHECKING:
     from .vm_state import VMInfo
@@ -104,6 +105,22 @@ def current_kernel(kdir: Path) -> Path | None:
         return _versioned_twin(vmlinuz) or vmlinuz
     vmlinux = kdir / "vmlinux"
     return vmlinux if vmlinux.is_file() else None
+
+
+def initramfs_for(kernel: Path) -> Path | None:
+    """The initramfs *kernel* boots with, or None for most kernels.
+
+    ltvm's own kernels have what mounts the root built in.  One laid
+    out from distro RPMs needs ``initramfs-<kernel_version>.img`` in
+    its directory, the name ``target export`` reads too.  The version
+    is meta.json's, so a file left by another kernel is not used.
+    """
+    meta = load_meta_safe(kernel.parent / "meta.json")
+    kver = meta.get("kernel_version") if isinstance(meta, dict) else None
+    if not isinstance(kver, str) or not kver:
+        return None
+    initrd = kernel.parent / f"initramfs-{kver}.img"
+    return initrd if initrd.is_file() else None
 
 
 def _versioned_name() -> str:

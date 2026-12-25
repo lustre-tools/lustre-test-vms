@@ -302,6 +302,23 @@ class TestLaunchQemuCommand:
 
     """launch_qemu builds the expected QEMU args for each arch."""
 
+    def test_the_kernels_initramfs_is_passed(self, tmp_vmdir: Path) -> None:
+        vm = _make_vm(tmp_vmdir)
+        (tmp_vmdir / "meta.json").write_text('{"kernel_version": "5.14.0-1"}')
+        initrd = tmp_vmdir / "initramfs-5.14.0-1.img"
+        initrd.write_text("")
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        assert h.qemu_args is not None
+        assert h.qemu_args[h.qemu_args.index("-initrd") + 1] == str(initrd)
+
+    def test_no_initrd_without_an_initramfs(self, tmp_vmdir: Path) -> None:
+        vm = _make_vm(tmp_vmdir)
+        h = _LaunchHarness()
+        _run_launch(vm, h)
+        assert h.qemu_args is not None
+        assert "-initrd" not in h.qemu_args
+
     def test_x86_64_q35_with_virtio_pci(self, tmp_vmdir: Path) -> None:
         """x86_64 uses our custom binary + q35 machine + PCI devices.
 
