@@ -401,6 +401,8 @@ SUBTEST_NEEDS: dict[str, dict[str, str]] = {
         "411b": "cgroup1,disk>=5G",
         # A quarter of the dirty limit has to be 16 4M writes.
         "411c": "mem>=2560",
+        # Four dd processes at once, each with a 128 MiB buffer.
+        "428": "mem>=2560",
         # No floor for 857: after 51f it hits LU-21428's LBUG every time.
         "104c": ZFS,
         "119l": ZFS,
