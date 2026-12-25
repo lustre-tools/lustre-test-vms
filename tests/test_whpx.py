@@ -266,6 +266,19 @@ class TestVmProblem:
     def test_plain_vm_is_fine(self, store: Path) -> None:
         assert whpx.vm_problem(_vm(mdt_disks=1, ost_disks=2)) is None
 
+    def test_a_kernel_that_needs_an_initramfs_is_refused(
+        self, store: Path, tmp_path: Path
+    ) -> None:
+        """WHPX guests are not passed one, and would panic at boot."""
+        kernel = tmp_path / "vmlinuz"
+        kernel.write_bytes(b"k")
+        (tmp_path / "meta.json").write_text('{"kernel_version": "5.14.0-1"}')
+        vm = _vm(kernel=str(kernel))
+        assert whpx.vm_problem(vm) is None
+        initrd = tmp_path / "initramfs-5.14.0-1.img"
+        initrd.write_bytes(b"i")
+        assert str(initrd) in (whpx.vm_problem(vm) or "")
+
     @pytest.mark.parametrize(
         ("fields", "why"),
         [

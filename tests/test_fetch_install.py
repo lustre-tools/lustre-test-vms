@@ -228,6 +228,21 @@ def test_a_replace_that_fails_keeps_the_old_release(
     assert "Already up to date" in capsys.readouterr().out
 
 
+def test_a_replace_keeps_a_prebuilt_kernel(
+    root: Path, releases: Releases
+) -> None:
+    """One laid out from RPMs may have the release's kernel version."""
+    assert releases.fetch(K7) == EXIT_OK
+    prebuilt = root / "kernels" / f"5.14-rhel9.7-{K7}.x86_64"
+    prebuilt.mkdir()
+    meta = {"kernel_version": K7, "prebuilt": True}
+    (prebuilt / "meta.json").write_text(json.dumps(meta))
+    rc = releases.fetch(K7, build="b2", replace=True, force=True)
+    assert rc == EXIT_OK
+    assert (root / "kernels" / KDIR[K7] / "vmlinuz").read_text() == "vmlinuz b2"
+    assert json.loads((prebuilt / "meta.json").read_text()) == meta
+
+
 @contextmanager
 def _dying_at(
     monkeypatch: pytest.MonkeyPatch, name: str, where: str = ""

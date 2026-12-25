@@ -29,6 +29,8 @@ from ltvm_pkg.kernel_store import (
     check_kernel,
     current_kernel,
     detach_current,
+    initramfs_for,
+    install_current,
     kernel_identity,
     kernel_problem,
     replacing,
@@ -351,6 +353,49 @@ class TestCreateRecordsIt:
         vm = VMInfo.load("co1-x")
         assert vm.kernel == str(k)
         assert vm.kernel_id == kernel_identity(k)
+
+
+class TestInitramfs:
+    """initramfs_for finds the initramfs of the kernel in the directory."""
+
+    KVER = "5.14.0-611.13.1.el9_7_lustre.x86_64"
+
+    def _kernel(self, kdir: Path, meta: str | None) -> Path:
+        if meta is not None:
+            (kdir / "meta.json").write_text(meta)
+        (kdir / CURRENT).write_bytes(b"k")
+        return kdir / CURRENT
+
+    def test_named_for_the_kernels_version(self, tmp_path: Path) -> None:
+        kernel = self._kernel(
+            tmp_path, json.dumps({"kernel_version": self.KVER})
+        )
+        assert initramfs_for(kernel) is None
+        initrd = tmp_path / f"initramfs-{self.KVER}.img"
+        initrd.write_bytes(b"i")
+        assert initramfs_for(kernel) == initrd
+        # the versioned link a VM records is in the same directory
+        versioned = install_current(tmp_path)
+        assert versioned is not None and versioned != kernel
+        assert initramfs_for(versioned) == initrd
+
+    def test_another_kernels_is_not_used(self, tmp_path: Path) -> None:
+        """A rebuild leaves the file of the kernel it replaced."""
+        kernel = self._kernel(
+            tmp_path, json.dumps({"kernel_version": "5.14.0-1_lustre"})
+        )
+        (tmp_path / f"initramfs-{self.KVER}.img").write_bytes(b"i")
+        (tmp_path / "initramfs.img").write_bytes(b"i")
+        assert initramfs_for(kernel) is None
+
+    @pytest.mark.parametrize("meta", [None, "{", "[]", "{}"])
+    def test_without_a_recorded_version_there_is_none(
+        self, tmp_path: Path, meta: str | None
+    ) -> None:
+        kernel = self._kernel(tmp_path, meta)
+        (tmp_path / "initramfs-.img").write_bytes(b"i")
+        (tmp_path / "initramfs-None.img").write_bytes(b"i")
+        assert initramfs_for(kernel) is None
 
 
 class TestCheckKernel:

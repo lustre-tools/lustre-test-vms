@@ -1391,6 +1391,28 @@ class TestAmbiguousKernelResolution:
         # A different short name must not be swept in.
         assert matching_kernel_dirs(kernels, "5.14-rhel9.8") == [other]
 
+    def test_a_prebuilt_kernel_is_only_named_in_full(
+        self, tmp_path: Path
+    ) -> None:
+        """Its name sorts above ltvm's own build of the same version,
+        so a short name used to pick it."""
+        from ltvm_pkg.target_config import resolve_kernel_dir
+
+        kernels = tmp_path / "kernels"
+        own = "5.14-rhel9.7-5.14.0-611.13.1.el9_7"
+        rpm = f"{own}_lustre.x86_64"
+        for d in (own, rpm):
+            (kernels / d).mkdir(parents=True)
+        meta = kernels / rpm / "meta.json"
+        meta.write_text('{"prebuilt": true}')
+        assert resolve_kernel_dir(kernels, "5.14-rhel9.7") == own
+        assert resolve_kernel_dir(kernels, rpm) == rpm
+        (kernels / own).rmdir()
+        assert resolve_kernel_dir(kernels, "5.14-rhel9.7") == "5.14-rhel9.7"
+        for text in ("{}", "[]", "{", '{"prebuilt": false}'):
+            meta.write_text(text)
+            assert resolve_kernel_dir(kernels, "5.14-rhel9.7") == rpm
+
     def test_ambiguity_warns_once(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:

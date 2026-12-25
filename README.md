@@ -239,6 +239,62 @@ container either way, and what differs between minor releases for
 Lustre is the kernel.  `ltvm build all rocky9 --kernel 5.14-rhel9.6`
 builds one that has no release.
 
+**Prebuilt kernel RPMs.**  ltvm can run a RHEL-family kernel it did
+not build, such as a Lustre server kernel that exists as RPMs.  Unpack
+the RPMs and lay the directory out by hand, under
+`artifacts/<target>/<arch>/kernels/`:
+
+```
+<lustre_target>-<kver>/      5.14-rhel9.7-5.14.0-611.13.1.el9_7_lustre.x86_64
+  vmlinuz
+  vmlinux                    from kernel-debuginfo
+  modules/lib/modules/<kver>/
+  build-tree/                from kernel-devel
+  initramfs-<kver>.img
+  meta.json                  {"kernel_version": "<kver>", "lustre_target": "5.14-rhel9.7", "prebuilt": true}
+```
+
+`<kver>` is the full release, as in
+`build-tree/include/config/kernel.release`.  Keep it whole in the
+directory name: `ltvm build kernel` writes to the name without
+`_lustre` and what follows, and would build over a directory called
+that.
+
+`"prebuilt": true` marks a kernel ltvm cannot make again.  `ltvm clean`
+keeps it, `ltvm build` does not build it, and only its full directory
+name selects it: a short `--kernel` such as `5.14-rhel9.7`, or none,
+picks a kernel ltvm built.  `ltvm build image <target> --kernel <full
+name>` makes its image.  Add `--force` to that after changing the
+directory's modules, since ltvm does not notice the change.
+
+An ldiskfs server also needs the ext4 source in `build-tree/fs/ext4`.
+The `kernel-devel` of a Lustre server kernel has it and a stock one
+does not, so ltvm warns that Lustre builds without ldiskfs there.
+
+A distro config has `virtio_blk` and `ext4` as modules, so the kernel
+needs the initramfs to mount its root.  ltvm boots with it when it is
+there but does not make it.  With `dracut`, from the kernel directory:
+
+```bash
+depmod -b "$PWD/modules" <kver>
+dracut --no-hostonly --no-hostonly-cmdline \
+    --force-drivers "virtio_blk virtio_net ext4" \
+    --kmoddir "$PWD/modules/lib/modules/<kver>" \
+    --kver <kver> initramfs-<kver>.img
+chmod 644 initramfs-<kver>.img
+```
+
+`dracut` makes the file readable by its owner only, and QEMU runs as
+the user who starts the VM.
+
+`--force-drivers`, not `--add-drivers`: the guest sets up `eth0` without
+waiting for udev to load `virtio_net`, so the initramfs has to load it.
+Leave out a driver that `modules.builtin` lists, since EL8's `dracut`
+fails on it and skips the rest.
+
+WHPX guests cannot use an initramfs, so ltvm refuses such a kernel
+there.
+
 `opensuse156` (experimental) runs SLES 15 kernels (`6.4-sles15sp7`,
 `6.4-sles15sp6`) on an openSUSE Leap 15.6 userspace, as a Lustre
 client.  Public SLES kernel SRPMs are scarce (Leap's mirrors keep only

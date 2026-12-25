@@ -53,6 +53,7 @@ from . import (
     whpx_qmp,
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
+from .kernel_store import initramfs_for
 from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import speed_device_opts
 from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
@@ -3234,6 +3235,11 @@ def _start_qemu(
         "-qmp",
         f"unix:{vm.socket_path},server,nowait",
     ]
+
+    # A distro kernel has virtio_blk and ext4 as modules.
+    initrd = initramfs_for(kernel)
+    if initrd is not None:
+        qemu_args += ["-initrd", str(initrd)]
 
     # Extra NICs: per-type dispatch.  The mgmt NIC (net0 / vm.tap /
     # vm.mac) was already emitted above; here we append one netdev +

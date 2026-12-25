@@ -548,6 +548,75 @@ class TestValidateTarget:
         assert r.status == "refuse"
         assert "the kernel built is 5.14.0-999.99.9.el9_7" in r.message
 
+    @pytest.mark.parametrize(
+        "suffix",
+        [
+            "_lustre",
+            "_lustre-default",
+            "_lustre.x86_64",
+            "_lustre.site1.x86_64",
+            "_lustre.site1.aarch64",
+            "_lustre.site1-2.x86_64",
+            "_lustre.site1.x86_64+debug",
+            "_lustre.aarch64+64k",
+            ".x86_64",
+            ".aarch64+64k",
+            ".aarch64+64k-debug",
+            ".x86_64+rt-debug",
+        ],
+    )
+    def test_what_a_package_adds_to_the_version_is_ignored(
+        self, tmp_path: Path, suffix: str
+    ) -> None:
+        """A kernel installed from RPMs names itself with the arch, and
+        maybe a vendor tag and a flavor; none is part of the version."""
+        tree = _make_tree(
+            tmp_path,
+            which_patch=_WP_BASIC,
+            changelog=_CL_PRIMARY,
+            target_ins={"5.14-rhel9.7": _TI_RHEL97},
+        )
+        tc = _FakeTC("5.14-rhel9.7", LustreMode.SERVER_LDISKFS)
+        bt = self._built(tmp_path, f"5.14.0-611.13.1.el9_7{suffix}")
+        r = validate_target(tc, tree, kernel_build_tree=bt)
+        assert r.status == "ok"
+        assert r.kernel_version == "5.14.0-611.13.1.el9_7"
+
+    @pytest.mark.parametrize(
+        ("kver", "matched_in"),
+        [
+            ("5.14.0-611.13.1.el9_7.x86_64", "which_patch_primary"),
+            ("5.14.0-611.11.1.el9_7.x86_64", "which_patch_zstream"),
+        ],
+    )
+    def test_a_build_tree_without_ext4_warns_of_no_ldiskfs(
+        self, tmp_path: Path, kver: str, matched_in: str
+    ) -> None:
+        """A stock kernel-devel lacks the source ldiskfs is made from,
+        and Lustre's configure then leaves ldiskfs out."""
+        tree = _make_tree(
+            tmp_path,
+            which_patch=_WP_BASIC,
+            changelog=_CL_PRIMARY,
+            target_ins={"5.14-rhel9.7": _TI_RHEL97},
+        )
+        tc = _FakeTC("5.14-rhel9.7", LustreMode.SERVER_LDISKFS)
+        bt = self._built(tmp_path, kver)
+        (bt / "Makefile").write_text("")
+        r = validate_target(tc, tree, kernel_build_tree=bt)
+        assert (r.status, r.matched_in) == ("best_effort", matched_in)
+        assert "without ldiskfs" in r.message
+
+        client = _FakeTC("5.14-rhel9.7", LustreMode.CLIENT)
+        r = validate_target(client, tree, kernel_build_tree=bt)
+        assert "ldiskfs" not in r.message
+
+        (bt / "fs" / "ext4").mkdir(parents=True)
+        (bt / "fs" / "ext4" / "super.c").write_text("")
+        r = validate_target(tc, tree, kernel_build_tree=bt)
+        assert r.matched_in == matched_in
+        assert "without ldiskfs" not in r.message
+
     def test_a_zstream_lag_warns_instead_of_refusing(
         self, tmp_path: Path
     ) -> None:

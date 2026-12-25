@@ -441,7 +441,27 @@ def _built_kver(kernel_build_tree: Path | None) -> str | None:
         return None
     # RHEL's 5.14.0-611.55.1.el9_7_lustre; SUSE's carries its flavor,
     # 6.4.0-150700.53.66_lustre-default
-    return re.sub(r"_lustre(-[a-z0-9]+)?$", "", v)
+    # A packaged kernel adds the arch, and may add a vendor tag and a
+    # flavor, 6.12.0-124.56.1.el10_1_lustre.site1.x86_64+debug
+    v = re.sub(r"_lustre([-.+].*)?$", "", v)
+    return re.sub(r"\.(x86_64|aarch64)(\+[\w-]+)?$", "", v)
+
+
+def _no_ext4_note(kernel_build_tree: Path | None) -> str:
+    """What to add when a server build would come out without ldiskfs.
+
+    Lustre's own kernel-devel carries the ext4 source ldiskfs is made
+    from; a distro's does not, and configure then only warns.
+    """
+    if kernel_build_tree is None:
+        return ""
+    bt = Path(kernel_build_tree)
+    if not (bt / "Makefile").is_file() or (bt / "fs/ext4/super.c").is_file():
+        return ""
+    return (
+        f"; {bt} has no ext4 source (fs/ext4), so Lustre builds without "
+        f"ldiskfs: fine for a client, not for an ldiskfs server"
+    )
 
 
 def _kver_matches(declared: str, target_kver: str) -> bool:
@@ -851,9 +871,10 @@ def validate_target(
         series_file = f"{series}.series"
         if series_file in wp:
             declared = wp[series_file]
+            no_ext4 = _no_ext4_note(kernel_build_tree)
             if _kver_matches(declared, kver):
                 return ValidationResult(
-                    status="ok",
+                    status="best_effort" if no_ext4 else "ok",
                     mode=mode,
                     kernel_version=kver,
                     matched_in="which_patch_primary",
@@ -866,6 +887,7 @@ def validate_target(
                             else ""
                         )
                         + ")"
+                        + no_ext4
                     ),
                 )
             if _same_minor_release(declared, kver):
@@ -874,7 +896,9 @@ def validate_target(
                     mode=mode,
                     kernel_version=kver,
                     matched_in="which_patch_zstream",
-                    message=f"{series}: " + _zstream_note(declared, kver),
+                    message=f"{series}: "
+                    + _zstream_note(declared, kver)
+                    + no_ext4,
                 )
             return ValidationResult(
                 status="refuse",

@@ -54,6 +54,7 @@ from typing import IO, Any
 
 from . import site_config, vm_state, whpx_qmp, whpx_state
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
+from .kernel_store import initramfs_for
 from .nic_spec import NicSpec
 from .priv import SudoUnavailable, ensure_lock_file, invoking_user, sudo_run
 
@@ -486,6 +487,11 @@ def vm_problem(vm: vm_state.VMInfo) -> str | None:
         return problem
     if problem := whpx_placement.host_node_problem(vm.host_node):
         return problem
+    if vm.kernel and (initrd := initramfs_for(Path(vm.kernel))):
+        return (
+            f"the whpx backend does not pass an initramfs, which this "
+            f"kernel needs to mount its root: {initrd}"
+        )
     if vm.disks_from:
         try:
             owner = vm_state.VMInfo.load(vm.disks_from)
