@@ -441,7 +441,10 @@ def _built_kver(kernel_build_tree: Path | None) -> str | None:
         return None
     # RHEL's 5.14.0-611.55.1.el9_7_lustre; SUSE's carries its flavor,
     # 6.4.0-150700.53.66_lustre-default
-    return re.sub(r"_lustre(-[a-z0-9]+)?$", "", v)
+    # A packaged kernel adds the arch, and may add a vendor tag and a
+    # flavor, 6.12.0-124.56.1.el10_1_lustre.site1.x86_64+debug
+    v = re.sub(r"_lustre([-.+].*)?$", "", v)
+    return re.sub(r"\.(x86_64|aarch64)(\+\w+)?$", "", v)
 
 
 def _kver_matches(declared: str, target_kver: str) -> bool:
