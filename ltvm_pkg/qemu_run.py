@@ -2378,22 +2378,46 @@ def _scope_refused(log_path: Path, offset: int) -> bool:
     return any(refusal in text for refusal in _SCOPE_REFUSALS)
 
 
+@contextmanager
+def keep_room(vms: Sequence[VMInfo]) -> Iterator[set[str]]:
+    """Hold the room of the running ones of *vms* while they are stopped
+    and started again; yields their names, for launch_qemu's *kept*.
+
+    Without it a start waiting for room takes a stopped VM's, and a host
+    that has since filled up refuses to have the VM back.
+    """
+    with contextlib.ExitStack() as holds:
+        with _launch_lock():
+            kept = {vm.name for vm in vms if not vm.backend and is_running(vm)}
+            try:
+                holds.enter_context(launch_hold.hold(sorted(kept)))
+            except launch_hold.Starting as exc:
+                die(str(exc))
+        yield kept
+
+
 def launch_qemu(
     vm: VMInfo,
     *,
     wait_seconds: int = 0,
     incoming: bool = False,
     plans: dict[str, whpx_launch.Launch] | None = None,
+    kept: bool = False,
 ) -> None:
     """Launch QEMU for an existing VM. Recreates TAP device.
 
     A host whose memory budget cannot take the VM is refused at once, or
     with ``wait_seconds`` waited on for up to that long.  ``incoming``
     starts it paused, waiting for a memory snapshot to be loaded
-    (mem_snapshot).
+    (mem_snapshot).  ``kept`` says the caller holds its room (keep_room),
+    so nothing is checked.
     """
     launch_together(
-        [vm], wait_seconds=wait_seconds, incoming=incoming, plans=plans
+        [vm],
+        wait_seconds=wait_seconds,
+        incoming=incoming,
+        plans=plans,
+        kept=kept,
     )
 
 
@@ -2515,6 +2539,7 @@ def launch_together(
     waits: dict[str, float] | None = None,
     plans: dict[str, whpx_launch.Launch] | None = None,
     ram: dict[str, Path] | None = None,
+    kept: bool = False,
 ) -> None:
     """launch_qemu for all of *vms* or, while the host has no room for
     all of them, none: clusters that each held some of their nodes would
@@ -2543,7 +2568,8 @@ def launch_together(
             # only a guest a suite queue may evict is held to it.
             packing = mem_packing.settings()
             evict = (
-                packing is not None
+                not kept
+                and packing is not None
                 and packing.pooled
                 and all(mem_watch.evictable(v.owner_id, v.name) for v in vms)
             )
@@ -2569,23 +2595,24 @@ def launch_together(
                 with _launch_lock():
                     _add_wait(waits, "launch_lock", time.monotonic() - asked)
                     reason = "memory"
-                    shortfall = _memory_shortfall(vm, *others)
-                    if shortfall is None:
+                    shortfall = None if kept else _memory_shortfall(vm, *others)
+                    if shortfall is None and not kept:
                         if busy is not None:
                             busy = _with_new_guests(busy, sampled, vm.name)
                         reason = "cpu"
                         shortfall = _cpu_shortfall(vm, busy, evict, others)
-                    if shortfall is None:
+                    if shortfall is None and not kept:
                         reason = "share"
                         shortfall = _share_shortfall(vm, busy, evict, others)
                     if shortfall is None:
                         holds.enter_context(_older_kept_out())
-                        try:
-                            holds.enter_context(
-                                launch_hold.hold(v.name for v in vms)
-                            )
-                        except launch_hold.Starting as exc:
-                            die(str(exc))
+                        if not kept:
+                            try:
+                                holds.enter_context(
+                                    launch_hold.hold(v.name for v in vms)
+                                )
+                            except launch_hold.Starting as exc:
+                                die(str(exc))
                         _refuse_started(vms)
                         places = [_claim(v, loads) for v in vms]
                 if shortfall is None:

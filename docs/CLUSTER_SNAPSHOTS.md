@@ -21,7 +21,10 @@ ltvm vm restore co41-single base --memory
 ```
 
 All of them take `--json`.  Snapshot takes `--disk-floor SIZE`, restore
-`--wait SECONDS` (as `start` does, for the host's memory budget).
+`--wait SECONDS` (as `start` does, for the host's memory budget).  Only
+a node that was not running needs it: a restore keeps the room of the
+running ones while it stops and starts them, so no other start takes it
+and a host that has since filled up does not refuse them.
 
 ## Measured
 

@@ -249,6 +249,60 @@ class TestLaunchTogether:
         assert _launch([_vm(tmp_vmdir, "a")]) == [0]
 
 
+class TestKeepRoom:
+    """A VM stopped to be started again (a memory restore)."""
+
+    def test_no_other_start_takes_it(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        host: Host,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _budget(monkeypatch, 1500)
+        vm, other = _vm(tmp_vmdir, "a"), _vm(tmp_vmdir, "b")
+        assert _launch([vm]) == [0]
+        with qemu_run.keep_room([vm]) as kept:
+            assert kept == {"a"}
+            host.live.clear()
+            vm.update_pid(0)
+            assert _launch([other]) == [1]
+            qemu_run.launch_qemu(vm, kept=True)
+        assert host.started == ["a", "a"]
+        assert not launch_hold.held("a")
+        assert [v.name for v in qemu_run._running_vms()] == ["a"]
+
+    def test_it_comes_back_on_a_host_that_filled_up(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        host: Host,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        vm = _vm(tmp_vmdir, "a")
+        assert _launch([vm]) == [0]
+        for name in ("live_admits", "_cpu_shortfall", "_share_shortfall"):
+            monkeypatch.setattr(qemu_run, name, lambda *a, **kw: pytest.fail())
+        _budget(monkeypatch, 500)
+        with qemu_run.keep_room([vm]):
+            host.live.clear()
+            vm.update_pid(0)
+            qemu_run.launch_qemu(vm, kept=True)
+        assert host.started == ["a", "a"]
+
+    def test_a_stopped_vm_has_none_to_keep(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        host: Host,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        vm = _vm(tmp_vmdir, "a")
+        _budget(monkeypatch, 500)
+        with qemu_run.keep_room([vm]) as kept:
+            assert kept == set() and not launch_hold.held("a")
+            with pytest.raises(SystemExit):
+                qemu_run.launch_qemu(vm)
+        assert host.started == []
+
+
 class TestPlacement:
     @pytest.fixture(autouse=True)
     def _pins(self, monkeypatch: pytest.MonkeyPatch) -> None:

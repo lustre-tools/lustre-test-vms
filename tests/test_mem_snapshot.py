@@ -13,9 +13,9 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import launch_hold, qemu_run, vm_state, whpx_snapshot
 from ltvm_pkg import mem_snapshot as ms
 from ltvm_pkg import mem_snapshot_qmp as qmp
-from ltvm_pkg import qemu_run, vm_state, whpx_snapshot
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.conftest import _returns
@@ -579,6 +579,7 @@ class Host:
         self.calls: list[tuple[str, str]] = []
         self.tags = tags
         self.killed: set[str] = set()
+        self.kept: dict[str, bool] = {}
         monkeypatch.setattr(
             "ltvm_pkg.qemu_run.is_running",
             lambda vm: vm.name not in self.killed,
@@ -605,8 +606,11 @@ class Host:
         wait_seconds: int,
         incoming: bool,
         plans: Any = None,
+        kept: bool = False,
     ) -> None:
         assert incoming
+        assert launch_hold.held(vm.name) == kept
+        self.kept[vm.name] = kept
         self.calls.append(("launch", vm.name))
         self.killed.discard(vm.name)
 
@@ -655,6 +659,16 @@ class TestRestore:
             assert vms[0].disk_path(1).read_bytes() == b"blocks of co1-a"
         d = ms.snapshot_dir(ms.CLUSTER, "co1", "mounted")
         assert (d / "co1-a.ram").is_file()
+
+    def test_the_running_nodes_keep_their_room(
+        self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vms, _m, host = self._setup(fake, monkeypatch)
+        host.killed.add("co1-b")
+        manifest = ms.load_manifest(ms.CLUSTER, "co1", "mounted")
+        ms.restore(manifest, vms, log=lambda msg: None)
+        assert host.kept == {"co1-a": True, "co1-b": False}
+        assert not launch_hold.held("co1-a")
 
     def test_a_changed_node_is_refused_before_anything_stops(
         self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch

@@ -724,7 +724,8 @@ def _mem_wait_arg(parser: argparse.ArgumentParser) -> None:
         default=0,
         metavar="SECONDS",
         help="With a memory snapshot, when the host's VM memory budget is "
-        "full, wait up to SECONDS for room to start each node (default: 0)",
+        "full, wait up to SECONDS for room to start each node that was not "
+        "running (default: 0)",
     )
 
 

@@ -1098,6 +1098,19 @@ def _restore(
     wait_seconds: int,
     staged: whpx_snapshot.Restore | None = None,
 ) -> dict[str, float]:
+    from .qemu_run import keep_room
+
+    with keep_room(vms) as kept:
+        return _restore_kept(manifest, vms, wait_seconds, staged, kept)
+
+
+def _restore_kept(
+    manifest: dict[str, Any],
+    vms: list[VMInfo],
+    wait_seconds: int,
+    staged: whpx_snapshot.Restore | None,
+    kept: set[str],
+) -> dict[str, float]:
     from .qemu_run import is_running, kill_qemu, launch_qemu
 
     where = snapshot_dir(manifest["kind"], manifest["name"], manifest["tag"])
@@ -1147,6 +1160,7 @@ def _restore(
                 wait_seconds=wait_seconds,
                 incoming=True,
                 plans=staged.plans if staged else None,
+                kept=vm.name in kept,
             )
         timings["launch_s"] = round(time.monotonic() - t, 2)
         t = time.monotonic()
