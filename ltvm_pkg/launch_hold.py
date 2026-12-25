@@ -14,6 +14,13 @@ file nobody has locked means nothing.
 The pid is recorded before the hold is dropped.  A reader must therefore
 ask ``held`` before it loads the VM: it then sees the hold, the pid or
 both, and counts one VM.
+
+A cluster's nodes are started by an ltvm each, over minutes, so their
+room is reserved (``reserve``) from the moment there is enough for all
+of them until the last one runs.  The reservation is an entry in the
+queue registry (queue_share) with what each node needs, since a node
+being created has no VM record yet.  A node counts as long as it is
+reserved, holds or runs, once.
 """
 
 from __future__ import annotations
@@ -24,13 +31,17 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from typing import Any
 
-from . import vm_state
+from . import queue_share, vm_state
 from .priv import ensure_lock_file
+from .vm_state import VMInfo
 
 # How long another process may look at a lock file (held) and so keep it
 # from being taken.
 _LOOK_S = 1.0
+
+RESERVE_PREFIX = "r-"
 
 
 class Starting(RuntimeError):
@@ -113,3 +124,78 @@ def hold(names: Iterable[str]) -> Iterator[None]:
         for name in names:
             stack.enter_context(_hold(name))
         yield
+
+
+# What admission counts of a VM that has no record yet, or another's.
+_COUNTED = (
+    "name",
+    "mem",
+    "vcpus",
+    "owner_id",
+    "kernel_args",
+    "page_reporting",
+    "guest_reclaim",
+)
+
+
+def counted(vm: VMInfo) -> dict[str, Any]:
+    """What admission needs to know of *vm*, for of_counted."""
+    return {
+        **{k: getattr(vm, k) for k in _COUNTED},
+        "unmerged": vm.unmerged_ram,
+    }
+
+
+def of_counted(d: Any) -> VMInfo | None:
+    """The VM that ``counted`` described, or None for something else.
+    Another user wrote it, so nothing in it is taken as it is."""
+
+    def flag(key: str) -> bool | None:
+        return None if d[key] is None else bool(d[key])
+
+    try:
+        return VMInfo(
+            name=str(d["name"]),
+            ip="",
+            mem=min(max(0, int(d["mem"])), 1 << 30),
+            vcpus=min(max(0, int(d["vcpus"])), 1 << 16),
+            owner_id=None if d["owner_id"] is None else str(d["owner_id"]),
+            kernel_args=str(d["kernel_args"] or ""),
+            page_reporting=flag("page_reporting"),
+            guest_reclaim=flag("guest_reclaim"),
+            no_ksm=bool(d["unmerged"]),
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+@contextmanager
+def reserve(vms: Iterable[VMInfo]) -> Iterator[None]:
+    """Count *vms* as running until the block ends.  Taken under the
+    launch lock, once there is room for all of them."""
+    held = queue_share.hold(
+        RESERVE_PREFIX,
+        {
+            "owner": "",
+            "dir": str(vm_state.SOCKETS),
+            "vms": [counted(vm) for vm in vms],
+        },
+    )
+    try:
+        yield
+    finally:
+        if held is not None:
+            held.close()
+
+
+def reserved() -> list[VMInfo]:
+    """The VMs of this VM directory whose room is reserved."""
+    out = []
+    for e in queue_share.entries(queue_share.registry_dir(), RESERVE_PREFIX):
+        vms = e.data.get("vms")
+        if e.data.get("dir") != str(vm_state.SOCKETS) or not isinstance(
+            vms, list
+        ):
+            continue
+        out += [vm for d in vms if (vm := of_counted(d)) is not None]
+    return out

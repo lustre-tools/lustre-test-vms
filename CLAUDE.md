@@ -1109,7 +1109,7 @@ create`) is refused, or under `--wait` waited on, while the filesystem
 for its overlay or its data disks (`--disk-dir`) would keep less than
 the floor free once it has grown: 3 GiB of root overlay and half its
 data disks, or all of them with `--disk-prealloc`
-(`vm_commands._wait_for_disk`, `disk_floor.create_shortfall`; a failover
+(`disk_floor.wait_for_room`, in line: host_wait; a failover
 partner counts no data disks).  The floor is `--disk-floor
 SIZE` (0 turns the check off), else `[storage] vm_free_floor` in
 /etc/ltvm.conf, else 15G.  It runs after the dry run and before
@@ -1747,6 +1747,38 @@ free.  The reserved count counts each guest at its `-m`, so under
 `[memory] packing = reserved` with `overcommit` unset, a refusal says
 whether KSM is on and suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
 at a directory with no KSM, and its tmpfiles.d and /proc at empty ones.
+
+**Waiting in line:** VM starts (memory, CPUs), new VMs' disk space and
+build slots each count their own room; the wait is one piece of code,
+[ltvm_pkg/host_wait.py](ltvm_pkg/host_wait.py).  A command that finds no
+room joins the line for that kind of room (`vm`, `whpx`, `disk`,
+`build`), an
+`l-<line>-*.json` in the queue registry that it holds an flock on, with
+what it wants, and looks again every few seconds.  The longest waiting
+is first (`Wait.first`; for disk space, on each filesystem), and a later
+waiting command goes ahead of it only when there is room for both:
+`qemu_run._line_shortfall`, `whpx_launch._shortfall(first_mb=)`,
+`disk_reserve.in_line` and `build_budget.plan(first=)` decide that, each
+by its own count.  Before this, freed room went to whichever command
+looked first, and a big start waited while small ones passed it for
+hours.  Nothing is held for a VM start or a disk that wants more than
+`HELD_SHARE` (a quarter) of the host's memory (or 8 GiB) or of the
+filesystem, nor for a place not renewed for `STALE_SECONDS` (a command
+stopped with Ctrl-Z).  A command without `--wait` neither joins nor is
+held.  A suite queue's guests are in no line: they wait by share (Suite
+queues share the host).  A new kind of room should use `Wait` too.
+
+**A cluster gets its room whole:** its nodes are started one by one, by
+an `ltvm create` each, so `cluster create`, `cluster start` and a
+snapshot's restore wrap them in `qemu_run.room_for`: it waits until the
+host has room for every node that is down, then reserves it
+(`launch_hold.reserve`, an `r-*.json` in the registry) until the block
+ends.  `_running_vms` counts a reserved VM that does not run yet, and
+its own start, if no bigger than reserved, skips the room checks.  An
+ltvm older than this counts no reservation.  Two waiting clusters that each
+held some nodes used to wait on each other for the rest.  Nodes on
+other hosts (`--node-host`) and whpx nodes are checked one by one as
+before.
 
 **Starts overlap:** `launch_together` takes `_launch_lock` only to check
 for room, take a hold on its VMs
@@ -4349,7 +4381,8 @@ jobs * job_mb` (`job_mb` 512; base 1 GiB, 6 GiB for a kernel, whose
 pahole alone passed 5 GiB).  Running builds count at their whole charge although part of it is already out
 of MemAvailable, which errs towards fewer builds, never more.  A build
 alone always runs, at -j1 at worst; otherwise one that cannot get
-`min_jobs` waits, printing who holds what every ten minutes.  `--jobs`
+`min_jobs` waits in line, printing who holds what every ten minutes.
+What the first in line wants is left for it.  `--jobs`
 and `LTVM_KERNEL_JOBS` are granted as given and wait until they fit.
 `container_command` puts JOBS and OMP_NUM_THREADS (coreutils nproc
 follows it, which keeps Lustre configure's `TEST_JOBS` probes inside

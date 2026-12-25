@@ -50,11 +50,23 @@ from ltvm_pkg import disk_floor as qd
 d, root, data = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 st = lambda p: SimpleNamespace(f_bavail=22 * qd.GIB // 4096, f_frsize=4096)
 short = qd.create_shortfall(
-    15 * qd.GIB, d, root, data, st, nodes=["c1"], root_dir=d
+    15 * qd.GIB, qd.new_machine(d, root, data, ["c1"], root_dir=d), st
 )
 print("ok" if short is None else short, flush=True)
 sys.stdin.read()
 """
+
+
+def _create_shortfall(
+    floor: int,
+    data_dir: Path,
+    root: int,
+    data: int,
+    statvfs: Any,
+    **machine: Any,
+) -> str | None:
+    new = qd.new_machine(data_dir, root, data, **machine)
+    return qd.create_shortfall(floor, new, statvfs)
 
 
 def _files(directory: Path) -> list[Path]:
@@ -107,13 +119,13 @@ class TestTwoAdmitters:
         q.vm_record("tt-a1", 1)
         assert q.disk.admit("tt-a1", "single").ok
         grow = qd.Growth.of(suite_shape.single_default({}))
-        short = qd.create_shortfall(
+        short = _create_shortfall(
             15 * G, tmp_path, grow.root, grow.data, st, nodes=["solo"]
         )
         assert short is not None and "not enough free disk" in short
         # The queue's own child create adds nothing: its VM is reserved.
         assert (
-            qd.create_shortfall(
+            _create_shortfall(
                 15 * G, tmp_path, grow.root, grow.data, st, nodes=["tt-a1"]
             )
             is None
@@ -137,7 +149,7 @@ class TestTwoAdmitters:
         assert child.stdin is not None and child.stdout is not None
         try:
             assert child.stdout.readline().strip() == "ok"
-            short = qd.create_shortfall(
+            short = _create_shortfall(
                 15 * G,
                 tmp_path,
                 root,
@@ -153,7 +165,7 @@ class TestTwoAdmitters:
             child.wait(30)
         assert len(_files(rdir)) == 1
         assert (
-            qd.create_shortfall(15 * G, tmp_path, root, data, st, nodes=["c2"])
+            _create_shortfall(15 * G, tmp_path, root, data, st, nodes=["c2"])
             is None
         )
         # The dead one's file is gone; this process's remains.
@@ -601,12 +613,12 @@ class TestOtherFilesystems:
         other = dr.Reservation(rdir, "other")
         try:
             other.set([dr.Machine("big", ("big",), overlays, G, hdd, 30 * G)])
-            short = qd.create_shortfall(
+            short = _create_shortfall(
                 15 * G, hdd, 3 * G, G, st, nodes=["on-hdd"]
             )
             assert short is not None and str(hdd) in short
             assert (
-                qd.create_shortfall(
+                _create_shortfall(
                     15 * G, overlays, 3 * G, G, st, nodes=["elsewhere"]
                 )
                 is None
@@ -663,7 +675,7 @@ class TestCluster:
         other = dr.Reservation(rdir, "other")
         try:
             other.set([_machine("native", native, 30 * G)])
-            short = qd.create_shortfall(
+            short = _create_shortfall(
                 15 * G,
                 windows,
                 3 * G,
@@ -681,14 +693,14 @@ class TestCluster:
         root, data = 3 * 3 * G, 2 * G
         # One node would fit; the cluster does not.
         tight = _statvfs(15 * G + 5 * G)
-        short = qd.create_shortfall(
+        short = _create_shortfall(
             15 * G, tmp_path, root, data, tight, nodes=nodes, name="cl"
         )
         assert short is not None and "new cluster" in short
         assert dr._mine == {}
         roomy = _statvfs(15 * G + 12 * G)
         assert (
-            qd.create_shortfall(
+            _create_shortfall(
                 15 * G, tmp_path, root, data, roomy, nodes=nodes, name="cl"
             )
             is None
@@ -699,9 +711,7 @@ class TestCluster:
         # Each node's create finds its VM reserved and adds nothing.
         for n in nodes:
             assert (
-                qd.create_shortfall(
-                    15 * G, tmp_path, 3 * G, 0, tight, nodes=[n]
-                )
+                _create_shortfall(15 * G, tmp_path, 3 * G, 0, tight, nodes=[n])
                 is None
             )
         rec = json.loads(_files(rdir)[0].read_text())
@@ -804,7 +814,7 @@ class TestFileBackedRam:
 class TestLock:
     def test_free_after_admission(self, tmp_path: Path, rdir: Path) -> None:
         assert (
-            qd.create_shortfall(
+            _create_shortfall(
                 15 * G, tmp_path, 1 * G, 0, _statvfs(100 * G), nodes=["v"]
             )
             is None
@@ -817,7 +827,7 @@ class TestLock:
 
     def test_floor_off_still_reserves(self, tmp_path: Path, rdir: Path) -> None:
         assert (
-            qd.create_shortfall(0, tmp_path, 1 * G, 0, _statvfs(0), nodes=["v"])
+            _create_shortfall(0, tmp_path, 1 * G, 0, _statvfs(0), nodes=["v"])
             is None
         )
         s = dr.scan(rdir, nodes_of=lambda n: None)

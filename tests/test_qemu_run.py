@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -19,6 +20,7 @@ import pytest
 
 from ltvm_pkg import (
     host_ksm,
+    host_wait,
     launch_waits,
     mem_packing,
     mem_pool,
@@ -2585,7 +2587,7 @@ class TestLaunchWaitsForMemory:
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
             patch(
                 "ltvm_pkg.qemu_run._memory_shortfall",
-                side_effect=lambda _vm: next(answers),
+                side_effect=lambda _vm, **_kw: next(answers),
             ),
             patch(
                 "ltvm_pkg.qemu_run._start_qemu",
@@ -2702,7 +2704,7 @@ class TestLaunchWaitsForMemory:
 
         answers = iter([self.FULL, None])
 
-        def shortfall(_vm: VMInfo) -> Any:
+        def shortfall(_vm: VMInfo, **_kw: Any) -> Any:
             events.append(("check", held[0]))
             return next(answers)
 
@@ -2845,10 +2847,11 @@ class TestLaunchTogether:
         answers = iter([full, None])
         monkeypatch.setattr(qemu_run, "_launch_lock", lock)
         monkeypatch.setattr(
-            qemu_run, "_memory_shortfall", lambda *vms: next(answers)
+            qemu_run, "_memory_shortfall", lambda *_vms, **_kw: next(answers)
         )
-        fake = MagicMock(monotonic=lambda: clock[0], sleep=sleep)
+        fake = MagicMock(wraps=time, monotonic=lambda: clock[0], sleep=sleep)
         monkeypatch.setattr(qemu_run, "time", fake)
+        monkeypatch.setattr(host_wait, "time", fake)
         waits: dict[str, float] = {}
         qemu_run.launch_together(
             self._nodes(tmp_vmdir), wait_seconds=60, incoming=True, waits=waits
@@ -3107,7 +3110,7 @@ class TestLaunchQemuSocketPerms:
 
         chmod_calls: list[tuple] = []
 
-        def fake_chmod(path, mode):
+        def fake_chmod(path, mode, **_kw):
             chmod_calls.append((str(path), mode))
 
         h = _LaunchHarness()

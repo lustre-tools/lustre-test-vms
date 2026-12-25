@@ -30,9 +30,18 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import mem_packing, resource_estimate, site_config, suite_shape
+from . import (
+    host_wait,
+    mem_packing,
+    resource_estimate,
+    site_config,
+    suite_shape,
+)
+
+if TYPE_CHECKING:
+    from . import disk_reserve
 
 GIB = 1 << 30
 MIB = 1 << 20
@@ -51,6 +60,8 @@ ROOT_GROWTH = 3 * GIB
 # disks are sparse (truncate) and mkfs discards them, so a disk holds
 # what the tests wrote and nothing more; sanity fills OSTs in places.
 DATA_FILL = 0.5
+# How often a create waiting for disk space looks again.
+POLL_SECONDS = 10
 # `ltvm create`'s own default data disk size (vm_state.DISK_SIZE_BYTES).
 CREATE_DISK = 500 * MIB
 
@@ -117,48 +128,78 @@ def floor_of(cfg: dict[str, Any]) -> int:
     return DEFAULT_FLOOR if site is None else site
 
 
-def create_shortfall(
-    floor: int,
+def new_machine(
     data_dir: Path,
     root: int,
     data: int,
-    statvfs: Callable[[str], Any] | None = None,
-    nodes: Iterable[str] = (),
+    nodes: Iterable[str],
     name: str = "",
     root_dir: Path | None = None,
     *,
     ram_dir: Path | None = None,
     ram: dict[str, int] | None = None,
-) -> str | None:
-    """Why `ltvm create` should not make a VM (or a cluster of VMs
-    *nodes*) expected to write *root* bytes of overlays and *data*
-    bytes of data disks now, or None.  None also reserves the room for
-    this process, host wide (disk_reserve)."""
+) -> disk_reserve.Machine:
+    """A VM (or a cluster of VMs *nodes*) expected to write *root* bytes
+    of overlays and *data* bytes of data disks."""
     from . import disk_reserve
 
     nodes = tuple(nodes)
-    r = disk_reserve.admit(
-        floor,
-        disk_reserve.Machine(
-            name or nodes[0],
-            nodes,
-            root_dir or overlays_dir(),
-            root,
-            data_dir,
-            data,
-            ram_dir=ram_dir,
-            ram=ram or {},
-        ),
-        statvfs=statvfs,
+    return disk_reserve.Machine(
+        name or nodes[0],
+        nodes,
+        root_dir or overlays_dir(),
+        root,
+        data_dir,
+        data,
+        ram_dir=ram_dir,
+        ram=ram or {},
     )
+
+
+def create_shortfall(
+    floor: int,
+    machine: disk_reserve.Machine,
+    statvfs: Callable[[str], Any] | None = None,
+    line: host_wait.Wait | None = None,
+) -> str | None:
+    """Why `ltvm create` should not make *machine* now, or None, which
+    also reserves its room for this process, host wide (disk_reserve).
+    Those ahead in *line* go first while there is no room for both."""
+    from . import disk_reserve
+
+    first, held = (
+        disk_reserve.in_line(machine, line, statvfs) if line else (None, [])
+    )
+    r = disk_reserve.admit(floor, machine, statvfs=statvfs, held=held)
     if r is None or r.ok:
         return None
-    what = "cluster" if len(nodes) > 1 else "VM"
+    what = "cluster" if len(machine.nodes) > 1 else "VM"
+    ahead = (
+        f", with {first.describe()} first in line" if r.held and first else ""
+    )
     return (
-        f"not enough free disk space for a new {what}: {r.reason}.  "
+        f"not enough free disk space for a new {what}{ahead}: {r.reason}.  "
         f"Running VMs' disks grow as their tests write; free space, pass "
         f"--disk-floor SIZE (0 turns the check off), or --wait SECONDS"
     )
+
+
+def wait_for_room(
+    floor: int, machine: disk_reserve.Machine, wait_seconds: int
+) -> float:
+    """Reserve *machine*'s disk space, waiting up to *wait_seconds* for
+    it, or end the command.  The seconds spent waiting."""
+    with host_wait.Wait(
+        "disk", machine.name, wait_seconds, POLL_SECONDS
+    ) as wait:
+        while short := create_shortfall(floor, machine, line=wait):
+            wait.again(
+                short,
+                machine.as_dict(),
+                say=f"{machine.name}: waiting up to {wait_seconds}s for "
+                "disk space",
+            )
+        return wait.elapsed() if wait.waited else 0.0
 
 
 def disk_dir_of(opts: Iterable[str]) -> Path | None:
@@ -324,6 +365,8 @@ class Room:
     reason: str = ""
     guard: int = 0
     evicting: set[Path] = field(default_factory=set)
+    # There is room, but not beside the first in line's.
+    held: bool = False
     read_shared_bases: Callable[[], dict[str, int]] = field(
         default=dict, repr=False, compare=False
     )
@@ -359,6 +402,11 @@ _statvfs: Callable[[str], Any] = os.statvfs
 def free_bytes(path: Path, statvfs: Callable[[str], Any] | None = None) -> int:
     st = (statvfs or _statvfs)(str(path))
     return int(st.f_bavail) * int(st.f_frsize)
+
+
+def total_bytes(path: Path, statvfs: Callable[[str], Any] | None = None) -> int:
+    st = (statvfs or _statvfs)(str(_existing(path)))
+    return int(st.f_blocks) * int(st.f_frsize)
 
 
 def _existing(path: Path) -> Path:

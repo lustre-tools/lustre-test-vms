@@ -8,10 +8,10 @@ there does not reach WHPX guests.
 
 from __future__ import annotations
 
-import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import (
     bridge_addresses,
@@ -19,9 +19,11 @@ from . import (
     disk_reserve,
     guest_reclaim,
     host_dump,
+    host_wait,
     p2pmem,
     page_reporting,
     qemu_run,
+    queue_share,
     whpx,
     whpx_placement,
 )
@@ -122,21 +124,36 @@ def ram_room(
     )
 
 
+def _first_mb(want: dict[str, Any]) -> int:
+    """What is held for a waiting VM: its RAM, or nothing for a big one."""
+    mb = int(queue_share.number(want.get("mem_mb")))
+    return mb if mb <= qemu_run.HELD_MB else 0
+
+
 def _shortfall(
-    vm: VMInfo, ram_dir: Path | None, reserve_dir: Path | None
+    vm: VMInfo,
+    ram_dir: Path | None,
+    reserve_dir: Path | None,
+    first_mb: int = 0,
 ) -> tuple[str, bool] | None:
-    """Why Windows has no room for *vm*, and whether that can clear.
+    """Why Windows has no room for *vm*, with *first_mb* more for the
+    first in line, and whether that can clear.
     With *ram_dir*, call with *reserve_dir*'s host lock held."""
+    first = [first_mb] if first_mb else []
+    mems = [vm.mem, *first]
     problem = whpx.memory_shortfall(
-        [whpx.guest_memory_mb(vm.mem, vm.p2pmem, ram_dir)],
+        [
+            whpx.guest_memory_mb(vm.mem, vm.p2pmem, ram_dir),
+            *(whpx.guest_memory_mb(mb, "", ram_dir) for mb in first),
+        ],
         build_helper=False,
-        ram_files=(ram_dir, vm.mem) if ram_dir is not None else None,
+        ram_files=(ram_dir, sum(mems)) if ram_dir is not None else None,
     )
     if problem is not None or ram_dir is None or reserve_dir is None:
         return problem
     room = ram_room(
         reserve_dir,
-        {vm.name: (ram_dir, whpx.ram_file_bytes(vm.mem))},
+        {vm.name: (ram_dir, whpx.ram_file_bytes(sum(mems), len(mems)))},
     )
     if room is None or room.ok:
         return None
@@ -175,35 +192,49 @@ def launch(
         plan = plan or prepare(vm)
     except (OSError, whpx.WhpxError) as exc:
         qemu_run.die(f"{vm.name}: {exc}")
-    deadline = time.monotonic() + wait_seconds
-    waited = False
     if vm.machine and not incoming:
         qemu_run._settle_machine(vm, whpx.qemu_binary(vm.arch))
     reserve_dir = (
         disk_reserve.reserve_dir() if plan.ram_dir is not None else None
     )
-    while True:
-        try:
-            with whpx.network_launch():
-                guest_socket = whpx.ensure_network()
-                with (
-                    qemu_run._launch_lock(),
-                    disk_reserve.host_lock(reserve_dir)
-                    if reserve_dir is not None
-                    else nullcontext(),
-                ):
-                    if qemu_run.is_running(vm):
-                        return
-                    problem = _shortfall(vm, plan.ram_dir, reserve_dir)
-                    if problem is None:
-                        _start(vm, plan, guest_socket, incoming=incoming)
-                        return
-        except (OSError, whpx.WhpxError) as exc:
-            qemu_run.die(f"{vm.name}: {exc}")
-        qemu_run._launch_wait(
-            vm, qemu_run._Shortfall(*problem), wait_seconds, deadline, waited
-        )
-        waited = True
+    with host_wait.Wait(
+        "whpx", f"VM '{vm.name}'", wait_seconds, qemu_run._MEMORY_POLL_SECONDS
+    ) as wait:
+        while True:
+            try:
+                with whpx.network_launch():
+                    guest_socket = whpx.ensure_network()
+                    with (
+                        qemu_run._launch_lock(),
+                        disk_reserve.host_lock(reserve_dir)
+                        if reserve_dir is not None
+                        else nullcontext(),
+                    ):
+                        if qemu_run.is_running(vm):
+                            return
+                        problem = _shortfall(vm, plan.ram_dir, reserve_dir)
+                        first = wait.first(_first_mb)
+                        if (
+                            problem is None
+                            and first is not None
+                            and _shortfall(
+                                vm,
+                                plan.ram_dir,
+                                reserve_dir,
+                                _first_mb(first.want),
+                            )
+                        ):
+                            problem = (
+                                f"Windows memory is held for "
+                                f"{first.describe()}, first in line",
+                                True,
+                            )
+                        if problem is None:
+                            _start(vm, plan, guest_socket, incoming=incoming)
+                            return
+            except (OSError, whpx.WhpxError) as exc:
+                qemu_run.die(f"{vm.name}: {exc}")
+            qemu_run.wait_launch(wait, *problem, {"mem_mb": vm.mem})
 
 
 def _start(

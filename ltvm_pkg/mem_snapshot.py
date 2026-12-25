@@ -1098,9 +1098,10 @@ def _restore(
     wait_seconds: int,
     staged: whpx_snapshot.Restore | None = None,
 ) -> dict[str, float]:
-    from .qemu_run import keep_room
+    from .qemu_run import keep_room, room_for
 
-    with keep_room(vms) as kept:
+    # Nothing is stopped until there is room for the nodes that are down.
+    with keep_room(vms) as kept, room_for(vms, wait_seconds):
         return _restore_kept(manifest, vms, wait_seconds, staged, kept)
 
 

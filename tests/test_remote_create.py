@@ -315,7 +315,7 @@ class TestUnmade:
             return node.name, 0, ""
 
         for name in ("_require_cluster_memory", "_require_cluster_disk"):
-            monkeypatch.setattr(vm_cluster, name, lambda *_a, **_kw: None)
+            monkeypatch.setattr(vm_cluster, name, lambda *_a, **_kw: {})
         monkeypatch.setattr(vm_cluster, "_create_one_node", create)
         monkeypatch.setattr(vm_cluster, "_destroy_created", destroy)
         return gone

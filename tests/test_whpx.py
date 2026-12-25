@@ -2294,7 +2294,7 @@ class TestLaunch:
         preflight: list[str] = []
         started: list[str] = []
 
-        def admit(*vms: VMInfo) -> None:
+        def admit(*vms: VMInfo, **_kw: object) -> None:
             admitted.extend(vm.name for vm in vms)
 
         monkeypatch.setattr(Path, "exists", _returns(True))

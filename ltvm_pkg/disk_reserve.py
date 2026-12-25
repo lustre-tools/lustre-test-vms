@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import functools
 import json
 import os
 import stat
@@ -44,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import disk_floor, resource_estimate
+from . import disk_floor, host_wait, resource_estimate
 
 ADMIT_LOCK = "disk-admit.lock"
 PREFIX = "d-"
@@ -305,7 +306,13 @@ class Machine:
                     if n in nodes
                 },
             )
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            AttributeError,
+            OverflowError,
+        ):
             return None
 
 
@@ -538,9 +545,11 @@ def admit(
     statvfs: Callable[[str], Any] | None = None,
     directory: Path | None = None,
     nodes_of: Callable[[str], NodeDisks | None] = node_disks,
+    held: Growth | None = None,
 ) -> disk_floor.Room | None:
     """Reserve *machine* when its filesystems keep *floor* free after
-    the machine and every reservation on those filesystems have grown.
+    the machine and every reservation on those filesystems have grown,
+    and what is *held* for those ahead in line, too.
     The Room, refused or not; None when nothing was checked: a live
     owner already reserved the machine's VMs (a queue's or a cluster's
     child create), or *floor* is 0 (reserved all the same)."""
@@ -562,6 +571,18 @@ def admit(
                 guard=disk_floor.GUARD if s.claims else 0,
             )
             r.read_shared_bases = lambda: shared_space(s.bases)
+            if r.ok and held:
+                both = disk_floor.room(
+                    floor,
+                    [*new, *held],
+                    s.running,
+                    statvfs=statvfs,
+                    claims=s.claims,
+                    guard=disk_floor.GUARD if s.claims else 0,
+                )
+                both.held = not both.ok
+                both.read_shared_bases = r.read_shared_bases
+                r = both
             if not r.ok:
                 return r
         try:
@@ -569,6 +590,49 @@ def admit(
         except OSError as e:
             disk_floor._warn(f"cannot reserve disk space in {d}: {e}")
         return r
+
+
+# Growth expected on one filesystem: paths there and bytes.
+Growth = list[tuple[Path, int]]
+
+
+def _by_fs(machine: Machine | None) -> dict[int | Path, Growth]:
+    out: dict[int | Path, Growth] = {}
+    for path, grow in machine.new() if machine else []:
+        fs = disk_floor.device_of(path) or path
+        out.setdefault(fs, []).append((path, grow))
+    return out
+
+
+def _held_on(
+    fs: int | Path, statvfs: Callable[[str], Any] | None, want: Any
+) -> Growth:
+    """What is held on *fs* for a waiting machine: all it wants there,
+    or nothing when that is over host_wait.HELD_SHARE of it."""
+    try:
+        new = _by_fs(Machine.of(want)).get(fs, [])
+        size = disk_floor.total_bytes(new[0][0], statvfs) if new else 0
+    except (OSError, ValueError):
+        return []
+    return new if sum(g for _, g in new) <= size * host_wait.HELD_SHARE else []
+
+
+def in_line(
+    machine: Machine,
+    line: host_wait.Wait,
+    statvfs: Callable[[str], Any] | None = None,
+) -> tuple[host_wait.Place | None, Growth]:
+    """Who is ahead of *machine* in *line*, and the room held for them:
+    on each filesystem of *machine*, that of the first in line for it."""
+    ahead: host_wait.Place | None = None
+    held: Growth = []
+    for fs in _by_fs(machine):
+        held_on = functools.partial(_held_on, fs, statvfs)
+        first = line.first(held_on)
+        if first is not None:
+            ahead = ahead or first
+            held += held_on(first.want)
+    return ahead, held
 
 
 def forget(name: str) -> None:

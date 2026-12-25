@@ -517,7 +517,8 @@ ltvm cluster krb5 <name>        Set up Kerberos on the cluster (see --help)
 A cluster command takes its single-VM counterpart's flags where they
 mean the same thing: `cluster create` takes `--kernel`, `--variant` and
 `--wait` as `create` does, and applies them to every node; `cluster
-start` takes `--wait`; `cluster destroy`, like `destroy`, never prompts
+start` takes `--wait`; both start all nodes or, without room for all,
+none; `cluster destroy`, like `destroy`, never prompts
 and accepts `--force`/`--yes` anyway. `cluster llmount` and `cluster
 deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
@@ -790,8 +791,10 @@ A VM starts when the host's available memory, less the reserve (25%
 of RAM, at least 1 GiB and at most 4 GiB unless `[memory] reserve`
 says), holds what the running guests may still grow to and the new
 one. `--wait SECONDS` waits for
-room instead. On 100 GB after the reserve that is 46 VMs of 2.5 GB
-with KSM merging and 40 without, where the reserved count admits 40;
+room instead. Commands that wait are let in in the order they came; one
+goes ahead of an earlier one only when there is room for both. On 100 GB
+after the reserve that is 46 VMs of 2.5 GB with KSM merging and 40
+without, where the reserved count admits 40;
 a queue fits about 135 there with KSM merging (78 without guest reclaim)
 and 52 without KSM.
 

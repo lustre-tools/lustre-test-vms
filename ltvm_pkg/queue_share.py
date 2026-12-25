@@ -69,6 +69,8 @@ QUEUE_PREFIX = "q-"
 WAIT_PREFIX = "w-"
 # A file under its hidden name this old was left by a killed process.
 LEFTOVER_SECONDS = 60
+# The most of an entry that is read: a big cluster's names each node.
+ENTRY_BYTES = 1 << 20
 # Set by a suite queue on its ltvm children: the machine (VM or
 # cluster) they make, so a node of a cluster already partly running is
 # not held (qemu_run._share_shortfall).
@@ -307,13 +309,26 @@ def registry_dir() -> Path:
     return chosen
 
 
+@dataclass(frozen=True)
+class Entry:
+    """A registry file whose holder is alive."""
+
+    name: str
+    renewed: float  # when its holder last wrote or renewed it
+    data: dict[str, Any]
+
+
 def _live(directory: Path, prefix: str) -> list[dict[str, Any]]:
+    return [e.data for e in entries(directory, prefix)]
+
+
+def entries(directory: Path, prefix: str) -> list[Entry]:
     """The readable entries in *directory* named *prefix*\\*.json whose
     holder is alive (its lock is held).  A file whose lock can be taken
     is skipped, and removed when this user may; one that cannot be
     opened or parsed is skipped.  The hidden files a killed Held left
     are removed too."""
-    out: list[dict[str, Any]] = []
+    out: list[Entry] = []
     try:
         names = sorted(os.listdir(directory))
     except OSError:
@@ -343,11 +358,11 @@ def _live(directory: Path, prefix: str) -> list[dict[str, Any]]:
             if hidden:
                 continue
             try:
-                data = json.loads(os.read(fd, 65536) or b"null")
-            except ValueError:
+                data = json.loads(os.read(fd, ENTRY_BYTES) or b"null")
+            except (ValueError, RecursionError):
                 continue
             if isinstance(data, dict) and isinstance(data.get("owner"), str):
-                out.append(data)
+                out.append(Entry(name, os.fstat(fd).st_mtime, data))
         finally:
             os.close(fd)
     return out
@@ -363,7 +378,7 @@ def _weight(value: Any) -> float:
     return min(MAX_WEIGHT, max(MIN_WEIGHT, w))
 
 
-def _number(value: Any) -> float:
+def number(value: Any) -> float:
     try:
         n = float(value)
     except (TypeError, ValueError):
@@ -386,21 +401,19 @@ def running(directory: Path | None = None) -> list[QueueUse]:
         if owner in out:
             continue
         mine = waits.get(owner, [])
-        smallest = min(
-            mine, key=lambda w: _number(w.get("want_mb")), default={}
-        )
+        smallest = min(mine, key=lambda w: number(w.get("want_mb")), default={})
         out[owner] = QueueUse(
             owner,
             _weight(e.get("weight")),
             waiting=bool(mine),
-            want_mb=int(_number(smallest.get("want_mb"))),
-            want_cpus=_number(smallest.get("want_cpus")),
+            want_mb=int(number(smallest.get("want_mb"))),
+            want_cpus=number(smallest.get("want_cpus")),
             info={
                 "queue_dir": str(e.get("queue_dir", ""))[:4096],
-                "pid": int(_number(e.get("pid"))),
+                "pid": int(number(e.get("pid"))),
                 "user": str(e.get("user", ""))[:64],
-                "started": _number(e.get("started")) or None,
-                "target_minutes": _number(e.get("target_minutes")) or None,
+                "started": number(e.get("started")) or None,
+                "target_minutes": number(e.get("target_minutes")) or None,
             },
         )
     return list(out.values())
@@ -443,6 +456,11 @@ class Held:
         os.ftruncate(self.fd, 0)
         os.pwrite(self.fd, text, 0)
 
+    def renew(self) -> None:
+        """Say the holder still looks at what it waits for."""
+        with contextlib.suppress(OSError):
+            os.utime(self.fd)
+
     def close(self) -> None:
         if self.fd < 0:
             return
@@ -450,6 +468,21 @@ class Held:
             self.path.unlink()
         os.close(self.fd)
         self.fd = -1
+
+
+def hold(prefix: str, data: dict[str, Any]) -> Held | None:
+    """A *prefix* entry of this process's in the registry, there until
+    the handle is closed; None when it cannot be written."""
+    from .build_budget import _user
+
+    try:
+        return Held(
+            registry_dir(),
+            prefix,
+            {"pid": os.getpid(), "user": _user(), **data},
+        )
+    except OSError:
+        return None
 
 
 def register(
@@ -484,20 +517,15 @@ def register(
 def wait_marker(owner: str, want_mb: int, want_cpus: float) -> Held | None:
     """Say a create of *owner*'s waits for room, for as long as the
     returned handle is open; None when it cannot be written."""
-    try:
-        return Held(
-            registry_dir(),
-            WAIT_PREFIX,
-            {
-                "owner": owner,
-                "pid": os.getpid(),
-                "want_mb": int(want_mb),
-                "want_cpus": round(float(want_cpus), 3),
-                "since": time.time(),
-            },
-        )
-    except OSError:
-        return None
+    return hold(
+        WAIT_PREFIX,
+        {
+            "owner": owner,
+            "want_mb": int(want_mb),
+            "want_cpus": round(float(want_cpus), 3),
+            "since": time.time(),
+        },
+    )
 
 
 @contextlib.contextmanager

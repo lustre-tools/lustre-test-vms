@@ -35,6 +35,7 @@ from .qemu_run import (
     die,
     host_node_problem,
     is_running,
+    room_for,
     run,
     shared_numa_problem,
 )
@@ -1592,7 +1593,7 @@ def _require_cluster_disk(
     VM reserved and adds nothing of its own, so no cluster is left half
     made for want of disk space."""
     from . import disk_floor
-    from .vm_commands import _parse_disk_size, wait_for_disk_room
+    from .vm_commands import _parse_disk_size
 
     try:
         floor = disk_floor.floor_of({"disk_floor": floor_arg})
@@ -1610,19 +1611,15 @@ def _require_cluster_disk(
         disk_dir or room.get("root_dir") or disk_floor.overlays_dir()
     )
     nodes = [n.name for n in node_specs]
-    wait_for_disk_room(
-        cluster_name,
-        lambda: disk_floor.create_shortfall(
-            floor,
-            data_dir,
-            len(nodes) * disk_floor.ROOT_GROWTH,
-            data if preallocate else int(data * disk_floor.DATA_FILL),
-            nodes=nodes,
-            name=cluster_name,
-            **room,
-        ),
-        wait_seconds,
+    machine = disk_floor.new_machine(
+        data_dir,
+        len(nodes) * disk_floor.ROOT_GROWTH,
+        data if preallocate else int(data * disk_floor.DATA_FILL),
+        nodes=nodes,
+        name=cluster_name,
+        **room,
     )
+    disk_floor.wait_for_room(floor, machine, wait_seconds)
 
 
 def _require_cluster_memory(
@@ -1636,8 +1633,9 @@ def _require_cluster_memory(
     reclaim: bool = False,
     backend: str = "",
     p2pmem: str = "",
-) -> None:
+) -> dict[str, int]:
     """Refuse a cluster whose nodes cannot all start, before any does.
+    Each node's memory (MiB); empty when it cannot be told here.
 
     Each node's create checks only its own memory, so a cluster too big
     for the budget built the first nodes, failed the next and rolled
@@ -1660,11 +1658,11 @@ def _require_cluster_memory(
         whpx_create.cluster_memory(
             node_specs, mem, node_targets, os_target, p2pmem, wait_seconds
         )
-        return
+        return {}
     budget = guest_memory_budget()
     if budget is None:
-        return
-    sizes = {}
+        return {}
+    sizes: dict[str, int] = {}
     for node in node_specs:
         if mem is not None:
             sizes[node.name] = mem
@@ -1673,7 +1671,7 @@ def _require_cluster_memory(
         try:
             sizes[node.name] = TargetConfig(target).default_mem
         except (ValueError, FileNotFoundError):
-            return
+            return {}
     need = sum(
         charged_mb(m, unmerged_ram, budget.overcommit) for m in sizes.values()
     )
@@ -1710,10 +1708,10 @@ def _require_cluster_memory(
             )
         )
         if verdict is None:
-            return
+            return sizes
         fits, total, headroom, live = verdict
         if fits:
-            return
+            return sizes
         die(
             f"not enough free host memory for the cluster's "
             f"{len(node_specs)} nodes now\n"
@@ -2039,24 +2037,26 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     if node_hosts or any(n.lan for n in nic_specs):
         _preflight_hosts(node_specs, node_hosts, nics, node_nics)
 
-    _require_cluster_memory(
+    # What admission counts of a node, until its create has recorded it.
+    counted = VMInfo(
+        name=cluster_name,
+        ip="",
+        vcpus=vcpus,
+        kernel_args=kernel_args or "",
+        owner_id=owner_id,
+        no_ksm=no_ksm or shared_ram,
+        page_reporting=getattr(args, "page_reporting", None),
+        guest_reclaim=getattr(args, "guest_reclaim", None),
+    )
+    node_mem = _require_cluster_memory(
         [n for n in node_specs if not node_hosts.get(n.name)],
         mem,
         node_targets,
         os_target,
         wait_seconds,
-        unmerged_ram=shared_ram or no_ksm,
+        unmerged_ram=counted.no_ksm,
         owner_id=owner_id,
-        reclaim=_reclaim.expected(
-            VMInfo(
-                name=cluster_name,
-                ip="",
-                kernel_args=kernel_args or "",
-                no_ksm=no_ksm or shared_ram,
-                page_reporting=getattr(args, "page_reporting", None),
-                guest_reclaim=getattr(args, "guest_reclaim", None),
-            )
-        ),
+        reclaim=_reclaim.expected(counted),
         backend=backend,
         p2pmem=getattr(args, "p2pmem", "") or "",
     )
@@ -2094,7 +2094,6 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     for name, v in node_variants.items():
         if v:
             print(f"    Variant: {v} for {name}")
-    print(f"    Creating {len(spec_nodes)} nodes in parallel...")
 
     def create_wave(wave: list[ClusterNode]) -> list[str]:
         failed: list[str] = []
@@ -2165,7 +2164,17 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
 
     # Until it is whole, a cluster that fails or is interrupted leaves
     # nothing: no node, on any host, and no record.
-    with interrupts.handled():
+    with (
+        room_for(
+            [
+                dataclasses.replace(counted, name=n, mem=m)
+                for n, m in node_mem.items()
+            ],
+            wait_seconds,
+        ),
+        interrupts.handled(),
+    ):
+        print(f"    Creating {len(spec_nodes)} nodes in parallel...")
         try:
             failed = create_wave(spec_nodes)
             # A partner's create reads its primary's .info and opens its disks,

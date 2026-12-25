@@ -479,7 +479,7 @@ class TestFixedGuests:
         )
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(qemu_run, "memory_budget", lambda *a: budget)
-            mp.setattr(qemu_run, "_live_shortfall", lambda *a: None)
+            mp.setattr(qemu_run, "_live_shortfall", lambda *a, **_kw: None)
             for owner, refused in ((None, True), ("suite-queue:/q", False)):
                 vm = VMInfo(name="new", ip="", mem=6145, owner_id=owner)
                 got = qemu_run._memory_shortfall(vm)

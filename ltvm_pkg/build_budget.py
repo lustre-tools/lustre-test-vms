@@ -29,8 +29,9 @@ A build is granted a number of make jobs and a memory charge of
   towards more than fit.
 
 A build that is alone always runs, at least -j1.  Otherwise one that
-cannot get ``min_jobs`` waits, saying for what.  An explicit -j (--jobs,
-LTVM_KERNEL_JOBS) is granted as given and waits until it fits.
+cannot get ``min_jobs`` waits in line (host_wait), saying for what.  An
+explicit -j (--jobs, LTVM_KERNEL_JOBS) is granted as given and waits
+until it fits.
 
 The container gets ``--memory`` at its charge, no swap, so a build that
 outgrows it is killed rather than the host; a build killed that way
@@ -50,6 +51,7 @@ import errno
 import fcntl
 import getpass
 import json
+import math
 import os
 import re
 import stat
@@ -62,7 +64,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import site_config
+from . import host_wait, site_config
 
 SLOTS_ENV = "LTVM_BUILD_SLOTS"
 DEFAULT_SLOTS = Path("/var/tmp/ltvm-build-slots")
@@ -284,29 +286,34 @@ def plan(
     avail_mb: int | None,
     others: list[Holder],
     want: int | None = None,
+    first: Grant | None = None,
 ) -> Grant | None:
     """What a build may start with now, or None to wait.
 
     *others* are the other live slots, running and waiting; *avail_mb*
-    is MemAvailable (None where it cannot be read: CPUs only).
+    is MemAvailable (None where it cannot be read: CPUs only).  *first*
+    is what the first build in line waits for, and is left for it.
     """
     running = [h for h in others if not h.waiting]
-    cpu_free = s.max_jobs - sum(h.jobs for h in running)
+    alone = not running and first is None
+    held = first or Grant(0, 0)
+    cpu_free = s.max_jobs - sum(h.jobs for h in running) - held.jobs
     if avail_mb is None:
         mem_jobs = s.max_jobs
     else:
         room = avail_mb - s.reserve_mb - sum(h.mem_mb for h in running)
+        room -= held.mem_mb
         mem_jobs = (room - base_mb) // s.job_mb
 
     if want is not None:
-        if not running or want <= min(cpu_free, mem_jobs):
+        if alone or want <= min(cpu_free, mem_jobs):
             return Grant(want, base_mb + want * s.job_mb)
         return None
 
     share = max(s.min_jobs, s.max_jobs // (len(others) + 1))
     cap = min(s.max_jobs_per_build, share)
     jobs = min(cap, cpu_free, mem_jobs)
-    if not running:
+    if alone:
         jobs = max(1, jobs)
     elif jobs < s.min_jobs:
         return None
@@ -320,6 +327,7 @@ def why_waiting(
     avail_mb: int | None,
     others: list[Holder],
     want: int | None,
+    first: host_wait.Place | None = None,
 ) -> str:
     """One paragraph saying what a waiting build waits for."""
     running = [h for h in others if not h.waiting]
@@ -341,6 +349,8 @@ def why_waiting(
     )
     if waiting:
         parts.append(f"; {waiting} other build(s) also wait")
+    if first is not None:
+        parts.append(f"; first in line is {first.describe()}")
     lines = ["".join(parts) + "."]
     now = time.time()
     for h in sorted(running, key=lambda h: h.since)[:6]:
@@ -355,6 +365,15 @@ def why_waiting(
         f"{s.slots}"
     )
     return "\n".join(lines)
+
+
+def _wanted(place: host_wait.Place | None) -> Grant | None:
+    if place is None:
+        return None
+    return Grant(
+        _clamp(place.want.get("jobs"), 1 << 16),
+        _clamp(place.want.get("mem_mb"), 1 << 30),
+    )
 
 
 # -- the slot directory -------------------------------------------------
@@ -451,7 +470,7 @@ def _admission(directory: Path) -> Iterator[None]:
 def _clamp(value: Any, top: int) -> int:
     try:
         return max(0, min(top, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -757,8 +776,10 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
     )
     path: Path | None = None
     fd = -1
-    t0 = time.monotonic()
-    reported = 0.0
+    line = host_wait.Wait(
+        "build", f"{kind} build {what}".rstrip(), math.inf, POLL_SECONDS
+    )
+    need = want or s.min_jobs
 
     def recharge(jobs: int, mem_mb: int) -> int:
         nonlocal me
@@ -778,8 +799,14 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
             with _admission(directory):
                 others = live_slots(directory, own=path)
                 avail = _meminfo().get("MemAvailable")
+                first = line.first(lambda w: w.get("slots") == str(directory))
                 grant = plan(
-                    s, base_mb=base, avail_mb=avail, others=others, want=want
+                    s,
+                    base_mb=base,
+                    avail_mb=avail,
+                    others=others,
+                    want=want,
+                    first=_wanted(first),
                 )
                 if grant is not None:
                     me = replace(
@@ -791,33 +818,38 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
                     )
                     _write_slot(fd, me)
                     break
-            now = time.monotonic()
-            if not reported or now - reported >= REPORT_SECONDS:
-                print(
-                    why_waiting(
-                        s,
-                        base_mb=base,
-                        avail_mb=avail,
-                        others=others,
-                        want=want,
-                    ),
-                    flush=True,
-                )
-                reported = now
-            time.sleep(POLL_SECONDS)
+            line.again(
+                "",
+                {
+                    "slots": str(directory),
+                    "jobs": need,
+                    "mem_mb": base + need * s.job_mb,
+                },
+                say=why_waiting(
+                    s,
+                    base_mb=base,
+                    avail_mb=avail,
+                    others=others,
+                    want=want,
+                    first=first,
+                ),
+                say_every=REPORT_SECONDS,
+                out=sys.stdout,
+            )
+        line.leave()
         limit = s.memory_limit and podman_limits_memory()
         running = sum(1 for h in others if not h.waiting)
-        waited = time.monotonic() - t0
         print(
             f"--- Build slot: -j{grant.jobs}"
             + (f", {grant.mem_mb} MB memory limit" if limit else "")
             + f" ({running} other build(s) running"
-            + (f", waited {waited:.0f}s" if reported else "")
+            + (f", waited {line.elapsed():.0f}s" if line.waited else "")
             + ")",
             flush=True,
         )
         yield Slot(kind, grant.jobs, grant.mem_mb, limit, recharge=recharge)
     finally:
+        line.leave()
         if path is not None:
             with contextlib.suppress(OSError):
                 path.unlink()

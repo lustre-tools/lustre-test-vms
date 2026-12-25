@@ -61,6 +61,7 @@ from .qemu_run import (
     newest_machine,
     numa_problem,
     qemu_supports_hvf_vgic,
+    room_for,
     run,
 )
 from .qmp import qmp_execute
@@ -2350,9 +2351,6 @@ def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
     _print_create_report(vm, args)
 
 
-_DISK_POLL_SECONDS = 10
-
-
 def _wait_for_disk(
     args: argparse.Namespace,
     disk_size: int,
@@ -2390,43 +2388,10 @@ def _wait_for_disk(
         or room.get("root_dir")
         or disk_floor.overlays_dir()
     )
-    return wait_for_disk_room(
-        args.name,
-        lambda: disk_floor.create_shortfall(
-            floor,
-            data_dir,
-            disk_floor.ROOT_GROWTH,
-            data,
-            nodes=[args.name],
-            **room,
-        ),
-        wait_seconds,
+    machine = disk_floor.new_machine(
+        data_dir, disk_floor.ROOT_GROWTH, data, nodes=[args.name], **room
     )
-
-
-def wait_for_disk_room(
-    label: str, shortfall: Callable[[], str | None], wait_seconds: int
-) -> float:
-    """Ask *shortfall* until it says None, for up to *wait_seconds*,
-    then die with what it said.  The seconds spent waiting."""
-    start = time.monotonic()
-    said = False
-    while True:
-        short = shortfall()
-        if short is None:
-            return time.monotonic() - start if said else 0.0
-        left = wait_seconds - (time.monotonic() - start)
-        if left <= 0:
-            if said:
-                die(f"{short}\n\ngave up after waiting {wait_seconds}s")
-            die(short)
-        if not said:
-            print(
-                f"{label}: waiting up to {wait_seconds}s for disk space",
-                file=sys.stderr,
-            )
-            said = True
-        time.sleep(min(_DISK_POLL_SECONDS, left))
+    return disk_floor.wait_for_room(floor, machine, wait_seconds)
 
 
 def _require_manageable(vm: VMInfo, verb: str) -> None:
@@ -2512,8 +2477,11 @@ def cmd_start(args: argparse.Namespace) -> None:
     # One already running is left to run whatever holds it: a start
     # finds nothing to do there.
     down = [vm.name for vm in vms if not is_running(vm)]
-    with _in_hand(down, "start"):
-        _start_vms(vms, getattr(args, "wait", 0))
+    wait = getattr(args, "wait", 0)
+    # A cluster's nodes start together or not at all.
+    together = vms if getattr(args, "together", False) else []
+    with _in_hand(down, "start"), room_for(together, wait):
+        _start_vms(vms, wait)
 
 
 def _start_vms(vms: list[VMInfo], wait: int) -> None:

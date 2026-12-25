@@ -1173,7 +1173,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     ):
         mp.setattr(vm_commands, name, _returns(None))
     mp.setattr(vm_cluster, "_distribute_cluster_hosts", _returns([]))
-    mp.setattr(vm_cluster, "_require_cluster_memory", _returns(None))
+    mp.setattr(vm_cluster, "_require_cluster_memory", _returns({}))
     # Cluster nodes are created one after another, in this process.
     mp.setattr(vm_cluster, "ThreadPoolExecutor", SerialExecutor)
     mp.setattr(vm_cluster, "as_completed", _as_completed)

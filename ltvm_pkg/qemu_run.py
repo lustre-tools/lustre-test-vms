@@ -22,11 +22,11 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 from . import (
     bridge_addresses,
@@ -35,6 +35,7 @@ from . import (
     host_dump,
     host_ksm,
     host_nics,
+    host_wait,
     l3_bind,
     launch_hold,
     launch_waits,
@@ -601,9 +602,11 @@ def _memory_vms(skip: str = "") -> list[VMInfo]:
 
 
 def _running_vms(skip: str = "") -> list[VMInfo]:
-    """Every running ltvm VM but ``skip``, and those being started
-    (launch_hold), which have pid 0."""
+    """Every running ltvm VM but ``skip``, and those being started or
+    with their room reserved (launch_hold), which have pid 0."""
     running: list[VMInfo] = []
+    # Before the walk: a node is reserved until it runs.
+    reserved = launch_hold.reserved()
     for name in VMInfo.all_names():
         if name == skip:
             continue
@@ -634,7 +637,8 @@ def _running_vms(skip: str = "") -> list[VMInfo]:
         elif starting:
             other.pid = 0
             running.append(other)
-    return running
+    seen = {skip, *(vm.name for vm in running)}
+    return running + [vm for vm in reserved if vm.name not in seen]
 
 
 def _cgroup_of(vm: VMInfo) -> str:
@@ -820,9 +824,15 @@ def _reserved_room(
     return _within_limits(room, live, new, growth)
 
 
+def _each(unmerged: bool | Sequence[bool], mems: Sequence[int]) -> list[bool]:
+    if isinstance(unmerged, bool):
+        return [unmerged] * len(mems)
+    return list(unmerged)
+
+
 def live_admits(
     mems: list[int],
-    unmerged: bool,
+    unmerged: bool | Sequence[bool],
     skip: str = "",
     kind: str = "single",
     owner: str | None = None,
@@ -857,7 +867,10 @@ def live_admits(
         if room is None:
             return None
         headroom, live = room
-        need = sum(admitted_mb(m, unmerged) for m in mems)
+        need = sum(
+            admitted_mb(m, u)
+            for m, u in zip(mems, _each(unmerged, mems), strict=True)
+        )
     if live.pressure == REFUSING_PRESSURE:
         return False, need, headroom, live
     if need <= headroom:
@@ -899,7 +912,7 @@ def _measured_headroom(
 
 def pooled_room(
     mems: list[int],
-    unmerged: bool,
+    unmerged: bool | Sequence[bool],
     skip: str,
     packing: mem_packing.Packing,
     live: LiveMemory,
@@ -919,13 +932,16 @@ def pooled_room(
     guests, tenants, ksm = pooled_inputs(packing, skip)
     evict = mem_watch.evictable(owner, skip)
     forecast = mem_watch.forecasts(owner).get(skip) if evict else None
-    unmerged = unmerged and not _forecast_counts(forecast)
+    counts = _forecast_counts(forecast)
     room = mem_pool.plan(
         live.available_mb,
         _memory_reserve(_read_meminfo_mb("MemTotal"), pooled=True),
         guests,
         tenants,
-        [(m, kind, unmerged, evict) for m in mems],
+        [
+            (m, kind, u and not counts, evict)
+            for m, u in zip(mems, _each(unmerged, mems), strict=True)
+        ],
         packing,
         ksm,
         reclaim,
@@ -1104,7 +1120,7 @@ def _share_shortfall(
         return None
     if _cluster_started(vm):
         return None
-    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    kind = _kind(vm)
     view = share_view(
         [v.fork_mb or v.mem for v in (vm, *others)],
         kind,
@@ -1152,8 +1168,8 @@ def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
 
 
 def _cluster_nodes() -> set[str]:
-    """The names of every cluster's nodes."""
-    names: set[str] = set()
+    """The names of every cluster's nodes, those being created included."""
+    names = {vm.name for vm in launch_hold.reserved()}
     for c in ClusterInfo.all_names():
         try:
             names.update(n.name for n in ClusterInfo.load(c).get_nodes())
@@ -1172,7 +1188,13 @@ def admitted_mb(mem: int, unmerged: bool) -> int:
     return mem_packing.expected_mb(mem, unmerged, packing)
 
 
-def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
+def _kind(vm: VMInfo) -> str:
+    return mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+
+
+def _live_shortfall(
+    vm: VMInfo, *others: VMInfo, kind: str = mem_pool.SINGLE
+) -> _Shortfall | None:
     """Why the host has no room for ``vm`` now, whatever ltvm counts.
 
     The committed count sees only ltvm's guests and podman machine.  A
@@ -1185,11 +1207,13 @@ def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     packing = mem_packing.settings()
     fixed = packing is not None and macos_fixed(packing, vm.owner_id, vm.name)
     mems = [v.mem if fixed else v.fork_mb or v.mem for v in (vm, *others)]
+    unmerged = [v.unmerged_ram for v in (vm, *others)]
     asked = sum(v.mem for v in (vm, *others))
     verdict = live_admits(
         mems,
-        vm.unmerged_ram,
+        unmerged,
         skip=vm.name,
+        kind=kind,
         owner=vm.owner_id,
         reclaim=reclaim,
         vm=vm,
@@ -1206,10 +1230,11 @@ def _live_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
     if packing is not None and packing.pooled and not fixed:
         pool, _ = pooled_room(
             mems,
-            vm.unmerged_ram,
+            unmerged,
             vm.name,
             packing,
             live,
+            kind,
             owner=vm.owner_id,
             reclaim=reclaim,
         )
@@ -1304,7 +1329,9 @@ def _fixed_shortfall(
     return _Shortfall("\n".join(lines), podman + need <= limit)
 
 
-def _memory_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
+def _memory_shortfall(
+    vm: VMInfo, *others: VMInfo, kind: str = mem_pool.SINGLE
+) -> _Shortfall | None:
     """Why the host can't accommodate ``vm``'s RAM now, with that of the
     *others* that must start beside it, or None if it can.
 
@@ -1335,10 +1362,13 @@ def _memory_shortfall(vm: VMInfo, *others: VMInfo) -> _Shortfall | None:
 
     running = running_vm_memory(skip=vm.name, overcommit=overcommit)
     committed_mb = sum(m for _, m in running)
-    charged = charged_mb(needed_mb, vm.unmerged_ram, overcommit)
+    charged = sum(
+        charged_mb(v.fork_mb or v.mem, v.unmerged_ram, overcommit)
+        for v in (vm, *others)
+    )
     if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
         return _fixed_shortfall(vm, budget, others) or _live_shortfall(
-            vm, *others
+            vm, *others, kind=kind
         )
 
     shortfall_mb = max(committed_mb + charged - limit_mb, needed_mb - budget_mb)
@@ -1457,7 +1487,7 @@ def _expected_cpus(vm: VMInfo, evictable: bool) -> float:
     )
     if forecast is not None and forecast.cpu is not None:
         return min(forecast.cpu.mean, vm.vcpus)
-    kind = mem_pool.NODE if vm.name in _cluster_nodes() else mem_pool.SINGLE
+    kind = _kind(vm)
     return mem_pool.CPU_PRIORS[kind]
 
 
@@ -2554,146 +2584,244 @@ def launch_together(
         vms = whpx_launch.launch_ours(vms, wait_seconds, incoming, plans or {})
     if not vms:
         return
+
+    def admitted() -> bool:
+        room = {v.name: v for v in launch_hold.reserved()}
+        return kept or all(
+            v.name in room
+            and room[v.name].mem >= (v.fork_mb or v.mem)
+            and room[v.name].vcpus >= v.vcpus
+            for v in vms
+        )
+
+    with contextlib.ExitStack() as holds:
+
+        def take(loads: dict[int, float]) -> list[_Place]:
+            holds.enter_context(_older_kept_out())
+            if not kept:
+                try:
+                    holds.enter_context(launch_hold.hold(v.name for v in vms))
+                except launch_hold.Starting as exc:
+                    die(str(exc))
+            _refuse_started(vms)
+            return [_claim(v, loads) for v in vms]
+
+        places = _admit(
+            vms,
+            take,
+            wait_seconds=wait_seconds,
+            waits=waits,
+            admitted=admitted,
+        )
+        for v, place in zip(vms, places, strict=True):
+            with (
+                fork_net.rejoin(Path(v.fork_network), shared=v.shared_ram)
+                if v.fork_network and v.fork_mb and not incoming
+                else contextlib.nullcontext(),
+                host_nics.Ports() as ports,
+            ):
+                _start_qemu(
+                    v,
+                    incoming=incoming,
+                    ram=(ram or {}).get(v.name),
+                    place=place,
+                    ports=ports,
+                )
+
+
+@contextmanager
+def room_for(vms: Sequence[VMInfo], wait_seconds: int = 0) -> Iterator[None]:
+    """Reserve room for all of a cluster's nodes *vms* that do not run,
+    or none, waiting up to *wait_seconds* for it.  The nodes are then
+    started one at a time, by other ltvms too, without a check."""
+    # A fork's whole RAM: a cold start shares none of its template's.
+    vms = [
+        replace(vm, fork_mb=0)
+        for vm in vms
+        if not vm.backend and not is_running(vm)
+    ]
+    if not vms:
+        yield
+        return
+    with contextlib.ExitStack() as holds:
+        _admit(
+            vms,
+            lambda loads: holds.enter_context(launch_hold.reserve(vms)),
+            wait_seconds=wait_seconds,
+            kind=mem_pool.NODE,
+        )
+        yield
+
+
+_T = TypeVar("_T")
+
+# Room is held for the first in line up to this much, or a quarter of
+# the host's memory when that is more (host_wait.HELD_SHARE).
+HELD_MB = 8192
+
+
+def _held_for(want: dict[str, Any]) -> bool:
+    share = int(_read_meminfo_mb("MemTotal") * host_wait.HELD_SHARE)
+    return sum(vm.mem for vm in _wanted(want)) <= max(HELD_MB, share)
+
+
+def _wanted(want: dict[str, Any]) -> list[VMInfo]:
+    """The VMs a place in line is for."""
+    vms = want.get("vms")
+    found = [
+        launch_hold.of_counted(d)
+        for d in (vms if isinstance(vms, list) else [])
+    ]
+    return [vm for vm in found if vm is not None]
+
+
+def _line_shortfall(
+    vms: Sequence[VMInfo], first: host_wait.Place | None, kind: str
+) -> _Shortfall | None:
+    """Why *vms*, which the host has room for, wait for the *first* in
+    line: it has no room for both."""
+    if first is None:
+        return None
+    vm, *others = [*vms, *_wanted(first.want)]
+    if (
+        _memory_shortfall(vm, *others, kind=kind) is None
+        and _cpu_shortfall(vm, None, False, others) is None
+    ):
+        return None
+    wants = sum(v.mem for v in _wanted(first.want))
+    return _Shortfall(
+        f"host memory is held for {first.describe()}, first in line for "
+        f"{wants} MiB",
+        True,
+    )
+
+
+def _admit(
+    vms: Sequence[VMInfo],
+    take: Callable[[dict[int, float]], _T],
+    *,
+    wait_seconds: int = 0,
+    waits: dict[str, float] | None = None,
+    admitted: Callable[[], bool] = lambda: False,
+    kind: str = "",
+) -> _T:
+    """Wait until the host has room for all of *vms* at once and it is
+    their turn, then return *take*, called under the launch lock with
+    the CPUs' loads.  *admitted* says whether they have their room
+    already."""
     vm, *others = vms
     waits = {} if waits is None else waits
-
-    deadline = time.monotonic() + wait_seconds
-    waited = False
+    kind = kind or _kind(vm)
     marker: queue_share.Held | None = None
     held_for: str | None = None
-    try:
-        while True:
-            since = time.monotonic()
-            sampled = time.time()
-            # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
-            # only a guest a suite queue may evict is held to it.
-            packing = mem_packing.settings()
-            evict = (
-                not kept
-                and packing is not None
-                and packing.pooled
-                and all(mem_watch.evictable(v.owner_id, v.name) for v in vms)
-            )
-            busy = None
-            loads: dict[int, float] = {}
-            if evict:
-                reader = threading.Thread(target=_read_working_sets)
-                reader.start()
-                placer = threading.Thread(
-                    target=lambda out=loads: out.update(_cpu_loads(vms))
+    what = f"VM '{vm.name}'" + (f" and {len(others)} more" if others else "")
+    with host_wait.Wait("vm", what, wait_seconds, _MEMORY_POLL_SECONDS) as wait:
+        try:
+            while True:
+                since = time.monotonic()
+                sampled = time.time()
+                # Outside the lock: it takes CPU_WINDOW_S of /proc/stat, and
+                # only a guest a suite queue may evict is held to it.
+                packing = mem_packing.settings()
+                evict = (
+                    not admitted()
+                    and packing is not None
+                    and packing.pooled
+                    and all(
+                        mem_watch.evictable(v.owner_id, v.name) for v in vms
+                    )
                 )
-                placer.start()
-                busy = mem_packing.cpu_busy()
-                reader.join()
-                placer.join()
-            else:
-                _read_working_sets()
-                loads.update(_cpu_loads(vms))
-            asked = time.monotonic()
-            if held_for:
-                _add_wait(waits, held_for, asked - since)
-            with contextlib.ExitStack() as holds:
+                busy = None
+                loads: dict[int, float] = {}
+                if evict:
+                    reader = threading.Thread(target=_read_working_sets)
+                    reader.start()
+                    placer = threading.Thread(
+                        target=lambda out=loads: out.update(_cpu_loads(vms))
+                    )
+                    placer.start()
+                    busy = mem_packing.cpu_busy()
+                    reader.join()
+                    placer.join()
+                else:
+                    _read_working_sets()
+                    loads.update(_cpu_loads(vms))
+                asked = time.monotonic()
+                if held_for:
+                    _add_wait(waits, held_for, asked - since)
                 with _launch_lock():
                     _add_wait(waits, "launch_lock", time.monotonic() - asked)
+                    # Whoever reserved the room may have ended since.
+                    if admitted():
+                        return take(loads)
                     reason = "memory"
-                    shortfall = None if kept else _memory_shortfall(vm, *others)
-                    if shortfall is None and not kept:
+                    shortfall = _memory_shortfall(vm, *others, kind=kind)
+                    if shortfall is None:
                         if busy is not None:
                             busy = _with_new_guests(busy, sampled, vm.name)
                         reason = "cpu"
                         shortfall = _cpu_shortfall(vm, busy, evict, others)
-                    if shortfall is None and not kept:
+                    if shortfall is None:
                         reason = "share"
                         shortfall = _share_shortfall(vm, busy, evict, others)
+                    if shortfall is None and not evict:
+                        reason = "line"
+                        shortfall = _line_shortfall(
+                            vms, wait.first(_held_for), kind
+                        )
                     if shortfall is None:
-                        holds.enter_context(_older_kept_out())
-                        if not kept:
-                            try:
-                                holds.enter_context(
-                                    launch_hold.hold(v.name for v in vms)
-                                )
-                            except launch_hold.Starting as exc:
-                                die(str(exc))
-                        _refuse_started(vms)
-                        places = [_claim(v, loads) for v in vms]
-                if shortfall is None:
-                    if held_for:
-                        launch_waits.note(vm.name, None)
-                        held_for = None
-                    for v, place in zip(vms, places, strict=True):
-                        with (
-                            fork_net.rejoin(
-                                Path(v.fork_network), shared=v.shared_ram
-                            )
-                            if v.fork_network and v.fork_mb and not incoming
-                            else contextlib.nullcontext(),
-                            host_nics.Ports() as ports,
-                        ):
-                            _start_qemu(
-                                v,
-                                incoming=incoming,
-                                ram=(ram or {}).get(v.name),
-                                place=place,
-                                ports=ports,
-                            )
-                    return
-            if reason != held_for:
-                launch_waits.note(vm.name, reason)
-                held_for = reason
-            if evict and marker is None and wait_seconds and vm.owner_id:
-                # Other queues' creates hold back for this one while it
-                # is further below its share (queue_share).
-                kind = (
-                    mem_pool.NODE
-                    if vm.name in _cluster_nodes()
-                    else mem_pool.SINGLE
+                        return take(loads)
+                if reason != held_for:
+                    launch_waits.note(vm.name, reason)
+                    held_for = reason
+                if evict and marker is None and wait_seconds and vm.owner_id:
+                    # Other queues' creates hold back for this one while it
+                    # is further below its share (queue_share).
+                    wants = [
+                        queue_want(v.fork_mb or v.mem, kind, v.unmerged_ram)
+                        for v in vms
+                    ]
+                    marker = queue_share.wait_marker(
+                        vm.owner_id,
+                        sum(mb for mb, _ in wants),
+                        sum(cpus for _, cpus in wants),
+                    )
+                since = time.monotonic()
+                wait_launch(
+                    wait,
+                    shortfall.message,
+                    shortfall.fits_when_idle,
+                    # A queue's guests are in no line: its share decides.
+                    None
+                    if evict
+                    else {"vms": [launch_hold.counted(v) for v in vms]},
                 )
-                wants = [
-                    queue_want(v.fork_mb or v.mem, kind, v.unmerged_ram)
-                    for v in vms
-                ]
-                marker = queue_share.wait_marker(
-                    vm.owner_id,
-                    sum(mb for mb, _ in wants),
-                    sum(cpus for _, cpus in wants),
-                )
-            since = time.monotonic()
-            _launch_wait(vm, shortfall, wait_seconds, deadline, waited)
-            _add_wait(waits, reason, time.monotonic() - since)
-            waited = True
-    finally:
-        if held_for:
-            launch_waits.note(vm.name, None)
-        if marker is not None:
-            marker.close()
+                _add_wait(waits, reason, time.monotonic() - since)
+        finally:
+            if held_for:
+                launch_waits.note(vm.name, None)
+            if marker is not None:
+                marker.close()
+
+
+def wait_launch(
+    wait: host_wait.Wait,
+    message: str,
+    can_clear: bool,
+    want: dict[str, Any] | None = None,
+) -> None:
+    """Refuse a VM for *message*, or wait a poll for room."""
+    wait.again(
+        message,
+        want,
+        say=f"{message.splitlines()[0]}; waiting up to {wait.seconds}s for room",
+        hint="\nor wait for room: --wait SECONDS",
+        can_clear=can_clear,
+    )
 
 
 def _add_wait(waits: dict[str, float], reason: str, seconds: float) -> None:
     waits[reason] = waits.get(reason, 0.0) + seconds
-
-
-def _launch_wait(
-    vm: VMInfo,
-    shortfall: _Shortfall,
-    wait_seconds: int,
-    deadline: float,
-    waited: bool,
-) -> None:
-    """Refuse *vm* for *shortfall*, or wait a poll for room."""
-    if not shortfall.fits_when_idle:
-        die(shortfall.message)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        if waited:
-            die(f"{shortfall.message}\n\ngave up after waiting {wait_seconds}s")
-        die(f"{shortfall.message}\nor wait for room: --wait SECONDS")
-    if not waited:
-        print(
-            f"{shortfall.message.splitlines()[0]}; waiting up to "
-            f"{wait_seconds}s for room",
-            file=sys.stderr,
-        )
-    time.sleep(min(_MEMORY_POLL_SECONDS, remaining))
 
 
 def _shmrdma_preflight(vm: VMInfo) -> None:

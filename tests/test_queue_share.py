@@ -560,11 +560,11 @@ class TestLaunchHold:
             patch.object(
                 qemu_run,
                 "_memory_shortfall",
-                side_effect=lambda v: next(answers),
+                side_effect=lambda v, **_kw: next(answers),
             ),
             patch.object(qemu_run, "_cpu_shortfall", return_value=None),
             patch.object(qemu_run, "_share_shortfall", return_value=None),
-            patch.object(qemu_run, "_launch_wait", side_effect=wait),
+            patch.object(qemu_run, "wait_launch", side_effect=wait),
             patch.object(qemu_run, "_start_qemu") as start,
             patch.object(qemu_run, "_cluster_nodes", return_value=set()),
         ):

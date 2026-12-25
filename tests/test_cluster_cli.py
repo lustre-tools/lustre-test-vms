@@ -978,6 +978,7 @@ class TestClusterStartStop:
         ns = start.call_args.args[0]
         assert ns.names == ["co1-mds", "co1-oss"]
         assert ns.wait == 60
+        assert ns.together
 
     def test_stop_passes_the_nodes_of_every_cluster_named(
         self, tmp_sockets: Path

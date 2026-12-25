@@ -153,7 +153,10 @@ reserve), less the `--mem` of the running guests.
 `create` and `start` refuse a VM that does not fit, and `cluster create`
 refuses a cluster whose nodes do not all fit before it makes any; with
 `--wait SECONDS` they wait up to that long for the memory to free
-instead, and `cluster create --wait` gives every node the same wait. On
+instead. A cluster waits as a whole, in `cluster create` and `cluster
+start`: none of its nodes starts until there is room for all. Waiting
+commands are let in in the order they came, so a small VM can wait
+behind an earlier, bigger one; the message names who is first. On
 a host other sessions share, where their guests are not yours to stop,
 that is how to wait for room, not a retry loop:
 
