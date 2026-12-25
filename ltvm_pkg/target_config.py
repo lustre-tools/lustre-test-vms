@@ -269,6 +269,14 @@ def kernel_dir_version_key(name: str) -> tuple:
     )
 
 
+def is_prebuilt_kernel(kdir: Path) -> bool:
+    """Whether *kdir* holds a kernel ltvm did not build and cannot
+    make again: one laid out by hand from RPMs, whose meta.json says
+    ``"prebuilt": true`` (README, "Prebuilt kernel RPMs")."""
+    meta = load_meta_safe(kdir / "meta.json")
+    return isinstance(meta, dict) and meta.get("prebuilt") is True
+
+
 def matching_kernel_dirs(kernels_dir: Path, name: str) -> list[str]:
     """Built kernel dirs a short name could mean, newest version first.
 
@@ -277,6 +285,8 @@ def matching_kernel_dirs(kernels_dir: Path, name: str) -> list[str]:
     one artifacts dir is shared by every checkout on the machine.  Two
     trees declaring different point releases therefore leave two dirs
     under the same prefix, and any lookup by short name is picking one.
+
+    A prebuilt kernel is never one of them: it is named in full.
     """
     if not kernels_dir.is_dir():
         return []
@@ -285,7 +295,9 @@ def matching_kernel_dirs(kernels_dir: Path, name: str) -> list[str]:
         (
             d.name
             for d in kernels_dir.iterdir()
-            if d.is_dir() and d.name.startswith(prefix)
+            if d.is_dir()
+            and d.name.startswith(prefix)
+            and not is_prebuilt_kernel(d)
         ),
         key=kernel_dir_version_key,
         reverse=True,

@@ -802,7 +802,11 @@ def _replace_scope(
     the "clean re-fetch" guarantee for everything this fetch writes.
     """
     from ltvm_pkg.paths import load_meta_safe
-    from ltvm_pkg.target_config import ARTIFACTS_DIR, DEFAULT_VARIANT
+    from ltvm_pkg.target_config import (
+        ARTIFACTS_DIR,
+        DEFAULT_VARIANT,
+        is_prebuilt_kernel,
+    )
 
     root = ARTIFACTS_DIR / target / arch
     victims: list[Path] = []
@@ -819,6 +823,8 @@ def _replace_scope(
                 continue
             meta = load_meta_safe(kdir / "meta.json")
             if meta is None or meta.get("kernel_version") != kver:
+                continue
+            if is_prebuilt_kernel(kdir):
                 continue
             # The kernel itself is variant-independent; only drop it
             # for a base fetch, which is what re-extracts it.

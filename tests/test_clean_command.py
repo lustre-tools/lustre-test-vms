@@ -154,6 +154,35 @@ class TestCmdPrune:
         assert str(old) in out
         assert str(new) not in out
 
+    @pytest.mark.parametrize(
+        "prebuilt",
+        [
+            "5.14-rhel9.7-5.14.0-611.5.1.el9_7_lustre.x86_64",
+            "5.14-rhel9.7-5.14.0-611.49.1.el9_7_lustre.x86_64",
+            "5.14-rhel9.4-5.14.0-427.18.1.el9_4_lustre.x86_64",
+        ],
+        ids=["older", "same version", "off-list"],
+    )
+    def test_a_prebuilt_kernel_is_never_removed(
+        self, tmp_targets: Path, prebuilt: str
+    ) -> None:
+        """ltvm cannot make it again, nor does it supersede a build."""
+        arch_dir = tmp_targets / "artifacts" / "rocky9" / "x86_64"
+        own = _make_kernel_dir(arch_dir, "5.14-rhel9.7-5.14.0-611.49.1.el9_7")
+        rpm = _make_kernel_dir(arch_dir, prebuilt)
+        (rpm / "meta.json").write_text('{"prebuilt": true}')
+        image = _make_image_dir(arch_dir, prebuilt)
+
+        assert _run_prune(tmp_targets, target="rocky9", apply=True) == EXIT_OK
+        assert own.exists() and rpm.exists() and image.exists()
+
+        rc = _run_prune(
+            tmp_targets, target="rocky9", apply=True, keep=0, force=True
+        )
+        assert rc == EXIT_OK
+        assert not own.exists()
+        assert rpm.exists() and image.exists()
+
     def test_apply_actually_deletes(
         self,
         tmp_targets: Path,

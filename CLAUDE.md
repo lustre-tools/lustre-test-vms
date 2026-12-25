@@ -288,7 +288,10 @@ ltvm clean --keep 2 --apply     # keep 2 most recent per group
 Always preserved (unless `--force`): the target's default
 kernel and any variant-pinned kernel.  Preserved even with
 `--force`: any kernel a VM on this host boots (its `.info`
-`KERNEL`), and any image file an overlay is backed by.
+`KERNEL`), any image file an overlay is backed by, and any
+kernel whose `meta.json` says `"prebuilt": true`
+(`target_config.is_prebuilt_kernel`: laid out by hand from
+RPMs, see README).  No short name resolves to one either.
 Distinct from `ltvm target clean`, which wipes a single
 target's whole arch dir in one shot.
 

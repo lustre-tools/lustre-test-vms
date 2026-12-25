@@ -101,6 +101,40 @@ def builder(
         yield b
 
 
+class TestPrebuiltKernel:
+    """A kernel laid out from RPMs beside the ones ltvm builds."""
+
+    def _prebuilt(self, own: Path) -> Path:
+        rpm = own.with_name(f"{own.name}_lustre.x86_64")
+        rpm.mkdir()
+        (rpm / "meta.json").write_text(
+            '{"kernel_version": "5.14.0-1_lustre.x86_64", "prebuilt": true}'
+        )
+        return rpm
+
+    def test_it_does_not_make_the_built_kernel_stale(
+        self, builder: Builder
+    ) -> None:
+        self._prebuilt(builder.build())
+
+        def rebuilt() -> None:
+            raise AssertionError("the kernel was built again")
+
+        builder.during = rebuilt
+        builder.build(force=False)
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_it_is_not_built(self, builder: Builder, force: bool) -> None:
+        rpm = self._prebuilt(builder.build())
+        before = sorted(rpm.parent.rglob("*"))
+        meta = kernel_build.build_kernel(
+            builder.tc, builder.lustre_tree, force=force, kernel=rpm.name
+        )
+        assert meta["kernel_dir"] == rpm.name
+        assert meta["kernel_version"] == "5.14.0-1_lustre.x86_64"
+        assert sorted(rpm.parent.rglob("*")) == before
+
+
 class TestOutgoingVmlinux:
     def test_rebuild_keeps_the_old_vmlinux(self, builder: Builder) -> None:
         kdir = builder.build()

@@ -251,16 +251,25 @@ the RPMs and lay the directory out by hand, under
   modules/lib/modules/<kver>/
   build-tree/                from kernel-devel
   initramfs-<kver>.img
-  meta.json                  {"kernel_version": "<kver>", "lustre_target": "5.14-rhel9.7"}
+  meta.json                  {"kernel_version": "<kver>", "lustre_target": "5.14-rhel9.7", "prebuilt": true}
 ```
 
 `<kver>` is the full release, as in
 `build-tree/include/config/kernel.release`.  Keep it whole in the
 directory name: `ltvm build kernel` writes to the name without
 `_lustre` and what follows, and would build over a directory called
-that.  Pass the full directory name to `--kernel`, since a short one
-such as `5.14-rhel9.7`, or no `--kernel` at all, picks the newest
-matching directory, and that may be this one.
+that.
+
+`"prebuilt": true` marks a kernel ltvm cannot make again.  `ltvm clean`
+keeps it, `ltvm build` does not build it, and only its full directory
+name selects it: a short `--kernel` such as `5.14-rhel9.7`, or none,
+picks a kernel ltvm built.  `ltvm build image <target> --kernel <full
+name>` makes its image.  Add `--force` to that after changing the
+directory's modules, since ltvm does not notice the change.
+
+An ldiskfs server also needs the ext4 source in `build-tree/fs/ext4`.
+The `kernel-devel` of a Lustre server kernel has it and a stock one
+does not, so ltvm warns that Lustre builds without ldiskfs there.
 
 A distro config has `virtio_blk` and `ext4` as modules, so the kernel
 needs the initramfs to mount its root.  ltvm boots with it when it is
@@ -272,7 +281,11 @@ dracut --no-hostonly --no-hostonly-cmdline \
     --force-drivers "virtio_blk virtio_net ext4" \
     --kmoddir "$PWD/modules/lib/modules/<kver>" \
     --kver <kver> initramfs-<kver>.img
+chmod 644 initramfs-<kver>.img
 ```
+
+`dracut` makes the file readable by its owner only, and QEMU runs as
+the user who starts the VM.
 
 `--force-drivers`, not `--add-drivers`: the guest sets up `eth0` without
 waiting for udev to load `virtio_net`, so the initramfs has to load it.

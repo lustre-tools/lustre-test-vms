@@ -13,8 +13,9 @@ Always preserved (unless --force):
   - Any variant-pinned kernel (latest within its short-prefix group).
 
 Always preserved, --force or not: any image file a VM overlay on this
-host is backed by, the current image of every image directory, and any
-kernel a VM on this host boots.
+host is backed by, the current image of every image directory, any
+kernel a VM on this host boots, and any prebuilt kernel
+(target_config.is_prebuilt_kernel), which ltvm cannot make again.
 
 A full scan (no target named) also offers the dead ltvm podman images
 (podman_gc.dead_tags) and lists VMs left stopped for --idle-days, which
@@ -44,7 +45,7 @@ from ltvm_pkg.cli.util import (
 )
 from ltvm_pkg.paths import load_meta_safe
 from ltvm_pkg.podman_run import rmtree as podman_rmtree
-from ltvm_pkg.target_config import kernel_dir_version_key
+from ltvm_pkg.target_config import is_prebuilt_kernel, kernel_dir_version_key
 
 
 @dataclass
@@ -305,6 +306,10 @@ def _scan_target(
 
     groups: dict[str, list[Path]] = {}
     for d in on_disk_kernel_dirs:
+        # Nor does it count toward --keep, which is for ltvm's builds.
+        if is_prebuilt_kernel(d):
+            report.skipped += 1
+            continue
         prefix = _short_prefix(d.name, declared_shorts)
         groups.setdefault(prefix, []).append(d)
 

@@ -32,7 +32,7 @@ from .podman_run import (
     reclaim_ownership,
     run_podman_with_cleanup,
 )
-from .target_config import TARGETS_DIR
+from .target_config import TARGETS_DIR, is_prebuilt_kernel
 
 
 def archive_outgoing_vmlinux(kernel_out: Path) -> str | None:
@@ -1124,6 +1124,13 @@ def build_kernel(
     Returns:
         dict with build metadata
     """
+    if kernel:
+        kdir = target_config.output_dir / "kernels" / kernel
+        if is_prebuilt_kernel(kdir):
+            log.info("%s is a prebuilt kernel: nothing to build", kernel)
+            meta = load_meta_safe(kdir / "meta.json") or {}
+            return {**meta, "kernel_dir": kernel}
+
     if target_config.is_upstream:
         return _build_kernel_upstream(target_config, force=force, kernel=kernel)
 
