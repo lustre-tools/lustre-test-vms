@@ -1919,7 +1919,7 @@ def test_timing_import_skips_timewarp_ancestors(
     store.record.return_value = 1
     store.load.return_value = {"fstypes": {"ldiskfs": {}}}
     monkeypatch.setattr(suite_queue.suite_plan, "TimingStore", lambda: store)
-    monkeypatch.setattr(suite_run, "parse_results", lambda text: [text])
+    monkeypatch.setattr(suite_run, "read_results", lambda p: [p.read_text()])
     args = SimpleNamespace(
         import_dirs=[str(root)], fs="ldiskfs", shape="", suites=[], json=True
     )
