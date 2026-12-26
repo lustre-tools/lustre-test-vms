@@ -46,6 +46,8 @@ ltvm deploy-lustre co1-single --lustre-tree ~/lustre-release --mount
 `ltvm export co2` prints JSON that another developer can paste into
 `ltvm import`. The recipient gets fresh disks and new addresses.
 Use a file for longer descriptions or when the source has local edits.
+Add `--reproducer` to include optional instructions or small files
+from the host or a guest. Import never runs them.
 
 ```bash
 ltvm export co2 -o setup.json

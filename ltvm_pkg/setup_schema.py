@@ -140,6 +140,20 @@ FILESYSTEM = obj(
     },
     "initial configured mounted backend",
 )
+REPRODUCER = obj(
+    {
+        "instructions": string(r"[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+"),
+        "files": array(
+            obj(
+                {
+                    "name": string(r"[a-zA-Z0-9_][a-zA-Z0-9_.+ ~-]{0,254}"),
+                    "base64": string(r"[A-Za-z0-9+/]*={0,2}"),
+                },
+                "name base64",
+            )
+        ),
+    }
+)
 SETUP = obj(
     {
         "schema": choices(SCHEMA),
@@ -153,6 +167,7 @@ SETUP = obj(
         "defaults": DEFAULTS,
         "nodes": array(NODE),
         "filesystem": FILESYSTEM,
+        "reproducer": REPRODUCER,
     },
     "schema kind builds defaults nodes filesystem",
 )
@@ -208,6 +223,10 @@ def portable_nic(raw: str) -> str:
 def validate(doc: Record) -> list[Record]:
     """Check the manifest and return the ordered, expanded node list."""
     _check(doc, SETUP, "setup")
+    if "reproducer" in doc:
+        from .setup_reproducer import decode
+
+        decode(doc["reproducer"])
     single = doc["kind"] == "vm"
     fs = doc["filesystem"]
     defaults = doc["defaults"]

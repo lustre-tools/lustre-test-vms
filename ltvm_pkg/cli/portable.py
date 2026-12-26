@@ -63,6 +63,27 @@ def add_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
         metavar="DIR",
         help="Write required local source attachments here",
     )
+    exp.add_argument(
+        "--reproducer",
+        action="store_true",
+        help="Ask for optional files and freeform instructions",
+    )
+    notes = exp.add_mutually_exclusive_group()
+    notes.add_argument(
+        "--instructions", help="Freeform text to read after import"
+    )
+    notes.add_argument(
+        "--instructions-file",
+        type=Path,
+        metavar="FILE",
+        help="Read instructions from a file or - for stdin",
+    )
+    exp.add_argument(
+        "--include",
+        action="append",
+        metavar="[VM:]FILE",
+        help="Include a small host file or VM:/path (repeatable)",
+    )
     exp.set_defaults(func=cmd_export)
     imp = sub.add_parser(
         "import",
@@ -96,6 +117,12 @@ def add_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Check dependencies and show commands without creating anything",
     )
+    imp.add_argument(
+        "--extract-reproducer",
+        type=Path,
+        metavar="DIR",
+        help="Only save the instructions and files to a new directory",
+    )
     imp.set_defaults(func=cmd_import)
 
 
@@ -108,6 +135,19 @@ def cmd_export(args: argparse.Namespace) -> int:
             doc = SETUP
         else:
             doc = describe(args.name, args.mount, sources=paths)
+        if (
+            args.reproducer
+            or args.include
+            or args.instructions
+            or args.instructions_file
+        ):
+            from ..setup_reproducer import collect
+
+            if not args.name:
+                raise ValueError("a reproducer needs a VM or cluster")
+            if repro := collect(args.name, doc["kind"] == "cluster", args):
+                doc["reproducer"] = repro
+                validate(doc)
         if args.source_dir:
             if not args.name:
                 raise ValueError("--source-dir needs a VM or cluster")
@@ -117,6 +157,8 @@ def cmd_export(args: argparse.Namespace) -> int:
             if args.compact
             else json.dumps(doc, indent=2)
         ) + "\n"
+        if len(data) > LIMIT:
+            raise ValueError("description too large")
         if args.output:
             with args.output.open("x") as f:
                 f.write(data)
@@ -189,6 +231,22 @@ def cmd_import(args: argparse.Namespace) -> int:
     try:
         doc, directory = read_description(args.description)
         nodes = validate(doc)
+        repro = doc.get("reproducer")
+        if args.extract_reproducer:
+            from ..setup_reproducer import extract
+
+            if args.name or args.dry_run or args.source or args.lustre_tree:
+                raise ValueError(
+                    "--extract-reproducer is a standalone operation"
+                )
+            if not repro:
+                raise ValueError("this setup has no reproducer")
+            saved = extract(repro, args.extract_reproducer)
+            if args.json:
+                print(json.dumps({"files": saved}))
+            else:
+                print(f"Saved in {args.extract_reproducer}: {', '.join(saved)}")
+            return 0
         name = args.name or available(nodes, doc["kind"] == "vm")
         interactive = sys.stdin.isatty() and not args.json and not args.dry_run
         if interactive and not args.name:
@@ -219,6 +277,19 @@ def cmd_import(args: argparse.Namespace) -> int:
             commands=[p.create, *p.after],
             problems=p.problems,
         )
+        if repro:
+            files = [f["name"] for f in repro.get("files", [])]
+            notes = repro.get("instructions", "")
+            summary["reproducer"] = {"instructions": notes, "files": files}
+            if not args.json:
+                print("Reproducer (for manual use)", file=sys.stderr)
+                if notes:
+                    print(notes, file=sys.stderr)
+                if files:
+                    print(
+                        f"Files: {', '.join(files)}. Save with --extract-reproducer DIR.",
+                        file=sys.stderr,
+                    )
         if not args.json:
             import shlex
 

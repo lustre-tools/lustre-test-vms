@@ -268,3 +268,83 @@ def test_source_identification_and_attachment(
     (tree / "local").write_text("later edits")
     with pytest.raises(ValueError, match="verify"):
         export.attach_sources(doc, paths, tmp_path / "other")
+
+
+def test_optional_reproducer(
+    vm: VMInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ltvm_pkg import setup_reproducer
+
+    parser = ltvm.build_parser()
+    host = tmp_path / "input.bin"
+    host.write_bytes(b"\0\xff")
+    manifest = tmp_path / "case.json"
+
+    def ssh(ip: str, command: str, **kwargs: object) -> SimpleNamespace:
+        assert ip == vm.ip and "/tmp/repro.sh" in command
+        return SimpleNamespace(returncode=0, stdout="ZXhpdCAxCg==\n")
+
+    monkeypatch.setattr(setup_reproducer, "run_ssh", ssh)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            f"{host}\n{vm.name}:/tmp/repro.sh\n\nRun on client.\nExpect EIO.\n.\n"
+        ),
+    )
+    args = parser.parse_args(
+        ["export", vm.name, "--reproducer", "-o", str(manifest)]
+    )
+    assert portable.cmd_export(args) == 0
+    doc = json.loads(manifest.read_text())
+    assert str(tmp_path) not in manifest.read_text()
+    notes = doc.pop("reproducer")
+    assert notes["instructions"] == "Run on client.\nExpect EIO."
+    assert doc == export.describe(vm.name)
+    dest = tmp_path / "received"
+    monkeypatch.setattr(
+        imp, "plan", lambda *a, **kw: pytest.fail("unexpected VM creation")
+    )
+    args = parser.parse_args(
+        ["import", str(manifest), "--extract-reproducer", str(dest)]
+    )
+    assert portable.cmd_import(args) == 0
+    assert (dest / "input.bin").read_bytes() == host.read_bytes()
+    assert (dest / "README").read_text() == notes["instructions"]
+    script = dest / "repro.sh"
+    assert script.read_bytes() == b"exit 1\n" and not (
+        script.stat().st_mode & 0o111
+    )
+    assert portable.cmd_import(args) != 0
+    assert "exists" in capsys.readouterr().err
+
+
+def test_notes_only(vm: VMInfo, capsys: pytest.CaptureFixture[str]) -> None:
+    args = ltvm.build_parser().parse_args(
+        ["export", vm.name, "--instructions", "Try this"]
+    )
+    assert portable.cmd_export(args) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["reproducer"] == {"instructions": "Try this"}
+    assert imp.plan(doc, "co8-notes").after == [["llmount", "co8-notes"]]
+
+
+@pytest.mark.parametrize(
+    "name,data", [("../x", ""), ("README", ""), ("x", "!"), ("a/b", "")]
+)
+def test_invalid_reproducer(doc: Record, name: str, data: str) -> None:
+    doc["reproducer"] = {"files": [dict(name=name, base64=data)]}
+    with pytest.raises(ValueError):
+        validate(doc)
+
+
+def test_includes_are_bounded_and_scoped(vm: VMInfo, tmp_path: Path) -> None:
+    parser = ltvm.build_parser()
+    large = tmp_path / "large"
+    large.write_bytes(b"x" * (1024 * 1024 + 1))
+    for spec in ("unrelated:/tmp/file", str(large)):
+        args = parser.parse_args(["export", vm.name, "--include", spec])
+        assert portable.cmd_export(args) != 0

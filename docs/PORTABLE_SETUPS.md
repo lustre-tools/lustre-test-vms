@@ -36,6 +36,46 @@ when run noninteractively. A cluster named `co4` gets names such as
 If deployment or mount fails after creation, the new guests remain for
 inspection. The ordinary destroy commands remove them.
 
+## Optional instructions and files
+
+A customer can include just a paragraph describing the failure, just
+a file, or both. Add `--reproducer` to answer prompts for host files,
+files inside a member VM, and freeform instructions. Enter a blank
+line to end the file list and a dot on its own line to end the text.
+Without this option there are no extra prompts.
+
+```bash
+ltvm export co2 --reproducer -o case.json
+ltvm export co2 --instructions "Read the file on both clients." -o notes.json
+ltvm export co2 --include input.bin --include co2-c1:/tmp/repro.c \
+    --instructions-file steps.txt -o example.json
+```
+
+Use `--include` once per file. The host reads local paths. Use the
+VM name and an absolute path for a guest. Only the basename is stored.
+Use distinct names beginning with an ASCII letter, digit or underscore.
+Spaces, dots, plus signs, tildes and hyphens are also allowed after
+the first character. Reserve `README` for the instructions.
+Check the files for private data before sharing. Keep them small.
+Export warns above 128 KiB and allows up to 1 MiB total, including the
+instructions. Use a file for a long description.
+
+The optional `reproducer` object contains plain `instructions` and a
+list of `files`, each with a `name` and `base64` contents. A single
+JSON file carries everything. Import shows the notes and lists the
+files. It never runs instructions or installs files into guests.
+To inspect the files without creating anything in ltvm, use a new
+local directory.
+
+```bash
+ltvm import case.json --extract-reproducer case
+ltvm import case.json --name co4
+```
+
+The first command writes the instructions to `case/README` and saves
+the files without execute permission. Read them before deciding what
+to run. The second command creates the cluster independently.
+
 ## Lustre source
 
 The `builds` entries say how each node got Lustre. An image includes its
