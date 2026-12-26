@@ -337,7 +337,7 @@ def _start(
             if nic.type == "shmrdma":
                 qemu_args += [
                     "-device",
-                    f"{shm_device(nic.socket)},tag=shmrdma@eth{idx}"
+                    f"{shm_device(nic.socket)},tag={nic.shmrdma_tag(idx)}"
                     + rdma_bus(f"eth{idx}"),
                 ]
             continue

@@ -3462,7 +3462,7 @@ def _start_qemu(
                     f"socket,id=shmrdma{_idx},path={shm_socks.pop(0)}",
                     "-device",
                     f"vhost-user-fs-pci,chardev=shmrdma{_idx},"
-                    f"tag=shmrdma@eth{_idx},"
+                    f"tag={_nic.shmrdma_tag(_idx)},"
                     "num-request-queues=2,queue-size=256"
                     + _rdma_bus(f"eth{_idx}"),
                 ]

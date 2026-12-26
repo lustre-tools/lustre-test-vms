@@ -303,20 +303,6 @@ These go to Gerrit as Lustre changes, not into ltvm.
 
 ## Hardware emulation
 
-- **Shared congestion in shmrdma and shmnet.**  Give groups of ports
-  a common uplink with a finite queue and bandwidth limit.  Compare
-  simultaneous client writes to one OSS with the same load spread
-  over several.  Put two rails on shared and independent uplinks and
-  measure rail selection, queue depth and delays to small RPCs.
-- **Control individual RDMA operations.**  In shmrdmad, hold a selected
-  queue pair after an RDMA WRITE has copied the data and before the
-  sender sees its completion.  Keep unrelated queues moving.  Release
-  it, disconnect the peer or let the operation time out.  Record which
-  event fired so the same case can be run again.  Preserve ordering
-  within the queue pair.
-- **shmrdma with per-device adapter limits.**  Let each shmrdma device
-  advertise its own queue and work request limits, so o2ib's queue
-  sizing and its fallbacks run against more than one adapter shape.
 - **GPUDirect Storage without a GPU.**  A guest module standing in for
   nvidia-fs, backed by `--p2pmem`, so Lustre's GDS hooks run in CI.
 - **P2PDMA GPU memory.**  The same for GPU memory used through the
@@ -340,6 +326,63 @@ These go to Gerrit as Lustre changes, not into ltvm.
   on host load and a host can be loaded past its core count without
   timing flakes.  Look for prior art first.  Lower priority for now;
   Patrick has more thoughts on it.
+
+### RDMA and fabric experiments
+
+These are independent projects for networking developers. The first
+tests need only the existing RoCEv2 verbs interface. Keep the normal
+shared-memory path cheap when experiments are off.
+
+1. **Adapter resources.** Start with a configurable failure of QP
+   creation above a chosen size, returning `ENOMEM` even though the
+   request fits the advertised limits. Compare this with lowering
+   `max_qp_wr` on the same NIC. Trace the requested depth, each retry
+   and the depth o2iblnd remembers on reconnect. Then account for QP
+   and CQ memory, registrations and pinned bytes across connections
+   per device. Test concurrent allocation, rollback and reclamation by
+   disconnecting clients and connecting replacements. Collect real
+   adapter attributes before giving a set of limits a hardware name.
+2. **Operation control.** Add one-shot rules to the daemon control
+   socket. Match a device, peer, QP, opcode, occurrence and phase.
+   Return a rule ID and emit a timestamped event with the actual QP,
+   work request and phase. Let a test wait for the event and release,
+   disconnect or leave the operation pending until a bounded timeout.
+   Use the same wait and release interface for storage and recovery
+   tests. Cancel rules on teardown and distinguish reused QP numbers.
+   Hold the QP without blocking a worker or copying the bytes again.
+   o2iblnd normally chains unsignalled WRITEs to a signalled SEND.
+   Test after the last copy before SEND, after remote delivery before
+   local completion, and after CQ publication before notification.
+   Verify remote data, ordering, polling versus interrupts, exactly
+   one retirement and progress on a separate connection.
+3. **Receiver stalls and reset.** Withhold receive buffers for SEND
+   and WRITE with immediate data. Plain RDMA WRITE needs no posted
+   receive. Test retry, release and exhaustion. Reset one adapter
+   with work outstanding. Check the guest events, flushed work,
+   reconnect, data integrity and continued I/O over another rail.
+4. **Shared uplinks.** Put a bounded queue and a rate in each direction
+   between groups of shmnet and shmrdma ports. Charge bulk data to
+   the direction it moves, including READ responses. Compare clients
+   writing to one OSS and several OSSes at the same offered load.
+   Compare two rails on separate uplinks and a shared uplink, then
+   degrade one rail. Record bytes by rail, queue occupancy, wait time
+   and small RPC latency alongside bulk throughput.
+5. **Topology.** Generalize uplinks to a graph of ports and switches
+   with fixed routes, propagation delay, bandwidth, buffer size and
+   scheduling per output. Start with two leaves and a spine. Verify
+   that only paths sharing a bottleneck interfere. Fail one uplink,
+   then a rack, and compare carrier loss with a silent internal fault.
+   Split large transfers into scheduling units before drawing conclusions
+   about competition between bulk traffic and short RPCs.
+6. **Transport models and validation.** For RoCE, model ECN marking,
+   congestion feedback and PFC separately. Native IB needs per-virtual-lane
+   credits and arbitration. A native IB guest also needs IB addressing,
+   partition membership, IPoIB and path resolution. Start with static
+   paths if a test needs that guest behavior. Add subnet management
+   only for tests that need discovery or route changes. Compare each
+   model with a documented hardware configuration under isolated load,
+   incast and mixed traffic. Publish discrepancies and repeatability
+   before using simulated timings to predict hardware performance.
 
 ## Debugging and observability
 

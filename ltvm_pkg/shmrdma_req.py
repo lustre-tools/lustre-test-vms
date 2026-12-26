@@ -28,6 +28,7 @@ SMC = "smc"  # SMC sockets over the device (not a flag; never refuses)
 # ltvm's own shmrdmad, which it builds and runs: --shmrdma or a shmnet
 # NIC without a socket given by hand.  Not a flag of its own.
 OWN_DAEMON = "shmrdmad"
+SHMRDMA_LIMITS = "shmrdma-limits"
 SHMRDMA_NIC = "shmrdma-nic"  # --nic shmrdma
 P2PMEM = "p2pmem"  # --p2pmem
 
@@ -588,6 +589,21 @@ def target_checks(t: Target) -> list[Req]:
                 recheck=lambda: _current_has_nic_tags(t),
             )
         )
+        if not old:
+            limits = shmrdma.image_has_nic_tags(t.image, limits=True)
+            reqs.append(
+                Req(
+                    f"{t.name} image supports shmrdma adapter limits",
+                    frozenset({SHMRDMA_LIMITS}),
+                    bool(limits),
+                    f"{t.image}: cannot verify adapter limit support"
+                    if limits is None
+                    else str(t.image),
+                    fix=lambda: _build_image(t, force=True),
+                    how=f"ltvm build image {t.name}{k} --lustre-tree <tree> --force",
+                    recheck=lambda: _current_has_nic_tags(t, limits=True),
+                )
+            )
     smc = _kernel_has_smc(t.kernel_dir)
     if _smc_excluded(t.name):
         reqs.append(
@@ -640,6 +656,8 @@ def features_of(
         feats |= {SHMRDMA, SMC}
     if any(n.type == "shmrdma" for n in nics):
         feats.add(SHMRDMA_NIC)
+        if any(n.has_limits for n in nics):
+            feats.add(SHMRDMA_LIMITS)
     if any(n.on_switch for n in nics):
         feats.add(SHMNET)
     if shmrdma_flag == "auto" or any(
@@ -717,13 +735,15 @@ def _root_daemon_check() -> Req | None:
     )
 
 
-def _current_has_nic_tags(t: Target) -> bool:
+def _current_has_nic_tags(t: Target, *, limits: bool = False) -> bool:
     from .image_store import current_image
 
     if t.image is None:
         return False
     cur = current_image(Path(t.image).parent)
-    return cur is not None and bool(shmrdma.image_has_nic_tags(cur))
+    return cur is not None and bool(
+        shmrdma.image_has_nic_tags(cur, limits=limits)
+    )
 
 
 def _current_has_kmod(t: Target) -> bool:
