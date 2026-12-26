@@ -24,6 +24,7 @@ from ltvm_pkg import (
     suite_shape,
     vm_cluster,
     vm_commands,
+    vm_state,
     whpx,
     whpx_create,
     whpx_launch,
@@ -291,6 +292,29 @@ def test_nvme_disks_count_for_every_node() -> None:
     cfg = {"create_opts": ["--nvme", "1G", "--nvme=2G"]}
     assert qd.nvme_bytes(suite_shape.single_default({}), cfg) == 3 * G
     assert qd.nvme_bytes(suite_shape.single_default({}), {}) == 0
+
+
+def test_cluster_nvme_matches_create() -> None:
+    shape = suite_shape.parse("cluster:clients=2,run_from=mds1", {})
+    cfg = {
+        "cluster_create_opts": [
+            "--client-nvme",
+            "1G",
+            "--client-nvme=2G",
+            "--node-nvme",
+            "q-oss1=1G",
+            "--node-nvme=q-c1=2G",
+        ]
+    }
+    nodes = suite_shape.cluster_nodes("q", shape)
+    sizes = vm_cluster._node_nvme_sizes(
+        nodes, ["1G", "2G"], ["q-oss1=1G", "q-c1=2G"]
+    )
+    assert qd.nvme_bytes(shape, cfg) == sum(map(sum, sizes.values())) == 12 * G
+    assert (
+        qd.Growth.capacity(shape, cfg).data
+        == qd.Growth.capacity(shape, {}).data + 12 * G
+    )
 
 
 def test_queue_records_disk_end_and_peak(
@@ -740,16 +764,8 @@ class TestFileBackedRam:
         self, windows: Path
     ) -> None:
         nodes = [
-            SimpleNamespace(
-                name=name,
-                failover_for=None,
-                is_mgs=False,
-                is_mds=False,
-                own_mgt=False,
-                mdt_disks=0,
-                ost_disks=0,
-            )
-            for name in ("cl-mds", "cl-client")
+            vm_state.ClusterNode("cl-mds", ["mgs", "mds"], mdt_disks=1),
+            vm_state.ClusterNode("cl-client", ["client"]),
         ]
         with pytest.raises(SystemExit):
             vm_cluster._require_cluster_disk(

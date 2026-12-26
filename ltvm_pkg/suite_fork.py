@@ -201,11 +201,6 @@ def mount_env(spec: dict[str, Any], job: dict[str, Any]) -> list[str]:
     return env
 
 
-def _create_opts(cfg: dict[str, Any], spec: dict[str, Any]) -> list[str]:
-    cluster = spec["kind"] == suite_shape.CLUSTER
-    return cfg.get("cluster_create_opts" if cluster else "create_opts") or []
-
-
 def job_problem(
     cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any]
 ) -> str | None:
@@ -214,7 +209,7 @@ def job_problem(
     Lustre before the suite starts, and a suite that formats or reboots
     does so on the fork's own disks."""
     cluster = spec["kind"] == suite_shape.CLUSTER
-    opts = _create_opts(cfg, spec)
+    opts = suite_shape.create_opts(cfg, spec["kind"])
     if problem := whpx_create.fork_problem(opts):
         return problem
     if cluster and suite_shape.mixed_builds(cfg, spec):
@@ -425,7 +420,9 @@ def inputs(
     suites and their subtest filter read SLOW.  *checked* shares the staging
     check between the calls of one pass; never keep it longer, or it
     would hide an edit."""
-    if problem := whpx_create.fork_problem(_create_opts(cfg, spec)):
+    if problem := whpx_create.fork_problem(
+        suite_shape.create_opts(cfg, spec["kind"])
+    ):
         raise RuntimeError(problem)
     base = bool(job.get("fork_base"))
     target, variant, arts = artifacts(cfg, spec)

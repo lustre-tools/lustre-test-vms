@@ -225,22 +225,10 @@ def data_disks(spec: dict[str, Any]) -> int:
     if spec["kind"] == suite_shape.SINGLE:
         mdt, ost = suite_shape.single_disks(spec)
         return int(mdt) + int(ost)
-    # Node specs are roles:vm[:disks[:osts]] (cluster create's form): a
-    # node with both mds and oss takes `disks` of each, or `osts` OSTs.
-    n = int(spec["mgs"] in ("disk", "oss"))
-    for s in suite_shape.node_specs("x", spec):
-        parts = s.split(":")
-        roles = set(parts[0].split("+"))
-        counts = [int(p) for p in parts[2:] if p.isdigit()]
-        if roles == {"client"}:
-            continue
-        if not counts:
-            n += 1
-        elif {"mds", "oss"} <= roles:
-            n += counts[0] + (counts[1] if len(counts) > 1 else counts[0])
-        else:
-            n += counts[0]
-    return n
+    return sum(
+        node.mdt_slots + node.ost_disks
+        for node in suite_shape.cluster_nodes("x", spec)
+    )
 
 
 def disk_size(spec: dict[str, Any]) -> int:
@@ -257,8 +245,7 @@ def _option_values(
     spec: dict[str, Any], cfg: dict[str, Any], flag: str
 ) -> list[str]:
     """The values of create option *flag* a queue passes for *spec*."""
-    cluster = spec["kind"] == suite_shape.CLUSTER
-    opts = cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+    opts = suite_shape.create_opts(cfg, spec["kind"])
     return [
         arg.partition("=")[2] if "=" in arg else opts[i + 1]
         for i, arg in enumerate(opts)
@@ -268,9 +255,17 @@ def _option_values(
 
 def nvme_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
     """The size of the --nvme disks a machine of shape *spec* gets."""
-    nodes = len(suite_shape.node_names("x", spec))
-    return nodes * sum(
-        parse_size(size) for size in _option_values(spec, cfg, "--nvme")
+    if spec["kind"] == suite_shape.SINGLE:
+        return sum(
+            parse_size(size) for size in _option_values(spec, cfg, "--nvme")
+        )
+    clients = sum(
+        node.is_client for node in suite_shape.cluster_nodes("x", spec)
+    )
+    drives = _option_values(spec, cfg, "--client-nvme")
+    named = _option_values(spec, cfg, "--node-nvme")
+    return clients * sum(parse_size(size) for size in drives) + sum(
+        parse_size(item.partition("=")[2]) for item in named
     )
 
 
