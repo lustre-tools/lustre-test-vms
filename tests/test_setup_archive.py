@@ -204,6 +204,12 @@ def test_staged_source(
 
         zstage.mkdir()
         (zstage / "zfs.ko").write_bytes(b"zfs")
+        handler = "usr/libexec/zfs/zed.d/all-syslog.sh"
+        (zstage / handler).parent.mkdir(parents=True)
+        (zstage / handler).write_bytes(b"handler")
+        link = zstage / "etc/zfs/zed.d/all-syslog.sh"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("/" + handler)
         lustre["zfs_version"] = "2.2.0"
         monkeypatch.setattr(
             zfs_build, "find_zfs_staging", lambda *a, **k: zstage
@@ -254,6 +260,11 @@ def test_staged_source(
         assert (
             stream.call_args.kwargs["zfs_staging"] / "zfs.ko"
         ).read_bytes() == b"zfs"
+        restored_stage = stream.call_args.kwargs["zfs_staging"]
+        restored_link = restored_stage / link.relative_to(zstage)
+        assert restored_link.is_symlink()
+        assert restored_link.samefile(restored_stage / handler)
+        assert restored_link.read_bytes() == b"handler"
         (zstage / "zfs.ko").write_bytes(b"later")
     else:
         module.write_bytes(b"later")
@@ -369,3 +380,17 @@ def test_output_without_links(
     doc = setup_export.describe(guest.name, vms=vms)
     with pytest.raises(FileExistsError):
         archive.write_archive(path, doc, vms)
+
+
+@pytest.mark.parametrize(
+    "zfs, target", [(False, "/usr/bin/test"), (True, "../outside")]
+)
+def test_reject_external_links(tmp_path: Path, zfs: bool, target: str) -> None:
+    path = tmp_path / "links.tar"
+    with tarfile.open(path, "w") as f:
+        link = tarfile.TarInfo("link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = target
+        f.addfile(link)
+    with pytest.raises(tarfile.FilterError):
+        archive._extract_tree(path, tmp_path / "safe", zfs=zfs)

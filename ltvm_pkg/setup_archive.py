@@ -339,7 +339,7 @@ def inspect(z: zipfile.ZipFile) -> tuple[Record, Record]:
     return doc, index
 
 
-def _extract_tree(path: Path, dest: Path) -> None:
+def _extract_tree(path: Path, dest: Path, *, zfs: bool = False) -> None:
     if not hasattr(tarfile, "data_filter"):
         raise ValueError(
             "archive trees require Python with tarfile.data_filter"
@@ -356,6 +356,11 @@ def _extract_tree(path: Path, dest: Path) -> None:
                 or Path(member.name).is_absolute()
             ):
                 raise ValueError("invalid archive tree path")
+            # ZED installs absolute links relative to the guest root.
+            if zfs and member.issym() and os.path.isabs(member.linkname):
+                member.linkname = os.path.relpath(
+                    member.linkname, Path("/") / Path(member.name).parent
+                )
             tar.extract(member, dest, filter="data")
 
 
@@ -422,7 +427,7 @@ def materialize(
                     kernel=b["kernel"],
                     variant=b["variant"],
                 )
-            _extract_tree(path, dest)
+            _extract_tree(path, dest, zfs=role == "zfs")
             if role == "source":
                 if (
                     tree_hash(tree, source_files(tree))
