@@ -1058,6 +1058,7 @@ def share_view(
     busy: float | None = None,
     queues: list[queue_share.QueueUse] | None = None,
     reclaim: bool = False,
+    unmerged: bool | Sequence[bool] = False,
 ) -> ShareView | None:
     """The pooled count for new guests *mems* of *owner*, with the
     running queues (from the registry unless given), what each uses and
@@ -1073,7 +1074,7 @@ def share_view(
     if queues is None:
         queues = queue_share.running()
     pool, live = pooled_room(
-        mems, False, skip, packing, live, kind, owner, reclaim
+        mems, unmerged, skip, packing, live, kind, owner, reclaim
     )
     cap, room_cpus = fill_queues(pool, queues, packing, busy)
     return ShareView(pool, live, cap, queues, room_cpus)
@@ -1141,6 +1142,7 @@ def _share_shortfall(
         busy,
         queues,
         guest_reclaim.expected(vm),
+        unmerged=[v.unmerged_ram for v in (vm, *others)],
     )
     if view is None:
         return None

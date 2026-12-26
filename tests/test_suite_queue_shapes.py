@@ -373,3 +373,66 @@ class TestSuiteShape:
         tree = _tree(tmp_path, {"sanity-lsnapshot": _script(["0", "1a"])})
         jobs, _ = self._jobs(tree, capsys, "sanity-lsnapshot")
         assert [j["tests"] for j in jobs] == [["0", "1a"]]
+
+
+@pytest.mark.parametrize(
+    "kind,flag",
+    [("single", "--create-opt"), ("cluster", "--cluster-create-opt")],
+)
+@pytest.mark.usefixtures("x86_host")
+def test_create_overrides_match_fork_planning(kind, flag, tmp_path):
+    parser = ltvm.build_parser()
+    args = parser.parse_args(
+        [
+            "suite",
+            "queue",
+            "--lustre-tree",
+            str(tmp_path),
+            "sanity@" + kind,
+            f"{flag}=--vcpus",
+            f"{flag}=8",
+            f"{flag}=--mem=4096",
+            f"{flag}=--disk-size=1g",
+        ]
+    )
+    cfg = sq.config_from_args(args)
+    ops = sq.Ops(cfg, tmp_path)
+    shape = ops.spec(kind)
+    nodes, cpus, mem = ss.size(shape)
+    launch = ltvm.parse_cli(parser, ops.create_argv("co1", kind))
+    assert cpus == nodes * launch.vcpus == nodes * 8
+    assert mem == nodes * launch.mem == nodes * 4096
+    assert launch.disk_size == shape["disk"] == "1G"
+    assert (
+        suite_fork.job_problem(cfg, shape, {"suite": "sanity", "tests": ["0"]})
+        is None
+    )
+    assert ops.spec("single" if kind == "cluster" else "cluster")["vcpus"] == 4
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--create-opt=--owner=other", "--cluster-create-opt=--owner-id=other"],
+)
+def test_queue_owner_cannot_be_overridden(option, tmp_path):
+    args = ltvm.build_parser().parse_args(
+        ["suite", "queue", "--lustre-tree", str(tmp_path), "sanity", option]
+    )
+    with pytest.raises(SystemExit):
+        sq.config_from_args(args)
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        ["--shmrdma=/run/own.sock"],
+        ["--nic", "shmnet:socket=/run/own.sock"],
+        ["--node-nic=co1-c1=shmnet"],
+        ["--no-ksm"],
+    ],
+)
+def test_unmerged_even_when_ineligible_for_a_private_switch(opts):
+    cfg = {"cluster_create_opts": opts}
+    assert sq.unmerged(cfg, ss.cluster_default(cfg))
+    assert not sq.unmerged(cfg, ss.single_default(cfg))
+    assert suite_fork.split_switch_opts(opts)[0] == []
