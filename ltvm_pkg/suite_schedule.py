@@ -196,10 +196,9 @@ def host(
                     )
                     for x in live.limits
                 ),
+                shares=mem_pool.expected_shares(guests, ksm, reclaim),
             )
         )
-        for label, share in mem_pool.observed_shares(guests).items():
-            pool.shares[label] = max(share, pool.shares.get(label, 0.0))
         mem = (
             min(pool.room, budget.budget_mb)
             if budget is not None

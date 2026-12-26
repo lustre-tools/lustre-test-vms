@@ -1973,6 +1973,7 @@ def test_a_base_fork_has_the_layout_of_its_shape(tmp_path, monkeypatch):
     assert grown == ["vf2"]
 
 
+@pytest.mark.usefixtures("portable_copy")
 def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
     from ltvm_pkg import vm_net
 

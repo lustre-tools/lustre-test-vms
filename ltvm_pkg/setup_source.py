@@ -111,10 +111,21 @@ def identify(tree: Path) -> dict[str, str]:
         return ATTACHMENT.copy()
 
 
+def deployed_id(path: Path) -> str:
+    try:
+        if not path.is_dir():
+            return ""
+        return tree_hash(path, source_files(path))
+    except (OSError, ValueError):
+        return ""
+
+
 def deployment(
     tree: Path,
     meta: dict[str, Any] | None,
     *,
+    stage_id: str = "",
+    zfs_id: str = "",
     bundled: bool = False,
     userspace: bool = False,
     configure: str | None = None,
@@ -148,6 +159,8 @@ def deployment(
             unsupported |= bool(meta.get("dkms") or meta.get("lnds"))
     return json.dumps(
         dict(
+            stage_id=stage_id if not userspace else "",
+            zfs_id=zfs_id,
             lustre=info,
             backend=backend or "ldiskfs",
             ost_count=ost_count or 0,

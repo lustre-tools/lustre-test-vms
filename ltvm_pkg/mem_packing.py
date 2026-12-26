@@ -3,14 +3,15 @@
 ``packing = pooled`` is the default.  Set ``reserved`` or
 ``measured`` in ``[memory]`` to choose one of the others.
 
-``pooled`` (mem_pool, mem_watch) counts each guest by whether a suite
-queue may evict it.  Evictable guests (a running queue's) count at
-their expected hold, not their peak, and share one margin, because
-their peaks do not come together: k standard deviations of their
-summed hold plus what they may grow while the watcher reacts.  Every
-other guest (``ltvm create``, clusters, ``suite run``, other sessions')
-counts alone at its worst case: the most a test guest was seen to hold
-while KSM merges, all of its ``-m`` when KSM does not.  It does not
+``pooled`` (mem_pool, mem_watch) counts guests at their expected hold,
+not their peak, with one margin for all of them, because their peaks do
+not come together: k standard deviations of their summed hold plus what
+they may grow while the watcher reacts.  A guest that no suite queue may
+evict (``ltvm create``, clusters, ``suite run``, other sessions') counts
+so once it has run five minutes.  Until then it counts at its worst
+case, the most a test guest was seen to hold while KSM merges, all of
+its ``-m`` when KSM does not, and the margin always has room for one
+such VM or cluster to go there.  It does not
 need KSM (which priors apply follows what KSM is doing), it counts
 other users' QEMUs and build containers, and the suite queue runs a
 watcher that pauses or evicts only its own guests when the host runs
@@ -131,8 +132,8 @@ class Packing:
     # the reserve (mem_watch.Lines.for_host).
     k: float = DEFAULT_K
     foreign: float = DEFAULT_FOREIGN
-    # The share of -m another session's ltvm guest is expected to reach;
-    # None takes the most a test guest was seen to hold (mem_pool.PEAKS).
+    # The share of -m a running guest nobody may evict can reach; None
+    # takes the most a test guest was seen to hold (mem_pool.PEAKS).
     others: float | None = None
     # [memory] overcommit: divides the worst case of a guest nobody may
     # evict (mem_pool.fixed_share), as it stretches the reserved count.

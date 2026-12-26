@@ -923,9 +923,7 @@ def pooled_room(
     """The pooled count (mem_pool) for new guests of *mems* MiB owned by
     *owner* (*skip* names the new guest), booted with guest reclaim when
     *reclaim*, with the live numbers;
-    critical pressure when memory PSI is over packing_psi.  Guests a
-    suite queue may evict pool; the rest count at their worst case, and
-    other QEMUs and build containers at what they may grow."""
+    critical pressure when memory PSI is over packing_psi."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
         live = replace(live, pressure=REFUSING_PRESSURE, psi=psi)
@@ -968,6 +966,15 @@ def _forecast_counts(forecast: mem_watch.Forecast | None) -> bool:
     return is_macos() and forecast is not None and forecast.memory is not None
 
 
+def _age(vm: VMInfo, now: float) -> float:
+    """How long *vm*'s QEMU has run.  Its record keeps the last boot's
+    time until the new one is written."""
+    if not vm.pid:
+        return 0.0
+    since = mem_pool.started(vm.pid)
+    return max(0.0, now - (since or float(vm.last_boot or now)))
+
+
 def pooled_inputs(
     packing: mem_packing.Packing, skip: str = ""
 ) -> tuple[list[mem_pool.Guest], list[mem_pool.Tenant], bool]:
@@ -975,7 +982,7 @@ def pooled_inputs(
     started but *skip*, the other QEMUs and build containers, and
     whether KSM merges."""
     counters = mem_pool.ksm_counters()
-    nodes = _cluster_nodes()
+    clusters = _clusters()
     guests = []
     pids = {os.getpid()}
     starting = []
@@ -993,7 +1000,10 @@ def pooled_inputs(
             if evict
             else None
         )
-        pss = mem_packing.recent_pss_mb(o.pid) if o.fork_mb else None
+        # A fork maps its template's file, whose pages held_mb counts whole
+        # in each.
+        fork = o.fork_mb or o.cluster_fork
+        pss = mem_packing.recent_pss_mb(o.pid) if fork else None
         held = mem_pool.held_mb(o.pid, counters) if pss is None else pss
         guests.append(
             mem_pool.Guest(
@@ -1004,10 +1014,10 @@ def pooled_inputs(
                 if o.fork_mb and (evict or not is_macos())
                 else o.mem,
                 held,
-                mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
+                mem_pool.NODE if o.name in clusters else mem_pool.SINGLE,
                 evict,
                 o.unmerged_ram and not _forecast_counts(forecast),
-                now - float(o.last_boot or now) if o.pid else 0.0,
+                _age(o, now),
                 o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid)
                 if o.pid
@@ -1016,6 +1026,8 @@ def pooled_inputs(
                 cpu=forecast.cpu if forecast else None,
                 forked=bool(forecast and forecast.forked),
                 cgroup=_cgroup_of(o),
+                cluster=clusters.get(o.name, ""),
+                swapped=mem_pool.swapped_mb(o.pid, counters),
             )
         )
     qemus = mem_pool.qemu_pids()
@@ -1167,15 +1179,22 @@ def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
     return mb, mem_pool.CPU_PRIORS.get(kind, mem_pool.CPU_PRIORS["single"])
 
 
-def _cluster_nodes() -> set[str]:
-    """The names of every cluster's nodes, those being created included."""
-    names = {vm.name for vm in launch_hold.reserved()}
+def _clusters() -> dict[str, str]:
+    """Every cluster's nodes, each with its cluster's name; one name for
+    all of those being created."""
+    out = {vm.name: "(being created)" for vm in launch_hold.reserved()}
     for c in ClusterInfo.all_names():
         try:
-            names.update(n.name for n in ClusterInfo.load(c).get_nodes())
+            nodes = ClusterInfo.load(c).get_nodes()
         except (ClusterNotFound, RuntimeError, ValueError, OSError):
             continue
-    return names
+        out.update((n.name, c) for n in nodes)
+    return out
+
+
+def _cluster_nodes() -> set[str]:
+    """The names of every cluster's nodes, those being created included."""
+    return set(_clusters())
 
 
 def admitted_mb(mem: int, unmerged: bool) -> int:
@@ -2494,7 +2513,8 @@ def _read_working_sets() -> None:
     """Read what every fork holds, and find the host's QEMUs, before the
     launch lock is taken, for the memory check under it."""
     for vm in _running_vms():
-        working_mb(vm)
+        if vm.fork_mb or vm.cluster_fork:
+            mem_packing.recent_pss_mb(vm.pid)
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
         mem_pool.qemu_pids()
