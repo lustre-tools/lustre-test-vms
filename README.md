@@ -816,18 +816,23 @@ refused, and `--nvme` disks need QEMU 11.1 or later.  Design, clocks, limits and
 
 ltvm admits guests by pooled packing unless `/etc/ltvm.conf`
 chooses another mode (`[memory] packing = reserved` or `measured`,
-under [Packing modes](#packing-modes)). It counts each guest by whether
-a suite queue can evict it:
+under [Packing modes](#packing-modes)). It counts what guests use, not
+their `--mem`:
 
 - A VM a person or agent makes (`ltvm create`, `ltvm cluster create`,
-  the clusters of `ltvm suite run`, other sessions' VMs) counts alone
-  at its worst case: 0.86 of its `--mem` (0.79 for a cluster node)
-  while KSM is merging, which is the most a test guest was seen to
-  hold, and all of its `--mem` when KSM is not. Nothing ever pauses or
-  destroys such a VM to make room.
-- The guests of a running `ltvm suite queue` count at what a test
-  guest holds on average, with one shared margin, because the queue
-  pauses or evicts its own guests if the host runs short.
+  the clusters of `ltvm suite run`, other sessions' VMs) needs room for
+  its worst case to start: 0.86 of its `--mem` (0.79 for a cluster
+  node) while KSM is merging, which is the most a test guest was seen
+  to hold, and all of its `--mem` when KSM is not. It takes most of
+  that for a minute as it boots.
+- After five minutes (on Linux) it counts at what guests like it hold
+  on average, measured on this host once three of them run, with one
+  margin shared by all. The margin always has room for one VM or one
+  whole cluster to go to its worst case. Nothing ever pauses or destroys
+  such a VM to make room.
+- The guests of a running `ltvm suite queue` count at the average from
+  the start, because the queue pauses or evicts its own guests if the
+  host runs short.
 
 A VM starts when the host's available memory, less the reserve (25%
 of RAM, at least 1 GiB and at most 4 GiB unless `[memory] reserve`
@@ -835,10 +840,11 @@ says), holds what the running guests may still grow to and the new
 one. `--wait SECONDS` waits for
 room instead. Commands that wait are let in in the order they came; one
 goes ahead of an earlier one only when there is room for both. On 100 GB
-after the reserve that is 46 VMs of 2.5 GB with KSM merging and 40
-without, where the reserved count admits 40;
-a queue fits about 135 there with KSM merging (78 without guest reclaim)
-and 52 without KSM.
+after the reserve that is about 133 VMs of 2.5 GB with KSM merging (77
+without guest reclaim) and 51 without KSM, where the reserved count
+admits 40. Started all at once, 46 fit with KSM merging and 40 without,
+and more as those settle. A queue fits about 135 there with KSM merging
+(78 without guest reclaim) and 52 without KSM.
 
 Pooled packing holds the reserve back from the memory available now.
 The reserved count held it back from the host's RAM (up to 8 GiB),
@@ -1039,9 +1045,12 @@ about 78 queue guests of 2.5 GB, 98 of 2 GB or 104 cluster nodes of
 2 GB with KSM merging, and 52 of 2.5 GB without KSM, where measured
 would fall back to 40. Guests booted with guest reclaim (see above)
 hold less, so a queue of them fits about 135 of 2.5 GB, 170 of 2 GB or
-209 cluster nodes of 2 GB with KSM merging. Every other guest counts
-at its worst case, as above, reclaim or not: 46 of 2.5 GB, 58 of 2 GB
-or 63 cluster nodes of 2 GB with KSM merging, and 40 of 2.5 GB without.
+209 cluster nodes of 2 GB with KSM merging. Any other guest counts at
+its worst case until it has run five minutes (on Linux), and then as a
+queue's does. When settled guests hold more than the averages ltvm came
+with, their own average counts; when they hold less, it is blended with
+ltvm's, and never taken more than a standard deviation lower, since an
+idle VM may start a test.
 
 It does not need KSM: it reads whether KSM is merging and takes the
 shares to match. KSM counts as merging when it is on and either the
@@ -1049,13 +1058,16 @@ memory it saves (`pages_sharing` plus `ksm_zero_pages`) is at least
 15% of the QEMUs' resident memory, or it scans fast enough to cover
 that memory within 300 seconds, the line `ltvm doctor` reports past.
 With no guests yet, the scan settings decide: whether a scan of the
-host's memory takes at most 300 seconds. Other QEMUs are counted at
-what they hold plus a quarter of the rest of their `-m`
-(`packing_foreign`). A running guest nobody evicts can be counted at
-a share of its `-m` instead of its worst case (`packing_others`, 0 for
-what it holds now). Build containers (`ltvm build`, a deploy that
-rebuilds) count at `packing_build_mb` (8 GiB), or at what they hold
-plus a quarter once that is more, and never over their memory limit.
+host's memory takes at most 300 seconds. Other QEMUs count at what they
+hold, and may take a quarter of the rest of their `-m`
+(`packing_foreign`). Build containers (`ltvm build`, a deploy that
+rebuilds) count at 2 GiB, or at what they hold plus a quarter once that
+is more, never over their memory limit, and may take up to
+`packing_build_mb` (8 GiB). The margin has room for whichever may still
+take the most: one VM, one cluster, one build, or the other QEMUs
+together. `packing_others` sets
+the worst case of a running guest nobody evicts, as a share of its `-m`
+(0 for what it holds now).
 
 What it adds over measured is a watcher in `ltvm suite queue`, which
 reads MemAvailable, memory PSI and swap-out every 2 seconds:
