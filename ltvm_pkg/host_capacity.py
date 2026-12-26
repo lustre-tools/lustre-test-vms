@@ -182,8 +182,9 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
                 "available_mb": pool.available,
                 "reserve_mb": pool.reserve,
                 "margin_mb": pool.margin,
+                "swing_mb": pool.swing,
                 "evictable": bd["evictable"],
-                "fixed": bd["fixed"],
+                "fixed": {**bd["fixed"], "settled": pool.settled},
                 "builds": bd["build"],
                 "other_qemus": bd["qemu"],
                 "free_to_admit_mb": max(0, pool.room),
@@ -201,7 +202,7 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
                 )
                 * page
                 >> 20,
-                "shares": pool.shares,
+                "shares": {k: round(v, 3) for k, v in pool.shares.items()},
             },
             "cpu": {
                 "cpus": cpus,
@@ -263,8 +264,9 @@ def print_report(r: dict[str, Any]) -> None:
     ):
         b = m[key]
         if b["count"]:
+            settled = f" ({b['settled']} settled)" if "settled" in b else ""
             print(
-                f"  {label}: {b['count']}, hold {b['held_mb']} MiB, "
+                f"  {label}: {b['count']}{settled}, hold {b['held_mb']} MiB, "
                 f"counted at {b['counted_mb']} MiB"
             )
     print(f"KSM: {'merging' if r['ksm']['merging'] else 'not merging'}")

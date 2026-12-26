@@ -8,13 +8,14 @@ import math
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from ltvm_pkg import mem_packing, mem_pool, mem_watch, qemu_run
 from ltvm_pkg.mem_pool import NODE, SINGLE, Guest, Tenant
-from ltvm_pkg.vm_state import VMInfo
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
 
 # conftest stubs the live reader; its own test needs the real one.
@@ -74,8 +75,23 @@ class TestSettings:
         assert "packing_soft must be" in capsys.readouterr().err
 
 
-def _q(name: str, held: int, mem: int = 2560, kind: str = SINGLE) -> Guest:
-    return Guest(name, mem, held, kind, evictable=True, age=600)
+def _q(
+    name: str,
+    held: int,
+    mem: int = 2560,
+    kind: str = SINGLE,
+    swapped: int | None = 0,
+) -> Guest:
+    return Guest(
+        name, mem, held, kind, evictable=True, age=600, swapped=swapped
+    )
+
+
+def _own(name: str, held: int, mem: int = 2048, **kw: Any) -> Guest:
+    """A settled guest nobody may evict, whose use says nothing of the
+    shares unless given."""
+    kw = {"age": 600, "swapped": None, **kw}
+    return Guest(name, mem, held, evictable=False, **kw)
 
 
 class TestPlan:
@@ -91,7 +107,7 @@ class TestPlan:
         assert r.fits
 
     def test_margin_grows_with_the_root_of_the_count(self) -> None:
-        guests = [_q(f"g{i}", 500) for i in range(99)]
+        guests = [_q(f"g{i}", 500, swapped=None) for i in range(99)]
         r = mem_pool.plan(
             200000, 0, guests, [], [(2560, SINGLE, False, True)], P, True
         )
@@ -114,7 +130,7 @@ class TestPlan:
         )
         assert r.growth == 0
 
-    def test_other_guests_count_at_their_peak(self) -> None:
+    def test_other_guests_count_at_their_peak_until_they_settle(self) -> None:
         dev = Guest("dev", 4096, 500, SINGLE, evictable=False)
         r = mem_pool.plan(50000, 0, [dev], [], [], P, True)
         peak = mem_pool.PEAKS[SINGLE]
@@ -130,10 +146,11 @@ class TestPlan:
 
 
 class TestEvictability:
-    """Only guests a suite queue may evict share the pooled margin."""
+    """Guests a suite queue may evict pool from the start, others once
+    they have settled."""
 
     def test_evictable_only(self) -> None:
-        guests = [_q(f"g{i}", 500) for i in range(3)]
+        guests = [_q(f"g{i}", 500, swapped=None) for i in range(3)]
         r = mem_pool.plan(
             50000, 0, guests, [], [(2560, SINGLE, False, True)], P, True
         )
@@ -159,9 +176,9 @@ class TestEvictability:
         )
         assert r.need == 2 * math.ceil(mem_pool.PEAKS[NODE] * 2048)
 
-    def test_non_evictable_only(self) -> None:
+    def test_new_guests_nobody_evicts(self) -> None:
         guests = [
-            Guest(f"d{i}", 2048, 600, SINGLE, evictable=False, age=1e4)
+            Guest(f"d{i}", 2048, 600, SINGLE, evictable=False, age=10)
             for i in range(4)
         ]
         r = mem_pool.plan(
@@ -171,8 +188,8 @@ class TestEvictability:
         assert r.growth == 4 * (worst - 600)
         assert r.need == worst
         assert r.margin == 0
-        assert (r.pooled, r.held) == (0, 4)
-        # Their holds do not move the evictable shares.
+        assert (r.pooled, r.held, r.settled) == (0, 4, 0)
+        # Their holds do not move the shares yet.
         assert r.shares[SINGLE] == mem_pool.PRIORS[(True, SINGLE)][0]
 
     def test_mixed(self) -> None:
@@ -279,7 +296,7 @@ class TestEvictability:
         r = mem_pool.plan(
             50000, 0, guests, [], [(1536, SINGLE, False, True)], P, True
         )
-        assert r.shares[SINGLE] == round(1200 / 2048, 3)
+        assert r.shares[SINGLE] == pytest.approx(1200 / 2048)
         assert r.need == 1200
 
     def test_ksm_priors_are_sookies_review_mix(self) -> None:
@@ -308,22 +325,24 @@ class TestEvictability:
         assert lo <= _hundred_gb(mem, kind, ksm, True) <= hi
 
     @pytest.mark.parametrize(
-        ("mem", "kind", "ksm", "n"),
+        ("mem", "kind", "ksm", "settled", "new"),
         [
-            (2560, SINGLE, True, 46),
-            (2048, SINGLE, True, 58),
-            (2048, NODE, True, 63),
-            (2560, SINGLE, False, 40),
-            (2048, NODE, False, 50),
+            (2560, SINGLE, True, 77, 46),
+            (2048, SINGLE, True, 97, 58),
+            (2048, NODE, True, 103, 63),
+            (2560, SINGLE, False, 51, 40),
+            (2048, NODE, False, 65, 50),
         ],
     )
     def test_what_hundred_gb_holds_of_ordinary_guests(
-        self, mem: int, kind: str, ksm: bool, n: int
+        self, mem: int, kind: str, ksm: bool, settled: int, new: int
     ) -> None:
-        """Guests nobody evicts, each at its worst: with KSM merging a
-        few more than the reserved count's 40 and 50, without it the
-        same."""
-        assert _hundred_gb(mem, kind, ksm, False) == n
+        """Guests nobody evicts: about as many as a queue's once they
+        have settled; started all at once, each at its worst, with KSM
+        merging a few more than the reserved count's 40 and 50, without
+        it the same."""
+        assert _hundred_gb(mem, kind, ksm, False) == settled
+        assert _hundred_gb(mem, kind, ksm, False, age=0) == new
 
     def test_describe(self) -> None:
         r = mem_pool.plan(
@@ -338,15 +357,194 @@ class TestEvictability:
         assert "2560 MiB of it not evictable, counted at all its -m" in text
 
 
+class TestSettled:
+    """Guests nobody may evict, five minutes after they started."""
+
+    MEAN, SD = mem_pool.PRIORS[(True, SINGLE)]
+    EXPECT = math.ceil(MEAN * 2048)
+    WORST = math.ceil(mem_pool.PEAKS[SINGLE] * 2048)
+
+    def _plan(self, *guests: Guest, **kw: Any) -> mem_pool.Room:
+        packing = kw.pop("packing", P)
+        return mem_pool.plan(
+            90000, 0, list(guests), kw.pop("tenants", []), [], packing, True
+        )
+
+    def test_many_count_at_their_average(self) -> None:
+        r = self._plan(*(_own(f"d{i}", 500) for i in range(30)))
+        assert (r.held, r.settled) == (30, 30)
+        assert r.growth == 30 * (self.EXPECT - 500)
+        assert r.swing == self.WORST - self.EXPECT
+        sigma = 3 * self.SD * 2048 * math.sqrt(30)
+        rise = mem_pool.RISE_MB_S * 4 * math.sqrt(30)
+        assert r.margin == math.ceil(math.hypot(sigma, r.swing) + rise)
+        # A third less than their worst cases.
+        assert r.growth + r.margin < 0.67 * 30 * (self.WORST - 500)
+        assert "30 settled, counted at their average" in r.describe()[1]
+
+    def test_one_alone_may_still_go_to_its_worst(self) -> None:
+        r = self._plan(_own("dev", 500))
+        assert r.growth + r.margin == self.WORST - 500
+        # Nor do two count at more than both their worst cases.
+        r = self._plan(_own("a", 500), _own("b", 500))
+        assert r.growth + r.margin <= 2 * (self.WORST - 500)
+
+    def test_a_cluster_goes_to_its_worst_together(self) -> None:
+        nodes = [_own(f"c{i}", 500, kind=NODE, cluster="c") for i in range(4)]
+        r = self._plan(*nodes, _own("dev", 500))
+        worst = math.ceil(mem_pool.PEAKS[NODE] * 2048)
+        expect = math.ceil(mem_pool.PRIORS[(True, NODE)][0] * 2048)
+        assert r.swing == 4 * (worst - expect)
+        assert r.breakdown["fixed"]["counted_mb"] == 4 * expect + self.EXPECT
+
+    def test_one_that_holds_more_than_the_average(self) -> None:
+        r = self._plan(_own("big", 1700))
+        assert r.growth == 0
+        assert r.swing == self.WORST - 1700
+        # Its spread ends at its worst case, where it cannot grow.
+        full = self._plan(_own("full", self.WORST))
+        assert (full.growth, full.swing, full.margin) == (0, 0, 0)
+
+    def test_a_young_one_counts_at_its_worst(self) -> None:
+        r = self._plan(_own("new", 500, age=mem_pool.SETTLED_S - 1))
+        assert r.growth == self.WORST - 500
+        assert (r.settled, r.margin) == (0, 0)
+
+    def test_unmerged_ones_count_whole(self) -> None:
+        r = self._plan(_own("nk", 500, unmerged=True))
+        assert (r.growth, r.settled, r.margin) == (2048 - 500, 0, 0)
+
+    def test_macos_keeps_the_worst_case(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mem_pool, "is_macos", lambda: True)
+        r = mem_pool.plan(90000, 0, [_own("d", 500)], [], [], P, False)
+        assert (r.growth, r.settled) == (2048 - 500, 0)
+
+    def test_packing_others_is_the_worst_case(self) -> None:
+        now = mem_packing.replace(P, others=0.0)
+        r = self._plan(_own("a", 500), _own("b", 500), packing=now)
+        assert (r.growth, r.margin) == (0, 0)
+        half = mem_packing.replace(P, others=0.5)
+        r = self._plan(_own("a", 500), packing=half)
+        assert r.growth == self.EXPECT - 500
+        assert r.swing == 1024 - self.EXPECT
+
+    def test_overcommit_divides_the_worst_case(self) -> None:
+        twice = mem_packing.replace(P, overcommit=2.0)
+        r = self._plan(_own("a", 500), packing=twice)
+        # Not under the average.
+        assert (r.growth, r.swing) == (self.EXPECT - 500, 0)
+
+    def test_the_biggest_swing_counts(self) -> None:
+        qemu = Tenant("lv1", "qemu", 4000, 0, swing=7000)
+        builds = [
+            Tenant(f"build {i}", "build", 500, 1500, swing=6000)
+            for i in range(2)
+        ]
+        r = self._plan(_own("dev", 500), tenants=[qemu, *builds])
+        assert r.swing == 7000
+        assert r.tenants == 3000
+        assert r.breakdown["qemu"]["counted_mb"] == 4000
+        # Two other QEMUs may be one cluster.
+        two = [qemu, Tenant("lv2", "qemu", 100, 0, swing=1000)]
+        assert self._plan(tenants=[*two, *builds]).swing == 8000
+
+    def test_a_cgroup_counts_what_is_in_it(self) -> None:
+        inside = _own("in", 500, cgroup="/a/b")
+        qemu = Tenant("lv1", "qemu", 4000, 0, cgroup="/c", swing=7000)
+        limit = mem_pool.Limit("/a", 8192, 8000)
+        r = mem_pool.plan(
+            90000, 0, [inside], [qemu], [], P, True, limits=(limit,)
+        )
+        assert r.swing == 7000
+        # Alone in its cgroup, at its worst case.
+        held = _own("in", 900, cgroup="/a/b")
+        alone = mem_pool.plan(
+            90000, 0, [held], [], [], P, True, limits=(limit,)
+        )
+        assert alone.limit_room == 8000 - (
+            self.WORST + mem_pool.QEMU_EXTRA_MB - 900
+        )
+        assert r.limit_room == 8000 - (
+            self.WORST + mem_pool.QEMU_EXTRA_MB - 500
+        )
+
+
+class TestExpectedShares:
+    MEAN, SD = mem_pool.PRIORS[(True, SINGLE)]
+
+    def _share(self, *guests: Guest) -> float:
+        return mem_pool.expected_shares(guests, True)[SINGLE]
+
+    def test_settled_guests_that_use_less_lower_it(self) -> None:
+        guests = [_own(f"d{i}", 819, swapped=0) for i in range(10)]
+        assert self._share(*guests) == pytest.approx(
+            (self.MEAN + 819 / 2048) / 2
+        )
+        # Two say nothing yet.
+        assert self._share(*guests[:2]) == self.MEAN
+
+    def test_idle_guests_lower_it_only_so_far(self) -> None:
+        guests = [_own(f"d{i}", 10, swapped=0) for i in range(100)]
+        assert self._share(*guests) == pytest.approx(self.MEAN - self.SD)
+
+    def test_swapped_out_memory_is_used(self) -> None:
+        guests = [_own(f"d{i}", 200, swapped=1000) for i in range(3)]
+        assert self._share(*guests) == pytest.approx(1200 / 2048)
+
+    def test_unknown_use_and_young_guests_are_left_out(self) -> None:
+        unknown = [_own(f"u{i}", 1900) for i in range(5)]
+        young = [_own(f"y{i}", 1900, swapped=0, age=20) for i in range(5)]
+        assert self._share(*unknown, *young) == self.MEAN
+
+    def test_without_ksm_reclaim_guests_count_as_the_rest(self) -> None:
+        guests = [
+            _own(f"d{i}", 1800, swapped=0, reclaim=True) for i in range(3)
+        ]
+        got = mem_pool.expected_shares(guests, False)
+        assert got[SINGLE] == pytest.approx(1800 / 2048)
+
+    def test_macos_only_raises_it_and_from_queue_guests(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mem_pool, "is_macos", lambda: True)
+        mean = mem_pool.PRIORS[(False, SINGLE)][0]
+        guests = [_q(f"q{i}", 10) for i in range(20)]
+        assert mem_pool.expected_shares(guests, False)[SINGLE] == mean
+        guests = [_own(f"d{i}", 2048, swapped=0) for i in range(20)]
+        assert mem_pool.expected_shares(guests, False)[SINGLE] == mean
+        guests = [_q(f"q{i}", 2560) for i in range(3)]
+        assert mem_pool.expected_shares(guests, False)[SINGLE] > mean
+
+    def test_a_plan_of_some_guests_takes_the_shares_of_all(self) -> None:
+        r = mem_pool.plan(
+            90000, 0, [], [], [], P, True, shares={SINGLE: 0.6, NODE: 0.5}
+        )
+        assert r.shares == {SINGLE: 0.6, NODE: 0.5}
+
+
 def _hundred_gb(
-    mem: int, kind: str, ksm: bool, evict: bool, reclaim: bool = False
+    mem: int,
+    kind: str,
+    ksm: bool,
+    evict: bool,
+    reclaim: bool = False,
+    age: float = 1e4,
 ) -> int:
     """How many guests of one kind 100 GB of room admits."""
     n = 0
     while True:
         guests = [
             Guest(
-                f"g{i}", mem, 0, kind, evictable=evict, age=1e4, reclaim=reclaim
+                f"g{i}",
+                mem,
+                0,
+                kind,
+                evictable=evict,
+                age=age,
+                reclaim=reclaim,
+                swapped=None,
             )
             for i in range(n)
         ]
@@ -439,8 +637,8 @@ class TestReclaim:
             (2048, SINGLE, True, 170),
             (2560, SINGLE, True, 135),
             (2048, NODE, True, 209),
-            (2048, SINGLE, False, 58),
-            (2048, NODE, False, 63),
+            (2048, SINGLE, False, 168),
+            (2048, NODE, False, 206),
         ],
     )
     def test_what_hundred_gb_holds(
@@ -556,7 +754,9 @@ class TestReaders:
 
     def test_foreign_qemus(self, tmp_path: Path) -> None:
         mb = (1 << 20) // os.sysconf("SC_PAGE_SIZE")
-        argv = "/usr/bin/qemu-system-x86_64\0-name\0guest=lv1,debug\0-m\0size=8388608k\0"
+        argv = (
+            "/usr/libexec/qemu-kvm\0-name\0guest=lv1,debug\0-m\0size=8388608k\0"
+        )
         self._proc(tmp_path, 11, 1000 * mb, cmdline=argv)
         self._proc(
             tmp_path, 12, 1000 * mb, cmdline="qemu-system-x86_64\0-m\0512\0"
@@ -564,7 +764,31 @@ class TestReaders:
         self._proc(tmp_path, 13, 10, cmdline="bash\0")
         with patch.object(mem_pool, "PROC", tmp_path):
             got = mem_pool.foreign_qemus({12}, 0.25)
-        assert got == [Tenant("qemu lv1", "qemu", 1000, (8192 - 1000) // 4)]
+            assert got == [Tenant("qemu lv1", "qemu", 1000, (8192 - 1000) // 4)]
+            now = mem_pool.time.time()
+            with patch.object(mem_pool, "started", return_value=now - 10):
+                assert mem_pool.foreign_qemus({12}, 0.25) == got
+            # Settled: it may still grow, but not with everything else.
+            with patch.object(mem_pool, "started", return_value=now - 900):
+                (old,) = mem_pool.foreign_qemus({12}, 0.25)
+        assert (old.growth, old.swing) == (0, (8192 - 1000) // 4)
+
+    def test_swapped(self, tmp_path: Path) -> None:
+        ksm = "ksm_merging_pages 0\n"
+        swap = "Name:\tqemu\nVmSwap:\t  204800 kB\n"
+        self._proc(tmp_path, 7, 100, ksm_stat=ksm, status=swap)
+        self._proc(tmp_path, 8, 100, ksm_stat="", status=swap)
+        self._proc(tmp_path, 9, 100, status=swap)
+        self._proc(tmp_path, 11, 0, status="Name:\tqemu\nState:\tZ (zombie)\n")
+        with patch.object(mem_pool, "PROC", tmp_path):
+            # A kernel that says it of no process, and a process gone.
+            assert mem_pool.swapped_mb(9, {"run": 1}) == 200
+            assert mem_pool.swapped_mb(10, {"run": 1}) is None
+            assert mem_pool.swapped_mb(11, {"run": 0}) is None
+            assert mem_pool.swapped_mb(7, {"run": 1}) == 200
+            # Another user's: what KSM merged of it cannot be read.
+            assert mem_pool.swapped_mb(8, {"run": 1}) is None
+            assert mem_pool.swapped_mb(8, {"run": 0}) == 200
 
     def test_build_owner(self, tmp_path: Path) -> None:
         proc = tmp_path / "proc"
@@ -617,23 +841,31 @@ class TestReaders:
         ):
             got = {t.name: t for t in mem_pool.builds(8192)}
         assert set(got) == {"build aaaaaaaaaaaa", "build cccccccccccc"}
-        assert got["build aaaaaaaaaaaa"].growth == 8192 - 3072
-        assert got["build cccccccccccc"].growth == 4096 - 1024
+        a, c = got["build aaaaaaaaaaaa"], got["build cccccccccccc"]
+        assert (a.growth, a.swing) == (768, 8192 - 3840)
+        assert (c.growth, c.swing) == (1024, 4096 - 2048)
         assert got["build aaaaaaaaaaaa"].path == str(scope)
 
     @pytest.mark.parametrize(
-        ("held", "limit", "growth"),
+        ("held", "limit", "growth", "swing"),
         [
             # 47 GB is a peak for 80 jobs at once; it is not charged.
-            (3000, 47104, 8192 - 3000),
-            (3000, 4096, 1096),
-            (12000, 47104, 3000),
-            (12000, 14336, 2336),
-            (12000, None, 3000),
+            (500, 47104, 2048 - 500, 8192 - 2048),
+            (500, 1024, 524, 0),
+            (3000, 47104, 750, 8192 - 3750),
+            (3000, 4096, 750, 346),
+            (12000, 47104, 3000, 0),
+            (12000, 14336, 2336, 0),
+            (12000, None, 3000, 0),
         ],
     )
     def test_a_build_is_charged_for_what_it_holds(
-        self, tmp_path: Path, held: int, limit: int | None, growth: int
+        self,
+        tmp_path: Path,
+        held: int,
+        limit: int | None,
+        growth: int,
+        swing: int,
     ) -> None:
         scope = tmp_path / "cg" / ("libpod-" + "a" * 64 + ".scope")
         scope.mkdir(parents=True)
@@ -654,7 +886,7 @@ class TestReaders:
             patch.object(mem_pool, "CGROUP", tmp_path / "cg"),
         ):
             (got,) = mem_pool.builds(8192)
-        assert (got.held, got.growth) == (held, growth)
+        assert (got.held, got.growth, got.swing) == (held, growth, swing)
 
 
 def _running(tmp_vmdir: Path, *specs: tuple[str, int, str]) -> None:  # noqa: F811
@@ -698,6 +930,8 @@ class TestAdmission:
             patch.object(qemu_run, "is_running", return_value=True),
             patch.object(qemu_run, "_read_meminfo_mb", return_value=65536),
             patch.object(mem_pool, "held_mb", return_value=held),
+            patch.object(mem_pool, "swapped_mb", return_value=None),
+            patch.object(mem_pool, "started", return_value=None),
             patch.object(
                 mem_pool,
                 "ksm_counters",
@@ -713,7 +947,7 @@ class TestAdmission:
         ):
             yield
 
-    def test_queue_guests_pool_and_others_peak(
+    def test_queue_guests_and_settled_ones_pool(
         self,
         pooled: Path,
         queue: str,
@@ -731,11 +965,9 @@ class TestAdmission:
             )
         mean, sd = mem_pool.PRIORS[(True, SINGLE)]
         assert need == math.ceil(mean * 2560)
-        grow = 2 * (math.ceil(mean * 2560) - 500)
-        grow += math.ceil(mem_pool.PEAKS[SINGLE] * 2560) - 500
-        margin = math.ceil(
-            3 * sd * 2560 * math.sqrt(3) + mem_pool.RISE_MB_S * 4 * math.sqrt(3)
-        )
+        grow = 3 * (math.ceil(mean * 2560) - 500)
+        swing = math.ceil(mem_pool.PEAKS[SINGLE] * 2560) - need
+        margin = mem_pool.margin([sd * 2560] * 4, P, swing)
         assert room == 20000 - 1024 - grow - margin
         assert fits
 
@@ -751,7 +983,7 @@ class TestAdmission:
             )
         worst = math.ceil(mem_pool.PEAKS[SINGLE] * 2560)
         assert need == worst
-        # No evictable guest, so no margin.
+        # So does the only one running.
         assert room == 20000 - 1024 - (worst - 500)
 
     def test_a_queue_that_stopped_watching_is_not_evictable(
@@ -828,6 +1060,80 @@ class TestAdmission:
             )
         assert need == 2 * math.ceil(mem_pool.PRIORS[(True, NODE)][0] * 2048)
         assert worst == 2 * math.ceil(mem_pool.PEAKS[NODE] * 2048)
+
+    def test_a_guests_age_is_its_qemus(
+        self,
+        pooled: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        """Started again, its record still has the last boot's time."""
+        _running(tmp_vmdir, ("dev", 2048, "me"))
+        since = mem_pool.time.time() - 10
+        with (
+            self._host(60000),
+            patch.object(mem_pool, "started", return_value=since),
+        ):
+            [guest], *_ = qemu_run.pooled_inputs(P)
+        assert 10 <= guest.age < mem_pool.SETTLED_S
+
+    def test_a_cluster_forks_shared_pages_count_once(
+        self,
+        pooled: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        _running(tmp_vmdir, ("c-mds", 2048, "me"))
+        VMInfo(
+            name="c-oss",
+            ip="10.0.0.9",
+            pid=200,
+            mem=2048,
+            last_boot=1,
+            cluster_fork=True,
+        ).save()
+        with (
+            self._host(60000, held=1500),
+            patch.object(mem_packing, "recent_pss_mb", return_value=400),
+        ):
+            guests, *_ = qemu_run.pooled_inputs(P)
+        assert {g.name: g.held for g in guests} == {
+            "c-mds": 1500,
+            "c-oss": 400,
+        }
+
+    def test_a_clusters_nodes_swing_together(
+        self,
+        pooled: Path,
+        tmp_vmdir: Path,  # noqa: F811
+    ) -> None:
+        _running(
+            tmp_vmdir,
+            ("c-mds", 2048, "me"),
+            ("c-oss", 2048, "me"),
+            ("dev", 2048, "me"),
+        )
+        nodes = [
+            {
+                "name": n,
+                "roles": ["mds"],
+                "mdt_disks": 1,
+                "ost_disks": 0,
+                "ip": "",
+            }
+            for n in ("c-mds", "c-oss")
+        ]
+        ClusterInfo(name="c", nodes=nodes).save()
+        with self._host(60000):
+            guests, *_ = qemu_run.pooled_inputs(P)
+        got = {g.name: (g.kind, g.cluster) for g in guests}
+        assert got == {
+            "c-mds": (NODE, "c"),
+            "c-oss": (NODE, "c"),
+            "dev": (SINGLE, ""),
+        }
+        swing = mem_pool.plan(60000, 0, guests, [], [], P, True).swing
+        prior = mem_pool.PRIORS[(True, NODE)][0]
+        worst = math.ceil(mem_pool.PEAKS[NODE] * 2048)
+        assert swing == 2 * (worst - math.ceil(prior * 2048))
 
     def test_reclaim_guests_use_their_prior(
         self,

@@ -179,15 +179,20 @@ what an admin could set; the `margin:` line of a pooled refusal says
 whether KSM is merging. `ltvm install` and `ltvm doctor --fix` turn KSM
 on. Pass this to the user rather than act on it.
 
-The default admission is `[memory] packing = pooled`: a VM
-you create counts at the most a test guest holds (0.86 of `--mem`,
-0.79 for a cluster node, with KSM merging; all of it without),
-divided by `[memory] overcommit` when the admin set it, and must fit the host's available memory less the reserve (25%, at most
-4 GiB under pooled unless the admin set `reserve`). Only an
-`ltvm suite queue`'s own guests are packed tighter, because the queue
-pauses or evicts them when memory runs short; nothing ever pauses or
-destroys a VM you made. A refusal under pooled prints the pooled
-arithmetic (`pooled:`, `guests:`, `margin:` lines).
+The default admission is `[memory] packing = pooled`, which counts what
+guests use. To start, a VM you create needs room for the most a test
+guest holds (0.86 of `--mem`, 0.79 for a cluster node, with KSM merging;
+all of it without), divided by `[memory] overcommit` when the admin set
+it, within the host's available memory less the reserve (25%, at most
+4 GiB under pooled unless the admin set `reserve`). Five minutes later it
+counts at the average of the guests like it on the host, with a margin
+shared by all, so room comes back as VMs settle: when a big cluster or a
+batch of VMs does not fit at once, wait for that (`--wait`) rather than
+make them smaller. An `ltvm suite queue`'s own guests count at the
+average from the start, because the queue pauses or evicts them when
+memory runs short; nothing ever pauses or destroys a VM you made. A
+refusal under pooled prints the pooled arithmetic (`pooled:`, `guests:`,
+`margin:` lines).
 
 On macOS only a suite queue's guests are packed that way. A VM you
 create counts at all of its `--mem`, with the other VMs like it and the
