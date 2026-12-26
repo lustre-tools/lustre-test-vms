@@ -1047,6 +1047,8 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
     info_path = SOCKETS / f"{name}.info"
     if not info_path.exists():
         return False
+    if getattr(args, "require_new", False):
+        die(f"{name} already exists")
     vm = VMInfo.load(name)
     if getattr(args, "ost_pi", None) and args.ost_pi != vm.ost_pi:
         die(f"{name} already exists with a different OST PI layout")
@@ -4310,7 +4312,7 @@ def cmd_reimage(args: argparse.Namespace) -> None:
         vm.kernel, vm.kver = kernel, kver
         vm.os_id, vm.variant = target, variant
         vm.shmrdma_kmod = shmrdma.image_has_kmod(image)
-        vm.last_deploy, vm.build_path = 0, ""
+        vm.last_deploy, vm.build_path, vm.setup_source = 0, "", ""
         if not as_user:
             _chown_disks_to_sudo_user(vm)
         vm.save()

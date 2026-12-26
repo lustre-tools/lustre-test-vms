@@ -1,0 +1,270 @@
+"""Portable descriptions, including the real argument parsers for replay."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ltvm_pkg import setup_export as export
+from ltvm_pkg import setup_import as imp
+from ltvm_pkg import setup_source as src
+from ltvm_pkg import vm_state
+from ltvm_pkg.cli import portable
+from ltvm_pkg.cli.util import release_tag_file
+from ltvm_pkg.setup_schema import Record, validate
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests.test_parser_coverage import ltvm
+
+
+@pytest.fixture
+def vm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> VMInfo:
+    monkeypatch.setattr(vm_state, "SOCKETS", tmp_path)
+    monkeypatch.setattr(export, "qemu_build", lambda arch: "test QEMU")
+    monkeypatch.setattr(export, "mounted", lambda vm: True)
+    kdir = tmp_path / "kernels" / "linux-5.14"
+    kdir.mkdir(parents=True)
+    kernel = kdir / "vmlinuz"
+    image = kdir / "base.ext4"
+    kernel.write_bytes(b"kernel")
+    image.write_bytes(b"image")
+    vm = VMInfo(
+        "co7-original",
+        "10.25.12.8",
+        kernel=str(kernel),
+        image=str(image),
+        kver="5.14",
+        os_id="rocky9",
+        mdt_disks=2,
+        ost_disks=3,
+        mem=3072,
+        vcpus=4,
+        creator="private-user",
+    )
+    vm.save()
+    monkeypatch.setattr(
+        imp,
+        "resolve_os_artifacts",
+        lambda *a: SimpleNamespace(kernel=kernel, image=image),
+    )
+    return vm
+
+
+@pytest.fixture
+def doc(vm: VMInfo) -> Record:
+    return export.describe(vm.name)
+
+
+def test_vm_round_trip(
+    vm: VMInfo, doc: Record, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = json.dumps(doc)
+    for private in (vm.name, vm.ip, vm.creator, str(tmp_path)):
+        assert private not in text
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+    pasted, directory = portable.read_description("-")
+    assert pasted == doc and directory is None
+    p = imp.plan(pasted, "co8-new")
+    assert not p.fetch and not p.problems
+    parser = ltvm.build_parser()
+    args = parser.parse_args(p.create)
+    assert args.require_new
+    assert (args.mem, args.vcpus, args.mdt_disks, args.ost_disks) == (
+        3072,
+        4,
+        2,
+        3,
+    )
+    calls = []
+    monkeypatch.setattr(imp, "_run", calls.append)
+    imp.execute(doc, p)
+    assert calls == [p.create, ["llmount", "co8-new"]]
+    with pytest.raises(FileExistsError):
+        imp.plan(doc, vm.name)
+
+
+def test_paste_ends_at_close_brace(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = {"quote": 'a } " {', "array": [1, 2]}
+    stream = io.StringIO(json.dumps(data, indent=2) + "\nco9-new\n")
+    monkeypatch.setattr(stream, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", stream)
+    assert portable.read_description("-") == (data, None)
+    assert stream.readline() == "co9-new\n"
+
+
+def test_file_and_duplicate_keys(tmp_path: Path, vm: VMInfo) -> None:
+    path = tmp_path / "setup.json"
+    args = ltvm.build_parser().parse_args(
+        ["export", vm.name, "--thin", "-o", str(path)]
+    )
+    assert portable.cmd_export(args) == 0
+    assert portable.read_description(str(path)) == (
+        export.describe(vm.name),
+        tmp_path,
+    )
+    assert portable.cmd_export(args) != 0
+    path.write_text('{"kind":"vm","kind":"cluster"}')
+    with pytest.raises(ValueError, match="duplicate"):
+        portable.read_description(str(path))
+
+
+def test_release_and_verify_after_fetch(
+    vm: VMInfo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = release_tag_file(tmp_path, "5.14")
+    marker.parent.mkdir()
+    marker.write_text("artifacts-v1\n")
+    doc = export.describe(vm.name)
+
+    def missing(*args: object) -> None:
+        raise FileNotFoundError
+
+    resolver = imp.resolve_os_artifacts
+    monkeypatch.setattr(imp, "resolve_os_artifacts", missing)
+    p = imp.plan(doc, "co9-new")
+    assert not p.problems
+    assert "/artifacts-v1/manifest-rocky9-x86_64-5.14.json" in p.fetch[0][-1]
+    ltvm.build_parser().parse_args(p.fetch[0])
+    calls = []
+    monkeypatch.setattr(imp, "_run", calls.append)
+    monkeypatch.setattr(imp, "resolve_os_artifacts", resolver)
+    Path(vm.image).write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="image_sha256"):
+        imp.execute(doc, p)
+    assert calls == p.fetch
+
+
+def test_cluster(vm: VMInfo, tmp_path: Path) -> None:
+    nodes = []
+    for suffix, roles in [("srv", ["mgs", "mds", "oss"]), ("c", ["client"])]:
+        vm.name = "co8-" + suffix
+        if suffix == "c":
+            vm.mdt_disks = vm.ost_disks = 0
+            vm.setup_source = json.dumps(
+                {"lustre": {"kind": "build", "source": src.ATTACHMENT}}
+            )
+        vm.save()
+        nodes.append(
+            dict(
+                name=vm.name,
+                roles=roles,
+                mdt_disks=vm.mdt_disks,
+                ost_disks=vm.ost_disks,
+            )
+        )
+    ClusterInfo(
+        "co8",
+        nodes,
+        fstype="ldiskfs",
+        ip_family="ipv6",
+        mdt_placement="consecutive",
+    ).save()
+    doc = export.describe("co8")
+    assert doc["nodes"][1]["build"] == "b2"
+    doc["nodes"][1]["count"] = 2
+    doc["nodes"].append(
+        dict(id="backup", roles=["failover"], failover_for="srv")
+    )
+    assert imp.plan(doc, "co9").problems
+    (tmp_path / "configure.ac").touch()
+    (tmp_path / "lnet").mkdir()
+    (tmp_path / "lustre").mkdir()
+    p = imp.plan(doc, "co9", lustre_tree=[f"b2={tmp_path}"])
+    assert not p.problems
+    assert "mgs+mds+oss:co9-srv:2:3" in p.create
+    assert "co9-backup=co9-srv" in p.create
+    parser = ltvm.build_parser()
+    parser.parse_args(p.create)
+    deploy = parser.parse_args(p.after[0])
+    assert deploy.only_nodes == ["co9-c1", "co9-c2"]
+    assert deploy.ip_family == "ipv6" and deploy.mdt_placement == "consecutive"
+    assert p.after[1] == ["cluster", "llmount", "co9"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("schema", "ltvm-setup/2"),
+        ("kind", "disk"),
+        ("unknown", True),
+        ("nodes", []),
+        ("nodes", [dict(id="../x", roles=[])]),
+        ("nodes", [dict(id="vm", roles=[], count=2)]),
+        ("nodes", [dict(id="vm", roles=[], build="missing")]),
+        ("nodes", [dict(id="vm", roles=[], osts=True)]),
+        ("reproducer", "run me"),
+    ],
+)
+def test_invalid(doc: Record, field: str, value: object) -> None:
+    with pytest.raises(ValueError):
+        validate({**doc, field: value})
+
+
+def test_no_create_on_missing_source(
+    vm: VMInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vm.update_deploy(42, "/private/local", vm.kver)
+    doc = export.describe(vm.name)
+    assert "/private/local" not in json.dumps(doc)
+    p = imp.plan(doc, "co9-new")
+    monkeypatch.setattr(imp, "_run", lambda cmd: pytest.fail(str(cmd)))
+    with pytest.raises(ValueError, match="--source b1"):
+        imp.execute(doc, p)
+
+
+def test_source_identification_and_attachment(
+    vm: VMInfo, tmp_path: Path
+) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tree), *args], check=True)
+
+    git("init", "-q")
+    (tree / "configure.ac").write_text("source")
+    git("add", "configure.ac")
+    git(
+        "-c",
+        "user.email=test@example.org",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-qm",
+        "base",
+    )
+    git("remote", "add", "origin", src.UPSTREAM)
+    assert src.identify(tree)["kind"] == "attachment"
+    git("update-ref", "refs/remotes/origin/master", "HEAD")
+    pinned = src.identify(tree)
+    assert pinned["kind"] == "git" and len(pinned["commit"]) == 40
+    (tree / "local").write_text("change")
+    dirty = src.identify(tree)
+    assert dirty["kind"] == "attachment"
+    old = src.deployment(tree, {"setup_source": pinned})
+    assert json.loads(old)["lustre"]["source"] == src.ATTACHMENT
+    provenance = src.deployment(
+        tree, {"setup_source": dirty}, configure="--enable-debug"
+    )
+    vm.update_deploy(42, str(tree), vm.kver, provenance)
+    paths = {}
+    doc = export.describe(vm.name, sources=paths)
+    export.attach_sources(doc, paths, tmp_path)
+    p = imp.plan(doc, "co9-copy", directory=tmp_path)
+    assert not p.problems and "b1" in p.attachments
+    ltvm.build_parser().parse_args(p.after[0])
+    dest = tmp_path / "copy"
+    dest.mkdir()
+    src.unpack_source(p.attachments["b1"], dest, dirty["tree_sha256"])
+    assert (dest / "local").read_text() == "change"
+    assert not (dest / ".git").exists()
+    (tree / "local").write_text("later edits")
+    with pytest.raises(ValueError, match="verify"):
+        export.attach_sources(doc, paths, tmp_path / "other")

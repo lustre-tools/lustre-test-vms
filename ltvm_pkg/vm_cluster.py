@@ -3428,6 +3428,10 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         # Shared from here to the end of the streams: they may run beside
         # another deploy's, but no other build or refresh may rewrite these
         # stagings under them.  No kernel means that group's nodes fail anyway.
+        from .lustre_build import read_staging_meta
+        from .setup_source import deployment
+
+        setup_sources: dict[str, str] = {}
         zfs_by_node: dict[str, Path | None] = {}
         with contextlib.ExitStack() as stream_locks:
             for (target, kernel_name, arch, variant), members in groups.items():
@@ -3436,18 +3440,27 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                         artifact_lock.using(ARTIFACTS_DIR / target / arch)
                     )
                 if kernel_name:
-                    stream_locks.enter_context(
-                        staging_lock(
-                            _staging_path(
-                                build,
-                                target,
-                                arch=arch,
-                                kernel=kernel_name,
-                                variant=variant,
-                            ),
-                            exclusive=False,
-                        )
+                    staging = _staging_path(
+                        build,
+                        target,
+                        arch=arch,
+                        kernel=kernel_name,
+                        variant=variant,
                     )
+                    stream_locks.enter_context(
+                        staging_lock(staging, exclusive=False)
+                    )
+                    meta = read_staging_meta(staging)
+                    record = deployment(
+                        src,
+                        meta,
+                        userspace=userspace_only,
+                        configure=getattr(args, "configure", None),
+                        unsupported=bool(
+                            e2fsprogs or zfs_source or zfs_arc_max is not None
+                        ),
+                    )
+                    setup_sources.update(dict.fromkeys(members, record))
                 # Which ZFS to ship is the staged build's decision (osd_zfs.ko
                 # is linked against one specific build), so resolve it once
                 # per build rather than per node.
@@ -3515,7 +3528,9 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         for node in deploy_nodes:
             try:
                 vm = VMInfo.load(node.name)
-                vm.update_deploy(_now, build, vm.kver)
+                vm.update_deploy(
+                    _now, build, vm.kver, setup_sources.get(node.name, "")
+                )
             except VMNotFound:
                 pass
             except PermissionError:
