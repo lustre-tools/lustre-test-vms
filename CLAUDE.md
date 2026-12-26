@@ -3191,9 +3191,14 @@ holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
 new machine and the queue's running ones have grown to what they are
 expected to hold, less what their files hold now (`st_blocks`).
 The queue uses disk history when available and pooled forecasts for
-standard sparse ldiskfs layouts without history. Custom layouts fall
-back to the standalone `Growth` estimate. The disk watcher tries to
-reclaim idle fork templates before evicting a running job near the floor.
+standard sparse ldiskfs layouts without history. For other layouts
+without history, the queue uses the same allowance as `create` for
+sparse disks, including local NVMe drives. It counts disk size and
+count overrides in `--create-opt` and `--cluster-create-opt`.
+With `--disk-prealloc`, the queue always reserves the full data disk
+capacity because QEMU needs that space before the test starts.
+The disk watcher reclaims idle fork templates before evicting a running
+job near the floor.
 A machine that outgrows its forecast owes a quarter more than it holds
 (at least 128 MiB, `disk_floor.outgrown`), not its whole virtual disk:
 of 193 machines in one night's queues 32 outgrew it, the largest holding
@@ -3563,7 +3568,10 @@ just ended) and a node that rebooted while the run went is a crash
 the results but the machine is still remade, and its times stay out of
 the store.  Cluster creates run one at a time
 (`Queue.cluster_create`): two that each got part of their nodes would
-wait on each other for memory.  The owner check covers every node: a cluster is
+wait on each other for memory. The queue passes `--require-new` when
+creating a single VM or a single VM template. If another VM has taken
+the name since the queue checked it, create leaves that VM alone.
+The owner check covers every node. A cluster is
 the queue's only when its record's owner and every VM of its names,
 the record's or the shape's (a failed create can leave some), are the
 queue's; destroy is `cluster destroy` and then `destroy` of any node of

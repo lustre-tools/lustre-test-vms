@@ -24,6 +24,7 @@ from ltvm_pkg import (
     suite_shape,
     vm_cluster,
     vm_commands,
+    vm_state,
     whpx,
     whpx_create,
     whpx_launch,
@@ -291,6 +292,83 @@ def test_nvme_disks_count_for_every_node() -> None:
     cfg = {"create_opts": ["--nvme", "1G", "--nvme=2G"]}
     assert qd.nvme_bytes(suite_shape.single_default({}), cfg) == 3 * G
     assert qd.nvme_bytes(suite_shape.single_default({}), {}) == 0
+
+
+def test_cluster_nvme_matches_create() -> None:
+    shape = suite_shape.parse("cluster:clients=2,run_from=mds1", {})
+    cfg = {
+        "cluster_create_opts": [
+            "--client-nvme",
+            "1G",
+            "--client-nvme=2G",
+            "--node-nvme",
+            "q-oss1=1G",
+            "--node-nvme=q-c1=2G",
+        ]
+    }
+    nodes = suite_shape.cluster_nodes("q", shape)
+    sizes = vm_cluster._node_nvme_sizes(
+        nodes, ["1G", "2G"], ["q-oss1=1G", "q-c1=2G"]
+    )
+    assert qd.nvme_bytes(shape, cfg) == sum(map(sum, sizes.values())) == 12 * G
+    assert (
+        qd.Growth.capacity(shape, cfg).data
+        == qd.Growth.capacity(shape, {}).data + 12 * G
+    )
+
+
+@pytest.mark.parametrize(
+    "prealloc", [[], ["--disk-prealloc"], ["--disk-prealloc=full"]]
+)
+def test_queue_reserves_the_disks_create_will_allocate(
+    tmp_path, rdir, prealloc
+):
+    q = _queue(
+        tmp_path,
+        [],
+        HookOps({}),
+        create_opts=[
+            "--disk-size=3G",
+            "--disk-size",
+            "2G",
+            "--mdt-disks=0",
+            "--ost-disks",
+            "3",
+            "--nvme=2G",
+            *prealloc,
+        ],
+        cluster_create_opts=[
+            "--disk-size=2G",
+            "--client-nvme=1G",
+            "--mgt-disk",
+            *prealloc,
+        ],
+    )
+    watch = sq.DiskWatch(q, 15 * G)
+    watch.history = disk_usage.History(tmp_path / "empty.json")
+    assert watch.candidate("single").data == (8 if prealloc else 4) * G
+    assert watch.candidate("cluster").data == (16 if prealloc else 8) * G
+
+
+def test_history_cannot_discount_preallocated_disks(
+    tmp_path, rdir, monkeypatch
+):
+    q = _queue(
+        tmp_path,
+        [],
+        HookOps({}),
+        create_opts=["--disk-prealloc", "--disk-size=1G"],
+    )
+    watch = sq.DiskWatch(q, 15 * G)
+    small = sq.resource_estimate.Estimate(M, 0, M)
+    monkeypatch.setattr(
+        watch,
+        "forecast",
+        lambda *args, **kwargs: {"root": small, "data": small},
+    )
+    machine = watch.candidate("single")
+    assert machine.data == 6 * G
+    assert machine.data_estimate is None
 
 
 def test_queue_records_disk_end_and_peak(
@@ -740,16 +818,8 @@ class TestFileBackedRam:
         self, windows: Path
     ) -> None:
         nodes = [
-            SimpleNamespace(
-                name=name,
-                failover_for=None,
-                is_mgs=False,
-                is_mds=False,
-                own_mgt=False,
-                mdt_disks=0,
-                ost_disks=0,
-            )
-            for name in ("cl-mds", "cl-client")
+            vm_state.ClusterNode("cl-mds", ["mgs", "mds"], mdt_disks=1),
+            vm_state.ClusterNode("cl-client", ["client"]),
         ]
         with pytest.raises(SystemExit):
             vm_cluster._require_cluster_disk(

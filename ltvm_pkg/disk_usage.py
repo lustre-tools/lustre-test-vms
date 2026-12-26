@@ -37,7 +37,7 @@ def queue_memory(
         # The RAM is a shared memfd.
         or spec.get("rdma")
         or cfg.get("no_ksm")
-        or cfg.get("cluster_create_opts" if cluster else "create_opts")
+        or suite_shape.create_opts(cfg, spec["kind"])
         or suite_shape.uses_snapshots(cfg, spec)
     ):
         return None
@@ -62,8 +62,7 @@ def queue_prior(
     spec: dict[str, Any], cfg: dict[str, Any]
 ) -> dict[str, resource_estimate.Estimate]:
     """Cold forecasts for the standard sparse ldiskfs queue layouts."""
-    cluster = spec["kind"] == suite_shape.CLUSTER
-    opts = cfg.get("cluster_create_opts" if cluster else "create_opts")
+    opts = suite_shape.create_opts(cfg, spec["kind"])
     size = disk_floor.disk_size(spec)
     if (
         opts
@@ -118,8 +117,7 @@ def profile(spec: dict[str, Any], cfg: dict[str, Any]) -> str:
             shape.pop(key, None)
     if suite_shape.uses_snapshots(cfg, spec):
         shape["snapshots"] = True
-    cluster = shape["kind"] == suite_shape.CLUSTER
-    opts = cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+    opts = suite_shape.create_opts(cfg, spec["kind"])
     return json.dumps(
         [
             shape,

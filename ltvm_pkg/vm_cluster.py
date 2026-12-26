@@ -740,7 +740,6 @@ def _create_one_node(
     `nics` is an optional list of canonical `--nic` spec strings that get
     applied uniformly to every node; cmd_cluster_create has parsed them.
     """
-    mgs_disk = int(node.own_mgt)
     # No `sudo` prefix when already root: cluster create requires root, so
     # a nested sudo would reset SUDO_USER to "root" in the child and the
     # child's ~/.ssh bookkeeping would target root's home instead of the
@@ -778,7 +777,7 @@ def _create_one_node(
     # The result mounted fine, because the backing files are
     # identical-size scratch images, while OSTDEV1 pointed at the
     # spurious disk and the last real OST disk went unused.
-    cmd += ["--mdt-disks", str(node.mdt_disks + mgs_disk)]
+    cmd += ["--mdt-disks", str(node.mdt_slots)]
     cmd += ["--ost-disks", str(node.ost_disks)]
     for nic in nics or []:
         cmd += ["--nic", nic]
@@ -1611,7 +1610,7 @@ def _require_cluster_disk(
     for n in node_specs:
         disks = 0
         if not n.failover_for:
-            disks = n.mdt_disks + int(n.own_mgt) + n.ost_disks
+            disks = n.mdt_slots + n.ost_disks
         data += disks * size + sum(node_nvme.get(n.name) or [])
     room = room or {}
     data_dir = Path(
@@ -1621,7 +1620,7 @@ def _require_cluster_disk(
     machine = disk_floor.new_machine(
         data_dir,
         len(nodes) * disk_floor.ROOT_GROWTH,
-        data if preallocate else int(data * disk_floor.DATA_FILL),
+        disk_floor.data_growth(data, preallocate),
         nodes=nodes,
         name=cluster_name,
         **room,
@@ -1779,7 +1778,7 @@ def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
     """Only matching block device layouts can load the same QEMU state."""
     groups: dict[tuple[int, int], list[str]] = {}
     for node in nodes:
-        key = (node.mdt_disks + int(node.own_mgt), node.ost_disks)
+        key = (node.mdt_slots, node.ost_disks)
         groups.setdefault(key, []).append(node.name)
     return [group for group in groups.values() if len(group) > 1]
 

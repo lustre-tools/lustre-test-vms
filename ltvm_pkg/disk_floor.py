@@ -39,6 +39,7 @@ from . import (
     site_config,
     suite_shape,
 )
+from .vm_state import DISK_SIZE_BYTES
 
 if TYPE_CHECKING:
     from . import disk_reserve
@@ -62,8 +63,6 @@ ROOT_GROWTH = 3 * GIB
 DATA_FILL = 0.5
 # How often a create waiting for disk space looks again.
 POLL_SECONDS = 10
-# `ltvm create`'s own default data disk size (vm_state.DISK_SIZE_BYTES).
-CREATE_DISK = 500 * MIB
 
 _SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\s*$", re.IGNORECASE)
 _UNITS = {"": GIB, "K": 1 << 10, "M": MIB, "G": GIB, "T": 1 << 40}
@@ -225,40 +224,27 @@ def data_disks(spec: dict[str, Any]) -> int:
     if spec["kind"] == suite_shape.SINGLE:
         mdt, ost = suite_shape.single_disks(spec)
         return int(mdt) + int(ost)
-    # Node specs are roles:vm[:disks[:osts]] (cluster create's form): a
-    # node with both mds and oss takes `disks` of each, or `osts` OSTs.
-    n = int(spec["mgs"] in ("disk", "oss"))
-    for s in suite_shape.node_specs("x", spec):
-        parts = s.split(":")
-        roles = set(parts[0].split("+"))
-        counts = [int(p) for p in parts[2:] if p.isdigit()]
-        if roles == {"client"}:
-            continue
-        if not counts:
-            n += 1
-        elif {"mds", "oss"} <= roles:
-            n += counts[0] + (counts[1] if len(counts) > 1 else counts[0])
-        else:
-            n += counts[0]
-    return n
+    return sum(
+        node.mdt_slots + node.ost_disks
+        for node in suite_shape.cluster_nodes("x", spec)
+    )
 
 
 def disk_size(spec: dict[str, Any]) -> int:
     d = spec.get("disk")
     if not d:
-        return CREATE_DISK
+        return DISK_SIZE_BYTES
     try:
         return parse_size(d)
     except SizeError:
-        return CREATE_DISK
+        return DISK_SIZE_BYTES
 
 
 def _option_values(
     spec: dict[str, Any], cfg: dict[str, Any], flag: str
 ) -> list[str]:
     """The values of create option *flag* a queue passes for *spec*."""
-    cluster = spec["kind"] == suite_shape.CLUSTER
-    opts = cfg.get("cluster_create_opts" if cluster else "create_opts") or []
+    opts = suite_shape.create_opts(cfg, spec["kind"])
     return [
         arg.partition("=")[2] if "=" in arg else opts[i + 1]
         for i, arg in enumerate(opts)
@@ -266,11 +252,52 @@ def _option_values(
     ]
 
 
+def target_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
+    """Capacity of the Lustre disks after create option overrides."""
+    sizes = _option_values(spec, cfg, "--disk-size")
+    size = parse_size(
+        sizes[-1]
+        if sizes
+        else spec.get("disk") or cfg.get("disk_size") or DISK_SIZE_BYTES
+    )
+    if spec["kind"] == suite_shape.CLUSTER:
+        disks = data_disks(spec)
+        opts = suite_shape.create_opts(cfg, spec["kind"])
+        if spec["mgs"] == "combined" and "--mgt-disk" in opts:
+            disks += 1
+    else:
+        mdt, ost = suite_shape.single_disks(spec)
+        mdts = _option_values(spec, cfg, "--mdt-disks")
+        osts = _option_values(spec, cfg, "--ost-disks")
+        disks = int(mdts[-1] if mdts else mdt) + int(osts[-1] if osts else ost)
+    return disks * size
+
+
 def nvme_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
     """The size of the --nvme disks a machine of shape *spec* gets."""
-    nodes = len(suite_shape.node_names("x", spec))
-    return nodes * sum(
-        parse_size(size) for size in _option_values(spec, cfg, "--nvme")
+    if spec["kind"] == suite_shape.SINGLE:
+        return sum(
+            parse_size(size) for size in _option_values(spec, cfg, "--nvme")
+        )
+    clients = sum(
+        node.is_client for node in suite_shape.cluster_nodes("x", spec)
+    )
+    drives = _option_values(spec, cfg, "--client-nvme")
+    named = _option_values(spec, cfg, "--node-nvme")
+    return clients * sum(parse_size(size) for size in drives) + sum(
+        parse_size(item.partition("=")[2]) for item in named
+    )
+
+
+def data_growth(capacity: int, preallocate: bool) -> int:
+    """Preallocated drives need their full size before the guest boots."""
+    return capacity if preallocate else int(capacity * DATA_FILL)
+
+
+def preallocated(spec: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    return any(
+        opt.partition("=")[0] == "--disk-prealloc"
+        for opt in suite_shape.create_opts(cfg, spec["kind"])
     )
 
 
@@ -283,11 +310,18 @@ class Growth:
     data: int
 
     @classmethod
-    def of(cls, spec: dict[str, Any]) -> Growth:
+    def of(
+        cls, spec: dict[str, Any], cfg: dict[str, Any] | None = None
+    ) -> Growth:
+        cfg = cfg or {}
         nodes = len(suite_shape.node_names("x", spec))
+        try:
+            capacity = target_bytes(spec, cfg) + nvme_bytes(spec, cfg)
+        except (TypeError, ValueError):
+            # Leave diagnostics for invalid pass-through options to create.
+            capacity = data_disks(spec) * disk_size(spec)
         return cls(
-            root=nodes * ROOT_GROWTH,
-            data=int(data_disks(spec) * disk_size(spec) * DATA_FILL),
+            nodes * ROOT_GROWTH, data_growth(capacity, preallocated(spec, cfg))
         )
 
     def where(self, root_dir: Path, data_dir: Path) -> list[tuple[Path, int]]:
@@ -298,35 +332,18 @@ class Growth:
         """The provisioned disks, with room for qcow2 metadata."""
         from .vm_state import ROOT_SIZE_BYTES
 
-        cluster = spec["kind"] == suite_shape.CLUSTER
-
-        def values(flag: str) -> list[str]:
-            return _option_values(spec, cfg, flag)
-
         nodes = len(suite_shape.node_names("x", spec))
-        root_args = values("--root-size")
+        root_args = _option_values(spec, cfg, "--root-size")
         root = parse_size(
             root_args[-1]
             if root_args
             else cfg.get("root_size") or ROOT_SIZE_BYTES
         )
-        size_args = values("--disk-size")
-        size = parse_size(
-            size_args[-1]
-            if size_args
-            else spec.get("disk") or cfg.get("disk_size") or CREATE_DISK
-        )
-        disks = data_disks(spec)
-        if not cluster:
-            mdt, ost = suite_shape.single_disks(spec)
-            disks = int((values("--mdt-disks") or [str(mdt)])[-1]) + int(
-                (values("--ost-disks") or [str(ost)])[-1]
-            )
         # The queue's internal snapshot can pin a second copy of the root.
         root_copies = 2 if suite_shape.uses_snapshots(cfg, spec) else 1
         return cls(
             nodes * root_copies * (root + root // 64 + 16 * MIB),
-            disks * size + nvme_bytes(spec, cfg),
+            target_bytes(spec, cfg) + nvme_bytes(spec, cfg),
         )
 
 

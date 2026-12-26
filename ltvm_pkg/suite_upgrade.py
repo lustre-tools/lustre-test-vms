@@ -134,19 +134,18 @@ def node_groups(name: str, shape: dict[str, Any]) -> dict[str, list[str]]:
             p.split("=") for p in suite_shape.failover_pairs(name, shape)
         )
     }
-    for spec in suite_shape.node_specs(name, shape):
-        roles, node = spec.split(":")[:2]
+    for primary_node in suite_shape.cluster_nodes(name, shape):
+        node = primary_node.name
         nodes = [node] + ([partner[node]] if node in partner else [])
         groups["all"] += nodes
-        if roles == "client":
+        if primary_node.roles == ["client"]:
             groups["clients"] += nodes
             groups[f"client{len(groups['clients'])}"] = nodes
             continue
         groups["servers"] += nodes
-        kinds = set(roles.split("+"))
-        if kinds & {"mds", "mgs"}:
+        if primary_node.is_mds or primary_node.is_mgs:
             groups["mds"] += nodes
-        if "oss" in kinds:
+        if primary_node.is_oss:
             groups["oss"] += nodes
     return groups
 

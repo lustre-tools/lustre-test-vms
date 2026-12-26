@@ -1381,6 +1381,21 @@ class ClusterNode:
         return self.is_mgs and (self.mgt_disk or not self.is_mds)
 
     @property
+    def mdt_slots(self) -> int:
+        """Disks passed to create --mdt-disks, including a separate MGT."""
+        return self.mdt_disks + int(self.own_mgt)
+
+    def create_spec(self) -> str:
+        """Node argument for cluster create. A separate MGT on an MDS
+        also needs --mgt-disk."""
+        fields = ["+".join(self.roles), self.name]
+        if self.is_mds:
+            fields.append(str(self.mdt_disks))
+        if self.is_oss:
+            fields.append(str(self.ost_disks))
+        return ":".join(fields)
+
+    @property
     def is_mds(self) -> bool:
         return "mds" in self.roles
 

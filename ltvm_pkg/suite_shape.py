@@ -124,7 +124,7 @@ from typing import Any
 from . import host_dump, whpx_create
 from .deploy import FSTYPES, ROLE_FSTYPES
 from .nvme_pi import layout_problem
-from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS
+from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS, ClusterNode
 
 SINGLE = "single"
 CLUSTER = "cluster"
@@ -535,6 +535,11 @@ _SNAPSHOT_OPTS = {
 }
 
 
+def create_opts(cfg: dict[str, Any], kind: str) -> list[str]:
+    key = "cluster_create_opts" if kind == CLUSTER else "create_opts"
+    return list(cfg.get(key) or [])
+
+
 def snapshot_shape_refusal(
     cfg: dict[str, Any], spec: dict[str, Any]
 ) -> str | None:
@@ -546,11 +551,7 @@ def snapshot_shape_refusal(
         if spec.get("failover"):
             return "failover pairs (a target may be on either node)"
         return "--no-keep-mounted"
-    opts = (
-        cfg.get("cluster_create_opts")
-        if spec["kind"] == CLUSTER
-        else cfg.get("create_opts")
-    ) or []
+    opts = create_opts(cfg, spec["kind"])
     for opt in opts:
         for word, what in whpx_create.snapshot_opts(
             opts, _SNAPSHOT_OPTS
@@ -1102,17 +1103,7 @@ def store_key(fstype: str, shape_tag: str) -> str:
 
 def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     """`ltvm cluster create` node specs for cluster *name*."""
-    specs = _node_specs(name, shape)
-    if not shape.get("run_from"):
-        return specs
-    # The suites run on the first node with the client role.
-    out = []
-    for spec in specs:
-        roles, node, *disks = spec.split(":")
-        if node == run_node(name, shape):
-            roles += "+client"
-        out.append(":".join([roles, node, *disks]))
-    return out
+    return [node.create_spec() for node in cluster_nodes(name, shape)]
 
 
 def run_node(name: str, shape: dict[str, Any]) -> str:
@@ -1150,25 +1141,39 @@ def _check_run_from(spec: str, out: dict[str, Any]) -> None:
         raise ShapeError(f"shape {spec!r}: run_from={where}: {why}")
 
 
-def _node_specs(name: str, shape: dict[str, Any]) -> list[str]:
-    specs = []
-    if shape["mgs"] == "separate":
-        specs.append(f"mgs:{name}-mgs")
+def cluster_nodes(name: str, shape: dict[str, Any]) -> list[ClusterNode]:
+    """The nodes passed to cluster create, before it adds failover partners."""
+    nodes = []
+    mgs = shape["mgs"]
+    if mgs == "separate":
+        nodes.append(ClusterNode(f"{name}-mgs", ["mgs"]))
     if shape.get("servers") == "combined":
-        roles = "mds+oss" if shape["mgs"] == "separate" else "mgs+mds+oss"
-        specs.append(f"{roles}:{name}-srv:{shape['mdts']}:{shape['osts']}")
-        specs += [f"client:{name}-c{i}" for i in range(1, shape["clients"] + 1)]
-        return specs
-    for i in range(1, shape["mds"] + 1):
-        own = i > 1 or shape["mgs"] not in ("combined", "disk")
-        roles = "mds" if own else "mgs+mds"
-        specs.append(f"{roles}:{name}-mds{i}:{shape['mdts']}")
-    for i in range(1, shape["oss"] + 1):
-        roles = "mgs+oss" if i == 1 and shape["mgs"] == "oss" else "oss"
-        specs.append(f"{roles}:{name}-oss{i}:{shape['osts']}")
+        roles = ["mds", "oss"] if mgs == "separate" else ["mgs", "mds", "oss"]
+        nodes.append(
+            ClusterNode(f"{name}-srv", roles, shape["mdts"], shape["osts"])
+        )
+    else:
+        for i in range(1, shape["mds"] + 1):
+            roles = (
+                ["mgs", "mds"]
+                if i == 1 and mgs in ("combined", "disk")
+                else ["mds"]
+            )
+            nodes.append(
+                ClusterNode(f"{name}-mds{i}", roles, mdt_disks=shape["mdts"])
+            )
+        for i in range(1, shape["oss"] + 1):
+            roles = ["mgs", "oss"] if i == 1 and mgs == "oss" else ["oss"]
+            nodes.append(
+                ClusterNode(f"{name}-oss{i}", roles, ost_disks=shape["osts"])
+            )
+    for node in nodes:
+        node.mgt_disk = node.is_mgs and mgs == "disk"
+        if shape.get("run_from") and node.name == run_node(name, shape):
+            node.roles.append("client")
     for i in range(1, shape["clients"] + 1):
-        specs.append(f"client:{name}-c{i}")
-    return specs
+        nodes.append(ClusterNode(f"{name}-c{i}", ["client"]))
+    return nodes
 
 
 def layout_args(shape: dict[str, Any]) -> list[str]:
@@ -1182,13 +1187,12 @@ def server_nodes(name: str, shape: dict[str, Any]) -> list[tuple[str, str]]:
     on one host.  Failover partners take their primary's build, so they
     are left out."""
     out = []
-    for spec in node_specs(name, shape):
-        words, node = spec.split(":")[:2]
-        roles = [r for r in SERVER_ROLES if r in words.split("+")]
+    for node in cluster_nodes(name, shape):
+        roles = [r for r in SERVER_ROLES if r in node.roles]
         if {"mds", "oss"} <= set(roles):
             roles = ["server"]
         if roles:
-            out.append((node, roles[0]))
+            out.append((node.name, roles[0]))
     return out
 
 
@@ -1322,7 +1326,7 @@ def node_names(name: str, shape: dict[str, Any]) -> list[str]:
     """Every VM a cluster of *shape* named *name* is made of."""
     if shape["kind"] == SINGLE:
         return [name]
-    nodes = [s.split(":")[1] for s in node_specs(name, shape)]
+    nodes = [node.name for node in cluster_nodes(name, shape)]
     return nodes + [p.split("=")[0] for p in failover_pairs(name, shape)]
 
 
@@ -1379,10 +1383,9 @@ def build_args(
         return ["--variant", variant] if variant != "base" else []
     out = ["--variant", shape["variant"]] if shape.get("variant") else []
     if shape.get("selinux"):
-        for spec in node_specs(name, shape):
-            roles, node = spec.split(":")[:2]
-            if roles == "client":
-                out += ["--node-variant", f"{node}={SELINUX_VARIANT}"]
+        for client in cluster_nodes(name, shape):
+            if client.roles == ["client"]:
+                out += ["--node-variant", f"{client.name}={SELINUX_VARIANT}"]
     for node, role in server_nodes(name, shape):
         for what, value in own_build(shape, role, interop).items():
             out += [f"--node-{what}", f"{node}={value}"]

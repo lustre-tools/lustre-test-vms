@@ -375,59 +375,33 @@ class Ops:
     def create_argv(self, name: str, shape: str = "single") -> list[str]:
         c = self.cfg
         s = self.spec(shape)
-        nics = suite_shape.nic_args(s)
-        pi = ["--ost-pi", str(s["ost_pi"])] if s.get("ost_pi") else []
-        target = self.target_of(s)
-        if s["kind"] == suite_shape.CLUSTER:
-            argv = ["cluster", "create", name]
-            if target:
-                argv += ["--target", target]
-            argv += [
-                "--vcpus",
-                str(s["vcpus"]),
-                "--mem",
-                str(s["mem"]),
-                "--disk-size",
-                str(s["disk"]),
-            ]
-            argv += self._common_create(s) + nics + pi
-            argv += suite_shape.device_args(s)
-            argv += suite_shape.build_args(name, s, c.get("interop"))
-            if c.get("no_ksm"):
-                argv.append("--no-ksm")
-            argv += list(c.get("cluster_create_opts") or [])
-            argv += ["--wait", str(c.get("create_wait", 1800))]
+        cluster = s["kind"] == suite_shape.CLUSTER
+        argv = ["cluster", "create", name] if cluster else ["create", name]
+        if target := self.target_of(s):
+            argv += ["--target", target] if cluster else [target]
+        cpus = s["vcpus"] if cluster else self.vcpus_for(shape, s)
+        argv += ["--vcpus", str(cpus), "--mem", str(s["mem"])]
+        if not cluster:
+            mdts, osts = suite_shape.single_disks(s)
+            argv += ["--mdt-disks", str(mdts), "--ost-disks", str(osts)]
+        if disk := s.get("disk") or c.get("disk_size"):
+            argv += ["--disk-size", str(disk)]
+        argv += self._common_create(s) + suite_shape.nic_args(s)
+        if s.get("ost_pi"):
+            argv += ["--ost-pi", str(s["ost_pi"])]
+        argv += suite_shape.device_args(s)
+        argv += suite_shape.build_args(name, s, c.get("interop"))
+        if c.get("no_ksm"):
+            argv.append("--no-ksm")
+        if not cluster and self.timewarp_for(shape):
+            argv.append("--timewarp")
+        argv += suite_shape.create_opts(c, s["kind"])
+        argv += ["--wait", str(c.get("create_wait", 1800))]
+        if cluster:
             argv += suite_shape.layout_args(s)
             argv += suite_shape.node_specs(name, s)
             for pair in suite_shape.failover_pairs(name, s):
                 argv += ["--failover", pair]
-            return argv
-        argv = ["create", name]
-        if target:
-            argv.append(target)
-        mdt_disks, ost_disks = suite_shape.single_disks(s)
-        argv += [
-            "--vcpus",
-            str(self.vcpus_for(shape, s)),
-            "--mem",
-            str(s["mem"]),
-            "--mdt-disks",
-            str(mdt_disks),
-            "--ost-disks",
-            str(ost_disks),
-        ]
-        disk = s.get("disk") or c.get("disk_size")
-        if disk:
-            argv += ["--disk-size", str(disk)]
-        argv += self._common_create(s) + nics + pi
-        argv += suite_shape.device_args(s)
-        argv += suite_shape.build_args(name, s)
-        if c.get("no_ksm"):
-            argv.append("--no-ksm")
-        if self.timewarp_for(shape):
-            argv.append("--timewarp")
-        argv += list(c.get("create_opts") or [])
-        argv += ["--wait", str(c.get("create_wait", 1800))]
         return argv
 
     def deploy_argv(self, name: str, shape: str = "single") -> list[str]:
@@ -489,6 +463,8 @@ class Ops:
         with contextlib.suppress(OSError):
             waits.unlink()
         argv = self.create_argv(name, shape)
+        if not self.is_cluster(shape):
+            argv.append("--require-new")
         env = {launch_waits.ENV: str(waits), **self._snapshot_env(shape)}
         if fork_source is not None:
             # Neither exists on macOS, where create says so each time.
@@ -1692,8 +1668,6 @@ class Queue:
                     self._add_wait(rec, reason, secs)
                 self.save()
         if ok and self.ops.owned(vm, shape) is False:
-            # create found a VM of that name, someone else's, and
-            # converged on it.  Leave it alone.
             with self.lock:
                 rec["destroyed"] = now()
                 rec["result"] = "not ours"
@@ -4908,17 +4882,10 @@ class QueueWatch:
                 self._resume(name, t)
 
 
-def queue_create_opts(cfg: dict[str, Any], kind: str) -> list[str]:
-    key = (
-        "cluster_create_opts" if kind == suite_shape.CLUSTER else "create_opts"
-    )
-    return list(cfg.get(key) or [])
-
-
 def queue_backend(cfg: dict[str, Any], kind: str) -> str:
     from . import whpx_create
 
-    return whpx_create.backend_of_opts(queue_create_opts(cfg, kind))
+    return whpx_create.backend_of_opts(suite_shape.create_opts(cfg, kind))
 
 
 def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
@@ -4929,7 +4896,9 @@ def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
         if queue_backend(cfg, kind) == whpx.BACKEND
         else disk_floor.overlays_dir()
     )
-    return root, disk_floor.disk_dir_of(queue_create_opts(cfg, kind)) or root
+    return root, disk_floor.disk_dir_of(
+        suite_shape.create_opts(cfg, kind)
+    ) or root
 
 
 def queue_disk_kinds(state: dict[str, Any]) -> set[str]:
@@ -5115,13 +5084,14 @@ class DiskWatch:
         *,
         suites: list[str] | None = None,
         forecast: dict[str, resource_estimate.Estimate] | None = None,
-    ) -> tuple[disk_floor.Growth, disk_floor.Growth | None]:
+    ) -> tuple[disk_floor.Growth, disk_floor.Growth] | None:
         spec = self.q.ops.spec(shape)
-        prior = disk_floor.Growth.of(spec)
+        if disk_floor.preallocated(spec, self.q.cfg):
+            return None
         try:
             limit = disk_floor.Growth.capacity(spec, self.q.cfg)
         except (TypeError, ValueError):
-            return prior, None
+            return None
         if forecast is None:
             forecast = self.forecast(shape, suites, kind=kind)
         thresholds = self._thresholds(forecast, limit)
@@ -5136,7 +5106,7 @@ class DiskWatch:
                 return disk_floor.Growth(
                     min(legacy.root, limit.root), min(legacy.data, limit.data)
                 ), limit
-        return prior, None
+        return None
 
     @staticmethod
     def _thresholds(
@@ -5178,7 +5148,7 @@ class DiskWatch:
             if rec.get("disk_overrun") and base is None and not forecast:
                 growth = limit
         else:
-            growth = disk_floor.Growth.of(self.q.ops.spec(shape))
+            growth = disk_floor.Growth.of(self.q.ops.spec(shape), self.q.cfg)
         nodes = tuple(self._nodes(name, shape))
         root_estimate = resource_estimate.Estimate.of(
             forecast.get(resource_estimate.ROOT)
@@ -5589,9 +5559,10 @@ class DiskWatch:
             if spec["kind"] == suite_shape.CLUSTER
             else mem_snapshot.VM
         )
-        data = disk_floor.Growth.of(spec).data + disk_floor.nvme_bytes(
-            spec, q.cfg
-        )
+        data = disk_floor.data_growth(
+            disk_floor.target_bytes(spec, q.cfg),
+            disk_floor.preallocated(spec, q.cfg),
+        ) + disk_floor.nvme_bytes(spec, q.cfg)
         return mem_snapshot.scope_dir(
             kind, name, backend=queue_backend(q.cfg, spec["kind"])
         ), mb * disk_floor.MIB + data
@@ -5612,7 +5583,7 @@ class DiskWatch:
         kind = self.q.kind_of(shape)
         if self.ram_dirs.get(kind) is None:
             return {}
-        opts = queue_create_opts(self.q.cfg, kind)
+        opts = suite_shape.create_opts(self.q.cfg, kind)
         return whpx_create.queue_ram(
             nodes, opts, int(self.q.ops.spec(shape)["mem"])
         )
@@ -5654,9 +5625,7 @@ class DiskWatch:
         self, vm: str, shape: str, kind: str, suites: list[str] | None = None
     ) -> dict[str, Any]:
         forecast = self.forecast(shape, suites, kind=kind)
-        growth, limit = self._budget(
-            shape, kind, suites=suites, forecast=forecast
-        )
+        budget = self._budget(shape, kind, suites=suites, forecast=forecast)
         fields = {
             "name": vm,
             "shape": shape,
@@ -5664,7 +5633,8 @@ class DiskWatch:
         }
         if kind == disk_usage.TEMPLATE:
             fields["template"] = True
-        if limit is not None:
+        if budget is not None:
+            growth, limit = budget
             fields.update(
                 disk_estimate=[growth.root, growth.data],
                 disk_capacity=[limit.root, limit.data],
@@ -8418,18 +8388,9 @@ def machine_caps(cfg: dict[str, Any]) -> dict[str, int]:
 
 
 def unmerged(cfg: dict[str, Any], kind: str) -> bool:
-    opts = (
-        cfg.get(
-            "cluster_create_opts"
-            if kind == suite_shape.CLUSTER
-            else "create_opts"
-        )
-        or []
-    )
+    opts = suite_shape.create_opts(cfg, kind)
     return bool(
-        cfg.get("no_ksm")
-        or "--no-ksm" in opts
-        or suite_fork.shared_ram(list(opts))
+        cfg.get("no_ksm") or "--no-ksm" in opts or suite_fork.shared_ram(opts)
     )
 
 

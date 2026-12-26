@@ -324,8 +324,12 @@ class TestClusterOps:
         assert env.get(sq.vm_fork.SOURCE_NODES) == (
             str(source) if source else None
         )
-        assert ops.create("co1-single", "single")
-        assert "--no-fork" not in calls.pop()[1]
+        assert "--require-new" not in argv
+        assert ops.create("co1-single", "single", source)
+        single = calls.pop()[1]
+        assert "--no-fork" not in single
+        assert "--require-new" in single
+        assert "--require-new" not in ops.create_argv("co1-single")
 
     def test_create_and_deploy_argv(self) -> None:
         ops = self._ops(cluster_create_opts=["--pin"], zfs=True)

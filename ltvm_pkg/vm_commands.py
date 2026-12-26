@@ -2393,9 +2393,10 @@ def _wait_for_disk(
             getattr(args, "ost_disks", 0) or 0
         )
     nvme = sum(getattr(args, "nvme_sizes", None) or [])
-    data = data_disks * disk_size + nvme
-    if not getattr(args, "disk_prealloc", None):
-        data = int(data * disk_floor.DATA_FILL)
+    data = disk_floor.data_growth(
+        data_disks * disk_size + nvme,
+        bool(getattr(args, "disk_prealloc", None)),
+    )
     room = whpx_create.disk_room(
         whpx_create.backend_for(args), lambda: {args.name: args.mem}
     )
