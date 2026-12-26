@@ -4488,6 +4488,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sup.add_argument("--zfs", action="store_true", help="ZFS targets")
     sup.add_argument(
+        "--no-fork",
+        action="store_true",
+        help="Boot each cluster node independently",
+    )
+    sup.add_argument(
         "--shape",
         default=None,
         metavar="SPEC",

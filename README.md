@@ -582,7 +582,8 @@ gives a mounted reference cluster with no checkout. A suite run's
 summary then names the Lustre it ran, and its `inputs.json` records
 `lustre_from` (`image`, `deploy` or `mixed`) for the run and each node.
 `suite queue --image-lustre` runs a queue this way, planning from the
-image's own test scripts.
+image's own test scripts. This requires ldiskfs on every shape, including
+custom cluster shapes.
 
 With more than one MDS node, `cluster deploy` places the MDTs
 round-robin across them, as Autotest does: with two MDS nodes of two
@@ -1248,6 +1249,10 @@ ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
                               # its current machines; target if set
 ltvm suite queue --status     # every queue running on this host
 ```
+
+If a queue cannot save a known crash dump, it keeps the machine and
+reports the copy error. Save the dump before destroying the machine.
+The flake runner and upgrade chains also check for host dumps at teardown.
 
 A queue strips the debug info from the modules it deploys to its own
 machines, forked or not. Tests that reload Lustre would otherwise keep

@@ -83,6 +83,7 @@ from .vm_state import (
 )
 
 SUITE_ROOT = "/root/ltvm-suite"
+CURRENT_TEST = re.compile(r"^== (\S+) test (\S+?):")
 # A suite or run id becomes a path component and a shell word in the
 # guest, so it is held to characters that need no quoting there.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
@@ -114,22 +115,29 @@ class SuiteTarget:
     nodes: list[str]
 
 
-def resolve_target(name: str) -> SuiteTarget:
-    """A cluster of that name, else a VM of that name."""
-    try:
-        cluster = ClusterInfo.load(name)
-    except ClusterNotFound:
+def resolve_target(
+    name: str, *, kind: str | None = None, check_vm: bool = True
+) -> SuiteTarget:
+    """Prefer a cluster unless the caller already knows the machine kind."""
+    if kind != "vm":
+        try:
+            cluster = ClusterInfo.load(name)
+        except ClusterNotFound:
+            if kind == "cluster":
+                raise Unreachable(f"cluster {name} is gone") from None
+        else:
+            return SuiteTarget(
+                name,
+                "cluster",
+                cluster.local_node().name,
+                [n.name for n in cluster.get_nodes()],
+            )
+    if check_vm:
         try:
             VMInfo.load(name)
         except VMNotFound:
             raise TargetNotFound(f"no VM or cluster named '{name}'") from None
-        return SuiteTarget(name, "vm", name, [name])
-    return SuiteTarget(
-        name,
-        "cluster",
-        cluster.local_node().name,
-        [n.name for n in cluster.get_nodes()],
-    )
+    return SuiteTarget(name, "vm", name, [name])
 
 
 def _ssh(
@@ -1682,15 +1690,31 @@ def failed(status: RunStatus, summary: dict[str, Any]) -> bool:
 # -- commands -----------------------------------------------------------
 
 
-def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
+def nodes_down(nodes: list[str], *, confirmed: bool = False) -> list[str]:
+    """A host that does not answer cannot confirm a guest is gone."""
     from . import remote_host
 
-    def up(vm: VMInfo) -> bool:
-        if remote_host.host_of(vm):
-            return remote_host.node_up(vm)
-        return is_running(vm)
+    down = []
+    for name in nodes:
+        try:
+            vm = VMInfo.load(name)
+            if remote_host.host_of(vm):
+                gone = (
+                    remote_host.node_gone(vm)
+                    if confirmed
+                    else not remote_host.node_up(vm)
+                )
+            else:
+                gone = not is_running(vm)
+        except VMNotFound:
+            gone = True
+        if gone:
+            down.append(name)
+    return down
 
-    down = [n for n in nodes if not up(VMInfo.load(n))]
+
+def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
+    down = nodes_down(nodes)
     if not down:
         return
     if t.kind == "cluster":
@@ -2141,6 +2165,61 @@ def mdt_skip_note(t: SuiteTarget, suite: str, env: list[str]) -> str | None:
     )
 
 
+def progress_command(run_id: str) -> str:
+    """Shell printing the iterations a running batch has recorded and
+    how many of them failed, framework steps left out."""
+    d = run_dir(run_id)
+    pad = " " * 12
+    prog = (
+        f'/^{pad}name:/ {{ n = $2; sub(/^test_/, "", n) }}\n'
+        f"/^{pad}status:/ {{\n"
+        '\ts = $2; gsub(/\'/, "", s)\n'
+        '\tif (n == "setup" || n == "cleanup" || s == "SKIP") next\n'
+        "\ti++\n"
+        '\tif (s != "PASS") b++\n'
+        "}\n"
+        "END { print i + 0, b + 0 }"
+    )
+    return (
+        f"f=$(ls {d}/logs/*/*/results.yml 2>/dev/null | head -1); "
+        '[[ -n $f ]] || { echo "0 0"; exit 0; }; '
+        f'awk {shlex.quote(prog)} "$f"'
+    )
+
+
+def _live_run(run_id: str) -> str:
+    script = shlex.quote(f"/{run_id}/run.sh")
+    return (
+        f'[[ -n $pid ]] && grep -aqF {script} "/proc/$pid/cmdline" 2>/dev/null'
+    )
+
+
+def kill_command(run_id: str) -> str:
+    """Shell that stops a batch's run.sh and everything in its session,
+    and leaves a done file.  It signals only a live run.sh of this run,
+    and nothing once the run wrote its own done."""
+    d = run_dir(run_id)
+    return (
+        f"[[ -s {d}/done ]] && exit 0; "
+        f"pid=$(cat {d}/pid 2>/dev/null); sid=; "
+        f"{_live_run(run_id)} && "
+        'sid=$(ps -o sid= -p "$pid" | tr -d " "); '
+        'if [[ -n $sid ]]; then pkill -TERM -s "$sid"; sleep 3; '
+        'pkill -KILL -s "$sid"; fi; '
+        f"[[ -s {d}/done ]] || echo rc=stopped > {d}/done; exit 0"
+    )
+
+
+def stop_run(t: SuiteTarget, run_id: str) -> bool:
+    return _ssh(t.exec_node, kill_command(run_id), timeout=60).returncode == 0
+
+
+def iteration_counts(t: SuiteTarget, run_id: str) -> tuple[int, int]:
+    r = _ssh(t.exec_node, progress_command(run_id), timeout=30)
+    total, failed = (int(x) for x in r.stdout.split()[:2])
+    return total, failed
+
+
 def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
     """Shell that returns when the run ends, or after *seconds*.
 
@@ -2161,9 +2240,7 @@ def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
             f"end=$((SECONDS + {int(seconds)}))",
             "while ((SECONDS < end)); do",
             f"\t[[ -s {d}/done ]] && exit 0",
-            "\t[[ -n $pid ]] && grep -aqF "
-            f"{shlex.quote(f'/{run_id}/run.sh')} /proc/$pid/cmdline "
-            "2>/dev/null || exit 0",
+            f"\t{_live_run(run_id)} || exit 0",
             "\tsleep 2",
             "done",
         ]

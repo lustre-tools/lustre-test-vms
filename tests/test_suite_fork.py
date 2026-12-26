@@ -2026,3 +2026,35 @@ def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
     assert boots == ["co1-c1", "co1-c3"]
     assert restored["co1-c1"] == restored["co1-c2"] != restored["co1-c3"]
     assert identities == [vm.name for vm in nodes]
+
+
+def test_kerberos_setup_is_part_of_the_template_key(tmp_path, monkeypatch):
+    cfg = {
+        "image_lustre": {"version": "x"},
+        "shapes": suite_shape.shapes_from_args(["k=cluster:krb5=1"], {}),
+    }
+    ops = suite_queue.Ops(cfg, tmp_path)
+    queue = suite_queue.Queue(
+        tmp_path, {"config": cfg, "jobs": [], "vms": []}, ops
+    )
+    image = tmp_path / "image"
+    image.touch()
+    monkeypatch.setattr(
+        suite_fork,
+        "resolve_os_artifacts",
+        lambda *a, **kw: MagicMock(image=image, kernel=image, arch="x86_64"),
+    )
+    monkeypatch.setattr(
+        suite_fork, "qemu_binary_for_arch", lambda arch: str(image)
+    )
+    monkeypatch.setattr(vm_fork, "host_inputs", lambda: {})
+    plain = queue._template_inputs({"shape": "cluster", "suite": "sanity"})
+    kerberos = queue._template_inputs({"shape": "k", "suite": "sanity"})
+    assert vm_fork.template_id(plain) != vm_fork.template_id(kerberos)
+    deployed = []
+    monkeypatch.setattr(
+        ops, "_ltvm", lambda name, argv, *a: deployed.append(argv) or True
+    )
+    assert ops.deploy("template", "k")
+    assert kerberos["deploy"] == deployed
+    assert deployed[-1] == ["cluster", "krb5", "template"]

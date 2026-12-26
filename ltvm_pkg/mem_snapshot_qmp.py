@@ -33,6 +33,7 @@ def default_qmp(
 class SnapshotQmpError(RuntimeError):
     def __init__(self, failures: dict[str, str]) -> None:
         self.failures = failures
+        self.resume_failed = False
         super().__init__(
             "\n".join(f"{vm}: {error}" for vm, error in failures.items())
         )
@@ -96,14 +97,18 @@ def pause_all(vms: Iterable[VMInfo], *, qmp: Qmp = default_qmp) -> None:
         run_parallel(nodes, lambda vm: qmp(vm, "stop", None, _QMP_TIMEOUT))
     )
     if failures:
+        resume_failed = False
         try:
             resume_all(nodes, qmp=qmp)
         except SnapshotQmpError as error:
+            resume_failed = True
             failures.update(
                 (name, f"resume after failed pause: {detail}")
                 for name, detail in error.failures.items()
             )
-        raise SnapshotQmpError(failures)
+        failure = SnapshotQmpError(failures)
+        failure.resume_failed = resume_failed
+        raise failure
 
 
 def resume_all(vms: Iterable[VMInfo], *, qmp: Qmp = default_qmp) -> None:

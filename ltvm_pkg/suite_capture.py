@@ -1,7 +1,4 @@
-"""Capture and freeze a node that has just failed a flaky test.
-
-The flake farm calls these when a run fails, so the evidence is taken
-while the node still holds it:
+"""Collect diagnostics and preserve failed suite guests.
 
 - capture_node saves the Lustre debug buffer, the kernel log, uptime and
   boot id, the dumps the host wrote of the node (host_dump) and any
@@ -22,6 +19,7 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -103,7 +101,7 @@ def _step_file(
 
 
 def _copy_crash(node: str, dest: Path, timeout: float) -> str | None:
-    """/var/crash to dest/crash/, as Ops.save_crash does."""
+    """Copy /var/crash to dest/crash/."""
     try:
         ip, ssh = suite_run.rsync_transport(node)
     except VMNotFound as e:
@@ -144,7 +142,15 @@ def save_host_dumps(node: str, dest: Path, since: float = 0) -> str | None:
     """Copy the dumps the host wrote of *node* at or after *since* to
     dest/crash/, but for those already there: destroying the VM deletes
     them.  None when all are saved, else why not."""
-    for src in _host_dumps(node, since):
+    try:
+        sources = _host_dumps(node, since)
+    except OSError as e:
+        return str(e)
+    return _save_dumps(node, dest, sources)
+
+
+def _save_dumps(node: str, dest: Path, sources: list[Path]) -> str | None:
+    for src in sources:
         to = dest / "crash" / src.name
         try:
             if all(
@@ -207,9 +213,43 @@ def capture_node(
         "uptime-boot.txt",
         "uptime; echo boot_id $(cat /proc/sys/kernel/random/boot_id)",
     )
+    capture_crash(node, dest, deadline, since, files, errors)
+    # A failed lctl params is noise when lctl dk says the same thing.
+    if "lctl_dk" in errors:
+        errors.pop("lctl_params", None)
+        (dest / "lctl-params.txt").unlink(missing_ok=True)
+        files.pop("lctl-params.txt", None)
+    return {
+        "node": node,
+        "dest": str(dest),
+        "files": files,
+        "errors": errors,
+        "bytes": sum(files.values()),
+        "seconds": round(time.monotonic() - t0, 1),
+    }
+
+
+def capture_crash(
+    node: str,
+    dest: Path,
+    deadline: float,
+    since: float = 0,
+    files: dict[str, int] | None = None,
+    errors: dict[str, str] | None = None,
+) -> str | None:
+    """Return a copy error when a known dump is still at risk."""
+    if files is None:
+        files = {}
+    if errors is None:
+        errors = {}
+    dest.mkdir(parents=True, exist_ok=True)
+
+    def left() -> float:
+        return max(deadline - time.monotonic(), 1.0)
+
     crash_out = dest / "crash-dmesg.txt"
     try:
-        rc, err = _ssh_to_file(node, _CRASH_DMESG, crash_out, left())
+        rc, err = _ssh_to_file(node, _CRASH_DMESG, crash_out, min(60, left()))
     except (Unreachable, VMNotFound, OSError) as e:
         rc, err = -1, str(e)
     # 3: no /var/crash entry, the usual case.  Any other answer from
@@ -230,10 +270,14 @@ def capture_node(
         cerr = _copy_crash(node, dest, left())
         if cerr is not None:
             errors["crash"] = cerr
-    herr = save_host_dumps(node, dest, since)
+    try:
+        host_dumps = _host_dumps(node, since)
+        herr = _save_dumps(node, dest, host_dumps)
+    except OSError as e:
+        host_dumps = []
+        herr = str(e)
     if herr is not None:
         errors["host_dump"] = herr
-    host_dumps = _host_dumps(node, since)
     if host_dumps:
         try:
             text = (host_dumps[-1] / host_dump.DMESG).read_text(
@@ -248,19 +292,65 @@ def capture_node(
         files["crash"] = sum(
             p.stat().st_size for p in (dest / "crash").rglob("*") if p.is_file()
         )
-    # A failed lctl params is noise when lctl dk says the same thing.
-    if "lctl_dk" in errors:
-        errors.pop("lctl_params", None)
-        (dest / "lctl-params.txt").unlink(missing_ok=True)
-        files.pop("lctl-params.txt", None)
-    return {
-        "node": node,
-        "dest": str(dest),
-        "files": files,
-        "errors": errors,
-        "bytes": sum(files.values()),
-        "seconds": round(time.monotonic() - t0, 1),
-    }
+    return herr or (errors.get("crash") if crashed else None)
+
+
+def qemu_pids(nodes: list[str]) -> dict[str, int]:
+    """Each node's QEMU pid, so a later thaw can tell the frozen guest
+    from a VM made since under its name."""
+    out = {}
+    for n in nodes:
+        try:
+            out[n] = int(VMInfo.load(n).pid)
+        except (VMNotFound, ValueError, TypeError):
+            continue
+    return out
+
+
+def capture_failure(
+    t: suite_run.SuiteTarget,
+    info: dict[str, Any],
+    out: Path,
+    *,
+    since: float,
+    pause: bool,
+    dump: str | None,
+    dump_lock: threading.Lock,
+    timeout: float,
+) -> None:
+    """Collect each node independently before stopping guest clocks."""
+    captures = {}
+    for node in t.nodes:
+        try:
+            captures[node] = capture_node(node, out / node, since=since)
+        except Exception as e:  # noqa: BLE001
+            info["errors"][f"capture {node}"] = repr(e)
+    info["captures"] = captures
+    if info.get("run_id"):
+        try:
+            suite_run.collect(
+                t,
+                info["run_id"],
+                out / "auster",
+                True,
+                timeout=timeout,
+            )
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            info["errors"]["auster"] = f"could not copy the run: {e!r}"
+    if pause:
+        try:
+            info["paused"] = freeze(t.nodes)
+        except Exception as e:  # noqa: BLE001
+            info["errors"]["pause"] = repr(e)
+    if dump:
+        dumps = {}
+        with dump_lock:
+            for node in t.nodes:
+                try:
+                    dumps[node] = dump_memory(node, out / node / "vmcore", dump)
+                except Exception as e:  # noqa: BLE001
+                    dumps[node] = {"errors": {"dump": repr(e)}}
+        info["dumps"] = dumps
 
 
 def _qmp_all(nodes: list[str], command: str) -> dict[str, str]:

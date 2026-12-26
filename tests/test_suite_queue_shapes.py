@@ -436,3 +436,69 @@ def test_unmerged_even_when_ineligible_for_a_private_switch(opts):
     assert sq.unmerged(cfg, ss.cluster_default(cfg))
     assert not sq.unmerged(cfg, ss.single_default(cfg))
     assert suite_fork.split_switch_opts(opts)[0] == []
+
+
+@pytest.mark.parametrize(
+    "kind,flag",
+    [("single", "--create-opt"), ("cluster", "--cluster-create-opt")],
+)
+@pytest.mark.usefixtures("x86_host")
+def test_disk_options_reach_the_same_template(tmp_path, kind, flag):
+    from ltvm_pkg import disk_floor
+
+    args = ["suite", "queue", "--lustre-tree", str(tmp_path), "sanity@" + kind]
+    parser = ltvm.build_parser()
+
+    def ops(*extra):
+        return sq.Ops(
+            sq.config_from_args(parser.parse_args(args + list(extra))), tmp_path
+        )
+
+    direct = ops("--root-size=12G", "--disk-cache=writeback")
+    forwarded = ops(
+        flag + "=--root-size", flag + "=12G", flag + "=--disk-cache=writeback"
+    )
+    assert direct.create_argv("template", kind) == forwarded.create_argv(
+        "template", kind
+    )
+    assert disk_floor.Growth.capacity(
+        direct.spec(kind), direct.cfg
+    ) == disk_floor.Growth.capacity(forwarded.spec(kind), forwarded.cfg)
+    assert (
+        suite_fork.job_problem(
+            forwarded.cfg, forwarded.spec(kind), {"suite": "sanity"}
+        )
+        is None
+    )
+    other = "cluster" if kind == "single" else "single"
+    assert "--root-size" not in forwarded.create_argv("template", other)
+
+
+@pytest.mark.parametrize(
+    "target,expected", [("rocky9", "pinned"), ("rocky8", None)]
+)
+def test_template_uses_the_kernel_selected_for_create(
+    target, expected, tmp_path, monkeypatch
+):
+    args = ltvm.build_parser().parse_args(
+        [
+            "suite",
+            "queue",
+            "--lustre-tree",
+            str(tmp_path),
+            "--kernel",
+            "pinned",
+            "--shape",
+            f"named=cluster:target={target}",
+            "sanity@named",
+        ]
+    )
+    cfg = sq.config_from_args(args)
+    ops = sq.Ops(cfg, tmp_path)
+    argv = ops.create_argv("template", "named")
+    assert (
+        argv[argv.index("--kernel") + 1] if "--kernel" in argv else None
+    ) == expected
+    monkeypatch.setattr(suite_fork, "resolve_os_artifacts", lambda *a, **kw: kw)
+    assert suite_fork.artifacts(cfg, ops.spec("named"))[2]["kernel"] == expected
+    assert ss.guests(cfg, ops.spec("named"))["client"][1] == expected

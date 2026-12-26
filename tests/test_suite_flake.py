@@ -2,7 +2,7 @@
 
 The Farm runs its workers against FakeOps (create, deploy, destroy and
 collect) and a scripted Guest standing in for suite_run's start, wait,
-query and ssh, and for flake_capture's capture, freeze, thaw and dump.
+query and ssh, and for suite_capture's capture, freeze, thaw and dump.
 No VM, ssh, QMP or ltvm child is touched.  The guest-side shell
 (progress_command, kill_command) runs against a scratch directory."""
 
@@ -305,7 +305,7 @@ def guest_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
 class TestProgressCommand:
     def test_nothing_yet(self, guest_root: Path) -> None:
-        r = _sh(sf.progress_command(RID))
+        r = _sh(suite_run.progress_command(RID))
         assert r.returncode == 0, r.stderr
         assert r.stdout.split() == ["0", "0"]
 
@@ -319,19 +319,19 @@ class TestProgressCommand:
                 ("56x", "FAIL", 3),
             ],
         )
-        r = _sh(sf.progress_command(RID))
+        r = _sh(suite_run.progress_command(RID))
         assert r.returncode == 0, r.stderr
         assert r.stdout.split() == ["3", "1"]
 
     def test_a_results_file_with_no_status_yet(self, guest_root: Path) -> None:
         p = _write_results(guest_root, [])
         p.write_text(p.read_text() + "        -\n            name: test_56x\n")
-        r = _sh(sf.progress_command(RID))
+        r = _sh(suite_run.progress_command(RID))
         assert r.stdout.split() == ["0", "0"]
 
     def test_framework_steps_are_not_iterations(self, guest_root: Path) -> None:
         _write_results(guest_root, [("setup", "PASS", 9), ("56x", "PASS", 3)])
-        r = _sh(sf.progress_command(RID))
+        r = _sh(suite_run.progress_command(RID))
         assert r.stdout.split() == ["1", "0"]
 
 
@@ -357,7 +357,7 @@ class TestKillCommand:
     ) -> None:
         proc = self._start(guest_root)
         try:
-            r = _sh(sf.kill_command(RID), self.FAST)
+            r = _sh(suite_run.kill_command(RID), self.FAST)
             assert r.returncode == 0, r.stderr
             assert proc.wait(timeout=10) != 0
         finally:
@@ -375,7 +375,7 @@ class TestKillCommand:
         dead.wait()
         (guest_root / "pid").write_text(f"{dead.pid}\n")
         (guest_root / "done").write_text("rc=0\n")
-        r = _sh(sf.kill_command(RID), self.FAST)
+        r = _sh(suite_run.kill_command(RID), self.FAST)
         assert r.returncode == 0, r.stderr
         assert (guest_root / "done").read_text() == "rc=0\n"
 
@@ -383,7 +383,7 @@ class TestKillCommand:
         dead = subprocess.Popen(["true"])
         dead.wait()
         (guest_root / "pid").write_text(f"{dead.pid}\n")
-        _sh(sf.kill_command(RID), self.FAST)
+        _sh(suite_run.kill_command(RID), self.FAST)
         assert (guest_root / "done").exists()
 
 
@@ -524,17 +524,21 @@ class TestCheckOn:
 
         def cl_load(name: str) -> Any:
             if name not in clusters:
-                raise sf.ClusterNotFound(name)
+                raise suite_run.ClusterNotFound(name)
             nodes = [SimpleNamespace(name=n) for n in clusters[name]]
-            return SimpleNamespace(get_nodes=lambda: nodes)
+            return SimpleNamespace(
+                get_nodes=lambda: nodes, local_node=lambda: nodes[0]
+            )
 
         def vm_load(name: str) -> Any:
             if name not in vms:
-                raise sf.VMNotFound(name)
+                raise suite_run.VMNotFound(name)
             return SimpleNamespace(name=name)
 
-        monkeypatch.setattr(sf, "ClusterInfo", SimpleNamespace(load=cl_load))
-        monkeypatch.setattr(sf, "VMInfo", SimpleNamespace(load=vm_load))
+        monkeypatch.setattr(
+            suite_run, "ClusterInfo", SimpleNamespace(load=cl_load)
+        )
+        monkeypatch.setattr(suite_run, "VMInfo", SimpleNamespace(load=vm_load))
 
     def test_kinds(self, machines: None) -> None:
         assert sf._check_on(["cl1", "vm1", "cl2"]) == {
@@ -743,7 +747,7 @@ class Guest:
     def vm(self, node: str) -> SimpleNamespace:
         return SimpleNamespace(name=node, pid=self.pids.get(node, 1000))
 
-    # flake_capture
+    # suite_capture
     def capture_node(
         self, node: str, dest: Path, timeout: int = 300, since: float = 0
     ) -> dict[str, Any]:
@@ -863,13 +867,16 @@ def guest(monkeypatch: pytest.MonkeyPatch) -> Guest:
     monkeypatch.setattr(suite_run, "query", g.query)
     monkeypatch.setattr(suite_run, "_ssh", g.ssh_)
     monkeypatch.setattr(suite_run, "collect", g.collect)
-    monkeypatch.setattr(sf.flake_capture, "capture_node", g.capture_node)
-    monkeypatch.setattr(sf.flake_capture, "freeze", g.freeze)
-    monkeypatch.setattr(sf.flake_capture, "thaw", g.thaw)
-    monkeypatch.setattr(sf.flake_capture, "dump_memory", g.dump_memory)
+    monkeypatch.setattr(sf.suite_capture, "capture_node", g.capture_node)
+    monkeypatch.setattr(sf.suite_capture, "freeze", g.freeze)
+    monkeypatch.setattr(sf.suite_capture, "thaw", g.thaw)
+    monkeypatch.setattr(sf.suite_capture, "dump_memory", g.dump_memory)
     # nodes_down: a node is down when the guest says its QEMU is gone.
-    monkeypatch.setattr(sf, "VMInfo", SimpleNamespace(load=g.vm))
-    monkeypatch.setattr(sf, "is_running", lambda vm: vm.name not in g.down)
+    monkeypatch.setattr(suite_run, "VMInfo", SimpleNamespace(load=g.vm))
+    monkeypatch.setattr(sf.suite_capture, "VMInfo", SimpleNamespace(load=g.vm))
+    monkeypatch.setattr(
+        suite_run, "is_running", lambda vm: vm.name not in g.down
+    )
     monkeypatch.setattr(
         sf,
         "time",
@@ -991,7 +998,7 @@ class TestFarm:
         assert Tally.from_dict(w2["tally"]).infra == 0
         run2 = next(s for s in guest.starts if s["machine"] == "ltvmf2")
         kills = [(n, c) for n, c in guest.ssh if "pkill" in c]
-        assert kills == [("ltvmf2-n2", sf.kill_command(run2["run_id"]))]
+        assert kills == [("ltvmf2-n2", suite_run.kill_command(run2["run_id"]))]
 
         # What each batch asked auster for.
         one = [s for s in guest.starts if s["machine"] == "ltvmf1"]
@@ -1572,10 +1579,10 @@ class TestSummary:
     def test_a_held_lock_is_a_live_runner(self, tmp_path: Path) -> None:
         st = _state(tmp_path, {"own1": {"state": sf.DONE}})
         assert sf.runner_alive(st, tmp_path) is False
-        held = sf._lock(tmp_path)
+        held = sq.try_runner_lock(tmp_path)
         assert held is not None
         try:
-            assert sf._lock(tmp_path) is None
+            assert sq.try_runner_lock(tmp_path) is None
             assert sf.runner_alive(st, tmp_path) is True
         finally:
             held.close()
@@ -1781,7 +1788,7 @@ class TestReleaseAndThaw:
             seen.append(since)
             return {"files": {}, "errors": {}}
 
-        monkeypatch.setattr(sf.flake_capture, "capture_node", capture)
+        monkeypatch.setattr(sf.suite_capture, "capture_node", capture)
         farm.freeze("w1", {"kind": "failure"})
         assert seen and set(seen) == {farm.state["started"]}
 
@@ -1819,7 +1826,7 @@ class TestReleaseAndThaw:
         self, tmp_path: Path, guest: Guest
     ) -> None:
         fdir, _ = self._write(tmp_path)
-        held = sf._lock(fdir)
+        held = sq.try_runner_lock(fdir)
         try:
             assert sf.cmd_thaw(str(fdir), False) == sf.EXIT_OK
         finally:

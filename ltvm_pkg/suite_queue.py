@@ -71,13 +71,13 @@ from . import (
     disk_usage,
     fork_cache,
     fork_net,
-    host_dump,
     launch_waits,
     ltsh_placement,
     ltsh_preflight,
     ltsh_queue,
     mem_packing,
     mem_pool,
+    mem_snapshot_qmp,
     mem_watch,
     mount_state,
     page_reporting,
@@ -87,6 +87,7 @@ from . import (
     remote_host,
     resource_estimate,
     run_record,
+    suite_capture,
     suite_changes,
     suite_fork,
     suite_needs,
@@ -106,6 +107,7 @@ from .suite_run import RunStatus, SuiteTarget, Unreachable
 from .suite_shape import keeps_mounted
 from .suite_shape import snapshot_shape_refusal as snapshot_shape_refusal
 from .vm_state import (
+    DISK_CACHE_MODES,
     EXIT_ERROR,
     EXIT_OK,
     EXIT_UNMET,
@@ -141,7 +143,6 @@ SHAPE_RETRY_SECONDS = 15.0
 DEFAULT_PREFIX = "ltvmq"
 DEFAULT_MAX_VMS = 4
 DEFAULT_MAX_CLUSTERS = 1
-_CURRENT = re.compile(r"^== (\S+) test (\S+?):")
 # What auster records beside the subtests: counted only when they fail.
 FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
 # Skips the run's own exclusions make (EXCEPT, ALWAYS_EXCEPT, SLOW,
@@ -200,6 +201,11 @@ def _note(f: Any, text: str) -> None:
     except OSError as e:
         if e.errno != errno.ENOSPC:
             raise
+
+
+def machine_name(prefix: str, cluster: bool, idx: int) -> str:
+    separator = "-cl" if cluster else "-" if prefix[-1:].isdigit() else ""
+    return f"{prefix}{separator}{idx}"
 
 
 class Ops:
@@ -348,29 +354,16 @@ class Ops:
         return None
 
     def _common_create(self, s: dict[str, Any]) -> list[str]:
-        c = self.cfg
         argv: list[str] = []
-        for flag, key in (
-            ("--root-size", "root_size"),
-            ("--disk-cache", "disk_cache"),
-            ("--disk-floor", "disk_floor"),
-            ("--kernel", "kernel"),
-        ):
-            if c.get(key) is None:
-                continue
-            # The queue's kernel is one of the queue's target's.
-            if key == "kernel" and self._own_target(s):
-                continue
-            argv += [flag, str(c[key])]
+        _, kernel, _ = suite_shape.guest_build(self.cfg, s)
+        for key in ("root_size", "disk_cache", "disk_floor", "kernel"):
+            value = kernel if key == "kernel" else s.get(key, self.cfg.get(key))
+            if value is not None:
+                argv += ["--" + key.replace("_", "-"), str(value)]
         return argv
 
-    def _own_target(self, s: dict[str, Any]) -> bool:
-        return bool(s.get("target")) and s["target"] != self.cfg.get("target")
-
     def target_of(self, s: dict[str, Any]) -> str | None:
-        """The OS target a machine of shape spec *s* boots: the shape's
-        own, else the queue's (None: ltvm's default)."""
-        return str(s.get("target") or self.cfg.get("target") or "") or None
+        return suite_shape.guest_build(self.cfg, s)[0]
 
     def create_argv(self, name: str, shape: str = "single") -> list[str]:
         c = self.cfg
@@ -408,6 +401,12 @@ class Ops:
         return self.deploy_argvs(name, shape)[0]
 
     def deploy_argvs(self, name: str, shape: str = "single") -> list[list[str]]:
+        commands = self._lustre_deploys(name, shape)
+        if self.spec(shape).get("krb5"):
+            commands.append(["cluster", "krb5", name])
+        return commands
+
+    def _lustre_deploys(self, name: str, shape: str) -> list[list[str]]:
         """The deploys that put Lustre on a machine, in order.  An
         interop cluster takes one for each tree: its servers' first
         (which records the backend in the cluster), and last the
@@ -456,6 +455,20 @@ class Ops:
             single.append("--zfs")
         return [single + list(c.get("deploy_opts") or [])]
 
+    def create_owned(
+        self, name: str, shape: str, source: Path | None = None
+    ) -> bool:
+        """Check ownership before any deploy, including a template build."""
+        self.kinds[name] = self.spec(shape)["kind"]
+        ok = (
+            self.create(name, shape)
+            if source is None
+            else self.create(name, shape, source)
+        )
+        if ok and self.owned(name, shape) is not True:
+            raise NotOurs(name)
+        return ok
+
     def create(
         self, name: str, shape: str = "single", fork_source: Path | None = None
     ) -> bool:
@@ -498,10 +511,10 @@ class Ops:
         env = {deploy.STRIP_MODULES: "1", **self._snapshot_env(shape)}
         if fork_stamp:
             env[vm_fork.DEPLOY_STAMP] = str(fork_stamp)
-        argvs = self.deploy_argvs(name, shape)
-        if self.spec(shape).get("krb5"):
-            argvs.append(["cluster", "krb5", name])
-        return all(self._ltvm(name, argv, 3600, env) for argv in argvs)
+        return all(
+            self._ltvm(name, argv, 3600, env)
+            for argv in self.deploy_argvs(name, shape)
+        )
 
     def nodes(self, name: str, shape: str) -> list[str]:
         """The VMs the machine is made of: a cluster's record, and the
@@ -689,52 +702,39 @@ class Ops:
         return out
 
     def pause(self, name: str, shape: str = "single") -> bool:
-        """QMP stop on every node, so a cluster stops whole.  QMP stop
-        pauses the guest's clock too, where SIGSTOP would leave it
-        running and the guest would see the gap as a hang."""
-        from .vm_commands import qmp_execute
-
-        done: list[VMInfo] = []
-        for info in self._infos(name, shape):
-            try:
-                qmp_execute(info.socket_path, "stop")
-            except (OSError, RuntimeError, ValueError):
-                for d in done:
-                    self._cont(d)
-                return False
-            done.append(info)
-        return bool(done)
-
-    @staticmethod
-    def _cont(info: VMInfo) -> bool:
-        from .vm_commands import qmp_execute
-
+        nodes = self._infos(name, shape)
+        if (
+            not nodes
+            or len(nodes) != len(self.nodes(name, shape))
+            or any(v.owner_id != self.owner or v.remote_host for v in nodes)
+        ):
+            return False
         try:
-            qmp_execute(info.socket_path, "cont")
-        except (OSError, RuntimeError, ValueError):
+            mem_snapshot_qmp.pause_all(nodes)
+        except mem_snapshot_qmp.SnapshotQmpError as e:
+            if e.resume_failed:
+                raise
             return False
         return True
 
     def resume(self, name: str, shape: str = "single") -> bool:
-        ok = True
-        for info in self._infos(name, shape):
-            ok = self._cont(info) and ok
-        return ok
+        nodes = self._infos(name, shape)
+        if any(v.owner_id != self.owner or v.remote_host for v in nodes):
+            return False
+        try:
+            mem_snapshot_qmp.resume_all(nodes)
+        except mem_snapshot_qmp.SnapshotQmpError as e:
+            return not any(
+                v.name in e.failures and qemu_run.is_running(v) for v in nodes
+            )
+        return True
 
     def kill(self, name: str, shape: str = "single") -> bool:
-        """SIGKILL every node's QEMU, which frees its memory at once;
-        the worker destroys what is left."""
-        ok = False
-        for info in self._infos(name, shape):
-            if info.pid > 0:
-                try:
-                    os.kill(info.pid, signal.SIGKILL)
-                    ok = True
-                except ProcessLookupError:
-                    ok = True
-                except OSError:
-                    pass
-        return ok
+        nodes = self._infos(name, shape)
+        if any(v.owner_id != self.owner for v in nodes):
+            return False
+        # Attempt every member even when one is already gone.
+        return any([qemu_run.evict_qemu(v) for v in nodes])
 
     # Memory snapshots (--snapshots; mem_snapshot).
     def _snapshot_env(self, shape: str) -> dict[str, str]:
@@ -853,26 +853,21 @@ class Ops:
     def cont_node(self, node: str) -> bool:
         """QMP cont to one node."""
         try:
-            return self._cont(VMInfo.load(node))
-        except VMNotFound:
+            info = VMInfo.load(node)
+            if info.remote_host or info.owner_id != self.owner:
+                return False
+            mem_snapshot_qmp.resume_all([info])
+            return True
+        except (VMNotFound, mem_snapshot_qmp.SnapshotQmpError):
             return False
 
     # The guest, through suite_run.
     def _t(self, name: str) -> SuiteTarget:
         kind = self.kinds.get(name)
-        if kind == suite_shape.SINGLE:
-            return SuiteTarget(name, "vm", name, [name])
-        try:
-            c = ClusterInfo.load(name)
-        except ClusterNotFound:
-            if kind == suite_shape.CLUSTER:
-                raise Unreachable(f"cluster {name} is gone") from None
-            return SuiteTarget(name, "vm", name, [name])
-        return SuiteTarget(
+        return suite_run.resolve_target(
             name,
-            "cluster",
-            c.local_node().name,
-            [n.name for n in c.get_nodes()],
+            kind="vm" if kind == suite_shape.SINGLE else kind,
+            check_vm=False,
         )
 
     def start(
@@ -901,6 +896,8 @@ class Ops:
         )
         timewarp = suite_run.is_timewarp_run_id(run_id)
         options: dict[str, Any] = {}
+        if stop := job.get("stop_on_error"):
+            options["stop_on_error"] = stop
         if checks := job.get("header_checks"):
             options["header_checks"] = {
                 t: req for t, req in checks.items() if not only or t in only
@@ -1037,67 +1034,44 @@ class Ops:
             return [(name, dest)]
         return [(n, dest / n) for n in t.nodes]
 
-    def save_crash(self, vm: str, dest: Path) -> None:
-        """The newest vmcore-dmesg's tail, and the dumps themselves,
-        before the machine is destroyed with them: every node's, on a
-        cluster.  The host's dumps of the VM, and its /var/crash, where
-        kdump in the guest writes them."""
-        for node, d in self._per_node(vm, dest):
-            self._save_crash_node(node, d)
+    def save_crash(self, vm: str, dest: Path) -> str | None:
+        failures = []
+        for node, directory in self._per_node(vm, dest):
+            try:
+                why = suite_capture.capture_crash(
+                    node, directory, time.monotonic() + 1200
+                )
+            except OSError as e:
+                why = str(e)
+            if why:
+                failures.append(f"{node}: {why}")
+        return ", ".join(failures) or None
 
-    @staticmethod
-    def _save_crash_node(vm: str, dest: Path) -> None:
-        dest.mkdir(parents=True, exist_ok=True)
-        host_dumps = host_dump.dumps(vm)
-        for src in host_dumps:
-            try:
-                host_dump.copy_dump(src, dest / "crash" / src.name)
-            except OSError:
-                pass
-        if host_dumps:
-            try:
-                lines = (
-                    (host_dumps[-1] / host_dump.DMESG)
-                    .read_text(errors="replace")
-                    .splitlines(keepends=True)
-                )
-                (dest / "crash-dmesg.txt").write_text("".join(lines[-200:]))
-            except OSError:
-                pass
-        try:
-            r = suite_run._ssh(
-                vm,
-                "d=$(ls -td /var/crash/*/ 2>/dev/null | head -1); "
-                '[[ -n "$d" ]] && tail -200 "$d/vmcore-dmesg.txt"',
-                timeout=60,
+    def retire(
+        self, name: str, shape: str, dest: Path, *, per_node: bool = True
+    ) -> str | None:
+        """Check for late dumps before destroying an owned machine."""
+        for node in self.nodes(name, shape):
+            directory = dest / node if per_node or node != name else dest
+            if error := suite_capture.save_host_dumps(node, directory):
+                return f"crash dump not saved, left alone: {error}"
+        if (
+            not self.destroy(name, shape)
+            and self.owned(name, shape) is not None
+        ):
+            command = (
+                "ltvm cluster destroy"
+                if self.is_cluster(shape)
+                else "ltvm destroy"
             )
-            if not host_dumps:
-                (dest / "crash-dmesg.txt").write_text(
-                    r.stdout or "(no vmcore-dmesg)\n"
-                )
-            ip, ssh = suite_run.rsync_transport(vm)
-            subprocess.run(
-                [
-                    "rsync",
-                    "-a",
-                    "--timeout=600",
-                    "-e",
-                    ssh,
-                    f"root@{ip}:/var/crash/",
-                    f"{dest / 'crash'}/",
-                ],
-                capture_output=True,
-                timeout=1200,
-                start_new_session=True,
-            )
-        except (OSError, Unreachable, VMNotFound, subprocess.SubprocessError):
-            pass
+            return f"destroy failed. Retry with {command} {name}"
+        return None
 
     def save_console(self, vm: str, dest: Path) -> None:
         """The last 256 KiB of each VM's serial console."""
         for node, d in self._per_node(vm, dest):
-            d.mkdir(parents=True, exist_ok=True)
             try:
+                d.mkdir(parents=True, exist_ok=True)
                 info = VMInfo.load(node)
                 if info.remote_host:
                     (d / "console-tail.log").write_bytes(
@@ -1456,11 +1430,10 @@ class Queue:
                     task.result()
 
     def vm_name(self, idx: int) -> str:
-        p = self.cfg["prefix"]
-        return f"{p}{idx}" if not p[-1:].isdigit() else f"{p}-{idx}"
+        return machine_name(self.cfg["prefix"], False, idx)
 
     def cluster_name(self, idx: int) -> str:
-        return f"{self.cfg['prefix']}-cl{idx}"
+        return machine_name(self.cfg["prefix"], True, idx)
 
     def machine_name(self, kind: str, idx: int) -> str:
         if kind == suite_shape.CLUSTER:
@@ -1644,37 +1617,32 @@ class Queue:
         except (Retire, NoWork):
             self.not_made(rec)
             raise
-        if kind == suite_shape.CLUSTER:
-            if not self.cluster_create.acquire(blocking=False):
-                with self.held(vm, "cluster_lock"):
-                    self.cluster_create.acquire()
-            try:
-                try:
+        try:
+            with contextlib.ExitStack() as stack:
+                if kind == suite_shape.CLUSTER:
+                    if not self.cluster_create.acquire(blocking=False):
+                        with self.held(vm, "cluster_lock"):
+                            self.cluster_create.acquire()
+                    stack.callback(self.cluster_create.release)
                     self.still_wanted(vm, shape)
-                except NoWork:
-                    self.not_made(rec)
-                    raise
                 self.log(f"{vm}: creating{what}")
                 with self.held(vm, "create"):
-                    ok = self.ops.create(vm, shape)
-            finally:
-                self.cluster_create.release()
-        else:
-            self.log(f"{vm}: creating{what}")
-            with self.held(vm, "create"):
-                ok = self.ops.create(vm, shape)
+                    ok = self.ops.create_owned(vm, shape)
+        except NoWork:
+            self.not_made(rec)
+            raise
+        except NotOurs:
+            with self.lock:
+                rec["destroyed"] = now()
+                rec["result"] = "not ours"
+                self.save()
+            raise
         if ok:
             got, _ = launch_waits.read(self.ops.waits_path(vm))
             with self.lock:
                 for reason, secs in got.items():
                     self._add_wait(rec, reason, secs)
                 self.save()
-        if ok and self.ops.owned(vm, shape) is False:
-            with self.lock:
-                rec["destroyed"] = now()
-                rec["result"] = "not ours"
-                self.save()
-            raise NotOurs(vm)
         if ok:
             vcpus, mem, booted, nodes = self.ops.resources(vm, shape)
             with self.lock:
@@ -1776,11 +1744,11 @@ class Queue:
                     json.dumps({"network": str(link or ""), "nodes": config})
                 )
                 self.log(f"{vm}: creating and deploying the fork template")
-                if self.stopping or not self.ops.create(vm, shape, source):
+                if self.stopping or not self.ops.create_owned(
+                    vm, shape, source
+                ):
                     raise RuntimeError("template create failed")
                 source.unlink()
-                if self.ops.owned(vm, shape) is not True:
-                    raise NotOurs(vm)
                 if not cluster_job:
                     vm_fork.seed_source_name(VMInfo.load(vm))
                 elif self.ops.spec(shape).get("failover"):
@@ -1853,9 +1821,11 @@ class Queue:
                     try:
                         self.ops.save_console(vm, self.qdir / "mounts" / vm)
                     finally:
-                        if not self.ops.destroy(vm, shape):
+                        if error := self.ops.retire(
+                            vm, shape, self.qdir / "mounts" / vm
+                        ):
                             raise RuntimeError(
-                                f"{vm}: could not destroy the template machine"
+                                f"{vm}: could not destroy the template machine: {error}"
                             )
             finally:
                 if partial.exists():
@@ -2475,9 +2445,15 @@ class Queue:
         owned = self.ops.owned(vm, shape)
         gone = owned is None
         if owned:
-            gone = (
-                self.ops.destroy(vm, shape) or self.ops.owned(vm, shape) is None
-            )
+            rec = self.live_record(vm)
+            dest = self.qdir / ((rec or {}).get("crash_dest") or f"vms/{vm}")
+            if error := (rec or {}).get("crash_error"):
+                self.log(f"{vm}: kept, crash dump not saved: {error}")
+                return False
+            error = self.ops.retire(vm, shape, dest, per_node=False)
+            if error:
+                self.log(f"{vm}: {error}")
+            gone = not error
         with self.lock:
             rec = self.live_record(vm)
             if rec is not None:
@@ -2499,13 +2475,6 @@ class Queue:
             self.log(f"{vm}: destroyed")
         elif owned is False:
             self.log(f"{vm}: belongs to someone else; left alone")
-        else:
-            how = (
-                "ltvm cluster destroy"
-                if self.kind_of(shape) == suite_shape.CLUSTER
-                else "ltvm destroy"
-            )
-            self.log(f"{vm}: destroy failed; left for: {how} {vm}")
         return gone
 
     # -- running a job
@@ -2896,7 +2865,11 @@ class Queue:
             return False
         with self.lock:
             rec = self.live_record(vm)
-            if rec is None or not self.usable_snapshot(rec, shape):
+            if (
+                rec is None
+                or rec.get("crash_error")
+                or not self.usable_snapshot(rec, shape)
+            ):
                 return False
             rec["dirty"] = True
             rec["at_snapshot"] = False
@@ -2928,7 +2901,7 @@ class Queue:
         def remember_progress(progress: str) -> None:
             nonlocal current, furthest
             for line in reversed(progress.splitlines()):
-                marker = _CURRENT.match(line)
+                marker = suite_run.CURRENT_TEST.match(line)
                 if marker and marker[1] == job["suite"]:
                     position = order.get(marker[2], -1)
                     if position >= furthest and position >= 0:
@@ -3459,7 +3432,16 @@ class Queue:
                 else self.collection_dest(job, att)
             )
             if crashed or verdict in ("crash", "timeout"):
-                self.ops.save_crash(vm, diagnostic_dest)
+                error = self.ops.save_crash(vm, diagnostic_dest)
+                with self.lock:
+                    if (rec := self.live_record(vm)) is not None:
+                        rec["crash_dest"] = str(
+                            diagnostic_dest.relative_to(self.qdir)
+                        )
+                        if error:
+                            rec["crash_error"] = error
+                            self.log(f"{vm}: crash dump not saved: {error}")
+                        self.save()
             self.ops.save_console(vm, diagnostic_dest)
             if dest is None or (requested and not collected):
                 att["diagnostics"] = str(diagnostic_dest.relative_to(self.qdir))
@@ -3814,6 +3796,17 @@ class Queue:
         with self.lock:
             self.creating[shape] -= 1
 
+    def retire_after_job(self, vm: str, shape: str, outcome: Outcome) -> bool:
+        rec = self.live_record(vm) or {}
+        return bool(
+            rec.get("fork_key")
+            or rec.get("crash_error")
+            or (
+                outcome.rebuild
+                and not self.keep_for_restore(vm, shape, outcome)
+            )
+        )
+
     def worker(
         self,
         idx: int,
@@ -3839,11 +3832,7 @@ class Queue:
                 if job is not None:
                     outcome = self.follow(vm, job)
                     job = None
-                    rec = self.live_record(vm) or {}
-                    if rec.get("fork_key") or (
-                        outcome.rebuild
-                        and not self.keep_for_restore(vm, shape, outcome)
-                    ):
+                    if self.retire_after_job(vm, shape, outcome):
                         if not self.tear_down(vm, shape):
                             return
                         up = False
@@ -3965,11 +3954,7 @@ class Queue:
                         continue
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
-                rec = self.live_record(vm) or {}
-                if rec.get("fork_key") or (
-                    outcome.rebuild
-                    and not self.keep_for_restore(vm, shape, outcome)
-                ):
+                if self.retire_after_job(vm, shape, outcome):
                     if not self.tear_down(vm, shape):
                         return
                     up = False
@@ -4795,9 +4780,14 @@ class QueueWatch:
             return
         vm = a.name
         if a.what == "pause":
-            if not self.q.ops.pause(vm, self._shape(vm)):
-                self.q.log(f"{vm}: could not pause it")
-                return
+            try:
+                if not self.q.ops.pause(vm, self._shape(vm)):
+                    self.q.log(f"{vm}: could not pause it")
+                    return
+            except mem_snapshot_qmp.SnapshotQmpError as e:
+                self.q.log(
+                    f"{vm}: pause rollback failed, tracking until resumed: {e}"
+                )
             with self.q.lock:
                 self.paused[vm] = t
                 att = self._attempt(vm)
@@ -4807,12 +4797,15 @@ class QueueWatch:
                 self.q.save()
             self.q.log(f"{vm}: paused ({a.reason})")
         elif a.what == "resume":
-            self._resume(vm, t)
-            self.q.log(f"{vm}: resumed ({a.reason})")
+            if self._resume(vm, t):
+                self.q.log(f"{vm}: resumed ({a.reason})")
         elif a.what == "kill":
             with self.q.lock:
                 att = self._attempt(vm)
                 if att is None or att.get("ending"):
+                    return
+                if not self.q.ops.kill(vm, self._shape(vm)):
+                    self.q.log(f"{vm}: eviction failed")
                     return
                 self.evicting.add(vm)
                 self.paused.pop(vm, None)
@@ -4820,11 +4813,12 @@ class QueueWatch:
                 att.pop("paused_at", None)
                 att["killed_at"] = t
                 self.q.save()
-            self.q.ops.kill(vm, self._shape(vm))
             self.q.log(f"{vm}: evicting ({a.reason})")
 
-    def _resume(self, vm: str, t: float) -> None:
-        self.q.ops.resume(vm, self._shape(vm))
+    def _resume(self, vm: str, t: float) -> bool:
+        if not self.q.ops.resume(vm, self._shape(vm)):
+            self.q.log(f"{vm}: resume failed, still tracked as paused")
+            return False
         with self.q.lock:
             self.paused.pop(vm, None)
             att = self._attempt(vm)
@@ -4832,6 +4826,7 @@ class QueueWatch:
                 att["paused_s"] = round(paused_seconds(att, t), 1)
                 att.pop("paused_at", None)
             self.q.save()
+        return True
 
     def _build(self, a: mem_watch.Action, t: float) -> None:
         scope = self.scopes.get(a.name, "")
@@ -5875,22 +5870,32 @@ def subname(name: str) -> str:
     return suite_plan.subtest_name(name)
 
 
+def result_entries(
+    dest: Path, *, timewarp: bool = False
+) -> Iterator[dict[str, Any]]:
+    paths = (
+        suite_run._discover_results(dest)[0]
+        if timewarp
+        else suite_run._results_files(dest)
+    )
+    for path in paths:
+        for suite in suite_run.read_results(path):
+            for row in suite["subtests"]:
+                yield {
+                    "suite": suite["name"],
+                    **row,
+                    "name": subname(row["name"]),
+                }
+
+
 def result_rows(
     dest: Path, *, timewarp: bool = False, nested: bool = False
 ) -> list[tuple[str, str | None]]:
     """(subtest, status) for every row of the results under *dest*, with
     *nested* those of the inner suite alone."""
-    if not dest.is_dir():
-        return []
     return [
-        (subname(t["name"]), t.get("status"))
-        for p in (
-            suite_run._discover_results(dest)[0]
-            if timewarp
-            else suite_run._results_files(dest)
-        )
-        for s in suite_run.read_results(p)
-        for t in s["subtests"]
+        (t["name"], t.get("status"))
+        for t in result_entries(dest, timewarp=timewarp)
         if not nested or t.get("within")
     ]
 
@@ -6002,9 +6007,13 @@ def prepare_resume(q: Queue) -> None:
                 continue
             alive = False
             if vm and att and q.ops.owned(vm, q.shape_of(vm)):
-                if att.pop("paused_at", None) is not None:
+                if att.get("paused_at") is not None:
                     # The last runner's watcher paused it and died.
-                    q.ops.resume(vm, q.shape_of(vm))
+                    if not q.ops.resume(vm, q.shape_of(vm)):
+                        die(
+                            f"{vm}: could not resume the previous runner's paused guest"
+                        )
+                    att.pop("paused_at", None)
                     q.log(f"{vm}: resumed after the last runner")
                 try:
                     st = q.ops.status(vm, att["run_id"])
@@ -6040,6 +6049,10 @@ def prepare_resume(q: Queue) -> None:
         if rec["destroyed"] is None and rec["name"] not in keep:
             shape = str(rec.get("shape") or "single")
             if q.ops.owned(rec["name"], shape):
+                if rec.get("crash_error"):
+                    die(
+                        f"{rec['name']}: save the dump and destroy the VM before resuming"
+                    )
                 q.log(f"{rec['name']}: left by the last runner; destroying")
                 q.tear_down(rec["name"], shape)
             elif q.ops.exists(rec["name"], shape):
@@ -7080,15 +7093,20 @@ def print_summary(summary: dict[str, Any]) -> None:
 # -- the command ---------------------------------------------------------
 
 
-def _lock(qdir: Path) -> Any:
-    """Take the queue's runner lock, and write in it who holds it: the
-    pid, its start time against reuse, and the host, which `--stop`
-    reads."""
-    f = open(qdir / LOCK, "a")
+def try_runner_lock(directory: Path) -> Any:
+    f = open(directory / LOCK, "a")
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         f.close()
+        return None
+    return f
+
+
+def _lock(qdir: Path) -> Any:
+    """Record the runner identity for --stop while holding the lock."""
+    f = try_runner_lock(qdir)
+    if f is None:
         die(f"another runner is working on {qdir}")
     pid = os.getpid()
     f.seek(0)
@@ -7260,6 +7278,8 @@ def _resolve_create_options(cfg: dict[str, Any]) -> None:
     parser.add_argument("--mem", "--me", type=int)
     parser.add_argument("--vcpus", "--vcpu", "--vcp", "--vc", type=int)
     parser.add_argument("--disk-size", "--disk-s", "--disk-si", "--disk-siz")
+    parser.add_argument("--root-size")
+    parser.add_argument("--disk-cache", choices=DISK_CACHE_MODES)
     for kind, key in (
         (suite_shape.SINGLE, "create_opts"),
         (suite_shape.CLUSTER, "cluster_create_opts"),
@@ -7294,6 +7314,13 @@ def _resolve_create_options(cfg: dict[str, Any]) -> None:
                     shape[field] = value
             if overrides.disk_size is not None:
                 shape["disk"] = overrides.disk_size
+            for key in ("root_size", "disk_cache"):
+                if (value := getattr(overrides, key)) is not None:
+                    shape[key] = value
+    if cfg.get("image_lustre"):
+        for name, shape in (cfg.get("shapes") or {}).items():
+            if set(suite_shape.backends(cfg, shape).values()) != {"ldiskfs"}:
+                die(f"--image-lustre requires ldiskfs targets (shape {name})")
 
 
 def config_from_args(args: argparse.Namespace) -> dict[str, Any]:

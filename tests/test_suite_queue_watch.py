@@ -556,3 +556,55 @@ def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
     assert att["paused_s"] == 30.0
     assert att["lost_s"] == 100.0
     assert att["verdict"] == "evicted"
+
+
+def test_eviction_checks_owner_and_process_identity(tmp_path, monkeypatch):
+    ops = sq.Ops({}, tmp_path)
+    vm = sq.VMInfo("old", "", pid=1024, owner_id=ops.owner)
+    monkeypatch.setattr(ops, "_infos", lambda *a: [vm])
+    sent = []
+    monkeypatch.setattr(
+        sq.qemu_run, "_signal_qemu", lambda v, sig: sent.append(v) or True
+    )
+    monkeypatch.setattr(sq.qemu_run, "is_running", lambda v: False)
+    assert not ops.kill("old")
+    monkeypatch.setattr(sq.qemu_run, "is_running", lambda v: True)
+    vm.owner_id = "somebody-else"
+    assert not ops.kill("old")
+    assert not sent
+    vm.owner_id = ops.owner
+    assert ops.kill("old")
+    assert sent == [vm]
+
+
+def test_pause_lost_reply_resumes_every_member(tmp_path, monkeypatch):
+    from ltvm_pkg import vm_commands
+
+    ops = sq.Ops({}, tmp_path)
+    nodes = [sq.VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
+    monkeypatch.setattr(ops, "_infos", lambda *a: nodes)
+    monkeypatch.setattr(ops, "nodes", lambda *a: ["a", "b"])
+    resumed = set()
+
+    def qmp(sock, cmd, *args):
+        if cmd == "stop" and sock == nodes[1].socket_path:
+            raise TimeoutError("lost reply")
+        if cmd == "cont":
+            resumed.add(sock)
+
+    monkeypatch.setattr(vm_commands, "qmp_execute", qmp)
+    assert not ops.pause("cl", "cluster")
+    assert resumed == {v.socket_path for v in nodes}
+
+
+def test_watch_retries_failed_resume(tmp_path, monkeypatch):
+    ops = WatchOps({})
+    q = _watched(tmp_path, [], ops)
+    watch = q.watch
+    watch.paused["vm"] = 1
+    results = iter([False, True])
+    monkeypatch.setattr(ops, "resume", lambda *a: next(results))
+    watch.release_all()
+    assert "vm" in watch.paused
+    watch.release_all()
+    assert not watch.paused
