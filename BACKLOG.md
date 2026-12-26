@@ -15,6 +15,63 @@ Sources: the two brainstorms of December 2026 (round 1 in
   (tcp, o2ib over shmrdma) with routes between them, and multi-rail
   nodes.  Needs a rebase onto master before it can land.
 
+## Next priorities
+
+### A. Portable descriptions of VMs, clusters and test runs
+
+Someone else should be able to recreate a developer's setup from one
+file.  Use one versioned, human-readable manifest for both exports.
+Allow a VM or cluster to be described before any test has run.
+
+Record the effective settings, including defaults.  Cover the ltvm and
+QEMU versions, machine type, architecture, kernel and image per node,
+CPU and memory, disks, network topology, roles, target placement, Lustre
+build options, module parameters, format and mount options.  For a test
+run, reuse `inputs.json` for the test versions, order, environment and
+random choices.  Say which inputs could not be recovered.
+
+- **Thin.**  Include the exact Lustre source used for each build.  For
+  public code a repository URL and tag or branch will do if pinned to
+  the resolved commit.  Include local changes and new source files, or
+  the source tree itself when there is no public base.  Capture build
+  inputs when building and any later test edits when deploying.  Refer
+  to large artifacts by digest and say where to fetch or how to build them.
+- **Thick.**  Bundle the manifest, source, kernels, images, built Lustre
+  and any initial disk contents the run needs.  Load from a file or URL
+  on a compatible ltvm host without a checkout, rebuild or further
+  download.
+
+Let the recipient inspect the manifest and check host requirements
+before creating anything.  Verify the artifacts, report substitutions
+and keep credentials out of the export.  Show the sender what source
+and disk contents would be shared.
+
+To test both formats, export a mixed-version cluster with local client edits.
+Move the public branch and edit the local tree again.  Recreate the
+cluster on a second host from each export, with networking to artifact
+servers disabled for the thick one.  Compare the source, configuration
+and test inputs with the original.
+
+### B. A minimal client for large clusters
+
+Sookie already runs about 150 ordinary VMs.  What would it take to
+mount 1,000 independent Linux Lustre clients on one filesystem there?
+
+Fork a client just before it configures LNet.  Try a small kernel and
+initramfs with Lustre loaded, a workload process and a virtio-serial
+control channel.  Leave out systemd, sshd and the writable root disk.
+Give each fork its own identity and NID on a common fabric.  Check the
+server sees distinct exports and that losing one client leaves the
+others running.
+
+Start by comparing ordinary and minimal clients at the same counts.
+Measure incremental host memory, idle CPU and server memory per client
+before mount, after mount and under load.  Check IP allocation, switch
+port limits and host file descriptors as the count grows.  Then measure
+mount storms, lock contention on one file and the time for the last
+client to resume I/O after failover.  Record the first limit hit at
+each scale.
+
 ## Performance
 
 Most of round 2 is here.  Already done from it: guests boot tickless,
@@ -202,9 +259,28 @@ These go to Gerrit as Lustre changes, not into ltvm.
   client and server distro pairings.  One run can mix two targets
   (`suite queue --server-target`, `cluster create --node-target`); what
   is left is running the set of pairings.
-- **Smaller ideas:** an md RAID geometry fixture, a cross-client MPI
-  checkpoint workload, syzkaller, ASan for the userspace tools,
-  Pacemaker-managed clusters, a sparse possible-CPU mask.
+- Smaller ideas include an md RAID geometry fixture, syzkaller, ASan
+  for the userspace tools, Pacemaker-managed clusters and a sparse
+  possible-CPU mask.
+
+## Application workloads
+
+- **Reproduce a site's I/O workload.**  Turn a sanitized Darshan log
+  into a smaller synthetic job.  Preserve shared files, rank placement,
+  request sizes, alignment and the read/write mix.  Use DXT traces for
+  offsets and timing when available.  Compare the generated job's I/O
+  statistics with the original and list what had to be approximated.
+- **Distributed checkpoint and restart.**  Have MPI ranks write separate
+  shards and publish a generation only after all shards are synced.
+  Lose a writer or fail over an OSS during the write and around
+  publication.  Restart on different clients and verify every shard of
+  the latest complete generation.  Measure the wait for the slowest
+  writer and the time to resume work.
+- **Workload interference experiment.**  Measure small random reads on
+  one client alone, then while another resyncs a mirrored file on the
+  same OST.  Repeat with the resync on separate OSTs as a control.
+  Compare p99 read latency, longest stall and resync completion time
+  under each NRS policy.  Does protecting readers starve the repair?
 
 ## Storage emulation
 
@@ -227,6 +303,17 @@ These go to Gerrit as Lustre changes, not into ltvm.
 
 ## Hardware emulation
 
+- **Shared congestion in shmrdma and shmnet.**  Give groups of ports
+  a common uplink with a finite queue and bandwidth limit.  Compare
+  simultaneous client writes to one OSS with the same load spread
+  over several.  Put two rails on shared and independent uplinks and
+  measure rail selection, queue depth and delays to small RPCs.
+- **Control individual RDMA operations.**  In shmrdmad, hold a selected
+  queue pair after an RDMA WRITE has copied the data and before the
+  sender sees its completion.  Keep unrelated queues moving.  Release
+  it, disconnect the peer or let the operation time out.  Record which
+  event fired so the same case can be run again.  Preserve ordering
+  within the queue pair.
 - **shmrdma with per-device adapter limits.**  Let each shmrdma device
   advertise its own queue and work request limits, so o2ib's queue
   sizing and its fallbacks run against more than one adapter shape.
@@ -279,6 +366,14 @@ These go to Gerrit as Lustre changes, not into ltvm.
 
 ## Lifecycle
 
+- **Aged filesystem images.**  Keep reusable MDT and OST disk sets from
+  real older releases.  Build each release once with a compatible
+  kernel and cache the artifacts.  Start with one old release, fill and
+  delete files repeatedly, vary layouts, approach capacity and upgrade
+  in place with `suite upgrade`.  Save the disks at each stage with the
+  recipe, versions and expected contents.  Give each test a writable
+  copy so it can check upgrade, migration, resync or LFSCK without
+  rebuilding the old release or repeating the aging workload.
 - **Rolling upgrades.**  Upgrade servers and clients one node at a
   time while a workload runs.  Interop queues cover mixed releases,
   not the move between them.
