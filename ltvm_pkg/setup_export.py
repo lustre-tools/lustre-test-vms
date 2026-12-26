@@ -153,6 +153,7 @@ def describe(
     mount: bool | None = None,
     *,
     sources: dict[str, Path] | None = None,
+    vms: dict[str, VMInfo] | None = None,
 ) -> Record:
     if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}", name):
         raise ValueError("invalid VM or cluster name")
@@ -170,7 +171,7 @@ def describe(
     }
     nodes = []
     builds: dict[str, Record] = {}
-    unknown: dict[str, str] = {}
+    origins: dict[str, tuple[str, str, str]] = {}
     defaults: Record = {}
     cache: dict[Path, str] = {}
     fs: Record = dict(
@@ -194,19 +195,25 @@ def describe(
         legacy = source.get("kind") == "attachment" and not source.get(
             "tree_sha256"
         )
-        origin = (vm.build_path or vm.name) if legacy else ""
+        origin = (
+            (vm.build_path or vm.name) if legacy else "",
+            dep.get("stage_id", ""),
+            dep.get("zfs_id", ""),
+        )
         key = next(
             (
                 k
                 for k, b in builds.items()
-                if build == b and unknown[k] == origin
+                if build == b and origins[k] == origin
             ),
             "",
         )
         if not key:
             key = f"b{len(builds) + 1}"
             builds[key] = build
-            unknown[key] = origin
+            origins[key] = origin
+            if vms is not None:
+                vms[key] = vm
             if sources is not None and vm.build_path:
                 sources[key] = Path(vm.build_path)
         if not defaults:
