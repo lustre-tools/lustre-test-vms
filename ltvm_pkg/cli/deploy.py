@@ -881,6 +881,10 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         except RuntimeError as e:
             return _error(str(e), use_json)
 
+        from ltvm_pkg.setup_source import deployed_id
+
+        deployed_stage = deployed_id(staging)
+        deployed_zfs = deployed_id(zfs_staging) if zfs_staging else ""
         if vm.fork_ram:
             from ltvm_pkg.vm_fork import DEPLOY_STAMP, staging_id
 
@@ -920,6 +924,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             deployment(
                 build_path,
                 staged_meta,
+                stage_id=deployed_stage,
+                zfs_id=deployed_zfs,
                 bundled=bundled_snapshot is not None,
                 userspace=userspace_only,
                 configure=getattr(args, "configure", None),

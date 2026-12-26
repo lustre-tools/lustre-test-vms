@@ -201,8 +201,10 @@ def deploy_commands(
     return out
 
 
-def _run(cmd: list[str]) -> None:
+def _run(cmd: list[str], *, artifacts: Path | None = None) -> None:
     sudo = _sudo_prefix() if cmd[:2] == ["cluster", "create"] else []
+    if artifacts:
+        sudo = [*sudo, "env", f"LTVM_ARTIFACTS_DIR={artifacts}"]
     print("+ ltvm " + shlex.join(cmd), file=sys.stderr, flush=True)
     subprocess.run(
         [*sudo, *_ltvm(), "--no-update", *cmd], check=True, stdout=sys.stderr
@@ -299,6 +301,7 @@ def plan(
     directory: Path | None = None,
     source: list[str] | None = None,
     lustre_tree: list[str] | None = None,
+    offline: bool = False,
 ) -> Plan:
     nodes = validate(doc)
     names = _names(nodes, name, doc["kind"] == "vm")
@@ -320,6 +323,10 @@ def plan(
             p.problems.append(
                 f"requires QEMU machine {machine}, host would use {current or 'default'}"
             )
+    if offline:
+        if source or lustre_tree:
+            raise ValueError("source overrides require a thin description")
+        return p
     for key, b in builds.items():
         try:
             fetch = _artifacts(b, cache)

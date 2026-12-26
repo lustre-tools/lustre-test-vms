@@ -668,6 +668,8 @@ class TestCliFlagSemantics:
         had Lustre built with ZFS, and the fstype it deployed.  The
         cluster's rule is in TestCmdClusterDeployFstype."""
         from ltvm_pkg import cli
+        from ltvm_pkg.setup_source import deployed_id
+        from ltvm_pkg.vm_state import VMInfo
         from tests import test_deploy as td
 
         monkeypatch.delenv("SUDO_USER", raising=False)
@@ -676,6 +678,9 @@ class TestCliFlagSemantics:
         staging = lb.staging_path(
             tree, "rocky9", arch="x86_64", kernel="5.14-rhel9.7"
         )
+        zstage = tmp_path / "zfs-staging"
+        zstage.mkdir()
+        (zstage / "zfs.ko").write_bytes(b"zfs")
         built: list[list[str]] = []
 
         def build(cmd: list[str], **kw: object) -> SimpleNamespace:
@@ -693,7 +698,13 @@ class TestCliFlagSemantics:
             vars(args).update(flags)
             with patch.object(cli, "deploy_to_vm") as sent:
                 assert cli.cmd_deploy(args) == cli.EXIT_OK
+
+            record = json.loads(VMInfo.load("co1-zfs").setup_source)
+            assert record["stage_id"] == deployed_id(staging)
             (cmd,) = built
+            assert record["zfs_id"] == (
+                deployed_id(zstage) if "--zfs" in cmd else ""
+            )
             return "--zfs" in cmd, sent.call_args.kwargs["fstype"]
 
         with (
@@ -705,7 +716,7 @@ class TestCliFlagSemantics:
                 "ltvm_pkg.cli.deploy._refresh_staged_sources",
                 return_value=None,
             ),
-            patch("ltvm_pkg.zfs_build.find_zfs_staging"),
+            patch("ltvm_pkg.zfs_build.find_zfs_staging", return_value=zstage),
             patch("ltvm_pkg.zfs_build.source_label", return_value="2.4.0"),
         ):
             vm = td._make_vm(name="co1-zfs", ip="10.0.0.9")
