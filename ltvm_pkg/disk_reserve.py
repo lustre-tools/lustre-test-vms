@@ -546,6 +546,7 @@ def admit(
     directory: Path | None = None,
     nodes_of: Callable[[str], NodeDisks | None] = node_disks,
     held: Growth | None = None,
+    extra_root: int = 0,
 ) -> disk_floor.Room | None:
     """Reserve *machine* when its filesystems keep *floor* free after
     the machine and every reservation on those filesystems have grown,
@@ -557,7 +558,18 @@ def admit(
     with host_lock(d):
         s = scan(d, nodes_of=nodes_of)
         if set(machine.nodes) <= s.live_nodes:
-            return None
+            if not extra_root:
+                return None
+            # The queue reserved the nodes, but only create knows the
+            # temporary space needed to boot them together.
+            machine = Machine(
+                machine.name,
+                (),
+                machine.root_dir,
+                extra_root,
+                machine.root_dir,
+                0,
+            )
         r = None
         if floor > 0:
             new = machine.new(s.claims)

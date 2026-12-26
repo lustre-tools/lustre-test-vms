@@ -234,7 +234,7 @@ def test_intel_mac_queues_use_ordinary_vms(
     jobs = [{"id": "1", "suite": "sanity", "tests": ["1"], "state": "pending"}]
     note = suite_queue.plan_forks(jobs, cfg, check=_probe_host)
     assert note is not None
-    assert note.startswith("Using ordinary VMs for this queue")
+    assert note.startswith("Skipping mounted templates for this queue")
     assert "accelerator" in note
     assert "fork_group" not in jobs[0]
 
@@ -295,7 +295,7 @@ def test_queue_dry_run_reports_one_fallback_note(
     assert plan["config"]["fork"] is enabled
     assert len(plan["jobs"]) == 2
     assert sum("fork_group" in job for job in plan["jobs"]) == eligible
-    assert captured.err.count("Using ordinary VMs") == notes
+    assert captured.err.count("Skipping mounted templates") == notes
     if host_problem:
         assert all("fork_reason" not in job for job in plan["jobs"])
     assert len(checks) == int(enabled)

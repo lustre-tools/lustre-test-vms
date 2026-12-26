@@ -471,8 +471,9 @@ class Ops:
             if not is_macos():
                 argv += ["--no-ksm", "--page-reporting"]
             env[vm_fork.SOURCE_NODES] = str(fork_source)
-        elif self.is_cluster(shape):
-            # Keep ordinary jobs, including --no-fork and snapshots, independent.
+        elif self.is_cluster(shape) and (
+            not self.cfg.get("fork") or self.cfg.get("snapshots")
+        ):
             argv.append("--no-fork")
         return self._ltvm(name, argv, self.create_timeout(shape), env)
 
@@ -8533,7 +8534,7 @@ def plan_forks(
     if not cfg.get("fork") or not pending:
         return None
     if host := (check or suite_fork.host_problem)():
-        return f"Using ordinary VMs for this queue because {host}."
+        return f"Skipping mounted templates for this queue because {host}."
 
     specs = cfg.get("shapes") or {}
     ordinary = []
@@ -8558,7 +8559,7 @@ def plan_forks(
     if ordinary:
         reasons = ", ".join(sorted(set(ordinary)))
         return (
-            f"Using ordinary VMs for {len(ordinary)} of {len(pending)} "
+            f"Skipping mounted templates for {len(ordinary)} of {len(pending)} "
             f"jobs ({reasons})."
         )
     return None

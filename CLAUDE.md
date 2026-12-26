@@ -2803,8 +2803,11 @@ timing store. The option defaults to off.
 A new queue forks eligible jobs from mounted templates. On a cold cache,
 a job waits for its template. Template builders count against the same
 VM and cluster limits as workers. The queue probes QEMU once and reports
-ordinary VM fallback in one note. `--no-fork` selects ordinary VMs and
-`--fork` is accepted for compatibility. Resume uses the saved
+which jobs skip mounted templates in one note. Those clusters use the
+same boot sharing rules as `cluster create`, including for ZFS. Template
+builders and snapshot jobs boot independently. `--no-fork` disables
+both mounted templates and boot sharing. The queue still accepts
+`--fork` for compatibility. Resume uses the saved
 setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for
 pending jobs. Timewarp jobs fork as well: the template is mounted in

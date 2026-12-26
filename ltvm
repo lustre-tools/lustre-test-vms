@@ -4925,8 +4925,7 @@ def build_parser() -> argparse.ArgumentParser:
     sqp.add_argument(
         "--no-fork",
         action="store_true",
-        help="Use ordinary VMs for all jobs (the default uses mounted "
-        "templates where supported)",
+        help="Disable mounted templates and boot every cluster node independently",
     )
     sqp.add_argument(
         "--fork",

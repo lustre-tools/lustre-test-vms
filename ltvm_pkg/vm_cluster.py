@@ -1628,7 +1628,9 @@ def _require_cluster_disk(
     )
     if boot_bytes:
         with_boot = dataclasses.replace(machine, root=machine.root + boot_bytes)
-        if not disk_floor.create_shortfall(floor, with_boot):
+        if not disk_floor.create_shortfall(
+            floor, with_boot, extra_root=boot_bytes
+        ):
             return True
         print("No disk room for temporary RAM files, booting independently")
     disk_floor.wait_for_room(floor, machine, wait_seconds)
