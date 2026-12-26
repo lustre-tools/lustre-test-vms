@@ -24,7 +24,8 @@ from .suite_plan import list_subtests, suite_script
 
 _FUNC = re.compile(r"^test_([0-9A-Za-z_]+)\s*\(\)\s*\{?\s*$")
 _RUNS = re.compile(
-    r"(?:\b(?:bash|sh)\s+(?:\S*/)?|(?<![.\w] )\$\{?LUSTRE\}?/tests/)"
+    r"(?:\b(?:bash|sh|run_nested_suite)\s+(?:\S*/)?"
+    r"|(?<![.\w] )\$\{?LUSTRE\}?/tests/)"
     r"([A-Za-z0-9_-]+)\.sh\b"
 )
 _TEXT = r'"([^"$`]*)"'
@@ -41,8 +42,12 @@ _EXPORT = re.compile(r'export (\w+)=(?:"[^"`(]*"|[\w./:-]*)$')
 _RUN = re.compile(
     r"(?:(?!EXCEPT|START_AT|STOP_AT)\w+="
     r'(?:"[^"`(]*"|\$\{[^}`(]*\}|[\w./:-]*) )*'
-    r"(?:bash|sh) (?:\$\{?LUSTRE\}?/tests/|\./)?([A-Za-z0-9_-]+)\.sh"
-    r'(?: \|\| (?:error "[^"`(]*"|return [0-9]+))?$'
+    # test-framework's run_nested_suite (LU-21643) is bash with a results
+    # file of the inner suite's own (suite_run.read_results).
+    r"(?:bash|sh|run_nested_suite) "
+    r"(?:\$\{?LUSTRE\}?/tests/|\./)?([A-Za-z0-9_-]+)\.sh"
+    r'(?: \|\| (?:error(?: "(?:[^"`(]*|\$\(nested_suite_failures [\w.-]+\))")+'
+    r"|return [0-9]+))?$"
 )
 _RETURN = re.compile(r"return(?: [0-9]+)?$")
 _FIXED = re.compile(r"(?:^| )(?:\w+_)?ONLY=")

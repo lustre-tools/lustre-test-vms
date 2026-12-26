@@ -265,11 +265,11 @@ def _read(path: Path) -> str:
 
 def windows_of(run: Path, hi: float) -> list[Window]:
     """Each subtest's [start, end) from the banners and results.yml."""
-    from .suite_run import parse_results
+    from .suite_run import read_results
 
     info: dict[tuple[str, str], tuple[int | None, str]] = {}
     for y in sorted(run.rglob("results.yml")):
-        for s in parse_results(_read(y)):
+        for s in read_results(y):
             for t in s["subtests"]:
                 try:
                     d: int | None = int(t.get("duration") or "")

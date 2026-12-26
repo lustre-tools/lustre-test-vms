@@ -124,7 +124,7 @@ def batch_rows(dest: Path) -> list[dict[str, Any]]:
     out: with ONLY_REPEAT each iteration is an entry of its own."""
     rows: list[dict[str, Any]] = []
     for path in sorted(dest.rglob("results.yml")):
-        for s in suite_run.parse_results(path.read_text(errors="replace")):
+        for s in suite_run.read_results(path):
             for t in s["subtests"]:
                 rows.append(
                     {

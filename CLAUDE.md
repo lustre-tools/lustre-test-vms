@@ -3076,6 +3076,11 @@ nothing and passes.
   a list that depends on the server's version when the servers run
   another Lustre.  sanity-compr's fsx passes a fixed `ONLY`, so it is an
   ordinary subtest.
+- Trees since LU-21643 start the inner suite with `run_nested_suite`,
+  which keeps its rows out of results.yml, in
+  `SUITE.TEST.INNER.yml` beside it.  `suite_run.read_results` puts them
+  back after the outer subtest's row, so read a results.yml with it
+  rather than with `parse_results`.
 - Needs, headers, PI and memory floors are the inner suite's.  Its
   `split` entry in a subtests file places its subtests.
 - `--subtests sanity-compr=sanity` and `--except-subtests` select the

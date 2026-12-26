@@ -78,6 +78,38 @@ run_test sanity "Run sanity parallel"
 """
 
 
+# The same subtests since LU-21643.
+COMPR_NEW = """\
+test_sanity()
+{
+	export sanity_STRIPEPARAMS="$sanity_compr_STRIPEPARAMS"
+	run_nested_suite sanity.sh ||
+		error "sanity-compr failed sanity:" \\
+			"$(nested_suite_failures sanity.sh)"
+}
+run_test sanity "Run sanity with PFL layout"
+
+test_fsx() {
+	fsx_STRIPEPARAMS="-E eof -c -1" ONLY=fsx FSX_COUNT=2500 SLOW=yes \\
+		run_nested_suite sanity-benchmark.sh ||
+		error "sanity-compr failed sanity-benchmark:" \\
+			"$(nested_suite_failures sanity-benchmark.sh)"
+}
+run_test fsx "fixed selection"
+"""
+
+DOM_NEW = DOM.replace(
+    """DOM="yes" bash sanity.sh ||
+		error "sanity-dom failed sanity"
+""",
+    """DOM="yes" \\
+		run_nested_suite sanity.sh ||
+		error "sanity-dom failed sanity:" \\
+			"$(nested_suite_failures sanity.sh)"
+""",
+)
+
+
 def _suite(*names: str) -> str:
     return "".join(
         f'test_{n}() {{\n\ttrue\n}}\nrun_test {n} "x"\n' for n in names
@@ -144,6 +176,19 @@ class TestFind:
         (dne,) = sn.find(tree, "dne_sanity")
         assert "in the background" in str(dne.problem)
         assert sn.find(tree, "sanity") == []
+
+    def test_run_nested_suite(self, tree: Path) -> None:
+        tests = tree / "lustre/tests"
+        before = sn.find(tree, "sanity-dom")
+        assert DOM_NEW != DOM
+        (tests / "sanity-dom.sh").write_text(DOM_NEW)
+        assert sn.find(tree, "sanity-dom") == before
+        (tests / "sanity-compr.sh").write_text(COMPR_NEW)
+        assert sn.find(tree, "sanity-compr") == [sn.Nested("sanity", "sanity")]
+        (tests / "sanity-compr.sh").write_text(
+            COMPR_NEW.replace("error ", "mystery ", 1)
+        )
+        assert sn.find(tree, "sanity-compr")[0].problem
 
     @pytest.mark.parametrize(
         "old, new",
@@ -331,7 +376,10 @@ def _end(status: str) -> str:
 
 class NestedOps(FakeOps):
     """A script's results are the inner suite's; "outer" is the outer
-    subtest's own status (None: the run ended inside it)."""
+    subtest's own status (None: the run ended inside it).  With
+    *own_file* the inner suite logs as run_nested_suite makes it."""
+
+    own_file = False
 
     def collect(self, vm: str, run_id: str, dest: Path, **kw: Any) -> bool:
         _, s = self.runs[run_id]
@@ -340,14 +388,21 @@ class NestedOps(FakeOps):
             f"        submission: {run_id}\n        SubTests:\n"
         )
         text += _row("setup", "PASS") + _row("sanity", None)
-        text += _row("setup", "PASS")
-        text += "".join(_row(n, st) for n, st, _ in s.get("results", []))
+        inner = _row("setup", "PASS")
+        inner += "".join(_row(n, st) for n, st, _ in s.get("results", []))
         if s.get("unfinished"):
-            text += _row(s["unfinished"], None)
+            inner += _row(s["unfinished"], None)
         if s.get("outer"):
-            text += _row("cleanup", "PASS") + _end(s["outer"])
-        (dest / "logs").mkdir(parents=True, exist_ok=True)
-        (dest / "logs" / "results.yml").write_text(text)
+            inner += _row("cleanup", "PASS")
+        logs = dest / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        if self.own_file:
+            (logs / "sanity-compr.test_sanity.sanity.yml").write_text(inner)
+        else:
+            text += inner
+        if s.get("outer"):
+            text += _end(s["outer"])
+        (logs / "results.yml").write_text(text)
         return True
 
 
@@ -380,8 +435,42 @@ def _done(tests: str, outer: str = "PASS", bad: str = "") -> dict[str, Any]:
     }
 
 
+def test_read_results(tmp_path: Path) -> None:
+    head = "Tests:\n-\n        name: sanity-compr\n        SubTests:\n"
+    path = tmp_path / "results.yml"
+    path.write_text(
+        head
+        + _row("setup", "PASS")
+        + _row("sanity", "FAIL")
+        + _row("sanity", "PASS")
+        + _row("fsx", "PASS")
+    )
+    (tmp_path / "sanity-compr.test_sanity.sanity.yml").write_text(
+        _row("1", "PASS") + _row("2", "FAIL")
+    )
+    (tmp_path / "sanity-dom.test_sanity.sanity.yml").write_text(
+        _row("9", "FAIL")
+    )
+    (suite,) = suite_run.read_results(path)
+    assert [
+        (t["name"], t["status"], t.get("within")) for t in suite["subtests"]
+    ] == [
+        ("test_setup", "PASS", None),
+        ("test_sanity", "FAIL", None),
+        ("test_1", "PASS", "test_sanity"),
+        ("test_2", "FAIL", "test_sanity"),
+        ("test_sanity", "PASS", None),
+        ("test_fsx", "PASS", None),
+    ]
+
+
+@pytest.mark.parametrize("own_file", [False, True], ids=["in one", "own file"])
 class TestResults:
     ALL = "1 2 3a 3b 4 5 51f"
+
+    @pytest.fixture(autouse=True)
+    def _where(self, own_file: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(NestedOps, "own_file", own_file)
 
     def test_a_pass(self, tree: Path, tmp_path: Path) -> None:
         _, s = _run(
