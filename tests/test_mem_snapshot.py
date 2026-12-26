@@ -590,8 +590,10 @@ class Host:
         monkeypatch.setattr(ms, "_qemu_img", self.qemu_img)
         self.deployed: dict[str, tuple] = {}
 
-        def deploy(vm: VMInfo, epoch: int, path: str, kver: str) -> None:
-            self.deployed[vm.name] = (epoch, path, kver)
+        def deploy(
+            vm: VMInfo, epoch: int, path: str, kver: str, setup_source: str
+        ) -> None:
+            self.deployed[vm.name] = (epoch, path, kver, setup_source)
 
         monkeypatch.setattr(VMInfo, "update_deploy", deploy)
 
@@ -623,7 +625,10 @@ class TestRestore:
     def _setup(
         self, fake: FakeQmp, monkeypatch: pytest.MonkeyPatch
     ) -> tuple[list[VMInfo], dict, Host]:
-        vms = [_vm("co1-a", disks=1, build_path="/tree"), _vm("co1-b")]
+        vms = [
+            _vm("co1-a", disks=1, build_path="/tree", setup_source="original"),
+            _vm("co1-b"),
+        ]
         m = _snap(vms)
         fake.calls.clear()
         return vms, m, Host(monkeypatch, {m["root_snapshot"]})
@@ -646,6 +651,7 @@ class TestRestore:
         ]
         assert fake.order() == ["load", "resume"]
         assert host.deployed["co1-a"][1] == "/tree"
+        assert host.deployed["co1-a"][3] == "original"
         assert "total_s" in timings
 
     def test_restores_again_from_the_same_snapshot(

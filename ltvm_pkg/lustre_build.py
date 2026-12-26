@@ -1921,6 +1921,9 @@ def _build_in_container(
         # configure is skipped, so it will not bring the version along
         need_reconf = refresh_configured_version(lustre_tree, version)
     # After the refresh, which touches sources itself.
+    from .setup_source import identify
+
+    setup_source = identify(lustre_tree)
     sources_read = time.time_ns()
     if need_reconf:
         # Drop the stamp before any run that will reconfigure: if the
@@ -2462,6 +2465,9 @@ fi""")
             "kernel_config_sha256": kconfig_used or "",
             "kernel_vmlinux_id": vmlinux_used,
             "lustre_modules_sha256": lustre_hash,
+            "setup_source": None if edited else setup_source,
+            "setup_configure": extra_configure or [],
+            "setup_version": version.version,
             # What this staging was configured with.  cmd_deploy's
             # fast path compares these before deciding it can skip the
             # build; without them its only input was source-file

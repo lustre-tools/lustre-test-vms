@@ -64,6 +64,7 @@ _VOLATILE = frozenset(
         "last_boot",
         "last_deploy",
         "build_path",
+        "setup_source",
         "kver",
         "pin_cpus",
         "l3_bind",
@@ -75,7 +76,7 @@ _VOLATILE = frozenset(
     }
 )
 # Written back on restore: the disks now hold that deploy.
-_DEPLOY = ("last_deploy", "build_path", "kver")
+_DEPLOY = ("last_deploy", "build_path", "kver", "setup_source")
 # The .cluster fields a deploy records.
 _CLUSTER_DEPLOY = (
     "ip_family",
@@ -1224,6 +1225,7 @@ def _record_deploy(
                 int(deploy.get("last_deploy", 0) or 0),
                 str(deploy.get("build_path", "") or ""),
                 str(deploy.get("kver", "") or ""),
+                str(deploy.get("setup_source", "") or ""),
             )
         except (PermissionError, VMNotFound) as e:
             print(

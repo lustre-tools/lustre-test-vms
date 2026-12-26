@@ -41,6 +41,24 @@ ltvm build lustre rocky9 --lustre-tree ~/lustre-release   # incremental, fast
 ltvm deploy-lustre co1-single --lustre-tree ~/lustre-release --mount
 ```
 
+## Sharing a setup
+
+`ltvm export co2` prints JSON that another developer can paste into
+`ltvm import`. The recipient gets fresh disks and new addresses.
+Use a file for longer descriptions or when the source has local edits.
+Add `--reproducer` to include optional instructions or small files
+from the host or a guest. Import never runs them.
+
+```bash
+ltvm export co2 -o setup.json
+ltvm import setup.json --dry-run
+ltvm import setup.json --name co3
+```
+
+Only import trusted descriptions and source. See
+[Portable setups](docs/PORTABLE_SETUPS.md) for attachments, mixed
+versions and what the description captures.
+
 ## Running on macOS (Apple Silicon)
 
 ltvm runs on an Apple Silicon Mac, building/running aarch64 artifacts in
@@ -361,6 +379,8 @@ ltvm create     <name>          Create a VM (idempotent; --root-size sets
                                 --wait SECONDS waits for host memory)
 ltvm start|stop|destroy <name>  VM power / removal (start takes --wait)
 ltvm list                       Show all VMs
+ltvm export <vm|cluster>        Print a portable setup as JSON
+ltvm import [file|URL|-]        Create a fresh setup (default: stdin)
 ltvm claim|release <vm>...      Claim VMs for this session, or let them go
 ltvm host capacity              What this host would admit now
 ltvm deploy-lustre <vm>         Deploy Lustre into a running VM

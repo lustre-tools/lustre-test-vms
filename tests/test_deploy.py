@@ -2168,9 +2168,9 @@ class TestCmdDeployMountAndKver:
 
         orig = _VMI.update_deploy
 
-        def capture(self, epoch, build_path, kver):
+        def capture(self, epoch, build_path, kver, setup_source):
             update_calls.append({"kver": kver, "build_path": build_path})
-            return orig(self, epoch, build_path, kver)
+            return orig(self, epoch, build_path, kver, setup_source)
 
         with (
             patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
