@@ -52,25 +52,19 @@ cluster on a second host from each export, with networking to artifact
 servers disabled for the thick one.  Compare the source, configuration
 and test inputs with the original.
 
-### B. A minimal client for large clusters
+### B. Memory use in large clusters
 
-Sookie already runs about 150 ordinary VMs.  What would it take to
-mount 1,000 independent Linux Lustre clients on one filesystem there?
+Scale up full nodes forked by `cluster create` toward 1,000 independent
+clients on Sookie.  Track incremental memory and CPU through deployment,
+mount, sustained I/O and recovery.  Check server memory, host file
+descriptors, addresses and bridge ports at each step.
 
-Fork a client just before it configures LNet.  Try a small kernel and
-initramfs with Lustre loaded, a workload process and a virtio-serial
-control channel.  Leave out systemd, sshd and the writable root disk.
-Give each fork its own identity and NID on a common fabric.  Check the
-server sees distinct exports and that losing one client leaves the
-others running.
-
-Start by comparing ordinary and minimal clients at the same counts.
-Measure incremental host memory, idle CPU and server memory per client
-before mount, after mount and under load.  Check IP allocation, switch
-port limits and host file descriptors as the count grows.  Then measure
-mount storms, lock contention on one file and the time for the last
-client to resume I/O after failover.  Record the first limit hit at
-each scale.
+Defer the minimal client.  With four forks of each kind on Sookie, a
+full Rocky client averaged 82 MiB of QEMU PSS in the last minute of
+a five-minute write test.  A diskless client averaged 49 MiB.  Both
+used stripped modules and repeatedly overwrote a 1 MiB file.  Saving
+33 MiB per client on that workload does not justify maintaining a
+second guest image and control protocol.
 
 ## Performance
 

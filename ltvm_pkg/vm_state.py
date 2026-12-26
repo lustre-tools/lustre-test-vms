@@ -806,6 +806,8 @@ class VMInfo:
     backend: str = ""
     backend_state: whpx_state.State = field(default_factory=whpx_state.State)
 
+    # Keep the serial port and VM generation ID across snapshot restores.
+    cluster_fork: bool = False
     fork_ram: str = ""
     fork_network: str = ""
     fork_hostname: str = ""
@@ -947,6 +949,7 @@ class VMInfo:
                 if self.fork_ram
                 else ""
             )
+            + ("CLUSTER_FORK=1\n" if self.cluster_fork else "")
             + f"PID={self.pid}\n"
             f"TAP={self.tap}\n"
             f"MAC={self.mac}\n"
@@ -1183,6 +1186,7 @@ class VMInfo:
         return VMInfo(
             name=vals.get("NAME", name),
             ip=vals.get("IP", ""),
+            cluster_fork=vals.get("CLUSTER_FORK") == "1",
             fork_ram=vals.get("FORK_RAM", ""),
             fork_network=vals.get("FORK_NETWORK", ""),
             fork_hostname=vals.get("FORK_HOSTNAME", ""),

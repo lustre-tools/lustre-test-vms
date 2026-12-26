@@ -1152,6 +1152,8 @@ def _allocate_and_persist_vm(
     """
     name = args.name
     backend = whpx_create.backend_for(args)
+    from . import vm_fork
+
     fork_ram = os.environ.get("LTVM_FORK_SOURCE_RAM", "")
     private = os.environ.get("LTVM_FORK_SOURCE_NODES")
     fork_network = ""
@@ -1194,6 +1196,8 @@ def _allocate_and_persist_vm(
             name=name,
             ip=ip,
             tap="" if fork_ram else tap,
+            cluster_fork=bool(os.environ.get(vm_fork.CLUSTER_BOOT))
+            and not fork_ram,
             fork_ram=fork_ram,
             fork_network=fork_network,
             mac=mac,
@@ -2077,7 +2081,17 @@ def _launch_and_wait(
                 die(f"passthrough {bdf}: {e}")
             vm.passthrough_drivers[bdf] = from_drv or ""
         vm.save()
-    launch_qemu(vm, wait_seconds=wait_seconds)
+    if vm.cluster_fork:
+        from . import vm_fork
+
+        vm_fork.boot_node(
+            vm,
+            Path(os.environ[vm_fork.CLUSTER_BOOT]),
+            wait_seconds,
+            SSH_TIMEOUT,
+        )
+    else:
+        launch_qemu(vm, wait_seconds=wait_seconds)
     provision_vm_ssh(vm, SSH_TIMEOUT)
     check_layout(vm)
     _seed_kdump_boot(vm)

@@ -495,6 +495,9 @@ class Ops:
             if not is_macos():
                 argv += ["--no-ksm", "--page-reporting"]
             env[vm_fork.SOURCE_NODES] = str(fork_source)
+        elif self.is_cluster(shape):
+            # Keep ordinary jobs, including --no-fork and snapshots, independent.
+            argv.append("--no-fork")
         return self._ltvm(name, argv, self.create_timeout(shape), env)
 
     def waits_path(self, name: str) -> Path:

@@ -1971,3 +1971,57 @@ def test_a_base_fork_has_the_layout_of_its_shape(tmp_path, monkeypatch):
     template.launch("vf2", "suite-queue:/q", 1, layout=want)
     assert VMInfo.load("vf2").disk_size == 5 << 30
     assert grown == ["vf2"]
+
+
+def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
+    from ltvm_pkg import vm_net
+
+    monkeypatch.setattr(vm_state, "OVERLAYS", tmp_path)
+    monkeypatch.setattr(vm_state, "SOCKETS", tmp_path)
+    nodes = [
+        VMInfo(f"co1-c{i}", f"192.0.2.{i}", cluster_fork=True, kernel_id=k)
+        for i, k in enumerate(["a", "a", "b"], 1)
+    ]
+    boots = []
+    restored = {}
+    identities = []
+
+    def launch(vms, *, ram, incoming=False, **kwargs):
+        (vm,) = vms
+        if incoming:
+            restored[vm.name] = ram[vm.name]
+        else:
+            boots.append(vm.name)
+            ram[vm.name].write_text(vm.name)
+            vm.overlay_path.write_text(vm.name)
+
+    def save(vm, path, **kwargs):
+        path.write_text(vm.name)
+
+    def load(vm, path, **kwargs):
+        assert path.read_text() == restored[vm.name].read_text()
+        assert vm.overlay_path.read_text() == path.read_text()
+        vm.overlay_path.write_text("private")
+
+    monkeypatch.setattr(qemu_run, "launch_together", launch)
+    monkeypatch.setattr(qemu_run, "kill_qemu", lambda vm: None)
+    monkeypatch.setattr(vm_net, "provision_vm_ssh", lambda *a: None)
+    monkeypatch.setattr(vm_fork, "_quiesce", lambda vm: "")
+    monkeypatch.setattr(vm_fork, "_ignore_shared", lambda *a: None)
+    monkeypatch.setattr(
+        vm_fork, "_identify", lambda vm: identities.append(vm.name)
+    )
+    qmp = vm_fork.mem_snapshot_qmp
+    monkeypatch.setattr(qmp, "pause_all", lambda vms: None)
+    monkeypatch.setattr(qmp, "resume_all", lambda vms: None)
+    monkeypatch.setattr(qmp, "save_ram", save)
+    monkeypatch.setattr(qmp, "load_ram", load)
+    for vm in nodes:
+        vm.save()
+        vm_fork.boot_node(vm, tmp_path, 0, 30)
+        saved = VMInfo.load(vm.name)
+        assert saved.cluster_fork and not saved.fork_ram
+        assert saved.ssh_host == vm.ip
+    assert boots == ["co1-c1", "co1-c3"]
+    assert restored["co1-c1"] == restored["co1-c2"] != restored["co1-c3"]
+    assert identities == [vm.name for vm in nodes]

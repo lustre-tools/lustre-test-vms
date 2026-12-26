@@ -2576,7 +2576,7 @@ def launch_together(
     all of them, none: clusters that each held some of their nodes would
     wait on each other for the rest.  Adds the seconds spent waiting to
     *waits*, by reason.  *ram* names, by VM, the file that is the RAM of a
-    fork with shared RAM."""
+    fork with shared RAM or a freshly forked cluster node."""
     vms = [vm for vm in vms if _launchable(vm, incoming)]
     if any(vm.backend for vm in vms):
         from . import whpx_launch
@@ -2955,7 +2955,7 @@ def _clock_args(vm: VMInfo) -> str:
     if vm.arch not in ("", "x86_64") or vm_state.accel_for("x86_64") != "kvm":
         return ""
     args = KVM_TICK_ARGS if periodic_tick() else ""
-    if vm.fork_ram:
+    if vm.fork_ram or vm.cluster_fork:
         args += " clocksource=kvm-clock"
     elif tsc_clock():
         args += KVM_TSC_CLOCK_ARGS
@@ -3278,10 +3278,11 @@ def _start_qemu(
 
     bind_node = bound_node(vm, qemu_bin)
     # A fork's RAM is the pc.ram backend below.
-    shared = vm.shared_ram and not vm.fork_ram
+    fork = bool(vm.fork_ram) or vm.cluster_fork
+    shared = vm.shared_ram and not fork
     if (shared or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
-    if vm.fork_ram:
+    if fork:
         machine += ",memory-backend=pc.ram"
     machine += mem_merge_arg(vm.no_ksm)
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
@@ -3501,9 +3502,9 @@ def _start_qemu(
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
-    if vm.fork_ram:
+    if fork:
         vm.identity_path.unlink(missing_ok=True)
-        if vm.fork_mb and not incoming:
+        if (vm.fork_mb and not incoming) or (vm.cluster_fork and ram is None):
             # Never the template's file, which a boot would write to.
             backend = f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
             if vm.shared_ram:
@@ -3519,10 +3520,11 @@ def _start_qemu(
                 f"mem-path={ram},merge=off,share=on"
             )
         else:
+            fork_ram = vm.fork_ram or str(ram)
             merge = "on" if incoming and not (vm.no_ksm or macos) else "off"
             backend = (
                 f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-                f"mem-path={vm.fork_ram.replace(',', ',,')},merge={merge},"
+                f"mem-path={fork_ram.replace(',', ',,')},merge={merge},"
             )
             backend += (
                 "share=off,readonly=on,rom=off" if incoming else "share=on"
@@ -3560,12 +3562,17 @@ def _start_qemu(
         ]
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
-    private = bool(vm.fork_ram) and incoming and not vm.shared_ram
+    private = (
+        fork
+        and incoming
+        and not vm.shared_ram
+        and (not vm.cluster_fork or ram is not None)
+    )
     if private and not (vm.no_ksm or macos):
         qemu_args = [*host_ksm.MERGE_ALL, *qemu_args]
 
     env = None
-    if vm.fork_ram:
+    if fork:
         env = dict(
             os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0"
         )
@@ -3639,7 +3646,7 @@ def _start_qemu(
         # the 0755 SOCKETS dir is local code execution as that owner.
         try:
             sockets = [vm.socket_path]
-            if vm.fork_ram:
+            if fork:
                 sockets.append(vm.identity_path)
             if host_dump.watch_socket(vm.name).exists():
                 sockets.append(host_dump.watch_socket(vm.name))
