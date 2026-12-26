@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -720,6 +721,7 @@ def _create_one_node(
     guest_reclaim: bool | None = None,
     host: str = "",
     kdump: bool | None = None,
+    boot: Path | None = None,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -845,6 +847,10 @@ def _create_one_node(
         cmd = remote_host.host_ltvm_argv(host, cmd, env=env, tied=True)
     else:
         cmd = _sudo_prefix() + [*_ltvm(), *cmd]
+        if boot is not None:
+            from .vm_fork import CLUSTER_BOOT
+
+            cmd = ["env", f"{CLUSTER_BOOT}={boot}", *cmd]
 
     try:
         r = _run_prefixed(
@@ -1587,7 +1593,8 @@ def _require_cluster_disk(
     *,
     preallocate: bool = False,
     room: dict[str, Any] | None = None,
-) -> None:
+    boot_bytes: int = 0,
+) -> bool:
     """Admit the cluster's disk growth as one unit (disk_reserve), or
     wait up to *wait_seconds* for it: each node's create then finds its
     VM reserved and adds nothing of its own, so no cluster is left half
@@ -1619,7 +1626,13 @@ def _require_cluster_disk(
         name=cluster_name,
         **room,
     )
+    if boot_bytes:
+        with_boot = dataclasses.replace(machine, root=machine.root + boot_bytes)
+        if not disk_floor.create_shortfall(floor, with_boot):
+            return True
+        print("No disk room for temporary RAM files, booting independently")
     disk_floor.wait_for_room(floor, machine, wait_seconds)
+    return False
 
 
 def _require_cluster_memory(
@@ -1760,6 +1773,15 @@ def _require_cluster_memory(
         hints.append("podman machine set --memory MiB (stop it first)")
     lines.append("  " + ", ".join(hints[:-1]) + ", or " + hints[-1])
     die("\n".join(lines))
+
+
+def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
+    """Only matching block device layouts can load the same QEMU state."""
+    groups: dict[tuple[int, int], list[str]] = {}
+    for node in nodes:
+        key = (node.mdt_disks + int(node.own_mgt), node.ost_disks)
+        groups.setdefault(key, []).append(node.name)
+    return [group for group in groups.values() if len(group) > 1]
 
 
 def cmd_cluster_create(args: argparse.Namespace) -> None:
@@ -2047,6 +2069,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         no_ksm=no_ksm or shared_ram,
         page_reporting=getattr(args, "page_reporting", None),
         guest_reclaim=getattr(args, "guest_reclaim", None),
+        kdump=getattr(args, "kdump", None),
     )
     node_mem = _require_cluster_memory(
         [n for n in node_specs if not node_hosts.get(n.name)],
@@ -2061,7 +2084,52 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         p2pmem=getattr(args, "p2pmem", "") or "",
     )
 
-    _require_cluster_disk(
+    from . import disk_floor, host_dump, suite_fork, vm_fork, vm_state
+
+    groups = []
+    if (
+        not getattr(args, "no_fork", False)
+        and sys.platform == "linux"
+        and not os.environ.get(vm_fork.SOURCE_NODES)
+        and not os.environ.get("LTVM_FORK_SOURCE_RAM")
+        and not (
+            partners
+            or node_hosts
+            or nics
+            or shmrdma_flag
+            or backend
+            or numa_nodes
+            or kernel_args
+            or getattr(args, "p2pmem", "")
+            or host_node >= 0
+            or ost_pi
+        )
+        and node_mem
+        and (os_target or DEFAULT_TARGET) == "rocky9"
+        and variant == "base"
+        and not host_dump.kdump_wanted(counted)
+        and suite_fork.host_arch() == "x86_64"
+        and _node_arch(os_target, arch) == "x86_64"
+        and not _sudo_prefix()
+    ):
+        groups = _boot_groups(
+            [
+                n
+                for n in spec_nodes
+                if not (
+                    node_targets[n.name]
+                    or node_kernels[n.name]
+                    or node_variants[n.name]
+                    or node_nvme[n.name]
+                    or node_nics.get(n.name)
+                )
+            ]
+        )
+        if groups and (why := suite_fork.host_problem()):
+            print(f"Booting nodes independently: {why}")
+            groups = []
+
+    use_boot = _require_cluster_disk(
         cluster_name,
         node_specs,
         node_nvme,
@@ -2070,6 +2138,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         disk_opts["disk_floor"],
         wait_seconds,
         preallocate=bool(args.disk_prealloc),
+        boot_bytes=sum(
+            (node_mem[g[0]] << 20) + disk_floor.ROOT_GROWTH for g in groups
+        ),
         room=whpx_create.disk_room(
             backend,
             lambda: whpx_create.cluster_sizes(
@@ -2078,6 +2149,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         ),
     )
 
+    peers = {name for group in groups for name in group} if use_boot else set()
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)
     if os_target:
         print(f"    Target: {os_target}{(' arch=' + arch) if arch else ''}")
@@ -2098,9 +2170,19 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     def create_wave(wave: list[ClusterNode]) -> list[str]:
         failed: list[str] = []
         with (
+            contextlib.ExitStack() as stack,
             ThreadPoolExecutor(max_workers=len(wave)) as executor,
             _creates.ended_by_interrupt(),
         ):
+            boot = None
+            if peers:
+                boot = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix=".cluster-boot-", dir=vm_state.OVERLAYS
+                        )
+                    )
+                )
             futures = {
                 executor.submit(
                     _create_one_node,
@@ -2138,6 +2220,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     guest_reclaim=getattr(args, "guest_reclaim", None),
                     host=node_hosts.get(node.name, ""),
                     kdump=getattr(args, "kdump", None),
+                    boot=boot if node.name in peers else None,
                     **disk_opts,
                 ): node
                 for node in wave

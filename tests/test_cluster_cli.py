@@ -317,6 +317,10 @@ class TestClusterCreateArgs:
         assert ns.variant == "base"
         assert ns.wait == 0
 
+    def test_create_can_boot_nodes_independently(self) -> None:
+        cmd_cluster(_ns("create", "co1", "mgs+mds:co1-md:1", "--no-fork"))
+        assert self._captured_ns().no_fork
+
     def test_kernel_variant_and_wait_reach_the_handler(self) -> None:
         cmd_cluster(
             _ns(

@@ -3590,6 +3590,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ccp.add_argument(
+        "--no-fork",
+        action="store_true",
+        help="Boot every node independently, even when nodes can share a boot",
+    )
+    ccp.add_argument(
         "--no-ksm",
         dest="no_ksm",
         action="store_true",
