@@ -751,6 +751,7 @@ class Template:
             pid=0,
             ssh_port=0,
             owner_id=owner,
+            creation_id="",
             mac=source.mac if link else mac.hex(":"),
             image_id=f"{disk.st_size}:{disk.st_mtime_ns}",
             created=int(time.time()),

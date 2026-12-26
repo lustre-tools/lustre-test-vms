@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -722,6 +723,7 @@ def _create_one_node(
     host: str = "",
     kdump: bool | None = None,
     boot: Path | None = None,
+    creation_id: str = "",
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
 
@@ -751,6 +753,9 @@ def _create_one_node(
         "--vcpus",
         str(vcpus),
     ]
+    cmd.append("--require-new")
+    if creation_id:
+        cmd += ["--creation-id", creation_id]
     if mem is not None:
         cmd += ["--mem", str(mem)]
     if os_target:
@@ -1036,33 +1041,29 @@ def _placement(
     return node_hosts, node_nics, addrs, ib_addrs
 
 
-def _destroy_argv(name: str, host: str) -> list[str]:
-    """argv destroying VM *name*, on its own host."""
-    if host:
-        return remote_host.host_ltvm_argv(host, ["destroy", name])
-    return _sudo_prefix() + [*_ltvm(), "destroy", name]
-
-
 def _destroy_created(
-    nodes: list[ClusterNode], node_hosts: dict[str, str]
+    nodes: list[ClusterNode], node_hosts: dict[str, str], creation_id: str
 ) -> list[str]:
-    """Destroy the nodes of a create that failed, each on its host;
-    returns those that would not go.
-
-    ALL of them, the failed ones included: a failed `ltvm create` may
-    have left a TAP, overlay and .info file (e.g. SSH wait timed out),
-    and `ltvm destroy` of a missing VM is no error.  A partner goes
-    first: destroy refuses a primary whose partner stays.
-    """
+    """A failed create can leave a partial VM. Only undo this attempt."""
     left = []
     for node in sorted(nodes, key=lambda n: not n.failover_for):
         host = node_hosts.get(node.name, "")
-        r = subprocess.run(
-            _destroy_argv(node.name, host), capture_output=True, text=True
+        args = ["destroy", node.name, "--if-creation-id", creation_id]
+        cmd = (
+            remote_host.host_ltvm_argv(host, args)
+            if host
+            else _sudo_prefix() + [*_ltvm(), *args]
         )
+        r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode == 0:
             if host:
-                remote_host.drop_record(node.name)
+                with contextlib.suppress(VMNotFound):
+                    mirror = VMInfo.load(node.name)
+                    if (
+                        mirror.remote_host == host
+                        and mirror.creation_id == creation_id
+                    ):
+                        remote_host.drop_record(node.name)
             continue
         left.append(node.name)
         where = f" on {host}" if host else ""
@@ -1795,22 +1796,28 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     )
 
     _validate_vm_name(cluster_name)
-    record = SOCKETS / f"{cluster_name}.cluster"
+    record = ClusterInfo(cluster_name, []).path
     if record.exists():
-        try:
-            orphaned = ClusterInfo.load(cluster_name).orphaned()
-        except ClusterNotFound:
-            orphaned = None
-        except (RuntimeError, ValueError):
-            orphaned = False
-        if orphaned is False:
-            die(f"cluster '{cluster_name}' already exists")
-        if orphaned and not getattr(args, "dry_run", False):
-            record.unlink(missing_ok=True)
-            print(
-                f"removed stale cluster record {cluster_name}: "
-                f"all its VMs are gone"
-            )
+        dry = getattr(args, "dry_run", False)
+        with (
+            contextlib.nullcontext()
+            if dry
+            else VMInfo(cluster_name, "")._info_lock()
+        ):
+            try:
+                orphaned = ClusterInfo.load(cluster_name).orphaned()
+            except ClusterNotFound:
+                orphaned = None
+            except (RuntimeError, ValueError):
+                orphaned = False
+            if orphaned is False:
+                die(f"cluster '{cluster_name}' already exists")
+            if orphaned and not dry:
+                record.unlink(missing_ok=True)
+                print(
+                    f"removed stale cluster record {cluster_name}: "
+                    f"all its VMs are gone"
+                )
 
     spec_nodes = [parse_node_spec(s) for s in args.nodes]
     partners = failover_partners(
@@ -1839,16 +1846,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             f"Each node in a cluster needs its own name."
         )
 
-    # Refuse to build a cluster on top of VMs that already exist.
-    # `ltvm create` is idempotent -- _handle_existing_vm starts a
-    # stopped VM and exits 0 -- so without this check the cluster
-    # silently adopts them.  That matters because the failure path
-    # below destroys every name in node_specs: one node failing to
-    # come up would delete a pre-existing VM (overlay and data disks
-    # included) that this command never created.  `cluster destroy`
-    # would do the same later.  Adopting is also wrong on its own
-    # terms, since an existing VM won't have the disk layout the role
-    # implies.
+    # Report all conflicts up front. Each child rechecks under the IP lock.
     taken = [
         n.name
         for n in node_specs
@@ -2166,6 +2164,9 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         if v:
             print(f"    Variant: {v} for {name}")
 
+    creation_id = str(uuid.uuid4())
+    recorded: os.stat_result | None = None
+
     def create_wave(wave: list[ClusterNode]) -> list[str]:
         failed: list[str] = []
         with (
@@ -2220,6 +2221,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     host=node_hosts.get(node.name, ""),
                     kdump=getattr(args, "kdump", None),
                     boot=boot if node.name in peers else None,
+                    creation_id=creation_id,
                     **disk_opts,
                 ): node
                 for node in wave
@@ -2276,7 +2278,10 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 node.ib_addr = ib_addrs.get(node.name, "")
                 if node.host:
                     try:
-                        remote_host.mirror_record(node.host, node.name)
+                        with VMInfo(node.name, "")._info_lock():
+                            if (remote_dir() / f"{node.name}.info").exists():
+                                die(f"{node.name} already exists")
+                            remote_host.mirror_record(node.host, node.name)
                     except (
                         remote_host.RemoteHostError,
                         ValueError,
@@ -2284,6 +2289,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     ) as e:
                         die(f"{node.name}: {e}")
                 vm = VMInfo.load(node.name)
+                if vm.creation_id != creation_id:
+                    die(f"{node.name} was replaced during cluster creation")
                 node.ip = vm.ip
                 if node.host and not node.addr:
                     # All on one other host: they meet on its own VM network.
@@ -2314,7 +2321,11 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     for n in node_specs
                 ],
             )
-            cluster.save()
+            with VMInfo(cluster_name, "")._info_lock():
+                if record.exists():
+                    die(f"cluster '{cluster_name}' already exists")
+                cluster.save()
+                recorded = record.stat()
 
             if cluster_addrs:
                 subnet = getattr(args, "cluster_subnet", None)
@@ -2345,8 +2356,16 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             interrupts.ignore()
             print("destroying the cluster's nodes...", file=sys.stderr)
             # A node that would not go stays in the record, if there is one.
-            if not _destroy_created(node_specs, node_hosts):
-                ClusterInfo(cluster_name, []).path.unlink(missing_ok=True)
+            if (
+                not _destroy_created(node_specs, node_hosts, creation_id)
+                and recorded
+            ):
+                with (
+                    VMInfo(cluster_name, "")._info_lock(),
+                    contextlib.suppress(FileNotFoundError),
+                ):
+                    if os.path.samestat(recorded, record.stat()):
+                        record.unlink()
             raise
 
     print(f"\n=== Cluster '{cluster_name}' created ===")

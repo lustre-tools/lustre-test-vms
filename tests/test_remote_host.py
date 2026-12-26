@@ -811,9 +811,15 @@ def test_failed_create_destroys_each_node_on_its_host(
             ClusterNode(name="n2", roles=["client"]),
         ],
         {"n1": "h1"},
+        "attempt",
     )
-    assert ran[0][-2] == "h1" and ran[0][-1].endswith("ltvm destroy n1")
-    assert ran[1][-2:] == ["destroy", "n2"] and "ssh" not in ran[1]
+    assert ran[0][-2] == "h1" and ran[0][-1].endswith(
+        "ltvm destroy n1 --if-creation-id attempt"
+    )
+    assert (
+        ran[1][-4:] == ["destroy", "n2", "--if-creation-id", "attempt"]
+        and "ssh" not in ran[1]
+    )
 
 
 def test_link_addresses_have_the_subnets_prefix(

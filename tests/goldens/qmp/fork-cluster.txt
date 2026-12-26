@@ -1,7 +1,7 @@
 # host: linux, shape: cluster
 > create the template
 $ ltvm cluster create tpl --target rocky9 --vcpus 4 --mem 1536 --disk-size 3G --wait 1800 mgs+mds:tpl-mds1:2 oss:tpl-oss1:4 client:tpl-c1 client:tpl-c2 --no-ksm --page-reporting
-$ ltvm create tpl-mds1 --vcpus 4 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 2 --ost-disks 0 --no-ksm --page-reporting --wait 1800
+$ ltvm create tpl-mds1 --vcpus 4 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 2 --ost-disks 0 --no-ksm --page-reporting --wait 1800
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/x86_64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/tpl-mds1.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/tpl-mds1.qcow2 8589934592
 $ truncate -s 3221225472 @ROOT@/vms/overlays/tpl-mds1-disk1.img
@@ -87,7 +87,7 @@ QEMU
   virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork
 watcher tpl-mds1 0
 exit 0
-$ ltvm create tpl-oss1 --vcpus 4 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 0 --ost-disks 4 --no-ksm --page-reporting --wait 1800
+$ ltvm create tpl-oss1 --vcpus 4 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 0 --ost-disks 4 --no-ksm --page-reporting --wait 1800
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/x86_64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/tpl-oss1.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/tpl-oss1.qcow2 8589934592
 $ truncate -s 3221225472 @ROOT@/vms/overlays/tpl-oss1-disk1.img
@@ -183,7 +183,7 @@ QEMU
   virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork
 watcher tpl-oss1 0
 exit 0
-$ ltvm create tpl-c1 --vcpus 4 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 0 --ost-disks 0 --no-ksm --page-reporting --wait 1800
+$ ltvm create tpl-c1 --vcpus 4 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 0 --ost-disks 0 --no-ksm --page-reporting --wait 1800
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/x86_64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/tpl-c1.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/tpl-c1.qcow2 8589934592
 env QEMU_TEMPLATE_ANON_RECLAIM=0
@@ -259,7 +259,7 @@ QEMU
   virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork
 watcher tpl-c1 0
 exit 0
-$ ltvm create tpl-c2 --vcpus 4 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 0 --ost-disks 0 --no-ksm --page-reporting --wait 1800
+$ ltvm create tpl-c2 --vcpus 4 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --mem 1536 --target rocky9 --disk-size 3G --owner-id golden --mdt-disks 0 --ost-disks 0 --no-ksm --page-reporting --wait 1800
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/x86_64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/tpl-c2.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/tpl-c2.qcow2 8589934592
 env QEMU_TEMPLATE_ANON_RECLAIM=0

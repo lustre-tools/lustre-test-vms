@@ -1226,6 +1226,7 @@ def _allocate_and_persist_vm(
             # the command as the user and elevates only individual writes.
             creator=(os.environ.get("SUDO_USER", "") or getpass.getuser()),
             owner_id=args.owner_id,
+            creation_id=str(getattr(args, "creation_id", None) or ""),
             variant=variant,
             nics=list(extra_nic_types),
             nic_ips=list(nic_ips),
@@ -2696,7 +2697,13 @@ def _refuse_orphaned_partners(names: list[str]) -> None:
 
 
 def cmd_destroy(args: argparse.Namespace) -> None:
-    _refuse_orphaned_partners(args.names)
+    creation_id = getattr(args, "if_creation_id", None)
+    if creation_id:
+        if len(args.names) != 1:
+            die("expected a single node for cluster rollback")
+        args.drop_cluster_records = False
+    else:
+        _refuse_orphaned_partners(args.names)
     for name in args.names:
         _validate_vm_name_for_lookup(name)
         existed = (SOCKETS / f"{name}.info").exists()
@@ -2705,6 +2712,10 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         ip: str | None = None
         try:
             vm = VMInfo.load(name)
+            if creation_id:
+                if vm.creation_id != str(creation_id):
+                    return
+                _refuse_orphaned_partners(args.names)
             ip = vm.ip
             _require_manageable(vm, "destroy")
             _require_signalable(vm, "destroy")
@@ -2714,6 +2725,8 @@ def cmd_destroy(args: argparse.Namespace) -> None:
             keep_name = bool(vm.fork_ram)
             kill_qemu(vm)
         except VMNotFound:
+            if creation_id:
+                return
             # The name may be that of a VM in another VM directory.
             keep_name = name in bridge_addresses.running_nics().values()
 

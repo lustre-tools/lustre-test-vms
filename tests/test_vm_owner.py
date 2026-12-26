@@ -258,7 +258,12 @@ class TestClusterOwnerPropagation:
     ) -> None:
         def fake_create(node, *args, **kwargs):
             owner_id = args[-1]
-            VMInfo(name=node.name, ip="192.0.2.20", owner_id=owner_id).save()
+            VMInfo(
+                name=node.name,
+                ip="192.0.2.20",
+                owner_id=owner_id,
+                creation_id=kwargs["creation_id"],
+            ).save()
             return node.name, 0, ""
 
         args = argparse.Namespace(

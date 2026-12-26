@@ -231,6 +231,7 @@ if __name__ == "__main__" and _VENV_PY.exists():
 import argparse  # noqa: E402
 import copy  # noqa: E402
 import logging  # noqa: E402
+import uuid  # noqa: E402
 from typing import Any, NoReturn  # noqa: E402
 
 # Ensure repo root is importable
@@ -2318,6 +2319,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--require-new", action="store_true", help="Fail if the VM exists"
     )
+    sp.add_argument("--creation-id", type=uuid.UUID, help=argparse.SUPPRESS)
     _create_name = sp.add_argument("name", help="VM name (e.g. co1-single)")
     _create_name.completer = complete_vms  # type: ignore[attr-defined]
     # Optional positional target; also accepts --target.  If omitted,
@@ -2365,6 +2367,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Destroy one or more VMs",
     )
+    sp.add_argument("--if-creation-id", type=uuid.UUID, help=argparse.SUPPRESS)
     _destroy_names = sp.add_argument("names", nargs="+", help="VM name(s)")
     _destroy_names.completer = complete_vms  # type: ignore[attr-defined]
     _add_ignored_confirm_flags(sp)

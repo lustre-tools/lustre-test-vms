@@ -1,6 +1,6 @@
 # host: macos (Darwin arm64)
 > ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
-$ ltvm create co2-mds --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 1 --ost-disks 0 --share-disks
+$ ltvm create co2-mds --vcpus 2 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --target rocky9 --owner-id golden --mdt-disks 1 --ost-disks 0 --share-disks
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-mds.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-mds.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/co2-mds-disk1.img
@@ -58,7 +58,7 @@ QEMU
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co2-mds 0
 exit 0
-$ ltvm create co2-oss --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 2
+$ ltvm create co2-oss --vcpus 2 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 2
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-oss.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-oss.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/co2-oss-disk1.img
@@ -121,7 +121,7 @@ QEMU
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co2-oss 0
 exit 0
-$ ltvm create co2-c1 --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 0
+$ ltvm create co2-c1 --vcpus 2 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 0
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-c1.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-c1.qcow2 8589934592
 QEMU
@@ -174,7 +174,7 @@ QEMU
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co2-c1 0
 exit 0
-$ ltvm create co2-mds-fo --vcpus 2 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 0 --disks-from co2-mds
+$ ltvm create co2-mds-fo --vcpus 2 --require-new --creation-id 00000000-0000-0000-0000-000000000001 --target rocky9 --owner-id golden --mdt-disks 0 --ost-disks 0 --disks-from co2-mds
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-mds-fo.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-mds-fo.qcow2 8589934592
 QEMU
