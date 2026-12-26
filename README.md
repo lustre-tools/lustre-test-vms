@@ -53,6 +53,10 @@ from the host or a guest. Import never runs them.
 ltvm export co2 -o setup.json
 ltvm import setup.json --dry-run
 ltvm import setup.json --name co3
+
+# Include the kernels, images and any separate Lustre build for offline use.
+ltvm export co2 --thick -o cluster.ltvm
+ltvm import cluster.ltvm --name co4
 ```
 
 Only import trusted descriptions and source. See

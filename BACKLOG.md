@@ -19,7 +19,8 @@ Sources: the two brainstorms of December 2026 (round 1 in
 
 ### A. Portable descriptions of VMs, clusters and test runs
 
-Thin VM and cluster descriptions are in progress on `portable-setups`.
+Thin descriptions are in PR #203. Offline archives are in progress
+on `portable-archives`.
 Keep the workload separate from the cluster description.
 
 Someone else should be able to recreate a developer's setup from one

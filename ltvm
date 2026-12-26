@@ -755,10 +755,12 @@ _NO_UPDATE_KWARGS: dict[str, Any] = {
 
 
 def _update_check_disabled(args: argparse.Namespace) -> bool:
-    """True when --no-update or LTVM_NO_UPDATE turns the check off."""
+    """Skip the check for offline imports and explicit opt-outs."""
     from ltvm_pkg.update_check import is_disabled
 
-    return is_disabled(bool(getattr(args, "no_update", False)))
+    return getattr(args, "command", "") == "import" or is_disabled(
+        bool(getattr(args, "no_update", False))
+    )
 
 
 def _speed_arg(value: str) -> int:

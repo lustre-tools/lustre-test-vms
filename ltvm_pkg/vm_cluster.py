@@ -3429,7 +3429,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         # another deploy's, but no other build or refresh may rewrite these
         # stagings under them.  No kernel means that group's nodes fail anyway.
         from .lustre_build import read_staging_meta
-        from .setup_source import deployment
+        from .setup_source import deployed_id, deployment
 
         setup_sources: dict[str, str] = {}
         zfs_by_node: dict[str, Path | None] = {}
@@ -3450,17 +3450,6 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     stream_locks.enter_context(
                         staging_lock(staging, exclusive=False)
                     )
-                    meta = read_staging_meta(staging)
-                    record = deployment(
-                        src,
-                        meta,
-                        userspace=userspace_only,
-                        configure=getattr(args, "configure", None),
-                        unsupported=bool(
-                            e2fsprogs or zfs_source or zfs_arc_max is not None
-                        ),
-                    )
-                    setup_sources.update(dict.fromkeys(members, record))
                 # Which ZFS to ship is the staged build's decision (osd_zfs.ko
                 # is linked against one specific build), so resolve it once
                 # per build rather than per node.
@@ -3474,6 +3463,20 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                         variant,
                         zfs_version_arg,
                     )
+                if kernel_name:
+                    meta = read_staging_meta(staging)
+                    record = deployment(
+                        src,
+                        meta,
+                        stage_id=deployed_id(staging),
+                        zfs_id=deployed_id(zfs_staging) if zfs_staging else "",
+                        userspace=userspace_only,
+                        configure=getattr(args, "configure", None),
+                        unsupported=bool(
+                            e2fsprogs or zfs_source or zfs_arc_max is not None
+                        ),
+                    )
+                    setup_sources.update(dict.fromkeys(members, record))
                 for m in members:
                     zfs_by_node[m] = zfs_staging
 

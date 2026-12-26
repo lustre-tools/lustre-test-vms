@@ -1,9 +1,10 @@
 # Portable setups
 
-Use a thin export to give another developer the same VM or cluster
-configuration. A customer can paste the JSON into a ticket alongside
-the steps that trigger the problem. Import creates the environment on
-fresh disks. It does not run any workload.
+Use a thin export when the recipient can fetch or build what is missing.
+Use a thick archive when they need to start the same setup offline.
+A customer can paste the JSON into a ticket alongside the steps
+that trigger the problem. Import creates the environment on fresh disks.
+It does not run any workload.
 
 ## Copy and paste
 
@@ -19,7 +20,8 @@ ltvm import
 Only import descriptions and source you trust. A build runs code supplied
 by the source tree. A large cluster can use substantial host resources.
 Check the plan before creating it. Dry runs show the commands, required
-artifacts and unresolved source. They do not download files, unpack
+artifacts and unresolved source. They still read the input, including
+a download for an HTTPS URL. They do not fetch dependencies, unpack
 archives, build, reserve resources or start VMs.
 
 ```bash
@@ -124,10 +126,7 @@ An explicit replacement cannot prove it matches the original.
 
 `ltvm export --schema` prints the JSON Schema for `ltvm-setup/1`.
 Import also checks references and relationships between fields.
-The same description can be used as the manifest of a future thick
-archive. A thick reader would resolve kernel, image, initramfs and
-source identities from included files first. Packaging, offline import
-and saved disk contents remain future work.
+The same description is the manifest inside a thick archive.
 
 * `kind` is `vm` or `cluster`. `exporter` records ltvm and QEMU versions
   for comparison. `defaults` holds the common VM settings and build ID.
@@ -152,21 +151,66 @@ It cannot recover manual guest changes, live module parameters, custom
 mount or format commands, file contents or running processes. Rebuilding
 source also depends on the recipient's build tools and target definitions.
 
-## Planned thick archive
+## Thick archives
 
-The proposed archive has a plain `setup.json` first. Extracting just
-that member gives a valid thin description. A separate `index.json`
-maps each build ID and each node's initial disk, when present, to
-payloads under `blobs/sha256/<digest>`. The index gives the role, byte
-length, media type and SHA-256 of each payload. Identical files need
-one copy even if multiple builds or nodes refer to them.
+A thick export is a single ZIP64 file. Import it on a compatible ltvm
+host without fetching artifacts or compiling Lustre. Both ends use the
+same commands as a thin export. Use `--thick` with a new output file.
 
-The index identifies the exact bytes of the manifest it accompanies.
-It supplies local copies of the image, kernel, initramfs, source and
-ready-to-deploy Lustre for each build. The image and kernel digests
-must agree with the manifest. The source also has to match its pinned
-commit or tree digest. The archive reader should validate completeness
-and compatibility before creating guests, and fail if it needs the
-network or a rebuild. Disk contents require an explicit future
-filesystem mode. A reader implementing only `fresh` must reject that
-mode. The current commands accept JSON only.
+```bash
+ltvm export co2 --thick -o co2.ltvm
+ltvm import co2.ltvm --dry-run
+ltvm import co2.ltvm --name co4
+```
+
+To include instructions and selected files, add `--reproducer` or use
+the same flags as for JSON. To read those separately, use
+`ltvm import co2.ltvm --extract-reproducer notes`. To get just the thin
+description, use `unzip -p co2.ltvm setup.json`.
+
+A local archive imports offline. An HTTPS URL downloads the archive to
+a temporary file first. Choose a `TMPDIR` with room for that download
+or, on export, the largest source or staging tar file.
+Dry runs read and verify the manifest, index
+and payload checksums without extracting trees or creating guests.
+Import also checks the extracted files before creating the guests.
+Do not combine a thick import with source overrides. To try a new
+build, use the thin description or redeploy after import.
+
+### Contents
+
+* `setup.json` is the same description that can be shared on its own.
+  It also contains any optional instructions and small files.
+* `index.json` identifies the exact manifest by SHA-256. Its
+  `ltvm-archive/1` entries map each build ID to its kernel version,
+  boot features and payloads. Each payload has a role, size and SHA-256.
+* `blobs/sha256/<digest>` contains one copy of each distinct payload.
+  The kernel, any initramfs and the base image are ordinary files.
+  Nodes with the same image share it. Lustre already installed in an
+  image travels with that image.
+* For a separate source build, the archive also carries a snapshot of
+  the matching source without Git history, the ready-to-install modules
+  and userspace, and the matching ZFS staging when applicable. A bundled
+  deployment carries the staged snapshot. These directory payloads are
+  tar files. Image and bundled installations need no source checkout.
+
+The exporter checks the recorded deployment against the staging still
+on disk. For older deployments, or if the source or staging changed,
+rebuild and redeploy the intended tree before exporting. It cannot
+reconstruct a missing source tree from a running VM. Review the source
+and image before sharing them. An archive can include private changes.
+Checksums detect corruption and do not authenticate the sender.
+
+### Host requirements and storage
+
+Install ltvm and a compatible QEMU on the recipient first. The target
+and variant definitions must be available. Host services, the build
+container, live RAM, overlays and existing filesystem data are excluded.
+Only the fresh filesystem mode is supported.
+
+Import creates a private directory below `$XDG_CACHE_HOME/ltvm/imports`
+(default `~/.cache/ltvm/imports`) and prints its path. Choose a filesystem
+with room for the uncompressed images and temporary tar files. The new
+VM overlays use these files directly. Keep this directory while any
+of the imported VMs exist. Destroy the guests before removing it.
+Other artifact installations are left alone.
