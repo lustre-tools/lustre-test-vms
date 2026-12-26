@@ -44,6 +44,7 @@ from .vm_net import _ip_alloc_lock
 from .vm_state import QEMU_IMG, ClusterInfo, VMInfo
 from .vm_state import _atomic_write as atomic_write
 
+CLUSTER_BOOT = "LTVM_CLUSTER_BOOT"
 SOURCE_NODES = "LTVM_FORK_SOURCE_NODES"
 DEPLOY_STAMP = "LTVM_FORK_DEPLOY_STAMP"
 RAM = "guest.ram"
@@ -163,6 +164,19 @@ WantedBy=multi-user.target
 EOF
 	systemctl enable --quiet --now ltvm-fork-routes.service
 fi
+gateway=${1:-}
+if [[ -n $gateway ]]; then
+	# Wait for the host to close SSH before taking its link down.
+	read -r ready <&3
+	[[ $ready == disconnect ]]
+	prefix=$2
+	old_ip=$3
+	if systemctl is-active --quiet NetworkManager; then
+		nmcli device set eth0 managed no
+	fi
+	ip link set eth0 down
+	ip addr flush dev eth0
+fi
 sync
 printf 'QUIESCED\n' >&3
 while ! read -r name address mac entropy host_ns <&3; do sleep 0.1; done
@@ -199,17 +213,28 @@ with os.fdopen(fd, 'wb') as saved:
 PY
 if [[ $name != - ]]; then
 	hostnamectl set-hostname "$name"
-	sed -i '/^10\.77\.0\.15[[:space:]]/d' /etc/hosts
+	if [[ -n $gateway ]]; then
+		awk -v old="$old_ip" '$1 != old' /etc/hosts >/run/ltvm-hosts
+		cat /run/ltvm-hosts >/etc/hosts
+	else
+		sed -i '/^10\.77\.0\.15[[:space:]]/d' /etc/hosts
+	fi
 	printf '%s %s\n' "$address" "$name" >> /etc/hosts
 	if ! ip link set dev eth0 address "$mac"; then
 		ip link set dev eth0 down
 		ip link set dev eth0 address "$mac"
 		ip link set dev eth0 up
 	fi
-	# Refresh the Slirp ARP entry restored with the template MAC.
-	ip neigh flush to 10.77.0.2 dev eth0
-	ping -c 1 -W 1 -I eth0 10.77.0.2 >/dev/null || true
-	ip neigh show to 10.77.0.2 dev eth0 | grep -q ' lladdr '
+	if [[ -n $gateway ]]; then
+		ip addr add "$address/$prefix" dev eth0
+		ip link set eth0 up
+		ip route replace default via "$gateway"
+	else
+		# Refresh the Slirp ARP entry restored with the template MAC.
+		ip neigh flush to 10.77.0.2 dev eth0
+		ping -c 1 -W 1 -I eth0 10.77.0.2 >/dev/null || true
+		ip neigh show to 10.77.0.2 dev eth0 | grep -q ' lladdr '
+	fi
 fi
 rm -f /etc/ssh/ssh_host_*key /etc/ssh/ssh_host_*key.pub
 ssh-keygen -q -A
@@ -373,11 +398,11 @@ def _qemu_img(*args: str) -> None:
         raise RuntimeError(r.stderr.strip() or f"qemu-img {args[0]} failed")
 
 
-def _ignore_shared(vm: VMInfo) -> None:
+def _ignore_shared(vm: VMInfo, enabled: bool = True) -> None:
     mem_snapshot_qmp.default_qmp(
         vm,
         "migrate-set-capabilities",
-        {"capabilities": [{"capability": "x-ignore-shared", "state": True}]},
+        {"capabilities": [{"capability": "x-ignore-shared", "state": enabled}]},
     )
 
 
@@ -428,14 +453,19 @@ def hide_management_address(vm: VMInfo) -> None:
 
 
 def _quiesce(vm: VMInfo) -> str:
+    args = ""
+    if vm.cluster_fork:
+        args = f" {vm_state.GATEWAY} {vm_state.PREFIX_LEN} {vm.ip}"
     with _identity_socket(vm) as sock, sock.makefile("rb") as stream:
         r = suite_run._ssh(
             vm.name,
             "umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && "
             "systemd-run --quiet --no-block --unit=ltvm-fork "
-            "/bin/bash /run/ltvm-fork.sh",
+            f"/bin/bash /run/ltvm-fork.sh{args}",
             stdin=_GUEST,
         )
+        if vm.cluster_fork and not r.returncode:
+            sock.sendall(b"disconnect\n")
         if r.returncode or stream.readline(128) != b"QUIESCED\n":
             raise RuntimeError(
                 f"could not quiesce {vm.name}: {r.stderr.strip()}"
@@ -455,6 +485,8 @@ def _identify(vm: VMInfo) -> None:
             raise RuntimeError(f"{vm.name} did not supply its SSH host key")
         if stream.readline(128) != b"READY\n":
             raise RuntimeError(f"{vm.name} did not finish setting its identity")
+    if vm.cluster_fork:
+        return
     atomic_write(
         vm.fork_key_path, f"{vm.name} {' '.join(key[1:3])}\n", mode=0o600
     )
@@ -836,36 +868,59 @@ class Template:
                 if vm.shared_ram
             }
 
-            def load(vm: VMInfo) -> None:
-                if vm.name in ram:
-                    # Once it was admitted, and before anything uses it.
-                    _copy_disk(Path(vm.fork_ram), ram[vm.name], reflink="never")
-                _ignore_shared(vm)
-                mem_snapshot_qmp.load_ram(
-                    vm,
-                    Path(vm.fork_ram).parent / STATE,
-                    mapped_ram=False,
-                    timeout=_TIMEOUT,
-                    alive=lambda: qemu_run.is_running(vm),
-                )
-
             with _timed(stages, "overlays"):
                 _parallel(vms, overlays)
-            with _timed(stages, "launch"):
-                qemu_run.launch_together(
-                    vms, wait_seconds=wait, incoming=True, waits=waits, ram=ram
-                )
-            stages["launch"] -= sum(waits.values())
-            with _timed(stages, "load"):
-                _parallel(vms, load)
-                mem_snapshot_qmp.resume_all(vms)
-            if layout is not None:
-                for vm, source in zip(vms, self.sources, strict=True):
-                    if vm.disk_size != source.disk_size:
-                        _grow_disks(vm)
-            with _timed(stages, "identify"):
-                _parallel(vms, _identify)
+            _restore(
+                vms,
+                {v.name: Path(v.fork_ram).parent for v in vms},
+                ram,
+                wait,
+                waits,
+                stages,
+                grow=[
+                    vm
+                    for vm, src in zip(vms, self.sources, strict=True)
+                    if layout is not None and vm.disk_size != src.disk_size
+                ],
+            )
             return vms
+
+
+def _restore(
+    vms: list[VMInfo],
+    sources: dict[str, Path],
+    ram: dict[str, Path],
+    wait: int,
+    waits: dict[str, float],
+    stages: dict[str, float],
+    *,
+    grow: list[VMInfo] | None = None,
+) -> None:
+    def load(vm: VMInfo) -> None:
+        if vm.shared_ram:
+            # Once it was admitted, and before anything uses it.
+            _copy_disk(Path(vm.fork_ram), ram[vm.name], reflink="never")
+        _ignore_shared(vm)
+        mem_snapshot_qmp.load_ram(
+            vm,
+            sources[vm.name] / STATE,
+            mapped_ram=False,
+            timeout=_TIMEOUT,
+            alive=lambda: qemu_run.is_running(vm),
+        )
+
+    with _timed(stages, "launch"):
+        qemu_run.launch_together(
+            vms, wait_seconds=wait, incoming=True, waits=waits, ram=ram
+        )
+    stages["launch"] -= sum(waits.values())
+    with _timed(stages, "load"):
+        _parallel(vms, load)
+        mem_snapshot_qmp.resume_all(vms)
+    for vm in grow or []:
+        _grow_disks(vm)
+    with _timed(stages, "identify"):
+        _parallel(vms, _identify)
 
 
 @contextlib.contextmanager
@@ -907,6 +962,58 @@ def check_mounts(vms: list[VMInfo], env: list[str]) -> dict[str, str]:
     return exports
 
 
+def _save_devices(vm: VMInfo, directory: Path) -> None:
+    _ignore_shared(vm)
+    mem_snapshot_qmp.save_ram(
+        vm, directory / STATE, mapped_ram=False, timeout=_TIMEOUT
+    )
+
+
+def boot_node(vm: VMInfo, directory: Path, wait: int, ssh_timeout: int) -> None:
+    """The first create boots the source, then restores like its peers."""
+    from .vm_net import provision_vm_ssh
+
+    _check_layout(vm)
+    # Check the resolved artifacts as well as the requested target.
+    key = template_id(
+        dict(
+            image=vm.image,
+            image_id=vm.image_id,
+            kernel=vm.kernel,
+            kernel_id=vm.kernel_id,
+            mem=vm.mem,
+            vcpus=vm.vcpus,
+            machine=vm.machine,
+            root=vm.root_size,
+            args=vm.kernel_args,
+            mdt=vm.mdt_disks,
+            ost=vm.ost_disks,
+            size=vm.disk_size,
+        )
+    )
+    source = directory / key
+    source.mkdir(exist_ok=True)
+    ram = {vm.name: source / RAM}
+    with (source / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (source / ROOT).exists():
+            if (source / RAM).exists():
+                raise RuntimeError("a previous cluster boot failed")
+            print(f"Booting {vm.name} for matching cluster nodes", flush=True)
+            qemu_run.launch_together([vm], wait_seconds=wait, ram=ram)
+            provision_vm_ssh(vm, ssh_timeout)
+            _quiesce(vm)
+            mem_snapshot_qmp.pause_all([vm])
+            _save_devices(vm, source)
+            qemu_run.kill_qemu(vm)
+            # Publish only after QEMU has closed the root and RAM files.
+            vm.overlay_path.rename(source / ROOT)
+    print(f"Forking {vm.name} from the cluster boot", flush=True)
+    _copy_disk(source / ROOT, vm.overlay_path, reflink="auto")
+    _restore([vm], {vm.name: source}, ram, wait, {}, {})
+    _ignore_shared(vm, False)
+
+
 def freeze(
     vms: list[VMInfo],
     partial: Path,
@@ -941,13 +1048,7 @@ def freeze(
         ]
 
         def save(vm: VMInfo) -> None:
-            _ignore_shared(vm)
-            mem_snapshot_qmp.save_ram(
-                vm,
-                partial / vm.name / STATE,
-                mapped_ram=False,
-                timeout=_TIMEOUT,
-            )
+            _save_devices(vm, partial / vm.name)
 
         _parallel(vms, save)
         check_cancelled()
