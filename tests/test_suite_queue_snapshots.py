@@ -381,6 +381,26 @@ class TestPlanAndRoom:
         assert lines[1].startswith("snapshots: not for fo (failover")
         assert sq.snapshot_lines({**cfg, "snapshots": False}, ["single"]) == []
 
+    def test_snapshot_counts_overrides_and_nvme_once(
+        self, tmp_path: Path
+    ) -> None:
+        q = _queue(
+            tmp_path,
+            [],
+            SnapOps({}),
+            snapshots=True,
+            create_opts=[
+                "--disk-size=2G",
+                "--mdt-disks=0",
+                "--ost-disks=2",
+                "--nvme=1G",
+            ],
+        )
+        watch = sq.DiskWatch(q, 15 * G)
+        assert watch.snapshot_room("tt-q1", "single")[1] == 6 * G
+        q.cfg["create_opts"].append("--disk-prealloc=full")
+        assert watch.snapshot_room("tt-q1", "single")[1] == 8 * G
+
     def test_the_snapshot_is_reserved_with_the_machine(
         self, tmp_path: Path
     ) -> None:

@@ -1620,7 +1620,7 @@ def _require_cluster_disk(
     machine = disk_floor.new_machine(
         data_dir,
         len(nodes) * disk_floor.ROOT_GROWTH,
-        data if preallocate else int(data * disk_floor.DATA_FILL),
+        disk_floor.data_growth(data, preallocate),
         nodes=nodes,
         name=cluster_name,
         **room,

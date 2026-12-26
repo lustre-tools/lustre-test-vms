@@ -3191,9 +3191,14 @@ holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
 new machine and the queue's running ones have grown to what they are
 expected to hold, less what their files hold now (`st_blocks`).
 The queue uses disk history when available and pooled forecasts for
-standard sparse ldiskfs layouts without history. Custom layouts fall
-back to the standalone `Growth` estimate. The disk watcher tries to
-reclaim idle fork templates before evicting a running job near the floor.
+standard sparse ldiskfs layouts without history. For other layouts
+without history, the queue uses the same allowance as `create` for
+sparse disks, including local NVMe drives. It counts disk size and
+count overrides in `--create-opt` and `--cluster-create-opt`.
+With `--disk-prealloc`, the queue always reserves the full data disk
+capacity because QEMU needs that space before the test starts.
+The disk watcher reclaims idle fork templates before evicting a running
+job near the floor.
 A machine that outgrows its forecast owes a quarter more than it holds
 (at least 128 MiB, `disk_floor.outgrown`), not its whole virtual disk:
 of 193 machines in one night's queues 32 outgrew it, the largest holding

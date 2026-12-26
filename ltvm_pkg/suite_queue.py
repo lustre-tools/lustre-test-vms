@@ -5084,13 +5084,14 @@ class DiskWatch:
         *,
         suites: list[str] | None = None,
         forecast: dict[str, resource_estimate.Estimate] | None = None,
-    ) -> tuple[disk_floor.Growth, disk_floor.Growth | None]:
+    ) -> tuple[disk_floor.Growth, disk_floor.Growth] | None:
         spec = self.q.ops.spec(shape)
-        prior = disk_floor.Growth.of(spec)
+        if disk_floor.preallocated(spec, self.q.cfg):
+            return None
         try:
             limit = disk_floor.Growth.capacity(spec, self.q.cfg)
         except (TypeError, ValueError):
-            return prior, None
+            return None
         if forecast is None:
             forecast = self.forecast(shape, suites, kind=kind)
         thresholds = self._thresholds(forecast, limit)
@@ -5105,7 +5106,7 @@ class DiskWatch:
                 return disk_floor.Growth(
                     min(legacy.root, limit.root), min(legacy.data, limit.data)
                 ), limit
-        return prior, None
+        return None
 
     @staticmethod
     def _thresholds(
@@ -5147,7 +5148,7 @@ class DiskWatch:
             if rec.get("disk_overrun") and base is None and not forecast:
                 growth = limit
         else:
-            growth = disk_floor.Growth.of(self.q.ops.spec(shape))
+            growth = disk_floor.Growth.of(self.q.ops.spec(shape), self.q.cfg)
         nodes = tuple(self._nodes(name, shape))
         root_estimate = resource_estimate.Estimate.of(
             forecast.get(resource_estimate.ROOT)
@@ -5558,9 +5559,10 @@ class DiskWatch:
             if spec["kind"] == suite_shape.CLUSTER
             else mem_snapshot.VM
         )
-        data = disk_floor.Growth.of(spec).data + disk_floor.nvme_bytes(
-            spec, q.cfg
-        )
+        data = disk_floor.data_growth(
+            disk_floor.target_bytes(spec, q.cfg),
+            disk_floor.preallocated(spec, q.cfg),
+        ) + disk_floor.nvme_bytes(spec, q.cfg)
         return mem_snapshot.scope_dir(
             kind, name, backend=queue_backend(q.cfg, spec["kind"])
         ), mb * disk_floor.MIB + data
@@ -5623,9 +5625,7 @@ class DiskWatch:
         self, vm: str, shape: str, kind: str, suites: list[str] | None = None
     ) -> dict[str, Any]:
         forecast = self.forecast(shape, suites, kind=kind)
-        growth, limit = self._budget(
-            shape, kind, suites=suites, forecast=forecast
-        )
+        budget = self._budget(shape, kind, suites=suites, forecast=forecast)
         fields = {
             "name": vm,
             "shape": shape,
@@ -5633,7 +5633,8 @@ class DiskWatch:
         }
         if kind == disk_usage.TEMPLATE:
             fields["template"] = True
-        if limit is not None:
+        if budget is not None:
+            growth, limit = budget
             fields.update(
                 disk_estimate=[growth.root, growth.data],
                 disk_capacity=[limit.root, limit.data],

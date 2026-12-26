@@ -317,6 +317,60 @@ def test_cluster_nvme_matches_create() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "prealloc", [[], ["--disk-prealloc"], ["--disk-prealloc=full"]]
+)
+def test_queue_reserves_the_disks_create_will_allocate(
+    tmp_path, rdir, prealloc
+):
+    q = _queue(
+        tmp_path,
+        [],
+        HookOps({}),
+        create_opts=[
+            "--disk-size=3G",
+            "--disk-size",
+            "2G",
+            "--mdt-disks=0",
+            "--ost-disks",
+            "3",
+            "--nvme=2G",
+            *prealloc,
+        ],
+        cluster_create_opts=[
+            "--disk-size=2G",
+            "--client-nvme=1G",
+            "--mgt-disk",
+            *prealloc,
+        ],
+    )
+    watch = sq.DiskWatch(q, 15 * G)
+    watch.history = disk_usage.History(tmp_path / "empty.json")
+    assert watch.candidate("single").data == (8 if prealloc else 4) * G
+    assert watch.candidate("cluster").data == (16 if prealloc else 8) * G
+
+
+def test_history_cannot_discount_preallocated_disks(
+    tmp_path, rdir, monkeypatch
+):
+    q = _queue(
+        tmp_path,
+        [],
+        HookOps({}),
+        create_opts=["--disk-prealloc", "--disk-size=1G"],
+    )
+    watch = sq.DiskWatch(q, 15 * G)
+    small = sq.resource_estimate.Estimate(M, 0, M)
+    monkeypatch.setattr(
+        watch,
+        "forecast",
+        lambda *args, **kwargs: {"root": small, "data": small},
+    )
+    machine = watch.candidate("single")
+    assert machine.data == 6 * G
+    assert machine.data_estimate is None
+
+
 def test_queue_records_disk_end_and_peak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
