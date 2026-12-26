@@ -2302,10 +2302,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    from ltvm_pkg.cli import portable
+
+    portable.add_parsers(sub, common)
+
     sp = sub.add_parser(
         "create",
         parents=[common, _vm_create_args],
         help="Create a VM (idempotent: starts it if stopped, no-ops if running)",
+    )
+    sp.add_argument(
+        "--require-new", action="store_true", help="Fail if the VM exists"
     )
     _create_name = sp.add_argument("name", help="VM name (e.g. co1-single)")
     _create_name.completer = complete_vms  # type: ignore[attr-defined]

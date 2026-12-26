@@ -911,7 +911,29 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         else None
     ) or vm.kver
     try:
-        vm.update_deploy(int(_time.time()), str(build_path), kver)
+        from ltvm_pkg.setup_source import deployment
+
+        vm.update_deploy(
+            int(_time.time()),
+            str(build_path),
+            kver,
+            deployment(
+                build_path,
+                staged_meta,
+                bundled=bundled_snapshot is not None,
+                userspace=userspace_only,
+                configure=getattr(args, "configure", None),
+                backend=fstype,
+                ost_count=ost_count,
+                unsupported=bool(
+                    getattr(args, "ram_osts", 0)
+                    or getattr(args, "ram_mdt", False)
+                    or e2fsprogs
+                    or zfs_source
+                    or zfs_arc_max is not None
+                ),
+            ),
+        )
     except PermissionError:
         # sockets/ is root-owned and sudo would need a password.  The
         # modules are already on the VM; only LAST_DEPLOY/BUILD_PATH/

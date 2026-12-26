@@ -651,6 +651,7 @@ class VMInfo:
     last_boot: int = 0  # epoch seconds when QEMU was last started
     last_deploy: int = 0  # epoch seconds when last deploy ran
     build_path: str = ""  # Lustre build tree last deployed
+    setup_source: str = ""
     kver: str = ""  # kernel version running in the VM
     base_image: str = ""  # base image name (e.g. rocky9-base.ext4)
     # Size and mtime of the image file at create time (image_store); a
@@ -963,6 +964,7 @@ class VMInfo:
             f"LAST_BOOT={self.last_boot}\n"
             f"LAST_DEPLOY={self.last_deploy}\n"
             f"BUILD_PATH={self.build_path}\n"
+            f"SETUP_SOURCE={self.setup_source}\n"
             f"KVER={self.kver}\n"
             f"BASE_IMAGE={self.base_image}\n"
             f"IMAGE_ID={self.image_id}\n"
@@ -1120,7 +1122,9 @@ class VMInfo:
         self.last_boot = epoch
         self._update_field("LAST_BOOT", epoch)
 
-    def update_deploy(self, epoch: int, build_path: str, kver: str) -> None:
+    def update_deploy(
+        self, epoch: int, build_path: str, kver: str, setup_source: str = ""
+    ) -> None:
         """Record a deploy.  Never prompts for a password.
 
         deploy-lustre and cluster deploy are unprivileged commands, and
@@ -1133,9 +1137,15 @@ class VMInfo:
         """
         self.last_deploy = epoch
         self.build_path = build_path
+        self.setup_source = setup_source
         self.kver = kver
         self._update_fields(
-            {"LAST_DEPLOY": epoch, "BUILD_PATH": build_path, "KVER": kver},
+            {
+                "LAST_DEPLOY": epoch,
+                "BUILD_PATH": build_path,
+                "KVER": kver,
+                "SETUP_SOURCE": setup_source,
+            },
             noninteractive=True,
         )
 
@@ -1204,6 +1214,7 @@ class VMInfo:
             last_boot=_int("LAST_BOOT", 0),
             last_deploy=_int("LAST_DEPLOY", 0),
             build_path=vals.get("BUILD_PATH", ""),
+            setup_source=vals.get("SETUP_SOURCE", ""),
             kver=vals.get("KVER", ""),
             base_image=vals.get("BASE_IMAGE", ""),
             image_id=vals.get("IMAGE_ID", ""),
