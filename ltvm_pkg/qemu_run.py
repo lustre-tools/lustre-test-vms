@@ -3765,6 +3765,15 @@ def _signal_qemu(vm: VMInfo, sig: int) -> bool:
     return r.returncode == 0
 
 
+def evict_qemu(vm: VMInfo) -> bool:
+    """Signal only the recorded guest. The queue tears it down separately."""
+    return (
+        not vm.remote_host
+        and is_running(vm)
+        and _signal_qemu(vm, signal.SIGKILL)
+    )
+
+
 def kill_qemu(vm: VMInfo) -> None:
     """Kill the QEMU process and tear down the TAP device.
 
@@ -3790,7 +3799,7 @@ def kill_qemu(vm: VMInfo) -> None:
             # Still alive after 5s, force kill.  Re-check is_running
             # so we don't SIGKILL a PID that QEMU released to another
             # process during the 5-second wait.
-            if is_running(vm) and _signal_qemu(vm, signal.SIGKILL):
+            if evict_qemu(vm):
                 for _ in range(20):
                     if not _pid_alive(vm.pid):
                         break

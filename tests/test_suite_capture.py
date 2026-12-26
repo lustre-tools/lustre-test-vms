@@ -1,4 +1,4 @@
-"""flake_capture: capturing, freezing and dumping a failed node, with ssh
+"""suite_capture: capturing, freezing and dumping a failed node, with ssh
 and QMP replaced by fakes.  No VM, ssh or QEMU is touched."""
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import flake_capture as fc
 from ltvm_pkg import host_dump
+from ltvm_pkg import suite_capture as fc
 from ltvm_pkg.suite_run import Unreachable
 from ltvm_pkg.vm_state import VMInfo, VMNotFound
 

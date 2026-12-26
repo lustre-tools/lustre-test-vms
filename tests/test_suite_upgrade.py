@@ -108,7 +108,9 @@ class Rig:
             kw.pop("suites", []),
             out,
             say=lambda _: None,
+            fork=kw.pop("fork", True),
         )
+        self.chain.ops.owned = lambda *a: True  # type: ignore[method-assign]
         self.chain.ops._ltvm = self._ltvm  # type: ignore[method-assign]
         self.chain.is_built = lambda build: False  # type: ignore[method-assign]
         self.chain.check_files = lambda step: None  # type: ignore[method-assign]
@@ -145,12 +147,18 @@ class Rig:
 
 
 class TestRun:
+    def test_independent_boot(self, tmp_path: Path) -> None:
+        rig = Rig(tmp_path, "clean", fork=False)
+        assert rig.chain.run()
+        assert "--no-fork" in rig.did("cluster create")[0]
+
     def test_only_the_first_step_formats(self, tmp_path: Path) -> None:
         rig = Rig(tmp_path, "clean")
         assert rig.chain.run()
         mounts = rig.did("cluster llmount")
         assert ["--no-format" in m for m in mounts] == [False, True, True]
         assert len(rig.did("cluster create")) == 1
+        assert "--no-fork" not in rig.did("cluster create")[0]
         assert not rig.did("vm reimage")
         deploys = rig.did("cluster deploy")
         assert [d[d.index("--lustre-tree") + 1] for d in deploys] == [
@@ -350,7 +358,7 @@ class TestCommand:
         monkeypatch.setattr(
             su.Ops,
             "destroy",
-            lambda ops, name, shape: self.destroyed.append(name),
+            lambda ops, name, shape: self.destroyed.append(name) is None,
         )
 
     def test_defaults(self, tmp_path: Path) -> None:

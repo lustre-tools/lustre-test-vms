@@ -124,7 +124,12 @@ from typing import Any
 from . import host_dump, whpx_create
 from .deploy import FSTYPES, ROLE_FSTYPES
 from .nvme_pi import layout_problem
-from .vm_state import DISK_SIZE_BYTES, MDT_PLACEMENTS, ClusterNode
+from .vm_state import (
+    DEFAULT_TARGET,
+    DISK_SIZE_BYTES,
+    MDT_PLACEMENTS,
+    ClusterNode,
+)
 
 SINGLE = "single"
 CLUSTER = "cluster"
@@ -1252,15 +1257,22 @@ def variant_of(shape: dict[str, Any]) -> str:
     return str(shape.get("variant") or "base")
 
 
+def guest_build(
+    cfg: dict[str, Any], shape: dict[str, Any]
+) -> tuple[str | None, str | None, str]:
+    target = shape.get("target") or cfg.get("target")
+    same = (target or DEFAULT_TARGET) == (cfg.get("target") or DEFAULT_TARGET)
+    return target, cfg.get("kernel") if same else None, variant_of(shape)
+
+
 def guests(
     cfg: dict[str, Any], shape: dict[str, Any]
 ) -> dict[str, tuple[str | None, str | None, str]]:
     """What each kind of node of a machine of *shape* boots, as (target,
     kernel, variant), None for ltvm's or the target's default: "client"
     for a single VM and a cluster's clients, then the server roles."""
-    target = shape.get("target") or cfg.get("target")
-    kernel = cfg.get("kernel") if target == cfg.get("target") else None
-    out = {"client": (target, kernel, variant_of(shape))}
+    target, kernel, variant = guest_build(cfg, shape)
+    out = {"client": (target, kernel, variant)}
     if shape["kind"] == SINGLE:
         return out
     # Cluster-wide, so also the servers' of the same target.

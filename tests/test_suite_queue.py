@@ -2210,3 +2210,16 @@ class TestDialOutputs:
         got = json.loads(capsys.readouterr().out)
         assert got["fstype"] == "zfs" and got["alpha"] == meta["alpha"]
         assert "(zfs)" in " ".join(got["explanation"])
+
+
+def test_unsaved_crash_prevents_destroy_and_reuse(tmp_path, monkeypatch):
+    job = _job("sanity", ["1"], 10)
+    ops = FakeOps(
+        {"sanity": [{"verdict": "crash", "unfinished": "1", "results": []}]}
+    )
+    q = _queue(tmp_path, [job], ops, max_vms=1)
+    monkeypatch.setattr(ops, "save_crash", lambda *a: "disk full")
+    q.worker(1)
+    assert ("destroy", "tt-q1") not in ops.calls
+    assert q.live_record("tt-q1")["crash_error"] == "disk full"
+    assert "tt-q1" in ops.vms

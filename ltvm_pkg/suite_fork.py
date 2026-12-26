@@ -350,13 +350,8 @@ def artifacts(
     cfg: dict[str, Any], spec: dict[str, Any]
 ) -> tuple[str, str, OSArtifacts]:
     """The target and variant of a shape's guests, and what they boot."""
-    target = spec.get("target") or cfg.get("target") or DEFAULT_TARGET
-    variant = suite_shape.variant_of(spec)
-    kernel = (
-        cfg.get("kernel")
-        if target == (cfg.get("target") or DEFAULT_TARGET)
-        else None
-    )
+    target, kernel, variant = suite_shape.guest_build(cfg, spec)
+    target = target or DEFAULT_TARGET
     arts = resolve_os_artifacts(
         target, arch=arch_for(target), kernel=kernel, variant=variant
     )

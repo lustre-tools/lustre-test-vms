@@ -67,6 +67,7 @@ def queue_prior(
     if (
         opts
         or cfg.get("disk_size")
+        or spec.get("root_size")
         or cfg.get("root_size")
         or suite_shape.on_zfs(cfg, spec)
         or spec.get("nvme")

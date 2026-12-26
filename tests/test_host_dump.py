@@ -455,8 +455,6 @@ class TestQueueSavesHostDumps:
     """The suite queue keeps a crashed VM's dumps before destroying it."""
 
     def test_dumps_and_dmesg_tail(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock
-
         from ltvm_pkg import suite_queue
 
         root = host_dump.writable_root("q1")
@@ -466,12 +464,10 @@ class TestQueueSavesHostDumps:
             "".join(f"line {i}\n" for i in range(300))
         )
         dest = tmp_path / "result"
-        guest = MagicMock(returncode=0, stdout="guest dmesg\n")
-        with (
-            patch.object(suite_queue.suite_run, "_ssh", return_value=guest),
-            patch.object(suite_queue.VMInfo, "load", side_effect=OSError),
+        with patch.object(
+            suite_queue.suite_capture, "_ssh_to_file", return_value=(3, "")
         ):
-            suite_queue.Ops._save_crash_node("q1", dest)
+            assert suite_queue.Ops({}, tmp_path).save_crash("q1", dest) is None
         saved = sorted(p.name for p in (dest / "crash").iterdir())
         assert saved == ["20261201-000000", "20261202-000000"]
         assert (dest / "crash" / newest.name / host_dump.VMCORE).exists()
@@ -479,17 +475,21 @@ class TestQueueSavesHostDumps:
         assert tail[0] == "line 100" and tail[-1] == "line 299"
 
     def test_guest_dmesg_without_host_dumps(self, tmp_path: Path) -> None:
-        from unittest.mock import MagicMock
-
         from ltvm_pkg import suite_queue
 
         dest = tmp_path / "result"
-        guest = MagicMock(returncode=0, stdout="guest dmesg\n")
+
+        def probe(node, command, path, timeout):
+            path.write_text("guest dmesg\n")
+            return 0, ""
+
         with (
-            patch.object(suite_queue.suite_run, "_ssh", return_value=guest),
-            patch.object(suite_queue.VMInfo, "load", side_effect=OSError),
+            patch.object(suite_queue.suite_capture, "_ssh_to_file", probe),
+            patch.object(
+                suite_queue.suite_capture, "_copy_crash", return_value=None
+            ),
         ):
-            suite_queue.Ops._save_crash_node("q2", dest)
+            suite_queue.Ops({}, tmp_path).save_crash("q2", dest)
         assert (dest / "crash-dmesg.txt").read_text() == "guest dmesg\n"
 
 

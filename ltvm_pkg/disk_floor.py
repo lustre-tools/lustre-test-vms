@@ -340,7 +340,9 @@ class Growth:
         root = parse_size(
             root_args[-1]
             if root_args
-            else cfg.get("root_size") or ROOT_SIZE_BYTES
+            else spec.get("root_size")
+            or cfg.get("root_size")
+            or ROOT_SIZE_BYTES
         )
         # The queue's internal snapshot can pin a second copy of the root.
         root_copies = 2 if suite_shape.uses_snapshots(cfg, spec) else 1

@@ -454,3 +454,18 @@ class TestQueue:
             "no tree is deployed"
         ]
         assert sq.image_lustre_lines({}) == []
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "single:zfs=1",
+        "cluster:zfs=1",
+        "cluster:ost_fs=zfs",
+        "cluster:mdt_fs=wbcfs",
+    ],
+)
+def test_image_rejects_incompatible_shape(shape):
+    ops = _ops(defs=["custom=" + shape])
+    with pytest.raises(SystemExit):
+        sq._resolve_create_options(ops.cfg)

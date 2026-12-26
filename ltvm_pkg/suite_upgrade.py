@@ -56,7 +56,7 @@ from . import deploy, suite_shape
 from .cli.util import EXIT_ERROR, EXIT_OK
 from .lustre_build import staging_path
 from .lustre_version import tree_version
-from .suite_queue import Ops, stop_child
+from .suite_queue import NotOurs, Ops, stop_child
 from .suite_run import Unreachable, _ssh
 from .vm_cluster import _cluster_staging_fresh
 from .vm_state import ClusterInfo, resolve_os_artifacts
@@ -239,6 +239,7 @@ class Chain:
         out: Path,
         *,
         say: Callable[[str], None] = print,
+        fork: bool = True,
     ) -> None:
         self.name = name
         self.steps = steps
@@ -250,6 +251,7 @@ class Chain:
         first = builds[steps[0].build]
         self.ops = Ops(
             {
+                "fork": fork,
                 "target": first.target,
                 "kernel": first.kernel,
                 "shapes": {SHAPE: shape},
@@ -322,7 +324,13 @@ class Chain:
         build = self.builds[step.build]
         first = not self.on
         if first:
-            if not self.ops.create(self.name, SHAPE):
+            try:
+                created = self.ops.create_owned(self.name, SHAPE)
+            except NotOurs as e:
+                raise StepFailed(
+                    f"{self.name}: cannot verify cluster ownership"
+                ) from e
+            if not created:
                 raise StepFailed(
                     "cluster create: "
                     + self._why(self.out / "vms" / f"{self.name}.log", 0)
@@ -677,7 +685,16 @@ def command(args: argparse.Namespace) -> int:
     def say(msg: str) -> None:
         print(msg, file=sys.stderr if use_json else sys.stdout, flush=True)
 
-    chain = Chain(name, steps, builds, shape, suites, out, say=say)
+    chain = Chain(
+        name,
+        steps,
+        builds,
+        shape,
+        suites,
+        out,
+        say=say,
+        fork=not getattr(args, "no_fork", False),
+    )
     if chain.ops.exists(name, SHAPE):
         die(f"{name}: the cluster, or a VM of its names, already exists")
     out.mkdir(parents=True, exist_ok=True)
@@ -693,7 +710,9 @@ def command(args: argparse.Namespace) -> int:
         if args.keep:
             say(f"kept: ltvm cluster destroy {name}")
         elif chain.ops.owned(name, SHAPE):
-            chain.ops.destroy(name, SHAPE)
+            if error := chain.ops.retire(name, SHAPE, out / "vms" / name):
+                say(f"{name}: {error}")
+                ok = False
     if use_json:
         print(json.dumps(chain.report(), indent=2))
     else:

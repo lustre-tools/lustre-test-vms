@@ -1189,7 +1189,7 @@ class FakeGuest:
 @pytest.fixture
 def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     t = suite_run.SuiteTarget("co1-single", "vm", "co1-single", ["co1-single"])
-    monkeypatch.setattr(suite_run, "resolve_target", lambda name: t)
+    monkeypatch.setattr(suite_run, "resolve_target", lambda name, **kw: t)
     monkeypatch.setattr(
         suite_run.VMInfo,
         "load",
