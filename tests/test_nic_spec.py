@@ -180,7 +180,9 @@ class TestClusterCreate:
 
         def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
             seen.append(a[6])
-            VMInfo(name=node.name, ip="192.0.2.30").save()
+            VMInfo(
+                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
+            ).save()
             return node.name, 0, ""
 
         with (

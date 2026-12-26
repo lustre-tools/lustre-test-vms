@@ -66,26 +66,33 @@ _LOCAL_CREATE_OPTS = {
 }
 
 
-def split_switch_opts(opts: list[str]) -> tuple[list[str], list[str]]:
-    """The create options that put a VM on ltvm's own shmrdmad, which a
-    cluster fork gets one of, and the rest."""
+def split_switch_opts(
+    opts: list[str], *, include_external: bool = False
+) -> tuple[list[str], list[str]]:
+    """Split out ltvm-managed switches, or all switches for RAM accounting."""
     switch: list[str] = []
     rest: list[str] = []
     left = iter(opts)
     for opt in left:
         name, given, value = opt.partition("=")
-        if name == "--nic":
+        if name == "--nic" or (include_external and name == "--node-nic"):
             words = [opt] if given else [opt, *itertools.islice(left, 1)]
             try:
-                nic = NicSpec.parse(value if given else words[-1])
+                spec = value if given else words[-1]
+                if name == "--node-nic":
+                    spec = spec.partition("=")[2]
+                nic = NicSpec.parse(spec)
             except ValueError:
                 rest += words
                 continue
-            own = nic.on_switch and not (
+            external = (
                 nic.socket or nic.subnet or nic.subnet6 or nic.node is not None
             )
-            (switch if own else rest).extend(words)
-        elif opt in ("--shmrdma", "--shmrdma=auto"):
+            shared = nic.on_switch and (include_external or not external)
+            (switch if shared else rest).extend(words)
+        elif opt in ("--shmrdma", "--shmrdma=auto") or (
+            include_external and name == "--shmrdma" and value
+        ):
             switch.append(opt)
         else:
             rest.append(opt)
@@ -191,7 +198,7 @@ def _probe(qemu: str, arch: str, accel: str) -> str | None:
 
 
 def shared_ram(create: list[str]) -> bool:
-    return bool(split_switch_opts(create)[0])
+    return bool(split_switch_opts(create, include_external=True)[0])
 
 
 def mount_env(spec: dict[str, Any], job: dict[str, Any]) -> list[str]:

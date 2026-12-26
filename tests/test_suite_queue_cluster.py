@@ -331,6 +331,23 @@ class TestClusterOps:
         assert "--require-new" in single
         assert "--require-new" not in ops.create_argv("co1-single")
 
+    @pytest.mark.parametrize(
+        "fork,snapshots,disable",
+        [(True, False, False), (False, False, True), (True, True, True)],
+    )
+    def test_ordinary_cluster_boot_policy(
+        self, fork, snapshots, disable, monkeypatch
+    ):
+        ops = self._ops(fork=fork, snapshots=snapshots, zfs=True)
+        calls = []
+        monkeypatch.setattr(
+            ops, "_ltvm", lambda *args: calls.append(args) or True
+        )
+        assert ops.create("co1-cl", "cluster")
+        _, argv, _, env = calls.pop()
+        assert ("--no-fork" in argv) is disable
+        assert sq.vm_fork.SOURCE_NODES not in env
+
     def test_create_and_deploy_argv(self) -> None:
         ops = self._ops(cluster_create_opts=["--pin"], zfs=True)
         assert ops.create_argv("q-cl1", "cluster") == [

@@ -552,6 +552,27 @@ def _create_args(**overrides) -> argparse.Namespace:
 class TestCmdCreateValidation:
     """cmd_create short-circuits on bad arguments before touching the filesystem."""
 
+    def test_cluster_rollback_only_removes_its_own_attempt(self, tmp_vmdir):
+        vm = _seed_vm_files(tmp_vmdir, "co1-race")
+        vm.creation_id = "winner"
+        vm.save()
+        with patch.object(vm_commands, "launch_qemu") as start:
+            with pytest.raises(SystemExit):
+                vm_commands.cmd_create(
+                    _create_args(name=vm.name, require_new=True)
+                )
+            start.assert_not_called()
+        args = argparse.Namespace(names=[vm.name], if_creation_id="loser")
+        with patch.object(vm_commands, "kill_qemu") as kill:
+            vm_commands.cmd_destroy(args)
+            kill.assert_not_called()
+            assert vm.overlay_path.exists()
+            assert VMInfo.load(vm.name).creation_id == "winner"
+            args.if_creation_id = "winner"
+            vm_commands.cmd_destroy(args)
+            kill.assert_called_once()
+            assert not vm.info_path.exists()
+
     def test_existing_running_vm_noop(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

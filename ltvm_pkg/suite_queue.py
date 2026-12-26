@@ -471,8 +471,9 @@ class Ops:
             if not is_macos():
                 argv += ["--no-ksm", "--page-reporting"]
             env[vm_fork.SOURCE_NODES] = str(fork_source)
-        elif self.is_cluster(shape):
-            # Keep ordinary jobs, including --no-fork and snapshots, independent.
+        elif self.is_cluster(shape) and (
+            not self.cfg.get("fork") or self.cfg.get("snapshots")
+        ):
             argv.append("--no-fork")
         return self._ltvm(name, argv, self.create_timeout(shape), env)
 
@@ -627,6 +628,7 @@ class Ops:
             self.owner,
             busy=mem_packing.cpu_busy(),
             queues=queues,
+            unmerged=bool(budgets) or unmerged(self.cfg, spec),
         )
         if view is None:
             return None
@@ -664,7 +666,7 @@ class Ops:
         if view is None:
             return None
         mb, cpus = qemu_run.queue_want(
-            int(spec["mem"]), kind, bool(self.cfg.get("no_ksm"))
+            int(spec["mem"]), kind, unmerged(self.cfg, spec)
         )
         return queue_share.release_to(
             view.cap,
@@ -2442,7 +2444,7 @@ class Queue:
                         else mem_pool.SINGLE
                     )
                     mb, cpus = queue_want(
-                        int(spec["mem"]), kind, bool(self.cfg.get("no_ksm"))
+                        int(spec["mem"]), kind, unmerged(self.cfg, spec)
                     )
                     held = queue_share.wait_marker(
                         self.ops.owner,
@@ -4313,10 +4315,7 @@ class Queue:
             nodes,
             math.ceil(mem / nodes),
             vcpus,
-            forked
-            or source
-            or bool(spec.get("rdma"))
-            or unmerged(self.cfg, kind),
+            forked or source or unmerged(self.cfg, spec),
             machine,
             forecast,
             pool_unmerged=pooled_working_set,
@@ -7255,6 +7254,48 @@ def random_order_lines(cfg: dict[str, Any]) -> list[str]:
     ]
 
 
+def _resolve_create_options(cfg: dict[str, Any]) -> None:
+    """Apply resource overrides before sizing, partitioning and fork selection."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--mem", "--me", type=int)
+    parser.add_argument("--vcpus", "--vcpu", "--vcp", "--vc", type=int)
+    parser.add_argument("--disk-size", "--disk-s", "--disk-si", "--disk-siz")
+    for kind, key in (
+        (suite_shape.SINGLE, "create_opts"),
+        (suite_shape.CLUSTER, "cluster_create_opts"),
+    ):
+        options = cfg.get(key) or []
+        if not options:
+            continue
+        for word in options:
+            flag = word.partition("=")[0]
+            if flag.startswith("--ow") and "--owner-id".startswith(flag):
+                die(f"{flag}: the queue sets its own VM owner")
+        overrides, rest = parser.parse_known_args(options)
+        cfg[key] = rest
+        if overrides.disk_size is not None:
+            overrides.disk_size = overrides.disk_size.strip().upper()
+            try:
+                suite_shape.check_disk(kind, overrides.disk_size)
+            except suite_shape.ShapeError as e:
+                die(str(e))
+        if not cfg.get("shapes"):
+            cfg["shapes"] = {
+                suite_shape.SINGLE: suite_shape.single_default(cfg)
+            }
+        for shape in cfg["shapes"].values():
+            if shape["kind"] != kind:
+                continue
+            for field in ("mem", "vcpus"):
+                value = getattr(overrides, field)
+                if value is not None:
+                    if value < 1:
+                        die(f"--{field} must be positive")
+                    shape[field] = value
+            if overrides.disk_size is not None:
+                shape["disk"] = overrides.disk_size
+
+
 def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
     image_lustre = (
         image_lustre_from_args(args)
@@ -7386,15 +7427,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         )
     except suite_shape.ShapeError as e:
         die(str(e))
-    # Account for memory passed through the create escape hatch before
-    # partitioning jobs by their memory floor.
-    create = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    create.add_argument("--mem", "--me", type=int)
-    overrides, cfg["create_opts"] = create.parse_known_args(cfg["create_opts"])
-    if overrides.mem is not None:
-        for shape in cfg["shapes"].values():
-            if shape["kind"] == suite_shape.SINGLE:
-                shape["mem"] = overrides.mem
+    _resolve_create_options(cfg)
     if default not in cfg["shapes"]:
         die(f"--default-shape {default}: no such shape")
     if interop and cfg["shapes"][default]["kind"] != suite_shape.CLUSTER:
@@ -8387,10 +8420,13 @@ def machine_caps(cfg: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def unmerged(cfg: dict[str, Any], kind: str) -> bool:
-    opts = suite_shape.create_opts(cfg, kind)
+def unmerged(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
+    opts = suite_shape.create_opts(cfg, spec["kind"])
     return bool(
-        cfg.get("no_ksm") or "--no-ksm" in opts or suite_fork.shared_ram(opts)
+        cfg.get("no_ksm")
+        or "--no-ksm" in opts
+        or spec.get("rdma")
+        or suite_fork.shared_ram(opts)
     )
 
 
@@ -8498,7 +8534,7 @@ def plan_forks(
     if not cfg.get("fork") or not pending:
         return None
     if host := (check or suite_fork.host_problem)():
-        return f"Using ordinary VMs for this queue because {host}."
+        return f"Skipping mounted templates for this queue because {host}."
 
     specs = cfg.get("shapes") or {}
     ordinary = []
@@ -8523,7 +8559,7 @@ def plan_forks(
     if ordinary:
         reasons = ", ".join(sorted(set(ordinary)))
         return (
-            f"Using ordinary VMs for {len(ordinary)} of {len(pending)} "
+            f"Skipping mounted templates for {len(ordinary)} of {len(pending)} "
             f"jobs ({reasons})."
         )
     return None
@@ -8884,6 +8920,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
             saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
         except (OSError, ValueError) as e:
             die(f"cannot read {qdir / STATE}: {e}")
+        _resolve_create_options(saved["config"])
         shapes = saved["config"].get("shapes") or {}
         for name in sorted({job_shape(j) for j in saved["jobs"]}):
             if disk := shapes.get(name, {}).get("disk"):

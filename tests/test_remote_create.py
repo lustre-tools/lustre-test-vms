@@ -262,17 +262,26 @@ def test_its_nodes_know_each_other_by_that_hosts_addresses(
 ) -> None:
     ips = {"s1": "192.168.100.5", "c1": "192.168.100.6"}
 
+    attempts: dict[str, str] = {}
+
+    def create(
+        n: ClusterNode, *_a: object, **kw: object
+    ) -> tuple[str, int, str]:
+        attempts[n.name] = str(kw["creation_id"])
+        return n.name, 0, ""
+
     def mirror(host: str, name: str) -> None:
         VMInfo(
-            name=name, ip=remote_host.join(ips[name], host), remote_host=host
+            creation_id=attempts[name],
+            name=name,
+            ip=remote_host.join(ips[name], host),
+            remote_host=host,
         ).save()
 
     told: list[list[str]] = []
     monkeypatch.setattr(remote_host, "mirror_record", mirror)
     monkeypatch.setattr(vm_cluster, "_preflight_hosts", lambda *_a: None)
-    monkeypatch.setattr(
-        vm_cluster, "_create_one_node", lambda n, *_a, **_kw: (n.name, 0, "")
-    )
+    monkeypatch.setattr(vm_cluster, "_create_one_node", create)
     monkeypatch.setattr(
         vm_cluster,
         "_distribute_cluster_hosts",
@@ -303,7 +312,9 @@ class TestUnmade:
     def destroyed(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         gone: list[str] = []
 
-        def destroy(nodes: list[ClusterNode], _hosts: object) -> list[str]:
+        def destroy(
+            nodes: list[ClusterNode], _hosts: object, _creation_id: str
+        ) -> list[str]:
             assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
             for n in nodes:
                 (vm_state.SOCKETS / f"{n.name}.info").unlink(missing_ok=True)
@@ -311,7 +322,11 @@ class TestUnmade:
             return []
 
         def create(node: ClusterNode, *_a: object, **_kw: object) -> object:
-            VMInfo(name=node.name, ip="192.168.100.7").save()
+            VMInfo(
+                name=node.name,
+                ip="192.168.100.7",
+                creation_id=str(_kw["creation_id"]),
+            ).save()
             return node.name, 0, ""
 
         for name in ("_require_cluster_memory", "_require_cluster_disk"):
@@ -338,6 +353,19 @@ class TestUnmade:
             vm_cluster.cmd_cluster_create(argparse.Namespace(**self.ARGS))
         assert sorted(destroyed) == ["c1", "s1"]
         assert not (vm_state.SOCKETS / "cx.cluster").exists()
+
+    def test_rollback_keeps_a_replacement_cluster(
+        self, destroyed: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def hosts(*_a: object) -> list[str]:
+            ClusterInfo("cx", [{"name": "replacement"}]).save()
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", hosts)
+        with pytest.raises(KeyboardInterrupt):
+            vm_cluster.cmd_cluster_create(argparse.Namespace(**self.ARGS))
+        assert sorted(destroyed) == ["c1", "s1"]
+        assert ClusterInfo.load("cx").nodes == [{"name": "replacement"}]
 
     def test_interrupted_creates_are_ended(
         self, destroyed: list[str], monkeypatch: pytest.MonkeyPatch

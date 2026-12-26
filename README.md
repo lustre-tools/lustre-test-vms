@@ -1142,14 +1142,20 @@ A `--timewarp` queue forks its jobs too, from templates of its own
 ([Timewarp](docs/TIMEWARP.md#forked-workers)). `--snapshots` turns
 forking off.
 
-A queue uses ordinary VMs on hosts that fail the capability check
-and for jobs whose VMs a fork cannot stand in for: ZFS, NVMe or
-protection information disks, IPv6, a shared network and extra NICs
-other than those of a cluster on ltvm's own shmrdmad. Any suite can fork, those that format, mount or reboot nodes
-for themselves included. The queue explains the fallback once. `--dry-run` shows
-which jobs can fork on a mixed plan. Use `--no-fork` to run the whole
-queue on ordinary VMs. Scripts can still pass `--fork`. A resumed
-queue keeps its saved setting unless given `--no-fork`. Standalone
+The queue skips mounted templates when the host fails the capability
+check or a job needs ZFS, NVMe or protection information disks, IPv6,
+a shared network or extra NICs other than a cluster's own shmrdmad.
+Suites that format, mount or reboot nodes can still use mounted templates.
+The queue explains the fallback once. `--dry-run` shows which jobs can
+use mounted templates on a mixed plan.
+
+For clusters without a mounted template, the queue calls `cluster create`
+with its usual boot sharing rules. For example, the matching clients of
+a ZFS cluster can start from the same boot before Lustre is deployed.
+Each node gets its own disks and identity. The queue never forks a
+mounted template from a shared boot. Use `--no-fork` to disable both
+forms of sharing and boot each node independently. Scripts can still
+pass `--fork`. A resumed queue keeps its saved setting unless given `--no-fork`. Standalone
 `ltvm suite run` continues to run on the VM or cluster you supply.
 
 Single VM shapes with only a few jobs share one base template, which has

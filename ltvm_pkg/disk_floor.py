@@ -160,6 +160,7 @@ def create_shortfall(
     machine: disk_reserve.Machine,
     statvfs: Callable[[str], Any] | None = None,
     line: host_wait.Wait | None = None,
+    extra_root: int = 0,
 ) -> str | None:
     """Why `ltvm create` should not make *machine* now, or None, which
     also reserves its room for this process, host wide (disk_reserve).
@@ -169,7 +170,9 @@ def create_shortfall(
     first, held = (
         disk_reserve.in_line(machine, line, statvfs) if line else (None, [])
     )
-    r = disk_reserve.admit(floor, machine, statvfs=statvfs, held=held)
+    r = disk_reserve.admit(
+        floor, machine, statvfs=statvfs, held=held, extra_root=extra_root
+    )
     if r is None or r.ok:
         return None
     what = "cluster" if len(machine.nodes) > 1 else "VM"

@@ -671,6 +671,7 @@ class VMInfo:
     # --owner-id, LTVM_OWNER_ID, or a typed pid:<n> fallback.  None preserves
     # compatibility with .info files written before ownership was introduced.
     owner_id: str | None = None
+    creation_id: str = ""
     variant: str = "base"  # target variant (e.g. mofed); "base" is the default
     # Extra NICs beyond the mgmt NIC (eth0), in order, as parsed from
     # --nic (see nic_spec.NicSpec).
@@ -978,6 +979,7 @@ class VMInfo:
             f"NESTING={int(self.nesting)}\n"
             f"CREATOR={self.creator}\n"
             f"OWNER_ID={self.owner_id or ''}\n"
+            f"CREATION_ID={self.creation_id}\n"
             f"VARIANT={self.variant}\n"
             # NICs are joined with '|' -- a spec like
             # 'passthrough:0000:00:02.0,node=1' holds both ':' and ',',
@@ -1229,6 +1231,7 @@ class VMInfo:
             nesting=vals.get("NESTING") == "1",
             creator=vals.get("CREATOR", ""),
             owner_id=vals.get("OWNER_ID") or None,
+            creation_id=vals.get("CREATION_ID", ""),
             variant=vals.get("VARIANT", "base"),
             nics=nics_list,
             nic_ips=nic_ips_list,

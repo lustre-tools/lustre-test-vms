@@ -1445,7 +1445,9 @@ class TestNodeVariants:
 
         def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
             got[node.name] = kw["variant"]
-            VMInfo(name=node.name, ip="192.0.2.30").save()
+            VMInfo(
+                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
+            ).save()
             return node.name, 0, ""
 
         args = argparse.Namespace(
@@ -1554,7 +1556,9 @@ def test_cluster_boot_selection_and_cleanup(monkeypatch, mode):
         paths[node.name] = kw["boot"]
         if kw["boot"]:
             assert kw["boot"].is_dir()
-        VMInfo(name=node.name, ip="192.0.2.30").save()
+        VMInfo(
+            name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
+        ).save()
         return node.name, 0, ""
 
     if mode == "queue":
@@ -1584,7 +1588,7 @@ def test_cluster_boot_selection_and_cleanup(monkeypatch, mode):
     monkeypatch.setattr(
         disk_floor,
         "create_shortfall",
-        lambda *a: "space" if mode == "disk" else None,
+        lambda *a, **kw: "space" if mode == "disk" else None,
     )
     monkeypatch.setattr(disk_floor, "wait_for_room", lambda *a: 0)
     vm_cluster.cmd_cluster_create(args)

@@ -133,6 +133,21 @@ class TestTwoAdmitters:
         )
         assert dr._mine == {}
 
+    def test_queue_children_reserve_only_the_extra_boot_files(
+        self, tmp_path, rdir
+    ):
+        st = _statvfs(25 * G)
+        parent = qd.new_machine(tmp_path, 3 * G, 2 * G, nodes=["co1-a"])
+        assert dr.admit(15 * G, parent, statvfs=st).ok
+        child = replace(parent, name="co1", root=7 * G)
+        assert not dr.admit(15 * G, child, statvfs=st, extra_root=6 * G).ok
+        assert dr.admit(15 * G, child, statvfs=st, extra_root=4 * G).ok
+        assert dr.admit(15 * G, parent, statvfs=st) is None
+        other = replace(
+            parent, name="co2", nodes=("co2-a",), root=2 * G, data=0
+        )
+        assert not dr.admit(15 * G, other, statvfs=st).ok
+
     def test_another_process_then_its_death(
         self, tmp_path: Path, rdir: Path
     ) -> None:

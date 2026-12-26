@@ -279,7 +279,9 @@ class TestFailoverPartners:
 
         def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
             order.append((node.name, kw.get("share_disks", False)))
-            VMInfo(name=node.name, ip="192.0.2.30").save()
+            VMInfo(
+                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
+            ).save()
             return node.name, 0, ""
 
         args = argparse.Namespace(
@@ -313,7 +315,9 @@ class TestFailoverPartners:
 
     def test_record_without_failover_has_no_new_key(self, vm_dirs: Any) -> None:
         def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
-            VMInfo(name=node.name, ip="192.0.2.30").save()
+            VMInfo(
+                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
+            ).save()
             return node.name, 0, ""
 
         args = argparse.Namespace(
