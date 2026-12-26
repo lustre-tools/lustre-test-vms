@@ -373,7 +373,9 @@ def image_has_kmod(image: str | Path) -> bool:
     )
 
 
-def image_has_nic_tags(image: str | Path) -> bool | None:
+def image_has_nic_tags(
+    image: str | Path, *, limits: bool = False
+) -> bool | None:
     """Whether the image at *image* binds --nic shmrdma devices; None
     when its directory's meta.json describes a newer image."""
     from .image_store import CURRENT, current_image
@@ -385,7 +387,7 @@ def image_has_nic_tags(image: str | Path) -> bool | None:
     if cur is None or cur.name != path.name:
         return None
     meta = load_meta_safe(path.parent / "meta.json") or {}
-    return bool(meta.get("shmrdma_nic_tags"))
+    return bool(meta.get("shmrdma_limits" if limits else "shmrdma_nic_tags"))
 
 
 def image_has_p2pmem(image: str | Path) -> bool | None:

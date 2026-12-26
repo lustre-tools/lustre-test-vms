@@ -1110,7 +1110,7 @@ static int shmrdma_create_cq(struct ib_cq *ibcq,
 	u32 entries;
 	int rc;
 
-	if (attr->flags || attr->cqe < 1 || attr->cqe >= SHMRDMA_MAX_CQE)
+	if (attr->flags || attr->cqe < 1 || attr->cqe > dev->attr.max_cqe)
 		return -EINVAL;
 	entries = roundup_pow_of_two(attr->cqe + 1);
 	if (udata) {
@@ -1160,7 +1160,7 @@ static int shmrdma_create_cq(struct ib_cq *ibcq,
 	rc = shmrdma_cmd(dev, &cmd, NULL);
 	if (rc)
 		goto err_xa;
-	ibcq->cqe = entries - 1;
+	ibcq->cqe = min_t(u32, entries - 1, dev->attr.max_cqe);
 	if (udata) {
 		uresp.cqn = cq->cqn;
 		uresp.entries = entries;
@@ -1555,6 +1555,11 @@ static int shmrdma_create_qp(struct ib_qp *ibqp,
 	default:
 		return -EOPNOTSUPP;
 	}
+	if (cap->max_send_wr > dev->attr.max_qp_wr ||
+	    cap->max_recv_wr > dev->attr.max_qp_wr ||
+	    cap->max_send_sge > dev->attr.max_send_sge ||
+	    cap->max_recv_sge > dev->attr.max_recv_sge)
+		return -EINVAL;
 	if (shmrdma_qp_geom(qp->type, cap->max_send_wr, cap->max_recv_wr,
 			    cap->max_send_sge, cap->max_recv_sge,
 			    cap->max_inline_data, &g))
@@ -1585,8 +1590,8 @@ static int shmrdma_create_qp(struct ib_qp *ibqp,
 	mutex_init(&qp->state_lock);
 	INIT_WORK(&qp->ev_work, shmrdma_qp_ev_work);
 	qp->sig_all = init->sq_sig_type == IB_SIGNAL_ALL_WR;
-	qp->max_send_sge = g.max_send_sge;
-	qp->max_recv_sge = g.max_recv_sge;
+	qp->max_send_sge = min_t(u32, g.max_send_sge, dev->attr.max_send_sge);
+	qp->max_recv_sge = min_t(u32, g.max_recv_sge, dev->attr.max_recv_sge);
 	qp->max_inline = g.max_inline;
 	qp->attr.qp_state = IB_QPS_RESET;
 	qp->scq = to_scq(init->send_cq);
@@ -1640,8 +1645,8 @@ static int shmrdma_create_qp(struct ib_qp *ibqp,
 	if (rc)
 		goto err_xa;
 
-	cap->max_send_wr = g.sq_entries;
-	cap->max_recv_wr = g.rq_entries;
+	cap->max_send_wr = min_t(u32, g.sq_entries, dev->attr.max_qp_wr);
+	cap->max_recv_wr = min_t(u32, g.rq_entries, dev->attr.max_qp_wr);
 	cap->max_send_sge = qp->max_send_sge;
 	cap->max_recv_sge = qp->max_recv_sge;
 	cap->max_inline_data = qp->max_inline;
@@ -2113,7 +2118,7 @@ static int shmrdma_post_send(struct ib_qp *ibqp, const struct ib_send_wr *wr,
 	spin_lock_irqsave(&qp->sq_lock, flags);
 	for (; wr; wr = wr->next) {
 		if (qp->sq_prod - READ_ONCE(qp->rec->sq_cons) >=
-		    qp->sq.entries) {
+		    qp->attr.cap.max_send_wr) {
 			rc = -ENOMEM;
 			break;
 		}
@@ -2151,7 +2156,7 @@ static int shmrdma_post_recv(struct ib_qp *ibqp, const struct ib_recv_wr *wr,
 		struct shmrdma_rq_wqe *w;
 
 		if (qp->rq_prod - READ_ONCE(qp->rec->rq_cons) >=
-		    qp->rq.entries) {
+		    qp->attr.cap.max_recv_wr) {
 			rc = -ENOMEM;
 			break;
 		}
@@ -2294,7 +2299,8 @@ static struct ib_mr *shmrdma_alloc_mr(struct ib_pd *pd, enum ib_mr_type type,
 	struct shmrdma_mr *mr;
 	int rc;
 
-	if (type != IB_MR_TYPE_MEM_REG || max_num_sg > SHMRDMA_MAX_FRPL)
+	if (type != IB_MR_TYPE_MEM_REG ||
+	    max_num_sg > dev->attr.max_fast_reg_page_list_len)
 		return ERR_PTR(-EINVAL);
 	mr = kzalloc(sizeof(*mr), GFP_KERNEL);
 	if (!mr)
@@ -2434,6 +2440,33 @@ static const struct ib_device_ops shmrdma_dev_ops = {
 
 /* ---------------------------------------------------------------- */
 /* virtio glue                                                      */
+
+/* The tag carries five hex limits in order. Zero keeps the default. */
+static int shmrdma_limits(struct ib_device_attr *a, char *limits)
+{
+	u32 vals[5];
+	char *field;
+	int i;
+
+	if (!limits)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(vals); i++) {
+		field = strsep(&limits, ":");
+		if (!field || kstrtou32(field, 16, &vals[i]))
+			return -EINVAL;
+	}
+	if (limits || vals[0] > a->max_qp_wr || vals[1] > a->max_send_sge ||
+	    vals[2] > a->max_recv_sge || vals[3] > a->max_cqe ||
+	    vals[4] > a->max_fast_reg_page_list_len)
+		return -EINVAL;
+	a->max_qp_wr = vals[0] ?: a->max_qp_wr;
+	a->max_send_sge = vals[1] ?: a->max_send_sge;
+	a->max_sge_rd = a->max_send_sge;
+	a->max_recv_sge = vals[2] ?: a->max_recv_sge;
+	a->max_cqe = vals[3] ?: a->max_cqe;
+	a->max_fast_reg_page_list_len = vals[4] ?: a->max_fast_reg_page_list_len;
+	return 0;
+}
 
 static void shmrdma_init_attr(struct shmrdma_dev *dev)
 {
@@ -2581,14 +2614,16 @@ static int shmrdma_probe(struct virtio_device *vdev)
 
 	char tag[sizeof_field(struct virtio_fs_config, tag) + 1] = "";
 	const char *ifname = netdev;
+	char *limits = NULL;
 
 	virtio_cread_bytes(vdev, offsetof(struct virtio_fs_config, tag), tag,
 			   sizeof(tag) - 1);
 	/* "shmrdma", or "shmrdma@IFNAME" for a device bound to IFNAME */
 	if (!strncmp(tag, SHMRDMA_TAG "@", sizeof(SHMRDMA_TAG)) &&
-	    tag[sizeof(SHMRDMA_TAG)])
-		ifname = tag + sizeof(SHMRDMA_TAG);
-	else if (strcmp(tag, SHMRDMA_TAG))
+	    tag[sizeof(SHMRDMA_TAG)]) {
+		limits = tag + sizeof(SHMRDMA_TAG);
+		ifname = strsep(&limits, ":");
+	} else if (strcmp(tag, SHMRDMA_TAG))
 		return -ENODEV;
 	rc = shmrdma_check_dma(vdev->dev.parent);
 	if (rc) {
@@ -2687,6 +2722,9 @@ static int shmrdma_probe(struct virtio_device *vdev)
 	addrconf_addr_eui48((unsigned char *)&dev->ibdev.node_guid,
 			    ndev->dev_addr);
 	shmrdma_init_attr(dev);
+	rc = shmrdma_limits(&dev->attr, limits);
+	if (rc)
+		goto err_reset;
 	ib_set_device_ops(&dev->ibdev, &shmrdma_dev_ops);
 	cmd = (struct shmrdma_cmd){ .cmd = SHMRDMA_CMD_QUERY };
 	rc = shmrdma_cmd(dev, &cmd, &qresp);

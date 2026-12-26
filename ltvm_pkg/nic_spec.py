@@ -65,6 +65,22 @@ class NicSpec:
     # the NIC is a macvtap on it.  Its VM is then on the host's own L2
     # network, where VMs on other hosts of that network reach it.
     lan: str = ""
+    max_qp_wr: int = 0
+    max_send_sge: int = 0
+    max_recv_sge: int = 0
+    max_cqe: int = 0
+    max_fast_reg_page_list_len: int = 0
+
+    @property
+    def has_limits(self) -> bool:
+        return any(getattr(self, key) for key in _LIMITS)
+
+    def shmrdma_tag(self, index: int) -> str:
+        """Match shmrdma_limits() within the 36 byte virtio-fs tag."""
+        tag = f"shmrdma@eth{index}"
+        if self.has_limits:
+            tag += "".join(f":{getattr(self, k):x}" for k in _LIMITS)
+        return tag
 
     @classmethod
     def parse(cls, raw: str) -> NicSpec:
@@ -352,6 +368,25 @@ class _Key:
     convert: Callable[[str], object]
 
 
+# Tag order is shared with the guest. Zero is reserved for omitted keys.
+_LIMITS = {
+    "max_qp_wr": 16384,
+    "max_send_sge": 16,
+    "max_recv_sge": 16,
+    "max_cqe": 1048575,
+    "max_fast_reg_page_list_len": 4096,
+}
+
+
+def _limit_key(key: str, maximum: int) -> _Key:
+    def parse(value: str) -> int:
+        if not re.fullmatch("[0-9]+", value) or not 1 <= int(value) <= maximum:
+            raise NicSpecError(f"--nic shmrdma {key} must be 1 to {maximum}")
+        return int(value)
+
+    return _Key(key, ("shmrdma",), parse)
+
+
 # key -> where it goes and who takes it.  Iteration order is the order
 # str() writes the keys in.
 _KEYS: dict[str, _Key] = {
@@ -372,6 +407,7 @@ _KEYS: dict[str, _Key] = {
     # Not passthrough: a real device reports its own speed.
     "speed": _Key("speed", ("tcp", "softroce"), parse_speed),
     "lan": _Key("lan", ("tcp",), _iface),
+    **{k: _limit_key(k, v) for k, v in _LIMITS.items()},
 }
 
 # The key a type's first item may give without "key=".

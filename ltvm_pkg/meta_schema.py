@@ -83,6 +83,7 @@ class ImageMeta(_BaseMeta, total=False):
     shmrdma_kmod: bool
     shmrdma_kmod_images: dict[str, bool]
     shmrdma_nic_tags: bool
+    shmrdma_limits: bool
     p2pmem_kmod: bool
 
 

@@ -1369,6 +1369,7 @@ def build_image(
         shmrdma_kmod=shmrdma_kmod,
         # its driver binds a device tagged shmrdma@IFNAME (--nic shmrdma)
         shmrdma_nic_tags=shmrdma_kmod,
+        shmrdma_limits=shmrdma_kmod,
         # ltvm_p2pmem.ko, for --p2pmem
         p2pmem_kmod=p2pmem_kmod,
         shmrdma_kmod_images=_kmod_images(
