@@ -1,6 +1,6 @@
 # host: linux, shape: single
 > create the template
-$ ltvm create tpl rocky9 --vcpus 4 --mem 1792 --mdt-disks 2 --ost-disks 4 --wait 1800 --no-ksm --page-reporting
+$ ltvm create tpl rocky9 --vcpus 4 --mem 1792 --mdt-disks 2 --ost-disks 4 --wait 1800 --require-new --no-ksm --page-reporting
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/x86_64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/tpl.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/tpl.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/tpl-disk1.img

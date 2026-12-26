@@ -463,6 +463,8 @@ class Ops:
         with contextlib.suppress(OSError):
             waits.unlink()
         argv = self.create_argv(name, shape)
+        if not self.is_cluster(shape):
+            argv.append("--require-new")
         env = {launch_waits.ENV: str(waits), **self._snapshot_env(shape)}
         if fork_source is not None:
             # Neither exists on macOS, where create says so each time.
@@ -1666,8 +1668,6 @@ class Queue:
                     self._add_wait(rec, reason, secs)
                 self.save()
         if ok and self.ops.owned(vm, shape) is False:
-            # create found a VM of that name, someone else's, and
-            # converged on it.  Leave it alone.
             with self.lock:
                 rec["destroyed"] = now()
                 rec["result"] = "not ours"

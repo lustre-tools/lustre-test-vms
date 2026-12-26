@@ -3563,7 +3563,10 @@ just ended) and a node that rebooted while the run went is a crash
 the results but the machine is still remade, and its times stay out of
 the store.  Cluster creates run one at a time
 (`Queue.cluster_create`): two that each got part of their nodes would
-wait on each other for memory.  The owner check covers every node: a cluster is
+wait on each other for memory. The queue passes `--require-new` when
+creating a single VM or a single VM template. If another VM has taken
+the name since the queue checked it, create leaves that VM alone.
+The owner check covers every node. A cluster is
 the queue's only when its record's owner and every VM of its names,
 the record's or the shape's (a failed create can leave some), are the
 queue's; destroy is `cluster destroy` and then `destroy` of any node of
