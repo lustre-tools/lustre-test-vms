@@ -291,6 +291,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             nesting=getattr(args, "nesting", False),
             numa_nodes=args.numa_nodes,
             no_ksm=getattr(args, "no_ksm", False),
+            no_fork=getattr(args, "no_fork", False),
             numa_dist=args.numa_dist,
             numa_dist_file=args.numa_dist_file,
             shmrdma=args.shmrdma,

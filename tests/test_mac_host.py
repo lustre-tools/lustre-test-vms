@@ -42,7 +42,7 @@ PODMAN = f"{qemu_run.PODMAN_LABEL}m"
 
 
 @pytest.fixture
-def macos(monkeypatch: pytest.MonkeyPatch) -> None:
+def macos(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for module in (
         guest_reclaim,
         mem_packing,
@@ -52,6 +52,8 @@ def macos(monkeypatch: pytest.MonkeyPatch) -> None:
         qemu_run,
     ):
         monkeypatch.setattr(module, "is_macos", lambda: True)
+    # A Mac has no /proc, where a test's pids may be this host's.
+    monkeypatch.setattr(mem_pool, "PROC", tmp_path / "no-proc")
     monkeypatch.setattr(mac_host, "_held", (-1e9, {}))
 
 

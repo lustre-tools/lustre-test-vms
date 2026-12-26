@@ -5,6 +5,7 @@ queue --status`` and ``ltvm host capacity``."""
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -349,7 +350,7 @@ class TestCapacity:
         guests = [
             _guest("a1", "suite-queue:/a", True),
             _guest("a2", "suite-queue:/a", True),
-            _guest("dev", "me"),
+            dataclasses.replace(_guest("dev", "me"), age=600),
         ]
         tenants = [mem_pool.Tenant("build x", "build", 1000, 3000)]
         held = queue_share.register("suite-queue:/a", Path("/a"), 1.0)
@@ -384,7 +385,8 @@ class TestCapacity:
         assert m["available_mb"] == 40000
         assert m["reserve_mb"] == 4096
         assert m["evictable"]["count"] == 2
-        assert m["fixed"]["count"] == 1
+        assert (m["fixed"]["count"], m["fixed"]["settled"]) == (1, 1)
+        assert 0 < m["swing_mb"] <= m["margin_mb"]
         assert m["builds"] == {"count": 1, "held_mb": 1000, "counted_mb": 4000}
         assert m["admittable_mb"] == m["free_to_admit_mb"] + sum(
             m[k]["counted_mb"]

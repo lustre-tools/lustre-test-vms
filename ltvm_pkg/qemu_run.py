@@ -923,9 +923,7 @@ def pooled_room(
     """The pooled count (mem_pool) for new guests of *mems* MiB owned by
     *owner* (*skip* names the new guest), booted with guest reclaim when
     *reclaim*, with the live numbers;
-    critical pressure when memory PSI is over packing_psi.  Guests a
-    suite queue may evict pool; the rest count at their worst case, and
-    other QEMUs and build containers at what they may grow."""
+    critical pressure when memory PSI is over packing_psi."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
         live = replace(live, pressure=REFUSING_PRESSURE, psi=psi)
@@ -968,6 +966,15 @@ def _forecast_counts(forecast: mem_watch.Forecast | None) -> bool:
     return is_macos() and forecast is not None and forecast.memory is not None
 
 
+def _age(vm: VMInfo, now: float) -> float:
+    """How long *vm*'s QEMU has run.  Its record keeps the last boot's
+    time until the new one is written."""
+    if not vm.pid:
+        return 0.0
+    since = mem_pool.started(vm.pid)
+    return max(0.0, now - (since or float(vm.last_boot or now)))
+
+
 def pooled_inputs(
     packing: mem_packing.Packing, skip: str = ""
 ) -> tuple[list[mem_pool.Guest], list[mem_pool.Tenant], bool]:
@@ -975,7 +982,7 @@ def pooled_inputs(
     started but *skip*, the other QEMUs and build containers, and
     whether KSM merges."""
     counters = mem_pool.ksm_counters()
-    nodes = _cluster_nodes()
+    clusters = _clusters()
     guests = []
     pids = {os.getpid()}
     starting = []
@@ -993,7 +1000,10 @@ def pooled_inputs(
             if evict
             else None
         )
-        pss = mem_packing.recent_pss_mb(o.pid) if o.fork_mb else None
+        # A fork maps its template's file, whose pages held_mb counts whole
+        # in each.
+        fork = o.fork_mb or o.cluster_fork
+        pss = mem_packing.recent_pss_mb(o.pid) if fork else None
         held = mem_pool.held_mb(o.pid, counters) if pss is None else pss
         guests.append(
             mem_pool.Guest(
@@ -1004,10 +1014,10 @@ def pooled_inputs(
                 if o.fork_mb and (evict or not is_macos())
                 else o.mem,
                 held,
-                mem_pool.NODE if o.name in nodes else mem_pool.SINGLE,
+                mem_pool.NODE if o.name in clusters else mem_pool.SINGLE,
                 evict,
                 o.unmerged_ram and not _forecast_counts(forecast),
-                now - float(o.last_boot or now) if o.pid else 0.0,
+                _age(o, now),
                 o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid)
                 if o.pid
@@ -1016,6 +1026,8 @@ def pooled_inputs(
                 cpu=forecast.cpu if forecast else None,
                 forked=bool(forecast and forecast.forked),
                 cgroup=_cgroup_of(o),
+                cluster=clusters.get(o.name, ""),
+                swapped=mem_pool.swapped_mb(o.pid, counters),
             )
         )
     qemus = mem_pool.qemu_pids()
@@ -1167,15 +1179,22 @@ def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
     return mb, mem_pool.CPU_PRIORS.get(kind, mem_pool.CPU_PRIORS["single"])
 
 
-def _cluster_nodes() -> set[str]:
-    """The names of every cluster's nodes, those being created included."""
-    names = {vm.name for vm in launch_hold.reserved()}
+def _clusters() -> dict[str, str]:
+    """Every cluster's nodes, each with its cluster's name; one name for
+    all of those being created."""
+    out = {vm.name: "(being created)" for vm in launch_hold.reserved()}
     for c in ClusterInfo.all_names():
         try:
-            names.update(n.name for n in ClusterInfo.load(c).get_nodes())
+            nodes = ClusterInfo.load(c).get_nodes()
         except (ClusterNotFound, RuntimeError, ValueError, OSError):
             continue
-    return names
+        out.update((n.name, c) for n in nodes)
+    return out
+
+
+def _cluster_nodes() -> set[str]:
+    """The names of every cluster's nodes, those being created included."""
+    return set(_clusters())
 
 
 def admitted_mb(mem: int, unmerged: bool) -> int:
@@ -2494,7 +2513,8 @@ def _read_working_sets() -> None:
     """Read what every fork holds, and find the host's QEMUs, before the
     launch lock is taken, for the memory check under it."""
     for vm in _running_vms():
-        working_mb(vm)
+        if vm.fork_mb or vm.cluster_fork:
+            mem_packing.recent_pss_mb(vm.pid)
     packing = mem_packing.settings()
     if packing is not None and packing.pooled:
         mem_pool.qemu_pids()
@@ -2576,7 +2596,7 @@ def launch_together(
     all of them, none: clusters that each held some of their nodes would
     wait on each other for the rest.  Adds the seconds spent waiting to
     *waits*, by reason.  *ram* names, by VM, the file that is the RAM of a
-    fork with shared RAM."""
+    fork with shared RAM or a freshly forked cluster node."""
     vms = [vm for vm in vms if _launchable(vm, incoming)]
     if any(vm.backend for vm in vms):
         from . import whpx_launch
@@ -2955,7 +2975,7 @@ def _clock_args(vm: VMInfo) -> str:
     if vm.arch not in ("", "x86_64") or vm_state.accel_for("x86_64") != "kvm":
         return ""
     args = KVM_TICK_ARGS if periodic_tick() else ""
-    if vm.fork_ram:
+    if vm.fork_ram or vm.cluster_fork:
         args += " clocksource=kvm-clock"
     elif tsc_clock():
         args += KVM_TSC_CLOCK_ARGS
@@ -3278,10 +3298,11 @@ def _start_qemu(
 
     bind_node = bound_node(vm, qemu_bin)
     # A fork's RAM is the pc.ram backend below.
-    shared = vm.shared_ram and not vm.fork_ram
+    fork = bool(vm.fork_ram) or vm.cluster_fork
+    shared = vm.shared_ram and not fork
     if (shared or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
-    if vm.fork_ram:
+    if fork:
         machine += ",memory-backend=pc.ram"
     machine += mem_merge_arg(vm.no_ksm)
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
@@ -3462,7 +3483,7 @@ def _start_qemu(
                     f"socket,id=shmrdma{_idx},path={shm_socks.pop(0)}",
                     "-device",
                     f"vhost-user-fs-pci,chardev=shmrdma{_idx},"
-                    f"tag=shmrdma@eth{_idx},"
+                    f"tag={_nic.shmrdma_tag(_idx)},"
                     "num-request-queues=2,queue-size=256"
                     + _rdma_bus(f"eth{_idx}"),
                 ]
@@ -3501,9 +3522,9 @@ def _start_qemu(
     qemu_args += data_disk_args(vm, blk_driver)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
-    if vm.fork_ram:
+    if fork:
         vm.identity_path.unlink(missing_ok=True)
-        if vm.fork_mb and not incoming:
+        if (vm.fork_mb and not incoming) or (vm.cluster_fork and ram is None):
             # Never the template's file, which a boot would write to.
             backend = f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
             if vm.shared_ram:
@@ -3519,10 +3540,11 @@ def _start_qemu(
                 f"mem-path={ram},merge=off,share=on"
             )
         else:
+            fork_ram = vm.fork_ram or str(ram)
             merge = "on" if incoming and not (vm.no_ksm or macos) else "off"
             backend = (
                 f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-                f"mem-path={vm.fork_ram.replace(',', ',,')},merge={merge},"
+                f"mem-path={fork_ram.replace(',', ',,')},merge={merge},"
             )
             backend += (
                 "share=off,readonly=on,rom=off" if incoming else "share=on"
@@ -3560,12 +3582,17 @@ def _start_qemu(
         ]
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
-    private = bool(vm.fork_ram) and incoming and not vm.shared_ram
+    private = (
+        fork
+        and incoming
+        and not vm.shared_ram
+        and (not vm.cluster_fork or ram is not None)
+    )
     if private and not (vm.no_ksm or macos):
         qemu_args = [*host_ksm.MERGE_ALL, *qemu_args]
 
     env = None
-    if vm.fork_ram:
+    if fork:
         env = dict(
             os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0"
         )
@@ -3639,7 +3666,7 @@ def _start_qemu(
         # the 0755 SOCKETS dir is local code execution as that owner.
         try:
             sockets = [vm.socket_path]
-            if vm.fork_ram:
+            if fork:
                 sockets.append(vm.identity_path)
             if host_dump.watch_socket(vm.name).exists():
                 sockets.append(host_dump.watch_socket(vm.name))

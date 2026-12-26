@@ -311,6 +311,22 @@ class TestClusterOps:
         )
         return sq.Ops(base, Path("/q"))
 
+    @pytest.mark.parametrize("source", [None, Path("/q/source.json")])
+    def test_queue_never_nests_a_cluster_fork(self, source, monkeypatch):
+        ops = self._ops()
+        calls = []
+        monkeypatch.setattr(
+            ops, "_ltvm", lambda *args: calls.append(args) or True
+        )
+        assert ops.create("co1-cl", "cluster", source)
+        _, argv, _, env = calls.pop()
+        assert ("--no-fork" in argv) == (source is None)
+        assert env.get(sq.vm_fork.SOURCE_NODES) == (
+            str(source) if source else None
+        )
+        assert ops.create("co1-single", "single")
+        assert "--no-fork" not in calls.pop()[1]
+
     def test_create_and_deploy_argv(self) -> None:
         ops = self._ops(cluster_create_opts=["--pin"], zfs=True)
         assert ops.create_argv("q-cl1", "cluster") == [

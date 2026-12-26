@@ -495,6 +495,9 @@ class Ops:
             if not is_macos():
                 argv += ["--no-ksm", "--page-reporting"]
             env[vm_fork.SOURCE_NODES] = str(fork_source)
+        elif self.is_cluster(shape):
+            # Keep ordinary jobs, including --no-fork and snapshots, independent.
+            argv.append("--no-fork")
         return self._ltvm(name, argv, self.create_timeout(shape), env)
 
     def waits_path(self, name: str) -> Path:
@@ -5917,7 +5920,7 @@ def result_rows(
             if timewarp
             else suite_run._results_files(dest)
         )
-        for s in suite_run.parse_results(p.read_text(errors="replace"))
+        for s in suite_run.read_results(p)
         for t in s["subtests"]
         if not nested or t.get("within")
     ]
@@ -6103,7 +6106,7 @@ def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 else suite_run._results_files(dest)
             )
             for p in files:
-                for s in suite_run.parse_results(p.read_text(errors="replace")):
+                for s in suite_run.read_results(p):
                     for t in s["subtests"]:
                         name = subname(t["name"])
                         label = s["name"]
@@ -10038,7 +10041,7 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
         paths, skipped = _import_results(root)
         skipped_timewarp += skipped
         for p in paths:
-            suites = suite_run.parse_results(p.read_text(errors="replace"))
+            suites = suite_run.read_results(p)
             added += store.record(fstype, suites)
     data = store.load()["fstypes"].get(fstype, {})
     names = args.suites or sorted(data)

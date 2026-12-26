@@ -1309,27 +1309,41 @@ guests' owner (`_live_shortfall` passes `vm.owner_id`,
 `_require_cluster_memory` the cluster's).  `qemu_run.pooled_room`
 builds `mem_pool.Guest`s from `_running_vms` (`evictable` as above,
 `node` when the VM is in a cluster record) and `Tenant`s (`foreign_qemus`: QEMUs
-not in ltvm's VM dir, at their RSS plus `packing_foreign` (0.25) of the
-rest of their `-m`; `builds`: `libpod-*.scope` cgroups whose
-processes include make, cc1, ld or rpmbuild, at `packing_build_mb` or
-their anon, kernel and shmem memory plus a quarter, whichever is more,
-within `memory.max`), then `plan()`, whose new
+not in ltvm's VM dir, at their RSS; `builds`: `libpod-*.scope` cgroups
+whose processes include make, cc1, ld or rpmbuild, at `BUILD_MB`
+(2 GiB) or their anon, kernel and shmem memory plus a quarter,
+whichever is more, within `memory.max`), then `plan()`, whose new
 guests are `(mem, kind, unmerged, evictable)`: each evictable guest
 counts at the larger of what it holds now (`held_mb`: RSS less its
 KSM-merged pages times the share of merged pages that are copies,
 within about 10% of PSS and without the 17 ms smaps_rollup read) and
-its kind's share of `-m`, and adds its variance to the margin; every
-other guest counts alone at the larger of its hold and
-`fixed_share()` of its `-m`: the worst case (`PEAKS`, 0.86 single and
-0.79 node, with KSM merging; 1.0 without) divided by `[memory]
-overcommit`, but not below its kind's evictable share; or for a
-running one `packing_others` of it when set; an unmerged one at its
-`-m`.  A new non-evictable guest always counts at `fixed_share`
-(`Room.fixed`).  Without the overcommit division the setting did
-nothing under pooled packing: on Sookie, 28 such guests with 110 GB of
-`-m` and 31 GB held left 3 GB of room out of 70 GB available.  The share is the
-larger of the `PRIORS` mean and what the settled evictable guests
-(SETTLED_S) hold now.  Both are shares of `basis(-m)`, which is `-m` but
+its kind's share of `-m`, and adds its variance to the margin.  Every
+other guest counts the same way once it has settled (SETTLED_S, 300 s),
+except on macOS.  Before that, and as a new guest (`Room.fixed`), it
+counts at the larger of its hold and `fixed_share()` of its `-m`: the
+worst case (`PEAKS`, 0.86 single and 0.79 node, with KSM merging; 1.0
+without) divided by `[memory] overcommit`, but not below its kind's
+share; or for a running one `packing_others` of it when set.  An
+unmerged guest counts at its `-m`.  What a settled guest may still take
+to its worst case is its `swing`, added up per cluster; a foreign
+QEMU's (once it has run SETTLED_S; before that it is growth) is
+`packing_foreign` (0.25) of the `-m` it has not touched, added up over
+all of them, since ltvm cannot tell which are one cluster (one of
+Sookie's three took 8.6 GB in 15 minutes); and a build's what is left to
+`packing_build_mb`.  Only the biggest of these sums counts
+(`Room.swing`), in the margin: any of them may go to its worst case,
+not all at once.  A queue's guests have none, since the watcher evicts
+them.  Until 2026-12-26 every guest a queue may not evict counted at its
+worst case for as long as it ran, and every foreign QEMU and build at
+all it might take: on Sookie 33 such guests, 3 libvirt VMs and 9 queue
+guests that held 32 GB were counted at 72, and nothing could start with
+48 GB available.  The share (`expected_shares`) is the `PRIORS` mean,
+moved by what the settled guests use now, `VmSwap` included, where at
+least three have settled: their own mean when that is higher, and when
+it is lower the mean of both, the prior weighing as LEARN (10) guests,
+no lower than one standard deviation under it (macOS keeps the prior as
+the floor).  Guests whose KSM merges cannot be read (another user's)
+are left out (`swapped_mb` gives None).  All are shares of `basis(-m)`, which is `-m` but
 no less than `PRIOR_MEM` (2048): the priors were measured on 2 GiB
 guests, and a smaller one holds about what they did, so a 1536 MiB
 guest is expected to hold its share of 2048 MiB, up to all of its own
@@ -1337,18 +1351,22 @@ guest is expected to hold its share of 2048 MiB, up to all of its own
 (`Guest.reclaim`, from `guest_reclaim.booted_with()` reading its
 QEMU's `-append`; a new guest's from `guest_reclaim.expected()`, passed
 as `plan(..., reclaim)`) takes `RECLAIM_PRIORS` (0.27 single, 0.22
-node) while KSM merges, and its observed share is kept apart
+node) while KSM merges, and its measured share is kept apart
 ("single reclaim"); its worst case stays `PEAKS`.  `ksm_merging()` decides which priors and worst
 case apply: `run` is 1 and either `pages_sharing + ksm_zero_pages` is
 at least KSM_SAVES (15%) of the QEMUs' RSS (`host_ksm.guest_pages`),
 or `host_ksm.scan_estimate` of that memory (of `host_pages()` with no
 guests) is within `host_ksm.SLOW_SCAN_S`, the doctor's line.  The
-margin is `packing_k` (3) times the square root of the evictable
-guests' summed variance plus `RISE_MB_S` times `packing_react` (4 s)
-times the square root of their count.  On 100 GB of room, 78
+margin is the root of the sum of two squares, `packing_k` (3) standard
+deviations of the pooled guests' summed hold and the biggest swing, plus
+`RISE_MB_S` times `packing_react` (4 s) times the square root of the
+pooled guests' count, and never more than the evictable guests' own
+margin and everyone else's worst cases.  On 100 GB of room, 78
 evictable 2.5 GB guests fit with KSM merging (135 with guest reclaim,
-52 without KSM); 46 non-evictable ones (40 without, the reserved
-count's figure).  Pooled
+52 without KSM); 77, 133 and 51 settled ones that nobody evicts; 46 of
+those started at once (40 without KSM, the reserved count's figure).
+The design docs' `plans/ltvm-test-time/scripts/pool_backtest.py` replays
+the rule against recorded runs; run it after changing the arithmetic.  Pooled
 admission's default reserve is 25% capped at 4 GiB
 (`_memory_reserve(total, pooled=True)`, `_POOLED_RESERVE_CAP_MB`; an
 explicit `[memory] reserve` wins), held back from MemAvailable where the
@@ -1507,8 +1525,9 @@ queues.  `--weight` (0.01 to 1000, default 1) is kept in the config;
 
 **Outputs for a scheduler.**  `ltvm host capacity [--json] [--mem MB]
 [--vcpus N]` (`host_capacity.py`, version 1): `memory` (total,
-available, reserve, margin, the four classes' count, `held_mb` and
-`counted_mb`, `free_to_admit_mb` = pooled room with nothing new,
+available, reserve, margin, `swing_mb` (the most of the margin that one
+VM, cluster or build, or the other QEMUs, may take), the four classes' count,
+`held_mb` and `counted_mb`, `fixed`'s `settled`, `free_to_admit_mb` = pooled room with nothing new,
 `admittable_mb` = that plus everything counted, pressure), `ksm`,
 `cpu` (busy share over 2 s, target, `free_cpus`, CPU PSI, vCPUs and
 ceiling), `admit_now` (how many more guests of `--mem`/`--vcpus`,
@@ -3076,6 +3095,11 @@ nothing and passes.
   a list that depends on the server's version when the servers run
   another Lustre.  sanity-compr's fsx passes a fixed `ONLY`, so it is an
   ordinary subtest.
+- Trees since LU-21643 start the inner suite with `run_nested_suite`,
+  which keeps its rows out of results.yml, in
+  `SUITE.TEST.INNER.yml` beside it.  `suite_run.read_results` puts them
+  back after the outer subtest's row, so read a results.yml with it
+  rather than with `parse_results`.
 - Needs, headers, PI and memory floors are the inner suite's.  Its
   `split` entry in a subtests file places its subtests.
 - `--subtests sanity-compr=sanity` and `--except-subtests` select the

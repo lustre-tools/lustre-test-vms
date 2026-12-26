@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import glob
 import json
 import os
 import re
@@ -1035,6 +1036,10 @@ _SUB_NAME = re.compile(r"^ {12}name:\s?(\S+)")
 _SUB_FIELD = re.compile(r"^ {12}(status|duration|return_code|error):\s?(.*)")
 
 
+# What parse_results needs before the rows of an inner suite's own file.
+_INNER_HEAD = "        name: inner\n"
+
+
 def _clean(value: str) -> str:
     return value.strip().strip("'")
 
@@ -1080,6 +1085,36 @@ def parse_results(text: str) -> list[dict[str, Any]]:
                 cur, waiting = None, []
             elif suite is not None:
                 suite[key] = value
+    return suites
+
+
+def read_results(path: Path) -> list[dict[str, Any]]:
+    """parse_results of the results.yml at *path*.
+
+    test-framework's run_nested_suite (LU-21643) keeps an inner suite's
+    subtests out of results.yml, in SUITE.TEST.INNER.yml beside it: rows
+    with no suite around them.  They are put after the outer subtest's
+    row, with "within", so a caller sees both forms alike.  A repeated
+    outer subtest (ONLY_REPEAT) appends to one file, so its first row
+    gets them all.
+    """
+    suites = parse_results(path.read_text(errors="replace"))
+    for s in suites:
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for t in s["subtests"]:
+            rows.append(t)
+            if "within" in t or t["name"] in seen:
+                continue
+            seen.add(t["name"])
+            stem = glob.escape(f"{s['name']}.{t['name']}.")
+            for inner in sorted(path.parent.glob(f"{stem}*.yml")):
+                text = inner.read_text(errors="replace")
+                for block in parse_results(_INNER_HEAD + text):
+                    rows += [
+                        {**r, "within": t["name"]} for r in block["subtests"]
+                    ]
+        s["subtests"] = rows
     return suites
 
 
@@ -1194,7 +1229,7 @@ def summarize(root: Path, *, timewarp: bool | None = None) -> dict[str, Any]:
     else:
         files = _results_files(root)
     for path in files:
-        for s in parse_results(path.read_text(errors="replace")):
+        for s in read_results(path):
             parsed.append(s)
             suites.append(
                 {
@@ -2189,11 +2224,7 @@ def learn(
             fstype = (dest / "fstype").read_text().strip() or None
         except OSError:
             fstype = None
-    suites = [
-        s
-        for path in files
-        for s in parse_results(path.read_text(errors="replace"))
-    ]
+    suites = [s for path in files for s in read_results(path)]
     if skip:
         suites = [
             {

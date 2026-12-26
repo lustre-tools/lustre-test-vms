@@ -142,7 +142,7 @@ def suite_blocks(dest: Path, suite: str | None) -> list[dict[str, Any]]:
     if not dest.is_dir():
         return out
     for p in suite_run._results_files(dest):
-        for s in suite_run.parse_results(p.read_text(errors="replace")):
+        for s in suite_run.read_results(p):
             if suite is None or s.get("name") == suite:
                 out.append(s)
     return out

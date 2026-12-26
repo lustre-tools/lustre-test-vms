@@ -190,6 +190,56 @@ network, as `--nic softroce` NICs are.  They can be mixed with
 share one subnet, so create and cluster create refuse a net that joins
 NICs from both: LNet would pair NIs that cannot reach each other.
 
+### Per-device adapter limits
+
+Use different queue sizes on two rails to test how o2iblnd sizes each
+connection. This leaves eth1 at its defaults and limits eth2.
+
+```bash
+ltvm create co1-a --nic shmrdma:net=o2ib0 \
+    --nic shmrdma:net=o2ib0,max_qp_wr=1025,max_send_sge=4
+ltvm vm exec co1-a 'rdma link show; ibv_devinfo -v'
+```
+
+Each option takes a positive decimal number up to the default.
+
+| Option | Default | What the guest driver limits |
+|---|---:|---|
+| `max_qp_wr` | 16384 | Work requests on each send or receive queue |
+| `max_send_sge` | 16 | Scatter/gather entries per send work request |
+| `max_recv_sge` | 16 | Scatter/gather entries per receive work request |
+| `max_cqe` | 1048575 | Entries requested per completion queue |
+| `max_fast_reg_page_list_len` | 4096 | Pages per FastReg allocation |
+
+The guest advertises the limits and rejects oversized QP, CQ and
+FastReg allocations with `EINVAL`. The driver and verbs provider keep
+the rounded ring storage private. With 1025 receives outstanding on a
+queue limited to 1025, posting another receive returns `ENOMEM`.
+The CQ limit controls creation and the capacity returned to the
+caller. It does not inject a CQ overrun at a particular entry.
+
+Use a new guest image with the matching driver and provider. Plain
+`--shmrdma` on eth0 keeps the defaults. Very small limits can prevent
+the kernel from setting up management queues or o2iblnd from connecting.
+For a queue depth test, leave the CQ and SGE limits alone and lower
+`max_qp_wr` until the guest logs a reduced queue depth on connection.
+Check with a remote peer because local traffic can use the loopback LND.
+
+For a verbs check, use `rdma link show` to find the limited device
+and `ibv_devinfo -v` to find the index of its IPv4 GID. For example,
+with `max_qp_wr=1025` on shmrdma1 and GID index 1, run these in the
+guest. The first should fail at QP creation. The second should wait
+for a peer.
+
+```bash
+ibv_rc_pingpong -d shmrdma1 -g 1 -r 1026
+ibv_rc_pingpong -d shmrdma1 -g 1 -r 1025 -n 3000
+```
+
+On a peer on the same switch, run the second command with its device
+and GID index and append the first VM's IP address. The exchanges
+should run through several wraps of the receive ring.
+
 ### `ltvm vm link`
 
 shmrdmad is the wire between its VMs, so it can do to a link what a

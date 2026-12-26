@@ -59,6 +59,7 @@ struct shm_qp {
 	struct shmrdma_qp_rec *rec;
 	uint8_t *sq, *rq;
 	struct shmrdma_qp_geom g;
+	struct ibv_qp_cap cap;
 	uint32_t type;
 	int sig_all;
 	enum ibv_qp_state state;
@@ -419,11 +420,8 @@ static struct ibv_qp *shm_create_qp(struct ibv_pd *pd,
 		errno = EPROTO;
 		goto err_buf;
 	}
-	cap->max_send_wr = qp->g.sq_entries;
-	cap->max_recv_wr = qp->g.rq_entries;
-	cap->max_send_sge = qp->g.max_send_sge;
-	cap->max_recv_sge = qp->g.max_recv_sge;
-	cap->max_inline_data = qp->g.max_inline;
+	/* Ring storage rounds up beyond the caps returned by the driver. */
+	qp->cap = *cap;
 	pthread_mutex_lock(&ctx->qp_lock);
 	STORE(&ctx->qps[qp->ibv_qp.qp_num], qp);
 	pthread_mutex_unlock(&ctx->qp_lock);
@@ -582,7 +580,7 @@ static int build_wqe(struct shm_qp *qp, struct ibv_send_wr *wr,
 			w->send.inline_len = len;
 		return 0;
 	}
-	if (wr->num_sge < 0 || (uint32_t)wr->num_sge > qp->g.max_send_sge)
+	if (wr->num_sge < 0 || (uint32_t)wr->num_sge > qp->cap.max_send_sge)
 		return EINVAL;
 	w->num_sge = wr->num_sge;
 	for (i = 0; i < wr->num_sge; i++) {
@@ -607,7 +605,7 @@ static int shm_post_send(struct ibv_qp *ibqp, struct ibv_send_wr *wr,
 	pthread_spin_lock(&qp->sq_lock);
 	for (; wr; wr = wr->next) {
 		if (qp->sq_prod - LOAD_ACQ(&qp->rec->sq_cons) >=
-		    qp->g.sq_entries) {
+		    qp->cap.max_send_wr) {
 			rc = ENOMEM;
 			break;
 		}
@@ -641,12 +639,12 @@ static int shm_post_recv(struct ibv_qp *ibqp, struct ibv_recv_wr *wr,
 		struct shmrdma_rq_wqe *w;
 
 		if (qp->rq_prod - LOAD_ACQ(&qp->rec->rq_cons) >=
-		    qp->g.rq_entries) {
+		    qp->cap.max_recv_wr) {
 			rc = ENOMEM;
 			break;
 		}
 		if (wr->num_sge < 0 ||
-		    (uint32_t)wr->num_sge > qp->g.max_recv_sge) {
+		    (uint32_t)wr->num_sge > qp->cap.max_recv_sge) {
 			rc = EINVAL;
 			break;
 		}

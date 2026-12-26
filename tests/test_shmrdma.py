@@ -2088,7 +2088,14 @@ class TestRequirements:
     def test_image_and_smc_checks(self, tmp_path: Path) -> None:
         from ltvm_pkg import shmrdma_req as sr
 
-        _image_dir(tmp_path, {"shmrdma_kmod": True, "shmrdma_nic_tags": True})
+        _image_dir(
+            tmp_path,
+            {
+                "shmrdma_kmod": True,
+                "shmrdma_nic_tags": True,
+                "shmrdma_limits": True,
+            },
+        )
         (tmp_path / "build-tree").mkdir()
         (tmp_path / "build-tree" / ".config").write_text("#\nCONFIG_SMC=m\n")
         t = sr.Target("rocky10", image=tmp_path / NEW_IMG, kernel_dir=tmp_path)
@@ -2099,6 +2106,20 @@ class TestRequirements:
         )
         smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
         assert not smc.ok and not smc.hard
+
+    def test_old_driver_refuses_only_limited_nics(self, tmp_path: Path) -> None:
+        from ltvm_pkg import shmrdma_req as sr
+
+        _image_dir(tmp_path, {"shmrdma_kmod": True, "shmrdma_nic_tags": True})
+        t = sr.Target("rocky9", image=tmp_path / NEW_IMG, kernel_dir=tmp_path)
+        plain = sr.features_of("", [NicSpec.parse("shmrdma")], -1)
+        limited = sr.features_of(
+            "", [NicSpec.parse("shmrdma:max_qp_wr=512")], -1
+        )
+        assert limited - plain == {sr.SHMRDMA_LIMITS}
+        missing = [r for r in sr.target_checks(t) if r.hard and not r.ok]
+        assert not any(r.needed_by(plain) for r in missing)
+        assert any(r.needed_by(limited) for r in missing)
 
     def test_nic_tags_refuse_only_new_vms(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3031,6 +3052,28 @@ def test_vm_set_checks_the_vms_kernel_dir(tmp_path: Path) -> None:
 
 
 class TestShmrdmaNicSpec:
+    def test_limits(self) -> None:
+        raw = (
+            "shmrdma:max_qp_wr=1025,max_send_sge=3,max_recv_sge=2,"
+            "max_cqe=8191,max_fast_reg_page_list_len=256"
+        )
+        spec = NicSpec.parse(raw)
+        assert str(spec) == raw
+        assert spec.shmrdma_tag(2) == "shmrdma@eth2:401:3:2:1fff:100"
+        for key, maximum in (
+            ("max_qp_wr", 16384),
+            ("max_send_sge", 16),
+            ("max_recv_sge", 16),
+            ("max_cqe", 1048575),
+            ("max_fast_reg_page_list_len", 4096),
+        ):
+            assert NicSpec.parse(f"shmrdma:{key}={maximum}").has_limits
+            for value in ("0", "-1", "x", str(maximum + 1)):
+                with pytest.raises(NicSpecError):
+                    NicSpec.parse(f"shmrdma:{key}={value}")
+            with pytest.raises(NicSpecError):
+                NicSpec.parse(f"softroce:{key}=1")
+
     def test_plain(self) -> None:
         spec = NicSpec.parse("shmrdma")
         assert str(spec) == "shmrdma"
@@ -3056,7 +3099,7 @@ def test_launch_shmrdma_nics(tmp_vmdir: Path, own_daemon) -> None:  # noqa: F811
     vm.nics = [
         NicSpec.parse("shmnet"),
         NicSpec.parse("shmrdma"),
-        NicSpec.parse("shmrdma:net=o2ib0"),
+        NicSpec.parse("shmrdma:net=o2ib0,max_qp_wr=1025"),
     ]
     vm.nic_ips = ["172.16.100.50", "172.16.100.51", "172.16.100.52"]
     h = _LaunchHarness()
@@ -3074,7 +3117,8 @@ def test_launch_shmrdma_nics(tmp_vmdir: Path, own_daemon) -> None:  # noqa: F811
     assert "socket,id=shmrdma1,path" not in joined
     for i in (2, 3):
         assert f"socket,id=shmrdma{i},path={d.rdma_socket}" in joined
-        assert f"chardev=shmrdma{i},tag=shmrdma@eth{i}," in joined
+    assert "chardev=shmrdma2,tag=shmrdma@eth2," in joined
+    assert "chardev=shmrdma3,tag=shmrdma@eth3:401:0:0:0:0," in joined
     append = argv[argv.index("-append") + 1]
     assert "fc_nics=tcp,shmrdma,shmrdma" in append
     back = VMInfo.load(vm.name)
