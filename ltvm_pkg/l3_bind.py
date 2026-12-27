@@ -8,15 +8,15 @@ EPYC 7551: 16 groups of 4 cores, 8 threads) binding cut the QEMU
 processes' host CPU by 9% and job time by 5% on whole suites, and CPU
 by 16% with tickless guests (docs/VM_EXIT_OVERHEAD.md).
 
-Each start picks the group with the fewest vCPUs of other running ltvm
-VMs bound to it (pinned VMs count against the groups their cores are
-in), then one whose NUMA node has the guest's memory free, then the
-least busy over a short sample, within ``--host-node``'s node when one
-is given.  QEMU is launched under ``taskset`` on that group's CPUs, so
-every thread it starts inherits them and guest memory faults in on the
-group's NUMA node.  The group is ``L3_CPUS`` in the VM's .info while
-its QEMU runs; ``kill_qemu`` clears it, and a VM whose QEMU is gone
-holds nothing whatever it says.
+Each start picks a group on a NUMA node that has memory, then the group
+with the fewest vCPUs of other running ltvm VMs bound to it (pinned VMs
+count against the groups their cores are in), then one whose NUMA node
+has the guest's memory free, then the least busy over a short sample,
+within ``--host-node``'s node when one is given.  QEMU is launched under
+``taskset`` on that group's CPUs, so every thread it starts inherits
+them and guest memory faults in on the group's NUMA node.  The group is
+``L3_CPUS`` in the VM's .info while its QEMU runs; ``kill_qemu`` clears
+it, and a VM whose QEMU is gone holds nothing whatever it says.
 
 A VM with more vCPUs than a group has CPUs is not bound, nor is a
 ``--pin`` VM: pinning is finer and is done instead.  Nothing happens on
@@ -165,19 +165,31 @@ def group_load(name: str, groups: list[Group], backend: str = "") -> list[int]:
     return load
 
 
-def node_free_mb() -> dict[int, int]:
-    """Each host NUMA node's MemFree in MiB; empty without node sysfs."""
-    free: dict[int, int] = {}
+def _node_meminfo(field: str) -> dict[int, int]:
+    """Each host NUMA node's meminfo *field* in MiB; empty without
+    node sysfs."""
+    got: dict[int, int] = {}
     for d in SYS_NODE.glob("node[0-9]*"):
         try:
             for line in (d / "meminfo").read_text().splitlines():
                 f = line.split()
-                if len(f) >= 4 and f[2] == "MemFree:":
-                    free[int(d.name.removeprefix("node"))] = int(f[3]) // 1024
+                if len(f) >= 4 and f[2] == field:
+                    got[int(d.name.removeprefix("node"))] = int(f[3]) // 1024
                     break
         except (OSError, ValueError):
             continue
-    return free
+    return got
+
+
+def node_free_mb() -> dict[int, int]:
+    """Each host NUMA node's MemFree in MiB; empty without node sysfs."""
+    return _node_meminfo("MemFree:")
+
+
+def memless_nodes() -> set[int]:
+    """The host NUMA nodes with no memory: CPUs whose DIMMs are missing
+    or failed, which reach all memory across the fabric."""
+    return {n for n, mb in _node_meminfo("MemTotal:").items() if mb == 0}
 
 
 def choose(
@@ -189,16 +201,21 @@ def choose(
     node: int = -1,
     mem_mb: int = 0,
     free_mb: dict[int, int] | None = None,
+    memless: set[int] | None = None,
 ) -> Choice | str:
     """The group for a VM of *vcpus*: a Choice, or why there is none.
 
-    Fewest bound vCPUs first, then a group whose NUMA node has *mem_mb*
-    free (guest memory faults in on the faulting CPU's node only while
-    that node has room), then least busy, then lowest CPU.  A group
-    with fewer CPUs than *vcpus* is never chosen.  *node* >= 0 confines
-    the choice to groups wholly on that host node.
+    A group on a node with memory first: one on a *memless* node is
+    taken only when no other fits, since every guest access from it is
+    remote, however few VMs it holds.  Then fewest bound vCPUs, then a
+    group whose NUMA node has *mem_mb* free (guest memory faults in on
+    the faulting CPU's node only while that node has room), then least
+    busy, then lowest CPU.  A group with fewer CPUs than *vcpus* is
+    never chosen.  *node* >= 0 confines the choice to groups wholly on
+    that host node.
     """
     free_mb = free_mb or {}
+    memless = memless or set()
 
     def group_node(g: Group) -> int:
         nodes = {node_of.get(c, -1) for c in g}
@@ -209,7 +226,13 @@ def choose(
         return int(n in free_mb and free_mb[n] < mem_mb)
 
     cands = [
-        (load[i], short(g), sum(busy.get(c, 0.0) for c in g), g)
+        (
+            int(group_node(g) in memless),
+            load[i],
+            short(g),
+            sum(busy.get(c, 0.0) for c in g),
+            g,
+        )
         for i, g in enumerate(groups)
         if len(g) >= vcpus and (node < 0 or group_node(g) == node)
     ]
@@ -218,7 +241,7 @@ def choose(
         if node >= 0:
             return f"host node {node} has no L3 group of {vcpus} CPUs"
         return f"{vcpus} vCPUs, and an L3 group has at most {biggest} CPUs"
-    best = min(cands)[3]
+    best = min(cands)[-1]
     return Choice(best, group_node(best))
 
 
@@ -241,6 +264,7 @@ def plan_for(vm: VMInfo, busy: dict[int, float] | None = None) -> Choice | None:
         vm.host_node,
         vm.mem,
         node_free_mb(),
+        memless_nodes(),
     )
     if isinstance(got, str):
         if vm.l3_bind:
