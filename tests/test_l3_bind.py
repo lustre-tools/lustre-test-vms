@@ -132,6 +132,14 @@ class TestChoose:
         got = choose(2, GROUPS, [0, 4, 4, 4], {}, NODES, -1, 2048, free)
         assert got == Choice((0, 1, 8, 9), 0)
 
+    def test_memless_node_avoided(self) -> None:
+        # Node 1 has no memory: its groups lose even with no VMs on them
+        got = choose(2, GROUPS, [8, 8, 0, 0], {}, NODES, memless={1})
+        assert got == Choice((0, 1, 8, 9), 0)
+        # ... unless nothing else fits
+        got = choose(2, GROUPS, [0] * 4, {}, NODES, node=1, memless={1})
+        assert got == Choice((4, 5, 12, 13), 1)
+
     def test_too_many_vcpus(self) -> None:
         got = choose(6, GROUPS, [0] * 4, {}, NODES)
         assert got == "6 vCPUs, and an L3 group has at most 4 CPUs"
@@ -159,6 +167,17 @@ def test_node_free_from_sysfs(tmp_path: Path) -> None:
         )
     with patch.object(l3_bind, "SYS_NODE", tmp_path):
         assert l3_bind.node_free_mb() == {0: 2000, 1: 0}
+
+
+def test_memless_nodes_from_sysfs(tmp_path: Path) -> None:
+    for n, kb in ((0, 16000000), (1, 0)):
+        d = tmp_path / f"node{n}"
+        d.mkdir()
+        d.joinpath("meminfo").write_text(
+            f"Node {n} MemTotal:       {kb} kB\nNode {n} MemFree:        0 kB\n"
+        )
+    with patch.object(l3_bind, "SYS_NODE", tmp_path):
+        assert l3_bind.memless_nodes() == {1}
 
 
 class TestLoad:

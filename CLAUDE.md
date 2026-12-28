@@ -1852,8 +1852,11 @@ on|off|default` on a stopped VM) is `L3_BIND` in the `.info` (1, 0, or
 empty for the host's `[host] l3_bind = on|off` in /etc/ltvm.conf, on
 unless set).  The groups come from
 `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`, less CPUs
-outside ltvm's own affinity.  Inside `_launch_lock` each start takes the
-group with the fewest vCPUs of ltvm VMs bound to it, running or being
+outside ltvm's own affinity.  Inside `_launch_lock` each start takes a
+group on a NUMA node that has memory (a node whose `MemTotal` is 0, its
+DIMMs missing or failed, is taken only when no other group fits, since
+every guest access from it is remote), then the group with the fewest
+vCPUs of ltvm VMs bound to it, running or being
 started (`L3_CPUS` in their `.info`, which `kill_qemu` clears; a pinned
 VM counts against each group its `PIN_CPUS` touch), then one whose NUMA
 node has the guest's memory free (`MemFree` in the node's sysfs
