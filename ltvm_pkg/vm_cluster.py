@@ -3622,42 +3622,36 @@ def _print_deploy_header(
         )
 
 
-def cmd_cluster_deploy(args: argparse.Namespace) -> None:
-    if getattr(args, "image_lustre", False):
-        _deploy_image_lustre(args)
-        return
-    cluster = ClusterInfo.load(args.name)
-    nodes = cluster.get_nodes()
-    src = Path(args.lustre_source or ".").expanduser().resolve()
-    _validate_lustre_source(src)
-    build = str(src)
-    vm_claim.require_all([n.name for n in nodes], "deploy to")
-    try:
-        for n in nodes:
-            vm_claim.auto_claim(n.name, build)
-    except vm_claim.ClaimHeld as e:
-        die(str(e))
+@dataclass(frozen=True)
+class _DeployOptions:
+    """A cluster deploy's options, checked against its nodes.
 
-    scope = _deploy_scope(args, cluster, nodes)
-    # Before the build, not after it: deploy_to_vm would refuse these.
-    try:
-        vm_claim.require_no_deploy(scope.names)
-    except vm_claim.DeployInProgress as e:
-        die(str(e))
+    *fstypes* gives the backend of each kind of target whose backend is
+    not *fstype*.
+    """
 
-    # Before the build: a cluster whose MGS cannot name its NID is an
-    # error to report now, not after every node is deployed.
-    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
-    lnet = probe_mgs_lnet(cluster, ip_family)
+    userspace_only: bool
+    fstype: str
+    fstypes: dict[str, str]
+    on_zfs: bool
+    want_zfs: bool
+    zfs_version: str | None
+    zfs_source: str | None
+    zfs_arc_max: str | None
+    dkms: bool
+    e2fsprogs: str | None
+    ost_count: int
+    ost_count_arg: int | None
 
-    groups, node_families = _build_groups(cluster, nodes, scope.names)
-    os_family = _cluster_os_family(node_families)
 
-    _print_deploy_header(cluster, nodes, scope, build)
-
-    # Build Lustre from source before deploying, once per distinct
-    # target+kernel+arch+variant: nodes sharing one rsync from the same
-    # staging dir.
+def _deploy_options(
+    args: argparse.Namespace,
+    cluster: ClusterInfo,
+    scope: _DeployScope,
+    os_family: str,
+) -> _DeployOptions:
+    """Check the deploy's options, with what the cluster's record keeps
+    for those not given."""
     # --zfs-version implies --zfs; --fstype zfs implies both, since
     # the cluster cannot mount a ZFS target without ZFS on its nodes.
     # And --zfs on a deploy means "run on ZFS" unless --fstype says
@@ -3705,8 +3699,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     if ship_zfs and not scope.to_servers:
         die(
             "--zfs ships ZFS for the servers' targets, and "
-            f"{'--client-only' if scope.client_only else '--node'} deploys to no "
-            "server"
+            f"{'--client-only' if scope.client_only else '--node'} deploys "
+            "to no server"
         )
     if ship_zfs and fstype is None:
         fstype = "zfs"
@@ -3722,6 +3716,56 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     if ost_count_arg is not None and ost_count_arg < 0:
         die("--ost-count must be 0 or more")
     ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
+    return _DeployOptions(
+        userspace_only=userspace_only,
+        fstype=fstype,
+        fstypes=fstypes,
+        on_zfs=on_zfs,
+        want_zfs=want_zfs,
+        zfs_version=zfs_version_arg,
+        zfs_source=zfs_source,
+        zfs_arc_max=zfs_arc_max,
+        dkms=dkms,
+        e2fsprogs=e2fsprogs,
+        ost_count=ost_count,
+        ost_count_arg=ost_count_arg,
+    )
+
+
+def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+    if getattr(args, "image_lustre", False):
+        _deploy_image_lustre(args)
+        return
+    cluster = ClusterInfo.load(args.name)
+    nodes = cluster.get_nodes()
+    src = Path(args.lustre_source or ".").expanduser().resolve()
+    _validate_lustre_source(src)
+    build = str(src)
+    vm_claim.require_all([n.name for n in nodes], "deploy to")
+    try:
+        for n in nodes:
+            vm_claim.auto_claim(n.name, build)
+    except vm_claim.ClaimHeld as e:
+        die(str(e))
+
+    scope = _deploy_scope(args, cluster, nodes)
+    # Before the build, not after it: deploy_to_vm would refuse these.
+    try:
+        vm_claim.require_no_deploy(scope.names)
+    except vm_claim.DeployInProgress as e:
+        die(str(e))
+
+    # Before the build: a cluster whose MGS cannot name its NID is an
+    # error to report now, not after every node is deployed.
+    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
+    lnet = probe_mgs_lnet(cluster, ip_family)
+
+    groups, node_families = _build_groups(cluster, nodes, scope.names)
+    os_family = _cluster_os_family(node_families)
+
+    _print_deploy_header(cluster, nodes, scope, build)
+
+    opts = _deploy_options(args, cluster, scope, os_family)
     # Kept by later deploys, as --ip-family and --ost-count are.
     recorded_placement = cluster.mdt_placement
     placement_arg = getattr(args, "mdt_placement", None)
@@ -3735,13 +3779,16 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     from .lustre_version import version_warning
     from .target_config import ARTIFACTS_DIR
 
-    if userspace_only:
+    if opts.userspace_only:
         print("--- Userspace-only deploy (skipping build and kernel modules)")
         if warning := version_warning(src):
             print(warning, flush=True)
+    # Build Lustre from source before deploying, once per distinct
+    # target+kernel+arch+variant: nodes sharing one rsync from the same
+    # staging dir.
     for group in groups:
         which = f" for {', '.join(group.nodes)}" if len(groups) > 1 else ""
-        if userspace_only:
+        if opts.userspace_only:
             # As single-node deploy --userspace-only: no build, the staging
             # as it stands plus any edited scripts copied into it.
             staging = group.staging(src)
@@ -3778,11 +3825,11 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     kernel_name=group.kernel,
                     arch=group.arch,
                     variant=group.variant,
-                    want_zfs=want_zfs,
-                    zfs_version=zfs_version_arg,
-                    zfs_source=zfs_source,
+                    want_zfs=opts.want_zfs,
+                    zfs_version=opts.zfs_version,
+                    zfs_source=opts.zfs_source,
                     configure=getattr(args, "configure", None),
-                    want_dkms=dkms,
+                    want_dkms=opts.dkms,
                 )
             ):
                 print(
@@ -3818,13 +3865,13 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             configure = getattr(args, "configure", None)
             if configure:
                 build_cmd += [f"--configure={configure}"]
-            if want_zfs:
+            if opts.want_zfs:
                 build_cmd += ["--zfs"]
-                if zfs_source:
+                if zfs_source := opts.zfs_source:
                     build_cmd += ["--zfs-source", zfs_source]
-                elif zfs_version_arg:
-                    build_cmd += ["--zfs-version", zfs_version_arg]
-            if dkms:
+                elif opts.zfs_version:
+                    build_cmd += ["--zfs-version", opts.zfs_version]
+            if opts.dkms:
                 build_cmd += ["--dkms"]
             sudo_user = os.environ.get("SUDO_USER")
             if sudo_user:
@@ -3853,7 +3900,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         zfs_by_node: dict[str, Path | None] = {}
         with contextlib.ExitStack() as stream_locks:
             for group in groups:
-                if want_zfs:
+                if opts.want_zfs:
                     stream_locks.enter_context(
                         artifact_lock.using(
                             ARTIFACTS_DIR / group.target / group.arch
@@ -3868,14 +3915,14 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                 # is linked against one specific build), so resolve it once
                 # per build rather than per node.
                 zfs_staging: Path | None = None
-                if want_zfs:
+                if opts.want_zfs:
                     zfs_staging = _staged_zfs(
                         build,
                         group.target,
                         group.kernel,
                         group.arch,
                         group.variant,
-                        zfs_version_arg,
+                        opts.zfs_version,
                     )
                 if staging is not None:
                     meta = read_staging_meta(staging)
@@ -3884,10 +3931,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                         meta,
                         stage_id=deployed_id(staging),
                         zfs_id=deployed_id(zfs_staging) if zfs_staging else "",
-                        userspace=userspace_only,
+                        userspace=opts.userspace_only,
                         configure=getattr(args, "configure", None),
                         unsupported=bool(
-                            e2fsprogs or zfs_source or zfs_arc_max is not None
+                            opts.e2fsprogs
+                            or opts.zfs_source
+                            or opts.zfs_arc_max is not None
                         ),
                     )
                     setup_sources.update(dict.fromkeys(group.nodes, record))
@@ -3905,10 +3954,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
                     build,
                     node_families[node.name],
                     zfs_by_node.get(node.name),
-                    userspace_only=userspace_only,
-                    need_zfs=(userspace_only and on_zfs and node.is_server),
-                    zfs_arc_max=zfs_arc_max,
-                    e2fsprogs=e2fsprogs,
+                    userspace_only=opts.userspace_only,
+                    need_zfs=(
+                        opts.userspace_only and opts.on_zfs and node.is_server
+                    ),
+                    zfs_arc_max=opts.zfs_arc_max,
+                    e2fsprogs=opts.e2fsprogs,
                 ),
                 success_verb="deployed",
                 failure_verb="FAILED",
@@ -3962,14 +4013,14 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             nodes,
             node_families,
             os_family,
-            fstype=fstype,
-            fstypes=fstypes,
+            fstype=opts.fstype,
+            fstypes=opts.fstypes,
             lnet=lnet,
             ip_family=ip_family,
-            ost_count=ost_count,
-            ost_count_arg=ost_count_arg,
+            ost_count=opts.ost_count,
+            ost_count_arg=opts.ost_count_arg,
             recorded_placement=recorded_placement,
-            prune=not userspace_only,
+            prune=not opts.userspace_only,
             server_only=scope.server_only,
             mount=args.mount,
             mount_timeout=getattr(args, "mount_timeout", None),
