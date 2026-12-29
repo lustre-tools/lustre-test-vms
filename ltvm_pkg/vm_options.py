@@ -4,6 +4,10 @@
 create`` both build their parsers from it, so a new option reaches both,
 unless ``CLUSTER_WHITEOUTS`` says why a cluster does not take it.  Options
 only a cluster has are declared in ``cli/cluster.py``.
+
+``VMOptions`` carries their values as one object: from the parsed
+arguments to the ``ltvm create`` of each of a cluster's nodes.  An option
+that goes there needs a field of its name in it.
 """
 
 from __future__ import annotations
@@ -11,7 +15,7 @@ from __future__ import annotations
 import argparse
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Literal
 
 from .completion import complete_directories, complete_vms
@@ -76,6 +80,10 @@ class Option:
     group: str = ""
     # Why add_options() leaves it to the command.
     declared: str = ""
+    # Whether a node's create is given it, and so VMOptions has it; and
+    # whether it is given it even at the default.
+    passed: bool = True
+    always: bool = False
 
     @property
     def name(self) -> str:
@@ -109,6 +117,18 @@ class Option:
         )
         if self.completer:
             action.completer = self.completer  # type: ignore[attr-defined]
+
+    def words(self, value: Any) -> list[str]:
+        """*value* as it is typed, with the last of the flags."""
+        flag = self.flags[-1]
+        if self.spelling == "joined":
+            return [f"{flag}={value}"]
+        if self.spelling == "switch":
+            return [flag]
+        if self.spelling == "tristate":
+            return [flag if value else f"--no-{flag[2:]}"]
+        values = value if self.spelling == "repeat" else [value]
+        return [word for v in values for word in (flag, str(v))]
 
 
 _OWN_DISKS = "  Applies to every node with its own disks."
@@ -155,6 +175,8 @@ def numa_dist_options(where: str, node_where: str = "") -> tuple[Option, ...]:
             ("--numa-dist-file",),
             metavar="FILE",
             group="numa_dist",
+            # Read once, here: a node gets the table as --numa-dist.
+            passed=False,
             help="Read the distance table from FILE, which holds the output "
             "of `numactl -H` (or only its 'node distances:' block).",
         ),
@@ -166,6 +188,7 @@ OPTIONS: tuple[Option, ...] = (
         ("--vcpus",),
         type=int,
         default=2,
+        always=True,
         help="vCPU count (default: 2)",
         node_help="vCPUs per node (default: 2)",
     ),
@@ -228,16 +251,26 @@ OPTIONS: tuple[Option, ...] = (
         "$LTVM_OWNER_ID; otherwise defaults to pid:<ltvm-pid>.",
         node_help="Opaque lifecycle owner/session ID, applied to every node",
     ),
+    # Both counts always, including zero.  Omitting a flag lets
+    # `ltvm create`'s defaults (1 MDT, 2 OST) apply, so an oss-only
+    # node silently gained an MDT-slot disk ahead of its OSTs -- which
+    # shifts every /dev/vd* letter past what generate_local_sh computes
+    # (its disk_offset assumes exactly the disks the role asked for).
+    # The result mounted fine, because the backing files are
+    # identical-size scratch images, while OSTDEV1 pointed at the
+    # spurious disk and the last real OST disk went unused.
     Option(
         ("--mdt-disks",),
         type=int,
         default=1,
+        always=True,
         help="Number of MDT disks (default: 1)",
     ),
     Option(
         ("--ost-disks",),
         type=int,
         default=2,
+        always=True,
         help="Number of OST disks (default: 2)",
     ),
     Option(
@@ -525,17 +558,20 @@ OPTIONS: tuple[Option, ...] = (
         help=_eth0_speed_help(),
         node_help=_eth0_speed_help(" on every node"),
     ),
-    Option(("--ip",), help="Static IP address"),
-    Option(("--image",), help="Explicit base image path"),
+    # What a node's create is not given, or only by _create_one_node().
+    Option(("--ip",), passed=False, help="Static IP address"),
+    Option(("--image",), passed=False, help="Explicit base image path"),
     Option(
         ("--timewarp",),
         spelling="switch",
+        passed=False,
         help="Boot with tickless idle and kernel IBT disabled. "
         "Only suite run --timewarp enables jumps.",
     ),
     Option(
         ("--host",),
         metavar="HOST",
+        passed=False,
         help="Create the VM on another host, an ssh destination "
         "([user@]host[:port]) with the same ltvm installed. Commands about "
         "the VM then work from here: those on the VM itself go to its "
@@ -547,6 +583,7 @@ OPTIONS: tuple[Option, ...] = (
     Option(
         ("--dry-run", "-n"),
         spelling="switch",
+        passed=False,
         help="Resolve and validate everything, print what would be "
         "created, and write nothing.  Needs no root.",
         node_help="Print the node plan and create nothing.  Needs no root.",
@@ -556,6 +593,7 @@ OPTIONS: tuple[Option, ...] = (
         type=_wait_seconds,
         default=0,
         metavar="SECONDS",
+        passed=False,
         help="When the host has no room for the VM (memory, CPU or disk "
         "space), wait up to SECONDS for it instead of failing at once "
         "(default: 0)",
@@ -598,3 +636,81 @@ def add_options(
         if option.group not in groups:
             groups[option.group] = parser.add_mutually_exclusive_group()
         option.add_to(groups[option.group], cluster=cluster)
+
+
+@dataclass(frozen=True)
+class VMOptions:
+    """The options one VM is made with, each under its name in OPTIONS.
+
+    ``dataclasses.replace`` makes one node's own from the cluster's.
+    """
+
+    vcpus: int = 2
+    require_new: bool = False
+    creation_id: str = ""
+    # None is the target's default_mem, which the VM's own create looks up.
+    mem: int | None = None
+    target: str | None = None
+    arch: str | None = None
+    kernel: str | None = None
+    variant: str = "base"
+    disk_size: str | None = None
+    root_size: str | None = None
+    owner_id: str | None = None
+    mdt_disks: int = 1
+    ost_disks: int = 2
+    nic: tuple[str, ...] = ()
+    ost_pi: str = ""
+    nvme: tuple[str, ...] = ()
+    share_disks: bool = False
+    disks_from: str = ""
+    disk_floor: str | None = None
+    disk_dir: str = ""
+    disk_cache: str = ""
+    disk_prealloc: str = ""
+    kernel_args: str = ""
+    disable_nesting: bool = False
+    nesting: bool = False
+    no_ksm: bool = False
+    backend: str | None = None
+    numa_nodes: int = 0
+    numa_dist: str = ""
+    shmrdma: str = ""
+    host_node: int = -1
+    # None is the host's default, for these five.
+    pin: bool | None = None
+    l3_bind: bool | None = None
+    page_reporting: bool | None = None
+    guest_reclaim: bool | None = None
+    kdump: bool | None = None
+    p2pmem: str = ""
+    eth0_speed: int | None = None
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> VMOptions:
+        """The options in *args*, which a caller may have made by hand: one
+        it left out, or gave as None, has the default."""
+        given: dict[str, Any] = {}
+        for name in _DEFAULTS:
+            value = getattr(args, name, None)
+            if isinstance(value, list):
+                value = tuple(value)
+            elif isinstance(value, uuid.UUID):
+                value = str(value)
+            if value is not None:
+                given[name] = value
+        return cls(**given)
+
+    def argv(self) -> list[str]:
+        """The flags that give `ltvm create` these options."""
+        words: list[str] = []
+        for option in OPTIONS:
+            if not option.passed:
+                continue
+            value = getattr(self, option.name)
+            if option.always or value not in (None, "", _DEFAULTS[option.name]):
+                words += option.words(value)
+        return words
+
+
+_DEFAULTS = {f.name: f.default for f in fields(VMOptions)}

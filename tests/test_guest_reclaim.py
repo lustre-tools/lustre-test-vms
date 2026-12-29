@@ -18,6 +18,7 @@ from ltvm_pkg import (
     vm_cluster,
     vm_commands,
 )
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -365,7 +366,7 @@ class TestCluster:
         node = vm_cluster.parse_node_spec("oss:k-oss:2")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, 2, None, **kw)  # type: ignore[arg-type]
+            vm_cluster._create_one_node(node, VMOptions(**kw))  # type: ignore[arg-type]
         return list(run.call_args.args[0])
 
     def test_reaches_each_node(self) -> None:
