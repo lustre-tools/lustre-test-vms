@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_needs, suite_queue, suite_shape
+from ltvm_pkg import queue_command, suite_needs, suite_shape
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
 
@@ -157,7 +157,7 @@ test_4() { :; }
             "--json",
         ]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     captured = capsys.readouterr()
     out = json.loads(captured.out)
     assert ".ltsh requirements override for 1 subtest" in captured.err
@@ -270,7 +270,7 @@ test_7() { :; }
             "--json",
         ]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     captured = capsys.readouterr()
     out = json.loads(captured.out)
     shapes = out["config"]["shapes"]
@@ -386,7 +386,7 @@ test_77a() { :; }
             "--json",
         ]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["jobs"] == []
     assert out["excluded"][0]["status"] == "SKIP"
@@ -441,7 +441,7 @@ test_2() { :; }
             "--json",
         ]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     captured = capsys.readouterr()
     out = json.loads(captured.out)
     placed = {

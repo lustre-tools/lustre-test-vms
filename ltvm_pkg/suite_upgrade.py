@@ -56,7 +56,8 @@ from . import deploy, suite_shape
 from .cli.util import EXIT_ERROR, EXIT_OK
 from .lustre_build import staging_path
 from .lustre_version import tree_version
-from .suite_queue import NotOurs, Ops, stop_child
+from .queue_base import stop_child
+from .suite_queue import NotOurs, Ops
 from .suite_run import Unreachable, _ssh
 from .vm_cluster import _cluster_staging_fresh
 from .vm_state import ClusterInfo, resolve_os_artifacts

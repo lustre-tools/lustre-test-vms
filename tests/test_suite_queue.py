@@ -12,6 +12,14 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_plan,
+    queue_summary,
+    queue_watch,
+    suite_dial,
+)
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
@@ -251,7 +259,7 @@ def _queue(
         "config": {**ops.cfg, "prefix": "tt-q", "max_vms": max_vms, **cfg},
         "jobs": jobs,
         "vms": [],
-        "started": sq.now(),
+        "started": queue_base.now(),
         "finished": None,
     }
     # One config, as the runner has it.
@@ -453,7 +461,7 @@ class TestFreshJobs:
         assert q.take("tt-q1")["id"] == "sanity.1of1"  # type: ignore[index]
         assert q.take("tt-q1") is None
         q.release(jobs[2])
-        q.live_record("tt-q1")["destroyed"] = sq.now()  # type: ignore[index]
+        q.live_record("tt-q1")["destroyed"] = queue_base.now()  # type: ignore[index]
 
         q.run()
         assert all(j["state"] == "done" for j in jobs)
@@ -493,11 +501,11 @@ def test_target_prefers_first_meeting_it_and_untargeted_picks_fastest(
         return [_job(str(i), ["1"], 60)]
 
     monkeypatch.setattr(
-        sq,
+        queue_plan,
         "project_queue",
         lambda q, jobs: {"finish_s": finish[int(jobs[0]["id"])]},
     )
-    chosen = sq.cut_for_resources(cut, cut({}), q)
+    chosen = queue_plan.cut_for_resources(cut, cut({}), q)
     assert int(chosen[0]["id"]) == selected
 
 
@@ -519,7 +527,7 @@ def test_cut_shortens_the_tail_behind_an_indivisible_job(tmp_path):
             ]
         return [fixed, coarse]
 
-    assert sq.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
+    assert queue_plan.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
     assert q.cfg["chunk_by_kind"] == {"single": 20.0}
 
 
@@ -530,7 +538,7 @@ class TestWorkers:
         job = _job("sanity", ["1"], 100)
         job["fork_group"] = "group"
         q = _queue(tmp_path, [job], FakeOps({}), resource_target=85, mem=1792)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         q.disk.page_reporting = True
         q.fork_ready["group"] = "digest"
         packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
@@ -553,7 +561,7 @@ class TestWorkers:
         job = _job("sanity", ["1"], 100)
         job["fork_group"] = "group"
         q = _queue(tmp_path, [job], FakeOps({}), resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         key = sq.disk_usage.profile(q.ops.spec("single"), q.cfg)
         estimate = sq.resource_estimate.Estimate
         for mode, cpu in (("ordinary", 0.9), ("fork", 0.3)):
@@ -583,7 +591,7 @@ class TestWorkers:
         jobs[1].update(kind="cluster", shape="cluster")
         ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
             sq.suite_schedule,
             "host",
@@ -612,7 +620,7 @@ class TestWorkers:
         monkeypatch.setattr(ops, "create", recover)
         monkeypatch.setattr(sq, "SHAPE_RETRY_SECONDS", 0)
         q = _queue(tmp_path, jobs, ops, resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
             sq.suite_schedule,
             "host",
@@ -622,7 +630,7 @@ class TestWorkers:
         attempts = sq.MAX_SETUP_FAILURES
         assert len(ops.made) == (attempts + 1 if recovers else 2 * attempts)
         assert jobs[0]["state"] == ("done" if recovers else "pending")
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "retrying in" in log
         assert (
             "1 pending jobs left after create or deploy failed" in log
@@ -646,7 +654,7 @@ class TestWorkers:
 
         monkeypatch.setattr(ops, "create", transient_error)
         q = _queue(tmp_path, [job], ops, resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
             sq.suite_schedule,
             "host",
@@ -655,7 +663,7 @@ class TestWorkers:
         q.run()
         assert job["state"] == "done"
         assert not q.unavailable
-        assert "retrying in" not in (tmp_path / sq.LOG).read_text()
+        assert "retrying in" not in (tmp_path / queue_base.LOG).read_text()
 
     @pytest.mark.parametrize("memory, keeps", [(16000, True), (8000, False)])
     def test_idle_worker_reuses_its_shape_if_the_head_can_still_start(
@@ -673,7 +681,7 @@ class TestWorkers:
         q.capacity = sq.suite_schedule.Host(memory, 12, 24, {}, {})
         vm = "tt-q1"
         q.vm_record(vm, 1)
-        q.allocations[vm] = (ended, sq.now())
+        q.allocations[vm] = (ended, queue_base.now())
         assert q.take_ready(vm, "single") is (next_job if keeps else None)
         if keeps:
             selected = q.select_job()
@@ -690,8 +698,8 @@ class TestWorkers:
         q.vm_record("tt-q1", 1)
         q.reserve_job("tt-q1", running)
         t = 1000.0
-        monkeypatch.setattr(sq, "now", lambda: t)
-        log = tmp_path / sq.LOG
+        monkeypatch.setattr(queue_base, "now", lambda: t)
+        log = tmp_path / queue_base.LOG
 
         def look() -> str:
             assert q.select_job() is None
@@ -795,7 +803,7 @@ class TestWorkers:
         assert job["attempts"][1]["dest"] == "jobs/sanity.retry"
         assert ("save_crash", "tt-q1") in ops.calls
         assert [w for w, _ in ops.calls].count("create") == 2
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 4
         assert s["suites"][0]["unfinished"] == 0
         assert s["jobs"][0]["result"] == "pass"
@@ -844,7 +852,7 @@ class TestWorkers:
         q.run()
         assert jobs[0]["state"] == "failed"
         assert len(jobs[0]["attempts"]) == 2
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "crash"
         assert s["failures"][0]["status"] == "unfinished"
         assert ops.vms == set()
@@ -908,7 +916,7 @@ class TestWorkers:
         ]
         assert [a["verdict"] for a in atts] == ["lost", "lost", "done"]
         assert atts[2]["dest"] == "jobs/.attempts/sanity/3"
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 1
         assert s["jobs"][0]["result"] == "fail"
         assert {f["name"]: f["status"] for f in s["failures"]} == {
@@ -934,7 +942,7 @@ class TestWorkers:
         atts = jobs[0]["attempts"]
         assert [a["verdict"] for a in atts] == ["died", "done"]
         assert atts[1]["only"] == ["3"]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 2
         assert s["jobs"][0]["result"] == "fail"
         assert [(f["name"], f["status"]) for f in s["failures"]] == [
@@ -982,7 +990,7 @@ class TestWorkers:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         assert jobs[0]["only"] == ["2"]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert [(f["name"], f["status"]) for f in s["failures"]] == [
             ("test_1", "unfinished")
@@ -995,7 +1003,10 @@ class TestWorkers:
         ops = FakeOps({"sanity": [{**_pass(["1"]), "rc": 137}]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        assert sq.summarize(tmp_path, q.state)["jobs"][0]["result"] == "pass"
+        assert (
+            queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]
+            == "pass"
+        )
 
     def test_skipped_suffix_keeps_the_interruption_as_a_failure(
         self, tmp_path: Path
@@ -1012,7 +1023,7 @@ class TestWorkers:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.lost_seconds = -1
         q.run()
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert {f["name"]: f["status"] for f in s["failures"]} == {
             "test_1": "not run",
@@ -1037,7 +1048,9 @@ class TestWorkers:
         q = _queue(tmp_path, [job], ops, max_vms=1)
         q.run()
         assert job["only"] == ["2"]
-        assert sq.job_results(tmp_path, job)["2a"].get("status") is None
+        assert (
+            queue_summary.job_results(tmp_path, job)["2a"].get("status") is None
+        )
 
         actual = sq.Ops(q.cfg, tmp_path)
         monkeypatch.setattr(actual, "_t", lambda vm: vm)
@@ -1085,7 +1098,7 @@ class TestWorkers:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         assert jobs[0]["state"] == "done"
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert s["suites"][0]["fail"] == 1
         assert [w for w, _ in ops.calls].count("create") == 1
@@ -1102,15 +1115,18 @@ class TestWorkers:
         assert [w for w, _ in ops.calls].count(
             "create"
         ) == sq.MAX_SETUP_FAILURES
-        assert sq.summarize(tmp_path, q.state)["jobs"][0]["result"] == "pending"
+        assert (
+            queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]
+            == "pending"
+        )
 
     def test_state_file_is_written(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
         q.run()
-        saved = json.loads((tmp_path / sq.STATE).read_text())
+        saved = json.loads((tmp_path / queue_base.STATE).read_text())
         assert saved["jobs"][0]["state"] == "done"
-        assert "tt-q1: destroyed" in (tmp_path / sq.LOG).read_text()
+        assert "tt-q1: destroyed" in (tmp_path / queue_base.LOG).read_text()
 
     def test_take_only_its_kind(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 90)]
@@ -1132,7 +1148,7 @@ class TestResume:
         ]
         ops = FakeOps({"b": [_pass(["1"])], "c": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=2)
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q1",
@@ -1171,7 +1187,7 @@ class TestResume:
         ]
         ops.runs["a.1"] = ("tt-q1", _pass(["1"]))
         jobs[1].update(state="assigned", vm="tt-q2")
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert jobs[1]["state"] == "pending"
         assert ("destroy", "tt-q2") in ops.calls
         assert ("destroy", "tt-q1") not in ops.calls
@@ -1189,7 +1205,7 @@ class TestResume:
         q = _queue(tmp_path, [job], ops, resource_target=85)
         vm = "tt-q1"
         rec = q.vm_record(vm, 1)
-        rec.update(up=sq.now(), result="up")
+        rec.update(up=queue_base.now(), result="up")
         ops.vms.add(vm)
         job.update(
             state="running",
@@ -1200,7 +1216,7 @@ class TestResume:
                     "vm": vm,
                     "run_id": "sanity.original",
                     "only": ["1"],
-                    "started": sq.now(),
+                    "started": queue_base.now(),
                     "ended": None,
                     "verdict": None,
                     "dest": "jobs/sanity",
@@ -1209,10 +1225,12 @@ class TestResume:
         )
         ops.runs["sanity.original"] = (vm, _pass(["1"]))
         q.save()
-        monkeypatch.setattr(sq, "Ops", lambda cfg, qdir: ops)
-        monkeypatch.setattr(sq.QueueWatch, "for_queue", lambda q: None)
+        monkeypatch.setattr(queue_command, "Ops", lambda cfg, qdir: ops)
+        monkeypatch.setattr(queue_watch.QueueWatch, "for_queue", lambda q: None)
         monkeypatch.setattr(
-            sq.DiskWatch, "for_queue", lambda q: sq.DiskWatch(q, 0)
+            queue_watch.DiskWatch,
+            "for_queue",
+            lambda q: queue_watch.DiskWatch(q, 0),
         )
         monkeypatch.setattr(
             sq.suite_schedule,
@@ -1222,8 +1240,8 @@ class TestResume:
         args = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(tmp_path)]
         )
-        assert sq.cmd_suite_queue(args) == 0
-        saved = json.loads((tmp_path / sq.STATE).read_text())["jobs"][0]
+        assert queue_command.cmd_suite_queue(args) == 0
+        saved = json.loads((tmp_path / queue_base.STATE).read_text())["jobs"][0]
         assert saved["state"] == "done"
         assert [a["run_id"] for a in saved["attempts"]] == ["sanity.original"]
         assert not any(w.startswith("start") for w, _ in ops.calls)
@@ -1235,7 +1253,7 @@ class TestResume:
         q = _queue(tmp_path, jobs, ops)
         jobs[0].update(state="running", vm="tt-q1")
         jobs[0]["attempts"] = [{"run_id": "a.1", "vm": "tt-q1"}]
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert jobs[0]["state"] == "pending"
         assert jobs[0]["attempts"] == []
 
@@ -1262,7 +1280,7 @@ class TestCollection:
             "collection-failed",
         ]
         assert jobs[0]["state"] == "failed"
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "collection-failed"
         assert s["suites"][0]["pass"] == 0
         assert not (tmp_path / "jobs" / "sanity" / "inputs.json").exists()
@@ -1287,7 +1305,7 @@ class TestCollection:
         ]
         assert jobs[0]["attempts"][1]["only"] == ["1", "2"]
         assert not (tmp_path / "jobs" / "sanity").exists()
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "pass"
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {
             "1": [3],
@@ -1330,7 +1348,7 @@ class TestCollection:
         q.run()
         assert [a["verdict"] for a in job["attempts"]] == ["done"]
         assert job["attempts"][0]["rc"] == 1
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert ("save_crash", "tt-q1") not in ops.calls
 
@@ -1341,7 +1359,7 @@ class TestCollection:
         ops = FakeOps({"a": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.lost_seconds = -1
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q1",
@@ -1372,7 +1390,7 @@ class TestCollection:
             "tt-q1",
             {"verdict": "done", "rc": 1, "results": [("1", "FAIL", 1)]},
         )
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         ops.unreachable = {"tt-q1"}
         destroy = ops.destroy
 
@@ -1420,7 +1438,7 @@ class TestSummary:
             "started": 1000.0,
             "finished": 2000.0,
         }
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         assert c["vm_hours"] == round(900 / 3600, 3)
         assert c["vcpu_hours"] == round(2 * 900 / 3600, 3)
         assert c["gb_hours"] == round(3 * 900 / 3600, 3)
@@ -1447,7 +1465,7 @@ class TestSummary:
             "started": 1000.0,
             "finished": 2000.0,
         }
-        assert sq.summarize(tmp_path, state)["cost"]["vm_hours"] == 0
+        assert queue_summary.summarize(tmp_path, state)["cost"]["vm_hours"] == 0
 
     def test_print(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1455,7 +1473,7 @@ class TestSummary:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
         q.run()
-        sq.print_summary(sq.summarize(tmp_path, q.state))
+        queue_summary.print_summary(queue_summary.summarize(tmp_path, q.state))
         out = capsys.readouterr().out
         assert "sanity" in out and "vCPU-h" in out and "busy" in out
 
@@ -1487,11 +1505,11 @@ class TestSelectionsFromArgs:
                 }
             )
         )
-        specs, sel = sq.selections_from_args(
+        specs, sel = queue_plan.selections_from_args(
             _args(subtests_file=str(f), subtests_key="cluster")
         )
         assert [s.suite for s in specs] == ["sanity", "recovery-small"]
-        specs, sel = sq.selections_from_args(
+        specs, sel = queue_plan.selections_from_args(
             _args(
                 suites=["sanity"],
                 subtests_file=str(f),
@@ -1507,11 +1525,13 @@ class TestSelectionsFromArgs:
 
     def test_command_line_for_a_suite_not_queued(self) -> None:
         with pytest.raises(sp.PlanError, match="not queued"):
-            sq.selections_from_args(_args(suites=["sanity"], subtests=["x=1"]))
+            queue_plan.selections_from_args(
+                _args(suites=["sanity"], subtests=["x=1"])
+            )
 
     def test_nothing_to_queue(self) -> None:
         with pytest.raises(sp.PlanError):
-            sq.selections_from_args(_args())
+            queue_plan.selections_from_args(_args())
 
 
 class TestFull:
@@ -1543,7 +1563,7 @@ class TestFull:
     ) -> None:
         self._groups(tmp_path, monkeypatch)
         given = ["sanity@cluster", "sanity-sec:SHARED_KEY=true"]
-        assert sq.with_full(given, False) == given + [
+        assert queue_plan.with_full(given, False) == given + [
             "sanity-lsnapshot",
             "sanity-sec",
         ]
@@ -1565,7 +1585,9 @@ class TestFull:
         monkeypatch.setattr(sp, "FULL_SUITES", f)
         assert sp.review_suites() == ["sanity", "sanityn"]
         assert sp.review_suites(zfs=True) == ["sanity"]
-        assert sq.with_full(["sanityn@cluster"], False, review=True) == [
+        assert queue_plan.with_full(
+            ["sanityn@cluster"], False, review=True
+        ) == [
             "sanityn@cluster",
             "sanity",
         ]
@@ -1616,7 +1638,7 @@ class TestCommand:
                 "--json",
             ]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["jobs"][0]["only"] == ["2", "3"]
         assert out["config"]["max_vms"] is None
@@ -1641,7 +1663,7 @@ class TestCommand:
         def unexpected_run(*args):
             pytest.fail("Queue started despite a conflicting initial VM")
 
-        monkeypatch.setattr(sq, "_run", unexpected_run)
+        monkeypatch.setattr(queue_command, "_run", unexpected_run)
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(
@@ -1661,10 +1683,10 @@ class TestCommand:
             ]
         )
         with pytest.raises(SystemExit) as exc:
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
         assert exc.value.code == 1
         assert "VM or cluster tt-q1 exists already" in capsys.readouterr().err
-        assert not (tmp_path / "q" / sq.STATE).exists()
+        assert not (tmp_path / "q" / queue_base.STATE).exists()
 
     @pytest.mark.parametrize(
         "argv, error",
@@ -1742,7 +1764,7 @@ class TestReviewFixes:
         q.run()
         assert jobs[0]["state"] == "done"
         assert [a["verdict"] for a in jobs[0]["attempts"]] == ["skip"]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "skip"
         assert s["suites"][0]["not_run"] == 0
 
@@ -1765,7 +1787,7 @@ class TestReviewFixes:
         ops = FakeOps({"sanity": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["not_run"] == 2
         assert s["jobs"][0]["result"] == "fail"
         assert [f["name"] for f in s["failures"]] == ["test_2", "test_3"]
@@ -1872,11 +1894,11 @@ class TestReviewFixes:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({}), max_vms=1)
         q.stop()
-        before = (tmp_path / sq.STATE).read_text()
+        before = (tmp_path / queue_base.STATE).read_text()
         assert q.take("tt-q1") is None
         jobs[0]["state"] = "failed"
         q.save()
-        assert (tmp_path / sq.STATE).read_text() == before
+        assert (tmp_path / queue_base.STATE).read_text() == before
 
     def test_resume_follows_a_vm_that_does_not_answer(
         self, tmp_path: Path
@@ -1884,7 +1906,7 @@ class TestReviewFixes:
         jobs = [_job("a", ["1"], 60)]
         ops = FakeOps({})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q1",
@@ -1918,7 +1940,7 @@ class TestReviewFixes:
                 "dest": "jobs/a",
             }
         ]
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert jobs[0]["state"] == "running"
         assert ops.calls == []
         assert q.state["vms"][1]["result"] == "not ours"
@@ -1963,7 +1985,7 @@ class TestDial:
         *extra: str,
     ) -> dict[str, Any]:
         args = self._args(ltvm, tree, "--dry-run", "--json", *extra)
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out: dict[str, Any] = json.loads(capsys.readouterr().out)
         return out
 
@@ -1999,7 +2021,7 @@ class TestDial:
         assert got["jobs"][0]["only"] == ["1", "3"]
         assert got["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
         args = self._args(ltvm, tree, "--dry-run", "--dial", "50")
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert "dial 50%: keeps 50% of the GB-hours" in out
         assert "2 of 4 subtests left out: sanity 2" in out
@@ -2018,8 +2040,8 @@ class TestDial:
             "--shape",
             "c3=cluster:clients=3",
         )
-        cfg = sq.config_from_args(args)
-        dial = sq.dial_from_args(args, cfg)
+        cfg = queue_command.config_from_args(args)
+        dial = suite_dial.dial_from_args(args, cfg)
         assert dial is not None
         # A 3072 MB VM; 4 and 5 nodes of 1536 MB.
         assert dial.shape_gb == {"single": 3.0, "cluster": 6.0, "c3": 7.5}
@@ -2038,7 +2060,9 @@ class TestDial:
 
         def dial(*extra: str) -> Any:
             args = self._args(ltvm, tree, *extra)
-            return sq.dial_from_args(args, sq.config_from_args(args))
+            return suite_dial.dial_from_args(
+                args, queue_command.config_from_args(args)
+            )
 
         d = dial("--dial", "40", "--dial-rotate", "3")
         assert (d.rotate, d.key) == (3, "abc123")
@@ -2066,7 +2090,7 @@ class TestDial:
     ) -> None:
         tree, ltvm = self._setup(tmp_path, monkeypatch)
         monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
-        monkeypatch.setattr(sq, "prepare_resume", lambda q: None)
+        monkeypatch.setattr(queue_command, "prepare_resume", lambda q: None)
         seen: list[sq.Queue] = []
 
         def run(q: sq.Queue, held: Any) -> int:
@@ -2074,38 +2098,38 @@ class TestDial:
             held.close()
             return 0
 
-        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(queue_command, "_run", run)
         qdir = tmp_path / "q"
         args = self._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert "dial 50%" in capsys.readouterr().out
-        saved = json.loads((qdir / sq.STATE).read_text())
+        saved = json.loads((qdir / queue_base.STATE).read_text())
         assert saved["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
         assert saved["jobs"][0]["only"] == ["1", "3"]
 
         resume = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(qdir)]
         )
-        assert sq.cmd_suite_queue(resume) == 0
+        assert queue_command.cmd_suite_queue(resume) == 0
         q = seen[-1]
         assert q.state["dial"] == saved["dial"]
         assert q.state["jobs"] == saved["jobs"]
-        summary = sq.summarize(qdir, q.state)
+        summary = queue_summary.summarize(qdir, q.state)
         assert summary["dial"] == saved["dial"]
-        sq.print_summary(summary)
+        queue_summary.print_summary(summary)
         assert "dial 50%: 2 subtests left out" in capsys.readouterr().out
 
         again = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(qdir), "--dial", "20"]
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(again)
+            queue_command.cmd_suite_queue(again)
 
     def test_no_dial_no_summary_line(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
         q.run()
-        summary = sq.summarize(tmp_path, q.state)
+        summary = queue_summary.summarize(tmp_path, q.state)
         assert "dial" not in summary
 
 
@@ -2124,7 +2148,7 @@ class TestDialOutputs:
         args = t._args(
             ltvm, tree, "--dry-run", "--dial", "50", "--dial-table", str(tsv)
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert f"per subtest: {tsv} (and .json)" in out
         assert "--dial        10   20" in out
@@ -2152,7 +2176,9 @@ class TestDialOutputs:
         ):
             args = t._args(ltvm, tree, *bad)
             with pytest.raises(SystemExit):
-                sq.dial_from_args(args, sq.config_from_args(args))
+                suite_dial.dial_from_args(
+                    args, queue_command.config_from_args(args)
+                )
 
     def test_a_queue_writes_its_table_and_points_to_it(
         self,
@@ -2170,27 +2196,27 @@ class TestDialOutputs:
             held.close()
             return 0
 
-        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(queue_command, "_run", run)
         qdir = tmp_path / "q"
         args = t._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
-        assert sq.cmd_suite_queue(args) == 0
-        table = qdir / sq.DIAL_TABLE
+        assert queue_command.cmd_suite_queue(args) == 0
+        table = qdir / suite_dial.DIAL_TABLE
         assert table.is_file() and table.with_suffix(".json").is_file()
         assert str(table) in capsys.readouterr().out
-        saved = json.loads((qdir / sq.STATE).read_text())
+        saved = json.loads((qdir / queue_base.STATE).read_text())
         assert saved["dial"]["table"] == str(table)
         # The rows stay out of queue.json, which is rewritten often.
         assert "rows" not in saved["dial"]
-        summary = sq.summarize(qdir, seen[0].state)
+        summary = queue_summary.summarize(qdir, seen[0].state)
         assert summary["dial"]["table"] == str(table)
-        sq.print_summary(summary)
+        queue_summary.print_summary(summary)
         assert f"listed in {table}" in capsys.readouterr().out
 
     def test_explanation(self, capsys: pytest.CaptureFixture[str]) -> None:
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(["suite", "dial"])
-        assert sq.cmd_suite_dial(args) == 0
+        assert suite_dial.cmd_suite_dial(args) == 0
         out = capsys.readouterr().out
         meta = sp.dial_meta()
         for want in (
@@ -2210,7 +2236,7 @@ class TestDialOutputs:
         args = ltvm.build_parser().parse_args(
             ["suite", "dial", "--zfs", "--json"]
         )
-        assert sq.cmd_suite_dial(args) == 0
+        assert suite_dial.cmd_suite_dial(args) == 0
         got = json.loads(capsys.readouterr().out)
         assert got["fstype"] == "zfs" and got["alpha"] == meta["alpha"]
         assert "(zfs)" in " ".join(got["explanation"])

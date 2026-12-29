@@ -20,9 +20,7 @@ modules has to move those patches too.
 
 1. **`cmd_cluster_deploy` in `vm_cluster.py`** (422 lines, 69 branches).
    PR #129 edits the same file.
-2. **`suite_queue.py`** (10,200 lines).  Move resume, summary, dial,
-   status and timings to modules of their own.
-3. **Small helpers with several identical copies** (`_format_bytes`,
+2. **Small helpers with several identical copies** (`_format_bytes`,
    `parse_cpulist`, `_kernel_input_hash` and others), and the loader that
    24 test files repeat.
 

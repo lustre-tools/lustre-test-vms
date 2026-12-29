@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import run_record, suite_run
+from ltvm_pkg import queue_command, run_record, suite_run
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
@@ -158,8 +158,8 @@ def test_queue_keeps_it_and_passes_it_on(
     tree = _tree(tmp_path, {"sanity.sh": suite_script(["1"])})
     argv = ["suite", "queue", "sanity", "--lustre-tree", str(tree)]
     parse = ltvm.build_parser().parse_args
-    assert sq.config_from_args(parse(argv))["real_nids"] is False
-    cfg = sq.config_from_args(parse([*argv, "--real-nids"]))
+    assert queue_command.config_from_args(parse(argv))["real_nids"] is False
+    cfg = queue_command.config_from_args(parse([*argv, "--real-nids"]))
     # --resume reads the config back from queue.json.
     cfg = json.loads(json.dumps(cfg))
     got: list[dict[str, Any]] = []

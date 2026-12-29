@@ -10,7 +10,7 @@ from typing import Any, cast
 
 import pytest
 
-from ltvm_pkg import suite_fork, suite_plan
+from ltvm_pkg import queue_command, queue_plan, suite_fork, suite_plan
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.host_marks import x86_host  # noqa: F401
@@ -68,7 +68,7 @@ def _plan(
 ) -> tuple[dict[str, str], str]:
     argv = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
     args = ltvm.build_parser().parse_args([*argv, "--no-ci", "--json", suite])
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out = capsys.readouterr()
     jobs = json.loads(out.out)["jobs"]
     return {t: j["shape"] for j in jobs for t in j["tests"]}, out.err
@@ -83,7 +83,7 @@ def test_o2ib_subtests_go_to_rdma_where_the_host_has_it(
     header: bool,
     problem: str | None,
 ) -> None:
-    monkeypatch.setattr(sq, "rdma_shape_problem", lambda cfg: problem)
+    monkeypatch.setattr(queue_plan, "rdma_shape_problem", lambda cfg: problem)
     test = "900" if header else "313"
     scripts = {"sanity-lnet.sh": _script(["1"] if header else ["1", test])}
     if header:
@@ -96,7 +96,7 @@ def test_o2ib_subtests_go_to_rdma_where_the_host_has_it(
     assert where["1"] == "single"
     text = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
     args = ltvm.build_parser().parse_args([*text, "--no-ci", "sanity-lnet"])
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     plan = capsys.readouterr().out
     if problem:
         assert where[test] == "single"
@@ -127,7 +127,9 @@ def test_rdma_needs_a_private_socket_directory(
     shared.mkdir()
     shared.chmod(0o777)
     monkeypatch.setattr(shmrdma, "run_dir", lambda uid, create: shared / "d")
-    assert "is writable by other users" in (sq.rdma_shape_problem({}) or "")
+    assert "is writable by other users" in (
+        queue_plan.rdma_shape_problem({}) or ""
+    )
 
 
 def test_server_target_is_the_server_nodes_own(tmp_path: Path) -> None:
@@ -195,7 +197,7 @@ def test_the_o2ib_preset_keeps_a_whole_suite_on_rdma(
     tree = _tree(tmp_path, {"sanity.sh": _script(["1", "24H", "77a"])})
     text = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
     args = ltvm.build_parser().parse_args([*text, "--no-ci", "sanity@o2ib"])
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     plan = capsys.readouterr().out
     assert "o2ib (2 VMs (1 server x 2 MDT + 4 OST, 1 client)" in plan
     assert "pi-rdma (1 VM" in plan
@@ -220,15 +222,15 @@ def test_an_rdma_shape_is_refused_before_a_machine_is_made(
         asked.append(cfg)
         return "no shmrdma here"
 
-    monkeypatch.setattr(sq, "rdma_shape_problem", problem)
+    monkeypatch.setattr(queue_plan, "rdma_shape_problem", problem)
     cfg = {**CFG, "shapes": shapes, "target": "rocky9", "kernel": "k9"}
     jobs = [{"shape": shape, "kind": shapes[shape]["kind"]}]
     if not refused:
-        sq.check_rdma(cfg, jobs)
+        queue_plan.check_rdma(cfg, jobs)
         assert not asked
         return
     with pytest.raises(SystemExit):
-        sq.check_rdma(cfg, jobs)
+        queue_plan.check_rdma(cfg, jobs)
     assert f"shape {shape}: no shmrdma here" in capsys.readouterr().err
     own = shape == "ib"
     assert asked == [
@@ -280,7 +282,7 @@ class TestSuiteShape:
         args = ltvm.build_parser().parse_args(
             [*argv, "--no-ci", "--json", *words]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr()
         return json.loads(out.out)["jobs"], out.err
 
@@ -357,7 +359,7 @@ class TestSuiteShape:
         built: bool,
     ) -> None:
         problem = None if built else "no selinux image"
-        monkeypatch.setattr(sq, "variant_problem", lambda c, s: problem)
+        monkeypatch.setattr(queue_plan, "variant_problem", lambda c, s: problem)
         tree = _tree(tmp_path, {"sanity-selinux": _script(["1"])})
         jobs, err = self._jobs(tree, capsys, "sanity-selinux")
         assert jobs[0]["shape"].endswith("selinux1" if built else "single")
@@ -369,7 +371,7 @@ class TestSuiteShape:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: None)
+        monkeypatch.setattr(queue_plan, "zfs_shape_problem", lambda *_: None)
         tree = _tree(tmp_path, {"sanity-lsnapshot": _script(["0", "1a"])})
         jobs, _ = self._jobs(tree, capsys, "sanity-lsnapshot")
         assert [j["tests"] for j in jobs] == [["0", "1a"]]
@@ -398,7 +400,7 @@ def test_create_overrides_match_fork_planning(
             f"{flag}=--disk-size=1g",
         ]
     )
-    cfg = sq.config_from_args(args)
+    cfg = queue_command.config_from_args(args)
     ops = sq.Ops(cfg, tmp_path)
     shape = ops.spec(kind)
     nodes, cpus, mem = ss.size(shape)
@@ -422,7 +424,7 @@ def test_queue_owner_cannot_be_overridden(option, tmp_path):
         ["suite", "queue", "--lustre-tree", str(tmp_path), "sanity", option]
     )
     with pytest.raises(SystemExit):
-        sq.config_from_args(args)
+        queue_command.config_from_args(args)
 
 
 @pytest.mark.parametrize(
@@ -457,7 +459,10 @@ def test_disk_options_reach_the_same_template(
 
     def ops(*extra):
         return sq.Ops(
-            sq.config_from_args(parser.parse_args(args + list(extra))), tmp_path
+            queue_command.config_from_args(
+                parser.parse_args(args + list(extra))
+            ),
+            tmp_path,
         )
 
     direct = ops("--root-size=12G", "--disk-cache=writeback")
@@ -499,7 +504,7 @@ def test_template_uses_the_kernel_selected_for_create(
             "sanity@named",
         ]
     )
-    cfg = sq.config_from_args(args)
+    cfg = queue_command.config_from_args(args)
     ops = sq.Ops(cfg, tmp_path)
     argv = ops.create_argv("template", "named")
     assert (

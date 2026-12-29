@@ -14,8 +14,15 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_plan,
+    queue_summary,
+    run_record,
+    suite_run,
+)
 from ltvm_pkg import random_order as ro
-from ltvm_pkg import run_record, suite_run
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_plan import results_yml
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -500,7 +507,7 @@ class TestQueue:
         job = jobs[0]
         assert job["state"] == "done"
         assert job["attempts"][1]["only"] == order[2:]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 6
         assert s["random_order"]["seed"] == SEED
 
@@ -537,7 +544,7 @@ class TestQueue:
         q.run()
         dest = tmp_path / jobs[0]["attempts"][0]["dest"]
         _collected(dest, order, order[::-1], order)
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["random_order"]["not_as_planned"] == ["sanity"]
         att = s["jobs"][0]["attempts"][0]
         assert att["random_order"]["matches"] is False
@@ -550,15 +557,15 @@ class TestQueue:
             "argv",
             ["ltvm", "suite", "queue", "sanity", "--random-order", "-n"],
         )
-        cfg = sq.random_order_config(
+        cfg = queue_command.random_order_config(
             argparse.Namespace(random_order=True, random_seed=None)
         )
         seed = cfg["random_order"]["seed"]
         assert cfg["random_order"]["replay"] == (
             f"ltvm suite queue sanity --random-seed {seed}"
         )
-        assert sq.random_order_config(argparse.Namespace()) == {}
-        lines = sq.random_order_lines(cfg)
+        assert queue_command.random_order_config(argparse.Namespace()) == {}
+        lines = queue_plan.random_order_lines(cfg)
         assert lines[0].startswith(f"random order: seed {seed}")
 
     def test_resume_refuses_a_new_order(self, tmp_path: Path) -> None:
@@ -578,13 +585,13 @@ class TestQueue:
             random_seed=None,
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
 
     def test_run_order(self) -> None:
         cfg = {"random_order": {"seed": SEED}}
         job = {"suite": "sanity"}
-        assert sq.run_order({}, job, ["2", "1"]) == ["2", "1"]
-        assert sq.run_order(cfg, job, None) is None
-        assert sq.run_order(cfg, job, ["1", "2", "3"]) == ro.order(
+        assert queue_base.run_order({}, job, ["2", "1"]) == ["2", "1"]
+        assert queue_base.run_order(cfg, job, None) is None
+        assert queue_base.run_order(cfg, job, ["1", "2", "3"]) == ro.order(
             SEED, "sanity", ["1", "2", "3"]
         )

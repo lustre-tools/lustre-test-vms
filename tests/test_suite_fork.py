@@ -22,6 +22,10 @@ from ltvm_pkg import (
     mem_packing,
     nic_cmdline,
     qemu_run,
+    queue_base,
+    queue_command,
+    queue_plan,
+    queue_watch,
     shmlink,
     shmrdma,
     suite_fork,
@@ -232,7 +236,7 @@ def test_intel_mac_queues_use_ordinary_vms(
     )
     cfg = {"fork": True, "lustre_tree": str(tmp_path), "target": target}
     jobs = [{"id": "1", "suite": "sanity", "tests": ["1"], "state": "pending"}]
-    note = suite_queue.plan_forks(jobs, cfg, check=_probe_host)
+    note = queue_plan.plan_forks(jobs, cfg, check=_probe_host)
     assert note is not None
     assert note.startswith("Skipping mounted templates for this queue")
     assert "accelerator" in note
@@ -289,7 +293,7 @@ def test_queue_dry_run_reports_one_fallback_note(
             *flags,
         ]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     captured = capsys.readouterr()
     plan = json.loads(captured.out)
     assert plan["config"]["fork"] is enabled
@@ -320,7 +324,7 @@ def test_resume_keeps_the_saved_fork_setting(
         if saved.get("fork")
         else {"state": "pending"}
     )
-    (tmp_path / suite_queue.STATE).write_text(
+    (tmp_path / queue_base.STATE).write_text(
         json.dumps({"config": saved, "jobs": [job]})
     )
     calls = []
@@ -335,12 +339,12 @@ def test_resume_keeps_the_saved_fork_setting(
         return 0
 
     monkeypatch.setattr(suite_fork, "host_problem", probe)
-    monkeypatch.setattr(suite_queue, "prepare_resume", lambda queue: None)
-    monkeypatch.setattr(suite_queue, "_run", run)
+    monkeypatch.setattr(queue_command, "prepare_resume", lambda queue: None)
+    monkeypatch.setattr(queue_command, "_run", run)
     args = ltvm.build_parser().parse_args(
         ["suite", "queue", "--resume", str(tmp_path), *flags]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     assert len(calls) == checks
 
 
@@ -368,7 +372,7 @@ def test_failover_pairs_can_fork():
     spec = suite_shape.parse("cluster:failover=mds+oss", {})
     job = {"suite": "mmp", "shape": "fo", "state": "pending"}
     cfg = {"fork": True, "shapes": {"fo": spec}}
-    assert suite_queue.plan_forks([job], cfg, check=lambda: None) is None
+    assert queue_plan.plan_forks([job], cfg, check=lambda: None) is None
     assert job["fork_group"]
 
 
@@ -419,7 +423,7 @@ def whpx_plan(tmp_path, monkeypatch):
             "est": 1,
             "shape": kind,
         }
-        note = suite_queue.plan_forks([job], cfg, check=lambda: None)
+        note = queue_plan.plan_forks([job], cfg, check=lambda: None)
         return cfg, job, note
 
     return plan
@@ -700,9 +704,9 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     scripts = tmp_path / "lustre" / "tests"
     scripts.mkdir(parents=True)
     (scripts / "sanity.sh").write_text("test_1() { true; }\n")
-    suite_queue.plan_forks([job], q.cfg, check=lambda: None)
+    queue_plan.plan_forks([job], q.cfg, check=lambda: None)
     q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    q.disk = suite_queue.DiskWatch(q, 0)
+    q.disk = queue_watch.DiskWatch(q, 0)
     forecast_kinds = []
     monkeypatch.setattr(
         q.disk.history,
@@ -1862,7 +1866,7 @@ def test_suites_on_one_shape_are_one_group(tmp_path, monkeypatch):
     for job in jobs:
         job["state"] = "pending"
     cfg = {"fork": True, "lustre_tree": str(tmp_path), "shapes": shapes}
-    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None) is None
+    assert queue_plan.plan_forks(jobs, cfg, check=lambda: None) is None
     first, *others = [job["fork_group"] for job in jobs]
     assert others[:2] == [first, first]
     assert len({first, *others}) == 3
@@ -1881,7 +1885,7 @@ def _planned(shapes, names, **cfg):
     for job in jobs:
         job["state"] = "pending"
     cfg = {"fork": True, "lustre_tree": "/t", "shapes": shapes} | cfg
-    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None) is None
+    assert queue_plan.plan_forks(jobs, cfg, check=lambda: None) is None
     return jobs, cfg
 
 
@@ -1912,7 +1916,7 @@ def test_whpx_shapes_get_no_base_template(monkeypatch):
     assert all(job["fork_base"] for job in jobs)
 
     monkeypatch.setenv("LTVM_BACKEND", "whpx")
-    assert suite_queue.plan_forks(jobs, cfg, check=lambda: None)
+    assert queue_plan.plan_forks(jobs, cfg, check=lambda: None)
     for job in jobs:
         assert not {"fork_base", "fork_group"} & set(job)
         assert job["fork_reason"] == "the WHPX backend"

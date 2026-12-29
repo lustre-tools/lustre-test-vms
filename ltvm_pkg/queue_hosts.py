@@ -31,18 +31,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import bisect_hosts, suite_queue, suite_schedule, suite_shape
-from .bisect_hosts import Host, HostError
-from .suite_queue import (
-    EXIT_ERROR,
-    EXIT_OK,
-    LOG,
-    STATE,
-    _fmt,
-    die,
-    job_shape,
-    now,
+from . import (
+    bisect_hosts,
+    queue_base,
+    queue_command,
+    queue_control,
+    queue_plan,
+    queue_summary,
+    suite_queue,
+    suite_schedule,
+    suite_shape,
 )
+from .bisect_hosts import Host, HostError
+from .qemu_run import die
+from .queue_base import LOG, STATE, _fmt, job_shape
+from .vm_state import EXIT_ERROR, EXIT_OK
 
 HOSTS = "hosts.json"
 POLL_S = 5.0
@@ -164,11 +167,11 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
         )
 
         def image() -> None:
-            cfg["image_lustre"] = suite_queue.image_lustre_from_args(ns)
+            cfg["image_lustre"] = queue_command.image_lustre_from_args(ns)
 
         if why_not := _refusal(image):
             problems.append(why_not)
-    for check in (suite_queue.check_variants, suite_queue.check_rdma):
+    for check in (queue_plan.check_variants, queue_plan.check_rdma):
         if why_not := _refusal(check, cfg, jobs):
             problems.append(why_not)
     if cfg.get("snapshots"):
@@ -183,13 +186,13 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
         {"config": cfg, "jobs": jobs, "vms": []},
         suite_queue.Ops(cfg, here),
     )
-    if names := suite_queue.machines_in_the_way(q):
+    if names := queue_command.machines_in_the_way(q):
         problems.append(
             f"it has a VM or cluster {names[0]} already; give the host "
             "another prefix="
         )
     room = suite_schedule.host(
-        cfg["resource_target"], None, {}, suite_queue.machine_caps(cfg)
+        cfg["resource_target"], None, {}, queue_base.machine_caps(cfg)
     )
     return {
         "problems": problems,
@@ -598,7 +601,7 @@ class Spread:
                         "config": theirs,
                         "jobs": s.jobs,
                         "vms": [],
-                        "started": now(),
+                        "started": queue_base.now(),
                         "finished": None,
                     },
                     indent=1,
@@ -638,7 +641,7 @@ class Spread:
         r = self.record["hosts"][name]
         with self.lock:
             r["launches"] += 1
-            r["launched"] = now()
+            r["launched"] = queue_base.now()
             self.save()
         try:
             bisect_hosts.start_queue(self.hosts[name], r["qdir"])
@@ -646,7 +649,7 @@ class Spread:
             # It may have started all the same: follow() finds out.
             self.log(str(e))
         with self.lock:
-            r["launched"] = now()
+            r["launched"] = queue_base.now()
             self.save()
 
     def follow(self, name: str) -> None:
@@ -661,7 +664,7 @@ class Spread:
             return
         if not r["launches"]:
             self.launch(name)
-        since = now()
+        since = queue_base.now()
         while not self.stopping.is_set():
             try:
                 state = bisect_hosts.queue_state(h, r["qdir"])
@@ -669,7 +672,10 @@ class Spread:
                 if state == "done":
                     h.rsync_from(r["qdir"], self.copy_of(name))
                     break
-                if state == "dead" and now() - r["launched"] > START_GRACE_S:
+                if (
+                    state == "dead"
+                    and queue_base.now() - r["launched"] > START_GRACE_S
+                ):
                     if r["launches"] >= MAX_LAUNCHES:
                         raise RunnerDied(
                             f"{name}: its queue's runner died "
@@ -678,9 +684,11 @@ class Spread:
                         )
                     self.log(f"{name}: its queue's runner is gone; resuming it")
                     self.launch(name)
-                since = now()
+                since = queue_base.now()
             except HostError as e:
-                if now() - since > LOST_S or isinstance(e, RunnerDied):
+                if queue_base.now() - since > LOST_S or isinstance(
+                    e, RunnerDied
+                ):
                     raise
                 self.log(f"{e}; trying again")
             self.stopping.wait(POLL_S)
@@ -741,8 +749,8 @@ class Spread:
         """Follow every host's queue to its end; the queue's exit code."""
         import signal
 
-        held = suite_queue._lock(self.qdir)
-        old = signal.signal(signal.SIGTERM, suite_queue._on_sigterm)
+        held = queue_base._lock(self.qdir)
+        old = signal.signal(signal.SIGTERM, queue_command._on_sigterm)
         try:
             self._follow_all()
         except KeyboardInterrupt:
@@ -763,11 +771,11 @@ class Spread:
             if r.get("lost")
         }
         if not lost:
-            state["finished"] = now()
+            state["finished"] = queue_base.now()
         tmp = self.qdir / f".{STATE}.tmp"
         tmp.write_text(json.dumps(state, indent=1))
         os.replace(tmp, self.qdir / STATE)
-        summary = suite_queue.summarize(self.qdir, state)
+        summary = queue_summary.summarize(self.qdir, state)
         summary["hosts"] = {
             n: {"jobs": r["jobs"], "queue_dir": r["qdir"]}
             | ({"lost": r["lost"]} if r.get("lost") else {})
@@ -777,14 +785,14 @@ class Spread:
         if self.use_json:
             print(json.dumps(summary, indent=2))
         else:
-            suite_queue.print_summary(summary)
+            queue_summary.print_summary(summary)
         for name, why in lost.items():
             print(
                 f"error: {name}'s results are not in: {why}\n  try again "
                 f"with: ltvm suite queue --resume {self.qdir}",
                 file=sys.stderr,
             )
-        return EXIT_ERROR if lost else suite_queue.queue_exit(summary)
+        return EXIT_ERROR if lost else queue_summary.queue_exit(summary)
 
     # -- one state of all of them
 
@@ -848,7 +856,7 @@ def _qdir(where: str) -> Path:
 
 def resume(where: str, use_json: bool) -> int:
     spread = Spread.load(_qdir(where), use_json)
-    if suite_queue.runner_alive(spread.qdir):
+    if queue_base.runner_alive(spread.qdir):
         die(f"another runner is working on {spread.qdir}")
     for r in spread.record["hosts"].values():
         # Its runner may have been stopped: start it again at once.
@@ -899,7 +907,7 @@ def status(where: str, use_json: bool) -> int:
         except (HostError, ValueError) as e:
             why = str(e) if isinstance(e, HostError) else p.stdout.strip()
             hosts[name] = {"error": why[-500:]}
-    following = suite_queue.runner_alive(spread.qdir)
+    following = queue_base.runner_alive(spread.qdir)
     if use_json:
         out = {
             "queue_dir": str(spread.qdir),
@@ -917,7 +925,7 @@ def status(where: str, use_json: bool) -> int:
             if "error" in st:
                 print(st["error"])
             else:
-                suite_queue.print_status(st)
+                queue_control.print_status(st)
     bad = any("error" in st for st in hosts.values())
     return EXIT_ERROR if bad else EXIT_OK
 
@@ -925,8 +933,8 @@ def status(where: str, use_json: bool) -> int:
 def stop(where: str, wait: float) -> int:
     """Stop following the queue, then every host's runner."""
     spread = Spread.load(_qdir(where))
-    if suite_queue.runner_alive(spread.qdir):
-        rc = suite_queue.stop_runner(spread.qdir, wait)
+    if queue_base.runner_alive(spread.qdir):
+        rc = queue_control.stop_runner(spread.qdir, wait)
         if rc != EXIT_OK:
             return rc
     answers = _ask(spread, ["--stop", "QDIR"], timeout=wait + 120)

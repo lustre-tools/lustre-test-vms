@@ -21,6 +21,8 @@ from ltvm_pkg import disk_floor as qd
 from ltvm_pkg import disk_reserve as dr
 from ltvm_pkg import (
     disk_usage,
+    queue_base,
+    queue_watch,
     suite_shape,
     vm_cluster,
     vm_commands,
@@ -98,8 +100,8 @@ class TestTwoAdmitters:
         (tmp_path / "b").mkdir()
         qa = _queue(tmp_path / "a", [], HookOps({}))
         qb = _queue(tmp_path / "b", [], HookOps({}))
-        qa.disk = sq.DiskWatch(qa, 15 * G, statvfs=st)
-        qb.disk = sq.DiskWatch(qb, 15 * G, statvfs=st)
+        qa.disk = queue_watch.DiskWatch(qa, 15 * G, statvfs=st)
+        qb.disk = queue_watch.DiskWatch(qb, 15 * G, statvfs=st)
         qa.vm_record("tt-a1", 1)
         qb.vm_record("tt-b1", 1)
         assert qa.disk.admit("tt-a1", "single").ok
@@ -108,7 +110,7 @@ class TestTwoAdmitters:
         assert "running machines' growth" in r.reason
         assert not (qb.live_record("tt-b1") or {}).get("disk_admitted")
         # The first queue's machine destroyed, its tick drops it.
-        (qa.live_record("tt-a1") or {})["destroyed"] = sq.now()
+        (qa.live_record("tt-a1") or {})["destroyed"] = queue_base.now()
         qa.disk.tick()
         assert qb.disk.admit("tt-b1", "single").ok
 
@@ -116,7 +118,7 @@ class TestTwoAdmitters:
         st = _statvfs(22 * G)
         (tmp_path / "a").mkdir()
         q = _queue(tmp_path / "a", [], HookOps({}))
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=st)
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=st)
         q.vm_record("tt-a1", 1)
         assert q.disk.admit("tt-a1", "single").ok
         grow = qd.Growth.of(suite_shape.single_default({}))
@@ -359,7 +361,7 @@ def test_queue_reserves_the_disks_create_will_allocate(
             *prealloc,
         ],
     )
-    watch = sq.DiskWatch(q, 15 * G)
+    watch = queue_watch.DiskWatch(q, 15 * G)
     watch.history = disk_usage.History(tmp_path / "empty.json")
     assert watch.candidate("single").data == (8 if prealloc else 4) * G
     assert watch.candidate("cluster").data == (16 if prealloc else 8) * G
@@ -374,7 +376,7 @@ def test_history_cannot_discount_preallocated_disks(
         HookOps({}),
         create_opts=["--disk-prealloc", "--disk-size=1G"],
     )
-    watch = sq.DiskWatch(q, 15 * G)
+    watch = queue_watch.DiskWatch(q, 15 * G)
     small = sq.resource_estimate.Estimate(M, 0, M)
     monkeypatch.setattr(
         watch,
@@ -396,7 +398,7 @@ def test_queue_records_disk_end_and_peak(
     root = _write(tmp_path / "root", 4 * M)
     data = _write(tmp_path / "data", 3 * M)
     ops.disk_files = lambda vm, shape: ([root], [data, data])  # type: ignore[method-assign]
-    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     q.run()
 
     att = job["attempts"][0]
@@ -419,7 +421,7 @@ def test_learned_admission_and_an_overrun_on_the_host(
     tmp_path: Path, rdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     q = _queue(tmp_path, [], HookOps({}))
-    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(22 * G))
+    q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(22 * G))
     q.disk.history = disk_usage.History(tmp_path / "usage.json")
     q.disk.history.record(
         q.disk._key("single"), "sanity", qd.Growth(512 * M, 128 * M)
@@ -453,7 +455,7 @@ def test_learned_admission_and_an_overrun_on_the_host(
 def _start_attempt(
     job: dict[str, Any], vm: str, **fields: Any
 ) -> dict[str, Any]:
-    attempt = {"started": sq.now(), "only": job["only"], **fields}
+    attempt = {"started": queue_base.now(), "only": job["only"], **fields}
     job["attempts"].append(attempt)
     job.update(state="running", vm=vm)
     return attempt
@@ -468,7 +470,9 @@ def test_near_floor_evicts_only_a_measured_running_attempt(
     job = _job("sanity", ["1"], 1)
     q = _queue(tmp_path, [job], ops)
     free = 100 * G
-    q.disk = sq.DiskWatch(q, 15 * G, statvfs=lambda path: _statvfs(free)(path))
+    q.disk = queue_watch.DiskWatch(
+        q, 15 * G, statvfs=lambda path: _statvfs(free)(path)
+    )
     q.disk.history = disk_usage.History(tmp_path / "usage.json")
     q.vm_record("tt-q1", 1)
     assert q.disk.admit("tt-q1", "single").ok
@@ -525,7 +529,7 @@ def test_disk_eviction_waits_for_the_other_queues_cleanup(
         job = _job("sanity", ["1"], 1)
         ops = HookOps({})
         q = _queue(folder, [job], ops)
-        q.disk = sq.DiskWatch(
+        q.disk = queue_watch.DiskWatch(
             q, 15 * G, statvfs=lambda path: _statvfs(free)(path)
         )
         q.disk.history = disk_usage.History(folder / "usage.json")
@@ -547,7 +551,7 @@ def test_disk_eviction_waits_for_the_other_queues_cleanup(
     second.tick()
     assert killed == ["tt-q1"]
 
-    victim["destroyed"] = sq.now()
+    victim["destroyed"] = queue_base.now()
     first.tick()
     second.tick()
     assert killed == ["tt-q1", "tt-q2"]
@@ -558,7 +562,7 @@ def test_disk_evictions_learn_peaks_and_stop_at_the_job_limit(
 ) -> None:
     job = _job("sanity", ["1"], 1)
     q = _queue(tmp_path, [job], HookOps({}))
-    q.disk = sq.DiskWatch(q, 15 * G)
+    q.disk = queue_watch.DiskWatch(q, 15 * G)
     q.disk.history = disk_usage.History(tmp_path / "usage.json")
     q.disk.eviction_limit = 2
     key = q.disk._key("single")
@@ -591,10 +595,10 @@ def test_old_single_record_is_sampled_without_nodes_field(
     q = _queue(tmp_path, [job], ops)
     root = _write(tmp_path / "root", 4 * M)
     ops.disk_files = lambda vm, shape: ([root], [])  # type: ignore[method-assign]
-    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     vm = "tt-q1"
     rec = q.vm_record(vm, 1)
-    rec.update(up=sq.now())
+    rec.update(up=queue_base.now())
     rec.pop("nodes")
     att = _start_attempt(job, vm)
 
@@ -729,7 +733,7 @@ class TestOtherFilesystems:
             HookOps({}),
             cluster_create_opts=[f"--disk-dir={hdd}"],
         )
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
         assert q.disk.admit("tt-q1", "single").ok
         held = q.disk.admit("tt-q-cl1", "cluster")
         assert not held.ok and str(hdd) in held.reason
@@ -742,7 +746,7 @@ class TestOtherFilesystems:
     ) -> None:
         overlays, hdd = dirs
         q = _queue(tmp_path, [], HookOps({}))
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=self._free(hdd))
         other = dr.Reservation(rdir, "other")
         try:
             other.set([dr.Machine("big", ("big",), overlays, G, hdd, 30 * G)])
@@ -856,7 +860,7 @@ class TestFileBackedRam:
     ) -> None:
         q = _queue(windows, [], HookOps({}))
         q.cfg["create_opts"] = ["--backend", "whpx", "--mem=8192"]
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(19 * G))
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(19 * G))
         q.vm_record("tt-a1", 1)
         blocked = q.disk.admit("tt-a1", "single")
         assert not blocked.ok
@@ -957,7 +961,7 @@ def test_shared_template_charged_once_across_reservations(
             assert room.filesystems[0].free == 16 * G
             dr._mine.pop(rdir).release()
         q = _queue(tmp_path, [], HookOps({}))
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
         q.disk.tick()
         assert q.state["disk"]["shared_bases"] == {str(base.path): held}
         assert len(walks) == 3
@@ -1058,7 +1062,7 @@ def test_planning_room_uses_same_claims_without_reserving(
     from ltvm_pkg.resource_estimate import Estimate
 
     q = _queue(tmp_path, [], HookOps({}))
-    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(18 * G))
+    watch = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(18 * G))
     watch.history = disk_usage.History(tmp_path / "usage.json")
     watch.history.record_job(
         watch._key("single"),
@@ -1102,11 +1106,11 @@ def test_planning_baseline_credits_only_this_queues_files(
     tmp_path: Path, rdir: Path
 ) -> None:
     q = _queue(tmp_path, [], HookOps({}))
-    q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     path = _write(tmp_path / "own-disk", 8 * M)
     q.ops.disk_files = lambda vm, shape: ([path], [path])  # type: ignore[method-assign]
     own = q.vm_record("tt-q1", 1)
-    own["up"] = sq.now()
+    own["up"] = queue_base.now()
     other = dr.Reservation(rdir, "other")
     try:
         other.set([_machine("other", q.disk.root_dir("single"), 80 * M)])
@@ -1125,7 +1129,7 @@ def test_unseen_standard_queue_counts_sparse_disks_with_a_margin(
     tmp_path, rdir
 ):
     q = _queue(tmp_path, [], HookOps({}))
-    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(37 * G))
+    watch = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(37 * G))
     watch.history = disk_usage.History(tmp_path / "empty.json")
     machines = [watch.candidate("single", "sanity") for _ in range(12)]
 
@@ -1150,7 +1154,7 @@ def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
     directory.mkdir(parents=True)
     path = _write(directory / "guest.ram", 8 * M)
     size = qd.allocated([path])
-    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    watch = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     q.disk = watch
     q.vm_record("tt-q1", 1)
     machine = watch.candidate("single", "sanity", name="tt-q1")
@@ -1185,7 +1189,7 @@ def test_fork_overrun_reserves_more_than_held_without_charging_full_disk(
     tmp_path, rdir
 ):
     q = _queue(tmp_path, [], HookOps({}))
-    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    watch = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     fields = watch._candidate_fields("tt-q1", "single", disk_usage.FORK)
     base = dr.SharedBase("template", tmp_path / "template")
     fields.update(base.as_dict(), disk_overrun=True, disk_held=[M, 2 * G])
@@ -1202,7 +1206,7 @@ def test_an_overrun_with_a_forecast_owes_a_share_of_what_it_holds(
     tmp_path: Path, rdir: Path, alive: bool
 ) -> None:
     q = _queue(tmp_path, [], HookOps({}))
-    watch = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
+    watch = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     fields = watch._candidate_fields("tt-q1", "single", disk_usage.ORDINARY)
     assert fields["disk_forecast"]
     fields.update(disk_overrun=True)

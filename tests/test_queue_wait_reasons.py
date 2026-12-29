@@ -11,8 +11,13 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import launch_waits
-from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import (
+    launch_waits,
+    queue_base,
+    queue_control,
+    queue_summary,
+    queue_watch,
+)
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps, _statvfs
 
@@ -30,7 +35,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     c = Clock()
-    monkeypatch.setattr(sq, "now", c)
+    monkeypatch.setattr(queue_base, "now", c)
     return c
 
 
@@ -64,7 +69,7 @@ class LaunchOps(HookOps):
 
 
 def _log(qdir: Path) -> str:
-    return (qdir / sq.LOG).read_text()
+    return (qdir / queue_base.LOG).read_text()
 
 
 def _up_line(qdir: Path) -> str:
@@ -79,7 +84,9 @@ class TestUpLine:
         q = _queue(tmp_path, [_job("a", ["1"], 60)], ops, max_vms=1)
         ops.qdir = tmp_path
         free = {"/": 0}
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=lambda p: _statvfs(free)(p))
+        q.disk = queue_watch.DiskWatch(
+            q, 15 * G, statvfs=lambda p: _statvfs(free)(p)
+        )
 
         def wait(seconds: float) -> None:
             clock.t += 90
@@ -150,15 +157,15 @@ def _state(rec: dict[str, Any]) -> dict[str, Any]:
 class TestStatus:
     @pytest.fixture(autouse=True)
     def _alive(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(sq, "runner_alive", lambda qdir: True)
+        monkeypatch.setattr(queue_control, "runner_alive", lambda qdir: True)
         monkeypatch.setattr(
-            sq, "disk_status", lambda cfg, state: {"filesystems": []}
+            queue_control, "disk_status", lambda cfg, state: {"filesystems": []}
         )
 
     def test_a_held_machine_says_why(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path,
             _state({"waiting": {"reason": "share", "since": 880.0}}),
             t=1000.0,
@@ -172,7 +179,7 @@ class TestStatus:
                 "held_s": 120,
             }
         ]
-        sq.print_status(st)
+        queue_control.print_status(st)
         out = capsys.readouterr().out
         assert "tt-q1 held 2m00s for fair share" in out
         assert "memory" not in out
@@ -184,7 +191,7 @@ class TestStatus:
         (tmp_path / "vms" / "tt-q1.waits").write_text(
             json.dumps({"vm": "tt-q1", "reason": "cpu", "at": 950.0}) + "\n"
         )
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path,
             _state({"waiting": {"reason": "create", "since": 940.0}}),
             t=1000.0,
@@ -193,7 +200,7 @@ class TestStatus:
         assert (h["reason"], h["label"]) == ("cpu", "host CPUs")
 
     def test_a_create_not_held_is_making_its_vm(self, tmp_path: Path) -> None:
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path,
             _state({"waiting": {"reason": "create", "since": 940.0}}),
             t=1000.0,
@@ -210,15 +217,15 @@ class TestStatus:
             "since": 700.0,
             "logged": True,
         }
-        st = sq.queue_status(tmp_path, state, t=1000.0)
+        st = queue_control.queue_status(tmp_path, state, t=1000.0)
         assert st["short"]["held_s"] == 300
-        sq.print_status(st)
+        queue_control.print_status(st)
         out = capsys.readouterr().out
         assert "no room for another machine for 5m00s" in out
         assert "disk space: 9.0G wanted on /d" in out
 
     def test_a_booted_machine_is_not_held(self, tmp_path: Path) -> None:
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path, _state({"booted": 950.0, "waiting": None}), t=1000.0
         )
         assert st["held"] == []
@@ -236,7 +243,7 @@ class TestSummary:
                 "waits": {"disk": 60.0, "cpu": 30.0},
             }
         )
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         # The old key keeps its meaning: all of the time before boot.
         assert c["memory_wait_hours"] == round(100 / 3600, 3)
         assert c["wait_hours_by_reason"] == {
@@ -249,7 +256,7 @@ class TestSummary:
         self, tmp_path: Path
     ) -> None:
         state = _state({"booted": 1000.0, "up": 1100.0, "destroyed": 1900.0})
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         assert c["wait_hours_by_reason"] == {"unknown": round(100 / 3600, 3)}
 
 

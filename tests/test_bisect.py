@@ -19,8 +19,7 @@ import pytest
 
 from ltvm_pkg import bisect as bi
 from ltvm_pkg import bisect_hosts as bh
-from ltvm_pkg import mem_snapshot, suite_run
-from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import mem_snapshot, queue_base, suite_run
 from ltvm_pkg.bisect_search import FAIL, INFRA, MISSING, PASS, SKIP
 from tests.test_suite_plan import results_yml
 
@@ -367,7 +366,7 @@ class TestJudge:
                 {"id": "other", "state": "done", "attempts": [a]},
             ]
         }
-        (tmp_path / sq.STATE).write_text(json.dumps(state))
+        (tmp_path / queue_base.STATE).write_text(json.dumps(state))
         out = bi.judge_queue(tmp_path, ["1"])
         assert [(r["commit"], r["outcome"]) for r in out] == [
             ("c1", PASS),
@@ -438,7 +437,7 @@ class Fake:
     def start_queue(self, host: bh.Host, qdir: str) -> None:
         self.queues.append(qdir)
         q = Path(qdir)
-        state = json.loads((q / sq.STATE).read_text())
+        state = json.loads((q / queue_base.STATE).read_text())
         for job in state["jobs"]:
             sha_ = job["bisect"]["commit"]
             tree = state["config"]["shapes"][job["shape"]]["lustre_tree"]
@@ -452,7 +451,7 @@ class Fake:
             )
             job["attempts"] = [{"verdict": "done", "dest": f"jobs/{job['id']}"}]
             job["state"] = "done"
-        (q / sq.STATE).write_text(json.dumps(state))
+        (q / queue_base.STATE).write_text(json.dumps(state))
         (q / "summary.json").write_text("{}")
 
 
@@ -596,7 +595,7 @@ class TestRun:
                 configure="--disable-gss",
             )
         )
-        q = json.loads(Path(fake.queues[0], sq.STATE).read_text())
+        q = json.loads(Path(fake.queues[0], queue_base.STATE).read_text())
         cfg = q["config"]
         assert cfg["lustre_tree"].endswith("each-shape-has-its-own-tree")
         assert cfg["prefix"] == "co110-b"
@@ -617,7 +616,7 @@ class TestRun:
         bi.cmd_bisect_commits(
             _args(tmp_path, r, good=shas[0], bad=shas[-1], **kw)
         )
-        q = json.loads(Path(fake.queues[0], sq.STATE).read_text())
+        q = json.loads(Path(fake.queues[0], queue_base.STATE).read_text())
         cfg: dict[str, Any] = q["config"]
         return cfg
 
@@ -892,12 +891,12 @@ class TestRun:
             fake.start_queue(host, qdir)
             if not (host.remote and "/rounds/1/" in qdir):
                 return
-            state = json.loads((Path(qdir) / sq.STATE).read_text())
+            state = json.loads((Path(qdir) / queue_base.STATE).read_text())
             for job in state["jobs"]:
                 att = job["attempts"][0]
                 att["verdict"] = "setup-fail"
                 (Path(qdir) / att["dest"] / "logs/results.yml").unlink()
-            (Path(qdir) / sq.STATE).write_text(json.dumps(state))
+            (Path(qdir) / queue_base.STATE).write_text(json.dumps(state))
 
         monkeypatch.setattr(bh, "start_queue", start)
         monkeypatch.setattr(bh, "check_controller", lambda hosts: None)
@@ -962,7 +961,7 @@ class TestRun:
         )
         assert rc == bi.EXIT_OK
         assert installed and installed[0] == "test -e $MOUNT\n"
-        q = json.loads(Path(fake.queues[0], sq.STATE).read_text())
+        q = json.loads(Path(fake.queues[0], queue_base.STATE).read_text())
         assert q["jobs"][0]["suite"] == bi.SCRIPT_SUITE
         assert q["jobs"][0]["only"] == ["1"]
 
@@ -1608,8 +1607,8 @@ class TestStop:
     _RUNNER = """
 import signal, sys
 from pathlib import Path
-from ltvm_pkg import suite_queue as sq
-held = sq._lock(Path(sys.argv[1]))
+from ltvm_pkg import queue_base
+held = queue_base._lock(Path(sys.argv[1]))
 print("up", flush=True)
 signal.pause()
 """
@@ -1655,7 +1654,7 @@ signal.pause()
         self, bdir: Path, kills: list[tuple[int, int]], capsys: Any
     ) -> None:
         """The lock file outlives its runner, whose pid may be reused."""
-        sq._lock(bdir).close()
+        queue_base._lock(bdir).close()
         assert self._stop(bdir) == bi.EXIT_OK
         assert kills == []
         assert "no runner is working on" in capsys.readouterr().out
@@ -1677,10 +1676,10 @@ signal.pause()
         capsys: Any,
         change: dict[str, Any],
     ) -> None:
-        with sq._lock(bdir):
-            info = sq.runner_info(bdir)
+        with queue_base._lock(bdir):
+            info = queue_base.runner_info(bdir)
             assert info is not None
-            (bdir / sq.LOCK).write_text(json.dumps({**info, **change}))
+            (bdir / queue_base.LOCK).write_text(json.dumps({**info, **change}))
             assert self._stop(bdir) == bi.EXIT_ERROR
         assert kills == []
         assert "not signalled" in capsys.readouterr().out
@@ -1688,7 +1687,7 @@ signal.pause()
     def test_a_runner_that_stays_is_an_error(
         self, bdir: Path, kills: list[tuple[int, int]], capsys: Any
     ) -> None:
-        with sq._lock(bdir):
+        with queue_base._lock(bdir):
             assert self._stop(bdir) == bi.EXIT_ERROR
         assert kills == [(os.getpid(), signal.SIGTERM)]
         assert "is still running" in capsys.readouterr().out

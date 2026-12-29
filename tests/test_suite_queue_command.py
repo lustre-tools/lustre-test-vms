@@ -14,7 +14,10 @@ import pytest
 
 from ltvm_pkg import (
     mem_snapshot,
+    queue_base,
+    queue_command,
     queue_hosts,
+    queue_plan,
     suite_fork,
     suite_plan,
     suite_shape,
@@ -55,7 +58,7 @@ def ran(monkeypatch: pytest.MonkeyPatch) -> list[sq.Queue]:
         held.close()
         return 7
 
-    monkeypatch.setattr(sq, "_run", run)
+    monkeypatch.setattr(queue_command, "_run", run)
     monkeypatch.setattr(sq.Ops, "exists", lambda *a: False)
     return queues
 
@@ -73,7 +76,12 @@ def _plan(tree: Path, *words: str) -> argparse.Namespace:
 def _dry(
     capsys: pytest.CaptureFixture[str], tree: Path, *words: str
 ) -> dict[str, Any]:
-    assert sq.cmd_suite_queue(_plan(tree, "--dry-run", "--json", *words)) == 0
+    assert (
+        queue_command.cmd_suite_queue(
+            _plan(tree, "--dry-run", "--json", *words)
+        )
+        == 0
+    )
     out: dict[str, Any] = json.loads(capsys.readouterr().out)
     return out
 
@@ -82,7 +90,7 @@ def _refused(
     capsys: pytest.CaptureFixture[str], args: argparse.Namespace
 ) -> str:
     with pytest.raises(SystemExit) as e:
-        sq.cmd_suite_queue(args)
+        queue_command.cmd_suite_queue(args)
     assert e.value.code == 1
     out, err = capsys.readouterr()
     assert out == ""
@@ -95,7 +103,7 @@ def _saved(tmp_path: Path, **cfg: Any) -> Path:
     qdir.mkdir()
     shapes = suite_shape.shapes_from_args([], {"mdt_disks": 1, "ost_disks": 3})
     config = {"shapes": shapes, "max_vms": 2, **cfg}
-    (qdir / sq.STATE).write_text(
+    (qdir / queue_base.STATE).write_text(
         json.dumps({"version": 1, "config": config, "jobs": [], "vms": []})
     )
     return qdir
@@ -106,13 +114,19 @@ class TestOtherActions:
 
     def test_probe(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(queue_hosts, "answer_probe", lambda text: text)
-        assert sq.cmd_suite_queue(_parse("--probe-host", "{}")) == "{}"
+        assert (
+            queue_command.cmd_suite_queue(_parse("--probe-host", "{}")) == "{}"
+        )
 
     def test_stop_and_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(sq, "cmd_queue_stop", lambda d, wait: (d, wait))
-        monkeypatch.setattr(sq, "cmd_queue_set", lambda args: args.set_dir)
-        assert sq.cmd_suite_queue(_parse("--stop", "q")) == ("q", 60)
-        assert sq.cmd_suite_queue(_parse("--set", "q")) == "q"
+        monkeypatch.setattr(
+            queue_command, "cmd_queue_stop", lambda d, wait: (d, wait)
+        )
+        monkeypatch.setattr(
+            queue_command, "cmd_queue_set", lambda args: args.set_dir
+        )
+        assert queue_command.cmd_suite_queue(_parse("--stop", "q")) == ("q", 60)
+        assert queue_command.cmd_suite_queue(_parse("--set", "q")) == "q"
 
     @pytest.mark.parametrize("flag", ["--resume", "--stop", "--set"])
     def test_hosts_are_fixed(
@@ -141,7 +155,7 @@ class TestResume:
             *("--require", "pass", "--weight", "2", "--disk-floor", "7G"),
             "--no-fork",
         )
-        assert sq.cmd_suite_queue(args) == 7
+        assert queue_command.cmd_suite_queue(args) == 7
         (q,) = ran
         got = {k: v for k, v in q.cfg.items() if k != "shapes"}
         want = {
@@ -156,7 +170,7 @@ class TestResume:
         }
         assert want.items() <= got.items()
         assert q.ops.cfg is q.cfg
-        assert f"resuming {qdir}" in (qdir / sq.LOG).read_text()
+        assert f"resuming {qdir}" in (qdir / queue_base.LOG).read_text()
 
     def test_keeps_the_rest(self, tmp_path: Path, ran: list[sq.Queue]) -> None:
         kept = dict(
@@ -169,7 +183,7 @@ class TestResume:
             disk_floor="9G",
         )
         qdir = _saved(tmp_path, **kept)
-        assert sq.cmd_suite_queue(_parse("--resume", str(qdir))) == 7
+        assert queue_command.cmd_suite_queue(_parse("--resume", str(qdir))) == 7
         assert kept.items() <= ran[0].cfg.items()
 
     @pytest.mark.parametrize(
@@ -197,11 +211,11 @@ class TestResume:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         qdir = _saved(tmp_path)
-        before = (qdir / sq.STATE).read_bytes()
+        before = (qdir / queue_base.STATE).read_bytes()
         args = _parse(*words, "--resume", str(qdir))
         assert said in _refused(capsys, args)
-        assert ran == [] and (qdir / sq.STATE).read_bytes() == before
-        assert not (qdir / sq.LOG).exists()
+        assert ran == [] and (qdir / queue_base.STATE).read_bytes() == before
+        assert not (qdir / queue_base.LOG).exists()
 
     def test_same_settings_given_again(
         self, tmp_path: Path, ran: list[sq.Queue], monkeypatch: Any
@@ -212,15 +226,15 @@ class TestResume:
             *("--resume", str(qdir), "--snapshots", "--timewarp"),
             *("--timewarp-vcpus", "9"),
         )
-        assert sq.cmd_suite_queue(args) == 7
+        assert queue_command.cmd_suite_queue(args) == 7
         assert ran[0].cfg["snapshots"] is True
-        assert "snapshots: off" not in (qdir / sq.LOG).read_text()
+        assert "snapshots: off" not in (qdir / queue_base.LOG).read_text()
 
     def test_no_queue_there(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         said = _refused(capsys, _parse("--resume", str(tmp_path / "none")))
-        assert f"cannot read {tmp_path / 'none' / sq.STATE}" in said
+        assert f"cannot read {tmp_path / 'none' / queue_base.STATE}" in said
 
     def test_spread_queue(
         self,
@@ -236,7 +250,7 @@ class TestResume:
         )
         where = str(tmp_path)
         args = _parse("--resume", where, "--json")
-        assert sq.cmd_suite_queue(args) == (where, True)
+        assert queue_command.cmd_suite_queue(args) == (where, True)
         for more in (["--max-vms", "4"], ["--no-fork"], ["--snapshots"]):
             said = _refused(capsys, _parse("--resume", where, *more))
             assert f"{more[0]}: this queue runs on several hosts" in said
@@ -320,7 +334,7 @@ class TestRefused:
         assert "--snapshots: no rootless VMs" in said
         assert ran == [] and not qdir.exists()
         problems.clear()
-        assert sq.cmd_suite_queue(_plan(tree, *words)) == 7
+        assert queue_command.cmd_suite_queue(_plan(tree, *words)) == 7
         assert ran[0].cfg["snapshots"] is True
 
     def test_directory_in_use(
@@ -331,11 +345,11 @@ class TestRefused:
         tmp_path: Path,
     ) -> None:
         qdir = _saved(tmp_path)
-        before = (qdir / sq.STATE).read_bytes()
+        before = (qdir / queue_base.STATE).read_bytes()
         words = ["sanity", "--queue-dir", str(qdir)]
         said = _refused(capsys, _plan(tree, *words))
         assert f"{qdir} already holds a queue; continue it with" in said
-        assert ran == [] and (qdir / sq.STATE).read_bytes() == before
+        assert ran == [] and (qdir / queue_base.STATE).read_bytes() == before
 
     def test_machines_in_the_way(
         self,
@@ -351,7 +365,7 @@ class TestRefused:
         said = _refused(capsys, _plan(tree, "sanity", *words))
         assert "VM or cluster mine1 exists already; give another" in said
         assert "(mine1 mine2)" in said
-        assert ran == [] and not (qdir / sq.STATE).exists()
+        assert ran == [] and not (qdir / queue_base.STATE).exists()
 
 
 class TestPlan:
@@ -394,7 +408,7 @@ class TestPlan:
         args = _plan(
             tree, "--dry-run", "--json", "sanity", "--subtests-key", "split"
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out, err = capsys.readouterr()
         plan = json.loads(out)
         assert {j["shape"]: j["tests"] for j in plan["jobs"]} == {
@@ -405,7 +419,7 @@ class TestPlan:
         assert "note: sanity: 1 subtests in no list of " in err
         assert err.count("run on the cluster\n") == 1
         args.verbose = True
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert "run on the cluster: 3\n" in capsys.readouterr().err
 
     def test_suite_that_cannot_be_listed(
@@ -421,7 +435,7 @@ class TestPlan:
         bad.parent.mkdir()
         bad.write_bytes(b"\xff\xfe")
         args = _plan(tree, "--dry-run", "--json", "sanity", "broken")
-        assert sq.cmd_suite_queue(args) == 1
+        assert queue_command.cmd_suite_queue(args) == 1
         plan = json.loads(capsys.readouterr().out)
         assert [j["suite"] for j in plan["jobs"]] == ["sanity"]
         (row,) = plan["excluded"]
@@ -433,7 +447,7 @@ class TestPlan:
         args = _plan(
             tree, "sanity", "broken", "--queue-dir", str(tmp_path / "q")
         )
-        assert sq.cmd_suite_queue(args) == 7
+        assert queue_command.cmd_suite_queue(args) == 7
         rows = json.loads((tmp_path / "q/pre-run-results.json").read_text())
         assert rows == plan["excluded"]
 
@@ -449,7 +463,7 @@ class TestPlan:
             *(tree, "--dry-run", "--json", "sanity", "sanityn"),
             *("--must-run", "sanity=2"),
         )
-        assert sq.cmd_suite_queue(args) == 1
+        assert queue_command.cmd_suite_queue(args) == 1
         plan = json.loads(capsys.readouterr().out)
         assert [j["suite"] for j in plan["jobs"]] == ["sanityn"]
         assert {(e["subtest"], e["status"]) for e in plan["excluded"]} == {
@@ -479,7 +493,7 @@ class TestPlan:
         def eligible(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
             cfg["timewarp_shapes"] = shapes
 
-        monkeypatch.setattr(sq, "plan_timewarp", eligible)
+        monkeypatch.setattr(queue_plan, "plan_timewarp", eligible)
         monkeypatch.setattr(
             sq.Queue,
             "timewarp_key",
@@ -538,7 +552,7 @@ class TestPlan:
         args = _parse(
             "--lustre-tree", str(tree), "--dry-run", "--json", "sanity"
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         (known,) = json.loads(capsys.readouterr().out)["jobs"]
         (without,) = _dry(capsys, tree, "sanity")["jobs"]
         assert known["est"] > 5 * without["est"]
@@ -553,15 +567,20 @@ class TestPlan:
         monkeypatch.setitem(
             suite_shape.SUBTEST_NEEDS, "sanity", {"2": suite_shape.SSK}
         )
-        monkeypatch.setattr(sq, "ssk_shape_problem", lambda *a: "no keys")
+        monkeypatch.setattr(
+            queue_plan, "ssk_shape_problem", lambda *a: "no keys"
+        )
         note = "note: 1 shared key subtests will skip, no keys\n"
-        assert sq.cmd_suite_queue(_plan(tree, "--dry-run", "sanity")) == 0
+        assert (
+            queue_command.cmd_suite_queue(_plan(tree, "--dry-run", "sanity"))
+            == 0
+        )
         assert note in capsys.readouterr().err
         args = _plan(
             *(tree, "--dry-run", "sanity@keys"),
             *("--shape", "keys=cluster:ssk=1"),
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert "shared key" not in capsys.readouterr().err
 
     def test_nested_suite_run_whole(
@@ -569,7 +588,7 @@ class TestPlan:
     ) -> None:
         tree = _tree(tmp_path, {**SCRIPTS, "dne_sanity.sh": DNE})
         args = _plan(tree, "--dry-run", "--json", "dne_sanity")
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out, err = capsys.readouterr()
         ((test, why),) = json.loads(out)["config"]["nested_whole"].items()
         assert test == "dne_sanity sanity" and "background" in why
@@ -602,15 +621,17 @@ class TestStart:
         tmp_path: Path,
     ) -> None:
         monkeypatch.setattr(
-            sq, "plan_forks", lambda jobs, cfg, check=None: "forks: some"
+            queue_plan,
+            "plan_forks",
+            lambda jobs, cfg, check=None: "forks: some",
         )
         qdir = tmp_path / "q"
         args = _plan(
             *(tree, "sanity", "--must-run", "sanity=2"),
             *("--queue-dir", str(qdir)),
         )
-        assert sq.cmd_suite_queue(args) == 7
-        state = json.loads((qdir / sq.STATE).read_text())
+        assert queue_command.cmd_suite_queue(args) == 7
+        state = json.loads((qdir / queue_base.STATE).read_text())
         assert list(state) == [
             *("version", "config", "jobs", "vms", "schedule"),
             *("started", "finished", "must_run"),
@@ -618,7 +639,7 @@ class TestStart:
         assert state["config"]["owner"] == f"suite-queue:{qdir}"
         assert [m["subtest"] for m in state["must_run"]["subtests"]] == ["2"]
         assert state["finished"] is None and state["vms"] == []
-        log = [x[9:] for x in (qdir / sq.LOG).read_text().splitlines()]
+        log = [x[9:] for x in (qdir / queue_base.LOG).read_text().splitlines()]
         assert log == [f"queue in {qdir}", "forks: some"]
         assert not (qdir / "pre-run-results.json").exists()
         out = capsys.readouterr().out
@@ -635,7 +656,7 @@ class TestStart:
         args = _plan(
             tree, "sanity", "--json", "--queue-dir", str(tmp_path / "q")
         )
-        assert sq.cmd_suite_queue(args) == 7
+        assert queue_command.cmd_suite_queue(args) == 7
         assert capsys.readouterr().out == ""
 
     def test_fork_note_of_a_dry_run(
@@ -654,14 +675,19 @@ class TestStart:
 
         monkeypatch.setattr(suite_fork, "host_problem", problem)
         monkeypatch.setattr(
-            sq, "plan_forks", lambda jobs, cfg, check=None: f"off: {check()}"
+            queue_plan,
+            "plan_forks",
+            lambda jobs, cfg, check=None: f"off: {check()}",
         )
-        assert sq.cmd_suite_queue(_plan(tree, "sanity", "--dry-run")) == 0
+        assert (
+            queue_command.cmd_suite_queue(_plan(tree, "sanity", "--dry-run"))
+            == 0
+        )
         out, err = capsys.readouterr()
         assert "off: no KVM\n" in err and "off:" not in out
         assert asked == [1]
         args = _plan(tree, "sanity", "--dry-run", "--no-fork")
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert asked == [1]
 
 
@@ -684,7 +710,10 @@ class TestHosts:
         shared = [i for h in plan["hosts"].values() for i in h["jobs"]]
         assert set(plan["hosts"]) == {"a", "b"}
         assert sorted(shared) == sorted(j["id"] for j in plan["jobs"])
-        assert sq.cmd_suite_queue(_plan(tree, "--dry-run", *self.WORDS)) == 0
+        assert (
+            queue_command.cmd_suite_queue(_plan(tree, "--dry-run", *self.WORDS))
+            == 0
+        )
         out = capsys.readouterr().out
         assert "host a: 1 jobs" in out and "host b: 1 jobs" in out
         assert "expected finish" not in out
@@ -709,13 +738,13 @@ class TestHosts:
             raise AssertionError("this host's machines are not asked for")
 
         monkeypatch.setattr(queue_hosts, "start", start)
-        monkeypatch.setattr(sq, "check_variants", here)
-        monkeypatch.setattr(sq, "check_rdma", here)
+        monkeypatch.setattr(queue_command, "check_variants", here)
+        monkeypatch.setattr(queue_command, "check_rdma", here)
         monkeypatch.setattr(mem_snapshot, "host_problems", lambda: here())
         qdir = tmp_path / "q"
         words = [*self.WORDS, "--snapshots", "--queue-dir", str(qdir)]
         args = _plan(tree, *words, *(["--json"] if as_json else []))
-        assert sq.cmd_suite_queue(args) == 9
+        assert queue_command.cmd_suite_queue(args) == 9
         ((shares, found, state, where, use_json),) = calls
         assert [s.host.name for s in shares] == ["a", "b"] == list(found)
         assert (where, use_json) == (qdir, as_json)

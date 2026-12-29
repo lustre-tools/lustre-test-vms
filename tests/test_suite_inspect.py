@@ -10,10 +10,10 @@ import pytest
 
 from ltvm_pkg import (
     ltsh_header,
+    queue_command,
     random_order,
     suite_inspect,
     suite_plan,
-    suite_queue,
     suite_shape,
 )
 from tests.test_ltsh_headers import _file, _req
@@ -113,7 +113,7 @@ def test_fills_free_and_base_exception_in_queue(
             "--json",
         ]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out, err = capsys.readouterr()
     plan = json.loads(out)
     jobs = {t: j for j in plan["jobs"] for t in j["tests"]}
@@ -150,7 +150,7 @@ def test_free_space_limit_gives_small_disks(
         "suite queue fileonly --dry-run --no-ci --no-fork --json".split()
         + ["--lustre-tree", str(tree)]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     plan = json.loads(capsys.readouterr().out)
     (job,) = plan["jobs"]
     shapes = plan["config"]["shapes"]

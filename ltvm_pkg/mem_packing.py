@@ -15,7 +15,7 @@ such VM or cluster to go there.  It does not
 need KSM (which priors apply follows what KSM is doing), it counts
 other users' QEMUs and build containers, and the suite queue runs a
 watcher that pauses or evicts only its own guests when the host runs
-short (suite_queue.QueueWatch).  It never falls back to the reserved
+short (queue_watch.QueueWatch).  It never falls back to the reserved
 count, which would admit under the watcher's lines.  An evictable
 guest is admitted on CPU by the host's measured busy share plus its
 expected use (qemu_run._pooled_cpu_shortfall); any other guest only

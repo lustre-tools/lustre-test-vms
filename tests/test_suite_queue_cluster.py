@@ -17,7 +17,14 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import podman_run
+from ltvm_pkg import (
+    podman_run,
+    queue_base,
+    queue_command,
+    queue_plan,
+    queue_summary,
+    suite_timings,
+)
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -193,15 +200,15 @@ class TestShapes:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        monkeypatch.setattr(sq, "_run", lambda q, held: 0)
+        monkeypatch.setattr(queue_command, "_run", lambda q, held: 0)
         shapes = ss.shapes_from_args([], CFG)
         shapes["old"] = {**shapes["single"], "disk": "3000"}
         shapes["unused"] = {**shapes["single"], "disk": "1T"}
         job = _cjob("a", ["1"], 60, "old")
         state = {"config": {**CFG, "shapes": shapes}, "jobs": [job], "vms": []}
-        (tmp_path / sq.STATE).write_text(json.dumps(state))
+        (tmp_path / queue_base.STATE).write_text(json.dumps(state))
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(
+            queue_command.cmd_suite_queue(
                 _args(resume=str(tmp_path), suites=[], json=False, max_vms=None)
             )
         err = capsys.readouterr().err
@@ -583,15 +590,17 @@ class TestSelinuxShapes:
             default_shape=None,
             suites=["sanity-selinux@dne-selinux-ssk", "sanity"],
         )
-        cfg = sq.config_from_args(args)
+        cfg = queue_command.config_from_args(args)
         assert set(cfg["shapes"]) == {"single", "cluster", "dne-selinux-ssk"}
         args.suites = ["sanity"]
-        assert set(sq.config_from_args(args)["shapes"]) == {
+        assert set(queue_command.config_from_args(args)["shapes"]) == {
             "single",
             "cluster",
         }
         args.default_shape = "dne-selinux-ssk"
-        assert "dne-selinux-ssk" in sq.config_from_args(args)["shapes"]
+        assert (
+            "dne-selinux-ssk" in queue_command.config_from_args(args)["shapes"]
+        )
 
     def test_clients_boot_selinux_on_the_shapes_target(self) -> None:
         ops = self._ops(wanted=("dne-selinux-ssk",))
@@ -676,13 +685,13 @@ class TestSelinuxShapes:
             _cjob("b", ["2"], 60),
         ]
         with pytest.raises(SystemExit):
-            sq.check_variants(ops.cfg, jobs)
+            queue_plan.check_variants(ops.cfg, jobs)
         assert seen == [("rocky8", None, "selinux")]
         err = capsys.readouterr().err
         assert "ltvm build image rocky8 --variant selinux" in err
         # Nothing to check without a selinux shape.
         seen.clear()
-        sq.check_variants(ops.cfg, [_cjob("b", ["2"], 60)])
+        queue_plan.check_variants(ops.cfg, [_cjob("b", ["2"], 60)])
         assert seen == []
 
 
@@ -779,7 +788,7 @@ class TestMixedQueue:
         jobs = [_cjob("a+cluster", ["1"], 60), _job("b", ["1"], 60)]
         ops = FakeOps({"b": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q-cl1",
@@ -816,7 +825,7 @@ class TestMixedQueue:
             }
         ]
         ops.runs["a.1"] = ("tt-q-cl1", _pass(["1"]))
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert ("destroy", "tt-q1") in ops.calls
         assert ("destroy", "tt-q-cl1") not in ops.calls
         q.run()
@@ -831,7 +840,7 @@ def test_setup_and_cleanup_count_only_when_they_fail(tmp_path: Path) -> None:
     ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
     q = _queue(tmp_path, jobs, ops, max_vms=1)
     q.run()
-    s = sq.summarize(tmp_path, q.state)["suites"][0]
+    s = queue_summary.summarize(tmp_path, q.state)["suites"][0]
     assert (s["pass"], s["fail"]) == (1, 1)
 
 
@@ -882,7 +891,7 @@ class TestCostPerShape:
             "started": 1000.0,
             "finished": 2000.0,
         }
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         h = 900 / 3600
         assert c["shapes"]["cluster"]["vm_hours"] == round(4 * h, 3)
         assert c["shapes"]["cluster"]["machine_hours"] == round(h, 3)
@@ -902,7 +911,7 @@ class TestCostPerShape:
         ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
-        sq.print_summary(sq.summarize(tmp_path, q.state))
+        queue_summary.print_summary(queue_summary.summarize(tmp_path, q.state))
         out = capsys.readouterr().out
         assert "  single " in out and "  cluster " in out
         cluster = next(
@@ -954,7 +963,7 @@ def _split(tmp_path: Path, suites: list[str], **kw: Any):
     args = _args(
         suites=suites, subtests_file=str(f), subtests_key="split", **kw
     )
-    specs, sel = sq.selections_from_args(args, cfg)
+    specs, sel = queue_plan.selections_from_args(args, cfg)
     jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
     return args, specs, jobs, tree
 
@@ -1032,7 +1041,7 @@ class TestSplit:
 
     def test_subtests_in_no_list_are_reported(self, tmp_path: Path) -> None:
         args, specs, _, tree = _split(tmp_path, ["rs", "sec"])
-        assert sq.unclassified(args, specs, tree) == {"rs": ["90"]}
+        assert queue_plan.unclassified(args, specs, tree) == {"rs": ["90"]}
 
     def test_a_single_key_reads_a_file_with_environment_keys(
         self, tmp_path: Path
@@ -1043,7 +1052,7 @@ class TestSplit:
             subtests_file=str(f),
             subtests_key="cluster",
         )
-        specs, sel = sq.selections_from_args(args, {})
+        specs, sel = queue_plan.selections_from_args(args, {})
         jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
         assert {j["id"]: j["only"] for j in jobs} == {
             "sec+SHARED_KEY-true": ["1", "2"],
@@ -1061,7 +1070,7 @@ class TestSplitToNamedShapes:
         f.write_text(json.dumps({"cs": entry}))
         cfg = {**CFG, "shapes": _shapes(*defs), "default_shape": "single"}
         args = _args(suites=["cs"], subtests_file=str(f), subtests_key="split")
-        specs, sel = sq.selections_from_args(args, cfg)
+        specs, sel = queue_plan.selections_from_args(args, cfg)
         return sp.plan(specs, tree, 3600, selections=sel, ci=None)
 
     def test_a_shapes_list_takes_its_subtests_from_the_others(
@@ -1196,7 +1205,7 @@ class TestTimingsPerShape:
             suites=["rs"],
             json=True,
         )
-        assert sq.cmd_suite_timings(args) == 0
+        assert suite_timings.cmd_suite_timings(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["fstype"] == "ldiskfs@cluster"
         assert out["suites"][0]["median_s"] == {"1": 9.0}
@@ -1210,7 +1219,7 @@ class TestCommandWithShapes:
         script.parent.mkdir(parents=True)
         script.write_text("run_test sanity example\nrun_test sanityn example\n")
         cfg = {"shapes": ss.shapes_from_args([], {}), "default_shape": "single"}
-        specs = sq.fit_shapes([sp.SuiteSpec("sanity-compr")], cfg)
+        specs = queue_plan.fit_shapes([sp.SuiteSpec("sanity-compr")], cfg)
         [job] = sp.plan(specs, tmp_path, 2400, ci=None)
         assert job["only"] is None
         assert cfg["shapes"][job["shape"]]["mem"] == 3072
@@ -1245,7 +1254,7 @@ class TestCommandWithShapes:
                 "--json",
             ]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         jobs = out["jobs"]
         assert [(j["only"], j["shape"], j["env"]) for j in jobs] == [
@@ -1303,7 +1312,7 @@ class TestCommandWithShapes:
                 "--json",
             ]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         jobs = out["jobs"]
         if big_shape == "chosen":
@@ -1349,7 +1358,7 @@ class TestCommandWithShapes:
                 "--json",
             ]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert [(j["only"], j["shape"], j["placed"]) for j in out["jobs"]] == [
             (["50", "51g", "400"], "single", False),
@@ -1388,7 +1397,7 @@ class TestCommandWithShapes:
                 "--json",
             ]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         cap = capsys.readouterr()
         out = json.loads(cap.out)
         assert {j["shape"] for j in out["jobs"]} == {"single", "cluster"}
@@ -1415,7 +1424,7 @@ class TestCommandWithShapes:
             ]
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
 
     def test_refuses_an_existing_cluster_name(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1444,7 +1453,7 @@ class TestCommandWithShapes:
             ]
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
 
 
 class TestReviewFixes2:
@@ -1507,11 +1516,11 @@ class TestReviewFixes2:
             args = _args(
                 suites=["cs"], subtests_file=str(f), subtests_key="split"
             )
-            specs, sel = sq.selections_from_args(args, cfg)
+            specs, sel = queue_plan.selections_from_args(args, cfg)
             jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
-            return {j["shape"]: j["only"] for j in jobs}, sq.unclassified(
-                args, specs, tree
-            )
+            return {
+                j["shape"]: j["only"] for j in jobs
+            }, queue_plan.unclassified(args, specs, tree)
 
         got, left = plan({"single": ["1", "56"], "cluster": ["56a", "57"]})
         assert got == {"single": ["1", "56b"], "cluster": ["56a", "57"]}
@@ -1539,7 +1548,7 @@ class TestReviewFixes2:
             "lustre_tree": str(tree),
         }
         args = _args(subtests_file=str(f), subtests_key="split")
-        specs, _ = sq.selections_from_args(args, cfg)
+        specs, _ = queue_plan.selections_from_args(args, cfg)
         assert [(s.suite, s.shape) for s in specs] == [
             ("krb", "c3"),
             ("krb", "cluster"),
@@ -1566,7 +1575,8 @@ class TestReviewFixes2:
         q = _queue(tmp_path, jobs, ops, max_clusters=1)
         q.run()
         assert (
-            "ltvm cluster destroy tt-q-cl1" in (tmp_path / sq.LOG).read_text()
+            "ltvm cluster destroy tt-q-cl1"
+            in (tmp_path / queue_base.LOG).read_text()
         )
 
     def test_setup_and_cleanup_alone_are_a_setup_failure(
@@ -1594,7 +1604,7 @@ class TestReviewFixes2:
         ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
         q = _queue(tmp_path, [job], ops, max_vms=1)
         q.run()
-        s = sq.summarize(tmp_path, q.state)["suites"][0]
+        s = queue_summary.summarize(tmp_path, q.state)["suites"][0]
         assert (s["pass"], s["skip"]) == (1, 0)
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {"75": [5]}
 
@@ -1757,14 +1767,14 @@ class TestChildren:
 
         monkeypatch.setattr(sq.os, "killpg", killpg)
         monkeypatch.setattr(
-            sq,
+            queue_base,
             "time",
             SimpleNamespace(
                 monotonic=lambda: clock[0],
                 sleep=lambda s: clock.__setitem__(0, clock[0] + s),
             ),
         )
-        sq.kill_group(4242)
+        queue_base.kill_group(4242)
         assert clock[0] > stop
         assert signal.SIGKILL not in sent
 
@@ -1784,8 +1794,8 @@ class TestChildren:
             jobs = [_job("a", ["1"], 60)]
             ops = FakeOps({})
             q = _queue(tmp_path, jobs, ops, max_vms=1)
-            t0 = sq.now()
-            child = {"pid": p.pid, "start": sq.proc_start(p.pid)}
+            t0 = queue_base.now()
+            child = {"pid": p.pid, "start": queue_base.proc_start(p.pid)}
             q.state["vms"] = [
                 {
                     "name": "tt-q1",
@@ -1800,12 +1810,12 @@ class TestChildren:
             ]
             ops.existing = {"tt-q1"}
             # A pid that is no longer that process is left alone.
-            assert not sq.stop_child({**child, "start": "0"})
+            assert not queue_base.stop_child({**child, "start": "0"})
             # A dead runner's children are init's, which reaps them; here
             # the test is their parent and must.
             reaper = threading.Thread(target=p.wait, daemon=True)
             reaper.start()
-            sq.prepare_resume(q)
+            queue_command.prepare_resume(q)
             reaper.join(10)
             assert p.returncode is not None and p.returncode != 0
             assert "child" not in q.state["vms"][0]
@@ -1818,7 +1828,7 @@ class TestChildren:
         q = _queue(tmp_path, [], FakeOps({}))
         q.vm_record("tt-q1", 1)
         q.ops.on_child("tt-q1", {"pid": 5, "start": "9"})  # type: ignore[misc]
-        saved = json.loads((tmp_path / sq.STATE).read_text())
+        saved = json.loads((tmp_path / queue_base.STATE).read_text())
         assert saved["vms"][0]["child"] == {"pid": 5, "start": "9"}
         q.ops.on_child("tt-q1", None)  # type: ignore[misc]
         assert "child" not in q.state["vms"][0]
@@ -1895,7 +1905,7 @@ class TestQueueDefaults:
         assert args.vcpus is None
         # unset, so --target-minutes can tell it was not given
         assert args.chunk_minutes is None
-        assert sq.DEFAULT_CHUNK_MINUTES == 40.0
+        assert queue_command.DEFAULT_CHUNK_MINUTES == 40.0
         assert args.placed_skips_fail is None
         cfg = {**CFG, "vcpus": args.vcpus}
         shapes = ss.shapes_from_args(
@@ -1969,11 +1979,11 @@ class TestQueueDefaults:
         cfg["shapes"] = ss.shapes_from_args(
             ["c2=cluster:servers=combined,clients=1"], cfg
         )
-        assert sq._default_size(cfg, "single") == (1, 4, 2048)
-        assert sq._default_size(cfg, "cluster") == (4, 16, 6144)
-        assert sq._default_size(cfg, "c2") == (2, 8, 3072)
-        assert sq._default_size({}, "cluster") == (4, 16, 6144)
-        assert sq._default_size({}, "single") == (1, 4, 1792)
+        assert queue_summary._default_size(cfg, "single") == (1, 4, 2048)
+        assert queue_summary._default_size(cfg, "cluster") == (4, 16, 6144)
+        assert queue_summary._default_size(cfg, "c2") == (2, 8, 3072)
+        assert queue_summary._default_size({}, "cluster") == (4, 16, 6144)
+        assert queue_summary._default_size({}, "single") == (1, 4, 1792)
 
     def test_cluster_nodes_take_the_queue_vcpus(self) -> None:
         assert ss.DEFAULT_VCPUS == 4
@@ -2023,7 +2033,7 @@ def _config(tmp_path: Path, **kw: Any) -> dict[str, Any]:
         create_wait=1800,
     )
     base.update(kw)
-    return sq.config_from_args(argparse.Namespace(**base))
+    return queue_command.config_from_args(argparse.Namespace(**base))
 
 
 class TestPlacedSubtests:
@@ -2043,7 +2053,7 @@ class TestPlacedSubtests:
             "lustre_tree": str(tree),
         }
         args = _args(subtests_file=str(f), subtests_key="split")
-        specs, sel = sq.selections_from_args(args, cfg)
+        specs, sel = queue_plan.selections_from_args(args, cfg)
         return sp.plan(specs, tree, 3600, selections=sel, ci=None)
 
     def test_shapes_lists_mark_their_jobs(self, tmp_path: Path) -> None:
@@ -2186,7 +2196,7 @@ def _skips_state(tmp_path: Path, check: bool) -> dict[str, Any]:
 
 class TestPlacedSkips:
     def test_a_skip_on_its_shape_is_an_error(self, tmp_path: Path) -> None:
-        s = sq.summarize(tmp_path, _skips_state(tmp_path, True))
+        s = queue_summary.summarize(tmp_path, _skips_state(tmp_path, True))
         # The excluded subtest is the run's choice; the rest job's own
         # skips are not placed ones.
         assert [(p["name"], p["shape"]) for p in s["placed_skips"]] == [
@@ -2203,20 +2213,20 @@ class TestPlacedSkips:
         state["jobs"][0]["attempts"][0]["verdict"] = "skip"
         state["jobs"][0]["attempts"][0]["dest"] = "jobs/none"
         state["jobs"] = state["jobs"][:1]
-        s = sq.summarize(tmp_path, state)
+        s = queue_summary.summarize(tmp_path, state)
         assert [(p["name"], p["error"]) for p in s["placed_skips"]] == [
             ("1 2 3 4", "the suite skipped itself")
         ]
 
     def test_off_reports_none(self, tmp_path: Path) -> None:
-        s = sq.summarize(tmp_path, _skips_state(tmp_path, False))
+        s = queue_summary.summarize(tmp_path, _skips_state(tmp_path, False))
         assert s["placed_skips"] == []
 
     def test_printed_and_the_queue_fails(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        s = sq.summarize(tmp_path, _skips_state(tmp_path, True))
-        sq.print_summary(s)
+        s = queue_summary.summarize(tmp_path, _skips_state(tmp_path, True))
+        queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "1 subtests skipped on the shape" in out
         assert "SKIP@c2 rs 2 (rs+c2): Need two or more clients" in out
@@ -2225,11 +2235,13 @@ class TestPlacedSkips:
         q = sq.Queue(tmp_path / "again", state, ops)
         q.run = lambda: None  # type: ignore[method-assign]
         held = open(tmp_path / "lock", "a")
-        assert sq._run(q, held) == sq.EXIT_ERROR
+        assert queue_command._run(q, held) == sq.EXIT_ERROR
         state = _skips_state(tmp_path / "third", False)
         q = sq.Queue(tmp_path / "third", state, FakeOps({}))
         q.run = lambda: None  # type: ignore[method-assign]
-        assert sq._run(q, open(tmp_path / "lock2", "a")) == sq.EXIT_OK
+        assert (
+            queue_command._run(q, open(tmp_path / "lock2", "a")) == sq.EXIT_OK
+        )
 
 
 class TestFileShapes:
@@ -2331,7 +2343,7 @@ class TestFileShapes:
         assert cfg["shapes"]["c3"]["clients"] == 2
         # Every suite the file names plans onto shapes the queue knows.
         args = _args(subtests_file=str(f), subtests_key="split")
-        specs, _ = sq.selections_from_args(args, cfg)
+        specs, _ = queue_plan.selections_from_args(args, cfg)
         assert {x.shape for x in specs} == named | {"single", "cluster"}
         assert all(x.kind == cfg["shapes"][x.shape]["kind"] for x in specs)
 
@@ -2402,7 +2414,7 @@ def test_pi_subtest_routing(
             *options,
         ]
     )
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     data = json.loads(capsys.readouterr().out)
     assert {n: j["shape"] for j in data["jobs"] for n in j["tests"]} == expected
     ops = sq.Ops(data["config"], tmp_path)
@@ -2411,6 +2423,6 @@ def test_pi_subtest_routing(
         assert argv[argv.index("--ost-pi") + 1] == ops.spec(shape)["ost_pi"]
         assert "--timewarp" not in argv
         assert (
-            sq.snapshot_shape_refusal(data["config"], ops.spec(shape))
+            ss.snapshot_shape_refusal(data["config"], ops.spec(shape))
             == "NVMe PI disks"
         )

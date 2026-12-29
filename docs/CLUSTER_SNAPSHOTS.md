@@ -562,6 +562,6 @@ rounds took 5 minutes.
 root disk snapshot), `ltvm_pkg/cli/snapshot.py`, and
 `launch_qemu(incoming=True)` in `ltvm_pkg/qemu_run.py`; the queue's
 part is in `ltvm_pkg/suite_queue.py` (`Queue.snapshot_start` and what
-it calls, `DiskWatch.snapshot_room`).  Tests:
+it calls) and `ltvm_pkg/queue_watch.py` (`DiskWatch.snapshot_room`).  Tests:
 `tests/test_mem_snapshot.py`, `tests/test_mem_snapshot_qmp.py`,
 `tests/test_suite_queue_snapshots.py`.

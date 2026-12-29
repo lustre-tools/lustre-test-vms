@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import host_dump, suite_run
+from ltvm_pkg import host_dump, queue_base, suite_run
 from ltvm_pkg import suite_flake as sf
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.flake_stats import Tally
@@ -1586,10 +1586,10 @@ class TestSummary:
     def test_a_held_lock_is_a_live_runner(self, tmp_path: Path) -> None:
         st = _state(tmp_path, {"own1": {"state": sf.DONE}})
         assert sf.runner_alive(st, tmp_path) is False
-        held = sq.try_runner_lock(tmp_path)
+        held = queue_base.try_runner_lock(tmp_path)
         assert held is not None
         try:
-            assert sq.try_runner_lock(tmp_path) is None
+            assert queue_base.try_runner_lock(tmp_path) is None
             assert sf.runner_alive(st, tmp_path) is True
         finally:
             held.close()
@@ -1833,7 +1833,7 @@ class TestReleaseAndThaw:
         self, tmp_path: Path, guest: Guest
     ) -> None:
         fdir, _ = self._write(tmp_path)
-        held = sq.try_runner_lock(fdir)
+        held = queue_base.try_runner_lock(fdir)
         try:
             assert sf.cmd_thaw(str(fdir), False) == sf.EXIT_OK
         finally:

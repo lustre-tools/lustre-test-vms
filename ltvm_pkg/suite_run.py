@@ -2906,7 +2906,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
 
 
 def cmd_suite_queue(args: argparse.Namespace) -> int:
-    from .suite_queue import cmd_suite_queue as run
+    from .queue_command import cmd_suite_queue as run
 
     return run(args)
 
@@ -2924,13 +2924,13 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
 
 
 def cmd_suite_timings(args: argparse.Namespace) -> int:
-    from .suite_queue import cmd_suite_timings as run
+    from .suite_timings import cmd_suite_timings as run
 
     return run(args)
 
 
 def cmd_suite_dial(args: argparse.Namespace) -> int:
-    from .suite_queue import cmd_suite_dial as run
+    from .suite_dial import cmd_suite_dial as run
 
     return run(args)
 

@@ -9,8 +9,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_fork, suite_needs
-from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import queue_command, queue_plan, suite_fork, suite_needs
 from ltvm_pkg import suite_shape as ss
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
@@ -49,7 +48,7 @@ def _plan(
     args = ltvm.build_parser().parse_args(
         [*argv, *options, "--dry-run", "--json"]
     )
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out, err = capsys.readouterr()
     return json.loads(out), err
 
@@ -65,7 +64,7 @@ def test_shared_key_subtests_get_a_cluster(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sq, "ssk_shape_problem", lambda *_: None)
+    monkeypatch.setattr(queue_plan, "ssk_shape_problem", lambda *_: None)
     plan, err = _plan(tmp_path, capsys, HEADER.replace("[ssk]", security))
     where = _by_test(plan)
     assert where["1"] == where["4"] == "single"
@@ -79,7 +78,9 @@ def test_without_shared_keys_they_stay_and_are_named(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sq, "ssk_shape_problem", lambda *_: "no keys here")
+    monkeypatch.setattr(
+        queue_plan, "ssk_shape_problem", lambda *_: "no keys here"
+    )
     plan, err = _plan(tmp_path, capsys, HEADER, "-v")
     assert set(_by_test(plan).values()) == {"single"}
     assert "2 shared key subtests will skip, no keys here" in err
@@ -93,7 +94,7 @@ def test_other_security_gets_no_keys(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sq, "ssk_shape_problem", lambda *_: None)
+    monkeypatch.setattr(queue_plan, "ssk_shape_problem", lambda *_: None)
     plan, err = _plan(tmp_path, capsys, HEADER.replace("[ssk]", security), "-v")
     assert _by_test(plan)["2"] == "single"
     assert ("krb5 needs a cluster with a KDC" in err) == (security == "krb5")
@@ -103,14 +104,14 @@ def test_the_staged_build_decides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     staging = tmp_path / "staging"
-    monkeypatch.setattr(sq, "_own_staging", lambda *_: staging)
-    assert sq.ssk_shape_problem({}, {}) is None
+    monkeypatch.setattr(queue_plan, "_own_staging", lambda *_: staging)
+    assert queue_plan.ssk_shape_problem({}, {}) is None
     (staging / "usr/sbin").mkdir(parents=True)
-    assert "lgss_sk" in str(sq.ssk_shape_problem({}, {}))
+    assert "lgss_sk" in str(queue_plan.ssk_shape_problem({}, {}))
     (staging / "usr/sbin/lgss_sk").touch()
-    assert sq.ssk_shape_problem({}, {}) is None
-    monkeypatch.setattr(sq, "_own_staging", lambda *_: "no build")
-    assert sq.ssk_shape_problem({}, {}) == "no build"
+    assert queue_plan.ssk_shape_problem({}, {}) is None
+    monkeypatch.setattr(queue_plan, "_own_staging", lambda *_: "no build")
+    assert queue_plan.ssk_shape_problem({}, {}) == "no build"
 
 
 def test_only_the_shared_key_machines_have_keys() -> None:
