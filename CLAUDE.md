@@ -157,7 +157,8 @@ whole subparser tree by `_attach_completers(p)` at the end of
 `build_parser`, so an option that means the same thing everywhere
 (`--arch`, `--lustre-tree`) is covered once and a new subcommand is
 covered for free.  It only fills arguments with no completer, so a
-per-command assignment always wins.
+per-command assignment, made where the option is declared in
+`ltvm_pkg/cli/`, always wins.
 
 Three traps worth knowing:
 
@@ -194,9 +195,14 @@ nothing elevates, and it is found without running `brew`.
   `image.Dockerfile` + `packages-os.txt`.  Per-target
   `variants/` dirs hold optional overlay Dockerfiles.
 - `ltvm_pkg/` -- Python package; `cli/` subpackage holds
-  per-area dispatch (one module per command group) plus shared
-  `util.py`; rest is implementation.  `ltvm` script at repo
-  root is the CLI.
+  per-area dispatch (one module per command group: its `cmd_*`
+  handlers, and beside them the `add_*parser*` functions that
+  declare their options) plus shared `util.py` and
+  `shared_args.py` (parent parsers and arguments several groups
+  take); rest is implementation.  `ltvm` script at repo root is
+  the CLI; its `build_parser` only calls those functions, in the
+  order `--help` lists the commands, so a new option goes in its
+  group's module.
 - `artifacts/<target>/<arch>/{container,kernels/<kver>,images/<kver>[/<variant>]}/`
   -- gitignored build artifacts with a `meta.json` each.
   ZFS, when built, lands at `kernels/<kver>/zfs/<version>/`.
