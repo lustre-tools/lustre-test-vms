@@ -328,6 +328,16 @@ one itself.  A tag another ltvm checkout's targets.yaml
 still builds looks dead here; removing it costs that
 checkout a rebuild, nothing more.
 
+The same scan offers this user's suite queue templates
+(`overlays/.fork-cache-<uid>/`, `fork_cache.Cache.unused`)
+that no queue has used for `--template-days` (7), and what
+a killed template build left.  A queue drops stale templates
+and holds the cache to its limit, but only while it runs, so
+the last queue's stayed for good: 64 GB on Sookie on
+2026-12-29.  Each use touches the template's directory, and
+removing one takes its lock and looks again.  One a VM on
+this host was forked from always stays.
+
 What a build makes dead it removes itself, so none of this
 piles up between cleans:
 
@@ -1339,8 +1349,17 @@ counts at the larger of its hold and `fixed_share()` of its `-m`: the
 worst case (`PEAKS`, 0.86 single and 0.79 node, with KSM merging; 1.0
 without) divided by `[memory] overcommit`, but not below its kind's
 share; or for a running one `packing_others` of it when set.  An
-unmerged guest counts at its `-m`.  What a settled guest may still take
-to its worst case is its `swing`, added up per cluster; a foreign
+unmerged guest needs all of its `-m` to start; settled, it counts at the
+share a guest holds without KSM (`PRIORS[(False, kind)]`, its measured
+share kept apart as "single no-ksm"), with all of its `-m` as its worst
+case whatever `overcommit` and `packing_others` say.  A queue's unmerged
+guest, and a fork (`Guest.forked`), whose size is its measured budget,
+always count whole.  The share is of the memory a guest uses, swapped
+out or not, so a settled guest is expected to grow to it less its
+`VmSwap`: it left those pages alone, and they are in its swing instead.
+A queue's guests get no such credit, since a queue that filled the host
+until it swapped would then admit more.  What a settled guest may still
+take to its worst case is its `swing`, added up per cluster; a foreign
 QEMU's (once it has run SETTLED_S; before that it is growth) is
 `packing_foreign` (0.25) of the `-m` it has not touched, added up over
 all of them, since ltvm cannot tell which are one cluster (one of
@@ -1352,8 +1371,11 @@ them.  Until 2026-12-26 every guest a queue may not evict counted at its
 worst case for as long as it ran, and every foreign QEMU and build at
 all it might take: on Sookie 33 such guests, 3 libvirt VMs and 9 queue
 guests that held 32 GB were counted at 72, and nothing could start with
-48 GB available.  The share (`expected_shares`) is the `PRIORS` mean,
-moved by what the settled guests use now, `VmSwap` included, where at
+48 GB available.  Until 2026-12-29 swapped out memory counted as growth
+to come and settled `--no-ksm` guests at their whole `-m`: 25 guests
+there, most of them idle for days, and 8 `--no-ksm` ones that held 11 GB
+were counted at 32, and nothing could start with 34 GB available.  The
+share (`expected_shares`) is the `PRIORS` mean, moved by what the settled guests use now, `VmSwap` included, where at
 least three have settled: their own mean when that is higher, and when
 it is lower the mean of both, the prior weighing as LEARN (10) guests,
 no lower than one standard deviation under it (macOS keeps the prior as
@@ -1540,9 +1562,12 @@ queues.  `--weight` (0.01 to 1000, default 1) is kept in the config;
 
 **Outputs for a scheduler.**  `ltvm host capacity [--json] [--mem MB]
 [--vcpus N]` (`host_capacity.py`, version 1): `memory` (total,
-available, reserve, margin, `swing_mb` (the most of the margin that one
-VM, cluster or build, or the other QEMUs, may take), the four classes' count,
-`held_mb` and `counted_mb`, `fixed`'s `settled`, `free_to_admit_mb` = pooled room with nothing new,
+available, reserve, `growth_mb` (what everything running is expected to
+take yet), margin, `swing_mb` (the most of the margin that one
+VM, cluster or build, or the other QEMUs, may take) and `swing_of`
+(which), the four classes' count, `held_mb` and `counted_mb`, `fixed`'s
+`settled` and `swapped_mb`, `free_to_admit_mb` = pooled room with
+nothing new,
 `admittable_mb` = that plus everything counted, pressure), `ksm`,
 `cpu` (busy share over 2 s, target, `free_cpus`, CPU PSI, vCPUs and
 ceiling), `admit_now` (how many more guests of `--mem`/`--vcpus`,

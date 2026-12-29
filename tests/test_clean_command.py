@@ -10,6 +10,7 @@ import argparse
 import fcntl
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,7 @@ def _run_prune(
     force: bool = False,
     use_json: bool = False,
     user_zfs: bool = False,
+    template_days: float = 7,
 ) -> int:
     from ltvm_pkg.cli import cmd_prune
 
@@ -96,6 +98,7 @@ def _run_prune(
         force=force,
         json=use_json,
         user_zfs=user_zfs,
+        template_days=template_days,
     )
     with (
         _patch_paths(tmp_targets)[0],
@@ -968,3 +971,145 @@ class TestKilledFetch:
             assert _run_prune(tmp_targets, apply=True) != EXIT_OK
         assert all((d / "base.ext4").exists() for d in left)
         assert "a fetch is running" in capsys.readouterr().out
+
+
+class TestQueueTemplates:
+    """The last suite queue's templates stay when no other one runs."""
+
+    @pytest.fixture
+    def cache(self) -> Path:
+        from ltvm_pkg.fork_cache import Cache
+
+        root = Cache().root
+        (root / "bases").mkdir(parents=True)
+        return root
+
+    @staticmethod
+    def _template(cache: Path, name: str, days: float) -> Path:
+        path = cache / name
+        path.mkdir()
+        (path / "ram").write_bytes(b"x" * 8192)
+        # borrow() touches the directory, not what is in it.
+        used = time.time() - days * 86400
+        os.utime(path, (used, used))
+        return path
+
+    def _offered(
+        self,
+        tmp_targets: Path,
+        capsys: pytest.CaptureFixture[str],
+        **kw: Any,
+    ) -> list[str]:
+        assert _run_prune(tmp_targets, use_json=True, **kw) == EXIT_OK
+        got = json.loads(capsys.readouterr().out)["candidates"]
+        assert {c["kind"] for c in got} <= {"fork-template"}
+        return [Path(c["path"]).name for c in got]
+
+    def test_the_unused_go_and_the_rest_stay(
+        self,
+        tmp_targets: Path,
+        cache: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        old = self._template(cache, "a" * 64, 8)
+        killed = self._template(cache, f".new-{'b' * 64}-q-1", 8)
+        new = self._template(cache, "c" * 64, 6)
+        other = self._template(cache, "notes", 90)
+        assert self._offered(tmp_targets, capsys) == [killed.name, old.name]
+        assert old.exists() and killed.exists()
+        assert _run_prune(tmp_targets, apply=True) == EXIT_OK
+        assert "Removed 2 entries" in capsys.readouterr().out
+        assert not old.exists() and not killed.exists()
+        assert new.exists() and other.exists()
+
+    def test_the_options_that_set_the_age(
+        self,
+        tmp_targets: Path,
+        cache: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        self._template(cache, "a" * 64, 8)
+        self._template(cache, "b" * 64, 1)
+
+        def offered(**kw: Any) -> int:
+            return len(self._offered(tmp_targets, capsys, **kw))
+
+        assert offered(template_days=0) == 2
+        assert offered(older_than="1") == 1
+        assert offered(older_than="9") == 0
+        # Another target's scan, or one arch's, is not about them.
+        assert offered(target="rocky9") == 0
+        assert offered(arch="x86_64") == 0
+        assert offered(user_zfs=True) == 0
+
+    def test_a_template_in_use_stays(
+        self,
+        tmp_targets: Path,
+        cache: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg import vm_state
+
+        forked = self._template(cache, "a" * 64, 8)
+        locked = self._template(cache, "b" * 64, 8)
+        vm_state.SOCKETS.mkdir(exist_ok=True)
+        vm_state.VMInfo(
+            name="q1", ip="10.0.0.9", fork_ram=str(forked / "ram")
+        ).save()
+        with (cache / f".{locked.name}.lock").open("w") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            assert self._offered(tmp_targets, capsys) == []
+            assert _run_prune(tmp_targets, apply=True) == EXIT_OK
+        assert forked.exists() and locked.exists()
+
+    def test_one_a_queue_takes_after_the_scan_stays(
+        self,
+        tmp_targets: Path,
+        cache: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from ltvm_pkg.cli import clean
+
+        path = self._template(cache, "a" * 64, 8)
+        monkeypatch.setattr(
+            clean,
+            "_volume_report",
+            lambda *a: os.utime(path) or clean._VolumeReport(),
+        )
+        assert _run_prune(tmp_targets, apply=True) != EXIT_OK
+        assert path.exists()
+        assert "a queue has started to use it" in capsys.readouterr().out
+
+    def test_a_shared_base_image_counts_once_and_goes_with_the_last(
+        self,
+        tmp_targets: Path,
+        cache: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        base = cache / "bases" / ("e" * 64)
+        base.write_bytes(b"x" * 1048576)
+        for name, days in ("a", 8), ("b", 8), ("c", 1):
+            path = self._template(cache, name * 64, days)
+            os.link(base, path / "base1.ext4")
+            used = time.time() - days * 86400
+            os.utime(path, (used, used))
+
+        def total(**kw: Any) -> int:
+            assert _run_prune(tmp_targets, use_json=True, **kw) == EXIT_OK
+            return int(json.loads(capsys.readouterr().out)["total_bytes"])
+
+        def on_disk(*names: str) -> int:
+            rams = [cache / (n * 64) / "ram" for n in names]
+            return sum(p.stat().st_blocks * 512 for p in rams)
+
+        # The third still links the base.
+        assert total() == on_disk("a", "b")
+        assert (
+            total(template_days=0)
+            == on_disk("a", "b", "c") + base.stat().st_blocks * 512
+        )
+        assert _run_prune(tmp_targets, apply=True) == EXIT_OK
+        assert base.exists()
+        assert _run_prune(tmp_targets, apply=True, template_days=0) == EXIT_OK
+        assert not base.exists()

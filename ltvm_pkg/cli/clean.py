@@ -18,8 +18,9 @@ kernel a VM on this host boots, and any prebuilt kernel
 (target_config.is_prebuilt_kernel), which ltvm cannot make again.
 
 A full scan (no target named) also offers the dead ltvm podman images
-(podman_gc.dead_tags) and lists VMs left stopped for --idle-days, which
-it never removes.
+(podman_gc.dead_tags) and this user's suite queue templates unused for
+--template-days (fork_cache), and lists VMs left stopped for
+--idle-days, which it never removes.
 """
 
 from __future__ import annotations
@@ -534,6 +535,32 @@ def _scan_old_fetches(older_than_days: float | None) -> _TargetReport:
     return report
 
 
+def _scan_templates(days: float) -> _TargetReport:
+    """This user's suite queue templates nothing has forked for *days*.
+
+    A queue removes those whose inputs changed and keeps the rest under
+    a limit, but only when it runs, so the last one's stay for good.
+    """
+    from ltvm_pkg.fork_cache import Cache
+
+    return _TargetReport(
+        target="*",
+        arch="*",
+        candidates=[
+            _Candidate(
+                target="*",
+                arch="*",
+                kind="fork-template",
+                path=t.path,
+                bytes=t.bytes,
+                reason=f"suite queue template unused for {days:g}+ days",
+                age_days=t.age_days,
+            )
+            for t in Cache().unused(days)
+        ],
+    )
+
+
 def _vm_kernel_dirs() -> set[str]:
     """Real paths of the kernel dirs the VMs on this host boot from."""
     from ltvm_pkg import vm_state
@@ -813,6 +840,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
     arch_flag = getattr(args, "arch", None)
     target_arg = getattr(args, "target", None)
 
+    from ltvm_pkg.fork_cache import Cache
     from ltvm_pkg.target_config import list_targets
 
     if target_arg:
@@ -820,6 +848,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
     else:
         targets = list(list_targets())
 
+    template_days = max(
+        float(getattr(args, "template_days", 7)), older_than_days or 0
+    )
     reports: list[_TargetReport] = []
     if getattr(args, "user_zfs", False):
         # Only this user's cache: a slot user on a shared host has no
@@ -862,6 +893,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
     # Their names do not say which target and arch they are of.
     if targets and not target_arg and not arch_flag:
         reports.append(_scan_old_fetches(older_than_days))
+        reports.append(_scan_templates(template_days))
 
     all_candidates = [c for r in reports for c in r.candidates]
     fetch_kept = [k for r in reports for k in r.fetch_kept]
@@ -917,6 +949,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
                         if busy:
                             raise OSError(busy)
                         podman_rmtree(c.path)
+                elif c.kind == "fork-template":
+                    if busy := Cache().remove_unused(c.path, template_days):
+                        raise OSError(busy)
                 elif c.path.is_dir() and not c.path.is_symlink():
                     podman_rmtree(c.path)
                 else:
@@ -1150,5 +1185,14 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
         metavar="DAYS",
         help="List VMs stopped and untouched this long (default: 14); "
         "they are listed, never removed",
+    )
+    sp.add_argument(
+        "--template-days",
+        dest="template_days",
+        type=float,
+        default=7,
+        metavar="DAYS",
+        help="Prune this user's suite queue templates that no queue has "
+        "used for this long (default: 7)",
     )
     sp.set_defaults(func=cmd_prune)

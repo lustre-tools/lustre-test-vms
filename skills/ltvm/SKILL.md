@@ -216,9 +216,10 @@ merged page waits for a host page fault, and a test that fills a lot of
 fresh memory takes several times longer at random (a 0.3 s read became
 2.6 s). It is per VM, so nobody needs to pause KSM on the host, which
 other sessions and `[memory] overcommit` rely on. It costs host memory:
-the VM counts at its full `--mem` (under `reserved` packing, at
-overcommit times its size, as if overcommit were off for it), so use it
-only on the VMs being timed. It works on `create` and `cluster create`
+the VM needs room for its full `--mem` to start and after five minutes
+counts at the average without KSM, 0.72 of it (under `reserved` packing,
+at overcommit times its size, as if overcommit were off for it), so use
+it only on the VMs being timed. It works on `create` and `cluster create`
 (every node), `ltvm list` marks the VM `no-ksm`, and `ltvm vm set <name>
 --ksm on|off` changes it on the stopped VM:
 
@@ -1806,8 +1807,10 @@ member VMs, and each VM row names its `cluster`; destroy a cluster with
 Destroy the VMs a task made when it is done: a stopped VM keeps its
 disks, a few GB each. A build warns when the disk is nearly full;
 `ltvm clean` then previews what can go (superseded kernels and images,
-dead ltvm podman images) and lists VMs idle for two weeks, and
-`ltvm clean --apply` removes all but the VMs.  It leaves podman images
+dead ltvm podman images, your suite queue templates unused for a week)
+and lists VMs idle for two weeks, and `ltvm clean --apply` removes all
+but the VMs.  `--template-days 0` takes every template no VM uses; the
+next queue builds what it needs again.  It leaves podman images
 alone while another ltvm builds, loads or removes some, and says so: run
 it again after.
 

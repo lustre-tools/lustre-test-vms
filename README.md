@@ -402,8 +402,9 @@ ltvm bisect     <action> ...    Find the commit that broke a test, several
                                 hosts, or the earlier subtests a failing
                                 one needs (commits, subtests, status,
                                 resume, stop)
-ltvm clean                      Prune superseded artifacts and dead podman
-                                images, list idle VMs (dry-run by default)
+ltvm clean                      Prune superseded artifacts, dead podman
+                                images and unused suite queue templates,
+                                list idle VMs (dry-run by default)
 ltvm completion                 Print/install shell tab completion
 ltvm doctor                     Host health check (--fix on request)
 ltvm skills                     Link the agent skill into ~/.claude/skills
@@ -850,9 +851,11 @@ their `--mem`:
   that for a minute as it boots.
 - After five minutes (on Linux) it counts at what guests like it hold
   on average, measured on this host once three of them run, with one
-  margin shared by all. The margin always has room for one VM or one
-  whole cluster to go to its worst case. Nothing ever pauses or destroys
-  such a VM to make room.
+  margin shared by all. What it has swapped out is not expected back, so
+  a VM idle for days takes little room. A `--no-ksm` VM needs all of its
+  `--mem` to start, and then counts at the average without KSM. The
+  margin always has room for one VM or one whole cluster to go to its
+  worst case. Nothing ever pauses or destroys such a VM to make room.
 - The guests of a running `ltvm suite queue` count at the average from
   the start, because the queue pauses or evicts its own guests if the
   host runs short.
