@@ -112,7 +112,10 @@ class TestRunScript:
 
     def test_sources_before_auster_and_stops_before_done(self) -> None:
         s = suite_run.run_script(
-            RID, "/usr/lib64/lustre", "sanity", census=True
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(census=True),
         )
         lines = s.splitlines()
         src = lines.index(f". {wait_census.ROOT}/census.sh")
@@ -129,10 +132,9 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity",
-            keep_mounted=True,
-            reuse=True,
-            random_seed=7,
-            census=True,
+            suite_run.RunOptions(
+                keep_mounted=True, reuse=True, random_seed=7, census=True
+            ),
         )
         lines = s.splitlines()
         src = lines.index(f". {wait_census.ROOT}/census.sh")
@@ -150,7 +152,10 @@ class TestRunScript:
     def test_not_with_timewarp(self) -> None:
         with pytest.raises(ValueError):
             suite_run.run_script(
-                RID, "/usr/lib64/lustre", "sanity", timewarp=True, census=True
+                RID,
+                "/usr/lib64/lustre",
+                "sanity",
+                suite_run.RunOptions(timewarp=True, census=True),
             )
 
     @needs_bash5
@@ -229,7 +234,9 @@ class TestStartAndCollect:
         monkeypatch.setattr(vc, "_os_family_for_vm", lambda vm, ctx="": "rhel")
         monkeypatch.setattr(suite_run.ClusterInfo, "load", lambda n: None)
         monkeypatch.setattr(cf, "require_no_moved_facets", lambda c, w: None)
-        suite_run.start(cluster, RID, "sanity", census=True)
+        suite_run.start(
+            cluster, RID, "sanity", suite_run.RunOptions(census=True)
+        )
         setups = [c for c in guest.calls if c[2] == wait_census.script_text()]
         assert [(n, "echo exec" in c) for n, c, _ in setups] == [
             ("c2-srv", False),
@@ -296,7 +303,9 @@ class TestStartAndCollect:
 
         got: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: got.append(vars(options)),
         )
         ops = sq.Ops({"wait_census": True}, Path("/q"))
         ops.kinds["q1"] = "single"

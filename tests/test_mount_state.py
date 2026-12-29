@@ -121,7 +121,10 @@ class TestGuest:
         self, tmp_path: Path
     ) -> None:
         s = suite_run.run_script(
-            "R", "/usr/lib64/lustre", "sanity", keep_mounted=True
+            "R",
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(keep_mounted=True),
         )
         sed = next(x for x in s.splitlines() if x.startswith("sed -E -e"))
         (tmp_path / "auster").write_text(

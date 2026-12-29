@@ -331,7 +331,9 @@ class TestPlan:
 
 
 def _script(**kw: Any) -> str:
-    return suite_run.run_script("r1", "/usr/lib64/lustre", "sanity", **kw)
+    return suite_run.run_script(
+        "r1", "/usr/lib64/lustre", "sanity", suite_run.RunOptions(**kw)
+    )
 
 
 class TestRun:
@@ -349,7 +351,9 @@ class TestRun:
     ) -> None:
         got: dict[str, Any] = {}
         monkeypatch.setattr(
-            suite_run, "start", lambda t, rid, suite, **kw: got.update(kw)
+            suite_run,
+            "start",
+            lambda t, rid, suite, options: got.update(vars(options)),
         )
         monkeypatch.setattr(sq.Ops, "_t", lambda self, vm: None)
         job = {

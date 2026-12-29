@@ -21,7 +21,9 @@ LIBDIR = "/usr/lib64/lustre"
 
 
 def _script(**kw: Any) -> str:
-    return suite_run.run_script("r", LIBDIR, "sanity", **kw)
+    return suite_run.run_script(
+        "r", LIBDIR, "sanity", suite_run.RunOptions(**kw)
+    )
 
 
 def test_writes_and_removes_the_options_file(
@@ -161,7 +163,11 @@ def test_queue_keeps_it_and_passes_it_on(
     # --resume reads the config back from queue.json.
     cfg = json.loads(json.dumps(cfg))
     got: list[dict[str, Any]] = []
-    monkeypatch.setattr(sq.suite_run, "start", lambda *a, **kw: got.append(kw))
+    monkeypatch.setattr(
+        sq.suite_run,
+        "start",
+        lambda t, rid, suite, options: got.append(vars(options)),
+    )
     ops = sq.Ops(cfg, tmp_path)
     job = {"suite": "sanity", "tests": None}
     ops.start("tt-q1", job, "sanity.1")

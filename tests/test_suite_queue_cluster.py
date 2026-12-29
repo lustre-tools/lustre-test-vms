@@ -480,7 +480,9 @@ class TestClusterOps:
     ) -> None:
         got: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: got.append(vars(options)),
         )
         ops = self._ops(defs=["mgt=single:mgs=1"])
         job = _cjob("conf-sanity+mgt", ["5f"], 60, shape="mgt")
@@ -494,7 +496,9 @@ class TestClusterOps:
     ) -> None:
         got: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: got.append(vars(options)),
         )
         ops = self._ops(defs=["slow=single:slow=1", "sc=cluster:slow=1"])
         ops.start("tt-q1", _cjob("conf-sanity+slow", ["45"], 60, "slow"), "a")
@@ -624,7 +628,9 @@ class TestSelinuxShapes:
     ) -> None:
         got: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: got.append(vars(options)),
         )
         ops = self._ops(wanted=("dne-selinux-ssk",))
         job = _cjob("sanity-sec+dne", ["0"], 60, shape="dne-selinux-ssk")

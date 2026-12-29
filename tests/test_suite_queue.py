@@ -1043,7 +1043,9 @@ class TestWorkers:
         monkeypatch.setattr(actual, "_t", lambda vm: vm)
         calls: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: calls.append(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: calls.append(vars(options)),
         )
         actual.start("tt-q1", job, "sanity.2")
         assert calls[0]["only"] == "2"
@@ -1822,7 +1824,9 @@ class TestReviewFixes:
     ) -> None:
         got: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: got.append(vars(options)),
         )
         ops = sq.Ops({}, tmp_path)
         job = _job("pjd", ["1"], 60, only=False)

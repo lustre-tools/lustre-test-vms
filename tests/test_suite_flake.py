@@ -624,7 +624,14 @@ class Guest:
             return self.started.setdefault(m, threading.Event())
 
     # suite_run
-    def start(self, t: SuiteTarget, run_id: str, suite: str, **kw: Any) -> None:
+    def start(
+        self,
+        t: SuiteTarget,
+        run_id: str,
+        suite: str,
+        options: suite_run.RunOptions,
+    ) -> None:
+        kw = vars(options)
         with self.lock:
             left = self.scripts.get(t.name) or []
             script = left.pop(0) if left else {"hang": True}
