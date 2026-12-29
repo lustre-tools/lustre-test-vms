@@ -206,7 +206,11 @@ nothing elevates, and it is found without running `brew`.
   take); rest is implementation.  `ltvm` script at repo root is
   the CLI; its `build_parser` only calls those functions, in the
   order `--help` lists the commands, so a new option goes in its
-  group's module.
+  group's module.  The options of a new VM are the exception:
+  `create` and `cluster create` both take them from the `OPTIONS`
+  table in `vm_options.py`, whose `VMOptions` carries the values on
+  to each node's create and to the VM's `.info`.  One a cluster does
+  not take is listed there in `CLUSTER_WHITEOUTS`, with the reason.
 - `artifacts/<target>/<arch>/{container,kernels/<kver>,images/<kver>[/<variant>]}/`
   -- gitignored build artifacts with a `meta.json` each.
   ZFS, when built, lands at `kernels/<kver>/zfs/<version>/`.

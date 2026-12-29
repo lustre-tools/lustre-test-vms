@@ -731,7 +731,7 @@ class VMOptions:
         return words
 
     def info_fields(self) -> dict[str, Any]:
-        """The options a VMInfo has a field of the same name for."""
+        """The options a VMInfo holds as they were given, by its names."""
         return {
             option.name: getattr(self, option.name)
             for option in OPTIONS
