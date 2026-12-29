@@ -125,6 +125,10 @@ Links, not copies: `git pull` or `ltvm update` updates the skill with the
 ltvm it describes. It covers *using* ltvm; target configuration, artifact
 internals and release mechanics stay in this file.
 
+**ltvm's users are agents.**  Almost everyone who runs ltvm is an agent
+that reads the skill first, every time.  So the order of commands and
+options in `--help` need not be preserved: take whichever is simplest.
+
 ## Tab Completion
 
 Two modules, split along the line between *what* to offer and
@@ -157,7 +161,8 @@ whole subparser tree by `_attach_completers(p)` at the end of
 `build_parser`, so an option that means the same thing everywhere
 (`--arch`, `--lustre-tree`) is covered once and a new subcommand is
 covered for free.  It only fills arguments with no completer, so a
-per-command assignment always wins.
+per-command assignment, made where the option is declared in
+`ltvm_pkg/cli/`, always wins.
 
 Three traps worth knowing:
 
@@ -194,9 +199,18 @@ nothing elevates, and it is found without running `brew`.
   `image.Dockerfile` + `packages-os.txt`.  Per-target
   `variants/` dirs hold optional overlay Dockerfiles.
 - `ltvm_pkg/` -- Python package; `cli/` subpackage holds
-  per-area dispatch (one module per command group) plus shared
-  `util.py`; rest is implementation.  `ltvm` script at repo
-  root is the CLI.
+  per-area dispatch (one module per command group: its `cmd_*`
+  handlers, and beside them the `add_*parser*` functions that
+  declare their options) plus shared `util.py` and
+  `shared_args.py` (parent parsers and arguments several groups
+  take); rest is implementation.  `ltvm` script at repo root is
+  the CLI; its `build_parser` only calls those functions, in the
+  order `--help` lists the commands, so a new option goes in its
+  group's module.  The options of a new VM are the exception:
+  `create` and `cluster create` both take them from the `OPTIONS`
+  table in `vm_options.py`, whose `VMOptions` carries the values on
+  to each node's create and to the VM's `.info`.  One a cluster does
+  not take is listed there in `CLUSTER_WHITEOUTS`, with the reason.
 - `artifacts/<target>/<arch>/{container,kernels/<kver>,images/<kver>[/<variant>]}/`
   -- gitignored build artifacts with a `meta.json` each.
   ZFS, when built, lands at `kernels/<kver>/zfs/<version>/`.
@@ -1307,7 +1321,7 @@ past about one vCPU per host thread.
 
 **Pooled packing:** `[memory] packing = pooled`, the default
 (`mem_pool.py` for admission, `mem_watch.py` for the watcher's state
-machine and the evictability file, `suite_queue.QueueWatch` for its
+machine and the evictability file, `queue_watch.QueueWatch` for its
 actions).  Guests are counted by whether a queue may evict them
 (`mem_watch.evictable(owner, name)`): the owner is
 `suite-queue:<qdir>` and `<qdir>/memory-watch.json` (WATCH_FILE,
@@ -1573,7 +1587,7 @@ default 1792 and 4, by binary search over `plan()`: `queue_single`,
 = weight over the sum, `fair_share` now, `use`, guests, memory, CPUs,
 `waiting`, queue dir, pid, user, start, target).  Without pooled
 packing it prints only `error`.  `ltvm suite queue --status [DIR]
-[--json]` (`suite_queue.queue_status`) reads `queue.json` without the
+[--json]` (`queue_control.queue_status`) reads `queue.json` without the
 runner's lock: `running` (the runner holds `.runner.lock`), weight,
 target, `jobs` (done, running = assigned or running, waiting, failed),
 `subtests` from the last attempts' counts, `machines` up now (single,
@@ -2349,7 +2363,7 @@ sudo ltvm cluster destroy co2
 
 `cluster deploy --server-only` and `--client-only` build for and deploy
 to the MGS/MDS/OSS nodes, or the pure clients, alone
-(`cmd_cluster_deploy`'s `deploy_nodes`): the rest keep the Lustre they
+(`vm_cluster._deploy_scope`): the rest keep the Lustre they
 have, so two trees share a cluster (2.15 servers, a master client).
 Every node still gets local.sh, /etc/hosts and pdsh.  `--server-only`
 used to mean only `llmount.sh --server-only` and required `--mount`,
@@ -2849,7 +2863,11 @@ refused with `--timewarp`, whose guest clock skips idle time.
 
 **Many suites: `ltvm suite queue`**
 ([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
-[ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than
+[ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  `suite_queue` runs
+the jobs; its siblings are `queue_command` (options, start, resume),
+`queue_plan`, `queue_watch` (memory and disk), `queue_control`
+(`--status`, `--set`, `--stop`), `queue_summary`, `suite_dial`,
+`suite_timings` and `queue_base`, which they share.  Use it rather than
 a VM per suite: a static split kept every VM up until the slowest suite
 ended (47% busy in December), and the burndown queue packed by CI
 estimates that are 0.2x to 0.9x off locally.
@@ -2894,7 +2912,7 @@ clusters as for single VMs. On macOS:
 - A guest with `virtualization=on` hung in 5 of 9 restores, so
   `accel_options` leaves it out when the VM has `fork_ram`.
 - Saving the GIC's state calls Objective-C in the process `-daemonize`
-  forked, which macOS aborts, so `_start_qemu` sets
+  forked, which macOS aborts, so `_fork_env` sets
   `OBJC_DISABLE_INITIALIZE_FORK_SAFETY`.
 - There is no PSS, so every budget is the guest's whole `-m`. That is
   also what a fork comes to hold: 1.8 GB of 1792 MiB a minute into
@@ -3026,10 +3044,10 @@ ldiskfs queue on a copy of its shape with `zfs=1`, and so does `zfs` in
 SUBTEST_NEEDS.  `nettype: [o2ib]`, or `rdma` in SUBTEST_NEEDS, puts one on
 a copy with `rdma=1`: `--shmrdma` machines, whose deploy writes
 NETTYPE=o2ib to local.sh, where the host can make them
-(`suite_queue.rdma_shape_problem`; the queue names the subtests where it
+(`queue_plan.rdma_shape_problem`; the queue names the subtests where it
 cannot).  A ZFS machine is deployed with `--zfs` and is never a
 fork.  It takes a Lustre build that has ZFS already
-(`suite_queue.zfs_shape_problem`), since a deploy would otherwise
+(`queue_plan.zfs_shape_problem`), since a deploy would otherwise
 rebuild the tree in the middle of the queue.  Without one, and for a
 ZFS queue's ldiskfs-only subtests, nothing is placed: the framework
 reports the skip, and the queue names the ZFS-only ones when it plans.
@@ -3331,7 +3349,7 @@ review-dne-part-9 group, which runs on about 12% of review builds.  Use it to
 test one patch as Autotest does; `--full` is the batch run.
 
 **A full run: `--full`.**  It adds every suite Autotest's full groups
-ran to the suites given (`suite_queue.with_full`), the ZFS groups'
+ran to the suites given (`queue_plan.with_full`), the ZFS groups'
 (`full-zfs-part-N`) with `--zfs` and the ldiskfs groups'
 (`full-part-N`) without; a suite already given plainly, or with a
 shape, is not added twice, while one given only with its own
@@ -3497,7 +3515,7 @@ before.
 of its first mount** (opt in; docs/CLUSTER_SNAPSHOTS.md, "In the suite
 queue").  On the machine's first job the queue formats and mounts with
 the job's environment through its auster copy, stopped right after
-`setup_if_needed` and the settings sample (`run_script(mount_only=True)`,
+`setup_if_needed` and the settings sample (`RunOptions(mount_only=True)`,
 collected to `mounts/<machine>/`), saves snapshot `queue-mounted`, and
 runs the job on that mount.  Before each later job it restores the
 snapshot and runs the job with `reuse`, whichever suite the last job
@@ -3672,7 +3690,7 @@ clusters), then the single VM's.  `ltvm suite timings --shape cluster`
 shows them.
 
 A suite that needs more OSTs than its shape has runs on a copy of the
-shape with them (`suite_shape.SUITE_OSTS`, `suite_queue.fit_shapes`):
+shape with them (`suite_shape.SUITE_OSTS`, `queue_plan.fit_shapes`):
 sanity-ec, which skips most subtests below 8, goes from `single` to
 `single-osts8` and from `cluster` to `cluster-osts8` (a cluster's OSTs
 spread over its OSS hosts).  The copy is added to the queue's shapes
@@ -3689,7 +3707,7 @@ failover pairs, HARD failures and 30 minutes instead of 24 hours.
 `SUITE@SHAPE`, `--default-shape`, a split file's
 entry and an interop queue each win over the shape, and
 `SUITE:VAR=VAL` (`recovery-mds-scale:DURATION=86400`) over a setting;
-`suite_queue.own_shape` adds the shape to the queue's.  Where the
+`queue_plan.own_shape` adds the shape to the queue's.  Where the
 target has no selinux image, sanity-selinux runs and skips on the
 default shape, with a note, so a review does not stop for it.
 `suite run` uses neither table: it takes the machine it is given.
@@ -3817,7 +3835,7 @@ share: at `--dial 25` the ldiskfs split review plan ranks and keeps
 [flake_stats.py](ltvm_pkg/flake_stats.py), capture in
 [suite_capture.py](ltvm_pkg/suite_capture.py); the user's view is
 [docs/FLAKE_FARM.md](docs/FLAKE_FARM.md)).  The farm passes its machine options to
-`suite_queue.config_from_args`. The queue's `Ops` creates, deploys and
+`queue_command.config_from_args`. The queue's `Ops` creates, deploys and
 retires machines owned by `suite-flake:<dir>`. Each worker uses the same
 start, wait, status and collection methods as a queue job. The farm sets
 `ONLY_REPEAT` and `ONLY_MINUTES` for each batch. It uses

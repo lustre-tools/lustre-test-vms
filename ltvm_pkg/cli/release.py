@@ -19,6 +19,7 @@ from typing import Any
 
 from ltvm_pkg import build_budget
 from ltvm_pkg import release_build as rb
+from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_OK, _error, host_arch
 
 EXIT_INTERRUPTED = 130
@@ -607,3 +608,80 @@ def _run(
     if runner.stopping.is_set():
         return EXIT_INTERRUPTED
     return EXIT_OK if ok == len(results) else EXIT_ERROR
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_release_parser(
+    build_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm build release``."""
+    brp = build_sub.add_parser(
+        "release",
+        parents=[common],
+        help="Rebuild every published target release for this arch "
+        "(see docs/RELEASING.md)",
+    )
+    brp.add_argument(
+        "--lustre-tree",
+        help="Lustre tree whose HEAD commit to build (default: cwd)",
+    )
+    brp.add_argument(
+        "--only",
+        action="append",
+        metavar="TARGET[:KERNEL]",
+        help="Build only this target, or one kernel of it (repeatable)",
+    )
+    brp.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Builds at once (default: one per 32 CPUs, at most 4; 1 on macOS)",
+    )
+    brp.add_argument(
+        "--cpus",
+        metavar="SET:SET...",
+        help="CPU set per job, colon separated, e.g. 0-15,64-79:16-31,80-95 "
+        "(default: whole NUMA nodes shared out)",
+    )
+    brp.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Run every build, forcing its kernel, Lustre and image, not "
+        "only those not yet finished at these commits (after something "
+        "outside the ltvm and Lustre commits changed)",
+    )
+    brp.add_argument(
+        "--stall-minutes",
+        type=int,
+        default=60,
+        metavar="N",
+        help="Stop a build whose log has not grown for N minutes and report "
+        "it as stalled (default 60; 0 never stops one)",
+    )
+    brp.add_argument(
+        "--no-preflight",
+        action="store_true",
+        help="Skip building every container and image package layer first",
+    )
+    brp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the plan, CPU sets and disk check, and build nothing",
+    )
+    brp.add_argument(
+        "--work-dir",
+        metavar="DIR",
+        help="Lustre clones and the ledger of finished builds "
+        "(default: <artifacts>/.release-build)",
+    )
+    brp.add_argument(
+        "--log-dir",
+        metavar="DIR",
+        help="Per-build logs and summary.json "
+        "(default: <work-dir>/logs/<time>)",
+    )
+    brp.set_defaults(func=cmd_build_release)

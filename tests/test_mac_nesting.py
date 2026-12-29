@@ -1,25 +1,18 @@
 """--nesting: Arm EL2 for a guest on a Mac, off unless asked for."""
 
 import argparse
-import importlib.machinery
-import importlib.util
 from pathlib import Path
 
 import pytest
 
 from ltvm_pkg.vm_state import VMInfo
+from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import _make_vm, tmp_vmdir  # noqa: F401
 
 
 @pytest.fixture(scope="module")
 def parser() -> argparse.ArgumentParser:
-    path = str(Path(__file__).resolve().parent.parent / "ltvm")
-    loader = importlib.machinery.SourceFileLoader("ltvm_cli_nesting", path)
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    p: argparse.ArgumentParser = module.build_parser()
+    p: argparse.ArgumentParser = load_ltvm().build_parser()
     return p
 
 

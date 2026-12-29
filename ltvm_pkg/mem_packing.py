@@ -15,7 +15,7 @@ such VM or cluster to go there.  It does not
 need KSM (which priors apply follows what KSM is doing), it counts
 other users' QEMUs and build containers, and the suite queue runs a
 watcher that pauses or evicts only its own guests when the host runs
-short (suite_queue.QueueWatch).  It never falls back to the reserved
+short (queue_watch.QueueWatch).  It never falls back to the reserved
 count, which would admit under the watcher's lines.  An evictable
 guest is admitted on CPU by the host's measured busy share plus its
 expected use (qemu_run._pooled_cpu_shortfall); any other guest only
@@ -336,8 +336,18 @@ def recent_pss_mb(pid: int) -> int | None:
         return held
 
 
-def rss_mb(pid: int) -> int | None:
-    """*pid*'s resident set in MiB: anyone may read it, unlike its PSS."""
+def resident_mb(pid: int) -> int | None:
+    """Memory a running QEMU holds, in MiB, or None if unknown.
+
+    QEMU faults guest RAM in lazily, so a VM configured with 8G may be
+    holding a fraction of that.  On Linux this is the resident set.  On
+    macOS it is footprint(1)'s figure (mac_host.footprints), which counts
+    the process's compressed pages too: the RSS leaves them out, so a
+    guest the compressor had squeezed looked as if it had memory still to
+    fault in, which the host's available figure had already taken off (on
+    2026-12-02 each 4 GiB guest held about 700 MiB more than its RSS).
+    Anyone may read it, unlike the PSS.
+    """
     if pid <= 0:
         return None
     if is_macos():
@@ -411,5 +421,5 @@ def expected_mb(mem: int, unmerged: bool, packing: Packing) -> int:
 
 def growth_mb(mem: int, unmerged: bool, pid: int, packing: Packing) -> int:
     """What a running guest may still take beyond what it holds now."""
-    held = pss_mb(pid) or rss_mb(pid) or 0
+    held = pss_mb(pid) or resident_mb(pid) or 0
     return max(0, expected_mb(mem, unmerged, packing) - held)

@@ -9,7 +9,18 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg import disk_floor, disk_reserve, mem_snapshot, run_record
+from ltvm_pkg import (
+    disk_floor,
+    disk_reserve,
+    mem_snapshot,
+    queue_base,
+    queue_command,
+    queue_plan,
+    queue_summary,
+    queue_watch,
+    run_record,
+    suite_shape,
+)
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 from tests.test_suite_queue_control import _statvfs
@@ -128,7 +139,7 @@ class TestSnapshotStarts:
         base = q.state["vms"][0]["snapshot"]["base"]
         assert base and (tmp_path / base).is_file()
         assert all(a["state_base"] == base for j in jobs for a in j["attempts"])
-        summary = sq.summarize(tmp_path, q.state)
+        summary = queue_summary.summarize(tmp_path, q.state)
         assert summary["snapshots"]["starts"] == {"restore": 2, "snapshot": 1}
         assert summary["snapshots"]["restores"] == 2
 
@@ -246,7 +257,7 @@ class TestSnapshotStarts:
         calls = [w for w, _ in ops.calls]
         assert not {"mount", "snapshot", "restore"} & set(calls)
         assert _starts(jobs) == ["format", "format"]
-        assert "snapshots" not in sq.summarize(tmp_path, q.state)
+        assert "snapshots" not in queue_summary.summarize(tmp_path, q.state)
 
 
 class TestFallbacks:
@@ -258,7 +269,7 @@ class TestFallbacks:
         assert _starts(jobs) == ["format", "format"]
         assert "mount" not in [w for w, _ in ops.calls]
         assert q.state["vms"][0]["snapshot_off"] == "a shmrdma device"
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "no memory snapshot (a shmrdma device)" in log
 
     def test_a_failed_snapshot_keeps_the_new_mount_once(
@@ -351,17 +362,21 @@ class TestPlanAndRoom:
     def test_shapes_it_cannot_save(self) -> None:
         cfg: dict[str, Any] = {"vcpus": 2, "mem": 3072}
         single = {"kind": "single", "mdts": 1, "osts": 2}
-        assert sq.snapshot_shape_refusal(cfg, single) is None
+        assert suite_shape.snapshot_shape_refusal(cfg, single) is None
         assert "failover" in str(
-            sq.snapshot_shape_refusal(cfg, {**single, "failover": True})
+            suite_shape.snapshot_shape_refusal(
+                cfg, {**single, "failover": True}
+            )
         )
-        assert sq.snapshot_shape_refusal({**cfg, "keep_mounted": False}, single)
+        assert suite_shape.snapshot_shape_refusal(
+            {**cfg, "keep_mounted": False}, single
+        )
         for opt, what in (
             ("--nic=passthrough:0000:01:00.0", "passthrough"),
             ("--ost-pi=type1", "NVMe PI"),
             ("--p2pmem", "p2pmem"),
         ):
-            why = sq.snapshot_shape_refusal(
+            why = suite_shape.snapshot_shape_refusal(
                 {**cfg, "create_opts": [opt]}, single
             )
             assert why and what in why
@@ -376,10 +391,13 @@ class TestPlanAndRoom:
                 "fo": {"kind": "cluster", "failover": True},
             },
         }
-        lines = sq.snapshot_lines(cfg, ["fo", "single"])
+        lines = queue_plan.snapshot_lines(cfg, ["fo", "single"])
         assert "snapshots: single mount once" in lines[0]
         assert lines[1].startswith("snapshots: not for fo (failover")
-        assert sq.snapshot_lines({**cfg, "snapshots": False}, ["single"]) == []
+        assert (
+            queue_plan.snapshot_lines({**cfg, "snapshots": False}, ["single"])
+            == []
+        )
 
     def test_snapshot_counts_overrides_and_nvme_once(
         self, tmp_path: Path
@@ -396,7 +414,7 @@ class TestPlanAndRoom:
                 "--nvme=1G",
             ],
         )
-        watch = sq.DiskWatch(q, 15 * G)
+        watch = queue_watch.DiskWatch(q, 15 * G)
         assert watch.snapshot_room("tt-q1", "single")[1] == 6 * G
         q.cfg["create_opts"].append("--disk-prealloc=full")
         assert watch.snapshot_room("tt-q1", "single")[1] == 8 * G
@@ -406,7 +424,9 @@ class TestPlanAndRoom:
     ) -> None:
         q = _queue(tmp_path, [], SnapOps({}), snapshots=True, disk_size="2G")
         # 3G of root, 6G of data, and a snapshot of 3G RAM plus 6G.
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 33 * G}))
+        q.disk = queue_watch.DiskWatch(
+            q, 15 * G, statvfs=_statvfs({"/": 33 * G})
+        )
         q.vm_record("tt-q1", 1)
         q.vm_record("tt-q2", 2)
         assert q.disk.admit("tt-q1", "single").ok
@@ -501,7 +521,7 @@ class TestResumeOnAHostWithout:
     ) -> None:
         from tests.test_parser_coverage import ltvm
 
-        (tmp_path / sq.STATE).write_text(
+        (tmp_path / queue_base.STATE).write_text(
             json.dumps({"config": {"snapshots": True}, "jobs": []})
         )
         logged: list[str] = []
@@ -517,9 +537,9 @@ class TestResumeOnAHostWithout:
             seen.append(queue.ops.cfg)
             return 0
 
-        monkeypatch.setattr(sq, "_lock", lambda d: None)
-        monkeypatch.setattr(sq, "prepare_resume", lambda queue: None)
-        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(queue_command, "_lock", lambda d: None)
+        monkeypatch.setattr(queue_command, "prepare_resume", lambda queue: None)
+        monkeypatch.setattr(queue_command, "_run", run)
         monkeypatch.setattr(sq.Queue, "__init__", init)
         monkeypatch.setattr(
             mem_snapshot, "host_problems", lambda: ["no rootless VMs"]
@@ -527,6 +547,6 @@ class TestResumeOnAHostWithout:
         args = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(tmp_path)]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert seen[0]["snapshots"] is False
         assert any("snapshots: off (no rootless VMs)" in m for m in logged)

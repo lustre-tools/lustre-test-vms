@@ -16,8 +16,8 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -53,6 +53,7 @@ from .vm_net import (
     sshpass_argv,
     sshpass_ssh_argv,
 )
+from .vm_options import VMOptions
 from .vm_owner import resolve_owner_id
 from .vm_state import (
     CLUSTER_SSH_TIMEOUT,
@@ -688,45 +689,17 @@ def generate_local_sh(
 
 def _create_one_node(
     node: ClusterNode,
-    vcpus: int,
-    mem: int | None,
-    os_target: str | None = None,
-    arch: str | None = None,
-    disk_size: str | None = None,
-    root_size: str | None = None,
-    nics: list[str] | None = None,
-    kernel_args: str = "",
-    owner_id: str | None = None,
-    wait_seconds: int = 0,
-    numa_nodes: int = 0,
-    numa_dist: str = "",
-    shmrdma: str = "",
-    host_node: int = -1,
-    p2pmem: str = "",
-    kernel: str | None = None,
-    variant: str = "base",
-    share_disks: bool = False,
-    disk_dir: str = "",
-    disk_cache: str = "",
-    disk_prealloc: str = "",
-    disk_floor: str | None = None,
-    eth0_speed: int | None = None,
-    backend: str | None = None,
-    disable_nesting: bool = False,
-    nesting: bool = False,
-    no_ksm: bool = False,
-    nvme_sizes: list[int] | None = None,
-    ost_pi: str = "",
-    pin: bool | None = None,
-    l3_bind: bool | None = None,
-    page_reporting: bool | None = None,
-    guest_reclaim: bool | None = None,
+    options: VMOptions,
+    *,
     host: str = "",
-    kdump: bool | None = None,
     boot: Path | None = None,
     creation_id: str = "",
+    wait_seconds: int = 0,
 ) -> tuple[str, int, str]:
     """Create a single cluster VM via ltvm subprocess.
+
+    *options* are this node's, except for what follows from its roles and
+    disks, which is settled here.
 
     With *host*, the VM is created by ltvm on that host, over ssh, as
     root there when it has a passthrough NIC.
@@ -734,114 +707,28 @@ def _create_one_node(
     Returns (node_name, returncode, combined_output).
     Running via subprocess avoids threading issues with shared print/state
     inside cmd_create, and lets all nodes boot concurrently.
-
-    `mem=None` means "let the inner cmd_create resolve from the target's
-    default_mem", so cluster nodes inherit the per-target memory default
-    instead of being silently overridden by a hardcoded constant in the
-    cluster CLI parser.
-
-    `nics` is an optional list of canonical `--nic` spec strings that get
-    applied uniformly to every node; cmd_cluster_create has parsed them.
     """
+    own = dataclasses.replace(
+        options,
+        require_new=True,
+        creation_id=creation_id,
+        mdt_disks=node.mdt_slots,
+        ost_disks=node.ost_disks,
+        ost_pi=options.ost_pi if node.ost_disks else "",
+        disks_from=node.failover_for,
+        p2pmem=options.p2pmem if node.is_client else "",
+    )
+    if node.failover_for and not own.nvme:
+        # It makes no disks: a partner attaches its primary's.
+        own = dataclasses.replace(
+            own, disk_dir="", disk_cache="", disk_prealloc=""
+        )
     # No `sudo` prefix when already root: cluster create requires root, so
     # a nested sudo would reset SUDO_USER to "root" in the child and the
     # child's ~/.ssh bookkeeping would target root's home instead of the
     # invoking user's.  (On macOS that is a hard failure -- root's home is
     # /var/root and /root is on the read-only system volume.)
-    cmd = [
-        "create",
-        node.name,
-        "--vcpus",
-        str(vcpus),
-    ]
-    cmd.append("--require-new")
-    if creation_id:
-        cmd += ["--creation-id", creation_id]
-    if mem is not None:
-        cmd += ["--mem", str(mem)]
-    if os_target:
-        cmd += ["--target", os_target]
-    if arch:
-        cmd += ["--arch", arch]
-    if kernel:
-        cmd += ["--kernel", kernel]
-    if variant != "base":
-        cmd += ["--variant", variant]
-    if disk_size:
-        cmd += ["--disk-size", disk_size]
-    if root_size:
-        cmd += ["--root-size", root_size]
-    if owner_id:
-        # Pass the cluster parent's resolved value explicitly so all members
-        # share one owner even though each child has a different process PID.
-        cmd += ["--owner-id", owner_id]
-    # Always pass both counts, including zero.  Omitting a flag lets
-    # `ltvm create`'s defaults (1 MDT, 2 OST) apply, so an oss-only
-    # node silently gained an MDT-slot disk ahead of its OSTs -- which
-    # shifts every /dev/vd* letter past what generate_local_sh computes
-    # (its disk_offset assumes exactly the disks the role asked for).
-    # The result mounted fine, because the backing files are
-    # identical-size scratch images, while OSTDEV1 pointed at the
-    # spurious disk and the last real OST disk went unused.
-    cmd += ["--mdt-disks", str(node.mdt_slots)]
-    cmd += ["--ost-disks", str(node.ost_disks)]
-    for nic in nics or []:
-        cmd += ["--nic", nic]
-    if ost_pi and node.ost_disks:
-        cmd += ["--ost-pi", ost_pi]
-    if nvme_sizes:
-        from .vm_commands import _size_label
-
-        for size in nvme_sizes:
-            cmd += ["--nvme", _size_label(size)]
-    if share_disks:
-        cmd += ["--share-disks"]
-    if node.failover_for:
-        cmd += ["--disks-from", node.failover_for]
-    if disk_floor is not None:
-        cmd += ["--disk-floor", str(disk_floor)]
-    if not node.failover_for or nvme_sizes:
-        if disk_dir:
-            cmd += ["--disk-dir", disk_dir]
-        if disk_cache:
-            cmd += ["--disk-cache", disk_cache]
-        if disk_prealloc:
-            cmd += [f"--disk-prealloc={disk_prealloc}"]
-    if kernel_args:
-        # One argv word, so a value starting with '-' is not an option.
-        cmd += [f"--kernel-args={kernel_args}"]
-    if disable_nesting:
-        cmd.append("--disable-nesting")
-    if nesting:
-        cmd.append("--nesting")
-    if no_ksm:
-        cmd.append("--no-ksm")
-    if backend:
-        cmd += ["--backend", backend]
-    if numa_nodes:
-        cmd += ["--numa-nodes", str(numa_nodes)]
-    if numa_dist:
-        cmd += [f"--numa-dist={numa_dist}"]
-    if shmrdma:
-        cmd += [f"--shmrdma={shmrdma}"]
-    if host_node >= 0:
-        cmd += ["--host-node", str(host_node)]
-    if pin is not None:
-        cmd.append("--pin" if pin else "--no-pin")
-    if l3_bind is not None:
-        cmd.append("--l3-bind" if l3_bind else "--no-l3-bind")
-    if page_reporting is not None:
-        cmd.append(
-            "--page-reporting" if page_reporting else "--no-page-reporting"
-        )
-    if guest_reclaim is not None:
-        cmd.append("--guest-reclaim" if guest_reclaim else "--no-guest-reclaim")
-    if kdump is not None:
-        cmd.append("--kdump" if kdump else "--no-kdump")
-    if p2pmem and node.is_client:
-        cmd += ["--p2pmem", p2pmem]
-    if eth0_speed is not None:
-        cmd += ["--eth0-speed", str(eth0_speed)]
+    cmd = ["create", node.name, *own.argv()]
     if wait_seconds:
         cmd += ["--wait", str(wait_seconds)]
     if host:
@@ -861,7 +748,7 @@ def _create_one_node(
         r = _run_prefixed(
             cmd,
             node.name,
-            timeout=_node_create_timeout(_node_arch(os_target, arch))
+            timeout=_node_create_timeout(_node_arch(own.target, own.arch))
             + wait_seconds,
             tied=bool(host),
         )
@@ -1483,42 +1370,9 @@ def _node_nvme_sizes(
 def _print_cluster_plan(
     cluster_name: str,
     node_specs: list[ClusterNode],
-    *,
-    vcpus: int,
-    mem: int | None,
-    os_target: str | None,
-    node_targets: dict[str, str | None],
-    node_kernels: dict[str, str | None],
-    node_nvme: dict[str, list[int]],
-    node_variants: dict[str, str | None] | None = None,
-    ost_pi: str = "",
-    arch: str | None,
-    kernel: str | None,
-    variant: str,
-    disk_size: str | None,
-    root_size: str | None,
-    nics: list[str],
-    kernel_args: str,
-    owner_id: str | None,
-    disk_dir: str = "",
-    disk_cache: str = "",
-    disk_prealloc: str = "",
-    disk_floor: str | None = None,
-    disable_nesting: bool = False,
-    nesting: bool = False,
-    no_ksm: bool = False,
-    backend: str = "",
-    numa_nodes: int = 0,
-    numa_dist: str = "",
-    shmrdma: str = "",
-    host_node: int = -1,
-    p2pmem: str = "",
-    eth0_speed: int | None = None,
-    pin: bool | None = None,
-    l3_bind: bool | None = None,
-    page_reporting: bool | None = None,
-    guest_reclaim: bool | None = None,
-    kdump: bool | None = None,
+    options: _NodeOptions,
+    vm: VMOptions,
+    backend: str,
 ) -> None:
     """Report what `cluster create` would do, for --dry-run.
 
@@ -1540,80 +1394,82 @@ def _print_cluster_plan(
             disks.append(f"{node.ost_disks} OST")
         if node.failover_for:
             disks.append(f"those of {node.failover_for}")
-        own = node_targets.get(node.name)
-        own_kernel = node_kernels.get(node.name)
-        own_variant = (node_variants or {}).get(node.name)
-        nvme = nvme_summary(node_nvme[node.name])
+        own = options.own_targets.get(node.name)
+        own_kernel = options.own_kernels.get(node.name)
+        own_variant = options.own_variants.get(node.name)
+        nvme = nvme_summary(options.nvme[node.name])
         print(
             f"  {node.name:<20} roles={'+'.join(node.roles):<16} "
             f"disks={', '.join(disks) or 'none'}"
             + (f"  nvme={nvme}" if nvme else "")
-            + (f"  OST PI={ost_pi}" if ost_pi and node.ost_disks else "")
+            + (f"  OST PI={vm.ost_pi}" if vm.ost_pi and node.ost_disks else "")
             + (f"  target={own}" if own else "")
             + (f"  kernel={own_kernel}" if own_kernel else "")
             + (f"  variant={own_variant}" if own_variant else "")
         )
-    mem_desc = f"{mem} MB" if mem is not None else "target default"
-    arch_desc = f" arch={arch}" if arch else ""
+    mem_desc = f"{vm.mem} MB" if vm.mem is not None else "target default"
+    arch_desc = f" arch={options.arch}" if options.arch else ""
     print(
         "Applied to every node:"
-        if not any(node_targets.values())
+        if not any(options.own_targets.values())
         else "Applied to every node without its own target:"
     )
-    variant_desc = f" variant={variant}" if variant != "base" else ""
-    print(f"  target:  {os_target or 'default'}{arch_desc}{variant_desc}")
+    variant_desc = (
+        f" variant={options.variant}" if options.variant != "base" else ""
+    )
+    print(f"  target:  {options.target or 'default'}{arch_desc}{variant_desc}")
     if backend:
         print(f"  backend: {backend}")
-    print(f"  kernel:  {kernel or 'target default'}")
-    print(f"  cpu/mem: {vcpus} vcpus, {mem_desc}")
-    if disk_size:
-        print(f"  disk:    {disk_size} each")
-    if root_size:
-        print(f"  root:    {root_size} each")
-    if disk_dir:
-        print(f"  disks:   in {disk_dir}")
-    cache = disk_cache or f"{default_disk_cache()} (default)"
+    print(f"  kernel:  {options.kernel or 'target default'}")
+    print(f"  cpu/mem: {vm.vcpus} vcpus, {mem_desc}")
+    if vm.disk_size:
+        print(f"  disk:    {vm.disk_size} each")
+    if vm.root_size:
+        print(f"  root:    {vm.root_size} each")
+    if vm.disk_dir:
+        print(f"  disks:   in {vm.disk_dir}")
+    cache = vm.disk_cache or f"{default_disk_cache()} (default)"
     if any(n.failover_for for n in node_specs):
         cache += f", {SHARED_DISK_CACHE} on the failover pairs' shared disks"
     print(f"  cache:   {cache}")
-    if disk_prealloc:
-        print(f"  prealloc: {disk_prealloc}")
-    if disk_floor is not None:
-        print(f"  floor:   {disk_floor} kept free")
-    if nics:
-        print(f"  nics:    eth0 (mgmt) + {', '.join(nics)}")
-    if kernel_args:
-        print(f"  cmdline: + {kernel_args}")
-    if disable_nesting:
+    if vm.disk_prealloc:
+        print(f"  prealloc: {vm.disk_prealloc}")
+    if vm.disk_floor is not None:
+        print(f"  floor:   {vm.disk_floor} kept free")
+    if vm.nic:
+        print(f"  nics:    eth0 (mgmt) + {', '.join(vm.nic)}")
+    if vm.kernel_args:
+        print(f"  cmdline: + {vm.kernel_args}")
+    if vm.disable_nesting:
         print("  nesting: disabled for every node")
-    if nesting:
+    if vm.nesting:
         print("  nesting: on for every node (macOS)")
-    if numa_nodes:
-        print(f"  numa:    {numa_nodes} nodes")
-    if numa_dist:
-        print(f"  dist:    {numa_dist}")
-    if host_node >= 0:
-        print(f"  host:    NUMA node {host_node}")
-    if shmrdma:
-        print(f"  shmrdma: {shmrdma}")
-    if p2pmem:
-        print(f"  p2pmem:  {p2pmem} on client nodes")
-    if eth0_speed is not None:
-        speed = f"{eth0_speed} Mbps" if eth0_speed else "no link speed"
+    if vm.numa_nodes:
+        print(f"  numa:    {vm.numa_nodes} nodes")
+    if vm.numa_dist:
+        print(f"  dist:    {vm.numa_dist}")
+    if vm.host_node >= 0:
+        print(f"  host:    NUMA node {vm.host_node}")
+    if vm.shmrdma:
+        print(f"  shmrdma: {vm.shmrdma}")
+    if vm.p2pmem:
+        print(f"  p2pmem:  {vm.p2pmem} on client nodes")
+    if vm.eth0_speed is not None:
+        speed = f"{vm.eth0_speed} Mbps" if vm.eth0_speed else "no link speed"
         print(f"  eth0:    {speed}")
-    if no_ksm:
+    if vm.no_ksm:
         print("  ksm:     off (memory not merged, counted in full)")
     # None is the host's default, which each node's create reads for itself.
     for label, value in (
-        ("pin:", pin),
-        ("l3 bind:", l3_bind),
-        ("reports:", page_reporting),
-        ("reclaim:", guest_reclaim),
-        ("kdump:", kdump),
+        ("pin:", vm.pin),
+        ("l3 bind:", vm.l3_bind),
+        ("reports:", vm.page_reporting),
+        ("reclaim:", vm.guest_reclaim),
+        ("kdump:", vm.kdump),
     ):
         if value is not None:
             print(f"  {label:<8} {'on' if value else 'off'}")
-    print(f"  owner:   {owner_id}")
+    print(f"  owner:   {vm.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
 
@@ -1828,47 +1684,24 @@ def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
     return [group for group in groups.values() if len(group) > 1]
 
 
-def cmd_cluster_create(args: argparse.Namespace) -> None:
-    cluster_name = args.name
-    # Cluster name flows into filesystem paths (SOCKETS/<name>.cluster)
-    # so it needs the same character whitelist as VM names.
-    from .vm_commands import (
-        _validate_disk_options,
-        _validate_kernel_args,
-        _validate_vm_name,
-        parse_nics,
-    )
+def _drop_orphaned_record(name: str, record: Path, dry_run: bool) -> None:
+    """Remove the *record* of an earlier cluster *name* whose VMs are all
+    gone; die on that of any other."""
+    with contextlib.nullcontext() if dry_run else VMInfo(name, "")._info_lock():
+        try:
+            orphaned = ClusterInfo.load(name).orphaned()
+        except ClusterNotFound:
+            orphaned = None
+        except (RuntimeError, ValueError):
+            orphaned = False
+        if orphaned is False:
+            die(f"cluster '{name}' already exists")
+        if orphaned and not dry_run:
+            record.unlink(missing_ok=True)
+            print(f"removed stale cluster record {name}: all its VMs are gone")
 
-    _validate_vm_name(cluster_name)
-    record = ClusterInfo(cluster_name, []).path
-    if record.exists():
-        dry = getattr(args, "dry_run", False)
-        with (
-            contextlib.nullcontext()
-            if dry
-            else VMInfo(cluster_name, "")._info_lock()
-        ):
-            try:
-                orphaned = ClusterInfo.load(cluster_name).orphaned()
-            except ClusterNotFound:
-                orphaned = None
-            except (RuntimeError, ValueError):
-                orphaned = False
-            if orphaned is False:
-                die(f"cluster '{cluster_name}' already exists")
-            if orphaned and not dry:
-                record.unlink(missing_ok=True)
-                print(
-                    f"removed stale cluster record {cluster_name}: "
-                    f"all its VMs are gone"
-                )
 
-    spec_nodes = [parse_node_spec(s) for s in args.nodes]
-    partners = failover_partners(
-        spec_nodes, dict(getattr(args, "failover", None) or {})
-    )
-    node_specs = spec_nodes + partners
-
+def _check_node_names(nodes: list[ClusterNode]) -> None:
     # Refuse a spec that names the same node twice.  Nothing checked,
     # so `cluster create co2 mgs+mds:co2-a:1 oss:co2-a:3` launched two
     # concurrent `ltvm create co2-a` subprocesses racing on one .info,
@@ -1879,7 +1712,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     # computations, pointing at overlapping devices.
     seen_names: set[str] = set()
     dupes: set[str] = set()
-    for n in node_specs:
+    for n in nodes:
         if n.name in seen_names:
             dupes.add(n.name)
         seen_names.add(n.name)
@@ -1893,7 +1726,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     # Report all conflicts up front. Each child rechecks under the IP lock.
     taken = [
         n.name
-        for n in node_specs
+        for n in nodes
         if any((d / f"{n.name}.info").exists() for d in (SOCKETS, remote_dir()))
     ]
     if taken:
@@ -1903,6 +1736,18 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             f"if another node failed.\n"
             f"Destroy them first, or pick different node names."
         )
+
+
+def _cluster_nodes(
+    args: argparse.Namespace,
+) -> tuple[list[ClusterNode], list[ClusterNode]]:
+    """The nodes of the specs, and their failover partners."""
+    spec_nodes = [parse_node_spec(s) for s in args.nodes]
+    partners = failover_partners(
+        spec_nodes, dict(getattr(args, "failover", None) or {})
+    )
+    node_specs = spec_nodes + partners
+    _check_node_names(node_specs)
 
     mgs_count = sum(1 for n in node_specs if n.is_mgs)
     if mgs_count == 0:
@@ -1921,35 +1766,71 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 f"of its own already"
             )
         mgs.mgt_disk = True
+    return spec_nodes, partners
 
-    ost_pi = getattr(args, "ost_pi", None) or ""
-    if ost_pi:
-        from . import nvme_pi
 
-        if partners:
-            die("--ost-pi cannot be used with --failover")
-        oss_nodes = [n for n in node_specs if n.is_oss]
-        if not oss_nodes:
-            die("--ost-pi requires an OSS")
-        for node in oss_nodes:
-            if problem := nvme_pi.layout_problem(ost_pi, node.ost_disks):
-                die(f"{node.name}: {problem}")
+def _check_ost_pi(
+    ost_pi: str, spec_nodes: list[ClusterNode], partners: list[ClusterNode]
+) -> None:
+    from . import nvme_pi
 
-    node_nvme = _node_nvme_sizes(
-        node_specs,
-        getattr(args, "client_nvme", None) or [],
-        getattr(args, "node_nvme", None) or [],
-    )
-    vcpus = args.vcpus
-    mem = args.mem
-    os_target = getattr(args, "os", None)
-    arch = getattr(args, "arch", None)
-    kernel = getattr(args, "kernel", None)
-    variant = getattr(args, "variant", None) or "base"
+    if partners:
+        die("--ost-pi cannot be used with --failover")
+    oss_nodes = [n for n in spec_nodes if n.is_oss]
+    if not oss_nodes:
+        die("--ost-pi requires an OSS")
+    for node in oss_nodes:
+        if problem := nvme_pi.layout_problem(ost_pi, node.ost_disks):
+            die(f"{node.name}: {problem}")
+
+
+@dataclass(frozen=True)
+class _NodeOptions:
+    """What each node boots, and its NVMe disks.
+
+    *target*, *kernel* and *variant* are the cluster's.  The dicts give,
+    by node name, what a node has of its own.
+    """
+
+    target: str | None
+    arch: str | None
+    kernel: str | None
+    variant: str
+    own_targets: dict[str, str | None]
+    own_kernels: dict[str, str | None]
+    own_variants: dict[str, str | None]
+    nvme: dict[str, list[int]]
+
     # A node named after its own target boots that target's default
     # kernel, or its --node-kernel, and base variant: --kernel/--variant
     # name things in the cluster-wide target, and another target has
     # its own names.
+    def target_of(self, name: str) -> str | None:
+        return self.own_targets[name] or self.target
+
+    def kernel_of(self, name: str) -> str | None:
+        return self.own_kernels[name] or (
+            None if self.own_targets[name] else self.kernel
+        )
+
+    def variant_of(self, name: str) -> str:
+        return self.own_variants[name] or (
+            "base" if self.own_targets[name] else self.variant
+        )
+
+
+def _node_options(
+    args: argparse.Namespace,
+    asked: VMOptions,
+    spec_nodes: list[ClusterNode],
+    partners: list[ClusterNode],
+) -> _NodeOptions:
+    node_nvme = _node_nvme_sizes(
+        spec_nodes + partners,
+        getattr(args, "client_nvme", None) or [],
+        getattr(args, "node_nvme", None) or [],
+    )
+    os_target = getattr(args, "os", None)
     node_targets = _node_targets(
         spec_nodes, getattr(args, "node_targets", None), os_target
     )
@@ -1970,76 +1851,95 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         node_targets[p.name] = node_targets[p.failover_for]
         node_kernels[p.name] = node_kernels[p.failover_for]
         node_variants[p.name] = node_variants[p.failover_for]
-    shared = {p.failover_for for p in partners}
-    disk_size = getattr(args, "disk_size", None)
-    root_size = getattr(args, "root_size", None)
-    disk_cache = getattr(args, "disk_cache", None) or ""
-    if partners and disk_cache not in ("", "none"):
-        die(
-            f"--disk-cache {disk_cache}: a failover pair's disks are "
-            f"always cache=none"
-        )
-    _validate_disk_options(args)
-    disk_opts = {
-        "disk_dir": args.disk_dir,
-        "disk_cache": args.disk_cache,
-        "disk_prealloc": args.disk_prealloc,
-        "disk_floor": getattr(args, "disk_floor", None),
-    }
+    return _NodeOptions(
+        target=os_target,
+        arch=asked.arch,
+        kernel=asked.kernel,
+        variant=asked.variant or "base",
+        own_targets=node_targets,
+        own_kernels=node_kernels,
+        own_variants=node_variants,
+        nvme=node_nvme,
+    )
+
+
+def _cluster_nics(specs: tuple[str, ...]) -> list[Any]:
+    from .vm_commands import parse_nics
+
     # Multi-NIC: same list of --nic specs applies to every node in the
-    # cluster.  The CLI layer (cli.py::cmd_cluster) collects them into
-    # args.nic; older call sites that don't know about --nic land here
-    # with the attr unset, in which case we pass an empty list through.
+    # cluster.
     # Parsed here so a bad spec fails once, before any node exists, and
     # each node gets the canonical spelling.
-    nic_specs = parse_nics(list(getattr(args, "nic", None) or []))
+    nic_specs = parse_nics(list(specs))
     # Validate one common layout before any cluster node can be created.
     network_issue = nic_network_problem(nic_specs)
     if network_issue:
         die(network_issue)
-    nics = [str(n) for n in nic_specs]
-    node_hosts, node_nics, cluster_addrs, ib_addrs = _placement(
-        args, spec_nodes, partners, nic_specs
-    )
-    kernel_args = _validate_kernel_args(getattr(args, "kernel_args", None))
-    disable_nesting = getattr(args, "disable_nesting", False)
-    nesting = getattr(args, "nesting", False)
-    no_ksm = bool(getattr(args, "no_ksm", False))
-    wait_seconds: int = getattr(args, "wait", 0)
-    numa_nodes: int = getattr(args, "numa_nodes", 0) or 0
-    problem = nic_numa_problem(nic_specs, numa_nodes)
+    return nic_specs
+
+
+@dataclass(frozen=True)
+class _Placement:
+    """What _placement() returns, each by node name."""
+
+    hosts: dict[str, str]
+    nics: dict[str, list[str]]
+    addrs: dict[str, str]
+    ib_addrs: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _CommonOptions:
+    """What every node gets alike, checked or resolved once for all of
+    them.
+
+    *vm* is what a node's create is given, less what the node may have of
+    its own (_NodeOptions, _Placement).
+    """
+
+    vm: VMOptions
+    shared_ram: bool
+    backend: str
+    owner_id: str
+
+
+def _common_options(
+    args: argparse.Namespace, nic_specs: list[Any], options: _NodeOptions
+) -> _CommonOptions:
+    from .vm_commands import _validate_kernel_args
+
+    vm = VMOptions.from_args(args)
+    kernel_args = _validate_kernel_args(vm.kernel_args)
+    problem = nic_numa_problem(nic_specs, vm.numa_nodes)
     if problem:
         die(problem)
-    shmrdma_flag = getattr(args, "shmrdma", "") or ""
-    host_node = getattr(args, "host_node", -1)
-    shared_ram = bool(shmrdma_flag) or any(n.on_switch for n in nic_specs)
+    shared_ram = bool(vm.shmrdma) or any(n.on_switch for n in nic_specs)
     backend = whpx_create.backend_for(args)
     if backend:
         whpx_create.check_shared(args, nic_specs)
     # What every node's create would refuse alike; the image checks stay
     # with the nodes, whose targets differ.
     problem = (
-        host_node_problem(host_node, backend=backend)
+        host_node_problem(vm.host_node, backend=backend)
         or (
-            shared_numa_problem(numa_nodes, _node_arch(os_target, arch))
+            shared_numa_problem(
+                vm.numa_nodes, _node_arch(options.target, options.arch)
+            )
             if shared_ram and not backend
             else None
         )
         or shmrdma_req.refusal(
             shmrdma_req.features_of(
-                shmrdma_flag,
-                nic_specs,
-                host_node,
-                getattr(args, "p2pmem", "") or "",
+                vm.shmrdma, nic_specs, vm.host_node, vm.p2pmem
             ),
-            arch=_node_arch(os_target, arch),
+            arch=_node_arch(options.target, options.arch),
             backend=backend,
         )
     )
     if problem:
         die(problem)
     try:
-        owner_id = resolve_owner_id(getattr(args, "owner_id", None))
+        owner_id = resolve_owner_id(vm.owner_id)
     except ValueError as e:
         die(str(e))
     # Resolved once (a file is read here, not by every node) and handed
@@ -2048,363 +1948,443 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         dist = numa_dist.resolve(
             getattr(args, "numa_dist", None),
             getattr(args, "numa_dist_file", None),
-            numa_nodes,
+            vm.numa_nodes,
         )
     except numa_dist.NumaDistError as e:
         die(str(e))
-
-    if getattr(args, "dry_run", False):
-        # Everything above is validation and reads -- name rules,
-        # duplicate node names, already-taken VMs, the mgs/mds role
-        # rules, owner resolution.  The first thing written is a node,
-        # created by the pool below.
-        _print_cluster_plan(
-            cluster_name,
-            node_specs,
-            vcpus=vcpus,
-            mem=mem,
-            os_target=os_target,
-            node_targets=node_targets,
-            node_kernels=node_kernels,
-            node_nvme=node_nvme,
-            node_variants=node_variants,
-            ost_pi=ost_pi,
-            arch=arch,
-            kernel=kernel,
-            variant=variant,
-            disk_size=disk_size,
-            root_size=root_size,
-            nics=nics,
+    return _CommonOptions(
+        vm=dataclasses.replace(
+            vm,
+            nic=tuple(str(n) for n in nic_specs),
             kernel_args=kernel_args,
-            owner_id=owner_id,
-            disable_nesting=disable_nesting,
-            nesting=nesting,
-            no_ksm=no_ksm,
-            backend=backend,
-            numa_nodes=numa_nodes,
             numa_dist=dist,
-            shmrdma=shmrdma_flag,
-            host_node=host_node,
-            p2pmem=getattr(args, "p2pmem", "") or "",
-            eth0_speed=getattr(args, "eth0_speed", None),
-            pin=getattr(args, "pin", None),
-            l3_bind=getattr(args, "l3_bind", None),
-            page_reporting=getattr(args, "page_reporting", None),
-            guest_reclaim=getattr(args, "guest_reclaim", None),
-            kdump=getattr(args, "kdump", None),
-            **disk_opts,
-        )
-        if node_hosts or node_nics:
-            print("Placement:")
-            for node in node_specs:
-                where = node_hosts.get(node.name) or "this host"
-                extra = ", ".join(node_nics.get(node.name, [])) or "-"
-                addr = cluster_addrs.get(node.name, "")
-                ib = ib_addrs.get(node.name, "")
-                print(
-                    f"  {node.name:20} on {where}; nics: {extra}"
-                    + (f"; cluster address {addr}" if addr else "")
-                    + (f", InfiniBand {ib}" if ib else "")
-                )
-        return
-
-    if node_hosts or any(n.lan for n in nic_specs):
-        _preflight_hosts(node_specs, node_hosts, nics, node_nics)
-
-    # What admission counts of a node, until its create has recorded it.
-    counted = VMInfo(
-        name=cluster_name,
-        ip="",
-        vcpus=vcpus,
-        kernel_args=kernel_args or "",
-        owner_id=owner_id,
-        no_ksm=no_ksm or shared_ram,
-        page_reporting=getattr(args, "page_reporting", None),
-        guest_reclaim=getattr(args, "guest_reclaim", None),
-        kdump=getattr(args, "kdump", None),
-    )
-    node_mem = _require_cluster_memory(
-        [n for n in node_specs if not node_hosts.get(n.name)],
-        mem,
-        node_targets,
-        os_target,
-        wait_seconds,
-        unmerged_ram=counted.no_ksm,
-        owner_id=owner_id,
-        reclaim=_reclaim.expected(counted),
+            # Any negative number is unbound.
+            host_node=max(vm.host_node, -1),
+            # The resolved value, so all members share one owner even
+            # though each node's create has a different process PID.
+            owner_id=owner_id,
+        ),
+        shared_ram=shared_ram,
         backend=backend,
-        p2pmem=getattr(args, "p2pmem", "") or "",
+        owner_id=owner_id,
     )
 
-    from . import disk_floor, host_dump, suite_fork, vm_fork, vm_state
 
-    groups = []
-    if (
+def _print_dry_run(
+    cluster_name: str,
+    nodes: list[ClusterNode],
+    options: _NodeOptions,
+    placement: _Placement,
+    common: _CommonOptions,
+) -> None:
+    _print_cluster_plan(cluster_name, nodes, options, common.vm, common.backend)
+    if placement.hosts or placement.nics:
+        print("Placement:")
+        for node in nodes:
+            where = placement.hosts.get(node.name) or "this host"
+            extra = ", ".join(placement.nics.get(node.name, [])) or "-"
+            addr = placement.addrs.get(node.name, "")
+            ib = placement.ib_addrs.get(node.name, "")
+            print(
+                f"  {node.name:20} on {where}; nics: {extra}"
+                + (f"; cluster address {addr}" if addr else "")
+                + (f", InfiniBand {ib}" if ib else "")
+            )
+
+
+def _shared_boots(
+    args: argparse.Namespace,
+    nodes: list[ClusterNode],
+    options: _NodeOptions,
+    placement: _Placement,
+    common: _CommonOptions,
+    counted: VMInfo,
+    node_mem: dict[str, int],
+) -> list[list[str]]:
+    """The groups of *nodes* that can each be forked from one boot; none
+    when the host or an option rules that out."""
+    from . import host_dump, suite_fork, vm_fork
+
+    if not (
         not getattr(args, "no_fork", False)
         and sys.platform == "linux"
         and not os.environ.get(vm_fork.SOURCE_NODES)
         and not os.environ.get("LTVM_FORK_SOURCE_RAM")
         and not (
-            partners
-            or node_hosts
-            or nics
-            or shmrdma_flag
-            or backend
-            or numa_nodes
-            or kernel_args
-            or getattr(args, "p2pmem", "")
-            or host_node >= 0
-            or ost_pi
+            any(n.failover_for for n in nodes)
+            or placement.hosts
+            or common.vm.nic
+            or common.vm.shmrdma
+            or common.backend
+            or common.vm.numa_nodes
+            or common.vm.kernel_args
+            or common.vm.p2pmem
+            or common.vm.host_node >= 0
+            or common.vm.ost_pi
         )
         and node_mem
-        and (os_target or DEFAULT_TARGET) == "rocky9"
-        and variant == "base"
+        and (options.target or DEFAULT_TARGET) == "rocky9"
+        and options.variant == "base"
         and not host_dump.kdump_wanted(counted)
         and suite_fork.host_arch() == "x86_64"
-        and _node_arch(os_target, arch) == "x86_64"
+        and _node_arch(options.target, options.arch) == "x86_64"
         and not _sudo_prefix()
     ):
-        groups = _boot_groups(
-            [
-                n
-                for n in spec_nodes
-                if not (
-                    node_targets[n.name]
-                    or node_kernels[n.name]
-                    or node_variants[n.name]
-                    or node_nvme[n.name]
-                    or node_nics.get(n.name)
-                )
-            ]
-        )
-        if groups and (why := suite_fork.host_problem()):
-            print(f"Booting nodes independently: {why}")
-            groups = []
+        return []
+    groups = _boot_groups(
+        [
+            n
+            for n in nodes
+            if not (
+                options.own_targets[n.name]
+                or options.own_kernels[n.name]
+                or options.own_variants[n.name]
+                or options.nvme[n.name]
+                or placement.nics.get(n.name)
+            )
+        ]
+    )
+    if groups and (why := suite_fork.host_problem()):
+        print(f"Booting nodes independently: {why}")
+        return []
+    return groups
 
-    use_boot = _require_cluster_disk(
-        cluster_name,
-        node_specs,
-        node_nvme,
-        disk_size,
-        args.disk_dir,
-        disk_opts["disk_floor"],
+
+def _admit_cluster(
+    args: argparse.Namespace,
+    nodes: list[ClusterNode],
+    options: _NodeOptions,
+    placement: _Placement,
+    common: _CommonOptions,
+) -> tuple[list[VMInfo], set[str]]:
+    """Die unless this host has the memory and disk for the cluster, or
+    gets them within --wait.
+
+    Returns the VMs that room_for() is to hold room for, and the names
+    of the nodes forked from a shared boot.
+    """
+    vm = common.vm
+    wait_seconds: int = getattr(args, "wait", 0)
+    # What admission counts of a node, until its create has recorded it.
+    counted = VMInfo(
+        name=args.name,
+        ip="",
+        vcpus=vm.vcpus,
+        kernel_args=vm.kernel_args,
+        owner_id=common.owner_id,
+        no_ksm=vm.no_ksm or common.shared_ram,
+        page_reporting=vm.page_reporting,
+        guest_reclaim=vm.guest_reclaim,
+        kdump=vm.kdump,
+    )
+    node_mem = _require_cluster_memory(
+        [n for n in nodes if not placement.hosts.get(n.name)],
+        vm.mem,
+        options.own_targets,
+        options.target,
         wait_seconds,
-        preallocate=bool(args.disk_prealloc),
+        unmerged_ram=counted.no_ksm,
+        owner_id=common.owner_id,
+        reclaim=_reclaim.expected(counted),
+        backend=common.backend,
+        p2pmem=vm.p2pmem,
+    )
+
+    from . import disk_floor
+
+    groups = _shared_boots(
+        args, nodes, options, placement, common, counted, node_mem
+    )
+    use_boot = _require_cluster_disk(
+        args.name,
+        nodes,
+        options.nvme,
+        vm.disk_size,
+        vm.disk_dir,
+        vm.disk_floor,
+        wait_seconds,
+        preallocate=bool(vm.disk_prealloc),
         boot_bytes=sum(
             (node_mem[g[0]] << 20) + disk_floor.ROOT_GROWTH for g in groups
         ),
         room=whpx_create.disk_room(
-            backend,
+            common.backend,
             lambda: whpx_create.cluster_sizes(
-                node_specs, mem, node_targets, os_target
+                nodes, vm.mem, options.own_targets, options.target
             ),
         ),
     )
-
     peers = {name for group in groups for name in group} if use_boot else set()
+    room = [
+        dataclasses.replace(counted, name=n, mem=m) for n, m in node_mem.items()
+    ]
+    return room, peers
+
+
+def _print_header(cluster_name: str, options: _NodeOptions) -> None:
+    os_target, arch = options.target, options.arch
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)
     if os_target:
         print(f"    Target: {os_target}{(' arch=' + arch) if arch else ''}")
-    if kernel:
-        print(f"    Kernel: {kernel}")
-    if variant != "base":
-        print(f"    Variant: {variant}")
-    for name, t in node_targets.items():
+    if options.kernel:
+        print(f"    Kernel: {options.kernel}")
+    if options.variant != "base":
+        print(f"    Variant: {options.variant}")
+    for name, t in options.own_targets.items():
         if t:
             print(f"    Target: {t} for {name}")
-    for name, k in node_kernels.items():
+    for name, k in options.own_kernels.items():
         if k:
             print(f"    Kernel: {k} for {name}")
-    for name, v in node_variants.items():
+    for name, v in options.own_variants.items():
         if v:
             print(f"    Variant: {v} for {name}")
 
-    creation_id = str(uuid.uuid4())
-    recorded: os.stat_result | None = None
 
-    def create_wave(wave: list[ClusterNode]) -> list[str]:
-        failed: list[str] = []
-        with (
-            contextlib.ExitStack() as stack,
-            ThreadPoolExecutor(max_workers=len(wave)) as executor,
-            _creates.ended_by_interrupt(),
-        ):
-            boot = None
-            if peers:
-                boot = Path(
-                    stack.enter_context(
-                        tempfile.TemporaryDirectory(
-                            prefix=".cluster-boot-", dir=vm_state.OVERLAYS
-                        )
+def _create_wave(
+    wave: list[ClusterNode],
+    start: Callable[
+        [ThreadPoolExecutor, ClusterNode, Path | None],
+        Future[tuple[str, int, str]],
+    ],
+    peers: set[str],
+) -> list[str]:
+    """Create the nodes of *wave* in parallel and return those that failed.
+
+    *start* submits the create of one node to the pool; one of *peers*
+    gets the directory of the boot they share.
+    """
+    from . import vm_state
+
+    failed: list[str] = []
+    with (
+        contextlib.ExitStack() as stack,
+        ThreadPoolExecutor(max_workers=len(wave)) as executor,
+        _creates.ended_by_interrupt(),
+    ):
+        boot = None
+        if peers:
+            boot = Path(
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(
+                        prefix=".cluster-boot-", dir=vm_state.OVERLAYS
                     )
                 )
-            futures = {
-                executor.submit(
-                    _create_one_node,
-                    node,
-                    vcpus,
-                    mem,
-                    node_targets[node.name] or os_target,
-                    arch,
-                    disk_size,
-                    root_size,
-                    nics + node_nics.get(node.name, []),
-                    kernel_args,
-                    owner_id,
-                    wait_seconds=wait_seconds,
-                    numa_nodes=numa_nodes,
-                    numa_dist=dist,
-                    shmrdma=shmrdma_flag,
-                    host_node=host_node,
-                    p2pmem=getattr(args, "p2pmem", "") or "",
-                    kernel=node_kernels[node.name]
-                    or (None if node_targets[node.name] else kernel),
-                    variant=node_variants[node.name]
-                    or ("base" if node_targets[node.name] else variant),
-                    share_disks=node.name in shared,
-                    eth0_speed=getattr(args, "eth0_speed", None),
-                    backend=whpx_create.node_option(backend),
-                    disable_nesting=disable_nesting,
-                    nesting=nesting,
-                    no_ksm=no_ksm,
-                    nvme_sizes=node_nvme[node.name],
-                    ost_pi=ost_pi,
-                    pin=getattr(args, "pin", None),
-                    l3_bind=getattr(args, "l3_bind", None),
-                    page_reporting=getattr(args, "page_reporting", None),
-                    guest_reclaim=getattr(args, "guest_reclaim", None),
-                    host=node_hosts.get(node.name, ""),
-                    kdump=getattr(args, "kdump", None),
-                    boot=boot if node.name in peers else None,
-                    creation_id=creation_id,
-                    **disk_opts,
-                ): node
-                for node in wave
+            )
+        futures = {
+            start(executor, node, boot if node.name in peers else None): node
+            for node in wave
+        }
+        for future in as_completed(futures):
+            node = futures[future]
+            try:
+                name, rc, output = future.result()
+            except Exception as e:
+                # Don't let one node's exception (e.g. TimeoutExpired
+                # from the inner subprocess) abandon the remaining
+                # futures.  Mark this one as failed and keep
+                # collecting -- the cleanup loop below needs an
+                # accurate `failed` list.
+                name = node.name
+                rc = -1
+                output = f"exception: {type(e).__name__}: {e}"
+            if rc != 0:
+                print(f"\n--- {name}: FAILED (rc={rc}) ---\n{output}")
+                failed.append(name)
+            else:
+                print(f"  {name}: up")
+    return failed
+
+
+def _load_addresses(
+    nodes: list[ClusterNode], placement: _Placement, creation_id: str
+) -> None:
+    # Load IPs now that all VMs are running; a node on another host is
+    # known here by a copy of that host's record.
+    for node in nodes:
+        node.host = placement.hosts.get(node.name, "")
+        node.addr = placement.addrs.get(node.name, "")
+        node.ib_addr = placement.ib_addrs.get(node.name, "")
+        if node.host:
+            try:
+                with VMInfo(node.name, "")._info_lock():
+                    if (remote_dir() / f"{node.name}.info").exists():
+                        die(f"{node.name} already exists")
+                    remote_host.mirror_record(node.host, node.name)
+            except (
+                remote_host.RemoteHostError,
+                ValueError,
+                OSError,
+            ) as e:
+                die(f"{node.name}: {e}")
+        vm = VMInfo.load(node.name)
+        if vm.creation_id != creation_id:
+            die(f"{node.name} was replaced during cluster creation")
+        node.ip = vm.ip
+        if node.host and not node.addr:
+            # All on one other host: they meet on its own VM network.
+            node.addr = remote_host.split(vm.ip)[0]
+
+
+def _cluster_info(
+    name: str, owner_id: str, nodes: list[ClusterNode]
+) -> ClusterInfo:
+    return ClusterInfo(
+        name=name,
+        owner_id=owner_id,
+        nodes=[
+            {
+                "name": n.name,
+                "roles": n.roles,
+                "mdt_disks": n.mdt_disks,
+                "ost_disks": n.ost_disks,
+                "ip": n.ip,
+                # Only when set, so a cluster without failover keeps
+                # the record an older ltvm reads without a warning.
+                **({"failover_for": n.failover_for} if n.failover_for else {}),
+                **({"host": n.host} if n.host else {}),
+                **({"addr": n.addr} if n.addr else {}),
+                **({"ib_addr": n.ib_addr} if n.ib_addr else {}),
+                **({"mgt_disk": True} if n.mgt_disk else {}),
             }
-            for future in as_completed(futures):
-                node = futures[future]
-                try:
-                    name, rc, output = future.result()
-                except Exception as e:
-                    # Don't let one node's exception (e.g. TimeoutExpired
-                    # from the inner subprocess) abandon the remaining
-                    # futures.  Mark this one as failed and keep
-                    # collecting -- the cleanup loop below needs an
-                    # accurate `failed` list.
-                    name = node.name
-                    rc = -1
-                    output = f"exception: {type(e).__name__}: {e}"
-                if rc != 0:
-                    print(f"\n--- {name}: FAILED (rc={rc}) ---\n{output}")
-                    failed.append(name)
-                else:
-                    print(f"  {name}: up")
-        return failed
+            for n in nodes
+        ],
+    )
+
+
+def _connect_nodes(
+    cluster_name: str,
+    nodes: list[ClusterNode],
+    placement: _Placement,
+    subnet: str | None,
+) -> None:
+    """Join the nodes across hosts, and give each the others' names."""
+    if placement.addrs:
+        _join_hosts_network(
+            nodes,
+            ipaddress.ip_network(
+                subnet or remote_host.DEFAULT_CLUSTER_SUBNET
+            ).prefixlen,
+        )
+
+    print("\n--- Writing the cluster's names into each node's /etc/hosts...")
+    hosts_failed = _distribute_cluster_hosts(
+        cluster_name, nodes, {n.name: n.ip for n in nodes}
+    )
+    if hosts_failed:
+        print(
+            f"  Warning: /etc/hosts not written on "
+            f"{', '.join(hosts_failed)}; those nodes resolve the others "
+            f"through the host's DNS until `ltvm cluster deploy` "
+            f"writes it.",
+            file=sys.stderr,
+        )
+
+
+def cmd_cluster_create(args: argparse.Namespace) -> None:
+    cluster_name = args.name
+    # Cluster name flows into filesystem paths (SOCKETS/<name>.cluster)
+    # so it needs the same character whitelist as VM names.
+    from .vm_commands import (
+        _size_label,
+        _validate_disk_options,
+        _validate_vm_name,
+    )
+
+    _validate_vm_name(cluster_name)
+    dry_run = getattr(args, "dry_run", False)
+    record = ClusterInfo(cluster_name, []).path
+    if record.exists():
+        _drop_orphaned_record(cluster_name, record, dry_run)
+
+    spec_nodes, partners = _cluster_nodes(args)
+    node_specs = spec_nodes + partners
+    # As typed: _validate_disk_options() normalizes some of them on *args*,
+    # and _common_options() reads them again after it.
+    asked = VMOptions.from_args(args)
+    if asked.ost_pi:
+        _check_ost_pi(asked.ost_pi, spec_nodes, partners)
+    options = _node_options(args, asked, spec_nodes, partners)
+    if partners and asked.disk_cache not in ("", "none"):
+        die(
+            f"--disk-cache {asked.disk_cache}: a failover pair's disks are "
+            f"always cache=none"
+        )
+    _validate_disk_options(args)
+    nic_specs = _cluster_nics(asked.nic)
+    placement = _Placement(*_placement(args, spec_nodes, partners, nic_specs))
+    common = _common_options(args, nic_specs, options)
+
+    if dry_run:
+        # Everything above is validation and reads -- name rules,
+        # duplicate node names, already-taken VMs, the mgs/mds role
+        # rules, owner resolution.  The first thing written is a node,
+        # created by the pool below.
+        _print_dry_run(cluster_name, node_specs, options, placement, common)
+        return
+
+    if placement.hosts or any(n.lan for n in nic_specs):
+        _preflight_hosts(
+            node_specs, placement.hosts, list(common.vm.nic), placement.nics
+        )
+    room, peers = _admit_cluster(args, node_specs, options, placement, common)
+    _print_header(cluster_name, options)
+
+    creation_id = str(uuid.uuid4())
+    recorded: os.stat_result | None = None
+    shared = {p.failover_for for p in partners}
+
+    def start(
+        executor: ThreadPoolExecutor, node: ClusterNode, boot: Path | None
+    ) -> Future[tuple[str, int, str]]:
+        own = dataclasses.replace(
+            common.vm,
+            target=options.target_of(node.name),
+            kernel=options.kernel_of(node.name),
+            variant=options.variant_of(node.name),
+            nic=(*common.vm.nic, *placement.nics.get(node.name, [])),
+            nvme=tuple(_size_label(size) for size in options.nvme[node.name]),
+            share_disks=node.name in shared,
+            backend=whpx_create.node_option(common.backend),
+        )
+        return executor.submit(
+            _create_one_node,
+            node,
+            own,
+            host=placement.hosts.get(node.name, ""),
+            boot=boot,
+            creation_id=creation_id,
+            wait_seconds=getattr(args, "wait", 0),
+        )
 
     # Until it is whole, a cluster that fails or is interrupted leaves
     # nothing: no node, on any host, and no record.
-    with (
-        room_for(
-            [
-                dataclasses.replace(counted, name=n, mem=m)
-                for n, m in node_mem.items()
-            ],
-            wait_seconds,
-        ),
-        interrupts.handled(),
-    ):
+    with room_for(room, getattr(args, "wait", 0)), interrupts.handled():
         print(f"    Creating {len(spec_nodes)} nodes in parallel...")
         try:
-            failed = create_wave(spec_nodes)
+            failed = _create_wave(spec_nodes, start, peers)
             # A partner's create reads its primary's .info and opens its disks,
             # so the partners come up after every primary is up.
             if partners and not failed:
                 print(f"    Creating {len(partners)} failover partner(s)...")
-                failed = create_wave(partners)
+                failed = _create_wave(partners, start, peers)
 
             if failed:
                 die(f"vm create failed for: {', '.join(failed)}")
 
-            # Load IPs now that all VMs are running; a node on another host is
-            # known here by a copy of that host's record.
-            for node in node_specs:
-                node.host = node_hosts.get(node.name, "")
-                node.addr = cluster_addrs.get(node.name, "")
-                node.ib_addr = ib_addrs.get(node.name, "")
-                if node.host:
-                    try:
-                        with VMInfo(node.name, "")._info_lock():
-                            if (remote_dir() / f"{node.name}.info").exists():
-                                die(f"{node.name} already exists")
-                            remote_host.mirror_record(node.host, node.name)
-                    except (
-                        remote_host.RemoteHostError,
-                        ValueError,
-                        OSError,
-                    ) as e:
-                        die(f"{node.name}: {e}")
-                vm = VMInfo.load(node.name)
-                if vm.creation_id != creation_id:
-                    die(f"{node.name} was replaced during cluster creation")
-                node.ip = vm.ip
-                if node.host and not node.addr:
-                    # All on one other host: they meet on its own VM network.
-                    node.addr = remote_host.split(vm.ip)[0]
-
-            cluster = ClusterInfo(
-                name=cluster_name,
-                owner_id=owner_id,
-                nodes=[
-                    {
-                        "name": n.name,
-                        "roles": n.roles,
-                        "mdt_disks": n.mdt_disks,
-                        "ost_disks": n.ost_disks,
-                        "ip": n.ip,
-                        # Only when set, so a cluster without failover keeps
-                        # the record an older ltvm reads without a warning.
-                        **(
-                            {"failover_for": n.failover_for}
-                            if n.failover_for
-                            else {}
-                        ),
-                        **({"host": n.host} if n.host else {}),
-                        **({"addr": n.addr} if n.addr else {}),
-                        **({"ib_addr": n.ib_addr} if n.ib_addr else {}),
-                        **({"mgt_disk": True} if n.mgt_disk else {}),
-                    }
-                    for n in node_specs
-                ],
-            )
+            _load_addresses(node_specs, placement, creation_id)
+            cluster = _cluster_info(cluster_name, common.owner_id, node_specs)
             with VMInfo(cluster_name, "")._info_lock():
                 if record.exists():
                     die(f"cluster '{cluster_name}' already exists")
                 cluster.save()
                 recorded = record.stat()
-
-            if cluster_addrs:
-                subnet = getattr(args, "cluster_subnet", None)
-                _join_hosts_network(
-                    node_specs,
-                    ipaddress.ip_network(
-                        subnet or remote_host.DEFAULT_CLUSTER_SUBNET
-                    ).prefixlen,
-                )
-
-            print(
-                "\n--- Writing the cluster's names into each node's /etc/hosts..."
+            _connect_nodes(
+                cluster_name,
+                node_specs,
+                placement,
+                getattr(args, "cluster_subnet", None),
             )
-            hosts_failed = _distribute_cluster_hosts(
-                cluster_name, node_specs, {n.name: n.ip for n in node_specs}
-            )
-            if hosts_failed:
-                print(
-                    f"  Warning: /etc/hosts not written on "
-                    f"{', '.join(hosts_failed)}; those nodes resolve the others "
-                    f"through the host's DNS until `ltvm cluster deploy` "
-                    f"writes it.",
-                    file=sys.stderr,
-                )
         except BaseException as e:
             if isinstance(e, KeyboardInterrupt):
                 print("\ninterrupted", file=sys.stderr)
@@ -2412,7 +2392,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             print("destroying the cluster's nodes...", file=sys.stderr)
             # A node that would not go stays in the record, if there is one.
             if (
-                not _destroy_created(node_specs, node_hosts, creation_id)
+                not _destroy_created(node_specs, placement.hosts, creation_id)
                 and recorded
             ):
                 with (
@@ -2424,7 +2404,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             raise
 
     print(f"\n=== Cluster '{cluster_name}' created ===")
-    print(f"  owner: {owner_id}")
+    print(f"  owner: {common.owner_id}")
     for n in node_specs:
         partner = f" of {n.failover_for}" if n.failover_for else ""
         print(f"  {n.name:<20} {n.ip:<18} {'+'.join(n.roles)}{partner}")
@@ -3316,22 +3296,28 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
     )
 
 
-def cmd_cluster_deploy(args: argparse.Namespace) -> None:
-    if getattr(args, "image_lustre", False):
-        _deploy_image_lustre(args)
-        return
-    cluster = ClusterInfo.load(args.name)
-    nodes = cluster.get_nodes()
-    src = Path(args.lustre_source or ".").expanduser().resolve()
-    _validate_lustre_source(src)
-    build = str(src)
-    vm_claim.require_all([n.name for n in nodes], "deploy to")
-    try:
-        for n in nodes:
-            vm_claim.auto_claim(n.name, build)
-    except vm_claim.ClaimHeld as e:
-        die(str(e))
+@dataclass(frozen=True)
+class _DeployScope:
+    """The nodes a cluster deploy builds for and deploys to."""
 
+    nodes: list[ClusterNode]
+    server_only: bool
+    client_only: bool
+
+    @property
+    def names(self) -> list[str]:
+        return sorted({n.name for n in self.nodes})
+
+    @property
+    def to_servers(self) -> bool:
+        return any(n.is_server for n in self.nodes)
+
+
+def _deploy_scope(
+    args: argparse.Namespace, cluster: ClusterInfo, nodes: list[ClusterNode]
+) -> _DeployScope:
+    """Choose the nodes for --server-only, --client-only or --node, else
+    all of them."""
     # The nodes built for and deployed to.  The rest of the cluster keeps
     # the Lustre it has, which is how one cluster runs two trees (2.15
     # servers under a master client): every node still gets the cluster's
@@ -3356,19 +3342,40 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             f"cluster {cluster.name!r} has no "
             f"{'server' if server_only else 'client-only'} nodes to deploy to"
         )
-    deploying = {n.name for n in deploy_nodes}
-    to_servers = any(n.is_server for n in deploy_nodes)
-    # Before the build, not after it: deploy_to_vm would refuse these.
-    try:
-        vm_claim.require_no_deploy(sorted(deploying))
-    except vm_claim.DeployInProgress as e:
-        die(str(e))
+    return _DeployScope(deploy_nodes, server_only, client_only)
 
-    # Before the build: a cluster whose MGS cannot name its NID is an
-    # error to report now, not after every node is deployed.
-    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
-    lnet = probe_mgs_lnet(cluster, ip_family)
 
+@dataclass(frozen=True)
+class _BuildGroup:
+    """Nodes that run the same Lustre build, and what it is built for."""
+
+    target: str
+    kernel: str | None
+    arch: str
+    variant: str
+    nodes: list[str]
+
+    def staging(self, src: Path) -> Path | None:
+        """Where a build of *src* for these nodes goes, or None when they
+        have no kernel to build it for."""
+        from .lustre_build import staging_path
+
+        if not self.kernel:
+            return None
+        return staging_path(
+            src,
+            self.target,
+            arch=self.arch,
+            kernel=self.kernel,
+            variant=self.variant,
+        )
+
+
+def _build_groups(
+    cluster: ClusterInfo, nodes: list[ClusterNode], deploying: list[str]
+) -> tuple[list[_BuildGroup], dict[str, str]]:
+    """The builds that the *deploying* nodes need, and the OS family of
+    every node."""
     # Group the nodes by what their Lustre build depends on, from each
     # VM's own metadata: a cluster may mix targets (e.g. 4 KiB-page
     # servers with a 16 KiB-page client), and build-lustre needs the
@@ -3384,23 +3391,64 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         key = (target, kernel_name, vm.arch or "x86_64", vm.variant)
         if n.name in deploying:
             groups.setdefault(key, []).append(n.name)
-    os_family = _cluster_os_family(node_families)
+    builds = [_BuildGroup(*key, names) for key, names in groups.items()]
+    return builds, node_families
 
+
+def _print_deploy_header(
+    cluster: ClusterInfo,
+    nodes: list[ClusterNode],
+    scope: _DeployScope,
+    build: str,
+) -> None:
     print(f"=== Deploying to cluster '{cluster.name}' ===")
     print(f"    Build: {build}")
-    if len(deploy_nodes) < len(nodes):
-        kept = [n.name for n in nodes if n.name not in deploying]
+    if len(scope.nodes) < len(nodes):
+        kept = [n.name for n in nodes if n.name not in scope.names]
         which = (
-            "Servers" if server_only else "Clients" if client_only else "Nodes"
+            "Servers"
+            if scope.server_only
+            else "Clients"
+            if scope.client_only
+            else "Nodes"
         )
         print(
-            f"    {which} only: {', '.join(sorted(deploying))}; leaving "
+            f"    {which} only: {', '.join(scope.names)}; leaving "
             f"{', '.join(kept)} as they are"
         )
 
-    # Build Lustre from source before deploying, once per distinct
-    # target+kernel+arch+variant: nodes sharing one rsync from the same
-    # staging dir.
+
+@dataclass(frozen=True)
+class _DeployOptions:
+    """A cluster deploy's options, checked against its nodes.
+
+    *fstypes* gives the backend of each kind of target whose backend is
+    not *fstype*.  *on_zfs* is whether any target's is ZFS, *want_zfs*
+    whether the deploy ships ZFS with its Lustre.
+    """
+
+    userspace_only: bool
+    fstype: str
+    fstypes: dict[str, str]
+    on_zfs: bool
+    want_zfs: bool
+    zfs_version: str | None
+    zfs_source: str | None
+    zfs_arc_max: str | None
+    dkms: bool
+    e2fsprogs: str | None
+    ost_count: int
+    ost_count_arg: int | None
+
+
+def _deploy_options(
+    args: argparse.Namespace,
+    cluster: ClusterInfo,
+    scope: _DeployScope,
+    os_family: str,
+) -> _DeployOptions:
+    """Check the deploy's options, with what the cluster's record keeps
+    for those not given."""
     # --zfs-version implies --zfs; --fstype zfs implies both, since
     # the cluster cannot mount a ZFS target without ZFS on its nodes.
     # And --zfs on a deploy means "run on ZFS" unless --fstype says
@@ -3445,18 +3493,18 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             "userspace-only deploy ships no kernel modules (--fstype zfs "
             "alone keeps a cluster that already has ZFS on it)"
         )
-    if ship_zfs and not to_servers:
+    if ship_zfs and not scope.to_servers:
         die(
             "--zfs ships ZFS for the servers' targets, and "
-            f"{'--client-only' if client_only else '--node'} deploys to no "
-            "server"
+            f"{'--client-only' if scope.client_only else '--node'} deploys "
+            "to no server"
         )
     if ship_zfs and fstype is None:
         fstype = "zfs"
     fstype, fstypes = _backends(args, cluster, fstype, os_family)
     on_zfs = "zfs" in (fstype, *fstypes.values())
     # A pure client never mounts a ZFS target.
-    want_zfs = ship_zfs or (on_zfs and not userspace_only and to_servers)
+    want_zfs = ship_zfs or (on_zfs and not userspace_only and scope.to_servers)
     ost_count_arg = getattr(args, "ost_count", None)
     if (fstypes.get("ost", fstype) != "ldiskfs" or ost_count_arg) and any(
         VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()
@@ -3465,6 +3513,355 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     if ost_count_arg is not None and ost_count_arg < 0:
         die("--ost-count must be 0 or more")
     ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
+    return _DeployOptions(
+        userspace_only=userspace_only,
+        fstype=fstype,
+        fstypes=fstypes,
+        on_zfs=on_zfs,
+        want_zfs=want_zfs,
+        zfs_version=zfs_version_arg,
+        zfs_source=zfs_source,
+        zfs_arc_max=zfs_arc_max,
+        dkms=dkms,
+        e2fsprogs=e2fsprogs,
+        ost_count=ost_count,
+        ost_count_arg=ost_count_arg,
+    )
+
+
+def _refresh_userspace(
+    cluster: ClusterInfo, group: _BuildGroup, which: str, src: Path
+) -> None:
+    """Bring a group's staging in line with the tree's scripts, for a
+    deploy that builds nothing."""
+    from .lustre_build import staging_lock
+
+    # As single-node deploy --userspace-only: no build, the staging
+    # as it stands plus any edited scripts copied into it.
+    staging = group.staging(src)
+    if staging is None:
+        die(f"cluster {cluster.name!r}: {group.nodes[0]} has no kernel")
+    if not staging.is_dir():
+        die(
+            f"No staging for {group.target}{which} -- run: ltvm build "
+            f"lustre {group.target} --lustre-tree {src} --kernel "
+            f"{group.kernel}"
+        )
+    from .cli.deploy import _refresh_staged_sources
+
+    with staging_lock(staging, exclusive=True):
+        err = _refresh_staged_sources(
+            staging, src, userspace_only=True, quiet=False
+        )
+    if err is not None:
+        die(err)
+
+
+def _build_if_stale(
+    args: argparse.Namespace,
+    group: _BuildGroup,
+    which: str,
+    src: Path,
+    opts: _DeployOptions,
+) -> None:
+    """Build the tree for a group's nodes, unless their staging will do.
+
+    *which* names them in messages, when they are not all of the nodes.
+    """
+    from .lustre_build import build_turn
+    from .lustre_version import version_warning
+
+    # The staging another deploy built since needs no build of its own.
+    built = group.staging(src)
+    with build_turn(built) if built is not None else contextlib.nullcontext():
+        if (
+            built is not None
+            and group.kernel
+            and _cluster_staging_fresh(
+                built,
+                src,
+                target=group.target,
+                kernel_name=group.kernel,
+                arch=group.arch,
+                variant=group.variant,
+                want_zfs=opts.want_zfs,
+                zfs_version=opts.zfs_version,
+                zfs_source=opts.zfs_source,
+                configure=getattr(args, "configure", None),
+                want_dkms=opts.dkms,
+            )
+        ):
+            print(
+                f"--- Staging up to date{which}, skipping build",
+                flush=True,
+            )
+            if warning := version_warning(src):
+                print(warning, flush=True)
+            _refresh_fresh_staging(built, src)
+            return
+        build_cmd = _lustre_build_cmd(args, group, src, opts)
+        # Flush first: with stdout not a terminal, this and the deploy
+        # header above would otherwise land after the build's own output.
+        print(
+            f"--- Building Lustre against {group.target} kernel tree{which}...",
+            flush=True,
+        )
+        rb = subprocess.run(build_cmd)
+        if rb.returncode != 0:
+            die(f"Lustre build failed (rc={rb.returncode})")
+
+
+def _lustre_build_cmd(
+    args: argparse.Namespace,
+    group: _BuildGroup,
+    src: Path,
+    opts: _DeployOptions,
+) -> list[str]:
+    """The `ltvm build lustre` that makes what a group's nodes are sent."""
+    build_cmd = [
+        *_ltvm(),
+        "build",
+        "lustre",
+        group.target,
+        "--lustre-tree",
+        str(src),
+    ]
+    if group.kernel:
+        build_cmd += ["--kernel", group.kernel]
+    # Forward --arch unconditionally.  Comparing against the literal
+    # "x86_64" is wrong for a target whose default arch is something
+    # else -- see the matching cmd_deploy comment.
+    build_cmd += ["--arch", group.arch]
+    # Each node deploys from its variant's staging dir, which a base
+    # build does not write.
+    if group.variant != "base":
+        build_cmd += ["--variant", group.variant]
+    if getattr(args, "force_compat", False):
+        build_cmd += ["--force-compat"]
+    # Without this a tree last built with `build lustre --configure`
+    # is reconfigured with the defaults by every deploy.
+    configure = getattr(args, "configure", None)
+    if configure:
+        build_cmd += [f"--configure={configure}"]
+    if opts.want_zfs:
+        build_cmd += ["--zfs"]
+        if zfs_source := opts.zfs_source:
+            build_cmd += ["--zfs-source", zfs_source]
+        elif opts.zfs_version:
+            build_cmd += ["--zfs-version", opts.zfs_version]
+    if opts.dkms:
+        build_cmd += ["--dkms"]
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user:
+        build_cmd = ["sudo", "-u", sudo_user] + build_cmd
+    return build_cmd
+
+
+def _prepare_stagings(
+    args: argparse.Namespace,
+    cluster: ClusterInfo,
+    groups: list[_BuildGroup],
+    src: Path,
+    opts: _DeployOptions,
+) -> None:
+    """Make each group's staging what the deploy is to ship."""
+    from .lustre_version import version_warning
+
+    if opts.userspace_only:
+        print("--- Userspace-only deploy (skipping build and kernel modules)")
+        if warning := version_warning(src):
+            print(warning, flush=True)
+    # Build Lustre from source before deploying, once per distinct
+    # target+kernel+arch+variant: nodes sharing one rsync from the same
+    # staging dir.
+    for group in groups:
+        which = f" for {', '.join(group.nodes)}" if len(groups) > 1 else ""
+        if opts.userspace_only:
+            _refresh_userspace(cluster, group, which, src)
+        else:
+            _build_if_stale(args, group, which, src, opts)
+
+
+def _group_shipment(
+    args: argparse.Namespace,
+    group: _BuildGroup,
+    src: Path,
+    opts: _DeployOptions,
+    held: contextlib.ExitStack[bool | None],
+) -> tuple[Path | None, str]:
+    """The ZFS that a group's nodes are sent with their Lustre, if any, and
+    the setup_source that says what they were sent.  The locks that keep
+    it as it is go into ``held``."""
+    from . import artifact_lock
+    from .lustre_build import read_staging_meta, staging_lock
+    from .setup_source import deployed_id, deployment
+    from .target_config import ARTIFACTS_DIR
+
+    if opts.want_zfs:
+        held.enter_context(
+            artifact_lock.using(ARTIFACTS_DIR / group.target / group.arch)
+        )
+    staging = group.staging(src)
+    if staging is not None:
+        held.enter_context(staging_lock(staging, exclusive=False))
+    # Which ZFS to ship is the staged build's decision (osd_zfs.ko
+    # is linked against one specific build), so resolve it once
+    # per build rather than per node.
+    zfs_staging: Path | None = None
+    if opts.want_zfs:
+        zfs_staging = _staged_zfs(
+            str(src),
+            group.target,
+            group.kernel,
+            group.arch,
+            group.variant,
+            opts.zfs_version,
+        )
+    if staging is None:
+        return zfs_staging, ""
+    meta = read_staging_meta(staging)
+    record = deployment(
+        src,
+        meta,
+        stage_id=deployed_id(staging),
+        zfs_id=deployed_id(zfs_staging) if zfs_staging else "",
+        userspace=opts.userspace_only,
+        configure=getattr(args, "configure", None),
+        unsupported=bool(
+            opts.e2fsprogs or opts.zfs_source or opts.zfs_arc_max is not None
+        ),
+    )
+    return zfs_staging, record
+
+
+def _write_fork_stamp(stamp: str, groups: list[_BuildGroup], src: Path) -> None:
+    """Tell the fork template's builder which staging its nodes were sent."""
+    from .vm_fork import staging_id
+
+    for group in groups:
+        staging = group.staging(src)
+        if staging is None:
+            continue
+        Path(stamp).write_text(json.dumps([str(staging), staging_id(staging)]))
+
+
+def _ship_lustre(
+    args: argparse.Namespace,
+    scope: _DeployScope,
+    groups: list[_BuildGroup],
+    node_families: dict[str, str],
+    src: Path,
+    opts: _DeployOptions,
+) -> dict[str, str]:
+    """Send every node its group's staging, all at once, and return each
+    node's setup_source."""
+    setup_sources: dict[str, str] = {}
+    zfs_by_node: dict[str, Path | None] = {}
+    # Shared from here to the end of the streams: they may run beside
+    # another deploy's, but no other build or refresh may rewrite these
+    # stagings under them.  No kernel means that group's nodes fail anyway.
+    with contextlib.ExitStack() as stream_locks:
+        for group in groups:
+            zfs_staging, record = _group_shipment(
+                args, group, src, opts, stream_locks
+            )
+            setup_sources.update(dict.fromkeys(group.nodes, record))
+            zfs_by_node.update(dict.fromkeys(group.nodes, zfs_staging))
+
+        print(f"    Deploying to {len(scope.nodes)} nodes in parallel...")
+
+        # Deploy to the nodes in parallel -- same as single-node deploy,
+        # just run concurrently.
+        failed = _parallel_cluster_op(
+            scope.nodes,
+            lambda node: _deploy_one_node(
+                node.name,
+                str(src),
+                node_families[node.name],
+                zfs_by_node.get(node.name),
+                userspace_only=opts.userspace_only,
+                need_zfs=(
+                    opts.userspace_only and opts.on_zfs and node.is_server
+                ),
+                zfs_arc_max=opts.zfs_arc_max,
+                e2fsprogs=opts.e2fsprogs,
+            ),
+            success_verb="deployed",
+            failure_verb="FAILED",
+        )
+        if not failed and (stamp := os.environ.get("LTVM_FORK_DEPLOY_STAMP")):
+            _write_fork_stamp(stamp, groups, src)
+
+    if failed:
+        die(f"deploy failed for: {', '.join(failed)}")
+    return setup_sources
+
+
+def _record_deploys(
+    nodes: list[ClusterNode], build: str, setup_sources: dict[str, str]
+) -> None:
+    """Note on each node's VM what was deployed to it, and when."""
+    # Record successful deploys on each VMInfo so `ltvm list` shows
+    # last_deploy/build_path/kver -- single-node cmd_deploy does this
+    # at the end of its flow; cluster deploy was missing it.
+    import time as _time
+
+    _now = int(_time.time())
+    unrecorded: list[str] = []
+    for node in nodes:
+        try:
+            vm = VMInfo.load(node.name)
+            vm.update_deploy(_now, build, vm.kver, setup_sources[node.name])
+        except VMNotFound:
+            pass
+        except PermissionError:
+            # Same as single-node deploy: cluster deploy is unprivileged
+            # and update_deploy never prompts, so a root-owned sockets/
+            # without cached sudo costs only the bookkeeping.
+            unrecorded.append(node.name)
+    if unrecorded:
+        print(
+            f"  Warning: deploy metadata not recorded for "
+            f"{', '.join(unrecorded)} (sockets dir is root-owned and "
+            f"sudo needs a password); the deploy itself succeeded.",
+            file=sys.stderr,
+        )
+
+
+def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+    if getattr(args, "image_lustre", False):
+        _deploy_image_lustre(args)
+        return
+    cluster = ClusterInfo.load(args.name)
+    nodes = cluster.get_nodes()
+    src = Path(args.lustre_source or ".").expanduser().resolve()
+    _validate_lustre_source(src)
+    build = str(src)
+    vm_claim.require_all([n.name for n in nodes], "deploy to")
+    try:
+        for n in nodes:
+            vm_claim.auto_claim(n.name, build)
+    except vm_claim.ClaimHeld as e:
+        die(str(e))
+
+    scope = _deploy_scope(args, cluster, nodes)
+    # Before the build, not after it: deploy_to_vm would refuse these.
+    try:
+        vm_claim.require_no_deploy(scope.names)
+    except vm_claim.DeployInProgress as e:
+        die(str(e))
+
+    # Before the build: a cluster whose MGS cannot name its NID is an
+    # error to report now, not after every node is deployed.
+    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
+    lnet = probe_mgs_lnet(cluster, ip_family)
+
+    groups, node_families = _build_groups(cluster, nodes, scope.names)
+    os_family = _cluster_os_family(node_families)
+
+    _print_deploy_header(cluster, nodes, scope, build)
+
+    opts = _deploy_options(args, cluster, scope, os_family)
     # Kept by later deploys, as --ip-family and --ost-count are.
     recorded_placement = cluster.mdt_placement
     placement_arg = getattr(args, "mdt_placement", None)
@@ -3473,266 +3870,30 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
         )
 
-    from . import artifact_lock
-    from .lustre_build import build_turn, staging_lock
-    from .lustre_build import staging_path as _staging_path
-    from .lustre_version import version_warning
-    from .target_config import ARTIFACTS_DIR
-
-    if userspace_only:
-        print("--- Userspace-only deploy (skipping build and kernel modules)")
-        if warning := version_warning(src):
-            print(warning, flush=True)
-    for (target, kernel_name, arch, variant), members in groups.items():
-        which = f" for {', '.join(members)}" if len(groups) > 1 else ""
-        if userspace_only:
-            # As single-node deploy --userspace-only: no build, the staging
-            # as it stands plus any edited scripts copied into it.
-            if not kernel_name:
-                die(f"cluster {cluster.name!r}: {members[0]} has no kernel")
-            staging = _staging_path(
-                build, target, arch=arch, kernel=kernel_name, variant=variant
-            )
-            if not staging.is_dir():
-                die(
-                    f"No staging for {target}{which} -- run: ltvm build "
-                    f"lustre {target} --lustre-tree {build} --kernel "
-                    f"{kernel_name}"
-                )
-            from .cli.deploy import _refresh_staged_sources
-
-            with staging_lock(staging, exclusive=True):
-                err = _refresh_staged_sources(
-                    staging, src, userspace_only=True, quiet=False
-                )
-            if err is not None:
-                die(err)
-            continue
-
-        # The staging another deploy built since needs no build of its own.
-        built = (
-            _staging_path(
-                build, target, arch=arch, kernel=kernel_name, variant=variant
-            )
-            if kernel_name
-            else None
-        )
-        with (
-            build_turn(built) if built is not None else contextlib.nullcontext()
-        ):
-            if (
-                built is not None
-                and kernel_name
-                and _cluster_staging_fresh(
-                    built,
-                    src,
-                    target=target,
-                    kernel_name=kernel_name,
-                    arch=arch,
-                    variant=variant,
-                    want_zfs=want_zfs,
-                    zfs_version=zfs_version_arg,
-                    zfs_source=zfs_source,
-                    configure=getattr(args, "configure", None),
-                    want_dkms=dkms,
-                )
-            ):
-                print(
-                    f"--- Staging up to date{which}, skipping build",
-                    flush=True,
-                )
-                if warning := version_warning(src):
-                    print(warning, flush=True)
-                _refresh_fresh_staging(built, src)
-                continue
-            build_cmd = [
-                *_ltvm(),
-                "build",
-                "lustre",
-                target,
-                "--lustre-tree",
-                build,
-            ]
-            if kernel_name:
-                build_cmd += ["--kernel", kernel_name]
-            # Forward --arch unconditionally.  Comparing against the literal
-            # "x86_64" is wrong for a target whose default arch is something
-            # else -- see the matching cmd_deploy comment.
-            build_cmd += ["--arch", arch]
-            # Each node deploys from its variant's staging dir, which a base
-            # build does not write.
-            if variant != "base":
-                build_cmd += ["--variant", variant]
-            if getattr(args, "force_compat", False):
-                build_cmd += ["--force-compat"]
-            # Without this a tree last built with `build lustre --configure`
-            # is reconfigured with the defaults by every deploy.
-            configure = getattr(args, "configure", None)
-            if configure:
-                build_cmd += [f"--configure={configure}"]
-            if want_zfs:
-                build_cmd += ["--zfs"]
-                if zfs_source:
-                    build_cmd += ["--zfs-source", zfs_source]
-                elif zfs_version_arg:
-                    build_cmd += ["--zfs-version", zfs_version_arg]
-            if dkms:
-                build_cmd += ["--dkms"]
-            sudo_user = os.environ.get("SUDO_USER")
-            if sudo_user:
-                build_cmd = ["sudo", "-u", sudo_user] + build_cmd
-            # Flush first: with stdout not a terminal, this and the deploy
-            # header above would otherwise land after the build's own output.
-            print(
-                f"--- Building Lustre against {target} kernel tree{which}...",
-                flush=True,
-            )
-            rb = subprocess.run(build_cmd)
-            if rb.returncode != 0:
-                die(f"Lustre build failed (rc={rb.returncode})")
+    _prepare_stagings(args, cluster, groups, src, opts)
 
     # The deployed nodes stay locked until their cluster block and the
     # cluster record are written: a snapshot between the two would save
     # the new Lustre under the old record.
-    with _nodes_in_hand(sorted(deploying)):
-        # Shared from here to the end of the streams: they may run beside
-        # another deploy's, but no other build or refresh may rewrite these
-        # stagings under them.  No kernel means that group's nodes fail anyway.
-        from .lustre_build import read_staging_meta
-        from .setup_source import deployed_id, deployment
-
-        setup_sources: dict[str, str] = {}
-        zfs_by_node: dict[str, Path | None] = {}
-        with contextlib.ExitStack() as stream_locks:
-            for (target, kernel_name, arch, variant), members in groups.items():
-                if want_zfs:
-                    stream_locks.enter_context(
-                        artifact_lock.using(ARTIFACTS_DIR / target / arch)
-                    )
-                if kernel_name:
-                    staging = _staging_path(
-                        build,
-                        target,
-                        arch=arch,
-                        kernel=kernel_name,
-                        variant=variant,
-                    )
-                    stream_locks.enter_context(
-                        staging_lock(staging, exclusive=False)
-                    )
-                # Which ZFS to ship is the staged build's decision (osd_zfs.ko
-                # is linked against one specific build), so resolve it once
-                # per build rather than per node.
-                zfs_staging: Path | None = None
-                if want_zfs:
-                    zfs_staging = _staged_zfs(
-                        build,
-                        target,
-                        kernel_name,
-                        arch,
-                        variant,
-                        zfs_version_arg,
-                    )
-                if kernel_name:
-                    meta = read_staging_meta(staging)
-                    record = deployment(
-                        src,
-                        meta,
-                        stage_id=deployed_id(staging),
-                        zfs_id=deployed_id(zfs_staging) if zfs_staging else "",
-                        userspace=userspace_only,
-                        configure=getattr(args, "configure", None),
-                        unsupported=bool(
-                            e2fsprogs or zfs_source or zfs_arc_max is not None
-                        ),
-                    )
-                    setup_sources.update(dict.fromkeys(members, record))
-                for m in members:
-                    zfs_by_node[m] = zfs_staging
-
-            print(f"    Deploying to {len(deploy_nodes)} nodes in parallel...")
-
-            # Deploy to the nodes in parallel -- same as single-node deploy,
-            # just run concurrently.
-            failed = _parallel_cluster_op(
-                deploy_nodes,
-                lambda node: _deploy_one_node(
-                    node.name,
-                    build,
-                    node_families[node.name],
-                    zfs_by_node.get(node.name),
-                    userspace_only=userspace_only,
-                    need_zfs=(userspace_only and on_zfs and node.is_server),
-                    zfs_arc_max=zfs_arc_max,
-                    e2fsprogs=e2fsprogs,
-                ),
-                success_verb="deployed",
-                failure_verb="FAILED",
-            )
-            if not failed and (
-                stamp := os.environ.get("LTVM_FORK_DEPLOY_STAMP")
-            ):
-                from .vm_fork import staging_id
-
-                for target, kernel_name, arch, variant in groups:
-                    if kernel_name is None:
-                        continue
-                    staging = _staging_path(
-                        build,
-                        target,
-                        arch=arch,
-                        kernel=kernel_name,
-                        variant=variant,
-                    )
-                    Path(stamp).write_text(
-                        json.dumps([str(staging), staging_id(staging)])
-                    )
-
-        if failed:
-            die(f"deploy failed for: {', '.join(failed)}")
-
-        # Record successful deploys on each VMInfo so `ltvm list` shows
-        # last_deploy/build_path/kver -- single-node cmd_deploy does this
-        # at the end of its flow; cluster deploy was missing it.
-        import time as _time
-
-        _now = int(_time.time())
-        unrecorded: list[str] = []
-        for node in deploy_nodes:
-            try:
-                vm = VMInfo.load(node.name)
-                vm.update_deploy(
-                    _now, build, vm.kver, setup_sources.get(node.name, "")
-                )
-            except VMNotFound:
-                pass
-            except PermissionError:
-                # Same as single-node deploy: cluster deploy is unprivileged
-                # and update_deploy never prompts, so a root-owned sockets/
-                # without cached sudo costs only the bookkeeping.
-                unrecorded.append(node.name)
-        if unrecorded:
-            print(
-                f"  Warning: deploy metadata not recorded for "
-                f"{', '.join(unrecorded)} (sockets dir is root-owned and "
-                f"sudo needs a password); the deploy itself succeeded.",
-                file=sys.stderr,
-            )
-
+    with _nodes_in_hand(scope.names):
+        setup_sources = _ship_lustre(
+            args, scope, groups, node_families, src, opts
+        )
+        _record_deploys(scope.nodes, build, setup_sources)
         _configure_cluster(
             cluster,
             nodes,
             node_families,
             os_family,
-            fstype=fstype,
-            fstypes=fstypes,
+            fstype=opts.fstype,
+            fstypes=opts.fstypes,
             lnet=lnet,
             ip_family=ip_family,
-            ost_count=ost_count,
-            ost_count_arg=ost_count_arg,
+            ost_count=opts.ost_count,
+            ost_count_arg=opts.ost_count_arg,
             recorded_placement=recorded_placement,
-            prune=not userspace_only,
-            server_only=server_only,
+            prune=not opts.userspace_only,
+            server_only=scope.server_only,
             mount=args.mount,
             mount_timeout=getattr(args, "mount_timeout", None),
         )

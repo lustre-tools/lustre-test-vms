@@ -334,7 +334,20 @@ ltvm refuses `root=`, `console=` and `fc_*`, which it sets itself.
 `cluster create` takes the same flag for every node.
 
 `create` is idempotent: it starts a stopped VM and no-ops on a running
-one. Name VMs `<hh><N>-<role>`: `<hh>` is the first two consonants of
+one. So success does not mean the VM is new: an existing one keeps its
+disks, its Lustre and its size whatever you asked for (a different size
+only gets a warning), and it may be another session's. When you need a
+fresh VM, add `--require-new`:
+
+```bash
+ltvm create bl1-single --require-new --mem 4096
+```
+
+If the name is taken it fails with `bl1-single already exists` and does
+not touch that VM; pick another name rather than destroying it.
+`cluster create` never reuses a VM, so it needs no such flag.
+
+Name VMs `<hh><N>-<role>`: `<hh>` is the first two consonants of
 the host's short name (`hostname -s`; `buildhost` is `bl`, `testnode` is `ts`),
 N a number no VM on that host uses, and the role says what it is for --
 `bl1-single`, `ts2-mds`, `ts5-ec-dom`. The tag says in any report which

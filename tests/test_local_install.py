@@ -8,8 +8,6 @@ Lustre onto that machine's own root filesystem.
 from __future__ import annotations
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import subprocess
 import sys
@@ -20,15 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.host_marks import x86_host  # noqa: F401
-
-
-def _exec_loader(loader: importlib.machinery.SourceFileLoader) -> Any:
-    """Run the ltvm script as a module (3.15 removed ``load_module()``)."""
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+from tests.ltvm_script import load_ltvm
 
 
 @pytest.fixture(autouse=True)
@@ -978,14 +968,7 @@ class TestModuleUnload:
 
 
 def _parser():
-    import importlib.machinery
-
-    root = Path(__file__).resolve().parent.parent
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_script_make", str(root / "ltvm")
-    )
-    mod = _exec_loader(loader)
-    return mod.build_parser()
+    return load_ltvm().build_parser()
 
 
 class TestMakeCliWiring:

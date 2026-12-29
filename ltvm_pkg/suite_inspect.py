@@ -11,7 +11,7 @@ from typing import Any
 
 from . import ltsh_checks, ltsh_placement, suite_needs, suite_plan, suite_shape
 from .ltsh_header import Header
-from .suite_queue import fit_shapes, zfs_shape_problem
+from .queue_plan import fit_shapes, zfs_shape_problem
 
 _METADATA = {
     "summary": "framework banner",

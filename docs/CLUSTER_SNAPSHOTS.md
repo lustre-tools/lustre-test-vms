@@ -355,7 +355,7 @@ when QEMU or the jobs cannot fork. Compare with ordinary boots using
 On a machine's first job the queue:
 
 1. formats and mounts Lustre with that job's environment, through the
-   queue's own auster copy (`suite_run.run_script(mount_only=True)`):
+   queue's own auster copy (`suite_run.RunOptions(mount_only=True)`):
    llmountcleanup, auster's `setup_if_needed` (format, setupall), the
    settings sample `mount_state` compares against, and then auster
    exits before any suite.  So the mount is what a fresh job's setup
@@ -562,6 +562,6 @@ rounds took 5 minutes.
 root disk snapshot), `ltvm_pkg/cli/snapshot.py`, and
 `launch_qemu(incoming=True)` in `ltvm_pkg/qemu_run.py`; the queue's
 part is in `ltvm_pkg/suite_queue.py` (`Queue.snapshot_start` and what
-it calls, `DiskWatch.snapshot_room`).  Tests:
+it calls) and `ltvm_pkg/queue_watch.py` (`DiskWatch.snapshot_room`).  Tests:
 `tests/test_mem_snapshot.py`, `tests/test_mem_snapshot_qmp.py`,
 `tests/test_suite_queue_snapshots.py`.

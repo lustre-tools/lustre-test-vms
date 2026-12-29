@@ -15,6 +15,7 @@ import pytest
 from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
 from ltvm_pkg.target_config import TARGETS_DIR
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 from tests.host_marks import needs_gnu_sed
 from tests.test_failover_pair import vm_dirs  # noqa: F401
@@ -1443,8 +1444,10 @@ class TestNodeVariants:
 
         got: dict[str, str] = {}
 
-        def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
-            got[node.name] = kw["variant"]
+        def fake_create(
+            node: ClusterNode, options: VMOptions, **kw: Any
+        ) -> Any:
+            got[node.name] = options.variant
             VMInfo(
                 name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
             ).save()

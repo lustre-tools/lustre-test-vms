@@ -57,8 +57,9 @@ from . import (
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .kernel_store import initramfs_for
+from .mem_packing import resident_mb
 from .nic_cmdline import fork_nics, network_names, prefixes
-from .nic_spec import speed_device_opts
+from .nic_spec import NicSpec, speed_device_opts
 from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
 from .vm_state import (
     BRIDGE,
@@ -452,28 +453,6 @@ def mem_merge_arg(no_ksm: bool) -> str:
     Nothing on macOS, which has no page merging to opt out of.
     """
     return ",mem-merge=off" if no_ksm and not is_macos() else ""
-
-
-def resident_mb(pid: int) -> int | None:
-    """Memory a running QEMU holds, in MiB, or None if unknown.
-
-    QEMU faults guest RAM in lazily, so a VM configured with 8G may be
-    holding a fraction of that.  On Linux this is the resident set.  On
-    macOS it is footprint(1)'s figure (mac_host.footprints), which counts
-    the process's compressed pages too: the RSS leaves them out, so a
-    guest the compressor had squeezed looked as if it had memory still to
-    fault in, which the host's available figure had already taken off (on
-    2026-12-02 each 4 GiB guest held about 700 MiB more than its RSS).
-    """
-    if pid <= 0:
-        return None
-    if is_macos():
-        return mac_host.held_mb(pid)
-    try:
-        fields = Path(f"/proc/{pid}/statm").read_text().split()
-        return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
-    except (OSError, IndexError, ValueError):
-        return None
 
 
 # How running_vm_memory names a podman machine.
@@ -3126,30 +3105,9 @@ def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
     return boot_args
 
 
-def _start_qemu(
-    vm: VMInfo,
-    *,
-    incoming: bool = False,
-    ram: Path | None = None,
-    place: _Place = _Place(),
-    ports: host_nics.Ports,
-) -> None:
-    """Launch QEMU for ``vm``, held (launch_hold) with its memory
-    admitted.  Other VMs start at the same time."""
-    try:
-        bridge_addresses.verify_start(vm)
-    except bridge_addresses.AddressError as exc:
-        die(str(exc))
-    boot_args = _boot_args(vm, _clock_args(vm), guest_reclaim.kernel_args(vm))
-    boot_ip, boot_mac, gateway = _boot_address(vm)
-    extra_nics = vm.extra_nics()
-
-    # Every refusal comes before the TAPs below: nothing removes them
-    # if launch dies before QEMU starts.
-    if not vm.kernel:
-        die(f"VM '{vm.name}' has no kernel path set. Recreate with --target")
-    kernel = Path(vm.kernel)
-
+def _verified_shm_sockets(vm: VMInfo) -> list[str]:
+    """The shmrdmad sockets *vm*'s QEMU is to connect to, in vm_sockets()
+    order, checked and recorded with the daemon behind them."""
     shm_socks = shmrdma.verify_sockets(vm) if vm.shared_ram else []
     shm_daemon = shmrdma.daemon_identity(vm, shm_socks)
     if shm_socks != vm.shm_sockets or shm_daemon != vm.shm_daemon:
@@ -3158,18 +3116,13 @@ def _start_qemu(
         vm._update_fields(
             {"SHM_SOCKETS": "|".join(shm_socks), "SHM_DAEMON": shm_daemon}
         )
-    problem = host_node_problem(vm.host_node)
-    if problem:
-        die(f"{vm.name}: {problem}")
+    return shm_socks
 
-    # Recreate TAP and flush any stale ARP entry for this IP.  Also
-    # tear down any extra-NIC TAPs from a previous launch so ``ltvm
-    # start`` on a VM created with ``--nic tcp`` doesn't leak TAPs
-    # across restarts.  macOS has no per-VM host device: socket_vmnet
-    # multiplexes every guest onto one Unix socket managed by launchd.
-    all_taps = [vm.tap] + [t for (_i, _n, t, _m) in extra_nics]
-    macos = is_macos()
-    has_passthrough = any(n.type == "passthrough" for n in vm.nics)
+
+def _runs_as_user(vm: VMInfo, macos: bool) -> tuple[bool, Path | None]:
+    """Whether *vm*'s QEMU runs as the user, not as root, and the bridge
+    helper it then makes its TAPs with, if any.  Dies for a lan= NIC
+    this host or this user cannot have."""
     # On a shared host QEMU runs as the user.  On Linux each NIC's tap
     # is created by the bridge helper and goes away with QEMU; on macOS
     # QEMU connects to socket_vmnet's socket itself.  Passthrough needs
@@ -3186,173 +3139,142 @@ def _start_qemu(
             as_user = True
     if problem := _lan_refusal(vm, as_user):
         die(f"{vm.name}: {problem}")
-    if as_user and has_passthrough:
-        host_nics.lift_memlock()
-    if shm_socks and not as_user:
-        shmrdma.check_root_reach(vm, shm_socks)
+    return as_user, helper
+
+
+@dataclass(frozen=True)
+class _Network:
+    """What the NICs of a VM being launched attach to on this host."""
+
+    # socket_vmnet's socket, on macOS.
+    vmnet_socket: str | None
+    # QEMU's setuid bridge helper, on a shared Linux host.
+    helper: Path | None
+    # The TAPs ltvm made itself, to remove if the launch fails.
+    taps: list[str]
+    # NIC index -> descriptor of its macvtap port on a host interface.
+    lan_taps: dict[int, int]
+
+
+def _unknown_nic(vm: VMInfo, nic: NicSpec) -> NoReturn:
+    die(
+        f"internal error: launch_qemu saw unknown NIC type "
+        f"{str(nic)!r} on VM {vm.name!r}"
+    )
+
+
+def _remove_taps(taps: list[str]) -> None:
+    for tap in taps:
+        sudo_run(["ip", "link", "del", tap], check=False, quiet=True)
+
+
+def _add_tap(tap: str, user: str) -> None:
+    """Make *tap*, which *user* may open, and join it to the bridge."""
+    sudo_run(
+        ["ip", "tuntap", "add", "dev", tap, "mode", "tap", "user", user],
+        check=True,
+        quiet=True,
+    )
+    sudo_run(
+        ["ip", "link", "set", tap, "master", BRIDGE],
+        check=True,
+        quiet=True,
+    )
+    sudo_run(["ip", "link", "set", tap, "up"], check=True, quiet=True)
+
+
+def _set_up_network(
+    vm: VMInfo, macos: bool, helper: Path | None, ports: host_nics.Ports
+) -> _Network:
+    """Make the TAPs *vm*'s NICs need and take their ports."""
+    extra_nics = vm.extra_nics()
+    taps: list[str] = []
+    tap_user: str | None = None
     vmnet_socket: str | None = None
     if macos:
+        # No per-VM host device: socket_vmnet multiplexes every guest
+        # onto one Unix socket managed by launchd.
         vmnet_socket = str(socket_vmnet_socket_path())
     elif helper is None and not vm.fork_ram:
         # On Linux the TAP is created with ``user $LOGNAME`` so QEMU can
         # attach to it without root via TUNSETIFF; the ``ip`` calls
         # themselves still need sudo for CAP_NET_ADMIN.
-        import getpass as _getpass
+        import getpass
 
-        _user = _getpass.getuser()
+        tap_user = getpass.getuser()
+        taps = [vm.tap] + [t for (_i, _n, t, _m) in extra_nics]
         try:
-            bridge_addresses.refuse_running("TAP device", all_taps)
+            bridge_addresses.refuse_running("TAP device", taps)
         except bridge_addresses.AddressError as exc:
             die(str(exc))
-        for _tap in all_taps:
-            sudo_run(["ip", "link", "del", _tap], check=False, quiet=True)
+        # Recreate TAP and flush any stale ARP entry for this IP.  Also
+        # tear down any extra-NIC TAPs from a previous launch so ``ltvm
+        # start`` on a VM created with ``--nic tcp`` doesn't leak TAPs
+        # across restarts.
+        _remove_taps(taps)
         sudo_run(
             ["ip", "neigh", "flush", vm.ip, "dev", BRIDGE],
             check=False,
             quiet=True,
         )
-        sudo_run(
-            [
-                "ip",
-                "tuntap",
-                "add",
-                "dev",
-                vm.tap,
-                "mode",
-                "tap",
-                "user",
-                _user,
-            ],
-            check=True,
-            quiet=True,
-        )
-        sudo_run(
-            ["ip", "link", "set", vm.tap, "master", BRIDGE],
-            check=True,
-            quiet=True,
-        )
-        sudo_run(
-            ["ip", "link", "set", vm.tap, "up"],
-            check=True,
-            quiet=True,
-        )
+        _add_tap(vm.tap, tap_user)
 
-    # Extra NICs: create one TAP per declared nic.  They all join the
-    # same bridge as the mgmt NIC for now (tcp only); softroce (-r55)
-    # and passthrough (-5a0) will override this dispatch and may take
-    # a different path entirely (rxe on top of the bridge for softroce,
-    # vfio-pci with no TAP for passthrough).  Keep the construction
-    # shape as a per-type dispatch so those follow-ups slot in without
-    # reworking this loop.
-    # NIC index -> descriptor of its macvtap port on a host interface.
     lan_taps: dict[int, int] = {}
-    for _idx, _nic, _tap, _mac in extra_nics:
-        _base_type = _nic.type
-        if _nic.lan:
-            if not host_nics.is_bridge(_nic.lan):
+    for idx, nic, tap, mac in extra_nics:
+        if nic.lan:
+            if not host_nics.is_bridge(nic.lan):
                 try:
-                    lan_taps[_idx] = ports.take(_nic.lan, _mac)
+                    lan_taps[idx] = ports.take(nic.lan, mac)
                 except host_nics.NicUnavailable as e:
                     die(f"{vm.name}: {e}")
-            continue
-        if _base_type in ("tcp", "softroce"):
+        elif nic.type in ("tcp", "softroce"):
             # softroce presents to QEMU exactly like tcp (a virtio-net
             # on the bridge); the rxe layer is built inside the guest
             # at boot via setup-nic-softroce.sh.
             if macos or helper is not None:
                 continue
-            sudo_run(
-                [
-                    "ip",
-                    "tuntap",
-                    "add",
-                    "dev",
-                    _tap,
-                    "mode",
-                    "tap",
-                    "user",
-                    _user,
-                ],
-                check=True,
-                quiet=True,
-            )
-            sudo_run(
-                ["ip", "link", "set", _tap, "master", BRIDGE],
-                check=True,
-                quiet=True,
-            )
-            sudo_run(
-                ["ip", "link", "set", _tap, "up"],
-                check=True,
-                quiet=True,
-            )
-        elif _base_type in ("passthrough", "shmnet", "shmrdma"):
+            # No fork has such a NIC (suite_fork.job_problem).
+            assert tap_user is not None
+            _add_tap(tap, tap_user)
+        elif nic.type in ("passthrough", "shmnet", "shmrdma"):
             # No host TAP: the VF is attached directly to the guest
             # via vfio-pci (the host-side bind-to-vfio happened in
             # cmd_create), and a shmnet or shmrdma NIC is a port on
-            # shmrdmad's switch.  launch_qemu only emits the QEMU flags below.
+            # shmrdmad's switch.
             pass
         else:
-            die(
-                f"internal error: launch_qemu saw unknown NIC type "
-                f"{str(_nic)!r} on VM {vm.name!r}"
-            )
+            _unknown_nic(vm, nic)
+    return _Network(vmnet_socket, helper, taps, lan_taps)
 
-    arch = vm.arch
-    qemu_bin = qemu_binary_for_arch(arch)
-    if not incoming:
-        _settle_machine(vm, qemu_bin)
-    accel = accel_options(vm, qemu_bin)
-    machine = accel.machine
 
-    # q35 (x86) and virt (aarch64) both have a PCI bus, so virtio
-    # devices attach as virtio-*-pci.  Previously x86 used microvm and
-    # virtio-*-device (MMIO); q35 replaced microvm after benchmarking
-    # showed only ~300 ms of boot overhead.
-    blk_driver = "virtio-blk-pci"
-    net_driver = "virtio-net-pci"
-    rng_driver = "virtio-rng-pci"
-    # The guest boots from -kernel, never from a NIC, and a boot ROM whose
-    # size differs between QEMU builds stops a memory snapshot loading.
-    nic_opts = ",romfile=" if vm.machine else ""
+# q35 (x86) and virt (aarch64) both have a PCI bus, so virtio
+# devices attach as virtio-*-pci.  Previously x86 used microvm and
+# virtio-*-device (MMIO); q35 replaced microvm after benchmarking
+# showed only ~300 ms of boot overhead.
+_BLK_DRIVER = "virtio-blk-pci"
+_NET_DRIVER = "virtio-net-pci"
+_RNG_DRIVER = "virtio-rng-pci"
 
-    bind_node = bound_node(vm, qemu_bin)
-    # A fork's RAM is the pc.ram backend below.
-    fork = bool(vm.fork_ram) or vm.cluster_fork
+
+def _is_fork(vm: VMInfo) -> bool:
+    """Whether *vm* is a fork or the template of one, whose RAM is the
+    pc.ram backend of _fork_args."""
+    return bool(vm.fork_ram) or vm.cluster_fork
+
+
+def _machine_args(
+    vm: VMInfo, qemu_bin: str, accel: Accel, bind_node: int
+) -> list[str]:
+    """The QEMU binary, then the machine, CPUs and memory of *vm*."""
+    fork = _is_fork(vm)
     shared = vm.shared_ram and not fork
+    machine = accel.machine
     if (shared or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
     if fork:
         machine += ",memory-backend=pc.ram"
     machine += mem_merge_arg(vm.no_ksm)
-    # In-kernel virtio-net datapath, where QEMU will be able to use it.
-    vhost = not (macos or vm.fork_ram) and vhost_net_usable(as_user)
-
-    network_args = []
-    if vm.fork_ram:
-        subnet = "10.78.0.0" if vm.fork_network else "10.77.0.0"
-        netdev = (
-            f"user,id=net0,restrict=on,net={subnet}/24,host={gateway},"
-            f"ipv6=off,dhcpstart={boot_ip},"
-            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{boot_ip}:22,"
-            + power_api.fork_forward(vm.name, subnet)
-        )
-        if vm.fork_network:
-            network_args = [
-                "-netdev",
-                "stream,id=forklan,addr.type=unix,server=off,addr.path="
-                + vm.fork_network.replace(",", ",,"),
-                "-device",
-                f"{net_driver},netdev=forklan,mac={vm.mac}{nic_opts}"
-                + speed_device_opts(vm.eth0_speed),
-            ]
-    elif macos:
-        netdev = (
-            f"stream,id=net0,addr.type=unix,addr.path={vmnet_socket},server=off"
-        )
-    else:
-        netdev = bridge_netdev("net0", vm.tap, helper, vhost)
-    qemu_args = [
+    return [
         *ksmtuned_visible(qemu_bin, accel.name == "kvm"),
         "-name",
         vm.name,
@@ -3369,6 +3291,377 @@ def _start_qemu(
             shared=shared,
             host_node=bind_node,
         ),
+    ]
+
+
+def _nic_opts(vm: VMInfo) -> str:
+    # The guest boots from -kernel, never from a NIC, and a boot ROM whose
+    # size differs between QEMU builds stops a memory snapshot loading.
+    return ",romfile=" if vm.machine else ""
+
+
+def _netdev(
+    net: _Network, netdev_id: str, tap: str, vhost: bool, lan: str = ""
+) -> str:
+    """The -netdev of a virtio-net NIC on ltvm's own network or, when it
+    has a *lan*, on that bridge."""
+    if net.vmnet_socket is not None:
+        return (
+            f"stream,id={netdev_id},addr.type=unix,"
+            f"addr.path={net.vmnet_socket},server=off"
+        )
+    return bridge_netdev(netdev_id, tap, net.helper, vhost, lan or BRIDGE)
+
+
+def _eth0_args(vm: VMInfo, net: _Network, vhost: bool) -> list[str]:
+    """eth0 and, in a cluster fork, the NIC on its private segment."""
+    boot_ip, boot_mac, gateway = _boot_address(vm)
+    nic_opts = _nic_opts(vm)
+    speed = speed_device_opts(vm.eth0_speed)
+    if vm.fork_ram:
+        subnet = "10.78.0.0" if vm.fork_network else "10.77.0.0"
+        netdev = (
+            f"user,id=net0,restrict=on,net={subnet}/24,host={gateway},"
+            f"ipv6=off,dhcpstart={boot_ip},"
+            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{boot_ip}:22,"
+            + power_api.fork_forward(vm.name, subnet)
+        )
+    else:
+        netdev = _netdev(net, "net0", vm.tap, vhost)
+    args = [
+        "-netdev",
+        netdev,
+        "-device",
+        f"{_NET_DRIVER},netdev=net0,mac={boot_mac}{nic_opts}"
+        + ("" if vm.fork_network else speed),
+    ]
+    if vm.fork_ram and vm.fork_network:
+        args += [
+            "-netdev",
+            "stream,id=forklan,addr.type=unix,server=off,addr.path="
+            + vm.fork_network.replace(",", ",,"),
+            "-device",
+            f"{_NET_DRIVER},netdev=forklan,mac={vm.mac}{nic_opts}" + speed,
+        ]
+    return args
+
+
+def _switch_nic_args(
+    vm: VMInfo, idx: int, nic: NicSpec, mac: str, sock: str
+) -> list[str]:
+    """A shmnet or shmrdma NIC: a port on shmrdmad's switch at *sock*."""
+    # One queue pair unless queues=N: more spread many TCP
+    # streams over the guest's vCPUs, but slowed socklnd with
+    # conns_per_peer=4 on Sookie (2.0-2.4 GB/s against 2.7-3.3).
+    q = nic.queues
+    mq = f",queues={q}" if q > 1 else ""
+    dev_mq = f",mq=on,vectors={2 * q + 2}" if q > 1 else ""
+    # guest_ecn depends on receive TSO in the virtio spec.
+    tso = "" if nic.tso else ",guest_tso4=off,guest_tso6=off,guest_ecn=off"
+    return [
+        "-chardev",
+        f"socket,id=charnet{idx},path={sock}",
+        "-netdev",
+        f"vhost-user,id=net{idx},chardev=charnet{idx}{mq}",
+        "-device",
+        f"{_NET_DRIVER},netdev=net{idx},mac={mac},mrg_rxbuf=on"
+        f"{dev_mq}{tso}{_nic_opts(vm)}",
+    ]
+
+
+def _extra_nic_args(
+    vm: VMInfo, net: _Network, vhost: bool, shm_socks: list[str]
+) -> list[str]:
+    """The extra NICs, and the P2P memory and RDMA devices beside them.
+
+    The netdevs are net1, net2, ... so they correspond 1:1 to the
+    guest's eth1, eth2, ... (QEMU assigns PCI slots in args order on
+    q35 / aarch64 virt).
+    """
+    # --p2pmem: its switch must exist before an RDMA device placed on it
+    from . import p2pmem
+
+    p2p = p2pmem.qemu_plan(vm, shmrdma.SHARED_RAM_BACKEND)
+    args = [] if p2p is None else list(p2p.args)
+
+    def rdma_device(idx: int, sock: str, tag: str) -> list[str]:
+        bus = ""
+        if p2p is not None and p2p.near == f"eth{idx}":
+            bus = f",bus={p2p.rdma_bus}"
+        return [
+            "-chardev",
+            f"socket,id=shmrdma{idx},path={sock}",
+            "-device",
+            # QEMU will not create its generic vhost-user-device from
+            # the command line, so shmrdma rides on vhost-user-fs: three
+            # vqs, and the guest driver claims the "shmrdma" tag.
+            f"vhost-user-fs-pci,chardev=shmrdma{idx},tag={tag},"
+            f"num-request-queues=2,queue-size=256{bus}",
+        ]
+
+    # vm_sockets() order: eth0's device, then each NIC's in NIC order
+    socks = list(shm_socks)
+    eth0_sock = socks.pop(0) if vm.shmrdma else ""
+    for idx, nic, tap, mac in vm.extra_nics():
+        if nic.type in ("tcp", "softroce"):
+            if idx in net.lan_taps:
+                netdev = f"tap,id=net{idx},fd={net.lan_taps[idx]}" + (
+                    ",vhost=on" if vhost else ""
+                )
+            else:
+                netdev = _netdev(net, f"net{idx}", tap, vhost, nic.lan)
+            args += [
+                "-netdev",
+                netdev,
+                "-device",
+                f"{_NET_DRIVER},netdev=net{idx},mac={mac}{_nic_opts(vm)}"
+                + speed_device_opts(nic.speed),
+            ]
+        elif nic.type in ("shmnet", "shmrdma"):
+            args += _switch_nic_args(vm, idx, nic, mac, socks.pop(0))
+            if nic.type == "shmrdma":
+                # The RDMA device bound to this NIC: the guest driver
+                # takes its GIDs from eth<idx>, named in the tag.
+                args += rdma_device(idx, socks.pop(0), nic.shmrdma_tag(idx))
+        elif nic.type == "passthrough":
+            # pcie-root-port gives the vfio'd device a dedicated slot;
+            # q35 and aarch64 virt both expose a PCIe root complex.
+            # Chassis numbers must be unique per root port.
+            args += [
+                "-device",
+                f"pcie-root-port,id=rp{idx},chassis={idx}",
+                "-device",
+                f"vfio-pci,host={nic.bdf},bus=rp{idx}",
+            ]
+        else:
+            _unknown_nic(vm, nic)
+    if vm.shmrdma:
+        # A cluster fork's nodes only reach each other on eth1.
+        tag = f"shmrdma{'@eth1' if vm.fork_network else ''}"
+        args += rdma_device(0, eth0_sock, tag)
+    return args
+
+
+def _maps_template_privately(
+    vm: VMInfo, incoming: bool, ram: Path | None
+) -> bool:
+    """Whether *vm* starts as a copy-on-write copy of a template's RAM."""
+    return (
+        _is_fork(vm)
+        and incoming
+        and not vm.shared_ram
+        and (not vm.cluster_fork or ram is not None)
+    )
+
+
+def _fork_ram_backend(
+    vm: VMInfo, incoming: bool, ram: Path | None, macos: bool
+) -> str:
+    """The -object that is a fork's or a fork template's RAM."""
+    if (vm.fork_mb and not incoming) or (vm.cluster_fork and ram is None):
+        # Never the template's file, which a boot would write to.
+        if vm.shared_ram:
+            return (
+                f"{shmrdma.SHARED_RAM_BACKEND},id=pc.ram,"
+                f"size={vm.mem}M,share=on"
+            )
+        return f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
+    if incoming and vm.shared_ram:
+        # A private mapping of the template's file would hide the
+        # guest's writes from shmrdmad.
+        assert ram is not None
+        return (
+            f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
+            f"mem-path={ram},merge=off,share=on"
+        )
+    fork_ram = vm.fork_ram or str(ram)
+    merge = "on" if incoming and not (vm.no_ksm or macos) else "off"
+    return (
+        f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
+        f"mem-path={fork_ram.replace(',', ',,')},merge={merge},"
+        + ("share=off,readonly=on,rom=off" if incoming else "share=on")
+    )
+
+
+def _fork_args(
+    vm: VMInfo, incoming: bool, ram: Path | None, macos: bool
+) -> list[str]:
+    """What a fork or a fork template has that no other VM does: its RAM,
+    and the port through which the guest is given a new identity."""
+    return [
+        "-object",
+        _fork_ram_backend(vm, incoming, ram, macos),
+        "-uuid",
+        str(uuid.uuid4()),
+        # An aarch64 guest boots without ACPI, which describes it.
+        *(
+            ["-device", f"vmgenid,guid={uuid.uuid4()}"]
+            if vm.arch in ("", "x86_64")
+            else []
+        ),
+        "-chardev",
+        f"socket,id=identity,path={vm.identity_path},server=on,wait=off",
+        "-device",
+        "virtio-serial-pci,id=forkserial",
+        "-device",
+        "virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork",
+    ]
+
+
+def _fork_env(private: bool, macos: bool) -> dict[str, str]:
+    """The environment of a fork's QEMU, or a fork template's."""
+    env = dict(os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0")
+    if macos:
+        # Saving the GIC's state uses Objective-C, which otherwise
+        # aborts a process that -daemonize forked.
+        env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
+    return env
+
+
+def _run_qemu(
+    vm: VMInfo,
+    qemu_args: list[str],
+    *,
+    as_user: bool,
+    env: dict[str, str] | None,
+    fds: list[int],
+) -> bool:
+    """Run QEMU until it daemonizes, or die; True when it has a scope of
+    its own."""
+    _prepare_log(vm)
+    with open(vm.log_path, "a") as log:
+        # QEMU runs as root: it creates its pidfile and QMP socket in
+        # the root-owned SOCKETS dir, and attaches the TAP.  The log
+        # is opened here, unprivileged, and inherited as fd 1/2 --
+        # sudo preserves those.
+        argv = qemu_args if as_user else _as_root(qemu_args)
+        scope = _guest_scope(vm) if as_user else []
+        log.flush()
+        logged = os.fstat(log.fileno()).st_size
+        r = subprocess.run(
+            [*scope, *argv],
+            stdout=log,
+            stderr=log,
+            env=env,
+            pass_fds=fds,
+        )
+        if r.returncode != 0 and scope and _scope_refused(vm.log_path, logged):
+            r = subprocess.run(
+                argv, stdout=log, stderr=log, env=env, pass_fds=fds
+            )
+            scope = []
+    if r.returncode != 0:
+        die(
+            f"QEMU failed to start for '{vm.name}' "
+            f"(rc={r.returncode}); see {vm.log_path}"
+        )
+    return bool(scope)
+
+
+def _wait_for_pidfile(vm: VMInfo) -> None:
+    # -daemonize returns once the parent exits, but the child may not
+    # have written its pidfile yet.  Poll briefly so we don't false-
+    # positive a successful launch into a rollback.
+    for _ in range(20):
+        if vm.pid_path.exists():
+            break
+        time.sleep(0.1)
+    if not vm.pid_path.exists():
+        die(
+            f"QEMU pidfile not written within 2s: {vm.pid_path}; "
+            f"QEMU likely failed to start"
+        )
+
+
+def _hand_over(vm: VMInfo, as_user: bool) -> int:
+    """Give the user the pidfile and sockets QEMU made, and return its
+    pid."""
+    # QEMU wrote its pidfile as root, 0600, in a directory the
+    # invoking user cannot write.  Hand it over before reading it,
+    # the same bargain the QMP socket gets below -- a pid is not a
+    # secret, and without this an unprivileged ltvm cannot read the
+    # pid of the VM it just started.
+    owner = invoking_user() if not as_user else None
+    if owner is not None:
+        sudo_run(
+            ["chown", f"{owner[0]}:{owner[1]}", str(vm.pid_path)],
+            check=False,
+            quiet=True,
+        )
+    pid = int(vm.pid_path.read_text().strip())
+    # QMP socket is created by QEMU (running as root) as 0600.  The
+    # invoking human should be able to send NMI and other QMP
+    # commands without sudo, so hand them the socket -- but keep it
+    # 0600.  QMP exposes human-monitor-command and `migrate exec:`,
+    # both of which spawn a shell as the QEMU process owner (root
+    # for a VM created under sudo), so a world-writable socket in
+    # the 0755 SOCKETS dir is local code execution as that owner.
+    try:
+        sockets = [vm.socket_path]
+        if _is_fork(vm):
+            sockets.append(vm.identity_path)
+        if host_dump.watch_socket(vm.name).exists():
+            sockets.append(host_dump.watch_socket(vm.name))
+        if owner is not None:
+            sudo_run(
+                ["chown", f"{owner[0]}:{owner[1]}", *map(str, sockets)],
+                check=False,
+                quiet=True,
+            )
+        for sock in sockets:
+            os.chmod(sock, 0o600)
+    except OSError:
+        pass
+    return pid
+
+
+def _start_qemu(
+    vm: VMInfo,
+    *,
+    incoming: bool = False,
+    ram: Path | None = None,
+    place: _Place = _Place(),
+    ports: host_nics.Ports,
+) -> None:
+    """Launch QEMU for ``vm``, held (launch_hold) with its memory
+    admitted.  Other VMs start at the same time."""
+    try:
+        bridge_addresses.verify_start(vm)
+    except bridge_addresses.AddressError as exc:
+        die(str(exc))
+    boot_args = _boot_args(vm, _clock_args(vm), guest_reclaim.kernel_args(vm))
+
+    # Every refusal comes before the TAPs below: nothing removes them
+    # if launch dies before QEMU starts.
+    if not vm.kernel:
+        die(f"VM '{vm.name}' has no kernel path set. Recreate with --target")
+    kernel = Path(vm.kernel)
+
+    shm_socks = _verified_shm_sockets(vm)
+    problem = host_node_problem(vm.host_node)
+    if problem:
+        die(f"{vm.name}: {problem}")
+
+    macos = is_macos()
+    as_user, helper = _runs_as_user(vm, macos)
+    has_passthrough = any(n.type == "passthrough" for n in vm.nics)
+    if as_user and has_passthrough:
+        host_nics.lift_memlock()
+    if shm_socks and not as_user:
+        shmrdma.check_root_reach(vm, shm_socks)
+    net = _set_up_network(vm, macos, helper, ports)
+
+    qemu_bin = qemu_binary_for_arch(vm.arch)
+    if not incoming:
+        _settle_machine(vm, qemu_bin)
+    accel = accel_options(vm, qemu_bin)
+    bind_node = bound_node(vm, qemu_bin)
+    # In-kernel virtio-net datapath, where QEMU will be able to use it.
+    vhost = not (macos or vm.fork_ram) and vhost_net_usable(as_user)
+
+    # The order of the devices decides their PCI addresses in the guest.
+    qemu_args = [
+        *_machine_args(vm, qemu_bin, accel, bind_node),
         "-kernel",
         str(kernel),
         "-append",
@@ -3379,7 +3672,7 @@ def _start_qemu(
         "-object",
         "rng-random,id=rng0,filename=/dev/urandom",
         "-device",
-        f"{rng_driver},rng=rng0",
+        f"{_RNG_DRIVER},rng=rng0",
         # Puts the guest's VMCOREINFO in dump-guest-memory output, which
         # drgn and crash need to read the dump.
         "-device",
@@ -3389,205 +3682,38 @@ def _start_qemu(
         "-chardev",
         f"file,id=serial0,path={vm.log_path}",
         "-device",
-        f"{blk_driver},drive=rootfs",
+        f"{_BLK_DRIVER},drive=rootfs",
         "-drive",
         f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
         f"discard=unmap,cache={vm.cache_mode}",
-        "-netdev",
-        netdev,
-        "-device",
-        f"{net_driver},netdev=net0,mac={boot_mac}{nic_opts}"
-        + ("" if vm.fork_network else speed_device_opts(vm.eth0_speed)),
-        *network_args,
+        *_eth0_args(vm, net, vhost),
         "-daemonize",
         "-pidfile",
         str(vm.pid_path),
         "-qmp",
         f"unix:{vm.socket_path},server,nowait",
     ]
-
     # A distro kernel has virtio_blk and ext4 as modules.
     initrd = initramfs_for(kernel)
     if initrd is not None:
         qemu_args += ["-initrd", str(initrd)]
-
-    # Extra NICs: per-type dispatch.  The mgmt NIC (net0 / vm.tap /
-    # vm.mac) was already emitted above; here we append one netdev +
-    # one device for each entry in vm.nics.  IDs are net1, net2, ...
-    # so they correspond 1:1 to the guest's eth1, eth2, ... (QEMU
-    # assigns PCI slots in args order on q35 / aarch64 virt).
-    # The per-type dispatch shape is deliberate: softroce (-r55) will
-    # add a `softroce` branch that looks a lot like this tcp branch
-    # but with extra rxe-related guest-side setup; passthrough (-5a0)
-    # will add a `passthrough` branch that emits `-device vfio-pci,
-    # host=<BDF>` with no -netdev / no TAP.  The current CLI parser
-    # rejects both, so those branches aren't emitted today -- but the
-    # loop shape is what lets them slot in without reworking.
     if has_passthrough:
         # vfio-pci pins guest memory; QEMU needs -mem-prealloc up-front
         # so DMA translations are stable at launch time.  Harmless for
         # VMs without passthrough but we scope it to avoid the RAM
         # commit cost on the common case.
         qemu_args += ["-mem-prealloc"]
-
-    # --p2pmem: its switch must exist before an RDMA device placed on it
-    from . import p2pmem as _p2pmem
-    from .shmrdma import SHARED_RAM_BACKEND
-
-    _p2p = _p2pmem.qemu_plan(vm, SHARED_RAM_BACKEND)
-    if _p2p is not None:
-        qemu_args += _p2p.args
-
-    def _rdma_bus(nic: str) -> str:
-        if _p2p is None or _p2p.near != nic:
-            return ""
-        return f",bus={_p2p.rdma_bus}"
-
-    # vm_sockets() order: eth0's device, then each NIC's in NIC order
-    _shm_rdma0 = shm_socks.pop(0) if vm.shmrdma else ""
-    for _idx, _nic, _tap, _mac in extra_nics:
-        _base_type = _nic.type
-        _netdev_id = f"net{_idx}"
-        if _base_type in ("tcp", "softroce"):
-            # softroce's QEMU surface is identical to tcp; see the
-            # TAP-create loop above.
-            if macos:
-                _netdev_arg = (
-                    f"stream,id={_netdev_id},addr.type=unix,"
-                    f"addr.path={vmnet_socket},server=off"
-                )
-            elif _idx in lan_taps:
-                _netdev_arg = f"tap,id={_netdev_id},fd={lan_taps[_idx]}" + (
-                    ",vhost=on" if vhost else ""
-                )
-            elif _nic.lan:
-                _netdev_arg = bridge_netdev(
-                    _netdev_id, _tap, helper, vhost, _nic.lan
-                )
-            else:
-                _netdev_arg = bridge_netdev(_netdev_id, _tap, helper, vhost)
-            qemu_args += [
-                "-netdev",
-                _netdev_arg,
-                "-device",
-                f"{net_driver},netdev={_netdev_id},mac={_mac}{nic_opts}"
-                + speed_device_opts(_nic.speed),
-            ]
-        elif _base_type in ("shmnet", "shmrdma"):
-            _sock = shm_socks.pop(0)
-            # One queue pair unless queues=N: more spread many TCP
-            # streams over the guest's vCPUs, but slowed socklnd with
-            # conns_per_peer=4 on Sookie (2.0-2.4 GB/s against 2.7-3.3).
-            _q = _nic.queues
-            _mq = f",queues={_q}" if _q > 1 else ""
-            _dev_mq = f",mq=on,vectors={2 * _q + 2}" if _q > 1 else ""
-            # guest_ecn depends on receive TSO in the virtio spec.
-            _tso = (
-                ""
-                if _nic.tso
-                else ",guest_tso4=off,guest_tso6=off,guest_ecn=off"
-            )
-            qemu_args += [
-                "-chardev",
-                f"socket,id=char{_netdev_id},path={_sock}",
-                "-netdev",
-                f"vhost-user,id={_netdev_id},chardev=char{_netdev_id}{_mq}",
-                "-device",
-                f"{net_driver},netdev={_netdev_id},mac={_mac},mrg_rxbuf=on"
-                f"{_dev_mq}{_tso}{nic_opts}",
-            ]
-            if _base_type == "shmrdma":
-                # The RDMA device bound to this NIC: the guest driver
-                # takes its GIDs from eth<idx>, named in the tag.
-                qemu_args += [
-                    "-chardev",
-                    f"socket,id=shmrdma{_idx},path={shm_socks.pop(0)}",
-                    "-device",
-                    f"vhost-user-fs-pci,chardev=shmrdma{_idx},"
-                    f"tag={_nic.shmrdma_tag(_idx)},"
-                    "num-request-queues=2,queue-size=256"
-                    + _rdma_bus(f"eth{_idx}"),
-                ]
-        elif _base_type == "passthrough":
-            _bdf = _nic.bdf
-            # pcie-root-port gives the vfio'd device a dedicated slot;
-            # q35 and aarch64 virt both expose a PCIe root complex.
-            # Chassis numbers must be unique per root port.
-            qemu_args += [
-                "-device",
-                f"pcie-root-port,id=rp{_idx},chassis={_idx}",
-                "-device",
-                f"vfio-pci,host={_bdf},bus=rp{_idx}",
-            ]
-        else:
-            die(
-                f"internal error: launch_qemu saw unknown NIC type "
-                f"{str(_nic)!r} on VM {vm.name!r}"
-            )
-
-    if vm.shmrdma:
-        qemu_args += [
-            "-chardev",
-            f"socket,id=shmrdma0,path={_shm_rdma0}",
-            "-device",
-            # QEMU will not create its generic vhost-user-device from
-            # the command line, so shmrdma rides on vhost-user-fs: three
-            # vqs, and the guest driver claims the "shmrdma" tag.
-            "vhost-user-fs-pci,chardev=shmrdma0,"
-            # A cluster fork's nodes only reach each other on eth1.
-            f"tag=shmrdma{'@eth1' if vm.fork_network else ''},"
-            "num-request-queues=2,queue-size=256" + _rdma_bus("eth0"),
-        ]
-
+    qemu_args += _extra_nic_args(vm, net, vhost, shm_socks)
     qemu_args += host_dump.qemu_args(vm)
-    qemu_args += data_disk_args(vm, blk_driver)
+    qemu_args += data_disk_args(vm, _BLK_DRIVER)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
-    if fork:
+    env = None
+    private = _maps_template_privately(vm, incoming, ram)
+    if _is_fork(vm):
         vm.identity_path.unlink(missing_ok=True)
-        if (vm.fork_mb and not incoming) or (vm.cluster_fork and ram is None):
-            # Never the template's file, which a boot would write to.
-            backend = f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
-            if vm.shared_ram:
-                backend = (
-                    f"{SHARED_RAM_BACKEND},id=pc.ram,size={vm.mem}M,share=on"
-                )
-        elif incoming and vm.shared_ram:
-            # A private mapping of the template's file would hide the
-            # guest's writes from shmrdmad.
-            assert ram is not None
-            backend = (
-                f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-                f"mem-path={ram},merge=off,share=on"
-            )
-        else:
-            fork_ram = vm.fork_ram or str(ram)
-            merge = "on" if incoming and not (vm.no_ksm or macos) else "off"
-            backend = (
-                f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-                f"mem-path={fork_ram.replace(',', ',,')},merge={merge},"
-            )
-            backend += (
-                "share=off,readonly=on,rom=off" if incoming else "share=on"
-            )
-        qemu_args += [
-            "-object",
-            backend,
-            "-uuid",
-            str(uuid.uuid4()),
-            # An aarch64 guest boots without ACPI, which describes it.
-            *(
-                ["-device", f"vmgenid,guid={uuid.uuid4()}"]
-                if arch in ("", "x86_64")
-                else []
-            ),
-            "-chardev",
-            f"socket,id=identity,path={vm.identity_path},server=on,wait=off",
-            "-device",
-            "virtio-serial-pci,id=forkserial",
-            "-device",
-            "virtserialport,bus=forkserial.0,chardev=identity,name=org.ltvm.fork",
-        ]
+        qemu_args += _fork_args(vm, incoming, ram, macos)
+        env = _fork_env(private, macos)
     if incoming:
         qemu_args += ["-S", "-incoming", "defer"]
 
@@ -3603,104 +3729,15 @@ def _start_qemu(
         ]
     else:
         qemu_args = [*vcpu_pin.launch_prefix(pin_plan), *qemu_args]
-    private = (
-        fork
-        and incoming
-        and not vm.shared_ram
-        and (not vm.cluster_fork or ram is not None)
-    )
     if private and not (vm.no_ksm or macos):
         qemu_args = [*host_ksm.MERGE_ALL, *qemu_args]
 
-    env = None
-    if fork:
-        env = dict(
-            os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0"
-        )
-        if macos:
-            # Saving the GIC's state uses Objective-C, which otherwise
-            # aborts a process that -daemonize forked.
-            env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
     try:
-        _prepare_log(vm)
-        with open(vm.log_path, "a") as log:
-            # QEMU runs as root: it creates its pidfile and QMP socket in
-            # the root-owned SOCKETS dir, and attaches the TAP.  The log
-            # is opened here, unprivileged, and inherited as fd 1/2 --
-            # sudo preserves those.
-            argv = qemu_args if as_user else _as_root(qemu_args)
-            scope = _guest_scope(vm) if as_user else []
-            log.flush()
-            logged = os.fstat(log.fileno()).st_size
-            r = subprocess.run(
-                [*scope, *argv],
-                stdout=log,
-                stderr=log,
-                env=env,
-                pass_fds=ports.fds,
-            )
-            if (
-                r.returncode != 0
-                and scope
-                and _scope_refused(vm.log_path, logged)
-            ):
-                r = subprocess.run(
-                    argv, stdout=log, stderr=log, env=env, pass_fds=ports.fds
-                )
-                scope = []
-        if r.returncode != 0:
-            die(
-                f"QEMU failed to start for '{vm.name}' "
-                f"(rc={r.returncode}); see {vm.log_path}"
-            )
-        # -daemonize returns once the parent exits, but the child may not
-        # have written its pidfile yet.  Poll briefly so we don't false-
-        # positive a successful launch into a rollback.
-        for _ in range(20):
-            if vm.pid_path.exists():
-                break
-            time.sleep(0.1)
-        if not vm.pid_path.exists():
-            die(
-                f"QEMU pidfile not written within 2s: {vm.pid_path}; "
-                f"QEMU likely failed to start"
-            )
-        # QEMU wrote its pidfile as root, 0600, in a directory the
-        # invoking user cannot write.  Hand it over before reading it,
-        # the same bargain the QMP socket gets below -- a pid is not a
-        # secret, and without this an unprivileged ltvm cannot read the
-        # pid of the VM it just started.
-        owner = invoking_user() if not as_user else None
-        if owner is not None:
-            sudo_run(
-                ["chown", f"{owner[0]}:{owner[1]}", str(vm.pid_path)],
-                check=False,
-                quiet=True,
-            )
-        pid = int(vm.pid_path.read_text().strip())
-        # QMP socket is created by QEMU (running as root) as 0600.  The
-        # invoking human should be able to send NMI and other QMP
-        # commands without sudo, so hand them the socket -- but keep it
-        # 0600.  QMP exposes human-monitor-command and `migrate exec:`,
-        # both of which spawn a shell as the QEMU process owner (root
-        # for a VM created under sudo), so a world-writable socket in
-        # the 0755 SOCKETS dir is local code execution as that owner.
-        try:
-            sockets = [vm.socket_path]
-            if fork:
-                sockets.append(vm.identity_path)
-            if host_dump.watch_socket(vm.name).exists():
-                sockets.append(host_dump.watch_socket(vm.name))
-            if owner is not None:
-                sudo_run(
-                    ["chown", f"{owner[0]}:{owner[1]}", *map(str, sockets)],
-                    check=False,
-                    quiet=True,
-                )
-            for sock in sockets:
-                os.chmod(sock, 0o600)
-        except OSError:
-            pass
+        scoped = _run_qemu(
+            vm, qemu_args, as_user=as_user, env=env, fds=ports.fds
+        )
+        _wait_for_pidfile(vm)
+        pid = _hand_over(vm, as_user)
     except BaseException:
         # TAPs were created above; tear them down so we don't leak
         # devices.  cmd_create has its own broader rollback, but
@@ -3710,20 +3747,14 @@ def _start_qemu(
         # catches SystemExit raised by die() so cleanup runs before
         # the process exits.  macOS has no TAPs -- socket_vmnet owns
         # the L2 fabric and no per-VM host state was created here.
-        if not (macos or vm.fork_ram) and helper is None:
-            for _tap in all_taps:
-                sudo_run(
-                    ["ip", "link", "del", _tap],
-                    check=False,
-                    quiet=True,
-                )
+        _remove_taps(net.taps)
         raise
 
     vm.update_pid(pid)
     vm.update_last_boot(int(time.time()))
     if not host_dump.kdump_wanted(vm):
         # QEMU's file chardev truncated the console log, so from 0.
-        host_dump.start_watcher(vm, 0, _guest_scope(vm) if scope else [])
+        host_dump.start_watcher(vm, 0, _guest_scope(vm) if scoped else [])
     if pin_plan is not None:
         vcpu_pin.apply(vm, pin_plan)
     elif l3 is not None and l3_prefix:

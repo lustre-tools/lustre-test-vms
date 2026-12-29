@@ -8,10 +8,9 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_command, suite_slow
 from ltvm_pkg import suite_plan as sp
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
-from ltvm_pkg import suite_slow
 from tests.test_suite_plan import _script, _tree
 
 LISTS = """
@@ -67,7 +66,7 @@ def _queue(
     args = ltvm.build_parser().parse_args(
         [*argv, "--no-ci", "--json", "sanity", *extra]
     )
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out = capsys.readouterr()
     return json.loads(out.out)["jobs"], out.err
 

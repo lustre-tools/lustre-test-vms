@@ -8,10 +8,10 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_plan, queue_summary, suite_run, suite_shape
 from ltvm_pkg import suite_nested as sn
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_run, suite_shape
 from tests.test_suite_queue import FakeOps, _args, _queue
 
 COMPR = """\
@@ -155,11 +155,11 @@ def _plan(
     **args: Any,
 ) -> dict[str, dict[str, Any]]:
     cfg = cfg if cfg is not None else _cfg(tree)
-    specs, sel = sq.selections_from_args(
+    specs, sel = queue_plan.selections_from_args(
         _args(suites=list(suites), **args), cfg
     )
     jobs = sp.plan(
-        sq.fit_shapes(specs, cfg), tree, chunk, selections=sel, ci=None
+        queue_plan.fit_shapes(specs, cfg), tree, chunk, selections=sel, ci=None
     )
     return {j["id"]: j for j in jobs}
 
@@ -316,7 +316,7 @@ class TestPlan:
 
     def test_must_run_covers_the_inner_subtests(self, tree: Path) -> None:
         cfg = _cfg(tree)
-        specs, sel = sq.selections_from_args(
+        specs, sel = queue_plan.selections_from_args(
             _args(suites=["sanity-compr"]), cfg
         )
         req = sp.MustRun(
@@ -331,7 +331,9 @@ class TestPlan:
 
 
 def _script(**kw: Any) -> str:
-    return suite_run.run_script("r1", "/usr/lib64/lustre", "sanity", **kw)
+    return suite_run.run_script(
+        "r1", "/usr/lib64/lustre", "sanity", suite_run.RunOptions(**kw)
+    )
 
 
 class TestRun:
@@ -349,7 +351,9 @@ class TestRun:
     ) -> None:
         got: dict[str, Any] = {}
         monkeypatch.setattr(
-            suite_run, "start", lambda t, rid, suite, **kw: got.update(kw)
+            suite_run,
+            "start",
+            lambda t, rid, suite, options: got.update(vars(options)),
         )
         monkeypatch.setattr(sq.Ops, "_t", lambda self, vm: None)
         job = {
@@ -421,7 +425,7 @@ def _run(
     ops = NestedOps({j["id"]: s for j, s in zip(jobs, scripts)})
     q = _queue(tmp_path, jobs, ops, max_vms=1)
     q.run()
-    return q, sq.summarize(tmp_path, q.state)
+    return q, queue_summary.summarize(tmp_path, q.state)
 
 
 def _done(tests: str, outer: str = "PASS", bad: str = "") -> dict[str, Any]:
@@ -509,7 +513,7 @@ class TestResults:
         ]
         assert s["failures"][1]["error"] == "failed inside: 2"
         assert s["result"] == "fail"
-        sq.print_summary(s)
+        queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "FAIL sanity-compr/sanity test_2" in out
         assert "FAIL sanity-compr test_sanity" in out

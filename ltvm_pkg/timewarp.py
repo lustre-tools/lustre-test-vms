@@ -13,7 +13,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from . import artifact_lock, kernel_store, release_package, shmrdma
+from . import artifact_lock, kernel_store, release_package
+from .artifact_lock import build_lock
 from .host_setup import check_podman_machine_macos, is_macos
 from .target_config import TargetConfig
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, accel_for
@@ -121,7 +122,7 @@ def build(vm: VMInfo) -> Path:
     digest.update(vm.kver.encode())
     out = user_cache_root() / "timewarp" / digest.hexdigest()
     ko = out / "ltvm_timewarp.ko"
-    with shmrdma._kmod_lock(out):
+    with build_lock(out):
         if not ko.is_file():
             target = TargetConfig(vm.os_id, arch=vm.arch or None)
             tag = target.container_tag

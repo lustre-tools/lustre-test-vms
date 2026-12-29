@@ -15,30 +15,36 @@ import logging
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
 from ltvm_pkg import host_setup
+from ltvm_pkg.cli.shared_args import (
+    ParentParsers,
+    Subparsers,
+    _add_ignored_confirm_flags,
+    _add_target_arg,
+)
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
     _claim_error,
+    _cli_attr,
     _error,
     _output,
     _root_nic,
     _vm_privileges,
     _vms_root_nic,
 )
+from ltvm_pkg.completion import (
+    complete_targets,
+    complete_vms,
+)
+from ltvm_pkg.vm_options import add_options
+from ltvm_pkg.vm_state import DEFAULT_TARGET
 
 log = logging.getLogger("ltvm.setup")
-
-
-def _require_root(*a: Any, **kw: Any) -> int | None:
-    """Thunk to ltvm_pkg.cli._require_root so tests patching it at the
-    package level still gate create/destroy/doctor/update."""
-    import ltvm_pkg.cli as _cli
-
-    return _cli._require_root(*a, **kw)
 
 
 def _vm_call(*a: Any, **kw: Any) -> int:
@@ -570,7 +576,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     # (e.g. admin) and everyone else runs ltvm through PATH, so letting
     # the unprivileged caller hit this leaks a git permission error
     # mid-command.  Require root up front so sudo is the obvious fix.
-    err = _require_root(use_json)
+    err: int | None = _cli_attr("_require_root")(use_json)
     if err is not None:
         return err
     repo = _cli._ltvm_repo_root()
@@ -801,3 +807,254 @@ def _report_completion(
     if any(r.status == "failed" for r in results):
         return EXIT_ERROR
     return EXIT_OK
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_install_parsers(
+    sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm install``, ``uninstall``, ``update`` and ``skills``."""
+    # -- install (host setup) --
+    sp = sub.add_parser(
+        "install",
+        parents=[common],
+        help="Install ltvm: QEMU, network, scripts, SSH, ltvm to PATH",
+    )
+    sp.add_argument("--qemu", action="store_true", help="Install QEMU only")
+    sp.add_argument(
+        "--network", action="store_true", help="Configure bridge + dnsmasq only"
+    )
+    sp.add_argument(
+        "--install",
+        action="store_true",
+        help="Install scripts and VM directories only",
+    )
+    sp.add_argument(
+        "--ssh", action="store_true", help="Configure host SSH only"
+    )
+    sp.add_argument(
+        "--verify",
+        action="store_true",
+        help="Check existing setup (no changes)",
+    )
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        help="Force rebuild of installed components",
+    )
+    sp.add_argument(
+        "--subnet",
+        default=None,
+        help="Bridge subnet (default: 192.168.100, or the next free "
+        "192.168.x when something else already uses it)",
+    )
+    sp.add_argument(
+        "--allow-nic",
+        action="append",
+        default=None,
+        metavar="SPEC",
+        help="Let VMs use a device of this host with no root: "
+        "tcp:lan=IFACE (a host interface or bridge) or passthrough:BDF (a "
+        "PCI device, bound to vfio-pci). Kept across reboots; repeat for "
+        "more. Alone, it is the only step done",
+    )
+    sp.add_argument(
+        "--nic-ports",
+        type=int,
+        default=None,
+        metavar="N",
+        help="How many VMs can use each --allow-nic interface at once "
+        "(default: 8; a bridge has no limit)",
+    )
+    sp.set_defaults(func=cmd_setup)
+
+    # -- uninstall (undo install) --
+    sp = sub.add_parser(
+        "uninstall",
+        parents=[common],
+        help="Remove what `ltvm install` set up on this host (asks first)",
+    )
+    for dest, flag, what in (
+        ("artifacts", "artifacts", "the built and fetched artifacts"),
+        ("crashes", "crashes", "the crash dumps in ~/ltvm-crashes"),
+        ("podman_machine", "podman-machine", "the podman machine (macOS)"),
+        ("podman_images", "podman-images", "ltvm's podman images and volumes"),
+    ):
+        g = sp.add_mutually_exclusive_group()
+        g.add_argument(
+            f"--delete-{flag}",
+            dest=dest,
+            action="store_const",
+            const=True,
+            help=f"Delete {what} without asking",
+        )
+        g.add_argument(
+            f"--keep-{flag}",
+            dest=dest,
+            action="store_const",
+            const=False,
+            help=f"Keep {what} without asking",
+        )
+    sp.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Ask nothing: keep whatever no --delete-* names",
+    )
+    sp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be removed; change nothing",
+    )
+    sp.set_defaults(func=cmd_uninstall)
+
+    # -- update --
+    sp = sub.add_parser(
+        "update",
+        parents=[common],
+        help="Pull the latest ltvm from GitHub (git fast-forward) and rerun "
+        "`ltvm install`",
+    )
+    sp.add_argument(
+        "--check",
+        action="store_true",
+        help="Check whether an update is available without pulling",
+    )
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        help="Update even if the working tree has local changes",
+    )
+    sp.add_argument(
+        "--no-install",
+        action="store_true",
+        help="Do not rerun `ltvm install` after pulling",
+    )
+    sp.set_defaults(func=cmd_update)
+
+    # -- skills (agent skills for this checkout) --
+    sp = sub.add_parser(
+        "skills",
+        parents=[common],
+        help="Link this checkout's agent skills into ~/.claude/skills "
+        "(and ~/.codex/skills if Codex is installed)",
+    )
+    sp.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove the links this checkout installed",
+    )
+    sp.set_defaults(func=cmd_skills)
+
+
+def add_create_parser(sub: Subparsers, shared: ParentParsers) -> None:
+    """Register ``ltvm create``."""
+    sp = sub.add_parser(
+        "create",
+        parents=[shared.common],
+        help="Create a VM (idempotent: starts it if stopped, no-ops if running)",
+    )
+    _create_name = sp.add_argument("name", help="VM name (e.g. co1-single)")
+    _create_name.completer = complete_vms  # type: ignore[attr-defined]
+    # If the target is omitted, vm_commands falls back to DEFAULT_TARGET.
+    _add_target_arg(sp)
+    add_options(sp)
+    sp.set_defaults(func=cmd_create)
+
+
+def add_destroy_parser(
+    sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm destroy``."""
+    sp = sub.add_parser(
+        "destroy",
+        parents=[common],
+        help="Destroy one or more VMs",
+    )
+    sp.add_argument("--if-creation-id", type=uuid.UUID, help=argparse.SUPPRESS)
+    _destroy_names = sp.add_argument("names", nargs="+", help="VM name(s)")
+    _destroy_names.completer = complete_vms  # type: ignore[attr-defined]
+    _add_ignored_confirm_flags(sp)
+    sp.set_defaults(func=cmd_destroy)
+
+
+def add_doctor_parser(sub: Subparsers, common: argparse.ArgumentParser) -> None:
+    """Register ``ltvm doctor``."""
+    sp = sub.add_parser(
+        "doctor",
+        parents=[common],
+        help="Check for and optionally fix VM infrastructure issues",
+    )
+    sp.add_argument(
+        "--fix",
+        action="store_true",
+        default=False,
+        help="Fix issues automatically",
+    )
+    _doc_shm = sp.add_argument(
+        "--shmrdma",
+        nargs="?",
+        const=DEFAULT_TARGET,
+        default=None,
+        metavar="TARGET",
+        help="Also check what --shmrdma, --nic shmnet, --host-node and "
+        "SMC need on this host and in TARGET's image and kernel "
+        f"(default {DEFAULT_TARGET}); with --fix, install and build it",
+    )
+    _doc_shm.completer = complete_targets  # type: ignore[attr-defined]
+    sp.add_argument(
+        "--kernel",
+        default=None,
+        help="With --shmrdma: the kernel of TARGET to check",
+    )
+    sp.add_argument(
+        "--lustre-tree",
+        dest="lustre_tree",
+        default=None,
+        help="With --shmrdma --fix: the Lustre tree a kernel rebuild "
+        "(for SMC) takes its patches from",
+    )
+    sp.set_defaults(func=cmd_doctor)
+
+
+def add_completion_parser(
+    sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm completion`` (shell registration)."""
+    from ltvm_pkg.shell_completion import SHELLS as SHELL_COMPLETION_SHELLS
+
+    sp = sub.add_parser(
+        "completion",
+        parents=[common],
+        help="Print the shell code that enables tab completion",
+    )
+    # No completer needed: argcomplete completes `choices` on its own.
+    sp.add_argument(
+        "--shell",
+        default=None,
+        choices=list(SHELL_COMPLETION_SHELLS),
+        help="Shell to emit code for (default: guessed from $SHELL)",
+    )
+    sp.add_argument(
+        "--install",
+        action="store_true",
+        help="Write the code into the system completion directory "
+        "instead of stdout (needs root; `ltvm install` does this too)",
+    )
+    sp.add_argument(
+        "--all-shells",
+        dest="all_shells",
+        action="store_true",
+        help="With --install, install for every supported shell rather "
+        "than only the ones present on this host",
+    )
+    sp.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove the installed completion files (needs root)",
+    )
+    sp.set_defaults(func=cmd_completion)

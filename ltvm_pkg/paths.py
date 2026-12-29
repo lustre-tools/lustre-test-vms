@@ -56,6 +56,42 @@ def ext4_whole(path: Path) -> bool:
     return size >= blocks * block_size
 
 
+def dir_size_bytes(path: Path) -> int:
+    """Total size of all regular files under ``path`` (bytes)."""
+    total = 0
+    if not path.exists():
+        return 0
+    for p in path.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def format_bytes(n: int) -> str:
+    """*n* bytes for people: ``1.5 GB``."""
+    units = ["B", "KB", "MB", "GB", "TB"]
+    size = float(n)
+    for u in units:
+        if size < 1024 or u == units[-1]:
+            return f"{size:.1f} {u}" if u != "B" else f"{int(size)} B"
+        size /= 1024
+    return f"{int(n)} B"
+
+
+def kver_from_build_tree(build_tree: Path) -> str:
+    """The release of the kernel built in *build_tree*."""
+    kver_file = build_tree / "include" / "config" / "kernel.release"
+    if not kver_file.is_file():
+        raise FileNotFoundError(
+            f"kernel.release missing under {build_tree} -- "
+            f"build the kernel first"
+        )
+    return kver_file.read_text().strip()
+
+
 def load_meta_safe(meta_file: Path) -> dict[str, Any] | None:
     """Read and parse a meta.json file, tolerating corruption.
 

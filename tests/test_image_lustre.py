@@ -13,10 +13,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import queue_base, queue_command, queue_plan, vm_cluster
 from ltvm_pkg import run_record as rr
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
-from ltvm_pkg import vm_cluster
 from ltvm_pkg.cli import EXIT_OK
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_cluster_cli import _ns, cmd_cluster
@@ -360,8 +360,10 @@ class TestQueue:
         ]
 
     def test_scripts_tree(self) -> None:
-        assert sq.scripts_tree({"image_lustre": {"scripts": "/s"}}) == "/s"
-        assert sq.scripts_tree({"lustre_tree": "/t"}) == "/t"
+        assert (
+            queue_base.scripts_tree({"image_lustre": {"scripts": "/s"}}) == "/s"
+        )
+        assert queue_base.scripts_tree({"lustre_tree": "/t"}) == "/t"
 
     @pytest.mark.parametrize(
         "dest,flag",
@@ -377,7 +379,7 @@ class TestQueue:
     ) -> None:
         args = argparse.Namespace(os_target=None, kernel=None, **{dest: "x"})
         with pytest.raises(SystemExit):
-            sq.image_lustre_from_args(args)
+            queue_command.image_lustre_from_args(args)
         assert f"drop {flag}" in capsys.readouterr().err
 
     def _image(self, tmp_path: Path, meta: dict[str, Any]) -> Path:
@@ -415,8 +417,8 @@ class TestQueue:
 
         monkeypatch.setattr(sq.subprocess, "run", debugfs)
         with patch("ltvm_pkg.target_config.TargetConfig", self._tc(d)):
-            img = sq.image_lustre_from_args(self._args())
-            again = sq.image_lustre_from_args(self._args())
+            img = queue_command.image_lustre_from_args(self._args())
+            again = queue_command.image_lustre_from_args(self._args())
         assert img == again
         assert len(calls) == 1, "the copy is kept for the next queue"
         assert calls[0][2].startswith("rdump /usr/lib64/lustre/tests ")
@@ -436,11 +438,11 @@ class TestQueue:
             patch("ltvm_pkg.target_config.TargetConfig", self._tc(d)),
             pytest.raises(SystemExit),
         ):
-            sq.image_lustre_from_args(self._args())
+            queue_command.image_lustre_from_args(self._args())
         assert "has no Lustre" in capsys.readouterr().err
 
     def test_plan_names_the_image(self) -> None:
-        lines = sq.image_lustre_lines(
+        lines = queue_plan.image_lustre_lines(
             {
                 "image_lustre": {
                     "version": VERSION,
@@ -453,7 +455,7 @@ class TestQueue:
             f"lustre: {VERSION}, the image's (rocky9 5.14-rhel9.9); "
             "no tree is deployed"
         ]
-        assert sq.image_lustre_lines({}) == []
+        assert queue_plan.image_lustre_lines({}) == []
 
 
 @pytest.mark.parametrize(
@@ -468,4 +470,4 @@ class TestQueue:
 def test_image_rejects_incompatible_shape(shape):
     ops = _ops(defs=["custom=" + shape])
     with pytest.raises(SystemExit):
-        sq._resolve_create_options(ops.cfg)
+        queue_command._resolve_create_options(ops.cfg)

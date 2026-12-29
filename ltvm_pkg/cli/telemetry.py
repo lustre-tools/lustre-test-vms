@@ -12,6 +12,7 @@ import json
 import logging
 
 from ltvm_pkg import telemetry
+from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_OK, _error, _output
 
 log = logging.getLogger("ltvm.telemetry")
@@ -84,3 +85,35 @@ def cmd_telemetry(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     return _error(f"unknown telemetry action: {action}", use_json)
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
+    """Register ``ltvm telemetry`` (the anonymous weekly check-in)."""
+    tel = sub.add_parser(
+        "telemetry",
+        parents=[common],
+        help="Show or change the anonymous weekly usage check-in",
+    )
+    tel_sub = tel.add_subparsers(dest="telemetry_action")
+    tel_sub.add_parser(
+        "status",
+        parents=[common],
+        help="Whether it is on, and when it last sent",
+    )
+    tel_sub.add_parser(
+        "show",
+        parents=[common],
+        help="Print the exact payload a check-in would send",
+    )
+    tel_sub.add_parser("on", parents=[common], help="Enable telemetry")
+    tel_sub.add_parser("off", parents=[common], help="Disable telemetry")
+    tsp = tel_sub.add_parser(
+        "send", parents=[common], help="Send a check-in now"
+    )
+    tsp.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+    tel.set_defaults(func=cmd_telemetry)

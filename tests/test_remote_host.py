@@ -16,6 +16,7 @@ import pytest
 from ltvm_pkg import remote_host, vm_claim, vm_cluster, vm_commands
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_net import sshpass_scp_argv, sshpass_ssh_argv
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo, remote_dir
 
 
@@ -441,10 +442,9 @@ def test_remote_create_argv() -> None:
     with patch.object(vm_cluster, "_run_prefixed", fake_run):
         vm_cluster._create_one_node(
             node,
-            2,
-            2560,
-            "rocky9",
-            nics=["passthrough:0000:02:00.1"],
+            VMOptions(
+                mem=2560, target="rocky9", nic=("passthrough:0000:02:00.1",)
+            ),
             host="cluster1.local",
         )
     argv = seen[0]

@@ -13,8 +13,6 @@ implementation details.
 from __future__ import annotations
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import os
 import sys
@@ -26,21 +24,9 @@ import pytest
 import yaml
 
 from tests.host_marks import x86_host  # noqa: F401
+from tests.ltvm_script import load_ltvm
 
-# Load the ltvm CLI entry point (no .py extension).
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
-
-
-def _load_ltvm() -> Any:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ltvm = _load_ltvm()
+ltvm = load_ltvm()
 
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK  # noqa: E402
 from ltvm_pkg.cli.build import (  # noqa: E402

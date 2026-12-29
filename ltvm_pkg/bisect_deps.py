@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg import bisect_hosts, suite_plan, suite_queue
+from ltvm_pkg import bisect_hosts, queue_base, suite_plan
 from ltvm_pkg.bisect import (
     EXIT_OK,
     INFRA,
@@ -647,7 +647,7 @@ def cmd_bisect_subtests(args: argparse.Namespace) -> int:
         "started": now(),
         "finished": None,
     }
-    held = suite_queue._lock(bdir)
+    held = queue_base._lock(bdir)
     d = Deps(bdir, state, args.json)
     d.save()
     d.log(

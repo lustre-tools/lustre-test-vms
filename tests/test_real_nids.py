@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import run_record, suite_run
+from ltvm_pkg import queue_command, run_record, suite_run
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
@@ -21,7 +21,9 @@ LIBDIR = "/usr/lib64/lustre"
 
 
 def _script(**kw: Any) -> str:
-    return suite_run.run_script("r", LIBDIR, "sanity", **kw)
+    return suite_run.run_script(
+        "r", LIBDIR, "sanity", suite_run.RunOptions(**kw)
+    )
 
 
 def test_writes_and_removes_the_options_file(
@@ -156,12 +158,16 @@ def test_queue_keeps_it_and_passes_it_on(
     tree = _tree(tmp_path, {"sanity.sh": suite_script(["1"])})
     argv = ["suite", "queue", "sanity", "--lustre-tree", str(tree)]
     parse = ltvm.build_parser().parse_args
-    assert sq.config_from_args(parse(argv))["real_nids"] is False
-    cfg = sq.config_from_args(parse([*argv, "--real-nids"]))
+    assert queue_command.config_from_args(parse(argv))["real_nids"] is False
+    cfg = queue_command.config_from_args(parse([*argv, "--real-nids"]))
     # --resume reads the config back from queue.json.
     cfg = json.loads(json.dumps(cfg))
     got: list[dict[str, Any]] = []
-    monkeypatch.setattr(sq.suite_run, "start", lambda *a, **kw: got.append(kw))
+    monkeypatch.setattr(
+        sq.suite_run,
+        "start",
+        lambda t, rid, suite, options: got.append(vars(options)),
+    )
     ops = sq.Ops(cfg, tmp_path)
     job = {"suite": "sanity", "tests": None}
     ops.start("tt-q1", job, "sanity.1")

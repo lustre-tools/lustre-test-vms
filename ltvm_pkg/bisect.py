@@ -49,7 +49,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import bisect_hosts, suite_plan, suite_queue, suite_run, suite_shape
+from . import (
+    bisect_hosts,
+    queue_base,
+    queue_command,
+    suite_plan,
+    suite_run,
+    suite_shape,
+)
 from .bisect_hosts import Git, Host, HostError
 from .bisect_search import (
     FAIL,
@@ -115,7 +122,7 @@ def now() -> float:
 
 
 def _fmt(seconds: float | None) -> str:
-    return suite_queue._fmt(seconds)
+    return queue_base._fmt(seconds)
 
 
 def short(sha: str) -> str:
@@ -349,7 +356,7 @@ def judge_queue(
     from its last attempt that was not evicted; a job never run is
     infrastructure."""
     try:
-        state = json.loads((qdir / suite_queue.STATE).read_text())
+        state = json.loads((qdir / queue_base.STATE).read_text())
     except (OSError, ValueError):
         return []
     out: list[dict[str, Any]] = []
@@ -891,7 +898,7 @@ class Bisect:
             return "--no-snapshots"
         if not c.get("fresh_vm"):
             return "runs may share a VM"
-        why = suite_queue.snapshot_shape_refusal(
+        why = suite_shape.snapshot_shape_refusal(
             {"keep_mounted": True},
             c["shape"],
         )
@@ -987,7 +994,7 @@ class Bisect:
             "deploy_opts": [],
             "zfs": bool(c.get("zfs")),
             "max_vms": h.vms,
-            "chunk_minutes": float(suite_queue.DEFAULT_CHUNK_MINUTES),
+            "chunk_minutes": float(queue_command.DEFAULT_CHUNK_MINUTES),
             "target_minutes": None,
             "prefix": h.prefix,
             "slow": bool(c.get("slow")),
@@ -1030,10 +1037,10 @@ class Bisect:
         state, qdir = self.make_queue(h, rnd, built)
         local = self.local_qdir(h, rnd)
         local.mkdir(parents=True, exist_ok=True)
-        (local / suite_queue.STATE).write_text(json.dumps(state, indent=1))
+        (local / queue_base.STATE).write_text(json.dumps(state, indent=1))
         if h.remote:
             h.run(["mkdir", "-p", qdir], timeout=120, check=True)
-            h.rsync_to(local / suite_queue.STATE, f"{qdir}/{suite_queue.STATE}")
+            h.rsync_to(local / queue_base.STATE, f"{qdir}/{queue_base.STATE}")
         q = {
             "qdir": qdir,
             "started": now(),
@@ -1072,7 +1079,7 @@ class Bisect:
         each attempt's results directory, as copied."""
         local = self.local_qdir(h, rnd)
         try:
-            st = json.loads((local / suite_queue.STATE).read_text())
+            st = json.loads((local / queue_base.STATE).read_text())
         except (OSError, ValueError):
             return False
         for job in st.get("jobs") or []:
@@ -1634,7 +1641,7 @@ def run_config(args: argparse.Namespace) -> dict[str, Any]:
     ):
         die("--job-timeout must be a positive number of minutes")
     if args.disk_floor is not None:
-        args.disk_floor = suite_queue._disk_floor_arg(args.disk_floor)
+        args.disk_floor = queue_command._disk_floor_arg(args.disk_floor)
     return {
         "env": env,
         "iterations": args.iterations,
@@ -1758,7 +1765,7 @@ def cmd_bisect_commits(args: argparse.Namespace) -> int:
         "started": now(),
         "finished": None,
     }
-    held = suite_queue._lock(bdir)
+    held = queue_base._lock(bdir)
     b = Bisect(bdir, state, args.json)
     b.save()
     b.log(
@@ -1831,7 +1838,7 @@ def cmd_bisect_subtests(args: argparse.Namespace) -> int:
 
 def cmd_bisect_resume(args: argparse.Namespace) -> int:
     bdir = _bdir_of(args.dir)
-    held = suite_queue._lock(bdir)
+    held = queue_base._lock(bdir)
     state = load_state(bdir)
     if args.ways is not None:
         if state.get("kind") == "subtests":
@@ -1851,7 +1858,7 @@ def cmd_bisect_status(args: argparse.Namespace) -> int:
     state = load_state(bdir)
     b = runner_for(bdir, state, args.json)
     rep = b.report()
-    rep["runner"] = suite_queue.runner_alive(bdir)
+    rep["runner"] = queue_base.runner_alive(bdir)
     if args.json:
         print(json.dumps(rep, indent=2))
     else:
@@ -1866,21 +1873,21 @@ def cmd_bisect_stop(args: argparse.Namespace) -> int:
     --queues they are stopped too (their VMs are left for resume)."""
     bdir = _bdir_of(args.dir)
     rc = EXIT_OK
-    if suite_queue.runner_alive(bdir):
-        info = suite_queue.runner_info(bdir) or {}
+    if queue_base.runner_alive(bdir):
+        info = queue_base.runner_info(bdir) or {}
         pid = info.get("pid")
         if (
             isinstance(pid, int)
             and info.get("host") == os.uname().nodename
             and info.get("start")
-            and suite_queue.proc_start(pid) == info.get("start")
+            and queue_base.proc_start(pid) == info.get("start")
         ):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
             end = time.monotonic() + 60
-            while suite_queue.runner_alive(bdir) and time.monotonic() < end:
+            while queue_base.runner_alive(bdir) and time.monotonic() < end:
                 time.sleep(0.2)
-            if suite_queue.runner_alive(bdir):
+            if queue_base.runner_alive(bdir):
                 print(
                     f"the bisect runner of {bdir} (pid {pid}) is still running"
                 )

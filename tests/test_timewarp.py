@@ -24,8 +24,13 @@ from unittest.mock import Mock
 import pytest
 
 from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_plan,
+    queue_summary,
     suite_queue,
     suite_run,
+    suite_timings,
     timewarp,
     vm_claim,
     vm_commands,
@@ -78,7 +83,10 @@ def test_timewarp_uses_an_available_guest_python(
         python.chmod(0o755)
 
     script = suite_run.run_script(
-        "test", "/usr/lib64/lustre", "sanity", timewarp=True
+        "test",
+        "/usr/lib64/lustre",
+        "sanity",
+        suite_run.RunOptions(timewarp=True),
     )
     initial = script.split("exec 9>/run/ltvm-timewarp.lock", 1)[0]
     result = subprocess.run(
@@ -143,7 +151,7 @@ def test_default_run(
         args = ltvm.build_parser().parse_args(
             ["suite", "queue", "sanity", "--lustre-tree", str(tmp_path)]
         )
-        cfg = suite_queue.config_from_args(args)
+        cfg = queue_command.config_from_args(args)
         assert "timewarp" not in cfg
         ops = suite_queue.Ops(cfg, tmp_path)
         assert_ordinary(" ".join(ops.create_argv(vm_target.name)))
@@ -167,7 +175,7 @@ def test_default_attempt(tmp_path: Path, no_clock: None) -> None:
     assert job["attempts"][0]["verdict"] == "done"
     assert "timewarp" not in job["attempts"][0]
     assert "timewarp_requested" not in job["attempts"][0]
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert "timewarp" not in summary["jobs"][0]["attempts"][0]
     assert "timewarp_requested" not in summary["jobs"][0]["attempts"][0]
 
@@ -287,7 +295,9 @@ def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
     for kind in ("cluster", "vm"):
         t = suite_run.SuiteTarget("c", kind, "v", ["v", "v2"])
         with pytest.raises(RuntimeError, match="single VM"):
-            suite_run.start(t, "r", "sanity", timewarp=True)
+            suite_run.start(
+                t, "r", "sanity", suite_run.RunOptions(timewarp=True)
+            )
     vm = VMInfo("v", "", os_id="rocky9")
     monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
     monkeypatch.setattr(timewarp.ClusterInfo, "all_names", lambda: ["c"])
@@ -379,7 +389,10 @@ def test_forked_worker_starts_the_clock_on_the_inherited_mount(
     monkeypatch.setattr(timewarp, "build", lambda vm: ko)
     exports = "export MOUNT=/mnt/lustre\n"
     suite_run.start(
-        vm_target, "r-timewarp", "sanity", timewarp=True, fork_mount=exports
+        vm_target,
+        "r-timewarp",
+        "sanity",
+        suite_run.RunOptions(timewarp=True, fork_mount=exports),
     )
     data = ssh.calls[-1][2]
     assert data
@@ -431,9 +444,9 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
             "ost_disks": 2,
         }
         job = _job("sanity", ["1"], 5)
-        assert suite_queue.plan_forks([job], cfg) is None
+        assert queue_plan.plan_forks([job], cfg) is None
         assert job["fork_group"]
-        suite_queue.plan_timewarp(cfg, [job])
+        queue_plan.plan_timewarp(cfg, [job])
         q = suite_queue.Queue(
             tmp_path,
             {"config": cfg, "jobs": [job], "vms": []},
@@ -457,22 +470,24 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "--dry-run",
     ]
     enabled = [*args, "--timewarp"]
-    cfg = suite_queue.config_from_args(parser.parse_args([*enabled, "sanity"]))
+    cfg = queue_command.config_from_args(
+        parser.parse_args([*enabled, "sanity"])
+    )
     assert cfg["timewarp"]
     ops = suite_queue.Ops(cfg, tmp_path)
     assert "--timewarp" in ops.create_argv("vm")
     start = Mock()
     monkeypatch.setattr(suite_run, "start", start)
     ops.start("vm", {"suite": "sanity", "tests": None}, "sanity.1-timewarp")
-    assert start.call_args.kwargs["timewarp"]
-    assert start.call_args.kwargs["timewarp_budget"] is None
-    cfg = suite_queue.config_from_args(
+    assert start.call_args.args[3].timewarp
+    assert start.call_args.args[3].timewarp_budget is None
+    cfg = queue_command.config_from_args(
         parser.parse_args([*enabled, "--timewarp-budget", "600", "sanity"])
     )
     suite_queue.Ops(cfg, tmp_path).start(
         "vm", {"suite": "sanity", "tests": None}, "sanity.1-timewarp"
     )
-    assert start.call_args.kwargs["timewarp_budget"] == 600
+    assert start.call_args.args[3].timewarp_budget == 600
     sleep = Mock()
     monkeypatch.setattr(suite_queue.time, "sleep", sleep)
     ops.wait("vm", "run-timewarp", 4)
@@ -509,7 +524,7 @@ def test_mixed_queue_plan(
         "sanity@c2",
     ]
     parser = ltvm.build_parser()
-    assert suite_queue.cmd_suite_queue(parser.parse_args(args)) == 0
+    assert queue_command.cmd_suite_queue(parser.parse_args(args)) == 0
     plan = capsys.readouterr().out
     clocks = {
         line.split()[0]: line.rsplit("[", 1)[-1]
@@ -523,7 +538,7 @@ def test_mixed_queue_plan(
         "sanity+c2": "ordinary time]",
     }
     assert (
-        suite_queue.cmd_suite_queue(parser.parse_args([*args, "--json"])) == 0
+        queue_command.cmd_suite_queue(parser.parse_args([*args, "--json"])) == 0
     )
     cfg = json.loads(capsys.readouterr().out)["config"]
     assert cfg["timewarp_shapes"] == ["el10", "el9"]
@@ -534,8 +549,8 @@ def test_mixed_queue_plan(
     monkeypatch.setattr(suite_run, "start", start := Mock())
     cfg["timewarp_budget"] = 200
     ops.start("vm", {"suite": "sanity", "shape": "c2"}, "sanity.1")
-    assert start.call_args.kwargs["timewarp"] is False
-    assert start.call_args.kwargs["timewarp_budget"] is None
+    assert start.call_args.args[3].timewarp is False
+    assert start.call_args.args[3].timewarp_budget is None
 
     def vcpus(argv: list[str]) -> str:
         return argv[argv.index("--vcpus") + 1]
@@ -546,7 +561,7 @@ def test_mixed_queue_plan(
     assert vcpus(ops.create_argv("vm", "single")) == "4"
     assert vcpus(ops.create_argv("vm", "c2")) == "4"
     assert (
-        suite_queue.cmd_suite_queue(
+        queue_command.cmd_suite_queue(
             parser.parse_args([*args, "--timewarp-vcpus", "2"])
         )
         == 0
@@ -572,7 +587,7 @@ def test_queue_timewarp_vcpus_needs_timewarp(tmp_path: Path) -> None:
         ]
     )
     with pytest.raises(SystemExit):
-        suite_queue.cmd_suite_queue(args)
+        queue_command.cmd_suite_queue(args)
 
 
 @pytest.mark.parametrize(
@@ -591,7 +606,7 @@ def test_queue_ineligible_create_options(
     monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
     cfg = {"timewarp": True, "create_opts": create_opts}
-    suite_queue.plan_timewarp(cfg, [_job("sanity", ["1"], 5)])
+    queue_plan.plan_timewarp(cfg, [_job("sanity", ["1"], 5)])
     assert cfg["timewarp_shapes"] == []
 
 
@@ -669,12 +684,12 @@ def test_mixed_queue_summary_and_learning(
         assert q.launch(vm, job) is None
         assert q.follow(vm, job).verdict == "done"
 
-    warped, ordinary = suite_queue.summarize(tmp_path, q.state)["jobs"]
+    warped, ordinary = queue_summary.summarize(tmp_path, q.state)["jobs"]
     att = warped["attempts"][0]
     assert att["timewarp_requested"] is True
     assert att["timewarp"]["skipped_ns"] == 2_000_000_000
     assert (
-        "timewarp stopped in setup" in (tmp_path / suite_queue.LOG).read_text()
+        "timewarp stopped in setup" in (tmp_path / queue_base.LOG).read_text()
     )
     assert "timewarp_requested" not in ordinary["attempts"][0]
     assert "timewarp" not in ordinary["attempts"][0]
@@ -720,7 +735,7 @@ def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
         tick += 107.0 if forked else 160.0
         return True
 
-    monkeypatch.setattr(suite_queue, "now", lambda: tick)
+    monkeypatch.setattr(queue_base, "now", lambda: tick)
     monkeypatch.setattr(ops, "collect", copy)
     record = Mock(side_effect=TypeError("invalid timing history"))
     monkeypatch.setattr(q.timing, "record_timewarp_rate", record)
@@ -733,7 +748,7 @@ def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
     record.assert_called_once_with(q.timewarp_key(job, 2), 1.0)
     assert (
         "cannot record timewarp wall time"
-        in (tmp_path / suite_queue.LOG).read_text()
+        in (tmp_path / queue_base.LOG).read_text()
     )
 
 
@@ -1306,7 +1321,7 @@ def test_queue_timeout(
     monkeypatch.setattr(ops, "collect", after_stop)
     q.run()
     assert job["attempts"][0]["verdict"] == "timeout"
-    att = suite_queue.summarize(tmp_path, q.state)["jobs"][0]["attempts"][0]
+    att = queue_summary.summarize(tmp_path, q.state)["jobs"][0]["attempts"][0]
     assert bool(att.get("cleanup_unconfirmed")) is warped
     assert stop.call_count == int(warped)
 
@@ -1327,23 +1342,23 @@ def test_torn_stats(tmp_path: Path) -> None:
 def test_queue_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     queue = tmp_path / "queue"
     queue.mkdir()
-    state = queue / suite_queue.STATE
+    state = queue / queue_base.STATE
     state.write_text(json.dumps({"config": {"timewarp": True}, "jobs": []}))
     args = ltvm.build_parser().parse_args(
         ["suite", "queue", "--resume", str(queue)]
     )
-    monkeypatch.setattr(suite_queue, "_lock", lambda d: None)
-    monkeypatch.setattr(suite_queue, "prepare_resume", lambda q: None)
+    monkeypatch.setattr(queue_command, "_lock", lambda d: None)
+    monkeypatch.setattr(queue_command, "prepare_resume", lambda q: None)
     monkeypatch.setattr(
-        suite_queue,
+        queue_command,
         "Queue",
         lambda path, state, ops, as_json: SimpleNamespace(
             cfg=ops.cfg, ops=ops, log=Mock()
         ),
     )
     run = Mock(return_value=0)
-    monkeypatch.setattr(suite_queue, "_run", run)
-    assert suite_queue.cmd_suite_queue(args) == 0
+    monkeypatch.setattr(queue_command, "_run", run)
+    assert queue_command.cmd_suite_queue(args) == 0
     assert run.call_args.args[0].cfg["timewarp"]
     state.write_text(
         json.dumps(
@@ -1358,19 +1373,19 @@ def test_queue_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         )
     )
     args.timewarp_budget = 60
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     resumed = run.call_args.args[0]
     assert resumed.cfg["timewarp_budget"] == 60
     assert resumed.ops.timewarp_for("el9")
     assert not resumed.ops.timewarp_for("single")
     args.timewarp_budget = 1800
     with pytest.raises(SystemExit):
-        suite_queue.cmd_suite_queue(args)
+        queue_command.cmd_suite_queue(args)
     args.timewarp_budget = None
     state.write_text(json.dumps({"config": {}, "jobs": []}))
     args.timewarp = True
     with pytest.raises(SystemExit):
-        suite_queue.cmd_suite_queue(args)
+        queue_command.cmd_suite_queue(args)
 
 
 @pytest.mark.parametrize(
@@ -1611,7 +1626,7 @@ def test_missing_stats(
     monkeypatch.setattr(suite_run, "learn", learn)
     q.run()
     learn.assert_not_called()
-    for row in (job, suite_queue.summarize(tmp_path, q.state)["jobs"][0]):
+    for row in (job, queue_summary.summarize(tmp_path, q.state)["jobs"][0]):
         att = row["attempts"][0]
         assert att["timewarp_requested"]
         assert att["timewarp"] == {"incomplete": True}
@@ -1650,9 +1665,9 @@ def test_stop_before_launch(
         ops, "_t", lambda vm: suite_run.SuiteTarget(vm, "vm", vm, [vm])
     )
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
-    suite_queue.prepare_resume(resumed)
+    queue_command.prepare_resume(resumed)
     saved = resumed.jobs()[0]
     assert saved["state"] == "pending"
     assert not saved["attempts"]
@@ -1672,7 +1687,7 @@ def test_reissue_stop_on_adoption(
     )
     assert q.launch("tt-q1", job) is None
     assert q.launch("tt-q-cl1", cluster) is None
-    path = tmp_path / suite_queue.STATE
+    path = tmp_path / queue_base.STATE
     calls = []
 
     def stop(vm: str, rid: str) -> bool:
@@ -1696,7 +1711,7 @@ def test_reissue_stop_on_adoption(
         q.stop()
     resumed = suite_queue.Queue(tmp_path, json.loads(path.read_text()), ops)
     resumed.sleep = lambda _: None
-    suite_queue.prepare_resume(resumed)
+    queue_command.prepare_resume(resumed)
     adopted, ordinary = resumed.jobs()
     assert adopted["state"] == ordinary["state"] == "running"
     assert "clock_stop_requested" not in ordinary["attempts"][0]
@@ -1718,7 +1733,7 @@ def test_restore_after_stop_ack_reissues(
     monkeypatch.setattr(suite_run, "stop_clock", stops)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
     statuses = iter(
@@ -1731,7 +1746,7 @@ def test_restore_after_stop_ack_reissues(
         ]
     )
     monkeypatch.setattr(ops, "status", lambda vm, rid: next(statuses))
-    suite_queue.prepare_resume(resumed)
+    queue_command.prepare_resume(resumed)
     outcome = resumed.follow("tt-q1", resumed.jobs()[0])
     assert outcome.verdict == "done"
     assert stops.call_count == 3
@@ -1750,10 +1765,10 @@ def test_failed_cleanup_on_resume_keeps_results(
     monkeypatch.setattr(suite_run, "stop_clock", lambda vm, rid: False)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
-    suite_queue.prepare_resume(resumed)
+    queue_command.prepare_resume(resumed)
     outcome = resumed.follow("tt-q1", resumed.jobs()[0])
     attempt = resumed.jobs()[0]["attempts"][0]
     assert outcome.rebuild
@@ -1785,10 +1800,10 @@ def test_unsaved_stop_is_reported_and_adoption_stops(
     assert "stop intent was not saved" in capsys.readouterr().err
     monkeypatch.setattr(suite_queue.os, "replace", real_replace)
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     monkeypatch.setattr(suite_queue.os, "replace", full)
-    suite_queue.prepare_resume(resumed)
+    queue_command.prepare_resume(resumed)
     assert (
         "adopted timewarp stop intent was not saved" in capsys.readouterr().err
     )
@@ -1923,17 +1938,17 @@ def test_timing_import_skips_timewarp_ancestors(
     args = SimpleNamespace(
         import_dirs=[str(root)], fs="ldiskfs", shape="", suites=[], json=True
     )
-    assert suite_queue.cmd_suite_timings(args) == 0
+    assert suite_timings.cmd_suite_timings(args) == 0
     store.record.assert_called_once_with("ldiskfs", ["ordinary"])
     output = json.loads(capsys.readouterr().out)
     assert output["added"] == 1
     assert output["skipped_timewarp"] == 1
-    assert suite_queue._import_results(warped)[1] == 1
-    assert suite_queue._import_results(warped.parent)[1] == 1
+    assert suite_timings._import_results(warped)[1] == 1
+    assert suite_timings._import_results(warped.parent)[1] == 1
     monkeypatch.chdir(warped)
-    assert suite_queue._import_results(Path("."))[1] == 1
+    assert suite_timings._import_results(Path("."))[1] == 1
     monkeypatch.chdir(warped.parent)
-    paths, skipped = suite_queue._import_results(Path("../plain"))
+    paths, skipped = suite_timings._import_results(Path("../plain"))
     assert skipped == 0 and len(paths) == 1
 
 
@@ -2067,7 +2082,7 @@ def test_terminal_restore_then_timeout_uses_new_progress(
     moment = [1000.0]
     att["started"] = moment[0]
     q.job_timeout = lambda _: 5
-    monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+    monkeypatch.setattr(queue_base, "now", lambda: moment[0])
     statuses = iter(
         [
             suite_run.RunStatus(
@@ -2110,7 +2125,7 @@ def test_terminal_verification_has_job_deadline(
     moment = [1000.0]
     att["started"] = moment[0]
     q.job_timeout = lambda _: 5
-    monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+    monkeypatch.setattr(queue_base, "now", lambda: moment[0])
     q.sleep = lambda _: moment.__setitem__(0, moment[0] + 3)
     monkeypatch.setattr(
         vm_claim,
@@ -2151,7 +2166,7 @@ def test_failed_recollection_on_resume_ignores_old_pass(
     assert ops.collect("tt-q1", first, q.dest(job, 1))
     q.drop_attempt(job)
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
     resumed_job = resumed.jobs()[0]
@@ -2171,9 +2186,9 @@ def test_failed_recollection_on_resume_ignores_old_pass(
     assert outcome.verdict == "collection-failed"
     assert resumed_job["attempts"][0].get("dest") is None
     assert resumed_job["attempts"][0]["collection_error"]
-    assert suite_queue.job_results(tmp_path, resumed_job) == {}
+    assert queue_summary.job_results(tmp_path, resumed_job) == {}
     diagnostic = resumed_job["attempts"][0]["diagnostics"]
-    summary = suite_queue.summarize(tmp_path, resumed.state)
+    summary = queue_summary.summarize(tmp_path, resumed.state)
     assert summary["jobs"][0]["attempts"][0]["dir"] == diagnostic
 
 
@@ -2189,7 +2204,7 @@ def test_reboot_during_stop_preserves_crash(
     monkeypatch.setattr(suite_run, "stop_clock", lambda vm, rid: False)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
     rid = resumed.jobs()[0]["attempts"][0]["run_id"]
@@ -2230,14 +2245,15 @@ def test_start_serializes_on_vm_lock(
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     worker = threading.Thread(
         target=suite_run._timewarp_locked(held),
-        args=(target, "a", "sanity"),
-        kwargs={"timewarp": True},
+        args=(target, "a", "sanity", suite_run.RunOptions(timewarp=True)),
     )
     worker.start()
     assert entered.wait(5)
     try:
         with pytest.raises(vm_claim.DeployInProgress):
-            suite_run.start(target, "b", "sanity", timewarp=True)
+            suite_run.start(
+                target, "b", "sanity", suite_run.RunOptions(timewarp=True)
+            )
     finally:
         release.set()
         worker.join(5)
@@ -2254,9 +2270,9 @@ def test_timewarp_start_requires_reservation(
     start = suite_run._timewarp_locked(entered)
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     with pytest.raises(vm_claim.ClaimError, match="cannot reserve"):
-        start(target, "warped", "sanity", timewarp=True)
+        start(target, "warped", "sanity", suite_run.RunOptions(timewarp=True))
     entered.assert_not_called()
-    start(target, "ordinary", "sanity")
+    start(target, "ordinary", "sanity", suite_run.RunOptions())
     entered.assert_called_once()
 
 
@@ -2277,7 +2293,9 @@ def test_timewarp_admission_precedes_guest_changes(
     monkeypatch.setattr(suite_run, "_ssh", changed)
     monkeypatch.setattr(suite_run, "_ensure_layout", changed)
     with pytest.raises(RuntimeError, match="busy"):
-        suite_run.start.__wrapped__(target, "run", "sanity", timewarp=True)  # type: ignore[attr-defined]
+        suite_run.start.__wrapped__(
+            target, "run", "sanity", suite_run.RunOptions(timewarp=True)
+        )  # type: ignore[attr-defined]
     changed.assert_not_called()
 
 
@@ -2328,18 +2346,18 @@ def test_adopted_failure_after_deadline_is_collected(
     monkeypatch.setattr(suite_run, "stop_clock", stop)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
-    suite_queue.prepare_resume(resumed)
+    queue_command.prepare_resume(resumed)
     resumed.job_timeout = lambda _: 60
-    monkeypatch.setattr(suite_queue, "now", lambda: 1061)
+    monkeypatch.setattr(queue_base, "now", lambda: 1061)
     adopted = resumed.jobs()[0]
     outcome = resumed.follow("tt-q1", adopted)
     att = adopted["attempts"][0]
     assert outcome.verdict == "done"
     assert att["rc"] == 1 and att["counts"]["FAIL"] == 1
     assert att.get("dest") and att.get("collection_error") is None
-    assert suite_queue.job_results(tmp_path, adopted)["1"]["status"] == "FAIL"
+    assert queue_summary.job_results(tmp_path, adopted)["1"]["status"] == "FAIL"
     assert stop.call_count >= 1
 
 
@@ -2357,7 +2375,7 @@ def test_adopted_running_after_deadline_collects_partial(
     monkeypatch.setattr(suite_run, "stop_clock", Mock(return_value=True))
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     monkeypatch.setattr(
         ops,
@@ -2366,9 +2384,9 @@ def test_adopted_running_after_deadline_collects_partial(
             rid, "running", current="== sanity test 2:", clock_stopped=True
         ),
     )
-    suite_queue.prepare_resume(resumed)
+    queue_command.prepare_resume(resumed)
     resumed.job_timeout = lambda _: 60
-    monkeypatch.setattr(suite_queue, "now", lambda: 1061)
+    monkeypatch.setattr(queue_base, "now", lambda: 1061)
     adopted = resumed.jobs()[0]
     outcome = resumed.follow("tt-q1", adopted)
     att = adopted["attempts"][0]
@@ -2585,7 +2603,7 @@ def test_ordinary_queue_rejects_timewarp_result_directory(
     copy.assert_not_called()
     record.assert_not_called()
     learn.assert_not_called()
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] != "pass"
     assert summary["jobs"][0]["attempts"][0]["dir"] is None
     assert status.run_id in summary["failures"][0]["name"]
@@ -2625,9 +2643,9 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
     assert job["state"] == "pending" and job["only"] is None
     assert q.launch("tt-q1", job) is None
     assert q.follow("tt-q1", job).verdict == "done"
-    rows = suite_queue.job_results(tmp_path, job)
+    rows = queue_summary.job_results(tmp_path, job)
     assert rows["1"]["status"] == "FAIL"
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] == "fail"
     assert summary["suites"][0]["fail"] == 1
 
@@ -2677,7 +2695,7 @@ def test_terminal_verification_recovers_after_execution_deadline(
     att["clock_stop_requested"] = True
     q.job_timeout = lambda _: 60
     moment = [1061.0]
-    monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+    monkeypatch.setattr(queue_base, "now", lambda: moment[0])
     q.sleep = lambda seconds: moment.__setitem__(0, moment[0] + seconds)
     monkeypatch.setattr(suite_run, "stop_clock", lambda *a: True)
     lock = vm_claim.deploy_lock
@@ -2694,7 +2712,8 @@ def test_terminal_verification_recovers_after_execution_deadline(
     assert calls[0] == 2 and outcome.verdict == "done"
     assert att["rc"] == 1 and att["counts"]["FAIL"] == 1
     assert (
-        suite_queue.summarize(tmp_path, q.state)["jobs"][0]["result"] == "fail"
+        queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]
+        == "fail"
     )
     monkeypatch.setattr(vm_claim, "deploy_lock", lock)
 
@@ -2712,7 +2731,7 @@ def test_uncollected_failed_terminal_run_stays_failed(
     if verification:
         moment = [1000.0]
         job["attempts"][0]["started"] = moment[0]
-        monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+        monkeypatch.setattr(queue_base, "now", lambda: moment[0])
         q.sleep = lambda seconds: moment.__setitem__(0, moment[0] + seconds)
         monkeypatch.setattr(
             vm_claim,
@@ -2732,7 +2751,7 @@ def test_uncollected_failed_terminal_run_stays_failed(
     att = job["attempts"][0]
     assert job["state"] == "failed" and att["uncollected_failure"]
     assert att["rc"] == 1 and att["run_id"] == rid
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] == "fail"
     assert rid in summary["failures"][0]["name"]
     assert "rc=1" in summary["failures"][0]["error"]
@@ -2794,13 +2813,13 @@ def test_timewarp_discovery_prunes_interrupted_stage(
             "verdict": "done",
         }
     ]
-    assert set(suite_queue.job_results(tmp_path, job)) == {"1"}
-    files, skipped = suite_queue._import_results(root)
+    assert set(queue_summary.job_results(tmp_path, job)) == {"1"}
+    files, skipped = suite_timings._import_results(root)
     assert files == [] and skipped == 1
-    assert suite_queue._import_results(interrupted) == ([], 0)
+    assert suite_timings._import_results(interrupted) == ([], 0)
     assert suite_run.summarize(interrupted, timewarp=True)["counts"] == {}
     monkeypatch.chdir(interrupted)
-    assert suite_queue._import_results(Path(".")) == ([], 0)
+    assert suite_timings._import_results(Path(".")) == ([], 0)
     assert suite_run.summarize(Path("."), timewarp=True)["counts"] == {}
 
 
@@ -2832,9 +2851,9 @@ def test_unmarked_stage_name_is_ordinary(tmp_path: Path) -> None:
     (logs / "results.yml").write_text(
         results_yml("sanity", [("1", "FAIL", 1)], "run")
     )
-    files, skipped = suite_queue._import_results(tmp_path)
+    files, skipped = suite_timings._import_results(tmp_path)
     assert files == [logs / "results.yml"] and skipped == 0
-    assert suite_queue._import_results(root) == ([logs / "results.yml"], 0)
+    assert suite_timings._import_results(root) == ([logs / "results.yml"], 0)
     assert suite_run.summarize(root, timewarp=True)["counts"] == {"FAIL": 1}
 
 
@@ -2878,7 +2897,7 @@ def test_timeout_whose_copy_has_done_is_done(
     q.run()
     assert [a["verdict"] for a in job["attempts"]] == ["done"]
     assert job["attempts"][0]["rc"] == 1
-    assert suite_queue.summarize(tmp_path, q.state)["jobs"][0]["result"] == (
+    assert queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"] == (
         "fail"
     )
 
@@ -2892,7 +2911,7 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
     q = _queue(tmp_path, jobs, ops, max_vms=1, timewarp=True)
     q.lost_seconds = -1
     q.sleep = lambda _: None
-    t0 = suite_queue.now()
+    t0 = queue_base.now()
     q.state["vms"] = [
         {
             "name": "tt-q1",
@@ -2923,7 +2942,7 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
         "tt-q1",
         {"verdict": "done", "rc": 1, "results": [("1", "FAIL", 1)]},
     )
-    suite_queue.prepare_resume(q)
+    queue_command.prepare_resume(q)
     assert jobs[0]["attempts"][0]["seen_done"] == {"rc": 1}
     ops.unreachable = {"tt-q1"}
     outcome = q.follow("tt-q1", jobs[0])
@@ -3186,15 +3205,17 @@ def test_supervise_stops_clock_at_budget(
 
 def test_run_script_passes_the_budget() -> None:
     script = suite_run.run_script(
-        "r-timewarp", "/usr/lib64/lustre", "sanity", timewarp=True
+        "r-timewarp",
+        "/usr/lib64/lustre",
+        "sanity",
+        suite_run.RunOptions(timewarp=True),
     )
     assert "guest.py --budget 1800 " in script
     script = suite_run.run_script(
         "r-timewarp",
         "/usr/lib64/lustre",
         "sanity",
-        timewarp=True,
-        timewarp_budget=0,
+        suite_run.RunOptions(timewarp=True, timewarp_budget=0),
     )
     assert "guest.py --budget 0 " in script
 

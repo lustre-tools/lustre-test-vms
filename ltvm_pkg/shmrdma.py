@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import launch_hold, vm_state
+from .artifact_lock import build_lock
 from .nic_spec import socket_path_problem, sun_path_problem
 from .paths import load_meta_safe
 
@@ -199,7 +200,7 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
     ours = _shared_is_ours(shared, kdir)
     out = shared if ours else user
     try:
-        with _kmod_lock(out):
+        with build_lock(out):
             # another image build of this kernel may have built it meanwhile
             if usable(out):
                 return out / "shmrdma.ko"
@@ -218,22 +219,6 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
         except OSError:
             pass
     return ko
-
-
-@contextmanager
-def _kmod_lock(out: Path) -> Iterator[None]:
-    """Serialize builds into one module dir; the lock sits beside it."""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(
-        out.parent / f".{out.name}.lock",
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-        0o644,
-    )
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
 
 
 def _publish(path: Path, data: bytes) -> None:

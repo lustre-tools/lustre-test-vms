@@ -20,6 +20,9 @@ from ltvm_pkg import (
     mem_pool,
     mem_watch,
     qemu_run,
+    queue_base,
+    queue_command,
+    queue_control,
     queue_share,
     suite_shape,
 )
@@ -80,7 +83,7 @@ class TestHold:
         # It said it waits while held, and stopped saying so after.
         assert ops.waiting_seen == [False, True, True]
         assert not queue_share.running()
-        log = (q.qdir / sq.LOG).read_text()
+        log = (q.qdir / queue_base.LOG).read_text()
         assert "waiting for /q/other, further below its share" in log
         assert "for fair share" in log
 
@@ -106,7 +109,10 @@ class TestHold:
             ("destroy", "tt-q1"),
         ]
         assert ops.released == 1
-        assert "giving its room to /q/other" in (q.qdir / sq.LOG).read_text()
+        assert (
+            "giving its room to /q/other"
+            in (q.qdir / queue_base.LOG).read_text()
+        )
 
     def test_no_registration_no_hold(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
@@ -144,10 +150,10 @@ class TestHold:
 
 class TestWeight:
     def test_weight_goes_in_the_config(self) -> None:
-        assert sq._weight_arg(None) == 1.0
-        assert sq._weight_arg(2.5) == 2.5
+        assert queue_command._weight_arg(None) == 1.0
+        assert queue_command._weight_arg(2.5) == 2.5
         with pytest.raises(SystemExit):
-            sq._weight_arg(0)
+            queue_command._weight_arg(0)
 
 
 def _state(t: float) -> dict[str, Any]:
@@ -228,8 +234,8 @@ def _state(t: float) -> dict[str, Any]:
 class TestStatus:
     def test_counts_work_and_finish(self, tmp_path: Path) -> None:
         t = 10000.0
-        with patch.object(sq, "runner_alive", return_value=True):
-            st = sq.queue_status(tmp_path, _state(t), t)
+        with patch.object(queue_control, "runner_alive", return_value=True):
+            st = queue_control.queue_status(tmp_path, _state(t), t)
         assert st["jobs"] == {
             "total": 5,
             "done": 1,
@@ -260,55 +266,57 @@ class TestStatus:
         t = 10000.0
         state = _state(t)
         state["jobs"][1]["attempts"][0]["paused_s"] = 300
-        with patch.object(sq, "runner_alive", return_value=True):
-            st = sq.queue_status(tmp_path, state, t)
+        with patch.object(queue_control, "runner_alive", return_value=True):
+            st = queue_control.queue_status(tmp_path, state, t)
         assert st["work_left"]["single_minutes"] == 30.0
 
     def test_no_machine_of_a_kind_no_eta(self, tmp_path: Path) -> None:
         t = 10000.0
         state = _state(t)
         state["vms"] = [v for v in state["vms"] if v["kind"] == "single"]
-        with patch.object(sq, "runner_alive", return_value=True):
-            st = sq.queue_status(tmp_path, state, t)
+        with patch.object(queue_control, "runner_alive", return_value=True):
+            st = queue_control.queue_status(tmp_path, state, t)
         assert st["eta_s"] is None
 
     def test_a_stopped_queue(self, tmp_path: Path) -> None:
-        st = sq.queue_status(tmp_path, _state(10000.0), 10000.0)
+        st = queue_control.queue_status(tmp_path, _state(10000.0), 10000.0)
         assert st["running"] is False
         assert st["eta_s"] is None
         assert "machines_for_target" not in st
 
     def test_runner_alive(self, tmp_path: Path) -> None:
-        assert not sq.runner_alive(tmp_path)
-        held = sq._lock(tmp_path)
+        assert not queue_base.runner_alive(tmp_path)
+        held = queue_base._lock(tmp_path)
         try:
-            assert sq.runner_alive(tmp_path)
+            assert queue_base.runner_alive(tmp_path)
         finally:
             held.close()
-        assert not sq.runner_alive(tmp_path)
+        assert not queue_base.runner_alive(tmp_path)
 
     def test_the_command(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         qdir = tmp_path / "q"
         qdir.mkdir()
-        (qdir / sq.STATE).write_text(json.dumps(_state(sq.now())))
-        assert sq.cmd_queue_status(str(qdir), True) == 0
+        (qdir / queue_base.STATE).write_text(
+            json.dumps(_state(queue_base.now()))
+        )
+        assert queue_control.cmd_queue_status(str(qdir), True) == 0
         one = json.loads(capsys.readouterr().out)
         assert one["queue_dir"] == str(qdir)
         # With no DIR: every queue in the registry.
         held = queue_share.register("suite-queue:/q", qdir, 2.0)
         try:
-            assert sq.cmd_queue_status("", True) == 0
+            assert queue_control.cmd_queue_status("", True) == 0
             many = json.loads(capsys.readouterr().out)
             assert [m["queue_dir"] for m in many] == [str(qdir)]
-            assert sq.cmd_queue_status("", False) == 0
+            assert queue_control.cmd_queue_status("", False) == 0
             text = capsys.readouterr().out
             assert "1 done, 1 running, 2 waiting, 1 failed" in text
         finally:
             assert held is not None
             held.close()
-        assert sq.cmd_queue_status("", False) == 0
+        assert queue_control.cmd_queue_status("", False) == 0
         assert "no suite queue" in capsys.readouterr().out
 
     def test_status_goes_through_the_queue_command(
@@ -316,9 +324,11 @@ class TestStatus:
     ) -> None:
         qdir = tmp_path / "q"
         qdir.mkdir()
-        (qdir / sq.STATE).write_text(json.dumps(_state(sq.now())))
+        (qdir / queue_base.STATE).write_text(
+            json.dumps(_state(queue_base.now()))
+        )
         args = argparse.Namespace(json=True, status=str(qdir))
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert json.loads(capsys.readouterr().out)["jobs"]["total"] == 5
 
 

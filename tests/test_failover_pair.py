@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import qemu_run, vm_cluster, vm_commands
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 
 
@@ -252,9 +253,9 @@ class TestFailoverPartners:
         argvs = []
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(primary, 2, None, share_disks=True)
+            vm_cluster._create_one_node(primary, VMOptions(share_disks=True))
             argvs.append(run.call_args.args[0])
-            vm_cluster._create_one_node(partner, 2, None)
+            vm_cluster._create_one_node(partner, VMOptions())
             argvs.append(run.call_args.args[0])
         assert "--share-disks" in argvs[0]
         assert "--disks-from" not in argvs[0]
@@ -267,7 +268,7 @@ class TestFailoverPartners:
         node = vm_cluster.parse_node_spec("oss:g-oss:2")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, 2, None)
+            vm_cluster._create_one_node(node, VMOptions())
         argv = run.call_args.args[0]
         assert "--share-disks" not in argv
         assert "--disks-from" not in argv
@@ -277,8 +278,10 @@ class TestFailoverPartners:
     ) -> None:
         order: list[tuple[str, bool]] = []
 
-        def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
-            order.append((node.name, kw.get("share_disks", False)))
+        def fake_create(
+            node: ClusterNode, options: VMOptions, **kw: Any
+        ) -> Any:
+            order.append((node.name, options.share_disks))
             VMInfo(
                 name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
             ).save()

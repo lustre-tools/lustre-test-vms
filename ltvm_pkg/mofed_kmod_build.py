@@ -37,8 +37,9 @@ from typing import TYPE_CHECKING
 
 from . import build_budget, build_timeout
 from .artifact_lock import uses_artifacts
-from .paths import load_meta_safe
+from .paths import kver_from_build_tree, load_meta_safe
 from .podman_run import run_podman_with_cleanup
+from .target_config import kernel_input_hash, kernel_marks
 
 if TYPE_CHECKING:
     from .target_config import TargetConfig
@@ -79,16 +80,6 @@ def _mofed_version(tc: TargetConfig) -> str:
     return str(ver)
 
 
-def _kver_from_build_tree(build_tree: Path) -> str:
-    kver_file = build_tree / "include" / "config" / "kernel.release"
-    if not kver_file.is_file():
-        raise FileNotFoundError(
-            f"kernel.release missing under {build_tree} -- "
-            f"build the kernel first"
-        )
-    return kver_file.read_text().strip()
-
-
 def _input_hash(kver: str, mofed_version: str, kernel_hash: str = "") -> str:
     h = hashlib.sha256()
     h.update(kver.encode())
@@ -109,22 +100,6 @@ def _input_hash(kver: str, mofed_version: str, kernel_hash: str = "") -> str:
     return h.hexdigest()
 
 
-def _kernel_input_hash(tc: TargetConfig, kernel: str | None) -> str:
-    """The kernel artifact's recorded input_hash, or "" if unbuilt."""
-    meta = load_meta_safe(tc.meta_path("kernel", kernel))
-    if meta is None:
-        return ""
-    h = meta.get("input_hash")
-    return h if isinstance(h, str) else ""
-
-
-def _kernel_marks(tc: TargetConfig, kernel: str | None) -> dict[str, object]:
-    """What these modules record of the kernel they are built against."""
-    from .target_config import kernel_abi_marks
-
-    return kernel_abi_marks(load_meta_safe(tc.meta_path("kernel", kernel)))
-
-
 def is_stale(tc: TargetConfig, kernel: str | None = None) -> bool:
     out_dir = mofed_kmod_dir(tc, kernel)
     meta = load_meta_safe(out_dir / "meta.json")
@@ -132,11 +107,11 @@ def is_stale(tc: TargetConfig, kernel: str | None = None) -> bool:
         return True
     build_tree = tc.kernel_output_dir(kernel) / "build-tree"
     try:
-        kver = _kver_from_build_tree(build_tree)
+        kver = kver_from_build_tree(build_tree)
     except FileNotFoundError:
         return True
     expected = _input_hash(
-        kver, _mofed_version(tc), _kernel_input_hash(tc, kernel)
+        kver, _mofed_version(tc), kernel_input_hash(tc, kernel)
     )
     if meta.get("input_hash") != expected:
         return True
@@ -192,7 +167,7 @@ def build_mofed_kmods(
             f"Build container {container_tag!r} not found in podman storage"
         )
 
-    kver = _kver_from_build_tree(build_tree)
+    kver = kver_from_build_tree(build_tree)
     mofed_version = _mofed_version(tc)
 
     out_dir = mofed_kmod_dir(tc, kernel)
@@ -246,10 +221,10 @@ def _locked_build(tc: TargetConfig, kernel: str | None, out_dir: Path) -> None:
     """Run the container build into ``out_dir``, under its lock."""
     build_tree = tc.kernel_output_dir(kernel) / "build-tree"
     container_tag = tc.container_tag
-    kver = _kver_from_build_tree(build_tree)
+    kver = kver_from_build_tree(build_tree)
     mofed_version = _mofed_version(tc)
     expected_hash = _input_hash(
-        kver, mofed_version, _kernel_input_hash(tc, kernel)
+        kver, mofed_version, kernel_input_hash(tc, kernel)
     )
 
     log.info(
@@ -353,7 +328,7 @@ def _locked_build(tc: TargetConfig, kernel: str | None, out_dir: Path) -> None:
         "build_date": datetime.now(timezone.utc).isoformat(),
         "build_seconds": elapsed,
         "rpms": rpms,
-        **_kernel_marks(tc, kernel),
+        **kernel_marks(tc, kernel),
     }
     _atomic_write_json(out_dir / "meta.json", meta)
     log.info(

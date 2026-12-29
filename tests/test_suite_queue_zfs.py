@@ -9,7 +9,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import disk_usage, suite_fork, suite_needs
+from ltvm_pkg import (
+    disk_usage,
+    queue_command,
+    queue_plan,
+    suite_fork,
+    suite_needs,
+)
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.test_parser_coverage import ltvm
@@ -47,7 +53,7 @@ def _plan(
     args = ltvm.build_parser().parse_args(
         [*argv, "--dry-run", "--json", *extra]
     )
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out, err = capsys.readouterr()
     return json.loads(out), err
 
@@ -61,7 +67,7 @@ def test_zfs_only_subtests_get_zfs_targets(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: None)
+    monkeypatch.setattr(queue_plan, "zfs_shape_problem", lambda *_: None)
     plan, err = _plan(tmp_path, capsys)
     where = _by_test(plan)
     assert where["1"] == where["4"] == "single"
@@ -74,7 +80,9 @@ def test_without_zfs_the_header_subtest_stays(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: "no ZFS here")
+    monkeypatch.setattr(
+        queue_plan, "zfs_shape_problem", lambda *_: "no ZFS here"
+    )
     plan, err = _plan(tmp_path, capsys)
     assert set(_by_test(plan).values()) == {"single"}
     assert "2" in _by_test(plan) and not plan.get("excluded")
@@ -91,8 +99,8 @@ def test_a_zfs_queue_keeps_them_in_place(
 
 def test_a_tree_without_a_build_has_no_zfs(tmp_path: Path) -> None:
     cfg = {"lustre_tree": str(tmp_path)}
-    assert sq.zfs_shape_problem(cfg, ss.single_default(cfg))
-    assert sq.zfs_shape_problem(
+    assert queue_plan.zfs_shape_problem(cfg, ss.single_default(cfg))
+    assert queue_plan.zfs_shape_problem(
         {**cfg, "interop": {}, "image_lustre": {"x": 1}}, {}
     )
 
@@ -144,7 +152,7 @@ def test_a_header_run_time_reaches_the_plan(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sq, "zfs_shape_problem", lambda *_: None)
+    monkeypatch.setattr(queue_plan, "zfs_shape_problem", lambda *_: None)
     monkeypatch.setattr(sq.suite_plan, "CI_SCALE", 1.0)
     plan, _ = _plan(tmp_path, capsys)
     weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}

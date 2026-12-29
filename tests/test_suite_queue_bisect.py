@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from ltvm_pkg import queue_command, suite_shape
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_shape
 from tests.test_suite_queue import FakeOps, _job, _queue
 
 
@@ -109,6 +109,6 @@ class TestResumeKeepsAJudgedAttempt:
             {"run_id": "r1", "dest": "jobs/x", "verdict": "done", "rc": 1}
         ]
         q = _queue(tmp_path, [job], FakeOps({}), max_vms=1)
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert job["state"] == "done"
         assert [a["verdict"] for a in job["attempts"]] == ["done"]

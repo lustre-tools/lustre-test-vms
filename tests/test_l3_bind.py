@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.machinery
-import importlib.util
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +11,9 @@ import pytest
 from ltvm_pkg import l3_bind, mem_snapshot, qemu_run, vm_cluster, vm_commands
 from ltvm_pkg.l3_bind import Choice, choose
 from ltvm_pkg.vcpu_pin import Plan
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
+from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -30,13 +30,7 @@ NODES = {c: (0 if c % 8 < 4 else 1) for c in range(16)}
 
 @pytest.fixture(scope="module")
 def parser() -> argparse.ArgumentParser:
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_cli_l3", str(Path(__file__).resolve().parent.parent / "ltvm")
-    )
-    spec = importlib.util.spec_from_loader("ltvm_cli_l3", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     return mod.build_parser()
 
 
@@ -435,7 +429,7 @@ class TestCluster:
         node = vm_cluster.parse_node_spec("oss:k-oss:2")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, 2, None, **kw)  # type: ignore[arg-type]
+            vm_cluster._create_one_node(node, VMOptions(**kw))  # type: ignore[arg-type]
         return list(run.call_args.args[0])
 
     def test_reaches_each_node(self) -> None:

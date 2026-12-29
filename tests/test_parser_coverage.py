@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import importlib.machinery
-import importlib.util
 import inspect
 import json
 from collections.abc import Iterator
@@ -27,23 +25,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.ltvm_script import load_ltvm
+
 # ---------------------------------------------------------------------------
 # Load the ltvm entry point module (no .py extension).
 # ---------------------------------------------------------------------------
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
 
-
-def _load_ltvm() -> Any:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ltvm = _load_ltvm()
+ltvm = load_ltvm()
 
 
 @pytest.mark.parametrize("option", ["-N", "--nic"])

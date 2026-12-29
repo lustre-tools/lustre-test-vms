@@ -116,7 +116,7 @@ class Host:
 
     def lacks(self, demands: Iterable[Demand]) -> dict[str, str]:
         """What the host is short of for *demands*: a reason (as in
-        suite_queue.WAIT_LABELS, or "limit") and its numbers."""
+        queue_base.WAIT_LABELS, or "limit") and its numbers."""
         items = list(demands)
         out: dict[str, str] = {}
         kinds = Counter(d.kind for d in items)

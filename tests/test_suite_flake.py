@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -24,24 +22,20 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import host_dump, suite_run
+from ltvm_pkg import host_dump, queue_base, suite_run
 from ltvm_pkg import suite_flake as sf
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.flake_stats import Tally
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
+from tests.ltvm_script import load_ltvm
 from tests.test_suite_plan import results_yml
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
 RID = "flake-0001-120000"
 
 
 @functools.cache
 def _parser() -> argparse.ArgumentParser:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     parser: argparse.ArgumentParser = mod.build_parser()
     return parser
 
@@ -624,7 +618,14 @@ class Guest:
             return self.started.setdefault(m, threading.Event())
 
     # suite_run
-    def start(self, t: SuiteTarget, run_id: str, suite: str, **kw: Any) -> None:
+    def start(
+        self,
+        t: SuiteTarget,
+        run_id: str,
+        suite: str,
+        options: suite_run.RunOptions,
+    ) -> None:
+        kw = vars(options)
         with self.lock:
             left = self.scripts.get(t.name) or []
             script = left.pop(0) if left else {"hang": True}
@@ -1579,10 +1580,10 @@ class TestSummary:
     def test_a_held_lock_is_a_live_runner(self, tmp_path: Path) -> None:
         st = _state(tmp_path, {"own1": {"state": sf.DONE}})
         assert sf.runner_alive(st, tmp_path) is False
-        held = sq.try_runner_lock(tmp_path)
+        held = queue_base.try_runner_lock(tmp_path)
         assert held is not None
         try:
-            assert sq.try_runner_lock(tmp_path) is None
+            assert queue_base.try_runner_lock(tmp_path) is None
             assert sf.runner_alive(st, tmp_path) is True
         finally:
             held.close()
@@ -1826,7 +1827,7 @@ class TestReleaseAndThaw:
         self, tmp_path: Path, guest: Guest
     ) -> None:
         fdir, _ = self._write(tmp_path)
-        held = sq.try_runner_lock(fdir)
+        held = queue_base.try_runner_lock(fdir)
         try:
             assert sf.cmd_thaw(str(fdir), False) == sf.EXIT_OK
         finally:

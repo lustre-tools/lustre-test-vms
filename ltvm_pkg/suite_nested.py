@@ -3,7 +3,7 @@ sanity.sh, sanity-dom's `sanity` a list of its subtests.
 
 Such a subtest holds a VM for as long as the inner suite takes, so the
 queue cuts the inner suite as if it were queued.  Each job still runs
-the outer suite's own subtest (suite_run.run_script's *outer*), with
+the outer suite's own subtest (suite_run.RunOptions.outer), with
 <INNER>_ONLY set to the job's share, so the layout and environment are
 what the outer suite gives, whatever they are.
 

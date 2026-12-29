@@ -8,30 +8,6 @@ Sources: the two brainstorms of December 2026 (round 1 in
 `~/brainstorm/TRIAGE.md`, round 2 in `~/brainstorm2/TRIAGE.md`) and
 `lustre_design_docs/plans/ltvm-test-time/ANGLES.md`.
 
-## Refactoring
-
-Wanted before more is built on these functions.  Sizes are of master on
-2026-12-28; 37 functions are over 200 lines, 17,700 lines in all.
-Length alone is a poor guide: the order below weighs branches, how often
-the file changes and what would catch a mistake.  One PR per step, with
-no behaviour change in it.  About 39% of the tests touch a private
-name, so each step moves tests as well.
-
-1. **`build_parser` in `ltvm`** (5,060 lines, 11 branches).  Long but
-   flat.  Split it by command group, beside each group's handlers in
-   `ltvm_pkg/cli/`.  Low risk, and `ltvm` had 139 commits in December,
-   so it should also end most of its merge conflicts.
-2. **`_start_qemu` in `qemu_run.py`** (603 lines, 123 branches).  The
-   launch goldens pin its QEMU command line, so a mistake shows.
-3. **`cmd_suite_queue`, `finish_attempt` and `follow` in
-   `suite_queue.py`** (507, 387 and 283 lines; 181, 160 and 80
-   branches).  The most tangled code in the busiest file (168 commits in
-   December): the most to gain and the most risk.  Behaviour tests of a
-   job's life (crash, hang, eviction, retry, resume) come first.
-4. **`cmd_deploy`** (657 lines), **`cmd_cluster_create`** (605) and
-   **`_build_in_container`** (995).  Split each into its steps when it
-   next has to change, not as a project of its own.
-
 ## In progress
 
 - **LNet routers and multi-fabric clusters** (PR #129, on hold).  A

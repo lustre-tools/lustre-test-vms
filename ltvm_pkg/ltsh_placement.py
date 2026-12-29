@@ -455,7 +455,7 @@ def choose(
     original_shape: str,
 ) -> Placement:
     """Use the queue's placement, then check the resulting guest."""
-    from .suite_queue import subtest_shape
+    from .queue_plan import subtest_shape
 
     cfg = inventory.cfg
     header = needs.header if needs and needs.header else Header(Path(), {})

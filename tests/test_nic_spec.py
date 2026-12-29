@@ -11,6 +11,7 @@ import pytest
 from ltvm_pkg import vm_cluster
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError, load_stored, numa_problem
 from ltvm_pkg.vm_cluster import ClusterNode
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 
@@ -178,8 +179,10 @@ class TestClusterCreate:
         """Every node receives all NIC options in their canonical spelling."""
         seen: list[list[str]] = []
 
-        def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
-            seen.append(a[6])
+        def fake_create(
+            node: ClusterNode, options: VMOptions, **kw: Any
+        ) -> Any:
+            seen.append(list(options.nic))
             VMInfo(
                 name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
             ).save()

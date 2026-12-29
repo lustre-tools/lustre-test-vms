@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import mount_state as ms
+from ltvm_pkg import queue_summary, suite_run
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_run
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 SB = "ffff8a216d955000"
@@ -121,7 +121,10 @@ class TestGuest:
         self, tmp_path: Path
     ) -> None:
         s = suite_run.run_script(
-            "R", "/usr/lib64/lustre", "sanity", keep_mounted=True
+            "R",
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(keep_mounted=True),
         )
         sed = next(x for x in s.splitlines() if x.startswith("sed -E -e"))
         (tmp_path / "auster").write_text(
@@ -230,7 +233,7 @@ class TestQueue:
             {"name": "co1 debug_mb", "was": "21", "now": "512"}
         ]
         assert st["left_by"] == "sanity.2of3"
-        summary = sq.summarize(q.qdir, q.state)
+        summary = queue_summary.summarize(q.qdir, q.state)
         assert summary["mount_state_changes"] == [
             {
                 "job": "sanity.2of3",
@@ -272,7 +275,10 @@ class TestQueue:
             j["attempts"][0]["mount_state"]["base"] == first
             for j in q.state["jobs"]
         )
-        assert sq.summarize(q.qdir, q.state)["mount_state_changes"] == []
+        assert (
+            queue_summary.summarize(q.qdir, q.state)["mount_state_changes"]
+            == []
+        )
 
     def test_no_sample_leaves_reuse_as_it_was(self, tmp_path: Path) -> None:
         q, _, reused = self._run(tmp_path, [{}, {"reused": "yes"}, {}])

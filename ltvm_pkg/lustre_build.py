@@ -30,12 +30,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, build_timeout, build_volumes
 from .artifact_lock import uses_artifacts
 from .lustre_version import (
+    LustreVersion,
     check_configured,
     configure_is_stale,
     pin_version,
@@ -1518,6 +1520,1142 @@ def built_modules(lustre_tree: Path) -> list[Path]:
     ]
 
 
+@dataclass(frozen=True)
+class _LustreOptions:
+    """What Lustre is configured with, and the out-of-tree code it is
+    compiled against."""
+
+    enable_server: bool
+    extra_configure: list[str] | None
+    zfs_src: Path | None
+    zfs_version: str | None
+    # {"kfi": dir, "efa": dir}, for the hardware LNDs asked for
+    lnd_dirs: dict[str, Path]
+
+    @property
+    def lnds(self) -> tuple[str, ...]:
+        return tuple(sorted(self.lnd_dirs))
+
+
+@dataclass(frozen=True)
+class _KernelUsed:
+    """The kernel a build reads, as it was when the build began."""
+
+    kconfig_hash: str | None
+    symvers_hash: str | None
+    # Mounted for the modules' BTF, or None when they get none.
+    vmlinux: Path | None
+    # Which one that is, as vmlinux_id() has it, or "".
+    vmlinux_id: str
+
+
+@dataclass(frozen=True)
+class _CrossBuild:
+    """A build for another architecture than the container's own."""
+
+    info: CrossInfo
+    host_machine: str
+    # Kept between builds; None on macOS, where the kernel tree is a
+    # podman volume.
+    host_tools_dir: Path | None
+    sysroot_dir: Path | None
+
+
+def _pin_and_report_version(lustre_tree: Path) -> LustreVersion:
+    """Decide the version this build carries, and say which it is."""
+    version = pin_version(lustre_tree)
+    if version.source == "default":
+        print(undetermined_warning(version))
+    else:
+        src = "git" if version.source == "git" else "LUSTRE-VERSION-FILE"
+        print(f"  Lustre version: {version.version} (from {src})")
+        if warning := stale_tags_warning(lustre_tree, version):
+            print(warning)
+    return version
+
+
+def _read_kernel(build_tree: Path) -> _KernelUsed:
+    """Note which kernel *build_tree* holds, and ready its vmlinux link
+    (_vmlinux_for_btf)."""
+    kconfig_used = _hash_file(build_tree / ".config")
+    symvers_hash = _hash_file(build_tree / "Module.symvers")
+    vmlinux = _vmlinux_for_btf(build_tree)
+    vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""
+    return _KernelUsed(kconfig_used, symvers_hash, vmlinux, vmlinux_used)
+
+
+def _kernel_rebuilt(used: _KernelUsed, build_tree: Path) -> bool:
+    """Whether *build_tree* no longer holds the kernel a build read."""
+    return (
+        used.kconfig_hash != _hash_file(build_tree / ".config")
+        or used.symvers_hash != _hash_file(build_tree / "Module.symvers")
+        or bool(used.vmlinux_id and used.vmlinux_id != vmlinux_id(build_tree))
+    )
+
+
+def _relink_for_vmlinux(
+    lustre_tree: Path, suffix: str, vmlinux_used: str
+) -> None:
+    """Delete the tree's modules when their BTF is not of this vmlinux."""
+    stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{suffix}"
+    # relink for a new vmlinux, or to drop BTF split against one gone
+    if (vmlinux_used or stamp_vmlinux.is_file()) and (
+        not stamp_vmlinux.is_file()
+        or stamp_vmlinux.read_text().strip() != vmlinux_used
+    ):
+        # their BTF is split against vmlinux: Kbuild relinks them
+        print("  Kernel vmlinux changed, relinking modules for their BTF")
+        stamp_vmlinux.unlink(missing_ok=True)
+        for ko in lustre_tree.rglob("*.ko"):
+            if ".ltvm-staging" not in ko.parts:
+                ko.unlink(missing_ok=True)
+
+
+def _plan_cross_build(
+    build_tree: Path, container_tag: str, target: str, arch: str
+) -> _CrossBuild | None:
+    """How to build for *arch* on this host, or None for a native build."""
+    # Detect cross-compilation.  Symmetric in both directions so an
+    # aarch64 host can cross-build x86_64 Lustre and vice versa.
+    import platform
+
+    from .cross_compile import cross_info
+
+    host_machine = platform.machine()
+    xinfo = cross_info(arch, host_machine)
+    if not xinfo.crossing:
+        return None
+    # A kernel built on another architecture carries host programs
+    # (fixdep, modpost...) that cannot run here: rebuild them in an
+    # overlay of the tree, once per kernel and host (cross-host-tools.sh).
+    # Not on macOS, where the tree is a podman volume, not a bind mount.
+    # The cross sysroot is kept between builds the same way.
+    host_tools_dir: Path | None = None
+    sysroot_dir: Path | None = None
+    if build_volumes.kernel_tree_mount(build_tree, container_tag) == str(
+        build_tree
+    ):
+        host_tools_dir = cross_host_tools_dir(
+            build_tree, target, arch, host_machine
+        )
+        sysroot_dir = cross_sysroot_dir(container_tag, host_machine)
+    return _CrossBuild(xinfo, host_machine, host_tools_dir, sysroot_dir)
+
+
+def _configure_line(
+    o2ib: str, options: _LustreOptions, xinfo: CrossInfo | None
+) -> str:
+    """The ./configure command.  *xinfo* is None for a native build.
+
+    configure_stamp_hash hashes it: any change to what this returns
+    for the same build reconfigures and rebuilds every tree on disk.
+    """
+    from . import lnd_deps
+
+    # --with-o2ib=yes: build the in-kernel o2iblnd (ko2iblnd.ko) against
+    # the target kernel's own ib_core/rdma_cm and include/rdma/.  Softroce
+    # (rxe) needs the LND for RDMA testing without hardware.  The
+    # external OFED probe, which needs MOFED / rdma-core-devel headers
+    # the build container lacks, is not involved.
+    #
+    # extra_configure is appended after this line, and autoconf takes
+    # the last spelling of a flag, so a target's configure_args or
+    # `--configure --with-o2ib=no` still opts out.  A kernel built
+    # without InfiniBand on purpose gets --with-o2ib=no, and any other
+    # kernel without it is refused (o2ib_configure_flag).
+    cfg = f"./configure --with-linux=/kernel {o2ib}"
+    if xinfo:
+        cfg += f" --host={xinfo.triple}"
+        # CROSS_CC_FLAGS / CROSS_PKG_CONFIG_* come from _cross_steps:
+        # RHEL points them at /sysroot-<arch>; Debian points them at
+        # the multiarch dirs.  Quote each value so spaces in CC (sysroot
+        # path + flag) survive the bash heredoc unchanged.
+        cfg += f' "CC={xinfo.triple}-gcc $CROSS_CC_FLAGS"'
+        cfg += f" ARCH={xinfo.kbuild_arch} CROSS_COMPILE={xinfo.triple}-"
+        cfg += ' "PKG_CONFIG_LIBDIR=$CROSS_PKG_CONFIG_LIBDIR"'
+        cfg += ' "PKG_CONFIG_SYSROOT_DIR=$CROSS_PKG_CONFIG_SYSROOT_DIR"'
+    if options.enable_server:
+        cfg += " --enable-server"
+    else:
+        cfg += " --disable-server"
+    # --with-zfs points at the tree zfs_build left configured and built
+    # against this same kernel.  Lustre's LB_ZFS reads zfs_config.h and
+    # module/Module.symvers from it for osd_zfs.ko, and LB_ZFS_USER
+    # picks up the in-tree libspl/libzfs headers and .libs for the
+    # mount_osd_zfs.so plugin.  ldiskfs is unaffected: this adds a
+    # second OSD rather than replacing the first.
+    if options.zfs_src is not None:
+        cfg += " --with-zfs=/zfs"
+    for a in lnd_deps.configure_args(options.lnds):
+        cfg += f" {a}"
+    if xinfo:
+        # The container's mpicc builds for the host.
+        cfg += " --disable-mpitests"
+        cfg += " --libdir=$CROSS_LIBDIR $CROSS_CONFIGURE"
+    else:
+        # Lustre's MPI test programs (mdsrate, cascading_rw,
+        # write_disjoint...) build only when configure finds mpicc, and EL
+        # keeps it off PATH; parallel-scale and performance-sanity skip
+        # without them.  Expanded in the container.
+        cfg += (
+            ' "--enable-mpitests=$(command -v mpicc ||'
+            ' ls /usr/lib64/openmpi/bin/mpicc 2>/dev/null || echo no)"'
+        )
+    if options.extra_configure:
+        # shlex.quote each arg so paths with spaces (e.g.
+        # --with-linux="/tmp/build dir/linux") and configure flags with
+        # shell metacharacters (e.g. CFLAGS='-O2 -g') survive
+        # interpolation into the bash heredoc fed to `podman run -c`.
+        # Plain space-join would split a quoted value into multiple
+        # configure args -- or worse, a metachar in the value would be
+        # re-interpreted by the container shell.
+        args = options.extra_configure
+        if xinfo:
+            # A target's own --enable-mpitests (opensuse156 names its
+            # mpicc) would win over --disable-mpitests above.
+            args = [a for a in args if not a.startswith("--enable-mpitests")]
+        cfg += " " + " ".join(shlex.quote(a) for a in args)
+    return cfg
+
+
+def _configure_flags_changed(cfg_stamp: Path, cfg_hash: str) -> bool:
+    """Whether the tree's last configure ran with other flags."""
+    if not cfg_stamp.exists():
+        print("  No configure-flags stamp yet, reconfiguring to record one")
+        return True
+    if cfg_stamp.read_text().strip() != cfg_hash:
+        print("  Configure flags changed, reconfiguring")
+        return True
+    return False
+
+
+def _sysroot_lock(sysroot: str) -> str:
+    """Shell that takes the sysroot's lock, up to the `exec 9>&-` each
+    fill ends with."""
+    # The sysroot is a kept directory (cross_sysroot_dir), shared by
+    # every cross build in this container: one fills it at a time.
+    return f"mkdir -p {sysroot} && exec 9>{sysroot}/.ltvm-lock && flock 9 && "
+
+
+def _rpm_sysroot_tail(xinfo: CrossInfo, sysroot: str) -> str:
+    """After the dnf or zypper install: the same sysroot fixups and
+    exports for either."""
+    return (
+        # An absolute lib*.so link (EL10's libkeyutils.so) resolves
+        # to the container's own host-arch library, which the cross
+        # linker skips as incompatible.
+        # A kept sysroot has had its links re-pointed already.
+        f"for l in {sysroot}/usr/lib64/lib*.so; do "
+        f't=$(readlink "$l") || continue; case "$t" in '
+        f"{sysroot}/*) ;; "
+        f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
+        f"done && "
+        # CC flags:
+        #   --sysroot tells the linker / runtime probes where libc lives
+        #   -isystem  tells the preprocessor where to find <stdio.h>
+        #             etc.  Without this the EPEL gcc-x86_64-linux-gnu
+        #             ships an empty default include search list, so
+        #             even with --sysroot it never reaches glibc's
+        #             limits.h (which is what defines PATH_MAX via
+        #             linux/limits.h).
+        #
+        # PKG_CONFIG_LIBDIR covers both /usr/lib64/pkgconfig (RHEL
+        # convention, where dnf-installed -devel packages drop their
+        # .pc files) AND /usr/lib/pkgconfig (where source-built
+        # autotools packages like the WhamCloud e2fsprogs default,
+        # since their configure picks --libdir=${prefix}/lib).
+        f'export CROSS_CC_FLAGS="--sysroot={sysroot} '
+        f'-isystem {sysroot}/usr/include" '
+        f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib64/pkgconfig:'
+        f"{sysroot}/usr/lib/pkgconfig:"
+        f'{sysroot}/usr/share/pkgconfig" '
+        f'CROSS_PKG_CONFIG_SYSROOT_DIR="{sysroot}" '
+        # configure finds Kerberos under /usr and checks the library
+        # path pkg-config gives against it, which here is the
+        # sysroot's.
+        # The distro's config.site picks lib64 for a native build but
+        # skips a cross one.
+        f'CROSS_LIBDIR=/usr/lib64 CROSS_CONFIGURE="--with-krb5={sysroot}/usr" && '
+        # Lustre's userspace links against the WhamCloud-patched
+        # ext2fs / libcom_err, which has no RHEL package -- the build
+        # container builds it natively from source at container-build
+        # time.  For cross-arch we have to repeat that build into the
+        # cross sysroot so configure's `pkg-config ext2fs >= 1.47.3-wc2`
+        # check finds the .pc file under {sysroot}/usr/lib64/pkgconfig.
+        # Skip in a finished sysroot (incremental Lustre rebuilds); an
+        # ext2fs.pc an interrupted fill left must not pass for one.
+        # e2fsprogs's autotools default puts .pc under lib/pkgconfig
+        # (not lib64) regardless of host arch.
+        f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
+        f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+        f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
+        f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
+        f"SYSROOT={sysroot} bash /ltvm-common/build-e2fsprogs.sh "
+        f"2>&1 | tail -5; "
+        f"fi; "
+        f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
+        f"touch {sysroot}/{SYSROOT_READY}; "
+        f"exec 9>&-; "
+    )
+
+
+def _dnf_cross_setup(xinfo: CrossInfo, sysroot: str) -> str:
+    """RHEL branch: cross-gcc + binutils have no sysroot of their own.  We
+    install x86_64 (or aarch64) glibc + dev libs into /sysroot-<arch>
+    via `dnf --forcearch --installroot`, then point CC at it via
+    --sysroot.
+    """
+    return (
+        f"{{ command -v {xinfo.triple}-gcc >/dev/null || "
+        f"dnf -y install gcc-{xinfo.triple} binutils-{xinfo.triple} "
+        f"2>&1 | tail -3; }} && "
+        + _sysroot_lock(sysroot)
+        + f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
+        f"RELEASE=$(rpm --eval %rhel) && "
+        f"dnf --forcearch={xinfo.target_arch} --releasever=$RELEASE "
+        f"--installroot={sysroot} -y "
+        f"--setopt=tsflags=nodocs --setopt=install_weak_deps=False "
+        f"install "
+        f"glibc-devel kernel-headers libgcc libmount-devel libyaml-devel "
+        f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
+        f"json-c-devel keyutils-libs-devel libuuid-devel krb5-devel "
+        f"openssl-devel "
+        f"2>&1 | tail -5; fi && " + _rpm_sysroot_tail(xinfo, sysroot)
+    )
+
+
+def _zypper_cross_setup(xinfo: CrossInfo, sysroot: str) -> str:
+    """SUSE branch: as RHEL's, with zypper filling the sysroot."""
+    return (
+        f"zypper -n install --no-recommends cross-{xinfo.target_arch}-gcc7 "
+        f"cross-{xinfo.target_arch}-binutils 2>&1 | tail -3 && "
+        # zypper takes the arch from its config; ZYPP_CONF swaps it
+        # for these calls only.  Leap's non-x86 trees are under
+        # ports/.
+        f"printf '[main]\\narch = {xinfo.target_arch}\\n' "
+        f"> /tmp/zypp-{xinfo.target_arch}.conf && "
+        f'VER=$(. /etc/os-release && echo "$VERSION_ID") && '
+        f'Z="zypper --root {sysroot} -n --gpg-auto-import-keys" && '
+        + _sysroot_lock(sysroot)
+        + f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
+        f"export ZYPP_CONF=/tmp/zypp-{xinfo.target_arch}.conf && "
+        f"$Z addrepo -f http://download.opensuse.org/"
+        + (
+            ""
+            if xinfo.target_arch == "x86_64"
+            else f"ports/{xinfo.target_arch}/"
+        )
+        + f"distribution/leap/$VER/repo/oss/ oss >/dev/null && "
+        f"$Z addrepo -f http://download.opensuse.org/update/leap/$VER/sle/ "
+        f"sle-update >/dev/null && "
+        f"$Z install --no-recommends "
+        f"glibc-devel linux-glibc-devel libmount-devel libyaml-devel "
+        f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
+        f"libjson-c-devel keyutils-devel libuuid-devel krb5-devel "
+        f"libopenssl-devel gcc7 2>&1 | tail -3 && "
+        f"unset ZYPP_CONF; fi && "
+        # Leap's cross gcc carries no libgcc or crt files for its
+        # target; take them from the sysroot's own gcc7.
+        f"G=/usr/lib64/gcc/{xinfo.target_arch}-suse-linux/7 && "
+        f"for f in {sysroot}$G/crt*.o {sysroot}$G/libgcc*; do "
+        f'ln -sf "$f" "$G/"; done && ' + _rpm_sysroot_tail(xinfo, sysroot)
+    )
+
+
+def _apt_cross_setup(xinfo: CrossInfo, sysroot: str, host_machine: str) -> str:
+    """Debian branch: install cross gcc AND set up multiarch for cross-arch
+    -dev packages.  Debian's mirror carries every arch, so adding the
+    arch is enough.  Ubuntu's does not: pin the native arch in the
+    DEB822 .sources files and add one for the target arch pointing at
+    ports.ubuntu.com for non-amd64 archs, or archive.ubuntu.com for
+    amd64, on the container's own release (multiarch needs both
+    arches' copies of a library at one version).  Multiarch -dev
+    packages install under /usr/lib/<multiarch-triple>, so no separate
+    sysroot is needed.
+    """
+    from .cross_compile import host_deb_arch
+
+    return (
+        f"apt-get update -qq && "
+        f"apt-get install -y gcc-{xinfo.apt_triple} 2>&1 | tail -3 && "
+        f"dpkg --add-architecture {xinfo.deb_arch} && "
+        f'DISTRO=$(. /etc/os-release && echo "$ID") && '
+        f'CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME") && '
+        f'if [ "$DISTRO" = ubuntu ]; then '
+        r"grep -rl '^Types:' /etc/apt/sources.list.d/*.sources 2>/dev/null "
+        r"| xargs -I{} sed -i '/^Architectures:/d; /^Types:/a Architectures: "
+        + host_deb_arch(host_machine)
+        + r"' {} && "
+        f'printf "Types: deb\\nURIs: %s\\nSuites: %s %s-updates %s-security'
+        f'\\nComponents: main universe\\nArchitectures: %s\\n" '
+        f'{xinfo.apt_sources_url} "$CODENAME" "$CODENAME" "$CODENAME" '
+        f"{xinfo.deb_arch} "
+        f"> /etc/apt/sources.list.d/{xinfo.deb_arch}-sources.sources; "
+        f"fi && "
+        f"apt-get update -qq 2>&1 | tail -3 && "
+        f"apt-get install -y "
+        f"libmount-dev:{xinfo.deb_arch} libyaml-dev:{xinfo.deb_arch} "
+        f"libselinux1-dev:{xinfo.deb_arch} zlib1g-dev:{xinfo.deb_arch} "
+        f"libnl-3-dev:{xinfo.deb_arch} libnl-genl-3-dev:{xinfo.deb_arch} "
+        f"libaio-dev:{xinfo.deb_arch} libkeyutils-dev:{xinfo.deb_arch} "
+        f"2>&1 | tail -5 && " + _sysroot_lock(sysroot) +
+        # The WhamCloud e2fsprogs again, as for RHEL.  Debian's
+        # cross gcc needs no --sysroot, so the .pc files are pointed
+        # at {sysroot} instead of setting PKG_CONFIG_SYSROOT_DIR,
+        # which would also move the multiarch ones.  Lustre links a
+        # bare -lext2fs, so CC carries the -L that RHEL's --sysroot
+        # gives it, and the lib*.so links, which e2fsprogs makes
+        # absolute, must point inside {sysroot} rather than at the
+        # host's own libraries.
+        f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
+        f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
+        # One an interrupted fill left must not pass for this build's.
+        f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
+        f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
+        f"bash /ltvm-common/build-e2fsprogs.sh 2>&1 | tail -5 && "
+        f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
+        f"sed -i -E 's#^(prefix|exec_prefix|libdir|includedir)=/usr#"
+        f"\\1={sysroot}/usr#' {sysroot}/usr/lib/pkgconfig/*.pc && "
+        f"for l in {sysroot}/usr/lib/lib*.so; do "
+        f't=$(readlink "$l") || continue; case "$t" in '
+        f"{sysroot}/*) ;; "
+        f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
+        f"done && touch {sysroot}/{SYSROOT_READY}; "
+        f"fi; exec 9>&-; "
+        f'export CROSS_CC_FLAGS="-L{sysroot}/usr/lib" '
+        f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/pkgconfig:'
+        f'/usr/lib/{xinfo.multiarch_triple}/pkgconfig" '
+        f'CROSS_PKG_CONFIG_SYSROOT_DIR="" '
+        f'CROSS_LIBDIR=/usr/lib CROSS_CONFIGURE=""; '
+    )
+
+
+def _cross_steps(cross: _CrossBuild) -> list[str]:
+    """The script's steps that make a cross build possible: install the
+    cross-compiler and cross-arch dev libraries, and give the kernel
+    tree host programs this container can run."""
+    # The shell branches export three vars used downstream by configure:
+    #   CROSS_CC_FLAGS       -- extra args appended to CC (e.g. --sysroot=...)
+    #   CROSS_PKG_CONFIG_LIBDIR    -- pkg-config search path for cross libs
+    #   CROSS_PKG_CONFIG_SYSROOT_DIR -- pkg-config sysroot prefix (empty on Debian)
+    xinfo = cross.info
+    sysroot = f"/sysroot-{xinfo.target_arch}"
+    steps = [
+        (
+            f"echo '--- Installing {xinfo.triple} cross-compiler "
+            f"and dev libs...'"
+        ),
+        "if command -v dnf &>/dev/null; then "
+        + _dnf_cross_setup(xinfo, sysroot)
+        + "elif command -v zypper &>/dev/null; then "
+        + _zypper_cross_setup(xinfo, sysroot)
+        + "elif command -v apt-get &>/dev/null; then "
+        + _apt_cross_setup(xinfo, sysroot, cross.host_machine)
+        + "fi",
+    ]
+    if cross.host_tools_dir:
+        steps.append(
+            cross_host_tools_script("/kernel", cross.host_tools_dir, xinfo)
+        )
+    return steps
+
+
+def _cleanup_steps(force: bool, need_reconf: bool) -> list[str]:
+    """The script's steps that clear what an earlier build left, for a
+    build that configures."""
+    steps: list[str] = []
+    if force:
+        steps.append(
+            "if [ -f Makefile ]; then make distclean 2>/dev/null || true; fi"
+        )
+
+    if need_reconf or force:
+        # Remove stale .ko files from any previous build before
+        # reconfiguring.  distclean only cleans dirs the current
+        # Makefile knows about, so server .ko files survive a
+        # client-only reconfigure (and vice versa).  .module-common.o
+        # holds the vermagic, and make keeps one newer than the next
+        # kernel's headers.
+        #
+        # Excluding .ltvm-staging is load-bearing: staging lives INSIDE
+        # the Lustre tree, one directory per (target, arch, kernel), and
+        # an unqualified sweep from the tree root deletes the staged
+        # modules of every OTHER kernel and target too.  They are not
+        # rebuilt -- the next build writes only its own staging dir --
+        # so the damage surfaces much later as a deploy or publish that
+        # finds a staging tree with directories and no .ko in it.
+        #
+        # -not -path rather than -prune: -delete turns on -depth, which
+        # makes -prune a no-op.
+        steps.append(
+            "find . \\( -name '*.ko' -o -name '.module-common.o'"
+            " -o -name '..module-common.o.cmd' \\)"
+            " -not -path './.ltvm-staging/*' -delete 2>/dev/null || true"
+        )
+        # Remove configure residue that poisons re-runs: conftest dirs/files
+        # and the parallel kconftest/lpb directories.  confdefs.h joins
+        # them because autoconf deletes it from configure's own exit trap
+        # -- one still on disk is the corpse of a configure that was
+        # killed outright, and it is not in Lustre's .gitignore.
+        steps.append(
+            "rm -rf conftest conftest.c conftest.dir _lpb"
+            " kconftest.dir conftest.err confdefs.h 2>/dev/null || true"
+        )
+        # Remove stale config/compile lock dirs (*.d directories).
+        # When a previous configure was killed mid-compile, it leaves
+        # behind empty .d lock dirs that the next configure spins forever
+        # trying to acquire (the mkdir-based lock loop has no timeout).
+        # Use rmdir so legitimate non-empty .d dirs (e.g. kbuild dependency
+        # tracking) are preserved -- only empty leftovers get cleaned.
+        steps.append(
+            "find . -maxdepth 3 -name '*.d' -type d"
+            " -not -path '*/.git/*' -exec rmdir {} + 2>/dev/null || true"
+        )
+    return steps
+
+
+def _configure_step(
+    cfg: str, cache_key: str | None, need_reconf: bool, stale_configure: bool
+) -> str:
+    """Run autogen.sh + configure only when needed.
+
+    autogen.sh regenerates aclocal.m4/libtool stubs with the container's
+    toolchain.  We must re-run it when:
+      1. _needs_reconfigure() says so (kernel/path/configure-flags
+         changed, --force)
+      2. The container's libtool version changed since last autogen run
+         (stamp file: .ltvm-container-libtool)
+
+    The libtool check happens inside the container so we can compare the
+    exact version the container has.
+
+    Shell block: run autogen+configure when force-requested OR when the
+    container's libtool version differs from the last autogen stamp.
+    """
+    force_reconf_flag = "1" if need_reconf else "0"
+    # Whichever reason autogen.sh runs for, a configure generated for
+    # another version must go, or it keeps the old one.
+    drop_configure = (
+        "  rm -rf autom4te.cache configure\n" if stale_configure else ""
+    )
+    return f"""\
+FORCE_RECONF={force_reconf_flag}
+LTVER=$(libtool --version 2>/dev/null | head -1)
+STAMPED=$(cat .ltvm-container-libtool 2>/dev/null || echo '')
+if [ "$FORCE_RECONF" = "1" ] || [ "$LTVER" != "$STAMPED" ]; then
+  [ "$LTVER" != "$STAMPED" ] && echo "  libtool changed, re-running autogen+configure"
+{drop_configure}  bash autogen.sh
+{configure_cache_block(cfg, cache_key)}
+  echo "$LTVER" > .ltvm-container-libtool
+else
+  echo "  autogen/configure up to date, skipping"
+fi"""
+
+
+def _make_command(xinfo: CrossInfo | None, args: str) -> str:
+    """`make` with *args*, its libtool noise dropped."""
+    make_cross = ""
+    if xinfo:
+        make_cross = f" ARCH={xinfo.kbuild_arch} CROSS_COMPILE={xinfo.triple}-"
+    # LIBTOOLFLAGS=--silent quietens *some* libtool output (the per-file
+    # compile banners).  It does NOT silence the "has not been installed
+    # in <prefix>" warnings that fire when libtool relinks intra-tree
+    # .la deps at install time -- those dominate the log (~76 lines of
+    # ~3000 in a clean build).  Route stderr through an awk filter via
+    # process substitution to drop that one phrase; real errors say
+    # "libtool: error:" or have different prefixes and pass through.
+    #
+    # Process substitution (not `| awk`) so make's exit code reaches
+    # the outer `set -e` directly -- pipefail interacts badly with the
+    # `libtool --version | head -1` check above, which SIGPIPEs libtool
+    # by design.
+    #
+    # The filter ignores SIGINT because an interrupted make writes there
+    # before each target it deletes, and a SIGPIPE would stop it.
+    libtool_silent = " LIBTOOLFLAGS=--silent"
+    noise_filter = (
+        " 2> >(trap '' INT; "
+        "awk '!/libtool: warning: .* has not been installed/' >&2)"
+    )
+    return f"make{make_cross} {args}{libtool_silent}{noise_filter}"
+
+
+def _compile_steps(
+    xinfo: CrossInfo | None, compiled_token: str | None
+) -> list[str]:
+    """The script's steps that compile the tree.  With *compiled_token*
+    they end by leaving it in COMPILED_MARKER, for a build that stops
+    there."""
+    steps = [
+        # With the genksyms cache mounted (genksyms_cache_mounts), kbuild's
+        # CPP goes through genksyms-cpp.sh, which skips the -D__GENKSYMS__
+        # preprocessing of a file whose dependencies it has seen.
+        (
+            "GKCPP=; [ -f /ltvm-genksyms.real ] && "
+            "GKCPP=CPP=/ltvm-common/genksyms-cpp.sh"
+        ),
+    ]
+    if compiled_token:
+        steps.append(f"rm -f {COMPILED_MARKER}")
+    if xinfo:
+        # The tools have libdir compiled in (PLUGIN_DIR), and libtool will
+        # not install a library linked for another one.
+        steps.append("""\
+if grep -rhs --include='*.la' "^libdir='/" lnet/utils lustre/utils |
+   grep -qvx "libdir='$CROSS_LIBDIR'"; then
+  echo "  library directory changed, rebuilding the tools"
+  make -C lnet/utils clean >/dev/null
+  make -C lustre/utils clean >/dev/null
+fi""")
+    steps.append(_make_command(xinfo, '-j"$JOBS" $GKCPP'))
+    if compiled_token:
+        steps.append(f"echo {compiled_token} > {COMPILED_MARKER}")
+    return steps
+
+
+def _install_steps(
+    xinfo: CrossInfo | None, kver: str, *, kfabric: bool
+) -> list[str]:
+    """Install into /staging (bind-mounted from
+    <lustre_tree>/.ltvm-staging/<target>[/<arch>]/) so build artifacts
+    stay outside the autotools tree but still inside the user's lustre
+    tree -- which means they're naturally per-user on a multi-user
+    host with no extra namespacing.
+    """
+    from . import lnd_deps
+
+    steps = [
+        # The glob misses the dotfiles that call this staging good.
+        (
+            "rm -rf /staging/.ltvm-staging-stamp "
+            "/staging/.ltvm-staging-meta.json /staging/*"
+        ),
+        _make_command(xinfo, 'install DESTDIR=/staging -j"$JOBS"'),
+    ]
+    if kfabric:
+        # kkfilnd needs kfabric.ko to load; ship it where its own
+        # `make install` puts it (INSTALL_MOD_DIR=kfabric).
+        steps.append(
+            f"install -D -m 644 {lnd_deps.KFI_MOUNT}/kfabric.ko "
+            f"/staging/lib/modules/{kver}/extra/kfabric/kfabric.ko"
+        )
+    return steps
+
+
+def _build_script(
+    *,
+    cfg: str,
+    cache_key: str | None,
+    claim: str,
+    force: bool,
+    need_reconf: bool,
+    stale_configure: bool,
+    cross: _CrossBuild | None,
+    compiled_token: str | None,
+    kver: str,
+    kfabric: bool,
+) -> str:
+    """The shell script the build container runs.
+
+    A build with a *compiled_token* stops after make, and mounts no
+    /staging.
+    """
+    xinfo = cross.info if cross else None
+    return "\n".join(
+        [
+            "set -e",
+            "cd /lustre",
+            # An unwritable marker must not become the build's exit status.
+            f"trap '{{ : > {UNFINISHED_MARKER}; }} 2>/dev/null || :' EXIT",
+            *(_cross_steps(cross) if cross else []),
+            *_cleanup_steps(force, need_reconf),
+            # Claim the tree for this build, in the container and before make,
+            # so the stamp only ever appears on the far side of the cleanup it
+            # vouches for.  Writing it on the host success path instead would
+            # mean every failed build distcleans the next one -- exactly the
+            # edit-compile-fix loop where a full rebuild hurts most.
+            f"printf '%s\\n' {shlex.quote(claim)} > {CLAIM_STAMP}",
+            _configure_step(cfg, cache_key, need_reconf, stale_configure),
+            *_compile_steps(xinfo, compiled_token),
+            *(
+                []
+                if compiled_token
+                else _install_steps(xinfo, kver, kfabric=kfabric)
+            ),
+        ]
+    )
+
+
+def _sudo_user() -> str | None:
+    """The user who ran ltvm through sudo, or None without sudo."""
+    user = os.environ.get("SUDO_USER")
+    return user if user and os.getuid() == 0 else None
+
+
+def _make_staging(
+    host_staging: Path, lustre_tree: Path, sudo_user: str | None
+) -> None:
+    """Ensure the staging directory exists on the host before mounting."""
+    host_staging.mkdir(parents=True, exist_ok=True)
+    # When invoked via sudo, chown the staging dir to the real user so
+    # the user can read their own modules and `rm -rf` their tree
+    # without sudo.  The container side runs as root inside the
+    # container and writes to the bind mount, but the host-side dir
+    # we just created is owned by whoever ran ltvm.
+    if sudo_user:
+        try:
+            import pwd
+
+            pw = pwd.getpwnam(sudo_user)
+            os.chown(host_staging, pw.pw_uid, pw.pw_gid)
+            # Also chown all parent dirs we may have just created up to
+            # (but not including) the lustre tree root.
+            tree_root = lustre_tree.resolve()
+            cur = host_staging.parent
+            while cur != tree_root and cur != cur.parent:
+                try:
+                    st = cur.stat()
+                    if st.st_uid == 0:
+                        os.chown(cur, pw.pw_uid, pw.pw_gid)
+                except OSError:
+                    break
+                cur = cur.parent
+        except (KeyError, OSError):
+            # SUDO_USER not in passwd or chown failed -- leave the dir
+            # root-owned; the user can fix it manually if needed.  Don't
+            # block the build over chown.
+            pass
+
+
+def _make_ccache_dir(lustre_tree: Path, container_tag: str) -> Path:
+    """Use a persistent ccache directory so incremental container
+    builds benefit from cached compilations across runs.  Used to
+    be a podman named volume; switched to a host bind-mount because
+    rootless podman on macOS (podman machine 5.x) creates volumes
+    with a uid mapping that leaves /ccache itself unreadable to
+    container-root.  Sharing the same naming convention as the
+    kernel-build ccache so a target's runs accumulate in one tree.
+    """
+    ccache_dir = (
+        lustre_tree.parent
+        / ".ltvm-ccache"
+        / container_tag.removeprefix("ltvm-build-")
+    )
+    ccache_dir.mkdir(parents=True, exist_ok=True)
+    return ccache_dir
+
+
+def _input_mounts(
+    build_tree: Path,
+    kernel_src: str,
+    options: _LustreOptions,
+    vmlinux: Path | None,
+    host_tools_dir: Path | None,
+) -> list[str]:
+    """``-v`` options for the read-only inputs only some builds have."""
+    from . import lnd_deps
+
+    mounts: list[str] = []
+    if options.zfs_src is not None:
+        # Read-only: configure reads headers and Module.symvers out of
+        # it and must not write into a shared artifact that other Lustre
+        # trees also build against.
+        mounts += ["-v", f"{options.zfs_src}:/zfs:ro"]
+    if vmlinux is not None:
+        mounts += ["-v", f"{vmlinux}:/vmlinux:ro"]
+    mounts += genksyms_cache_mounts(build_tree, kernel_src, host_tools_dir)
+    if "kfi" in options.lnd_dirs:
+        mounts += ["-v", f"{options.lnd_dirs['kfi']}:{lnd_deps.KFI_MOUNT}:ro"]
+    if "efa" in options.lnd_dirs:
+        mounts += ["-v", f"{options.lnd_dirs['efa']}:{lnd_deps.EFA_MOUNT}:ro"]
+    return mounts
+
+
+def _podman_argv(
+    lustre_tree: Path,
+    container_tag: str,
+    script: str,
+    *,
+    timeout: int,
+    kernel_src: str,
+    ccache_src: str,
+    ccache_is_volume: bool,
+    host_staging: Path | None,
+    cross: _CrossBuild | None,
+    input_mounts: list[str],
+) -> list[str]:
+    """The ``podman run`` that runs *script* on *lustre_tree*.
+
+    Everything after the image tag is the container's own command line,
+    so every option comes before it.
+    """
+    # Cross-builds need access to common build helpers (build-e2fsprogs.sh
+    # is run in the cross sysroot to produce x86_64/aarch64 ext2fs.pc that
+    # Lustre's configure can find).  Bind read-only since we never write.
+    from .target_config import TARGETS_DIR
+
+    host_tools_dir = cross.host_tools_dir if cross else None
+    return [
+        "podman",
+        "run",
+        "--rm",
+        "--security-opt",
+        "label=disable",
+        "--label",
+        f"{TREE_LABEL}={lustre_tree}",
+        *build_timeout.podman_args(timeout),
+        "-v",
+        f"{lustre_tree}:/lustre",
+        "-v",
+        f"{kernel_src}:/kernel:{'O' if host_tools_dir else 'ro'}",
+        *(
+            ["-v", f"{host_tools_dir.parent}:/hosttools"]
+            if host_tools_dir
+            else []
+        ),
+        *(
+            ["-v", f"{cross.sysroot_dir}:/sysroot-{cross.info.target_arch}"]
+            if cross and cross.sysroot_dir
+            else []
+        ),
+        *(["-v", f"{host_staging}:/staging"] if host_staging else []),
+        "-v",
+        f"{ccache_src}:/ccache",
+        *(
+            # The volume is ltvm's to bound (build_volumes.CCACHE_MAXSIZE);
+            # a host ccache dir keeps whatever the image or user set.
+            ["-e", f"CCACHE_MAXSIZE={build_volumes.CCACHE_MAXSIZE}"]
+            if ccache_is_volume
+            else []
+        ),
+        "-v",
+        f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
+        *input_mounts,
+        container_tag,
+        "-c",
+        script,
+    ]
+
+
+def _output_finished(
+    lustre_tree: Path,
+    host_staging: Path | None,
+    compiled_token: str,
+    attempt_start: float,
+) -> bool:
+    """Whether the attempt begun at *attempt_start* got its output on
+    disk, whatever podman's exit status says."""
+    if host_staging is None:
+        try:
+            done = (lustre_tree / COMPILED_MARKER).read_text().strip()
+        except OSError:
+            done = ""
+        return done == compiled_token
+    # installed by this attempt, not left from an earlier build
+    modules = host_staging / "lib" / "modules"
+    return modules.is_dir() and any(
+        ko.stat().st_mtime >= attempt_start for ko in modules.rglob("*.ko")
+    )
+
+
+def _failure_reason(
+    lustre_tree: Path,
+    returncode: int,
+    timeout: int,
+    attempt_start: float,
+    build_slot: build_budget.Slot,
+) -> str:
+    """Why the container failed, or "" when its own output says it."""
+    why = build_timeout.explain(timeout, time.time() - attempt_start)
+    if not why and not _show_configure_log(lustre_tree, attempt_start):
+        if returncode == 255:
+            why = (
+                "255 is podman's own status, not the build's: podman "
+                "failed or the container was stopped from outside "
+                "(see podman's messages above)"
+            )
+    if returncode == build_budget.OOM_EXIT:
+        why = build_slot.out_of_memory()
+    return why
+
+
+def _run_build(
+    cmd: list[str],
+    lustre_tree: Path,
+    host_staging: Path | None,
+    *,
+    compiled_token: str,
+    jobs: int | None,
+    timeout: int,
+    sources_read: int,
+) -> None:
+    """Run the build container in a host build slot; RuntimeError when
+    the build failed.
+
+    Run podman as whoever ltvm itself runs as: do NOT drop privileges
+    to SUDO_USER here.
+
+    Earlier versions did `sudo -u $SUDO_USER podman run ...` so the
+    files left in the bind-mounted source tree were owned by the real
+    user.  That worked in the single-user model where each user had
+    their own rootless podman storage holding the build container,
+    but it breaks the multi-user model: when ltvm is invoked via
+    sudo the build container lives in root's podman storage (placed
+    there by `sudo ltvm fetch`).  Dropping to admin would point
+    podman at admin's empty storage, the container would not be
+    found, and podman would attempt a short-name pull from a remote
+    registry and die with "short-name resolution enforced but cannot
+    prompt".
+
+    The trade-off is that autotools writes (Makefile, config.status,
+    .deps/, *.ko in the source tree under ldiskfs/, lnet/, lustre/)
+    land owned by root on the host because the container's root maps
+    to host root in rootful podman.  We chown the whole tree back to
+    SUDO_USER after the build so the user can git pull, edit, and
+    rerun the build without sudo if they want.
+    """
+
+    def run_container(argv: list[str]) -> subprocess.CompletedProcess[Any]:
+        # Here because the slot runs a killed build again by itself.
+        _discard_unfinished(lustre_tree)
+        _mark_unfinished(lustre_tree, sources_read)
+        return run_podman_with_cleanup(argv)
+
+    with (
+        _edits_outdate_output(lustre_tree, sources_read),
+        build_budget.slot(
+            "lustre", what=str(lustre_tree), want=jobs
+        ) as build_slot,
+    ):
+        print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
+        build_start = time.time()
+        skew_retried = False
+        while True:
+            attempt_start = time.time()
+            r = build_slot.run(cmd, run_container)
+            if r.returncode == 0:
+                break
+            has_output = _output_finished(
+                lustre_tree, host_staging, compiled_token, attempt_start
+            )
+            if getattr(r, "cleanup_eof", False) and has_output:
+                print(
+                    f"--- WARNING: Lustre build finished but podman cleanup "
+                    f"exited {r.returncode} with an EOF (macOS podman-machine "
+                    f"socket drop).  Artifacts are on disk; treating as success."
+                )
+                break
+            if not skew_retried and _hit_clock_skew(lustre_tree, build_start):
+                skew_retried = True
+                print(
+                    "--- configure hit clock skew (newly created file is "
+                    "older than distributed files) -- the host clock likely "
+                    "stepped backwards mid-run; retrying once"
+                )
+                continue
+            why = _failure_reason(
+                lustre_tree, r.returncode, timeout, attempt_start, build_slot
+            )
+            raise RuntimeError(
+                f"Container build failed (rc={r.returncode})"
+                + (f": {why}" if why else "")
+            )
+
+
+def _give_tree_to(sudo_user: str, lustre_tree: Path) -> None:
+    """Chown the lustre tree back to the real user after the build.
+
+    The container's root mapped to host root in the bind mount, so
+    autotools left a trail of root-owned files (Makefile,
+    config.status, .deps/, intermediate .o/.ko, etc.) inside the
+    tree.  Without this fix the user can't `git pull`, can't edit,
+    and can't even `rm -rf` their own checkout.  Best-effort: if
+    SUDO_USER isn't set or chown fails for any reason, we leave the
+    tree as-is rather than failing the build.
+    """
+    try:
+        import pwd
+
+        pw = pwd.getpwnam(sudo_user)
+        subprocess.run(
+            [
+                "chown",
+                "-R",
+                f"{pw.pw_uid}:{pw.pw_gid}",
+                str(lustre_tree),
+            ],
+            check=False,
+        )
+    except (KeyError, OSError):
+        pass
+
+
+def _write_stamp(stamp: Path, value: str | None) -> None:
+    """Record *value* in *stamp*, or remove it when there is none."""
+    if value:
+        stamp.write_text(value + "\n")
+    else:
+        stamp.unlink(missing_ok=True)
+
+
+def _stamp_tree(
+    lustre_tree: Path,
+    build_tree: Path,
+    suffix: str,
+    kver: str,
+    kernel_used: _KernelUsed,
+    *,
+    enable_server: bool,
+    cfg_hash: str,
+    host_staging: Path | None,
+) -> None:
+    """Record per-(target, arch) stamps on the host filesystem so a
+    subsequent build for the OTHER arch sees them as missing and
+    forces a fresh autogen+configure pass.
+
+    Raises RuntimeError, with nothing left that vouches for the build,
+    when the kernel was rebuilt under it.
+    """
+    (lustre_tree / f".ltvm-kernel-{suffix}").write_text(kver + "\n")
+    stamp_kconfig = lustre_tree / f".ltvm-kconfig-{suffix}"
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{suffix}"
+    if _kernel_rebuilt(kernel_used, build_tree):
+        stamp_kconfig.unlink(missing_ok=True)
+        stamp_symvers.unlink(missing_ok=True)
+        stamp_vmlinux.unlink(missing_ok=True)
+        if host_staging is not None:
+            # it was installed over: nothing may ship or take it as fresh
+            (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
+            (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
+            shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
+        raise RuntimeError(
+            f"The kernel at {build_tree} was rebuilt during this build; "
+            f"build again"
+        )
+    _write_stamp(stamp_kconfig, kernel_used.kconfig_hash)
+    _write_stamp(stamp_symvers, kernel_used.symvers_hash)
+    _write_stamp(stamp_vmlinux, kernel_used.vmlinux_id)
+    (lustre_tree / f".ltvm-server-{suffix}").write_text(
+        str(enable_server) + "\n"
+    )
+    (lustre_tree / f".ltvm-configure-{suffix}").write_text(cfg_hash + "\n")
+
+
+def _finish_compile_only(
+    lustre_tree: Path, version: LustreVersion, cfg: str
+) -> int:
+    """Report a build that stopped after make; how many modules it made."""
+    for line in check_configured(lustre_tree, version):
+        print(line)
+    n_ko = len(built_modules(lustre_tree))
+    if not n_ko and configure_builds_modules(cfg):
+        raise RuntimeError(
+            "Lustre compile check failed: make succeeded but built "
+            "no kernel modules"
+        )
+    print(f"--- Compile complete: {n_ko} kernel modules, nothing installed")
+    return n_ko
+
+
+def _stamp_staging(
+    host_staging: Path, lustre_tree: Path, kver: str, sources_read: int
+) -> str | None:
+    """Drop a build stamp at the staging root.  cmd_deploy uses it as
+    the reference mtime for the source-tree freshness check, so an
+    in-place rewrite of an existing .ko file under
+    lib/modules/.../extra/ (which doesn't update the staging dir's
+    own mtime) still gets a fresh "newer than this" comparison.
+
+    A source saved while the build ran may have missed its compile, so
+    the stamp must then be older than it.  Returns that source, if any.
+    """
+    stamp = host_staging / ".ltvm-staging-stamp"
+    stamp.write_text(kver + "\n")
+    if edited := _source_edited_since(lustre_tree, sources_read):
+        print(
+            f"  {edited} was saved during the build; the next deploy rebuilds"
+        )
+        os.utime(stamp, ns=(sources_read, sources_read))
+    return edited
+
+
+def _staging_meta(
+    *,
+    kver: str,
+    resolved_kernel: str,
+    target: str,
+    arch: str,
+    kernel_used: _KernelUsed,
+    lustre_hash: str,
+    setup_source: dict[str, str] | None,
+    options: _LustreOptions,
+    version: LustreVersion,
+    cfg_hash: str,
+    dkms_built: dict[str, object] | None,
+) -> dict[str, object]:
+    """Per-kernel meta so build-image --with-lustre can invalidate its
+    cache when a rebuilt Lustre lands new modules.  Two separate
+    signals, because they answer different questions:
+      module_symvers_sha256 -- the *kernel's* ABI.  Changes when the
+        kernel is rebuilt (e.g. an edited kernel patch).
+      lustre_modules_sha256 -- the *Lustre* modules just staged.
+        Changes when Lustre source is rebuilt against an unchanged
+        kernel, which the symvers hash cannot see.
+    """
+    from . import lnd_deps
+
+    symvers_hash = kernel_used.symvers_hash
+    zfs_src, zfs_version = options.zfs_src, options.zfs_version
+    lnds = options.lnds
+    return {
+        "kernel_version": kver,
+        "kernel_name": resolved_kernel,
+        "target": target,
+        "arch": arch,
+        "module_symvers_sha256": symvers_hash,
+        # The kernel config configure probed, and the vmlinux the
+        # modules' BTF is split against.
+        "kernel_config_sha256": kernel_used.kconfig_hash or "",
+        "kernel_vmlinux_id": kernel_used.vmlinux_id,
+        "lustre_modules_sha256": lustre_hash,
+        "setup_source": setup_source,
+        "setup_configure": options.extra_configure or [],
+        "setup_version": version.version,
+        # What this staging was configured with.  cmd_deploy's
+        # fast path compares these before deciding it can skip the
+        # build; without them its only input was source-file
+        # mtimes, so a rebuilt kernel or changed configure flags
+        # silently shipped the previous build's modules.
+        "configure_sha256": cfg_hash,
+        "enable_server": options.enable_server,
+        # Which ZFS this Lustre was built against, or None.
+        # deploy-lustre reads it to decide whether to ship the
+        # matching ZFS artifact alongside these modules -- osd_zfs.ko
+        # and mount_osd_zfs.so are useless in a VM without it.
+        "zfs_version": zfs_version,
+        # The ZFS artifact it was linked against: the shared one or,
+        # for a user who cannot write that, their own copy.
+        "zfs_dir": str(Path(zfs_src).parent) if zfs_src else None,
+        # The hardware LNDs built (--lnds), and their pinned deps.
+        **({"lnds": lnd_deps.identity(lnds)} if lnds else {}),
+        # The packages the modules came from (--dkms).
+        **({"dkms": dkms_built} if dkms_built else {}),
+    }
+
+
+def _record_sources(host_staging: Path, lustre_tree: Path) -> None:
+    """Record which source each verbatim-installed file came from, so
+    deploy can catch a script edited after this install (see
+    staging_sources)."""
+    from .staging_sources import write_manifest
+
+    try:
+        write_manifest(host_staging, lustre_tree)
+    except OSError as e:
+        print(f"--- WARNING: could not record staged sources: {e}")
+
+
 def _build_in_container(
     lustre_tree: Path,
     build_tree: Path,
@@ -1548,37 +2686,18 @@ def _build_in_container(
     """
     from . import lnd_deps
 
-    lnd_dirs = lnd_dirs or {}
-    lnds = tuple(sorted(lnd_dirs))
+    options = _LustreOptions(
+        enable_server, extra_configure, zfs_src, zfs_version, lnd_dirs or {}
+    )
+    suffix = _stamp_suffix(target, arch)
     _remove_orphan_build(lustre_tree)
     print(f"  Container: {container_tag}")
     print(f"  Lustre:    {lustre_tree}")
     print(f"  Kernel:    {build_tree}")
     print(f"  Version:   {kver}")
-    version = pin_version(lustre_tree)
-    if version.source == "default":
-        print(undetermined_warning(version))
-    else:
-        src = "git" if version.source == "git" else "LUSTRE-VERSION-FILE"
-        print(f"  Lustre version: {version.version} (from {src})")
-        if warning := stale_tags_warning(lustre_tree, version):
-            print(warning)
-    kconfig_used = _hash_file(build_tree / ".config")
-    symvers_hash = _hash_file(build_tree / "Module.symvers")
-    vmlinux = _vmlinux_for_btf(build_tree)
-    vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""
-    stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{_stamp_suffix(target, arch)}"
-    # relink for a new vmlinux, or to drop BTF split against one gone
-    if (vmlinux_used or stamp_vmlinux.is_file()) and (
-        not stamp_vmlinux.is_file()
-        or stamp_vmlinux.read_text().strip() != vmlinux_used
-    ):
-        # their BTF is split against vmlinux: Kbuild relinks them
-        print("  Kernel vmlinux changed, relinking modules for their BTF")
-        stamp_vmlinux.unlink(missing_ok=True)
-        for ko in lustre_tree.rglob("*.ko"):
-            if ".ltvm-staging" not in ko.parts:
-                ko.unlink(missing_ok=True)
+    version = _pin_and_report_version(lustre_tree)
+    kernel_used = _read_kernel(build_tree)
+    _relink_for_vmlinux(lustre_tree, suffix, kernel_used.vmlinux_id)
 
     # Check for cross-target kernel mismatch BEFORE asking
     # _needs_reconfigure.  _needs_reconfigure only inspects THIS
@@ -1604,319 +2723,19 @@ def _build_in_container(
     )
     _invalidate_stale_ldiskfs(lustre_tree)
 
-    # Detect cross-compilation.  Symmetric in both directions so an
-    # aarch64 host can cross-build x86_64 Lustre and vice versa.
-    import platform
-
-    from .cross_compile import cross_info, host_deb_arch
-
-    host_machine = platform.machine()
-    xinfo = cross_info(arch, host_machine)
-    cross_compiling = xinfo.crossing
-
-    # Build the shell script to run inside the container
-    script_parts = [
-        "set -e",
-        "cd /lustre",
-        # An unwritable marker must not become the build's exit status.
-        f"trap '{{ : > {UNFINISHED_MARKER}; }} 2>/dev/null || :' EXIT",
-    ]
-
-    # Install cross-compiler and cross-arch dev libraries if needed.
-    #
-    # The shell branches export three vars used downstream by configure:
-    #   CROSS_CC_FLAGS       -- extra args appended to CC (e.g. --sysroot=...)
-    #   CROSS_PKG_CONFIG_LIBDIR    -- pkg-config search path for cross libs
-    #   CROSS_PKG_CONFIG_SYSROOT_DIR -- pkg-config sysroot prefix (empty on Debian)
-    #
-    # RHEL branch: cross-gcc + binutils have no sysroot of their own.  We
-    # install x86_64 (or aarch64) glibc + dev libs into /sysroot-<arch>
-    # via `dnf --forcearch --installroot`, then point CC at it via
-    # --sysroot.
-    #
-    # Debian branch: install cross gcc AND set up multiarch for cross-arch
-    # -dev packages.  Debian's mirror carries every arch, so adding the
-    # arch is enough.  Ubuntu's does not: pin the native arch in the
-    # DEB822 .sources files and add one for the target arch pointing at
-    # ports.ubuntu.com for non-amd64 archs, or archive.ubuntu.com for
-    # amd64, on the container's own release (multiarch needs both
-    # arches' copies of a library at one version).  Multiarch -dev
-    # packages install under /usr/lib/<multiarch-triple>, so no separate
-    # sysroot is needed.
-    if cross_compiling:
-        sysroot = f"/sysroot-{xinfo.target_arch}"
-        script_parts.append(
-            f"echo '--- Installing {xinfo.triple} cross-compiler "
-            f"and dev libs...'"
-        )
-        # After the dnf or zypper install: the same sysroot fixups and
-        # exports for either.
-        rpm_sysroot_tail = (
-            # An absolute lib*.so link (EL10's libkeyutils.so) resolves
-            # to the container's own host-arch library, which the cross
-            # linker skips as incompatible.
-            # A kept sysroot has had its links re-pointed already.
-            f"for l in {sysroot}/usr/lib64/lib*.so; do "
-            f't=$(readlink "$l") || continue; case "$t" in '
-            f"{sysroot}/*) ;; "
-            f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
-            f"done && "
-            # CC flags:
-            #   --sysroot tells the linker / runtime probes where libc lives
-            #   -isystem  tells the preprocessor where to find <stdio.h>
-            #             etc.  Without this the EPEL gcc-x86_64-linux-gnu
-            #             ships an empty default include search list, so
-            #             even with --sysroot it never reaches glibc's
-            #             limits.h (which is what defines PATH_MAX via
-            #             linux/limits.h).
-            #
-            # PKG_CONFIG_LIBDIR covers both /usr/lib64/pkgconfig (RHEL
-            # convention, where dnf-installed -devel packages drop their
-            # .pc files) AND /usr/lib/pkgconfig (where source-built
-            # autotools packages like the WhamCloud e2fsprogs default,
-            # since their configure picks --libdir=${prefix}/lib).
-            f'export CROSS_CC_FLAGS="--sysroot={sysroot} '
-            f'-isystem {sysroot}/usr/include" '
-            f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib64/pkgconfig:'
-            f"{sysroot}/usr/lib/pkgconfig:"
-            f'{sysroot}/usr/share/pkgconfig" '
-            f'CROSS_PKG_CONFIG_SYSROOT_DIR="{sysroot}" '
-            # configure finds Kerberos under /usr and checks the library
-            # path pkg-config gives against it, which here is the
-            # sysroot's.
-            # The distro's config.site picks lib64 for a native build but
-            # skips a cross one.
-            f'CROSS_LIBDIR=/usr/lib64 CROSS_CONFIGURE="--with-krb5={sysroot}/usr" && '
-            # Lustre's userspace links against the WhamCloud-patched
-            # ext2fs / libcom_err, which has no RHEL package -- the build
-            # container builds it natively from source at container-build
-            # time.  For cross-arch we have to repeat that build into the
-            # cross sysroot so configure's `pkg-config ext2fs >= 1.47.3-wc2`
-            # check finds the .pc file under {sysroot}/usr/lib64/pkgconfig.
-            # Skip in a finished sysroot (incremental Lustre rebuilds); an
-            # ext2fs.pc an interrupted fill left must not pass for one.
-            # e2fsprogs's autotools default puts .pc under lib/pkgconfig
-            # (not lib64) regardless of host arch.
-            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
-            f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
-            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
-            f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
-            f"SYSROOT={sysroot} bash /ltvm-common/build-e2fsprogs.sh "
-            f"2>&1 | tail -5; "
-            f"fi; "
-            f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
-            f"touch {sysroot}/{SYSROOT_READY}; "
-            f"exec 9>&-; "
-        )
-        # The sysroot is a kept directory (cross_sysroot_dir), shared by
-        # every cross build in this container: one fills it at a time.
-        sysroot_lock = (
-            f"mkdir -p {sysroot} && exec 9>{sysroot}/.ltvm-lock && flock 9 && "
-        )
-        script_parts.append(
-            f"if command -v dnf &>/dev/null; then "
-            f"{{ command -v {xinfo.triple}-gcc >/dev/null || "
-            f"dnf -y install gcc-{xinfo.triple} binutils-{xinfo.triple} "
-            f"2>&1 | tail -3; }} && "
-            + sysroot_lock
-            + f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
-            f"RELEASE=$(rpm --eval %rhel) && "
-            f"dnf --forcearch={xinfo.target_arch} --releasever=$RELEASE "
-            f"--installroot={sysroot} -y "
-            f"--setopt=tsflags=nodocs --setopt=install_weak_deps=False "
-            f"install "
-            f"glibc-devel kernel-headers libgcc libmount-devel libyaml-devel "
-            f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
-            f"json-c-devel keyutils-libs-devel libuuid-devel krb5-devel "
-            f"openssl-devel "
-            f"2>&1 | tail -5; fi && "
-            + rpm_sysroot_tail
-            + f"elif command -v zypper &>/dev/null; then "
-            f"zypper -n install --no-recommends cross-{xinfo.target_arch}-gcc7 "
-            f"cross-{xinfo.target_arch}-binutils 2>&1 | tail -3 && "
-            # zypper takes the arch from its config; ZYPP_CONF swaps it
-            # for these calls only.  Leap's non-x86 trees are under
-            # ports/.
-            f"printf '[main]\\narch = {xinfo.target_arch}\\n' "
-            f"> /tmp/zypp-{xinfo.target_arch}.conf && "
-            f'VER=$(. /etc/os-release && echo "$VERSION_ID") && '
-            f'Z="zypper --root {sysroot} -n --gpg-auto-import-keys" && '
-            + sysroot_lock
-            + f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
-            f"export ZYPP_CONF=/tmp/zypp-{xinfo.target_arch}.conf && "
-            f"$Z addrepo -f http://download.opensuse.org/"
-            + (
-                ""
-                if xinfo.target_arch == "x86_64"
-                else f"ports/{xinfo.target_arch}/"
-            )
-            + f"distribution/leap/$VER/repo/oss/ oss >/dev/null && "
-            f"$Z addrepo -f http://download.opensuse.org/update/leap/$VER/sle/ "
-            f"sle-update >/dev/null && "
-            f"$Z install --no-recommends "
-            f"glibc-devel linux-glibc-devel libmount-devel libyaml-devel "
-            f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
-            f"libjson-c-devel keyutils-devel libuuid-devel krb5-devel "
-            f"libopenssl-devel gcc7 2>&1 | tail -3 && "
-            f"unset ZYPP_CONF; fi && "
-            # Leap's cross gcc carries no libgcc or crt files for its
-            # target; take them from the sysroot's own gcc7.
-            f"G=/usr/lib64/gcc/{xinfo.target_arch}-suse-linux/7 && "
-            f"for f in {sysroot}$G/crt*.o {sysroot}$G/libgcc*; do "
-            f'ln -sf "$f" "$G/"; done && '
-            + rpm_sysroot_tail
-            + f"elif command -v apt-get &>/dev/null; then "
-            f"apt-get update -qq && "
-            f"apt-get install -y gcc-{xinfo.apt_triple} 2>&1 | tail -3 && "
-            f"dpkg --add-architecture {xinfo.deb_arch} && "
-            f'DISTRO=$(. /etc/os-release && echo "$ID") && '
-            f'CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME") && '
-            f'if [ "$DISTRO" = ubuntu ]; then '
-            r"grep -rl '^Types:' /etc/apt/sources.list.d/*.sources 2>/dev/null "
-            r"| xargs -I{} sed -i '/^Architectures:/d; /^Types:/a Architectures: "
-            + host_deb_arch(host_machine)
-            + r"' {} && "
-            f'printf "Types: deb\\nURIs: %s\\nSuites: %s %s-updates %s-security'
-            f'\\nComponents: main universe\\nArchitectures: %s\\n" '
-            f'{xinfo.apt_sources_url} "$CODENAME" "$CODENAME" "$CODENAME" '
-            f"{xinfo.deb_arch} "
-            f"> /etc/apt/sources.list.d/{xinfo.deb_arch}-sources.sources; "
-            f"fi && "
-            f"apt-get update -qq 2>&1 | tail -3 && "
-            f"apt-get install -y "
-            f"libmount-dev:{xinfo.deb_arch} libyaml-dev:{xinfo.deb_arch} "
-            f"libselinux1-dev:{xinfo.deb_arch} zlib1g-dev:{xinfo.deb_arch} "
-            f"libnl-3-dev:{xinfo.deb_arch} libnl-genl-3-dev:{xinfo.deb_arch} "
-            f"libaio-dev:{xinfo.deb_arch} libkeyutils-dev:{xinfo.deb_arch} "
-            f"2>&1 | tail -5 && " + sysroot_lock +
-            # The WhamCloud e2fsprogs again, as for RHEL.  Debian's
-            # cross gcc needs no --sysroot, so the .pc files are pointed
-            # at {sysroot} instead of setting PKG_CONFIG_SYSROOT_DIR,
-            # which would also move the multiarch ones.  Lustre links a
-            # bare -lext2fs, so CC carries the -L that RHEL's --sysroot
-            # gives it, and the lib*.so links, which e2fsprogs makes
-            # absolute, must point inside {sysroot} rather than at the
-            # host's own libraries.
-            f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
-            f"echo '--- Cross-building e2fsprogs into {sysroot}...' && "
-            # One an interrupted fill left must not pass for this build's.
-            f"rm -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc && "
-            f"TARGET_ARCH={xinfo.target_arch} DESTDIR={sysroot} "
-            f"bash /ltvm-common/build-e2fsprogs.sh 2>&1 | tail -5 && "
-            f"[ -f {sysroot}/usr/lib/pkgconfig/ext2fs.pc ] && "
-            f"sed -i -E 's#^(prefix|exec_prefix|libdir|includedir)=/usr#"
-            f"\\1={sysroot}/usr#' {sysroot}/usr/lib/pkgconfig/*.pc && "
-            f"for l in {sysroot}/usr/lib/lib*.so; do "
-            f't=$(readlink "$l") || continue; case "$t" in '
-            f"{sysroot}/*) ;; "
-            f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
-            f"done && touch {sysroot}/{SYSROOT_READY}; "
-            f"fi; exec 9>&-; "
-            f'export CROSS_CC_FLAGS="-L{sysroot}/usr/lib" '
-            f'CROSS_PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/pkgconfig:'
-            f'/usr/lib/{xinfo.multiarch_triple}/pkgconfig" '
-            f'CROSS_PKG_CONFIG_SYSROOT_DIR="" '
-            f'CROSS_LIBDIR=/usr/lib CROSS_CONFIGURE=""; '
-            f"fi"
-        )
-
-    # A kernel built on another architecture carries host programs
-    # (fixdep, modpost...) that cannot run here: rebuild them in an
-    # overlay of the tree, once per kernel and host (cross-host-tools.sh).
-    # Not on macOS, where the tree is a podman volume, not a bind mount.
-    # The cross sysroot is kept between builds the same way.
-    host_tools_dir: Path | None = None
-    sysroot_dir: Path | None = None
-    if cross_compiling and build_volumes.kernel_tree_mount(
-        Path(build_tree), container_tag
-    ) == str(build_tree):
-        host_tools_dir = cross_host_tools_dir(
-            Path(build_tree), target, arch, host_machine
-        )
-        sysroot_dir = cross_sysroot_dir(container_tag, host_machine)
-        script_parts.append(
-            cross_host_tools_script("/kernel", host_tools_dir, xinfo)
-        )
-
-    # Build the configure command line before the cleanup block below:
+    cross = _plan_cross_build(build_tree, container_tag, target, arch)
+    # Build the configure command line before the script's cleanup steps:
     # the flag-change check can flip need_reconf, and the cleanup keyed
     # on it must see the final value (a flag-only reconfigure needs the
     # same stale-.ko / conftest / lock-dir cleanup as any other).
-    #
-    # --with-o2ib=yes: build the in-kernel o2iblnd (ko2iblnd.ko) against
-    # the target kernel's own ib_core/rdma_cm and include/rdma/.  Softroce
-    # (rxe) needs the LND for RDMA testing without hardware.  The
-    # external OFED probe, which needs MOFED / rdma-core-devel headers
-    # the build container lacks, is not involved.
-    #
-    # extra_configure is appended after this line, and autoconf takes
-    # the last spelling of a flag, so a target's configure_args or
-    # `--configure --with-o2ib=no` still opts out.  A kernel built
-    # without InfiniBand on purpose gets --with-o2ib=no, and any other
-    # kernel without it is refused (o2ib_configure_flag).
     o2ib = o2ib_configure_flag(build_tree, extra_configure, target, arch)
-    cfg = f"./configure --with-linux=/kernel {o2ib}"
-    if cross_compiling:
-        cfg += f" --host={xinfo.triple}"
-        # CROSS_CC_FLAGS / CROSS_PKG_CONFIG_* come from the install branch
-        # above: RHEL points them at /sysroot-<arch>; Debian points them at
-        # the multiarch dirs.  Quote each value so spaces in CC (sysroot
-        # path + flag) survive the bash heredoc unchanged.
-        cfg += f' "CC={xinfo.triple}-gcc $CROSS_CC_FLAGS"'
-        cfg += f" ARCH={xinfo.kbuild_arch} CROSS_COMPILE={xinfo.triple}-"
-        cfg += ' "PKG_CONFIG_LIBDIR=$CROSS_PKG_CONFIG_LIBDIR"'
-        cfg += ' "PKG_CONFIG_SYSROOT_DIR=$CROSS_PKG_CONFIG_SYSROOT_DIR"'
-    if enable_server:
-        cfg += " --enable-server"
-    else:
-        cfg += " --disable-server"
-    # --with-zfs points at the tree zfs_build left configured and built
-    # against this same kernel.  Lustre's LB_ZFS reads zfs_config.h and
-    # module/Module.symvers from it for osd_zfs.ko, and LB_ZFS_USER
-    # picks up the in-tree libspl/libzfs headers and .libs for the
-    # mount_osd_zfs.so plugin.  ldiskfs is unaffected: this adds a
-    # second OSD rather than replacing the first.
-    if zfs_src is not None:
-        cfg += " --with-zfs=/zfs"
-    for a in lnd_deps.configure_args(lnds):
-        cfg += f" {a}"
-    if cross_compiling:
-        # The container's mpicc builds for the host.
-        cfg += " --disable-mpitests"
-        cfg += " --libdir=$CROSS_LIBDIR $CROSS_CONFIGURE"
-    else:
-        # Lustre's MPI test programs (mdsrate, cascading_rw,
-        # write_disjoint...) build only when configure finds mpicc, and EL
-        # keeps it off PATH; parallel-scale and performance-sanity skip
-        # without them.  Expanded in the container.
-        cfg += (
-            ' "--enable-mpitests=$(command -v mpicc ||'
-            ' ls /usr/lib64/openmpi/bin/mpicc 2>/dev/null || echo no)"'
-        )
-    if extra_configure:
-        # shlex.quote each arg so paths with spaces (e.g.
-        # --with-linux="/tmp/build dir/linux") and configure flags with
-        # shell metacharacters (e.g. CFLAGS='-O2 -g') survive
-        # interpolation into the bash heredoc fed to `podman run -c`.
-        # Plain space-join would split a quoted value into multiple
-        # configure args -- or worse, a metachar in the value would be
-        # re-interpreted by the container shell.
-        args = extra_configure
-        if cross_compiling:
-            # A target's own --enable-mpitests (opensuse156 names its
-            # mpicc) would win over --disable-mpitests above.
-            args = [a for a in args if not a.startswith("--enable-mpitests")]
-        cfg += " " + " ".join(shlex.quote(a) for a in args)
-
-    cfg_hash = configure_stamp_hash(cfg, zfs_version, lnd_deps.identity(lnds))
-    cfg_stamp = lustre_tree / f".ltvm-configure-{_stamp_suffix(target, arch)}"
+    cfg = _configure_line(o2ib, options, cross.info if cross else None)
+    cfg_hash = configure_stamp_hash(
+        cfg, zfs_version, lnd_deps.identity(options.lnds)
+    )
+    cfg_stamp = lustre_tree / f".ltvm-configure-{suffix}"
     if not need_reconf:
-        if not cfg_stamp.exists():
-            print("  No configure-flags stamp yet, reconfiguring to record one")
-            need_reconf = True
-        elif cfg_stamp.read_text().strip() != cfg_hash:
-            print("  Configure flags changed, reconfiguring")
-            need_reconf = True
+        need_reconf = _configure_flags_changed(cfg_stamp, cfg_hash)
     if not need_reconf and not force:
         # configure is skipped, so it will not bring the version along
         need_reconf = refresh_configured_version(lustre_tree, version)
@@ -1935,186 +2754,36 @@ def _build_in_container(
         # run's flags).
         cfg_stamp.unlink(missing_ok=True)
 
-    if force:
-        script_parts.append(
-            "if [ -f Makefile ]; then make distclean 2>/dev/null || true; fi"
-        )
-
-    if need_reconf or force:
-        # Remove stale .ko files from any previous build before
-        # reconfiguring.  distclean only cleans dirs the current
-        # Makefile knows about, so server .ko files survive a
-        # client-only reconfigure (and vice versa).  .module-common.o
-        # holds the vermagic, and make keeps one newer than the next
-        # kernel's headers.
-        #
-        # Excluding .ltvm-staging is load-bearing: staging lives INSIDE
-        # the Lustre tree, one directory per (target, arch, kernel), and
-        # an unqualified sweep from the tree root deletes the staged
-        # modules of every OTHER kernel and target too.  They are not
-        # rebuilt -- the next build writes only its own staging dir --
-        # so the damage surfaces much later as a deploy or publish that
-        # finds a staging tree with directories and no .ko in it.
-        #
-        # -not -path rather than -prune: -delete turns on -depth, which
-        # makes -prune a no-op.
-        script_parts.append(
-            "find . \\( -name '*.ko' -o -name '.module-common.o'"
-            " -o -name '..module-common.o.cmd' \\)"
-            " -not -path './.ltvm-staging/*' -delete 2>/dev/null || true"
-        )
-        # Remove configure residue that poisons re-runs: conftest dirs/files
-        # and the parallel kconftest/lpb directories.  confdefs.h joins
-        # them because autoconf deletes it from configure's own exit trap
-        # -- one still on disk is the corpse of a configure that was
-        # killed outright, and it is not in Lustre's .gitignore.
-        script_parts.append(
-            "rm -rf conftest conftest.c conftest.dir _lpb"
-            " kconftest.dir conftest.err confdefs.h 2>/dev/null || true"
-        )
-        # Remove stale config/compile lock dirs (*.d directories).
-        # When a previous configure was killed mid-compile, it leaves
-        # behind empty .d lock dirs that the next configure spins forever
-        # trying to acquire (the mkdir-based lock loop has no timeout).
-        # Use rmdir so legitimate non-empty .d dirs (e.g. kbuild dependency
-        # tracking) are preserved -- only empty leftovers get cleaned.
-        script_parts.append(
-            "find . -maxdepth 3 -name '*.d' -type d"
-            " -not -path '*/.git/*' -exec rmdir {} + 2>/dev/null || true"
-        )
-
-    # Claim the tree for this build, in the container and before make,
-    # so the stamp only ever appears on the far side of the cleanup it
-    # vouches for.  Writing it on the host success path instead would
-    # mean every failed build distcleans the next one -- exactly the
-    # edit-compile-fix loop where a full rebuild hurts most.
-    claim = _tree_claim(target, arch, variant, kver)
-    script_parts.append(f"printf '%s\\n' {shlex.quote(claim)} > {CLAIM_STAMP}")
-
-    # Run autogen.sh + configure only when needed.
-    #
-    # autogen.sh regenerates aclocal.m4/libtool stubs with the container's
-    # toolchain.  We must re-run it when:
-    #   1. _needs_reconfigure() says so (kernel/path/configure-flags
-    #      changed, --force)
-    #   2. The container's libtool version changed since last autogen run
-    #      (stamp file: .ltvm-container-libtool)
-    #
-    # The libtool check happens inside the container so we can compare the
-    # exact version the container has.
-    #
-    # Shell block: run autogen+configure when force-requested OR when the
-    # container's libtool version differs from the last autogen stamp.
-    force_reconf_flag = "1" if need_reconf else "0"
-    # Whichever reason autogen.sh runs for, a configure generated for
-    # another version must go, or it keeps the old one.
-    drop_configure = (
-        "  rm -rf autom4te.cache configure\n"
-        if configure_is_stale(lustre_tree, version)
-        else ""
-    )
+    stale_configure = configure_is_stale(lustre_tree, version)
     # Cross builds install their sysroot in the run, and a ZFS build's
     # probes read a tree the key does not cover: both configure for real.
     cache_key = (
         None
-        if cross_compiling or zfs_src is not None
+        if cross or zfs_src is not None
         else configure_cache_key_base(
             cfg_hash=cfg_hash,
-            build_tree=Path(build_tree),
+            build_tree=build_tree,
             container_tag=container_tag,
             target=target,
             arch=arch,
         )
     )
-    script_parts.append(f"""\
-FORCE_RECONF={force_reconf_flag}
-LTVER=$(libtool --version 2>/dev/null | head -1)
-STAMPED=$(cat .ltvm-container-libtool 2>/dev/null || echo '')
-if [ "$FORCE_RECONF" = "1" ] || [ "$LTVER" != "$STAMPED" ]; then
-  [ "$LTVER" != "$STAMPED" ] && echo "  libtool changed, re-running autogen+configure"
-{drop_configure}  bash autogen.sh
-{configure_cache_block(cfg, cache_key)}
-  echo "$LTVER" > .ltvm-container-libtool
-else
-  echo "  autogen/configure up to date, skipping"
-fi""")
-
-    make_cross = ""
-    if cross_compiling:
-        make_cross = f" ARCH={xinfo.kbuild_arch} CROSS_COMPILE={xinfo.triple}-"
-    # LIBTOOLFLAGS=--silent quietens *some* libtool output (the per-file
-    # compile banners).  It does NOT silence the "has not been installed
-    # in <prefix>" warnings that fire when libtool relinks intra-tree
-    # .la deps at install time -- those dominate the log (~76 lines of
-    # ~3000 in a clean build).  Route stderr through an awk filter via
-    # process substitution to drop that one phrase; real errors say
-    # "libtool: error:" or have different prefixes and pass through.
-    #
-    # Process substitution (not `| awk`) so make's exit code reaches
-    # the outer `set -e` directly -- pipefail interacts badly with the
-    # `libtool --version | head -1` check above, which SIGPIPEs libtool
-    # by design.
-    #
-    # The filter ignores SIGINT because an interrupted make writes there
-    # before each target it deletes, and a SIGPIPE would stop it.
-    libtool_silent = " LIBTOOLFLAGS=--silent"
-    noise_filter = (
-        " 2> >(trap '' INT; "
-        "awk '!/libtool: warning: .* has not been installed/' >&2)"
-    )
-    # With the genksyms cache mounted (genksyms_cache_mounts), kbuild's
-    # CPP goes through genksyms-cpp.sh, which skips the -D__GENKSYMS__
-    # preprocessing of a file whose dependencies it has seen.
-    script_parts.append(
-        "GKCPP=; [ -f /ltvm-genksyms.real ] && "
-        "GKCPP=CPP=/ltvm-common/genksyms-cpp.sh"
-    )
-    if compile_only:
-        script_parts.append(f"rm -f {COMPILED_MARKER}")
-    if cross_compiling:
-        # The tools have libdir compiled in (PLUGIN_DIR), and libtool will
-        # not install a library linked for another one.
-        script_parts.append("""\
-if grep -rhs --include='*.la' "^libdir='/" lnet/utils lustre/utils |
-   grep -qvx "libdir='$CROSS_LIBDIR'"; then
-  echo "  library directory changed, rebuilding the tools"
-  make -C lnet/utils clean >/dev/null
-  make -C lustre/utils clean >/dev/null
-fi""")
-    script_parts.append(
-        f'make{make_cross} -j"$JOBS" $GKCPP{libtool_silent}{noise_filter}'
-    )
-    # Install into /staging (bind-mounted from
-    # <lustre_tree>/.ltvm-staging/<target>[/<arch>]/) so build artifacts
-    # stay outside the autotools tree but still inside the user's lustre
-    # tree -- which means they're naturally per-user on a multi-user
-    # host with no extra namespacing.
-    # A compile-only build stops after make: no /staging is mounted.
     # This build's own token: a marker an earlier build left, or one
     # dated ahead by a clock that moved, is not this build's success.
     compiled_token = secrets.token_hex(8)
-    if compile_only:
-        script_parts.append(f"echo {compiled_token} > {COMPILED_MARKER}")
-    else:
-        # The glob misses the dotfiles that call this staging good.
-        script_parts.append(
-            "rm -rf /staging/.ltvm-staging-stamp "
-            "/staging/.ltvm-staging-meta.json /staging/*"
-        )
-        script_parts.append(
-            f'make{make_cross} install DESTDIR=/staging -j"$JOBS"'
-            f"{libtool_silent}{noise_filter}"
-        )
-    if "kfi" in lnds and not compile_only:
-        # kkfilnd needs kfabric.ko to load; ship it where its own
-        # `make install` puts it (INSTALL_MOD_DIR=kfabric).
-        script_parts.append(
-            f"install -D -m 644 {lnd_deps.KFI_MOUNT}/kfabric.ko "
-            f"/staging/lib/modules/{kver}/extra/kfabric/kfabric.ko"
-        )
-    script = "\n".join(script_parts)
+    script = _build_script(
+        cfg=cfg,
+        cache_key=cache_key,
+        claim=_tree_claim(target, arch, variant, kver),
+        force=force,
+        need_reconf=need_reconf,
+        stale_configure=stale_configure,
+        cross=cross,
+        compiled_token=compiled_token if compile_only else None,
+        kver=kver,
+        kfabric="kfi" in options.lnds,
+    )
 
-    # Ensure the staging directory exists on the host before mounting.
     # arch + kernel are both folded into the path so cross-arch and
     # cross-kernel builds for the same target don't clobber each
     # other's .ko files OR the userland portion (usr/sbin, etc.) that
@@ -2123,59 +2792,16 @@ fi""")
     # "5.14-rhel9.5" -> "5.14-rhel9.5-5.14.0-503.40.1.el9_5") so the
     # staging path matches what other commands (build-image, deploy)
     # compute via TargetConfig.resolve_kernel(kernel).
-    resolved_kernel, host_staging = _resolve_staging(
+    resolved_kernel, staging_dir = _resolve_staging(
         lustre_tree, target, arch, kernel, kver, variant
     )
-    if not compile_only:
-        host_staging.mkdir(parents=True, exist_ok=True)
-    # When invoked via sudo, chown the staging dir to the real user so
-    # the user can read their own modules and `rm -rf` their tree
-    # without sudo.  The container side runs as root inside the
-    # container and writes to the bind mount, but the host-side dir
-    # we just created is owned by whoever ran ltvm.
-    sudo_user_env = os.environ.get("SUDO_USER")
-    if sudo_user_env and os.getuid() == 0 and not compile_only:
-        try:
-            import pwd
+    # None for a compile-only build, which mounts and writes no staging.
+    host_staging = None if compile_only else staging_dir
+    sudo_user = _sudo_user()
+    if host_staging is not None:
+        _make_staging(host_staging, lustre_tree, sudo_user)
 
-            pw = pwd.getpwnam(sudo_user_env)
-            os.chown(host_staging, pw.pw_uid, pw.pw_gid)
-            # Also chown all parent dirs we may have just created up to
-            # (but not including) the lustre tree root.
-            tree_root = Path(lustre_tree).resolve()
-            cur = host_staging.parent
-            while cur != tree_root and cur != cur.parent:
-                try:
-                    st = cur.stat()
-                    if st.st_uid == 0:
-                        os.chown(cur, pw.pw_uid, pw.pw_gid)
-                except OSError:
-                    break
-                cur = cur.parent
-        except (KeyError, OSError):
-            # SUDO_USER not in passwd or chown failed -- leave the dir
-            # root-owned; the user can fix it manually if needed.  Don't
-            # block the build over chown.
-            pass
-
-    # Use a persistent ccache directory so incremental container
-    # builds benefit from cached compilations across runs.  Used to
-    # be a podman named volume; switched to a host bind-mount because
-    # rootless podman on macOS (podman machine 5.x) creates volumes
-    # with a uid mapping that leaves /ccache itself unreadable to
-    # container-root.  Sharing the same naming convention as the
-    # kernel-build ccache so a target's runs accumulate in one tree.
-    ccache_dir = (
-        lustre_tree.parent
-        / ".ltvm-ccache"
-        / container_tag.removeprefix("ltvm-build-")
-    )
-    ccache_dir.mkdir(parents=True, exist_ok=True)
-    # Cross-builds need access to common build helpers (build-e2fsprogs.sh
-    # is run in the cross sysroot to produce x86_64/aarch64 ext2fs.pc that
-    # Lustre's configure can find).  Bind read-only since we never write.
-    from .target_config import TARGETS_DIR
-
+    ccache_dir = _make_ccache_dir(lustre_tree, container_tag)
     # Without a limit a hung autoconf or mkdir lock loop blocks the
     # whole `ltvm build lustre` forever instead of failing cleanly; the
     # limit must still clear a first full build on a busy host.
@@ -2183,179 +2809,40 @@ fi""")
     # On macOS the kernel build-tree and ccache come from podman volumes
     # on the machine's own disk instead of virtiofs; elsewhere these are
     # the bind mounts unchanged.  See build_volumes.
-    kernel_src = build_volumes.kernel_tree_mount(
-        Path(build_tree), container_tag
-    )
+    kernel_src = build_volumes.kernel_tree_mount(build_tree, container_tag)
     ccache_src = build_volumes.ccache_mount(container_tag, ccache_dir)
-    cmd = [
-        "podman",
-        "run",
-        "--rm",
-        "--security-opt",
-        "label=disable",
-        "--label",
-        f"{TREE_LABEL}={lustre_tree}",
-        *build_timeout.podman_args(timeout),
-        "-v",
-        f"{lustre_tree}:/lustre",
-        "-v",
-        f"{kernel_src}:/kernel:{'O' if host_tools_dir else 'ro'}",
-        *(
-            ["-v", f"{host_tools_dir.parent}:/hosttools"]
-            if host_tools_dir
-            else []
-        ),
-        *(
-            ["-v", f"{sysroot_dir}:/sysroot-{xinfo.target_arch}"]
-            if sysroot_dir
-            else []
-        ),
-        *([] if compile_only else ["-v", f"{host_staging}:/staging"]),
-        "-v",
-        f"{ccache_src}:/ccache",
-        *(
-            # The volume is ltvm's to bound (build_volumes.CCACHE_MAXSIZE);
-            # a host ccache dir keeps whatever the image or user set.
-            ["-e", f"CCACHE_MAXSIZE={build_volumes.CCACHE_MAXSIZE}"]
-            if ccache_src != str(ccache_dir)
-            else []
-        ),
-        "-v",
-        f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
+    cmd = _podman_argv(
+        lustre_tree,
         container_tag,
-        "-c",
         script,
-    ]
-    if zfs_src is not None:
-        # Insert before the image tag, which must stay the last
-        # argument before "-c".  Read-only: configure reads headers and
-        # Module.symvers out of it and must not write into a shared
-        # artifact that other Lustre trees also build against.
-        cmd[-3:-3] = ["-v", f"{zfs_src}:/zfs:ro"]
-    if vmlinux is not None:
-        cmd[-3:-3] = ["-v", f"{vmlinux}:/vmlinux:ro"]
-    cmd[-3:-3] = genksyms_cache_mounts(build_tree, kernel_src, host_tools_dir)
-    if "kfi" in lnd_dirs:
-        cmd[-3:-3] = ["-v", f"{lnd_dirs['kfi']}:{lnd_deps.KFI_MOUNT}:ro"]
-    if "efa" in lnd_dirs:
-        cmd[-3:-3] = ["-v", f"{lnd_dirs['efa']}:{lnd_deps.EFA_MOUNT}:ro"]
-
-    # Run podman as whoever ltvm itself runs as: do NOT drop privileges
-    # to SUDO_USER here.
-    #
-    # Earlier versions did `sudo -u $SUDO_USER podman run ...` so the
-    # files left in the bind-mounted source tree were owned by the real
-    # user.  That worked in the single-user model where each user had
-    # their own rootless podman storage holding the build container,
-    # but it breaks the multi-user model: when ltvm is invoked via
-    # sudo the build container lives in root's podman storage (placed
-    # there by `sudo ltvm fetch`).  Dropping to admin would point
-    # podman at admin's empty storage, the container would not be
-    # found, and podman would attempt a short-name pull from a remote
-    # registry and die with "short-name resolution enforced but cannot
-    # prompt".
-    #
-    # The trade-off is that autotools writes (Makefile, config.status,
-    # .deps/, *.ko in the source tree under ldiskfs/, lnet/, lustre/)
-    # land owned by root on the host because the container's root maps
-    # to host root in rootful podman.  We chown the whole tree back to
-    # SUDO_USER after the build so the user can git pull, edit, and
-    # rerun the build without sudo if they want.
-    def run_container(argv: list[str]) -> subprocess.CompletedProcess[Any]:
-        # Here because the slot runs a killed build again by itself.
-        _discard_unfinished(lustre_tree)
-        _mark_unfinished(lustre_tree, sources_read)
-        return run_podman_with_cleanup(argv)
-
-    with (
-        _edits_outdate_output(lustre_tree, sources_read),
-        build_budget.slot(
-            "lustre", what=str(lustre_tree), want=jobs
-        ) as build_slot,
-    ):
-        print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
-        build_start = time.time()
-        skew_retried = False
-        while True:
-            attempt_start = time.time()
-            r = build_slot.run(cmd, run_container)
-            if r.returncode == 0:
-                break
-            if compile_only:
-                try:
-                    done = (lustre_tree / COMPILED_MARKER).read_text().strip()
-                except OSError:
-                    done = ""
-                has_ko = done == compiled_token
-            else:
-                # installed by this attempt, not left from an earlier build
-                has_ko = (
-                    any(
-                        ko.stat().st_mtime >= attempt_start
-                        for ko in (host_staging / "lib" / "modules").rglob(
-                            "*.ko"
-                        )
-                    )
-                    if (host_staging / "lib" / "modules").is_dir()
-                    else False
-                )
-            if getattr(r, "cleanup_eof", False) and has_ko:
-                print(
-                    f"--- WARNING: Lustre build finished but podman cleanup "
-                    f"exited {r.returncode} with an EOF (macOS podman-machine "
-                    f"socket drop).  Artifacts are on disk; treating as success."
-                )
-                break
-            if not skew_retried and _hit_clock_skew(lustre_tree, build_start):
-                skew_retried = True
-                print(
-                    "--- configure hit clock skew (newly created file is "
-                    "older than distributed files) -- the host clock likely "
-                    "stepped backwards mid-run; retrying once"
-                )
-                continue
-            why = build_timeout.explain(timeout, time.time() - attempt_start)
-            if not why and not _show_configure_log(lustre_tree, attempt_start):
-                if r.returncode == 255:
-                    why = (
-                        "255 is podman's own status, not the build's: podman "
-                        "failed or the container was stopped from outside "
-                        "(see podman's messages above)"
-                    )
-            if r.returncode == build_budget.OOM_EXIT:
-                why = build_slot.out_of_memory()
-            raise RuntimeError(
-                f"Container build failed (rc={r.returncode})"
-                + (f": {why}" if why else "")
-            )
-
-    # Chown the lustre tree back to the real user after the build.
-    # The container's root mapped to host root in the bind mount, so
-    # autotools left a trail of root-owned files (Makefile,
-    # config.status, .deps/, intermediate .o/.ko, etc.) inside the
-    # tree.  Without this fix the user can't `git pull`, can't edit,
-    # and can't even `rm -rf` their own checkout.  Best-effort: if
-    # SUDO_USER isn't set or chown fails for any reason, we leave the
-    # tree as-is rather than failing the build.
-    if sudo_user_env and os.getuid() == 0:
-        try:
-            import pwd
-
-            pw = pwd.getpwnam(sudo_user_env)
-            subprocess.run(
-                [
-                    "chown",
-                    "-R",
-                    f"{pw.pw_uid}:{pw.pw_gid}",
-                    str(lustre_tree),
-                ],
-                check=False,
-            )
-        except (KeyError, OSError):
-            pass
+        timeout=timeout,
+        kernel_src=kernel_src,
+        ccache_src=ccache_src,
+        ccache_is_volume=ccache_src != str(ccache_dir),
+        host_staging=host_staging,
+        cross=cross,
+        input_mounts=_input_mounts(
+            build_tree,
+            kernel_src,
+            options,
+            kernel_used.vmlinux,
+            cross.host_tools_dir if cross else None,
+        ),
+    )
+    _run_build(
+        cmd,
+        lustre_tree,
+        host_staging,
+        compiled_token=compiled_token,
+        jobs=jobs,
+        timeout=timeout,
+        sources_read=sources_read,
+    )
+    if sudo_user:
+        _give_tree_to(sudo_user, lustre_tree)
 
     dkms_built: dict[str, object] | None = None
-    if not compile_only:
+    if host_staging is not None:
         _verify_install(host_staging, cfg)
         if dkms:
             from . import dkms_build
@@ -2372,144 +2859,47 @@ fi""")
                 version=version.version,
             )
 
-    # Record per-(target, arch) stamps on the host filesystem so a
-    # subsequent build for the OTHER arch sees them as missing and
-    # forces a fresh autogen+configure pass.
-    suffix = _stamp_suffix(target, arch)
-    (lustre_tree / f".ltvm-kernel-{suffix}").write_text(kver + "\n")
-    stamp_kconfig = lustre_tree / f".ltvm-kconfig-{suffix}"
-    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
-    if (
-        kconfig_used != _hash_file(build_tree / ".config")
-        or symvers_hash != _hash_file(build_tree / "Module.symvers")
-        or (vmlinux_used and vmlinux_used != vmlinux_id(build_tree))
-    ):
-        stamp_kconfig.unlink(missing_ok=True)
-        stamp_symvers.unlink(missing_ok=True)
-        stamp_vmlinux.unlink(missing_ok=True)
-        if not compile_only:
-            # it was installed over: nothing may ship or take it as fresh
-            (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
-            (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
-            shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
-        raise RuntimeError(
-            f"The kernel at {build_tree} was rebuilt during this build; "
-            f"build again"
-        )
-    if kconfig_used:
-        stamp_kconfig.write_text(kconfig_used + "\n")
-    else:
-        stamp_kconfig.unlink(missing_ok=True)
-    if symvers_hash:
-        stamp_symvers.write_text(symvers_hash + "\n")
-    else:
-        stamp_symvers.unlink(missing_ok=True)
-    if vmlinux_used:
-        stamp_vmlinux.write_text(vmlinux_used + "\n")
-    else:
-        stamp_vmlinux.unlink(missing_ok=True)
-    (lustre_tree / f".ltvm-server-{suffix}").write_text(
-        str(enable_server) + "\n"
+    _stamp_tree(
+        lustre_tree,
+        build_tree,
+        suffix,
+        kver,
+        kernel_used,
+        enable_server=enable_server,
+        cfg_hash=cfg_hash,
+        host_staging=host_staging,
     )
-    (lustre_tree / f".ltvm-configure-{suffix}").write_text(cfg_hash + "\n")
-    if compile_only:
+    if host_staging is None:
+        ko_count = _finish_compile_only(lustre_tree, version, cfg)
+    else:
+        edited = _stamp_staging(host_staging, lustre_tree, kver, sources_read)
+        meta = _staging_meta(
+            kver=kver,
+            resolved_kernel=resolved_kernel,
+            target=target,
+            arch=arch,
+            kernel_used=kernel_used,
+            lustre_hash=_hash_staged_modules(host_staging),
+            setup_source=None if edited else setup_source,
+            options=options,
+            version=version,
+            cfg_hash=cfg_hash,
+            dkms_built=dkms_built,
+        )
+        (host_staging / ".ltvm-staging-meta.json").write_text(
+            json.dumps(meta, indent=2) + "\n"
+        )
+        _record_sources(host_staging, lustre_tree)
         for line in check_configured(lustre_tree, version):
             print(line)
-        n_ko = len(built_modules(lustre_tree))
-        if not n_ko and configure_builds_modules(cfg):
-            raise RuntimeError(
-                "Lustre compile check failed: make succeeded but built "
-                "no kernel modules"
-            )
-        print(f"--- Compile complete: {n_ko} kernel modules, nothing installed")
-        return {
-            "lustre_tree": str(lustre_tree),
-            "kernel_tree": str(build_tree),
-            "kernel_version": kver,
-            "ko_count": n_ko,
-            "container": container_tag,
-            "staging": None,
-        }
-    # Drop a build stamp at the staging root.  cmd_deploy uses it as
-    # the reference mtime for the source-tree freshness check, so an
-    # in-place rewrite of an existing .ko file under
-    # lib/modules/.../extra/ (which doesn't update the staging dir's
-    # own mtime) still gets a fresh "newer than this" comparison.
-    # A source saved while the build ran may have missed its compile, so
-    # the stamp must then be older than it.
-    stamp = host_staging / ".ltvm-staging-stamp"
-    stamp.write_text(kver + "\n")
-    if edited := _source_edited_since(lustre_tree, sources_read):
-        print(
-            f"  {edited} was saved during the build; the next deploy rebuilds"
-        )
-        os.utime(stamp, ns=(sources_read, sources_read))
-    # Per-kernel meta so build-image --with-lustre can invalidate its
-    # cache when a rebuilt Lustre lands new modules.  Two separate
-    # signals, because they answer different questions:
-    #   module_symvers_sha256 -- the *kernel's* ABI.  Changes when the
-    #     kernel is rebuilt (e.g. an edited kernel patch).
-    #   lustre_modules_sha256 -- the *Lustre* modules just staged.
-    #     Changes when Lustre source is rebuilt against an unchanged
-    #     kernel, which the symvers hash cannot see.
-    lustre_hash = _hash_staged_modules(host_staging)
-    meta_text = json.dumps(
-        {
-            "kernel_version": kver,
-            "kernel_name": resolved_kernel,
-            "target": target,
-            "arch": arch,
-            "module_symvers_sha256": symvers_hash,
-            # The kernel config configure probed, and the vmlinux the
-            # modules' BTF is split against.
-            "kernel_config_sha256": kconfig_used or "",
-            "kernel_vmlinux_id": vmlinux_used,
-            "lustre_modules_sha256": lustre_hash,
-            "setup_source": None if edited else setup_source,
-            "setup_configure": extra_configure or [],
-            "setup_version": version.version,
-            # What this staging was configured with.  cmd_deploy's
-            # fast path compares these before deciding it can skip the
-            # build; without them its only input was source-file
-            # mtimes, so a rebuilt kernel or changed configure flags
-            # silently shipped the previous build's modules.
-            "configure_sha256": cfg_hash,
-            "enable_server": enable_server,
-            # Which ZFS this Lustre was built against, or None.
-            # deploy-lustre reads it to decide whether to ship the
-            # matching ZFS artifact alongside these modules -- osd_zfs.ko
-            # and mount_osd_zfs.so are useless in a VM without it.
-            "zfs_version": zfs_version,
-            # The ZFS artifact it was linked against: the shared one or,
-            # for a user who cannot write that, their own copy.
-            "zfs_dir": str(Path(zfs_src).parent) if zfs_src else None,
-            # The hardware LNDs built (--lnds), and their pinned deps.
-            **({"lnds": lnd_deps.identity(lnds)} if lnds else {}),
-            # The packages the modules came from (--dkms).
-            **({"dkms": dkms_built} if dkms_built else {}),
-        },
-        indent=2,
-    )
-    (host_staging / ".ltvm-staging-meta.json").write_text(meta_text + "\n")
-    # Which source each verbatim-installed file came from, so deploy can
-    # catch a script edited after this install (see staging_sources).
-    from .staging_sources import write_manifest
-
-    try:
-        write_manifest(host_staging, lustre_tree)
-    except OSError as e:
-        print(f"--- WARNING: could not record staged sources: {e}")
-
-    for line in check_configured(lustre_tree, version):
-        print(line)
-    ko_files = list(host_staging.rglob("*.ko"))
-    print(f"--- Build complete: {len(ko_files)} kernel modules")
+        ko_count = len(list(host_staging.rglob("*.ko")))
+        print(f"--- Build complete: {ko_count} kernel modules")
 
     return {
         "lustre_tree": str(lustre_tree),
         "kernel_tree": str(build_tree),
         "kernel_version": kver,
-        "ko_count": len(ko_files),
+        "ko_count": ko_count,
         "container": container_tag,
-        "staging": str(host_staging),
+        "staging": str(host_staging) if host_staging else None,
     }

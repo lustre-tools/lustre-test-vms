@@ -36,12 +36,8 @@ differ from the first attempt's) and summary.json.
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import errno
-import fcntl
-import functools
-import hashlib
 import json
 import math
 import os
@@ -50,16 +46,14 @@ import select
 import shlex
 import shutil
 import signal
-import statistics
 import subprocess
 import sys
 import tempfile
-import textwrap
 import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Any
@@ -72,122 +66,81 @@ from . import (
     fork_cache,
     fork_net,
     launch_waits,
-    ltsh_placement,
-    ltsh_preflight,
-    ltsh_queue,
     mem_packing,
     mem_pool,
     mem_snapshot_qmp,
     mem_watch,
     mount_state,
-    page_reporting,
     qemu_run,
+    queue_base,
     queue_share,
     random_order,
     remote_host,
     resource_estimate,
     run_record,
     suite_capture,
-    suite_changes,
     suite_fork,
-    suite_needs,
     suite_nested,
     suite_plan,
     suite_require,
     suite_run,
     suite_schedule,
     suite_shape,
-    suite_slow,
-    vm_claim,
     vm_fork,
     vm_power,
 )
 from .host_setup import is_macos
-from .qemu_run import die
-from .suite_run import RunStatus, SuiteTarget, Unreachable
-from .suite_shape import keeps_mounted
-from .suite_shape import snapshot_shape_refusal as snapshot_shape_refusal
+from .queue_base import (
+    CONTROL,
+    DEFAULT_MAX_CLUSTERS,
+    FRAMEWORK_STEPS,
+    LOG,
+    MAX_ATTEMPTS,
+    RETRY_PAUSE,
+    STATE,
+    _fmt,
+    _named_roles,
+    control_values,
+    fills_targets,
+    job_shape,
+    kill_group,
+    machine_caps,
+    paused_seconds,
+    proc_start,
+    random_seed,
+    retry_exclusions,
+    run_order,
+    scripts_tree,
+    slots_of,
+    subname,
+    wait_label,
+)
+from .queue_summary import mandatory_report
+from .queue_watch import DISK_POLL_S, DiskWatch, FollowedRun, QueueWatch
+from .suite_run import RunOptions, RunStatus, SuiteTarget, Unreachable
+from .suite_shape import keeps_mounted, snapshot_shape_refusal
 from .vm_state import (
-    DISK_CACHE_MODES,
     EXIT_ERROR,
     EXIT_OK,
-    EXIT_UNMET,
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
     VMNotFound,
 )
 
-DEFAULT_CHUNK_MINUTES = 40.0
-STATE = "queue.json"
-LOG = "queue.log"
-LOCK = ".runner.lock"
-# `--set` writes the runner's new limits here; the runner applies them
-# within a second and removes it.
-CONTROL = "control.json"
-# How often the disk watch measures free space and asks the queue's
-# guests whether QEMU paused them on a write error.
-DISK_POLL_S = 10
-DISK_GUARD = disk_floor.GUARD
 # One blocking wait in the guest lasts this long, so the runner looks at
 # the job's time limit in between.
 WAIT_WINDOW = 120
 # How long a node may not answer before its job is lost.  A crash,
 # dumped and rebooted, is back well inside it.
 LOST_SECONDS = 600
-RETRY_PAUSE = 10
-TERMINAL_RECOVERY_SECONDS = 60
-MAX_ATTEMPTS = 2
 # A worker whose VM cannot be made this many times in a row stops.
 MAX_SETUP_FAILURES = 2
 SHAPE_RETRY_SECONDS = 15.0
-DEFAULT_PREFIX = "ltvmq"
-DEFAULT_MAX_VMS = 4
-DEFAULT_MAX_CLUSTERS = 1
-# What auster records beside the subtests: counted only when they fail.
-FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
-# Skips the run's own exclusions make (EXCEPT, ALWAYS_EXCEPT, SLOW,
-# whose message replaces the other two): not the shape's doing, so not
-# a placed subtest's error.
-_EXCLUDED_SKIP = re.compile(r"^skipping ((ALWAYS )?excluded|SLOW) test ")
 
 
-def now() -> float:
-    return time.time()
-
-
-# Why a machine's create was held before its VM booted: the queue's own
-# gates, and the holds launch_qemu records inside create (launch_waits).
-WAIT_LABELS = {
-    "disk": "disk space",
-    "memory": "host memory",
-    "cpu": "host CPUs",
-    "share": "fair share",
-    "stagger": "create stagger",
-    "cluster_lock": "another cluster's create",
-    "launch_lock": "another machine's start",
-    "inputs": "the template check",
-    "create": "making the VM",
-    "unknown": "not broken down",
-    "limit": "the machine limit",
-}
 # How long the scheduler finds no disk for a machine before it says so.
 SHORT_LOG_SECONDS = 60.0
-
-
-def wait_label(reason: str) -> str:
-    return WAIT_LABELS.get(reason, reason)
-
-
-def _fmt(seconds: float | None) -> str:
-    if seconds is None:
-        return "-"
-    s = int(round(seconds))
-    if s < 60:
-        return f"{s}s"
-    if s < 3600:
-        return f"{s // 60}m{s % 60:02d}s"
-    return f"{s // 3600}h{s % 3600 // 60:02d}m"
 
 
 # -- talking to ltvm and the guest ----------------------------------------
@@ -773,7 +726,7 @@ class Ops:
         self, vm: str, job: dict[str, Any], run_id: str, *, fresh: bool = False
     ) -> None:
         """Start the run that formats and mounts Lustre as *job* would,
-        and stops there (suite_run.run_script's mount_only)."""
+        and stops there (RunOptions.mount_only)."""
         spec = self.spec(job_shape(job))
         env, _sel = suite_run.split_selection(
             suite_shape.env(spec) + list(job.get("env") or [])
@@ -783,15 +736,17 @@ class Ops:
                 self._t(vm),
                 run_id,
                 job["suite"],
-                env=env,
-                # Jobs of any suite and either SLOW start from a template.
-                slow=not fresh
-                and bool(self.cfg.get("slow") or spec.get("slow")),
-                short_timeouts=bool(self.cfg.get("short_timeouts")),
-                real_nids=bool(self.cfg.get("real_nids")),
-                keep_mounted=True,
-                mount_only=True,
-                fresh_mount=fresh,
+                RunOptions(
+                    env=env,
+                    # Jobs of any suite and either SLOW start from a template.
+                    slow=not fresh
+                    and bool(self.cfg.get("slow") or spec.get("slow")),
+                    short_timeouts=bool(self.cfg.get("short_timeouts")),
+                    real_nids=bool(self.cfg.get("real_nids")),
+                    keep_mounted=True,
+                    mount_only=True,
+                    fresh_mount=fresh,
+                ),
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -928,26 +883,28 @@ class Ops:
                 self._t(vm),
                 run_id,
                 job["suite"],
-                only=" ".join(only) if only else sel.get("only"),
-                except_=excl or None,
-                start_at=None if only else sel.get("start_at"),
-                stop_at=None if only else sel.get("stop_at"),
-                env=env,
-                slow=bool(self.cfg.get("slow") or spec.get("slow")),
-                short_timeouts=bool(self.cfg.get("short_timeouts")),
-                real_nids=bool(self.cfg.get("real_nids")),
-                timewarp=timewarp,
-                timewarp_budget=self.cfg.get("timewarp_budget")
-                if timewarp
-                else None,
-                keep_mounted=not fills_targets(job)
-                and keeps_mounted(self.cfg, spec),
-                reuse=reuse,
-                fork_mount=fork_mount,
-                random_seed=seed,
-                random_record=order_rec,
-                census=bool(self.cfg.get("wait_census")),
-                **options,
+                RunOptions(
+                    only=" ".join(only) if only else sel.get("only"),
+                    except_=excl or None,
+                    start_at=None if only else sel.get("start_at"),
+                    stop_at=None if only else sel.get("stop_at"),
+                    env=env,
+                    slow=bool(self.cfg.get("slow") or spec.get("slow")),
+                    short_timeouts=bool(self.cfg.get("short_timeouts")),
+                    real_nids=bool(self.cfg.get("real_nids")),
+                    timewarp=timewarp,
+                    timewarp_budget=self.cfg.get("timewarp_budget")
+                    if timewarp
+                    else None,
+                    keep_mounted=not fills_targets(job)
+                    and keeps_mounted(self.cfg, spec),
+                    reuse=reuse,
+                    fork_mount=fork_mount,
+                    random_seed=seed,
+                    random_record=order_rec,
+                    census=bool(self.cfg.get("wait_census")),
+                    **options,
+                ),
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -1095,81 +1052,6 @@ class Ops:
                 pass
 
 
-def proc_start(pid: int) -> str | None:
-    """When process *pid* started, as the kernel counts it, so a pid
-    reused by another process is not taken for it."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        return stat.rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError):
-        pass
-    try:
-        r = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout.strip() or None
-
-
-# An ltvm stopping its build container (podman_run) takes up to 41 s.
-KILL_GRACE = 60.0
-
-
-def kill_group(
-    pgid: int,
-    grace: float = KILL_GRACE,
-    child: subprocess.Popen[Any] | None = None,
-) -> None:
-    """SIGTERM process group *pgid*, then SIGKILL what is left of it
-    after *grace* seconds.  *child* is its leader when that is this
-    process's child: until it is reaped the group still exists."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return
-    end = time.monotonic() + grace
-    while time.monotonic() < end:
-        if child is not None:
-            child.poll()
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
-            return
-        time.sleep(0.2)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
-def stop_child(child: dict[str, Any]) -> bool:
-    """Stop an ltvm child a dead runner left, if it is still that
-    process; True when one was stopped."""
-    pid = int(child.get("pid") or 0)
-    if pid <= 0 or child.get("start") is None:
-        return False
-    if proc_start(pid) != child["start"]:
-        return False
-    try:
-        if os.getpgid(pid) != pid:
-            return False
-    except (ProcessLookupError, PermissionError):
-        return False
-    kill_group(pid)
-    return True
-
-
-def suite_label(job: dict[str, Any]) -> str:
-    """The job's suite as reports name it (SuiteSpec.label)."""
-    if outer := job.get("outer"):
-        return f"{outer['suite']}/{outer['subtest']}"
-    return str(job["suite"])
-
-
 def run_key(job: dict[str, Any]) -> list[Any]:
     """What two jobs share when one may run on the Lustre the other left
     mounted: the suite auster runs and its environment (the machine fixes
@@ -1178,60 +1060,8 @@ def run_key(job: dict[str, Any]) -> list[Any]:
     return [suite, sorted(job.get("env") or [])]
 
 
-def fills_targets(job: dict[str, Any]) -> bool:
-    return bool(job.get("fills") or job.get("reformat"))
-
-
-def mark_fresh(
-    jobs: list[dict[str, Any]],
-    headers: dict[str, dict[str, suite_needs.Needs]] | None = None,
-    cfg: dict[str, Any] | None = None,
-) -> None:
-    """Mark the single-VM jobs SUBTEST_NEEDS moved subtests with a
-    memory floor to: they run on a VM that has run no other job, since
-    sanity 51f ran out of memory on ZFS after 470 other subtests on the
-    same VM and passed on a fresh one."""
-    config = cfg or {}
-    default = config.get("shapes", {}).get(
-        config.get("default_shape", "single"), {}
-    )
-    for j in jobs:
-        needs = (headers or {}).get(j["suite"], {})
-        tests = j.get("tests") or []
-        fills = {
-            t: needs[t].fills for t in tests if t in needs and needs[t].fills
-        }
-        if fills:
-            j["fills"] = fills
-        if (
-            j.get("placed")
-            and j["kind"] == suite_shape.SINGLE
-            and any(
-                needs[t].vm_memory > default.get("mem", 0)
-                if t in needs and "memory" in needs[t].fields
-                else suite_shape.memory_floor(j["suite"], t)
-                for t in tests
-            )
-        ):
-            j["fresh"] = True
-
-
-def paused_seconds(att: dict[str, Any], t: float) -> float:
-    """How long the watcher has held the attempt's machine paused."""
-    held = float(att.get("paused_s") or 0)
-    if att.get("paused_at"):
-        held += max(0.0, t - float(att["paused_at"]))
-    return held
-
-
 # Before a shape's name: the machine its base template is made on.
 BASE_OF = "base of "
-
-
-def job_shape(job: dict[str, Any]) -> str:
-    """The shape a job runs on; a state from before shapes has only
-    its kind."""
-    return str(job.get("shape") or job.get("kind") or "single")
 
 
 # The tag of the memory snapshot each machine of a --snapshots queue
@@ -1260,6 +1090,17 @@ class RestoreLost(Exception):
 class Outcome:
     verdict: str
     rebuild: bool
+
+
+@dataclass
+class RunEnd:
+    """How an attempt's run ended, once its results were asked for."""
+
+    verdict: str
+    status: RunStatus | None
+    # Where its results are; None when there are none.  An ordinary run's
+    # may be what a failed copy left; a timewarp run's are complete.
+    dest: Path | None
 
 
 class Queue:
@@ -1576,7 +1417,7 @@ class Queue:
                 "shape": shape,
                 "kind": self.kind_of(shape),
                 "nodes": suite_shape.size(self.ops.spec(shape))[0],
-                "created": now(),
+                "created": queue_base.now(),
                 "booted": None,
                 "up": None,
                 "destroyed": None,
@@ -1642,7 +1483,7 @@ class Queue:
             raise
         except NotOurs:
             with self.lock:
-                rec["destroyed"] = now()
+                rec["destroyed"] = queue_base.now()
                 rec["result"] = "not ours"
                 self.save()
             raise
@@ -1656,7 +1497,7 @@ class Queue:
             vcpus, mem, booted, nodes = self.ops.resources(vm, shape)
             with self.lock:
                 rec["vcpus"], rec["mem"], rec["nodes"] = vcpus, mem, nodes
-                rec["booted"] = booted or now()
+                rec["booted"] = booted or queue_base.now()
                 self.save()
             self.log(f"{vm}: deploying")
             ok = self.ops.deploy(vm, shape)
@@ -1671,7 +1512,7 @@ class Queue:
                 raise NotOurs(vm)
             return False
         with self.lock:
-            rec["up"] = now()
+            rec["up"] = queue_base.now()
             rec["result"] = "up"
             self.save()
         waits = {r: s for r, s in rec["waits"].items() if s >= 1}
@@ -2177,7 +2018,7 @@ class Queue:
             return False
         with self.lock:
             rec.update(
-                up=now(),
+                up=queue_base.now(),
                 booted=min(w.last_boot for w in workers),
                 result="up",
                 vcpus=sum(w.vcpus for w in workers),
@@ -2244,7 +2085,7 @@ class Queue:
         before it began, and give back the disk room it was let
         through for."""
         with self.lock:
-            rec["destroyed"] = now()
+            rec["destroyed"] = queue_base.now()
             rec["result"] = result
             rec["waiting"] = None
             self.save()
@@ -2266,7 +2107,7 @@ class Queue:
         if rec is None:
             yield
             return
-        t0 = now()
+        t0 = queue_base.now()
         with self.lock:
             rec["waiting"] = {"reason": reason, "since": t0}
             self.save()
@@ -2276,7 +2117,7 @@ class Queue:
             with self.lock:
                 rec["waiting"] = None
                 if reason != "create":
-                    self._add_wait(rec, reason, now() - t0)
+                    self._add_wait(rec, reason, queue_base.now() - t0)
                 self.save()
 
     def gate(
@@ -2308,16 +2149,18 @@ class Queue:
             self.stagger_scheduled_create(vm, interval)
             return
         with self.stagger:
-            pause = self.next_create - now()
+            pause = self.next_create - queue_base.now()
             if pause > 0:
                 with self.held(vm, "stagger"):
                     time.sleep(pause)
-            self.next_create = now() + interval
+            self.next_create = queue_base.now() + interval
 
     def stagger_scheduled_create(self, vm: str, interval: float) -> None:
         with self.lock:
             allocation = self.allocations.get(vm)
-            order = allocation[1] if allocation is not None else now()
+            order = (
+                allocation[1] if allocation is not None else queue_base.now()
+            )
         with self.stagger:
             self.create_order[vm] = order
             try:
@@ -2327,18 +2170,18 @@ class Queue:
                         self.create_order, key=self.create_order.__getitem__
                     )
 
-                if self.next_create > now() or not first():
+                if self.next_create > queue_base.now() or not first():
                     with self.held(vm, "stagger"):
                         while not self.stopping:
                             if first():
-                                pause = self.next_create - now()
+                                pause = self.next_create - queue_base.now()
                                 if pause <= 0:
                                     break
                                 self.stagger.wait(pause)
                             else:
                                 self.stagger.wait()
                 if not self.stopping:
-                    self.next_create = now() + interval
+                    self.next_create = queue_base.now() + interval
             finally:
                 self.create_order.pop(vm)
                 self.stagger.notify_all()
@@ -2365,12 +2208,14 @@ class Queue:
                 if self.over_limit(kind):
                     raise Retire(vm)
                 if since is None:
-                    since = now()
+                    since = queue_base.now()
                     hold.enter_context(self.held(vm, "disk"))
                     self.log(f"{vm}: waiting for disk space: {r.reason}")
                 d.wait(DISK_POLL_S)
         if since is not None:
-            self.log(f"{vm}: held {_fmt(now() - since)} for disk space")
+            self.log(
+                f"{vm}: held {_fmt(queue_base.now() - since)} for disk space"
+            )
 
     def machine_yields(self, vm: str, shape: str) -> bool:
         """Whether the machine *vm*, whose job just ended, should be
@@ -2401,7 +2246,7 @@ class Queue:
         if self.registration is None:
             return
         held: queue_share.Held | None = None
-        since = now()
+        since = queue_base.now()
         hold = contextlib.ExitStack()
         try:
             while not self.stopping:
@@ -2441,7 +2286,9 @@ class Queue:
             hold.close()
             if held is not None:
                 held.close()
-                self.log(f"{vm}: held {_fmt(now() - since)} for fair share")
+                self.log(
+                    f"{vm}: held {_fmt(queue_base.now() - since)} for fair share"
+                )
 
     def tear_down(self, vm: str, shape: str | None = None) -> bool:
         """Destroy machine *vm* if it is the queue's.  False when one is
@@ -2467,11 +2314,11 @@ class Queue:
             rec = self.live_record(vm)
             if rec is not None:
                 if gone:
-                    rec["destroyed"] = now()
+                    rec["destroyed"] = queue_base.now()
                     if rec["result"] in ("up", "creating"):
                         rec["result"] = "done"
                 elif owned is False:
-                    rec["destroyed"] = now()
+                    rec["destroyed"] = queue_base.now()
                     rec["result"] = "not ours"
                 else:
                     rec["result"] = "destroy failed"
@@ -2528,7 +2375,7 @@ class Queue:
             **({"timewarp_requested": True} if timewarp else {}),
             "run_id": run_id,
             "only": job.get("only"),
-            "started": now(),
+            "started": queue_base.now(),
             "ended": None,
             "verdict": None,
             **(
@@ -2681,9 +2528,9 @@ class Queue:
             return None
         run_id = f"{job['id']}.mount.{time.strftime('%Y%m%d-%H%M%S')}"
         self.log(f"{vm}: formatting and mounting Lustre for its snapshot")
-        t0 = now()
+        t0 = queue_base.now()
         base = self.mount_for_snapshot(vm, job, run_id)
-        mount_s = round(now() - t0, 1)
+        mount_s = round(queue_base.now() - t0, 1)
         if base is None:
             with self.lock:
                 rec["snapshot_off"] = "the mount for it failed"
@@ -2695,9 +2542,9 @@ class Queue:
             )
             att["start"] = {"from": "format", "mount_failed": True}
             return False
-        t1 = now()
+        t1 = queue_base.now()
         got = self.ops.snapshot(vm, shape)
-        save_s = round(now() - t1, 1)
+        save_s = round(queue_base.now() - t1, 1)
         if got is None:
             if not self.all_running(vm, shape):
                 raise RestoreLost("the snapshot failed and left it stopped")
@@ -2717,7 +2564,7 @@ class Queue:
             "tag": SNAPSHOT_TAG,
             "key": snapshot_key(job),
             "base": base or None,
-            "taken": now(),
+            "taken": queue_base.now(),
             "mount_s": mount_s,
             "save_s": save_s,
             "paused_s": timings.get("paused_s"),
@@ -2765,10 +2612,10 @@ class Queue:
         except (Unreachable, RuntimeError, OSError) as e:
             self.log(f"{vm}: the mount did not start: {e}")
             return None
-        deadline = now() + MOUNT_TIMEOUT
+        deadline = queue_base.now() + MOUNT_TIMEOUT
         status: RunStatus | None = None
-        while not self.stopping and now() < deadline:
-            left = max(1, int(deadline - now()))
+        while not self.stopping and queue_base.now() < deadline:
+            left = max(1, int(deadline - queue_base.now()))
             try:
                 self.ops.wait(
                     vm, run_id, min(5 if preparing else WAIT_WINDOW, left)
@@ -2810,9 +2657,9 @@ class Queue:
         but changed nothing, on a machine no job left broken: the job
         then cleans up and formats, as do the machine's later ones.
         Raises RestoreLost otherwise."""
-        t0 = now()
+        t0 = queue_base.now()
         got = self.ops.restore(vm, shape)
-        took = round(now() - t0, 1)
+        took = round(queue_base.now() - t0, 1)
         if got is not None:
             with self.lock:
                 rec["at_snapshot"] = True
@@ -2892,162 +2739,59 @@ class Queue:
         the job's limit nor the wait for a node that does not answer."""
         att = job["attempts"][-1]
         rid = att["run_id"]
-        # A memory restore can undo even an acknowledged stop.
-        needs_stop = att.get("clock_stop_requested", False)
-        stop_attempted = False
-        limit = self.job_timeout(job)
-        order = {
-            t: i
-            for i, t in enumerate(
-                run_order(self.cfg, job, att.get("only") or job.get("tests"))
-                or []
-            )
-        }
-        lost_since: float | None = None
-        current: str | None = None
-        furthest = -1
-
-        def remember_progress(progress: str) -> None:
-            nonlocal current, furthest
-            for line in reversed(progress.splitlines()):
-                marker = suite_run.CURRENT_TEST.match(line)
-                if marker and marker[1] == job["suite"]:
-                    position = order.get(marker[2], -1)
-                    if position >= furthest and position >= 0:
-                        furthest, current = position, marker[2]
-                        break
-
-        status: RunStatus | None = None
+        run = FollowedRun(self, vm, job)
         verdict = ""
-        terminal_deadline: float | None = None
-
-        def remember_reboot(found: RunStatus | None) -> None:
-            if found is not None and found.rebooted:
-                with self.lock:
-                    att["rebooted"] = list(found.rebooted)
-
-        def remember_ack(found: RunStatus | None) -> None:
-            if found is not None and found.clock_stopped:
-                with self.lock:
-                    if att.pop("cleanup_unconfirmed", None):
-                        self.save()
-
-        def new_timeline(found: RunStatus | None) -> None:
-            nonlocal status, current, furthest, needs_stop
-            status = found
-            current = None
-            furthest = -1
-            if found is not None:
-                remember_progress(found.current)
-                remember_reboot(found)
-                remember_ack(found)
-            needs_stop = True
-            with self.lock:
-                att["clock_stop_requested"] = True
-                self.save()
-
-        def verification_expired() -> bool:
-            deadline = (
-                terminal_deadline
-                if terminal_deadline is not None
-                else att["started"] + limit + paused_seconds(att, now())
-            )
-            if now() <= deadline:
-                return False
-            with self.lock:
-                att["clock_stop_requested"] = True
-                att["cleanup_unconfirmed"] = True
-                self.save()
-            return True
-
         if (seen := att.get("seen_done")) is not None and not att.get(
             "timewarp_requested"
         ):
             # prepare_resume saw the run end; contact may be gone now.
-            status = RunStatus(rid, "done", rc=seen.get("rc"))
+            run.status = RunStatus(rid, "done", rc=seen.get("rc"))
             verdict = "done"
         while not verdict:
             if self.evicted(vm):
                 verdict = "evicted"
                 break
             if self.paused(vm):
-                lost_since = None
+                run.lost_since = None
                 self.sleep(1)
                 continue
-            if needs_stop:
+            if run.needs_stop:
                 if (
                     att.get("timewarp_requested")
-                    and stop_attempted
-                    and verification_expired()
+                    and run.stop_attempted
+                    and run.verification_expired()
                 ):
                     verdict = "verification-failed"
                     break
-                stop_attempted = True
+                run.stop_attempted = True
                 if not suite_run.stop_clock(vm, rid):
-                    try:
-                        status = self.ops.status(vm, rid)
-                    except Unreachable:
-                        status = None
-                    remember_reboot(status)
-                    remember_ack(status)
-                    if status is not None and status.clock_stopped:
-                        needs_stop = False
-                        lost_since = None
-                        continue
-                    if status is not None and status.state != "running":
-                        with self.lock:
-                            att["cleanup_unconfirmed"] = True
-                        verdict = (
-                            "crash" if att.get("rebooted") else "cleanup-failed"
-                        )
-                        break
-                    if status is not None:
-                        lost_since = None
-                        if now() > att["started"] + limit + paused_seconds(
-                            att, now()
-                        ):
-                            verdict = "timeout"
-                            break
-                        self.sleep(RETRY_PAUSE)
-                        continue
-                    lost_since = lost_since or now()
-                    if verification_expired():
-                        verdict = "verification-failed"
-                        break
-                    if now() - lost_since > self.lost_seconds:
-                        self.log(
-                            f"{vm}: no clock stop acknowledgement for {rid}"
-                        )
-                        verdict = "lost"
-                        break
-                    self.sleep(RETRY_PAUSE)
+                    verdict = run.stop_unanswered()
                     continue
-                needs_stop = False
-            deadline = att["started"] + limit + paused_seconds(att, now())
-            left = max(1, int(deadline - now()))
+                run.needs_stop = False
+            left = max(1, int(run.deadline() - queue_base.now()))
             try:
                 progress = self.ops.wait(vm, rid, min(WAIT_WINDOW, left))
             except Unreachable as e:
                 progress = e.stdout
-            remember_progress(progress or "")
+            run.remember_progress(progress or "")
             if self.evicted(vm) or self.paused(vm):
                 continue
             try:
-                status = self.ops.status(vm, rid)
+                status = run.status = self.ops.status(vm, rid)
             except Unreachable as e:
-                needs_stop = att.get("clock_stop_requested", False)
+                run.needs_stop = att.get("clock_stop_requested", False)
                 if self.evicted(vm) or self.paused(vm):
                     continue
-                lost_since = lost_since or now()
-                if now() - lost_since > self.lost_seconds:
+                run.lost_since = run.lost_since or queue_base.now()
+                if queue_base.now() - run.lost_since > self.lost_seconds:
                     self.log(f"{vm}: lost ({e})")
                     verdict = "lost"
                     break
                 self.sleep(RETRY_PAUSE)
                 continue
-            lost_since = None
-            remember_reboot(status)
-            remember_ack(status)
+            run.lost_since = None
+            run.remember_reboot(status)
+            run.remember_ack(status)
             if status is None:
                 if att.get("clock_stop_requested"):
                     self.drop_attempt(job)
@@ -3056,118 +2800,25 @@ class Queue:
                 break
             if att.get("clock_stop_requested") and not status.clock_stopped:
                 if status.state != "running":
-                    with self.lock:
-                        att["cleanup_unconfirmed"] = True
-                    verdict = (
-                        "crash" if att.get("rebooted") else "cleanup-failed"
-                    )
+                    verdict = run.ended_unconfirmed()
                     break
-                needs_stop = True
+                run.needs_stop = True
                 continue
-            remember_progress(status.current)
-            if status.rebooted:
-                # On a cluster the run lives on a client: a server that
-                # crashed and came back leaves it going, or ends it.
-                with self.lock:
-                    att["rebooted"] = list(status.rebooted)
-                self.log(
-                    f"{vm}: {', '.join(status.rebooted)} rebooted under "
-                    f"{job['id']}"
-                )
-            if status.crashed_off and "crashed_off" not in att:
-                with self.lock:
-                    att["crashed_off"] = list(status.crashed_off)
-                self.log(
-                    f"{vm}: {job['id']} crashed "
-                    f"{', '.join(status.crashed_off)} instead of cutting its "
-                    f"power: no host power service in reach"
-                )
+            run.remember_progress(status.current)
+            run.log_crashes(status)
             if status.state == "done":
                 if att.get("timewarp_requested"):
-                    if terminal_deadline is None:
-                        terminal_deadline = now() + TERMINAL_RECOVERY_SECONDS
-                    try:
-                        with vm_claim.deploy_lock(
-                            self.ops._t(vm).exec_node, required=True
-                        ):
-                            fresh = self.ops.status(vm, rid)
-                            if fresh is None or fresh.state != "done":
-                                new_timeline(fresh)
-                                if fresh is not None and fresh.state == "died":
-                                    if not fresh.clock_stopped:
-                                        with self.lock:
-                                            att["cleanup_unconfirmed"] = True
-                                    verdict = (
-                                        "crash"
-                                        if att.get("rebooted")
-                                        else "died"
-                                    )
-                                    break
-                                if verification_expired():
-                                    verdict = "verification-failed"
-                                    break
-                                continue
-                            if not fresh.clock_stopped:
-                                new_timeline(fresh)
-                                if verification_expired():
-                                    verdict = "verification-failed"
-                                    break
-                                continue
-                            status = fresh
-                            current = None
-                            furthest = -1
-                            remember_progress(fresh.current)
-                            remember_reboot(fresh)
-                            remember_ack(fresh)
-                            with self.lock:
-                                att["ending"] = True
-                            try:
-                                return self.finish_attempt(
-                                    vm,
-                                    job,
-                                    "done",
-                                    fresh,
-                                    current,
-                                    terminal=fresh,
-                                )
-                            except suite_run.TerminalChanged:
-                                with self.lock:
-                                    att.pop("ending", None)
-                                try:
-                                    fresh = self.ops.status(vm, rid)
-                                except Unreachable:
-                                    fresh = None
-                                new_timeline(fresh)
-                                if fresh is not None and fresh.state == "died":
-                                    if not fresh.clock_stopped:
-                                        with self.lock:
-                                            att["cleanup_unconfirmed"] = True
-                                    verdict = (
-                                        "crash"
-                                        if att.get("rebooted")
-                                        else "died"
-                                    )
-                                    break
-                                if verification_expired():
-                                    verdict = "verification-failed"
-                                    break
-                                continue
-                    except (
-                        vm_claim.DeployInProgress,
-                        vm_claim.ClaimError,
-                        Unreachable,
-                    ):
-                        if verification_expired():
-                            verdict = "verification-failed"
-                            break
-                        self.sleep(RETRY_PAUSE)
-                        continue
+                    ended = run.settle()
+                    if isinstance(ended, Outcome):
+                        return ended
+                    verdict = ended
+                    continue
                 verdict = "done"
                 break
             if status.state == "died" or status.rebooted:
                 verdict = "crash" if status.rebooted else "died"
                 break
-            if now() > att["started"] + limit + paused_seconds(att, now()):
+            if run.over_limit():
                 verdict = "timeout"
                 break
         with self.lock:
@@ -3176,7 +2827,7 @@ class Queue:
             if verdict != "evicted" and self.evicted(vm):
                 verdict = "evicted"
             att["ending"] = True
-        return self.finish_attempt(vm, job, verdict, status, current)
+        return self.finish_attempt(vm, job, verdict, run.status, run.current)
 
     def mount_state_check(
         self, job: dict[str, Any], att: dict[str, Any], dest: Path
@@ -3262,175 +2913,25 @@ class Queue:
             return self.evict_attempt(vm, job, att)
         requested = bool(att.get("timewarp_requested"))
         if requested and verdict == "timeout":
-            with self.lock:
-                att["clock_stop_requested"] = True
-                if not self.save():
-                    self.log(
-                        f"{vm}: clock stop intent for {att['run_id']} was not saved"
-                    )
-            if not suite_run.stop_clock(vm, att["run_id"]):
-                with self.lock:
-                    att["cleanup_unconfirmed"] = True
-                    self.save()
-                try:
-                    fresh = self.ops.status(vm, att["run_id"])
-                except Unreachable:
-                    fresh = None
-                if fresh is not None and fresh.rebooted:
-                    with self.lock:
-                        att["rebooted"] = list(fresh.rebooted)
-                        self.save()
-                if fresh is not None and fresh.clock_stopped:
-                    with self.lock:
-                        att.pop("cleanup_unconfirmed", None)
-                        self.save()
-        collected = False
-        dest: Path | None = None
-        if requested:
-            if verdict not in ("lost", "launch-failed", "verification-failed"):
-                for attempt in range(3):
-                    candidate = self.collection_dest(job, att)
-                    if terminal is None:
-                        collected = self.ops.collect(
-                            vm, att["run_id"], candidate
-                        )
-                    else:
-                        collected = self.ops.collect(
-                            vm, att["run_id"], candidate, terminal=terminal
-                        )
-                    if collected:
-                        dest = candidate
-                        break
-                    self.log(
-                        f"{vm}: could not collect {att['run_id']} (try {attempt + 1})"
-                    )
-                    if attempt < 2 and self.ops.exists(vm, job_shape(job)):
-                        self.sleep(RETRY_PAUSE)
-                    else:
-                        break
-                # Whether the copy completed: what a failed one left
-                # behind (kept for a crash's sake) may be cut short.
-                att["collected"] = bool(collected)
-            if collected and dest is not None:
-                att["dest"] = str(dest.relative_to(self.qdir))
-                att.pop("collection_error", None)
-                verdict, status = self.take_copy(
-                    vm, job, att, dest, verdict, status
-                )
-            elif verdict != "launch-failed":
-                att["collection_error"] = (
-                    "guest unavailable"
-                    if verdict == "lost"
-                    else "terminal verification failed"
-                    if verdict == "verification-failed"
-                    else "collection failed or was rejected"
-                )
-        else:
-            dest = self.qdir / att["dest"]
-            if verdict not in ("lost", "launch-failed"):
-                try:
-                    collected = self.ops.collect(vm, att["run_id"], dest)
-                except suite_run.CollectionRejected:
-                    self.log(
-                        f"{vm}: rejected {att['run_id']} results destination"
-                    )
-                    att.pop("dest", None)
-                    att["collection_error"] = (
-                        "destination contains timewarp results"
-                    )
-                    dest = None
-                    verdict = "collection-rejected"
-                else:
-                    att["collected"] = bool(collected)
-                    if collected:
-                        verdict, status = self.take_copy(
-                            vm, job, att, dest, verdict, status
-                        )
-                    else:
-                        self.log(f"{vm}: could not collect {att['run_id']}")
-                        if verdict == "done":
-                            # What a failed copy left is not the run's result.
-                            shutil.rmtree(dest, ignore_errors=True)
-                            verdict = "collection-failed"
+            self.stop_timed_out(vm, att)
+        end = (
+            self.collect_timewarp(vm, job, att, verdict, status, terminal)
+            if requested
+            else self.collect_ordinary(vm, job, att, verdict, status)
+        )
+        dest = end.dest
         summary = (
             suite_run.summarize(dest, timewarp=requested)
-            if dest is not None
-            and dest.is_dir()
-            and (collected or not requested)
+            if dest is not None and dest.is_dir()
             else {"counts": {}, "failures": [], "unfinished": []}
         )
-        crashed = bool(att.get("rebooted"))
         rows = (
             result_rows(dest, timewarp=requested, nested="outer" in job)
-            if dest is not None and (collected or not requested)
+            if dest is not None
             else []
         )
-        recorded = dict(rows)
-        tests = att.get("only") or job.get("tests")
-        if verdict == "done" and status and status.rc == 128 + signal.SIGKILL:
-            complete = (
-                all(recorded.get(t) for t in tests)
-                if tests
-                else summary.get("suites")
-                and all(s.get("status") for s in summary["suites"])
-                and not summary["unfinished"]
-            )
-            if not complete:
-                verdict = "crash" if crashed else "died"
-        omitted = set(job.get("except") or []) | set(
-            retry_exclusions(job, att.get("only"))
-        )
-        if verdict == "done" and not crashed and not requested and dest:
-            spec = self.ops.spec(job_shape(job))
-            # The plan looks under the queue's backend; a shape with its
-            # own has it in its tag.
-            fstype = (
-                "ldiskfs" if spec.get("zfs") or spec.get("mdt_fs") else None
-            )
-            if self.cfg.get("zfs"):
-                fstype = (
-                    "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"
-                )
-            suite_run.learn(
-                dest,
-                fstype,
-                suite_shape.tag(spec, self.cfg),
-                # The outer subtest took only this job's share of its time.
-                skip=omitted
-                | ({job["outer"]["subtest"]} if "outer" in job else set()),
-                timewarp=False,
-            )
-        ran = sum(
-            1
-            for name, st in rows
-            if st and name not in FRAMEWORK_STEPS and name not in omitted
-        )
-        if requested and verdict == "done" and status and status.rc == 125:
-            verdict = "cleanup-failed" if ran else "setup-fail"
-        if verdict == "done" and dest and (dest / "reformat-error").is_file():
-            verdict = "cleanup-failed"
-            self.log(f"{vm}: {job['id']} could not reformat the filled targets")
-        if requested and not collected and verdict == "done":
-            verdict = "collection-failed"
-        if (
-            verdict == "collection-rejected"
-            or requested
-            and not collected
-            and (
-                status is not None
-                and status.state == "done"
-                and status.rc not in (None, 0)
-                or (att.get("seen_done") or {}).get("rc") not in (None, 0)
-            )
-        ):
-            att["uncollected_failure"] = True
-        if verdict == "done" and ran == 0:
-            # A suite that skips itself (lnet-selftest without lst)
-            # records only its own SKIP; anything else ran nothing.
-            skipped = summary.get("suites") and all(
-                x.get("status") == "SKIP" for x in summary["suites"]
-            )
-            verdict = "skip" if skipped else "setup-fail"
+        verdict = self.judge(vm, job, att, end, summary, rows)
+        crashed = bool(att.get("rebooted"))
         if self.disk is not None and verdict == "done" and not crashed:
             self.disk.learn(job, att)
         if crashed or verdict in (
@@ -3443,41 +2944,8 @@ class Queue:
             "verification-failed",
             "collection-failed",
         ):
-            diagnostic_dest = (
-                dest
-                if dest is not None and (collected or not requested)
-                else self.collection_dest(job, att)
-            )
-            if crashed or verdict in ("crash", "timeout"):
-                error = self.ops.save_crash(vm, diagnostic_dest)
-                with self.lock:
-                    if (rec := self.live_record(vm)) is not None:
-                        rec["crash_dest"] = str(
-                            diagnostic_dest.relative_to(self.qdir)
-                        )
-                        if error:
-                            rec["crash_error"] = error
-                            self.log(f"{vm}: crash dump not saved: {error}")
-                        self.save()
-            self.ops.save_console(vm, diagnostic_dest)
-            if dest is None or (requested and not collected):
-                att["diagnostics"] = str(diagnostic_dest.relative_to(self.qdir))
-        with self.lock:
-            att["ended"] = now()
-            att["verdict"] = verdict
-            att["rc"] = status.rc if status else None
-            att["counts"] = summary["counts"]
-            if requested:
-                stats = summary.get("timewarp", {})
-                # A map of every subtest; timewarp.json keeps it.
-                if isinstance(stats.get("guard"), dict):
-                    stats["guard"].pop("tests", None)
-                att["timewarp"] = (
-                    stats
-                    if collected and stats.get("run_id") == att["run_id"]
-                    else {"incomplete": True}
-                )
-            self.save()
+            self.save_diagnostics(vm, job, att, verdict, dest)
+        self.record_end(att, verdict, end.status, summary)
         if requested and (tripped := suite_run.guard_tripped(att["timewarp"])):
             self.log(f"{vm}: {job['id']}: {tripped}")
         took = _fmt(att["ended"] - att["started"])
@@ -3500,86 +2968,351 @@ class Queue:
             self.log_mandatory(vm, job)
             return Outcome("skip", rebuild=False)
         if verdict == "done":
-            fails = len(summary["failures"]) + len(summary["unfinished"])
-            kept = (
-                not crashed
-                and not fails
-                and att["rc"] == 0
-                and not fills_targets(job)
-                and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
-            )
-            state = (
-                self.mount_state_check(job, att, dest)
-                if kept and dest is not None
-                else None
-            )
-            with self.lock:
-                job["state"] = "done"
-                job["vm"] = None
-                rec = self.live_record(vm)
-                if state is not None:
-                    att["mount_state"] = state
-                if (
-                    rec is not None
-                    and kept
-                    and not (state or {}).get("changed")
-                ):
-                    rec["mounted"] = run_key(job)
-                    rec["state_base"] = (state or {}).get("base")
-                self.save()
-            if self.dynamic() and not crashed and requested:
-                try:
-                    self.record_timewarp(job, att)
-                except Exception as e:  # noqa: BLE001
-                    self.log(f"{vm}: cannot record timewarp wall time: {e!r}")
-            if state and state.get("changed"):
-                after = (
-                    "the next job restores the snapshot"
-                    if self.usable_snapshot(rec, job_shape(job))
-                    else "the next job formats"
-                )
+            return self.settle_done(vm, job, att, summary, dest, took)
+        if (
+            requested
+            and dest is None
+            and verdict not in ("lost", "died", "crash", "timeout")
+        ):
+            current = None
+        return self.requeue_or_fail(vm, job, att, verdict, rows, current, took)
+
+    def stop_timed_out(self, vm: str, att: dict[str, Any]) -> None:
+        """Stop the clock of a timewarp run that is over its limit, before
+        its results are copied; the record says when the guest did not
+        confirm it."""
+        with self.lock:
+            att["clock_stop_requested"] = True
+            if not self.save():
                 self.log(
-                    f"{vm}: {job['id']} left {mount_state.describe(state)}; "
-                    + after
-                    + (
-                        f" (ltsh says {', '.join(state['suspects'])} change"
-                        " settings)"
-                        if state.get("suspects")
-                        else ""
-                    )
+                    f"{vm}: clock stop intent for {att['run_id']} was not saved"
                 )
+        if not suite_run.stop_clock(vm, att["run_id"]):
+            with self.lock:
+                att["cleanup_unconfirmed"] = True
+                self.save()
+            try:
+                fresh = self.ops.status(vm, att["run_id"])
+            except Unreachable:
+                fresh = None
+            if fresh is not None and fresh.rebooted:
+                with self.lock:
+                    att["rebooted"] = list(fresh.rebooted)
+                    self.save()
+            if fresh is not None and fresh.clock_stopped:
+                with self.lock:
+                    att.pop("cleanup_unconfirmed", None)
+                    self.save()
+
+    def collect_timewarp(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        status: RunStatus | None,
+        terminal: RunStatus | None,
+    ) -> RunEnd:
+        """Copy a timewarp run's results, each try to a directory of its
+        own, so that only a complete copy counts as the attempt's."""
+        dest: Path | None = None
+        if verdict not in ("lost", "launch-failed", "verification-failed"):
+            collected = False
+            for attempt in range(3):
+                candidate = self.collection_dest(job, att)
+                if terminal is None:
+                    collected = self.ops.collect(vm, att["run_id"], candidate)
+                else:
+                    collected = self.ops.collect(
+                        vm, att["run_id"], candidate, terminal=terminal
+                    )
+                if collected:
+                    dest = candidate
+                    break
+                self.log(
+                    f"{vm}: could not collect {att['run_id']} (try {attempt + 1})"
+                )
+                if attempt < 2 and self.ops.exists(vm, job_shape(job)):
+                    self.sleep(RETRY_PAUSE)
+                else:
+                    break
+            # Whether the copy completed: what a failed one left
+            # behind (kept for a crash's sake) may be cut short.
+            att["collected"] = bool(collected)
+        if dest is not None:
+            att["dest"] = str(dest.relative_to(self.qdir))
+            att.pop("collection_error", None)
+            verdict, status = self.take_copy(
+                vm, job, att, dest, verdict, status
+            )
+        elif verdict != "launch-failed":
+            att["collection_error"] = (
+                "guest unavailable"
+                if verdict == "lost"
+                else "terminal verification failed"
+                if verdict == "verification-failed"
+                else "collection failed or was rejected"
+            )
+        return RunEnd(verdict, status, dest)
+
+    def collect_ordinary(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        status: RunStatus | None,
+    ) -> RunEnd:
+        """Copy the results of a run without timewarp to the directory
+        chosen when it started."""
+        dest = self.qdir / att["dest"]
+        if verdict not in ("lost", "launch-failed"):
+            try:
+                collected = self.ops.collect(vm, att["run_id"], dest)
+            except suite_run.CollectionRejected:
+                self.log(f"{vm}: rejected {att['run_id']} results destination")
+                att.pop("dest", None)
+                att["collection_error"] = (
+                    "destination contains timewarp results"
+                )
+                return RunEnd("collection-rejected", status, None)
+            att["collected"] = bool(collected)
+            if collected:
+                verdict, status = self.take_copy(
+                    vm, job, att, dest, verdict, status
+                )
+            else:
+                self.log(f"{vm}: could not collect {att['run_id']}")
+                if verdict == "done":
+                    # What a failed copy left is not the run's result.
+                    shutil.rmtree(dest, ignore_errors=True)
+                    verdict = "collection-failed"
+        return RunEnd(verdict, status, dest)
+
+    def judge(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        end: RunEnd,
+        summary: dict[str, Any],
+        rows: list[tuple[str, str | None]],
+    ) -> str:
+        """The attempt's verdict, now that its results are read.  A run
+        that ended well teaches the planner its subtests' times."""
+        verdict, status, dest = end.verdict, end.status, end.dest
+        requested = bool(att.get("timewarp_requested"))
+        crashed = bool(att.get("rebooted"))
+        recorded = dict(rows)
+        tests = att.get("only") or job.get("tests")
+        if verdict == "done" and status and status.rc == 128 + signal.SIGKILL:
+            complete = (
+                all(recorded.get(t) for t in tests)
+                if tests
+                else summary.get("suites")
+                and all(s.get("status") for s in summary["suites"])
+                and not summary["unfinished"]
+            )
+            if not complete:
+                verdict = "crash" if crashed else "died"
+        omitted = set(job.get("except") or []) | set(
+            retry_exclusions(job, att.get("only"))
+        )
+        if verdict == "done" and not crashed and not requested and dest:
+            self.learn_times(job, dest, omitted)
+        ran = sum(
+            1
+            for name, st in rows
+            if st and name not in FRAMEWORK_STEPS and name not in omitted
+        )
+        if requested and verdict == "done" and status and status.rc == 125:
+            verdict = "cleanup-failed" if ran else "setup-fail"
+        if verdict == "done" and dest and (dest / "reformat-error").is_file():
+            verdict = "cleanup-failed"
+            self.log(f"{vm}: {job['id']} could not reformat the filled targets")
+        if requested and dest is None and verdict == "done":
+            verdict = "collection-failed"
+        if (
+            verdict == "collection-rejected"
+            or requested
+            and dest is None
+            and (
+                status is not None
+                and status.state == "done"
+                and status.rc not in (None, 0)
+                or (att.get("seen_done") or {}).get("rc") not in (None, 0)
+            )
+        ):
+            att["uncollected_failure"] = True
+        if verdict == "done" and ran == 0:
+            # A suite that skips itself (lnet-selftest without lst)
+            # records only its own SKIP; anything else ran nothing.
+            skipped = summary.get("suites") and all(
+                x.get("status") == "SKIP" for x in summary["suites"]
+            )
+            verdict = "skip" if skipped else "setup-fail"
+        return verdict
+
+    def learn_times(
+        self, job: dict[str, Any], dest: Path, omitted: set[str]
+    ) -> None:
+        """Keep the subtests' times for later plans, less *omitted*."""
+        spec = self.ops.spec(job_shape(job))
+        # The plan looks under the queue's backend; a shape with its
+        # own has it in its tag.
+        fstype = "ldiskfs" if spec.get("zfs") or spec.get("mdt_fs") else None
+        if self.cfg.get("zfs"):
+            fstype = "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"
+        suite_run.learn(
+            dest,
+            fstype,
+            suite_shape.tag(spec, self.cfg),
+            # The outer subtest took only this job's share of its time.
+            skip=omitted
+            | ({job["outer"]["subtest"]} if "outer" in job else set()),
+            timewarp=False,
+        )
+
+    def save_diagnostics(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        dest: Path | None,
+    ) -> None:
+        """Keep the console, and the dump of a crash or a hang, with the
+        attempt's results, or on their own when it has none."""
+        where = dest if dest is not None else self.collection_dest(job, att)
+        if att.get("rebooted") or verdict in ("crash", "timeout"):
+            error = self.ops.save_crash(vm, where)
+            with self.lock:
+                if (rec := self.live_record(vm)) is not None:
+                    rec["crash_dest"] = str(where.relative_to(self.qdir))
+                    if error:
+                        rec["crash_error"] = error
+                        self.log(f"{vm}: crash dump not saved: {error}")
+                    self.save()
+        self.ops.save_console(vm, where)
+        if dest is None:
+            att["diagnostics"] = str(where.relative_to(self.qdir))
+
+    def record_end(
+        self,
+        att: dict[str, Any],
+        verdict: str,
+        status: RunStatus | None,
+        summary: dict[str, Any],
+    ) -> None:
+        """Save the attempt's result.  Its job is settled after this: a
+        runner that dies in between leaves the job running, and --resume
+        follows it again."""
+        with self.lock:
+            att["ended"] = queue_base.now()
+            att["verdict"] = verdict
+            att["rc"] = status.rc if status else None
+            att["counts"] = summary["counts"]
+            if att.get("timewarp_requested"):
+                stats = summary.get("timewarp", {})
+                # A map of every subtest; timewarp.json keeps it.
+                if isinstance(stats.get("guard"), dict):
+                    stats["guard"].pop("tests", None)
+                att["timewarp"] = (
+                    stats
+                    if stats.get("run_id") == att["run_id"]
+                    else {"incomplete": True}
+                )
+            self.save()
+
+    def settle_done(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        summary: dict[str, Any],
+        dest: Path | None,
+        took: str,
+    ) -> Outcome:
+        """End a done job, and record what of its mount the next job can
+        use."""
+        requested = bool(att.get("timewarp_requested"))
+        crashed = bool(att.get("rebooted"))
+        fails = len(summary["failures"]) + len(summary["unfinished"])
+        kept = (
+            not crashed
+            and not fails
+            and att["rc"] == 0
+            and not fills_targets(job)
+            and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
+        )
+        state = (
+            self.mount_state_check(job, att, dest)
+            if kept and dest is not None
+            else None
+        )
+        with self.lock:
+            job["state"] = "done"
+            job["vm"] = None
+            rec = self.live_record(vm)
+            if state is not None:
+                att["mount_state"] = state
+            if rec is not None and kept and not (state or {}).get("changed"):
+                rec["mounted"] = run_key(job)
+                rec["state_base"] = (state or {}).get("base")
+            self.save()
+        if self.dynamic() and not crashed and requested:
+            try:
+                self.record_timewarp(job, att)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"{vm}: cannot record timewarp wall time: {e!r}")
+        if state and state.get("changed"):
+            after = (
+                "the next job restores the snapshot"
+                if self.usable_snapshot(rec, job_shape(job))
+                else "the next job formats"
+            )
             self.log(
-                f"{vm}: {job['id']} done in {took}: "
-                f"{summary['counts'].get('PASS', 0)} pass, {fails} fail, "
-                f"{summary['counts'].get('SKIP', 0)} skip"
+                f"{vm}: {job['id']} left {mount_state.describe(state)}; "
+                + after
                 + (
-                    "; a node rebooted, so the machine is remade"
-                    if crashed
+                    f" (ltsh says {', '.join(state['suspects'])} change"
+                    " settings)"
+                    if state.get("suspects")
                     else ""
                 )
             )
-            self.log_mandatory(vm, job)
-            if not requested and not crashed and not fails and att["rc"] == 0:
-                # Its results are in the queue's directory and its job
-                # is settled, so --resume will not look for the run.
-                self.ops.remove_run(vm, att["run_id"])
-            order = summary.get("random_order")
-            if order and not order["matches"]:
-                self.log(f"{vm}: {job['id']} {random_order.describe(order)}")
-            # Every subtest has its result; a machine a node crashed in
-            # is not reused.
-            return Outcome("done", rebuild=crashed)
-        rest, interrupted = self.remainder(
-            job,
-            att,
-            rows,
-            current
-            if not requested
-            or collected
-            or verdict in ("lost", "died", "crash", "timeout")
-            else None,
-            verdict,
+        self.log(
+            f"{vm}: {job['id']} done in {took}: "
+            f"{summary['counts'].get('PASS', 0)} pass, {fails} fail, "
+            f"{summary['counts'].get('SKIP', 0)} skip"
+            + ("; a node rebooted, so the machine is remade" if crashed else "")
         )
+        self.log_mandatory(vm, job)
+        if not requested and not crashed and not fails and att["rc"] == 0:
+            # Its results are in the queue's directory and its job
+            # is settled, so --resume will not look for the run.
+            self.ops.remove_run(vm, att["run_id"])
+        order = summary.get("random_order")
+        if order and not order["matches"]:
+            self.log(f"{vm}: {job['id']} {random_order.describe(order)}")
+        # Every subtest has its result; a machine a node crashed in
+        # is not reused.
+        return Outcome("done", rebuild=crashed)
+
+    def requeue_or_fail(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        rows: list[tuple[str, str | None]],
+        current: str | None,
+        took: str,
+    ) -> Outcome:
+        """The attempt left subtests without a result: queue them again,
+        or fail the job when its attempts are used up."""
+        tests = att.get("only") or job.get("tests")
+        rest, interrupted = self.remainder(job, att, rows, current, verdict)
         dead = verdict in ("lost", "died")
         advanced = (
             dead
@@ -3693,7 +3426,7 @@ class Queue:
                 self.disk.finish_sample(vm, att)
             self.disk.learn(job, att)
         exhausted = False
-        t = now()
+        t = queue_base.now()
         with self.lock:
             killed = float(att.get("killed_at") or t)
             paused = paused_seconds(att, killed)
@@ -3907,7 +3640,7 @@ class Queue:
                             continue
                         assert claimed is not None
                         shape = claimed
-                    t0 = now()
+                    t0 = queue_base.now()
                     if fork_job is not None:
                         if not self.dynamic():
                             self.unclaim(shape)
@@ -4355,7 +4088,7 @@ class Queue:
     def select_job(self, vm: str | None = None) -> suite_schedule.Job | None:
         if self.capacity is None or self.stopping:
             return None
-        t = now()
+        t = queue_base.now()
         active = []
         for name, (entry, since) in self.allocations.items():
             if name == vm:
@@ -4424,11 +4157,11 @@ class Queue:
         if was and was["reasons"].keys() == self.short.keys():
             since, logged = was["since"], was["logged"]
         else:
-            since, logged = now(), False
+            since, logged = queue_base.now(), False
         if (
             "disk" in self.short
             and not logged
-            and now() - since >= SHORT_LOG_SECONDS
+            and queue_base.now() - since >= SHORT_LOG_SECONDS
         ):
             self.log(f"no room for another machine: {self.short['disk']}")
             logged = True
@@ -4440,7 +4173,7 @@ class Queue:
     def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
         job["state"] = "assigned"
         job["vm"] = vm
-        self.allocations[vm] = (job, now())
+        self.allocations[vm] = (job, queue_base.now())
         self.save()
 
     def take_ready(self, vm: str, shape: str) -> dict[str, Any] | None:
@@ -4459,7 +4192,7 @@ class Queue:
         name = self.source_name(index)
         self.fork_building.add(group)
         self.fork_sources.add(name)
-        self.allocations[name] = (job, now())
+        self.allocations[name] = (job, queue_base.now())
 
         def build() -> None:
             try:
@@ -4483,14 +4216,14 @@ class Queue:
             for j in self.jobs():
                 if j["state"] == "running" and (vm := j.get("vm")):
                     self.log(f"{vm}: following {j['id']}")
-                    self.allocations[vm] = (j, now())
+                    self.allocations[vm] = (j, queue_base.now())
                     self.spawn(self.kind_of(job_shape(j)), self.index_of(vm), j)
         refresh = 0.0
         while not self.stopping:
             self.apply_control()
-            if now() >= refresh or self.resource_dirty:
+            if queue_base.now() >= refresh or self.resource_dirty:
                 self.refresh_resources()
-                refresh = now() + 5.0
+                refresh = queue_base.now() + 5.0
             with self.lock:
                 while (selected := self.select_job()) is not None:
                     group = self.fork_group(selected.entry)
@@ -4597,329 +4330,6 @@ class Queue:
         raise KeyError(vm)
 
 
-class QueueWatch:
-    """The watcher thread of a queue under ``[memory] packing =
-    pooled``: it reads the host every mem_watch.POLL_S seconds, steps
-    mem_watch.Watch, and pauses, resumes or kills the queue's machines
-    (and the build containers its own deploys started) as that says.  A
-    kill marks the machine evicting; its worker sees that, finishes the
-    attempt as evicted, and destroys the machine.  It touches nothing
-    else: with no candidate left it holds the queue's creates and logs
-    it.  While it runs it keeps mem_watch.WATCH_FILE in the queue's
-    directory, which is what makes the queue's guests evictable to
-    pooled admission."""
-
-    def __init__(
-        self,
-        q: Queue,
-        packing: mem_packing.Packing,
-        lines: mem_watch.Lines,
-        read: Callable[[float], mem_watch.Reading | None] = (
-            mem_watch.read_host
-        ),
-        builds: Callable[[], list[mem_pool.Tenant]] | None = None,
-    ) -> None:
-        self.q = q
-        self.packing = packing
-        self.watch = mem_watch.Watch(lines, packing)
-        self.read = read
-        self.builds = builds or (lambda: mem_pool.builds(packing.build_mb))
-        # Machine or build name -> when it was paused.
-        self.paused: dict[str, float] = {}
-        # Frozen builds' cgroups, by name.
-        self.scopes: dict[str, str] = {}
-        self.evicting: set[str] = set()
-        self.build_kills: list[float] = []
-        self.changed = threading.Event()
-        self.done = threading.Event()
-        self.thread: threading.Thread | None = None
-        self._level = mem_watch.OK
-        self._errors = 0
-        # Short with nothing of the queue's to pause or evict: logged
-        # once per spell.
-        self._stuck = False
-
-    @classmethod
-    def for_queue(cls, q: Queue) -> QueueWatch | None:
-        packing = mem_packing.settings()
-        if packing is None or not packing.pooled:
-            return None
-        from .qemu_run import _read_meminfo_mb, watch_reserve
-
-        reserve = watch_reserve(_read_meminfo_mb("MemTotal"))
-        lines = mem_watch.Lines.for_host(packing, reserve)
-        q.log(
-            f"pooled packing: watching host memory (soft {lines.soft} MiB, "
-            f"hard {lines.hard}, kill {lines.kill}, resume {lines.resume})"
-        )
-        return cls(q, packing, lines)
-
-    def admitting(self) -> bool:
-        return self.watch.admitting
-
-    def level(self) -> str:
-        return f"{self.watch.level}: {self.watch.reason}"
-
-    def protected(self) -> list[str]:
-        """The machines (and their nodes) the watcher will not evict:
-        their jobs have been evicted packing_evictions times."""
-        out: list[str] = []
-        with self.q.lock:
-            held = [
-                str(j["vm"])
-                for j in self.q.jobs()
-                if j.get("vm") and j.get("no_evict")
-            ]
-        for vm in held:
-            out.append(vm)
-            out += self.q.ops.nodes(vm, self._shape(vm))
-        return out
-
-    def _watch_dir(self) -> Path:
-        """Where admission looks for the queue's watcher: the directory
-        its owner id names."""
-        return mem_watch.queue_dir(self.q.ops.owner) or self.q.qdir
-
-    def heartbeat(self) -> None:
-        mem_watch.write_watching(self._watch_dir(), self.protected())
-
-    def start(self) -> None:
-        # Before the first create, so the queue's guests are admitted
-        # as evictable.
-        self.heartbeat()
-        self.thread = threading.Thread(
-            target=self.run, name="memory-watch", daemon=True
-        )
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.done.set()
-        if self.thread is not None:
-            self.thread.join(10)
-        self.release_all()
-        # The guests left behind are nobody's to evict now.
-        mem_watch.stop_watching(self._watch_dir())
-
-    def run(self) -> None:
-        while not self.done.wait(mem_watch.POLL_S):
-            try:
-                self.tick(now())
-            except Exception as e:  # noqa: BLE001 -- keep watching
-                self._errors += 1
-                if self._errors <= 3:
-                    self.q.log(f"memory watch: error {e!r}")
-
-    def candidates(self, t: float) -> list[mem_watch.Candidate]:
-        out = []
-        with self.q.lock:
-            for job in self.q.jobs():
-                vm = job.get("vm")
-                if job["state"] != "running" or not vm or not job["attempts"]:
-                    continue
-                att = job["attempts"][-1]
-                if (
-                    job.get("no_evict")
-                    or att.get("ending")
-                    or att.get("verdict")
-                    or vm in self.evicting
-                ):
-                    continue
-                work = t - att["started"] - paused_seconds(att, t)
-                out.append(
-                    mem_watch.Candidate(
-                        vm, mem_watch.VM, work, self.paused.get(vm)
-                    )
-                )
-        for b in self.builds():
-            # Only a build the queue's own deploy started: another
-            # session's is counted at its limit and never touched.
-            if not os.access(Path(b.path) / "cgroup.freeze", os.W_OK):
-                continue
-            if mem_pool.build_owner(b.path) != self.q.ops.owner:
-                continue
-            self.scopes[b.name] = b.path
-            out.append(
-                mem_watch.Candidate(
-                    b.name,
-                    mem_watch.BUILD,
-                    mem_pool.build_age(b.path),
-                    self.paused.get(b.name),
-                )
-            )
-        return out
-
-    def tick(self, t: float) -> None:
-        self.heartbeat()
-        r = self.read(t)
-        if r is None:
-            return
-        cands = self.candidates(t)
-        acts = self.watch.step(r, cands)
-        level = self.watch.level
-        short = level in (mem_watch.HARD, mem_watch.KILL)
-        if short and not cands and not self._stuck:
-            self._stuck = True
-            self.q.log(
-                f"memory watch: {level} ({self.watch.reason}) and nothing "
-                "of this queue's to pause or evict; holding new machines "
-                "(other guests are never touched)"
-            )
-            self.note(
-                mem_watch.Action("hold", "host", "host", self.watch.reason), t
-            )
-        elif not short:
-            self._stuck = False
-        if level != self._level:
-            self.q.log(
-                f"memory watch: {self._level} -> {level}"
-                + (f" ({self.watch.reason})" if self.watch.reason else "")
-            )
-            self._level = level
-            self.changed.set()
-            self.changed.clear()
-        for a in acts:
-            self.act(a, t)
-
-    def _shape(self, vm: str) -> str:
-        return self.q.shape_of(vm)
-
-    def _attempt(self, vm: str) -> dict[str, Any] | None:
-        for job in self.q.jobs():
-            if job.get("vm") == vm and job["state"] == "running":
-                att: dict[str, Any] = job["attempts"][-1]
-                return att
-        return None
-
-    def act(self, a: mem_watch.Action, t: float) -> None:
-        self.note(a, t)
-        if a.kind == mem_watch.BUILD:
-            self._build(a, t)
-            return
-        vm = a.name
-        if a.what == "pause":
-            try:
-                if not self.q.ops.pause(vm, self._shape(vm)):
-                    self.q.log(f"{vm}: could not pause it")
-                    return
-            except mem_snapshot_qmp.SnapshotQmpError as e:
-                self.q.log(
-                    f"{vm}: pause rollback failed, tracking until resumed: {e}"
-                )
-            with self.q.lock:
-                self.paused[vm] = t
-                att = self._attempt(vm)
-                if att is not None:
-                    att["paused_at"] = t
-                    att["pauses"] = int(att.get("pauses") or 0) + 1
-                self.q.save()
-            self.q.log(f"{vm}: paused ({a.reason})")
-        elif a.what == "resume":
-            if self._resume(vm, t):
-                self.q.log(f"{vm}: resumed ({a.reason})")
-        elif a.what == "kill":
-            with self.q.lock:
-                att = self._attempt(vm)
-                if att is None or att.get("ending"):
-                    return
-                if not self.q.ops.kill(vm, self._shape(vm)):
-                    self.q.log(f"{vm}: eviction failed")
-                    return
-                self.evicting.add(vm)
-                self.paused.pop(vm, None)
-                att["paused_s"] = round(paused_seconds(att, t), 1)
-                att.pop("paused_at", None)
-                att["killed_at"] = t
-                self.q.save()
-            self.q.log(f"{vm}: evicting ({a.reason})")
-
-    def _resume(self, vm: str, t: float) -> bool:
-        if not self.q.ops.resume(vm, self._shape(vm)):
-            self.q.log(f"{vm}: resume failed, still tracked as paused")
-            return False
-        with self.q.lock:
-            self.paused.pop(vm, None)
-            att = self._attempt(vm)
-            if att is not None and att.get("paused_at"):
-                att["paused_s"] = round(paused_seconds(att, t), 1)
-                att.pop("paused_at", None)
-            self.q.save()
-        return True
-
-    def _build(self, a: mem_watch.Action, t: float) -> None:
-        scope = self.scopes.get(a.name, "")
-        if a.what == "pause":
-            if mem_watch.cgroup_write(scope, "cgroup.freeze", "1"):
-                self.paused[a.name] = t
-                self.q.log(f"{a.name}: frozen ({a.reason})")
-        elif a.what == "resume":
-            mem_watch.cgroup_write(scope, "cgroup.freeze", "0")
-            self.paused.pop(a.name, None)
-            self.q.log(f"{a.name}: thawed ({a.reason})")
-        elif a.what == "kill":
-            if mem_watch.cgroup_write(scope, "cgroup.kill", "1"):
-                self.build_kills.append(t)
-                self.paused.pop(a.name, None)
-                self.q.log(f"{a.name}: killed ({a.reason})")
-
-    def note(self, a: mem_watch.Action, t: float) -> None:
-        with self.q.lock:
-            self.q.state.setdefault("watch_events", []).append(
-                {
-                    "t": round(t, 1),
-                    "what": a.what,
-                    "name": a.name,
-                    "kind": a.kind,
-                    "reason": a.reason,
-                }
-            )
-
-    def forget(self, vm: str) -> None:
-        """The machine is gone."""
-        self.evicting.discard(vm)
-        self.paused.pop(vm, None)
-
-    def killed_build(self, since: float) -> bool:
-        return any(k >= since for k in self.build_kills)
-
-    def release_all(self) -> None:
-        """Resume every paused machine and thaw every frozen build, as
-        the runner stops: nothing is left paused behind it."""
-        t = now()
-        for name in list(self.paused):
-            if name in self.scopes:
-                mem_watch.cgroup_write(self.scopes[name], "cgroup.freeze", "0")
-                self.paused.pop(name, None)
-            else:
-                self._resume(name, t)
-
-
-def queue_backend(cfg: dict[str, Any], kind: str) -> str:
-    from . import whpx_create
-
-    return whpx_create.backend_of_opts(suite_shape.create_opts(cfg, kind))
-
-
-def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
-    from . import whpx
-
-    root = (
-        whpx.overlays()
-        if queue_backend(cfg, kind) == whpx.BACKEND
-        else disk_floor.overlays_dir()
-    )
-    return root, disk_floor.disk_dir_of(
-        suite_shape.create_opts(cfg, kind)
-    ) or root
-
-
-def queue_disk_kinds(state: dict[str, Any]) -> set[str]:
-    kinds = {
-        str(rec.get("kind") or suite_shape.SINGLE)
-        for rec in [*state.get("jobs", []), *state.get("vms", [])]
-    }
-    return kinds or {suite_shape.SINGLE, suite_shape.CLUSTER}
-
-
 def template_shape(job: dict[str, Any]) -> str:
     """The shape of the machine *job*'s fork template is made on."""
     return (BASE_OF if job.get("fork_base") else "") + job_shape(job)
@@ -4929,943 +4339,6 @@ def template_disk_bytes(spec: dict[str, Any]) -> int:
     nodes, _, memory = suite_shape.size(spec)
     ram = memory if nodes == 1 else math.ceil(memory * 0.75)
     return (ram + 576 * nodes) * disk_floor.MIB
-
-
-class DiskWatch:
-    """Free disk space for the queue's machines (disk_floor), while the
-    runner runs.  Creates ask `admit`, which holds a machine until every
-    filesystem its disks go on keeps the floor after it and the queue's
-    running machines have grown to what they are expected to hold.  A
-    thread looks every DISK_POLL_S seconds: it logs once when a
-    filesystem falls below the floor and once when it is back, and asks
-    each of the queue's guests for QEMU's run state.  A guest QEMU
-    paused on a write error (io-error) is logged, counted as paused by
-    the job's follow loop, and sent QMP cont once the space is back.
-    Only the queue's own guests: another user's are never touched.
-
-    The room is the host's, not the queue's alone: `admit` takes the
-    host's admission lock, counts every other queue's and create's
-    reservation, and publishes the queue's own machines as its
-    reservation (disk_reserve).  If a measured machine outgrows its
-    reservation it owes a quarter more than it holds, or, with no
-    forecast, the remaining disk capacity.  If real free space
-    approaches the floor, discard a measured machine on that filesystem
-    so its job can restart when there is room."""
-
-    def __init__(
-        self,
-        q: Queue,
-        floor: int,
-        statvfs: Callable[[str], Any] = os.statvfs,
-    ) -> None:
-        from . import whpx
-
-        self.q = q
-        self.floor = floor
-        self.statvfs = statvfs
-        self.paths = {
-            kind: queue_disk_paths(q.cfg, kind)
-            for kind in (suite_shape.SINGLE, suite_shape.CLUSTER)
-        }
-        self.kinds = queue_disk_kinds(q.state)
-        self.fork_dir = disk_floor.overlays_dir()
-        self.ram_dirs = {
-            kind: whpx.file_ram_dir()
-            for kind in self.kinds
-            if queue_backend(q.cfg, kind) == whpx.BACKEND
-        }
-        # Machine -> its nodes QEMU paused on a write error.
-        self.io_error: dict[str, list[str]] = {}
-        self.low = False
-        self.last: disk_floor.Room | None = None
-        self._admit = threading.Lock()
-        self.reserve_dir = disk_reserve.reserve_dir()
-        self.reservation: disk_reserve.Reservation | None = None
-        self.history = disk_usage.History()
-        self.page_reporting = page_reporting.site_default()
-        packing = mem_packing.settings()
-        self.eviction_limit = (
-            packing.evictions if packing else mem_packing.DEFAULT_EVICTIONS
-        )
-        self._sample_lock = threading.Lock()
-        self._cpu_last: dict[
-            str, tuple[str, float, tuple[tuple[int, str], ...], float]
-        ] = {}
-        self.suites: dict[str, set[str]] = {}
-        for job in q.jobs():
-            self.suites.setdefault(job_shape(job), set()).add(job["suite"])
-        self.cond = threading.Condition()
-        self.done = threading.Event()
-        self.thread: threading.Thread | None = None
-        self._errors = 0
-
-    @classmethod
-    def for_queue(cls, q: Queue) -> DiskWatch:
-        floor = disk_floor.floor_of(q.cfg)
-        w = cls(q, floor)
-        dirs = sorted({str(path) for kind in w.kinds for path in w.paths[kind]})
-        q.log(
-            f"disk: keeping {disk_floor.fmt(floor)} free under "
-            f"{' and '.join(dirs)}"
-        )
-        return w
-
-    def root_dir(self, shape: str) -> Path:
-        return self.paths[self.q.kind_of(shape)][0]
-
-    def data_dir(self, shape: str) -> Path:
-        return self.paths[self.q.kind_of(shape)][1]
-
-    def _counted(self, rec: dict[str, Any]) -> bool:
-        """A machine that holds room: up, booted, or let through."""
-        return rec["destroyed"] is None and bool(
-            rec.get("up") or rec.get("booted") or rec.get("disk_admitted")
-        )
-
-    def _key(self, shape: str) -> str:
-        return disk_usage.profile(self.q.ops.spec(shape), self.q.cfg)
-
-    @staticmethod
-    def job_kind(rec: dict[str, Any]) -> str:
-        if rec.get("template"):
-            return disk_usage.TEMPLATE
-        return (
-            disk_usage.FORK
-            if disk_reserve.SharedBase.of(rec)
-            else disk_usage.ORDINARY
-        )
-
-    def forecast(
-        self,
-        shape: str,
-        suites: list[str] | set[str] | None = None,
-        *,
-        kind: str = disk_usage.ORDINARY,
-    ) -> dict[str, resource_estimate.Estimate]:
-        key = self._key(shape)
-        selected = self.suites.get(shape, ()) if suites is None else suites
-        learned = self.history.forecast(
-            key,
-            selected,
-            kind=disk_usage.ORDINARY if kind == disk_usage.TEMPLATE else kind,
-        )
-        spec = self.q.ops.spec(shape)
-        if kind == disk_usage.FORK:
-            learned = {**disk_usage.fork_prior(spec), **learned}
-        elif not learned and self.history.estimate(key, selected) is None:
-            learned = disk_usage.queue_prior(spec, self.q.cfg)
-        if self.page_reporting and (
-            memory := disk_usage.queue_memory(spec, self.q.cfg, kind)
-        ):
-            if kind == disk_usage.TEMPLATE:
-                learned[resource_estimate.MEMORY] = memory
-            else:
-                learned.setdefault(resource_estimate.MEMORY, memory)
-        return learned
-
-    def forecast_fields(
-        self,
-        name: str,
-        shape: str,
-        suites: list[str] | None = None,
-        *,
-        kind: str = disk_usage.ORDINARY,
-    ) -> dict[str, Any]:
-        return self._forecast_fields(
-            name, shape, self.forecast(shape, suites, kind=kind)
-        )
-
-    def _forecast_fields(
-        self,
-        name: str,
-        shape: str,
-        forecast: dict[str, resource_estimate.Estimate],
-    ) -> dict[str, Any]:
-        return {
-            "resource_nodes": self._nodes(name, shape),
-            "resource_forecast": {
-                metric: estimate.row() for metric, estimate in forecast.items()
-            },
-        }
-
-    def _budget(
-        self,
-        shape: str,
-        kind: str = disk_usage.ORDINARY,
-        *,
-        suites: list[str] | None = None,
-        forecast: dict[str, resource_estimate.Estimate] | None = None,
-    ) -> tuple[disk_floor.Growth, disk_floor.Growth] | None:
-        spec = self.q.ops.spec(shape)
-        if disk_floor.preallocated(spec, self.q.cfg):
-            return None
-        try:
-            limit = disk_floor.Growth.capacity(spec, self.q.cfg)
-        except (TypeError, ValueError):
-            return None
-        if forecast is None:
-            forecast = self.forecast(shape, suites, kind=kind)
-        thresholds = self._thresholds(forecast, limit)
-        if thresholds is not None:
-            return thresholds, limit
-        if kind != disk_usage.FORK:
-            legacy = self.history.estimate(
-                self._key(shape),
-                self.suites.get(shape, ()) if suites is None else suites,
-            )
-            if legacy is not None:
-                return disk_floor.Growth(
-                    min(legacy.root, limit.root), min(legacy.data, limit.data)
-                ), limit
-        return None
-
-    @staticmethod
-    def _thresholds(
-        forecast: dict[str, resource_estimate.Estimate],
-        limit: disk_floor.Growth,
-    ) -> disk_floor.Growth | None:
-        root = forecast.get(resource_estimate.ROOT)
-        data = forecast.get(resource_estimate.DATA)
-        if root is None or data is None:
-            return None
-        k = disk_floor.packing_k()
-        return disk_floor.Growth(
-            disk_floor.outlier(root, limit.root, k),
-            disk_floor.outlier(data, limit.data, k),
-        )
-
-    def _shared_bases(self) -> set[disk_reserve.SharedBase]:
-        # A cache lease can exist before the first fork and after the last one.
-        with self.q.lock:
-            templates = getattr(self.q, "templates", {})
-            leases = getattr(self.q, "fork_leases", {})
-            return {
-                disk_reserve.SharedBase(key, template.path)
-                for key, template in templates.items()
-                if template.references or key in leases
-            }
-
-    def _machine(self, rec: dict[str, Any]) -> disk_reserve.Machine:
-        name = str(rec["name"])
-        shape = str(rec.get("shape") or "single")
-        estimate = rec.get("disk_estimate")
-        limit = None
-        forecast: dict[str, Any] = {}
-        base = disk_reserve.SharedBase.of(rec)
-        if estimate:
-            growth = disk_floor.Growth(*estimate)
-            limit = disk_floor.Growth(*rec["disk_capacity"])
-            forecast = rec.get("disk_forecast") or {}
-            if rec.get("disk_overrun") and base is None and not forecast:
-                growth = limit
-        else:
-            growth = disk_floor.Growth.of(self.q.ops.spec(shape), self.q.cfg)
-        nodes = tuple(self._nodes(name, shape))
-        root_estimate = resource_estimate.Estimate.of(
-            forecast.get(resource_estimate.ROOT)
-        )
-        data_estimate = resource_estimate.Estimate.of(
-            forecast.get(resource_estimate.DATA)
-        )
-        if held := rec.get("disk_held"):
-            if root_estimate is not None and held[0] > growth.root:
-                root_estimate = disk_floor.outgrown(root_estimate, held[0])
-            if data_estimate is not None and held[1] > growth.data:
-                data_estimate = disk_floor.outgrown(data_estimate, held[1])
-        snap_dir: Path | None
-        if rec.get("template"):
-            snap_dir = Path(
-                rec.get("template_path")
-                or self.root_dir(shape) / ".unused-fork-build"
-            )
-            snap = self.q.template_disk_bytes(shape)
-        else:
-            snap_dir, snap = self.snapshot_room(name, shape)
-        return disk_reserve.Machine(
-            name,
-            nodes,
-            self.root_dir(shape),
-            growth.root,
-            self.data_dir(shape),
-            growth.data,
-            snap_dir,
-            snap,
-            limit,
-            base,
-            root_estimate,
-            data_estimate,
-            evicted=bool(rec.get("disk_evicted")),
-            ram_dir=self.ram_dirs.get(self.q.kind_of(shape)),
-            ram=self._ram(nodes, shape),
-        )
-
-    def _files(self, name: str, shape: str) -> tuple[list[Path], list[Path]]:
-        try:
-            return self.q.ops.disk_files(name, shape)
-        except (OSError, RuntimeError, ValueError):
-            return [], []
-
-    def _sample(
-        self, rec: dict[str, Any], att: dict[str, Any] | None
-    ) -> disk_floor.Growth | None:
-        q = self.q
-        name, shape = rec["name"], rec.get("shape") or "single"
-        roots, datas = self._files(name, shape)
-        try:
-            root = sum(p.stat().st_blocks * 512 for p in set(roots))
-            data = sum(p.stat().st_blocks * 512 for p in set(datas))
-        except OSError:
-            return None
-        if not root or len(set(roots)) != int(rec.get("nodes") or 1):
-            return None
-        with q.lock:
-            if q.live_record(name) is not rec:
-                return None
-            rec["disk_held"] = [root, data]
-            for row in (rec, att):
-                if row is not None:
-                    old_root, old_data = row.get("disk_peak", (0, 0))
-                    row["disk_peak"] = [
-                        max(old_root, root),
-                        max(old_data, data),
-                    ]
-            estimate = rec.get("disk_estimate")
-            if (
-                estimate
-                and not rec.get("disk_overrun")
-                and (root > estimate[0] or data > estimate[1])
-            ):
-                rec["disk_overrun"] = True
-                reserve = (
-                    "reserving a share of what it holds"
-                    if rec.get("disk_forecast")
-                    or disk_reserve.SharedBase.of(rec) is not None
-                    else "reserving remaining disk capacity"
-                )
-                q.log(
-                    f"{name}: disk allocation exceeded its estimate, {reserve}"
-                )
-        return disk_floor.Growth(root, data)
-
-    def sample_job(
-        self, rec: dict[str, Any], att: dict[str, Any], *, final: bool = False
-    ) -> None:
-        name, shape = rec["name"], rec.get("shape") or "single"
-        with self._sample_lock:
-            if "resource_usage" in att:
-                return
-            used = self._sample(rec, att)
-            t = time.monotonic()
-            sample = {"t": t}
-            if used is not None:
-                sample.update(root=used.root, data=used.data)
-            try:
-                vms = [VMInfo.load(n) for n in self._nodes(name, shape)]
-                # A WHPX guest's pid here is only the stub of a Windows
-                # process, which says nothing of its memory or CPU.
-                native = not any(vm.backend for vm in vms)
-                pids = sorted({vm.pid for vm in vms}) if native else []
-            except (OSError, VMNotFound, ValueError):
-                pids = []
-            cpu = None
-            if pids and pids[0] > 0:
-                pss = [mem_packing.pss_mb(pid) for pid in pids]
-                if all(value is not None for value in pss):
-                    sample["memory"] = sum(
-                        value for value in pss if value is not None
-                    )
-                cpu = resource_estimate.process_cpu(pids)
-                if cpu is not None:
-                    identities, seconds = cpu
-                    previous = self._cpu_last.get(name)
-                    run_id = att["run_id"]
-                    self._cpu_last[name] = (run_id, t, identities, seconds)
-                    if previous is not None:
-                        run, before, old_ids, old_seconds = previous
-                        if (
-                            run == run_id
-                            and old_ids == identities
-                            and t > before
-                        ):
-                            sample["cpu"] = max(0.0, seconds - old_seconds) / (
-                                t - before
-                            )
-            if cpu is None:
-                self._cpu_last.pop(name, None)
-            with self.q.lock:
-                samples = att.setdefault("resource_samples", [])
-                samples.append(sample)
-                if final:
-                    self._cpu_last.pop(name, None)
-                    att["resource_kind"] = self.job_kind(rec)
-                    if used is not None:
-                        att["disk_end"] = [used.root, used.data]
-                    att["resource_usage"] = {
-                        metric: estimate.row()
-                        for metric, estimate in resource_estimate.summarize(
-                            samples
-                        ).items()
-                    }
-                    del att["resource_samples"]
-
-    def finish_sample(self, vm: str, att: dict[str, Any]) -> None:
-        with self.q.lock:
-            rec = self.q.live_record(vm)
-        if rec is not None:
-            self.sample_job(rec, att, final=True)
-
-    def learn(self, job: dict[str, Any], att: dict[str, Any]) -> None:
-        usage = {
-            metric: estimate
-            for metric, row in att.get("resource_usage", {}).items()
-            if (estimate := resource_estimate.Estimate.of(row)) is not None
-        }
-        kind = att.get("resource_kind", disk_usage.ORDINARY)
-        peak = None
-        if "disk_peak" in att and (
-            "disk_end" in att or att.get("disk_eviction")
-        ):
-            peak = disk_floor.Growth(*att["disk_peak"])
-        if att.get("disk_eviction") and peak is not None:
-            # Interrupted jobs contribute their observed peak to the next disk budget.
-            usage = {
-                resource_estimate.ROOT: resource_estimate.Estimate(
-                    peak.root, 0, peak.root
-                ),
-                resource_estimate.DATA: resource_estimate.Estimate(
-                    peak.data, 0, peak.data
-                ),
-            }
-        try:
-            self.history.record_job(
-                self._key(job_shape(job)),
-                job["suite"],
-                usage,
-                kind=kind,
-                legacy_peak=peak if kind == disk_usage.ORDINARY else None,
-            )
-        except OSError as e:
-            self.q.log(f"cannot save job resource usage: {e}")
-
-    def _sample_running(self) -> None:
-        q = self.q
-        with q.lock:
-            recs = [r for r in q.state["vms"] if self._counted(r)]
-            attempts = {
-                j["vm"]: j["attempts"][-1]
-                for j in q.jobs()
-                if j["state"] == "running"
-            }
-        for rec in recs:
-            att = attempts.get(rec["name"])
-            if att is None:
-                self._sample(rec, None)
-            else:
-                self.sample_job(rec, att)
-
-    def evicted(self, vm: str) -> bool:
-        with self.q.lock:
-            return bool((self.q.live_record(vm) or {}).get("disk_evicted"))
-
-    def _protect(self, room: disk_floor.Room) -> bool:
-        if not self.floor:
-            return False
-        low_paths = {
-            path
-            for fs in room.filesystems
-            if fs.free < self.floor + DISK_GUARD
-            and room.evicting.isdisjoint(fs.paths)
-            for path in fs.paths
-        }
-        if not low_paths:
-            return False
-        q = self.q
-        with q.lock:
-            if q.stopping:
-                return False
-            attempts = {
-                j["vm"]: j["attempts"][-1]
-                for j in q.jobs()
-                if j["state"] == "running" and j["attempts"]
-            }
-            candidates = [
-                r
-                for r in q.state["vms"]
-                if self._counted(r)
-                and r.get("disk_estimate")
-                and not r.get("disk_evicted")
-                and r["name"] in attempts
-                and not attempts[r["name"]].get("ending")
-                and (
-                    self.root_dir(r["shape"]) in low_paths
-                    or self.data_dir(r["shape"]) in low_paths
-                )
-            ]
-            for rec in sorted(
-                candidates,
-                key=lambda r: self._held_on(r, low_paths),
-                reverse=True,
-            ):
-                name, shape = rec["name"], rec["shape"]
-                if not q.ops.owned(name, shape) or not q.ops.kill(name, shape):
-                    continue
-                rec["disk_evicted"] = True
-                attempts[name].update(killed_at=now(), disk_eviction=True)
-                q.log(f"{name}: evicted to free disk space near the floor")
-                return True
-        return False
-
-    def _held_on(self, rec: dict[str, Any], paths: set[Path]) -> int:
-        root, data = rec.get("disk_held", rec.get("disk_peak", (0, 0)))
-        shape = rec["shape"]
-        return (root if self.root_dir(shape) in paths else 0) + (
-            data if self.data_dir(shape) in paths else 0
-        )
-
-    def room(self, new: disk_reserve.Machine | None = None) -> disk_floor.Room:
-        """The room for one more machine, or the filesystems as they stand."""
-        return self._room([new] if new is not None else [])
-
-    def planning_room(
-        self, candidates: Iterable[disk_reserve.Machine]
-    ) -> disk_floor.Room:
-        """Evaluate a cohort against the live host without reserving it."""
-        with disk_reserve.host_lock(self.reserve_dir):
-            return self._room(list(candidates), planning=True)
-
-    def planning_baseline(
-        self, candidates: Iterable[disk_reserve.Machine] = ()
-    ) -> disk_floor.Room:
-        """Plan from the room this queue would have with its own guests gone."""
-        with disk_reserve.host_lock(self.reserve_dir):
-            return self._room(
-                list(candidates), planning=True, release_ours=True
-            )
-
-    def _room(
-        self,
-        candidates: list[disk_reserve.Machine],
-        *,
-        planning: bool = False,
-        release_ours: bool = False,
-    ) -> disk_floor.Room:
-        q = self.q
-        new_names = {m.name for m in candidates}
-        with q.lock:
-            recs = [
-                r.copy()
-                for r in q.state["vms"]
-                if self._counted(r)
-                and (release_ours or r["name"] not in new_names)
-            ]
-        running: list[tuple[Path, int, list[Path]]] = []
-        freed: list[tuple[Path, list[Path]]] = []
-        if release_ours and (cache := getattr(q, "fork_cache", None)):
-            freed.append((self.fork_dir, cache.reclaimable()))
-        mine: set[str] = set()
-        evicting: set[Path] = set()
-        claims: list[disk_floor.DiskClaim] = []
-        bases = self._shared_bases()
-        bases.update(m.base for m in candidates if m.base is not None)
-        for rec in recs:
-            machine = self._machine(rec)
-            roots, datas = self._files(
-                machine.name, rec.get("shape") or "single"
-            )
-            if release_ours:
-                freed.extend(
-                    [(machine.root_dir, roots), (machine.data_dir, datas)]
-                )
-                if machine.snap_dir is not None:
-                    freed.append(
-                        (
-                            machine.snap_dir,
-                            disk_reserve.snapshot_files(machine.snap_dir),
-                        )
-                    )
-            else:
-                running.extend(machine.running(roots, datas, claims=claims))
-                active = {
-                    n
-                    for n in machine.ram
-                    if (node := disk_reserve.node_disks(n)) and node.running
-                }
-                running.extend(
-                    (path, size, [])
-                    for path, size in machine.pending_ram(active).values()
-                )
-            mine.update(machine.nodes)
-            if machine.evicted:
-                evicting.update(machine.paths())
-            if machine.base is not None:
-                bases.add(machine.base)
-        # Every other admitter's on the host; a VM of the queue's own
-        # that an older runner of it reserved counts once.
-        other = disk_reserve.scan(
-            self.reserve_dir,
-            skip=self.reservation.path if self.reservation else None,
-            seen_nodes=mine,
-        )
-        # A new machine waits only for the filesystems it uses.
-        watch = [] if candidates else self._watched()
-        other.running = running + other.running
-        other.claims = claims + other.claims
-        other.evicting |= evicting
-        other.keep_only([*watch, *(p for m in candidates for p in m.paths())])
-        running, claims = other.running, other.claims
-        evicting = other.evicting
-        bases.update(other.bases)
-        guard = (
-            DISK_GUARD
-            if self.floor
-            and (
-                release_ours
-                or candidates
-                and (claims or any(m.capacity for m in candidates))
-            )
-            else 0
-        )
-        room = disk_floor.room(
-            self.floor + guard if planning else self.floor,
-            [part for m in candidates for part in m.new(claims)],
-            running,
-            watch=[*watch, *evicting],
-            statvfs=self.statvfs,
-            guard=0 if planning else guard,
-            claims=claims,
-            freed=freed,
-        )
-        room.evicting = evicting
-        room.read_shared_bases = lambda: disk_reserve.shared_space(bases)
-        return room
-
-    def _watched(self) -> list[Path]:
-        """Every directory the queue's machines can write in."""
-        paths = [
-            path for kind in sorted(self.kinds) for path in self.paths[kind]
-        ]
-        paths += [path for path in self.ram_dirs.values() if path is not None]
-        if self.q.cfg.get("snapshots"):
-            from .mem_snapshot import root as snapshot_root
-
-            paths += [
-                snapshot_root(backend=queue_backend(self.q.cfg, kind))
-                for kind in self.kinds
-            ]
-        return paths
-
-    def snapshot_room(self, name: str, shape: str) -> tuple[Path | None, int]:
-        """Where machine *name*'s memory snapshot goes and the most it
-        holds (each node's RAM and its data disks' expected fill), or
-        (None, 0) when the queue takes none of the shape."""
-        q = self.q
-        spec = q.ops.spec(shape)
-        if not q.cfg.get("snapshots") or snapshot_shape_refusal(q.cfg, spec):
-            return None, 0
-        from . import mem_snapshot
-
-        nodes, _vcpus, mb = suite_shape.size(spec)
-        kind = (
-            mem_snapshot.CLUSTER
-            if spec["kind"] == suite_shape.CLUSTER
-            else mem_snapshot.VM
-        )
-        data = disk_floor.data_growth(
-            disk_floor.target_bytes(spec, q.cfg),
-            disk_floor.preallocated(spec, q.cfg),
-        ) + disk_floor.nvme_bytes(spec, q.cfg)
-        return mem_snapshot.scope_dir(
-            kind, name, backend=queue_backend(q.cfg, spec["kind"])
-        ), mb * disk_floor.MIB + data
-
-    def _nodes(self, name: str, shape: str) -> list[str]:
-        nodes = getattr(self.q.ops, "nodes", None)
-        if nodes is None:
-            return [name]
-        try:
-            return list(nodes(name, shape))
-        except (OSError, RuntimeError, ValueError):
-            return [name]
-
-    def _ram(self, nodes: tuple[str, ...], shape: str) -> dict[str, int]:
-        """The Windows files that back the nodes' RAM ([whpx] ram_dir)."""
-        from . import whpx_create
-
-        kind = self.q.kind_of(shape)
-        if self.ram_dirs.get(kind) is None:
-            return {}
-        opts = suite_shape.create_opts(self.q.cfg, kind)
-        return whpx_create.queue_ram(
-            nodes, opts, int(self.q.ops.spec(shape)["mem"])
-        )
-
-    def publish(self) -> None:
-        """Write the queue's counted machines as its host-wide
-        reservation.  Call with the host lock held."""
-        q = self.q
-        with q.lock:
-            recs = [r.copy() for r in q.state["vms"] if self._counted(r)]
-        machines = [self._machine(rec) for rec in recs]
-        try:
-            if self.reservation is None:
-                self.reservation = disk_reserve.Reservation(
-                    self.reserve_dir, str(getattr(q.ops, "owner", ""))
-                )
-            self.reservation.set(machines, self._shared_bases())
-        except OSError as e:
-            self._errors += 1
-            if self._errors <= 3:
-                q.log(f"disk: cannot write the queue's reservation: {e}")
-
-    def candidate(
-        self,
-        shape: str,
-        suite: str | None = None,
-        kind: str = disk_usage.ORDINARY,
-        name: str | None = None,
-    ) -> disk_reserve.Machine:
-        """Build one machine's claims with the same history and fallback as admit."""
-        name = name or uuid.uuid4().hex
-        return self._machine(
-            self._candidate_fields(
-                name, shape, kind, [suite] if suite else None
-            )
-        )
-
-    def _candidate_fields(
-        self, vm: str, shape: str, kind: str, suites: list[str] | None = None
-    ) -> dict[str, Any]:
-        forecast = self.forecast(shape, suites, kind=kind)
-        budget = self._budget(shape, kind, suites=suites, forecast=forecast)
-        fields = {
-            "name": vm,
-            "shape": shape,
-            **self._forecast_fields(vm, shape, forecast),
-        }
-        if kind == disk_usage.TEMPLATE:
-            fields["template"] = True
-        if budget is not None:
-            growth, limit = budget
-            fields.update(
-                disk_estimate=[growth.root, growth.data],
-                disk_capacity=[limit.root, limit.data],
-            )
-            if all(
-                metric in forecast
-                for metric in (resource_estimate.ROOT, resource_estimate.DATA)
-            ):
-                fields["disk_forecast"] = {
-                    metric: forecast[metric].row()
-                    for metric in (
-                        resource_estimate.ROOT,
-                        resource_estimate.DATA,
-                    )
-                }
-        return fields
-
-    def admit(
-        self, vm: str, shape: str, suite: str | None = None
-    ) -> disk_floor.Room:
-        """Room for machine *vm*; when there is, it counts from now,
-        for every admitter on the host."""
-        with self.q.lock:
-            current = self.q.live_record(vm) or {}
-            base = disk_reserve.SharedBase.of(current)
-        fields = self._candidate_fields(
-            vm, shape, self.job_kind(current), [suite] if suite else None
-        )
-        if base is not None:
-            fields.update(base.as_dict())
-        if template_path := current.get("template_path"):
-            fields["template_path"] = template_path
-        with self._admit, disk_reserve.host_lock(self.reserve_dir):
-            r = self.room(self._machine(fields))
-            cache = getattr(self.q, "fork_cache", None)
-            while not r.ok and cache is not None:
-                short = max(
-                    (
-                        r.floor
-                        + r.guard
-                        + fs.owed
-                        + r.need[str(fs.path)]
-                        - fs.free
-                        for fs in r.filesystems
-                        if self.fork_dir in fs.paths
-                    ),
-                    default=0,
-                )
-                if short <= 0 or not cache.trim(reclaim=short):
-                    break
-                r = self.room(self._machine(fields))
-            if r.ok:
-                with self.q.lock:
-                    rec = self.q.live_record(vm)
-                    if rec is not None:
-                        rec.update(fields)
-                        rec["disk_admitted"] = True
-                        if fields["resource_forecast"] or base is not None:
-                            self.q.save()
-                self.publish()
-            return r
-
-    def wait(self, seconds: float) -> None:
-        with self.cond:
-            self.cond.wait(seconds)
-
-    def unreserve(self) -> None:
-        """A machine let through was not made: publish the queue's
-        reservation without it now, not at the next tick, and wake the
-        queue's creates waiting for room."""
-        with disk_reserve.host_lock(self.reserve_dir):
-            self.publish()
-        with self.cond:
-            self.cond.notify_all()
-
-    def start(self) -> None:
-        self.thread = threading.Thread(
-            target=self.run, name="disk-watch", daemon=True
-        )
-        self.thread.start()
-
-    def stop(self) -> None:
-        self.done.set()
-        with self.cond:
-            self.cond.notify_all()
-        if self.thread is not None:
-            self.thread.join(10)
-        # The file stays while the queue's VMs exist (disk_reserve).
-        if self.reservation is not None:
-            self.reservation.release()
-
-    def run(self) -> None:
-        while not self.done.wait(DISK_POLL_S):
-            try:
-                self.tick()
-            except Exception as e:  # noqa: BLE001 -- keep watching
-                self._errors += 1
-                if self._errors <= 3:
-                    self.q.log(f"disk watch: error {e!r}")
-
-    def tick(self) -> None:
-        q = self.q
-        self._sample_running()
-        with disk_reserve.host_lock(self.reserve_dir):
-            r = self.room()
-            cache = getattr(q, "fork_cache", None)
-            if cache is not None and self.floor:
-                short = max(
-                    (
-                        self.floor + DISK_GUARD - fs.free
-                        for fs in r.filesystems
-                        if self.fork_dir in fs.paths
-                    ),
-                    default=0,
-                )
-                if short > 0 and cache.trim(reclaim=short):
-                    r = self.room()
-            evicted = self._protect(r)
-            self.publish()
-        if evicted:
-            q.save()
-        self.last = r
-        low = bool(r.low)
-        if low and not self.low:
-            where = ", ".join(
-                f"{f.path} {disk_floor.fmt(f.free)}" for f in r.low
-            )
-            q.log(
-                f"disk: free space below the floor of "
-                f"{disk_floor.fmt(self.floor)} ({where}); no new machines "
-                "until it is back.  Other users' VMs on that filesystem "
-                "may pause too: `ltvm list` shows them"
-            )
-        elif self.low and not low:
-            q.log("disk: free space back above the floor")
-        self.low = low
-        self.scan(resume=not low)
-        with q.lock:
-            disk = {
-                "floor": self.floor,
-                "low": low,
-                "io_error": {k: list(v) for k, v in self.io_error.items()},
-            }
-            if r.shared_bases:
-                disk["shared_bases"] = r.shared_bases
-            if q.state.get("disk") != disk:
-                q.state["disk"] = disk
-                q.save()
-        with self.cond:
-            self.cond.notify_all()
-
-    def scan(self, resume: bool) -> None:
-        """Ask the queue's running guests for QEMU's run state; with
-        *resume*, cont those paused on a write error."""
-        q = self.q
-        with q.lock:
-            recs = [
-                (str(r["name"]), str(r.get("shape") or "single"))
-                for r in q.state["vms"]
-                if r["destroyed"] is None and r.get("booted")
-            ]
-        seen: dict[str, list[str]] = {}
-        for name, sh in recs:
-            states = q.ops.run_states(name, sh)
-            bad = sorted(n for n, st in states.items() if st == "io-error")
-            if bad:
-                seen[name] = bad
-        for name, bad in seen.items():
-            if name not in self.io_error:
-                q.log(
-                    f"{name}: QEMU paused {', '.join(bad)} on a disk write "
-                    "error (io-error)"
-                    + ("" if resume else "; resumed once space is back")
-                )
-        live = {name for name, _ in recs}
-        for name in (set(self.io_error) - set(seen)) & live:
-            q.log(f"{name}: running again")
-        if resume:
-            for name, bad in list(seen.items()):
-                # One the memory watcher paused is its to resume.
-                if q.watch is not None and name in q.watch.paused:
-                    continue
-                if all(q.ops.cont_node(n) for n in bad):
-                    q.log(f"{name}: sent QMP cont to {', '.join(bad)}")
-        self.io_error = seen
-
-
-def control_values(want: dict[str, Any]) -> dict[str, Any]:
-    """The settings a CONTROL file (or `--set`) may change, checked:
-    max_vms (1 or more), max_clusters (0 or more), disk_floor (a
-    size)."""
-    out: dict[str, Any] = {}
-    for key in ("max_vms", "max_clusters"):
-        if want.get(key) is None:
-            continue
-        v = want[key]
-        if not isinstance(v, int) or isinstance(v, bool):
-            raise ValueError(f"{key} must be a whole number")
-        low = 1 if key == "max_vms" else 0
-        if v < low:
-            raise ValueError(f"{key} must be {low} or more")
-        out[key] = v
-    if want.get("resource_target") is not None:
-        v = want["resource_target"]
-        if (
-            isinstance(v, bool)
-            or not isinstance(v, (float, int))
-            or not 0 < v <= 100
-        ):
-            raise ValueError(
-                "resource_target must be greater than 0 and at most 100"
-            )
-        out["resource_target"] = float(v)
-    if want.get("disk_floor") is not None:
-        try:
-            disk_floor.parse_size(want["disk_floor"])
-        except disk_floor.SizeError as e:
-            raise ValueError(f"disk_floor: {e}") from None
-        out["disk_floor"] = str(want["disk_floor"])
-    return out
 
 
 class Retire(Exception):
@@ -5881,10 +4354,6 @@ class NoWork(Exception):
 class NotOurs(RuntimeError):
     """The VM name belongs to a VM this queue did not make, or one it
     could not destroy."""
-
-
-def subname(name: str) -> str:
-    return suite_plan.subtest_name(name)
 
 
 def result_entries(
@@ -5929,26 +4398,6 @@ def collected_done(dest: Path) -> tuple[bool, int | None]:
     return True, int(m[1]) if m else None
 
 
-def random_seed(cfg: dict[str, Any]) -> int | None:
-    """The queue's --random-order seed, or None for file order."""
-    ro = cfg.get("random_order")
-    return int(ro["seed"]) if ro else None
-
-
-def run_order(
-    cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
-) -> list[str] | None:
-    """*tests* in the order the job's run takes them: file order, or the
-    queue's random order (the same for a retry's fewer subtests)."""
-    seed = random_seed(cfg)
-    if seed is None or tests is None:
-        return tests
-    if planned := job.get("order"):
-        chosen = set(tests)
-        return [t for t in planned if t in chosen]
-    return random_order.order(seed, job["suite"], tests)
-
-
 def job_order_record(
     cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
 ) -> dict[str, Any]:
@@ -5977,2493 +4426,6 @@ def job_order_record(
     return random_order.record(seed, job["suite"], planned, replay)
 
 
-def retry_exclusions(job: dict[str, Any], only: list[str] | None) -> list[str]:
-    """Siblings a retry's bare number would include from the original job."""
-    selected = set(only or [])
-    bare = {
-        t for t in selected if t[:1].isdigit() and t == suite_plan.basetest(t)
-    }
-    return [
-        t
-        for t in job.get("tests") or []
-        if t not in selected and suite_plan.basetest(t) in bare
-    ]
-
-
-# -- resume --------------------------------------------------------------
-
-
-def prepare_resume(q: Queue) -> None:
-    """Put the state of a dead runner right: an assigned job back to
-    pending; a running job followed if its VM is still the queue's and
-    the run is there, or the VM does not answer (it may be in kdump, and
-    following it saves the crash); else pending again (not counted as an
-    attempt); and every other VM of the queue it left destroyed."""
-    for rec in q.state["vms"]:
-        child = rec.pop("child", None)
-        if child and stop_child(child):
-            q.log(
-                f"{rec['name']}: stopped the last runner's ltvm "
-                f"(process group {child['pid']})"
-            )
-    keep: set[str] = set()
-    adopted_clock = False
-    for job in q.jobs():
-        if job["state"] == "assigned":
-            job["state"], job["vm"] = "pending", None
-        elif job["state"] == "running":
-            vm = job.get("vm")
-            att = job["attempts"][-1] if job["attempts"] else None
-            cap = int(job.get("max_attempts") or MAX_ATTEMPTS)
-            if att and att.get("verdict") and cap < MAX_ATTEMPTS:
-                # The last runner judged this attempt and died before
-                # it settled the job.  Its one attempt stands.
-                ok = att["verdict"] in ("done", "skip")
-                job["state"], job["vm"] = ("done" if ok else "failed"), None
-                q.log(f"{job['id']}: its attempt ended {att['verdict']}")
-                continue
-            alive = False
-            if vm and att and q.ops.owned(vm, q.shape_of(vm)):
-                if att.get("paused_at") is not None:
-                    # The last runner's watcher paused it and died.
-                    if not q.ops.resume(vm, q.shape_of(vm)):
-                        die(
-                            f"{vm}: could not resume the previous runner's paused guest"
-                        )
-                    att.pop("paused_at", None)
-                    q.log(f"{vm}: resumed after the last runner")
-                try:
-                    st = q.ops.status(vm, att["run_id"])
-                except Unreachable:
-                    alive = True
-                else:
-                    alive = st is not None
-                    if st is not None and st.state == "done":
-                        att["seen_done"] = {"rc": st.rc}
-                        if st.rebooted:
-                            att["rebooted"] = list(st.rebooted)
-            if alive and vm:
-                if att is not None and att.get("timewarp_requested"):
-                    att["clock_stop_requested"] = True
-                    adopted_clock = True
-                    q.log(
-                        f"{vm}: stopping adopted timewarp run {att['run_id']}"
-                    )
-                keep.add(vm)
-                continue
-            if att:
-                job["attempts"].pop()
-            job["state"], job["vm"] = "pending", None
-            q.log(f"{job['id']}: its VM or run is gone; pending again")
-    if not q.save() and adopted_clock:
-        print(
-            "warning: adopted timewarp stop intent was not saved; "
-            "the resumed queue will stop the run",
-            file=sys.stderr,
-            flush=True,
-        )
-    for rec in list(q.state["vms"]):
-        if rec["destroyed"] is None and rec["name"] not in keep:
-            shape = str(rec.get("shape") or "single")
-            if q.ops.owned(rec["name"], shape):
-                if rec.get("crash_error"):
-                    die(
-                        f"{rec['name']}: save the dump and destroy the VM before resuming"
-                    )
-                q.log(f"{rec['name']}: left by the last runner; destroying")
-                q.tear_down(rec["name"], shape)
-            elif q.ops.exists(rec["name"], shape):
-                rec["destroyed"] = rec.get("up") or rec["created"]
-                rec["result"] = "not ours"
-            else:
-                rec["destroyed"] = rec.get("up") or rec["created"]
-                rec["result"] = "gone"
-    q.save()
-
-
-# -- summary -------------------------------------------------------------
-
-
-def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Each subtest's last word over the job's attempts.  In a job of an
-    inner suite, the outer suite's rows are keyed SUITE/NAME."""
-    out: dict[str, dict[str, Any]] = {}
-    nested = "outer" in job
-    # Siblings a job excluded (--only 75 --except 75a) are recorded as
-    # skipped; they are another job's.
-    others = set(job.get("except") or []) - set(job.get("tests") or [])
-    protected: set[str] = set()
-    for att in job["attempts"]:
-        excluded = others | set(retry_exclusions(job, att.get("only")))
-        if att.get("dest") and (
-            not att.get("timewarp_requested") or not att.get("collection_error")
-        ):
-            dest = qdir / att["dest"]
-            files = (
-                suite_run._discover_results(dest)[0]
-                if att.get("timewarp_requested")
-                else suite_run._results_files(dest)
-            )
-            for p in files:
-                for s in suite_run.read_results(p):
-                    for t in s["subtests"]:
-                        name = subname(t["name"])
-                        label = s["name"]
-                        if nested and t.get("within"):
-                            label = suite_label(job)
-                        elif nested:
-                            name = f"{label}/{name}"
-                        if name in excluded:
-                            continue
-                        if name in protected and t.get("status") in (
-                            "PASS",
-                            "SKIP",
-                        ):
-                            continue
-                        if t.get("status") or name not in out:
-                            out[name] = {
-                                "suite": label,
-                                **t,
-                                "job": job["id"],
-                            }
-                        if (
-                            att.get("timewarp_requested")
-                            and att.get("verdict") == "cleanup-failed"
-                            and t.get("status") not in (None, "PASS", "SKIP")
-                        ):
-                            protected.add(name)
-        if (stopped := att.get("interrupted")) and out.get(stopped, {}).get(
-            "status", True
-        ):
-            out[stopped] = {
-                "suite": suite_label(job),
-                "name": f"test_{stopped}",
-                "status": None,
-                "error": f"guest run {att['verdict']} after this subtest started",
-                "job": job["id"],
-            }
-    return out
-
-
-def not_run(
-    job: dict[str, Any], results: dict[str, dict[str, Any]]
-) -> list[str]:
-    """Planned subtests with no result at all: the suite stopped early,
-    or a retry began past them.  A finished run leaves every planned
-    subtest a result, a skip included."""
-    if job["state"] not in ("done", "failed") or job.get("tests") is None:
-        return []
-    skipped: set[str] = set()
-    if job["attempts"] and job["attempts"][-1].get("verdict") == "skip":
-        skipped.update(job["attempts"][-1].get("only") or job["tests"])
-    return [t for t in job["tests"] if t not in results and t not in skipped]
-
-
-def outer_result(
-    job: dict[str, Any], results: dict[str, dict[str, Any]]
-) -> dict[str, Any] | None:
-    """What a job of an inner suite says of the outer subtest: its own
-    row, but FAIL when anything inside failed, since sanity-compr's
-    sanityn returns 0 whatever happened.  None before the job has run."""
-    missing = not_run(job, results)
-    label = job_label(job, results, missing)
-    if label in ("pending", "running", "not run"):
-        return None
-    test = job["outer"]["subtest"]
-    row = {
-        "suite": job["outer"]["suite"],
-        "name": f"test_{test}",
-        "job": job["id"],
-        "status": "PASS",
-        **results.get(suite_label(job), {}),
-    }
-    bad = [
-        n
-        for n, r in results.items()
-        if "/" not in n and r.get("status") not in ("PASS", "SKIP")
-    ] + missing
-    if bad:
-        row.update(status="FAIL", error=f"failed inside: {' '.join(bad)}")
-    elif label == "skip":
-        row["status"] = "SKIP"
-    elif label != "pass" and row["status"] in ("PASS", "SKIP"):
-        row.update(status="FAIL", error=f"its job ended with {label}")
-    return row
-
-
-def outer_results(
-    jobs: list[dict[str, Any]],
-    results: dict[str, dict[str, dict[str, Any]]],
-    excluded: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Each outer subtest over the jobs its inner suite was cut into (one
-    entry per suite, environment and subtest)."""
-    parts: dict[tuple[str, ...], list[dict[str, Any]]] = {}
-    for job in jobs:
-        if "outer" in job:
-            key = (suite_label(job), *sorted(job.get("env") or []))
-            parts.setdefault(key, []).append(job)
-    out = []
-    for mine in parts.values():
-        rows = [outer_result(j, results[j["id"]]) for j in mine]
-        ran = [r for r in rows if r]
-        bad = [r for r in ran if r["status"] not in ("PASS", "SKIP")]
-        tags = {j.get("tag") for j in mine}
-        broken = [
-            f"failed before the run: {x['subtest']}"
-            for x in excluded
-            if x["status"] == "FAIL" and x["tag"] in tags
-        ]
-        if bad or broken:
-            status = "FAIL"
-        elif len(ran) < len(rows):
-            status = "not run"
-        elif all(r["status"] == "SKIP" for r in ran):
-            status = "SKIP"
-        else:
-            status = "PASS"
-        out.append(
-            {
-                **mine[0]["outer"],
-                "env": mine[0].get("env") or [],
-                "shape": job_shape(mine[0]),
-                "inner_suite": mine[0]["suite"],
-                "status": status,
-                "duration": sum(
-                    int(r["duration"])
-                    for r in ran
-                    if str(r.get("duration", "")).isdigit()
-                ),
-                "error": "; ".join(
-                    dict.fromkeys(
-                        [
-                            str(r.get("error") or r["status"] or "unfinished")
-                            for r in bad
-                        ]
-                        + broken
-                    )
-                ),
-                "jobs": [j["id"] for j in mine],
-                "failed_jobs": [r["job"] for r in bad],
-            }
-        )
-    return out
-
-
-def job_label(
-    job: dict[str, Any],
-    results: dict[str, dict[str, Any]],
-    missing: list[str] | None = None,
-) -> str:
-    if not job["attempts"]:
-        return "not run" if job["state"] != "pending" else "pending"
-    last = job["attempts"][-1]["verdict"]
-    if job["state"] == "running":
-        return "running"
-    if any(a.get("uncollected_failure") for a in job["attempts"]):
-        return "fail"
-    if last in ("done", "skip"):
-        bad = missing or any(
-            not r.get("status") or r["status"] not in ("PASS", "SKIP")
-            for r in results.values()
-        )
-        if bad:
-            return "fail"
-        return "skip" if last == "skip" else "pass"
-    return str(last)
-
-
-def _default_size(cfg: dict[str, Any], shape: str) -> tuple[int, int, int]:
-    """Nodes, vCPUs and MB of *shape* as the queue's config defines it,
-    for a VM whose own size was not recorded."""
-    spec = (cfg.get("shapes") or {}).get(shape)
-    if not spec:
-        spec = (
-            suite_shape.cluster_default(cfg)
-            if shape == suite_shape.CLUSTER
-            else suite_shape.single_default(cfg)
-        )
-    return suite_shape.size(spec)
-
-
-def placed_skip(job: dict[str, Any], r: dict[str, Any]) -> bool:
-    """A skip of a subtest the split file put on this job's shape, for
-    a reason other than the run's own exclusions: the shape may be too
-    small for it."""
-    return (
-        bool(job.get("placed"))
-        and r.get("status") == "SKIP"
-        and not _EXCLUDED_SKIP.match(str(r.get("error") or ""))
-    )
-
-
-# Why a queue failed (summary.json's fail_reasons).
-JOB_FAILED = "a job failed"
-PLACED_SKIPPED = "a subtest skipped on the shape it was placed on"
-MANDATORY_UNMET = "mandatory subtest not passed"
-
-
-def mandatory_report(
-    qdir: Path,
-    state: dict[str, Any],
-    results: dict[str, dict[str, dict[str, Any]]] | None = None,
-    job: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Each mandatory subtest's outcome (suite_require's report) in
-    every queued selection that runs it, only *job*'s with *job*, and
-    those that do not meet the queue's --require; None for a queue
-    without mandatory subtests.  *results* is job_results by job id."""
-    rec = must_run_record(state)
-    if not rec:
-        return None
-    mode = (state.get("config") or {}).get(
-        "require"
-    ) or suite_require.DEFAULT_MODE
-    cache = dict(results or {})
-    tests: list[dict[str, Any]] = []
-    for m in rec.get("subtests", ()):
-        name = m["subtest"]
-        for tag in m.get("jobs") or []:
-            runs = [
-                j
-                for j in state["jobs"]
-                if j.get("tag", j["suite"]) == tag
-                and (
-                    j.get("tests") is None
-                    or name in j["tests"]
-                    or runs_outer(j, m["suite"], name)
-                )
-            ]
-            if job is not None and all(j is not job for j in runs):
-                continue
-            rows = []
-            for j in runs:
-                if j["id"] not in cache:
-                    cache[j["id"]] = job_results(qdir, j)
-                if runs_outer(j, m["suite"], name):
-                    if row := outer_result(j, cache[j["id"]]):
-                        rows.append(row)
-                elif name in cache[j["id"]]:
-                    rows.append(cache[j["id"]][name])
-            entry = suite_require.outcome(name, rows)
-            if not rows and any(
-                j["attempts"] and j["attempts"][-1].get("verdict") == "skip"
-                for j in runs
-            ):
-                entry.update(
-                    result=suite_require.SKIPPED,
-                    reason="the suite skipped itself",
-                )
-            elif not rows:
-                entry["reason"] = "no result: its job did not reach it"
-            tests.append(
-                {
-                    "suite": m["suite"],
-                    "tag": tag,
-                    **entry,
-                    "jobs": [j["id"] for j in runs],
-                    "why": m.get("reasons") or [],
-                }
-            )
-    if job is None:
-        excluded = (state.get("config") or {}).get("header_exclusions", ())
-        for wanted in rec.get("not_planned", ()):
-            for row in excluded:
-                if (
-                    row["suite"] != wanted["suite"]
-                    or row["subtest"] != wanted["name"]
-                ):
-                    continue
-                entry = suite_require.outcome(
-                    row["subtest"],
-                    [{"status": row["status"], "error": row["reason"]}],
-                )
-                tests.append(
-                    {
-                        "suite": row["suite"],
-                        "tag": row["tag"],
-                        **entry,
-                        "jobs": [],
-                        "why": wanted.get("reasons") or [],
-                    }
-                )
-    if not tests:
-        return None
-    report = {"require": mode, **suite_require.tally(tests)}
-    report["unmet"] = suite_require.unmet(report, mode)
-    return report
-
-
-def runs_outer(job: dict[str, Any], suite: str, test: str) -> bool:
-    """Is the job a share of *suite*'s *test*, which runs a suite?"""
-    return job.get("outer") == {"suite": suite, "subtest": test}
-
-
-def mandatory_line(m: dict[str, Any]) -> str:
-    return f"{m['tag']} {suite_require.describe(m)}"
-
-
-def _order_check(qdir: Path, att: dict[str, Any]) -> dict[str, Any]:
-    """A random-order attempt's check of its order, for the summary."""
-    if not att.get("dest"):
-        return {}
-    rep = random_order.report(qdir / att["dest"])
-    if rep is None:
-        return {}
-    keep = ("applied", "matches", "planned", "started", "hook")
-    return {"random_order": {k: rep[k] for k in keep if k in rep}}
-
-
-def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
-    suites: dict[str, dict[str, Any]] = {}
-    jobs_out: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
-    placed_skips: list[dict[str, Any]] = []
-    check_placed = bool((state.get("config") or {}).get("placed_skips_fail"))
-    busy: dict[str, float] = {}
-    results: dict[str, dict[str, dict[str, Any]]] = {}
-
-    def bucket(
-        tag: str, suite: str, shape: str, env: list[str]
-    ) -> dict[str, Any]:
-        return suites.setdefault(
-            tag,
-            {
-                "suite": suite,
-                "env": env,
-                "shape": shape,
-                "pass": 0,
-                "fail": 0,
-                "skip": 0,
-                "unfinished": 0,
-                "not_run": 0,
-                "jobs": 0,
-                "jobs_failed": 0,
-            },
-        )
-
-    for job in state["jobs"]:
-        res = results[job["id"]] = job_results(qdir, job)
-        missing = not_run(job, res)
-        label = job_label(job, res, missing)
-        tag = job.get("tag", job["suite"])
-        s = bucket(tag, suite_label(job), job_shape(job), job["env"])
-        s["jobs"] += 1
-        if label not in ("pass", "fail", "skip"):
-            s["jobs_failed"] += 1
-        for name, r in res.items():
-            st = r.get("status")
-            if "outer" in job and name == suite_label(job):
-                continue  # outer_results
-            if name.rpartition("/")[2] in FRAMEWORK_STEPS and st in (
-                "PASS",
-                "SKIP",
-            ):
-                continue
-            if not st:
-                s["unfinished"] += 1
-                failures.append({**r, "status": "unfinished"})
-            elif st == "PASS":
-                s["pass"] += 1
-            elif st == "SKIP":
-                s["skip"] += 1
-                if check_placed and placed_skip(job, r):
-                    placed_skips.append(
-                        {
-                            "suite": suite_label(job),
-                            "name": name,
-                            "shape": job_shape(job),
-                            "error": r.get("error", ""),
-                            "job": job["id"],
-                        }
-                    )
-            else:
-                s["fail"] += 1
-                failures.append(r)
-        for att in job["attempts"]:
-            if att.get("uncollected_failure"):
-                s["fail"] += 1
-                failures.append(
-                    {
-                        "suite": suite_label(job),
-                        "name": f"run {att['run_id']}",
-                        "status": "results unavailable",
-                        "error": f"completed with rc={att.get('rc')}",
-                        "job": job["id"],
-                    }
-                )
-        if check_placed and job.get("placed") and label == "skip":
-            # The suite skipped itself before any subtest (too few
-            # clients for it, say): every placed subtest went unrun.
-            placed_skips.append(
-                {
-                    "suite": suite_label(job),
-                    "name": " ".join(job.get("tests") or []) or "(suite)",
-                    "shape": job_shape(job),
-                    "error": "the suite skipped itself",
-                    "job": job["id"],
-                }
-            )
-        s["not_run"] += len(missing)
-        for t in missing:
-            failures.append(
-                {
-                    "suite": suite_label(job),
-                    "name": f"test_{t}",
-                    "status": "not run",
-                    "job": job["id"],
-                }
-            )
-        wall = 0.0
-        for att in job["attempts"]:
-            if att.get("ended"):
-                took = att["ended"] - att["started"]
-                wall += took
-                sh = str(att.get("shape") or job_shape(job))
-                busy[sh] = busy.get(sh, 0.0) + took
-        jobs_out.append(
-            {
-                "id": job["id"],
-                "suite": suite_label(job),
-                "shape": job_shape(job),
-                "result": label,
-                "state": job["state"],
-                "est_s": job["est"],
-                "wall_s": round(wall),
-                "evictions": int(job.get("evictions") or 0),
-                "attempts": [
-                    {
-                        "vm": a["vm"],
-                        "verdict": a["verdict"],
-                        "wall_s": (
-                            round(a["ended"] - a["started"])
-                            if a.get("ended")
-                            else None
-                        ),
-                        "paused_s": a.get("paused_s") or 0,
-                        "dir": a.get("dest") or a.get("diagnostics"),
-                        **(
-                            {"run_id": a["run_id"], "rc": a.get("rc")}
-                            if a.get("uncollected_failure")
-                            else {}
-                        ),
-                        **(
-                            {"collection_error": a["collection_error"]}
-                            if a.get("collection_error")
-                            else {}
-                        ),
-                        **(
-                            {"cleanup_unconfirmed": True}
-                            if a.get("cleanup_unconfirmed")
-                            else {}
-                        ),
-                        **(
-                            {"timewarp_requested": True}
-                            if a.get("timewarp_requested")
-                            else {}
-                        ),
-                        **(
-                            {"timewarp": a["timewarp"]}
-                            if "timewarp" in a
-                            else {}
-                        ),
-                        **(
-                            {"lost_s": a["lost_s"]}
-                            if a.get("verdict") == "evicted"
-                            else {}
-                        ),
-                        **(
-                            {"mount_state": a["mount_state"]}
-                            if a.get("mount_state")
-                            else {}
-                        ),
-                        **({"start": a["start"]} if a.get("start") else {}),
-                        **_order_check(qdir, a),
-                    }
-                    for a in job["attempts"]
-                ],
-            }
-        )
-    cfg = state.get("config") or {}
-    excluded = cfg.get("header_exclusions") or []
-    for row in excluded:
-        outcome = row["status"].lower()
-        info = bucket(row["tag"], row["suite"], row["shape"], [])
-        info[outcome] += 1
-        if outcome == "fail":
-            failures.append(
-                {
-                    "suite": row["suite"],
-                    "name": f"test_{row['subtest']}"
-                    if row["subtest"] != "(suite)"
-                    else "(suite)",
-                    "status": "FAIL",
-                    "error": row["reason"],
-                    "job": "pre-run",
-                }
-            )
-    outers = outer_results(state["jobs"], results, excluded)
-    for o in outers:
-        # Beside the outer suite's other subtests, if any ran.
-        tag = next(
-            (
-                j.get("tag", j["suite"])
-                for j in state["jobs"]
-                if j["suite"] == o["suite"]
-                and "outer" not in j
-                and j["env"] == o["env"]
-            ),
-            suite_plan.SuiteSpec(o["suite"], o["env"]).tag,
-        )
-        info = bucket(tag, o["suite"], o["shape"], o["env"])
-        kind = {"not run": "not_run"}.get(o["status"], o["status"].lower())
-        info[kind] += 1
-        if o["status"] == "FAIL":
-            failures.append(
-                {
-                    **o,
-                    "name": f"test_{o['subtest']}",
-                    "job": ", ".join(o["failed_jobs"]) or "pre-run",
-                }
-            )
-    mandatory = mandatory_report(qdir, state, results)
-    for j in jobs_out:
-        mine = [
-            m
-            for m in (mandatory or {}).get("tests", [])
-            if j["id"] in m["jobs"]
-        ]
-        if mine:
-            j["mandatory"] = mine
-    t_end = state.get("finished") or now()
-    cost = _cost(state, busy, t_end)
-    started = state.get("started")
-    out: dict[str, Any] = {
-        "memory_watch": _watch_summary(state, busy),
-        "queue_dir": str(qdir),
-        "wall_s": round(t_end - started) if started else None,
-        "suites": list(suites.values()),
-        "slow_left_out": [
-            f"{suite_label(job)} {name.removeprefix('test_')}"
-            for job in state["jobs"]
-            for name, r in results[job["id"]].items()
-            if r.get("status") == "SKIP"
-            and str(r.get("error") or "").startswith("skipping SLOW test ")
-        ],
-        "suite_tags": list(suites),
-        "jobs": jobs_out,
-        "failures": [
-            {
-                "suite": f["suite"],
-                "name": f["name"],
-                "status": f["status"],
-                "duration": f.get("duration"),
-                "error": f.get("error", ""),
-                "job": f["job"],
-            }
-            for f in failures
-        ],
-        "placed_skips": placed_skips,
-        "mount_state_changes": [
-            {
-                "job": j["id"],
-                "vm": a["vm"],
-                "changed": a["mount_state"]["changed"],
-                "suspects": a["mount_state"].get("suspects") or [],
-            }
-            for j in state["jobs"]
-            for a in j["attempts"]
-            if (a.get("mount_state") or {}).get("changed")
-        ],
-        "cost": cost,
-    }
-    if outers:
-        out["nested"] = outers
-    snaps = _snapshot_summary(state)
-    if snaps:
-        out["snapshots"] = snaps
-    ro = (state.get("config") or {}).get("random_order")
-    if ro:
-        checks = [
-            (j["id"], a["random_order"])
-            for j in jobs_out
-            for a in j["attempts"]
-            if "random_order" in a
-        ]
-        out["random_order"] = {
-            **ro,
-            "attempts_checked": len(checks),
-            "not_as_planned": sorted(
-                {jid for jid, c in checks if not c["matches"]}
-            ),
-        }
-    if state.get("dial"):
-        out["dial"] = state["dial"]
-    must_run = must_run_record(state)
-    if must_run:
-        out["must_run"] = must_run
-    if mandatory:
-        out["mandatory"] = mandatory
-    reasons = []
-    if any(row["status"] == "FAIL" for row in excluded) or not all(
-        j["result"] in ("pass", "skip") for j in jobs_out
-    ):
-        reasons.append(JOB_FAILED)
-    if placed_skips:
-        reasons.append(PLACED_SKIPPED)
-    if mandatory and mandatory["unmet"]:
-        reasons.append(MANDATORY_UNMET)
-    out["result"] = "fail" if reasons else "pass"
-    out["fail_reasons"] = reasons
-    preflight = []
-    for job in state["jobs"]:
-        for attempt in job["attempts"]:
-            if not attempt.get("dest"):
-                continue
-            report = qdir / attempt["dest"] / ltsh_preflight.REPORT
-            if report.is_file():
-                for line in report.read_text(errors="replace").splitlines():
-                    parts = line.split("\t", 2)
-                    if len(parts) == 3:
-                        test, key, message = parts
-                        preflight.append(
-                            {
-                                "job": job["id"],
-                                "suite": suite_label(job),
-                                "subtest": test,
-                                "field": key,
-                                "message": message,
-                            }
-                        )
-    if preflight:
-        out["header_preflight"] = preflight
-        if cfg.get("verbose_exclusions"):
-            out["verbose_exclusions"] = True
-    if excluded:
-        out["excluded"] = excluded
-        if cfg.get("verbose_exclusions"):
-            out["verbose_exclusions"] = True
-    if cfg.get("image_lustre"):
-        out["image_lustre"] = cfg["image_lustre"]
-    if cfg.get("interop"):
-        out["interop"] = {
-            **cfg["interop"],
-            "client_tree": cfg.get("lustre_tree"),
-            "client_target": cfg.get("target"),
-            "client_kernel": cfg.get("kernel"),
-        }
-    return out
-
-
-def _snapshot_summary(state: dict[str, Any]) -> dict[str, Any] | None:
-    """How the attempts of a --snapshots queue started, and what the
-    snapshots and restores took."""
-    if not (state.get("config") or {}).get("snapshots"):
-        return None
-    starts: dict[str, int] = {}
-    restore_s: list[float] = []
-    for j in state["jobs"]:
-        for a in j["attempts"]:
-            st = a.get("start") or {}
-            how = str(st.get("from") or "unknown")
-            starts[how] = starts.get(how, 0) + 1
-            if st.get("restore_s") is not None:
-                restore_s.append(float(st["restore_s"]))
-    taken = [r["snapshot"] for r in state["vms"] if r.get("snapshot")]
-    off = {
-        r["name"]: r["snapshot_off"]
-        for r in state["vms"]
-        if r.get("snapshot_off")
-    }
-
-    def mean(xs: list[float]) -> float | None:
-        return round(sum(xs) / len(xs), 1) if xs else None
-
-    return {
-        "starts": starts,
-        "taken": len(taken),
-        "mount_s": mean([float(t.get("mount_s") or 0) for t in taken]),
-        "save_s": mean([float(t.get("save_s") or 0) for t in taken]),
-        "bytes": mean([float(t.get("bytes") or 0) for t in taken]),
-        "restores": len(restore_s),
-        "restore_s": mean(restore_s),
-        "restore_max_s": max(restore_s) if restore_s else None,
-        "without": off,
-    }
-
-
-def _watch_summary(
-    state: dict[str, Any], busy: dict[str, float]
-) -> dict[str, Any] | None:
-    """Evictions and pauses, and the test work they cost: an evicted
-    attempt's run, less its time paused, is run again; a pause holds
-    the machine with its job stopped."""
-    atts = [a for j in state["jobs"] for a in j["attempts"]]
-    events = state.get("watch_events") or []
-    if not events and not any(
-        a.get("verdict") == "evicted" or a.get("pauses") for a in atts
-    ):
-        return None
-    test_s = sum(busy.values())
-    lost = sum(
-        float(a.get("lost_s") or 0)
-        for a in atts
-        if a.get("verdict") == "evicted"
-    )
-    paused = sum(float(a.get("paused_s") or 0) for a in atts)
-    kinds: dict[str, int] = {}
-    for e in events:
-        key = f"{e['kind']}_{e['what']}"
-        kinds[key] = kinds.get(key, 0) + 1
-    return {
-        "evictions": sum(1 for a in atts if a.get("verdict") == "evicted"),
-        "pauses": sum(int(a.get("pauses") or 0) for a in atts),
-        "evicted_work_s": round(lost),
-        "paused_s": round(paused),
-        "test_s": round(test_s),
-        "evicted_share": round(lost / test_s, 4) if test_s else None,
-        "actions": kinds,
-    }
-
-
-def _cost(
-    state: dict[str, Any], busy: dict[str, float], t_end: float
-) -> dict[str, Any]:
-    """Machine time per shape and in all.  A machine costs from QEMU's
-    start (the first node's, on a cluster) to its destroy; before it,
-    create waited for host memory, or failed.  vm_hours counts each
-    node (a 4-node cluster's hour is 4 VM-hours), vcpu_hours and
-    gb_hours the guests' vCPUs and RAM summed over its nodes; busy,
-    setup and idle are shares of the machine's own time."""
-    cfg = state.get("config") or {}
-    keys = (
-        "machine",
-        "vm",
-        "vcpu",
-        "mb",
-        "setup",
-        "wait",
-        "busy",
-    )
-    per: dict[str, dict[str, float]] = {}
-    made: dict[str, list[int]] = {}
-
-    def acc(shape: str) -> dict[str, float]:
-        return per.setdefault(shape, {k: 0.0 for k in keys})
-
-    by_reason: dict[str, dict[str, float]] = {}
-    for rec in state["vms"]:
-        shape = str(rec.get("shape") or "single")
-        nodes = int(rec.get("nodes") or 1)
-        m = made.setdefault(shape, [0, 0])
-        m[0] += 1
-        m[1] += nodes
-        a = acc(shape)
-        end = rec["destroyed"] or t_end
-        born = rec.get("booted") or (rec["up"] and rec["created"])
-        if not born:
-            continue
-        waited = max(0.0, born - rec["created"])
-        a["wait"] += waited
-        r = by_reason.setdefault(shape, {})
-        waits = rec.get("waits")
-        if waits is None:
-            r["unknown"] = r.get("unknown", 0.0) + waited
-        else:
-            for reason, secs in waits.items():
-                r[reason] = r.get(reason, 0.0) + float(secs)
-            rest = waited - sum(float(v) for v in waits.values())
-            if rest > 0:
-                r["create"] = r.get("create", 0.0) + rest
-        life = max(0.0, end - born)
-        a["machine"] += life
-        a["vm"] += life * nodes
-        a["setup"] += max(0.0, (rec["up"] or end) - born)
-        _, vcpus, mb = _default_size(cfg, shape)
-        a["vcpu"] += life * float(rec["vcpus"] or vcpus)
-        a["mb"] += life * float(rec["mem"] or mb)
-    for shape, b in busy.items():
-        acc(shape)["busy"] += b
-
-    def out(
-        a: dict[str, float], m: list[int], why: dict[str, float]
-    ) -> dict[str, Any]:
-        return {
-            "machines_made": m[0],
-            "vms_made": m[1],
-            "machine_hours": round(a["machine"] / 3600, 3),
-            "vm_hours": round(a["vm"] / 3600, 3),
-            "vcpu_hours": round(a["vcpu"] / 3600, 3),
-            "gb_hours": round(a["mb"] / 1024 / 3600, 3),
-            "busy_hours": round(a["busy"] / 3600, 3),
-            "setup_hours": round(a["setup"] / 3600, 3),
-            "idle_hours": round(
-                max(0.0, a["machine"] - a["busy"] - a["setup"]) / 3600, 3
-            ),
-            "busy_share": (
-                round(a["busy"] / a["machine"], 3) if a["machine"] else None
-            ),
-            # All of the wait before boot, whatever held it, as
-            # wait_hours_by_reason splits it.
-            "memory_wait_hours": round(a["wait"] / 3600, 3),
-            "wait_hours_by_reason": {
-                k: round(v / 3600, 3) for k, v in why.items() if v > 0
-            },
-        }
-
-    total = {k: sum(a[k] for a in per.values()) for k in keys}
-    m_total = [
-        sum(m[0] for m in made.values()),
-        sum(m[1] for m in made.values()),
-    ]
-    why_total: dict[str, float] = {}
-    for r in by_reason.values():
-        for k, v in r.items():
-            why_total[k] = why_total.get(k, 0.0) + v
-    cost = out(total, m_total, why_total)
-    cost["shapes"] = {
-        shape: out(a, made.get(shape, [0, 0]), by_reason.get(shape, {}))
-        for shape, a in per.items()
-    }
-    return cost
-
-
-def _cost_line(label: str, c: dict[str, Any]) -> str:
-    share = (
-        f"{c['busy_share'] * 100:.0f}%" if c["busy_share"] is not None else "-"
-    )
-    over = (
-        f"{c['vms_made']} VMs"
-        if c["vms_made"] == c["machines_made"]
-        else f"{c['machines_made']} machine"
-        f"{'' if c['machines_made'] == 1 else 's'}, {c['vms_made']} VMs"
-    )
-    return (
-        f"  {label:<10} {c['vm_hours']:.2f} VM-h over {over}: "
-        f"{c['vcpu_hours']:.2f} vCPU-h, {c['gb_hours']:.2f} GB-h; "
-        f"busy {share} (create+deploy {c['setup_hours']:.2f} h, "
-        f"idle {c['idle_hours']:.2f} h of {c['machine_hours']:.2f} h)"
-    )
-
-
-def print_summary(summary: dict[str, Any]) -> None:
-    print_exclusions(
-        summary.get("excluded", []),
-        {j["suite"] for j in summary["jobs"]},
-        verbose=bool(summary.get("verbose_exclusions")),
-    )
-    print(
-        f"queue {summary['queue_dir']}: {len(summary['jobs'])} jobs, "
-        f"wall {_fmt(summary['wall_s'])}"
-    )
-    if preflight := summary.get("header_preflight"):
-        print(f"  {len(preflight)} deployed-header preflight warnings")
-        if summary.get("verbose_exclusions"):
-            for row in preflight:
-                print(
-                    f"  {row['suite']} {row['subtest']} {row['field']}: {row['message']}"
-                )
-    io = summary.get("interop")
-    if io:
-        sides = [
-            f"{what} {io[key] or '?'}"
-            for what, key in (
-                ("servers", "server_version"),
-                ("MDS", "mds_version"),
-                ("OSS", "oss_version"),
-                ("MGS", "mgs_version"),
-                ("clients", "client_version"),
-            )
-            if key in io
-        ]
-        print(f"  interop: {', '.join(sides)}")
-    print(
-        f"  {'suite':<32} {'pass':>5} {'fail':>5} {'skip':>5} "
-        f"{'unfin':>5} {'norun':>5}  jobs"
-    )
-    for tag, s in zip(summary["suite_tags"], summary["suites"]):
-        bad = (
-            f" ({s['jobs_failed']} did not finish)" if s["jobs_failed"] else ""
-        )
-        print(
-            f"  {tag:<32} {s['pass']:>5} {s['fail']:>5} {s['skip']:>5} "
-            f"{s['unfinished']:>5} {s['not_run']:>5}  {s['jobs']}{bad}"
-        )
-    if slow := summary.get("slow_left_out"):
-        print(f"  left out without --slow: {', '.join(slow)}")
-    print(f"  {'job':<32} {'result':<12} {'est':>7} {'wall':>7}  machine")
-    for j in summary["jobs"]:
-        vms = ",".join(a["vm"] for a in j["attempts"]) or "-"
-        print(
-            f"  {j['id']:<32} {j['result']:<12} {_fmt(j['est_s']):>7} "
-            f"{_fmt(j['wall_s']):>7}  {vms}"
-        )
-    for f in summary["failures"]:
-        print(
-            f"  {f['status']} {f['suite']} {f['name']} "
-            f"({f.get('duration') or '?'}s, {f['job']}): {f['error']}"
-        )
-    placed = summary.get("placed_skips") or []
-    if placed:
-        print(
-            f"  {len(placed)} subtests skipped on the shape the subtests "
-            f"file put them on (an error: the shape may be too small)"
-        )
-    for f in placed:
-        print(
-            f"  SKIP@{f['shape']} {f['suite']} {f['name']} ({f['job']}): "
-            f"{f['error']}"
-        )
-    mand = summary.get("mandatory")
-    if mand:
-        c = mand["counts"]
-        print(
-            f"  mandatory: {c['passed']} of {len(mand['tests'])} passed "
-            f"(--require {mand['require']})"
-        )
-        unmet = mand["unmet"]
-        for m in mand["not_passed"]:
-            loud = (
-                "MANDATORY NOT PASSED"
-                if m in unmet
-                else "warning: mandatory subtest not passed"
-            )
-            print(f"  {loud}: {mandatory_line(m)}; {'; '.join(m['why'])}")
-    sn = summary.get("snapshots")
-    for m in summary.get("mount_state_changes") or []:
-        left = "; ".join(
-            f"{c['name']} {c['was']} to {c['now']}" for c in m["changed"]
-        )
-        hint = f" (ltsh: {', '.join(m['suspects'])})" if m["suspects"] else ""
-        after = (
-            "the next job restored the snapshot"
-            if sn and m["vm"] not in sn["without"]
-            else "mount not reused"
-        )
-        print(f"  {m['job']} passed but left {left}{hint}; {after}")
-    if sn:
-        how = ", ".join(f"{n} {k}" for k, n in sorted(sn["starts"].items()))
-        print(
-            f"  snapshots: {sn['taken']} taken (mount {_fmt(sn['mount_s'])}, "
-            f"save {_fmt(sn['save_s'])} each), {sn['restores']} restores "
-            f"({_fmt(sn['restore_s'])} each); jobs started by {how}"
-        )
-        for name, why in sorted(sn["without"].items()):
-            print(f"  {name} ran without a snapshot: {why}")
-    c = summary["cost"]
-    shapes = c.get("shapes") or {}
-    if len(shapes) > 1:
-        for name, sc in shapes.items():
-            print(_cost_line(name, sc))
-    print(_cost_line("total", c))
-    w = summary.get("memory_watch")
-    if w:
-        share = (
-            f", {w['evicted_share'] * 100:.1f}% of test time"
-            if w["evicted_share"] is not None
-            else ""
-        )
-        builds = w["actions"].get("build_kill", 0)
-        print(
-            f"  memory watch: {w['evictions']} evictions lost "
-            f"{_fmt(w['evicted_work_s'])} of test work{share}; "
-            f"{w['pauses']} pauses held jobs {_fmt(w['paused_s'])}"
-            + (f"; {builds} builds killed" if builds else "")
-        )
-    if c["memory_wait_hours"]:
-        why = c.get("wait_hours_by_reason") or {}
-        parts = ", ".join(
-            f"{h:.2f} h {wait_label(r)}"
-            for r, h in sorted(why.items(), key=lambda w: -w[1])
-        )
-        print(
-            f"  machines waited {c['memory_wait_hours']:.2f} h before "
-            "boot (not counted)" + (f": {parts}" if parts else "")
-        )
-    d = summary.get("dial")
-    if d:
-        where = d.get("table") or (
-            f"{Path(summary['queue_dir']) / 'summary.json'}, under "
-            "dial.left_out_by"
-        )
-        print(
-            f"  dial {d['pct']}%: {d['left_out']} subtests left out of this "
-            f"run, listed in {where}"
-        )
-    ro = summary.get("random_order")
-    if ro:
-        off = ro["not_as_planned"]
-        print(
-            f"  random order: seed {ro['seed']}; "
-            + (
-                f"warning: {len(off)} job(s) did not run in the planned "
-                f"order ({', '.join(off)})"
-                if off
-                else f"{ro['attempts_checked']} attempts ran in the planned order"
-            )
-        )
-        print(f"  replay: {ro['replay']}")
-    if summary.get("fail_reasons"):
-        print(f"  result: fail ({'; '.join(summary['fail_reasons'])})")
-
-
-# -- the command ---------------------------------------------------------
-
-
-def try_runner_lock(directory: Path) -> Any:
-    f = open(directory / LOCK, "a")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        f.close()
-        return None
-    return f
-
-
-def _lock(qdir: Path) -> Any:
-    """Record the runner identity for --stop while holding the lock."""
-    f = try_runner_lock(qdir)
-    if f is None:
-        die(f"another runner is working on {qdir}")
-    pid = os.getpid()
-    f.seek(0)
-    f.truncate()
-    f.write(
-        json.dumps(
-            {"pid": pid, "start": proc_start(pid), "host": os.uname().nodename}
-        )
-        + "\n"
-    )
-    f.flush()
-    return f
-
-
-def runner_info(qdir: Path) -> dict[str, Any] | None:
-    """Who holds the runner lock, as _lock wrote it."""
-    try:
-        info = json.loads((qdir / LOCK).read_text() or "null")
-    except (OSError, ValueError):
-        return None
-    return info if isinstance(info, dict) else None
-
-
-class _Stopped(KeyboardInterrupt):
-    """SIGTERM to the runner (`--stop`): handled as a Ctrl-C is."""
-
-
-def _on_sigterm(signum: int, frame: Any) -> None:
-    raise _Stopped()
-
-
-def _weight_arg(value: float | None) -> float:
-    if value is None:
-        return 1.0
-    if not (queue_share.MIN_WEIGHT <= value <= queue_share.MAX_WEIGHT):
-        die(
-            f"--weight must be from {queue_share.MIN_WEIGHT:g} to "
-            f"{queue_share.MAX_WEIGHT:g}"
-        )
-    return float(value)
-
-
-def _disk_floor_arg(value: str) -> str:
-    try:
-        disk_floor.parse_size(value)
-    except disk_floor.SizeError as e:
-        die(f"--disk-floor: {e}")
-    return str(value)
-
-
-def default_qdir() -> Path:
-    return suite_run.results_root() / time.strftime("queue-%Y%m%d-%H%M%S")
-
-
-def scripts_tree(cfg: dict[str, Any]) -> str | None:
-    """The tree whose lustre/tests the queue plans from: --lustre-tree,
-    or with --image-lustre the copy of the image's test scripts."""
-    image = cfg.get("image_lustre")
-    if image:
-        return str(image["scripts"])
-    return cfg.get("lustre_tree")
-
-
-# What --image-lustre cannot go with: each needs a tree or ships
-# something into the machines.
-_IMAGE_LUSTRE_EXCLUDES = (
-    ("--lustre-tree", "lustre_tree"),
-    ("--server-tree", "server_tree"),
-    ("--zfs", "zfs"),
-    ("--deploy-opt", "deploy_opt"),
-    ("--changed-since", "changed_since"),
-)
-
-
-def image_lustre_from_args(args: argparse.Namespace) -> dict[str, Any]:
-    """The Lustre in the image the queue's machines boot, with a copy
-    of its test scripts to plan from (read from the image, no VM).
-    Dies when that image has no Lustre."""
-    from .cli.util import arch_for
-    from .image_store import current_image
-    from .target_config import TargetConfig
-    from .vm_state import DEFAULT_TARGET, lustre_libdir
-
-    for flag, dest in _IMAGE_LUSTRE_EXCLUDES:
-        if getattr(args, dest, None):
-            die(f"--image-lustre runs the image's Lustre; drop {flag}")
-    target = args.os_target or DEFAULT_TARGET
-    try:
-        tc = TargetConfig(target, arch=arch_for(target))
-        image_dir = tc.image_output_dir(args.kernel)
-    except ValueError as e:
-        die(f"--image-lustre: {e}")
-    image = current_image(image_dir)
-    meta = {}
-    with contextlib.suppress(OSError, ValueError):
-        meta = json.loads((image_dir / "meta.json").read_text())
-    version = meta.get("lustre_version") if isinstance(meta, dict) else None
-    if image is None or not version:
-        die(
-            f"--image-lustre: the {target} image in {image_dir} has no "
-            f"Lustre; fetch one that does: ltvm target fetch {target}"
-        )
-    real = image.resolve()
-    key = hashlib.sha256(str(real).encode()).hexdigest()[:16]
-    root = suite_run.state_root() / "image-scripts" / key
-    tests = root / "lustre" / "tests"
-    if not (tests / "test-framework.sh").is_file():
-        debugfs = ltsh_placement.debugfs()
-        if debugfs is None:
-            die(
-                "--image-lustre reads the image's test scripts with debugfs "
-                "(e2fsprogs), which is not installed"
-            )
-        tmp = root.with_name(f".{key}.{os.getpid()}")
-        shutil.rmtree(tmp, ignore_errors=True)
-        (tmp / "lustre").mkdir(parents=True)
-        # rdump keeps the directory's name, tests.  It cannot chown as a
-        # user and says so on stderr, which is harmless here.
-        src = f"{lustre_libdir(tc.os_family)}/tests"
-        subprocess.run(
-            [debugfs, "-R", f"rdump {src} {tmp / 'lustre'}", str(real)],
-            capture_output=True,
-            timeout=300,
-        )
-        if not (tmp / "lustre" / "tests" / "test-framework.sh").is_file():
-            shutil.rmtree(tmp, ignore_errors=True)
-            die(f"--image-lustre: {real} has no {src}/test-framework.sh")
-        shutil.rmtree(root, ignore_errors=True)
-        tmp.rename(root)
-    return {
-        "version": version,
-        "target": target,
-        "kernel": image_dir.name,
-        "image": str(real),
-        "scripts": str(root),
-    }
-
-
-def random_order_config(args: argparse.Namespace) -> dict[str, Any]:
-    """The config's random_order (seed, and the command that replays the
-    queue), or nothing for file order."""
-    seed = random_order.from_args(args)
-    if seed is None:
-        return {}
-    replay = random_order.replay_command(
-        sys.argv[1:],
-        seed,
-        drop=("--queue-dir",),
-        drop_flags=("--dry-run", "-n"),
-    )
-    return {"random_order": {"seed": seed, "replay": replay}}
-
-
-def random_order_lines(cfg: dict[str, Any]) -> list[str]:
-    """The queue's random order, for the plan."""
-    ro = cfg.get("random_order")
-    if not ro:
-        return []
-    return [
-        f"random order: seed {ro['seed']}, each job's subtests shuffled "
-        "within the job",
-        f"  replay: {ro['replay']}",
-    ]
-
-
-def _resolve_create_options(cfg: dict[str, Any]) -> None:
-    """Apply resource overrides before sizing, partitioning and fork selection."""
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--mem", "--me", type=int)
-    parser.add_argument("--vcpus", "--vcpu", "--vcp", "--vc", type=int)
-    parser.add_argument("--disk-size", "--disk-s", "--disk-si", "--disk-siz")
-    parser.add_argument("--root-size")
-    parser.add_argument("--disk-cache", choices=DISK_CACHE_MODES)
-    for kind, key in (
-        (suite_shape.SINGLE, "create_opts"),
-        (suite_shape.CLUSTER, "cluster_create_opts"),
-    ):
-        options = cfg.get(key) or []
-        if not options:
-            continue
-        for word in options:
-            flag = word.partition("=")[0]
-            if flag.startswith("--ow") and "--owner-id".startswith(flag):
-                die(f"{flag}: the queue sets its own VM owner")
-        overrides, rest = parser.parse_known_args(options)
-        cfg[key] = rest
-        if overrides.disk_size is not None:
-            overrides.disk_size = overrides.disk_size.strip().upper()
-            try:
-                suite_shape.check_disk(kind, overrides.disk_size)
-            except suite_shape.ShapeError as e:
-                die(str(e))
-        if not cfg.get("shapes"):
-            cfg["shapes"] = {
-                suite_shape.SINGLE: suite_shape.single_default(cfg)
-            }
-        for shape in cfg["shapes"].values():
-            if shape["kind"] != kind:
-                continue
-            for field in ("mem", "vcpus"):
-                value = getattr(overrides, field)
-                if value is not None:
-                    if value < 1:
-                        die(f"--{field} must be positive")
-                    shape[field] = value
-            if overrides.disk_size is not None:
-                shape["disk"] = overrides.disk_size
-            for key in ("root_size", "disk_cache"):
-                if (value := getattr(overrides, key)) is not None:
-                    shape[key] = value
-    if cfg.get("image_lustre"):
-        for name, shape in (cfg.get("shapes") or {}).items():
-            if set(suite_shape.backends(cfg, shape).values()) != {"ldiskfs"}:
-                die(f"--image-lustre requires ldiskfs targets (shape {name})")
-
-
-def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
-    image_lustre = (
-        image_lustre_from_args(args)
-        if getattr(args, "image_lustre", False)
-        else None
-    )
-    tree = (
-        None
-        if image_lustre
-        else Path(os.path.abspath(os.path.expanduser(args.lustre_tree)))
-    )
-    prefix = args.prefix or DEFAULT_PREFIX
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", prefix):
-        die(f"bad --prefix {prefix!r}: use letters, digits and ._-")
-    max_vms = args.max_vms
-    if max_vms is not None and max_vms < 1:
-        die("--max-vms must be at least 1")
-    interop = interop_from_args(args, tree) if tree else None
-    max_clusters = getattr(args, "max_clusters", None)
-    if max_clusters is None:
-        # An interop queue runs on clusters alone, so it takes the
-        # machines --max-vms would have had.
-        max_clusters = max_vms if interop else None
-    if max_clusters is not None and max_clusters < 0:
-        die("--max-clusters must be 0 or more")
-    target = getattr(args, "target_minutes", None)
-    if target is not None and (not math.isfinite(target) or target <= 0):
-        die("--target-minutes must be more than 0")
-    resource = resource_target_arg(getattr(args, "resource_target", None))
-    explicit_chunk = args.chunk_minutes is not None
-    if args.chunk_minutes is None:
-        args.chunk_minutes = DEFAULT_CHUNK_MINUTES
-    elif target is not None:
-        die("give --chunk-minutes or --target-minutes, not both")
-    if not math.isfinite(args.chunk_minutes) or args.chunk_minutes <= 0:
-        die("--chunk-minutes must be more than 0")
-    placed = getattr(args, "placed_skips_fail", None)
-    if placed is None:
-        placed = getattr(args, "subtests_key", None) == "split"
-    cfg = {
-        "lustre_tree": str(tree) if tree else None,
-        "image_lustre": image_lustre,
-        "target": args.os_target,
-        "kernel": args.kernel,
-        "vcpus": args.vcpus,
-        "mem": args.mem,
-        "mdt_disks": args.mdt_disks,
-        "ost_disks": args.ost_disks,
-        "disk_size": args.disk_size,
-        "root_size": args.root_size,
-        "disk_cache": args.disk_cache,
-        "no_ksm": args.no_ksm,
-        "create_opts": list(args.create_opt or []),
-        "deploy_opts": list(args.deploy_opt or []),
-        "zfs": args.zfs,
-        "max_vms": max_vms,
-        "resource_target": resource
-        if resource is not None
-        else suite_schedule.DEFAULT_TARGET,
-        "explicit_chunk": explicit_chunk,
-        "chunk_minutes": args.chunk_minutes,
-        "target_minutes": target,
-        "prefix": prefix,
-        "slow": args.slow,
-        "keep_mounted": not getattr(args, "no_keep_mounted", False),
-        "debug_logs": args.debug_logs,
-        "short_timeouts": bool(getattr(args, "short_timeouts", False)),
-        "real_nids": bool(getattr(args, "real_nids", False)),
-        "snapshots": bool(getattr(args, "snapshots", False)),
-        "fork": not getattr(args, "no_fork", False),
-        **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
-        **(
-            {"timewarp_budget": args.timewarp_budget}
-            if getattr(args, "timewarp_budget", None) is not None
-            else {}
-        ),
-        **(
-            {"timewarp_vcpus": args.timewarp_vcpus}
-            if getattr(args, "timewarp_vcpus", None)
-            else {}
-        ),
-        **random_order_config(args),
-        "wait_census": bool(getattr(args, "wait_census", False)),
-        "job_timeout": args.job_timeout,
-        "create_wait": args.create_wait,
-        "max_clusters": max_clusters,
-        "placed_skips_fail": bool(placed),
-        "require": getattr(args, "require", None) or suite_require.DEFAULT_MODE,
-        "weight": _weight_arg(getattr(args, "weight", None)),
-        "disk_floor": (
-            None
-            if getattr(args, "disk_floor", None) is None
-            else _disk_floor_arg(args.disk_floor)
-        ),
-        "cluster_create_opts": list(
-            getattr(args, "cluster_create_opt", None) or []
-        ),
-        "cluster_deploy_opts": list(
-            getattr(args, "cluster_deploy_opt", None) or []
-        ),
-    }
-    if interop:
-        cfg["interop"] = interop
-    default = getattr(args, "default_shape", None)
-    if not default:
-        default = suite_shape.INTEROP if interop else suite_shape.SINGLE
-        if interop and _named_roles(interop):
-            default = suite_shape.CLUSTER
-    flags = list(getattr(args, "shape", None) or [])
-    defs: list[str] = []
-    if getattr(args, "subtests_key", None) == "split" and getattr(
-        args, "subtests_file", None
-    ):
-        # The file's shapes, less those a --shape redefines.
-        given = {d.partition("=")[0] for d in flags}
-        try:
-            defs = [
-                f"{k}={v}"
-                for k, v in suite_plan.load_file_shapes(
-                    Path(os.path.expanduser(args.subtests_file))
-                ).items()
-                if k not in given
-            ]
-        except suite_plan.PlanError as e:
-            die(str(e))
-    try:
-        cfg["shapes"] = suite_shape.shapes_from_args(
-            defs + flags, cfg, _named_shapes(args) | {default}
-        )
-    except suite_shape.ShapeError as e:
-        die(str(e))
-    _resolve_create_options(cfg)
-    if default not in cfg["shapes"]:
-        die(f"--default-shape {default}: no such shape")
-    if interop and cfg["shapes"][default]["kind"] != suite_shape.CLUSTER:
-        die(
-            f"--server-tree runs on clusters; --default-shape {default} is not one"
-        )
-    cfg["default_shape"] = default
-    return cfg
-
-
-def _by_role(args: argparse.Namespace, what: str) -> dict[str, str]:
-    """`--server-WHAT [ROLE=]VALUE` as {"server_WHAT": VALUE} and, for a
-    role's own, {"mds_WHAT": VALUE}."""
-    out: dict[str, str] = {}
-    for text in getattr(args, f"server_{what}", None) or []:
-        role, eq, value = text.partition("=")
-        if not eq or role not in suite_shape.SERVER_ROLES:
-            role, value = "server", text
-        if not value or f"{role}_{what}" in out:
-            die(f"--server-{what} {text}: one value for each role")
-        out[f"{role}_{what}"] = value
-    return out
-
-
-def interop_from_args(
-    args: argparse.Namespace, client_tree: Path
-) -> dict[str, Any] | None:
-    """An interop queue's servers, from --server-tree, --server-target
-    and --server-kernel, with every tree's version; None without
-    --server-tree.  The clients are the queue's own (--lustre-tree,
-    --target, --kernel): their test scripts run every suite, as in
-    Autotest's interop testing."""
-    from .lustre_version import release_of, tree_version
-
-    trees = _by_role(args, "tree")
-    builds = {**_by_role(args, "target"), **_by_role(args, "kernel")}
-    if not trees:
-        if builds:
-            die("--server-target and --server-kernel go with --server-tree")
-        return None
-    for key, given in trees.items():
-        tree = Path(os.path.abspath(os.path.expanduser(given)))
-        if not tree.is_dir():
-            die(f"--server-tree {tree}: no such directory")
-        trees[key] = str(tree)
-    if set(trees.values()) == {str(client_tree)}:
-        die("--server-tree is --lustre-tree; an interop run wants two trees")
-    out: dict[str, Any] = {
-        "server_target": None,
-        "server_kernel": None,
-        **trees,
-        **builds,
-        "client_version": tree_version(client_tree),
-    }
-    own = [r for r in suite_shape.SERVER_ROLES if f"{r}_tree" in trees]
-    if own:
-        # Every role is named, so the label says what each one runs.
-        own = [r for r in suite_shape.SERVER_ROLES if r != "mgs" or r in own]
-    for role in own or ["server"]:
-        out[f"{role}_version"] = tree_version(
-            suite_shape.role_tree(out, role, client_tree)
-        )
-    # What keys the timings: releases, not builds, so the next commit on
-    # any side still finds them.
-    names = [(r, f"{r}_version") for r in own] or [("s", "server_version")]
-    out["label"] = "-".join(
-        f"{name}{release_of(out[key]) or 'unknown'}"
-        for name, key in [*names, ("c", "client_version")]
-    )
-    return out
-
-
-def _named_roles(interop: dict[str, Any]) -> list[str]:
-    """The server roles an interop queue gives a build of their own."""
-    return [
-        r
-        for r in suite_shape.SERVER_ROLES
-        if any(interop.get(f"{r}_{w}") for w in ("tree", "target", "kernel"))
-    ]
-
-
-def _named_shapes(args: argparse.Namespace) -> set[str]:
-    """The shapes the suites on the command line name (`SUITE@NAME`)."""
-    out = set()
-    for text in getattr(args, "suites", None) or []:
-        try:
-            shape = suite_plan.parse_spec(text).shape
-        except suite_plan.PlanError:
-            continue
-        if shape:
-            out.add(shape)
-    return out
-
-
-def variant_problem(cfg: dict[str, Any], shape: dict[str, Any]) -> str | None:
-    """Why the machines of *shape* cannot boot: an image variant, or a
-    server's own target or kernel, that is not declared or not built."""
-    from .cli.util import arch_for
-    from .target_config import TargetConfig
-    from .vm_state import DEFAULT_TARGET, resolve_os_artifacts
-
-    guests = suite_shape.guests(cfg, shape)
-    plain = guests["client"][:2]
-    for target, kernel, variant in sorted(set(guests.values()), key=str):
-        if variant == "base" and (target, kernel) == plain:
-            continue
-        target = target or DEFAULT_TARGET
-        try:
-            TargetConfig(target).variant(variant)
-        except (ValueError, FileNotFoundError) as e:
-            return str(e)
-        try:
-            resolve_os_artifacts(
-                target,
-                arch=arch_for(target, None),
-                kernel=kernel,
-                variant=variant,
-            )
-        except FileNotFoundError:
-            option = f" --variant {variant}" if variant != "base" else ""
-            which = f" for {kernel}" if kernel else ""
-            if kernel:
-                option += f" --kernel {kernel}"
-            return (
-                f"{target} has no {variant} image{which}; "
-                f"build it with `ltvm build image {target}{option}`"
-            )
-    return None
-
-
-def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
-    """Refuse, before any machine is made, a queue whose shapes cannot
-    boot."""
-    for name in sorted({job_shape(j) for j in jobs}):
-        if problem := variant_problem(cfg, cfg["shapes"][name]):
-            die(f"shape {name}: {problem}")
-
-
-def own_shape(
-    suite: str, shapes: dict[str, Any], cfg: dict[str, Any]
-) -> str | None:
-    """The shape SUITE_SHAPE gives *suite*, or None when its machines
-    cannot boot: the suite then skips on the default shape, as a review
-    on a host without the image should let it."""
-    name = suite_shape.suite_shape(suite, shapes, cfg)
-    if name is None:
-        return None
-    if problem := variant_problem(cfg, shapes[name]):
-        print(f"note: {suite} will skip: {problem}", file=sys.stderr)
-        return None
-    return name
-
-
-def check_rdma(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
-    """Refuse, before any machine is made, a queue with a job on an rdma
-    shape this host cannot make."""
-    for name in sorted({job_shape(j) for j in jobs}):
-        s = cfg["shapes"][name]
-        if not s.get(suite_shape.RDMA):
-            continue
-        guests = {g[:2] for g in suite_shape.guests(cfg, s).values()}
-        for target, kernel in sorted(guests, key=str):
-            if problem := rdma_shape_problem(
-                {"target": target, "kernel": kernel}
-            ):
-                die(f"shape {name}: {problem}")
-
-
-def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
-    if not cfg.get("timewarp"):
-        if cfg.get("timewarp_budget") is not None:
-            die("--timewarp-budget needs --timewarp")
-        if cfg.get("timewarp_vcpus"):
-            die("--timewarp-vcpus needs --timewarp")
-        return
-    if cfg.get("timewarp_vcpus") is not None and cfg["timewarp_vcpus"] < 1:
-        die("--timewarp-vcpus must be at least 1")
-
-    from .cli.util import arch_for
-    from .timewarp import check_platform, tickless_args
-    from .vm_state import DEFAULT_TARGET
-
-    create = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    create.add_argument("--arch")
-    create.add_argument("--target")
-    create.add_argument("--ost-pi")
-    create.add_argument("--share-disks", action="store_true")
-    create.add_argument("--disks-from")
-    create.add_argument("--kernel-args", default="")
-    opts, _ = create.parse_known_args(cfg.get("create_opts") or [])
-    eligible = []
-    if not (opts.ost_pi or opts.share_disks or opts.disks_from):
-        ops = Ops(cfg, Path("."))
-        for name in sorted({job_shape(j) for j in jobs}):
-            spec = ops.spec(name)
-            if (
-                spec["kind"] != suite_shape.SINGLE
-                or spec.get("ost_pi")
-                or suite_shape.device_args(spec)
-            ):
-                continue
-            target = opts.target or ops.target_of(spec) or DEFAULT_TARGET
-            try:
-                check_platform(target, arch_for(target, opts.arch))
-                tickless_args(opts.kernel_args)
-            except (RuntimeError, ValueError):
-                continue
-            eligible.append(name)
-    if eligible and cfg.get("wait_census"):
-        die("--wait-census cannot be used on jobs running with --timewarp")
-    cfg["timewarp_shapes"] = eligible
-
-
-def _own_staging(cfg: dict[str, Any], spec: dict[str, Any]) -> Path | str:
-    """The staged build a machine like *spec* gets, or why there is none."""
-    from .lustre_build import staging_path
-
-    if cfg.get("interop") or cfg.get("image_lustre"):
-        return "the queue does not deploy one build of its own"
-    try:
-        target, variant, arts = suite_fork.artifacts(cfg, spec)
-        return staging_path(
-            Path(cfg["lustre_tree"]),
-            target,
-            arch=arts.arch,
-            kernel=arts.kernel.parent.name,
-            variant=variant,
-        )
-    except (OSError, RuntimeError, ValueError) as e:
-        return str(e)
-
-
-def ssk_shape_problem(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
-    """Why this queue cannot run shared keys on a machine like *spec*.
-    Lustre's configure turns GSS and SSK on by itself when it finds their
-    libraries, which every build container has, so a build still to be
-    made counts as having them."""
-    staging = _own_staging(cfg, spec)
-    if isinstance(staging, str):
-        return staging
-    if staging.is_dir() and not (staging / "usr/sbin/lgss_sk").exists():
-        return "the Lustre build has no shared key support (lgss_sk)"
-    return None
-
-
-def zfs_shape_problem(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
-    """Why this queue cannot give a machine like *spec* ZFS targets.  The
-    build must have ZFS already, or a deploy would rebuild it mid-queue."""
-    from .lustre_build import read_staging_meta
-
-    staging = _own_staging(cfg, spec)
-    if isinstance(staging, str):
-        return staging
-    meta = read_staging_meta(staging)
-    if not isinstance(meta, dict) or not meta.get("zfs_version"):
-        return "the Lustre build has no ZFS (ltvm build lustre --zfs)"
-    return None
-
-
-def rdma_shape_problem(cfg: dict[str, Any]) -> str | None:
-    """Why this queue cannot give a machine a shmrdma device."""
-    from . import shmrdma, shmrdma_req
-    from .vm_state import DEFAULT_TARGET
-
-    if cfg.get("interop"):
-        return "an interop queue runs on tcp"
-    target = shmrdma_req.resolve_target(
-        cfg.get("target") or DEFAULT_TARGET, cfg.get("kernel")
-    )
-    if target.problem:
-        return target.problem.splitlines()[0]
-    why = shmrdma_req.refusal(
-        {shmrdma_req.SHMRDMA, shmrdma_req.OWN_DAEMON}, target
-    )
-    if why:
-        return " ".join(why.split())
-    # qemu_run refuses a socket another user could replace.
-    uid = os.geteuid()
-    return shmrdma.replaceable(
-        str(shmrdma.run_dir(uid, create=False)), {0, uid}
-    )
-
-
-def _legacy_subtest_shape(
-    suite: str,
-    test: str,
-    name: str,
-    cfg: dict[str, Any],
-    needs: suite_needs.Needs | None,
-) -> str | None:
-    shapes = cfg["shapes"]
-    if shapes[name].get("ost_pi"):
-        return None
-    if (
-        not (cfg.get("zfs") or cfg.get("interop"))
-        and test in suite_shape.PI_SUBTESTS.get(suite, ())
-        and (needs is None or "devices" not in needs.fields)
-    ):
-        if suite_shape.PI not in shapes:
-            shapes[suite_shape.PI] = suite_shape.parse(
-                suite_shape.PRESETS[suite_shape.PI], cfg
-            )
-        if not shapes[suite_shape.PI].get("ost_pi"):
-            raise suite_plan.PlanError("the automatic pi shape requires ost_pi")
-        if shapes[name].get(suite_shape.RDMA):
-            return suite_shape.register_shape(
-                shapes,
-                f"{suite_shape.PI}-{suite_shape.RDMA}",
-                {**shapes[suite_shape.PI], suite_shape.RDMA: 1},
-            )
-        return suite_shape.PI
-    mdts = 0
-    if needs is None or "mdtcount" not in needs.fields:
-        from .suite_mdts import mdt_needs
-
-        tree = scripts_tree(cfg)
-        mdts = mdt_needs(Path(tree), suite).get(test, 0) if tree else 0
-    items = (
-        suite_needs.legacy_items(suite, test, needs)
-        if needs
-        else suite_shape.parse_need(
-            suite_shape.SUBTEST_NEEDS.get(suite, {}).get(test, "")
-        )
-    )
-    if any(k == suite_shape.ZFS for k, _, _ in items) and (
-        cfg.get("zfs") or cfg.get("zfs_problem")
-    ):
-        items = [i for i in items if i[0] != suite_shape.ZFS]
-    if any(k == suite_shape.RDMA for k, _, _ in items) and cfg.get(
-        "rdma_problem"
-    ):
-        return None
-    if cfg.get("ssk_problem"):
-        items = [i for i in items if i != suite_needs.SSK_ITEM]
-    return suite_shape.subtest_shape(
-        suite, test, name, shapes, items=items, mdts=mdts
-    )
-
-
-def subtest_shape(
-    spec: suite_plan.SuiteSpec,
-    test: str,
-    cfg: dict[str, Any],
-    *,
-    needs: suite_needs.Needs | None = None,
-    original_shape: str | None = None,
-) -> str | None:
-    shapes = cfg["shapes"]
-    name = spec.shape or suite_shape.SINGLE
-    if needs is None or not needs.fields:
-        return _legacy_subtest_shape(spec.suite, test, name, cfg, None)
-    fstype = next(
-        (
-            v.partition("=")[2]
-            for v in reversed(spec.env)
-            if v.startswith("FSTYPE=")
-        ),
-        "zfs" if cfg.get("zfs") else "ldiskfs",
-    )
-    # Let the framework report the skip when no machine of this queue
-    # can have the backend a header asks for.
-    if needs.wants_rdma and cfg.get("rdma_problem"):
-        return None
-    if (
-        needs.fstype
-        and fstype not in needs.fstype
-        and (
-            cfg.get("image_lustre")
-            or ("zfs" in needs.fstype and cfg.get("zfs_problem"))
-            or any(v.startswith("FSTYPE=") for v in spec.env)
-        )
-    ):
-        return None
-    if needs.ssk and cfg.get("ssk_problem"):
-        return None
-
-    base = suite_shape.fit(
-        spec.suite,
-        original_shape or name,
-        shapes,
-        suite_osts="ostcount" not in needs.fields,
-        suite_mem="memory" not in needs.fields,
-    )
-    suite_memory = 0
-    if (
-        "memory" not in needs.fields
-        and spec.suite in suite_shape.SUITE_MEM
-        and shapes[base]["kind"] == suite_shape.SINGLE
-    ):
-        suite_memory = (
-            suite_shape.SUITE_MEM[spec.suite] + suite_shape.kdump_mem()
-        )
-    legacy = _legacy_subtest_shape(spec.suite, test, base, cfg, needs)
-    base = legacy or base
-    if target := suite_needs.fit(
-        spec.suite, base, needs, cfg, suite_memory=suite_memory
-    ):
-        return target
-    if (
-        legacy
-        or base != name
-        or (
-            needs.memory
-            and shapes[base]["kind"] == suite_shape.SINGLE
-            and needs.memory + 128 + suite_shape.kdump_mem()
-            >= shapes[base]["mem"]
-        )
-    ):
-        return base
-    return None
-
-
-def fit_shapes(
-    specs: list[suite_plan.SuiteSpec], cfg: dict[str, Any]
-) -> list[suite_plan.SuiteSpec]:
-    """Each spec on a shape with the OSTs its suite needs
-    (suite_shape.fit), any new shape added to the config's."""
-    out = []
-    for s in specs:
-        try:
-            name = suite_shape.fit(
-                s.suite,
-                s.shape or cfg["default_shape"],
-                cfg["shapes"],
-                # The memory is for the suites it runs, cut out here.
-                suite_mem=s.nested != "cut",
-            )
-        except suite_shape.ShapeError as e:
-            raise suite_plan.PlanError(str(e)) from None
-        out.append(s if name == s.shape else replace(s, shape=name))
-    return out
-
-
-def selections_from_args(
-    args: argparse.Namespace, cfg: dict[str, Any] | None = None
-) -> tuple[list[suite_plan.SuiteSpec], dict[str, list[suite_plan.Selection]]]:
-    """The suites to queue, each with its shape and its file selection,
-    and the command line's selections by suite.
-
-    --subtests and --except-subtests apply to suites on the command line
-    and refuse a suite that is not queued or a subtest it lacks.  A
-    --subtests-file covers many suites: entries for suites not queued are
-    ignored, unknown subtests dropped, and with no suites given every
-    suite in the file with a non-empty list is queued.  A file key may
-    carry the suite's environment (`sanity-sec:SHARED_KEY=true`); an
-    entry for the bare suite covers its specs that have none of their
-    own.
-
-    With --subtests-key split, each suite with an entry becomes a spec
-    per shape: its `single` list on the single shape, each list of its
-    `shapes` ({NAME: [...]}) on that shape, and everything else of it
-    (its `cluster` and `unsure` lists, and subtests in no list) on the
-    cluster shape; `whole_suite_on_cluster` runs that rest, the single
-    list included, whole on the cluster.  A suite with no entry, or one
-    given a shape (`SUITE@NAME`), runs on that shape or the default.
-    The `shapes` lists' specs are marked placed, for the summary's
-    check of their skips.
-
-    A subtest that runs another suite becomes a spec of that suite
-    (cut_nested).  A split places its subtests by the inner suite's
-    entry; other files select the outer subtest, not its parts.
-    """
-    cfg = cfg or {}
-    shapes: dict[str, Any] = cfg.get("shapes") or {
-        suite_shape.SINGLE: {"kind": suite_shape.SINGLE},
-        suite_shape.CLUSTER: {"kind": suite_shape.CLUSTER},
-    }
-    default = str(cfg.get("default_shape") or suite_shape.SINGLE)
-    own_shapes = not (
-        cfg.get("interop") or getattr(args, "default_shape", None)
-    )
-    # An interop queue has no single VMs: a split's single list runs on
-    # its default cluster.
-    single = default if cfg.get("interop") else suite_shape.SINGLE
-    split = args.subtests_key == "split"
-    planned = scripts_tree(cfg)
-    tree = Path(planned) if planned else None
-    from_file: dict[str, suite_plan.Selection] = {}
-    splits: dict[str, suite_plan.Split] = {}
-    if args.subtests_file:
-        path = Path(os.path.expanduser(args.subtests_file))
-        if split:
-            if args.subtests_except:
-                raise suite_plan.PlanError(
-                    "--subtests-except does not go with --subtests-key split"
-                )
-            splits = suite_plan.load_split_file(path, tree)
-        else:
-            from_file = suite_plan.load_selection_file(
-                path, args.subtests_key, args.subtests_except
-            )
-    elif args.subtests_key or args.subtests_except:
-        raise suite_plan.PlanError(
-            "--subtests-key and --subtests-except go with --subtests-file"
-        )
-    files = {
-        suite_plan.parse_spec(k).base_tag: (suite_plan.parse_spec(k), v)
-        for k, v in from_file.items()
-    }
-    split_by = {e.spec.base_tag: e for e in splits.values()}
-    given = [suite_plan.parse_spec(x) for x in args.suites or []]
-    if not given:
-        if not files and not split_by:
-            raise suite_plan.PlanError(
-                "give the suites to run, a --subtests-file, or --resume DIR"
-            )
-        given = [
-            spec
-            for spec, v in files.values()
-            if v.only or (v.only is None and args.subtests_except)
-        ] + [
-            e.spec
-            for e in split_by.values()
-            if e.single or e.cluster or e.unsure or e.whole or e.shapes
-        ]
-
-    def with_shape(
-        spec: suite_plan.SuiteSpec,
-        shape: str,
-        extra: list[suite_plan.Selection],
-        placed: bool = False,
-    ) -> suite_plan.SuiteSpec:
-        if shape not in shapes:
-            raise suite_plan.PlanError(
-                f"{spec.suite}@{shape}: no such shape (give --shape "
-                f"{shape}=SPEC)"
-            )
-        return replace(
-            spec,
-            shape=shape,
-            kind=str(shapes[shape]["kind"]),
-            extra=list(spec.extra) + extra,
-            placed=placed,
-        )
-
-    only = suite_plan.parse_limits(list(args.subtests or []))
-    exclude = suite_plan.parse_limits(
-        list(args.except_subtests or []), "--except-subtests"
-    )
-
-    def file_entry(spec: suite_plan.SuiteSpec) -> list[suite_plan.Selection]:
-        found = files.get(spec.base_tag) or files.get(spec.suite)
-        return [found[1]] if found and not spec.outer else []
-
-    def asked(suite: str) -> list[suite_plan.Selection]:
-        # Strict, apart from the file's: a typo here is refused.
-        if suite not in only and suite not in exclude:
-            return []
-        return [suite_plan.Selection(only.get(suite), exclude.get(suite, []))]
-
-    if tree:
-        given = [
-            part
-            for spec in given
-            for part in cut_nested(
-                spec, tree, asked(spec.suite) + file_entry(spec), cfg
-            )
-        ]
-    specs: list[suite_plan.SuiteSpec] = []
-    for spec in given:
-        extra = file_entry(spec)
-        entry = split_by.get(spec.base_tag) or split_by.get(spec.suite)
-        if spec.shape is not None or entry is None:
-            shape = spec.shape
-            if shape is None and own_shapes:
-                shape = own_shape(spec.suite, shapes, cfg)
-            specs.append(with_shape(spec, shape or default, extra))
-            continue
-        named = [t for names in entry.shapes.values() for t in names]
-        if entry.single and not entry.whole:
-            specs.append(
-                with_shape(
-                    spec,
-                    single,
-                    extra
-                    + [suite_plan.Selection(entry.single, [], strict=False)],
-                )
-            )
-        for name, names in entry.shapes.items():
-            specs.append(
-                with_shape(
-                    spec,
-                    name,
-                    extra + [suite_plan.Selection(names, [], strict=False)],
-                    placed=True,
-                )
-            )
-        # The rest: the complement of every other spec's list, so no
-        # subtest is dropped or run twice.
-        rest = named + ([] if entry.whole else entry.single)
-        specs.append(
-            with_shape(
-                spec,
-                suite_shape.CLUSTER,
-                extra
-                + (
-                    [suite_plan.Selection(None, rest, strict=False)]
-                    if rest
-                    else []
-                ),
-            )
-        )
-    queued = {x.label for x in specs}
-    stray = (set(only) | set(exclude)) - queued
-    if stray:
-        raise suite_plan.PlanError(
-            f"--subtests or --except-subtests names a suite not queued: "
-            f"{', '.join(sorted(stray))}"
-        )
-    out: dict[str, list[suite_plan.Selection]] = {}
-    for name in queued:
-        if sels := asked(name):
-            out[name] = sels
-    return specs, out
-
-
-def cut_nested(
-    spec: suite_plan.SuiteSpec,
-    tree: Path,
-    sels: list[suite_plan.Selection],
-    cfg: dict[str, Any],
-) -> list[suite_plan.SuiteSpec]:
-    """*spec*, less its selected subtests that run another suite, then a
-    spec for each suite they run (suite_nested).  A subtest that cannot
-    be cut stays, and cfg["nested_whole"] says why."""
-    found = suite_nested.find(tree, spec.suite)
-    if not found:
-        return [spec]
-    listed = suite_plan.list_subtests(tree, spec.suite)
-    env, tests, _ = suite_plan.narrow(spec, listed, sels)
-    cut = []
-    whole = False
-    for n in found:
-        if n.subtest not in (tests or []):
-            continue
-        problem = n.problem
-        if n.versioned and cfg.get("interop"):
-            problem = "what it runs depends on the servers' version"
-        if problem:
-            whole = True
-            cfg.setdefault("nested_whole", {})[f"{spec.suite} {n.subtest}"] = (
-                f"runs {n.suite} whole: {problem}"
-            )
-        else:
-            cut.append(n)
-
-    def selects(item: str, inner: str) -> bool:
-        """An inner suite's own ONLY, which the user may give the outer."""
-        return item.partition("=")[0] in (
-            suite_nested.only_var(inner),
-            suite_nested.only_var(inner, lower=True),
-        )
-
-    def without(items: list[str]) -> list[str]:
-        return [e for e in items if not any(selects(e, n.suite) for n in cut)]
-
-    out = [
-        replace(
-            spec,
-            env=without(spec.env),
-            extra=(
-                [suite_plan.Selection(None, [n.subtest for n in cut])]
-                if cut
-                else []
-            ),
-            nested="whole" if whole else "cut",
-        )
-    ]
-    for n in cut:
-        given = [e for e in env if selects(e, n.suite)]
-        extra = []
-        if n.words is not None and not given:
-            inner = suite_plan.list_subtests(tree, n.suite) or []
-            extra = [
-                suite_plan.Selection(suite_plan.framework_only(inner, n.words))
-            ]
-        out.append(
-            replace(
-                spec,
-                suite=n.suite,
-                env=without(env) + given,
-                extra=extra,
-                outer=(spec.suite, n.subtest),
-            )
-        )
-    return out
-
-
-def with_full(suites: list[str], zfs: bool, review: bool = False) -> list[str]:
-    """*suites*, then each suite of Autotest's full groups (or, with
-    *review*, of its per-patch review testing) for the backend that none
-    of them runs plainly (one given with a shape counts; one given only
-    with its own environment does not)."""
-    have = {suite_plan.parse_spec(x).base_tag for x in suites}
-    names = (
-        suite_plan.review_suites(zfs) if review else suite_plan.full_suites(zfs)
-    )
-    return list(suites) + [s for s in names if s not in have]
-
-
-def unclassified(
-    args: argparse.Namespace,
-    specs: list[suite_plan.SuiteSpec],
-    tree: Path,
-) -> dict[str, list[str]]:
-    """With --subtests-key split: per suite, the subtests its entry
-    lists nowhere.  They run on the cluster, the safe side, and the
-    file wants them added."""
-    if args.subtests_key != "split" or not args.subtests_file:
-        return {}
-    splits = suite_plan.load_split_file(
-        Path(os.path.expanduser(args.subtests_file)), tree
-    )
-    by = {e.spec.base_tag: e for e in splits.values()}
-    out: dict[str, list[str]] = {}
-    for spec in specs:
-        if (
-            spec.shape != suite_shape.CLUSTER
-            or spec.base_tag in out
-            or spec.outer
-        ):
-            continue
-        e = by.get(spec.base_tag) or by.get(spec.suite)
-        tests = suite_plan.list_subtests(tree, spec.suite)
-        if e is None or e.whole or tests is None:
-            continue
-        known = set(e.single) | set(e.cluster) | set(e.unsure)
-        known |= {t for names in e.shapes.values() for t in names}
-        left = [t for t in tests if t not in known]
-        if left:
-            out[spec.base_tag] = left
-    return out
-
-
-def must_run_record(state: dict[str, Any]) -> dict[str, Any] | None:
-    """The queue's mandatory subtests; queues written before --must-run
-    was named keep them as `required`."""
-    return state.get("must_run") or state.get("required")
-
-
-def must_run_from_args(
-    args: argparse.Namespace, cfg: dict[str, Any]
-) -> suite_plan.MustRun | None:
-    """The subtests that run whatever --dial does: what the tree changed
-    since --changed-since REV, with its commits' Test-Parameters ONLY
-    words (suite_changes), and the --must-run lists."""
-    rev = getattr(args, "changed_since", None)
-    asked = getattr(args, "must_run", None) or []
-    if not rev and not asked:
-        return None
-    wants: dict[str, dict[str, list[str]]] = {}
-    req = suite_plan.MustRun(wants)
-    if rev:
-        try:
-            ch = suite_changes.since(Path(cfg["lustre_tree"]), rev)
-        except suite_changes.ChangeError as e:
-            die(str(e))
-        wants.update(ch.wants)
-        req.helpers, req.notes = ch.helpers, ch.notes
-        req.since = {"rev": rev, "base": ch.base, "head": ch.head}
-    try:
-        for suite, words in suite_plan.parse_limits(
-            asked, "--must-run"
-        ).items():
-            for w in words:
-                got = wants.setdefault(suite, {}).setdefault(
-                    suite_plan.subtest_name(w), []
-                )
-                if suite_plan.ASKED not in got:
-                    got.append(suite_plan.ASKED)
-    except suite_plan.PlanError as e:
-        die(str(e))
-    return req
-
-
-# Mandatory subtests the plan lists one by one before "...".
-MUST_RUN_SHOWN = 40
-
-
-def must_run_lines(rec: dict[str, Any]) -> list[str]:
-    """The mandatory subtests and why, what of them is not in the plan,
-    and the changed helpers whose callers were not made mandatory."""
-    out: list[str] = []
-    since = rec.get("since") or {}
-    found = rec.get("subtests") or []
-    head = f"mandatory: {len(found)} subtests run whatever --dial does"
-    if since:
-        head += f" (changes since {since['rev']}, {since['base'][:10]})"
-    out.append(head)
-    for f in found[:MUST_RUN_SHOWN]:
-        out.append(f"  {f['suite']} {f['subtest']}: {'; '.join(f['reasons'])}")
-    if len(found) > MUST_RUN_SHOWN:
-        out.append(f"  ... {len(found) - MUST_RUN_SHOWN} more")
-    for m in rec.get("not_planned") or []:
-        out.append(
-            f"  not in this plan, {m['why']}: {m['suite']} {m['name']} "
-            f"({'; '.join(m['reasons'])})"
-        )
-    helpers = rec.get("helpers") or []
-    if helpers:
-        out.append(
-            "changed code that is no subtest; its callers are not made "
-            "mandatory:"
-        )
-    for h in helpers:
-        users = h.get("users") or []
-        shown = " ".join(users[: suite_changes.USERS_SHOWN])
-        if len(users) > suite_changes.USERS_SHOWN:
-            shown += " ..."
-        what = h["name"] or "the script"
-        out.append(
-            f"  {h['file']} {what}: {h['change']}"
-            + (f", used by {len(users)} subtests: {shown}" if users else "")
-        )
-    for n in rec.get("notes") or []:
-        out.append(f"  note: {n}")
-    return out
-
-
-def dial_from_args(
-    args: argparse.Namespace, cfg: dict[str, Any]
-) -> suite_plan.Dial | None:
-    """The --dial, with each queue shape's GB of RAM and, for
-    --dial-rotate, the key: --dial-key, else the tree's HEAD commit."""
-    pct = getattr(args, "dial", None)
-    rotate = getattr(args, "dial_rotate", None)
-    key = getattr(args, "dial_key", None)
-    table = getattr(args, "dial_table", None)
-    if pct is None:
-        if rotate is not None or key is not None or table is not None:
-            die("--dial-rotate, --dial-key and --dial-table go with --dial")
-        return None
-    if table is not None and table.endswith(".json"):
-        die("--dial-table names the TSV file; the JSON goes beside it")
-    if not 1 <= pct <= 100:
-        die("--dial wants a percentage from 1 to 100")
-    if rotate is not None and rotate < 2:
-        die("--dial-rotate wants 2 or more")
-    if key is not None and rotate is None:
-        die("--dial-key goes with --dial-rotate")
-    if rotate and key is None and cfg.get("image_lustre"):
-        key = str(cfg["image_lustre"]["version"])
-    if rotate and key is None:
-        tree = cfg["lustre_tree"]
-        try:
-            key = subprocess.run(
-                ["git", "-C", tree, "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.strip()
-        except (OSError, subprocess.CalledProcessError):
-            die(
-                f"--dial-rotate: cannot read the HEAD commit of {tree}; "
-                "give --dial-key"
-            )
-    fstype = "zfs" if cfg["zfs"] else "ldiskfs"
-    try:
-        values, generated = suite_plan.dial_values(fstype)
-    except suite_plan.PlanError as e:
-        die(str(e))
-    return suite_plan.Dial(
-        pct,
-        values,
-        {
-            name: suite_shape.size(shape)[2] / 1024
-            for name, shape in cfg["shapes"].items()
-        },
-        rotate or 0,
-        key or "",
-        generated,
-    )
-
-
-DIAL_TABLE = "dial-table.tsv"
-
-
-def write_dial_table(rows: list[dict[str, Any]], tsv: Path) -> Path:
-    """The dial's rows as TSV in *tsv* and as JSON beside it; returns
-    the TSV's absolute path."""
-    tsv = Path(os.path.abspath(os.path.expanduser(str(tsv))))
-    tsv.parent.mkdir(parents=True, exist_ok=True)
-    cols = suite_plan.DIAL_TABLE_COLUMNS
-
-    def cell(v: Any) -> str:
-        if v is None:
-            return ""
-        if isinstance(v, float):
-            return f"{v:.6g}"
-        return str(v)
-
-    lines = ["\t".join(cols)]
-    lines += ["\t".join(cell(r[c]) for c in cols) for r in rows]
-    tsv.write_text("\n".join(lines) + "\n")
-    tsv.with_suffix(".json").write_text(
-        json.dumps({"columns": list(cols), "rows": rows}, indent=1)
-    )
-    return tsv
-
-
-def dial_lines(d: dict[str, Any]) -> list[str]:
-    """The dial's record in a few lines."""
-
-    def pct(x: float | None) -> str:
-        return "-" if x is None else f"{x * 100:.0f}%"
-
-    by = sorted(d["left_out_by"].items(), key=lambda kv: -len(kv[1]))
-    shown = ", ".join(f"{tag} {len(names)}" for tag, names in by[:6])
-    if len(by) > 6:
-        shown += ", ..."
-    out = [
-        f"dial {d['pct']}%: keeps {pct(d['gb_share_kept'])} of the GB-hours "
-        f"({d['gb_hours_kept']:.1f} of {d['gb_hours']:.1f} by ltvm's "
-        f"estimate) and an estimated {pct(d['catch_share_kept'])} of their "
-        f"catches (Autotest data of {d['values_generated'] or '?'})",
-        f"  {d['left_out']} of {d['subtests']} subtests left out"
-        + (f": {shown}" if shown else ""),
-    ]
-    if d["rotate"]:
-        out.append(
-            f"  {d['rotated_in']} more run by rotation (1 in {d['rotate']}, "
-            f"key {d['key']})"
-        )
-    m = d.get("mandatory") or {}
-    if m.get("subtests"):
-        out.append(
-            f"  mandatory, outside the budget and not ranked: "
-            f"{m['subtests']} subtests, {m['gb_hours']:.1f} GB-hours"
-        )
-    a = d["always_run"]
-    always = a["no_value"] + a["no_suite"]
-    if always or a["whole_suite_jobs"]:
-        whole = a["whole_suite_jobs"]
-        out.append(
-            f"  always run, with no catch data: {always} subtests"
-            + (
-                f" and {whole} whole-suite job{'' if whole == 1 else 's'}"
-                if whole
-                else ""
-            )
-        )
-    curve = d.get("curve") or []
-    if curve:
-        out.append("  other settings for this selection, without rotation:")
-        out.append("    --dial     " + "".join(f"{c['pct']:>5}" for c in curve))
-        out.append(
-            "    GB-hours   "
-            + "".join(f"{pct(c['gb_share']):>5}" for c in curve)
-        )
-        out.append(
-            "    catches    "
-            + "".join(f"{pct(c['catch_share']):>5}" for c in curve)
-        )
-    if d.get("table"):
-        out.append(
-            f"  per subtest: {d['table']} (and .json); "
-            "ltvm suite dial explains it"
-        )
-    return out
-
-
-# What a machine takes to be ready for its first job, create and deploy,
-# on a busy host; and the shortest job --target-minutes cuts.
-MIN_CHUNK_SECONDS = 300.0
-
-
-def slots_of(kind: str, cfg: dict[str, Any], available: int = 0) -> int:
-    if kind == suite_shape.CLUSTER:
-        key, old = "max_clusters", DEFAULT_MAX_CLUSTERS
-    else:
-        key, old = "max_vms", DEFAULT_MAX_VMS
-    cap = cfg.get(key)
-    return (
-        int(cap)
-        if cap is not None
-        else available
-        if "resource_target" in cfg
-        else old
-    )
-
-
-def machine_caps(cfg: dict[str, Any]) -> dict[str, int]:
-    return {
-        kind: slots_of(kind, cfg)
-        for kind, key in (
-            (suite_shape.SINGLE, "max_vms"),
-            (suite_shape.CLUSTER, "max_clusters"),
-        )
-        if cfg.get(key) is not None
-    }
-
-
 def unmerged(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
     opts = suite_shape.create_opts(cfg, spec["kind"])
     return bool(
@@ -8472,1668 +4434,6 @@ def unmerged(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
         or spec.get("rdma")
         or suite_fork.shared_ram(opts)
     )
-
-
-def resource_target_arg(value: float | None) -> float | None:
-    try:
-        return control_values({"resource_target": value}).get("resource_target")
-    except ValueError as e:
-        die(f"--resource-target: {e}")
-
-
-def plan_cost(
-    jobs: list[dict[str, Any]],
-    cfg: dict[str, Any],
-    dial_rows: list[dict[str, Any]] | None = None,
-    must_run: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """The plan's estimated cost in GB-hours of guest RAM (each job's
-    estimate times its shape's memory over all nodes), split into the
-    subtests the dial ranked and kept, the mandatory ones, the ones
-    that always run (no catch data, whole suites; all the rest without
-    a dial), and each job's fixed setup (its "setup": MOUNT_JOB_SECONDS
-    for a plan made before jobs carried it); in all and per shape."""
-    shapes = cfg.get("shapes") or {}
-    need = {
-        (x["suite"], x["subtest"]) for x in (must_run or {}).get("subtests", [])
-    }
-    per: dict[str, dict[str, Any]] = {}
-    mandatory = 0.0
-    for j in jobs:
-        over = float(j.get("setup", suite_plan.MOUNT_JOB_SECONDS))
-        shape = job_shape(j)
-        spec = shapes.get(shape) or suite_shape.single_default(cfg)
-        gb = suite_shape.size(spec)[2] / 1024
-        p = per.setdefault(
-            shape, {"jobs": 0, "subtests": 0.0, "fixed": 0.0, "total": 0.0}
-        )
-        p["jobs"] += 1
-        p["subtests"] += max(0.0, j["est"] - over) * gb / 3600
-        p["fixed"] += min(over, j["est"]) * gb / 3600
-        p["total"] += j["est"] * gb / 3600
-        mandatory += math.fsum(
-            w * gb / 3600
-            for t, w in (j.get("weights") or {}).items()
-            if (suite_label(j), t) in need
-            or tuple((j.get("outer") or {}).values()) in need
-        )
-    subtests = math.fsum(p["subtests"] for p in per.values())
-    ranked = (
-        math.fsum(
-            r["cost_gb_h"] or 0.0
-            for r in dial_rows
-            if r["decision"] in (suite_plan.KEPT, suite_plan.ROTATED_IN)
-        )
-        if dial_rows is not None
-        else None
-    )
-    return {
-        "unit": "GB-hours of guest RAM",
-        "jobs": len(jobs),
-        "total": round(math.fsum(p["total"] for p in per.values()), 3),
-        "ranked": round(ranked, 3) if ranked is not None else None,
-        "mandatory": round(mandatory, 3),
-        "always": round(max(0.0, subtests - mandatory - (ranked or 0.0)), 3),
-        "fixed": round(math.fsum(p["fixed"] for p in per.values()), 3),
-        "shapes": {
-            k: {
-                x: round(v, 3) if isinstance(v, float) else v
-                for x, v in p.items()
-            }
-            for k, p in per.items()
-        },
-    }
-
-
-def cost_lines(c: dict[str, Any]) -> list[str]:
-    """The plan's cost in a line or two."""
-    parts = []
-    if c["ranked"] is not None:
-        parts.append(f"{c['ranked']:.1f} ranked and kept by the dial")
-    if c["mandatory"]:
-        parts.append(f"{c['mandatory']:.1f} mandatory")
-    parts.append(
-        f"{c['always']:.1f} "
-        + ("always run" if c["ranked"] is not None else "subtests")
-    )
-    parts.append(f"{c['fixed']:.1f} fixed setup ({c['jobs']} jobs)")
-    return [
-        f"cost by ltvm's estimate: {c['total']:.1f} GB-hours of guest RAM: "
-        + ", ".join(parts)
-    ]
-
-
-def plan_forks(
-    jobs: list[dict[str, Any]],
-    cfg: dict[str, Any],
-    *,
-    check: Callable[[], str | None] | None = None,
-) -> str | None:
-    pending = [job for job in jobs if job["state"] in ("pending", "assigned")]
-    for job in pending:
-        job.pop("fork_group", None)
-        job.pop("fork_base", None)
-        job.pop("fork_reason", None)
-        job.pop("fork_fallback", None)
-    if not cfg.get("fork") or not pending:
-        return None
-    if host := (check or suite_fork.host_problem)():
-        return f"Skipping mounted templates for this queue because {host}."
-
-    specs = cfg.get("shapes") or {}
-    ordinary = []
-    forked = []
-    for job in pending:
-        shape = job_shape(job)
-        spec = specs.get(shape) or suite_shape.single_default(cfg)
-        # A template is saved with each target on its primary, and a fork
-        # runs one job.
-        reason = snapshot_shape_refusal(cfg, {**spec, "failover": ""}) or (
-            "reformats targets"
-            if fills_targets(job)
-            else suite_fork.job_problem(cfg, spec, job)
-        )
-        if reason:
-            job["fork_reason"] = reason
-            ordinary.append(reason)
-        else:
-            job["fork_group"] = suite_fork.group(spec, job)
-            forked.append((job, suite_fork.base_group(cfg, spec)))
-    suite_fork.use_bases(forked)
-    if ordinary:
-        reasons = ", ".join(sorted(set(ordinary)))
-        return (
-            f"Skipping mounted templates for {len(ordinary)} of {len(pending)} "
-            f"jobs ({reasons})."
-        )
-    return None
-
-
-def print_exclusions(
-    rows: list[dict[str, str]], suites: set[str], *, verbose: bool = False
-) -> None:
-    for status, label in (("SKIP", "skips"), ("FAIL", "failures")):
-        found = [row for row in rows if row["status"] == status]
-        if found:
-            print(f"{len(found)} pre-run {label}")
-            if verbose:
-                for row in found:
-                    print(
-                        f"  {status} {row['tag']} {row['subtest']}: {row['reason']}"
-                    )
-    for suite in dict.fromkeys(row["suite"] for row in rows):
-        if suite not in suites:
-            print(f"{suite}: all selected subtests left out before the run")
-
-
-def print_plan(
-    jobs: list[dict[str, Any]],
-    cfg: dict[str, Any],
-    dial: dict[str, Any] | None = None,
-    must_run: dict[str, Any] | None = None,
-    cost: dict[str, Any] | None = None,
-    projection: dict[str, Any] | None = None,
-) -> None:
-    print_exclusions(
-        cfg.get("header_exclusions", []),
-        {suite_label(j) for j in jobs},
-        verbose=bool(cfg.get("verbose_exclusions")),
-    )
-    ops = Ops(cfg, Path("."))
-    show_start = any(job.get("fork_group") for job in jobs)
-    for j in suite_plan.deal_order(jobs):
-        tests = j["tests"]
-        span = (
-            f"{len(tests)} subtests {tests[0]}..{tests[-1]}"
-            if tests
-            else "whole suite"
-        )
-        src = " ".join(f"{k}={v}" for k, v in sorted(j["sources"].items()))
-        shape = job_shape(j)
-        clock = ""
-        if cfg.get("timewarp"):
-            tw_vcpus = cfg.get("timewarp_vcpus")
-            clock = (
-                (
-                    f"  [timewarp, {tw_vcpus} vCPU]"
-                    if tw_vcpus
-                    else "  [timewarp]"
-                )
-                if ops.timewarp_for(shape)
-                else "  [ordinary time]"
-            )
-        startup = ""
-        if show_start:
-            startup = (
-                "  fork when ready" if j.get("fork_group") else "  ordinary"
-            )
-        print(
-            f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  "
-            f"{shape}  [{src}]{clock}{startup}"
-        )
-    shapes = cfg.get("shapes") or {}
-    by: dict[str, list[dict[str, Any]]] = {}
-    for j in jobs:
-        by.setdefault(job_shape(j), []).append(j)
-    for shape, js in by.items():
-        spec = shapes.get(shape) or suite_shape.single_default(cfg)
-        total = sum(j["est"] for j in js)
-        gbh = ((cost or {}).get("shapes") or {}).get(shape)
-        print(
-            f"{shape} ({suite_shape.describe(spec)}): {len(js)} jobs, "
-            f"{_fmt(total)} by estimate"
-            + (f", {gbh['total']:.1f} GB-hours" if gbh else "")
-        )
-    if projection is not None:
-        print(
-            f"resource target {cfg['resource_target']:g}%: "
-            f"{projection['mem_mb']} MiB, {projection['cpu']:.1f} host CPUs"
-            f"; expected finish {_fmt(projection['finish_s'])}"
-        )
-        if not projection["mem_mb"]:
-            print(
-                "  no memory room sampled; the estimate assumes serial admission"
-            )
-        if projection.get("disk"):
-            print(
-                "  disk room: "
-                + ", ".join(
-                    f"{path} {disk_floor.fmt(size)}"
-                    for path, size in projection["disk"].items()
-                )
-            )
-        chunks = cfg.get("chunk_by_kind") or {}
-        if chunks:
-            print(
-                "slice lengths: "
-                + ", ".join(f"{k} {v:g}m" for k, v in chunks.items())
-            )
-        timeline = projection["timeline"]
-        step = max(1, math.ceil(projection["finish_s"] / 600)) * 60
-        i = 0
-        for at in (
-            range(0, max(1, projection["finish_s"]), step) if timeline else ()
-        ):
-            while i + 1 < len(timeline) and timeline[i + 1]["at_s"] <= at:
-                i += 1
-            print(
-                f"  +{_fmt(at):>7}  "
-                + ", ".join(
-                    f"{shape} {n}" for shape, n in timeline[i]["shapes"].items()
-                )
-            )
-    for line in interop_lines(cfg) + image_lustre_lines(cfg):
-        print(line)
-    for line in random_order_lines(cfg):
-        print(line)
-    for line in snapshot_lines(cfg, sorted(by)):
-        print(line)
-    for line in must_run_lines(must_run) if must_run else []:
-        print(line)
-    for line in dial_lines(dial) if dial else []:
-        print(line)
-    for line in cost_lines(cost) if cost else []:
-        print(line)
-
-
-def image_lustre_lines(cfg: dict[str, Any]) -> list[str]:
-    """Which Lustre an --image-lustre queue runs, for the plan."""
-    img = cfg.get("image_lustre")
-    if not img:
-        return []
-    return [
-        f"lustre: {img['version']}, the image's ({img['target']} "
-        f"{img['kernel']}); no tree is deployed"
-    ]
-
-
-def snapshot_lines(cfg: dict[str, Any], shapes: list[str]) -> list[str]:
-    """With --snapshots, which shapes start their jobs from a memory
-    snapshot and which clean up and format, for the plan."""
-    if not cfg.get("snapshots"):
-        return []
-    specs = cfg.get("shapes") or {}
-    on: list[str] = []
-    off: list[str] = []
-    for name in shapes:
-        spec = specs.get(name) or suite_shape.single_default(cfg)
-        why = snapshot_shape_refusal(cfg, spec)
-        if why:
-            off.append(f"{name} ({why})")
-        else:
-            on.append(name)
-    out = []
-    if on:
-        out.append(
-            f"snapshots: {', '.join(on)} mount once per machine, save it, "
-            "and restore it before each later job"
-        )
-    if off:
-        out.append(
-            f"snapshots: not for {', '.join(off)}; these clean up and "
-            "format as without --snapshots"
-        )
-    return out
-
-
-def interop_lines(cfg: dict[str, Any]) -> list[str]:
-    """What an interop queue runs where, for the plan and summary."""
-    io = cfg.get("interop")
-    if not io:
-        return []
-    client = cfg.get("target") or "create's target"
-    out = []
-    for role, what in (
-        ("server", "servers"),
-        ("mds", "MDS"),
-        ("oss", "OSS"),
-        ("mgs", "MGS"),
-    ):
-        if f"{role}_version" in io:
-            on = suite_shape.own_build(io, role).get("target") or client
-            tree = suite_shape.role_tree(io, role, cfg["lustre_tree"])
-            out.append(
-                f"{what} {io[f'{role}_version'] or '?'} from {tree} on {on}"
-            )
-    out.append(
-        f"clients {io.get('client_version') or '?'} from "
-        f"{cfg['lustre_tree']} on {client}, running the suites"
-    )
-    return [
-        ("interop: " if i == 0 else "         ") + line
-        for i, line in enumerate(out)
-    ]
-
-
-def project_queue(q: Queue, jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    capacity = q.capacity
-    assert capacity is not None
-    result = suite_schedule.project(
-        [q.scheduled_job(j) for j in jobs],
-        capacity,
-        capacity.packing.stagger
-        if capacity.packing and capacity.packing.pooled
-        else 0,
-    )
-    return {
-        **result,
-        "mem_mb": capacity.mem,
-        "cpu": capacity.cpu,
-        "disk": capacity.disk,
-    }
-
-
-def cut_for_resources(
-    cut: Callable[[dict[str, float]], list[dict[str, Any]]],
-    jobs: list[dict[str, Any]],
-    q: Queue,
-) -> list[dict[str, Any]]:
-    """Try coarser and finer legal cuts, using one host snapshot for all."""
-    cfg = q.cfg
-    if cfg.get("explicit_chunk") or not jobs:
-        return jobs
-    projection = project_queue(q, jobs)
-    capacity = q.capacity
-    assert capacity is not None
-    work = [q.scheduled_job(j) for j in jobs]
-    dimensions = [
-        sum(j.demand.mem * j.entry["est"] for j in work) / max(1, capacity.mem),
-        sum(j.demand.cpu * j.entry["est"] for j in work) / max(1, capacity.cpu),
-    ]
-    dimensions.extend(
-        sum(j.demand.disk_mean(path) * j.entry["est"] for j in work)
-        / max(1, room)
-        for path, room in capacity.disk.items()
-        if room > 0
-    )
-    dimensions.extend(
-        sum(j.entry["est"] for j in work if j.demand.kind == kind) / cap
-        for kind, cap in capacity.caps.items()
-        if cap > 0
-    )
-    lower = max(dimensions)
-    whole = float(cfg["chunk_minutes"]) * 60
-    target = float(cfg.get("target_minutes") or 0) * 60
-    base = min(whole, max(MIN_CHUNK_SECONDS, (target or lower) / 2))
-    proposals: list[dict[str, float]] = [{}]
-    for single, cluster in (
-        (base, base * 2 / 3),
-        (base * 2 / 3, base / 2),
-        (base / 2, base / 3),
-    ):
-        proposals.append(
-            {
-                suite_shape.SINGLE: max(MIN_CHUNK_SECONDS, single),
-                suite_shape.CLUSTER: max(MIN_CHUNK_SECONDS, cluster),
-            }
-        )
-    if not target:
-        half = max(MIN_CHUNK_SECONDS, whole / 2)
-        long_kinds = {j.demand.kind for j in work if j.entry["est"] > half}
-        proposals.extend({kind: half} for kind in sorted(long_kinds))
-
-    def cut_risk(candidate: list[dict[str, Any]], finish: float) -> float:
-        longest = max(
-            (
-                float(j["est"])
-                for j in candidate
-                if len(suite_plan.groups(j.get("tests") or [])) > 1
-            ),
-            default=0.0,
-        )
-        return max(0.0, longest - 2 * finish / 3)
-
-    finish = projection["finish_s"]
-    trials = [(finish, cut_risk(jobs, finish), len(jobs), 0)]
-    for i, limits in enumerate(proposals[1:], 1):
-        candidate = cut(limits)
-        finish = project_queue(q, candidate)["finish_s"]
-        trials.append((finish, cut_risk(candidate, finish), len(candidate), i))
-    best = min(
-        trials, key=(lambda trial: (trial[0], trial[3])) if target else None
-    )
-    _, _, _, i = next((trial for trial in trials if trial[0] <= target), best)
-    limits = proposals[i]
-    if limits:
-        cfg["chunk_by_kind"] = {k: round(v / 60, 1) for k, v in limits.items()}
-    return cut(limits)
-
-
-def cmd_suite_queue(args: argparse.Namespace) -> int:
-    from . import queue_hosts
-
-    use_json = args.json
-    if getattr(args, "probe_host", None):
-        return queue_hosts.answer_probe(args.probe_host)
-    if getattr(args, "status", None) is not None:
-        return cmd_queue_status(args.status, use_json)
-    if getattr(args, "host", None) and (
-        args.resume
-        or getattr(args, "stop", None)
-        or getattr(args, "set_dir", None)
-    ):
-        die("a queue keeps the hosts it was started with; drop --host")
-    for flag, value in (
-        ("--stop", getattr(args, "stop", None)),
-        ("--set", getattr(args, "set_dir", None)),
-    ):
-        if value and (args.suites or args.resume):
-            die(
-                f"{flag} acts on a queue that exists; give no suites or --resume"
-            )
-    if getattr(args, "stop", None):
-        return cmd_queue_stop(args.stop, getattr(args, "stop_wait", 60))
-    if getattr(args, "set_dir", None):
-        return cmd_queue_set(args)
-    if getattr(args, "subtests_key", None) and not args.subtests_file:
-        args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
-    if args.resume:
-        if (
-            args.suites
-            or getattr(args, "full", False)
-            or getattr(args, "review", False)
-        ):
-            die("--resume continues a queue; give no suites with it")
-        if getattr(args, "dial", None) is not None:
-            die("--resume keeps the queue's own dial; give no --dial with it")
-        if getattr(args, "random_order", False) or (
-            getattr(args, "random_seed", None) is not None
-        ):
-            die(
-                "--resume keeps the queue's own order; give no "
-                "--random-order or --random-seed with it"
-            )
-        if getattr(args, "changed_since", None) or getattr(
-            args, "must_run", None
-        ):
-            die(
-                "--resume keeps the queue's own plan; give no "
-                "--changed-since or --must-run with it"
-            )
-        if queue_hosts.is_spread(args.resume):
-            for flag, dest in _RESUME_CHANGES:
-                if getattr(args, dest, None) not in (None, False):
-                    die(
-                        f"{flag}: this queue runs on several hosts; change "
-                        f"its limits with --set {args.resume}, and give "
-                        "--resume alone"
-                    )
-            return queue_hosts.resume(args.resume, use_json)
-        qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
-        try:
-            saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
-        except (OSError, ValueError) as e:
-            die(f"cannot read {qdir / STATE}: {e}")
-        _resolve_create_options(saved["config"])
-        shapes = saved["config"].get("shapes") or {}
-        for name in sorted({job_shape(j) for j in saved["jobs"]}):
-            if disk := shapes.get(name, {}).get("disk"):
-                try:
-                    suite_shape.check_disk(name, disk)
-                except suite_shape.ShapeError as e:
-                    die(f"cannot resume {qdir}: {e}")
-        if getattr(args, "snapshots", False) and not saved["config"].get(
-            "snapshots"
-        ):
-            die("--resume keeps the queue's own --snapshots setting")
-        if getattr(args, "no_fork", False):
-            saved["config"]["fork"] = False
-        if getattr(args, "timewarp", False) and not saved["config"].get(
-            "timewarp"
-        ):
-            die("--resume keeps the queue's own --timewarp setting")
-        budget = getattr(args, "timewarp_budget", None)
-        if budget is not None and budget != saved["config"].get(
-            "timewarp_budget", suite_run.TIMEWARP_BUDGET
-        ):
-            die("--resume keeps the queue's own --timewarp-budget setting")
-        tw_vcpus = getattr(args, "timewarp_vcpus", None)
-        if tw_vcpus and tw_vcpus != saved["config"].get("timewarp_vcpus"):
-            die("--resume keeps the queue's own --timewarp-vcpus setting")
-        if args.max_vms is not None:
-            saved["config"]["max_vms"] = args.max_vms
-        if getattr(args, "max_clusters", None) is not None:
-            saved["config"]["max_clusters"] = args.max_clusters
-        if (
-            resource := resource_target_arg(
-                getattr(args, "resource_target", None)
-            )
-        ) is not None:
-            saved["config"]["resource_target"] = resource
-        if getattr(args, "placed_skips_fail", None) is not None:
-            saved["config"]["placed_skips_fail"] = args.placed_skips_fail
-        if getattr(args, "require", None) is not None:
-            saved["config"]["require"] = args.require
-        if getattr(args, "weight", None) is not None:
-            saved["config"]["weight"] = _weight_arg(args.weight)
-        if getattr(args, "disk_floor", None) is not None:
-            saved["config"]["disk_floor"] = _disk_floor_arg(args.disk_floor)
-        held = _lock(qdir)
-        q = Queue(qdir, saved, Ops(saved["config"], qdir), use_json)
-        q.log(f"resuming {qdir}")
-        if saved["config"].get("snapshots"):
-            from .mem_snapshot import host_problems
-
-            problems = host_problems()
-            if problems:
-                # A queue another tool wrote (ltvm bisect on a remote
-                # host) asks for snapshots without knowing the host.
-                saved["config"]["snapshots"] = False
-                q.log(
-                    f"snapshots: off ({problems[0]}); machines clean up "
-                    "and format"
-                )
-        prepare_resume(q)
-        if note := plan_forks(saved["jobs"], saved["config"]):
-            q.log(note)
-        return _run(q, held)
-
-    if not args.lustre_tree and not getattr(args, "image_lustre", False):
-        die("--lustre-tree is required, or --image-lustre to run the image's")
-    if getattr(args, "full", False) and getattr(args, "review", False):
-        die("--full and --review are two suite lists; give one")
-    if getattr(args, "full", False) or getattr(args, "review", False):
-        try:
-            args.suites = with_full(
-                args.suites or [],
-                bool(args.zfs),
-                review=bool(getattr(args, "review", False)),
-            )
-        except suite_plan.PlanError as e:
-            die(str(e))
-    cfg = config_from_args(args)
-    tree = Path(str(scripts_tree(cfg)))
-    headers = ltsh_queue.QueueHeaders(tree, cfg)
-    no_zfs: dict[str, None] = {}
-    no_rdma: dict[str, None] = {}
-    slow_out: dict[str, None] = {}
-    no_ssk: dict[str, None] = {}
-
-    def omit(spec: suite_plan.SuiteSpec, test: str) -> bool:
-        needs = headers.needs(spec.suite, test)
-        if suite_needs.wants_rdma(spec.suite, test, needs):
-            if "rdma_problem" not in cfg:
-                cfg["rdma_problem"] = rdma_shape_problem(cfg)
-            if cfg["rdma_problem"]:
-                no_rdma.setdefault(f"{spec.label} {test}")
-        if suite_needs.wants_ssk(spec.suite, test, needs):
-            if "ssk_problem" not in cfg:
-                cfg["ssk_problem"] = ssk_shape_problem(
-                    cfg, cfg["shapes"][suite_shape.SINGLE]
-                )
-            own = cfg["shapes"][spec.shape or suite_shape.SINGLE]
-            if cfg["ssk_problem"] and not own.get("ssk"):
-                no_ssk.setdefault(f"{spec.label} {test}")
-        shape = cfg["shapes"][spec.shape or cfg["default_shape"]]
-        slow = not (
-            cfg.get("slow") or shape.get("slow") or "SLOW=yes" in spec.env
-        ) and bool(needs and needs.fills and test in slow_subtests(spec.suite))
-        return headers.check(spec, test, slow=slow)
-
-    def place_subtest(
-        spec: suite_plan.SuiteSpec, test: str
-    ) -> tuple[str, str] | None:
-        needs = headers.needs(spec.suite, test)
-        if cfg.get("zfs_problem") and suite_needs.wants_zfs(
-            spec.suite, test, needs
-        ):
-            no_zfs.setdefault(f"{spec.label} {test}")
-        if needs and needs.header:
-            name = headers.placed[(spec.tag, test)]
-            if name == spec.shape:
-                return None
-        else:
-            name = subtest_shape(spec, test, cfg)
-        if name is None:
-            return None
-        shapes = cfg["shapes"]
-        if dial is not None:
-            dial.shape_gb[name] = suite_shape.size(shapes[name])[2] / 1024
-        return name, str(shapes[name]["kind"])
-
-    try:
-        specs, selections = selections_from_args(args, cfg)
-        headers.load(specs)
-        if not cfg.get("zfs"):
-            cfg["zfs_problem"] = zfs_shape_problem(
-                cfg, cfg["shapes"][suite_shape.SINGLE]
-            )
-        fitted = fit_shapes(specs, cfg)
-        headers.original = {
-            fit.tag: spec.shape or cfg["default_shape"]
-            for spec, fit in zip(specs, fitted, strict=True)
-        }
-        for spec in fitted[:]:
-            if (
-                spec.suite in headers.problems
-                and suite_plan.list_subtests(tree, spec.suite) is None
-            ):
-                headers.exclude(
-                    spec,
-                    "(suite)",
-                    "\n".join(headers.problems[spec.suite]),
-                    "FAIL",
-                )
-                fitted.remove(spec)
-        dial = dial_from_args(args, cfg)
-        must_run = must_run_from_args(args, cfg)
-
-        store = suite_plan.TimingStore()
-        timing = Queue(
-            Path("."),
-            {"config": cfg, "jobs": [], "vms": []},
-            Ops(cfg, Path(".")),
-        )
-        rates = store.timewarp_rates()
-
-        def wall_factor(suite: str, shape: str) -> float:
-            if not cfg.get("timewarp") or timing.ops.is_cluster(shape):
-                return 1.0
-            if "timewarp_shapes" in cfg and shape not in cfg["timewarp_shapes"]:
-                return 1.0
-            key = timing.timewarp_key(
-                {"suite": suite, "shape": shape}, timing.planned_vcpus(shape)
-            )
-            profile = key.rsplit("|", 1)[0]
-            values = rates.get(key) or [
-                v
-                for other, samples in rates.items()
-                if other.rsplit("|", 1)[0] == profile
-                for v in samples
-            ]
-            return float(statistics.median(values)) if values else 1.0
-
-        def known_seconds(suite: str) -> dict[str, float]:
-            """CI's times, and a header's for a subtest CI's lack."""
-            ci = {} if args.no_ci else suite_plan.ci_means(suite)
-            slow = dict.fromkeys(
-                slow_subtests(suite), suite_slow.DEFAULT_SECONDS
-            )
-            return {**slow, **headers.durations(suite), **ci}
-
-        @functools.cache
-        def slow_subtests(suite: str) -> list[str]:
-            return suite_slow.slow_subtests(
-                tree,
-                suite,
-                "zfs" if cfg["zfs"] else "ldiskfs",
-                [t for t, n in headers.suites.get(suite, {}).items() if n.slow],
-            )
-
-        def left_out(spec: suite_plan.SuiteSpec, shape: str) -> list[str]:
-            """What the framework skips there for want of SLOW=yes."""
-            if cfg["shapes"][shape].get("slow") or "SLOW=yes" in spec.env:
-                return []
-            return slow_subtests(spec.suite)
-
-        fork_note = None
-        fork_problem = suite_fork.host_problem() if cfg.get("fork") else None
-
-        def cut(limits: dict[str, float]) -> list[dict[str, Any]]:
-            nonlocal fork_note
-            result = suite_plan.plan(
-                fitted,
-                tree,
-                cfg["chunk_minutes"] * 60,
-                chunk_by_kind=limits,
-                wall_factor=wall_factor,
-                store=store,
-                fstype="zfs" if cfg["zfs"] else "ldiskfs",
-                selections=selections,
-                ci=known_seconds,
-                shape_tags={
-                    n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
-                },
-                dial=dial,
-                subtest_shape=place_subtest,
-                left_out=left_out,
-                omit=omit,
-                fills=headers.fills,
-                must_run=must_run,
-                keeps_mount=lambda shape: keeps_mounted(
-                    cfg, cfg["shapes"][shape]
-                ),
-            )
-            slow_out.clear()
-            for j in result:
-                for t in j.get("left_out") or []:
-                    slow_out.setdefault(f"{suite_label(j)} {t}")
-            mark_fresh(result, headers.suites, cfg)
-            fork_note = plan_forks(result, cfg, check=lambda: fork_problem)
-            return result
-
-        jobs = cut({})
-        plan_timewarp(cfg, jobs)
-        if rates and cfg.get("timewarp_shapes"):
-            jobs = cut({})
-        planning = timing
-        planning.state["jobs"] = jobs
-        planning.disk = DiskWatch(planning, disk_floor.floor_of(cfg))
-        planning.plan_pending_forks(expire=False)
-        planning.refresh_resources()
-        jobs = cut_for_resources(cut, jobs, planning)
-        headers.job_checks(jobs)
-        if (seed := random_seed(cfg)) is not None:
-            headers.order_jobs(seed, jobs)
-        stray = unclassified(args, specs, tree)
-        if dial:
-            left_by = dial.record.get("left_out_by", {})
-            for spec in fitted:
-                for test in left_by.get(spec.tag, ()):
-                    headers.exclude(spec, test, "left out by the dial")
-        if headers.exclusions:
-            cfg["header_exclusions"] = headers.exclusions
-    except suite_plan.PlanError as e:
-        die(str(e))
-    if not jobs and not headers.exclusions:
-        die("the selections leave no subtest to run")
-    verbose = bool(getattr(args, "verbose", False))
-    if verbose:
-        cfg["verbose_exclusions"] = True
-    headers.report(verbose=verbose)
-    from . import nvme_pi
-
-    for j in jobs:
-        shape = job_shape(j)
-        if cfg["shapes"][shape].get("ost_pi"):
-            if problem := nvme_pi.suite_problem(j["suite"]):
-                die(problem)
-            if suite_shape.on_zfs(
-                cfg, cfg["shapes"][shape]
-            ) or "FSTYPE=zfs" in j.get("env", []):
-                die(f"shape {shape}: NVMe PI requires ldiskfs")
-    if cfg.get("interop"):
-        lone = sorted({job_shape(j) for j in jobs if j["kind"] != "cluster"})
-        if lone:
-            die(
-                f"--server-tree runs on clusters; shape {lone[0]} is a single "
-                f"VM (put its suites on a cluster shape)"
-            )
-        for shape in sorted({job_shape(j) for j in jobs}):
-            for role in _named_roles(cfg["interop"]):
-                problem = suite_shape.role_problem(cfg["shapes"][shape], role)
-                if problem:
-                    die(f"shape {shape} has no {role} of its own: {problem}")
-    if cfg["max_clusters"] == 0 and any(
-        j["kind"] == suite_shape.CLUSTER for j in jobs
-    ):
-        die("cluster jobs are planned but --max-clusters is 0")
-    for tag, left in stray.items():
-        print(
-            f"note: {tag}: {len(left)} subtests in no list of {args.subtests_file}, "
-            f"run on the cluster" + (f": {' '.join(left)}" if verbose else ""),
-            file=sys.stderr,
-        )
-    for skipped, kind, problem in (
-        (no_zfs, "ZFS-only", cfg.get("zfs_problem")),
-        (no_rdma, "InfiniBand", cfg.get("rdma_problem")),
-        (no_ssk, "shared key", cfg.get("ssk_problem")),
-    ):
-        if skipped:
-            reason = str(problem).splitlines()[0]
-            print(
-                f"note: {len(skipped)} {kind} subtests will skip, {reason}"
-                + (f": {', '.join(skipped)}" if verbose else ""),
-                file=sys.stderr,
-            )
-    for test, why in cfg.get("nested_whole", {}).items():
-        print(f"note: {test} {why}", file=sys.stderr)
-    if slow_out:
-        print(
-            f"note: {len(slow_out)} slow subtests are left out (--slow runs them)"
-            + (f": {', '.join(slow_out)}" if verbose else ""),
-            file=sys.stderr,
-        )
-    needed = must_run.record if must_run else None
-    for m in (needed or {}).get("not_planned", []):
-        if suite_plan.ASKED in m["reasons"] and not any(
-            e["suite"] == m["suite"] and e["subtest"] in {m["name"], "(suite)"}
-            for e in headers.exclusions
-        ):
-            die(
-                f"--must-run {m['suite']}={m['name']}: {m['why']}; queue the "
-                "suite, or widen its selection"
-            )
-    record = dial.record if dial else None
-    cost = plan_cost(jobs, cfg, dial.rows if dial else None, needed)
-    projection = project_queue(planning, jobs)
-    shares, found = (
-        queue_hosts.plan(args.host, cfg, jobs, planning)
-        if getattr(args, "host", None)
-        else (None, {})
-    )
-    planning.close_forks()
-    table = getattr(args, "dial_table", None)
-    if dial and table:
-        dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
-    if args.dry_run:
-        if fork_note:
-            print(fork_note, file=sys.stderr)
-        if use_json:
-            out: dict[str, Any] = {
-                "config": cfg,
-                "jobs": jobs,
-                "unclassified": stray,
-            }
-            out["plan_cost"] = cost
-            if shares is None:
-                out["schedule"] = projection
-            else:
-                out["hosts"] = {
-                    s.host.name: {
-                        "jobs": [j["id"] for j in s.jobs],
-                        "estimate_s": round(s.finish),
-                    }
-                    for s in shares
-                }
-            if headers.exclusions:
-                out["excluded"] = headers.exclusions
-            if needed:
-                out["must_run"] = needed
-            if dial:
-                out["dial"] = dial.record
-                out["dial_table"] = dial.rows
-            print(json.dumps(out, indent=2))
-        else:
-            print_plan(
-                jobs, cfg, record, needed, cost, None if shares else projection
-            )
-            for line in queue_hosts.share_lines(shares or []):
-                print(line)
-        return (
-            EXIT_ERROR
-            if any(e["status"] == "FAIL" for e in headers.exclusions)
-            else EXIT_OK
-        )
-    if shares is None:
-        check_variants(cfg, jobs)
-        check_rdma(cfg, jobs)
-    if shares is None and jobs and cfg.get("snapshots"):
-        from .mem_snapshot import host_problems
-
-        problems = host_problems()
-        if problems:
-            die(f"--snapshots: {problems[0]}")
-
-    qdir = (
-        Path(os.path.abspath(os.path.expanduser(args.queue_dir)))
-        if args.queue_dir
-        else default_qdir()
-    )
-    if (qdir / STATE).exists():
-        die(f"{qdir} already holds a queue; continue it with --resume {qdir}")
-    qdir.mkdir(parents=True, exist_ok=True)
-    if dial:
-        dial.record["table"] = str(
-            write_dial_table(dial.rows, qdir / DIAL_TABLE)
-        )
-    cfg["owner"] = f"suite-queue:{qdir}"
-    state: dict[str, Any] = {
-        "version": 1,
-        "config": cfg,
-        "jobs": jobs,
-        "vms": [],
-        "schedule": projection,
-        "started": now(),
-        "finished": None,
-    }
-    if record:
-        state["dial"] = record
-    if needed:
-        state["must_run"] = needed
-    if shares is not None:
-        del state["schedule"]
-        write_exclusions(qdir, headers.exclusions)
-        if not use_json:
-            print_plan(jobs, cfg, record, needed, cost)
-            for line in queue_hosts.share_lines(shares):
-                print(line)
-        return queue_hosts.start(shares, found, state, qdir, use_json)
-    ops = Ops(cfg, qdir)
-    q = Queue(qdir, state, ops, use_json)
-    taken = machines_in_the_way(q)
-    if taken:
-        die(
-            f"VM or cluster {taken[0]} exists already; give another "
-            f"--prefix, or destroy it ({' '.join(taken)})"
-        )
-    held = _lock(qdir)
-    q.save()
-    write_exclusions(qdir, headers.exclusions)
-    if not use_json:
-        print_plan(jobs, cfg, record, needed, cost, projection)
-    q.log(f"queue in {qdir}")
-    if fork_note:
-        q.log(fork_note)
-    return _run(q, held)
-
-
-# What --resume may change of a queue of this host.
-_RESUME_CHANGES = (
-    ("--max-vms", "max_vms"),
-    ("--max-clusters", "max_clusters"),
-    ("--resource-target", "resource_target"),
-    ("--disk-floor", "disk_floor"),
-    ("--weight", "weight"),
-    ("--no-fork", "no_fork"),
-    ("--require", "require"),
-    ("--placed-skips-fail", "placed_skips_fail"),
-    ("--snapshots", "snapshots"),
-    ("--timewarp", "timewarp"),
-    ("--timewarp-budget", "timewarp_budget"),
-    ("--timewarp-vcpus", "timewarp_vcpus"),
-)
-
-
-def write_exclusions(qdir: Path, rows: list[dict[str, Any]]) -> None:
-    if rows:
-        (qdir / "pre-run-results.json").write_text(
-            json.dumps(rows, indent=2) + "\n"
-        )
-
-
-def machines_in_the_way(q: Queue) -> list[str]:
-    """The names the queue would give its machines that are taken."""
-    used = {job_shape(j) for j in q.jobs()}
-    taken = []
-    for kind in suite_shape.KINDS:
-        kinds = [x for x in used if q.kind_of(x) == kind]
-        for i in range(1, q.max_of(kind) + 1 if kinds else 1):
-            name = q.machine_name(kind, i)
-            if any(q.ops.exists(name, x) for x in kinds):
-                taken.append(name)
-    return taken
-
-
-def _run(q: Queue, held: Any) -> int:
-    old_term = signal.signal(signal.SIGTERM, _on_sigterm)
-    try:
-        return _run_held(q, held)
-    finally:
-        signal.signal(signal.SIGTERM, old_term)
-
-
-def _run_held(q: Queue, held: Any) -> int:
-    q.disk = DiskWatch.for_queue(q)
-    q.disk.start()
-    q.watch = QueueWatch.for_queue(q)
-    if q.watch is not None:
-        q.watch.start()
-        # Other queues on the host share it with this one from now.
-        q.registration = queue_share.register(
-            q.ops.owner,
-            q.qdir,
-            float(q.cfg.get("weight") or 1.0),
-            q.cfg.get("target_minutes"),
-        )
-    try:
-        if q.jobs():
-            q.run()
-    except KeyboardInterrupt as e:
-        if isinstance(e, _Stopped):
-            q.log("stopped by `ltvm suite queue --stop`")
-        if q.watch is not None:
-            q.watch.stop()
-        q.disk.stop()
-        q.stop()
-        live = [r for r in q.state["vms"] if r["destroyed"] is None]
-        vms = [
-            r["name"]
-            for r in live
-            if q.kind_of(str(r.get("shape") or "single")) != "cluster"
-        ]
-        clusters = [r["name"] for r in live if r["name"] not in vms]
-        children = [str(r["child"]["pid"]) for r in live if r.get("child")]
-        give_up = []
-        if children:
-            give_up.append(f"kill -- -{' -'.join(children)}")
-        if vms:
-            give_up.append(f"ltvm destroy {' '.join(vms)}")
-        if clusters:
-            give_up.append(f"ltvm cluster destroy {' '.join(clusters)}")
-        msg = (
-            "stopped.  Runs in the guests go on, and ltvm children "
-            "making or removing machines; --resume stops those.  "
-            f"Continue with: ltvm suite queue --resume {q.qdir}"
-            + (f"\n  or give up: {'; '.join(give_up)}" if give_up else "")
-        )
-        print(f"\n{msg}", file=sys.stderr)
-        try:
-            with open(q.qdir / LOG, "a") as f:
-                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-        except OSError:
-            pass
-        return EXIT_ERROR
-    finally:
-        if q.registration is not None:
-            q.registration.close()
-        if q.watch is not None:
-            q.watch.stop()
-        q.disk.stop()
-        q.close_forks()
-        held.close()
-    with q.lock:
-        q.state["finished"] = now()
-        q.save()
-    summary = summarize(q.qdir, q.state)
-    (q.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
-    if q.use_json:
-        print(json.dumps(summary, indent=2))
-    else:
-        print_summary(summary)
-    return queue_exit(summary)
-
-
-def queue_exit(summary: dict[str, Any]) -> int:
-    """EXIT_UNMET when nothing failed but a mandatory subtest did not
-    meet --require; a failed job or placed skip is EXIT_ERROR."""
-    reasons = summary.get("fail_reasons") or []
-    if not reasons:
-        return EXIT_OK
-    return EXIT_UNMET if reasons == [MANDATORY_UNMET] else EXIT_ERROR
-
-
-# -- ltvm suite dial --------------------------------------------------------
-
-
-def dial_explanation(meta: dict[str, Any], fstype: str) -> list[str]:
-    """How --dial works, in paragraphs, with the bundled file's figures
-    for *fstype*."""
-    n = meta["backends"].get(fstype) or {"suites": 0, "subtests": 0}
-    alpha = meta.get("alpha")
-    alpha_s = f"{alpha:,.0f}" if isinstance(alpha, (int, float)) else "?"
-    pair = "zfs and zfs DNE" if fstype == "zfs" else "ldiskfs and ldiskfs DNE"
-    return [
-        "ltvm suite queue --dial PCT runs the subtests with the most "
-        "estimated bugs caught per GB-hour of VM RAM, until PCT% of the "
-        "GB-hours of the subtests it has data for is spent.",
-        f"Value.  Each subtest has a value: the estimated bugs it catches "
-        f"per run on this backend ({fstype}).  It is a shrunk catch rate, "
-        f"(catches + alpha x suite rate) / (runs + alpha), where catches "
-        f"and runs are the subtest's own record in Autotest review testing "
-        f"from {meta.get('bugs_from')} to {meta.get('bugs_to')}, the suite "
-        f"rate is its suite's average, and alpha is {alpha_s} runs.  A "
-        f"catch is a failure Rainshadow traced to a fault in the patch "
-        f"under test.  The two configurations of the backend ({pair}) "
-        f"are summed.  A subtest with few runs is pulled toward its "
-        f"suite's rate; one with many keeps its own.",
-        f"The values ship with ltvm in {meta['path']}, made "
-        f"{meta.get('generated')}: {n['subtests']} subtests of "
-        f"{n['suites']} suites for {fstype}.  ltvm asks no service for "
-        f"them.",
-        "Cost.  A subtest costs GB-hours: ltvm's estimated seconds for it "
-        "times the RAM of the shape it runs on, summed over all the "
-        "shape's nodes, so a subtest on a 4-node cluster pays for every "
-        "node.  The seconds come from Autotest's mean times scaled to "
-        "this host (ci), else this host's recent runs (local), else a "
-        "single VM's times for a cluster shape with none of its own "
-        "(single), else 10 seconds (default).",
-        "Budget.  The subtests with a value are ranked by value per "
-        "GB-hour, best first.  The dial takes them in that order while "
-        "they fit in PCT% of their total GB-hours.  One that does not fit "
-        "is left out and the next one tried, so a cheaper one further "
-        "down can still fit.  At 100 nothing is left out.  A subtest "
-        "estimated at 0 seconds costs nothing and ranks first.",
-        "Always run.  These run outside the budget: subtests the data "
-        "has no value for (added since, or not run in review testing), "
-        "suites the data lacks, and suites ltvm runs whole because it "
-        "cannot list their subtests.  Having no data says nothing about "
-        "their worth.",
-        "Rotation.  With --dial-rotate N, a left-out subtest still runs "
-        "when the SHA-1 of the key, suite and subtest is 0 mod N.  The key "
-        "is the Lustre tree's HEAD commit, or --dial-key.  The same commit "
-        "always gets the same extra slice and an amended one another.  "
-        "The slice does not count against the budget.",
-        "Share of catches.  The plan reports the share of the summed "
-        "value of the subtests with data that the kept ones hold.  If "
-        "last year's review testing predicts this run, that is the share "
-        "of this run's catches on those subtests, on this backend, that "
-        "the dial keeps.  It is an estimate, not a guarantee: a new bug "
-        "can fail a low-ranked subtest, and subtests with no data are not "
-        "in it.  Autotest still runs every subtest on the pushed patch.",
-        "Output.  With --dial the plan prints the shares kept, the "
-        "subtests left out, and what --dial 10, 20 ... 100 would keep of "
-        "the same selection.  The queue writes one row per subtest of the "
-        f"plan to {DIAL_TABLE} and dial-table.json in its directory: the "
-        "estimate and its source, the cost, the value (also per 10,000 "
-        "runs), value per GB-hour, rank, the GB-hour and catch shares of "
-        "every subtest up to that rank, and the decision.  A dry run "
-        "writes them with --dial-table FILE, or prints them with --json.",
-    ]
-
-
-def cmd_suite_dial(args: argparse.Namespace) -> int:
-    fstype = "zfs" if args.zfs else "ldiskfs"
-    try:
-        meta = suite_plan.dial_meta()
-    except suite_plan.PlanError as e:
-        die(str(e))
-    paras = dial_explanation(meta, fstype)
-    if args.json:
-        print(
-            json.dumps(
-                {"fstype": fstype, **meta, "explanation": paras}, indent=2
-            )
-        )
-        return EXIT_OK
-    print(
-        "\n\n".join(
-            textwrap.fill(p, 72, break_on_hyphens=False, break_long_words=False)
-            for p in paras
-        )
-    )
-    return EXIT_OK
-
-
-# -- ltvm suite queue --status -------------------------------------------
-
-
-def runner_alive(qdir: Path) -> bool:
-    """Whether a runner holds the queue's lock now."""
-    try:
-        fd = os.open(qdir / LOCK, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except OSError:
-        return True
-    finally:
-        os.close(fd)
-    return False
-
-
-def queue_status(
-    qdir: Path, state: dict[str, Any], t: float | None = None
-) -> dict[str, Any]:
-    """Where a queue stands, for a scheduler above ltvm: its jobs, its
-    machines, the test work left in VM-minutes by the jobs' estimates,
-    and when it would finish at the machines it has now."""
-    t = now() if t is None else t
-    cfg = state["config"]
-    ops = Ops(cfg, qdir)
-    counts = {"total": 0, "done": 0, "running": 0, "waiting": 0, "failed": 0}
-    subtests = {"pass": 0, "fail": 0, "skip": 0}
-    # Per kind of machine: seconds of work left, and the longest job.
-    left: dict[str, float] = {}
-    longest: dict[str, float] = {}
-    vm_s = 0.0
-    for job in state["jobs"]:
-        counts["total"] += 1
-        st = job["state"]
-        if st == "done":
-            counts["done"] += 1
-        elif st == "failed":
-            counts["failed"] += 1
-        elif st in ("running", "assigned"):
-            counts["running"] += 1
-        else:
-            counts["waiting"] += 1
-        atts = job.get("attempts") or []
-        if st in ("done", "failed") and atts:
-            c = atts[-1].get("counts") or {}
-            subtests["pass"] += int(c.get("PASS", 0))
-            subtests["skip"] += int(c.get("SKIP", 0))
-            subtests["fail"] += sum(
-                int(v) for k, v in c.items() if k not in ("PASS", "SKIP")
-            )
-        if st in ("done", "failed"):
-            continue
-        est = float(job.get("est") or 0)
-        if st == "running" and atts and not atts[-1].get("ended"):
-            att = atts[-1]
-            ran = t - float(att["started"]) - paused_seconds(att, t)
-            est = max(0.0, est - ran)
-        shape = job_shape(job)
-        try:
-            spec = ops.spec(shape)
-        except (KeyError, ValueError):
-            spec = {"kind": suite_shape.SINGLE}
-        kind = str(spec.get("kind") or suite_shape.SINGLE)
-        try:
-            nodes = suite_shape.size(spec)[0]
-        except (KeyError, ValueError, TypeError):
-            nodes = 1
-        left[kind] = left.get(kind, 0.0) + est
-        longest[kind] = max(longest.get(kind, 0.0), est)
-        vm_s += est * nodes
-    machines: dict[str, int] = {}
-    vms = 0
-    for rec in state.get("vms") or []:
-        if rec.get("destroyed") is None and rec.get("booted"):
-            kind = str(rec.get("kind") or suite_shape.SINGLE)
-            machines[kind] = machines.get(kind, 0) + 1
-            vms += int(rec.get("nodes") or 1)
-    alive = runner_alive(qdir) and not state.get("finished")
-    held: list[dict[str, Any]] = []
-    for rec in state.get("vms") or [] if alive else []:
-        w = rec.get("waiting")
-        if not w or rec.get("destroyed") is not None or rec.get("booted"):
-            continue
-        reason = str(w["reason"])
-        if reason == "create":
-            _, inside = launch_waits.read(qdir / "vms" / f"{rec['name']}.waits")
-            reason = inside or reason
-        held.append(
-            {
-                "machine": rec["name"],
-                "reason": reason,
-                "label": wait_label(reason),
-                "since": w["since"],
-                "held_s": round(t - float(w["since"])),
-            }
-        )
-    eta_s: float | None = 0.0
-    for kind, work in left.items():
-        have = machines.get(kind, 0)
-        if have == 0:
-            eta_s = None
-            break
-        assert eta_s is not None
-        eta_s = max(eta_s, longest[kind], work / have)
-    target = cfg.get("target_minutes")
-    started = state.get("started")
-    out: dict[str, Any] = {
-        "queue_dir": str(qdir),
-        "owner": ops.owner,
-        "running": alive,
-        "weight": float(cfg.get("weight") or 1.0),
-        "target_minutes": target,
-        "started": started,
-        "finished": state.get("finished"),
-        "elapsed_s": round(t - started) if started else None,
-        "jobs": counts,
-        "subtests": subtests,
-        "machines": {
-            "single": machines.get(suite_shape.SINGLE, 0),
-            "cluster": machines.get(suite_shape.CLUSTER, 0),
-            "vms": vms,
-        },
-        "work_left": {
-            "vm_minutes": round(vm_s / 60, 1),
-            "single_minutes": round(left.get(suite_shape.SINGLE, 0) / 60, 1),
-            "cluster_minutes": round(left.get(suite_shape.CLUSTER, 0) / 60, 1),
-        },
-        "eta_s": None if eta_s is None or not alive else round(eta_s),
-        "eta": None if eta_s is None or not alive else round(t + eta_s),
-        "limits": {
-            "max_vms": cfg.get("max_vms"),
-            "max_clusters": (
-                cfg.get("max_clusters")
-                if "resource_target" in cfg
-                else slots_of(suite_shape.CLUSTER, cfg)
-            ),
-            **(
-                {"resource_target": cfg["resource_target"]}
-                if "resource_target" in cfg
-                else {}
-            ),
-        },
-        "pending_set": pending_control(qdir) if alive else None,
-        "held": held,
-        "short": (
-            {
-                "reasons": short["reasons"],
-                "since": short["since"],
-                "held_s": round(t - float(short["since"])),
-            }
-            if alive and (short := state.get("short"))
-            else None
-        ),
-        "disk": disk_status(cfg, state),
-    }
-    if target and started and alive:
-        rest = started + float(target) * 60 - t
-        out["machines_for_target"] = {
-            kind: (
-                None if rest <= longest.get(kind, 0) else math.ceil(work / rest)
-            )
-            for kind, work in left.items()
-        }
-    return out
-
-
-def disk_status(cfg: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
-    """Free space on the filesystems the queue's disks go on, now, and
-    the guests QEMU paused on a write error at the runner's last look."""
-    dirs = [
-        path
-        for kind in sorted(queue_disk_kinds(state))
-        for path in queue_disk_paths(cfg, kind)
-    ]
-    try:
-        floor = disk_floor.floor_of(cfg)
-    except disk_floor.SizeError:
-        floor = disk_floor.DEFAULT_FLOOR
-    r = disk_floor.room(floor, [], [], watch=dirs)
-    out = r.as_dict()
-    del out["ok"], out["reason"]
-    out["io_error"] = (state.get("disk") or {}).get("io_error") or {}
-    return out
-
-
-def print_status(st: dict[str, Any]) -> None:
-    j = st["jobs"]
-    m = st["machines"]
-    w = st["work_left"]
-    state = (
-        "running"
-        if st["running"]
-        else ("finished" if st["finished"] else "stopped")
-    )
-    eta = (
-        f", done in about {_fmt(st['eta_s'])} at this many machines"
-        if st["eta_s"] is not None
-        else ""
-    )
-    print(
-        f"{st['queue_dir']}: {state}, weight {st['weight']:g}"
-        + (
-            f", target {st['target_minutes']:g} min"
-            if st["target_minutes"]
-            else ""
-        )
-    )
-    print(
-        f"  jobs: {j['done']} done, {j['running']} running, "
-        f"{j['waiting']} waiting, {j['failed']} failed (of {j['total']})"
-    )
-    print(
-        f"  machines: {m['single']} VMs, {m['cluster']} clusters "
-        f"({m['vms']} VMs in all)"
-    )
-    print(f"  work left: {w['vm_minutes']:g} VM-minutes{eta}")
-    for h in st.get("held") or []:
-        print(
-            f"  {h['machine']} held {_fmt(h['held_s'])} for {h['label']}"
-            + (", not yet booted" if h["reason"] == "create" else "")
-        )
-    if short := st.get("short"):
-        print(f"  no room for another machine for {_fmt(short['held_s'])}:")
-        for reason, detail in short["reasons"].items():
-            print(f"    {wait_label(reason)}: {detail}")
-    lim = st.get("limits") or {}
-    if lim:
-        single = lim["max_vms"] if lim["max_vms"] is not None else "uncapped"
-        cluster = (
-            lim["max_clusters"]
-            if lim["max_clusters"] is not None
-            else "uncapped"
-        )
-        line = f"  limits: --max-vms {single}, --max-clusters {cluster}"
-        if lim.get("resource_target") is not None:
-            line += f", --resource-target {lim['resource_target']:g}%"
-        pend = st.get("pending_set")
-        if pend:
-            asked = ", ".join(f"{k} {v}" for k, v in pend.items() if k != "at")
-            line += f" (asked, not yet taken: {asked})"
-        print(line)
-    disk = st.get("disk") or {}
-    for f in disk.get("filesystems") or []:
-        print(
-            f"  disk: {f['path']} {disk_floor.fmt(f['free'])} free, floor "
-            f"{disk_floor.fmt(disk['floor'])}"
-            + ("  BELOW THE FLOOR: no new machines" if f["low"] else "")
-        )
-    for vm, nodes in (disk.get("io_error") or {}).items():
-        print(
-            f"  {vm}: QEMU paused {', '.join(nodes)} on a disk write error "
-            "(io-error)"
-        )
-    need = st.get("machines_for_target")
-    if need:
-        parts = [f"{k} {'cannot' if v is None else v}" for k, v in need.items()]
-        print(f"  machines for the target: {', '.join(parts)}")
-
-
-def cmd_queue_status(where: str, use_json: bool) -> int:
-    """``--status DIR``: one queue; ``--status`` alone: every queue in
-    the host's registry."""
-    from . import queue_hosts
-
-    if queue_hosts.is_spread(where):
-        return queue_hosts.status(where, use_json)
-    if where:
-        dirs = [Path(os.path.abspath(os.path.expanduser(where)))]
-    else:
-        dirs = [
-            Path(str(q.info["queue_dir"]))
-            for q in queue_share.running()
-            if q.info.get("queue_dir")
-        ]
-    out = []
-    for qdir in dirs:
-        try:
-            state = json.loads((qdir / STATE).read_text())
-        except (OSError, ValueError) as e:
-            if where:
-                die(f"cannot read {qdir / STATE}: {e}")
-            continue
-        out.append(queue_status(qdir, state))
-    if use_json:
-        print(json.dumps(out[0] if where else out, indent=2))
-    else:
-        if not out:
-            print("no suite queue is running on this host")
-        for st in out:
-            print_status(st)
-    return EXIT_OK
-
-
-def _qdir_of(where: str) -> Path:
-    qdir = Path(os.path.abspath(os.path.expanduser(where)))
-    if not (qdir / STATE).is_file():
-        die(f"{qdir}: no {STATE} there; not a suite queue directory")
-    return qdir
-
-
-def pending_control(qdir: Path) -> dict[str, Any] | None:
-    """What `--set` asked that the runner has not applied yet."""
-    try:
-        want = json.loads((qdir / CONTROL).read_text())
-    except (OSError, ValueError):
-        return None
-    return want if isinstance(want, dict) else None
-
-
-def cmd_queue_set(args: argparse.Namespace) -> int:
-    """``--set DIR``: change the limits of a queue.  With a runner, ask
-    it through CONTROL (it applies them within a second); without one,
-    write them into queue.json under the runner lock, for --resume."""
-    from . import queue_hosts
-
-    qdir = _qdir_of(args.set_dir)
-    want = {
-        "max_vms": args.max_vms,
-        "max_clusters": getattr(args, "max_clusters", None),
-        "disk_floor": getattr(args, "disk_floor", None),
-        "resource_target": getattr(args, "resource_target", None),
-    }
-    try:
-        new = control_values(want)
-    except ValueError as e:
-        die(f"--set: {e}")
-    if new and queue_hosts.is_spread(args.set_dir):
-        return queue_hosts.set_limits(
-            args.set_dir,
-            [
-                w
-                for k, v in want.items()
-                if v is not None
-                for w in (f"--{k.replace('_', '-')}", str(v))
-            ],
-        )
-    if not new:
-        die(
-            "--set: give --max-vms, --max-clusters, --resource-target or --disk-floor"
-        )
-    said = ", ".join(f"{k} {v}" for k, v in new.items())
-    if runner_alive(qdir):
-        merged = {**(pending_control(qdir) or {}), **new, "at": now()}
-        tmp = qdir / f".{CONTROL}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(merged) + "\n")
-        os.replace(tmp, qdir / CONTROL)
-        info = runner_info(qdir) or {}
-        print(
-            f"asked the runner{' (pid ' + str(info['pid']) + ')' if info.get('pid') else ''} "
-            f"for {said}; queue.log says when it took them"
-        )
-        return EXIT_OK
-    held = _lock(qdir)
-    try:
-        state = json.loads((qdir / STATE).read_text())
-        state["config"].update(new)
-        tmp = qdir / f".{STATE}.tmp"
-        tmp.write_text(json.dumps(state, indent=1))
-        os.replace(tmp, qdir / STATE)
-        (qdir / CONTROL).unlink(missing_ok=True)
-    except (OSError, ValueError, KeyError) as e:
-        die(f"cannot update {qdir / STATE}: {e}")
-    finally:
-        held.close()
-    print(f"no runner on {qdir}; set {said} for --resume")
-    return EXIT_OK
-
-
-def cmd_queue_stop(where: str, wait: float = 60) -> int:
-    """``--stop DIR``: SIGTERM the queue's runner, found by the pid it
-    wrote into its lock (checked against the process's start time and
-    the host), and wait for it to let the lock go.  The runner stops as
-    on Ctrl-C: runs in the guests go on and --resume follows them."""
-    from . import queue_hosts
-
-    if queue_hosts.is_spread(where):
-        return queue_hosts.stop(where, wait)
-    return stop_runner(_qdir_of(where), wait)
-
-
-def stop_runner(qdir: Path, wait: float) -> int:
-    if not runner_alive(qdir):
-        print(f"no runner is working on {qdir}")
-        return EXIT_OK
-    info = runner_info(qdir) or {}
-    pid = info.get("pid")
-    if not isinstance(pid, int) or pid <= 0:
-        die(
-            f"the runner of {qdir} did not record its pid (an older ltvm); "
-            "stop it with Ctrl-C or kill it by its pid"
-        )
-    host = os.uname().nodename
-    if info.get("host") and info["host"] != host:
-        die(f"the runner of {qdir} runs on {info['host']}, not here")
-    if info.get("start") is None or proc_start(pid) != info["start"]:
-        die(
-            f"pid {pid} is no longer the runner of {qdir} (or its start "
-            "time cannot be read); not signalling it"
-        )
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        print(f"the runner of {qdir} has just ended")
-        return EXIT_OK
-    except PermissionError:
-        die(f"not allowed to signal the runner of {qdir} (pid {pid})")
-    end = time.monotonic() + wait
-    while time.monotonic() < end:
-        if not runner_alive(qdir):
-            print(
-                f"stopped the runner of {qdir} (pid {pid}).  Runs in the "
-                f"guests go on; continue with: ltvm suite queue --resume "
-                f"{qdir}"
-            )
-            return EXIT_OK
-        time.sleep(0.2)
-    print(
-        f"sent SIGTERM to the runner of {qdir} (pid {pid}); it still holds "
-        f"its lock after {wait:.0f}s",
-        file=sys.stderr,
-    )
-    return EXIT_ERROR
-
-
-# -- ltvm suite timings ----------------------------------------------------
-
-
-def _import_results(root: Path) -> tuple[list[Path], int]:
-    if suite_run.inside_stage(root):
-        return [], 0
-    files: list[Path] = []
-    skipped = 0
-    for directory, dirs, names in os.walk(root):
-        suite_run.prune_stages(directory, dirs)
-        dirs.sort()
-        if "results.yml" in names:
-            if suite_run.RESULT_CLOCK_MARKER in names:
-                skipped += 1
-            else:
-                files.append(Path(directory) / "results.yml")
-    return sorted(files), skipped
-
-
-def cmd_suite_timings(args: argparse.Namespace) -> int:
-    store = suite_plan.TimingStore()
-    shape = getattr(args, "shape", None) or ""
-    fstype = suite_shape.store_key(args.fs, "" if shape == "single" else shape)
-    added = 0
-    skipped_timewarp = 0
-    for d in args.import_dirs or []:
-        root = Path(os.path.expanduser(d))
-        if not root.is_dir():
-            die(f"{root} is not a directory")
-        paths, skipped = _import_results(root)
-        skipped_timewarp += skipped
-        for p in paths:
-            suites = suite_run.read_results(p)
-            added += store.record(fstype, suites)
-    data = store.load()["fstypes"].get(fstype, {})
-    names = args.suites or sorted(data)
-    out = []
-    for name in names:
-        subs = data.get(name, {})
-        med = {t: float(sorted(v)[len(v) // 2]) for t, v in subs.items() if v}
-        out.append(
-            {
-                "suite": name,
-                "subtests": len(med),
-                "total_s": round(sum(med.values())),
-                "median_s": dict(
-                    sorted(med.items(), key=lambda kv: kv[1], reverse=True)
-                ),
-            }
-        )
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "store": str(store.path),
-                    "fstype": fstype,
-                    "added": added,
-                    **(
-                        {"skipped_timewarp": skipped_timewarp}
-                        if skipped_timewarp
-                        else {}
-                    ),
-                    "suites": out,
-                },
-                indent=2,
-            )
-        )
-        return EXIT_OK
-    if args.import_dirs:
-        print(f"added {added} durations to {store.path}")
-        if skipped_timewarp:
-            print(f"skipped {skipped_timewarp} timewarp results files")
-    if not out:
-        print(f"no {fstype} timings in {store.path}")
-    for s in out:
-        print(
-            f"{s['suite']:<28} {s['subtests']:>5} subtests, "
-            f"{_fmt(s['total_s'])} by local medians"
-        )
-        if args.suites:
-            for t, v in list(s["median_s"].items())[:10]:
-                print(f"    {t:<12} {_fmt(v):>7}")
-    return EXIT_OK
 
 
 def _fork_builder(lease: int) -> int:
