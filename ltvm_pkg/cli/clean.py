@@ -38,11 +38,13 @@ from pathlib import Path
 from typing import Any
 
 from ltvm_pkg import build_volumes, podman_gc, podman_store
+from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
     _error,
 )
+from ltvm_pkg.completion import complete_targets
 from ltvm_pkg.paths import load_meta_safe
 from ltvm_pkg.podman_run import rmtree as podman_rmtree
 from ltvm_pkg.target_config import is_prebuilt_kernel, kernel_dir_version_key
@@ -1078,3 +1080,75 @@ def cmd_prune(args: argparse.Namespace) -> int:
         f"{len(all_candidates)} entries.  Re-run with --apply to remove."
     )
     return EXIT_OK
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
+    """Register ``ltvm clean`` (smart prune of stale per-target
+    artifacts)."""
+    # Distinct from `target clean`, which wipes a single target's whole
+    # arch dir.  This walks artifacts/ and prunes superseded kernels,
+    # off-list groups, and orphan images.  Default is dry-run.
+    sp = sub.add_parser(
+        "clean",
+        parents=[common],
+        help="Prune stale artifacts and Windows store copies (default: dry-run)",
+    )
+    _clean_target = sp.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Limit to one target (default: scan every target)",
+    )
+    _clean_target.completer = complete_targets  # type: ignore[attr-defined]
+    sp.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="Actually delete (default is dry-run preview)",
+    )
+    sp.add_argument(
+        "--keep",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Keep N most recent kernel builds per declared "
+        "kernels.available group (default: 1)",
+    )
+    sp.add_argument(
+        "--older-than",
+        dest="older_than",
+        default=None,
+        metavar="DAYS",
+        help="Only consider entries older than DAYS days",
+    )
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Allow pruning the latest entry of a default-kernel or "
+        "variant-pinned group",
+    )
+    sp.add_argument(
+        "--user-zfs",
+        dest="user_zfs",
+        action="store_true",
+        default=False,
+        help="Instead prune this user's own ZFS builds "
+        "(~/.cache/ltvm/zfs, ~900 MB each) for kernels no longer in "
+        "artifacts",
+    )
+    sp.add_argument(
+        "--idle-days",
+        dest="idle_days",
+        type=float,
+        default=14,
+        metavar="DAYS",
+        help="List VMs stopped and untouched this long (default: 14); "
+        "they are listed, never removed",
+    )
+    sp.set_defaults(func=cmd_prune)
