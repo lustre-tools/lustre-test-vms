@@ -27,6 +27,7 @@ from ltvm_pkg import (
     queue_base,
     suite_queue,
     suite_run,
+    suite_timings,
     timewarp,
     vm_claim,
     vm_commands,
@@ -1932,17 +1933,17 @@ def test_timing_import_skips_timewarp_ancestors(
     args = SimpleNamespace(
         import_dirs=[str(root)], fs="ldiskfs", shape="", suites=[], json=True
     )
-    assert suite_queue.cmd_suite_timings(args) == 0
+    assert suite_timings.cmd_suite_timings(args) == 0
     store.record.assert_called_once_with("ldiskfs", ["ordinary"])
     output = json.loads(capsys.readouterr().out)
     assert output["added"] == 1
     assert output["skipped_timewarp"] == 1
-    assert suite_queue._import_results(warped)[1] == 1
-    assert suite_queue._import_results(warped.parent)[1] == 1
+    assert suite_timings._import_results(warped)[1] == 1
+    assert suite_timings._import_results(warped.parent)[1] == 1
     monkeypatch.chdir(warped)
-    assert suite_queue._import_results(Path("."))[1] == 1
+    assert suite_timings._import_results(Path("."))[1] == 1
     monkeypatch.chdir(warped.parent)
-    paths, skipped = suite_queue._import_results(Path("../plain"))
+    paths, skipped = suite_timings._import_results(Path("../plain"))
     assert skipped == 0 and len(paths) == 1
 
 
@@ -2807,12 +2808,12 @@ def test_timewarp_discovery_prunes_interrupted_stage(
         }
     ]
     assert set(suite_queue.job_results(tmp_path, job)) == {"1"}
-    files, skipped = suite_queue._import_results(root)
+    files, skipped = suite_timings._import_results(root)
     assert files == [] and skipped == 1
-    assert suite_queue._import_results(interrupted) == ([], 0)
+    assert suite_timings._import_results(interrupted) == ([], 0)
     assert suite_run.summarize(interrupted, timewarp=True)["counts"] == {}
     monkeypatch.chdir(interrupted)
-    assert suite_queue._import_results(Path(".")) == ([], 0)
+    assert suite_timings._import_results(Path(".")) == ([], 0)
     assert suite_run.summarize(Path("."), timewarp=True)["counts"] == {}
 
 
@@ -2844,9 +2845,9 @@ def test_unmarked_stage_name_is_ordinary(tmp_path: Path) -> None:
     (logs / "results.yml").write_text(
         results_yml("sanity", [("1", "FAIL", 1)], "run")
     )
-    files, skipped = suite_queue._import_results(tmp_path)
+    files, skipped = suite_timings._import_results(tmp_path)
     assert files == [logs / "results.yml"] and skipped == 0
-    assert suite_queue._import_results(root) == ([logs / "results.yml"], 0)
+    assert suite_timings._import_results(root) == ([logs / "results.yml"], 0)
     assert suite_run.summarize(root, timewarp=True)["counts"] == {"FAIL": 1}
 
 

@@ -2924,7 +2924,7 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
 
 
 def cmd_suite_timings(args: argparse.Namespace) -> int:
-    from .suite_queue import cmd_suite_timings as run
+    from .suite_timings import cmd_suite_timings as run
 
     return run(args)
 

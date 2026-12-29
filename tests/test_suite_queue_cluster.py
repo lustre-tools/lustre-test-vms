@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import podman_run, queue_base
+from ltvm_pkg import podman_run, queue_base, suite_timings
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -1196,7 +1196,7 @@ class TestTimingsPerShape:
             suites=["rs"],
             json=True,
         )
-        assert sq.cmd_suite_timings(args) == 0
+        assert suite_timings.cmd_suite_timings(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["fstype"] == "ldiskfs@cluster"
         assert out["suites"][0]["median_s"] == {"1": 9.0}
