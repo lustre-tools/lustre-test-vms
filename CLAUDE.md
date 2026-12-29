@@ -125,6 +125,10 @@ Links, not copies: `git pull` or `ltvm update` updates the skill with the
 ltvm it describes. It covers *using* ltvm; target configuration, artifact
 internals and release mechanics stay in this file.
 
+**ltvm's users are agents.**  Almost everyone who runs ltvm is an agent
+that reads the skill first, every time.  So the order of commands and
+options in `--help` need not be preserved: take whichever is simplest.
+
 ## Tab Completion
 
 Two modules, split along the line between *what* to offer and
