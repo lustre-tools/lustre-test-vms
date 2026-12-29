@@ -1252,7 +1252,7 @@ def parse_subtests(items: list[str]) -> list[str]:
 
 
 def _queue_args(args: argparse.Namespace) -> argparse.Namespace:
-    """The namespace suite_queue.config_from_args reads, from the flake
+    """The namespace queue_command.config_from_args reads, from the flake
     farm's options, so shapes and create options mean the same."""
     shape = args.shape or suite_shape.SINGLE
     defs: list[str] = []
