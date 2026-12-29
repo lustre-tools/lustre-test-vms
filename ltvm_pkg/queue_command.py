@@ -42,6 +42,7 @@ from .queue_base import (
     job_shape,
     stop_child,
 )
+from .queue_control import cmd_queue_set, cmd_queue_status, cmd_queue_stop
 from .queue_summary import print_summary, queue_exit, summarize
 from .queue_watch import DiskWatch, QueueWatch
 from .suite_dial import DIAL_TABLE, write_dial_table
@@ -54,9 +55,6 @@ from .suite_queue import (
     check_plan,
     check_rdma,
     check_variants,
-    cmd_queue_set,
-    cmd_queue_status,
-    cmd_queue_stop,
     plan_cost,
     plan_forks,
     project_queue,

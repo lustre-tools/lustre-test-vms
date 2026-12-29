@@ -11,8 +11,13 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import launch_waits, queue_base, queue_summary, queue_watch
-from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import (
+    launch_waits,
+    queue_base,
+    queue_control,
+    queue_summary,
+    queue_watch,
+)
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps, _statvfs
 
@@ -152,15 +157,15 @@ def _state(rec: dict[str, Any]) -> dict[str, Any]:
 class TestStatus:
     @pytest.fixture(autouse=True)
     def _alive(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(sq, "runner_alive", lambda qdir: True)
+        monkeypatch.setattr(queue_control, "runner_alive", lambda qdir: True)
         monkeypatch.setattr(
-            sq, "disk_status", lambda cfg, state: {"filesystems": []}
+            queue_control, "disk_status", lambda cfg, state: {"filesystems": []}
         )
 
     def test_a_held_machine_says_why(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path,
             _state({"waiting": {"reason": "share", "since": 880.0}}),
             t=1000.0,
@@ -174,7 +179,7 @@ class TestStatus:
                 "held_s": 120,
             }
         ]
-        sq.print_status(st)
+        queue_control.print_status(st)
         out = capsys.readouterr().out
         assert "tt-q1 held 2m00s for fair share" in out
         assert "memory" not in out
@@ -186,7 +191,7 @@ class TestStatus:
         (tmp_path / "vms" / "tt-q1.waits").write_text(
             json.dumps({"vm": "tt-q1", "reason": "cpu", "at": 950.0}) + "\n"
         )
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path,
             _state({"waiting": {"reason": "create", "since": 940.0}}),
             t=1000.0,
@@ -195,7 +200,7 @@ class TestStatus:
         assert (h["reason"], h["label"]) == ("cpu", "host CPUs")
 
     def test_a_create_not_held_is_making_its_vm(self, tmp_path: Path) -> None:
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path,
             _state({"waiting": {"reason": "create", "since": 940.0}}),
             t=1000.0,
@@ -212,15 +217,15 @@ class TestStatus:
             "since": 700.0,
             "logged": True,
         }
-        st = sq.queue_status(tmp_path, state, t=1000.0)
+        st = queue_control.queue_status(tmp_path, state, t=1000.0)
         assert st["short"]["held_s"] == 300
-        sq.print_status(st)
+        queue_control.print_status(st)
         out = capsys.readouterr().out
         assert "no room for another machine for 5m00s" in out
         assert "disk space: 9.0G wanted on /d" in out
 
     def test_a_booted_machine_is_not_held(self, tmp_path: Path) -> None:
-        st = sq.queue_status(
+        st = queue_control.queue_status(
             tmp_path, _state({"booted": 950.0, "waiting": None}), t=1000.0
         )
         assert st["held"] == []

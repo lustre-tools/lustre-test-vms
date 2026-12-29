@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import queue_base, queue_command, queue_watch
+from ltvm_pkg import queue_base, queue_command, queue_control, queue_watch
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
@@ -349,8 +349,14 @@ class TestSetCommand:
         _saved(tmp_path)
         held = queue_base._lock(tmp_path)
         try:
-            assert sq.cmd_queue_set(_set_args(tmp_path, max_vms=20)) == 0
-            assert sq.cmd_queue_set(_set_args(tmp_path, max_clusters=2)) == 0
+            assert (
+                queue_control.cmd_queue_set(_set_args(tmp_path, max_vms=20))
+                == 0
+            )
+            assert (
+                queue_control.cmd_queue_set(_set_args(tmp_path, max_clusters=2))
+                == 0
+            )
         finally:
             held.close()
         want = json.loads((tmp_path / queue_base.CONTROL).read_text())
@@ -363,7 +369,7 @@ class TestSetCommand:
 
     def test_without_one_it_saves_for_resume(self, tmp_path: Path) -> None:
         _saved(tmp_path)
-        assert sq.cmd_queue_set(_set_args(tmp_path, max_vms=8)) == 0
+        assert queue_control.cmd_queue_set(_set_args(tmp_path, max_vms=8)) == 0
         cfg = json.loads((tmp_path / queue_base.STATE).read_text())["config"]
         assert cfg["max_vms"] == 8
         assert not (tmp_path / queue_base.CONTROL).exists()
@@ -371,11 +377,11 @@ class TestSetCommand:
     def test_refuses_nothing_and_bad_values(self, tmp_path: Path) -> None:
         _saved(tmp_path)
         with pytest.raises(SystemExit):
-            sq.cmd_queue_set(_set_args(tmp_path))
+            queue_control.cmd_queue_set(_set_args(tmp_path))
         with pytest.raises(SystemExit):
-            sq.cmd_queue_set(_set_args(tmp_path, max_vms=0))
+            queue_control.cmd_queue_set(_set_args(tmp_path, max_vms=0))
         with pytest.raises(SystemExit):
-            sq.cmd_queue_set(_set_args(tmp_path / "nope", max_vms=2))
+            queue_control.cmd_queue_set(_set_args(tmp_path / "nope", max_vms=2))
 
     def test_status_shows_limits_and_what_is_asked(
         self, tmp_path: Path
@@ -384,8 +390,8 @@ class TestSetCommand:
         state = json.loads((tmp_path / queue_base.STATE).read_text())
         held = queue_base._lock(tmp_path)
         try:
-            sq.cmd_queue_set(_set_args(tmp_path, max_vms=12))
-            st = sq.queue_status(tmp_path, state)
+            queue_control.cmd_queue_set(_set_args(tmp_path, max_vms=12))
+            st = queue_control.queue_status(tmp_path, state)
         finally:
             held.close()
         assert st["limits"] == {"max_vms": 4, "max_clusters": 1}
@@ -423,7 +429,7 @@ class TestDiskWatch:
         record = json.loads(q.disk.reservation.path.read_text())["machines"][0]
         assert record["root_dir"] == record["data_dir"] == str(overlays)
         monkeypatch.setattr(qd, "_statvfs", free)
-        status = sq.disk_status(q.cfg, q.state)
+        status = queue_control.disk_status(q.cfg, q.state)
         assert [
             (item["path"], item["low"]) for item in status["filesystems"]
         ] == [(str(overlays), False)]
@@ -668,7 +674,7 @@ class TestStop:
         try:
             assert p.stdout is not None
             assert p.stdout.readline().strip() == "locked"
-            assert sq.cmd_queue_stop(str(tmp_path), wait=10) == 0
+            assert queue_control.cmd_queue_stop(str(tmp_path), wait=10) == 0
             assert p.wait(10) != 0
         finally:
             p.kill()
@@ -680,7 +686,7 @@ class TestStop:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _saved(tmp_path)
-        assert sq.cmd_queue_stop(str(tmp_path)) == 0
+        assert queue_control.cmd_queue_stop(str(tmp_path)) == 0
         assert "no runner" in capsys.readouterr().out
 
     def test_refuses_a_reused_pid(self, tmp_path: Path) -> None:
@@ -691,7 +697,7 @@ class TestStop:
             info["start"] = "not when it started"
             (tmp_path / queue_base.LOCK).write_text(json.dumps(info))
             with pytest.raises(SystemExit):
-                sq.cmd_queue_stop(str(tmp_path))
+                queue_control.cmd_queue_stop(str(tmp_path))
         finally:
             held.close()
 

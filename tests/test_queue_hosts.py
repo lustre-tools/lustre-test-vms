@@ -16,6 +16,7 @@ import pytest
 from ltvm_pkg import (
     bisect_hosts,
     queue_base,
+    queue_control,
     queue_hosts,
     rootless,
     suite_queue,
@@ -478,13 +479,13 @@ class TestSpread:
         self, world: World, capsys: pytest.CaptureFixture[str]
     ) -> None:
         s = world.spread(a=["sanity"], b=["sanityn"])
-        assert suite_queue.cmd_queue_stop(str(s.qdir)) == 0
+        assert queue_control.cmd_queue_stop(str(s.qdir)) == 0
         assert {n for n, _ in world.asked} == {"a", "b"}
         for name, cmd in world.asked:
             assert cmd[-2:] == ["--stop", s.record["hosts"][name]["qdir"]]
         world.asked.clear()
         args = argparse.Namespace(set_dir=str(s.qdir), max_vms=3)
-        assert suite_queue.cmd_queue_set(args) == 0
+        assert queue_control.cmd_queue_set(args) == 0
         assert all(c[-2:] == ["--max-vms", "3"] for _, c in world.asked)
         assert len(world.asked) == 2
 

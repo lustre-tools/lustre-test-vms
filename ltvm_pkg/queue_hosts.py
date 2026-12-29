@@ -35,6 +35,7 @@ from . import (
     bisect_hosts,
     queue_base,
     queue_command,
+    queue_control,
     queue_summary,
     suite_queue,
     suite_schedule,
@@ -923,7 +924,7 @@ def status(where: str, use_json: bool) -> int:
             if "error" in st:
                 print(st["error"])
             else:
-                suite_queue.print_status(st)
+                queue_control.print_status(st)
     bad = any("error" in st for st in hosts.values())
     return EXIT_ERROR if bad else EXIT_OK
 
@@ -932,7 +933,7 @@ def stop(where: str, wait: float) -> int:
     """Stop following the queue, then every host's runner."""
     spread = Spread.load(_qdir(where))
     if queue_base.runner_alive(spread.qdir):
-        rc = suite_queue.stop_runner(spread.qdir, wait)
+        rc = queue_control.stop_runner(spread.qdir, wait)
         if rc != EXIT_OK:
             return rc
     answers = _ask(spread, ["--stop", "QDIR"], timeout=wait + 120)
