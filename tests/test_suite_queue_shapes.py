@@ -380,7 +380,10 @@ class TestSuiteShape:
     [("single", "--create-opt"), ("cluster", "--cluster-create-opt")],
 )
 @pytest.mark.usefixtures("x86_host")
-def test_create_overrides_match_fork_planning(kind, flag, tmp_path):
+def test_create_overrides_match_fork_planning(
+    kind, flag, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
     parser = ltvm.build_parser()
     args = parser.parse_args(
         [
@@ -443,9 +446,12 @@ def test_unmerged_even_when_ineligible_for_a_private_switch(opts):
     [("single", "--create-opt"), ("cluster", "--cluster-create-opt")],
 )
 @pytest.mark.usefixtures("x86_host")
-def test_disk_options_reach_the_same_template(tmp_path, kind, flag):
+def test_disk_options_reach_the_same_template(
+    tmp_path, monkeypatch, kind, flag
+):
     from ltvm_pkg import disk_floor
 
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
     args = ["suite", "queue", "--lustre-tree", str(tmp_path), "sanity@" + kind]
     parser = ltvm.build_parser()
 
