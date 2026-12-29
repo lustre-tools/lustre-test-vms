@@ -5244,6 +5244,17 @@ def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
     return 1, 0
 
 
+def _print_lines(
+    issues: list[str], notes: list[str], failures: int = 0
+) -> tuple[int, int]:
+    """Print what a check hands back as lines: each issue counts, no
+    note does.  Returns (issues, failures).
+    """
+    for line in [*issues, *notes]:
+        print(line)
+    return len(issues), failures
+
+
 def _remove_orphan(*paths: Path) -> int:
     """Remove an orphan's files and say how it went.  Returns failures."""
     ok, err = _doctor_unlink(*paths)
@@ -5473,8 +5484,8 @@ def _check_clusters(fix: bool) -> tuple[int, int]:
 
 
 def _stale_names(path: Path, in_use: dict[str, str]) -> Iterator[str]:
-    """The VMs *path*, /etc/hosts or an ssh config, has an ltvm line for
-    that are gone.
+    """The VMs that are gone but still have an ltvm line in *path*,
+    /etc/hosts or an ssh config.
 
     *in_use* is bridge_addresses.running_nics(): a VM of another VM
     directory has no record here, but its name is still its own.
@@ -5616,6 +5627,183 @@ def _check_taps(
     return issues, failures
 
 
+def _check_macos_qemu(fix: bool) -> tuple[int, int]:
+    """The Mac's QEMU for aarch64 guests.  Returns (issues, failures)."""
+    found, failed = _check_macos_nesting_qemu(fix)
+    if not found:
+        # Not both: the fix is the same.
+        found, failed = _check_macos_qemu_release(fix)
+    return found, failed
+
+
+def _note_export_host() -> None:
+    """Say when this Linux host cannot run `ltvm target export`."""
+    from ltvm_pkg import image_export
+
+    if not image_export.x86_grub_packaged():
+        print(f"note: {image_export.X86_GRUB_NOTE}; not checked")
+
+
+def _check_subids() -> tuple[int, int]:
+    """The user's ranges for rootless podman.  Returns (issues, failures)."""
+    from . import host_subids
+
+    return _print_lines(
+        host_subids.doctor_report(getpass.getuser(), os.getuid()), []
+    )
+
+
+def _check_cpufreq(fix: bool) -> tuple[int, int]:
+    """The host's cpufreq governor.  Returns (issues, failures)."""
+    from ltvm_pkg import host_cpufreq
+
+    return _print_lines(*host_cpufreq.doctor_report(fix))
+
+
+def _check_ksm(fix: bool) -> tuple[int, int]:
+    """The host's KSM settings.  Returns (issues, failures)."""
+    from ltvm_pkg import host_ksm
+
+    return _print_lines(*host_ksm.doctor_report(fix))
+
+
+def _check_podman_machine() -> tuple[int, int]:
+    """macOS: the podman machine's memory.  Returns (issues, failures)."""
+    from . import host_setup
+
+    return _print_lines(*host_setup.podman_machine_report())
+
+
+def _check_build_volumes() -> tuple[int, int]:
+    """macOS: what the build volumes inside the podman machine hold.
+
+    Returns (issues, failures).
+    """
+    from . import build_volumes
+
+    return _print_lines(*build_volumes.doctor_report())
+
+
+def _check_storage() -> tuple[int, int]:
+    """Hot and cold artifact storage ([storage] in /etc/ltvm.conf).
+
+    Returns (issues, failures).
+    """
+    from .storage import doctor_report
+
+    issues, notes = doctor_report()
+    for line in [*notes, *issues]:
+        print(line)
+    return len(issues), 0
+
+
+def _check_shmrdma_target(args: argparse.Namespace) -> tuple[int, int]:
+    """--shmrdma [TARGET]: what the shmrdma family needs (shmrdma_req).
+
+    Returns (issues, failures).
+    """
+    shm_target = getattr(args, "shmrdma", None)
+    if not shm_target:
+        return 0, 0
+    target = shmrdma_req.resolve_target(
+        shm_target,
+        getattr(args, "kernel", None),
+        getattr(args, "lustre_tree", None),
+        getattr(args, "arch", None),
+    )
+    return shmrdma_req.doctor(target, args.fix)
+
+
+def _check_vhost_net(fix: bool) -> tuple[int, int]:
+    """vhost-net: the in-kernel datapath ltvm's virtio-net NICs use when
+    QEMU can open /dev/vhost-net.  Returns (issues, failures).
+    """
+    from . import vhost_net
+
+    vrep = vhost_net.doctor(fix, qemu_as_user=rootless.readiness().ok)
+    for line in vrep.lines:
+        print(line)
+    return vrep.issues, vrep.failures
+
+
+def _check_host_nics() -> tuple[int, int]:
+    """The host NICs VMs may use.  Returns (issues, failures)."""
+    from . import host_nics
+
+    return _print_lines(*host_nics.doctor_lines())
+
+
+def _run_checks(args: argparse.Namespace) -> Iterator[tuple[int, int]]:
+    """Run the checks in order, yielding each one's (issues, failures).
+
+    A repair changes what the checks after it see.  So each reads the
+    host when its turn comes, and what several of them need is read
+    before the first one that does.
+    """
+    fix = args.fix
+    shared_gid = _group_id(rootless.GROUP)
+    yield _check_vm_dir_modes(shared_gid, fix)
+    yield _check_info_modes(fix)
+    if not is_macos():
+        yield _check_unprivileged_vms(shared_gid, fix)
+    found, readable, unreadable = _check_vm_records(fix)
+    yield found, 0
+    yield whpx_report.doctor(readable), 0
+    yield _check_orphan_overlays(fix)
+    yield _check_orphan_disks(fix)
+    yield _check_disk_dirs(fix)
+    yield _check_vm_kernels(fix)
+    yield _check_orphan_socket_files(fix)
+    yield _check_shmrdmad()
+    yield _check_clusters(fix)
+
+    # Running VMs of every VM directory: the host's names and TAPs are
+    # theirs too.
+    in_use = bridge_addresses.running_nics()
+    yield _check_hosts_file(in_use, fix)
+    yield _check_hosts_dir(fix)
+    # Orphan TAP scan is Linux-only: macOS uses socket_vmnet (Unix
+    # sockets, not TAP devices), and `ip` isn't on the PATH there --
+    # without the gate this raised FileNotFoundError and aborted the
+    # rest of the doctor checks.
+    if not is_macos():
+        yield _check_taps(in_use, unreadable, fix)
+
+    if is_macos():
+        print("note: `ltvm target export` needs a Linux host; not checked")
+        yield _check_macos_qemu(fix)
+        _note_macos_suites()
+    else:
+        _note_export_host()
+    yield _print_lines(_check_export_tools(), [])
+    yield _check_claims(fix)
+    yield _check_ssh_client_config(fix)
+    yield _print_lines(*_check_skill_links(fix))
+    yield _print_lines(*_check_completion(fix))
+    if sys.platform.startswith("linux") and os.getuid() != 0:
+        yield _check_subids()
+    yield _check_cpufreq(fix)
+    yield _check_ksm(fix)
+
+    # Disk-usage probe.  Always prints the info line so the user has a
+    # capacity reference; counts as an issue only when free space is
+    # under the threshold.  No --fix here: cleanup is opinionated, the
+    # remedy is `ltvm clean`.
+    disk_warnings, disk_info = _check_artifacts_disk_usage()
+    yield _print_lines(disk_warnings, [] if disk_info is None else [disk_info])
+    yield _print_lines(*_check_vm_disk_usage())
+    yield _check_podman_machine()
+    yield _check_build_volumes()
+    yield _check_storage()
+
+    yield _check_ssh_config(in_use, fix)
+    yield _check_shmrdma_target(args)
+    if not is_macos():
+        yield _check_vhost_net(fix)
+        yield _check_host_nics()
+    yield _check_host_setup_version(fix)
+
+
 def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
     """Run every check, printing what each finds.
 
@@ -5625,225 +5813,9 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
     # Counts repairs that were attempted and did not work, so --fix
     # can't claim "found and fixed" for something still broken.
     fix_failures = 0
-
-    shared_gid = _group_id(rootless.GROUP)
-    found, failed = _check_vm_dir_modes(shared_gid, args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_info_modes(args.fix)
-    issues += found
-    fix_failures += failed
-
-    if not is_macos():
-        found, failed = _check_unprivileged_vms(shared_gid, args.fix)
+    for found, failed in _run_checks(args):
         issues += found
         fix_failures += failed
-
-    found, readable, unreadable = _check_vm_records(args.fix)
-    issues += found
-    issues += whpx_report.doctor(readable)
-
-    found, failed = _check_orphan_overlays(args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_orphan_disks(args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_disk_dirs(args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_vm_kernels(args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_orphan_socket_files(args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_shmrdmad()
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_clusters(args.fix)
-    issues += found
-    fix_failures += failed
-
-    # Running VMs of every VM directory: the host's names and TAPs are
-    # theirs too.
-    in_use = bridge_addresses.running_nics()
-    found, failed = _check_hosts_file(in_use, args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_hosts_dir(args.fix)
-    issues += found
-    fix_failures += failed
-
-    # Orphan TAP scan is Linux-only: macOS uses socket_vmnet (Unix
-    # sockets, not TAP devices), and `ip` isn't on the PATH there --
-    # without the gate this raised FileNotFoundError and aborted the
-    # rest of the doctor checks.
-    if not is_macos():
-        found, failed = _check_taps(in_use, unreadable, args.fix)
-        issues += found
-        fix_failures += failed
-
-    if is_macos():
-        print("note: `ltvm target export` needs a Linux host; not checked")
-        found, failed = _check_macos_nesting_qemu(args.fix)
-        if not found:
-            # Not both: the fix is the same.
-            found, failed = _check_macos_qemu_release(args.fix)
-        issues += found
-        fix_failures += failed
-        _note_macos_suites()
-    else:
-        from ltvm_pkg import image_export
-
-        if not image_export.x86_grub_packaged():
-            print(f"note: {image_export.X86_GRUB_NOTE}; not checked")
-    for line in _check_export_tools():
-        print(line)
-        issues += 1
-
-    found, failed = _check_claims(args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_ssh_client_config(args.fix)
-    issues += found
-    fix_failures += failed
-
-    skill_issues, skill_notes, skill_failures = _check_skill_links(args.fix)
-    for line in skill_issues:
-        print(line)
-        issues += 1
-    for line in skill_notes:
-        print(line)
-    fix_failures += skill_failures
-
-    comp_issues, comp_notes, comp_failures = _check_completion(args.fix)
-    for line in comp_issues:
-        print(line)
-        issues += 1
-    for line in comp_notes:
-        print(line)
-    fix_failures += comp_failures
-
-    from ltvm_pkg import host_cpufreq
-
-    if sys.platform.startswith("linux") and os.getuid() != 0:
-        from . import host_subids
-
-        for line in host_subids.doctor_report(getpass.getuser(), os.getuid()):
-            print(line)
-            issues += 1
-
-    cpu_issues, cpu_notes, cpu_failures = host_cpufreq.doctor_report(args.fix)
-    for line in cpu_issues:
-        print(line)
-        issues += 1
-    for line in cpu_notes:
-        print(line)
-    fix_failures += cpu_failures
-
-    from ltvm_pkg import host_ksm
-
-    ksm_issues, ksm_notes, ksm_failures = host_ksm.doctor_report(args.fix)
-    for line in ksm_issues:
-        print(line)
-        issues += 1
-    for line in ksm_notes:
-        print(line)
-    fix_failures += ksm_failures
-
-    # Disk-usage probe.  Always prints the info line so the user has a
-    # capacity reference; counts as an issue only when free space is
-    # under the threshold.  No --fix here: cleanup is opinionated, the
-    # remedy is `ltvm clean`.
-    disk_warnings, disk_info = _check_artifacts_disk_usage()
-    for w in disk_warnings:
-        print(w)
-        issues += 1
-    if disk_info is not None:
-        print(disk_info)
-    vm_disk_warnings, vm_disk_info = _check_vm_disk_usage()
-    for w in vm_disk_warnings:
-        print(w)
-        issues += 1
-    for line in vm_disk_info:
-        print(line)
-
-    from . import host_setup
-
-    found_small, small_notes = host_setup.podman_machine_report()
-    for line in found_small:
-        print(line)
-        issues += 1
-    for line in small_notes:
-        print(line)
-
-    # macOS: what the build volumes inside the podman machine hold.
-    from . import build_volumes
-
-    vol_warnings, vol_info = build_volumes.doctor_report()
-    for w in vol_warnings:
-        print(w)
-        issues += 1
-    for line in vol_info:
-        print(line)
-
-    # Hot and cold artifact storage ([storage] in /etc/ltvm.conf).
-    from .storage import doctor_report
-
-    storage_issues, storage_notes = doctor_report()
-    for line in storage_notes:
-        print(line)
-    for line in storage_issues:
-        print(line)
-        issues += 1
-
-    found, failed = _check_ssh_config(in_use, args.fix)
-    issues += found
-    fix_failures += failed
-
-    # --shmrdma [TARGET]: what the shmrdma family needs (shmrdma_req).
-    shm_target = getattr(args, "shmrdma", None)
-    if shm_target:
-        target = shmrdma_req.resolve_target(
-            shm_target,
-            getattr(args, "kernel", None),
-            getattr(args, "lustre_tree", None),
-            getattr(args, "arch", None),
-        )
-        found, failed = shmrdma_req.doctor(target, args.fix)
-        issues += found
-        fix_failures += failed
-    # vhost-net: the in-kernel datapath ltvm's virtio-net NICs use when
-    # QEMU can open /dev/vhost-net.
-    if not is_macos():
-        from . import vhost_net
-
-        vrep = vhost_net.doctor(args.fix, qemu_as_user=rootless.readiness().ok)
-        for line in vrep.lines:
-            print(line)
-        issues += vrep.issues
-        fix_failures += vrep.failures
-
-        from . import host_nics
-
-        problems, notes = host_nics.doctor_lines()
-        for line in [*problems, *notes]:
-            print(line)
-        issues += len(problems)
-
-    found, failed = _check_host_setup_version(args.fix)
-    issues += found
-    fix_failures += failed
     return issues, fix_failures
 
 
