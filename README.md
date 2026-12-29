@@ -402,8 +402,9 @@ ltvm bisect     <action> ...    Find the commit that broke a test, several
                                 hosts, or the earlier subtests a failing
                                 one needs (commits, subtests, status,
                                 resume, stop)
-ltvm clean                      Prune superseded artifacts and dead podman
-                                images, list idle VMs (dry-run by default)
+ltvm clean                      Prune superseded artifacts, dead podman
+                                images and unused suite queue templates,
+                                list idle VMs (dry-run by default)
 ltvm completion                 Print/install shell tab completion
 ltvm doctor                     Host health check (--fix on request)
 ltvm skills                     Link the agent skill into ~/.claude/skills

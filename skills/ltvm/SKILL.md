@@ -1793,8 +1793,10 @@ member VMs, and each VM row names its `cluster`; destroy a cluster with
 Destroy the VMs a task made when it is done: a stopped VM keeps its
 disks, a few GB each. A build warns when the disk is nearly full;
 `ltvm clean` then previews what can go (superseded kernels and images,
-dead ltvm podman images) and lists VMs idle for two weeks, and
-`ltvm clean --apply` removes all but the VMs.  It leaves podman images
+dead ltvm podman images, your suite queue templates unused for a week)
+and lists VMs idle for two weeks, and `ltvm clean --apply` removes all
+but the VMs.  `--template-days 0` takes every template no VM uses; the
+next queue builds what it needs again.  It leaves podman images
 alone while another ltvm builds, loads or removes some, and says so: run
 it again after.
 

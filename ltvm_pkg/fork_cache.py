@@ -8,20 +8,34 @@ import os
 import re
 import shutil
 import stat
+import time
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import IO
 
-from . import disk_floor, vm_fork
-from .vm_state import OVERLAYS, VMInfo, VMNotFound
+from . import disk_floor, vm_fork, vm_state
+from .vm_state import VMInfo, VMNotFound
 
 _KEY = re.compile(r"[0-9a-f]{64}")
 
 
+@dataclass
+class Unused:
+    """A template no queue has forked for a while."""
+
+    path: Path
+    age_days: float
+    bytes: int
+
+
 class Cache:
     def __init__(self, root: Path | None = None) -> None:
-        self.root = root or (OVERLAYS / f".fork-cache-{os.geteuid()}").resolve()
+        self.root = (
+            root
+            or (vm_state.OVERLAYS / f".fork-cache-{os.geteuid()}").resolve()
+        )
 
     @cached_property
     def limit(self) -> int:
@@ -131,6 +145,57 @@ class Cache:
                     shutil.rmtree(path)
                 vm_fork.expire_bases(self.root)
         return freed
+
+    def unused(self, days: float) -> list[Unused]:
+        """The templates, half-built ones included, that nothing has
+        borrowed for *days* and no VM or running build holds."""
+        found: list[Unused] = []
+        if not self.root.is_dir():
+            return found
+        size = disk_floor.allocated(self.allocated_files([]))
+        for path in sorted(self.root.iterdir()):
+            age = self._unused_days(path, days)
+            if age is None:
+                continue
+            with self.build(self._key(path)) as locked:
+                if not locked or self._in_use(path):
+                    continue
+            # A base image two of them share counts once, with the last.
+            found.append(Unused(path, age, 0))
+            total = disk_floor.allocated(
+                self.allocated_files(u.path for u in found)
+            )
+            found[-1].bytes = total - size
+            size = total
+        return found
+
+    def remove_unused(self, path: Path, days: float) -> str:
+        """Remove what unused() found, or say why it stays."""
+        with self.build(self._key(path)) as locked:
+            if (
+                not locked
+                or self._unused_days(path, days) is None
+                or self._in_use(path)
+            ):
+                return "a queue has started to use it"
+            shutil.rmtree(path)
+        vm_fork.expire_bases(self.root)
+        return ""
+
+    @staticmethod
+    def _key(path: Path) -> str:
+        name = path.name
+        return name.split("-")[1] if name.startswith(".new-") else name
+
+    def _unused_days(self, path: Path, days: float) -> float | None:
+        if not _KEY.fullmatch(self._key(path)) or not path.is_dir():
+            return None
+        try:
+            # borrow() touches the directory each time.
+            age = (time.time() - path.stat().st_mtime) / 86400
+        except FileNotFoundError:
+            return None
+        return age if age >= days else None
 
     def expire(self) -> None:
         if not self.root.is_dir():

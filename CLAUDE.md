@@ -314,6 +314,16 @@ one itself.  A tag another ltvm checkout's targets.yaml
 still builds looks dead here; removing it costs that
 checkout a rebuild, nothing more.
 
+The same scan offers this user's suite queue templates
+(`overlays/.fork-cache-<uid>/`, `fork_cache.Cache.unused`)
+that no queue has used for `--template-days` (7), and what
+a killed template build left.  A queue drops stale templates
+and holds the cache to its limit, but only while it runs, so
+the last queue's stayed for good: 64 GB on Sookie on
+2026-12-29.  Each use touches the template's directory, and
+removing one takes its lock and looks again.  One a VM on
+this host was forked from always stays.
+
 What a build makes dead it removes itself, so none of this
 piles up between cleans:
 

@@ -3052,6 +3052,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="List VMs stopped and untouched this long (default: 14); "
         "they are listed, never removed",
     )
+    sp.add_argument(
+        "--template-days",
+        dest="template_days",
+        type=float,
+        default=7,
+        metavar="DAYS",
+        help="Prune this user's suite queue templates that no queue has "
+        "used for this long (default: 7)",
+    )
     sp.set_defaults(func=cmd_prune)
 
     # -- deploy-lustre --
