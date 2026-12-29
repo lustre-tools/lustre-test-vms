@@ -518,30 +518,11 @@ class RunOptions:
     fresh_mount: bool = False
 
 
-def run_script(
-    run_id: str,
-    libdir: str,
-    suite: str,
-    options: RunOptions = RunOptions(),
-    *,
-    layout: str = "",
-    check_pi: bool = False,
-    trim_targets: bool = False,
-) -> str:
-    """The run.sh a suite run executes in the guest.
-
-    The rest is what start() found out about the target.  *layout* is the
-    shell that writes its disks into cfg/local.sh, which a timewarp run
-    does under its own lock.  *check_pi* checks the mount for NVMe PI.
-    *trim_targets* trims the targets after the subtests that fill them.
-    """
-    if options.mount_only and not options.keep_mounted:
-        raise ValueError("mount_only needs keep_mounted")
-    if options.mount_only and options.random_seed is not None:
-        raise ValueError("mount_only runs no subtest to order")
-    if options.census and options.timewarp:
-        raise ValueError("the wait census cannot time a timewarp run")
-    d = run_dir(run_id)
+def _auster_argv(
+    d: str, suite: str, options: RunOptions
+) -> tuple[list[str], list[str]]:
+    """auster's own command line, and the variables that select subtests
+    where its options cannot."""
     auster = [f"{d}/auster", "-k", "-v"]
     if options.slow:
         # auster's -s is SLOW=yes; the suite is a positional.
@@ -573,66 +554,54 @@ def run_script(
         # The suite exits at once, without cleanup, when one of these
         # fails (auster's STOP_NOW_RC): the state stays for debugging.
         auster += ["--stop-on-error", options.stop_on_error]
-    lines = [
-        "#!/bin/bash",
-        *([SHORT_TIMEOUTS_MARK] if options.short_timeouts else []),
-        *([REAL_NIDS_MARK] if options.real_nids else []),
-        f"echo $$ > {d}/pid",
+    return auster, selected
+
+
+def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
+    """The lines that take the guest's timewarp lock and reset its clock,
+    then make the changes start() makes over ssh for an ordinary run."""
+    # A snapshot may include a supervisor and its still running suite.
+    return [
+        "timewarp_python=",
+        "for candidate in python3 python3.11; do",
+        '  if "$candidate" -c \'import sys; '
+        "sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then",
+        '    timewarp_python="$candidate"',
+        "    break",
+        "  fi",
+        "done",
+        "[[ -n $timewarp_python ]] || { "
+        "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
+        f"echo rc=125 > {d}/done; exit 125; }}",
+        "exec 9>/run/ltvm-timewarp.lock",
+        "flock -n 9 || { echo 'another timewarp run is active' >&2; "
+        f"echo rc=125 > {d}/done; exit 125; }}",
+        "touch /run/ltvm-timewarp.active",
+        "(",
+        "set -e",
+        f'"$timewarp_python" {d}/guest.py --reset --keep-active',
+        layout,
+        timeouts_command(options.short_timeouts),
+        real_nids_command(options.real_nids),
+        ")",
+        f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
+        f"echo rc=125 > {d}/done; exit 125; }}",
     ]
-    if options.timewarp:
-        # A snapshot may include a supervisor and its still running suite.
-        lines += [
-            "timewarp_python=",
-            "for candidate in python3 python3.11; do",
-            '  if "$candidate" -c \'import sys; '
-            "sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then",
-            '    timewarp_python="$candidate"',
-            "    break",
-            "  fi",
-            "done",
-            "[[ -n $timewarp_python ]] || { "
-            "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
-            f"echo rc=125 > {d}/done; exit 125; }}",
-            "exec 9>/run/ltvm-timewarp.lock",
-            "flock -n 9 || { echo 'another timewarp run is active' >&2; "
-            f"echo rc=125 > {d}/done; exit 125; }}",
-            "touch /run/ltvm-timewarp.active",
-            "(",
-            "set -e",
-            f'"$timewarp_python" {d}/guest.py --reset --keep-active',
-            layout,
-            timeouts_command(options.short_timeouts),
-            real_nids_command(options.real_nids),
-            ")",
-            f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
-            f"echo rc=125 > {d}/done; exit 125; }}",
-        ]
-    lines += [
-        f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
-        f"export LUSTRE={libdir}",
-        "sed -i -E 's/^(export +)?CLEANUP_DM_DEV=.*/CLEANUP_DM_DEV=false/'"
-        " cfg/local.sh",
-        # For the timing store: ldiskfs and ZFS durations differ.
-        "grep -o 'FSTYPE:-[a-z0-9]*' cfg/local.sh 2>/dev/null | tail -1 |"
-        f" cut -d- -f2 > {d}/fstype",
-        DEBUG_SIZE_EXPORT,
-    ]
-    if options.random_seed is not None:
-        lines += random_order.run_lines(d, options.random_record)
-    assigns = env_assignments([*options.env, *selected])
-    if options.header_checks:
-        lines += ltsh_preflight.install(d, options.header_checks)
-        assigns += ltsh_preflight.env(d)
+
+
+def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
+    """The lines that take over the mount the suite is to run on, or
+    unmount, so that auster makes a new one."""
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
     if options.fork_mount is not None:
-        lines += [
+        return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
             f"\tprintf '%s' {shlex.quote(options.fork_mount)} > {d}/mounted.env &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo rc=1 > {d}/done; exit 1; }}",
         ]
-    elif options.reuse:
-        lines += [
+    if options.reuse:
+        return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
             "\t"
             + " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
@@ -640,8 +609,16 @@ def run_script(
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
         ]
-    elif not options.fresh_mount:
-        lines.append(cleanup)
+    return [] if options.fresh_mount else [cleanup]
+
+
+def _auster_copy_lines(
+    d: str, options: RunOptions, check_pi: bool
+) -> list[str]:
+    """The lines that write the run's copy of auster, which has hooks
+    around its setup and in place of its cleanup, and the files the hooks
+    source."""
+    lines = []
     setup_hooks = []
     if check_pi:
         from . import nvme_pi
@@ -723,11 +700,60 @@ def run_script(
             f"{{ echo 'ltvm: cannot install the --real-nids check' >&2; "
             f"echo rc=1 > {d}/done; exit 1; }}"
         )
-    ordered = (
-        random_order.env(options.random_seed, suite, d)
-        if options.random_seed is not None
-        else []
-    )
+    return lines
+
+
+def run_script(
+    run_id: str,
+    libdir: str,
+    suite: str,
+    options: RunOptions = RunOptions(),
+    *,
+    layout: str = "",
+    check_pi: bool = False,
+    trim_targets: bool = False,
+) -> str:
+    """The run.sh a suite run executes in the guest.
+
+    The rest is what start() found out about the target.  *layout* is the
+    shell that writes its disks into cfg/local.sh, which a timewarp run
+    does under its own lock.  *check_pi* checks the mount for NVMe PI.
+    *trim_targets* trims the targets after the subtests that fill them.
+    """
+    if options.mount_only and not options.keep_mounted:
+        raise ValueError("mount_only needs keep_mounted")
+    if options.mount_only and options.random_seed is not None:
+        raise ValueError("mount_only runs no subtest to order")
+    if options.census and options.timewarp:
+        raise ValueError("the wait census cannot time a timewarp run")
+    d = run_dir(run_id)
+    auster, selected = _auster_argv(d, suite, options)
+    lines = [
+        "#!/bin/bash",
+        *([SHORT_TIMEOUTS_MARK] if options.short_timeouts else []),
+        *([REAL_NIDS_MARK] if options.real_nids else []),
+        f"echo $$ > {d}/pid",
+    ]
+    if options.timewarp:
+        lines += _timewarp_lines(d, options, layout)
+    lines += [
+        f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
+        f"export LUSTRE={libdir}",
+        "sed -i -E 's/^(export +)?CLEANUP_DM_DEV=.*/CLEANUP_DM_DEV=false/'"
+        " cfg/local.sh",
+        # For the timing store: ldiskfs and ZFS durations differ.
+        "grep -o 'FSTYPE:-[a-z0-9]*' cfg/local.sh 2>/dev/null | tail -1 |"
+        f" cut -d- -f2 > {d}/fstype",
+        DEBUG_SIZE_EXPORT,
+    ]
+    if options.random_seed is not None:
+        lines += random_order.run_lines(d, options.random_record)
+    assigns = env_assignments([*options.env, *selected])
+    if options.header_checks:
+        lines += ltsh_preflight.install(d, options.header_checks)
+        assigns += ltsh_preflight.env(d)
+    lines += _mount_lines(d, options, assigns)
+    lines += _auster_copy_lines(d, options, check_pi)
     if (
         trim_targets
         and not options.mount_only
@@ -735,26 +761,27 @@ def run_script(
     ):
         lines += suite_trim.install_lines()
         assigns.append(f"{suite_trim.ENV}=1")
-    run = [*assigns, *ordered, shlex.join(["bash", *auster])]
+    if options.random_seed is not None:
+        assigns += random_order.env(options.random_seed, suite, d)
+    run = " ".join([*assigns, shlex.join(["bash", *auster])])
     if options.timewarp:
         budget = options.timewarp_budget
         if budget is None:
             budget = TIMEWARP_BUDGET
         lines.append(
             f'exec "$timewarp_python" {d}/guest.py --budget {int(budget)} '
-            f"{d}/run.sh env " + " ".join(run)
+            f"{d}/run.sh env {run}"
         )
-        return "\n".join(lines) + "\n"
-    if options.census:
+    elif options.census:
         lines += [
             *wait_census.run_lines(run_id),
-            " ".join(run),
+            run,
             "rc=$?",
             f": > {wait_census.run_dir(run_id)}/stop",
             f"echo rc=$rc > {d}/done",
         ]
     else:
-        lines += [" ".join(run), f"echo rc=$? > {d}/done"]
+        lines += [run, f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"
 
 
