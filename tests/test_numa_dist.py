@@ -15,6 +15,7 @@ from ltvm_pkg.numa_dist import NumaDistError
 from ltvm_pkg.vm_cluster import ClusterNode
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
+from tests.ltvm_script import load_ltvm
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -296,17 +297,8 @@ class TestCluster:
 
 
 def test_cli_flags_parse() -> None:
-    import importlib.machinery
-    import importlib.util
 
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_cli_numa_dist",
-        str(Path(__file__).resolve().parent.parent / "ltvm"),
-    )
-    spec = importlib.util.spec_from_loader("ltvm_cli_numa_dist", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     p = mod.build_parser()
     a = p.parse_args(["create", "co1-x", "--numa-dist", "10,20;20,10"])
     assert a.numa_dist == "10,20;20,10"

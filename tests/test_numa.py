@@ -12,6 +12,7 @@ import pytest
 from ltvm_pkg import qemu_run, vm_commands
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
+from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -216,16 +217,8 @@ class TestVmSet:
 
 
 def test_create_flag_parses() -> None:
-    import importlib.machinery
-    import importlib.util
 
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_cli_numa", str(Path(__file__).resolve().parent.parent / "ltvm")
-    )
-    spec = importlib.util.spec_from_loader("ltvm_cli_numa", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     p = mod.build_parser()
     assert (
         p.parse_args(["create", "co1-x", "--numa-nodes", "4"]).numa_nodes == 4

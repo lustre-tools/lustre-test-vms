@@ -18,6 +18,7 @@ from ltvm_pkg import lnd_deps
 from ltvm_pkg import lustre_build as lb
 from ltvm_pkg.target_config import kernel_abi_marks
 from tests.conftest import _make_config
+from tests.ltvm_script import load_ltvm
 from tests.test_zfs import _KVER, _seed_kernel
 from tests.test_zfs_wiring import _capture_container_build, _configure_line
 
@@ -298,14 +299,8 @@ class TestCli:
         assert dirs is None and err and "bogus" in err
 
     def test_build_lustre_and_deploy_take_lnds(self) -> None:
-        import importlib.machinery
-        import importlib.util
 
-        loader = importlib.machinery.SourceFileLoader("ltvm_main", "ltvm")
-        spec = importlib.util.spec_from_loader("ltvm_main", loader)
-        assert spec is not None
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        mod = load_ltvm()
         ltvm_parser = mod.build_parser()
         ns = ltvm_parser.parse_args(
             ["build", "lustre", "rocky9", "--lnds", "kfi,efa"]

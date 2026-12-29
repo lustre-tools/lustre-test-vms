@@ -7,8 +7,6 @@ and error handling -- all without real build infra.
 from __future__ import annotations
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import sys
 from collections.abc import Iterator
@@ -20,25 +18,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.host_marks import x86_host  # noqa: F401
+from tests.ltvm_script import load_ltvm
 
 # ---------------------------------------------------------------------------
-# Load the ltvm module (no .py extension -- must use SourceFileLoader)
-# and the commands module where helpers now live after refactor.
+# Load the ltvm module and the commands module where helpers now live
+# after refactor.
 # ---------------------------------------------------------------------------
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
 
-
-def _load_ltvm() -> Any:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ltvm = _load_ltvm()
+ltvm = load_ltvm()
 
 from ltvm_pkg.cli import (  # noqa: E402, I001
     EXIT_ERROR,

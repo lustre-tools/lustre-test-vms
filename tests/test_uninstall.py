@@ -32,6 +32,7 @@ from ltvm_pkg import (
     vhost_net,
 )
 from ltvm_pkg.host_uninstall import Choices, Survey
+from tests.ltvm_script import load_ltvm
 
 # conftest stubs this for every test; the survey reads the real one.
 _HOSTS_ENTRIES = rootless.hosts_entries
@@ -996,16 +997,8 @@ def _args(**kw: Any) -> argparse.Namespace:
 
 
 def test_cli_parses_delete_and_keep_flags() -> None:
-    import importlib.machinery
-    import importlib.util
 
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_script", str(Path(__file__).resolve().parents[1] / "ltvm")
-    )
-    spec = importlib.util.spec_from_loader("ltvm_script", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     args = mod.build_parser().parse_args(
         ["uninstall", "--delete-artifacts", "--keep-podman-machine", "--yes"]
     )

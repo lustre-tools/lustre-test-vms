@@ -7,27 +7,15 @@ in both) must fail cleanly.  Neither form is deprecated.
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
+from tests.ltvm_script import load_ltvm
 
-
-def _load_ltvm() -> Any:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ltvm = _load_ltvm()
+ltvm = load_ltvm()
 
 
 def _parse(argv: list[str]) -> Any:

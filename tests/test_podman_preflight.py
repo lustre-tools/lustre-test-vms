@@ -6,8 +6,6 @@ wiring into the build CLI commands via ``_preflight_podman``.
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import os
 import subprocess
 import sys
@@ -29,20 +27,9 @@ from ltvm_pkg.host_setup import (
 # conftest stubs these two for every test; these are the real ones.
 from ltvm_pkg.host_setup import _start_rescuing as real_start_rescuing
 from ltvm_pkg.host_setup import _tune_machine_boot as real_tune_machine_boot
+from tests.ltvm_script import load_ltvm
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
-
-
-def _load_ltvm() -> Any:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ltvm = _load_ltvm()
+ltvm = load_ltvm()
 
 
 def _run_main(argv: list[str]) -> int:

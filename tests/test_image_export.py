@@ -2,26 +2,15 @@
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from tests.host_marks import x86_host  # noqa: F401
-
-
-def _exec_loader(loader: importlib.machinery.SourceFileLoader) -> Any:
-    """Run the ltvm script as a module (3.15 removed ``load_module()``)."""
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+from tests.ltvm_script import load_ltvm
 
 
 @pytest.fixture(autouse=True)
@@ -459,16 +448,7 @@ class TestCliWiring:
     cmd_target_export."""
 
     def test_subcommand_registered(self) -> None:
-        # The ltvm CLI script has no .py extension; load it via
-        # SourceFileLoader, the same trick test_ltvm_cli uses.
-        import importlib.machinery
-        from pathlib import Path as _P
-
-        root = _P(__file__).resolve().parent.parent
-        loader = importlib.machinery.SourceFileLoader(
-            "ltvm_script_export", str(root / "ltvm")
-        )
-        mod = _exec_loader(loader)
+        mod = load_ltvm()
         parser = mod.build_parser()
 
         # Parse a nonsense invocation that nevertheless must succeed
@@ -1231,14 +1211,7 @@ class TestExportImageGceGuards:
 
 class TestGceCliWiring:
     def _parser(self):
-        import importlib.machinery
-        from pathlib import Path as _P
-
-        root = _P(__file__).resolve().parent.parent
-        loader = importlib.machinery.SourceFileLoader(
-            "ltvm_script_gce", str(root / "ltvm")
-        )
-        mod = _exec_loader(loader)
+        mod = load_ltvm()
         return mod.build_parser()
 
     def test_format_gce_parses(self) -> None:

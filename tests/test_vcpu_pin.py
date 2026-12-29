@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.machinery
-import importlib.util
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +12,7 @@ from ltvm_pkg import qemu_run, vcpu_pin, vm_cluster, vm_commands
 from ltvm_pkg.vcpu_pin import Plan, choose
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
+from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -30,13 +29,7 @@ NODES = {c: (0 if c % 8 < 4 else 1) for c in range(16)}
 
 @pytest.fixture(scope="module")
 def parser() -> argparse.ArgumentParser:
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_cli_pin", str(Path(__file__).resolve().parent.parent / "ltvm")
-    )
-    spec = importlib.util.spec_from_loader("ltvm_cli_pin", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     return mod.build_parser()
 
 

@@ -23,6 +23,7 @@ from ltvm_pkg import deploy as dp
 from ltvm_pkg import lustre_build as lb
 from ltvm_pkg import vm_cluster as vc
 from tests.host_marks import x86_host  # noqa: F401
+from tests.ltvm_script import load_ltvm
 
 # ── the configure line ───────────────────────────────────
 
@@ -905,14 +906,8 @@ class TestZfsSourceWiring:
         assert ensure.call_args.kwargs["source"] == tmp_path
 
     def test_every_command_takes_it(self) -> None:
-        import importlib.machinery
-        import importlib.util
 
-        loader = importlib.machinery.SourceFileLoader("ltvm_main", "ltvm")
-        spec = importlib.util.spec_from_loader("ltvm_main", loader)
-        assert spec is not None
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        mod = load_ltvm()
         parser = mod.build_parser()
         for argv in (
             ["build", "zfs", "rocky9"],
@@ -1181,14 +1176,8 @@ class TestZfsArcCap:
         assert deploy.call_args.kwargs["zfs_arc_max"] == "512M"
 
     def test_both_deploy_commands_take_the_flag(self) -> None:
-        import importlib.machinery
-        import importlib.util
 
-        loader = importlib.machinery.SourceFileLoader("ltvm_main", "ltvm")
-        spec = importlib.util.spec_from_loader("ltvm_main", loader)
-        assert spec is not None
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        mod = load_ltvm()
         parser = mod.build_parser()
         for argv in (["deploy-lustre", "co1-x"], ["cluster", "deploy", "co1"]):
             ns = parser.parse_args([*argv, "--zfs-arc-max", "1G"])

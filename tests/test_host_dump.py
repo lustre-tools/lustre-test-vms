@@ -23,6 +23,7 @@ from ltvm_pkg import host_dump
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.host_marks import needs_proc
+from tests.ltvm_script import load_ltvm
 
 
 @pytest.fixture
@@ -544,17 +545,8 @@ class TestQueueSavesHostDumps:
 
 @pytest.fixture(scope="module")
 def parser() -> Any:
-    import importlib.machinery
-    import importlib.util
 
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_cli_host_dump",
-        str(Path(__file__).resolve().parent.parent / "ltvm"),
-    )
-    spec = importlib.util.spec_from_loader("ltvm_cli_host_dump", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     return mod.build_parser()
 
 
