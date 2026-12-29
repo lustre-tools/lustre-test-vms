@@ -2123,6 +2123,310 @@ def _build_script(
     )
 
 
+def _sudo_user() -> str | None:
+    """The user who ran ltvm through sudo, or None without sudo."""
+    user = os.environ.get("SUDO_USER")
+    return user if user and os.getuid() == 0 else None
+
+
+def _make_staging(
+    host_staging: Path, lustre_tree: Path, sudo_user: str | None
+) -> None:
+    """Ensure the staging directory exists on the host before mounting."""
+    host_staging.mkdir(parents=True, exist_ok=True)
+    # When invoked via sudo, chown the staging dir to the real user so
+    # the user can read their own modules and `rm -rf` their tree
+    # without sudo.  The container side runs as root inside the
+    # container and writes to the bind mount, but the host-side dir
+    # we just created is owned by whoever ran ltvm.
+    if sudo_user:
+        try:
+            import pwd
+
+            pw = pwd.getpwnam(sudo_user)
+            os.chown(host_staging, pw.pw_uid, pw.pw_gid)
+            # Also chown all parent dirs we may have just created up to
+            # (but not including) the lustre tree root.
+            tree_root = lustre_tree.resolve()
+            cur = host_staging.parent
+            while cur != tree_root and cur != cur.parent:
+                try:
+                    st = cur.stat()
+                    if st.st_uid == 0:
+                        os.chown(cur, pw.pw_uid, pw.pw_gid)
+                except OSError:
+                    break
+                cur = cur.parent
+        except (KeyError, OSError):
+            # SUDO_USER not in passwd or chown failed -- leave the dir
+            # root-owned; the user can fix it manually if needed.  Don't
+            # block the build over chown.
+            pass
+
+
+def _make_ccache_dir(lustre_tree: Path, container_tag: str) -> Path:
+    """Use a persistent ccache directory so incremental container
+    builds benefit from cached compilations across runs.  Used to
+    be a podman named volume; switched to a host bind-mount because
+    rootless podman on macOS (podman machine 5.x) creates volumes
+    with a uid mapping that leaves /ccache itself unreadable to
+    container-root.  Sharing the same naming convention as the
+    kernel-build ccache so a target's runs accumulate in one tree.
+    """
+    ccache_dir = (
+        lustre_tree.parent
+        / ".ltvm-ccache"
+        / container_tag.removeprefix("ltvm-build-")
+    )
+    ccache_dir.mkdir(parents=True, exist_ok=True)
+    return ccache_dir
+
+
+def _input_mounts(
+    build_tree: Path,
+    kernel_src: str,
+    options: _LustreOptions,
+    vmlinux: Path | None,
+    host_tools_dir: Path | None,
+) -> list[str]:
+    """``-v`` options for the read-only inputs only some builds have."""
+    from . import lnd_deps
+
+    mounts: list[str] = []
+    if options.zfs_src is not None:
+        # Read-only: configure reads headers and Module.symvers out of
+        # it and must not write into a shared artifact that other Lustre
+        # trees also build against.
+        mounts += ["-v", f"{options.zfs_src}:/zfs:ro"]
+    if vmlinux is not None:
+        mounts += ["-v", f"{vmlinux}:/vmlinux:ro"]
+    mounts += genksyms_cache_mounts(build_tree, kernel_src, host_tools_dir)
+    if "kfi" in options.lnd_dirs:
+        mounts += ["-v", f"{options.lnd_dirs['kfi']}:{lnd_deps.KFI_MOUNT}:ro"]
+    if "efa" in options.lnd_dirs:
+        mounts += ["-v", f"{options.lnd_dirs['efa']}:{lnd_deps.EFA_MOUNT}:ro"]
+    return mounts
+
+
+def _podman_argv(
+    lustre_tree: Path,
+    container_tag: str,
+    script: str,
+    *,
+    timeout: int,
+    kernel_src: str,
+    ccache_src: str,
+    ccache_is_volume: bool,
+    host_staging: Path | None,
+    cross: _CrossBuild | None,
+    input_mounts: list[str],
+) -> list[str]:
+    """The ``podman run`` that runs *script* on *lustre_tree*.
+
+    Everything after the image tag is the container's own command line,
+    so every option comes before it.
+    """
+    # Cross-builds need access to common build helpers (build-e2fsprogs.sh
+    # is run in the cross sysroot to produce x86_64/aarch64 ext2fs.pc that
+    # Lustre's configure can find).  Bind read-only since we never write.
+    from .target_config import TARGETS_DIR
+
+    host_tools_dir = cross.host_tools_dir if cross else None
+    return [
+        "podman",
+        "run",
+        "--rm",
+        "--security-opt",
+        "label=disable",
+        "--label",
+        f"{TREE_LABEL}={lustre_tree}",
+        *build_timeout.podman_args(timeout),
+        "-v",
+        f"{lustre_tree}:/lustre",
+        "-v",
+        f"{kernel_src}:/kernel:{'O' if host_tools_dir else 'ro'}",
+        *(
+            ["-v", f"{host_tools_dir.parent}:/hosttools"]
+            if host_tools_dir
+            else []
+        ),
+        *(
+            ["-v", f"{cross.sysroot_dir}:/sysroot-{cross.info.target_arch}"]
+            if cross and cross.sysroot_dir
+            else []
+        ),
+        *(["-v", f"{host_staging}:/staging"] if host_staging else []),
+        "-v",
+        f"{ccache_src}:/ccache",
+        *(
+            # The volume is ltvm's to bound (build_volumes.CCACHE_MAXSIZE);
+            # a host ccache dir keeps whatever the image or user set.
+            ["-e", f"CCACHE_MAXSIZE={build_volumes.CCACHE_MAXSIZE}"]
+            if ccache_is_volume
+            else []
+        ),
+        "-v",
+        f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
+        *input_mounts,
+        container_tag,
+        "-c",
+        script,
+    ]
+
+
+def _output_finished(
+    lustre_tree: Path,
+    host_staging: Path | None,
+    compiled_token: str,
+    attempt_start: float,
+) -> bool:
+    """Whether the attempt begun at *attempt_start* got its output on
+    disk, whatever podman's exit status says."""
+    if host_staging is None:
+        try:
+            done = (lustre_tree / COMPILED_MARKER).read_text().strip()
+        except OSError:
+            done = ""
+        return done == compiled_token
+    # installed by this attempt, not left from an earlier build
+    modules = host_staging / "lib" / "modules"
+    return modules.is_dir() and any(
+        ko.stat().st_mtime >= attempt_start for ko in modules.rglob("*.ko")
+    )
+
+
+def _failure_reason(
+    lustre_tree: Path,
+    returncode: int,
+    timeout: int,
+    attempt_start: float,
+    build_slot: build_budget.Slot,
+) -> str:
+    """Why the container failed, or "" when its own output says it."""
+    why = build_timeout.explain(timeout, time.time() - attempt_start)
+    if not why and not _show_configure_log(lustre_tree, attempt_start):
+        if returncode == 255:
+            why = (
+                "255 is podman's own status, not the build's: podman "
+                "failed or the container was stopped from outside "
+                "(see podman's messages above)"
+            )
+    if returncode == build_budget.OOM_EXIT:
+        why = build_slot.out_of_memory()
+    return why
+
+
+def _run_build(
+    cmd: list[str],
+    lustre_tree: Path,
+    host_staging: Path | None,
+    *,
+    compiled_token: str,
+    jobs: int | None,
+    timeout: int,
+    sources_read: int,
+) -> None:
+    """Run the build container in a host build slot; RuntimeError when
+    the build failed.
+
+    Run podman as whoever ltvm itself runs as: do NOT drop privileges
+    to SUDO_USER here.
+
+    Earlier versions did `sudo -u $SUDO_USER podman run ...` so the
+    files left in the bind-mounted source tree were owned by the real
+    user.  That worked in the single-user model where each user had
+    their own rootless podman storage holding the build container,
+    but it breaks the multi-user model: when ltvm is invoked via
+    sudo the build container lives in root's podman storage (placed
+    there by `sudo ltvm fetch`).  Dropping to admin would point
+    podman at admin's empty storage, the container would not be
+    found, and podman would attempt a short-name pull from a remote
+    registry and die with "short-name resolution enforced but cannot
+    prompt".
+
+    The trade-off is that autotools writes (Makefile, config.status,
+    .deps/, *.ko in the source tree under ldiskfs/, lnet/, lustre/)
+    land owned by root on the host because the container's root maps
+    to host root in rootful podman.  We chown the whole tree back to
+    SUDO_USER after the build so the user can git pull, edit, and
+    rerun the build without sudo if they want.
+    """
+
+    def run_container(argv: list[str]) -> subprocess.CompletedProcess[Any]:
+        # Here because the slot runs a killed build again by itself.
+        _discard_unfinished(lustre_tree)
+        _mark_unfinished(lustre_tree, sources_read)
+        return run_podman_with_cleanup(argv)
+
+    with (
+        _edits_outdate_output(lustre_tree, sources_read),
+        build_budget.slot(
+            "lustre", what=str(lustre_tree), want=jobs
+        ) as build_slot,
+    ):
+        print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
+        build_start = time.time()
+        skew_retried = False
+        while True:
+            attempt_start = time.time()
+            r = build_slot.run(cmd, run_container)
+            if r.returncode == 0:
+                break
+            has_output = _output_finished(
+                lustre_tree, host_staging, compiled_token, attempt_start
+            )
+            if getattr(r, "cleanup_eof", False) and has_output:
+                print(
+                    f"--- WARNING: Lustre build finished but podman cleanup "
+                    f"exited {r.returncode} with an EOF (macOS podman-machine "
+                    f"socket drop).  Artifacts are on disk; treating as success."
+                )
+                break
+            if not skew_retried and _hit_clock_skew(lustre_tree, build_start):
+                skew_retried = True
+                print(
+                    "--- configure hit clock skew (newly created file is "
+                    "older than distributed files) -- the host clock likely "
+                    "stepped backwards mid-run; retrying once"
+                )
+                continue
+            why = _failure_reason(
+                lustre_tree, r.returncode, timeout, attempt_start, build_slot
+            )
+            raise RuntimeError(
+                f"Container build failed (rc={r.returncode})"
+                + (f": {why}" if why else "")
+            )
+
+
+def _give_tree_to(sudo_user: str, lustre_tree: Path) -> None:
+    """Chown the lustre tree back to the real user after the build.
+
+    The container's root mapped to host root in the bind mount, so
+    autotools left a trail of root-owned files (Makefile,
+    config.status, .deps/, intermediate .o/.ko, etc.) inside the
+    tree.  Without this fix the user can't `git pull`, can't edit,
+    and can't even `rm -rf` their own checkout.  Best-effort: if
+    SUDO_USER isn't set or chown fails for any reason, we leave the
+    tree as-is rather than failing the build.
+    """
+    try:
+        import pwd
+
+        pw = pwd.getpwnam(sudo_user)
+        subprocess.run(
+            [
+                "chown",
+                "-R",
+                f"{pw.pw_uid}:{pw.pw_gid}",
+                str(lustre_tree),
+            ],
+            check=False,
+        )
+    except (KeyError, OSError):
+        pass
+
+
 def _build_in_container(
     lustre_tree: Path,
     build_tree: Path,
@@ -2272,7 +2576,6 @@ def _build_in_container(
         kfabric="kfi" in options.lnds,
     )
 
-    # Ensure the staging directory exists on the host before mounting.
     # arch + kernel are both folded into the path so cross-arch and
     # cross-kernel builds for the same target don't clobber each
     # other's .ko files OR the userland portion (usr/sbin, etc.) that
@@ -2281,59 +2584,16 @@ def _build_in_container(
     # "5.14-rhel9.5" -> "5.14-rhel9.5-5.14.0-503.40.1.el9_5") so the
     # staging path matches what other commands (build-image, deploy)
     # compute via TargetConfig.resolve_kernel(kernel).
-    resolved_kernel, host_staging = _resolve_staging(
+    resolved_kernel, staging_dir = _resolve_staging(
         lustre_tree, target, arch, kernel, kver, variant
     )
-    if not compile_only:
-        host_staging.mkdir(parents=True, exist_ok=True)
-    # When invoked via sudo, chown the staging dir to the real user so
-    # the user can read their own modules and `rm -rf` their tree
-    # without sudo.  The container side runs as root inside the
-    # container and writes to the bind mount, but the host-side dir
-    # we just created is owned by whoever ran ltvm.
-    sudo_user_env = os.environ.get("SUDO_USER")
-    if sudo_user_env and os.getuid() == 0 and not compile_only:
-        try:
-            import pwd
+    # None for a compile-only build, which mounts and writes no staging.
+    host_staging = None if compile_only else staging_dir
+    sudo_user = _sudo_user()
+    if host_staging is not None:
+        _make_staging(host_staging, lustre_tree, sudo_user)
 
-            pw = pwd.getpwnam(sudo_user_env)
-            os.chown(host_staging, pw.pw_uid, pw.pw_gid)
-            # Also chown all parent dirs we may have just created up to
-            # (but not including) the lustre tree root.
-            tree_root = Path(lustre_tree).resolve()
-            cur = host_staging.parent
-            while cur != tree_root and cur != cur.parent:
-                try:
-                    st = cur.stat()
-                    if st.st_uid == 0:
-                        os.chown(cur, pw.pw_uid, pw.pw_gid)
-                except OSError:
-                    break
-                cur = cur.parent
-        except (KeyError, OSError):
-            # SUDO_USER not in passwd or chown failed -- leave the dir
-            # root-owned; the user can fix it manually if needed.  Don't
-            # block the build over chown.
-            pass
-
-    # Use a persistent ccache directory so incremental container
-    # builds benefit from cached compilations across runs.  Used to
-    # be a podman named volume; switched to a host bind-mount because
-    # rootless podman on macOS (podman machine 5.x) creates volumes
-    # with a uid mapping that leaves /ccache itself unreadable to
-    # container-root.  Sharing the same naming convention as the
-    # kernel-build ccache so a target's runs accumulate in one tree.
-    ccache_dir = (
-        lustre_tree.parent
-        / ".ltvm-ccache"
-        / container_tag.removeprefix("ltvm-build-")
-    )
-    ccache_dir.mkdir(parents=True, exist_ok=True)
-    # Cross-builds need access to common build helpers (build-e2fsprogs.sh
-    # is run in the cross sysroot to produce x86_64/aarch64 ext2fs.pc that
-    # Lustre's configure can find).  Bind read-only since we never write.
-    from .target_config import TARGETS_DIR
-
+    ccache_dir = _make_ccache_dir(lustre_tree, container_tag)
     # Without a limit a hung autoconf or mkdir lock loop blocks the
     # whole `ltvm build lustre` forever instead of failing cleanly; the
     # limit must still clear a first full build on a busy host.
@@ -2341,186 +2601,40 @@ def _build_in_container(
     # On macOS the kernel build-tree and ccache come from podman volumes
     # on the machine's own disk instead of virtiofs; elsewhere these are
     # the bind mounts unchanged.  See build_volumes.
-    kernel_src = build_volumes.kernel_tree_mount(
-        Path(build_tree), container_tag
-    )
+    kernel_src = build_volumes.kernel_tree_mount(build_tree, container_tag)
     ccache_src = build_volumes.ccache_mount(container_tag, ccache_dir)
-    host_tools_dir = cross.host_tools_dir if cross else None
-    cmd = [
-        "podman",
-        "run",
-        "--rm",
-        "--security-opt",
-        "label=disable",
-        "--label",
-        f"{TREE_LABEL}={lustre_tree}",
-        *build_timeout.podman_args(timeout),
-        "-v",
-        f"{lustre_tree}:/lustre",
-        "-v",
-        f"{kernel_src}:/kernel:{'O' if host_tools_dir else 'ro'}",
-        *(
-            ["-v", f"{host_tools_dir.parent}:/hosttools"]
-            if host_tools_dir
-            else []
-        ),
-        *(
-            ["-v", f"{cross.sysroot_dir}:/sysroot-{cross.info.target_arch}"]
-            if cross and cross.sysroot_dir
-            else []
-        ),
-        *([] if compile_only else ["-v", f"{host_staging}:/staging"]),
-        "-v",
-        f"{ccache_src}:/ccache",
-        *(
-            # The volume is ltvm's to bound (build_volumes.CCACHE_MAXSIZE);
-            # a host ccache dir keeps whatever the image or user set.
-            ["-e", f"CCACHE_MAXSIZE={build_volumes.CCACHE_MAXSIZE}"]
-            if ccache_src != str(ccache_dir)
-            else []
-        ),
-        "-v",
-        f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
+    cmd = _podman_argv(
+        lustre_tree,
         container_tag,
-        "-c",
         script,
-    ]
-    if zfs_src is not None:
-        # Insert before the image tag, which must stay the last
-        # argument before "-c".  Read-only: configure reads headers and
-        # Module.symvers out of it and must not write into a shared
-        # artifact that other Lustre trees also build against.
-        cmd[-3:-3] = ["-v", f"{zfs_src}:/zfs:ro"]
-    if vmlinux is not None:
-        cmd[-3:-3] = ["-v", f"{vmlinux}:/vmlinux:ro"]
-    cmd[-3:-3] = genksyms_cache_mounts(build_tree, kernel_src, host_tools_dir)
-    if "kfi" in options.lnd_dirs:
-        cmd[-3:-3] = [
-            "-v",
-            f"{options.lnd_dirs['kfi']}:{lnd_deps.KFI_MOUNT}:ro",
-        ]
-    if "efa" in options.lnd_dirs:
-        cmd[-3:-3] = [
-            "-v",
-            f"{options.lnd_dirs['efa']}:{lnd_deps.EFA_MOUNT}:ro",
-        ]
-
-    # Run podman as whoever ltvm itself runs as: do NOT drop privileges
-    # to SUDO_USER here.
-    #
-    # Earlier versions did `sudo -u $SUDO_USER podman run ...` so the
-    # files left in the bind-mounted source tree were owned by the real
-    # user.  That worked in the single-user model where each user had
-    # their own rootless podman storage holding the build container,
-    # but it breaks the multi-user model: when ltvm is invoked via
-    # sudo the build container lives in root's podman storage (placed
-    # there by `sudo ltvm fetch`).  Dropping to admin would point
-    # podman at admin's empty storage, the container would not be
-    # found, and podman would attempt a short-name pull from a remote
-    # registry and die with "short-name resolution enforced but cannot
-    # prompt".
-    #
-    # The trade-off is that autotools writes (Makefile, config.status,
-    # .deps/, *.ko in the source tree under ldiskfs/, lnet/, lustre/)
-    # land owned by root on the host because the container's root maps
-    # to host root in rootful podman.  We chown the whole tree back to
-    # SUDO_USER after the build so the user can git pull, edit, and
-    # rerun the build without sudo if they want.
-    def run_container(argv: list[str]) -> subprocess.CompletedProcess[Any]:
-        # Here because the slot runs a killed build again by itself.
-        _discard_unfinished(lustre_tree)
-        _mark_unfinished(lustre_tree, sources_read)
-        return run_podman_with_cleanup(argv)
-
-    with (
-        _edits_outdate_output(lustre_tree, sources_read),
-        build_budget.slot(
-            "lustre", what=str(lustre_tree), want=jobs
-        ) as build_slot,
-    ):
-        print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
-        build_start = time.time()
-        skew_retried = False
-        while True:
-            attempt_start = time.time()
-            r = build_slot.run(cmd, run_container)
-            if r.returncode == 0:
-                break
-            if compile_only:
-                try:
-                    done = (lustre_tree / COMPILED_MARKER).read_text().strip()
-                except OSError:
-                    done = ""
-                has_ko = done == compiled_token
-            else:
-                # installed by this attempt, not left from an earlier build
-                has_ko = (
-                    any(
-                        ko.stat().st_mtime >= attempt_start
-                        for ko in (host_staging / "lib" / "modules").rglob(
-                            "*.ko"
-                        )
-                    )
-                    if (host_staging / "lib" / "modules").is_dir()
-                    else False
-                )
-            if getattr(r, "cleanup_eof", False) and has_ko:
-                print(
-                    f"--- WARNING: Lustre build finished but podman cleanup "
-                    f"exited {r.returncode} with an EOF (macOS podman-machine "
-                    f"socket drop).  Artifacts are on disk; treating as success."
-                )
-                break
-            if not skew_retried and _hit_clock_skew(lustre_tree, build_start):
-                skew_retried = True
-                print(
-                    "--- configure hit clock skew (newly created file is "
-                    "older than distributed files) -- the host clock likely "
-                    "stepped backwards mid-run; retrying once"
-                )
-                continue
-            why = build_timeout.explain(timeout, time.time() - attempt_start)
-            if not why and not _show_configure_log(lustre_tree, attempt_start):
-                if r.returncode == 255:
-                    why = (
-                        "255 is podman's own status, not the build's: podman "
-                        "failed or the container was stopped from outside "
-                        "(see podman's messages above)"
-                    )
-            if r.returncode == build_budget.OOM_EXIT:
-                why = build_slot.out_of_memory()
-            raise RuntimeError(
-                f"Container build failed (rc={r.returncode})"
-                + (f": {why}" if why else "")
-            )
-
-    # Chown the lustre tree back to the real user after the build.
-    # The container's root mapped to host root in the bind mount, so
-    # autotools left a trail of root-owned files (Makefile,
-    # config.status, .deps/, intermediate .o/.ko, etc.) inside the
-    # tree.  Without this fix the user can't `git pull`, can't edit,
-    # and can't even `rm -rf` their own checkout.  Best-effort: if
-    # SUDO_USER isn't set or chown fails for any reason, we leave the
-    # tree as-is rather than failing the build.
-    if sudo_user_env and os.getuid() == 0:
-        try:
-            import pwd
-
-            pw = pwd.getpwnam(sudo_user_env)
-            subprocess.run(
-                [
-                    "chown",
-                    "-R",
-                    f"{pw.pw_uid}:{pw.pw_gid}",
-                    str(lustre_tree),
-                ],
-                check=False,
-            )
-        except (KeyError, OSError):
-            pass
+        timeout=timeout,
+        kernel_src=kernel_src,
+        ccache_src=ccache_src,
+        ccache_is_volume=ccache_src != str(ccache_dir),
+        host_staging=host_staging,
+        cross=cross,
+        input_mounts=_input_mounts(
+            build_tree,
+            kernel_src,
+            options,
+            vmlinux,
+            cross.host_tools_dir if cross else None,
+        ),
+    )
+    _run_build(
+        cmd,
+        lustre_tree,
+        host_staging,
+        compiled_token=compiled_token,
+        jobs=jobs,
+        timeout=timeout,
+        sources_read=sources_read,
+    )
+    if sudo_user:
+        _give_tree_to(sudo_user, lustre_tree)
 
     dkms_built: dict[str, object] | None = None
-    if not compile_only:
+    if host_staging is not None:
         _verify_install(host_staging, cfg)
         if dkms:
             from . import dkms_build
@@ -2551,7 +2665,7 @@ def _build_in_container(
         stamp_kconfig.unlink(missing_ok=True)
         stamp_symvers.unlink(missing_ok=True)
         stamp_vmlinux.unlink(missing_ok=True)
-        if not compile_only:
+        if host_staging is not None:
             # it was installed over: nothing may ship or take it as fresh
             (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
             (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
@@ -2576,7 +2690,7 @@ def _build_in_container(
         str(enable_server) + "\n"
     )
     (lustre_tree / f".ltvm-configure-{suffix}").write_text(cfg_hash + "\n")
-    if compile_only:
+    if host_staging is None:
         for line in check_configured(lustre_tree, version):
             print(line)
         n_ko = len(built_modules(lustre_tree))
