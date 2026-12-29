@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_summary, vm_state
+from ltvm_pkg import queue_base, queue_command, queue_summary, vm_state
 from ltvm_pkg import suite_changes as sc
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
@@ -394,7 +394,7 @@ class TestCommand:
             "--must-run",
             "sanity=123aa",
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert "mandatory: 3 subtests run whatever --dial does" in out
         assert "  sanity 123aa: --must-run" in out
@@ -410,7 +410,7 @@ class TestCommand:
         assert out.isascii()
 
         args = self._args(repo, "--json", "--changed-since", "HEAD~1")
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         got = json.loads(capsys.readouterr().out)
         assert got["must_run"]["since"]["rev"] == "HEAD~1"
         assert {s["subtest"] for s in got["must_run"]["subtests"]} == {
@@ -435,7 +435,7 @@ class TestCommand:
     ) -> None:
         repo = _lu20869(tmp_path)
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(self._args(repo, *extra))
+            queue_command.cmd_suite_queue(self._args(repo, *extra))
         assert msg in capsys.readouterr().err
 
     def test_resume_takes_neither(
@@ -454,7 +454,7 @@ class TestCommand:
             ]
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
         assert "--resume keeps the queue's own plan" in capsys.readouterr().err
 
 
@@ -513,14 +513,14 @@ class TestPlanCost:
         args = TestCommand()._args(
             repo, "--dial", "50", "--changed-since", "HEAD~1"
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert "jobs, " in out and " GB-hours" in out
         assert "resource target 85%" in out and "expected finish" in out
         assert "cost by ltvm's estimate: " in out
         assert " mandatory, " in out.splitlines()[-1]
         args = TestCommand()._args(repo, "--json", "--dial", "50")
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         got = json.loads(capsys.readouterr().out)["plan_cost"]
         assert got["mandatory"] == 0 and got["ranked"] > 0
 

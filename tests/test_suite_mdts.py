@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_command
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from ltvm_pkg.suite_mdts import ltsh_needs, mdt_needs, script_needs
@@ -214,7 +215,7 @@ class TestQueue:
                 *extra,
             ]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         return json.loads(capsys.readouterr().out)
 
     def test_only_the_four_mdt_subtests_move(

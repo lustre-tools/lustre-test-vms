@@ -16,9 +16,9 @@ from ltvm_pkg import (
     ltsh_header,
     ltsh_placement,
     ltsh_preflight,
+    queue_command,
     random_order,
     suite_plan,
-    suite_queue,
     suite_run,
     suite_shape,
     target_config,
@@ -60,7 +60,7 @@ def test_no_header_leaves_a_subtest_out(
         },
     )
     args = _queue(tree, "broken", "mixed", "--dry-run", "--json", "-v")
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out, err = capsys.readouterr()
     report = json.loads(out)
     assert not report.get("excluded")
@@ -131,7 +131,7 @@ def test_guest_tools_mpi_and_missing_stays_on_the_target(
         },
     )
     args = _queue(tree, "fixture", "--dry-run", "--json")
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["jobs"][0]["shape"] == "single"
     assert report["jobs"][0]["header_checks"]["1"] == {"tools": "unknown"}
@@ -260,7 +260,7 @@ def test_fills_group_without_fresh_vms_and_fitting_memory_is_ordinary(
     args = _queue(
         tree, "fixture", "--dry-run", "--json", "--chunk-minutes", "90"
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     plan = json.loads(capsys.readouterr().out)
     clean = [j for j in plan["jobs"] if j.get("reformat")]
     assert len(clean) == 1 and len(clean[0]["tests"]) == 390
@@ -322,7 +322,7 @@ def test_conflicting_backends_skip(
         },
     )
     assert (
-        suite_queue.cmd_suite_queue(
+        queue_command.cmd_suite_queue(
             _queue(tree, "fixture", "--dry-run", "--json", "-v")
         )
         == 0

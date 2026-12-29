@@ -21,6 +21,7 @@ from ltvm_pkg import (
     mem_watch,
     qemu_run,
     queue_base,
+    queue_command,
     queue_share,
     suite_shape,
 )
@@ -148,10 +149,10 @@ class TestHold:
 
 class TestWeight:
     def test_weight_goes_in_the_config(self) -> None:
-        assert sq._weight_arg(None) == 1.0
-        assert sq._weight_arg(2.5) == 2.5
+        assert queue_command._weight_arg(None) == 1.0
+        assert queue_command._weight_arg(2.5) == 2.5
         with pytest.raises(SystemExit):
-            sq._weight_arg(0)
+            queue_command._weight_arg(0)
 
 
 def _state(t: float) -> dict[str, Any]:
@@ -326,7 +327,7 @@ class TestStatus:
             json.dumps(_state(queue_base.now()))
         )
         args = argparse.Namespace(json=True, status=str(qdir))
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert json.loads(capsys.readouterr().out)["jobs"]["total"] == 5
 
 

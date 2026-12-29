@@ -15,6 +15,7 @@ from ltvm_pkg import (
     mem_packing,
     mem_watch,
     queue_base,
+    queue_command,
     queue_summary,
     queue_watch,
 )
@@ -290,7 +291,7 @@ class TestPause:
                 "dest": "jobs/a",
             }
         ]
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert ("resume", "tt-q1") in ops.calls
         assert "paused_at" not in jobs[0]["attempts"][0]
 

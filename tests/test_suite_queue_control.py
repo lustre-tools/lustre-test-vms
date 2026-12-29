@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import queue_base, queue_watch
+from ltvm_pkg import queue_base, queue_command, queue_watch
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
@@ -697,7 +697,7 @@ class TestStop:
 
     def test_sigterm_is_a_ctrl_c(self) -> None:
         with pytest.raises(KeyboardInterrupt):
-            sq._on_sigterm(15, None)
+            queue_command._on_sigterm(15, None)
 
 
 # -- ltvm create's floor ----------------------------------------------------

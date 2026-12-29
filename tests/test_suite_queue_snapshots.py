@@ -14,6 +14,7 @@ from ltvm_pkg import (
     disk_reserve,
     mem_snapshot,
     queue_base,
+    queue_command,
     queue_summary,
     queue_watch,
     run_record,
@@ -527,9 +528,9 @@ class TestResumeOnAHostWithout:
             seen.append(queue.ops.cfg)
             return 0
 
-        monkeypatch.setattr(sq, "_lock", lambda d: None)
-        monkeypatch.setattr(sq, "prepare_resume", lambda queue: None)
-        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(queue_command, "_lock", lambda d: None)
+        monkeypatch.setattr(queue_command, "prepare_resume", lambda queue: None)
+        monkeypatch.setattr(queue_command, "_run", run)
         monkeypatch.setattr(sq.Queue, "__init__", init)
         monkeypatch.setattr(
             mem_snapshot, "host_problems", lambda: ["no rootless VMs"]
@@ -537,6 +538,6 @@ class TestResumeOnAHostWithout:
         args = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(tmp_path)]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert seen[0]["snapshots"] is False
         assert any("snapshots: off (no rootless VMs)" in m for m in logged)

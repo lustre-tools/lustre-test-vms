@@ -16,7 +16,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_summary, suite_run, vm_claim
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_summary,
+    suite_run,
+    vm_claim,
+)
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action
@@ -792,7 +798,7 @@ def _reopen(q: sq.Queue, clock: Clock) -> sq.Queue:
     q.ops.cfg = state["config"]
     new = sq.Queue(q.qdir, state, q.ops)
     new.sleep = clock.sleep
-    sq.prepare_resume(new)
+    queue_command.prepare_resume(new)
     return new
 
 

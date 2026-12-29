@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import deploy, queue_summary
+from ltvm_pkg import deploy, queue_command, queue_summary
 from ltvm_pkg import lustre_version as lv
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -68,7 +68,7 @@ def _dry(
     capsys: pytest.CaptureFixture[str], client: Path, *extra: str
 ) -> dict[str, Any]:
     args = _args(client, "--dry-run", "--json", *extra)
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out: dict[str, Any] = json.loads(capsys.readouterr().out)
     return out
 
@@ -149,7 +149,7 @@ class TestPlan:
         args = _args(
             client, "sanity", "--dry-run", "--server-tree", str(server)
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert f"servers 2.17.60_181_ge5c461d from {server}" in out
         assert f"clients 2.15.8_22_g27828ab from {client}" in out
@@ -165,7 +165,7 @@ class TestPlan:
             client, "sanity@single", "--dry-run", "--server-tree", str(server)
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
         assert "single VM" in capsys.readouterr().err
         args = _args(
             client,
@@ -177,7 +177,7 @@ class TestPlan:
             "single",
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
 
     def test_server_options_want_a_server_tree(
         self, trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
@@ -185,10 +185,12 @@ class TestPlan:
         client, _ = trees
         for extra in (["--server-target", "rocky9"], ["--server-kernel", "k"]):
             with pytest.raises(SystemExit):
-                sq.cmd_suite_queue(_args(client, "sanity", "--dry-run", *extra))
+                queue_command.cmd_suite_queue(
+                    _args(client, "sanity", "--dry-run", *extra)
+                )
             assert "--server-tree" in capsys.readouterr().err
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(
+            queue_command.cmd_suite_queue(
                 _args(
                     client, "sanity", "--dry-run", "--server-tree", str(client)
                 )
@@ -354,7 +356,7 @@ class TestRoles:
         return _lustre(tmp_path / "older", "2.16.1", {})
 
     def _cfg(self, client: Path, *extra: str) -> dict[str, Any]:
-        cfg: dict[str, Any] = sq.config_from_args(
+        cfg: dict[str, Any] = queue_command.config_from_args(
             _args(client, "sanity", "--target", "rocky8", *extra)
         )
         return cfg
@@ -457,7 +459,7 @@ class TestRoles:
             client, suite, "--dry-run", "--server-tree", f"{role}={server}"
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
         assert f"has no {role} of its own" in capsys.readouterr().err
 
     def test_headers_see_each_roles_version(

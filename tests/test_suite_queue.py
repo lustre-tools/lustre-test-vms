@@ -12,7 +12,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_summary, queue_watch, suite_dial
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_summary,
+    queue_watch,
+    suite_dial,
+)
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
@@ -1180,7 +1186,7 @@ class TestResume:
         ]
         ops.runs["a.1"] = ("tt-q1", _pass(["1"]))
         jobs[1].update(state="assigned", vm="tt-q2")
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert jobs[1]["state"] == "pending"
         assert ("destroy", "tt-q2") in ops.calls
         assert ("destroy", "tt-q1") not in ops.calls
@@ -1218,7 +1224,7 @@ class TestResume:
         )
         ops.runs["sanity.original"] = (vm, _pass(["1"]))
         q.save()
-        monkeypatch.setattr(sq, "Ops", lambda cfg, qdir: ops)
+        monkeypatch.setattr(queue_command, "Ops", lambda cfg, qdir: ops)
         monkeypatch.setattr(queue_watch.QueueWatch, "for_queue", lambda q: None)
         monkeypatch.setattr(
             queue_watch.DiskWatch,
@@ -1233,7 +1239,7 @@ class TestResume:
         args = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(tmp_path)]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         saved = json.loads((tmp_path / queue_base.STATE).read_text())["jobs"][0]
         assert saved["state"] == "done"
         assert [a["run_id"] for a in saved["attempts"]] == ["sanity.original"]
@@ -1246,7 +1252,7 @@ class TestResume:
         q = _queue(tmp_path, jobs, ops)
         jobs[0].update(state="running", vm="tt-q1")
         jobs[0]["attempts"] = [{"run_id": "a.1", "vm": "tt-q1"}]
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert jobs[0]["state"] == "pending"
         assert jobs[0]["attempts"] == []
 
@@ -1383,7 +1389,7 @@ class TestCollection:
             "tt-q1",
             {"verdict": "done", "rc": 1, "results": [("1", "FAIL", 1)]},
         )
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         ops.unreachable = {"tt-q1"}
         destroy = ops.destroy
 
@@ -1627,7 +1633,7 @@ class TestCommand:
                 "--json",
             ]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = json.loads(capsys.readouterr().out)
         assert out["jobs"][0]["only"] == ["2", "3"]
         assert out["config"]["max_vms"] is None
@@ -1652,7 +1658,7 @@ class TestCommand:
         def unexpected_run(*args):
             pytest.fail("Queue started despite a conflicting initial VM")
 
-        monkeypatch.setattr(sq, "_run", unexpected_run)
+        monkeypatch.setattr(queue_command, "_run", unexpected_run)
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(
@@ -1672,7 +1678,7 @@ class TestCommand:
             ]
         )
         with pytest.raises(SystemExit) as exc:
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
         assert exc.value.code == 1
         assert "VM or cluster tt-q1 exists already" in capsys.readouterr().err
         assert not (tmp_path / "q" / queue_base.STATE).exists()
@@ -1929,7 +1935,7 @@ class TestReviewFixes:
                 "dest": "jobs/a",
             }
         ]
-        sq.prepare_resume(q)
+        queue_command.prepare_resume(q)
         assert jobs[0]["state"] == "running"
         assert ops.calls == []
         assert q.state["vms"][1]["result"] == "not ours"
@@ -1974,7 +1980,7 @@ class TestDial:
         *extra: str,
     ) -> dict[str, Any]:
         args = self._args(ltvm, tree, "--dry-run", "--json", *extra)
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out: dict[str, Any] = json.loads(capsys.readouterr().out)
         return out
 
@@ -2010,7 +2016,7 @@ class TestDial:
         assert got["jobs"][0]["only"] == ["1", "3"]
         assert got["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
         args = self._args(ltvm, tree, "--dry-run", "--dial", "50")
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert "dial 50%: keeps 50% of the GB-hours" in out
         assert "2 of 4 subtests left out: sanity 2" in out
@@ -2029,7 +2035,7 @@ class TestDial:
             "--shape",
             "c3=cluster:clients=3",
         )
-        cfg = sq.config_from_args(args)
+        cfg = queue_command.config_from_args(args)
         dial = suite_dial.dial_from_args(args, cfg)
         assert dial is not None
         # A 3072 MB VM; 4 and 5 nodes of 1536 MB.
@@ -2049,7 +2055,9 @@ class TestDial:
 
         def dial(*extra: str) -> Any:
             args = self._args(ltvm, tree, *extra)
-            return suite_dial.dial_from_args(args, sq.config_from_args(args))
+            return suite_dial.dial_from_args(
+                args, queue_command.config_from_args(args)
+            )
 
         d = dial("--dial", "40", "--dial-rotate", "3")
         assert (d.rotate, d.key) == (3, "abc123")
@@ -2077,7 +2085,7 @@ class TestDial:
     ) -> None:
         tree, ltvm = self._setup(tmp_path, monkeypatch)
         monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
-        monkeypatch.setattr(sq, "prepare_resume", lambda q: None)
+        monkeypatch.setattr(queue_command, "prepare_resume", lambda q: None)
         seen: list[sq.Queue] = []
 
         def run(q: sq.Queue, held: Any) -> int:
@@ -2085,10 +2093,10 @@ class TestDial:
             held.close()
             return 0
 
-        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(queue_command, "_run", run)
         qdir = tmp_path / "q"
         args = self._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert "dial 50%" in capsys.readouterr().out
         saved = json.loads((qdir / queue_base.STATE).read_text())
         assert saved["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
@@ -2097,7 +2105,7 @@ class TestDial:
         resume = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(qdir)]
         )
-        assert sq.cmd_suite_queue(resume) == 0
+        assert queue_command.cmd_suite_queue(resume) == 0
         q = seen[-1]
         assert q.state["dial"] == saved["dial"]
         assert q.state["jobs"] == saved["jobs"]
@@ -2110,7 +2118,7 @@ class TestDial:
             ["suite", "queue", "--resume", str(qdir), "--dial", "20"]
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(again)
+            queue_command.cmd_suite_queue(again)
 
     def test_no_dial_no_summary_line(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
@@ -2135,7 +2143,7 @@ class TestDialOutputs:
         args = t._args(
             ltvm, tree, "--dry-run", "--dial", "50", "--dial-table", str(tsv)
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr().out
         assert f"per subtest: {tsv} (and .json)" in out
         assert "--dial        10   20" in out
@@ -2163,7 +2171,9 @@ class TestDialOutputs:
         ):
             args = t._args(ltvm, tree, *bad)
             with pytest.raises(SystemExit):
-                suite_dial.dial_from_args(args, sq.config_from_args(args))
+                suite_dial.dial_from_args(
+                    args, queue_command.config_from_args(args)
+                )
 
     def test_a_queue_writes_its_table_and_points_to_it(
         self,
@@ -2181,10 +2191,10 @@ class TestDialOutputs:
             held.close()
             return 0
 
-        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(queue_command, "_run", run)
         qdir = tmp_path / "q"
         args = t._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         table = qdir / suite_dial.DIAL_TABLE
         assert table.is_file() and table.with_suffix(".json").is_file()
         assert str(table) in capsys.readouterr().out

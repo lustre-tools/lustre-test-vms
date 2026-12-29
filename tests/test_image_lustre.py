@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import queue_base, vm_cluster
+from ltvm_pkg import queue_base, queue_command, vm_cluster
 from ltvm_pkg import run_record as rr
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -379,7 +379,7 @@ class TestQueue:
     ) -> None:
         args = argparse.Namespace(os_target=None, kernel=None, **{dest: "x"})
         with pytest.raises(SystemExit):
-            sq.image_lustre_from_args(args)
+            queue_command.image_lustre_from_args(args)
         assert f"drop {flag}" in capsys.readouterr().err
 
     def _image(self, tmp_path: Path, meta: dict[str, Any]) -> Path:
@@ -417,8 +417,8 @@ class TestQueue:
 
         monkeypatch.setattr(sq.subprocess, "run", debugfs)
         with patch("ltvm_pkg.target_config.TargetConfig", self._tc(d)):
-            img = sq.image_lustre_from_args(self._args())
-            again = sq.image_lustre_from_args(self._args())
+            img = queue_command.image_lustre_from_args(self._args())
+            again = queue_command.image_lustre_from_args(self._args())
         assert img == again
         assert len(calls) == 1, "the copy is kept for the next queue"
         assert calls[0][2].startswith("rdump /usr/lib64/lustre/tests ")
@@ -438,7 +438,7 @@ class TestQueue:
             patch("ltvm_pkg.target_config.TargetConfig", self._tc(d)),
             pytest.raises(SystemExit),
         ):
-            sq.image_lustre_from_args(self._args())
+            queue_command.image_lustre_from_args(self._args())
         assert "has no Lustre" in capsys.readouterr().err
 
     def test_plan_names_the_image(self) -> None:
@@ -470,4 +470,4 @@ class TestQueue:
 def test_image_rejects_incompatible_shape(shape):
     ops = _ops(defs=["custom=" + shape])
     with pytest.raises(SystemExit):
-        sq._resolve_create_options(ops.cfg)
+        queue_command._resolve_create_options(ops.cfg)

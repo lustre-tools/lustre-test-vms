@@ -23,6 +23,7 @@ from ltvm_pkg import (
     nic_cmdline,
     qemu_run,
     queue_base,
+    queue_command,
     queue_watch,
     shmlink,
     shmrdma,
@@ -291,7 +292,7 @@ def test_queue_dry_run_reports_one_fallback_note(
             *flags,
         ]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     captured = capsys.readouterr()
     plan = json.loads(captured.out)
     assert plan["config"]["fork"] is enabled
@@ -337,12 +338,12 @@ def test_resume_keeps_the_saved_fork_setting(
         return 0
 
     monkeypatch.setattr(suite_fork, "host_problem", probe)
-    monkeypatch.setattr(suite_queue, "prepare_resume", lambda queue: None)
-    monkeypatch.setattr(suite_queue, "_run", run)
+    monkeypatch.setattr(queue_command, "prepare_resume", lambda queue: None)
+    monkeypatch.setattr(queue_command, "_run", run)
     args = ltvm.build_parser().parse_args(
         ["suite", "queue", "--resume", str(tmp_path), *flags]
     )
-    assert suite_queue.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     assert len(calls) == checks
 
 

@@ -52,6 +52,7 @@ from typing import Any
 from . import (
     bisect_hosts,
     queue_base,
+    queue_command,
     suite_plan,
     suite_queue,
     suite_run,
@@ -994,7 +995,7 @@ class Bisect:
             "deploy_opts": [],
             "zfs": bool(c.get("zfs")),
             "max_vms": h.vms,
-            "chunk_minutes": float(suite_queue.DEFAULT_CHUNK_MINUTES),
+            "chunk_minutes": float(queue_command.DEFAULT_CHUNK_MINUTES),
             "target_minutes": None,
             "prefix": h.prefix,
             "slow": bool(c.get("slow")),
@@ -1641,7 +1642,7 @@ def run_config(args: argparse.Namespace) -> dict[str, Any]:
     ):
         die("--job-timeout must be a positive number of minutes")
     if args.disk_floor is not None:
-        args.disk_floor = suite_queue._disk_floor_arg(args.disk_floor)
+        args.disk_floor = queue_command._disk_floor_arg(args.disk_floor)
     return {
         "env": env,
         "iterations": args.iterations,

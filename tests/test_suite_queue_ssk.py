@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_fork, suite_needs
+from ltvm_pkg import queue_command, suite_fork, suite_needs
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.test_parser_coverage import ltvm
@@ -49,7 +49,7 @@ def _plan(
     args = ltvm.build_parser().parse_args(
         [*argv, *options, "--dry-run", "--json"]
     )
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out, err = capsys.readouterr()
     return json.loads(out), err
 

@@ -10,7 +10,7 @@ from typing import Any, cast
 
 import pytest
 
-from ltvm_pkg import suite_fork, suite_plan
+from ltvm_pkg import queue_command, suite_fork, suite_plan
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.host_marks import x86_host  # noqa: F401
@@ -68,7 +68,7 @@ def _plan(
 ) -> tuple[dict[str, str], str]:
     argv = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
     args = ltvm.build_parser().parse_args([*argv, "--no-ci", "--json", suite])
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     out = capsys.readouterr()
     jobs = json.loads(out.out)["jobs"]
     return {t: j["shape"] for j in jobs for t in j["tests"]}, out.err
@@ -96,7 +96,7 @@ def test_o2ib_subtests_go_to_rdma_where_the_host_has_it(
     assert where["1"] == "single"
     text = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
     args = ltvm.build_parser().parse_args([*text, "--no-ci", "sanity-lnet"])
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     plan = capsys.readouterr().out
     if problem:
         assert where[test] == "single"
@@ -195,7 +195,7 @@ def test_the_o2ib_preset_keeps_a_whole_suite_on_rdma(
     tree = _tree(tmp_path, {"sanity.sh": _script(["1", "24H", "77a"])})
     text = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
     args = ltvm.build_parser().parse_args([*text, "--no-ci", "sanity@o2ib"])
-    assert sq.cmd_suite_queue(args) == 0
+    assert queue_command.cmd_suite_queue(args) == 0
     plan = capsys.readouterr().out
     assert "o2ib (2 VMs (1 server x 2 MDT + 4 OST, 1 client)" in plan
     assert "pi-rdma (1 VM" in plan
@@ -280,7 +280,7 @@ class TestSuiteShape:
         args = ltvm.build_parser().parse_args(
             [*argv, "--no-ci", "--json", *words]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         out = capsys.readouterr()
         return json.loads(out.out)["jobs"], out.err
 
@@ -398,7 +398,7 @@ def test_create_overrides_match_fork_planning(
             f"{flag}=--disk-size=1g",
         ]
     )
-    cfg = sq.config_from_args(args)
+    cfg = queue_command.config_from_args(args)
     ops = sq.Ops(cfg, tmp_path)
     shape = ops.spec(kind)
     nodes, cpus, mem = ss.size(shape)
@@ -422,7 +422,7 @@ def test_queue_owner_cannot_be_overridden(option, tmp_path):
         ["suite", "queue", "--lustre-tree", str(tmp_path), "sanity", option]
     )
     with pytest.raises(SystemExit):
-        sq.config_from_args(args)
+        queue_command.config_from_args(args)
 
 
 @pytest.mark.parametrize(
@@ -457,7 +457,10 @@ def test_disk_options_reach_the_same_template(
 
     def ops(*extra):
         return sq.Ops(
-            sq.config_from_args(parser.parse_args(args + list(extra))), tmp_path
+            queue_command.config_from_args(
+                parser.parse_args(args + list(extra))
+            ),
+            tmp_path,
         )
 
     direct = ops("--root-size=12G", "--disk-cache=writeback")
@@ -499,7 +502,7 @@ def test_template_uses_the_kernel_selected_for_create(
             "sanity@named",
         ]
     )
-    cfg = sq.config_from_args(args)
+    cfg = queue_command.config_from_args(args)
     ops = sq.Ops(cfg, tmp_path)
     argv = ops.create_argv("template", "named")
     assert (

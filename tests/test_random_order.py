@@ -14,7 +14,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_summary, run_record, suite_run
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_summary,
+    run_record,
+    suite_run,
+)
 from ltvm_pkg import random_order as ro
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_plan import results_yml
@@ -550,14 +556,14 @@ class TestQueue:
             "argv",
             ["ltvm", "suite", "queue", "sanity", "--random-order", "-n"],
         )
-        cfg = sq.random_order_config(
+        cfg = queue_command.random_order_config(
             argparse.Namespace(random_order=True, random_seed=None)
         )
         seed = cfg["random_order"]["seed"]
         assert cfg["random_order"]["replay"] == (
             f"ltvm suite queue sanity --random-seed {seed}"
         )
-        assert sq.random_order_config(argparse.Namespace()) == {}
+        assert queue_command.random_order_config(argparse.Namespace()) == {}
         lines = sq.random_order_lines(cfg)
         assert lines[0].startswith(f"random order: seed {seed}")
 
@@ -578,7 +584,7 @@ class TestQueue:
             random_seed=None,
         )
         with pytest.raises(SystemExit):
-            sq.cmd_suite_queue(args)
+            queue_command.cmd_suite_queue(args)
 
     def test_run_order(self) -> None:
         cfg = {"random_order": {"seed": SEED}}

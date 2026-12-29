@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, suite_run
+from ltvm_pkg import queue_base, queue_command, suite_run
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
@@ -154,12 +154,12 @@ class TestQueue:
                 "--short-timeouts",
             ]
         )
-        cfg = sq.config_from_args(args)
+        cfg = queue_command.config_from_args(args)
         assert cfg["short_timeouts"] is True
         args = ltvm.build_parser().parse_args(
             ["suite", "queue", "sanity", "--lustre-tree", str(tree)]
         )
-        assert sq.config_from_args(args)["short_timeouts"] is False
+        assert queue_command.config_from_args(args)["short_timeouts"] is False
 
         got: list[dict[str, Any]] = []
         monkeypatch.setattr(
@@ -187,14 +187,14 @@ class TestQueue:
             seen.append(queue.ops.cfg)
             return 0
 
-        monkeypatch.setattr(sq, "_lock", lambda d: None)
-        monkeypatch.setattr(sq, "prepare_resume", lambda queue: None)
-        monkeypatch.setattr(sq, "_run", run)
+        monkeypatch.setattr(queue_command, "_lock", lambda d: None)
+        monkeypatch.setattr(queue_command, "prepare_resume", lambda queue: None)
+        monkeypatch.setattr(queue_command, "_run", run)
         monkeypatch.setattr(sq.Queue, "__init__", _fake_init)
         args = ltvm.build_parser().parse_args(
             ["suite", "queue", "--resume", str(q)]
         )
-        assert sq.cmd_suite_queue(args) == 0
+        assert queue_command.cmd_suite_queue(args) == 0
         assert seen[0]["short_timeouts"] is True
 
 

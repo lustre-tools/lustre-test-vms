@@ -2906,7 +2906,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
 
 
 def cmd_suite_queue(args: argparse.Namespace) -> int:
-    from .suite_queue import cmd_suite_queue as run
+    from .queue_command import cmd_suite_queue as run
 
     return run(args)
 

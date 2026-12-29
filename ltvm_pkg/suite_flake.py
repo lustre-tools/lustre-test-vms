@@ -53,6 +53,7 @@ from typing import Any
 from . import (
     flake_stats,
     queue_base,
+    queue_command,
     suite_capture,
     suite_queue,
     suite_run,
@@ -1300,7 +1301,7 @@ def config_from_args(args: argparse.Namespace, fdir: Path) -> dict[str, Any]:
         die("--time must be a number of minutes")
     if args.hang_minutes < 0:
         die("--hang-minutes must be 0 (off) or more")
-    cfg = suite_queue.config_from_args(_queue_args(args))
+    cfg = queue_command.config_from_args(_queue_args(args))
     cfg["shape"] = cfg.pop("default_shape")
     prep = None
     if args.prep:

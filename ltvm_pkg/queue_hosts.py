@@ -34,6 +34,7 @@ from typing import Any
 from . import (
     bisect_hosts,
     queue_base,
+    queue_command,
     queue_summary,
     suite_queue,
     suite_schedule,
@@ -164,7 +165,7 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
         )
 
         def image() -> None:
-            cfg["image_lustre"] = suite_queue.image_lustre_from_args(ns)
+            cfg["image_lustre"] = queue_command.image_lustre_from_args(ns)
 
         if why_not := _refusal(image):
             problems.append(why_not)
@@ -183,7 +184,7 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
         {"config": cfg, "jobs": jobs, "vms": []},
         suite_queue.Ops(cfg, here),
     )
-    if names := suite_queue.machines_in_the_way(q):
+    if names := queue_command.machines_in_the_way(q):
         problems.append(
             f"it has a VM or cluster {names[0]} already; give the host "
             "another prefix="
@@ -747,7 +748,7 @@ class Spread:
         import signal
 
         held = queue_base._lock(self.qdir)
-        old = signal.signal(signal.SIGTERM, suite_queue._on_sigterm)
+        old = signal.signal(signal.SIGTERM, queue_command._on_sigterm)
         try:
             self._follow_all()
         except KeyboardInterrupt:
