@@ -1507,6 +1507,17 @@ def _print_cluster_plan(
     nesting: bool = False,
     no_ksm: bool = False,
     backend: str = "",
+    numa_nodes: int = 0,
+    numa_dist: str = "",
+    shmrdma: str = "",
+    host_node: int = -1,
+    p2pmem: str = "",
+    eth0_speed: int | None = None,
+    pin: bool | None = None,
+    l3_bind: bool | None = None,
+    page_reporting: bool | None = None,
+    guest_reclaim: bool | None = None,
+    kdump: bool | None = None,
 ) -> None:
     """Report what `cluster create` would do, for --dry-run.
 
@@ -1576,8 +1587,31 @@ def _print_cluster_plan(
         print("  nesting: disabled for every node")
     if nesting:
         print("  nesting: on for every node (macOS)")
+    if numa_nodes:
+        print(f"  numa:    {numa_nodes} nodes")
+    if numa_dist:
+        print(f"  dist:    {numa_dist}")
+    if host_node >= 0:
+        print(f"  host:    NUMA node {host_node}")
+    if shmrdma:
+        print(f"  shmrdma: {shmrdma}")
+    if p2pmem:
+        print(f"  p2pmem:  {p2pmem} on client nodes")
+    if eth0_speed is not None:
+        speed = f"{eth0_speed} Mbps" if eth0_speed else "no link speed"
+        print(f"  eth0:    {speed}")
     if no_ksm:
         print("  ksm:     off (memory not merged, counted in full)")
+    # None is the host's default, which each node's create reads for itself.
+    for label, value in (
+        ("pin:", pin),
+        ("l3 bind:", l3_bind),
+        ("reports:", page_reporting),
+        ("reclaim:", guest_reclaim),
+        ("kdump:", kdump),
+    ):
+        if value is not None:
+            print(f"  {label:<8} {'on' if value else 'off'}")
     print(f"  owner:   {owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
@@ -2039,6 +2073,17 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             nesting=nesting,
             no_ksm=no_ksm,
             backend=backend,
+            numa_nodes=numa_nodes,
+            numa_dist=dist,
+            shmrdma=shmrdma_flag,
+            host_node=host_node,
+            p2pmem=getattr(args, "p2pmem", "") or "",
+            eth0_speed=getattr(args, "eth0_speed", None),
+            pin=getattr(args, "pin", None),
+            l3_bind=getattr(args, "l3_bind", None),
+            page_reporting=getattr(args, "page_reporting", None),
+            guest_reclaim=getattr(args, "guest_reclaim", None),
+            kdump=getattr(args, "kdump", None),
             **disk_opts,
         )
         if node_hosts or node_nics:

@@ -3019,6 +3019,56 @@ class TestClusterCreateDryRun:
         assert req.called
         assert rc == EXIT_ERROR
 
+    @pytest.mark.parametrize(
+        ("flags", "line"),
+        [
+            (["--numa-nodes", "2"], "numa:    2 nodes"),
+            (
+                ["--numa-nodes", "2", "--numa-dist", "10,15;15,10"],
+                "dist:    10,15;15,10",
+            ),
+            (["--shmrdma=auto"], "shmrdma: auto"),
+            (["--host-node", "0"], "host:    NUMA node 0"),
+            (["--p2pmem", "64M"], "p2pmem:  64M on client nodes"),
+            (["--eth0-speed", "10000"], "eth0:    10000 Mbps"),
+            (["--eth0-speed", "none"], "eth0:    no link speed"),
+            (["--pin"], "pin:     on"),
+            (["--no-pin"], "pin:     off"),
+            (["--l3-bind"], "l3 bind: on"),
+            (["--no-l3-bind"], "l3 bind: off"),
+            (["--page-reporting"], "reports: on"),
+            (["--no-page-reporting"], "reports: off"),
+            (["--guest-reclaim"], "reclaim: on"),
+            (["--no-guest-reclaim"], "reclaim: off"),
+            (["--kdump"], "kdump:   on"),
+            (["--no-kdump"], "kdump:   off"),
+        ],
+    )
+    def test_plan_names_every_option_given(
+        self,
+        tmp_sockets: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        flags: list[str],
+        line: str,
+    ) -> None:
+        """The plan once left these out, so a dry run looked the same with
+        and without them."""
+        # Whether this host could run them is not what the plan is for.
+        monkeypatch.setattr(vm_cluster, "host_node_problem", lambda *a, **k: "")
+        monkeypatch.setattr(
+            vm_cluster.shmrdma_req, "refusal", lambda *a, **k: ""
+        )
+        spec = ["create", "co7", "mgs+mds:co7-mds:1", "client:co7-cl"]
+        with patch.object(vm_cluster, "_create_one_node"):
+            assert cmd_cluster(_ns(*spec, "--dry-run")) == EXIT_OK
+            without = capsys.readouterr().out.splitlines()
+            assert cmd_cluster(_ns(*spec, *flags, "--dry-run")) == EXIT_OK
+        given = capsys.readouterr().out.splitlines()
+        assert f"  {line}" in given
+        label = line[:8]
+        assert not any(x.startswith(f"  {label}") for x in without)
+
     def test_reports_the_shared_per_node_settings(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
