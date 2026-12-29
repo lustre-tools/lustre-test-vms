@@ -278,7 +278,7 @@ class TestEnsureKfabric:
             (out / "kfabric.ko").chmod(mode)
             yield
 
-        monkeypatch.setattr(lnd_deps, "_lock", lock)
+        monkeypatch.setattr(lnd_deps, "build_lock", lock)
         assert self._ensure() == self.shared
         assert self.built == ([] if mode == 0o644 else [self.shared])
 

@@ -32,6 +32,7 @@ from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
     EXIT_OK,
+    _cli_attr,
     _emit_error,
     _error,
     _load_target,
@@ -49,20 +50,6 @@ from ltvm_pkg.completion import (
 )
 
 log = logging.getLogger("ltvm")
-
-
-def _cli_attr(name: str) -> Any:
-    """Look up ``name`` on ``ltvm_pkg.cli`` at call time.
-
-    Lets tests monkey-patch cross-module names (fetch_target,
-    package_target, snapshot_lustre, _gh_api, _gh_release_upload,
-    _find_release_url, _resolve_lustre_tree, _gate_lustre_validation,
-    TargetConfig) on ltvm_pkg.cli and have cmd_* in this submodule
-    observe the replacement.
-    """
-    import ltvm_pkg.cli as _cli
-
-    return getattr(_cli, name)
 
 
 # ------------------------------------------------------------------
@@ -2822,12 +2809,9 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
     if not remote:
         from ltvm_pkg.cli.build import (
-            _dir_size_bytes,
-            _format_bytes,
-        )
-        from ltvm_pkg.cli.build import (
             cmd_clean as _cmd_clean,
         )
+        from ltvm_pkg.paths import dir_size_bytes, format_bytes
         from ltvm_pkg.target_config import ARTIFACTS_DIR
 
         target = args.target
@@ -2846,9 +2830,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
             if all_arches
             else [ARTIFACTS_DIR / target / tc.arch]
         )
-        existing = [
-            (p, _dir_size_bytes(p)) for p in preview_paths if p.exists()
-        ]
+        existing = [(p, dir_size_bytes(p)) for p in preview_paths if p.exists()]
         if not existing:
             # Nothing to confirm, so hand straight to _cmd_clean: it
             # reports an absent path in BOTH modes (a `wiped` entry with
@@ -2869,9 +2851,9 @@ def cmd_delete(args: argparse.Namespace) -> int:
                 action="Deleting",
             )
             for p, sz in existing:
-                print(f"  {p} ({_format_bytes(sz)})")
+                print(f"  {p} ({format_bytes(sz)})")
             total = sum(sz for _, sz in existing)
-            print(f"  total: {_format_bytes(total)}")
+            print(f"  total: {format_bytes(total)}")
         if not yes:
             if use_json:
                 return _error(

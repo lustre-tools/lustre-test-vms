@@ -336,8 +336,18 @@ def recent_pss_mb(pid: int) -> int | None:
         return held
 
 
-def rss_mb(pid: int) -> int | None:
-    """*pid*'s resident set in MiB: anyone may read it, unlike its PSS."""
+def resident_mb(pid: int) -> int | None:
+    """Memory a running QEMU holds, in MiB, or None if unknown.
+
+    QEMU faults guest RAM in lazily, so a VM configured with 8G may be
+    holding a fraction of that.  On Linux this is the resident set.  On
+    macOS it is footprint(1)'s figure (mac_host.footprints), which counts
+    the process's compressed pages too: the RSS leaves them out, so a
+    guest the compressor had squeezed looked as if it had memory still to
+    fault in, which the host's available figure had already taken off (on
+    2026-12-02 each 4 GiB guest held about 700 MiB more than its RSS).
+    Anyone may read it, unlike the PSS.
+    """
     if pid <= 0:
         return None
     if is_macos():
@@ -411,5 +421,5 @@ def expected_mb(mem: int, unmerged: bool, packing: Packing) -> int:
 
 def growth_mb(mem: int, unmerged: bool, pid: int, packing: Packing) -> int:
     """What a running guest may still take beyond what it holds now."""
-    held = pss_mb(pid) or rss_mb(pid) or 0
+    held = pss_mb(pid) or resident_mb(pid) or 0
     return max(0, expected_mb(mem, unmerged, packing) - held)

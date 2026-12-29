@@ -31,6 +31,7 @@ from ltvm_pkg.cli.snapshot import add_snapshot_parsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
+    _cli_attr,
     _error,
     _json_errors,
     _qemu_ns,
@@ -48,14 +49,6 @@ from ltvm_pkg.completion import (
 from ltvm_pkg.deploy import FSTYPES
 from ltvm_pkg.vm_options import _wait_seconds, add_options
 from ltvm_pkg.vm_state import MDT_PLACEMENTS, ClusterNotFound
-
-
-def _require_root(*a: Any, **kw: Any) -> int | None:
-    """Thunk to ltvm_pkg.cli._require_root so tests patching it on
-    the package attribute still gate cluster subcommands."""
-    import ltvm_pkg.cli as _cli
-
-    return _cli._require_root(*a, **kw)
 
 
 def _call(fn: Any, ns: argparse.Namespace, use_json: bool) -> int:
@@ -105,7 +98,8 @@ def _cluster_privileges(use_json: bool, *, drop: bool) -> int | None:
         return None
     if rootless.ready():
         return None
-    return _require_root(use_json)
+    err: int | None = _cli_attr("_require_root")(use_json)
+    return err
 
 
 def cmd_cluster_create(args: argparse.Namespace) -> int:

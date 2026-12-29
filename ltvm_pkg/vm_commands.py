@@ -52,7 +52,7 @@ from .lustre_build import elf_build_id
 from .nic_guest import wait_for_layout as guest_nic_layout
 from .nic_spec import DEFAULT_SPEED, NicSpec, NicSpecError, parse_speed
 from .nic_spec import numa_problem as nic_numa_problem
-from .paths import load_meta_safe
+from .paths import format_bytes, load_meta_safe
 from .priv import SudoUnavailable, chmod_regular, sudo_prime, sudo_run
 from .qemu_run import (
     _clusters,
@@ -4643,16 +4643,6 @@ def _check_export_tools() -> list[str]:
     return warnings
 
 
-def _format_bytes(n: int) -> str:
-    units = ["B", "KB", "MB", "GB", "TB"]
-    size = float(n)
-    for u in units:
-        if size < 1024 or u == units[-1]:
-            return f"{size:.1f} {u}" if u != "B" else f"{int(size)} B"
-        size /= 1024
-    return f"{int(n)} B"
-
-
 def _check_artifacts_disk_usage() -> tuple[list[str], str | None]:
     """Disk-usage probe for the volume containing ``artifacts/``.
 
@@ -4681,8 +4671,8 @@ def _check_artifacts_disk_usage() -> tuple[list[str], str | None]:
 
     free_pct = usage.free / max(usage.total, 1) * 100
     info = (
-        f"disk: {_format_bytes(usage.free)} free of "
-        f"{_format_bytes(usage.total)} ({free_pct:.0f}% free) on "
+        f"disk: {format_bytes(usage.free)} free of "
+        f"{format_bytes(usage.total)} ({free_pct:.0f}% free) on "
         f"the volume holding artifacts/"
     )
 
@@ -4691,7 +4681,7 @@ def _check_artifacts_disk_usage() -> tuple[list[str], str | None]:
     LOW_FREE_PCT = 10.0
     if usage.free < LOW_FREE_BYTES or free_pct < LOW_FREE_PCT:
         warnings.append(
-            f"low free disk: {_format_bytes(usage.free)} "
+            f"low free disk: {format_bytes(usage.free)} "
             f"({free_pct:.0f}% free) -- run `ltvm clean` to "
             "preview prunable artifacts"
         )
@@ -4747,13 +4737,13 @@ def _check_vm_disk_usage() -> tuple[list[str], list[str]]:
         free_pct = usage.free / max(usage.total, 1) * 100
         if dev != artifacts_dev:
             info.append(
-                f"disk: {_format_bytes(usage.free)} free of "
-                f"{_format_bytes(usage.total)} ({free_pct:.0f}% free) on "
+                f"disk: {format_bytes(usage.free)} free of "
+                f"{format_bytes(usage.total)} ({free_pct:.0f}% free) on "
                 f"the volume holding VM disks ({d})"
             )
         if usage.free < LOW_FREE_BYTES:
             warnings.append(
-                f"low free disk for VMs: {_format_bytes(usage.free)} under "
+                f"low free disk for VMs: {format_bytes(usage.free)} under "
                 f"{d} -- a guest whose disks there grow is paused when it "
                 "fills; move VM_DIR or --disk-dir to a bigger filesystem"
             )

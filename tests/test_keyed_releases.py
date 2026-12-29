@@ -3109,7 +3109,7 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
     with patch.object(cfg, "ARTIFACTS_DIR", tmp_path):
         tc = cfg.TargetConfig("rocky9", arch="x86_64", variant="mofed-24")
         _kernel_with_tree(tc, K95)
-        marks = mk._kernel_marks(tc, K95)
+        marks = mk.kernel_marks(tc, K95)
         assert marks == {"kernel_build_generation": BUILD_GENERATION}
         out = mk.mofed_kmod_dir(tc, K95)
         out.mkdir(parents=True)
@@ -3117,7 +3117,7 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
         expected = mk._input_hash(
             "5.14.0-503.40.1.el9_5_lustre",
             mk._mofed_version(tc),
-            mk._kernel_input_hash(tc, K95),
+            mk.kernel_input_hash(tc, K95),
         )
         meta = {"input_hash": expected, **marks}
         (out / "meta.json").write_text(json.dumps(meta))
@@ -3153,9 +3153,9 @@ def test_zfs_follows_the_kernels_build_generation(tmp_path: Path) -> None:
         mods.mkdir(parents=True)
         (mods / "zfs.ko").write_bytes(b"k")
         expected = zb._input_hash(
-            "5.14.0-503.40.1.el9_5_lustre", ver, zb._kernel_input_hash(tc, K95)
+            "5.14.0-503.40.1.el9_5_lustre", ver, zb.kernel_input_hash(tc, K95)
         )
-        meta = {"input_hash": expected, **zb._kernel_marks(tc, K95)}
+        meta = {"input_hash": expected, **zb.kernel_marks(tc, K95)}
         (out / "meta.json").write_text(json.dumps(meta))
         assert not zb.is_stale(tc, K95, ver)
         _set_kernel_generation(tc, K95, "2099-01-01-next")
@@ -3205,9 +3205,9 @@ def _zfs_built(tc: Any, version: str, ko: bool = True) -> Path:
         (mods / "zfs.ko").write_bytes(b"k")
     meta = {
         "input_hash": zb._input_hash(
-            KVER, version, zb._kernel_input_hash(tc, K)
+            KVER, version, zb.kernel_input_hash(tc, K)
         ),
-        **zb._kernel_marks(tc, K),
+        **zb.kernel_marks(tc, K),
     }
     (zdir / "meta.json").write_text(json.dumps(meta))
     return zdir

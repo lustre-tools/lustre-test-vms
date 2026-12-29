@@ -33,6 +33,7 @@ from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
     EXIT_OK,
+    _cli_attr,
     _error,
     _load_target_args,
     _output,
@@ -40,13 +41,6 @@ from ltvm_pkg.cli.util import (
 from ltvm_pkg.completion import complete_kernels
 from ltvm_pkg.lustre_compat import ValidationResult
 from ltvm_pkg.target_config import LustreMode
-
-
-def _cli_attr(name: str) -> Any:
-    """Look up ``name`` on ``ltvm_pkg.cli`` at call time."""
-    import ltvm_pkg.cli as _cli
-
-    return getattr(_cli, name)
 
 
 def _warn_no_releases(e: Exception) -> None:

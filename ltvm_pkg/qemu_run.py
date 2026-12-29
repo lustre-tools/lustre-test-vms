@@ -56,6 +56,7 @@ from . import (
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .kernel_store import initramfs_for
+from .mem_packing import resident_mb
 from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import NicSpec, speed_device_opts
 from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
@@ -451,28 +452,6 @@ def mem_merge_arg(no_ksm: bool) -> str:
     Nothing on macOS, which has no page merging to opt out of.
     """
     return ",mem-merge=off" if no_ksm and not is_macos() else ""
-
-
-def resident_mb(pid: int) -> int | None:
-    """Memory a running QEMU holds, in MiB, or None if unknown.
-
-    QEMU faults guest RAM in lazily, so a VM configured with 8G may be
-    holding a fraction of that.  On Linux this is the resident set.  On
-    macOS it is footprint(1)'s figure (mac_host.footprints), which counts
-    the process's compressed pages too: the RSS leaves them out, so a
-    guest the compressor had squeezed looked as if it had memory still to
-    fault in, which the host's available figure had already taken off (on
-    2026-12-02 each 4 GiB guest held about 700 MiB more than its RSS).
-    """
-    if pid <= 0:
-        return None
-    if is_macos():
-        return mac_host.held_mb(pid)
-    try:
-        fields = Path(f"/proc/{pid}/statm").read_text().split()
-        return int(fields[1]) * os.sysconf("SC_PAGE_SIZE") // (1 << 20)
-    except (OSError, IndexError, ValueError):
-        return None
 
 
 # How running_vm_memory names a podman machine.

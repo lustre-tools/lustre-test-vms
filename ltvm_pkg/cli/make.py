@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
 
 from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
+    _cli_attr,
     _error,
     _output,
     _stdout_to_stderr,
@@ -46,13 +46,6 @@ from ltvm_pkg.local_install import (
     unload_lustre_modules,
     write_manifest,
 )
-
-
-def _cli_attr(name: str) -> Any:
-    """Look up ``name`` on ``ltvm_pkg.cli`` at call time."""
-    import ltvm_pkg.cli as _cli
-
-    return getattr(_cli, name)
 
 
 def _guard(

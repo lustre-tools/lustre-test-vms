@@ -953,13 +953,13 @@ class TestClusterPrivileges:
     def test_ready_user_needs_no_root(self) -> None:
         with (
             patch.object(rootless, "ready", return_value=True),
-            patch.object(cli_cluster, "_require_root") as need_root,
+            patch("ltvm_pkg.cli._require_root") as need_root,
         ):
             assert cli_cluster._cluster_privileges(False, drop=True) is None
         need_root.assert_not_called()
 
     def test_otherwise_root_is_required(self) -> None:
-        with patch.object(cli_cluster, "_require_root", return_value=2) as nr:
+        with patch("ltvm_pkg.cli._require_root", return_value=2) as nr:
             assert cli_cluster._cluster_privileges(False, drop=True) == 2
         nr.assert_called_once()
 
