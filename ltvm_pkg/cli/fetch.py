@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers, _add_target_arg
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -39,6 +40,12 @@ from ltvm_pkg.cli.util import (
     arch_for,
     host_arch,
     resolve_arch,
+)
+from ltvm_pkg.completion import (
+    complete_fetch_filter,
+    complete_kernels,
+    complete_targets,
+    complete_variants,
 )
 
 log = logging.getLogger("ltvm")
@@ -2997,3 +3004,253 @@ def cmd_delete(args: argparse.Namespace) -> int:
         use_json,
     )
     return EXIT_OK
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_delete_parser(
+    target_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm target delete``."""
+    tdp = target_sub.add_parser(
+        "delete",
+        parents=[common],
+        help="Delete a target's artifacts (local by default; "
+        "--remote for the published GitHub release)",
+    )
+    _add_target_arg(tdp, required=True)
+    tdp.add_argument(
+        "--remote",
+        action="store_true",
+        default=False,
+        help="Delete the published GitHub release instead of local artifacts",
+    )
+    tdp.add_argument(
+        "--all-arches",
+        action="store_true",
+        default=False,
+        help="(local only) Wipe every arch under artifacts/<target>/",
+    )
+    tdp.add_argument(
+        "--tag",
+        default=None,
+        help="(--remote) Explicit release tag to delete "
+        "(default: resolve from target/--kernel/--variant)",
+    )
+    _tdp_kernel = tdp.add_argument(
+        "--kernel",
+        default=None,
+        help="(--remote) Kernel to select when resolving tag",
+    )
+    _tdp_kernel.completer = complete_kernels  # type: ignore[attr-defined]
+    _tdp_variant = tdp.add_argument(
+        "--variant",
+        default="base",
+        help="(--remote) Variant to select when resolving tag (default: base)",
+    )
+    _tdp_variant.completer = complete_variants  # type: ignore[attr-defined]
+    tdp.add_argument(
+        "--cleanup-tag",
+        dest="cleanup_tag",
+        action="store_true",
+        default=False,
+        help="(--remote) Also delete the git tag",
+    )
+    tdp.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=False,
+        help="(--remote) Confirm deletion (required for remote)",
+    )
+    tdp.set_defaults(func=cmd_delete)
+
+
+def add_fetch_parser(
+    target_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm target fetch``."""
+    tfp = target_sub.add_parser(
+        "fetch",
+        parents=[common],
+        help="Download pre-built target artifacts from GitHub",
+    )
+    _tfp_target = tfp.add_argument(
+        "target", nargs="?", default=None, help="Target name (e.g. rocky9)"
+    )
+    _tfp_target.completer = complete_targets  # type: ignore[attr-defined]
+    _tfp_filter = tfp.add_argument(
+        "filter",
+        nargs="?",
+        default=None,
+        help="Optional filter (e.g. '5.14', '611')",
+    )
+    _tfp_filter.completer = complete_fetch_filter  # type: ignore[attr-defined]
+    tfp.add_argument(
+        "--list", action="store_true", help="List available releases"
+    )
+    tfp.add_argument(
+        "--url", default=None, help="Direct URL (skip GitHub lookup)"
+    )
+    _tfp_kernel = tfp.add_argument(
+        "--kernel",
+        default=None,
+        help="Specific kernel name from targets.yaml kernels.available "
+        "(e.g. 5.14-rhel9.5)",
+    )
+    _tfp_kernel.completer = complete_kernels  # type: ignore[attr-defined]
+    tfp.add_argument(
+        "--replace",
+        action="store_true",
+        help="Wipe the target's existing output dir before fetching. "
+        "By default refuses if the local tag already matches the "
+        "remote release (no-op).  Combine with --force to re-fetch "
+        "an identical release anyway.",
+    )
+    tfp.add_argument(
+        "--force",
+        action="store_true",
+        help="With --replace, re-fetch even when the local tag "
+        "already matches the remote release.",
+    )
+    _tfp_variant = tfp.add_argument(
+        "--variant",
+        default="base",
+        help="Target variant to fetch (default: base). E.g. 'mofed'.",
+    )
+    _tfp_variant.completer = complete_variants  # type: ignore[attr-defined]
+    tfp.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Resolve the release and print what would be fetched, "
+        "but do not download or modify any files.",
+    )
+    tfp.set_defaults(func=cmd_fetch)
+
+
+def add_publish_parser(target_sub: Subparsers, shared: ParentParsers) -> None:
+    """Register ``ltvm target publish``."""
+    # publish (maintainer use)
+    # No force_compat_arg: publish runs no compat gate.  It bundles
+    # artifacts a build already produced (and vetted), and
+    # snapshot_lustre re-checks module vermagic against the kernel.
+    # Offering --force-compat here advertised an override for a check
+    # that never runs.
+    tpbp = target_sub.add_parser(
+        "publish",
+        parents=[shared.common, shared.kernel],
+        help="Bundle artifacts and upload to a GitHub release "
+        "(--no-upload keeps the tarballs local)",
+    )
+    _add_target_arg(tpbp, required=True)
+    tpbp.add_argument(
+        "--tarball",
+        default=None,
+        help="(Deprecated; unused by the split-asset publish flow.)",
+    )
+    _tpbp_variant = tpbp.add_argument(
+        "--variant",
+        default="base",
+        help="Target variant to publish (default: base). E.g. 'mofed'.",
+    )
+    _tpbp_variant.completer = complete_variants  # type: ignore[attr-defined]
+    tpbp.add_argument(
+        "--no-lustre",
+        action="store_true",
+        default=False,
+        help="Skip the Lustre asset even if staging is present on "
+        "disk.  Kernel-only publish.",
+    )
+    tpbp.add_argument(
+        "--lustre-tree",
+        default=None,
+        help="Path to the Lustre source tree.  When given, publish "
+        "snapshots its .ltvm-staging/ into the artifacts dir before "
+        "packaging so the Lustre asset gets included automatically. "
+        "Without this, publish requires a prior `ltvm build all` (or "
+        "an explicit `--no-lustre`) -- silently dropping Lustre is a "
+        "footgun for releases.",
+    )
+    tpbp.add_argument(
+        "--output",
+        default=None,
+        help="Staging dir for packaged assets (default: artifacts/)",
+    )
+    tpbp.add_argument(
+        "--no-upload",
+        action="store_true",
+        default=False,
+        help=(
+            "Build the release tarballs + manifest locally but skip "
+            "the GitHub upload.  Useful for offline/air-gap "
+            "transfer or inspecting what would be published."
+        ),
+    )
+    tpbp.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help=(
+            "Show the release tag, check the artifacts against this "
+            "checkout and list the older releases a publish would "
+            "prune, without packaging, uploading or deleting anything."
+        ),
+    )
+    tpbp.add_argument(
+        "--replace-unmerged",
+        action="store_true",
+        default=False,
+        help=(
+            "Take over a draft release of the same tag that another "
+            "commit published.  Without it publish refuses: one "
+            "maintainer publishes a target and arch at a time."
+        ),
+    )
+    tpbp.add_argument(
+        "--no-prune",
+        action="store_true",
+        default=False,
+        help=(
+            "Keep every older release of this kernel and variant.  By "
+            "default a public publish deletes the published keyed (rel-) "
+            "ones at least 14 days old, except the newest."
+        ),
+    )
+    tpbp.set_defaults(func=cmd_publish)
+
+
+def add_promote_parser(
+    target_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm target promote``."""
+    # promote (maintainer use): a branch's draft releases, after merge
+    tprp = target_sub.add_parser(
+        "promote",
+        parents=[common],
+        help="Make public the draft releases a branch published, from the "
+        "default branch after the merge",
+    )
+    _tprp_targets = tprp.add_argument(
+        "targets",
+        nargs="*",
+        default=[],
+        help="Targets whose drafts to promote (or --all)",
+    )
+    _tprp_targets.completer = complete_targets  # type: ignore[attr-defined]
+    tprp.add_argument(
+        "--all",
+        action="store_true",
+        default=False,
+        help="Every target's drafts",
+    )
+    tprp.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="List what would be promoted and pruned, change nothing",
+    )
+    tprp.set_defaults(func=cmd_promote)
