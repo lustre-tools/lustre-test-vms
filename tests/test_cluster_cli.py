@@ -35,6 +35,7 @@ import pytest
 
 from ltvm_pkg import deploy, vm_cluster
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import (
     EXIT_UNREACHABLE,
     ClusterInfo,
@@ -2758,9 +2759,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(
-                node, vcpus=2, mem=None, **{option: True}
-            )
+            vm_cluster._create_one_node(node, VMOptions(**{option: True}))
         argv = run.call_args.args[0]
         assert [a for a in argv if "nesting" in a] == [
             "--" + option.replace("_", "-")
@@ -2771,7 +2770,7 @@ class TestClusterNodeDiskArgs:
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
             vm_cluster._create_one_node(
-                node, vcpus=2, mem=None, kernel="5.14-rhel9.3", variant="mofed"
+                node, VMOptions(kernel="5.14-rhel9.3", variant="mofed")
             )
         argv = run.call_args.args[0]
         assert argv[argv.index("--kernel") + 1] == "5.14-rhel9.3"
@@ -2781,7 +2780,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, vcpus=2, mem=None)
+            vm_cluster._create_one_node(node, VMOptions())
         argv = run.call_args.args[0]
         assert "--kernel" not in argv
         assert "--variant" not in argv
@@ -2801,7 +2800,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, vcpus=2, mem=None)
+            vm_cluster._create_one_node(node, VMOptions())
         argv = run.call_args.args[0]
         assert "--mdt-disks" in argv
         assert argv[argv.index("--mdt-disks") + 1] == "0"
@@ -2813,9 +2812,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(
-                node, vcpus=2, mem=None, root_size="16G"
-            )
+            vm_cluster._create_one_node(node, VMOptions(root_size="16G"))
         argv = run.call_args.args[0]
         assert argv[argv.index("--root-size") + 1] == "16G"
 
@@ -2826,7 +2823,7 @@ class TestClusterNodeDiskArgs:
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
             vm_cluster._create_one_node(
-                node, vcpus=2, mem=None, kernel_args="slub_debug=FZPU quiet"
+                node, VMOptions(kernel_args="slub_debug=FZPU quiet")
             )
         assert "--kernel-args=slub_debug=FZPU quiet" in run.call_args.args[0]
 
@@ -2836,7 +2833,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, vcpus=2, mem=None)
+            vm_cluster._create_one_node(node, VMOptions())
         assert not any(
             a.startswith("--kernel-args") for a in run.call_args.args[0]
         )
@@ -2847,9 +2844,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(
-                node, vcpus=2, mem=None, wait_seconds=600
-            )
+            vm_cluster._create_one_node(node, VMOptions(), wait_seconds=600)
         argv = run.call_args.args[0]
         assert argv[argv.index("--wait") + 1] == "600"
         # A node that waits for memory must not be killed for waiting.
@@ -2865,7 +2860,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, vcpus=2, mem=None)
+            vm_cluster._create_one_node(node, VMOptions())
         assert "--wait" not in run.call_args.args[0]
         assert run.call_args.kwargs["timeout"] == (
             vm_cluster._node_create_timeout(vm_cluster._node_arch(None, None))
@@ -2895,7 +2890,7 @@ class TestClusterNodeDiskArgs:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, vcpus=2, mem=None)
+            vm_cluster._create_one_node(node, VMOptions())
         assert "--root-size" not in run.call_args.args[0]
 
 

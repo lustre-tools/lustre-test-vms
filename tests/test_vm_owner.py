@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import vm_cluster, vm_commands
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_owner import resolve_owner_id, validate_owner_id
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
@@ -246,7 +247,7 @@ class TestClusterOwnerPropagation:
             ) as run,
         ):
             vm_cluster._create_one_node(
-                node, 2, 2048, owner_id="patch-watcher:cluster-1"
+                node, VMOptions(mem=2048, owner_id="patch-watcher:cluster-1")
             )
 
         command = run.call_args.args[0]
@@ -256,8 +257,8 @@ class TestClusterOwnerPropagation:
     def test_every_member_and_cluster_state_share_environment_owner(
         self, tmp_vm_state
     ) -> None:
-        def fake_create(node, *args, **kwargs):
-            owner_id = args[-1]
+        def fake_create(node, options, **kwargs):
+            owner_id = options.owner_id
             VMInfo(
                 name=node.name,
                 ip="192.0.2.20",

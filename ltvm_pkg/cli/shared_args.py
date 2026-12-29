@@ -14,13 +14,11 @@ from dataclasses import dataclass
 from typing import Any, TypeAlias
 
 from ltvm_pkg.completion import (
-    complete_directories,
     complete_kernels,
     complete_targets,
     complete_variants,
 )
-from ltvm_pkg.nic_spec import DEFAULT_SPEED, NicSpecError, parse_speed
-from ltvm_pkg.vm_state import DISK_CACHE_MODES, DISK_PREALLOC_MODES
+from ltvm_pkg.vm_options import _wait_seconds
 
 # What add_subparsers() returns: where a command, or a group's action,
 # is registered.
@@ -71,60 +69,6 @@ def _add_target_arg(
     flag.completer = complete_targets  # type: ignore[attr-defined]
 
 
-def _add_disk_option_args(
-    parser: argparse.ArgumentParser, every_node: bool = False
-) -> None:
-    """--disk-dir, --disk-cache and --disk-prealloc, for create and
-    cluster create."""
-    each = "  Applies to every node with its own disks." if every_node else ""
-    disk_dir = parser.add_argument(
-        "--disk-dir",
-        dest="disk_dir",
-        default=None,
-        metavar="DIR",
-        help="Create MDT/OST and NVMe disks in DIR (absolute, existing) "
-        "instead of the overlays directory, e.g. on another filesystem." + each,
-    )
-    disk_dir.completer = complete_directories  # type: ignore[attr-defined]
-    parser.add_argument(
-        "--disk-floor",
-        dest="disk_floor",
-        default=None,
-        metavar="SIZE",
-        help="Refuse (or with --wait, wait) while the filesystem for the "
-        "VM's overlay or data disks would keep less than SIZE free once "
-        "the VM has grown (its root overlay and half its data disks); 0 "
-        "turns the check off (default [storage] vm_free_floor in "
-        "/etc/ltvm.conf, else 15G)." + each,
-    )
-    parser.add_argument(
-        "--disk-cache",
-        dest="disk_cache",
-        choices=DISK_CACHE_MODES,
-        default=None,
-        metavar="MODE",
-        help="QEMU cache= mode for the root overlay and the MDT/OST and "
-        "NVMe disks: "
-        + ", ".join(DISK_CACHE_MODES)
-        + ".  Unset is unsafe (no host fsync on guest flushes), or "
-        "/etc/ltvm.conf's [storage] disk_cache; 'none' bypasses the host "
-        "page cache.  Shared failover disks are always none." + each,
-    )
-    parser.add_argument(
-        "--disk-prealloc",
-        dest="disk_prealloc",
-        nargs="?",
-        const="falloc",
-        choices=DISK_PREALLOC_MODES,
-        default=None,
-        metavar="MODE",
-        help="Create MDT/OST and NVMe disks fully allocated (without this "
-        "option they are sparse): falloc, when no MODE is given (full when "
-        "the filesystem will not), or --disk-prealloc=full to write them "
-        "out.  The guest's discards then leave them allocated." + each,
-    )
-
-
 def _add_ignored_confirm_flags(sp: argparse.ArgumentParser) -> None:
     """--force/--yes for a destroy, which never prompts.
 
@@ -167,19 +111,6 @@ def _mem_wait_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _wait_seconds(value: str) -> int:
-    """argparse type for --wait: a whole, non-negative number of seconds."""
-    try:
-        seconds = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"not a whole number of seconds: {value!r}"
-        ) from None
-    if seconds < 0:
-        raise argparse.ArgumentTypeError(f"cannot wait {seconds}s")
-    return seconds
-
-
 # --no-update is taken before the subcommand and after it.  SUPPRESS,
 # not a False default: a subparser's default would overwrite the
 # top-level parser's True in the shared namespace.
@@ -190,58 +121,6 @@ _NO_UPDATE_KWARGS: dict[str, Any] = {
     "help": "Skip the self-update check for this run, even in auto mode "
     "(or set LTVM_NO_UPDATE=1)",
 }
-
-
-def _speed_arg(value: str) -> int:
-    """--eth0-speed's value, as parse_speed reads it."""
-    try:
-        return parse_speed(value)
-    except NicSpecError as e:
-        raise argparse.ArgumentTypeError(str(e)) from None
-
-
-def _add_eth0_speed_arg(p: argparse.ArgumentParser, where: str = "") -> None:
-    """--eth0-speed, for create and cluster create."""
-    p.add_argument(
-        "--eth0-speed",
-        dest="eth0_speed",
-        type=_speed_arg,
-        default=None,
-        metavar="MBPS",
-        help=(
-            f"Link speed the mgmt NIC (eth0) advertises{where}, in Mbps; "
-            f"0 or 'none' advertises none.  Default {DEFAULT_SPEED}, "
-            "from which LNet's socklnd picks conns_per_peer 4; an extra "
-            "NIC takes speed= in its --nic spec."
-        ),
-    )
-
-
-def _add_numa_dist_args(p: argparse.ArgumentParser, where: str) -> None:
-    """--numa-dist and --numa-dist-file, one or the other."""
-    g = p.add_mutually_exclusive_group()
-    g.add_argument(
-        "--numa-dist",
-        dest="numa_dist",
-        default=None,
-        metavar="MATRIX",
-        help=(
-            f"NUMA distance table {where}, rows split by ';' and values "
-            "by ',', e.g. '10,15,17;15,10,15;17,15,10': N x N for "
-            "--numa-nodes N, 10 on the diagonal, 11-255 elsewhere, may "
-            "be asymmetric.  Default: QEMU's 10 local, 20 remote."
-        ),
-    )
-    g.add_argument(
-        "--numa-dist-file",
-        dest="numa_dist_file",
-        default=None,
-        metavar="FILE",
-        help=(
-            "Read the distance table from FILE, which holds the output "
-            "of `numactl -H` (or only its 'node distances:' block)."
-        ),
-    )
 
 
 @dataclass(frozen=True)
@@ -255,7 +134,6 @@ class ParentParsers:
     variant: argparse.ArgumentParser
     zfs: argparse.ArgumentParser
     force_compat: argparse.ArgumentParser
-    nesting: argparse.ArgumentParser
 
 
 def shared_parents() -> ParentParsers:
@@ -369,23 +247,6 @@ def shared_parents() -> ParentParsers:
         ),
     )
 
-    # Shared --nesting and --disable-nesting, for create and cluster create
-    _nesting_args = argparse.ArgumentParser(add_help=False)
-    _nesting = _nesting_args.add_mutually_exclusive_group()
-    _nesting.add_argument(
-        "--nesting",
-        action="store_true",
-        help="On a Mac, give the guest nested virtualization (/dev/kvm), "
-        "to run VMs of its own. Off by default there, because it makes "
-        "the guest much slower. M3 or later. `ltvm vm set --nesting` "
-        "changes it.",
-    )
-    _nesting.add_argument(
-        "--disable-nesting",
-        action="store_true",
-        help="No nested virtualization on WHPX. On a Mac, the default.",
-    )
-
     return ParentParsers(
         common=common,
         kernel=kernel_arg,
@@ -393,5 +254,4 @@ def shared_parents() -> ParentParsers:
         variant=variant_arg,
         zfs=zfs_arg,
         force_compat=force_compat_arg,
-        nesting=_nesting_args,
     )

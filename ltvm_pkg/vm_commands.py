@@ -17,6 +17,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,7 @@ from .vm_net import (
     unregister_ssh_name,
     wait_for_ssh,
 )
+from .vm_options import VMOptions
 from .vm_owner import resolve_owner_id
 from .vm_state import (
     DEFAULT_TARGET,
@@ -1197,7 +1199,11 @@ def _allocate_and_persist_vm(
         if info_path.exists():
             die(f"VM '{name}' already exists")
         backing = whpx_create.base_image(image) if backend else image
+        options = VMOptions.from_args(args)
+        if options.p2pmem:
+            options = replace(options, p2pmem=str(p2pmem.parse(options.p2pmem)))
         vm = VMInfo(
+            **options.info_fields(),
             name=name,
             ip=ip,
             tap="" if fork_ram else tap,
@@ -1206,10 +1212,6 @@ def _allocate_and_persist_vm(
             fork_ram=fork_ram,
             fork_network=fork_network,
             mac=mac,
-            vcpus=args.vcpus,
-            mem=args.mem,
-            mdt_disks=args.mdt_disks,
-            ost_disks=args.ost_disks,
             disk_size=disk_size,
             root_size=root_size,
             image=image,
@@ -1222,14 +1224,10 @@ def _allocate_and_persist_vm(
             os_id=os_id,
             kver=kver,
             arch=os_arts.arch,
-            disable_nesting=getattr(args, "disable_nesting", False),
-            nesting=getattr(args, "nesting", False),
             # Track the invoking human.  SUDO_USER preserves the legacy
             # ``sudo ltvm create`` path; the unified privilege model runs
             # the command as the user and elevates only individual writes.
             creator=(os.environ.get("SUDO_USER", "") or getpass.getuser()),
-            owner_id=args.owner_id,
-            creation_id=str(getattr(args, "creation_id", None) or ""),
             variant=variant,
             nics=list(extra_nic_types),
             nic_ips=list(nic_ips),
@@ -1238,31 +1236,10 @@ def _allocate_and_persist_vm(
             # passthrough_drivers is filled in below, inside the launch
             # umbrella, after we've actually bound each BDF to vfio-pci.
             passthrough_drivers={},
-            kernel_args=getattr(args, "kernel_args", ""),
-            numa_nodes=getattr(args, "numa_nodes", 0) or 0,
-            numa_dist=getattr(args, "numa_dist", "") or "",
-            no_ksm=bool(getattr(args, "no_ksm", False)),
-            shmrdma=getattr(args, "shmrdma", "") or "",
-            host_node=getattr(args, "host_node", -1),
-            pin=getattr(args, "pin", None),
-            l3_bind=getattr(args, "l3_bind", None),
-            page_reporting=getattr(args, "page_reporting", None),
-            guest_reclaim=getattr(args, "guest_reclaim", None),
-            kdump=getattr(args, "kdump", None),
-            p2pmem=str(p2pmem.parse(args.p2pmem))
-            if getattr(args, "p2pmem", "")
-            else "",
-            share_disks=bool(getattr(args, "share_disks", False)),
-            disks_from=getattr(args, "disks_from", None) or "",
-            disk_dir=getattr(args, "disk_dir", "") or "",
-            disk_cache=getattr(args, "disk_cache", "") or "",
-            disk_prealloc=getattr(args, "disk_prealloc", "") or "",
             nvme_sizes=getattr(args, "nvme_sizes", []),
-            ost_pi=getattr(args, "ost_pi", None) or "",
             machine=newest_machine(
                 os_arts.arch, whpx.qemu_binary(os_arts.arch) if backend else ""
             ),
-            eth0_speed=getattr(args, "eth0_speed", None),
             backend=backend,
         )
         problem = numa_problem(

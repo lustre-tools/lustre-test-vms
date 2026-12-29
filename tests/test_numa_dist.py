@@ -13,6 +13,7 @@ import pytest
 from ltvm_pkg import numa_dist, qemu_run, vm_cluster, vm_commands
 from ltvm_pkg.numa_dist import NumaDistError
 from ltvm_pkg.vm_cluster import ClusterNode
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 from tests.test_qemu_run import (  # noqa: F401
@@ -245,8 +246,10 @@ class TestCluster:
     ) -> None:
         seen: list[str] = []
 
-        def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
-            seen.append(kw["numa_dist"])
+        def fake_create(
+            node: ClusterNode, options: VMOptions, **kw: Any
+        ) -> Any:
+            seen.append(options.numa_dist)
             VMInfo(
                 name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
             ).save()
@@ -273,7 +276,7 @@ class TestCluster:
             return_value=subprocess.CompletedProcess([], 0, "", ""),
         ) as run:
             vm_cluster._create_one_node(
-                node, 12, None, numa_nodes=6, numa_dist=SIX_TEXT
+                node, VMOptions(vcpus=12, numa_nodes=6, numa_dist=SIX_TEXT)
             )
         argv = run.call_args.args[0]
         assert f"--numa-dist={SIX_TEXT}" in argv

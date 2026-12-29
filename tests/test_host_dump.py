@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import host_dump
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.host_marks import needs_proc
 
@@ -578,13 +579,11 @@ class TestOption:
         for kdump, flag in ((True, "--kdump"), (False, "--no-kdump")):
             with patch.object(vm_cluster, "_run_prefixed") as run:
                 run.return_value = MagicMock(returncode=0, stdout="")
-                vm_cluster._create_one_node(
-                    node, vcpus=2, mem=None, kdump=kdump
-                )
+                vm_cluster._create_one_node(node, VMOptions(kdump=kdump))
             assert flag in run.call_args.args[0]
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="")
-            vm_cluster._create_one_node(node, vcpus=2, mem=None)
+            vm_cluster._create_one_node(node, VMOptions())
         assert not any("kdump" in a for a in run.call_args.args[0])
 
     def test_vm_set(self, parser: Any) -> None:

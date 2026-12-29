@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from . import vm_state
@@ -25,6 +25,7 @@ from .setup_source import (
     unpack_source,
 )
 from .vm_cluster import _ltvm, _sudo_prefix
+from .vm_options import VMOptions
 from .vm_state import VMInfo, VMNotFound, resolve_os_artifacts
 
 
@@ -64,90 +65,59 @@ def create_command(
     cluster = doc["kind"] == "cluster"
     cmd = ["cluster", "create"] if cluster else ["create"]
     cmd.extend([name, b["target"]])
-    options = [
-        "--arch",
-        b["arch"],
-        "--kernel",
-        b["kernel"],
-        "--variant",
-        b["variant"],
-        "--vcpus",
-        str(d["vcpus"]),
-        "--mem",
-        str(d["memory_mib"]),
-        "--root-size",
-        f"{d['root_mib']}M",
-        "--disk-size",
-        f"{d['disk_mib']}M",
-        "--disk-cache",
-        d["disk_cache"],
-    ]
-    if not cluster:
-        options.append("--require-new")
-    for key in (
-        "backend",
-        "eth0_speed",
-        "numa_nodes",
-        "numa_dist",
-        "ost_pi",
-        "kernel_args",
-        "p2pmem",
-        "disk_prealloc",
-    ):
-        if key in d:
-            options.append(f"--{key.replace('_', '-')}={d[key]}")
-    for key in ("shmrdma", "no_ksm", "nesting", "disable_nesting"):
-        if d.get(key):
-            options.append("--" + key.replace("_", "-"))
-    for key in ("kdump", "pin", "l3_bind", "guest_reclaim", "page_reporting"):
-        if key in d:
-            options.append(
-                ("--" if d[key] else "--no-") + key.replace("_", "-")
-            )
     common = nodes[0].get("nics", [])
     same_nics = all(n.get("nics", []) == common for n in nodes)
-    if same_nics:
-        for nic in common:
-            options += ["--nic", nic]
-    for n in nodes:
+    vm_options = VMOptions(
+        **{
+            # A setup has most of them under the options' own names.
+            **{f.name: d[f.name] for f in fields(VMOptions) if f.name in d},
+            "require_new": not cluster,
+            "arch": b["arch"],
+            "kernel": b["kernel"],
+            "variant": b["variant"],
+            "mem": d["memory_mib"],
+            "root_size": f"{d['root_mib']}M",
+            "disk_size": f"{d['disk_mib']}M",
+            "shmrdma": "auto" if d.get("shmrdma") else "",
+            "nic": tuple(common) if same_nics else (),
+        }
+    )
+    if not cluster:
+        (only,) = nodes
+        vm_options = replace(
+            vm_options,
+            mdt_disks=only["mdts"],
+            ost_disks=only["osts"],
+            nvme=tuple(f"{size}M" for size in only.get("nvme_mib", [])),
+        )
+    options = vm_options.argv(cluster=cluster)
+    for n in nodes if cluster else []:
         vm = names[n["id"]]
-        if not cluster:
-            options += [
-                "--mdt-disks",
-                str(n["mdts"]),
-                "--ost-disks",
-                str(n["osts"]),
-            ]
-        elif primary := n.get("failover_for"):
+        if primary := n.get("failover_for"):
             options += ["--failover", f"{vm}={names[primary]}"]
             continue
-        else:
-            spec = "+".join(n["roles"]) + ":" + vm
-            for count in (n["mdts"], n["osts"]):
-                if count:
-                    spec += f":{count}"
-            cmd.append(spec)
-            if n.get("mgt_disk"):
-                options.append("--mgt-disk")
-            other = doc["builds"][n["build"]]
-            for field_name in ("target", "kernel", "variant"):
-                if (
-                    other[field_name] != b[field_name]
-                    or other["target"] != b["target"]
-                ):
-                    options += [
-                        "--node-" + field_name,
-                        f"{vm}={other[field_name]}",
-                    ]
-            if not same_nics:
-                for nic in n.get("nics", []):
-                    options += ["--node-nic", f"{vm}={nic}"]
+        spec = "+".join(n["roles"]) + ":" + vm
+        for count in (n["mdts"], n["osts"]):
+            if count:
+                spec += f":{count}"
+        cmd.append(spec)
+        if n.get("mgt_disk"):
+            options.append("--mgt-disk")
+        other = doc["builds"][n["build"]]
+        for field_name in ("target", "kernel", "variant"):
+            if (
+                other[field_name] != b[field_name]
+                or other["target"] != b["target"]
+            ):
+                options += [
+                    "--node-" + field_name,
+                    f"{vm}={other[field_name]}",
+                ]
+        if not same_nics:
+            for nic in n.get("nics", []):
+                options += ["--node-nic", f"{vm}={nic}"]
         for size in n.get("nvme_mib", []):
-            options += (
-                ["--node-nvme", f"{vm}={size}M"]
-                if cluster
-                else ["--nvme", f"{size}M"]
-            )
+            options += ["--node-nvme", f"{vm}={size}M"]
     return cmd + options
 
 

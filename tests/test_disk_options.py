@@ -20,6 +20,7 @@ import pytest
 
 from ltvm_pkg import qemu_run, vm_cluster, vm_commands, whpx_create
 from ltvm_pkg.cli import clean as _clean_mod
+from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -856,7 +857,7 @@ class TestCluster:
     def _argv(self, node: ClusterNode, **kw: Any) -> list[str]:
         with patch.object(vm_cluster, "_run_prefixed") as run:
             run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, 2, None, **kw)
+            vm_cluster._create_one_node(node, VMOptions(**kw))
         return run.call_args.args[0]
 
     def test_options_reach_each_node(self) -> None:
@@ -887,7 +888,10 @@ class TestCluster:
             "d-c": [2 << 30, 1 << 30],
             "d-o": [4 << 30],
         }
-        argv = self._argv(nodes[0], nvme_sizes=sizes["d-m"])
+        argv = self._argv(
+            nodes[0],
+            nvme=tuple(vm_commands._size_label(s) for s in sizes["d-m"]),
+        )
         assert [
             argv[i + 1] for i, item in enumerate(argv) if item == "--nvme"
         ] == ["2G", "1G", "512M", "64M"]
