@@ -172,7 +172,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
     # can mix them, e.g. 4 KiB-page servers with a 16 KiB-page client;
     # --node-kernel VM=KERNEL its own kernel, --node-variant VM=VARIANT
     # its own variant.  None means the cluster's.
-    names = [s.split(":")[1] for s in nodes]
+    names = [s.partition("@")[0].split(":")[1] for s in nodes]
     per_node: dict[str, dict[str, str]] = {}
     for flag, what, items in (
         ("--node-target", "TARGET", args.node_target),
@@ -583,11 +583,14 @@ def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
     _ccp_specs = ccp.add_argument(
         "specs",
         nargs="+",
-        metavar="[TARGET] ROLES:VM[:DISKS[:OSTS]]",
+        metavar="[TARGET] ROLES:VM[:DISKS[:OSTS]][@NETS]",
         help="Optional OS target, then one or more node specs "
         "(e.g. rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3); a node with "
         "both mds and oss takes DISKS MDTs and OSTS OSTs "
-        "(mgs+mds+oss:co2-srv:2:4), or DISKS of each",
+        "(mgs+mds+oss:co2-srv:2:4), or DISKS of each. ROLES are mgs, mds, "
+        "oss and client joined by +, or router alone. NETS gives the node "
+        "one LNet NIC per item (client:co2-c@tcp2, "
+        "router:co2-r@tcp1,tcp2): docs/LNET_ROUTING.md",
     )
     _ccp_specs.completer = complete_cluster_specs  # type: ignore[attr-defined]
     _ccp_target = ccp.add_argument(
