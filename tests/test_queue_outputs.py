@@ -346,11 +346,13 @@ class TestCapacity:
         # Ordinary guests only meet the vCPU ceiling: 8 x 32 less 100.
         assert got["single"] == (256 - 100) // 4
 
-    def test_report(self, tmp_path: Path) -> None:
+    def test_report(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         guests = [
             _guest("a1", "suite-queue:/a", True),
             _guest("a2", "suite-queue:/a", True),
-            dataclasses.replace(_guest("dev", "me"), age=600),
+            dataclasses.replace(_guest("dev", "me"), age=600, swapped=70),
         ]
         tenants = [mem_pool.Tenant("build x", "build", 1000, 3000)]
         held = queue_share.register("suite-queue:/a", Path("/a"), 1.0)
@@ -386,7 +388,13 @@ class TestCapacity:
         assert m["reserve_mb"] == 4096
         assert m["evictable"]["count"] == 2
         assert (m["fixed"]["count"], m["fixed"]["settled"]) == (1, 1)
+        assert m["fixed"]["swapped_mb"] == 70
         assert 0 < m["swing_mb"] <= m["margin_mb"]
+        assert m["swing_of"] == "vm dev"
+        # The line adds up.
+        assert m["free_to_admit_mb"] == (
+            40000 - 4096 - m["growth_mb"] - m["margin_mb"]
+        )
         assert m["builds"] == {"count": 1, "held_mb": 1000, "counted_mb": 4000}
         assert m["admittable_mb"] == m["free_to_admit_mb"] + sum(
             m[k]["counted_mb"]
@@ -414,6 +422,10 @@ class TestCapacity:
             0.85 * 32 - (8 - 2 * 0.72), 1
         )
         host_capacity.print_report(r)
+        text = capsys.readouterr().out
+        assert f"{m['growth_mb']} MiB for what runs to grow" in text
+        assert f"room for vm dev to take {m['swing_mb']} MiB more" in text
+        assert "and 70 MiB in swap, counted at" in text
 
     @pytest.mark.parametrize("reclaim", [True, False])
     def test_report_counts_a_new_guest_as_admission_does(

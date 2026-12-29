@@ -5,7 +5,8 @@ It reads the host the way pooled admission does (qemu_run.pooled_room,
 mem_pool.plan) and reports, under stable JSON keys (version 1):
 
 - ``memory``: MemTotal, MemAvailable, the reserve and margin admission
-  holds back, and what each class of guest and tenant holds now and is
+  holds back, what everything running is expected to grow, and what
+  each class of guest and tenant holds now and is
   counted at (``evictable``: running suite queues' guests; ``fixed``:
   every other ltvm guest; ``builds``; ``other_qemus``), the room free
   to admit, and ``admittable_mb``, that room plus what the guests and
@@ -181,10 +182,18 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
                 "total_mb": total,
                 "available_mb": pool.available,
                 "reserve_mb": pool.reserve,
+                "growth_mb": pool.growth,
                 "margin_mb": pool.margin,
                 "swing_mb": pool.swing,
+                "swing_of": pool.swing_of or None,
                 "evictable": bd["evictable"],
-                "fixed": {**bd["fixed"], "settled": pool.settled},
+                "fixed": {
+                    **bd["fixed"],
+                    "settled": pool.settled,
+                    "swapped_mb": sum(
+                        g.swapped or 0 for g in guests if not g.evictable
+                    ),
+                },
                 "builds": bd["build"],
                 "other_qemus": bd["qemu"],
                 "free_to_admit_mb": max(0, pool.room),
@@ -254,8 +263,14 @@ def print_report(r: dict[str, Any]) -> None:
     print(
         f"memory: {m['available_mb']} MiB available of {m['total_mb']}; "
         f"{m['free_to_admit_mb']} MiB free to admit after a "
-        f"{m['reserve_mb']} MiB reserve and {m['margin_mb']} MiB margin"
+        f"{m['reserve_mb']} MiB reserve, {m['growth_mb']} MiB for what runs "
+        f"to grow and {m['margin_mb']} MiB margin"
     )
+    if m["swing_mb"]:
+        print(
+            f"  the margin has room for {m['swing_of']} to take "
+            f"{m['swing_mb']} MiB more"
+        )
     for label, key in (
         ("queue guests", "evictable"),
         ("other guests", "fixed"),
@@ -265,9 +280,14 @@ def print_report(r: dict[str, Any]) -> None:
         b = m[key]
         if b["count"]:
             settled = f" ({b['settled']} settled)" if "settled" in b else ""
+            swapped = (
+                f" and {b['swapped_mb']} MiB in swap"
+                if b.get("swapped_mb")
+                else ""
+            )
             print(
-                f"  {label}: {b['count']}{settled}, hold {b['held_mb']} MiB, "
-                f"counted at {b['counted_mb']} MiB"
+                f"  {label}: {b['count']}{settled}, hold {b['held_mb']} MiB"
+                f"{swapped}, counted at {b['counted_mb']} MiB"
             )
     print(f"KSM: {'merging' if r['ksm']['merging'] else 'not merging'}")
     busy = "unknown" if c["busy"] is None else f"{c['busy']:.0%} busy"

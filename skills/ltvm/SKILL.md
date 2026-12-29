@@ -216,9 +216,10 @@ merged page waits for a host page fault, and a test that fills a lot of
 fresh memory takes several times longer at random (a 0.3 s read became
 2.6 s). It is per VM, so nobody needs to pause KSM on the host, which
 other sessions and `[memory] overcommit` rely on. It costs host memory:
-the VM counts at its full `--mem` (under `reserved` packing, at
-overcommit times its size, as if overcommit were off for it), so use it
-only on the VMs being timed. It works on `create` and `cluster create`
+the VM needs room for its full `--mem` to start and after five minutes
+counts at the average without KSM, 0.72 of it (under `reserved` packing,
+at overcommit times its size, as if overcommit were off for it), so use
+it only on the VMs being timed. It works on `create` and `cluster create`
 (every node), `ltvm list` marks the VM `no-ksm`, and `ltvm vm set <name>
 --ksm on|off` changes it on the stopped VM:
 
