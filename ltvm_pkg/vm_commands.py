@@ -5221,21 +5221,35 @@ def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
     return 1, 0
 
 
-def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
-    """Run every check, printing what each finds.
+def _print_lines(
+    issues: list[str], notes: list[str], failures: int = 0
+) -> tuple[int, int]:
+    """Print what a check hands back as lines: each issue counts, no
+    note does.  Returns (issues, failures).
+    """
+    for line in [*issues, *notes]:
+        print(line)
+    return len(issues), failures
 
-    Returns (issues found, repairs that failed).
+
+def _remove_orphan(*paths: Path) -> int:
+    """Remove an orphan's files and say how it went.  Returns failures."""
+    ok, err = _doctor_unlink(*paths)
+    if ok:
+        print("  fixed: removed")
+        return 0
+    print(f"  FAILED to remove: {err}")
+    return 1
+
+
+def _check_vm_dir_modes(shared_gid: int | None, fix: bool) -> tuple[int, int]:
+    """Socket + overlay dir perms: non-root `ltvm list`/`deploy`/`llmount`
+    need read access.  A classic install leaves them root:root 0755; a
+    shared one root:ltvm 3775, which lets the group run VMs unprivileged.
+
+    Returns (issues, failures).
     """
     issues = 0
-    # Counts repairs that were attempted and did not work, so --fix
-    # can't claim "found and fixed" for something still broken.
-    fix_failures = 0
-
-    # Socket + overlay dir perms: non-root `ltvm list`/`deploy`/`llmount`
-    # need read access.  A classic install leaves them root:root 0755; a
-    # shared one root:ltvm 3775, which lets the group run VMs unprivileged.
-    # .info files should be 0644 so non-root callers can read VM state.
-    shared_gid = _group_id(rootless.GROUP)
     for d in (SOCKETS, OVERLAYS):
         if d.exists():
             st = d.stat()
@@ -5248,12 +5262,21 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
                 )
                 print(f"tight perms: {d} is {oct(mode)} (want {oct(want)})")
                 issues += 1
-                if args.fix:
+                if fix:
                     try:
                         d.chmod(want)
                         print(f"  fixed: chmod {want:o}")
                     except OSError as e:
                         print(f"  could not chmod: {e}")
+    return issues, 0
+
+
+def _check_info_modes(fix: bool) -> tuple[int, int]:
+    """.info files should be 0644 so non-root callers can read VM state.
+
+    Returns (issues, failures).
+    """
+    issues = 0
     for info in sorted(SOCKETS.glob("*.info")):
         try:
             st = info.lstat()
@@ -5267,22 +5290,26 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
         if mode != 0o644:
             print(f"tight perms: {info.name} is {oct(mode)} (want 0o644)")
             issues += 1
-            if args.fix:
+            if fix:
                 try:
                     chmod_regular(info, 0o644)
                     print("  fixed: chmod 0644")
                 except OSError as e:
                     print(f"  could not chmod: {e}")
+    return issues, 0
 
-    if not is_macos():
-        found, failed = _check_unprivileged_vms(shared_gid, args.fix)
-        issues += found
-        fix_failures += failed
 
-    # A VM this ltvm cannot read -- a damaged .info, or one written by
-    # another ltvm with a NIC type this one does not know -- is reported
-    # and left alone, as `ltvm list` does.  Doctor stopping at the first
-    # one checked nothing else on the host.
+def _check_vm_records(fix: bool) -> tuple[int, list[VMInfo], list[str]]:
+    """Load every VM, and find those whose recorded QEMU is dead.
+
+    A VM this ltvm cannot read -- a damaged .info, or one written by
+    another ltvm with a NIC type this one does not know -- is reported
+    and left alone, as `ltvm list` does.  Doctor stopping at the first
+    one checked nothing else on the host.
+
+    Returns (issues, the VMs that loaded, the names of the unreadable).
+    """
+    issues = 0
     unreadable: list[str] = []
     readable: list[VMInfo] = []
     for name in VMInfo.all_names():
@@ -5299,30 +5326,39 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
         if vm.pid > 0 and not is_running(vm):
             print(f"stale PID: {name} (pid {vm.pid} dead)")
             issues += 1
-            if args.fix:
+            if fix:
                 vm.update_pid(0)
                 print("  fixed: reset PID to 0")
-    issues += whpx_report.doctor(readable)
+    return issues, readable, unreadable
 
+
+def _check_orphan_overlays(fix: bool) -> tuple[int, int]:
+    """Root overlays of no VM; the repair takes their data disks along.
+
+    Returns (issues, failures).
+    """
+    issues = failures = 0
     for overlay in sorted(OVERLAYS.glob("*.qcow2")):
         oname = overlay.stem
         if not (SOCKETS / f"{oname}.info").exists():
             size = overlay.stat().st_size // 1048576
             print(f"orphan overlay: {oname} ({size}M)")
             issues += 1
-            if args.fix:
-                ok, err = _doctor_unlink(
+            if fix:
+                failures += _remove_orphan(
                     overlay, *_disk_dir_files(OVERLAYS, oname)
                 )
-                if ok:
-                    print("  fixed: removed")
-                else:
-                    print(f"  FAILED to remove: {err}")
-                    fix_failures += 1
+    return issues, failures
 
-    # Orphan data disks (overlay was removed but disks weren't, e.g.
-    # crash between cmd_create's overlay create and disk truncate, or
-    # the overlay was unlinked manually).
+
+def _check_orphan_disks(fix: bool) -> tuple[int, int]:
+    """Orphan data disks (overlay was removed but disks weren't, e.g.
+    crash between cmd_create's overlay create and disk truncate, or
+    the overlay was unlinked manually).
+
+    Returns (issues, failures).
+    """
+    issues = failures = 0
     for disk in _disk_dir_files(OVERLAYS):
         stem = re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", disk.stem)
         if not stem:
@@ -5334,25 +5370,19 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
         size = disk.lstat().st_size // 1048576
         print(f"orphan disk: {disk.name} ({size}M)")
         issues += 1
-        if args.fix:
-            ok, err = _doctor_unlink(disk)
-            if ok:
-                print("  fixed: removed")
-            else:
-                print(f"  FAILED to remove: {err}")
-                fix_failures += 1
+        if fix:
+            failures += _remove_orphan(disk)
+    return issues, failures
 
-    found, failed = _check_disk_dirs(args.fix)
-    issues += found
-    fix_failures += failed
 
-    found, failed = _check_vm_kernels(args.fix)
-    issues += found
-    fix_failures += failed
+def _check_orphan_socket_files(fix: bool) -> tuple[int, int]:
+    """Orphan socket-side files (.pid, .log, .qmp, .info.lock) whose
+    matching .info file is gone.  These accumulate when cmd_destroy
+    races with a crash, or when the user removes a .info by hand.
 
-    # Orphan socket-side files (.pid, .log, .qmp, .info.lock) whose
-    # matching .info file is gone.  These accumulate when cmd_destroy
-    # races with a crash, or when the user removes a .info by hand.
+    Returns (issues, failures).
+    """
+    issues = failures = 0
     for ext in ("pid", "log", "qmp"):
         for f in sorted(SOCKETS.glob(f"*.{ext}")):
             # <vm>.watch.qmp is the same VM's second monitor (host_dump).
@@ -5360,45 +5390,48 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
             if not (SOCKETS / f"{owner}.info").exists():
                 print(f"orphan {ext}: {f.name}")
                 issues += 1
-                if args.fix:
-                    ok, err = _doctor_unlink(f)
-                    if ok:
-                        print("  fixed: removed")
-                    else:
-                        print(f"  FAILED to remove: {err}")
-                        fix_failures += 1
+                if fix:
+                    failures += _remove_orphan(f)
     for f in sorted(SOCKETS.glob(".*.info.lock")):
         # Strip leading "." and trailing ".info.lock"
         bare = f.name[1 : -len(".info.lock")]
         if not (SOCKETS / f"{bare}.info").exists():
             print(f"orphan info lock: {f.name}")
             issues += 1
-            if args.fix:
-                ok, err = _doctor_unlink(f)
-                if ok:
-                    print("  fixed: removed")
-                else:
-                    print(f"  FAILED to remove: {err}")
-                    fix_failures += 1
+            if fix:
+                failures += _remove_orphan(f)
+    return issues, failures
 
-    # Running VMs whose shmrdmad is gone, or was replaced: their shmrdma
-    # device and shmnet NICs are dead until each VM restarts.
+
+def _check_shmrdmad() -> tuple[int, int]:
+    """Running VMs whose shmrdmad is gone, or was replaced: their shmrdma
+    device and shmnet NICs are dead until each VM restarts.
+
+    Returns (issues, failures).
+    """
     try:
         shm: shmrdma.Daemon | None = shmrdma.daemon(create=False)
     except (KeyError, OSError, RuntimeError):
         # a uid with no passwd entry (a container) has no daemon dir
         shm = None
     orphans = shmrdma.orphaned_vms(shm) if shm is not None else []
-    if orphans:
-        print(
-            f"the shmrdmad {', '.join(orphans)} started against is gone: "
-            f"restart them (`ltvm stop`, `ltvm start`) to bring it back"
-        )
-        issues += 1
+    if not orphans:
+        return 0, 0
+    print(
+        f"the shmrdmad {', '.join(orphans)} started against is gone: "
+        f"restart them (`ltvm stop`, `ltvm start`) to bring it back"
+    )
+    return 1, 0
 
-    # Cluster files referencing dead nodes.  A user can `ltvm destroy
-    # node` individually after a `cluster create`, leaving the .cluster
-    # file pointing at VMs that no longer exist.
+
+def _check_clusters(fix: bool) -> tuple[int, int]:
+    """Cluster files referencing dead nodes.  A user can `ltvm destroy
+    node` individually after a `cluster create`, leaving the .cluster
+    file pointing at VMs that no longer exist.
+
+    Returns (issues, failures).
+    """
+    issues = failures = 0
     for cname in ClusterInfo.all_names():
         try:
             cluster = ClusterInfo.load(cname)
@@ -5416,283 +5449,350 @@ def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
             # Every node gone -- the cluster file is meaningless.
             print(f"orphan cluster: {cname} (all nodes destroyed)")
             issues += 1
-            if args.fix:
-                ok, err = _doctor_unlink(cluster.path)
-                if ok:
-                    print("  fixed: removed")
-                else:
-                    print(f"  FAILED to remove: {err}")
-                    fix_failures += 1
+            if fix:
+                failures += _remove_orphan(cluster.path)
         elif missing_nodes:
             names = ", ".join(n.name for n in missing_nodes)
             print(f"degraded cluster: {cname} (missing nodes: {names})")
             issues += 1
             # No --fix for partial degradation: the user may want to
             # recreate the missing nodes manually.
+    return issues, failures
 
-    # Running VMs of every VM directory: the host's names and TAPs are
-    # theirs too.
-    in_use = bridge_addresses.running_nics()
-    hosts = HOSTS_FILE
-    if hosts.exists():
-        for line in hosts.read_text().splitlines():
-            m = re.search(
-                rf"{re.escape(MARKER)}:(\S+)$",
-                line,
-            )
-            if m:
-                hname = m.group(1)
-                if (
-                    not (SOCKETS / f"{hname}.info").exists()
-                    and hname not in in_use.values()
-                ):
-                    print(f"stale hosts entry: {hname}")
-                    issues += 1
-                    if args.fix:
-                        # Delegate to the same atomic write path used
-                        # by `ltvm destroy` so concurrent doctor + create
-                        # races don't lose entries.
-                        unregister_ssh_name(hname)
-                        if f"{MARKER}:{hname}" in hosts.read_text():
-                            print("  FAILED: removing it needs root")
-                            fix_failures += 1
-                        else:
-                            print("  fixed: removed from /etc/hosts")
 
+def _stale_names(path: Path, in_use: dict[str, str]) -> Iterator[str]:
+    """The VMs that are gone but still have an ltvm line in *path*,
+    /etc/hosts or an ssh config.
+
+    *in_use* is bridge_addresses.running_nics(): a VM of another VM
+    directory has no record here, but its name is still its own.
+    """
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        m = re.search(
+            rf"{re.escape(MARKER)}:(\S+)$",
+            line,
+        )
+        if m:
+            name = m.group(1)
+            if (
+                not (SOCKETS / f"{name}.info").exists()
+                and name not in in_use.values()
+            ):
+                yield name
+
+
+def _check_hosts_file(in_use: dict[str, str], fix: bool) -> tuple[int, int]:
+    """/etc/hosts entries of VMs that are gone.
+
+    Returns (issues, failures).
+    """
+    issues = failures = 0
+    for hname in _stale_names(HOSTS_FILE, in_use):
+        print(f"stale hosts entry: {hname}")
+        issues += 1
+        if fix:
+            # Delegate to the same atomic write path used
+            # by `ltvm destroy` so concurrent doctor + create
+            # races don't lose entries.
+            unregister_ssh_name(hname)
+            if f"{MARKER}:{hname}" in HOSTS_FILE.read_text():
+                print("  FAILED: removing it needs root")
+                failures += 1
+            else:
+                print("  fixed: removed from /etc/hosts")
+    return issues, failures
+
+
+def _check_hosts_dir(fix: bool) -> tuple[int, int]:
+    """hosts.d entries of VMs that are gone.  Returns (issues, failures)."""
+    issues = failures = 0
     for hname in rootless.hosts_entries():
         if (SOCKETS / f"{hname}.info").exists():
             continue
         print(f"stale hosts.d entry: {hname}")
         issues += 1
-        if args.fix:
+        if fix:
             try:
                 rootless.remove_hosts_entry(hname)
                 print(f"  fixed: removed from {rootless.HOSTS_DIR}")
             except OSError as e:
                 print(f"  FAILED to remove: {e}")
-                fix_failures += 1
+                failures += 1
+    return issues, failures
 
+
+def _check_ssh_config(in_use: dict[str, str], fix: bool) -> tuple[int, int]:
+    """The user's ssh config entries of VMs that are gone.
+
+    Returns (issues, failures).
+    """
+    issues = 0
+    _, ssh_dir = _real_user_ssh_dir()
+    for sname in _stale_names(ssh_dir / "config", in_use):
+        print(f"stale ssh config: {sname}")
+        issues += 1
+        if fix:
+            unregister_ssh_name(sname)
+            print("  fixed: removed ssh config")
+    return issues, 0
+
+
+def _live_taps(in_use: dict[str, str], unreadable: list[str]) -> set[str]:
+    """Build the set of TAPs owned by running VMs -- mgmt TAP plus
+    every extra-NIC TAP.  Anything under tap-* that isn't in
+    this set (and is currently visible to `ip link`) is an
+    orphan.
+    """
+    live_taps: set[str] = set(in_use)
+    for name in unreadable:
+        # Its QEMU may be running; never take its TAPs for orphans.
+        live_taps |= _unreadable_vm_taps(name)
+    for name in VMInfo.all_names():
+        try:
+            vm = VMInfo.load(name)
+        except (VMNotFound, ValueError):
+            continue
+        if not is_running(vm):
+            continue
+        live_taps.add(vm.tap)
+        for _idx, _nic, _tap, _mac in vm.extra_nics():
+            live_taps.add(_tap)
+    return live_taps
+
+
+def _check_taps(
+    in_use: dict[str, str], unreadable: list[str], fix: bool
+) -> tuple[int, int]:
+    """TAP devices of no running VM.  Returns (issues, failures).
+
+    *unreadable*: the VMs _check_vm_records could not load.
+    """
+    r = run(["ip", "-o", "link", "show", "type", "tun"])
+    if r.returncode != 0:
+        return 0, 0
+    issues = failures = 0
+    live_taps = _live_taps(in_use, unreadable)
+    for line in r.stdout.splitlines():
+        m = re.search(r":\s*(tap-\S+?)[@:]", line)
+        if not m:
+            continue
+        tap = m.group(1)
+        if tap in live_taps:
+            continue
+        print(f"orphan TAP: {tap}")
+        issues += 1
+        if fix:
+            # `ip link del` needs root, and doctor runs as the
+            # user: without sudo this failed with "Operation
+            # not permitted", capture_output swallowed the
+            # message, and doctor still printed "fixed" and
+            # counted the issue resolved.  Every other ip-link
+            # call in the tree uses sudo_run.
+            dr = sudo_run(
+                ["ip", "link", "del", tap],
+                check=False,
+                quiet=True,
+            )
+            if dr.returncode == 0:
+                print("  fixed: removed")
+            else:
+                err = (dr.stderr or "").strip()
+                print(f"  FAILED to remove: {err or 'unknown error'}")
+                failures += 1
+    return issues, failures
+
+
+def _check_macos_qemu(fix: bool) -> tuple[int, int]:
+    """The Mac's QEMU for aarch64 guests.  Returns (issues, failures)."""
+    found, failed = _check_macos_nesting_qemu(fix)
+    if not found:
+        # Not both: the fix is the same.
+        found, failed = _check_macos_qemu_release(fix)
+    return found, failed
+
+
+def _note_export_host() -> None:
+    """Say when this Linux host cannot run `ltvm target export`."""
+    from ltvm_pkg import image_export
+
+    if not image_export.x86_grub_packaged():
+        print(f"note: {image_export.X86_GRUB_NOTE}; not checked")
+
+
+def _check_subids() -> tuple[int, int]:
+    """The user's ranges for rootless podman.  Returns (issues, failures)."""
+    from . import host_subids
+
+    return _print_lines(
+        host_subids.doctor_report(getpass.getuser(), os.getuid()), []
+    )
+
+
+def _check_cpufreq(fix: bool) -> tuple[int, int]:
+    """The host's cpufreq governor.  Returns (issues, failures)."""
+    from ltvm_pkg import host_cpufreq
+
+    return _print_lines(*host_cpufreq.doctor_report(fix))
+
+
+def _check_ksm(fix: bool) -> tuple[int, int]:
+    """The host's KSM settings.  Returns (issues, failures)."""
+    from ltvm_pkg import host_ksm
+
+    return _print_lines(*host_ksm.doctor_report(fix))
+
+
+def _check_podman_machine() -> tuple[int, int]:
+    """macOS: the podman machine's memory.  Returns (issues, failures)."""
+    from . import host_setup
+
+    return _print_lines(*host_setup.podman_machine_report())
+
+
+def _check_build_volumes() -> tuple[int, int]:
+    """macOS: what the build volumes inside the podman machine hold.
+
+    Returns (issues, failures).
+    """
+    from . import build_volumes
+
+    return _print_lines(*build_volumes.doctor_report())
+
+
+def _check_storage() -> tuple[int, int]:
+    """Hot and cold artifact storage ([storage] in /etc/ltvm.conf).
+
+    Returns (issues, failures).
+    """
+    from .storage import doctor_report
+
+    issues, notes = doctor_report()
+    for line in [*notes, *issues]:
+        print(line)
+    return len(issues), 0
+
+
+def _check_shmrdma_target(args: argparse.Namespace) -> tuple[int, int]:
+    """--shmrdma [TARGET]: what the shmrdma family needs (shmrdma_req).
+
+    Returns (issues, failures).
+    """
+    shm_target = getattr(args, "shmrdma", None)
+    if not shm_target:
+        return 0, 0
+    target = shmrdma_req.resolve_target(
+        shm_target,
+        getattr(args, "kernel", None),
+        getattr(args, "lustre_tree", None),
+        getattr(args, "arch", None),
+    )
+    return shmrdma_req.doctor(target, args.fix)
+
+
+def _check_vhost_net(fix: bool) -> tuple[int, int]:
+    """vhost-net: the in-kernel datapath ltvm's virtio-net NICs use when
+    QEMU can open /dev/vhost-net.  Returns (issues, failures).
+    """
+    from . import vhost_net
+
+    vrep = vhost_net.doctor(fix, qemu_as_user=rootless.readiness().ok)
+    for line in vrep.lines:
+        print(line)
+    return vrep.issues, vrep.failures
+
+
+def _check_host_nics() -> tuple[int, int]:
+    """The host NICs VMs may use.  Returns (issues, failures)."""
+    from . import host_nics
+
+    return _print_lines(*host_nics.doctor_lines())
+
+
+def _run_checks(args: argparse.Namespace) -> Iterator[tuple[int, int]]:
+    """Run the checks in order, yielding each one's (issues, failures).
+
+    A repair changes what the checks after it see.  So each reads the
+    host when its turn comes, and what several of them need is read
+    before the first one that does.
+    """
+    fix = args.fix
+    shared_gid = _group_id(rootless.GROUP)
+    yield _check_vm_dir_modes(shared_gid, fix)
+    yield _check_info_modes(fix)
+    if not is_macos():
+        yield _check_unprivileged_vms(shared_gid, fix)
+    found, readable, unreadable = _check_vm_records(fix)
+    yield found, 0
+    yield whpx_report.doctor(readable), 0
+    yield _check_orphan_overlays(fix)
+    yield _check_orphan_disks(fix)
+    yield _check_disk_dirs(fix)
+    yield _check_vm_kernels(fix)
+    yield _check_orphan_socket_files(fix)
+    yield _check_shmrdmad()
+    yield _check_clusters(fix)
+
+    # Running VMs of every VM directory: the host's names and TAPs are
+    # theirs too.
+    in_use = bridge_addresses.running_nics()
+    yield _check_hosts_file(in_use, fix)
+    yield _check_hosts_dir(fix)
     # Orphan TAP scan is Linux-only: macOS uses socket_vmnet (Unix
     # sockets, not TAP devices), and `ip` isn't on the PATH there --
     # without the gate this raised FileNotFoundError and aborted the
     # rest of the doctor checks.
     if not is_macos():
-        r = run(["ip", "-o", "link", "show", "type", "tun"])
-        if r.returncode == 0:
-            # Build the set of TAPs owned by running VMs -- mgmt TAP plus
-            # every extra-NIC TAP.  Anything under tap-* that isn't in
-            # this set (and is currently visible to `ip link`) is an
-            # orphan.
-            live_taps: set[str] = set(in_use)
-            for name in unreadable:
-                # Its QEMU may be running; never take its TAPs for orphans.
-                live_taps |= _unreadable_vm_taps(name)
-            for name in VMInfo.all_names():
-                try:
-                    vm = VMInfo.load(name)
-                except (VMNotFound, ValueError):
-                    continue
-                if not is_running(vm):
-                    continue
-                live_taps.add(vm.tap)
-                for _idx, _nic, _tap, _mac in vm.extra_nics():
-                    live_taps.add(_tap)
-            for line in r.stdout.splitlines():
-                m = re.search(r":\s*(tap-\S+?)[@:]", line)
-                if not m:
-                    continue
-                tap = m.group(1)
-                if tap in live_taps:
-                    continue
-                print(f"orphan TAP: {tap}")
-                issues += 1
-                if args.fix:
-                    # `ip link del` needs root, and doctor runs as the
-                    # user: without sudo this failed with "Operation
-                    # not permitted", capture_output swallowed the
-                    # message, and doctor still printed "fixed" and
-                    # counted the issue resolved.  Every other ip-link
-                    # call in the tree uses sudo_run.
-                    dr = sudo_run(
-                        ["ip", "link", "del", tap],
-                        check=False,
-                        quiet=True,
-                    )
-                    if dr.returncode == 0:
-                        print("  fixed: removed")
-                    else:
-                        err = (dr.stderr or "").strip()
-                        print(f"  FAILED to remove: {err or 'unknown error'}")
-                        fix_failures += 1
+        yield _check_taps(in_use, unreadable, fix)
 
     if is_macos():
         print("note: `ltvm target export` needs a Linux host; not checked")
-        found, failed = _check_macos_nesting_qemu(args.fix)
-        if not found:
-            # Not both: the fix is the same.
-            found, failed = _check_macos_qemu_release(args.fix)
-        issues += found
-        fix_failures += failed
+        yield _check_macos_qemu(fix)
         _note_macos_suites()
     else:
-        from ltvm_pkg import image_export
-
-        if not image_export.x86_grub_packaged():
-            print(f"note: {image_export.X86_GRUB_NOTE}; not checked")
-    for line in _check_export_tools():
-        print(line)
-        issues += 1
-
-    found, failed = _check_claims(args.fix)
-    issues += found
-    fix_failures += failed
-
-    found, failed = _check_ssh_client_config(args.fix)
-    issues += found
-    fix_failures += failed
-
-    skill_issues, skill_notes, skill_failures = _check_skill_links(args.fix)
-    for line in skill_issues:
-        print(line)
-        issues += 1
-    for line in skill_notes:
-        print(line)
-    fix_failures += skill_failures
-
-    comp_issues, comp_notes, comp_failures = _check_completion(args.fix)
-    for line in comp_issues:
-        print(line)
-        issues += 1
-    for line in comp_notes:
-        print(line)
-    fix_failures += comp_failures
-
-    from ltvm_pkg import host_cpufreq
-
+        _note_export_host()
+    yield _print_lines(_check_export_tools(), [])
+    yield _check_claims(fix)
+    yield _check_ssh_client_config(fix)
+    yield _print_lines(*_check_skill_links(fix))
+    yield _print_lines(*_check_completion(fix))
     if sys.platform.startswith("linux") and os.getuid() != 0:
-        from . import host_subids
-
-        for line in host_subids.doctor_report(getpass.getuser(), os.getuid()):
-            print(line)
-            issues += 1
-
-    cpu_issues, cpu_notes, cpu_failures = host_cpufreq.doctor_report(args.fix)
-    for line in cpu_issues:
-        print(line)
-        issues += 1
-    for line in cpu_notes:
-        print(line)
-    fix_failures += cpu_failures
-
-    from ltvm_pkg import host_ksm
-
-    ksm_issues, ksm_notes, ksm_failures = host_ksm.doctor_report(args.fix)
-    for line in ksm_issues:
-        print(line)
-        issues += 1
-    for line in ksm_notes:
-        print(line)
-    fix_failures += ksm_failures
+        yield _check_subids()
+    yield _check_cpufreq(fix)
+    yield _check_ksm(fix)
 
     # Disk-usage probe.  Always prints the info line so the user has a
     # capacity reference; counts as an issue only when free space is
     # under the threshold.  No --fix here: cleanup is opinionated, the
     # remedy is `ltvm clean`.
     disk_warnings, disk_info = _check_artifacts_disk_usage()
-    for w in disk_warnings:
-        print(w)
-        issues += 1
-    if disk_info is not None:
-        print(disk_info)
-    vm_disk_warnings, vm_disk_info = _check_vm_disk_usage()
-    for w in vm_disk_warnings:
-        print(w)
-        issues += 1
-    for line in vm_disk_info:
-        print(line)
+    yield _print_lines(disk_warnings, [] if disk_info is None else [disk_info])
+    yield _print_lines(*_check_vm_disk_usage())
+    yield _check_podman_machine()
+    yield _check_build_volumes()
+    yield _check_storage()
 
-    from . import host_setup
+    yield _check_ssh_config(in_use, fix)
+    yield _check_shmrdma_target(args)
+    if not is_macos():
+        yield _check_vhost_net(fix)
+        yield _check_host_nics()
+    yield _check_host_setup_version(fix)
 
-    found_small, small_notes = host_setup.podman_machine_report()
-    for line in found_small:
-        print(line)
-        issues += 1
-    for line in small_notes:
-        print(line)
 
-    # macOS: what the build volumes inside the podman machine hold.
-    from . import build_volumes
+def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
+    """Run every check, printing what each finds.
 
-    vol_warnings, vol_info = build_volumes.doctor_report()
-    for w in vol_warnings:
-        print(w)
-        issues += 1
-    for line in vol_info:
-        print(line)
-
-    # Hot and cold artifact storage ([storage] in /etc/ltvm.conf).
-    from .storage import doctor_report
-
-    storage_issues, storage_notes = doctor_report()
-    for line in storage_notes:
-        print(line)
-    for line in storage_issues:
-        print(line)
-        issues += 1
-
-    _, ssh_dir = _real_user_ssh_dir()
-    ssh_cfg = ssh_dir / "config"
-    if ssh_cfg.exists():
-        for line in ssh_cfg.read_text().splitlines():
-            m = re.search(
-                rf"{re.escape(MARKER)}:(\S+)$",
-                line,
-            )
-            if m:
-                sname = m.group(1)
-                if (
-                    not (SOCKETS / f"{sname}.info").exists()
-                    and sname not in in_use.values()
-                ):
-                    print(f"stale ssh config: {sname}")
-                    issues += 1
-                    if args.fix:
-                        unregister_ssh_name(sname)
-                        print("  fixed: removed ssh config")
-
-    # --shmrdma [TARGET]: what the shmrdma family needs (shmrdma_req).
-    shm_target = getattr(args, "shmrdma", None)
-    if shm_target:
-        target = shmrdma_req.resolve_target(
-            shm_target,
-            getattr(args, "kernel", None),
-            getattr(args, "lustre_tree", None),
-            getattr(args, "arch", None),
-        )
-        found, failed = shmrdma_req.doctor(target, args.fix)
+    Returns (issues found, repairs that failed).
+    """
+    issues = 0
+    # Counts repairs that were attempted and did not work, so --fix
+    # can't claim "found and fixed" for something still broken.
+    fix_failures = 0
+    for found, failed in _run_checks(args):
         issues += found
         fix_failures += failed
-    # vhost-net: the in-kernel datapath ltvm's virtio-net NICs use when
-    # QEMU can open /dev/vhost-net.
-    if not is_macos():
-        from . import vhost_net
-
-        vrep = vhost_net.doctor(args.fix, qemu_as_user=rootless.readiness().ok)
-        for line in vrep.lines:
-            print(line)
-        issues += vrep.issues
-        fix_failures += vrep.failures
-
-        from . import host_nics
-
-        problems, notes = host_nics.doctor_lines()
-        for line in [*problems, *notes]:
-            print(line)
-        issues += len(problems)
-
-    found, failed = _check_host_setup_version(args.fix)
-    issues += found
-    fix_failures += failed
     return issues, fix_failures
 
 
