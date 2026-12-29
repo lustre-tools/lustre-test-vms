@@ -1262,6 +1262,17 @@ class Outcome:
     rebuild: bool
 
 
+@dataclass
+class RunEnd:
+    """How an attempt's run ended, once its results were asked for."""
+
+    verdict: str
+    status: RunStatus | None
+    # Where its results are; None when there are none.  An ordinary run's
+    # may be what a failed copy left; a timewarp run's are complete.
+    dest: Path | None
+
+
 class Queue:
     """The state, the workers and their VMs.  One lock guards the state;
     every change is saved before it is acted on."""
@@ -3066,175 +3077,25 @@ class Queue:
             return self.evict_attempt(vm, job, att)
         requested = bool(att.get("timewarp_requested"))
         if requested and verdict == "timeout":
-            with self.lock:
-                att["clock_stop_requested"] = True
-                if not self.save():
-                    self.log(
-                        f"{vm}: clock stop intent for {att['run_id']} was not saved"
-                    )
-            if not suite_run.stop_clock(vm, att["run_id"]):
-                with self.lock:
-                    att["cleanup_unconfirmed"] = True
-                    self.save()
-                try:
-                    fresh = self.ops.status(vm, att["run_id"])
-                except Unreachable:
-                    fresh = None
-                if fresh is not None and fresh.rebooted:
-                    with self.lock:
-                        att["rebooted"] = list(fresh.rebooted)
-                        self.save()
-                if fresh is not None and fresh.clock_stopped:
-                    with self.lock:
-                        att.pop("cleanup_unconfirmed", None)
-                        self.save()
-        collected = False
-        dest: Path | None = None
-        if requested:
-            if verdict not in ("lost", "launch-failed", "verification-failed"):
-                for attempt in range(3):
-                    candidate = self.collection_dest(job, att)
-                    if terminal is None:
-                        collected = self.ops.collect(
-                            vm, att["run_id"], candidate
-                        )
-                    else:
-                        collected = self.ops.collect(
-                            vm, att["run_id"], candidate, terminal=terminal
-                        )
-                    if collected:
-                        dest = candidate
-                        break
-                    self.log(
-                        f"{vm}: could not collect {att['run_id']} (try {attempt + 1})"
-                    )
-                    if attempt < 2 and self.ops.exists(vm, job_shape(job)):
-                        self.sleep(RETRY_PAUSE)
-                    else:
-                        break
-                # Whether the copy completed: what a failed one left
-                # behind (kept for a crash's sake) may be cut short.
-                att["collected"] = bool(collected)
-            if collected and dest is not None:
-                att["dest"] = str(dest.relative_to(self.qdir))
-                att.pop("collection_error", None)
-                verdict, status = self.take_copy(
-                    vm, job, att, dest, verdict, status
-                )
-            elif verdict != "launch-failed":
-                att["collection_error"] = (
-                    "guest unavailable"
-                    if verdict == "lost"
-                    else "terminal verification failed"
-                    if verdict == "verification-failed"
-                    else "collection failed or was rejected"
-                )
-        else:
-            dest = self.qdir / att["dest"]
-            if verdict not in ("lost", "launch-failed"):
-                try:
-                    collected = self.ops.collect(vm, att["run_id"], dest)
-                except suite_run.CollectionRejected:
-                    self.log(
-                        f"{vm}: rejected {att['run_id']} results destination"
-                    )
-                    att.pop("dest", None)
-                    att["collection_error"] = (
-                        "destination contains timewarp results"
-                    )
-                    dest = None
-                    verdict = "collection-rejected"
-                else:
-                    att["collected"] = bool(collected)
-                    if collected:
-                        verdict, status = self.take_copy(
-                            vm, job, att, dest, verdict, status
-                        )
-                    else:
-                        self.log(f"{vm}: could not collect {att['run_id']}")
-                        if verdict == "done":
-                            # What a failed copy left is not the run's result.
-                            shutil.rmtree(dest, ignore_errors=True)
-                            verdict = "collection-failed"
+            self.stop_timed_out(vm, att)
+        end = (
+            self.collect_timewarp(vm, job, att, verdict, status, terminal)
+            if requested
+            else self.collect_ordinary(vm, job, att, verdict, status)
+        )
+        dest = end.dest
         summary = (
             suite_run.summarize(dest, timewarp=requested)
-            if dest is not None
-            and dest.is_dir()
-            and (collected or not requested)
+            if dest is not None and dest.is_dir()
             else {"counts": {}, "failures": [], "unfinished": []}
         )
-        crashed = bool(att.get("rebooted"))
         rows = (
             result_rows(dest, timewarp=requested, nested="outer" in job)
-            if dest is not None and (collected or not requested)
+            if dest is not None
             else []
         )
-        recorded = dict(rows)
-        tests = att.get("only") or job.get("tests")
-        if verdict == "done" and status and status.rc == 128 + signal.SIGKILL:
-            complete = (
-                all(recorded.get(t) for t in tests)
-                if tests
-                else summary.get("suites")
-                and all(s.get("status") for s in summary["suites"])
-                and not summary["unfinished"]
-            )
-            if not complete:
-                verdict = "crash" if crashed else "died"
-        omitted = set(job.get("except") or []) | set(
-            retry_exclusions(job, att.get("only"))
-        )
-        if verdict == "done" and not crashed and not requested and dest:
-            spec = self.ops.spec(job_shape(job))
-            # The plan looks under the queue's backend; a shape with its
-            # own has it in its tag.
-            fstype = (
-                "ldiskfs" if spec.get("zfs") or spec.get("mdt_fs") else None
-            )
-            if self.cfg.get("zfs"):
-                fstype = (
-                    "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"
-                )
-            suite_run.learn(
-                dest,
-                fstype,
-                suite_shape.tag(spec, self.cfg),
-                # The outer subtest took only this job's share of its time.
-                skip=omitted
-                | ({job["outer"]["subtest"]} if "outer" in job else set()),
-                timewarp=False,
-            )
-        ran = sum(
-            1
-            for name, st in rows
-            if st and name not in FRAMEWORK_STEPS and name not in omitted
-        )
-        if requested and verdict == "done" and status and status.rc == 125:
-            verdict = "cleanup-failed" if ran else "setup-fail"
-        if verdict == "done" and dest and (dest / "reformat-error").is_file():
-            verdict = "cleanup-failed"
-            self.log(f"{vm}: {job['id']} could not reformat the filled targets")
-        if requested and not collected and verdict == "done":
-            verdict = "collection-failed"
-        if (
-            verdict == "collection-rejected"
-            or requested
-            and not collected
-            and (
-                status is not None
-                and status.state == "done"
-                and status.rc not in (None, 0)
-                or (att.get("seen_done") or {}).get("rc") not in (None, 0)
-            )
-        ):
-            att["uncollected_failure"] = True
-        if verdict == "done" and ran == 0:
-            # A suite that skips itself (lnet-selftest without lst)
-            # records only its own SKIP; anything else ran nothing.
-            skipped = summary.get("suites") and all(
-                x.get("status") == "SKIP" for x in summary["suites"]
-            )
-            verdict = "skip" if skipped else "setup-fail"
+        verdict = self.judge(vm, job, att, end, summary, rows)
+        crashed = bool(att.get("rebooted"))
         if self.disk is not None and verdict == "done" and not crashed:
             self.disk.learn(job, att)
         if crashed or verdict in (
@@ -3247,41 +3108,8 @@ class Queue:
             "verification-failed",
             "collection-failed",
         ):
-            diagnostic_dest = (
-                dest
-                if dest is not None and (collected or not requested)
-                else self.collection_dest(job, att)
-            )
-            if crashed or verdict in ("crash", "timeout"):
-                error = self.ops.save_crash(vm, diagnostic_dest)
-                with self.lock:
-                    if (rec := self.live_record(vm)) is not None:
-                        rec["crash_dest"] = str(
-                            diagnostic_dest.relative_to(self.qdir)
-                        )
-                        if error:
-                            rec["crash_error"] = error
-                            self.log(f"{vm}: crash dump not saved: {error}")
-                        self.save()
-            self.ops.save_console(vm, diagnostic_dest)
-            if dest is None or (requested and not collected):
-                att["diagnostics"] = str(diagnostic_dest.relative_to(self.qdir))
-        with self.lock:
-            att["ended"] = now()
-            att["verdict"] = verdict
-            att["rc"] = status.rc if status else None
-            att["counts"] = summary["counts"]
-            if requested:
-                stats = summary.get("timewarp", {})
-                # A map of every subtest; timewarp.json keeps it.
-                if isinstance(stats.get("guard"), dict):
-                    stats["guard"].pop("tests", None)
-                att["timewarp"] = (
-                    stats
-                    if collected and stats.get("run_id") == att["run_id"]
-                    else {"incomplete": True}
-                )
-            self.save()
+            self.save_diagnostics(vm, job, att, verdict, dest)
+        self.record_end(att, verdict, end.status, summary)
         if requested and (tripped := suite_run.guard_tripped(att["timewarp"])):
             self.log(f"{vm}: {job['id']}: {tripped}")
         took = _fmt(att["ended"] - att["started"])
@@ -3304,86 +3132,351 @@ class Queue:
             self.log_mandatory(vm, job)
             return Outcome("skip", rebuild=False)
         if verdict == "done":
-            fails = len(summary["failures"]) + len(summary["unfinished"])
-            kept = (
-                not crashed
-                and not fails
-                and att["rc"] == 0
-                and not fills_targets(job)
-                and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
-            )
-            state = (
-                self.mount_state_check(job, att, dest)
-                if kept and dest is not None
-                else None
-            )
-            with self.lock:
-                job["state"] = "done"
-                job["vm"] = None
-                rec = self.live_record(vm)
-                if state is not None:
-                    att["mount_state"] = state
-                if (
-                    rec is not None
-                    and kept
-                    and not (state or {}).get("changed")
-                ):
-                    rec["mounted"] = run_key(job)
-                    rec["state_base"] = (state or {}).get("base")
-                self.save()
-            if self.dynamic() and not crashed and requested:
-                try:
-                    self.record_timewarp(job, att)
-                except Exception as e:  # noqa: BLE001
-                    self.log(f"{vm}: cannot record timewarp wall time: {e!r}")
-            if state and state.get("changed"):
-                after = (
-                    "the next job restores the snapshot"
-                    if self.usable_snapshot(rec, job_shape(job))
-                    else "the next job formats"
-                )
+            return self.settle_done(vm, job, att, summary, dest, took)
+        if (
+            requested
+            and dest is None
+            and verdict not in ("lost", "died", "crash", "timeout")
+        ):
+            current = None
+        return self.requeue_or_fail(vm, job, att, verdict, rows, current, took)
+
+    def stop_timed_out(self, vm: str, att: dict[str, Any]) -> None:
+        """Stop the clock of a timewarp run that is over its limit, before
+        its results are copied; the record says when the guest did not
+        confirm it."""
+        with self.lock:
+            att["clock_stop_requested"] = True
+            if not self.save():
                 self.log(
-                    f"{vm}: {job['id']} left {mount_state.describe(state)}; "
-                    + after
-                    + (
-                        f" (ltsh says {', '.join(state['suspects'])} change"
-                        " settings)"
-                        if state.get("suspects")
-                        else ""
-                    )
+                    f"{vm}: clock stop intent for {att['run_id']} was not saved"
                 )
+        if not suite_run.stop_clock(vm, att["run_id"]):
+            with self.lock:
+                att["cleanup_unconfirmed"] = True
+                self.save()
+            try:
+                fresh = self.ops.status(vm, att["run_id"])
+            except Unreachable:
+                fresh = None
+            if fresh is not None and fresh.rebooted:
+                with self.lock:
+                    att["rebooted"] = list(fresh.rebooted)
+                    self.save()
+            if fresh is not None and fresh.clock_stopped:
+                with self.lock:
+                    att.pop("cleanup_unconfirmed", None)
+                    self.save()
+
+    def collect_timewarp(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        status: RunStatus | None,
+        terminal: RunStatus | None,
+    ) -> RunEnd:
+        """Copy a timewarp run's results, each try to a directory of its
+        own, so that only a complete copy counts as the attempt's."""
+        dest: Path | None = None
+        if verdict not in ("lost", "launch-failed", "verification-failed"):
+            collected = False
+            for attempt in range(3):
+                candidate = self.collection_dest(job, att)
+                if terminal is None:
+                    collected = self.ops.collect(vm, att["run_id"], candidate)
+                else:
+                    collected = self.ops.collect(
+                        vm, att["run_id"], candidate, terminal=terminal
+                    )
+                if collected:
+                    dest = candidate
+                    break
+                self.log(
+                    f"{vm}: could not collect {att['run_id']} (try {attempt + 1})"
+                )
+                if attempt < 2 and self.ops.exists(vm, job_shape(job)):
+                    self.sleep(RETRY_PAUSE)
+                else:
+                    break
+            # Whether the copy completed: what a failed one left
+            # behind (kept for a crash's sake) may be cut short.
+            att["collected"] = bool(collected)
+        if dest is not None:
+            att["dest"] = str(dest.relative_to(self.qdir))
+            att.pop("collection_error", None)
+            verdict, status = self.take_copy(
+                vm, job, att, dest, verdict, status
+            )
+        elif verdict != "launch-failed":
+            att["collection_error"] = (
+                "guest unavailable"
+                if verdict == "lost"
+                else "terminal verification failed"
+                if verdict == "verification-failed"
+                else "collection failed or was rejected"
+            )
+        return RunEnd(verdict, status, dest)
+
+    def collect_ordinary(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        status: RunStatus | None,
+    ) -> RunEnd:
+        """Copy the results of a run without timewarp to the directory
+        chosen when it started."""
+        dest = self.qdir / att["dest"]
+        if verdict not in ("lost", "launch-failed"):
+            try:
+                collected = self.ops.collect(vm, att["run_id"], dest)
+            except suite_run.CollectionRejected:
+                self.log(f"{vm}: rejected {att['run_id']} results destination")
+                att.pop("dest", None)
+                att["collection_error"] = (
+                    "destination contains timewarp results"
+                )
+                return RunEnd("collection-rejected", status, None)
+            att["collected"] = bool(collected)
+            if collected:
+                verdict, status = self.take_copy(
+                    vm, job, att, dest, verdict, status
+                )
+            else:
+                self.log(f"{vm}: could not collect {att['run_id']}")
+                if verdict == "done":
+                    # What a failed copy left is not the run's result.
+                    shutil.rmtree(dest, ignore_errors=True)
+                    verdict = "collection-failed"
+        return RunEnd(verdict, status, dest)
+
+    def judge(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        end: RunEnd,
+        summary: dict[str, Any],
+        rows: list[tuple[str, str | None]],
+    ) -> str:
+        """The attempt's verdict, now that its results are read.  A run
+        that ended well teaches the planner its subtests' times."""
+        verdict, status, dest = end.verdict, end.status, end.dest
+        requested = bool(att.get("timewarp_requested"))
+        crashed = bool(att.get("rebooted"))
+        recorded = dict(rows)
+        tests = att.get("only") or job.get("tests")
+        if verdict == "done" and status and status.rc == 128 + signal.SIGKILL:
+            complete = (
+                all(recorded.get(t) for t in tests)
+                if tests
+                else summary.get("suites")
+                and all(s.get("status") for s in summary["suites"])
+                and not summary["unfinished"]
+            )
+            if not complete:
+                verdict = "crash" if crashed else "died"
+        omitted = set(job.get("except") or []) | set(
+            retry_exclusions(job, att.get("only"))
+        )
+        if verdict == "done" and not crashed and not requested and dest:
+            self.learn_times(job, dest, omitted)
+        ran = sum(
+            1
+            for name, st in rows
+            if st and name not in FRAMEWORK_STEPS and name not in omitted
+        )
+        if requested and verdict == "done" and status and status.rc == 125:
+            verdict = "cleanup-failed" if ran else "setup-fail"
+        if verdict == "done" and dest and (dest / "reformat-error").is_file():
+            verdict = "cleanup-failed"
+            self.log(f"{vm}: {job['id']} could not reformat the filled targets")
+        if requested and dest is None and verdict == "done":
+            verdict = "collection-failed"
+        if (
+            verdict == "collection-rejected"
+            or requested
+            and dest is None
+            and (
+                status is not None
+                and status.state == "done"
+                and status.rc not in (None, 0)
+                or (att.get("seen_done") or {}).get("rc") not in (None, 0)
+            )
+        ):
+            att["uncollected_failure"] = True
+        if verdict == "done" and ran == 0:
+            # A suite that skips itself (lnet-selftest without lst)
+            # records only its own SKIP; anything else ran nothing.
+            skipped = summary.get("suites") and all(
+                x.get("status") == "SKIP" for x in summary["suites"]
+            )
+            verdict = "skip" if skipped else "setup-fail"
+        return verdict
+
+    def learn_times(
+        self, job: dict[str, Any], dest: Path, omitted: set[str]
+    ) -> None:
+        """Keep the subtests' times for later plans, less *omitted*."""
+        spec = self.ops.spec(job_shape(job))
+        # The plan looks under the queue's backend; a shape with its
+        # own has it in its tag.
+        fstype = "ldiskfs" if spec.get("zfs") or spec.get("mdt_fs") else None
+        if self.cfg.get("zfs"):
+            fstype = "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"
+        suite_run.learn(
+            dest,
+            fstype,
+            suite_shape.tag(spec, self.cfg),
+            # The outer subtest took only this job's share of its time.
+            skip=omitted
+            | ({job["outer"]["subtest"]} if "outer" in job else set()),
+            timewarp=False,
+        )
+
+    def save_diagnostics(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        dest: Path | None,
+    ) -> None:
+        """Keep the console, and the dump of a crash or a hang, with the
+        attempt's results, or on their own when it has none."""
+        where = dest if dest is not None else self.collection_dest(job, att)
+        if att.get("rebooted") or verdict in ("crash", "timeout"):
+            error = self.ops.save_crash(vm, where)
+            with self.lock:
+                if (rec := self.live_record(vm)) is not None:
+                    rec["crash_dest"] = str(where.relative_to(self.qdir))
+                    if error:
+                        rec["crash_error"] = error
+                        self.log(f"{vm}: crash dump not saved: {error}")
+                    self.save()
+        self.ops.save_console(vm, where)
+        if dest is None:
+            att["diagnostics"] = str(where.relative_to(self.qdir))
+
+    def record_end(
+        self,
+        att: dict[str, Any],
+        verdict: str,
+        status: RunStatus | None,
+        summary: dict[str, Any],
+    ) -> None:
+        """Save the attempt's result.  Its job is settled after this: a
+        runner that dies in between leaves the job running, and --resume
+        follows it again."""
+        with self.lock:
+            att["ended"] = now()
+            att["verdict"] = verdict
+            att["rc"] = status.rc if status else None
+            att["counts"] = summary["counts"]
+            if att.get("timewarp_requested"):
+                stats = summary.get("timewarp", {})
+                # A map of every subtest; timewarp.json keeps it.
+                if isinstance(stats.get("guard"), dict):
+                    stats["guard"].pop("tests", None)
+                att["timewarp"] = (
+                    stats
+                    if stats.get("run_id") == att["run_id"]
+                    else {"incomplete": True}
+                )
+            self.save()
+
+    def settle_done(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        summary: dict[str, Any],
+        dest: Path | None,
+        took: str,
+    ) -> Outcome:
+        """End a done job, and record what of its mount the next job can
+        use."""
+        requested = bool(att.get("timewarp_requested"))
+        crashed = bool(att.get("rebooted"))
+        fails = len(summary["failures"]) + len(summary["unfinished"])
+        kept = (
+            not crashed
+            and not fails
+            and att["rc"] == 0
+            and not fills_targets(job)
+            and keeps_mounted(self.cfg, self.ops.spec(job_shape(job)))
+        )
+        state = (
+            self.mount_state_check(job, att, dest)
+            if kept and dest is not None
+            else None
+        )
+        with self.lock:
+            job["state"] = "done"
+            job["vm"] = None
+            rec = self.live_record(vm)
+            if state is not None:
+                att["mount_state"] = state
+            if rec is not None and kept and not (state or {}).get("changed"):
+                rec["mounted"] = run_key(job)
+                rec["state_base"] = (state or {}).get("base")
+            self.save()
+        if self.dynamic() and not crashed and requested:
+            try:
+                self.record_timewarp(job, att)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"{vm}: cannot record timewarp wall time: {e!r}")
+        if state and state.get("changed"):
+            after = (
+                "the next job restores the snapshot"
+                if self.usable_snapshot(rec, job_shape(job))
+                else "the next job formats"
+            )
             self.log(
-                f"{vm}: {job['id']} done in {took}: "
-                f"{summary['counts'].get('PASS', 0)} pass, {fails} fail, "
-                f"{summary['counts'].get('SKIP', 0)} skip"
+                f"{vm}: {job['id']} left {mount_state.describe(state)}; "
+                + after
                 + (
-                    "; a node rebooted, so the machine is remade"
-                    if crashed
+                    f" (ltsh says {', '.join(state['suspects'])} change"
+                    " settings)"
+                    if state.get("suspects")
                     else ""
                 )
             )
-            self.log_mandatory(vm, job)
-            if not requested and not crashed and not fails and att["rc"] == 0:
-                # Its results are in the queue's directory and its job
-                # is settled, so --resume will not look for the run.
-                self.ops.remove_run(vm, att["run_id"])
-            order = summary.get("random_order")
-            if order and not order["matches"]:
-                self.log(f"{vm}: {job['id']} {random_order.describe(order)}")
-            # Every subtest has its result; a machine a node crashed in
-            # is not reused.
-            return Outcome("done", rebuild=crashed)
-        rest, interrupted = self.remainder(
-            job,
-            att,
-            rows,
-            current
-            if not requested
-            or collected
-            or verdict in ("lost", "died", "crash", "timeout")
-            else None,
-            verdict,
+        self.log(
+            f"{vm}: {job['id']} done in {took}: "
+            f"{summary['counts'].get('PASS', 0)} pass, {fails} fail, "
+            f"{summary['counts'].get('SKIP', 0)} skip"
+            + ("; a node rebooted, so the machine is remade" if crashed else "")
         )
+        self.log_mandatory(vm, job)
+        if not requested and not crashed and not fails and att["rc"] == 0:
+            # Its results are in the queue's directory and its job
+            # is settled, so --resume will not look for the run.
+            self.ops.remove_run(vm, att["run_id"])
+        order = summary.get("random_order")
+        if order and not order["matches"]:
+            self.log(f"{vm}: {job['id']} {random_order.describe(order)}")
+        # Every subtest has its result; a machine a node crashed in
+        # is not reused.
+        return Outcome("done", rebuild=crashed)
+
+    def requeue_or_fail(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        verdict: str,
+        rows: list[tuple[str, str | None]],
+        current: str | None,
+        took: str,
+    ) -> Outcome:
+        """The attempt left subtests without a result: queue them again,
+        or fail the job when its attempts are used up."""
+        tests = att.get("only") or job.get("tests")
+        rest, interrupted = self.remainder(job, att, rows, current, verdict)
         dead = verdict in ("lost", "died")
         advanced = (
             dead
