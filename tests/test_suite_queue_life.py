@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, suite_run, vm_claim
+from ltvm_pkg import queue_base, queue_summary, suite_run, vm_claim
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action
@@ -151,7 +151,7 @@ def on_disk(where: Path) -> dict[str, Any]:
 
 def result(q: sq.Queue) -> dict[str, Any]:
     """The first job as the summary reports it."""
-    job: dict[str, Any] = sq.summarize(q.qdir, q.state)["jobs"][0]
+    job: dict[str, Any] = queue_summary.summarize(q.qdir, q.state)["jobs"][0]
     return job
 
 

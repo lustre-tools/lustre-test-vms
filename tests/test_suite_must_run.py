@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base
+from ltvm_pkg import queue_base, queue_summary, vm_state
 from ltvm_pkg import suite_changes as sc
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
@@ -528,9 +528,9 @@ class TestPlanCost:
 class TestMustRunRecord:
     def test_reads_old_and_new_queues(self) -> None:
         rec = {"subtests": [{"suite": "sanity", "subtest": "1"}]}
-        assert sq.must_run_record({"must_run": rec}) == rec
-        assert sq.must_run_record({"required": rec}) == rec
-        assert sq.must_run_record({}) is None
+        assert queue_summary.must_run_record({"must_run": rec}) == rec
+        assert queue_summary.must_run_record({"required": rec}) == rec
+        assert queue_summary.must_run_record({}) is None
 
 
 def _mandatory_queue(
@@ -558,7 +558,7 @@ def _mandatory_queue(
         ]
     }
     q.run()
-    return q, sq.summarize(tmp_path, q.state)
+    return q, queue_summary.summarize(tmp_path, q.state)
 
 
 class TestMandatoryChecked:
@@ -572,7 +572,7 @@ class TestMandatoryChecked:
         assert s["result"] == "pass" and s["fail_reasons"] == []
         assert s["mandatory"]["counts"]["passed"] == 1
         assert s["jobs"][0]["mandatory"][0]["result"] == "passed"
-        assert sq.queue_exit(s) == sq.EXIT_OK
+        assert queue_summary.queue_exit(s) == sq.EXIT_OK
 
     def test_a_skip_fails_the_queue(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -582,10 +582,10 @@ class TestMandatoryChecked:
         )
         # The job itself passed; only the mandatory check fails it.
         assert s["jobs"][0]["result"] == "pass"
-        assert s["fail_reasons"] == [sq.MANDATORY_UNMET]
+        assert s["fail_reasons"] == [queue_summary.MANDATORY_UNMET]
         assert [m["name"] for m in s["mandatory"]["unmet"]] == ["2"]
-        assert sq.queue_exit(s) == sq.EXIT_UNMET
-        sq.print_summary(s)
+        assert queue_summary.queue_exit(s) == vm_state.EXIT_UNMET
+        queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "mandatory: 0 of 1 passed (--require pass)" in out
         assert "MANDATORY NOT PASSED: sanity 2 skipped" in out
@@ -601,8 +601,10 @@ class TestMandatoryChecked:
             [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)],
             require="ran",
         )
-        assert s["result"] == "pass" and sq.queue_exit(s) == sq.EXIT_OK
-        sq.print_summary(s)
+        assert (
+            s["result"] == "pass" and queue_summary.queue_exit(s) == sq.EXIT_OK
+        )
+        queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "warning: mandatory subtest not passed: sanity 2 skipped" in out
         log = (tmp_path / queue_base.LOG).read_text()
@@ -613,7 +615,7 @@ class TestMandatoryChecked:
             tmp_path, [("1", "PASS", 1), ("3", "PASS", 1)], require="ran"
         )
         assert s["mandatory"]["unmet"][0]["result"] == "missing"
-        assert sq.MANDATORY_UNMET in s["fail_reasons"]
+        assert queue_summary.MANDATORY_UNMET in s["fail_reasons"]
 
     def test_require_none_only_reports(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(
@@ -627,15 +629,18 @@ class TestMandatoryChecked:
         _, s = _mandatory_queue(
             tmp_path, [("1", "FAIL", 1), ("2", "SKIP", 1), ("3", "PASS", 1)]
         )
-        assert s["fail_reasons"] == [sq.JOB_FAILED, sq.MANDATORY_UNMET]
-        assert sq.queue_exit(s) == sq.EXIT_ERROR
+        assert s["fail_reasons"] == [
+            queue_summary.JOB_FAILED,
+            queue_summary.MANDATORY_UNMET,
+        ]
+        assert queue_summary.queue_exit(s) == sq.EXIT_ERROR
 
     def test_a_failed_mandatory_subtest(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(
             tmp_path, [("1", "PASS", 1), ("2", "FAIL", 1), ("3", "PASS", 1)]
         )
         assert s["mandatory"]["unmet"][0]["result"] == "failed"
-        assert sq.queue_exit(s) == sq.EXIT_ERROR
+        assert queue_summary.queue_exit(s) == sq.EXIT_ERROR
 
     def test_an_old_queue_is_checked_too(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(
@@ -643,7 +648,7 @@ class TestMandatoryChecked:
             [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)],
             key="required",
         )
-        assert s["fail_reasons"] == [sq.MANDATORY_UNMET]
+        assert s["fail_reasons"] == [queue_summary.MANDATORY_UNMET]
 
     def test_ordinary_skips_keep_their_handling(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(
@@ -668,13 +673,13 @@ class TestMandatoryChecked:
             ]
         }
         q.run()
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         m = s["mandatory"]["tests"][0]
         assert (m["result"], m["reason"]) == (
             "skipped",
             "the suite skipped itself",
         )
-        assert s["fail_reasons"] == [sq.MANDATORY_UNMET]
+        assert s["fail_reasons"] == [queue_summary.MANDATORY_UNMET]
 
     def test_the_option(self, tmp_path: Path) -> None:
         args = TestCommand()._args(tmp_path, "--require", "ran")

@@ -14,6 +14,7 @@ from ltvm_pkg import (
     disk_reserve,
     mem_snapshot,
     queue_base,
+    queue_summary,
     run_record,
 )
 from ltvm_pkg import suite_queue as sq
@@ -134,7 +135,7 @@ class TestSnapshotStarts:
         base = q.state["vms"][0]["snapshot"]["base"]
         assert base and (tmp_path / base).is_file()
         assert all(a["state_base"] == base for j in jobs for a in j["attempts"])
-        summary = sq.summarize(tmp_path, q.state)
+        summary = queue_summary.summarize(tmp_path, q.state)
         assert summary["snapshots"]["starts"] == {"restore": 2, "snapshot": 1}
         assert summary["snapshots"]["restores"] == 2
 
@@ -252,7 +253,7 @@ class TestSnapshotStarts:
         calls = [w for w, _ in ops.calls]
         assert not {"mount", "snapshot", "restore"} & set(calls)
         assert _starts(jobs) == ["format", "format"]
-        assert "snapshots" not in sq.summarize(tmp_path, q.state)
+        assert "snapshots" not in queue_summary.summarize(tmp_path, q.state)
 
 
 class TestFallbacks:

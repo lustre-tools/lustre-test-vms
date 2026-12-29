@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, suite_dial
+from ltvm_pkg import queue_base, queue_summary, suite_dial
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
@@ -796,7 +796,7 @@ class TestWorkers:
         assert job["attempts"][1]["dest"] == "jobs/sanity.retry"
         assert ("save_crash", "tt-q1") in ops.calls
         assert [w for w, _ in ops.calls].count("create") == 2
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 4
         assert s["suites"][0]["unfinished"] == 0
         assert s["jobs"][0]["result"] == "pass"
@@ -845,7 +845,7 @@ class TestWorkers:
         q.run()
         assert jobs[0]["state"] == "failed"
         assert len(jobs[0]["attempts"]) == 2
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "crash"
         assert s["failures"][0]["status"] == "unfinished"
         assert ops.vms == set()
@@ -909,7 +909,7 @@ class TestWorkers:
         ]
         assert [a["verdict"] for a in atts] == ["lost", "lost", "done"]
         assert atts[2]["dest"] == "jobs/.attempts/sanity/3"
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 1
         assert s["jobs"][0]["result"] == "fail"
         assert {f["name"]: f["status"] for f in s["failures"]} == {
@@ -935,7 +935,7 @@ class TestWorkers:
         atts = jobs[0]["attempts"]
         assert [a["verdict"] for a in atts] == ["died", "done"]
         assert atts[1]["only"] == ["3"]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 2
         assert s["jobs"][0]["result"] == "fail"
         assert [(f["name"], f["status"]) for f in s["failures"]] == [
@@ -983,7 +983,7 @@ class TestWorkers:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         assert jobs[0]["only"] == ["2"]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert [(f["name"], f["status"]) for f in s["failures"]] == [
             ("test_1", "unfinished")
@@ -996,7 +996,10 @@ class TestWorkers:
         ops = FakeOps({"sanity": [{**_pass(["1"]), "rc": 137}]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        assert sq.summarize(tmp_path, q.state)["jobs"][0]["result"] == "pass"
+        assert (
+            queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]
+            == "pass"
+        )
 
     def test_skipped_suffix_keeps_the_interruption_as_a_failure(
         self, tmp_path: Path
@@ -1013,7 +1016,7 @@ class TestWorkers:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.lost_seconds = -1
         q.run()
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert {f["name"]: f["status"] for f in s["failures"]} == {
             "test_1": "not run",
@@ -1038,7 +1041,9 @@ class TestWorkers:
         q = _queue(tmp_path, [job], ops, max_vms=1)
         q.run()
         assert job["only"] == ["2"]
-        assert sq.job_results(tmp_path, job)["2a"].get("status") is None
+        assert (
+            queue_summary.job_results(tmp_path, job)["2a"].get("status") is None
+        )
 
         actual = sq.Ops(q.cfg, tmp_path)
         monkeypatch.setattr(actual, "_t", lambda vm: vm)
@@ -1086,7 +1091,7 @@ class TestWorkers:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         assert jobs[0]["state"] == "done"
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert s["suites"][0]["fail"] == 1
         assert [w for w, _ in ops.calls].count("create") == 1
@@ -1103,7 +1108,10 @@ class TestWorkers:
         assert [w for w, _ in ops.calls].count(
             "create"
         ) == sq.MAX_SETUP_FAILURES
-        assert sq.summarize(tmp_path, q.state)["jobs"][0]["result"] == "pending"
+        assert (
+            queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]
+            == "pending"
+        )
 
     def test_state_file_is_written(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
@@ -1263,7 +1271,7 @@ class TestCollection:
             "collection-failed",
         ]
         assert jobs[0]["state"] == "failed"
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "collection-failed"
         assert s["suites"][0]["pass"] == 0
         assert not (tmp_path / "jobs" / "sanity" / "inputs.json").exists()
@@ -1288,7 +1296,7 @@ class TestCollection:
         ]
         assert jobs[0]["attempts"][1]["only"] == ["1", "2"]
         assert not (tmp_path / "jobs" / "sanity").exists()
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "pass"
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {
             "1": [3],
@@ -1331,7 +1339,7 @@ class TestCollection:
         q.run()
         assert [a["verdict"] for a in job["attempts"]] == ["done"]
         assert job["attempts"][0]["rc"] == 1
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
         assert ("save_crash", "tt-q1") not in ops.calls
 
@@ -1421,7 +1429,7 @@ class TestSummary:
             "started": 1000.0,
             "finished": 2000.0,
         }
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         assert c["vm_hours"] == round(900 / 3600, 3)
         assert c["vcpu_hours"] == round(2 * 900 / 3600, 3)
         assert c["gb_hours"] == round(3 * 900 / 3600, 3)
@@ -1448,7 +1456,7 @@ class TestSummary:
             "started": 1000.0,
             "finished": 2000.0,
         }
-        assert sq.summarize(tmp_path, state)["cost"]["vm_hours"] == 0
+        assert queue_summary.summarize(tmp_path, state)["cost"]["vm_hours"] == 0
 
     def test_print(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1456,7 +1464,7 @@ class TestSummary:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
         q.run()
-        sq.print_summary(sq.summarize(tmp_path, q.state))
+        queue_summary.print_summary(queue_summary.summarize(tmp_path, q.state))
         out = capsys.readouterr().out
         assert "sanity" in out and "vCPU-h" in out and "busy" in out
 
@@ -1743,7 +1751,7 @@ class TestReviewFixes:
         q.run()
         assert jobs[0]["state"] == "done"
         assert [a["verdict"] for a in jobs[0]["attempts"]] == ["skip"]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "skip"
         assert s["suites"][0]["not_run"] == 0
 
@@ -1766,7 +1774,7 @@ class TestReviewFixes:
         ops = FakeOps({"sanity": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["not_run"] == 2
         assert s["jobs"][0]["result"] == "fail"
         assert [f["name"] for f in s["failures"]] == ["test_2", "test_3"]
@@ -2091,9 +2099,9 @@ class TestDial:
         q = seen[-1]
         assert q.state["dial"] == saved["dial"]
         assert q.state["jobs"] == saved["jobs"]
-        summary = sq.summarize(qdir, q.state)
+        summary = queue_summary.summarize(qdir, q.state)
         assert summary["dial"] == saved["dial"]
-        sq.print_summary(summary)
+        queue_summary.print_summary(summary)
         assert "dial 50%: 2 subtests left out" in capsys.readouterr().out
 
         again = ltvm.build_parser().parse_args(
@@ -2106,7 +2114,7 @@ class TestDial:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
         q.run()
-        summary = sq.summarize(tmp_path, q.state)
+        summary = queue_summary.summarize(tmp_path, q.state)
         assert "dial" not in summary
 
 
@@ -2182,9 +2190,9 @@ class TestDialOutputs:
         assert saved["dial"]["table"] == str(table)
         # The rows stay out of queue.json, which is rewritten often.
         assert "rows" not in saved["dial"]
-        summary = sq.summarize(qdir, seen[0].state)
+        summary = queue_summary.summarize(qdir, seen[0].state)
         assert summary["dial"]["table"] == str(table)
-        sq.print_summary(summary)
+        queue_summary.print_summary(summary)
         assert f"listed in {table}" in capsys.readouterr().out
 
     def test_explanation(self, capsys: pytest.CaptureFixture[str]) -> None:

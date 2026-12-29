@@ -31,7 +31,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import bisect_hosts, queue_base, suite_queue, suite_schedule, suite_shape
+from . import (
+    bisect_hosts,
+    queue_base,
+    queue_summary,
+    suite_queue,
+    suite_schedule,
+    suite_shape,
+)
 from .bisect_hosts import Host, HostError
 from .qemu_run import die
 from .queue_base import LOG, STATE, _fmt, job_shape
@@ -765,7 +772,7 @@ class Spread:
         tmp = self.qdir / f".{STATE}.tmp"
         tmp.write_text(json.dumps(state, indent=1))
         os.replace(tmp, self.qdir / STATE)
-        summary = suite_queue.summarize(self.qdir, state)
+        summary = queue_summary.summarize(self.qdir, state)
         summary["hosts"] = {
             n: {"jobs": r["jobs"], "queue_dir": r["qdir"]}
             | ({"lost": r["lost"]} if r.get("lost") else {})
@@ -775,14 +782,14 @@ class Spread:
         if self.use_json:
             print(json.dumps(summary, indent=2))
         else:
-            suite_queue.print_summary(summary)
+            queue_summary.print_summary(summary)
         for name, why in lost.items():
             print(
                 f"error: {name}'s results are not in: {why}\n  try again "
                 f"with: ltvm suite queue --resume {self.qdir}",
                 file=sys.stderr,
             )
-        return EXIT_ERROR if lost else suite_queue.queue_exit(summary)
+        return EXIT_ERROR if lost else queue_summary.queue_exit(summary)
 
     # -- one state of all of them
 

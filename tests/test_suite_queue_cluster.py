@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import podman_run, queue_base, suite_timings
+from ltvm_pkg import podman_run, queue_base, queue_summary, suite_timings
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -831,7 +831,7 @@ def test_setup_and_cleanup_count_only_when_they_fail(tmp_path: Path) -> None:
     ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
     q = _queue(tmp_path, jobs, ops, max_vms=1)
     q.run()
-    s = sq.summarize(tmp_path, q.state)["suites"][0]
+    s = queue_summary.summarize(tmp_path, q.state)["suites"][0]
     assert (s["pass"], s["fail"]) == (1, 1)
 
 
@@ -882,7 +882,7 @@ class TestCostPerShape:
             "started": 1000.0,
             "finished": 2000.0,
         }
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         h = 900 / 3600
         assert c["shapes"]["cluster"]["vm_hours"] == round(4 * h, 3)
         assert c["shapes"]["cluster"]["machine_hours"] == round(h, 3)
@@ -902,7 +902,7 @@ class TestCostPerShape:
         ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
-        sq.print_summary(sq.summarize(tmp_path, q.state))
+        queue_summary.print_summary(queue_summary.summarize(tmp_path, q.state))
         out = capsys.readouterr().out
         assert "  single " in out and "  cluster " in out
         cluster = next(
@@ -1595,7 +1595,7 @@ class TestReviewFixes2:
         ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
         q = _queue(tmp_path, [job], ops, max_vms=1)
         q.run()
-        s = sq.summarize(tmp_path, q.state)["suites"][0]
+        s = queue_summary.summarize(tmp_path, q.state)["suites"][0]
         assert (s["pass"], s["skip"]) == (1, 0)
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {"75": [5]}
 
@@ -1970,11 +1970,11 @@ class TestQueueDefaults:
         cfg["shapes"] = ss.shapes_from_args(
             ["c2=cluster:servers=combined,clients=1"], cfg
         )
-        assert sq._default_size(cfg, "single") == (1, 4, 2048)
-        assert sq._default_size(cfg, "cluster") == (4, 16, 6144)
-        assert sq._default_size(cfg, "c2") == (2, 8, 3072)
-        assert sq._default_size({}, "cluster") == (4, 16, 6144)
-        assert sq._default_size({}, "single") == (1, 4, 1792)
+        assert queue_summary._default_size(cfg, "single") == (1, 4, 2048)
+        assert queue_summary._default_size(cfg, "cluster") == (4, 16, 6144)
+        assert queue_summary._default_size(cfg, "c2") == (2, 8, 3072)
+        assert queue_summary._default_size({}, "cluster") == (4, 16, 6144)
+        assert queue_summary._default_size({}, "single") == (1, 4, 1792)
 
     def test_cluster_nodes_take_the_queue_vcpus(self) -> None:
         assert ss.DEFAULT_VCPUS == 4
@@ -2187,7 +2187,7 @@ def _skips_state(tmp_path: Path, check: bool) -> dict[str, Any]:
 
 class TestPlacedSkips:
     def test_a_skip_on_its_shape_is_an_error(self, tmp_path: Path) -> None:
-        s = sq.summarize(tmp_path, _skips_state(tmp_path, True))
+        s = queue_summary.summarize(tmp_path, _skips_state(tmp_path, True))
         # The excluded subtest is the run's choice; the rest job's own
         # skips are not placed ones.
         assert [(p["name"], p["shape"]) for p in s["placed_skips"]] == [
@@ -2204,20 +2204,20 @@ class TestPlacedSkips:
         state["jobs"][0]["attempts"][0]["verdict"] = "skip"
         state["jobs"][0]["attempts"][0]["dest"] = "jobs/none"
         state["jobs"] = state["jobs"][:1]
-        s = sq.summarize(tmp_path, state)
+        s = queue_summary.summarize(tmp_path, state)
         assert [(p["name"], p["error"]) for p in s["placed_skips"]] == [
             ("1 2 3 4", "the suite skipped itself")
         ]
 
     def test_off_reports_none(self, tmp_path: Path) -> None:
-        s = sq.summarize(tmp_path, _skips_state(tmp_path, False))
+        s = queue_summary.summarize(tmp_path, _skips_state(tmp_path, False))
         assert s["placed_skips"] == []
 
     def test_printed_and_the_queue_fails(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        s = sq.summarize(tmp_path, _skips_state(tmp_path, True))
-        sq.print_summary(s)
+        s = queue_summary.summarize(tmp_path, _skips_state(tmp_path, True))
+        queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "1 subtests skipped on the shape" in out
         assert "SKIP@c2 rs 2 (rs+c2): Need two or more clients" in out

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_watch, queue_base
+from ltvm_pkg import mem_packing, mem_watch, queue_base, queue_summary
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action, Reading
 from ltvm_pkg.suite_run import RunStatus
@@ -130,7 +130,7 @@ class TestEviction:
         assert [w for w, _ in ops.calls].count("create") == 3
         assert ("save_crash", "tt-q1") in ops.calls
         assert q.watch is not None and not q.watch.evicting
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "pass"
         assert s["jobs"][0]["evictions"] == 1
         assert s["suites"][0]["pass"] == 3
@@ -187,7 +187,7 @@ class TestEviction:
         ]
         state = {"jobs": jobs, "vms": [], "config": {}, "started": 0}
         state["finished"] = 1300
-        mw = sq.summarize(tmp_path, state)["memory_watch"]
+        mw = queue_summary.summarize(tmp_path, state)["memory_watch"]
         assert mw["evictions"] == 1 and mw["pauses"] == 1
         assert mw["evicted_work_s"] == 100 and mw["paused_s"] == 30
         assert mw["test_s"] == 1130
@@ -199,7 +199,9 @@ class TestEviction:
         q = _queue(tmp_path, jobs, ops)
         ops.watch = None
         q.run()
-        assert sq.summarize(tmp_path, q.state)["memory_watch"] is None
+        assert (
+            queue_summary.summarize(tmp_path, q.state)["memory_watch"] is None
+        )
 
 
 class TestPause:
@@ -230,7 +232,7 @@ class TestPause:
             ("pause", "tt-q1"),
             ("resume", "tt-q1"),
         ]
-        mw = sq.summarize(tmp_path, q.state)["memory_watch"]
+        mw = queue_summary.summarize(tmp_path, q.state)["memory_watch"]
         assert mw["pauses"] == 1 and mw["evictions"] == 0
 
     def test_paused_time_extends_the_limit(self) -> None:

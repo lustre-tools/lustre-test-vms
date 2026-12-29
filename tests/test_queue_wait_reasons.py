@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import launch_waits, queue_base
+from ltvm_pkg import launch_waits, queue_base, queue_summary
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps, _statvfs
@@ -236,7 +236,7 @@ class TestSummary:
                 "waits": {"disk": 60.0, "cpu": 30.0},
             }
         )
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         # The old key keeps its meaning: all of the time before boot.
         assert c["memory_wait_hours"] == round(100 / 3600, 3)
         assert c["wait_hours_by_reason"] == {
@@ -249,7 +249,7 @@ class TestSummary:
         self, tmp_path: Path
     ) -> None:
         state = _state({"booted": 1000.0, "up": 1100.0, "destroyed": 1900.0})
-        c = sq.summarize(tmp_path, state)["cost"]
+        c = queue_summary.summarize(tmp_path, state)["cost"]
         assert c["wait_hours_by_reason"] == {"unknown": round(100 / 3600, 3)}
 
 

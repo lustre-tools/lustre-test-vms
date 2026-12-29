@@ -8,10 +8,10 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_summary, suite_run, suite_shape
 from ltvm_pkg import suite_nested as sn
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_run, suite_shape
 from tests.test_suite_queue import FakeOps, _args, _queue
 
 COMPR = """\
@@ -425,7 +425,7 @@ def _run(
     ops = NestedOps({j["id"]: s for j, s in zip(jobs, scripts)})
     q = _queue(tmp_path, jobs, ops, max_vms=1)
     q.run()
-    return q, sq.summarize(tmp_path, q.state)
+    return q, queue_summary.summarize(tmp_path, q.state)
 
 
 def _done(tests: str, outer: str = "PASS", bad: str = "") -> dict[str, Any]:
@@ -513,7 +513,7 @@ class TestResults:
         ]
         assert s["failures"][1]["error"] == "failed inside: 2"
         assert s["result"] == "fail"
-        sq.print_summary(s)
+        queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "FAIL sanity-compr/sanity test_2" in out
         assert "FAIL sanity-compr test_sanity" in out

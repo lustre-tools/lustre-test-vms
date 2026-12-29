@@ -25,6 +25,7 @@ import pytest
 
 from ltvm_pkg import (
     queue_base,
+    queue_summary,
     suite_queue,
     suite_run,
     suite_timings,
@@ -172,7 +173,7 @@ def test_default_attempt(tmp_path: Path, no_clock: None) -> None:
     assert job["attempts"][0]["verdict"] == "done"
     assert "timewarp" not in job["attempts"][0]
     assert "timewarp_requested" not in job["attempts"][0]
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert "timewarp" not in summary["jobs"][0]["attempts"][0]
     assert "timewarp_requested" not in summary["jobs"][0]["attempts"][0]
 
@@ -679,7 +680,7 @@ def test_mixed_queue_summary_and_learning(
         assert q.launch(vm, job) is None
         assert q.follow(vm, job).verdict == "done"
 
-    warped, ordinary = suite_queue.summarize(tmp_path, q.state)["jobs"]
+    warped, ordinary = queue_summary.summarize(tmp_path, q.state)["jobs"]
     att = warped["attempts"][0]
     assert att["timewarp_requested"] is True
     assert att["timewarp"]["skipped_ns"] == 2_000_000_000
@@ -1316,7 +1317,7 @@ def test_queue_timeout(
     monkeypatch.setattr(ops, "collect", after_stop)
     q.run()
     assert job["attempts"][0]["verdict"] == "timeout"
-    att = suite_queue.summarize(tmp_path, q.state)["jobs"][0]["attempts"][0]
+    att = queue_summary.summarize(tmp_path, q.state)["jobs"][0]["attempts"][0]
     assert bool(att.get("cleanup_unconfirmed")) is warped
     assert stop.call_count == int(warped)
 
@@ -1621,7 +1622,7 @@ def test_missing_stats(
     monkeypatch.setattr(suite_run, "learn", learn)
     q.run()
     learn.assert_not_called()
-    for row in (job, suite_queue.summarize(tmp_path, q.state)["jobs"][0]):
+    for row in (job, queue_summary.summarize(tmp_path, q.state)["jobs"][0]):
         att = row["attempts"][0]
         assert att["timewarp_requested"]
         assert att["timewarp"] == {"incomplete": True}
@@ -2181,9 +2182,9 @@ def test_failed_recollection_on_resume_ignores_old_pass(
     assert outcome.verdict == "collection-failed"
     assert resumed_job["attempts"][0].get("dest") is None
     assert resumed_job["attempts"][0]["collection_error"]
-    assert suite_queue.job_results(tmp_path, resumed_job) == {}
+    assert queue_summary.job_results(tmp_path, resumed_job) == {}
     diagnostic = resumed_job["attempts"][0]["diagnostics"]
-    summary = suite_queue.summarize(tmp_path, resumed.state)
+    summary = queue_summary.summarize(tmp_path, resumed.state)
     assert summary["jobs"][0]["attempts"][0]["dir"] == diagnostic
 
 
@@ -2352,7 +2353,7 @@ def test_adopted_failure_after_deadline_is_collected(
     assert outcome.verdict == "done"
     assert att["rc"] == 1 and att["counts"]["FAIL"] == 1
     assert att.get("dest") and att.get("collection_error") is None
-    assert suite_queue.job_results(tmp_path, adopted)["1"]["status"] == "FAIL"
+    assert queue_summary.job_results(tmp_path, adopted)["1"]["status"] == "FAIL"
     assert stop.call_count >= 1
 
 
@@ -2598,7 +2599,7 @@ def test_ordinary_queue_rejects_timewarp_result_directory(
     copy.assert_not_called()
     record.assert_not_called()
     learn.assert_not_called()
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] != "pass"
     assert summary["jobs"][0]["attempts"][0]["dir"] is None
     assert status.run_id in summary["failures"][0]["name"]
@@ -2638,9 +2639,9 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
     assert job["state"] == "pending" and job["only"] is None
     assert q.launch("tt-q1", job) is None
     assert q.follow("tt-q1", job).verdict == "done"
-    rows = suite_queue.job_results(tmp_path, job)
+    rows = queue_summary.job_results(tmp_path, job)
     assert rows["1"]["status"] == "FAIL"
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] == "fail"
     assert summary["suites"][0]["fail"] == 1
 
@@ -2707,7 +2708,8 @@ def test_terminal_verification_recovers_after_execution_deadline(
     assert calls[0] == 2 and outcome.verdict == "done"
     assert att["rc"] == 1 and att["counts"]["FAIL"] == 1
     assert (
-        suite_queue.summarize(tmp_path, q.state)["jobs"][0]["result"] == "fail"
+        queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]
+        == "fail"
     )
     monkeypatch.setattr(vm_claim, "deploy_lock", lock)
 
@@ -2745,7 +2747,7 @@ def test_uncollected_failed_terminal_run_stays_failed(
     att = job["attempts"][0]
     assert job["state"] == "failed" and att["uncollected_failure"]
     assert att["rc"] == 1 and att["run_id"] == rid
-    summary = suite_queue.summarize(tmp_path, q.state)
+    summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] == "fail"
     assert rid in summary["failures"][0]["name"]
     assert "rc=1" in summary["failures"][0]["error"]
@@ -2807,7 +2809,7 @@ def test_timewarp_discovery_prunes_interrupted_stage(
             "verdict": "done",
         }
     ]
-    assert set(suite_queue.job_results(tmp_path, job)) == {"1"}
+    assert set(queue_summary.job_results(tmp_path, job)) == {"1"}
     files, skipped = suite_timings._import_results(root)
     assert files == [] and skipped == 1
     assert suite_timings._import_results(interrupted) == ([], 0)
@@ -2891,7 +2893,7 @@ def test_timeout_whose_copy_has_done_is_done(
     q.run()
     assert [a["verdict"] for a in job["attempts"]] == ["done"]
     assert job["attempts"][0]["rc"] == 1
-    assert suite_queue.summarize(tmp_path, q.state)["jobs"][0]["result"] == (
+    assert queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"] == (
         "fail"
     )
 

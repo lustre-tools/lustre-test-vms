@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import deploy
+from ltvm_pkg import deploy, queue_summary
 from ltvm_pkg import lustre_version as lv
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -335,12 +335,12 @@ def test_summary_records_both_trees(tmp_path: Path) -> None:
         "started": 1.0,
         "finished": 2.0,
     }
-    out = sq.summarize(tmp_path, state)
+    out = queue_summary.summarize(tmp_path, state)
     assert out["interop"]["server_version"] == "2.17.60_181_ge5c461d"
     assert out["interop"]["client_version"] == "2.15.8_22_g27828ab"
     assert out["interop"]["client_tree"] == "/client"
     assert out["interop"]["client_target"] == "rocky8"
-    assert "interop" not in sq.summarize(
+    assert "interop" not in queue_summary.summarize(
         tmp_path, {**state, "config": {"lustre_tree": "/client"}}
     )
 

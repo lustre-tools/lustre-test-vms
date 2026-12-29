@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, run_record, suite_run
+from ltvm_pkg import queue_base, queue_summary, run_record, suite_run
 from ltvm_pkg import random_order as ro
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_plan import results_yml
@@ -500,7 +500,7 @@ class TestQueue:
         job = jobs[0]
         assert job["state"] == "done"
         assert job["attempts"][1]["only"] == order[2:]
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 6
         assert s["random_order"]["seed"] == SEED
 
@@ -537,7 +537,7 @@ class TestQueue:
         q.run()
         dest = tmp_path / jobs[0]["attempts"][0]["dest"]
         _collected(dest, order, order[::-1], order)
-        s = sq.summarize(tmp_path, q.state)
+        s = queue_summary.summarize(tmp_path, q.state)
         assert s["random_order"]["not_as_planned"] == ["sanity"]
         att = s["jobs"][0]["attempts"][0]
         assert att["random_order"]["matches"] is False
