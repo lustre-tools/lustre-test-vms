@@ -16,10 +16,8 @@ from typing import Any
 
 from ltvm_pkg.cli.shared_args import (
     Subparsers,
-    _add_numa_dist_args,
     _mem_floor_arg,
     _mem_wait_arg,
-    _wait_seconds,
 )
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
@@ -36,6 +34,11 @@ from ltvm_pkg.completion import (
     complete_vms,
 )
 from ltvm_pkg.nic_spec import DEFAULT_SPEED
+from ltvm_pkg.vm_options import (
+    _wait_seconds,
+    add_options,
+    numa_dist_options,
+)
 from ltvm_pkg.vm_state import DISK_CACHE_MODES
 
 
@@ -841,7 +844,7 @@ def _add_set_parser(
         metavar="N",
         help="New simulated NUMA node count (0 for none)",
     )
-    _add_numa_dist_args(vsetp, "('default' for QEMU's)")
+    add_options(vsetp, numa_dist_options("('default' for QEMU's)"))
     vsetp.add_argument(
         "--ksm",
         dest="ksm",

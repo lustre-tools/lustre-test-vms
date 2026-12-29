@@ -1,0 +1,600 @@
+"""The options that shape a new VM.
+
+``OPTIONS`` lists each one once.  ``ltvm create`` and ``ltvm cluster
+create`` both build their parsers from it, so a new option reaches both,
+unless ``CLUSTER_WHITEOUTS`` says why a cluster does not take it.  Options
+only a cluster has are declared in ``cli/cluster.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from .completion import complete_directories, complete_vms
+from .nic_spec import DEFAULT_SPEED, NicSpecError, parse_speed
+from .vm_state import DISK_CACHE_MODES, DISK_PREALLOC_MODES
+
+
+def _wait_seconds(value: str) -> int:
+    """argparse type for --wait: a whole, non-negative number of seconds."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a whole number of seconds: {value!r}"
+        ) from None
+    if seconds < 0:
+        raise argparse.ArgumentTypeError(f"cannot wait {seconds}s")
+    return seconds
+
+
+def _speed_arg(value: str) -> int:
+    """--eth0-speed's value, as parse_speed reads it."""
+    try:
+        return parse_speed(value)
+    except NicSpecError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+@dataclass(frozen=True)
+class Option:
+    """One option, as argparse takes it.
+
+    *spelling* is what its value looks like on a command line:
+
+    - ``value``: ``--numa-nodes N``
+    - ``joined``: ``--kernel-args=VALUE``, one word, for a value that may
+      start with '-' or be left out
+    - ``switch``: ``--no-ksm``
+    - ``tristate``: ``--pin`` or ``--no-pin``; None is the host's default
+    - ``repeat``: ``--nic A --nic B``
+    """
+
+    flags: tuple[str, ...]
+    help: str
+    # cluster create's help: this, or *help* and *node_note*.
+    node_help: str = ""
+    node_note: str = ""
+    spelling: Literal["value", "joined", "switch", "tristate", "repeat"] = (
+        "value"
+    )
+    dest: str = ""
+    type: Callable[[str], Any] | None = None
+    default: Any = None
+    metavar: str | None = None
+    choices: Sequence[str] | None = None
+    nargs: str | None = None
+    const: str | None = None
+    # `_attach_completers`, in `ltvm`, fills in those it knows by option.
+    completer: Any = None
+    # Options of the same group exclude each other.  Keep them adjacent:
+    # argparse's usage line shows a group only then.
+    group: str = ""
+    # Why add_options() leaves it to the command.
+    declared: str = ""
+
+    @property
+    def name(self) -> str:
+        """Its attribute in the parsed arguments."""
+        long = next(f for f in self.flags if f.startswith("--"))
+        return self.dest or long[2:].replace("-", "_")
+
+    def add_to(
+        self, parser: argparse._ActionsContainer, *, cluster: bool
+    ) -> None:
+        text = self.help
+        if cluster:
+            text = self.node_help or text + self.node_note
+        how: dict[str, Any]
+        if self.spelling == "switch":
+            how = {"action": "store_true"}
+        elif self.spelling == "tristate":
+            how = {"action": argparse.BooleanOptionalAction, "default": None}
+        else:
+            how = {
+                "action": "append" if self.spelling == "repeat" else "store",
+                "type": self.type,
+                "default": self.default,
+                "metavar": self.metavar,
+                "choices": self.choices,
+                "nargs": self.nargs,
+                "const": self.const,
+            }
+        action = parser.add_argument(
+            *self.flags, dest=self.name, help=text, **how
+        )
+        if self.completer:
+            action.completer = self.completer  # type: ignore[attr-defined]
+
+
+_OWN_DISKS = "  Applies to every node with its own disks."
+
+
+def _eth0_speed_help(where: str = "") -> str:
+    return (
+        f"Link speed the mgmt NIC (eth0) advertises{where}, in Mbps; "
+        f"0 or 'none' advertises none.  Default {DEFAULT_SPEED}, "
+        "from which LNet's socklnd picks conns_per_peer 4; an extra "
+        "NIC takes speed= in its --nic spec."
+    )
+
+
+def _backend_help(who: str) -> str:
+    return (
+        f"How the {who}. whpx uses Windows QEMU on the "
+        "Windows Hypervisor Platform from WSL2. The default is "
+        "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
+    )
+
+
+def numa_dist_options(where: str, node_where: str = "") -> tuple[Option, ...]:
+    """--numa-dist and --numa-dist-file, one or the other."""
+
+    def text(where: str) -> str:
+        return (
+            f"NUMA distance table {where}, rows split by ';' and values "
+            "by ',', e.g. '10,15,17;15,10,15;17,15,10': N x N for "
+            "--numa-nodes N, 10 on the diagonal, 11-255 elsewhere, may "
+            "be asymmetric.  Default: QEMU's 10 local, 20 remote."
+        )
+
+    return (
+        Option(
+            ("--numa-dist",),
+            spelling="joined",
+            metavar="MATRIX",
+            group="numa_dist",
+            help=text(where),
+            node_help=text(node_where),
+        ),
+        Option(
+            ("--numa-dist-file",),
+            metavar="FILE",
+            group="numa_dist",
+            help="Read the distance table from FILE, which holds the output "
+            "of `numactl -H` (or only its 'node distances:' block).",
+        ),
+    )
+
+
+OPTIONS: tuple[Option, ...] = (
+    Option(
+        ("--vcpus",),
+        type=int,
+        default=2,
+        help="vCPU count (default: 2)",
+        node_help="vCPUs per node (default: 2)",
+    ),
+    Option(
+        ("--require-new",),
+        spelling="switch",
+        help="Fail if the VM exists",
+    ),
+    Option(("--creation-id",), type=uuid.UUID, help=argparse.SUPPRESS),
+    Option(
+        ("--mem",),
+        type=int,
+        help="Memory in MB (default: target's "
+        "default_mem from targets.yaml, "
+        "else 2048)",
+        node_help="Memory per node in MB (default: the target's default_mem)",
+    ),
+    Option(
+        ("--target",),
+        declared="beside the positional target, which each command words "
+        "its own way",
+        help="OS target",
+    ),
+    Option(
+        ("--arch",),
+        declared="a common option of every command",
+        help="CPU architecture",
+    ),
+    Option(
+        ("--kernel",),
+        help="Kernel version to boot (default: the target's)",
+        node_help="Kernel every node boots (default: the target's); "
+        "`cluster deploy` then builds Lustre for it",
+    ),
+    Option(
+        ("--variant",),
+        default="base",
+        help="Target variant to boot (default: base). E.g. 'mofed'.",
+        node_help="Target variant every node boots (default: base). "
+        "E.g. 'mofed'.",
+    ),
+    Option(
+        ("--disk-size",),
+        help="Per-disk size for the MDT/OST disks, suffix M or G "
+        "(e.g. 500M, 2G); default 500M, max 100G",
+        node_help="Per-disk size with suffix M or G (e.g. 500M, 2G)",
+    ),
+    Option(
+        ("--root-size",),
+        help="Root (OS) disk size, suffix M or G (e.g. 16G); default 8G, "
+        "max 100G.  The guest grows its root filesystem into it on "
+        "boot.",
+        node_help="Root (OS) disk size per node, suffix M or G (e.g. 16G)",
+    ),
+    Option(
+        ("--owner", "--owner-id"),
+        dest="owner_id",
+        metavar="ID",
+        help="Opaque lifecycle owner/session ID. Explicit value overrides "
+        "$LTVM_OWNER_ID; otherwise defaults to pid:<ltvm-pid>.",
+        node_help="Opaque lifecycle owner/session ID, applied to every node",
+    ),
+    Option(
+        ("--mdt-disks",),
+        type=int,
+        default=1,
+        help="Number of MDT disks (default: 1)",
+    ),
+    Option(
+        ("--ost-disks",),
+        type=int,
+        default=2,
+        help="Number of OST disks (default: 2)",
+    ),
+    Option(
+        ("-N", "--nic"),
+        spelling="repeat",
+        metavar="TYPE[:KEY=VALUE,...]",
+        help="Add an extra NIC beyond the mgmt NIC (eth0).  Repeat for "
+        "multiple.  Types: 'tcp' (plain virtio-net), 'softroce' "
+        "(virtio-net with rdma_rxe brought up on it at boot, for "
+        "o2iblnd without RDMA hardware), and 'passthrough:<BDF>' "
+        "(bind a PCI device to vfio-pci and hand it to the guest; "
+        "needs a host IOMMU).  Options follow the ':' as "
+        "comma-separated key=value pairs; passthrough's BDF may "
+        "omit its 'bdf=' key.  node=N (not passthrough) puts the NIC "
+        "on guest NUMA node N of --numa-nodes. net= groups NICs on "
+        "one LNet network; subnet= and subnet6= choose their IPv4 "
+        "and IPv6 data networks (not passthrough).  "
+        "'shmnet[:SOCKET]' is a virtio-net NIC on shmrdmad's "
+        "host-memory switch instead of the bridge; the guest "
+        "configures it as a tcp NIC (see --shmrdma), queues=N "
+        "(1-8) gives it N queue pairs, and tso=off has the switch "
+        "deliver MSS-sized TCP segments to it rather than 64 KB "
+        "frames.  'shmrdma' is a shmnet NIC with a shmrdma RDMA "
+        "device bound to it (o2ib, one more rail per NIC; see "
+        "`ltvm vm link` for taking it down).  Set max_qp_wr, "
+        "max_send_sge, max_recv_sge, max_cqe or "
+        "max_fast_reg_page_list_len on each shmrdma NIC.  "
+        "speed=MBPS (tcp, softroce) is the link speed the "
+        "NIC advertises, "
+        f"default {DEFAULT_SPEED}; speed=0 or speed=none advertises "
+        "none, as upstream CI's VMs do.  lan=IFACE (tcp, Linux) "
+        "puts the NIC on the host's own network instead of ltvm's "
+        "NAT'd bridge: its TAP joins IFACE when that is a bridge, "
+        "else it is a macvtap on IFACE (no change to the host's "
+        "network; the VM cannot reach this host through it).  It "
+        "gets no automatic address, and QEMU runs as root.",
+        node_help="Extra NIC applied to every node; repeat for multiple. "
+        "Same syntax as `ltvm create --nic`.",
+    ),
+    Option(
+        ("--ost-pi",),
+        choices=("512", "4096", "mixed"),
+        help="Put ldiskfs OST disks on NVMe with T10 PI at this interval in "
+        "bytes. Mixed alternates 4096 and 512, starting at 4096.",
+        node_help="Put every OSS's ldiskfs OST disks on NVMe with T10 PI. "
+        "Same intervals as create --ost-pi.",
+    ),
+    Option(
+        ("--nvme",),
+        spelling="repeat",
+        metavar="SIZE",
+        help="Add a local NVMe drive, e.g. 2G or 512M (64M to 100G). "
+        "Repeat for more drives.",
+    ),
+    Option(
+        ("--share-disks",),
+        spelling="switch",
+        help="Let one failover partner (a VM made with --disks-from "
+        "this one) open this VM's MDT/OST disks at the same time.  "
+        "The disks bypass the host page cache (cache=none).",
+    ),
+    Option(
+        ("--disks-from",),
+        metavar="VM",
+        completer=complete_vms,
+        help="Make a failover partner: attach the MDT/OST disks of VM, "
+        "which needs --share-disks, in the same order (vdb, ...) "
+        "instead of disks of its own",
+    ),
+    Option(
+        ("--disk-floor",),
+        metavar="SIZE",
+        help="Refuse (or with --wait, wait) while the filesystem for the "
+        "VM's overlay or data disks would keep less than SIZE free once "
+        "the VM has grown (its root overlay and half its data disks); 0 "
+        "turns the check off (default [storage] vm_free_floor in "
+        "/etc/ltvm.conf, else 15G).",
+        node_note=_OWN_DISKS,
+    ),
+    Option(
+        ("--disk-dir",),
+        metavar="DIR",
+        completer=complete_directories,
+        help="Create MDT/OST and NVMe disks in DIR (absolute, existing) "
+        "instead of the overlays directory, e.g. on another filesystem.",
+        node_note=_OWN_DISKS,
+    ),
+    Option(
+        ("--disk-cache",),
+        choices=DISK_CACHE_MODES,
+        metavar="MODE",
+        help="QEMU cache= mode for the root overlay and the MDT/OST and "
+        "NVMe disks: "
+        + ", ".join(DISK_CACHE_MODES)
+        + ".  Unset is unsafe (no host fsync on guest flushes), or "
+        "/etc/ltvm.conf's [storage] disk_cache; 'none' bypasses the host "
+        "page cache.  Shared failover disks are always none.",
+        node_note=_OWN_DISKS,
+    ),
+    Option(
+        ("--disk-prealloc",),
+        spelling="joined",
+        nargs="?",
+        const="falloc",
+        choices=DISK_PREALLOC_MODES,
+        metavar="MODE",
+        help="Create MDT/OST and NVMe disks fully allocated (without this "
+        "option they are sparse): falloc, when no MODE is given (full when "
+        "the filesystem will not), or --disk-prealloc=full to write them "
+        "out.  The guest's discards then leave them allocated.",
+        node_note=_OWN_DISKS,
+    ),
+    Option(
+        ("--kernel-args",),
+        spelling="joined",
+        metavar="ARGS",
+        help="Extra kernel command-line arguments, appended after ltvm's "
+        "own on every boot (e.g. 'slub_debug=FZPU page_owner=on').  "
+        "Fixed at create time.",
+        node_help="Extra kernel command-line arguments for every node, as "
+        "`ltvm create --kernel-args`",
+    ),
+    Option(
+        ("--disable-nesting",),
+        spelling="switch",
+        group="nesting",
+        help="No nested virtualization on WHPX. On a Mac, the default.",
+    ),
+    Option(
+        ("--nesting",),
+        spelling="switch",
+        group="nesting",
+        help="On a Mac, give the guest nested virtualization (/dev/kvm), "
+        "to run VMs of its own. Off by default there, because it makes "
+        "the guest much slower. M3 or later. `ltvm vm set --nesting` "
+        "changes it.",
+    ),
+    Option(
+        ("--no-ksm",),
+        spelling="switch",
+        help="Keep this VM's memory out of the host's page merging (KSM), "
+        "for timing runs: a merged page costs a host fault when the "
+        "guest writes it.  Costs host memory: the VM counts in full "
+        "against the memory budget, [memory] overcommit or not.  "
+        "WHPX guests always run without page merging. "
+        "`ltvm vm set --ksm on|off` changes it on a stopped VM.",
+        node_help="Keep every node's memory out of the host's page merging "
+        "(KSM), as `ltvm create --no-ksm`",
+    ),
+    Option(
+        ("--backend",),
+        choices=["native", "whpx"],
+        help=_backend_help("VM runs"),
+        node_help=_backend_help("nodes run"),
+    ),
+    Option(
+        ("--numa-nodes",),
+        type=int,
+        default=0,
+        metavar="N",
+        help="Simulate N NUMA nodes: the vCPUs (which N must divide) and "
+        "memory split evenly, one socket per node -- for testing "
+        "Lustre CPTs.  0 (the default) is none; `ltvm vm set` "
+        "changes it on a stopped VM.",
+        node_help="Simulated NUMA nodes on every node, as "
+        "`ltvm create --numa-nodes`",
+    ),
+    *numa_dist_options("for --numa-nodes", "for every node"),
+    Option(
+        ("--shmrdma",),
+        spelling="joined",
+        nargs="?",
+        const="auto",
+        default="",
+        metavar="SOCKET",
+        help="Give the VM a shmrdma device: an RDMA (RoCE) device whose "
+        "transfers to other VMs on this host are one memcpy by "
+        "shmrdmad, and LNet on o2ib over it.  Guest RAM becomes a "
+        "shared memfd.  ltvm builds and starts the daemon for you; "
+        "SOCKET names one you run yourself instead.",
+        node_help="A shmrdma device on every node, with LNet on o2ib over it, "
+        "as `ltvm create --shmrdma`",
+    ),
+    Option(
+        ("--host-node",),
+        type=int,
+        default=-1,
+        metavar="N",
+        help="Bind the VM to host NUMA node N: guest memory is allocated "
+        "there and QEMU runs on that node's CPUs.  On a multi-node "
+        "host, VMs that talk to each other (and shmrdmad, see "
+        "[shmrdma] nodes in /etc/ltvm.conf) on one node move data "
+        "several times faster.  WHPX accepts node 0 on a single-node "
+        "Windows host.  `ltvm vm set` changes it.",
+        node_help="Bind every node to host NUMA node N, as "
+        "`ltvm create --host-node`",
+    ),
+    Option(
+        ("--pin",),
+        spelling="tristate",
+        help="Give each vCPU thread a host core of its own, with QEMU's "
+        "other threads on those cores' SMT siblings, choosing the "
+        "least busy cores no other pinned VM holds, on one NUMA "
+        "node (--host-node's, if given) when one has enough.  "
+        "On a 2-socket EPYC host it ran a sanity subset 14%% faster "
+        "on 4-vCPU guests, for a sixth less host CPU, and made no "
+        "difference on 2-vCPU ones.  The cores are held from "
+        "each start to the stop; too few free and the VM starts "
+        "unpinned, with a warning.  Pinned cores are not reserved "
+        "against unpinned VMs or other processes, which may still "
+        "run on them.  --no-pin overrides [host] pin = on in "
+        "/etc/ltvm.conf.  Linux and WHPX; `ltvm vm set --pin` changes it.",
+        node_help="Pin every node's vCPUs to host cores of their own, as "
+        "`ltvm create --pin`",
+    ),
+    Option(
+        ("--l3-bind",),
+        spelling="tristate",
+        help="Run all of QEMU's threads on the CPUs of one L3 cache group "
+        "(an EPYC CCX), the one with the fewest bound vCPUs, so the "
+        "vCPUs keep their cache.  On by default on bare-metal Linux "
+        "and WHPX hosts with more than one L3 group; on a dual EPYC "
+        "7551 it cut host CPU 9%% and test time 5%%.  Not done for "
+        "a --pin VM or one with more vCPUs than a group has CPUs.  "
+        "--no-l3-bind overrides [host] l3_bind in /etc/ltvm.conf; "
+        "`ltvm vm set --l3-bind` changes it.",
+        node_help="Bind each node's QEMU to one L3 cache group, as "
+        "`ltvm create --l3-bind`",
+    ),
+    Option(
+        ("--page-reporting",),
+        spelling="tristate",
+        help="Give the guest a virtio-balloon that reports the memory it "
+        "frees, which the host then takes back (free page reporting); "
+        "the guest keeps all of --mem.  On by default; "
+        "--no-page-reporting overrides [memory] page_reporting in "
+        "/etc/ltvm.conf.  Linux only; `ltvm vm set --page-reporting` "
+        "changes it on a stopped VM.",
+        node_help="Free page reporting on every node, as "
+        "`ltvm create --page-reporting`",
+    ),
+    Option(
+        ("--guest-reclaim",),
+        spelling="tristate",
+        help="Have the guest give back the memory it has free: free page "
+        "reporting down to 32 KiB blocks, and freed pages zeroed for "
+        "KSM on native Linux (guest kernel arguments; --kernel-args can "
+        "override each).  On by "
+        "default; --no-guest-reclaim overrides [memory] guest_reclaim "
+        "in /etc/ltvm.conf.  Linux only; `ltvm vm set "
+        "--guest-reclaim` changes it on a stopped VM.",
+        node_help="Guest memory reclaim on every node, as "
+        "`ltvm create --guest-reclaim`",
+    ),
+    Option(
+        ("--kdump",),
+        spelling="tristate",
+        help="Collect crashes with kdump in the guest, as before: "
+        "crashkernel memory reserved and a crash kernel loaded.  "
+        "Off by default: QEMU dumps the guest's memory from the host "
+        "when it panics.  --kdump overrides [crash] kdump in "
+        "/etc/ltvm.conf; `ltvm vm set --kdump` changes it on a "
+        "stopped VM.",
+        node_help="In-guest kdump on every node, as `ltvm create --kdump`",
+    ),
+    Option(
+        ("--p2pmem",),
+        default="",
+        metavar="SIZE[:near=NIC]",
+        help="Give the VM SIZE (a power of two, e.g. 64M or 1G) of PCI "
+        "P2PDMA memory, published at /sys/bus/pci/devices/<bdf>/"
+        "p2pmem/allocate, for testing P2PDMA users such as Lustre "
+        "direct I/O.  shmrdma devices can DMA to it.  near=NIC "
+        "(default auto: eth0's --shmrdma device, else the first "
+        "--nic shmrdma) puts it and that NIC's RDMA device under one "
+        "PCIe switch, which an Intel host needs for P2P; near=none "
+        "leaves it on the root bus.",
+        node_help="P2PDMA memory on every client node, as "
+        "`ltvm create --p2pmem`",
+    ),
+    Option(
+        ("--eth0-speed",),
+        type=_speed_arg,
+        metavar="MBPS",
+        help=_eth0_speed_help(),
+        node_help=_eth0_speed_help(" on every node"),
+    ),
+    Option(("--ip",), help="Static IP address"),
+    Option(("--image",), help="Explicit base image path"),
+    Option(
+        ("--timewarp",),
+        spelling="switch",
+        help="Boot with tickless idle and kernel IBT disabled. "
+        "Only suite run --timewarp enables jumps.",
+    ),
+    Option(
+        ("--host",),
+        metavar="HOST",
+        help="Create the VM on another host, an ssh destination "
+        "([user@]host[:port]) with the same ltvm installed. Commands about "
+        "the VM then work from here: those on the VM itself go to its "
+        "host, and deploys, exec and suites reach it through that host",
+        node_help="Run every node on HOST, but those --node-host puts "
+        "elsewhere (VM=local for this host). A cluster whole on one host "
+        "needs no NIC on a shared network",
+    ),
+    Option(
+        ("--dry-run", "-n"),
+        spelling="switch",
+        help="Resolve and validate everything, print what would be "
+        "created, and write nothing.  Needs no root.",
+        node_help="Print the node plan and create nothing.  Needs no root.",
+    ),
+    Option(
+        ("--wait",),
+        type=_wait_seconds,
+        default=0,
+        metavar="SECONDS",
+        help="When the host has no room for the VM (memory, CPU or disk "
+        "space), wait up to SECONDS for it instead of failing at once "
+        "(default: 0)",
+        node_help="When the host has no room for a node (memory, CPU or disk "
+        "space), the node waits up to SECONDS for it instead of failing "
+        "at once (default: 0)",
+    ),
+)
+
+# What `cluster create` does not take, and why.  Its parser then does not
+# know the option at all.
+CLUSTER_WHITEOUTS = {
+    "ip": "each node gets its own address",
+    "image": "nodes take their target's image",
+    "mdt_disks": "the node spec gives them",
+    "ost_disks": "the node spec gives them",
+    "nvme": "--client-nvme and --node-nvme say which nodes",
+    "share_disks": "--failover sets up the pair",
+    "disks_from": "--failover sets up the pair",
+    "creation_id": "internal; cluster create makes its own",
+    "timewarp": "timewarp runs on a single VM only",
+    "require_new": "cluster create always passes it to its nodes",
+}
+if _stale := CLUSTER_WHITEOUTS.keys() - {o.name for o in OPTIONS}:
+    raise ValueError(f"CLUSTER_WHITEOUTS names no option: {sorted(_stale)}")
+
+
+def add_options(
+    parser: argparse.ArgumentParser,
+    options: Sequence[Option] = OPTIONS,
+    *,
+    cluster: bool = False,
+) -> None:
+    """Declare *options* on *parser*: for one VM, or with *cluster* those a
+    cluster takes, worded for its nodes."""
+    groups: dict[str, argparse._ActionsContainer] = {"": parser}
+    for option in options:
+        if option.declared or (cluster and option.name in CLUSTER_WHITEOUTS):
+            continue
+        if option.group not in groups:
+            groups[option.group] = parser.add_mutually_exclusive_group()
+        option.add_to(groups[option.group], cluster=cluster)

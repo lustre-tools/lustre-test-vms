@@ -25,11 +25,7 @@ from ltvm_pkg.cli.shared_args import (
     _EXTRA_POSITIONALS_DEST,
     ParentParsers,
     Subparsers,
-    _add_disk_option_args,
-    _add_eth0_speed_arg,
     _add_ignored_confirm_flags,
-    _add_numa_dist_args,
-    _wait_seconds,
 )
 from ltvm_pkg.cli.snapshot import add_snapshot_parsers
 from ltvm_pkg.cli.util import (
@@ -50,6 +46,7 @@ from ltvm_pkg.completion import (
     complete_zfs_versions,
 )
 from ltvm_pkg.deploy import FSTYPES
+from ltvm_pkg.vm_options import _wait_seconds, add_options
 from ltvm_pkg.vm_state import MDT_PLACEMENTS, ClusterNotFound
 
 
@@ -610,7 +607,7 @@ def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
 def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
     ccp = cluster_sub.add_parser(
         "create",
-        parents=[shared.common, shared.nesting],
+        parents=[shared.common],
         help="Create a cluster from node specs",
     )
     ccp.add_argument("name", help="Cluster name (e.g. co2)")
@@ -652,14 +649,6 @@ def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
         "co7-c16k=rocky10-16k for 4K servers with a 16K client; that "
         "node boots its target's default kernel (or its --node-kernel) "
         "and base variant. Repeat for more nodes.",
-    )
-    ccp.add_argument(
-        "--host",
-        default=None,
-        metavar="HOST",
-        help="Run every node on HOST, but those --node-host puts "
-        "elsewhere (VM=local for this host). A cluster whole on one host "
-        "needs no NIC on a shared network",
     )
     ccp.add_argument(
         "--node-host",
@@ -739,38 +728,6 @@ def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
         "with servers on the base image. Repeat for more nodes.",
     )
     ccp.add_argument(
-        "--kernel",
-        default=None,
-        help="Kernel every node boots (default: the target's); "
-        "`cluster deploy` then builds Lustre for it",
-    )
-    ccp.add_argument(
-        "--variant",
-        default="base",
-        help="Target variant every node boots (default: base). E.g. 'mofed'.",
-    )
-    ccp.add_argument(
-        "--vcpus", type=int, default=2, help="vCPUs per node (default: 2)"
-    )
-    ccp.add_argument(
-        "--mem",
-        type=int,
-        default=None,
-        help="Memory per node in MB (default: the target's default_mem)",
-    )
-    ccp.add_argument(
-        "--disk-size",
-        dest="disk_size",
-        default=None,
-        help="Per-disk size with suffix M or G (e.g. 500M, 2G)",
-    )
-    ccp.add_argument(
-        "--ost-pi",
-        choices=("512", "4096", "mixed"),
-        help="Put every OSS's ldiskfs OST disks on NVMe with T10 PI. "
-        "Same intervals as create --ost-pi.",
-    )
-    ccp.add_argument(
         "--client-nvme",
         action="append",
         metavar="SIZE",
@@ -785,134 +742,9 @@ def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
         "any drives from --client-nvme. Repeat for more drives.",
     )
     ccp.add_argument(
-        "--root-size",
-        dest="root_size",
-        default=None,
-        help="Root (OS) disk size per node, suffix M or G (e.g. 16G)",
-    )
-    _add_disk_option_args(ccp, every_node=True)
-    ccp.add_argument(
-        "-N",
-        "--nic",
-        action="append",
-        default=None,
-        metavar="TYPE[:KEY=VALUE,...]",
-        help="Extra NIC applied to every node; repeat for multiple. "
-        "Same syntax as `ltvm create --nic`.",
-    )
-    _add_eth0_speed_arg(ccp, " on every node")
-    ccp.add_argument(
-        "--numa-nodes",
-        dest="numa_nodes",
-        type=int,
-        default=0,
-        metavar="N",
-        help="Simulated NUMA nodes on every node, as "
-        "`ltvm create --numa-nodes`",
-    )
-    _add_numa_dist_args(ccp, "for every node")
-    ccp.add_argument(
-        "--backend",
-        choices=["native", "whpx"],
-        default=None,
-        help=(
-            "How the nodes run. whpx uses Windows QEMU on the "
-            "Windows Hypervisor Platform from WSL2. The default is "
-            "/etc/ltvm.conf's [whpx] default, else native. See docs/WHPX.md."
-        ),
-    )
-    ccp.add_argument(
         "--no-fork",
         action="store_true",
         help="Boot every node independently, even when nodes can share a boot",
-    )
-    ccp.add_argument(
-        "--no-ksm",
-        dest="no_ksm",
-        action="store_true",
-        help="Keep every node's memory out of the host's page merging "
-        "(KSM), as `ltvm create --no-ksm`",
-    )
-    ccp.add_argument(
-        "--host-node",
-        dest="host_node",
-        type=int,
-        default=-1,
-        metavar="N",
-        help="Bind every node to host NUMA node N, as "
-        "`ltvm create --host-node`",
-    )
-    ccp.add_argument(
-        "--guest-reclaim",
-        dest="guest_reclaim",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Guest memory reclaim on every node, as "
-        "`ltvm create --guest-reclaim`",
-    )
-    ccp.add_argument(
-        "--kdump",
-        dest="kdump",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="In-guest kdump on every node, as `ltvm create --kdump`",
-    )
-    ccp.add_argument(
-        "--page-reporting",
-        dest="page_reporting",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Free page reporting on every node, as "
-        "`ltvm create --page-reporting`",
-    )
-    ccp.add_argument(
-        "--pin",
-        dest="pin",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Pin every node's vCPUs to host cores of their own, as "
-        "`ltvm create --pin`",
-    )
-    ccp.add_argument(
-        "--l3-bind",
-        dest="l3_bind",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Bind each node's QEMU to one L3 cache group, as "
-        "`ltvm create --l3-bind`",
-    )
-    ccp.add_argument(
-        "--shmrdma",
-        dest="shmrdma",
-        nargs="?",
-        const="auto",
-        default="",
-        metavar="SOCKET",
-        help="A shmrdma device on every node, with LNet on o2ib over it, "
-        "as `ltvm create --shmrdma`",
-    )
-    ccp.add_argument(
-        "--p2pmem",
-        dest="p2pmem",
-        default="",
-        metavar="SIZE[:near=NIC]",
-        help="P2PDMA memory on every client node, as `ltvm create --p2pmem`",
-    )
-    ccp.add_argument(
-        "--kernel-args",
-        dest="kernel_args",
-        default=None,
-        metavar="ARGS",
-        help="Extra kernel command-line arguments for every node, as "
-        "`ltvm create --kernel-args`",
-    )
-    ccp.add_argument(
-        "--owner",
-        "--owner-id",
-        dest="owner_id",
-        default=None,
-        metavar="ID",
-        help="Opaque lifecycle owner/session ID, applied to every node",
     )
     ccp.add_argument(
         "--image-lustre",
@@ -926,24 +758,7 @@ def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
         action="store_true",
         help="With --image-lustre, mount Lustre too",
     )
-    ccp.add_argument(
-        "--dry-run",
-        "-n",
-        dest="dry_run",
-        action="store_true",
-        help="Print the node plan and create nothing.  Needs no root.",
-    )
-    ccp.add_argument(
-        "--wait",
-        type=_wait_seconds,
-        default=0,
-        metavar="SECONDS",
-        help=(
-            "When the host has no room for a node (memory, CPU or disk "
-            "space), the node waits up to SECONDS for it instead of failing "
-            "at once (default: 0)"
-        ),
-    )
+    add_options(ccp, cluster=True)
     ccp.set_defaults(func=cmd_cluster_create)
 
 
