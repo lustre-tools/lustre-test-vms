@@ -78,7 +78,10 @@ def test_timewarp_uses_an_available_guest_python(
         python.chmod(0o755)
 
     script = suite_run.run_script(
-        "test", "/usr/lib64/lustre", "sanity", timewarp=True
+        "test",
+        "/usr/lib64/lustre",
+        "sanity",
+        suite_run.RunOptions(timewarp=True),
     )
     initial = script.split("exec 9>/run/ltvm-timewarp.lock", 1)[0]
     result = subprocess.run(
@@ -287,7 +290,9 @@ def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
     for kind in ("cluster", "vm"):
         t = suite_run.SuiteTarget("c", kind, "v", ["v", "v2"])
         with pytest.raises(RuntimeError, match="single VM"):
-            suite_run.start(t, "r", "sanity", timewarp=True)
+            suite_run.start(
+                t, "r", "sanity", suite_run.RunOptions(timewarp=True)
+            )
     vm = VMInfo("v", "", os_id="rocky9")
     monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
     monkeypatch.setattr(timewarp.ClusterInfo, "all_names", lambda: ["c"])
@@ -379,7 +384,10 @@ def test_forked_worker_starts_the_clock_on_the_inherited_mount(
     monkeypatch.setattr(timewarp, "build", lambda vm: ko)
     exports = "export MOUNT=/mnt/lustre\n"
     suite_run.start(
-        vm_target, "r-timewarp", "sanity", timewarp=True, fork_mount=exports
+        vm_target,
+        "r-timewarp",
+        "sanity",
+        suite_run.RunOptions(timewarp=True, fork_mount=exports),
     )
     data = ssh.calls[-1][2]
     assert data
@@ -464,15 +472,15 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     start = Mock()
     monkeypatch.setattr(suite_run, "start", start)
     ops.start("vm", {"suite": "sanity", "tests": None}, "sanity.1-timewarp")
-    assert start.call_args.kwargs["timewarp"]
-    assert start.call_args.kwargs["timewarp_budget"] is None
+    assert start.call_args.args[3].timewarp
+    assert start.call_args.args[3].timewarp_budget is None
     cfg = suite_queue.config_from_args(
         parser.parse_args([*enabled, "--timewarp-budget", "600", "sanity"])
     )
     suite_queue.Ops(cfg, tmp_path).start(
         "vm", {"suite": "sanity", "tests": None}, "sanity.1-timewarp"
     )
-    assert start.call_args.kwargs["timewarp_budget"] == 600
+    assert start.call_args.args[3].timewarp_budget == 600
     sleep = Mock()
     monkeypatch.setattr(suite_queue.time, "sleep", sleep)
     ops.wait("vm", "run-timewarp", 4)
@@ -534,8 +542,8 @@ def test_mixed_queue_plan(
     monkeypatch.setattr(suite_run, "start", start := Mock())
     cfg["timewarp_budget"] = 200
     ops.start("vm", {"suite": "sanity", "shape": "c2"}, "sanity.1")
-    assert start.call_args.kwargs["timewarp"] is False
-    assert start.call_args.kwargs["timewarp_budget"] is None
+    assert start.call_args.args[3].timewarp is False
+    assert start.call_args.args[3].timewarp_budget is None
 
     def vcpus(argv: list[str]) -> str:
         return argv[argv.index("--vcpus") + 1]
@@ -2230,14 +2238,15 @@ def test_start_serializes_on_vm_lock(
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     worker = threading.Thread(
         target=suite_run._timewarp_locked(held),
-        args=(target, "a", "sanity"),
-        kwargs={"timewarp": True},
+        args=(target, "a", "sanity", suite_run.RunOptions(timewarp=True)),
     )
     worker.start()
     assert entered.wait(5)
     try:
         with pytest.raises(vm_claim.DeployInProgress):
-            suite_run.start(target, "b", "sanity", timewarp=True)
+            suite_run.start(
+                target, "b", "sanity", suite_run.RunOptions(timewarp=True)
+            )
     finally:
         release.set()
         worker.join(5)
@@ -2254,9 +2263,9 @@ def test_timewarp_start_requires_reservation(
     start = suite_run._timewarp_locked(entered)
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     with pytest.raises(vm_claim.ClaimError, match="cannot reserve"):
-        start(target, "warped", "sanity", timewarp=True)
+        start(target, "warped", "sanity", suite_run.RunOptions(timewarp=True))
     entered.assert_not_called()
-    start(target, "ordinary", "sanity")
+    start(target, "ordinary", "sanity", suite_run.RunOptions())
     entered.assert_called_once()
 
 
@@ -2277,7 +2286,9 @@ def test_timewarp_admission_precedes_guest_changes(
     monkeypatch.setattr(suite_run, "_ssh", changed)
     monkeypatch.setattr(suite_run, "_ensure_layout", changed)
     with pytest.raises(RuntimeError, match="busy"):
-        suite_run.start.__wrapped__(target, "run", "sanity", timewarp=True)  # type: ignore[attr-defined]
+        suite_run.start.__wrapped__(
+            target, "run", "sanity", suite_run.RunOptions(timewarp=True)
+        )  # type: ignore[attr-defined]
     changed.assert_not_called()
 
 
@@ -3186,15 +3197,17 @@ def test_supervise_stops_clock_at_budget(
 
 def test_run_script_passes_the_budget() -> None:
     script = suite_run.run_script(
-        "r-timewarp", "/usr/lib64/lustre", "sanity", timewarp=True
+        "r-timewarp",
+        "/usr/lib64/lustre",
+        "sanity",
+        suite_run.RunOptions(timewarp=True),
     )
     assert "guest.py --budget 1800 " in script
     script = suite_run.run_script(
         "r-timewarp",
         "/usr/lib64/lustre",
         "sanity",
-        timewarp=True,
-        timewarp_budget=0,
+        suite_run.RunOptions(timewarp=True, timewarp_budget=0),
     )
     assert "guest.py --budget 0 " in script
 

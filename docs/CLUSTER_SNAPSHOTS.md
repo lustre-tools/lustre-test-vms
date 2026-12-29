@@ -355,7 +355,7 @@ when QEMU or the jobs cannot fork. Compare with ordinary boots using
 On a machine's first job the queue:
 
 1. formats and mounts Lustre with that job's environment, through the
-   queue's own auster copy (`suite_run.run_script(mount_only=True)`):
+   queue's own auster copy (`suite_run.RunOptions(mount_only=True)`):
    llmountcleanup, auster's `setup_if_needed` (format, setupall), the
    settings sample `mount_state` compares against, and then auster
    exits before any suite.  So the mount is what a fresh job's setup

@@ -121,7 +121,10 @@ class TestRun:
     ) -> None:
         (tmp_path / "run.sh").write_text(
             suite_run.run_script(
-                "r", "/usr/lib64/lustre", "sanity", short_timeouts=True
+                "r",
+                "/usr/lib64/lustre",
+                "sanity",
+                suite_run.RunOptions(short_timeouts=True),
             )
         )
         (tmp_path / "results.yml").write_text("garbage")
@@ -160,7 +163,9 @@ class TestQueue:
 
         got: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: got.append(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: got.append(vars(options)),
         )
         ops = sq.Ops(cfg, tmp_path)
         ops.start("tt-q1", {"suite": "sanity", "tests": None}, "sanity.1")

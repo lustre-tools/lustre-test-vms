@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -118,15 +119,12 @@ class TestReadCommand:
     def test_timewarp_supervisor_preserves_auster_record(
         self, legacy: bool
     ) -> None:
-        args = dict(
-            run_id="run",
-            libdir=LIBDIR,
-            suite="conf-sanity",
-            only="32a",
-            env=["SHARED_KEY=same", "T32IMAGE=/tmp/image"],
+        args = ("run", LIBDIR, "conf-sanity")
+        options = suite_run.RunOptions(
+            only="32a", env=["SHARED_KEY=same", "T32IMAGE=/tmp/image"]
         )
-        ordinary = rr.read_command(suite_run.run_script(**args))
-        script = suite_run.run_script(**args, timewarp=True)
+        ordinary = rr.read_command(suite_run.run_script(*args, options))
+        script = suite_run.run_script(*args, replace(options, timewarp=True))
         if legacy:
             script = script.replace('exec "$timewarp_python"', "exec python3")
         virtual = rr.read_command(script)

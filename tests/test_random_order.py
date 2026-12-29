@@ -126,7 +126,9 @@ class TestReplay:
 
 class TestRunScript:
     def _script(self, **kw: Any) -> str:
-        return suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", **kw)
+        return suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", suite_run.RunOptions(**kw)
+        )
 
     def test_file_order_has_no_hook(self) -> None:
         s = self._script()
@@ -441,8 +443,10 @@ class TestQueue:
     ) -> None:
         got: dict[str, Any] = {}
 
-        def fake_start(t: Any, run_id: str, suite: str, **kw: Any) -> None:
-            got.update(kw)
+        def fake_start(
+            t: Any, run_id: str, suite: str, options: suite_run.RunOptions
+        ) -> None:
+            got.update(vars(options))
 
         monkeypatch.setattr(sq.suite_run, "start", fake_start)
         ops = sq.Ops({"random_order": {"seed": SEED, "replay": "r"}}, tmp_path)
@@ -462,7 +466,9 @@ class TestQueue:
     ) -> None:
         got: dict[str, Any] = {}
         monkeypatch.setattr(
-            sq.suite_run, "start", lambda *a, **kw: got.update(kw)
+            sq.suite_run,
+            "start",
+            lambda t, rid, suite, options: got.update(vars(options)),
         )
         ops = sq.Ops({}, tmp_path)
         monkeypatch.setattr(ops, "_t", lambda vm: None)

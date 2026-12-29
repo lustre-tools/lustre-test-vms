@@ -272,7 +272,10 @@ def test_fills_group_without_fresh_vms_and_fitting_memory_is_ordinary(
         ("3", "SKIP")
     ]
     script = suite_run.run_script(
-        "fixture-t", "/stub", "fixture", reformat_after=True
+        "fixture-t",
+        "/stub",
+        "fixture",
+        suite_run.RunOptions(reformat_after=True),
     )
     assert "if ! CLEANUP_DM_DEV=true formatall" in script
     assert "-H" in script
@@ -423,7 +426,10 @@ def test_filling_job_reformats_after_the_suite(
         'exit "$RC"\n'
     )
     generated = suite_run.run_script(
-        "fixture-run", str(base), "fixture", reformat_after=True
+        "fixture-run",
+        str(base),
+        "fixture",
+        suite_run.RunOptions(reformat_after=True),
     )
     patch = next(
         line for line in generated.splitlines() if line.startswith("sed -E -e")

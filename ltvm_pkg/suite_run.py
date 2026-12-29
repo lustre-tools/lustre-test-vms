@@ -43,10 +43,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec
+from typing import Any
 
 from . import (
     ltsh_header,
@@ -241,7 +241,7 @@ def timeouts_command(short: bool) -> str:
     )
 
 
-def short_timeouts_env(env: list[str] | None) -> list[str]:
+def short_timeouts_env(env: Sequence[str] | None) -> list[str]:
     """*env* with RECOVERY_TIMEOUT=5 added, unless it sets its own."""
     env = list(env or [])
     if not any(e.startswith("RECOVERY_TIMEOUT=") for e in env):
@@ -299,7 +299,7 @@ CLUSTER_RACES = {"replay-single": "20b"}
 
 
 def cluster_race_env(
-    suite: str, env: list[str] | None, only: str | None
+    suite: str, env: Sequence[str] | None, only: str | None
 ) -> list[str]:
     """*env* with <SUITE>_EXCEPT for *suite*'s CLUSTER_RACES, unless *env*
     sets that variable itself or *only* names one of the subtests."""
@@ -463,147 +463,145 @@ def check_inherited_mount(vm: VMInfo, env: list[str]) -> str:
     )
 
 
-def run_script(
-    run_id: str,
-    libdir: str,
-    suite: str,
-    *,
-    only: str | None = None,
-    except_: str | None = None,
-    start_at: str | None = None,
-    stop_at: str | None = None,
-    env: list[str] | None = None,
-    reformat: bool = True,
-    slow: bool = False,
-    short_timeouts: bool = False,
-    real_nids: bool = False,
-    timewarp: bool = False,
-    timewarp_budget: int = TIMEWARP_BUDGET,
-    layout: str = "",
-    keep_mounted: bool = False,
-    reuse: bool = False,
-    fork_mount: str | None = None,
-    stop_on_error: str | None = None,
-    mount_only: bool = False,
-    fresh_mount: bool = False,
-    check_pi: bool = False,
-    random_seed: int | None = None,
-    random_record: dict[str, Any] | None = None,
-    census: bool = False,
-    trim_targets: bool = False,
-    header_checks: dict[str, dict[str, str]] | None = None,
-    reformat_after: bool = False,
-    outer: tuple[str, str] | None = None,
-) -> str:
-    """The run.sh a suite run executes in the guest.
+@dataclass(frozen=True, kw_only=True)
+class RunOptions:
+    """How a suite is run, as the caller of start() asks for it.
 
-    *outer*, a suite and its subtest that runs *suite*, runs the
-    subtests from inside that one.  Both selections go in the suites' own
-    ONLY variables, since auster's --only would reach both.
-
-    *census* logs its waits (wait_census).
-
-    *random_seed* runs the subtests in that seed's order (random_order),
-    and *random_record* is kept beside the results as
-    random_order.RECORD_FILE.
-
-    *keep_mounted* leaves Lustre mounted when the suite passes, for the
-    next run of the same suite to *reuse*, as Autotest runs a whole
-    suite on one setup.  *mount_only* stops auster right after its
-    setup has formatted and mounted Lustre and the settings are
-    sampled, running no suite: the mount the suite queue snapshots.
+    What start() finds out about the target, such as its disks, is not
+    in here: run_script() takes that beside it.
     """
-    if mount_only and not keep_mounted:
-        raise ValueError("mount_only needs keep_mounted")
-    if mount_only and random_seed is not None:
-        raise ValueError("mount_only runs no subtest to order")
-    if census and timewarp:
-        raise ValueError("the wait census cannot time a timewarp run")
-    d = run_dir(run_id)
+
+    # The subtests to run, each as auster's option of that name takes it.
+    only: str | None = None
+    except_: str | None = None
+    start_at: str | None = None
+    stop_at: str | None = None
+    # A suite and its subtest that runs this suite: the subtests are run
+    # from inside that one.
+    outer: tuple[str, str] | None = None
+    # Run the subtests in this seed's order (random_order), and keep the
+    # record beside the results as random_order.RECORD_FILE.
+    random_seed: int | None = None
+    random_record: dict[str, Any] | None = None
+    # What the queue's plan expects of each subtest's ltsh header, for
+    # the guest to check before the suite (ltsh_preflight).
+    header_checks: dict[str, dict[str, str]] | None = None
+    # The subtests whose failure stops the suite.
+    stop_on_error: str | None = None
+
+    # VAR=value words for auster.
+    env: Sequence[str] = ()
+    slow: bool = False
+    short_timeouts: bool = False
+    real_nids: bool = False
+    # Log every node's waits (wait_census).
+    census: bool = False
+    # Skip idle guest time.  No budget means TIMEWARP_BUDGET.
+    timewarp: bool = False
+    timewarp_budget: int | None = None
+
+    # Format before the suite, and after one that fills the targets.
+    reformat: bool = True
+    reformat_after: bool = False
+    # Leave Lustre mounted when the suite passes, for the next run of the
+    # same suite to *reuse*, as Autotest runs a whole suite on one setup.
+    keep_mounted: bool = False
+    reuse: bool = False
+    # The exports of the mount a fork took over from its template
+    # (check_inherited_mount).  The suite runs on that mount.
+    fork_mount: str | None = None
+    # Stop auster right after its setup has formatted and mounted Lustre
+    # and the settings are sampled, running no suite: the mount the suite
+    # queue snapshots.  For a fork template, *fresh_mount* leaves out the
+    # unmount before it, as nothing is mounted yet, and the sample.
+    mount_only: bool = False
+    fresh_mount: bool = False
+
+
+def _auster_argv(
+    d: str, suite: str, options: RunOptions
+) -> tuple[list[str], list[str]]:
+    """auster's own command line, and the variables that select subtests
+    where its options cannot."""
     auster = [f"{d}/auster", "-k", "-v"]
-    if slow:
+    if options.slow:
         # auster's -s is SLOW=yes; the suite is a positional.
         auster.append("-s")
-    if reformat:
+    if options.reformat:
         auster.append("-r")
-    auster += ["-H", "-d", f"{d}/logs", outer[0] if outer else suite]
+    auster += [
+        "-H",
+        "-d",
+        f"{d}/logs",
+        options.outer[0] if options.outer else suite,
+    ]
     selected = []
-    if outer:
-        selected.append(f"{only_var(outer[0])}={outer[1]}")
-        if only:
-            selected.append(f"{only_var(suite)}={only}")
-    elif only:
-        auster += ["--only", only]
-    if except_:
-        auster += ["--except", except_]
-    if start_at:
-        auster += ["--start-at", start_at]
-    if stop_at:
-        auster += ["--stop-at", stop_at]
-    if stop_on_error:
+    if options.outer:
+        # Both selections go in the suites' own ONLY variables, since
+        # auster's --only would reach both.
+        selected.append(f"{only_var(options.outer[0])}={options.outer[1]}")
+        if options.only:
+            selected.append(f"{only_var(suite)}={options.only}")
+    elif options.only:
+        auster += ["--only", options.only]
+    if options.except_:
+        auster += ["--except", options.except_]
+    if options.start_at:
+        auster += ["--start-at", options.start_at]
+    if options.stop_at:
+        auster += ["--stop-at", options.stop_at]
+    if options.stop_on_error:
         # The suite exits at once, without cleanup, when one of these
         # fails (auster's STOP_NOW_RC): the state stays for debugging.
-        auster += ["--stop-on-error", stop_on_error]
-    lines = [
-        "#!/bin/bash",
-        *([SHORT_TIMEOUTS_MARK] if short_timeouts else []),
-        *([REAL_NIDS_MARK] if real_nids else []),
-        f"echo $$ > {d}/pid",
+        auster += ["--stop-on-error", options.stop_on_error]
+    return auster, selected
+
+
+def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
+    """The lines that take the guest's timewarp lock and reset its clock,
+    then make the changes start() makes over ssh for an ordinary run."""
+    # A snapshot may include a supervisor and its still running suite.
+    return [
+        "timewarp_python=",
+        "for candidate in python3 python3.11; do",
+        '  if "$candidate" -c \'import sys; '
+        "sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then",
+        '    timewarp_python="$candidate"',
+        "    break",
+        "  fi",
+        "done",
+        "[[ -n $timewarp_python ]] || { "
+        "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
+        f"echo rc=125 > {d}/done; exit 125; }}",
+        "exec 9>/run/ltvm-timewarp.lock",
+        "flock -n 9 || { echo 'another timewarp run is active' >&2; "
+        f"echo rc=125 > {d}/done; exit 125; }}",
+        "touch /run/ltvm-timewarp.active",
+        "(",
+        "set -e",
+        f'"$timewarp_python" {d}/guest.py --reset --keep-active',
+        layout,
+        timeouts_command(options.short_timeouts),
+        real_nids_command(options.real_nids),
+        ")",
+        f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
+        f"echo rc=125 > {d}/done; exit 125; }}",
     ]
-    if timewarp:
-        # A snapshot may include a supervisor and its still running suite.
-        lines += [
-            "timewarp_python=",
-            "for candidate in python3 python3.11; do",
-            '  if "$candidate" -c \'import sys; '
-            "sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then",
-            '    timewarp_python="$candidate"',
-            "    break",
-            "  fi",
-            "done",
-            "[[ -n $timewarp_python ]] || { "
-            "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
-            f"echo rc=125 > {d}/done; exit 125; }}",
-            "exec 9>/run/ltvm-timewarp.lock",
-            "flock -n 9 || { echo 'another timewarp run is active' >&2; "
-            f"echo rc=125 > {d}/done; exit 125; }}",
-            "touch /run/ltvm-timewarp.active",
-            "(",
-            "set -e",
-            f'"$timewarp_python" {d}/guest.py --reset --keep-active',
-            layout,
-            timeouts_command(short_timeouts),
-            real_nids_command(real_nids),
-            ")",
-            f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
-            f"echo rc=125 > {d}/done; exit 125; }}",
-        ]
-    lines += [
-        f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
-        f"export LUSTRE={libdir}",
-        "sed -i -E 's/^(export +)?CLEANUP_DM_DEV=.*/CLEANUP_DM_DEV=false/'"
-        " cfg/local.sh",
-        # For the timing store: ldiskfs and ZFS durations differ.
-        "grep -o 'FSTYPE:-[a-z0-9]*' cfg/local.sh 2>/dev/null | tail -1 |"
-        f" cut -d- -f2 > {d}/fstype",
-        DEBUG_SIZE_EXPORT,
-    ]
-    if random_seed is not None:
-        lines += random_order.run_lines(d, random_record)
-    assigns = env_assignments([*(env or []), *selected])
-    if header_checks:
-        lines += ltsh_preflight.install(d, header_checks)
-        assigns += ltsh_preflight.env(d)
+
+
+def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
+    """The lines that take over the mount the suite is to run on, or
+    unmount, so that auster makes a new one."""
     cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
-    if fork_mount is not None:
-        lines += [
+    if options.fork_mount is not None:
+        return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
-            f"\tprintf '%s' {shlex.quote(fork_mount)} > {d}/mounted.env &&",
+            f"\tprintf '%s' {shlex.quote(options.fork_mount)} > {d}/mounted.env &&",
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo rc=1 > {d}/done; exit 1; }}",
         ]
-    elif reuse:
-        lines += [
+    if options.reuse:
+        return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
             "\t"
             + " ".join([*assigns, "bash", "-c", shlex.quote(REUSE_CHECK)])
@@ -611,8 +609,16 @@ def run_script(
             f"\t. {d}/mounted.env && echo yes > {d}/reused ||",
             f"\t{{ echo no > {d}/reused; {cleanup}; }}",
         ]
-    elif not fresh_mount:
-        lines.append(cleanup)
+    return [] if options.fresh_mount else [cleanup]
+
+
+def _auster_copy_lines(
+    d: str, options: RunOptions, check_pi: bool
+) -> list[str]:
+    """The lines that write the run's copy of auster, which has hooks
+    around its setup and in place of its cleanup, and the files the hooks
+    source."""
+    lines = []
     setup_hooks = []
     if check_pi:
         from . import nvme_pi
@@ -623,7 +629,7 @@ def run_script(
             "LTVM_PI",
         ]
         setup_hooks.append(f". {d}/check-pi.sh")
-    if real_nids:
+    if options.real_nids:
         lines += [
             f"cat > {d}/real-nids.sh <<'LTVM_NIDS'",
             REAL_NIDS_HOOK.rstrip("\n"),
@@ -631,7 +637,7 @@ def run_script(
         ]
         setup_hooks.append(f". {d}/real-nids.sh {d}/real-nids")
     cleanup_hook = ""
-    if keep_mounted and not fresh_mount:
+    if options.keep_mounted and not options.fresh_mount:
         # Sample the mount settings after setup and before cleanup so
         # mount_state can tell whether another run may reuse the mount.
         start, end = f"{d}/{mount_state.START}", f"{d}/{mount_state.END}"
@@ -651,7 +657,7 @@ def run_script(
         "LTVM_DROP",
     ]
     before_setup = ""
-    if keep_mounted or reuse or fork_mount is not None:
+    if options.keep_mounted or options.reuse or options.fork_mount is not None:
         lines += [
             f"cat > {d}/exports.sh <<'LTVM_EXPORTS'",
             MOUNT_EXPORTS_HOOK.rstrip("\n"),
@@ -663,10 +669,10 @@ def run_script(
             f"else . {d}/exports.sh save {d}/exports.names; fi"
         )
     setup_hooks.append(f". {d}/drop-cache.sh {d}/drop-cache")
-    if mount_only:
+    if options.mount_only:
         setup_hooks.append("exit 0")
     post_format = ""
-    if reformat_after:
+    if options.reformat_after:
         post_format = (
             # The suite may have removed its dm-flakey devices in its own shell,
             # which leaves their names in auster's: go back to the real ones.
@@ -688,37 +694,94 @@ def run_script(
             f"{{ echo 'NVMe PI: cannot install auster mount check' >&2; "
             f"echo rc=1 > {d}/done; exit 1; }}"
         )
-    if real_nids:
+    if options.real_nids:
         lines.append(
             f"grep -qF '. {d}/real-nids.sh' {d}/auster || "
             f"{{ echo 'ltvm: cannot install the --real-nids check' >&2; "
             f"echo rc=1 > {d}/done; exit 1; }}"
         )
-    ordered = (
-        random_order.env(random_seed, suite, d)
-        if random_seed is not None
-        else []
-    )
-    if trim_targets and not mount_only and suite_trim.enabled(suite, only):
+    return lines
+
+
+def run_script(
+    run_id: str,
+    libdir: str,
+    suite: str,
+    options: RunOptions = RunOptions(),
+    *,
+    layout: str = "",
+    check_pi: bool = False,
+    trim_targets: bool = False,
+) -> str:
+    """The run.sh a suite run executes in the guest.
+
+    The rest is what start() found out about the target.  *layout* is the
+    shell that writes its disks into cfg/local.sh, which a timewarp run
+    does under its own lock.  *check_pi* checks the mount for NVMe PI.
+    *trim_targets* trims the targets after the subtests that fill them.
+    """
+    if options.mount_only and not options.keep_mounted:
+        raise ValueError("mount_only needs keep_mounted")
+    if options.mount_only and options.random_seed is not None:
+        raise ValueError("mount_only runs no subtest to order")
+    if options.census and options.timewarp:
+        raise ValueError("the wait census cannot time a timewarp run")
+    d = run_dir(run_id)
+    auster, selected = _auster_argv(d, suite, options)
+    lines = [
+        "#!/bin/bash",
+        *([SHORT_TIMEOUTS_MARK] if options.short_timeouts else []),
+        *([REAL_NIDS_MARK] if options.real_nids else []),
+        f"echo $$ > {d}/pid",
+    ]
+    if options.timewarp:
+        lines += _timewarp_lines(d, options, layout)
+    lines += [
+        f"cd {libdir}/tests || {{ echo rc=127 > {d}/done; exit 127; }}",
+        f"export LUSTRE={libdir}",
+        "sed -i -E 's/^(export +)?CLEANUP_DM_DEV=.*/CLEANUP_DM_DEV=false/'"
+        " cfg/local.sh",
+        # For the timing store: ldiskfs and ZFS durations differ.
+        "grep -o 'FSTYPE:-[a-z0-9]*' cfg/local.sh 2>/dev/null | tail -1 |"
+        f" cut -d- -f2 > {d}/fstype",
+        DEBUG_SIZE_EXPORT,
+    ]
+    if options.random_seed is not None:
+        lines += random_order.run_lines(d, options.random_record)
+    assigns = env_assignments([*options.env, *selected])
+    if options.header_checks:
+        lines += ltsh_preflight.install(d, options.header_checks)
+        assigns += ltsh_preflight.env(d)
+    lines += _mount_lines(d, options, assigns)
+    lines += _auster_copy_lines(d, options, check_pi)
+    if (
+        trim_targets
+        and not options.mount_only
+        and suite_trim.enabled(suite, options.only)
+    ):
         lines += suite_trim.install_lines()
         assigns.append(f"{suite_trim.ENV}=1")
-    run = [*assigns, *ordered, shlex.join(["bash", *auster])]
-    if timewarp:
+    if options.random_seed is not None:
+        assigns += random_order.env(options.random_seed, suite, d)
+    run = " ".join([*assigns, shlex.join(["bash", *auster])])
+    if options.timewarp:
+        budget = options.timewarp_budget
+        if budget is None:
+            budget = TIMEWARP_BUDGET
         lines.append(
-            f'exec "$timewarp_python" {d}/guest.py --budget {int(timewarp_budget)} '
-            f"{d}/run.sh env " + " ".join(run)
+            f'exec "$timewarp_python" {d}/guest.py --budget {int(budget)} '
+            f"{d}/run.sh env {run}"
         )
-        return "\n".join(lines) + "\n"
-    if census:
+    elif options.census:
         lines += [
             *wait_census.run_lines(run_id),
-            " ".join(run),
+            run,
             "rc=$?",
             f": > {wait_census.run_dir(run_id)}/stop",
             f"echo rc=$rc > {d}/done",
         ]
     else:
-        lines += [" ".join(run), f"echo rc=$? > {d}/done"]
+        lines += [run, f"echo rc=$? > {d}/done"]
     return "\n".join(lines) + "\n"
 
 
@@ -1819,68 +1882,39 @@ def _ensure_layout(
         )
 
 
-P = ParamSpec("P")
+_Start = Callable[[SuiteTarget, str, str, RunOptions], None]
 
 
-def _timewarp_locked(
-    fn: Callable[Concatenate[SuiteTarget, P], None],
-) -> Callable[Concatenate[SuiteTarget, P], None]:
+def _timewarp_locked(fn: _Start) -> _Start:
     """*fn* under the VM's deploy lock when it starts a timewarp run."""
 
     @functools.wraps(fn)
-    def locked(t: SuiteTarget, /, *args: P.args, **kwargs: P.kwargs) -> None:
+    def locked(
+        t: SuiteTarget, run_id: str, suite: str, options: RunOptions
+    ) -> None:
         lock = (
             vm_claim.deploy_lock(t.exec_node, required=True)
-            if kwargs.get("timewarp")
+            if options.timewarp
             else contextlib.nullcontext()
         )
         with lock:
-            fn(t, *args, **kwargs)
+            fn(t, run_id, suite, options)
 
     return locked
 
 
 @_timewarp_locked
-def start(
-    t: SuiteTarget,
-    run_id: str,
-    suite: str,
-    *,
-    only: str | None = None,
-    except_: str | None = None,
-    start_at: str | None = None,
-    stop_at: str | None = None,
-    env: list[str] | None = None,
-    reformat: bool = True,
-    slow: bool = False,
-    short_timeouts: bool = False,
-    real_nids: bool = False,
-    timewarp: bool = False,
-    timewarp_budget: int | None = None,
-    keep_mounted: bool = False,
-    reuse: bool = False,
-    fork_mount: str | None = None,
-    stop_on_error: str | None = None,
-    mount_only: bool = False,
-    fresh_mount: bool = False,
-    random_seed: int | None = None,
-    random_record: dict[str, Any] | None = None,
-    census: bool = False,
-    header_checks: dict[str, dict[str, str]] | None = None,
-    reformat_after: bool = False,
-    outer: tuple[str, str] | None = None,
-) -> None:
+def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     """Write run.sh for *suite* and start it detached on the target.
-    *census* sets up the wait census on every node first.
 
     Raises Unreachable when the node does not answer and RuntimeError
     when the launch fails; a bad layout still dies, as for `suite run`.
     """
     from .vm_commands import _os_family_for_vm
 
-    if timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
+    if options.timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
         raise RuntimeError("--timewarp requires a single VM, not a cluster")
-    if census and timewarp:
+    if options.census and options.timewarp:
         raise RuntimeError("--wait-census cannot be used with --timewarp")
     exec_vm = VMInfo.load(t.exec_node)
     vms = {t.exec_node: exec_vm}
@@ -1892,28 +1926,28 @@ def start(
 
         if problem := nvme_pi.suite_problem(suite):
             raise RuntimeError(problem)
-        if timewarp:
+        if options.timewarp:
             raise RuntimeError("--timewarp cannot be used on NVMe PI shapes")
-        if any(e == "FSTYPE=zfs" for e in env or []):
+        if any(e == "FSTYPE=zfs" for e in options.env):
             raise RuntimeError("NVMe PI shapes require ldiskfs")
-    if timewarp:
+    if options.timewarp:
         from .timewarp import check_guest, payload
 
         check_guest(exec_vm)
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
     boots = {}
-    if timewarp:
+    if options.timewarp:
         boots = boot_ids(t.nodes, before=active_run_check())
     layout = ""
     # A fork inherits the layout its template mounted.
-    if timewarp and fork_mount is None:
+    if options.timewarp and options.fork_mount is None:
         from .deploy import test_disks_script
 
         layout = test_disks_script(
             exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
         )
-    elif not timewarp and fork_mount is None:
+    elif not options.timewarp and options.fork_mount is None:
         _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
         from .cluster_failover import require_no_moved_facets
@@ -1922,8 +1956,14 @@ def start(
         power_api.refresh([t.name])
     trim_targets = not any(vm.disk_prealloc for vm in vms.values())
     if t.kind == "cluster":
-        env = cluster_race_env(suite, env, only)
-        if trim_targets and not mount_only and suite_trim.enabled(suite, only):
+        options = replace(
+            options, env=cluster_race_env(suite, options.env, options.only)
+        )
+        if (
+            trim_targets
+            and not options.mount_only
+            and suite_trim.enabled(suite, options.only)
+        ):
             for node, vm in vms.items():
                 if node == t.exec_node:
                     continue
@@ -1937,54 +1977,32 @@ def start(
                     raise RuntimeError(
                         f"could not install trim hook on {node}: {r.stderr.strip()}"
                     )
+    if options.short_timeouts:
+        options = replace(options, env=short_timeouts_env(options.env))
     script = run_script(
         run_id,
         libdir,
         suite,
-        only=only,
-        except_=except_,
-        start_at=start_at,
-        stop_at=stop_at,
-        env=short_timeouts_env(env) if short_timeouts else env,
-        reformat=reformat,
-        slow=slow,
-        short_timeouts=short_timeouts,
-        real_nids=real_nids,
-        timewarp=timewarp,
-        timewarp_budget=(
-            TIMEWARP_BUDGET if timewarp_budget is None else timewarp_budget
-        ),
+        options,
         layout=layout,
-        keep_mounted=keep_mounted,
-        reuse=reuse,
-        fork_mount=fork_mount,
-        stop_on_error=stop_on_error,
-        mount_only=mount_only,
-        fresh_mount=fresh_mount,
         check_pi=check_pi,
-        random_seed=random_seed,
-        random_record=random_record,
-        census=census,
         trim_targets=trim_targets,
-        header_checks=header_checks,
-        reformat_after=reformat_after,
-        outer=outer,
     )
-    if census:
+    if options.census:
         start_census(t, run_id, libdir)
-    if timewarp:
+    if options.timewarp:
         script = payload(exec_vm, script)
     else:
         boots = boot_ids(
             t.nodes,
             before=(_CHECK_CLOCK if t.kind == "cluster" else "")
-            + timeouts_command(short_timeouts)
+            + timeouts_command(options.short_timeouts)
             + "\n"
-            + real_nids_command(real_nids),
+            + real_nids_command(options.real_nids),
         )
     r = _ssh(
         t.exec_node,
-        launch_command(run_id, boots, timewarp=timewarp),
+        launch_command(run_id, boots, timewarp=options.timewarp),
         stdin=script,
         timeout=60,
     )
@@ -2509,20 +2527,22 @@ def _run_suite(args: argparse.Namespace) -> int:
             t,
             run_id,
             args.suite,
-            only=chosen["only"],
-            except_=chosen["except_"],
-            start_at=chosen["start_at"],
-            stop_at=chosen["stop_at"],
-            env=env,
-            reformat=not args.no_reformat,
-            slow=args.slow,
-            short_timeouts=getattr(args, "short_timeouts", False),
-            real_nids=getattr(args, "real_nids", False),
-            timewarp=timewarp,
-            timewarp_budget=budget,
-            random_seed=seed,
-            random_record=order_rec,
-            census=census,
+            RunOptions(
+                only=chosen["only"],
+                except_=chosen["except_"],
+                start_at=chosen["start_at"],
+                stop_at=chosen["stop_at"],
+                env=env,
+                reformat=not args.no_reformat,
+                slow=args.slow,
+                short_timeouts=getattr(args, "short_timeouts", False),
+                real_nids=getattr(args, "real_nids", False),
+                timewarp=timewarp,
+                timewarp_budget=budget,
+                random_seed=seed,
+                random_record=order_rec,
+                census=census,
+            ),
         )
     except Unreachable as e:
         die(str(e), EXIT_UNREACHABLE)

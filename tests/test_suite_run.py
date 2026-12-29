@@ -144,8 +144,8 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity",
+            suite_run.RunOptions(env=["CONFIG=cfg/site.sh"]),
             trim_targets=True,
-            env=["CONFIG=cfg/site.sh"],
         )
         assert _auster_line(s).startswith(
             "CONFIG=cfg/site.sh LTVM_TRIM_TARGETS=1 bash "
@@ -171,7 +171,10 @@ class TestRunScript:
     ) -> None:
         needs_gnu_sed()
         s = suite_run.run_script(
-            RID, "/usr/lib64/lustre", "sanity", keep_mounted=True
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(keep_mounted=True),
         )
         d = f"/root/ltvm-suite/{RID}"
         sed = next(x for x in s.splitlines() if x.startswith("sed -E"))
@@ -200,8 +203,7 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity",
-            keep_mounted=True,
-            mount_only=True,
+            suite_run.RunOptions(keep_mounted=True, mount_only=True),
         )
         d = f"/root/ltvm-suite/{RID}"
         assert "llmountcleanup.sh" in s
@@ -225,7 +227,9 @@ class TestRunScript:
             f". {d}/drop-cache.sh {d}/drop-cache; exit 0"
         )
         with pytest.raises(ValueError):
-            suite_run.run_script(RID, "/x", "sanity", mount_only=True)
+            suite_run.run_script(
+                RID, "/x", "sanity", suite_run.RunOptions(mount_only=True)
+            )
 
     @pytest.mark.skipif(not _bash4(), reason="extglob in [[ ]] needs bash 4")
     def test_a_run_on_a_kept_mount_inherits_what_setup_exported(
@@ -279,8 +283,7 @@ class TestRunScript:
                 RID,
                 "/usr/lib64/lustre",
                 "sanity",
-                reuse=True,
-                fork_mount=fork_mount,
+                suite_run.RunOptions(reuse=True, fork_mount=fork_mount),
             )
         # It is made only where the suite runs, and a fork checks the
         # mount on every client.
@@ -289,7 +292,10 @@ class TestRunScript:
     def test_fork_reuses_the_checked_mount(self) -> None:
         exports = "export mds1_dev=/dev/mapper/mds1_flakey\n"
         s = suite_run.run_script(
-            RID, "/usr/lib64/lustre", "sanity", reuse=True, fork_mount=exports
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(reuse=True, fork_mount=exports),
         )
         assert exports in s
         assert "mounted.env" in s
@@ -301,9 +307,9 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity",
-            keep_mounted=True,
-            mount_only=True,
-            fresh_mount=True,
+            suite_run.RunOptions(
+                keep_mounted=True, mount_only=True, fresh_mount=True
+            ),
         )
         assert "llmountcleanup.sh" not in s
         assert "state.start" not in s
@@ -348,7 +354,9 @@ class TestRunScript:
         )
         monkeypatch.setattr(suite_run, "run_script", launch)
         with pytest.raises(Launched):
-            suite_run.start(target, RID, "sanity", **options)
+            suite_run.start(
+                target, RID, "sanity", suite_run.RunOptions(**options)
+            )
         assert layouts == (["vm"] if written else [])
 
     def test_every_run_drops_the_page_cache_after_its_setup(
@@ -409,9 +417,9 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity",
-            env=["SHARED_KEY=true"],
-            keep_mounted=True,
-            reuse=True,
+            suite_run.RunOptions(
+                env=["SHARED_KEY=true"], keep_mounted=True, reuse=True
+            ),
         )
         lines = s.splitlines()
         check = next(i for i, x in enumerate(lines) if "init_test_env" in x)
@@ -436,7 +444,9 @@ class TestRunScript:
         """DEBUG_SIZE is libcfs's default, 5 MB per possible CPU, on
         every run, so test-framework puts back a buffer a test resized
         (sanity 63c: 512 MB) instead of leaving it."""
-        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", **kw)
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", suite_run.RunOptions(**kw)
+        )
         lines = s.splitlines()
         export = suite_run.DEBUG_SIZE_EXPORT.splitlines()
         i = lines.index(export[0])
@@ -468,7 +478,10 @@ class TestRunScript:
 
     def test_a_given_debug_size_wins(self) -> None:
         s = suite_run.run_script(
-            RID, "/usr/lib64/lustre", "sanity", env=["DEBUG_SIZE=64"]
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(env=["DEBUG_SIZE=64"]),
         )
         assert any(
             x.startswith("DEBUG_SIZE=64 ") and "auster -k" in x
@@ -524,14 +537,19 @@ class TestRunScript:
 
     def test_no_reformat_keeps_h(self) -> None:
         s = suite_run.run_script(
-            RID, "/usr/lib64/lustre", "sanity", reformat=False
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(reformat=False),
         )
         argv = shlex.split(_auster_line(s))
         assert "-r" not in argv
         assert "-H" in argv
 
     def test_slow_is_a_flag_and_the_suite_stays_positional(self) -> None:
-        s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity", slow=True)
+        s = suite_run.run_script(
+            RID, "/usr/lib64/lustre", "sanity", suite_run.RunOptions(slow=True)
+        )
         argv = shlex.split(_auster_line(s))
         assert argv[:7] == [
             "bash",
@@ -547,7 +565,10 @@ class TestRunScript:
 
     def test_only_is_one_quoted_word(self) -> None:
         s = suite_run.run_script(
-            RID, "/usr/lib64/lustre", "sanity", only="42a 39r"
+            RID,
+            "/usr/lib64/lustre",
+            "sanity",
+            suite_run.RunOptions(only="42a 39r"),
         )
         line = _auster_line(s)
         assert line.endswith("sanity --only '42a 39r'")
@@ -559,8 +580,7 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity",
-            only="56x 56y",
-            stop_on_error="56x,56y",
+            suite_run.RunOptions(only="56x 56y", stop_on_error="56x,56y"),
         )
         argv = shlex.split(_auster_line(s))
         assert argv[-5:] == [
@@ -576,9 +596,9 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity",
-            except_="39r 42a",
-            start_at="56",
-            stop_at="130",
+            suite_run.RunOptions(
+                except_="39r 42a", start_at="56", stop_at="130"
+            ),
         )
         argv = shlex.split(_auster_line(s))
         i = argv.index("sanity")
@@ -619,7 +639,7 @@ class TestRunScript:
             RID,
             "/usr/lib64/lustre",
             "sanity-sec",
-            env=["SHARED_KEY=true", "ODD=a b;c"],
+            suite_run.RunOptions(env=["SHARED_KEY=true", "ODD=a b;c"]),
         )
         line = _auster_line(s)
         assert line.startswith(
@@ -670,8 +690,7 @@ class TestRunScript:
             RID,
             str(libdir),
             "sanity",
-            only="42a 39r",
-            env=["SHARED_KEY=true"],
+            suite_run.RunOptions(only="42a 39r", env=["SHARED_KEY=true"]),
         )
         (d / "run.sh").write_text(script)
         subprocess.run(["bash", str(d / "run.sh")], check=True, timeout=30)
@@ -1392,7 +1411,10 @@ class TestCmdRun:
 
         monkeypatch.setattr(suite_run, "_ssh", ssh)
         suite_run.start(
-            target, RID, "sanity", only="51b", env=["CONFIG=cfg/site.sh"]
+            target,
+            RID,
+            "sanity",
+            suite_run.RunOptions(only="51b", env=["CONFIG=cfg/site.sh"]),
         )
 
         for node in nodes:

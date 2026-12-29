@@ -3477,7 +3477,7 @@ before.
 of its first mount** (opt in; docs/CLUSTER_SNAPSHOTS.md, "In the suite
 queue").  On the machine's first job the queue formats and mounts with
 the job's environment through its auster copy, stopped right after
-`setup_if_needed` and the settings sample (`run_script(mount_only=True)`,
+`setup_if_needed` and the settings sample (`RunOptions(mount_only=True)`,
 collected to `mounts/<machine>/`), saves snapshot `queue-mounted`, and
 runs the job on that mount.  Before each later job it restores the
 snapshot and runs the job with `reuse`, whichever suite the last job

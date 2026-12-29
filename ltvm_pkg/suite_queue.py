@@ -103,7 +103,7 @@ from . import (
 )
 from .host_setup import is_macos
 from .qemu_run import die
-from .suite_run import RunStatus, SuiteTarget, Unreachable
+from .suite_run import RunOptions, RunStatus, SuiteTarget, Unreachable
 from .suite_shape import keeps_mounted
 from .suite_shape import snapshot_shape_refusal as snapshot_shape_refusal
 from .vm_state import (
@@ -775,7 +775,7 @@ class Ops:
         self, vm: str, job: dict[str, Any], run_id: str, *, fresh: bool = False
     ) -> None:
         """Start the run that formats and mounts Lustre as *job* would,
-        and stops there (suite_run.run_script's mount_only)."""
+        and stops there (RunOptions.mount_only)."""
         spec = self.spec(job_shape(job))
         env, _sel = suite_run.split_selection(
             suite_shape.env(spec) + list(job.get("env") or [])
@@ -785,15 +785,17 @@ class Ops:
                 self._t(vm),
                 run_id,
                 job["suite"],
-                env=env,
-                # Jobs of any suite and either SLOW start from a template.
-                slow=not fresh
-                and bool(self.cfg.get("slow") or spec.get("slow")),
-                short_timeouts=bool(self.cfg.get("short_timeouts")),
-                real_nids=bool(self.cfg.get("real_nids")),
-                keep_mounted=True,
-                mount_only=True,
-                fresh_mount=fresh,
+                RunOptions(
+                    env=env,
+                    # Jobs of any suite and either SLOW start from a template.
+                    slow=not fresh
+                    and bool(self.cfg.get("slow") or spec.get("slow")),
+                    short_timeouts=bool(self.cfg.get("short_timeouts")),
+                    real_nids=bool(self.cfg.get("real_nids")),
+                    keep_mounted=True,
+                    mount_only=True,
+                    fresh_mount=fresh,
+                ),
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
@@ -930,26 +932,28 @@ class Ops:
                 self._t(vm),
                 run_id,
                 job["suite"],
-                only=" ".join(only) if only else sel.get("only"),
-                except_=excl or None,
-                start_at=None if only else sel.get("start_at"),
-                stop_at=None if only else sel.get("stop_at"),
-                env=env,
-                slow=bool(self.cfg.get("slow") or spec.get("slow")),
-                short_timeouts=bool(self.cfg.get("short_timeouts")),
-                real_nids=bool(self.cfg.get("real_nids")),
-                timewarp=timewarp,
-                timewarp_budget=self.cfg.get("timewarp_budget")
-                if timewarp
-                else None,
-                keep_mounted=not fills_targets(job)
-                and keeps_mounted(self.cfg, spec),
-                reuse=reuse,
-                fork_mount=fork_mount,
-                random_seed=seed,
-                random_record=order_rec,
-                census=bool(self.cfg.get("wait_census")),
-                **options,
+                RunOptions(
+                    only=" ".join(only) if only else sel.get("only"),
+                    except_=excl or None,
+                    start_at=None if only else sel.get("start_at"),
+                    stop_at=None if only else sel.get("stop_at"),
+                    env=env,
+                    slow=bool(self.cfg.get("slow") or spec.get("slow")),
+                    short_timeouts=bool(self.cfg.get("short_timeouts")),
+                    real_nids=bool(self.cfg.get("real_nids")),
+                    timewarp=timewarp,
+                    timewarp_budget=self.cfg.get("timewarp_budget")
+                    if timewarp
+                    else None,
+                    keep_mounted=not fills_targets(job)
+                    and keeps_mounted(self.cfg, spec),
+                    reuse=reuse,
+                    fork_mount=fork_mount,
+                    random_seed=seed,
+                    random_record=order_rec,
+                    census=bool(self.cfg.get("wait_census")),
+                    **options,
+                ),
             )
         except SystemExit as e:
             raise RuntimeError(f"could not start {run_id} on {vm}") from e
