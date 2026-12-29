@@ -2829,7 +2829,11 @@ refused with `--timewarp`, whose guest clock skips idle time.
 
 **Many suites: `ltvm suite queue`**
 ([ltvm_pkg/suite_queue.py](ltvm_pkg/suite_queue.py), planner in
-[ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  Use it rather than
+[ltvm_pkg/suite_plan.py](ltvm_pkg/suite_plan.py)).  `suite_queue` runs
+the jobs; its siblings are `queue_command` (options, start, resume),
+`queue_plan`, `queue_watch` (memory and disk), `queue_control`
+(`--status`, `--set`, `--stop`), `queue_summary`, `suite_dial`,
+`suite_timings` and `queue_base`, which they share.  Use it rather than
 a VM per suite: a static split kept every VM up until the slowest suite
 ended (47% busy in December), and the burndown queue packed by CI
 estimates that are 0.2x to 0.9x off locally.
