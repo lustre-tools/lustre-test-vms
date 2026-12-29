@@ -2930,7 +2930,7 @@ def cmd_suite_timings(args: argparse.Namespace) -> int:
 
 
 def cmd_suite_dial(args: argparse.Namespace) -> int:
-    from .suite_queue import cmd_suite_dial as run
+    from .suite_dial import cmd_suite_dial as run
 
     return run(args)
 

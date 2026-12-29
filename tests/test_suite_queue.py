@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base
+from ltvm_pkg import queue_base, suite_dial
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
@@ -2020,7 +2020,7 @@ class TestDial:
             "c3=cluster:clients=3",
         )
         cfg = sq.config_from_args(args)
-        dial = sq.dial_from_args(args, cfg)
+        dial = suite_dial.dial_from_args(args, cfg)
         assert dial is not None
         # A 3072 MB VM; 4 and 5 nodes of 1536 MB.
         assert dial.shape_gb == {"single": 3.0, "cluster": 6.0, "c3": 7.5}
@@ -2039,7 +2039,7 @@ class TestDial:
 
         def dial(*extra: str) -> Any:
             args = self._args(ltvm, tree, *extra)
-            return sq.dial_from_args(args, sq.config_from_args(args))
+            return suite_dial.dial_from_args(args, sq.config_from_args(args))
 
         d = dial("--dial", "40", "--dial-rotate", "3")
         assert (d.rotate, d.key) == (3, "abc123")
@@ -2153,7 +2153,7 @@ class TestDialOutputs:
         ):
             args = t._args(ltvm, tree, *bad)
             with pytest.raises(SystemExit):
-                sq.dial_from_args(args, sq.config_from_args(args))
+                suite_dial.dial_from_args(args, sq.config_from_args(args))
 
     def test_a_queue_writes_its_table_and_points_to_it(
         self,
@@ -2175,7 +2175,7 @@ class TestDialOutputs:
         qdir = tmp_path / "q"
         args = t._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
         assert sq.cmd_suite_queue(args) == 0
-        table = qdir / sq.DIAL_TABLE
+        table = qdir / suite_dial.DIAL_TABLE
         assert table.is_file() and table.with_suffix(".json").is_file()
         assert str(table) in capsys.readouterr().out
         saved = json.loads((qdir / queue_base.STATE).read_text())
@@ -2191,7 +2191,7 @@ class TestDialOutputs:
         from tests.test_parser_coverage import ltvm
 
         args = ltvm.build_parser().parse_args(["suite", "dial"])
-        assert sq.cmd_suite_dial(args) == 0
+        assert suite_dial.cmd_suite_dial(args) == 0
         out = capsys.readouterr().out
         meta = sp.dial_meta()
         for want in (
@@ -2211,7 +2211,7 @@ class TestDialOutputs:
         args = ltvm.build_parser().parse_args(
             ["suite", "dial", "--zfs", "--json"]
         )
-        assert sq.cmd_suite_dial(args) == 0
+        assert suite_dial.cmd_suite_dial(args) == 0
         got = json.loads(capsys.readouterr().out)
         assert got["fstype"] == "zfs" and got["alpha"] == meta["alpha"]
         assert "(zfs)" in " ".join(got["explanation"])
