@@ -2892,162 +2892,59 @@ class Queue:
         the job's limit nor the wait for a node that does not answer."""
         att = job["attempts"][-1]
         rid = att["run_id"]
-        # A memory restore can undo even an acknowledged stop.
-        needs_stop = att.get("clock_stop_requested", False)
-        stop_attempted = False
-        limit = self.job_timeout(job)
-        order = {
-            t: i
-            for i, t in enumerate(
-                run_order(self.cfg, job, att.get("only") or job.get("tests"))
-                or []
-            )
-        }
-        lost_since: float | None = None
-        current: str | None = None
-        furthest = -1
-
-        def remember_progress(progress: str) -> None:
-            nonlocal current, furthest
-            for line in reversed(progress.splitlines()):
-                marker = suite_run.CURRENT_TEST.match(line)
-                if marker and marker[1] == job["suite"]:
-                    position = order.get(marker[2], -1)
-                    if position >= furthest and position >= 0:
-                        furthest, current = position, marker[2]
-                        break
-
-        status: RunStatus | None = None
+        run = FollowedRun(self, vm, job)
         verdict = ""
-        terminal_deadline: float | None = None
-
-        def remember_reboot(found: RunStatus | None) -> None:
-            if found is not None and found.rebooted:
-                with self.lock:
-                    att["rebooted"] = list(found.rebooted)
-
-        def remember_ack(found: RunStatus | None) -> None:
-            if found is not None and found.clock_stopped:
-                with self.lock:
-                    if att.pop("cleanup_unconfirmed", None):
-                        self.save()
-
-        def new_timeline(found: RunStatus | None) -> None:
-            nonlocal status, current, furthest, needs_stop
-            status = found
-            current = None
-            furthest = -1
-            if found is not None:
-                remember_progress(found.current)
-                remember_reboot(found)
-                remember_ack(found)
-            needs_stop = True
-            with self.lock:
-                att["clock_stop_requested"] = True
-                self.save()
-
-        def verification_expired() -> bool:
-            deadline = (
-                terminal_deadline
-                if terminal_deadline is not None
-                else att["started"] + limit + paused_seconds(att, now())
-            )
-            if now() <= deadline:
-                return False
-            with self.lock:
-                att["clock_stop_requested"] = True
-                att["cleanup_unconfirmed"] = True
-                self.save()
-            return True
-
         if (seen := att.get("seen_done")) is not None and not att.get(
             "timewarp_requested"
         ):
             # prepare_resume saw the run end; contact may be gone now.
-            status = RunStatus(rid, "done", rc=seen.get("rc"))
+            run.status = RunStatus(rid, "done", rc=seen.get("rc"))
             verdict = "done"
         while not verdict:
             if self.evicted(vm):
                 verdict = "evicted"
                 break
             if self.paused(vm):
-                lost_since = None
+                run.lost_since = None
                 self.sleep(1)
                 continue
-            if needs_stop:
+            if run.needs_stop:
                 if (
                     att.get("timewarp_requested")
-                    and stop_attempted
-                    and verification_expired()
+                    and run.stop_attempted
+                    and run.verification_expired()
                 ):
                     verdict = "verification-failed"
                     break
-                stop_attempted = True
+                run.stop_attempted = True
                 if not suite_run.stop_clock(vm, rid):
-                    try:
-                        status = self.ops.status(vm, rid)
-                    except Unreachable:
-                        status = None
-                    remember_reboot(status)
-                    remember_ack(status)
-                    if status is not None and status.clock_stopped:
-                        needs_stop = False
-                        lost_since = None
-                        continue
-                    if status is not None and status.state != "running":
-                        with self.lock:
-                            att["cleanup_unconfirmed"] = True
-                        verdict = (
-                            "crash" if att.get("rebooted") else "cleanup-failed"
-                        )
-                        break
-                    if status is not None:
-                        lost_since = None
-                        if now() > att["started"] + limit + paused_seconds(
-                            att, now()
-                        ):
-                            verdict = "timeout"
-                            break
-                        self.sleep(RETRY_PAUSE)
-                        continue
-                    lost_since = lost_since or now()
-                    if verification_expired():
-                        verdict = "verification-failed"
-                        break
-                    if now() - lost_since > self.lost_seconds:
-                        self.log(
-                            f"{vm}: no clock stop acknowledgement for {rid}"
-                        )
-                        verdict = "lost"
-                        break
-                    self.sleep(RETRY_PAUSE)
+                    verdict = run.stop_unanswered()
                     continue
-                needs_stop = False
-            deadline = att["started"] + limit + paused_seconds(att, now())
-            left = max(1, int(deadline - now()))
+                run.needs_stop = False
+            left = max(1, int(run.deadline() - now()))
             try:
                 progress = self.ops.wait(vm, rid, min(WAIT_WINDOW, left))
             except Unreachable as e:
                 progress = e.stdout
-            remember_progress(progress or "")
+            run.remember_progress(progress or "")
             if self.evicted(vm) or self.paused(vm):
                 continue
             try:
-                status = self.ops.status(vm, rid)
+                status = run.status = self.ops.status(vm, rid)
             except Unreachable as e:
-                needs_stop = att.get("clock_stop_requested", False)
+                run.needs_stop = att.get("clock_stop_requested", False)
                 if self.evicted(vm) or self.paused(vm):
                     continue
-                lost_since = lost_since or now()
-                if now() - lost_since > self.lost_seconds:
+                run.lost_since = run.lost_since or now()
+                if now() - run.lost_since > self.lost_seconds:
                     self.log(f"{vm}: lost ({e})")
                     verdict = "lost"
                     break
                 self.sleep(RETRY_PAUSE)
                 continue
-            lost_since = None
-            remember_reboot(status)
-            remember_ack(status)
+            run.lost_since = None
+            run.remember_reboot(status)
+            run.remember_ack(status)
             if status is None:
                 if att.get("clock_stop_requested"):
                     self.drop_attempt(job)
@@ -3056,118 +2953,25 @@ class Queue:
                 break
             if att.get("clock_stop_requested") and not status.clock_stopped:
                 if status.state != "running":
-                    with self.lock:
-                        att["cleanup_unconfirmed"] = True
-                    verdict = (
-                        "crash" if att.get("rebooted") else "cleanup-failed"
-                    )
+                    verdict = run.ended_unconfirmed()
                     break
-                needs_stop = True
+                run.needs_stop = True
                 continue
-            remember_progress(status.current)
-            if status.rebooted:
-                # On a cluster the run lives on a client: a server that
-                # crashed and came back leaves it going, or ends it.
-                with self.lock:
-                    att["rebooted"] = list(status.rebooted)
-                self.log(
-                    f"{vm}: {', '.join(status.rebooted)} rebooted under "
-                    f"{job['id']}"
-                )
-            if status.crashed_off and "crashed_off" not in att:
-                with self.lock:
-                    att["crashed_off"] = list(status.crashed_off)
-                self.log(
-                    f"{vm}: {job['id']} crashed "
-                    f"{', '.join(status.crashed_off)} instead of cutting its "
-                    f"power: no host power service in reach"
-                )
+            run.remember_progress(status.current)
+            run.log_crashes(status)
             if status.state == "done":
                 if att.get("timewarp_requested"):
-                    if terminal_deadline is None:
-                        terminal_deadline = now() + TERMINAL_RECOVERY_SECONDS
-                    try:
-                        with vm_claim.deploy_lock(
-                            self.ops._t(vm).exec_node, required=True
-                        ):
-                            fresh = self.ops.status(vm, rid)
-                            if fresh is None or fresh.state != "done":
-                                new_timeline(fresh)
-                                if fresh is not None and fresh.state == "died":
-                                    if not fresh.clock_stopped:
-                                        with self.lock:
-                                            att["cleanup_unconfirmed"] = True
-                                    verdict = (
-                                        "crash"
-                                        if att.get("rebooted")
-                                        else "died"
-                                    )
-                                    break
-                                if verification_expired():
-                                    verdict = "verification-failed"
-                                    break
-                                continue
-                            if not fresh.clock_stopped:
-                                new_timeline(fresh)
-                                if verification_expired():
-                                    verdict = "verification-failed"
-                                    break
-                                continue
-                            status = fresh
-                            current = None
-                            furthest = -1
-                            remember_progress(fresh.current)
-                            remember_reboot(fresh)
-                            remember_ack(fresh)
-                            with self.lock:
-                                att["ending"] = True
-                            try:
-                                return self.finish_attempt(
-                                    vm,
-                                    job,
-                                    "done",
-                                    fresh,
-                                    current,
-                                    terminal=fresh,
-                                )
-                            except suite_run.TerminalChanged:
-                                with self.lock:
-                                    att.pop("ending", None)
-                                try:
-                                    fresh = self.ops.status(vm, rid)
-                                except Unreachable:
-                                    fresh = None
-                                new_timeline(fresh)
-                                if fresh is not None and fresh.state == "died":
-                                    if not fresh.clock_stopped:
-                                        with self.lock:
-                                            att["cleanup_unconfirmed"] = True
-                                    verdict = (
-                                        "crash"
-                                        if att.get("rebooted")
-                                        else "died"
-                                    )
-                                    break
-                                if verification_expired():
-                                    verdict = "verification-failed"
-                                    break
-                                continue
-                    except (
-                        vm_claim.DeployInProgress,
-                        vm_claim.ClaimError,
-                        Unreachable,
-                    ):
-                        if verification_expired():
-                            verdict = "verification-failed"
-                            break
-                        self.sleep(RETRY_PAUSE)
-                        continue
+                    ended = run.settle()
+                    if isinstance(ended, Outcome):
+                        return ended
+                    verdict = ended
+                    continue
                 verdict = "done"
                 break
             if status.state == "died" or status.rebooted:
                 verdict = "crash" if status.rebooted else "died"
                 break
-            if now() > att["started"] + limit + paused_seconds(att, now()):
+            if run.over_limit():
                 verdict = "timeout"
                 break
         with self.lock:
@@ -3176,7 +2980,7 @@ class Queue:
             if verdict != "evicted" and self.evicted(vm):
                 verdict = "evicted"
             att["ending"] = True
-        return self.finish_attempt(vm, job, verdict, status, current)
+        return self.finish_attempt(vm, job, verdict, run.status, run.current)
 
     def mount_state_check(
         self, job: dict[str, Any], att: dict[str, Any], dest: Path
@@ -4595,6 +4399,211 @@ class Queue:
             if rec["name"] == vm:
                 return int(rec["index"])
         raise KeyError(vm)
+
+
+class FollowedRun:
+    """What Queue.follow knows of the attempt it watches, and the steps
+    that change it.  Only the thread in follow uses it; what the watcher
+    threads and a later --resume read is in the attempt's record,
+    written under the queue's lock.
+
+    A step that can end the wait returns the attempt's verdict, or ""
+    for follow to look again."""
+
+    def __init__(self, q: Queue, vm: str, job: dict[str, Any]) -> None:
+        self.q = q
+        self.vm = vm
+        self.job = job
+        self.att: dict[str, Any] = job["attempts"][-1]
+        self.rid: str = self.att["run_id"]
+        # A memory restore can undo even an acknowledged stop.
+        self.needs_stop: bool = self.att.get("clock_stop_requested", False)
+        self.stop_attempted = False
+        self.limit = q.job_timeout(job)
+        self.order = {
+            t: i
+            for i, t in enumerate(
+                run_order(q.cfg, job, self.att.get("only") or job.get("tests"))
+                or []
+            )
+        }
+        # When the node stopped answering; None while it does.
+        self.lost_since: float | None = None
+        self.status: RunStatus | None = None
+        # The furthest subtest seen starting, and its place in the order.
+        self.current: str | None = None
+        self.furthest = -1
+        # Set when a timewarp run is first seen done.
+        self.terminal_deadline: float | None = None
+
+    def remember_progress(self, progress: str) -> None:
+        for line in reversed(progress.splitlines()):
+            marker = suite_run.CURRENT_TEST.match(line)
+            if marker and marker[1] == self.job["suite"]:
+                position = self.order.get(marker[2], -1)
+                if position >= self.furthest and position >= 0:
+                    self.furthest, self.current = position, marker[2]
+                    break
+
+    def remember_reboot(self, found: RunStatus | None) -> None:
+        if found is not None and found.rebooted:
+            with self.q.lock:
+                self.att["rebooted"] = list(found.rebooted)
+
+    def remember_ack(self, found: RunStatus | None) -> None:
+        if found is not None and found.clock_stopped:
+            with self.q.lock:
+                if self.att.pop("cleanup_unconfirmed", None):
+                    self.q.save()
+
+    def log_crashes(self, status: RunStatus) -> None:
+        q, vm, job, att = self.q, self.vm, self.job, self.att
+        if status.rebooted:
+            # On a cluster the run lives on a client: a server that
+            # crashed and came back leaves it going, or ends it.
+            with q.lock:
+                att["rebooted"] = list(status.rebooted)
+            q.log(
+                f"{vm}: {', '.join(status.rebooted)} rebooted under {job['id']}"
+            )
+        if status.crashed_off and "crashed_off" not in att:
+            with q.lock:
+                att["crashed_off"] = list(status.crashed_off)
+            q.log(
+                f"{vm}: {job['id']} crashed "
+                f"{', '.join(status.crashed_off)} instead of cutting its "
+                f"power: no host power service in reach"
+            )
+
+    def deadline(self) -> float:
+        """When the job is over its limit, by the time paused so far."""
+        paused = paused_seconds(self.att, now())
+        return float(self.att["started"] + self.limit + paused)
+
+    def over_limit(self) -> bool:
+        return now() > self.deadline()
+
+    def verification_expired(self) -> bool:
+        """Is the time up to have a timewarp run's end, or its stopped
+        clock, confirmed?  Then the record says it was not."""
+        deadline = (
+            self.terminal_deadline
+            if self.terminal_deadline is not None
+            else self.deadline()
+        )
+        if now() <= deadline:
+            return False
+        with self.q.lock:
+            self.att["clock_stop_requested"] = True
+            self.att["cleanup_unconfirmed"] = True
+            self.q.save()
+        return True
+
+    def ended_unconfirmed(self) -> str:
+        """The run ended and its clock was never seen stopped."""
+        with self.q.lock:
+            self.att["cleanup_unconfirmed"] = True
+        return "crash" if self.att.get("rebooted") else "cleanup-failed"
+
+    def stop_unanswered(self) -> str:
+        """The guest did not confirm that it stopped the run's clock:
+        see what became of the run."""
+        q, vm, rid = self.q, self.vm, self.rid
+        try:
+            status = q.ops.status(vm, rid)
+        except Unreachable:
+            status = None
+        self.status = status
+        self.remember_reboot(status)
+        self.remember_ack(status)
+        if status is not None and status.clock_stopped:
+            self.needs_stop = False
+            self.lost_since = None
+            return ""
+        if status is not None and status.state != "running":
+            return self.ended_unconfirmed()
+        if status is not None:
+            self.lost_since = None
+            if self.over_limit():
+                return "timeout"
+            q.sleep(RETRY_PAUSE)
+            return ""
+        self.lost_since = self.lost_since or now()
+        if self.verification_expired():
+            return "verification-failed"
+        if now() - self.lost_since > q.lost_seconds:
+            q.log(f"{vm}: no clock stop acknowledgement for {rid}")
+            return "lost"
+        q.sleep(RETRY_PAUSE)
+        return ""
+
+    def start_over(self, found: RunStatus | None) -> None:
+        """Know only what *found* says: the guest may be back at an
+        earlier time than was seen."""
+        self.status = found
+        self.current = None
+        self.furthest = -1
+        if found is not None:
+            self.remember_progress(found.current)
+            self.remember_reboot(found)
+            self.remember_ack(found)
+
+    def rewound(self, found: RunStatus | None) -> str:
+        """The end that was seen no longer holds, as after a memory
+        restore: follow the run from *found*, its clock to be stopped
+        again, unless it died or the time to confirm its end is up."""
+        self.start_over(found)
+        self.needs_stop = True
+        with self.q.lock:
+            self.att["clock_stop_requested"] = True
+            self.q.save()
+        if found is not None and found.state == "died":
+            if not found.clock_stopped:
+                with self.q.lock:
+                    self.att["cleanup_unconfirmed"] = True
+            return "crash" if self.att.get("rebooted") else "died"
+        return "verification-failed" if self.verification_expired() else ""
+
+    def settle(self) -> Outcome | str:
+        """A timewarp run was seen done.  With deploys to its node held
+        off, see that it still is and finish the attempt; the outcome
+        then, else as any step."""
+        q, vm, job, att = self.q, self.vm, self.job, self.att
+        if self.terminal_deadline is None:
+            self.terminal_deadline = now() + TERMINAL_RECOVERY_SECONDS
+        try:
+            with vm_claim.deploy_lock(q.ops._t(vm).exec_node, required=True):
+                fresh = q.ops.status(vm, self.rid)
+                if (
+                    fresh is None
+                    or fresh.state != "done"
+                    or not fresh.clock_stopped
+                ):
+                    return self.rewound(fresh)
+                self.start_over(fresh)
+                with q.lock:
+                    att["ending"] = True
+                try:
+                    return q.finish_attempt(
+                        vm, job, "done", fresh, self.current, terminal=fresh
+                    )
+                except suite_run.TerminalChanged:
+                    with q.lock:
+                        att.pop("ending", None)
+                    try:
+                        fresh = q.ops.status(vm, self.rid)
+                    except Unreachable:
+                        fresh = None
+                    return self.rewound(fresh)
+        except (
+            vm_claim.DeployInProgress,
+            vm_claim.ClaimError,
+            Unreachable,
+        ):
+            if self.verification_expired():
+                return "verification-failed"
+            q.sleep(RETRY_PAUSE)
+            return ""
 
 
 class QueueWatch:
