@@ -11,26 +11,29 @@ Sources: the two brainstorms of December 2026 (round 1 in
 ## Refactoring
 
 Wanted before more is built on these functions.  Sizes are of master on
-2026-12-28; 37 functions are over 200 lines, 17,700 lines in all.
-Length alone is a poor guide: the order below weighs branches, how often
-the file changes and what would catch a mistake.  One PR per step, with
-no behaviour change in it.  About 39% of the tests touch a private
-name, so each step moves tests as well.
+2026-12-28.  Length alone is a poor guide: the order below weighs
+branches, how often the file changes and what would catch a mistake.
+One branch per step, with no behaviour change in it: compare the old and
+new code over generated cases as well as running the tests.  Many tests
+patch a private name in its module, so a step that moves code across
+modules has to move those patches too.
 
-1. **`build_parser` in `ltvm`** (5,060 lines, 11 branches).  Long but
-   flat.  Split it by command group, beside each group's handlers in
-   `ltvm_pkg/cli/`.  Low risk, and `ltvm` had 139 commits in December,
-   so it should also end most of its merge conflicts.
-2. **`_start_qemu` in `qemu_run.py`** (603 lines, 123 branches).  The
-   launch goldens pin its QEMU command line, so a mistake shows.
-3. **`cmd_suite_queue`, `finish_attempt` and `follow` in
-   `suite_queue.py`** (507, 387 and 283 lines; 181, 160 and 80
-   branches).  The most tangled code in the busiest file (168 commits in
-   December): the most to gain and the most risk.  Behaviour tests of a
-   job's life (crash, hang, eviction, retry, resume) come first.
-4. **`cmd_deploy`** (657 lines), **`cmd_cluster_create`** (605) and
-   **`_build_in_container`** (995).  Split each into its steps when it
-   next has to change, not as a project of its own.
+1. **VM options shared by `create` and `cluster create`** (started).
+   38 options are declared twice and copied by hand through up to six
+   layers, where a forgotten one is ignored without an error.  Define
+   each once, with a list of what a command leaves out and why.
+2. **`run_script` and `start` in `suite_run.py`** (29 and 26 parameters).
+   One object for how a suite is run.
+3. **`_doctor_checks` in `vm_commands.py`** (473 lines, 103 branches).
+   A list of checks, each saying what it found and what it could not
+   fix.  Its tests come first: they reach 71% of the branches.
+4. **`cmd_cluster_deploy` in `vm_cluster.py`** (422 lines, 69 branches).
+   PR #129 edits the same file.
+5. **`suite_queue.py`** (10,200 lines).  Move resume, summary, dial,
+   status and timings to modules of their own.
+6. **Small helpers with several identical copies** (`_format_bytes`,
+   `parse_cpulist`, `_kernel_input_hash` and others), and the loader that
+   24 test files repeat.
 
 ## In progress
 
