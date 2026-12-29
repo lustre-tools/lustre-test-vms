@@ -36,6 +36,7 @@ from . import (
     queue_base,
     queue_command,
     queue_control,
+    queue_plan,
     queue_summary,
     suite_queue,
     suite_schedule,
@@ -170,7 +171,7 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
 
         if why_not := _refusal(image):
             problems.append(why_not)
-    for check in (suite_queue.check_variants, suite_queue.check_rdma):
+    for check in (queue_plan.check_variants, queue_plan.check_rdma):
         if why_not := _refusal(check, cfg, jobs):
             problems.append(why_not)
     if cfg.get("snapshots"):

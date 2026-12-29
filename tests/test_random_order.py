@@ -17,6 +17,7 @@ import pytest
 from ltvm_pkg import (
     queue_base,
     queue_command,
+    queue_plan,
     queue_summary,
     run_record,
     suite_run,
@@ -564,7 +565,7 @@ class TestQueue:
             f"ltvm suite queue sanity --random-seed {seed}"
         )
         assert queue_command.random_order_config(argparse.Namespace()) == {}
-        lines = sq.random_order_lines(cfg)
+        lines = queue_plan.random_order_lines(cfg)
         assert lines[0].startswith(f"random order: seed {seed}")
 
     def test_resume_refuses_a_new_order(self, tmp_path: Path) -> None:

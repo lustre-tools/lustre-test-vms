@@ -54,7 +54,6 @@ from . import (
     queue_base,
     queue_command,
     suite_plan,
-    suite_queue,
     suite_run,
     suite_shape,
 )
@@ -899,7 +898,7 @@ class Bisect:
             return "--no-snapshots"
         if not c.get("fresh_vm"):
             return "runs may share a VM"
-        why = suite_queue.snapshot_shape_refusal(
+        why = suite_shape.snapshot_shape_refusal(
             {"keep_mounted": True},
             c["shape"],
         )

@@ -15,9 +15,11 @@ from ltvm_pkg import (
     mem_snapshot,
     queue_base,
     queue_command,
+    queue_plan,
     queue_summary,
     queue_watch,
     run_record,
+    suite_shape,
 )
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -360,17 +362,21 @@ class TestPlanAndRoom:
     def test_shapes_it_cannot_save(self) -> None:
         cfg: dict[str, Any] = {"vcpus": 2, "mem": 3072}
         single = {"kind": "single", "mdts": 1, "osts": 2}
-        assert sq.snapshot_shape_refusal(cfg, single) is None
+        assert suite_shape.snapshot_shape_refusal(cfg, single) is None
         assert "failover" in str(
-            sq.snapshot_shape_refusal(cfg, {**single, "failover": True})
+            suite_shape.snapshot_shape_refusal(
+                cfg, {**single, "failover": True}
+            )
         )
-        assert sq.snapshot_shape_refusal({**cfg, "keep_mounted": False}, single)
+        assert suite_shape.snapshot_shape_refusal(
+            {**cfg, "keep_mounted": False}, single
+        )
         for opt, what in (
             ("--nic=passthrough:0000:01:00.0", "passthrough"),
             ("--ost-pi=type1", "NVMe PI"),
             ("--p2pmem", "p2pmem"),
         ):
-            why = sq.snapshot_shape_refusal(
+            why = suite_shape.snapshot_shape_refusal(
                 {**cfg, "create_opts": [opt]}, single
             )
             assert why and what in why
@@ -385,10 +391,13 @@ class TestPlanAndRoom:
                 "fo": {"kind": "cluster", "failover": True},
             },
         }
-        lines = sq.snapshot_lines(cfg, ["fo", "single"])
+        lines = queue_plan.snapshot_lines(cfg, ["fo", "single"])
         assert "snapshots: single mount once" in lines[0]
         assert lines[1].startswith("snapshots: not for fo (failover")
-        assert sq.snapshot_lines({**cfg, "snapshots": False}, ["single"]) == []
+        assert (
+            queue_plan.snapshot_lines({**cfg, "snapshots": False}, ["single"])
+            == []
+        )
 
     def test_snapshot_counts_overrides_and_nvme_once(
         self, tmp_path: Path

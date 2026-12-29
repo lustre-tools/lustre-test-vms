@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import deploy, queue_command, queue_summary
+from ltvm_pkg import deploy, queue_command, queue_plan, queue_summary
 from ltvm_pkg import lustre_version as lv
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -396,7 +396,7 @@ class TestRoles:
         ]
         for d in deploys:
             assert _ltvm().build_parser().parse_args(d).only_nodes
-        lines = sq.interop_lines(cfg)
+        lines = queue_plan.interop_lines(cfg)
         assert lines[0].startswith("interop: MDS 2.17.60_181_ge5c461d from ")
         assert lines[1].strip() == f"OSS 2.16.1 from {older} on rocky8"
         assert "clients 2.15.8_22_g27828ab" in lines[2]

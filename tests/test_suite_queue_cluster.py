@@ -21,6 +21,7 @@ from ltvm_pkg import (
     podman_run,
     queue_base,
     queue_command,
+    queue_plan,
     queue_summary,
     suite_timings,
 )
@@ -684,13 +685,13 @@ class TestSelinuxShapes:
             _cjob("b", ["2"], 60),
         ]
         with pytest.raises(SystemExit):
-            sq.check_variants(ops.cfg, jobs)
+            queue_plan.check_variants(ops.cfg, jobs)
         assert seen == [("rocky8", None, "selinux")]
         err = capsys.readouterr().err
         assert "ltvm build image rocky8 --variant selinux" in err
         # Nothing to check without a selinux shape.
         seen.clear()
-        sq.check_variants(ops.cfg, [_cjob("b", ["2"], 60)])
+        queue_plan.check_variants(ops.cfg, [_cjob("b", ["2"], 60)])
         assert seen == []
 
 
@@ -962,7 +963,7 @@ def _split(tmp_path: Path, suites: list[str], **kw: Any):
     args = _args(
         suites=suites, subtests_file=str(f), subtests_key="split", **kw
     )
-    specs, sel = sq.selections_from_args(args, cfg)
+    specs, sel = queue_plan.selections_from_args(args, cfg)
     jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
     return args, specs, jobs, tree
 
@@ -1040,7 +1041,7 @@ class TestSplit:
 
     def test_subtests_in_no_list_are_reported(self, tmp_path: Path) -> None:
         args, specs, _, tree = _split(tmp_path, ["rs", "sec"])
-        assert sq.unclassified(args, specs, tree) == {"rs": ["90"]}
+        assert queue_plan.unclassified(args, specs, tree) == {"rs": ["90"]}
 
     def test_a_single_key_reads_a_file_with_environment_keys(
         self, tmp_path: Path
@@ -1051,7 +1052,7 @@ class TestSplit:
             subtests_file=str(f),
             subtests_key="cluster",
         )
-        specs, sel = sq.selections_from_args(args, {})
+        specs, sel = queue_plan.selections_from_args(args, {})
         jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
         assert {j["id"]: j["only"] for j in jobs} == {
             "sec+SHARED_KEY-true": ["1", "2"],
@@ -1069,7 +1070,7 @@ class TestSplitToNamedShapes:
         f.write_text(json.dumps({"cs": entry}))
         cfg = {**CFG, "shapes": _shapes(*defs), "default_shape": "single"}
         args = _args(suites=["cs"], subtests_file=str(f), subtests_key="split")
-        specs, sel = sq.selections_from_args(args, cfg)
+        specs, sel = queue_plan.selections_from_args(args, cfg)
         return sp.plan(specs, tree, 3600, selections=sel, ci=None)
 
     def test_a_shapes_list_takes_its_subtests_from_the_others(
@@ -1218,7 +1219,7 @@ class TestCommandWithShapes:
         script.parent.mkdir(parents=True)
         script.write_text("run_test sanity example\nrun_test sanityn example\n")
         cfg = {"shapes": ss.shapes_from_args([], {}), "default_shape": "single"}
-        specs = sq.fit_shapes([sp.SuiteSpec("sanity-compr")], cfg)
+        specs = queue_plan.fit_shapes([sp.SuiteSpec("sanity-compr")], cfg)
         [job] = sp.plan(specs, tmp_path, 2400, ci=None)
         assert job["only"] is None
         assert cfg["shapes"][job["shape"]]["mem"] == 3072
@@ -1515,11 +1516,11 @@ class TestReviewFixes2:
             args = _args(
                 suites=["cs"], subtests_file=str(f), subtests_key="split"
             )
-            specs, sel = sq.selections_from_args(args, cfg)
+            specs, sel = queue_plan.selections_from_args(args, cfg)
             jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
-            return {j["shape"]: j["only"] for j in jobs}, sq.unclassified(
-                args, specs, tree
-            )
+            return {
+                j["shape"]: j["only"] for j in jobs
+            }, queue_plan.unclassified(args, specs, tree)
 
         got, left = plan({"single": ["1", "56"], "cluster": ["56a", "57"]})
         assert got == {"single": ["1", "56b"], "cluster": ["56a", "57"]}
@@ -1547,7 +1548,7 @@ class TestReviewFixes2:
             "lustre_tree": str(tree),
         }
         args = _args(subtests_file=str(f), subtests_key="split")
-        specs, _ = sq.selections_from_args(args, cfg)
+        specs, _ = queue_plan.selections_from_args(args, cfg)
         assert [(s.suite, s.shape) for s in specs] == [
             ("krb", "c3"),
             ("krb", "cluster"),
@@ -2052,7 +2053,7 @@ class TestPlacedSubtests:
             "lustre_tree": str(tree),
         }
         args = _args(subtests_file=str(f), subtests_key="split")
-        specs, sel = sq.selections_from_args(args, cfg)
+        specs, sel = queue_plan.selections_from_args(args, cfg)
         return sp.plan(specs, tree, 3600, selections=sel, ci=None)
 
     def test_shapes_lists_mark_their_jobs(self, tmp_path: Path) -> None:
@@ -2342,7 +2343,7 @@ class TestFileShapes:
         assert cfg["shapes"]["c3"]["clients"] == 2
         # Every suite the file names plans onto shapes the queue knows.
         args = _args(subtests_file=str(f), subtests_key="split")
-        specs, _ = sq.selections_from_args(args, cfg)
+        specs, _ = queue_plan.selections_from_args(args, cfg)
         assert {x.shape for x in specs} == named | {"single", "cluster"}
         assert all(x.kind == cfg["shapes"][x.shape]["kind"] for x in specs)
 
@@ -2422,6 +2423,6 @@ def test_pi_subtest_routing(
         assert argv[argv.index("--ost-pi") + 1] == ops.spec(shape)["ost_pi"]
         assert "--timewarp" not in argv
         assert (
-            sq.snapshot_shape_refusal(data["config"], ops.spec(shape))
+            ss.snapshot_shape_refusal(data["config"], ops.spec(shape))
             == "NVMe PI disks"
         )

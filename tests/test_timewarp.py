@@ -26,6 +26,7 @@ import pytest
 from ltvm_pkg import (
     queue_base,
     queue_command,
+    queue_plan,
     queue_summary,
     suite_queue,
     suite_run,
@@ -443,9 +444,9 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
             "ost_disks": 2,
         }
         job = _job("sanity", ["1"], 5)
-        assert suite_queue.plan_forks([job], cfg) is None
+        assert queue_plan.plan_forks([job], cfg) is None
         assert job["fork_group"]
-        suite_queue.plan_timewarp(cfg, [job])
+        queue_plan.plan_timewarp(cfg, [job])
         q = suite_queue.Queue(
             tmp_path,
             {"config": cfg, "jobs": [job], "vms": []},
@@ -605,7 +606,7 @@ def test_queue_ineligible_create_options(
     monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
     cfg = {"timewarp": True, "create_opts": create_opts}
-    suite_queue.plan_timewarp(cfg, [_job("sanity", ["1"], 5)])
+    queue_plan.plan_timewarp(cfg, [_job("sanity", ["1"], 5)])
     assert cfg["timewarp_shapes"] == []
 
 

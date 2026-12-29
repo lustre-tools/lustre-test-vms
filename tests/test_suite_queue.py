@@ -15,6 +15,7 @@ import pytest
 from ltvm_pkg import (
     queue_base,
     queue_command,
+    queue_plan,
     queue_summary,
     queue_watch,
     suite_dial,
@@ -500,11 +501,11 @@ def test_target_prefers_first_meeting_it_and_untargeted_picks_fastest(
         return [_job(str(i), ["1"], 60)]
 
     monkeypatch.setattr(
-        sq,
+        queue_plan,
         "project_queue",
         lambda q, jobs: {"finish_s": finish[int(jobs[0]["id"])]},
     )
-    chosen = sq.cut_for_resources(cut, cut({}), q)
+    chosen = queue_plan.cut_for_resources(cut, cut({}), q)
     assert int(chosen[0]["id"]) == selected
 
 
@@ -526,7 +527,7 @@ def test_cut_shortens_the_tail_behind_an_indivisible_job(tmp_path):
             ]
         return [fixed, coarse]
 
-    assert sq.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
+    assert queue_plan.cut_for_resources(cut, cut({}), q) == [fixed, *halves]
     assert q.cfg["chunk_by_kind"] == {"single": 20.0}
 
 
@@ -1504,11 +1505,11 @@ class TestSelectionsFromArgs:
                 }
             )
         )
-        specs, sel = sq.selections_from_args(
+        specs, sel = queue_plan.selections_from_args(
             _args(subtests_file=str(f), subtests_key="cluster")
         )
         assert [s.suite for s in specs] == ["sanity", "recovery-small"]
-        specs, sel = sq.selections_from_args(
+        specs, sel = queue_plan.selections_from_args(
             _args(
                 suites=["sanity"],
                 subtests_file=str(f),
@@ -1524,11 +1525,13 @@ class TestSelectionsFromArgs:
 
     def test_command_line_for_a_suite_not_queued(self) -> None:
         with pytest.raises(sp.PlanError, match="not queued"):
-            sq.selections_from_args(_args(suites=["sanity"], subtests=["x=1"]))
+            queue_plan.selections_from_args(
+                _args(suites=["sanity"], subtests=["x=1"])
+            )
 
     def test_nothing_to_queue(self) -> None:
         with pytest.raises(sp.PlanError):
-            sq.selections_from_args(_args())
+            queue_plan.selections_from_args(_args())
 
 
 class TestFull:
@@ -1560,7 +1563,7 @@ class TestFull:
     ) -> None:
         self._groups(tmp_path, monkeypatch)
         given = ["sanity@cluster", "sanity-sec:SHARED_KEY=true"]
-        assert sq.with_full(given, False) == given + [
+        assert queue_plan.with_full(given, False) == given + [
             "sanity-lsnapshot",
             "sanity-sec",
         ]
@@ -1582,7 +1585,9 @@ class TestFull:
         monkeypatch.setattr(sp, "FULL_SUITES", f)
         assert sp.review_suites() == ["sanity", "sanityn"]
         assert sp.review_suites(zfs=True) == ["sanity"]
-        assert sq.with_full(["sanityn@cluster"], False, review=True) == [
+        assert queue_plan.with_full(
+            ["sanityn@cluster"], False, review=True
+        ) == [
             "sanityn@cluster",
             "sanity",
         ]

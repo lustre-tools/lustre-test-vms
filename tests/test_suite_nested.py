@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_summary, suite_run, suite_shape
+from ltvm_pkg import queue_plan, queue_summary, suite_run, suite_shape
 from ltvm_pkg import suite_nested as sn
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
@@ -155,11 +155,11 @@ def _plan(
     **args: Any,
 ) -> dict[str, dict[str, Any]]:
     cfg = cfg if cfg is not None else _cfg(tree)
-    specs, sel = sq.selections_from_args(
+    specs, sel = queue_plan.selections_from_args(
         _args(suites=list(suites), **args), cfg
     )
     jobs = sp.plan(
-        sq.fit_shapes(specs, cfg), tree, chunk, selections=sel, ci=None
+        queue_plan.fit_shapes(specs, cfg), tree, chunk, selections=sel, ci=None
     )
     return {j["id"]: j for j in jobs}
 
@@ -316,7 +316,7 @@ class TestPlan:
 
     def test_must_run_covers_the_inner_subtests(self, tree: Path) -> None:
         cfg = _cfg(tree)
-        specs, sel = sq.selections_from_args(
+        specs, sel = queue_plan.selections_from_args(
             _args(suites=["sanity-compr"]), cfg
         )
         req = sp.MustRun(

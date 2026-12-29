@@ -17,6 +17,7 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_hosts,
+    queue_plan,
     suite_fork,
     suite_plan,
     suite_shape,
@@ -492,7 +493,7 @@ class TestPlan:
         def eligible(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
             cfg["timewarp_shapes"] = shapes
 
-        monkeypatch.setattr(sq, "plan_timewarp", eligible)
+        monkeypatch.setattr(queue_plan, "plan_timewarp", eligible)
         monkeypatch.setattr(
             sq.Queue,
             "timewarp_key",
@@ -566,7 +567,9 @@ class TestPlan:
         monkeypatch.setitem(
             suite_shape.SUBTEST_NEEDS, "sanity", {"2": suite_shape.SSK}
         )
-        monkeypatch.setattr(sq, "ssk_shape_problem", lambda *a: "no keys")
+        monkeypatch.setattr(
+            queue_plan, "ssk_shape_problem", lambda *a: "no keys"
+        )
         note = "note: 1 shared key subtests will skip, no keys\n"
         assert (
             queue_command.cmd_suite_queue(_plan(tree, "--dry-run", "sanity"))
@@ -618,7 +621,9 @@ class TestStart:
         tmp_path: Path,
     ) -> None:
         monkeypatch.setattr(
-            sq, "plan_forks", lambda jobs, cfg, check=None: "forks: some"
+            queue_plan,
+            "plan_forks",
+            lambda jobs, cfg, check=None: "forks: some",
         )
         qdir = tmp_path / "q"
         args = _plan(
@@ -670,7 +675,9 @@ class TestStart:
 
         monkeypatch.setattr(suite_fork, "host_problem", problem)
         monkeypatch.setattr(
-            sq, "plan_forks", lambda jobs, cfg, check=None: f"off: {check()}"
+            queue_plan,
+            "plan_forks",
+            lambda jobs, cfg, check=None: f"off: {check()}",
         )
         assert (
             queue_command.cmd_suite_queue(_plan(tree, "sanity", "--dry-run"))

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_command, vm_cluster
+from ltvm_pkg import queue_base, queue_command, queue_plan, vm_cluster
 from ltvm_pkg import run_record as rr
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -442,7 +442,7 @@ class TestQueue:
         assert "has no Lustre" in capsys.readouterr().err
 
     def test_plan_names_the_image(self) -> None:
-        lines = sq.image_lustre_lines(
+        lines = queue_plan.image_lustre_lines(
             {
                 "image_lustre": {
                     "version": VERSION,
@@ -455,7 +455,7 @@ class TestQueue:
             f"lustre: {VERSION}, the image's (rocky9 5.14-rhel9.9); "
             "no tree is deployed"
         ]
-        assert sq.image_lustre_lines({}) == []
+        assert queue_plan.image_lustre_lines({}) == []
 
 
 @pytest.mark.parametrize(

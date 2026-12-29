@@ -15,6 +15,7 @@ import pytest
 from ltvm_pkg import (
     cluster_failover,
     disk_floor,
+    queue_plan,
     suite_fork,
     vm_cluster,
     vm_state,
@@ -384,10 +385,10 @@ def test_a_missing_server_image_stops_the_queue_early(
     monkeypatch.setattr(vm_state, "resolve_os_artifacts", resolve)
     job = {"suite": "sanity", "shape": "s", "kind": "cluster"}
     good = _ops("cluster:mds_kernel=5.14-rhel9.8,target=rocky9")
-    sq.check_variants(good.cfg, [job])
+    queue_plan.check_variants(good.cfg, [job])
     bad = _ops("cluster:mds_kernel=5.14-rhel9.4,target=rocky9")
     with pytest.raises(SystemExit):
-        sq.check_variants(bad.cfg, [job])
+        queue_plan.check_variants(bad.cfg, [job])
     err = capsys.readouterr().err
     assert "ltvm build image rocky9 --kernel 5.14-rhel9.4" in err
 

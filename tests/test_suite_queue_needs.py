@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_command
+from ltvm_pkg import queue_command, queue_plan
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -165,7 +165,9 @@ class TestQueue:
         shapes = ss.shapes_from_args(["single-osts8=single:mdts=2"], CFG)
         specs = [sp.SuiteSpec("sanity-ec", [], "single", "single")]
         with pytest.raises(sp.PlanError):
-            sq.fit_shapes(specs, {"shapes": shapes, "default_shape": "single"})
+            queue_plan.fit_shapes(
+                specs, {"shapes": shapes, "default_shape": "single"}
+            )
 
 
 class TestSubtestNeeds:
