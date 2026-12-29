@@ -19,12 +19,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg.cli.shared_args import (
+    _TARGET_FLAG_DEST,
+    ParentParsers,
+    Subparsers,
+)
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
     _error,
     _output,
 )
+from ltvm_pkg.completion import complete_targets, complete_vms
+from ltvm_pkg.deploy import FSTYPES
 from ltvm_pkg.lustre_build import read_staging_meta
 
 
@@ -1026,3 +1033,224 @@ def cmd_llmount(args: argparse.Namespace) -> int:
         return EXIT_OK
     except SystemExit as e:
         return int(e.code) if e.code is not None else EXIT_ERROR
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_deploy_parser(sub: Subparsers, shared: ParentParsers) -> None:
+    """Register ``ltvm deploy-lustre``."""
+    sp = sub.add_parser(
+        "deploy-lustre",
+        parents=[shared.common, shared.force_compat],
+        help="Deploy Lustre to a VM",
+    )
+    sp.add_argument(
+        "--kernel",
+        default=None,
+        help="Kernel to deploy for; it must be the one the VM boots, which "
+        "is the default",
+    )
+    _dep_vm = sp.add_argument("vm", help="VM name")
+    _dep_vm.completer = complete_vms  # type: ignore[attr-defined]
+    # Optional positional target; also accepts --target.
+    _dep_target = sp.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="OS target for kernel modules (default: auto-detect from VM); "
+        "also accepts --target",
+    )
+    _dep_target.completer = complete_targets  # type: ignore[attr-defined]
+    sp.add_argument(
+        "--lustre-tree",
+        default=None,
+        help="Path to Lustre source tree "
+        "(default: bundled fetch output, else cwd)",
+    )
+    sp.add_argument(
+        "--build",
+        dest="lustre_tree",
+        default=None,
+        help="Alias for --lustre-tree (matches `cluster deploy`)",
+    )
+    sp.add_argument(
+        "--mount", action="store_true", help="Mount filesystem after deploy"
+    )
+    sp.add_argument(
+        "--mount-timeout",
+        dest="mount_timeout",
+        type=int,
+        default=None,
+        metavar="SECONDS",
+        help="Time limit for llmount.sh under --mount (default: 3 "
+        "minutes plus 1 per target, 3 per target on ZFS)",
+    )
+    sp.add_argument(
+        "--userspace-only",
+        action="store_true",
+        help="Deploy only userspace (tools, tests) -- skip kernel modules and depmod",
+    )
+    sp.add_argument(
+        "--ost-count",
+        dest="ost_count",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Run N OSTs; those past the VM's OST disks are file-backed "
+        "in its root filesystem, sized to fit it.  Kept in cfg/local.sh "
+        "by later deploys; 0 goes back to one OST per disk.",
+    )
+    sp.add_argument(
+        "--ram-osts",
+        dest="ram_osts",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Back N OSTs with brd ram devices instead of virtio disks, "
+        "for benchmarks that want the OST's backing store out of the "
+        "measurement.  Overrides the OSTDEV mapping from --ost-disks.",
+    )
+    sp.add_argument(
+        "--ram-ost-size",
+        dest="ram_ost_size",
+        type=int,
+        default=32,
+        metavar="GB",
+        help="Size of each ram device in GiB (default: 32).  brd allocates "
+        "on write, so this is a ceiling rather than a reservation -- but "
+        "the memory is real and is not reclaimed until the device is "
+        "removed.",
+    )
+    sp.add_argument(
+        "--ram-mdt",
+        dest="ram_mdt",
+        action="store_true",
+        help="Put the MDT on a ram device too (default: leave it alone)",
+    )
+    sp.add_argument(
+        "--zfs",
+        action="store_true",
+        default=False,
+        help="Build Lustre --with-zfs and install ZFS into the VM "
+        "alongside it.  Implies --fstype zfs unless --fstype says "
+        "otherwise.",
+    )
+    sp.add_argument(
+        "--zfs-version",
+        default=None,
+        metavar="VER",
+        help="OpenZFS release to use (default: the target's zfs.version "
+        "in targets.yaml).  Implies --zfs.",
+    )
+    sp.add_argument(
+        "--zfs-source",
+        dest="zfs_source",
+        default=None,
+        metavar="DIR",
+        help="Build OpenZFS from this source tree instead of a release, "
+        "and ship it.  Implies --zfs.",
+    )
+    sp.add_argument(
+        "--dkms",
+        action="store_true",
+        default=False,
+        help="Ship modules that dkms built from Lustre's and ZFS's DKMS "
+        "packages (RHEL family targets).  Implies --zfs.",
+    )
+    sp.add_argument(
+        "--zfs-arc-max",
+        dest="zfs_arc_max",
+        default=None,
+        metavar="SIZE",
+        help="Cap on the ZFS ARC for a ZFS deploy: auto (default: a "
+        "quarter of the VM's memory, at least 640M), off (ZFS's own "
+        "default, most of memory), a size (768M, 1G) or a share of "
+        "memory (30%%).  LTVM_ZFS_ARC_MAX sets it when this is not given.",
+    )
+    sp.add_argument(
+        "--configure",
+        help="Extra configure arguments for the build, as for `build "
+        "lustre` (e.g. --configure=--enable-crypto).  The build always "
+        "runs when this is given; it is incremental.",
+    )
+    sp.add_argument(
+        "--lnds",
+        default=None,
+        metavar="LIST",
+        help="Build the hardware LNDs too, as for `build lustre` "
+        "(kfi, efa, or all), and ship kfabric.ko with kkfilnd.  The "
+        "build always runs when this is given.",
+    )
+    sp.add_argument(
+        "--e2fsprogs",
+        default=None,
+        metavar="BUILD",
+        help="Install this e2fsprogs over the image's own: a directory of "
+        "RPMs, a Whamcloud release (1.47.4-wc2), a Jenkins build "
+        "(e2fsprogs-reviews/1612) or the URL of a page linking the RPMs",
+    )
+    sp.add_argument(
+        "--fstype",
+        choices=FSTYPES,
+        default=None,
+        help="Pin FSTYPE in the VM's cfg/local.sh, which is what "
+        "llmount.sh and auster read (default: keep what an earlier "
+        "deploy pinned).  FSTYPE in the environment still wins.  "
+        "With --userspace-only, zfs needs ZFS on the VM already.",
+    )
+    _dep_tflag = sp.add_argument(
+        "--target",
+        dest=_TARGET_FLAG_DEST,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    _dep_tflag.completer = complete_targets  # type: ignore[attr-defined]
+    sp.set_defaults(func=cmd_deploy)
+
+
+def add_llmount_parsers(
+    sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm llmount`` and ``llumount``."""
+    sp = sub.add_parser(
+        "llmount",
+        parents=[common],
+        help="Mount (or unmount) Lustre inside a VM",
+    )
+    _llm_vm = sp.add_argument("vm", help="VM name")
+    _llm_vm.completer = complete_vms  # type: ignore[attr-defined]
+    sp.add_argument(
+        "--cleanup",
+        action="store_true",
+        default=False,
+        help="Unmount: run llmountcleanup.sh && lustre_rmmod "
+        "(same as `ltvm llumount`)",
+    )
+    sp.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="Command timeout in seconds (default: 300)",
+    )
+    sp.set_defaults(func=cmd_llmount)
+
+    # -- llumount: unmount spelled the way Lustre spells it --
+    # (llmount.sh / llumount.sh).  Same handler as `llmount --cleanup`,
+    # which stays supported for existing scripts.
+    sp = sub.add_parser(
+        "llumount",
+        parents=[common],
+        help="Unmount Lustre inside a VM (same as llmount --cleanup)",
+    )
+    _llum_vm = sp.add_argument("vm", help="VM name")
+    _llum_vm.completer = complete_vms  # type: ignore[attr-defined]
+    sp.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="Command timeout in seconds (default: 300)",
+    )
+    sp.set_defaults(func=cmd_llmount, cleanup=True)

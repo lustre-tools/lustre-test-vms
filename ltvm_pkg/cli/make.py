@@ -18,6 +18,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
@@ -25,6 +26,7 @@ from ltvm_pkg.cli.util import (
     _output,
     _stdout_to_stderr,
 )
+from ltvm_pkg.completion import complete_targets
 from ltvm_pkg.local_install import (
     MANIFEST_PATH,
     LocalImage,
@@ -409,3 +411,143 @@ def cmd_make_reinstall(args: argparse.Namespace) -> int:
                 hint="Fix the error above, then run: ltvm make-install",
             )
     return rc
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
+    """Register ``ltvm make-install``, ``make-uninstall`` and
+    ``make-reinstall``."""
+    # These run ON a machine ltvm built (an ltvm VM, or a cloud node
+    # booted from `ltvm target export --format gce`) and install into
+    # that machine's own /.  deploy-lustre is the build-host-side
+    # counterpart that pushes into a VM over ssh.
+    sp = sub.add_parser(
+        "make-install",
+        parents=[shared.common, shared.kernel, shared.force_compat],
+        help="Build a Lustre checkout and `make install` it onto THIS "
+        "machine (run inside an ltvm-built VM or cloud node)",
+    )
+    _add_make_common(sp)
+    sp.add_argument(
+        "--lustre-tree",
+        default=None,
+        help="Path to the Lustre source tree (default: cwd)",
+    )
+    sp.add_argument(
+        "--zfs",
+        action="store_true",
+        default=False,
+        help="Build Lustre --with-zfs and install ZFS into / alongside it",
+    )
+    sp.add_argument(
+        "--zfs-version",
+        default=None,
+        metavar="VER",
+        help="OpenZFS release to use (default: the target's zfs.version "
+        "in targets.yaml).  Implies --zfs.",
+    )
+    sp.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=None,
+        help="Parallel make jobs",
+    )
+    sp.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Force a full rebuild instead of an incremental make",
+    )
+    sp.set_defaults(func=cmd_make_install)
+
+    sp = sub.add_parser(
+        "make-uninstall",
+        parents=[shared.common],
+        help="Remove the Lustre that `ltvm make-install` put on THIS machine",
+    )
+    _add_make_common(sp)
+    sp.add_argument(
+        "--lustre-tree",
+        default=None,
+        help="Path to the Lustre source tree (default: cwd).  Required "
+        "because make-uninstall is the other half of make-install, "
+        "which is a source-tree command.",
+    )
+    sp.add_argument(
+        "--no-unload",
+        dest="no_unload",
+        action="store_true",
+        help="Don't try to unload Lustre modules first",
+    )
+    sp.set_defaults(func=cmd_make_uninstall)
+
+    sp = sub.add_parser(
+        "make-reinstall",
+        parents=[shared.common, shared.kernel, shared.force_compat],
+        help="make-uninstall followed by make-install, on THIS machine",
+    )
+    _add_make_common(sp)
+    sp.add_argument(
+        "--lustre-tree",
+        default=None,
+        help="Path to the Lustre source tree (default: cwd)",
+    )
+    sp.add_argument(
+        "--zfs",
+        action="store_true",
+        default=False,
+        help="Build Lustre --with-zfs and install ZFS into / alongside it",
+    )
+    sp.add_argument(
+        "--zfs-version",
+        default=None,
+        metavar="VER",
+        help="OpenZFS release to use (default: the target's zfs.version "
+        "in targets.yaml).  Implies --zfs.",
+    )
+    sp.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=None,
+        help="Parallel make jobs",
+    )
+    sp.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Force a full rebuild instead of an incremental make",
+    )
+    sp.add_argument(
+        "--no-unload",
+        dest="no_unload",
+        action="store_true",
+        help="Don't try to unload Lustre modules first",
+    )
+    sp.set_defaults(func=cmd_make_reinstall)
+
+
+def _add_make_common(sp: argparse.ArgumentParser) -> None:
+    _mk_t = sp.add_argument(
+        "--target",
+        default=None,
+        help="OS target this machine's image came from "
+        "(default: read /etc/ltvm-image.json, else guess from "
+        "/etc/os-release)",
+    )
+    _mk_t.completer = complete_targets  # type: ignore[attr-defined]
+    sp.add_argument(
+        "--variant",
+        default=None,
+        help="Target variant (default: from the image stamp, else base)",
+    )
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        help="Proceed even though this machine has no ltvm image "
+        "stamp (make-install writes into /), and let uninstall "
+        "remove module files while Lustre is still loaded",
+    )

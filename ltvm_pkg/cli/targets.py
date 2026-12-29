@@ -21,6 +21,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ltvm_pkg.cli.build import add_target_build_parser, add_target_clean_parser
+from ltvm_pkg.cli.fetch import (
+    add_delete_parser,
+    add_fetch_parser,
+    add_promote_parser,
+    add_publish_parser,
+)
+from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers, _add_target_arg
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -29,6 +37,7 @@ from ltvm_pkg.cli.util import (
     _load_target_args,
     _output,
 )
+from ltvm_pkg.completion import complete_kernels
 from ltvm_pkg.lustre_compat import ValidationResult
 from ltvm_pkg.target_config import LustreMode
 
@@ -1189,3 +1198,200 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if result.status == "refuse" and force:
         return EXIT_OK
     return exit_code
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
+    """Register ``ltvm target`` and its actions."""
+    target_parser = sub.add_parser(
+        "target",
+        parents=[shared.common],
+        help="Target OS management "
+        "(list/show/build/clean/delete/archive/restore/validate/fetch/export/"
+        "publish/promote)",
+    )
+    target_sub = target_parser.add_subparsers(
+        dest="target_action", metavar="<action>"
+    )
+
+    _add_list_parser(target_sub, shared.common)
+    _add_show_parser(target_sub, shared.common)
+    add_target_build_parser(target_sub, shared)
+    add_target_clean_parser(target_sub, shared.common)
+    add_delete_parser(target_sub, shared.common)
+    _add_archive_parsers(target_sub, shared.common)
+    _add_validate_parser(target_sub, shared)
+    add_fetch_parser(target_sub, shared.common)
+    _add_export_parser(target_sub, shared)
+    add_publish_parser(target_sub, shared)
+    add_promote_parser(target_sub, shared.common)
+
+    def _target_no_action(args: argparse.Namespace) -> int:
+        target_parser.print_help()
+        return EXIT_ERROR
+
+    target_parser.set_defaults(func=_target_no_action)
+
+
+def _add_list_parser(
+    target_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    tlp = target_sub.add_parser(
+        "list",
+        parents=[common],
+        help="List configured target OSes",
+    )
+    tlp.add_argument(
+        "list_filter",
+        nargs="?",
+        choices=["local", "remote"],
+        default=None,
+        metavar="[local|remote]",
+        help="Only show rows with a local build (local) or a "
+        "published remote release (remote)",
+    )
+    tlp.add_argument(
+        "--all-arches",
+        action="store_true",
+        help="Show every architecture in separate sections "
+        "(default: only the host arch, with a note about others; "
+        "JSON output always includes all arches)",
+    )
+    tlp.add_argument(
+        "--all-kernels",
+        action="store_true",
+        help="Show every declared kernel (default: only kernels that "
+        "are built locally or published remotely; JSON output always "
+        "includes all kernels)",
+    )
+    tlp.set_defaults(func=cmd_targets)
+
+
+def _add_show_parser(
+    target_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    tshp = target_sub.add_parser(
+        "show",
+        parents=[common],
+        help="Show details for one target",
+    )
+    _add_target_arg(tshp, required=True)
+    tshp.set_defaults(func=cmd_target_show)
+
+
+def _add_archive_parsers(
+    target_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm target archive`` and ``restore``."""
+    tarp = target_sub.add_parser(
+        "archive",
+        parents=[common],
+        help="Move a target's artifacts to cold storage, leaving a symlink",
+        description="Move <hot>/<target>/<arch> (every arch without "
+        "--arch) to the same path under [storage] cold in /etc/ltvm.conf "
+        "and leave a symlink, so everything that names the old path keeps "
+        "working.  Refused while a VM uses the artifacts; --force goes "
+        "ahead for stopped VMs, never running ones.",
+    )
+    _add_target_arg(tarp, required=True)
+    tarp.add_argument(
+        "--force",
+        action="store_true",
+        help="Archive even though stopped VMs use the artifacts (they "
+        "keep working through the symlink)",
+    )
+    tarp.set_defaults(func=cmd_target_archive)
+
+    trsp = target_sub.add_parser(
+        "restore",
+        parents=[common],
+        help="Move an archived target back from cold storage",
+        description="Move <cold>/<target>/<arch> (every arch without "
+        "--arch) back to the hot artifacts directory, replacing the "
+        "symlink archive left.  Refused while a VM uses the artifacts; "
+        "--force goes ahead for stopped VMs, repointing any that name "
+        "the cold path.",
+    )
+    _add_target_arg(trsp, required=True)
+    trsp.add_argument(
+        "--force",
+        action="store_true",
+        help="Restore even though stopped VMs use the artifacts, "
+        "repointing the .info and overlay of any that name a cold path",
+    )
+    trsp.set_defaults(func=cmd_target_restore)
+
+
+def _add_validate_parser(target_sub: Subparsers, shared: ParentParsers) -> None:
+    tvp = target_sub.add_parser(
+        "validate",
+        parents=[shared.common, shared.force_compat],
+        help="Check Lustre-tree compatibility for a target (read-only)",
+    )
+    _add_target_arg(tvp, required=True)
+    tvp.add_argument(
+        "--lustre-tree",
+        help="Path to Lustre source tree (default: cwd)",
+    )
+    _tvp_kernel = tvp.add_argument(
+        "--kernel",
+        help="Kernel to validate (default: from targets.yaml)",
+    )
+    _tvp_kernel.completer = complete_kernels  # type: ignore[attr-defined]
+    tvp.set_defaults(func=cmd_validate)
+
+
+def _add_export_parser(target_sub: Subparsers, shared: ParentParsers) -> None:
+    # export (bootable-disk packaging for non-ltvm users)
+    tep = target_sub.add_parser(
+        "export",
+        parents=[shared.common, shared.kernel, shared.variant],
+        help="Export base.ext4 + kernel as a bootable qcow2/raw disk, "
+        "or a Google Compute Engine image (--format gce)",
+    )
+    _add_target_arg(tep, required=True)
+    tep.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Output file (default: "
+        "artifacts/<target>/<arch>/images/<kernel>/bootable-<kernel>.<ext>; "
+        "gce-<kernel>.tar.gz for --format gce)",
+    )
+    tep.add_argument(
+        "--format",
+        choices=["qcow2", "raw", "gce"],
+        default="qcow2",
+        help="Output format (default: qcow2).  'gce' writes the "
+        "disk.raw tar.gz that Google Compute Engine's custom-image "
+        "import expects, and configures the guest for DHCP.",
+    )
+    tep.add_argument(
+        "--disk-size-gb",
+        dest="disk_size_gb",
+        type=int,
+        default=None,
+        help="Grow the exported disk to this many GiB instead of "
+        "sizing it to the rootfs.  Must be at least as large as the "
+        "rootfs needs.  A minimum, not a limit: the root partition "
+        "grows at boot to fill any larger disk it is given.",
+    )
+    tep.add_argument(
+        "--ssh-key",
+        dest="ssh_key",
+        default=None,
+        help="Public key file to append to root's authorized_keys "
+        "inside the image.  Recommended for --format gce, whose metadata "
+        "key injection needs the guest agent that only the gce variant "
+        "(--variant gce) ships.",
+    )
+    tep.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --output if it already exists",
+    )
+    tep.set_defaults(func=cmd_target_export)

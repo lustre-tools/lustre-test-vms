@@ -27,6 +27,9 @@ from typing import Any
 
 from ltvm_pkg import build_budget
 from ltvm_pkg.artifact_lock import uses_artifacts, using
+from ltvm_pkg.cli.check import add_check_parser
+from ltvm_pkg.cli.release import add_release_parser
+from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers, _add_target_arg
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
@@ -1692,3 +1695,342 @@ def _gate_lustre_validation(
         raise SystemExit(_error(result.message, use_json))
     print(f"[error] {result.message}", file=sys.stderr)
     raise SystemExit(EXIT_ERROR)
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
+    """Register ``ltvm build`` and its actions."""
+    build_parser = sub.add_parser(
+        "build",
+        parents=[shared.common],
+        help="Build artifacts "
+        "(all/check/container/kernel/image/release/lustre/zfs/mofed-kmods/"
+        "shell/status)",
+    )
+    build_sub = build_parser.add_subparsers(
+        dest="build_action", metavar="<action>"
+    )
+
+    _add_all_parser(build_sub, shared)
+    _add_container_parser(build_sub, shared)
+    _add_kernel_parser(build_sub, shared)
+    _add_image_parser(build_sub, shared)
+    add_release_parser(build_sub, shared.common)
+    _add_lustre_parser(build_sub, shared)
+    add_check_parser(build_sub, shared)
+    _add_shell_parser(build_sub, shared.common)
+    _add_zfs_parser(build_sub, shared)
+    _add_mofed_kmods_parser(build_sub, shared)
+    _add_status_parser(build_sub, shared.common)
+
+    def _build_no_action(args: argparse.Namespace) -> int:
+        build_parser.print_help()
+        return EXIT_ERROR
+
+    build_parser.set_defaults(func=_build_no_action)
+
+
+def _add_build_all_args(sp: argparse.ArgumentParser) -> None:
+    """Attach the `build all` / `target build` argument shape.
+
+    Factored out so both entry points share one definition --
+    adding an option in one place keeps both spellings in sync.
+    """
+    _add_target_arg(sp, required=True)
+    sp.add_argument(
+        "--lustre-tree", help="Path to Lustre source tree (default: cwd)"
+    )
+    sp.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Skip the interactive 'Proceed?' confirmation",
+    )
+    sp.add_argument(
+        "--skip-lustre",
+        action="store_true",
+        default=False,
+        help="Skip building Lustre against the target kernel "
+        "(and skip the post-Lustre snapshot).  Useful for fast "
+        "kernel-only iteration.",
+    )
+    sp.set_defaults(func=cmd_build_all)
+
+
+def _add_all_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
+    bap = build_sub.add_parser(
+        "all",
+        parents=[
+            shared.common,
+            shared.kernel,
+            shared.force,
+            shared.force_compat,
+            shared.variant,
+            shared.zfs,
+        ],
+        help="Build container + kernel + Lustre + image from scratch",
+    )
+    _add_build_all_args(bap)
+
+
+def _add_container_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
+    bcp = build_sub.add_parser(
+        "container",
+        parents=[shared.common, shared.variant],
+        help="Build the build container for a target",
+    )
+    _add_target_arg(bcp, required=True)
+    bcp.set_defaults(func=cmd_build_container)
+
+
+def _add_kernel_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
+    bkp = build_sub.add_parser(
+        "kernel",
+        parents=[
+            shared.common,
+            shared.kernel,
+            shared.force,
+            shared.force_compat,
+        ],
+        help="Build the kernel for a target",
+    )
+    _add_target_arg(bkp, required=True)
+    bkp.add_argument(
+        "--lustre-tree", help="Path to Lustre source tree (default: cwd)"
+    )
+    bkp.set_defaults(func=cmd_build_kernel)
+
+
+def _add_image_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
+    bip = build_sub.add_parser(
+        "image",
+        parents=[
+            shared.common,
+            shared.kernel,
+            shared.force,
+            shared.force_compat,
+            shared.variant,
+        ],
+        help="Build the VM base image for a target",
+    )
+    _add_target_arg(bip, required=True)
+    bip.add_argument(
+        "--no-lustre",
+        action="store_true",
+        help="Do not bake Lustre modules+userland into the image, "
+        "even if staging is present",
+    )
+    bip.add_argument(
+        "--lustre-tree",
+        default=None,
+        metavar="PATH",
+        help="Path to Lustre source tree (default: cwd) -- used to "
+        "find per-kernel Lustre staging to bake into the image",
+    )
+    bip.add_argument(
+        "--base-only",
+        action="store_true",
+        help="Build only the image's package layers (no kernel modules or "
+        "Lustre), which podman caches for the full image build",
+    )
+    bip.set_defaults(func=cmd_build_image)
+
+
+def _add_lustre_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
+    # Note: build lustre's --force has a slightly different meaning
+    # ("Clean and reconfigure before building") than the shared help text,
+    # but the flag behaviour is identical.
+    blp = build_sub.add_parser(
+        "lustre",
+        parents=[
+            shared.common,
+            shared.kernel,
+            shared.force,
+            shared.force_compat,
+            shared.variant,
+            shared.zfs,
+        ],
+        help="Build a Lustre source tree against the target kernel build-tree",
+    )
+    _add_target_arg(blp, required=True)
+    blp.add_argument(
+        "--lustre-tree", help="Path to Lustre source tree (default: cwd)"
+    )
+    blp.add_argument(
+        "--enable-server",
+        action="store_true",
+        default=False,
+        help="Force --enable-server (default: per targets.yaml)",
+    )
+    blp.add_argument(
+        "--disable-server",
+        action="store_true",
+        default=False,
+        help="Force --disable-server",
+    )
+    blp.add_argument(
+        "--configure",
+        help="Extra configure arguments (quoted string), e.g. "
+        "--configure --with-o2ib=no.  The = form works too.",
+    )
+    blp.add_argument(
+        "--lnds",
+        default=None,
+        metavar="LIST",
+        help="Also build these hardware LNDs, comma-separated: kfi "
+        "(kfilnd, against HPE's kfabric, built here for the kernel), "
+        "efa (efalnd, against Amazon's efa_verbs.h), or all.  "
+        "The modules ship and load, but no VM can bring up either "
+        "network: both need hardware.",
+    )
+    blp.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel jobs (default: this build's share of the host build "
+        "budget)",
+    )
+    blp.add_argument(
+        "--dkms",
+        action="store_true",
+        default=False,
+        help="Replace the staged modules, ZFS's too, with ones dkms built "
+        "from Lustre's and ZFS's DKMS packages (RHEL family targets).  "
+        "Implies --zfs for a server build.",
+    )
+    blp.add_argument(
+        "--compile-only",
+        action="store_true",
+        default=False,
+        help="Configure and make, and stop: no `make install`, nothing "
+        "staged for deploy or an image (what `build check` runs)",
+    )
+    blp.set_defaults(func=cmd_build_lustre)
+
+
+def _add_shell_parser(
+    build_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    bshp = build_sub.add_parser(
+        "shell",
+        parents=[common],
+        help="Enter build container with source mounted",
+    )
+    _add_target_arg(bshp, required=True)
+    bshp.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Path to mount in container (default: cwd)",
+    )
+    bshp.set_defaults(func=cmd_build_shell)
+
+
+def _add_zfs_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
+    bzp = build_sub.add_parser(
+        "zfs",
+        parents=[shared.common, shared.kernel, shared.force],
+        help="Build OpenZFS against the target's kernel build-tree",
+    )
+    _add_target_arg(bzp, required=True)
+    bzp.add_argument(
+        "--zfs-version",
+        default=None,
+        metavar="VER",
+        help="OpenZFS release to build (default: the target's "
+        "zfs.version in targets.yaml)",
+    )
+    bzp.add_argument(
+        "--zfs-source",
+        dest="zfs_source",
+        default=None,
+        metavar="DIR",
+        help="Build OpenZFS from this source tree (a git checkout, or an "
+        "unpacked tree) instead of a release, as version "
+        "<META version>-src-<digest of its files>",
+    )
+    bzp.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel jobs (default: this build's share of the host build "
+        "budget)",
+    )
+    bzp.set_defaults(func=cmd_build_zfs)
+
+
+def _add_mofed_kmods_parser(
+    build_sub: Subparsers, shared: ParentParsers
+) -> None:
+    bmkp = build_sub.add_parser(
+        "mofed-kmods",
+        parents=[shared.common, shared.kernel, shared.force, shared.variant],
+        help="Build MOFED kernel modules against the target's Lustre-patched kernel",
+    )
+    _add_target_arg(bmkp, required=True)
+    bmkp.set_defaults(func=cmd_build_mofed_kmods)
+
+
+def _add_status_parser(
+    build_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    bstp = build_sub.add_parser(
+        "status",
+        parents=[common],
+        help="Show build status of all targets",
+    )
+    bstp.add_argument(
+        "--why",
+        action="store_true",
+        help="For each stale artifact, name the input that changed "
+        "(from the per-input digests its meta.json records)",
+    )
+    bstp.set_defaults(func=cmd_status)
+
+
+def add_target_build_parser(
+    target_sub: Subparsers, shared: ParentParsers
+) -> None:
+    """Register ``ltvm target build``."""
+    # `target build` is an alias for `build all`: same args, same
+    # handler.  Both spellings are supported because users reach for
+    # either one (target-first vs. verb-first) -- keep them truly
+    # interchangeable by sharing the argument-attach helper above.
+    tbp = target_sub.add_parser(
+        "build",
+        parents=[
+            shared.common,
+            shared.kernel,
+            shared.force,
+            shared.force_compat,
+            shared.variant,
+            shared.zfs,
+        ],
+        help="Build container + kernel + image from scratch "
+        "(alias for `build all`)",
+    )
+    _add_build_all_args(tbp)
+
+
+def add_target_clean_parser(
+    target_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm target clean``."""
+    tcp = target_sub.add_parser(
+        "clean",
+        parents=[common],
+        help="Remove built artifacts for a target",
+    )
+    _add_target_arg(tcp, required=True)
+    tcp.add_argument(
+        "--all-arches",
+        action="store_true",
+        default=False,
+        help="Wipe every arch under artifacts/<target>/",
+    )
+    tcp.set_defaults(func=cmd_clean)

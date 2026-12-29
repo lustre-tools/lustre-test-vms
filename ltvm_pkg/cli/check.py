@@ -27,6 +27,7 @@ from typing import Any
 from ltvm_pkg import build_budget
 from ltvm_pkg import build_check as bc
 from ltvm_pkg import release_build as rb
+from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
@@ -464,3 +465,95 @@ def cmd_build_check(args: argparse.Namespace) -> int:
     finally:
         (trees_dir / f"{run_id}.lock").unlink(missing_ok=True)
         run_lock.close()
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_check_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
+    """Register ``ltvm build check``."""
+    bchk = build_sub.add_parser(
+        "check",
+        parents=[shared.common, shared.force_compat],
+        help="Compile a Lustre tree against several targets and report "
+        "pass or fail with the errors, for CI; makes no image or staging",
+    )
+    bchk.add_argument(
+        "--targets",
+        action="append",
+        metavar="TARGET[:KERNEL],...",
+        help="Targets to compile against, comma-separated, each with an "
+        "optional kernel (default: the target's); repeatable",
+    )
+    bchk.add_argument(
+        "--lustre-tree", help="Path to Lustre source tree (default: cwd)"
+    )
+    srv = bchk.add_mutually_exclusive_group()
+    srv.add_argument(
+        "--enable-server",
+        action="store_true",
+        default=False,
+        help="Build server and client for every target "
+        "(default: per targets.yaml lustre.mode)",
+    )
+    srv.add_argument(
+        "--disable-server",
+        action="store_true",
+        default=False,
+        help="Build the client only, for every target",
+    )
+    bchk.add_argument(
+        "--configure",
+        help="Extra configure arguments (quoted string), added after the "
+        "target's own.  The = form works too: --configure=--with-o2ib=no",
+    )
+    bchk.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Most targets to build at once (default: one per 4 CPUs; "
+        "fewer when memory is short)",
+    )
+    bchk.add_argument(
+        "--make-jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="make -j for each build (default: the CPUs shared out)",
+    )
+    bchk.add_argument(
+        "--prepare",
+        action="store_true",
+        default=False,
+        help="Build a missing build container or kernel first, instead "
+        "of reporting the target not ready.  Never builds an image",
+    )
+    bchk.add_argument(
+        "--max-errors",
+        type=int,
+        default=10,
+        metavar="N",
+        help="Errors to report per target (default 10)",
+    )
+    bchk.add_argument(
+        "--work-dir",
+        metavar="DIR",
+        help="Where the per-target tree copies go, and the logs unless "
+        "--log-dir (default: <artifacts>/.build-check/<user>)",
+    )
+    bchk.add_argument(
+        "--log-dir",
+        metavar="DIR",
+        help="Per-target build logs and summary.json "
+        "(default: <work-dir>/logs/<run>)",
+    )
+    bchk.add_argument(
+        "--keep-trees",
+        action="store_true",
+        default=False,
+        help="Keep each target's built tree copy (default: removed "
+        "once its build ends)",
+    )
+    bchk.set_defaults(func=cmd_build_check)
