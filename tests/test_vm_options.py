@@ -4,18 +4,28 @@ the `ltvm create` that makes each node.
 An option that one layer forgets raises nothing: the node is made
 without it.  So these run the real parser and command and look at the
 argv of the nodes' own creates.
+
+The last tests hold vm_options.py's table against what is made from it,
+for options that do not exist yet.
 """
 
 from __future__ import annotations
 
+import argparse
+import functools
 import subprocess
+import uuid
 from collections.abc import Callable
+from dataclasses import fields
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
 
 from ltvm_pkg import remote_host, vm_cluster, whpx, whpx_create
 from ltvm_pkg.cli import cluster as cli_cluster
+from ltvm_pkg.vm_options import CLUSTER_WHITEOUTS, OPTIONS, Option, VMOptions
+from ltvm_pkg.vm_state import VMInfo
 from tests.test_cluster_create import Children, children  # noqa: F401
 from tests.test_parser_coverage import ltvm
 
@@ -255,3 +265,88 @@ def test_a_node_on_another_host_gets_the_same_words(
     every = [c for c in TOGETHER if c.given != ["--shmrdma"]]
     given = [word for c in every for word in c.given]
     assert create(*NODES, *given, "--host=h1")["n1"] == _words(every)
+
+
+# -- The table ---------------------------------------------------------
+
+PASSED = [option for option in OPTIONS if option.passed]
+_parser = functools.cache(ltvm.build_parser)
+
+
+def _parsed(*words: str) -> VMOptions:
+    args = ltvm.parse_cli(_parser(), list(words))
+    if words[0] == "create":
+        assert ltvm._reconcile_target_args(args) is None
+    return VMOptions.from_args(args)
+
+
+def _options(*command: str) -> dict[str, argparse.Action]:
+    parser = _parser()
+    for word in command:
+        (sub,) = (
+            a
+            for a in parser._actions
+            if isinstance(a, argparse._SubParsersAction)
+        )
+        parser = sub.choices[word]
+    actions = {a.dest: a for a in parser._actions if a.option_strings}
+    if target := actions.pop(ltvm._TARGET_FLAG_DEST, None):
+        actions["target"] = target
+    return actions
+
+
+def _samples(option: Option) -> list[Any]:
+    """Values of *option* other than its default."""
+    if option.spelling == "switch":
+        return [True]
+    if option.spelling == "tristate":
+        return [True, False]
+    if option.type is uuid.UUID:
+        return [str(uuid.UUID(int=7))]
+    text = "-x y" if option.spelling == "joined" else "x y"
+    words = option.choices or (["7"] if option.type else [text])
+    values = [option.type(w) if option.type else w for w in words]
+    return [(*values, *values)] if option.spelling == "repeat" else values
+
+
+def test_both_creates_take_every_option_or_say_why_not() -> None:
+    create, cluster = _options("create"), _options("cluster", "create")
+    names = {option.name for option in OPTIONS}
+    assert not names - create.keys()
+    assert names - cluster.keys() == CLUSTER_WHITEOUTS.keys()
+    # An option declared beside the table is one a cluster would lack.
+    assert create.keys() - names == {"help", "json", "verbose", "no_update"}
+
+
+def test_every_option_passed_on_has_a_field() -> None:
+    assert [f.name for f in fields(VMOptions)] == [o.name for o in PASSED]
+
+
+def test_the_defaults_are_the_parsers() -> None:
+    assert _parsed("create", "x") == VMOptions()
+    assert _parsed("cluster", "create", "x", "client:c") == VMOptions()
+
+
+@pytest.mark.parametrize("option", PASSED, ids=lambda option: option.name)
+def test_argv_parses_to_the_same_options(option: Option) -> None:
+    cluster = ("cluster", "create", "x", "client:c")
+    for value in _samples(option):
+        given = VMOptions(**{option.name: value})
+        assert given != VMOptions()
+        assert _parsed("create", "x", *given.argv()) == given
+        assert _parsed(*cluster, *given.argv(cluster=True)) == (
+            VMOptions() if option.name in CLUSTER_WHITEOUTS else given
+        )
+
+
+@pytest.mark.parametrize("last", [0, -1])
+def test_a_vm_keeps_its_options(
+    last: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the record on disk, too."""
+    monkeypatch.setattr("ltvm_pkg.vm_state.SOCKETS", tmp_path)
+    given = VMOptions(**{o.name: _samples(o)[last] for o in PASSED})
+    VMInfo(name="x", ip="192.0.2.1", **given.info_fields()).save()
+    vm = VMInfo.load("x")
+    got = {name: getattr(vm, name) for name in given.info_fields()}
+    assert got == given.info_fields()
