@@ -6,8 +6,9 @@ unless ``CLUSTER_WHITEOUTS`` says why a cluster does not take it.  Options
 only a cluster has are declared in ``cli/cluster.py``.
 
 ``VMOptions`` carries their values as one object: from the parsed
-arguments to the ``ltvm create`` of each of a cluster's nodes.  An option
-that goes there needs a field of its name in it.
+arguments to the ``ltvm create`` of each of a cluster's nodes, and to the
+VM's record.  An option that goes there needs a field of its name in it, and
+one that is recorded as given a field of its name in ``VMInfo``.
 """
 
 from __future__ import annotations
@@ -84,6 +85,9 @@ class Option:
     # whether it is given it even at the default.
     passed: bool = True
     always: bool = False
+    # Whether the VM's record holds the value as given.  `create` looks up
+    # or parses the rest first, and records what it made of them.
+    recorded: bool = True
 
     @property
     def name(self) -> str:
@@ -194,6 +198,7 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("--require-new",),
+        recorded=False,
         spelling="switch",
         help="Fail if the VM exists",
     ),
@@ -208,23 +213,27 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("--target",),
+        recorded=False,
         declared="beside the positional target, which each command words "
         "its own way",
         help="OS target",
     ),
     Option(
         ("--arch",),
+        recorded=False,
         declared="a common option of every command",
         help="CPU architecture",
     ),
     Option(
         ("--kernel",),
+        recorded=False,
         help="Kernel version to boot (default: the target's)",
         node_help="Kernel every node boots (default: the target's); "
         "`cluster deploy` then builds Lustre for it",
     ),
     Option(
         ("--variant",),
+        recorded=False,
         default="base",
         help="Target variant to boot (default: base). E.g. 'mofed'.",
         node_help="Target variant every node boots (default: base). "
@@ -232,12 +241,14 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("--disk-size",),
+        recorded=False,
         help="Per-disk size for the MDT/OST disks, suffix M or G "
         "(e.g. 500M, 2G); default 500M, max 100G",
         node_help="Per-disk size with suffix M or G (e.g. 500M, 2G)",
     ),
     Option(
         ("--root-size",),
+        recorded=False,
         help="Root (OS) disk size, suffix M or G (e.g. 16G); default 8G, "
         "max 100G.  The guest grows its root filesystem into it on "
         "boot.",
@@ -275,6 +286,7 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("-N", "--nic"),
+        recorded=False,
         spelling="repeat",
         metavar="TYPE[:KEY=VALUE,...]",
         help="Add an extra NIC beyond the mgmt NIC (eth0).  Repeat for "
@@ -320,6 +332,7 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("--nvme",),
+        recorded=False,
         spelling="repeat",
         metavar="SIZE",
         help="Add a local NVMe drive, e.g. 2G or 512M (64M to 100G). "
@@ -342,6 +355,7 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("--disk-floor",),
+        recorded=False,
         metavar="SIZE",
         help="Refuse (or with --wait, wait) while the filesystem for the "
         "VM's overlay or data disks would keep less than SIZE free once "
@@ -422,6 +436,7 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("--backend",),
+        recorded=False,
         choices=["native", "whpx"],
         help=_backend_help("VM runs"),
         node_help=_backend_help("nodes run"),
@@ -701,16 +716,27 @@ class VMOptions:
                 given[name] = value
         return cls(**given)
 
-    def argv(self) -> list[str]:
-        """The flags that give `ltvm create` these options."""
+    def argv(self, *, cluster: bool = False) -> list[str]:
+        """The flags that give `ltvm create` these options, or, with
+        *cluster*, `ltvm cluster create` those it takes."""
         words: list[str] = []
         for option in OPTIONS:
-            if not option.passed:
+            if not option.passed or (
+                cluster and option.name in CLUSTER_WHITEOUTS
+            ):
                 continue
             value = getattr(self, option.name)
             if option.always or value not in (None, "", _DEFAULTS[option.name]):
                 words += option.words(value)
         return words
+
+    def info_fields(self) -> dict[str, Any]:
+        """The options a VMInfo has a field of the same name for."""
+        return {
+            option.name: getattr(self, option.name)
+            for option in OPTIONS
+            if option.passed and option.recorded
+        }
 
 
 _DEFAULTS = {f.name: f.default for f in fields(VMOptions)}
