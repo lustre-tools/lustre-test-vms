@@ -3768,7 +3768,10 @@ def _build_if_stale(
     src: Path,
     opts: _DeployOptions,
 ) -> None:
-    """Build the tree for a group's nodes, unless their staging will do."""
+    """Build the tree for a group's nodes, unless their staging will do.
+
+    *which* names them in messages, when they are not all of the nodes.
+    """
     from .lustre_build import build_turn
     from .lustre_version import version_warning
 
@@ -3883,6 +3886,152 @@ def _prepare_stagings(
             _build_if_stale(args, group, which, src, opts)
 
 
+def _group_shipment(
+    args: argparse.Namespace,
+    group: _BuildGroup,
+    src: Path,
+    opts: _DeployOptions,
+    held: contextlib.ExitStack[bool | None],
+) -> tuple[Path | None, str]:
+    """The ZFS that a group's nodes are sent with their Lustre, if any, and
+    the setup_source that says what they were sent.  The locks that keep
+    it as it is go into ``held``."""
+    from . import artifact_lock
+    from .lustre_build import read_staging_meta, staging_lock
+    from .setup_source import deployed_id, deployment
+    from .target_config import ARTIFACTS_DIR
+
+    if opts.want_zfs:
+        held.enter_context(
+            artifact_lock.using(ARTIFACTS_DIR / group.target / group.arch)
+        )
+    staging = group.staging(src)
+    if staging is not None:
+        held.enter_context(staging_lock(staging, exclusive=False))
+    # Which ZFS to ship is the staged build's decision (osd_zfs.ko
+    # is linked against one specific build), so resolve it once
+    # per build rather than per node.
+    zfs_staging: Path | None = None
+    if opts.want_zfs:
+        zfs_staging = _staged_zfs(
+            str(src),
+            group.target,
+            group.kernel,
+            group.arch,
+            group.variant,
+            opts.zfs_version,
+        )
+    if staging is None:
+        return zfs_staging, ""
+    meta = read_staging_meta(staging)
+    record = deployment(
+        src,
+        meta,
+        stage_id=deployed_id(staging),
+        zfs_id=deployed_id(zfs_staging) if zfs_staging else "",
+        userspace=opts.userspace_only,
+        configure=getattr(args, "configure", None),
+        unsupported=bool(
+            opts.e2fsprogs or opts.zfs_source or opts.zfs_arc_max is not None
+        ),
+    )
+    return zfs_staging, record
+
+
+def _write_fork_stamp(stamp: str, groups: list[_BuildGroup], src: Path) -> None:
+    """Tell the fork template's builder which staging its nodes were sent."""
+    from .vm_fork import staging_id
+
+    for group in groups:
+        staging = group.staging(src)
+        if staging is None:
+            continue
+        Path(stamp).write_text(json.dumps([str(staging), staging_id(staging)]))
+
+
+def _ship_lustre(
+    args: argparse.Namespace,
+    scope: _DeployScope,
+    groups: list[_BuildGroup],
+    node_families: dict[str, str],
+    src: Path,
+    opts: _DeployOptions,
+) -> dict[str, str]:
+    """Send every node its group's staging, all at once, and return each
+    node's setup_source."""
+    setup_sources: dict[str, str] = {}
+    zfs_by_node: dict[str, Path | None] = {}
+    # Shared from here to the end of the streams: they may run beside
+    # another deploy's, but no other build or refresh may rewrite these
+    # stagings under them.  No kernel means that group's nodes fail anyway.
+    with contextlib.ExitStack() as stream_locks:
+        for group in groups:
+            zfs_staging, record = _group_shipment(
+                args, group, src, opts, stream_locks
+            )
+            setup_sources.update(dict.fromkeys(group.nodes, record))
+            zfs_by_node.update(dict.fromkeys(group.nodes, zfs_staging))
+
+        print(f"    Deploying to {len(scope.nodes)} nodes in parallel...")
+
+        # Deploy to the nodes in parallel -- same as single-node deploy,
+        # just run concurrently.
+        failed = _parallel_cluster_op(
+            scope.nodes,
+            lambda node: _deploy_one_node(
+                node.name,
+                str(src),
+                node_families[node.name],
+                zfs_by_node.get(node.name),
+                userspace_only=opts.userspace_only,
+                need_zfs=(
+                    opts.userspace_only and opts.on_zfs and node.is_server
+                ),
+                zfs_arc_max=opts.zfs_arc_max,
+                e2fsprogs=opts.e2fsprogs,
+            ),
+            success_verb="deployed",
+            failure_verb="FAILED",
+        )
+        if not failed and (stamp := os.environ.get("LTVM_FORK_DEPLOY_STAMP")):
+            _write_fork_stamp(stamp, groups, src)
+
+    if failed:
+        die(f"deploy failed for: {', '.join(failed)}")
+    return setup_sources
+
+
+def _record_deploys(
+    nodes: list[ClusterNode], build: str, setup_sources: dict[str, str]
+) -> None:
+    """Note on each node's VM what was deployed to it, and when."""
+    # Record successful deploys on each VMInfo so `ltvm list` shows
+    # last_deploy/build_path/kver -- single-node cmd_deploy does this
+    # at the end of its flow; cluster deploy was missing it.
+    import time as _time
+
+    _now = int(_time.time())
+    unrecorded: list[str] = []
+    for node in nodes:
+        try:
+            vm = VMInfo.load(node.name)
+            vm.update_deploy(_now, build, vm.kver, setup_sources[node.name])
+        except VMNotFound:
+            pass
+        except PermissionError:
+            # Same as single-node deploy: cluster deploy is unprivileged
+            # and update_deploy never prompts, so a root-owned sockets/
+            # without cached sudo costs only the bookkeeping.
+            unrecorded.append(node.name)
+    if unrecorded:
+        print(
+            f"  Warning: deploy metadata not recorded for "
+            f"{', '.join(unrecorded)} (sockets dir is root-owned and "
+            f"sudo needs a password); the deploy itself succeeded.",
+            file=sys.stderr,
+        )
+
+
 def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     if getattr(args, "image_lustre", False):
         _deploy_image_lustre(args)
@@ -3925,134 +4074,16 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
         )
 
-    from . import artifact_lock
-    from .lustre_build import staging_lock
-    from .target_config import ARTIFACTS_DIR
-
     _prepare_stagings(args, cluster, groups, src, opts)
 
     # The deployed nodes stay locked until their cluster block and the
     # cluster record are written: a snapshot between the two would save
     # the new Lustre under the old record.
     with _nodes_in_hand(scope.names):
-        # Shared from here to the end of the streams: they may run beside
-        # another deploy's, but no other build or refresh may rewrite these
-        # stagings under them.  No kernel means that group's nodes fail anyway.
-        from .lustre_build import read_staging_meta
-        from .setup_source import deployed_id, deployment
-
-        setup_sources: dict[str, str] = {}
-        zfs_by_node: dict[str, Path | None] = {}
-        with contextlib.ExitStack() as stream_locks:
-            for group in groups:
-                if opts.want_zfs:
-                    stream_locks.enter_context(
-                        artifact_lock.using(
-                            ARTIFACTS_DIR / group.target / group.arch
-                        )
-                    )
-                staging = group.staging(src)
-                if staging is not None:
-                    stream_locks.enter_context(
-                        staging_lock(staging, exclusive=False)
-                    )
-                # Which ZFS to ship is the staged build's decision (osd_zfs.ko
-                # is linked against one specific build), so resolve it once
-                # per build rather than per node.
-                zfs_staging: Path | None = None
-                if opts.want_zfs:
-                    zfs_staging = _staged_zfs(
-                        build,
-                        group.target,
-                        group.kernel,
-                        group.arch,
-                        group.variant,
-                        opts.zfs_version,
-                    )
-                if staging is not None:
-                    meta = read_staging_meta(staging)
-                    record = deployment(
-                        src,
-                        meta,
-                        stage_id=deployed_id(staging),
-                        zfs_id=deployed_id(zfs_staging) if zfs_staging else "",
-                        userspace=opts.userspace_only,
-                        configure=getattr(args, "configure", None),
-                        unsupported=bool(
-                            opts.e2fsprogs
-                            or opts.zfs_source
-                            or opts.zfs_arc_max is not None
-                        ),
-                    )
-                    setup_sources.update(dict.fromkeys(group.nodes, record))
-                for m in group.nodes:
-                    zfs_by_node[m] = zfs_staging
-
-            print(f"    Deploying to {len(scope.nodes)} nodes in parallel...")
-
-            # Deploy to the nodes in parallel -- same as single-node deploy,
-            # just run concurrently.
-            failed = _parallel_cluster_op(
-                scope.nodes,
-                lambda node: _deploy_one_node(
-                    node.name,
-                    build,
-                    node_families[node.name],
-                    zfs_by_node.get(node.name),
-                    userspace_only=opts.userspace_only,
-                    need_zfs=(
-                        opts.userspace_only and opts.on_zfs and node.is_server
-                    ),
-                    zfs_arc_max=opts.zfs_arc_max,
-                    e2fsprogs=opts.e2fsprogs,
-                ),
-                success_verb="deployed",
-                failure_verb="FAILED",
-            )
-            if not failed and (
-                stamp := os.environ.get("LTVM_FORK_DEPLOY_STAMP")
-            ):
-                from .vm_fork import staging_id
-
-                for group in groups:
-                    staging = group.staging(src)
-                    if staging is None:
-                        continue
-                    Path(stamp).write_text(
-                        json.dumps([str(staging), staging_id(staging)])
-                    )
-
-        if failed:
-            die(f"deploy failed for: {', '.join(failed)}")
-
-        # Record successful deploys on each VMInfo so `ltvm list` shows
-        # last_deploy/build_path/kver -- single-node cmd_deploy does this
-        # at the end of its flow; cluster deploy was missing it.
-        import time as _time
-
-        _now = int(_time.time())
-        unrecorded: list[str] = []
-        for node in scope.nodes:
-            try:
-                vm = VMInfo.load(node.name)
-                vm.update_deploy(
-                    _now, build, vm.kver, setup_sources.get(node.name, "")
-                )
-            except VMNotFound:
-                pass
-            except PermissionError:
-                # Same as single-node deploy: cluster deploy is unprivileged
-                # and update_deploy never prompts, so a root-owned sockets/
-                # without cached sudo costs only the bookkeeping.
-                unrecorded.append(node.name)
-        if unrecorded:
-            print(
-                f"  Warning: deploy metadata not recorded for "
-                f"{', '.join(unrecorded)} (sockets dir is root-owned and "
-                f"sudo needs a password); the deploy itself succeeded.",
-                file=sys.stderr,
-            )
-
+        setup_sources = _ship_lustre(
+            args, scope, groups, node_families, src, opts
+        )
+        _record_deploys(scope.nodes, build, setup_sources)
         _configure_cluster(
             cluster,
             nodes,
