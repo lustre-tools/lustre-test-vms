@@ -18,20 +18,14 @@ new code over generated cases as well as running the tests.  Many tests
 patch a private name in its module, so a step that moves code across
 modules has to move those patches too.
 
-1. **VM options shared by `create` and `cluster create`** (started).
-   38 options are declared twice and copied by hand through up to six
-   layers, where a forgotten one is ignored without an error.  Define
-   each once, with a list of what a command leaves out and why.
-2. **`run_script` and `start` in `suite_run.py`** (29 and 26 parameters).
-   One object for how a suite is run.
-3. **`_doctor_checks` in `vm_commands.py`** (473 lines, 103 branches).
+1. **`_doctor_checks` in `vm_commands.py`** (473 lines, 103 branches).
    A list of checks, each saying what it found and what it could not
    fix.  Its tests come first: they reach 71% of the branches.
-4. **`cmd_cluster_deploy` in `vm_cluster.py`** (422 lines, 69 branches).
+2. **`cmd_cluster_deploy` in `vm_cluster.py`** (422 lines, 69 branches).
    PR #129 edits the same file.
-5. **`suite_queue.py`** (10,200 lines).  Move resume, summary, dial,
+3. **`suite_queue.py`** (10,200 lines).  Move resume, summary, dial,
    status and timings to modules of their own.
-6. **Small helpers with several identical copies** (`_format_bytes`,
+4. **Small helpers with several identical copies** (`_format_bytes`,
    `parse_cpulist`, `_kernel_input_hash` and others), and the loader that
    24 test files repeat.
 
