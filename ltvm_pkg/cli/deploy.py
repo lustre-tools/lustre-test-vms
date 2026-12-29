@@ -16,8 +16,9 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
@@ -26,6 +27,9 @@ from ltvm_pkg.cli.util import (
     _output,
 )
 from ltvm_pkg.lustre_build import read_staging_meta
+
+if TYPE_CHECKING:
+    from ltvm_pkg.vm_state import VMInfo
 
 
 def _cli_attr(name: str) -> Any:
@@ -359,10 +363,57 @@ def _warn_version(tree: Path, use_json: bool) -> None:
         print(warning, file=sys.stderr if use_json else sys.stdout, flush=True)
 
 
-def cmd_deploy(args: argparse.Namespace) -> int:
+# The steps of cmd_deploy.  One that fails has said why by the time it
+# returns, and returns the exit code: an int, where success is the result.
+
+
+@dataclass(frozen=True)
+class _Guest:
+    """A VM and what it runs, which Lustre has to be built for."""
+
+    vm: VMInfo
+    target: str
+    tc: Any
+    os_family: str
+    kernel: str
+    variant: str
+
+
+@dataclass(frozen=True)
+class _LustreSource:
+    """A Lustre source tree, or the staging that `ltvm fetch` unpacked."""
+
+    path: Path
+    bundled: bool
+
+
+@dataclass(frozen=True)
+class _DeployOptions:
+    """The options that are checked up front, with what they imply."""
+
+    userspace_only: bool
+    fstype: str | None
+    want_zfs: bool
+    zfs_version: str | None
+    zfs_source: str | None
+    dkms: bool
+    zfs_arc_max: str | None
+    e2fsprogs: str | None
+    ost_count: int | None
+
+
+@dataclass(frozen=True)
+class _Shipped:
+    """What a deploy put into the VM, as it was under the locks."""
+
+    staged_meta: dict[str, Any] | None
+    stage_id: str
+    zfs_id: str
+
+
+def _claim_vm(args: argparse.Namespace) -> VMInfo | int:
+    """Load the VM, unless someone else is using it."""
     use_json = args.json
-    target = getattr(args, "target", None)
-    kernel = getattr(args, "kernel", None)
 
     from ltvm_pkg.vm_state import VMInfo, VMNotFound
 
@@ -386,6 +437,14 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         )
     except vm_claim.ClaimHeld as e:
         return _error(str(e), use_json)
+    return vm
+
+
+def _resolve_guest(args: argparse.Namespace, vm: VMInfo) -> _Guest | int:
+    """The target, kernel and variant that the VM runs."""
+    use_json = args.json
+    target = getattr(args, "target", None)
+    kernel = getattr(args, "kernel", None)
 
     # Auto-detect target from VM metadata
     if not target:
@@ -438,6 +497,23 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             hint="Drop --kernel, or create a VM with that kernel",
         )
 
+    return _Guest(
+        vm=vm,
+        target=target,
+        tc=tc,
+        os_family=os_family,
+        kernel=deploy_kernel,
+        variant=vm_variant,
+    )
+
+
+def _find_lustre(
+    args: argparse.Namespace, guest: _Guest
+) -> _LustreSource | int:
+    """The Lustre to deploy: a source tree or a bundled snapshot."""
+    use_json = args.json
+    deploy_kernel = guest.kernel
+
     # Resolve build path:
     #   1. Explicit --lustre-tree PATH wins (including --lustre-tree .)
     #   2. Otherwise the bundled snapshot from `ltvm fetch` for the VM's
@@ -449,7 +525,9 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     if build_arg is not None:
         build_path = Path(build_arg).resolve()
     else:
-        bundled_snapshot = _bundled_snapshot(tc, deploy_kernel, vm_variant)
+        bundled_snapshot = _bundled_snapshot(
+            guest.tc, deploy_kernel, guest.variant
+        )
         if bundled_snapshot is not None:
             build_path = bundled_snapshot
             from ltvm_pkg.paths import load_meta_safe
@@ -481,47 +559,65 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     if not build_path.is_dir():
         return _error(f"Build path not found: {build_path}", use_json)
 
+    if bundled_snapshot is None:
+        rc = _check_lustre_tree(args, guest, build_path)
+        if rc != EXIT_OK:
+            return rc
+    return _LustreSource(build_path, bundled=bundled_snapshot is not None)
+
+
+def _check_lustre_tree(
+    args: argparse.Namespace, guest: _Guest, build_path: Path
+) -> int:
+    """Refuse a directory that is not a Lustre source tree."""
+    use_json = args.json
     # Validate that --lustre-tree points at an actual Lustre source tree
     # before we try to feed it to `ltvm build lustre`.  Skip this when
     # we picked up a bundled snapshot, which is a DESTDIR layout (usr/,
     # lib/modules/), not a source tree.  Without this validation a typo
     # like `--lustre-tree /wrong/dir` produces a confusing error several
     # subprocess hops away inside the build container.
-    if bundled_snapshot is None:
-        missing = [
-            n
-            for n in ("configure.ac", "lustre", "lnet")
-            if not (build_path / n).exists()
-        ]
-        if missing and build_arg is None:
-            others = _bundled_kernels(tc, vm_variant)
-            bundles = (
-                f"the bundled Lustre from `ltvm fetch` is for "
-                f"{', '.join(others)} only"
+    missing = [
+        n
+        for n in ("configure.ac", "lustre", "lnet")
+        if not (build_path / n).exists()
+    ]
+    if missing and getattr(args, "lustre_tree", None) is None:
+        others = _bundled_kernels(guest.tc, guest.variant)
+        bundles = (
+            f"the bundled Lustre from `ltvm fetch` is for "
+            f"{', '.join(others)} only"
+            if others
+            else "there is no bundled Lustre from `ltvm fetch`"
+        )
+        return _error(
+            f"Nothing to deploy to {args.vm}: it boots {guest.kernel}, "
+            f"{bundles}, and no --lustre-tree was given (the current "
+            f"directory {build_path} is not a Lustre source tree)",
+            use_json,
+            hint="Pass --lustre-tree <Lustre source tree> to build for "
+            "this kernel"
+            + (
+                ", or create the VM with --kernel naming a kernel "
+                "that has a bundled Lustre."
                 if others
-                else "there is no bundled Lustre from `ltvm fetch`"
-            )
-            return _error(
-                f"Nothing to deploy to {args.vm}: it boots {deploy_kernel}, "
-                f"{bundles}, and no --lustre-tree was given (the current "
-                f"directory {build_path} is not a Lustre source tree)",
-                use_json,
-                hint="Pass --lustre-tree <Lustre source tree> to build for "
-                "this kernel"
-                + (
-                    ", or create the VM with --kernel naming a kernel "
-                    "that has a bundled Lustre."
-                    if others
-                    else "."
-                ),
-            )
-        if missing:
-            return _error(
-                f"--lustre-tree:'{build_path}' does not look like a Lustre "
-                f"source tree (missing: {', '.join(missing)})",
-                use_json,
-            )
+                else "."
+            ),
+        )
+    if missing:
+        return _error(
+            f"--lustre-tree:'{build_path}' does not look like a Lustre "
+            f"source tree (missing: {', '.join(missing)})",
+            use_json,
+        )
+    return EXIT_OK
 
+
+def _check_options(
+    args: argparse.Namespace, vm: VMInfo
+) -> _DeployOptions | int:
+    """The options that a deploy can refuse before it does anything."""
+    use_json = args.json
     userspace_only = getattr(args, "userspace_only", False)
 
     # --zfs-version implies --zfs; --fstype zfs implies it too, since
@@ -603,41 +699,30 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 use_json,
             )
 
-    # Staging lives inside the lustre tree at
-    # <build_path>/.ltvm-staging/<target>/<arch>/<kernel>/, per-kernel
-    # so two kernels' userland (usr/sbin, etc.) coexist without
-    # clobbering each other.  A bundled snapshot is already a staging
-    # tree for the VM's kernel, and is deployed as it stands.
-    from ltvm_pkg.lustre_build import build_turn, staging_lock
-    from ltvm_pkg.lustre_build import staging_path as _staging_path
-    from ltvm_pkg.staging_sources import needs_refresh
-    from ltvm_pkg.vm_cluster import _ltvm
+    return _DeployOptions(
+        userspace_only=userspace_only,
+        fstype=fstype,
+        want_zfs=want_zfs,
+        zfs_version=zfs_version_arg,
+        zfs_source=zfs_source,
+        dkms=dkms,
+        zfs_arc_max=zfs_arc_max,
+        e2fsprogs=e2fsprogs,
+        ost_count=ost_count,
+    )
 
-    if bundled_snapshot is not None:
-        staging = bundled_snapshot
-    else:
-        staging = _staging_path(
-            build_path,
-            target,
-            arch=vm_arch,
-            kernel=deploy_kernel,
-            variant=vm.variant,
-        )
 
-    def _staging_is_fresh(staging: Path, src: Path) -> bool:
-        return staging_is_fresh(
-            staging,
-            src,
-            tc=tc,
-            target=target,
-            kernel=deploy_kernel,
-            want_zfs=want_zfs,
-            zfs_version=zfs_version_arg,
-            quiet=use_json,
-            want_dkms=dkms,
-        )
-
-    if userspace_only:
+def _prepare_staging(
+    args: argparse.Namespace,
+    guest: _Guest,
+    source: _LustreSource,
+    opts: _DeployOptions,
+    staging: Path,
+) -> int:
+    """Have in staging what is to be deployed, built or refreshed."""
+    use_json = args.json
+    target, build_path = guest.target, source.path
+    if opts.userspace_only:
         # No compat gate here: --userspace-only installs userspace RPMs
         # only, never triggers a Lustre rebuild.  The staging was
         # vetted when it was originally built.  --force-compat is a
@@ -651,9 +736,9 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         if not use_json:
             print("  Userspace-only deploy (skipping kernel modules)")
         _warn_version(build_path, use_json)
-    elif bundled_snapshot is not None:
+    elif source.bundled:
         # Bundled snapshot: staging was either just mirrored or already
-        # populated.  Don't run _staging_is_fresh -- build_path here is
+        # populated.  Don't run staging_is_fresh -- build_path here is
         # the snapshot's DESTDIR layout, NOT a Lustre source tree, so
         # falling through to `ltvm build lustre --lustre-tree <snapshot>`
         # would error out with "not a Lustre source tree".
@@ -662,217 +747,249 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         if not use_json:
             print("  Using bundled staging, skipping source build")
     else:
-        # The freshness check compares the staging with the tree's last
-        # configure, not with the flags asked for now; only the build
-        # can tell whether --configure changes anything.
-        with build_turn(staging):
-            configure = getattr(args, "configure", None)
-            lnds = getattr(args, "lnds", None)
-            staging_fresh = (
-                not configure
-                and not lnds
-                and _staging_is_fresh(staging, build_path)
-            )
+        rc = _build_if_stale(args, guest, opts, build_path, staging)
+        if rc != EXIT_OK:
+            return rc
 
-            if staging_fresh:
-                if not use_json:
-                    print("  Staging up to date, skipping build")
-                _warn_version(build_path, use_json)
-            else:
-                _cli_attr("_gate_lustre_validation")(
-                    tc,
-                    build_path,
-                    force=args.force_compat,
-                    kernel_build_tree=tc.kernel_output_dir(kernel=deploy_kernel)
-                    / "build-tree",
-                    kernel=deploy_kernel,
-                    use_json=use_json,
-                )
-                # This checkout's ltvm, not the first in PATH: another one
-                # may not know the target.
-                build_cmd = [
-                    *_ltvm(),
-                    "build",
-                    "lustre",
-                    target,
-                    "--lustre-tree",
-                    str(build_path),
-                ]
-                # Forward the VM's actual kernel to build-lustre.  Without
-                # this, a VM created with a non-default kernel rebuilds
-                # Lustre against the target's *default* kernel tree, producing
-                # modules that the running kernel can't load.  Cluster deploy
-                # already does this; single-node deploy was missing it.
-                if vm.kernel:
-                    kernel_name = Path(vm.kernel).parent.name
-                    if kernel_name:
-                        build_cmd += ["--kernel", kernel_name]
-                # Forward the VM's arch unconditionally so cross-arch builds
-                # end up in the right staging dir and link against the right
-                # toolchain.  Comparing against the literal "x86_64" was
-                # wrong for a target whose default arch is something else:
-                # an x86_64 VM built against an aarch64-default target would
-                # then NOT forward --arch, and the inner build-lustre would
-                # default to aarch64 and deploy the wrong modules.  Idempotent
-                # for x86_64-default targets too, so just always forward.
-                build_cmd += ["--arch", vm_arch]
-                # Forward the VM's variant for the same reason as --kernel
-                # and --arch above.  staging was computed with the VM's
-                # variant (which nests one level deeper for non-base), so
-                # without this the child builds the base variant, writes to
-                # the base staging dir, and the check below fails with
-                # "no staging with modules" after a full build.
-                if vm_variant and vm_variant != "base":
-                    build_cmd += ["--variant", vm_variant]
-                # Forward --force-compat.  The parent has already run the
-                # compat gate with force=True and passed, but the child
-                # `ltvm build lustre` re-runs the same gate with
-                # force=False and SystemExit(1)s -- so the flag the help
-                # text promises applies to "deploy-lustre ... when it
-                # rebuilds from source" could never actually override a
-                # refusal.  cmd_cluster_deploy already forwards it.
-                if args.force_compat:
-                    build_cmd += ["--force-compat"]
-                if configure:
-                    build_cmd += [f"--configure={configure}"]
-                if lnds:
-                    build_cmd += ["--lnds", lnds]
-                if want_zfs:
-                    build_cmd += ["--zfs"]
-                    if zfs_source:
-                        build_cmd += ["--zfs-source", zfs_source]
-                    elif zfs_version_arg:
-                        build_cmd += ["--zfs-version", zfs_version_arg]
-                if dkms:
-                    build_cmd += ["--dkms"]
-                sudo_user = os.environ.get("SUDO_USER")
-                if sudo_user:
-                    build_cmd = ["sudo", "-u", sudo_user] + build_cmd
-                # Under --json the child's human output would land in the
-                # middle of this command's JSON document, so it goes to
-                # stderr instead -- still live, still visible, just not in
-                # the stream a consumer is parsing.  (--json is not
-                # forwarded: the child's own envelope is not this
-                # command's.)
-                sys.stdout.flush()
-                build_proc = subprocess.run(
-                    build_cmd,
-                    capture_output=False,
-                    stdout=sys.stderr if use_json else None,
-                )
-                if build_proc.returncode != 0:
-                    return _error(
-                        f"Lustre build failed (rc={build_proc.returncode})",
-                        use_json,
-                    )
+    if source.bundled:
+        return EXIT_OK
+    return _refresh_staging(
+        staging,
+        build_path,
+        userspace_only=opts.userspace_only,
+        use_json=use_json,
+    )
 
-                if not staging.is_dir() or not any(staging.rglob("*.ko")):
-                    return _error(
-                        f"Lustre build succeeded but no staging with modules for {target}",
-                        use_json,
-                    )
 
-    if bundled_snapshot is None:
-        # Only a refresh that copies needs the staging to itself.  Most
-        # find nothing to copy, and need not wait until every deploy
-        # streaming it has finished.
-        with staging_lock(staging, exclusive=False):
-            try:
-                copies = needs_refresh(staging, build_path)
-            except OSError:
-                copies = True
-        with staging_lock(staging, exclusive=copies):
-            err = _refresh_staged_sources(
+def _build_if_stale(
+    args: argparse.Namespace,
+    guest: _Guest,
+    opts: _DeployOptions,
+    build_path: Path,
+    staging: Path,
+) -> int:
+    """Build the tree into staging, unless what is there will do."""
+    use_json = args.json
+    from ltvm_pkg.lustre_build import build_turn
+
+    # The freshness check compares the staging with the tree's last
+    # configure, not with the flags asked for now; only the build
+    # can tell whether --configure changes anything.
+    with build_turn(staging):
+        if (
+            not getattr(args, "configure", None)
+            and not getattr(args, "lnds", None)
+            and staging_is_fresh(
                 staging,
                 build_path,
-                userspace_only=userspace_only,
+                tc=guest.tc,
+                target=guest.target,
+                kernel=guest.kernel,
+                want_zfs=opts.want_zfs,
+                zfs_version=opts.zfs_version,
                 quiet=use_json,
+                want_dkms=opts.dkms,
             )
-        if err is not None:
-            return _error(err, use_json)
+        ):
+            if not use_json:
+                print("  Staging up to date, skipping build")
+            _warn_version(build_path, use_json)
+            return EXIT_OK
+        return _build_staging(args, guest, opts, build_path, staging)
+
+
+def _build_staging(
+    args: argparse.Namespace,
+    guest: _Guest,
+    opts: _DeployOptions,
+    build_path: Path,
+    staging: Path,
+) -> int:
+    """Run `ltvm build lustre` for the guest, once the tree passes."""
+    use_json = args.json
+    _cli_attr("_gate_lustre_validation")(
+        guest.tc,
+        build_path,
+        force=args.force_compat,
+        kernel_build_tree=guest.tc.kernel_output_dir(kernel=guest.kernel)
+        / "build-tree",
+        kernel=guest.kernel,
+        use_json=use_json,
+    )
+    build_cmd = _lustre_build_cmd(args, guest, opts, build_path)
+    # Under --json the child's human output would land in the
+    # middle of this command's JSON document, so it goes to
+    # stderr instead -- still live, still visible, just not in
+    # the stream a consumer is parsing.  (--json is not
+    # forwarded: the child's own envelope is not this
+    # command's.)
+    sys.stdout.flush()
+    build_proc = subprocess.run(
+        build_cmd,
+        capture_output=False,
+        stdout=sys.stderr if use_json else None,
+    )
+    if build_proc.returncode != 0:
+        return _error(
+            f"Lustre build failed (rc={build_proc.returncode})",
+            use_json,
+        )
+
+    if not staging.is_dir() or not any(staging.rglob("*.ko")):
+        return _error(
+            f"Lustre build succeeded but no staging with modules for {guest.target}",
+            use_json,
+        )
+    return EXIT_OK
+
+
+def _lustre_build_cmd(
+    args: argparse.Namespace,
+    guest: _Guest,
+    opts: _DeployOptions,
+    build_path: Path,
+) -> list[str]:
+    """The `ltvm build lustre` that makes what this deploy asks for."""
+    from ltvm_pkg.vm_cluster import _ltvm
+
+    # This checkout's ltvm, not the first in PATH: another one
+    # may not know the target.
+    build_cmd = [
+        *_ltvm(),
+        "build",
+        "lustre",
+        guest.target,
+        "--lustre-tree",
+        str(build_path),
+    ]
+    # Forward the VM's actual kernel to build-lustre.  Without
+    # this, a VM created with a non-default kernel rebuilds
+    # Lustre against the target's *default* kernel tree, producing
+    # modules that the running kernel can't load.  Cluster deploy
+    # already does this; single-node deploy was missing it.
+    if guest.vm.kernel:
+        kernel_name = Path(guest.vm.kernel).parent.name
+        if kernel_name:
+            build_cmd += ["--kernel", kernel_name]
+    # Forward the VM's arch unconditionally so cross-arch builds
+    # end up in the right staging dir and link against the right
+    # toolchain.  Comparing against the literal "x86_64" was
+    # wrong for a target whose default arch is something else:
+    # an x86_64 VM built against an aarch64-default target would
+    # then NOT forward --arch, and the inner build-lustre would
+    # default to aarch64 and deploy the wrong modules.  Idempotent
+    # for x86_64-default targets too, so just always forward.
+    build_cmd += ["--arch", guest.vm.arch]
+    # Forward the VM's variant for the same reason as --kernel
+    # and --arch above.  staging was computed with the VM's
+    # variant (which nests one level deeper for non-base), so
+    # without this the child builds the base variant, writes to
+    # the base staging dir, and the check below fails with
+    # "no staging with modules" after a full build.
+    if guest.variant and guest.variant != "base":
+        build_cmd += ["--variant", guest.variant]
+    # Forward --force-compat.  The parent has already run the
+    # compat gate with force=True and passed, but the child
+    # `ltvm build lustre` re-runs the same gate with
+    # force=False and SystemExit(1)s -- so the flag the help
+    # text promises applies to "deploy-lustre ... when it
+    # rebuilds from source" could never actually override a
+    # refusal.  cmd_cluster_deploy already forwards it.
+    if args.force_compat:
+        build_cmd += ["--force-compat"]
+    if configure := getattr(args, "configure", None):
+        build_cmd += [f"--configure={configure}"]
+    if lnds := getattr(args, "lnds", None):
+        build_cmd += ["--lnds", lnds]
+    if opts.want_zfs:
+        build_cmd += ["--zfs"]
+        if zfs_source := opts.zfs_source:
+            build_cmd += ["--zfs-source", zfs_source]
+        elif opts.zfs_version:
+            build_cmd += ["--zfs-version", opts.zfs_version]
+    if opts.dkms:
+        build_cmd += ["--dkms"]
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user:
+        build_cmd = ["sudo", "-u", sudo_user] + build_cmd
+    return build_cmd
+
+
+def _refresh_staging(
+    staging: Path, build_path: Path, *, userspace_only: bool, use_json: bool
+) -> int:
+    """Copy scripts edited since the build into the staging."""
+    from ltvm_pkg.lustre_build import staging_lock
+    from ltvm_pkg.staging_sources import needs_refresh
+
+    # Only a refresh that copies needs the staging to itself.  Most
+    # find nothing to copy, and need not wait until every deploy
+    # streaming it has finished.
+    with staging_lock(staging, exclusive=False):
+        try:
+            copies = needs_refresh(staging, build_path)
+        except OSError:
+            copies = True
+    with staging_lock(staging, exclusive=copies):
+        err = _refresh_staged_sources(
+            staging,
+            build_path,
+            userspace_only=userspace_only,
+            quiet=use_json,
+        )
+    if err is not None:
+        return _error(err, use_json)
+    return EXIT_OK
+
+
+def _send_to_vm(
+    args: argparse.Namespace,
+    guest: _Guest,
+    source: _LustreSource,
+    opts: _DeployOptions,
+    staging: Path,
+) -> _Shipped | int:
+    """Put the staging, and the ZFS it was built with, into the VM."""
+    use_json = args.json
+    vm = guest.vm
 
     # Shared from here to the end of the stream: other deploys of this
     # staging may stream alongside, but none may rebuild or refresh it.
     # What `ltvm fetch` replaces, a bundled snapshot and a built ZFS, is
     # under artifact_lock instead.
     from ltvm_pkg import artifact_lock
+    from ltvm_pkg.lustre_build import staging_lock
 
     stream_lock = (
         artifact_lock.using(staging)
-        if bundled_snapshot is not None
+        if source.bundled
         else staging_lock(staging, exclusive=False)
     )
     with stream_lock, contextlib.ExitStack() as held:
-        # Which ZFS to ship is the staged build's decision, not the
-        # command line's: osd_zfs.ko is linked against one specific ZFS
-        # build, so shipping any other would produce a module that won't
-        # load.  build_lustre records the version it used.
-        zfs_staging: Path | None = None
         staged_meta = read_staging_meta(staging)
-        staged_zfs_version = (
-            staged_meta.get("zfs_version")
-            if isinstance(staged_meta, dict)
-            else None
+        zfs_staging = _zfs_to_ship(
+            args, guest, opts, source.path, staged_meta, held
         )
-        if staged_zfs_version and not userspace_only:
-            from ltvm_pkg.zfs_build import (
-                ZfsBuildError,
-                find_zfs_staging,
-                rebuild_flag,
-            )
-
-            held.enter_context(artifact_lock.using(tc.output_dir))
-            try:
-                zfs_staging = find_zfs_staging(
-                    tc,
-                    deploy_kernel,
-                    staged_zfs_version,
-                    recorded=(
-                        staged_meta.get("zfs_dir")
-                        if isinstance(staged_meta, dict)
-                        else None
-                    ),
-                )
-            except ZfsBuildError as e:
-                return _error(
-                    str(e),
-                    use_json,
-                    hint=f"Rebuild Lustre with it: ltvm build lustre "
-                    f"{target} --lustre-tree {build_path} --kernel "
-                    f"{deploy_kernel} {rebuild_flag(staged_zfs_version)} "
-                    f"--force",
-                )
-            if not use_json:
-                print(f"  Shipping ZFS {staged_zfs_version}")
-                if note := dkms_note(staged_meta):
-                    print(note)
-        elif want_zfs and not userspace_only:
-            return _error(
-                "ZFS was requested but the Lustre staging being deployed "
-                "was not built with it",
-                use_json,
-                hint="This happens with a bundled snapshot from `ltvm "
-                "fetch`, which is published without ZFS.  Pass "
-                "--lustre-tree <source tree> to build one with it.",
-            )
+        if isinstance(zfs_staging, int):
+            return zfs_staging
 
         try:
             _cli_attr("deploy_to_vm")(
                 vm,
                 staging,
-                os_family=os_family,
-                userspace_only=userspace_only,
+                os_family=guest.os_family,
+                userspace_only=opts.userspace_only,
                 ram_osts=getattr(args, "ram_osts", 0) or 0,
                 ram_ost_size_gb=getattr(args, "ram_ost_size", 32),
                 ram_mdt=getattr(args, "ram_mdt", False),
                 zfs_staging=zfs_staging,
-                fstype=fstype,
-                ost_count=ost_count,
+                fstype=opts.fstype,
+                ost_count=opts.ost_count,
                 lnet=True,
                 lnet_required=bool(args.mount),
-                zfs_arc_max=zfs_arc_max,
+                zfs_arc_max=opts.zfs_arc_max,
             )
-            if e2fsprogs:
+            if e2fsprogs := opts.e2fsprogs:
                 from ltvm_pkg.e2fsprogs import install as install_e2fsprogs
 
                 now = install_e2fsprogs(vm, e2fsprogs)
@@ -892,7 +1009,88 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 Path(stamp).write_text(
                     json.dumps([str(staging), staging_id(staging)])
                 )
+    return _Shipped(staged_meta, deployed_stage, deployed_zfs)
 
+
+def _zfs_to_ship(
+    args: argparse.Namespace,
+    guest: _Guest,
+    opts: _DeployOptions,
+    build_path: Path,
+    staged_meta: dict[str, Any] | None,
+    held: contextlib.ExitStack[bool | None],
+) -> Path | None | int:
+    """The ZFS the staged Lustre was built with, if it goes along.
+
+    Its lock goes into ``held``, to be kept until it is streamed.
+    """
+    use_json, userspace_only = args.json, opts.userspace_only
+    from ltvm_pkg import artifact_lock
+
+    # Which ZFS to ship is the staged build's decision, not the
+    # command line's: osd_zfs.ko is linked against one specific ZFS
+    # build, so shipping any other would produce a module that won't
+    # load.  build_lustre records the version it used.
+    staged_zfs_version = (
+        staged_meta.get("zfs_version")
+        if isinstance(staged_meta, dict)
+        else None
+    )
+    if staged_zfs_version and not userspace_only:
+        from ltvm_pkg.zfs_build import (
+            ZfsBuildError,
+            find_zfs_staging,
+            rebuild_flag,
+        )
+
+        held.enter_context(artifact_lock.using(guest.tc.output_dir))
+        try:
+            zfs_staging = find_zfs_staging(
+                guest.tc,
+                guest.kernel,
+                staged_zfs_version,
+                recorded=(
+                    staged_meta.get("zfs_dir")
+                    if isinstance(staged_meta, dict)
+                    else None
+                ),
+            )
+        except ZfsBuildError as e:
+            return _error(
+                str(e),
+                use_json,
+                hint=f"Rebuild Lustre with it: ltvm build lustre "
+                f"{guest.target} --lustre-tree {build_path} --kernel "
+                f"{guest.kernel} {rebuild_flag(staged_zfs_version)} "
+                f"--force",
+            )
+        if not use_json:
+            print(f"  Shipping ZFS {staged_zfs_version}")
+            if note := dkms_note(staged_meta):
+                print(note)
+        return zfs_staging
+    if opts.want_zfs and not userspace_only:
+        return _error(
+            "ZFS was requested but the Lustre staging being deployed "
+            "was not built with it",
+            use_json,
+            hint="This happens with a bundled snapshot from `ltvm "
+            "fetch`, which is published without ZFS.  Pass "
+            "--lustre-tree <source tree> to build one with it.",
+        )
+    return None
+
+
+def _record_deploy(
+    args: argparse.Namespace,
+    guest: _Guest,
+    source: _LustreSource,
+    opts: _DeployOptions,
+    shipped: _Shipped,
+) -> str:
+    """Record the deploy with the VM; the kernel version it installed."""
+    use_json = args.json
+    vm, staged_meta = guest.vm, shipped.staged_meta
     # Record successful deploy.  Swallow VMNotFound: the deploy itself
     # already succeeded, so a concurrent `ltvm destroy` racing with the
     # final .info write shouldn't turn the whole command into a
@@ -901,6 +1099,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     # is dispatched directly (not through _vm_call), so without this
     # catch the exception leaks as a Python traceback to the user.
     import time as _time
+
+    from ltvm_pkg.vm_state import VMNotFound
 
     # Record the kver we actually just deployed, not vm.kver (which is
     # the *running* kernel at the time the VM booted).  After a deploy
@@ -919,24 +1119,24 @@ def cmd_deploy(args: argparse.Namespace) -> int:
 
         vm.update_deploy(
             int(_time.time()),
-            str(build_path),
+            str(source.path),
             kver,
             deployment(
-                build_path,
+                source.path,
                 staged_meta,
-                stage_id=deployed_stage,
-                zfs_id=deployed_zfs,
-                bundled=bundled_snapshot is not None,
-                userspace=userspace_only,
+                stage_id=shipped.stage_id,
+                zfs_id=shipped.zfs_id,
+                bundled=source.bundled,
+                userspace=opts.userspace_only,
                 configure=getattr(args, "configure", None),
-                backend=fstype,
-                ost_count=ost_count,
+                backend=opts.fstype,
+                ost_count=opts.ost_count,
                 unsupported=bool(
                     getattr(args, "ram_osts", 0)
                     or getattr(args, "ram_mdt", False)
-                    or e2fsprogs
-                    or zfs_source
-                    or zfs_arc_max is not None
+                    or opts.e2fsprogs
+                    or opts.zfs_source
+                    or opts.zfs_arc_max is not None
                 ),
             ),
         )
@@ -960,6 +1160,48 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 f"metadata not recorded",
                 file=sys.stderr,
             )
+    return kver
+
+
+def cmd_deploy(args: argparse.Namespace) -> int:
+    use_json = args.json
+    vm = _claim_vm(args)
+    if isinstance(vm, int):
+        return vm
+    guest = _resolve_guest(args, vm)
+    if isinstance(guest, int):
+        return guest
+    source = _find_lustre(args, guest)
+    if isinstance(source, int):
+        return source
+    opts = _check_options(args, vm)
+    if isinstance(opts, int):
+        return opts
+
+    # Staging lives inside the lustre tree at
+    # <build_path>/.ltvm-staging/<target>/<arch>/<kernel>/, per-kernel
+    # so two kernels' userland (usr/sbin, etc.) coexist without
+    # clobbering each other.  A bundled snapshot is already a staging
+    # tree for the VM's kernel, and is deployed as it stands.
+    from ltvm_pkg.lustre_build import staging_path as _staging_path
+
+    if source.bundled:
+        staging = source.path
+    else:
+        staging = _staging_path(
+            source.path,
+            guest.target,
+            arch=vm.arch,
+            kernel=guest.kernel,
+            variant=vm.variant,
+        )
+    rc = _prepare_staging(args, guest, source, opts, staging)
+    if rc != EXIT_OK:
+        return rc
+    shipped = _send_to_vm(args, guest, source, opts, staging)
+    if isinstance(shipped, int):
+        return shipped
+    kver = _record_deploy(args, guest, source, opts, shipped)
 
     if not use_json:
         print(f"  Deployed Lustre to {args.vm}")
@@ -980,11 +1222,11 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         rc = int(
             _cli_attr("lustre_mount_vm")(
                 args.vm,
-                os_family,
+                guest.os_family,
                 quiet=use_json,
                 timeout=getattr(args, "mount_timeout", None),
-                zfs=fstype == "zfs",
-                ost_count=ost_count,
+                zfs=opts.fstype == "zfs",
+                ost_count=opts.ost_count,
             )
         )
         if rc != EXIT_OK:
@@ -993,7 +1235,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         if not use_json:
             print(f"  Lustre mounted on {args.vm}")
 
-    # The success envelope.  Every print in this function is
+    # The success envelope.  Every print of this command is
     # `if not use_json`-guarded and there was no final _output, so
     # `deploy-lustre --json` wrote nothing at all to stdout on success
     # -- an empty document for the consumers --json exists for.
@@ -1002,14 +1244,14 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             {
                 "action": "deploy-lustre",
                 "vm": args.vm,
-                "target": target,
-                "kernel": deploy_kernel,
+                "target": guest.target,
+                "kernel": guest.kernel,
                 "kernel_version": kver,
-                "build_path": str(build_path),
+                "build_path": str(source.path),
                 "staging": str(staging),
-                "os_family": os_family,
-                "zfs": want_zfs,
-                "ost_count": ost_count,
+                "os_family": guest.os_family,
+                "zfs": opts.want_zfs,
+                "ost_count": opts.ost_count,
                 "mounted": mounted,
             },
             use_json,
