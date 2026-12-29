@@ -21,6 +21,7 @@ from ltvm_pkg import disk_floor as qd
 from ltvm_pkg import disk_reserve as dr
 from ltvm_pkg import (
     disk_usage,
+    queue_base,
     suite_shape,
     vm_cluster,
     vm_commands,
@@ -108,7 +109,7 @@ class TestTwoAdmitters:
         assert "running machines' growth" in r.reason
         assert not (qb.live_record("tt-b1") or {}).get("disk_admitted")
         # The first queue's machine destroyed, its tick drops it.
-        (qa.live_record("tt-a1") or {})["destroyed"] = sq.now()
+        (qa.live_record("tt-a1") or {})["destroyed"] = queue_base.now()
         qa.disk.tick()
         assert qb.disk.admit("tt-b1", "single").ok
 
@@ -453,7 +454,7 @@ def test_learned_admission_and_an_overrun_on_the_host(
 def _start_attempt(
     job: dict[str, Any], vm: str, **fields: Any
 ) -> dict[str, Any]:
-    attempt = {"started": sq.now(), "only": job["only"], **fields}
+    attempt = {"started": queue_base.now(), "only": job["only"], **fields}
     job["attempts"].append(attempt)
     job.update(state="running", vm=vm)
     return attempt
@@ -547,7 +548,7 @@ def test_disk_eviction_waits_for_the_other_queues_cleanup(
     second.tick()
     assert killed == ["tt-q1"]
 
-    victim["destroyed"] = sq.now()
+    victim["destroyed"] = queue_base.now()
     first.tick()
     second.tick()
     assert killed == ["tt-q1", "tt-q2"]
@@ -594,7 +595,7 @@ def test_old_single_record_is_sampled_without_nodes_field(
     q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     vm = "tt-q1"
     rec = q.vm_record(vm, 1)
-    rec.update(up=sq.now())
+    rec.update(up=queue_base.now())
     rec.pop("nodes")
     att = _start_attempt(job, vm)
 
@@ -1106,7 +1107,7 @@ def test_planning_baseline_credits_only_this_queues_files(
     path = _write(tmp_path / "own-disk", 8 * M)
     q.ops.disk_files = lambda vm, shape: ([path], [path])  # type: ignore[method-assign]
     own = q.vm_record("tt-q1", 1)
-    own["up"] = sq.now()
+    own["up"] = queue_base.now()
     other = dr.Reservation(rdir, "other")
     try:
         other.set([_machine("other", q.disk.root_dir("single"), 80 * M)])

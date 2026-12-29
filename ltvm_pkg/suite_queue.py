@@ -39,7 +39,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import fcntl
 import hashlib
 import json
 import math
@@ -81,6 +80,7 @@ from . import (
     mount_state,
     page_reporting,
     qemu_run,
+    queue_base,
     queue_share,
     random_order,
     remote_host,
@@ -103,6 +103,36 @@ from . import (
 )
 from .host_setup import is_macos
 from .qemu_run import die
+from .queue_base import (
+    CONTROL,
+    DEFAULT_MAX_CLUSTERS,
+    FRAMEWORK_STEPS,
+    LOG,
+    MAX_ATTEMPTS,
+    RETRY_PAUSE,
+    STATE,
+    _fmt,
+    _lock,
+    _named_roles,
+    control_values,
+    fills_targets,
+    job_shape,
+    kill_group,
+    machine_caps,
+    paused_seconds,
+    proc_start,
+    random_seed,
+    retry_exclusions,
+    run_order,
+    runner_alive,
+    runner_info,
+    scripts_tree,
+    slots_of,
+    stop_child,
+    subname,
+    suite_label,
+    wait_label,
+)
 from .suite_run import RunOptions, RunStatus, SuiteTarget, Unreachable
 from .suite_shape import keeps_mounted
 from .suite_shape import snapshot_shape_refusal as snapshot_shape_refusal
@@ -121,12 +151,6 @@ if TYPE_CHECKING:
     from . import queue_hosts
 
 DEFAULT_CHUNK_MINUTES = 40.0
-STATE = "queue.json"
-LOG = "queue.log"
-LOCK = ".runner.lock"
-# `--set` writes the runner's new limits here; the runner applies them
-# within a second and removes it.
-CONTROL = "control.json"
 # How often the disk watch measures free space and asks the queue's
 # guests whether QEMU paused them on a write error.
 DISK_POLL_S = 10
@@ -137,59 +161,19 @@ WAIT_WINDOW = 120
 # How long a node may not answer before its job is lost.  A crash,
 # dumped and rebooted, is back well inside it.
 LOST_SECONDS = 600
-RETRY_PAUSE = 10
 TERMINAL_RECOVERY_SECONDS = 60
-MAX_ATTEMPTS = 2
 # A worker whose VM cannot be made this many times in a row stops.
 MAX_SETUP_FAILURES = 2
 SHAPE_RETRY_SECONDS = 15.0
 DEFAULT_PREFIX = "ltvmq"
-DEFAULT_MAX_VMS = 4
-DEFAULT_MAX_CLUSTERS = 1
-# What auster records beside the subtests: counted only when they fail.
-FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
 # Skips the run's own exclusions make (EXCEPT, ALWAYS_EXCEPT, SLOW,
 # whose message replaces the other two): not the shape's doing, so not
 # a placed subtest's error.
 _EXCLUDED_SKIP = re.compile(r"^skipping ((ALWAYS )?excluded|SLOW) test ")
 
 
-def now() -> float:
-    return time.time()
-
-
-# Why a machine's create was held before its VM booted: the queue's own
-# gates, and the holds launch_qemu records inside create (launch_waits).
-WAIT_LABELS = {
-    "disk": "disk space",
-    "memory": "host memory",
-    "cpu": "host CPUs",
-    "share": "fair share",
-    "stagger": "create stagger",
-    "cluster_lock": "another cluster's create",
-    "launch_lock": "another machine's start",
-    "inputs": "the template check",
-    "create": "making the VM",
-    "unknown": "not broken down",
-    "limit": "the machine limit",
-}
 # How long the scheduler finds no disk for a machine before it says so.
 SHORT_LOG_SECONDS = 60.0
-
-
-def wait_label(reason: str) -> str:
-    return WAIT_LABELS.get(reason, reason)
-
-
-def _fmt(seconds: float | None) -> str:
-    if seconds is None:
-        return "-"
-    s = int(round(seconds))
-    if s < 60:
-        return f"{s}s"
-    if s < 3600:
-        return f"{s // 60}m{s % 60:02d}s"
-    return f"{s // 3600}h{s % 3600 // 60:02d}m"
 
 
 # -- talking to ltvm and the guest ----------------------------------------
@@ -1101,91 +1085,12 @@ class Ops:
                 pass
 
 
-def proc_start(pid: int) -> str | None:
-    """When process *pid* started, as the kernel counts it, so a pid
-    reused by another process is not taken for it."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        return stat.rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError):
-        pass
-    try:
-        r = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout.strip() or None
-
-
-# An ltvm stopping its build container (podman_run) takes up to 41 s.
-KILL_GRACE = 60.0
-
-
-def kill_group(
-    pgid: int,
-    grace: float = KILL_GRACE,
-    child: subprocess.Popen[Any] | None = None,
-) -> None:
-    """SIGTERM process group *pgid*, then SIGKILL what is left of it
-    after *grace* seconds.  *child* is its leader when that is this
-    process's child: until it is reaped the group still exists."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return
-    end = time.monotonic() + grace
-    while time.monotonic() < end:
-        if child is not None:
-            child.poll()
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
-            return
-        time.sleep(0.2)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
-def stop_child(child: dict[str, Any]) -> bool:
-    """Stop an ltvm child a dead runner left, if it is still that
-    process; True when one was stopped."""
-    pid = int(child.get("pid") or 0)
-    if pid <= 0 or child.get("start") is None:
-        return False
-    if proc_start(pid) != child["start"]:
-        return False
-    try:
-        if os.getpgid(pid) != pid:
-            return False
-    except (ProcessLookupError, PermissionError):
-        return False
-    kill_group(pid)
-    return True
-
-
-def suite_label(job: dict[str, Any]) -> str:
-    """The job's suite as reports name it (SuiteSpec.label)."""
-    if outer := job.get("outer"):
-        return f"{outer['suite']}/{outer['subtest']}"
-    return str(job["suite"])
-
-
 def run_key(job: dict[str, Any]) -> list[Any]:
     """What two jobs share when one may run on the Lustre the other left
     mounted: the suite auster runs and its environment (the machine fixes
     the shape)."""
     suite = (job.get("outer") or job)["suite"]
     return [suite, sorted(job.get("env") or [])]
-
-
-def fills_targets(job: dict[str, Any]) -> bool:
-    return bool(job.get("fills") or job.get("reformat"))
 
 
 def mark_fresh(
@@ -1222,22 +1127,8 @@ def mark_fresh(
             j["fresh"] = True
 
 
-def paused_seconds(att: dict[str, Any], t: float) -> float:
-    """How long the watcher has held the attempt's machine paused."""
-    held = float(att.get("paused_s") or 0)
-    if att.get("paused_at"):
-        held += max(0.0, t - float(att["paused_at"]))
-    return held
-
-
 # Before a shape's name: the machine its base template is made on.
 BASE_OF = "base of "
-
-
-def job_shape(job: dict[str, Any]) -> str:
-    """The shape a job runs on; a state from before shapes has only
-    its kind."""
-    return str(job.get("shape") or job.get("kind") or "single")
 
 
 # The tag of the memory snapshot each machine of a --snapshots queue
@@ -1593,7 +1484,7 @@ class Queue:
                 "shape": shape,
                 "kind": self.kind_of(shape),
                 "nodes": suite_shape.size(self.ops.spec(shape))[0],
-                "created": now(),
+                "created": queue_base.now(),
                 "booted": None,
                 "up": None,
                 "destroyed": None,
@@ -1659,7 +1550,7 @@ class Queue:
             raise
         except NotOurs:
             with self.lock:
-                rec["destroyed"] = now()
+                rec["destroyed"] = queue_base.now()
                 rec["result"] = "not ours"
                 self.save()
             raise
@@ -1673,7 +1564,7 @@ class Queue:
             vcpus, mem, booted, nodes = self.ops.resources(vm, shape)
             with self.lock:
                 rec["vcpus"], rec["mem"], rec["nodes"] = vcpus, mem, nodes
-                rec["booted"] = booted or now()
+                rec["booted"] = booted or queue_base.now()
                 self.save()
             self.log(f"{vm}: deploying")
             ok = self.ops.deploy(vm, shape)
@@ -1688,7 +1579,7 @@ class Queue:
                 raise NotOurs(vm)
             return False
         with self.lock:
-            rec["up"] = now()
+            rec["up"] = queue_base.now()
             rec["result"] = "up"
             self.save()
         waits = {r: s for r, s in rec["waits"].items() if s >= 1}
@@ -2194,7 +2085,7 @@ class Queue:
             return False
         with self.lock:
             rec.update(
-                up=now(),
+                up=queue_base.now(),
                 booted=min(w.last_boot for w in workers),
                 result="up",
                 vcpus=sum(w.vcpus for w in workers),
@@ -2261,7 +2152,7 @@ class Queue:
         before it began, and give back the disk room it was let
         through for."""
         with self.lock:
-            rec["destroyed"] = now()
+            rec["destroyed"] = queue_base.now()
             rec["result"] = result
             rec["waiting"] = None
             self.save()
@@ -2283,7 +2174,7 @@ class Queue:
         if rec is None:
             yield
             return
-        t0 = now()
+        t0 = queue_base.now()
         with self.lock:
             rec["waiting"] = {"reason": reason, "since": t0}
             self.save()
@@ -2293,7 +2184,7 @@ class Queue:
             with self.lock:
                 rec["waiting"] = None
                 if reason != "create":
-                    self._add_wait(rec, reason, now() - t0)
+                    self._add_wait(rec, reason, queue_base.now() - t0)
                 self.save()
 
     def gate(
@@ -2325,16 +2216,18 @@ class Queue:
             self.stagger_scheduled_create(vm, interval)
             return
         with self.stagger:
-            pause = self.next_create - now()
+            pause = self.next_create - queue_base.now()
             if pause > 0:
                 with self.held(vm, "stagger"):
                     time.sleep(pause)
-            self.next_create = now() + interval
+            self.next_create = queue_base.now() + interval
 
     def stagger_scheduled_create(self, vm: str, interval: float) -> None:
         with self.lock:
             allocation = self.allocations.get(vm)
-            order = allocation[1] if allocation is not None else now()
+            order = (
+                allocation[1] if allocation is not None else queue_base.now()
+            )
         with self.stagger:
             self.create_order[vm] = order
             try:
@@ -2344,18 +2237,18 @@ class Queue:
                         self.create_order, key=self.create_order.__getitem__
                     )
 
-                if self.next_create > now() or not first():
+                if self.next_create > queue_base.now() or not first():
                     with self.held(vm, "stagger"):
                         while not self.stopping:
                             if first():
-                                pause = self.next_create - now()
+                                pause = self.next_create - queue_base.now()
                                 if pause <= 0:
                                     break
                                 self.stagger.wait(pause)
                             else:
                                 self.stagger.wait()
                 if not self.stopping:
-                    self.next_create = now() + interval
+                    self.next_create = queue_base.now() + interval
             finally:
                 self.create_order.pop(vm)
                 self.stagger.notify_all()
@@ -2382,12 +2275,14 @@ class Queue:
                 if self.over_limit(kind):
                     raise Retire(vm)
                 if since is None:
-                    since = now()
+                    since = queue_base.now()
                     hold.enter_context(self.held(vm, "disk"))
                     self.log(f"{vm}: waiting for disk space: {r.reason}")
                 d.wait(DISK_POLL_S)
         if since is not None:
-            self.log(f"{vm}: held {_fmt(now() - since)} for disk space")
+            self.log(
+                f"{vm}: held {_fmt(queue_base.now() - since)} for disk space"
+            )
 
     def machine_yields(self, vm: str, shape: str) -> bool:
         """Whether the machine *vm*, whose job just ended, should be
@@ -2418,7 +2313,7 @@ class Queue:
         if self.registration is None:
             return
         held: queue_share.Held | None = None
-        since = now()
+        since = queue_base.now()
         hold = contextlib.ExitStack()
         try:
             while not self.stopping:
@@ -2458,7 +2353,9 @@ class Queue:
             hold.close()
             if held is not None:
                 held.close()
-                self.log(f"{vm}: held {_fmt(now() - since)} for fair share")
+                self.log(
+                    f"{vm}: held {_fmt(queue_base.now() - since)} for fair share"
+                )
 
     def tear_down(self, vm: str, shape: str | None = None) -> bool:
         """Destroy machine *vm* if it is the queue's.  False when one is
@@ -2484,11 +2381,11 @@ class Queue:
             rec = self.live_record(vm)
             if rec is not None:
                 if gone:
-                    rec["destroyed"] = now()
+                    rec["destroyed"] = queue_base.now()
                     if rec["result"] in ("up", "creating"):
                         rec["result"] = "done"
                 elif owned is False:
-                    rec["destroyed"] = now()
+                    rec["destroyed"] = queue_base.now()
                     rec["result"] = "not ours"
                 else:
                     rec["result"] = "destroy failed"
@@ -2545,7 +2442,7 @@ class Queue:
             **({"timewarp_requested": True} if timewarp else {}),
             "run_id": run_id,
             "only": job.get("only"),
-            "started": now(),
+            "started": queue_base.now(),
             "ended": None,
             "verdict": None,
             **(
@@ -2698,9 +2595,9 @@ class Queue:
             return None
         run_id = f"{job['id']}.mount.{time.strftime('%Y%m%d-%H%M%S')}"
         self.log(f"{vm}: formatting and mounting Lustre for its snapshot")
-        t0 = now()
+        t0 = queue_base.now()
         base = self.mount_for_snapshot(vm, job, run_id)
-        mount_s = round(now() - t0, 1)
+        mount_s = round(queue_base.now() - t0, 1)
         if base is None:
             with self.lock:
                 rec["snapshot_off"] = "the mount for it failed"
@@ -2712,9 +2609,9 @@ class Queue:
             )
             att["start"] = {"from": "format", "mount_failed": True}
             return False
-        t1 = now()
+        t1 = queue_base.now()
         got = self.ops.snapshot(vm, shape)
-        save_s = round(now() - t1, 1)
+        save_s = round(queue_base.now() - t1, 1)
         if got is None:
             if not self.all_running(vm, shape):
                 raise RestoreLost("the snapshot failed and left it stopped")
@@ -2734,7 +2631,7 @@ class Queue:
             "tag": SNAPSHOT_TAG,
             "key": snapshot_key(job),
             "base": base or None,
-            "taken": now(),
+            "taken": queue_base.now(),
             "mount_s": mount_s,
             "save_s": save_s,
             "paused_s": timings.get("paused_s"),
@@ -2782,10 +2679,10 @@ class Queue:
         except (Unreachable, RuntimeError, OSError) as e:
             self.log(f"{vm}: the mount did not start: {e}")
             return None
-        deadline = now() + MOUNT_TIMEOUT
+        deadline = queue_base.now() + MOUNT_TIMEOUT
         status: RunStatus | None = None
-        while not self.stopping and now() < deadline:
-            left = max(1, int(deadline - now()))
+        while not self.stopping and queue_base.now() < deadline:
+            left = max(1, int(deadline - queue_base.now()))
             try:
                 self.ops.wait(
                     vm, run_id, min(5 if preparing else WAIT_WINDOW, left)
@@ -2827,9 +2724,9 @@ class Queue:
         but changed nothing, on a machine no job left broken: the job
         then cleans up and formats, as do the machine's later ones.
         Raises RestoreLost otherwise."""
-        t0 = now()
+        t0 = queue_base.now()
         got = self.ops.restore(vm, shape)
-        took = round(now() - t0, 1)
+        took = round(queue_base.now() - t0, 1)
         if got is not None:
             with self.lock:
                 rec["at_snapshot"] = True
@@ -2938,7 +2835,7 @@ class Queue:
                     verdict = run.stop_unanswered()
                     continue
                 run.needs_stop = False
-            left = max(1, int(run.deadline() - now()))
+            left = max(1, int(run.deadline() - queue_base.now()))
             try:
                 progress = self.ops.wait(vm, rid, min(WAIT_WINDOW, left))
             except Unreachable as e:
@@ -2952,8 +2849,8 @@ class Queue:
                 run.needs_stop = att.get("clock_stop_requested", False)
                 if self.evicted(vm) or self.paused(vm):
                     continue
-                run.lost_since = run.lost_since or now()
-                if now() - run.lost_since > self.lost_seconds:
+                run.lost_since = run.lost_since or queue_base.now()
+                if queue_base.now() - run.lost_since > self.lost_seconds:
                     self.log(f"{vm}: lost ({e})")
                     verdict = "lost"
                     break
@@ -3378,7 +3275,7 @@ class Queue:
         runner that dies in between leaves the job running, and --resume
         follows it again."""
         with self.lock:
-            att["ended"] = now()
+            att["ended"] = queue_base.now()
             att["verdict"] = verdict
             att["rc"] = status.rc if status else None
             att["counts"] = summary["counts"]
@@ -3596,7 +3493,7 @@ class Queue:
                 self.disk.finish_sample(vm, att)
             self.disk.learn(job, att)
         exhausted = False
-        t = now()
+        t = queue_base.now()
         with self.lock:
             killed = float(att.get("killed_at") or t)
             paused = paused_seconds(att, killed)
@@ -3810,7 +3707,7 @@ class Queue:
                             continue
                         assert claimed is not None
                         shape = claimed
-                    t0 = now()
+                    t0 = queue_base.now()
                     if fork_job is not None:
                         if not self.dynamic():
                             self.unclaim(shape)
@@ -4258,7 +4155,7 @@ class Queue:
     def select_job(self, vm: str | None = None) -> suite_schedule.Job | None:
         if self.capacity is None or self.stopping:
             return None
-        t = now()
+        t = queue_base.now()
         active = []
         for name, (entry, since) in self.allocations.items():
             if name == vm:
@@ -4327,11 +4224,11 @@ class Queue:
         if was and was["reasons"].keys() == self.short.keys():
             since, logged = was["since"], was["logged"]
         else:
-            since, logged = now(), False
+            since, logged = queue_base.now(), False
         if (
             "disk" in self.short
             and not logged
-            and now() - since >= SHORT_LOG_SECONDS
+            and queue_base.now() - since >= SHORT_LOG_SECONDS
         ):
             self.log(f"no room for another machine: {self.short['disk']}")
             logged = True
@@ -4343,7 +4240,7 @@ class Queue:
     def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
         job["state"] = "assigned"
         job["vm"] = vm
-        self.allocations[vm] = (job, now())
+        self.allocations[vm] = (job, queue_base.now())
         self.save()
 
     def take_ready(self, vm: str, shape: str) -> dict[str, Any] | None:
@@ -4362,7 +4259,7 @@ class Queue:
         name = self.source_name(index)
         self.fork_building.add(group)
         self.fork_sources.add(name)
-        self.allocations[name] = (job, now())
+        self.allocations[name] = (job, queue_base.now())
 
         def build() -> None:
             try:
@@ -4386,14 +4283,14 @@ class Queue:
             for j in self.jobs():
                 if j["state"] == "running" and (vm := j.get("vm")):
                     self.log(f"{vm}: following {j['id']}")
-                    self.allocations[vm] = (j, now())
+                    self.allocations[vm] = (j, queue_base.now())
                     self.spawn(self.kind_of(job_shape(j)), self.index_of(vm), j)
         refresh = 0.0
         while not self.stopping:
             self.apply_control()
-            if now() >= refresh or self.resource_dirty:
+            if queue_base.now() >= refresh or self.resource_dirty:
                 self.refresh_resources()
-                refresh = now() + 5.0
+                refresh = queue_base.now() + 5.0
             with self.lock:
                 while (selected := self.select_job()) is not None:
                     group = self.fork_group(selected.entry)
@@ -4576,11 +4473,11 @@ class FollowedRun:
 
     def deadline(self) -> float:
         """When the job is over its limit, by the time paused so far."""
-        paused = paused_seconds(self.att, now())
+        paused = paused_seconds(self.att, queue_base.now())
         return float(self.att["started"] + self.limit + paused)
 
     def over_limit(self) -> bool:
-        return now() > self.deadline()
+        return queue_base.now() > self.deadline()
 
     def verification_expired(self) -> bool:
         """Is the time up to have a timewarp run's end, or its stopped
@@ -4590,7 +4487,7 @@ class FollowedRun:
             if self.terminal_deadline is not None
             else self.deadline()
         )
-        if now() <= deadline:
+        if queue_base.now() <= deadline:
             return False
         with self.q.lock:
             self.att["clock_stop_requested"] = True
@@ -4627,10 +4524,10 @@ class FollowedRun:
                 return "timeout"
             q.sleep(RETRY_PAUSE)
             return ""
-        self.lost_since = self.lost_since or now()
+        self.lost_since = self.lost_since or queue_base.now()
         if self.verification_expired():
             return "verification-failed"
-        if now() - self.lost_since > q.lost_seconds:
+        if queue_base.now() - self.lost_since > q.lost_seconds:
             q.log(f"{vm}: no clock stop acknowledgement for {rid}")
             return "lost"
         q.sleep(RETRY_PAUSE)
@@ -4669,7 +4566,9 @@ class FollowedRun:
         then, else as any step."""
         q, vm, job, att = self.q, self.vm, self.job, self.att
         if self.terminal_deadline is None:
-            self.terminal_deadline = now() + TERMINAL_RECOVERY_SECONDS
+            self.terminal_deadline = (
+                queue_base.now() + TERMINAL_RECOVERY_SECONDS
+            )
         try:
             with vm_claim.deploy_lock(q.ops._t(vm).exec_node, required=True):
                 fresh = q.ops.status(vm, self.rid)
@@ -4811,7 +4710,7 @@ class QueueWatch:
     def run(self) -> None:
         while not self.done.wait(mem_watch.POLL_S):
             try:
-                self.tick(now())
+                self.tick(queue_base.now())
             except Exception as e:  # noqa: BLE001 -- keep watching
                 self._errors += 1
                 if self._errors <= 3:
@@ -4992,7 +4891,7 @@ class QueueWatch:
     def release_all(self) -> None:
         """Resume every paused machine and thaw every frozen build, as
         the runner stops: nothing is left paused behind it."""
-        t = now()
+        t = queue_base.now()
         for name in list(self.paused):
             if name in self.scopes:
                 mem_watch.cgroup_write(self.scopes[name], "cgroup.freeze", "0")
@@ -5518,7 +5417,9 @@ class DiskWatch:
                 if not q.ops.owned(name, shape) or not q.ops.kill(name, shape):
                     continue
                 rec["disk_evicted"] = True
-                attempts[name].update(killed_at=now(), disk_eviction=True)
+                attempts[name].update(
+                    killed_at=queue_base.now(), disk_eviction=True
+                )
                 q.log(f"{name}: evicted to free disk space near the floor")
                 return True
         return False
@@ -5941,41 +5842,6 @@ class DiskWatch:
         self.io_error = seen
 
 
-def control_values(want: dict[str, Any]) -> dict[str, Any]:
-    """The settings a CONTROL file (or `--set`) may change, checked:
-    max_vms (1 or more), max_clusters (0 or more), disk_floor (a
-    size)."""
-    out: dict[str, Any] = {}
-    for key in ("max_vms", "max_clusters"):
-        if want.get(key) is None:
-            continue
-        v = want[key]
-        if not isinstance(v, int) or isinstance(v, bool):
-            raise ValueError(f"{key} must be a whole number")
-        low = 1 if key == "max_vms" else 0
-        if v < low:
-            raise ValueError(f"{key} must be {low} or more")
-        out[key] = v
-    if want.get("resource_target") is not None:
-        v = want["resource_target"]
-        if (
-            isinstance(v, bool)
-            or not isinstance(v, (float, int))
-            or not 0 < v <= 100
-        ):
-            raise ValueError(
-                "resource_target must be greater than 0 and at most 100"
-            )
-        out["resource_target"] = float(v)
-    if want.get("disk_floor") is not None:
-        try:
-            disk_floor.parse_size(want["disk_floor"])
-        except disk_floor.SizeError as e:
-            raise ValueError(f"disk_floor: {e}") from None
-        out["disk_floor"] = str(want["disk_floor"])
-    return out
-
-
 class Retire(Exception):
     """A worker slot over its kind's limit, lowered by --set, while it
     waited to make a machine: the slot stops rather than make it."""
@@ -5989,10 +5855,6 @@ class NoWork(Exception):
 class NotOurs(RuntimeError):
     """The VM name belongs to a VM this queue did not make, or one it
     could not destroy."""
-
-
-def subname(name: str) -> str:
-    return suite_plan.subtest_name(name)
 
 
 def result_entries(
@@ -6037,26 +5899,6 @@ def collected_done(dest: Path) -> tuple[bool, int | None]:
     return True, int(m[1]) if m else None
 
 
-def random_seed(cfg: dict[str, Any]) -> int | None:
-    """The queue's --random-order seed, or None for file order."""
-    ro = cfg.get("random_order")
-    return int(ro["seed"]) if ro else None
-
-
-def run_order(
-    cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
-) -> list[str] | None:
-    """*tests* in the order the job's run takes them: file order, or the
-    queue's random order (the same for a retry's fewer subtests)."""
-    seed = random_seed(cfg)
-    if seed is None or tests is None:
-        return tests
-    if planned := job.get("order"):
-        chosen = set(tests)
-        return [t for t in planned if t in chosen]
-    return random_order.order(seed, job["suite"], tests)
-
-
 def job_order_record(
     cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
 ) -> dict[str, Any]:
@@ -6083,19 +5925,6 @@ def job_order_record(
             ]
         )
     return random_order.record(seed, job["suite"], planned, replay)
-
-
-def retry_exclusions(job: dict[str, Any], only: list[str] | None) -> list[str]:
-    """Siblings a retry's bare number would include from the original job."""
-    selected = set(only or [])
-    bare = {
-        t for t in selected if t[:1].isdigit() and t == suite_plan.basetest(t)
-    }
-    return [
-        t
-        for t in job.get("tests") or []
-        if t not in selected and suite_plan.basetest(t) in bare
-    ]
 
 
 # -- resume --------------------------------------------------------------
@@ -6743,7 +6572,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         ]
         if mine:
             j["mandatory"] = mine
-    t_end = state.get("finished") or now()
+    t_end = state.get("finished") or queue_base.now()
     cost = _cost(state, busy, t_end)
     started = state.get("started")
     out: dict[str, Any] = {
@@ -7218,43 +7047,6 @@ def print_summary(summary: dict[str, Any]) -> None:
 # -- the command ---------------------------------------------------------
 
 
-def try_runner_lock(directory: Path) -> Any:
-    f = open(directory / LOCK, "a")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        f.close()
-        return None
-    return f
-
-
-def _lock(qdir: Path) -> Any:
-    """Record the runner identity for --stop while holding the lock."""
-    f = try_runner_lock(qdir)
-    if f is None:
-        die(f"another runner is working on {qdir}")
-    pid = os.getpid()
-    f.seek(0)
-    f.truncate()
-    f.write(
-        json.dumps(
-            {"pid": pid, "start": proc_start(pid), "host": os.uname().nodename}
-        )
-        + "\n"
-    )
-    f.flush()
-    return f
-
-
-def runner_info(qdir: Path) -> dict[str, Any] | None:
-    """Who holds the runner lock, as _lock wrote it."""
-    try:
-        info = json.loads((qdir / LOCK).read_text() or "null")
-    except (OSError, ValueError):
-        return None
-    return info if isinstance(info, dict) else None
-
-
 class _Stopped(KeyboardInterrupt):
     """SIGTERM to the runner (`--stop`): handled as a Ctrl-C is."""
 
@@ -7284,15 +7076,6 @@ def _disk_floor_arg(value: str) -> str:
 
 def default_qdir() -> Path:
     return suite_run.results_root() / time.strftime("queue-%Y%m%d-%H%M%S")
-
-
-def scripts_tree(cfg: dict[str, Any]) -> str | None:
-    """The tree whose lustre/tests the queue plans from: --lustre-tree,
-    or with --image-lustre the copy of the image's test scripts."""
-    image = cfg.get("image_lustre")
-    if image:
-        return str(image["scripts"])
-    return cfg.get("lustre_tree")
 
 
 # What --image-lustre cannot go with: each needs a tree or ships
@@ -7650,15 +7433,6 @@ def interop_from_args(
         for name, key in [*names, ("c", "client_version")]
     )
     return out
-
-
-def _named_roles(interop: dict[str, Any]) -> list[str]:
-    """The server roles an interop queue gives a build of their own."""
-    return [
-        r
-        for r in suite_shape.SERVER_ROLES
-        if any(interop.get(f"{r}_{w}") for w in ("tree", "target", "kernel"))
-    ]
 
 
 def _named_shapes(args: argparse.Namespace) -> set[str]:
@@ -8544,32 +8318,6 @@ def dial_lines(d: dict[str, Any]) -> list[str]:
 # What a machine takes to be ready for its first job, create and deploy,
 # on a busy host; and the shortest job --target-minutes cuts.
 MIN_CHUNK_SECONDS = 300.0
-
-
-def slots_of(kind: str, cfg: dict[str, Any], available: int = 0) -> int:
-    if kind == suite_shape.CLUSTER:
-        key, old = "max_clusters", DEFAULT_MAX_CLUSTERS
-    else:
-        key, old = "max_vms", DEFAULT_MAX_VMS
-    cap = cfg.get(key)
-    return (
-        int(cap)
-        if cap is not None
-        else available
-        if "resource_target" in cfg
-        else old
-    )
-
-
-def machine_caps(cfg: dict[str, Any]) -> dict[str, int]:
-    return {
-        kind: slots_of(kind, cfg)
-        for kind, key in (
-            (suite_shape.SINGLE, "max_vms"),
-            (suite_shape.CLUSTER, "max_clusters"),
-        )
-        if cfg.get(key) is not None
-    }
 
 
 def unmerged(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
@@ -9507,7 +9255,7 @@ def start_queue(
         "jobs": jobs,
         "vms": [],
         "schedule": plan.projection,
-        "started": now(),
+        "started": queue_base.now(),
         "finished": None,
     }
     if dial and dial.record:
@@ -9733,7 +9481,7 @@ def _run_held(q: Queue, held: Any) -> int:
         q.close_forks()
         held.close()
     with q.lock:
-        q.state["finished"] = now()
+        q.state["finished"] = queue_base.now()
         q.save()
     summary = summarize(q.qdir, q.state)
     (q.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
@@ -9848,28 +9596,13 @@ def cmd_suite_dial(args: argparse.Namespace) -> int:
 # -- ltvm suite queue --status -------------------------------------------
 
 
-def runner_alive(qdir: Path) -> bool:
-    """Whether a runner holds the queue's lock now."""
-    try:
-        fd = os.open(qdir / LOCK, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except OSError:
-        return True
-    finally:
-        os.close(fd)
-    return False
-
-
 def queue_status(
     qdir: Path, state: dict[str, Any], t: float | None = None
 ) -> dict[str, Any]:
     """Where a queue stands, for a scheduler above ltvm: its jobs, its
     machines, the test work left in VM-minutes by the jobs' estimates,
     and when it would finish at the machines it has now."""
-    t = now() if t is None else t
+    t = queue_base.now() if t is None else t
     cfg = state["config"]
     ops = Ops(cfg, qdir)
     counts = {"total": 0, "done": 0, "running": 0, "waiting": 0, "failed": 0}
@@ -10189,7 +9922,11 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
         )
     said = ", ".join(f"{k} {v}" for k, v in new.items())
     if runner_alive(qdir):
-        merged = {**(pending_control(qdir) or {}), **new, "at": now()}
+        merged = {
+            **(pending_control(qdir) or {}),
+            **new,
+            "at": queue_base.now(),
+        }
         tmp = qdir / f".{CONTROL}.{os.getpid()}.tmp"
         tmp.write_text(json.dumps(merged) + "\n")
         os.replace(tmp, qdir / CONTROL)

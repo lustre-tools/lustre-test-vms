@@ -20,6 +20,7 @@ from ltvm_pkg import (
     mem_pool,
     mem_watch,
     qemu_run,
+    queue_base,
     queue_share,
     suite_shape,
 )
@@ -80,7 +81,7 @@ class TestHold:
         # It said it waits while held, and stopped saying so after.
         assert ops.waiting_seen == [False, True, True]
         assert not queue_share.running()
-        log = (q.qdir / sq.LOG).read_text()
+        log = (q.qdir / queue_base.LOG).read_text()
         assert "waiting for /q/other, further below its share" in log
         assert "for fair share" in log
 
@@ -106,7 +107,10 @@ class TestHold:
             ("destroy", "tt-q1"),
         ]
         assert ops.released == 1
-        assert "giving its room to /q/other" in (q.qdir / sq.LOG).read_text()
+        assert (
+            "giving its room to /q/other"
+            in (q.qdir / queue_base.LOG).read_text()
+        )
 
     def test_no_registration_no_hold(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
@@ -279,20 +283,22 @@ class TestStatus:
         assert "machines_for_target" not in st
 
     def test_runner_alive(self, tmp_path: Path) -> None:
-        assert not sq.runner_alive(tmp_path)
-        held = sq._lock(tmp_path)
+        assert not queue_base.runner_alive(tmp_path)
+        held = queue_base._lock(tmp_path)
         try:
-            assert sq.runner_alive(tmp_path)
+            assert queue_base.runner_alive(tmp_path)
         finally:
             held.close()
-        assert not sq.runner_alive(tmp_path)
+        assert not queue_base.runner_alive(tmp_path)
 
     def test_the_command(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         qdir = tmp_path / "q"
         qdir.mkdir()
-        (qdir / sq.STATE).write_text(json.dumps(_state(sq.now())))
+        (qdir / queue_base.STATE).write_text(
+            json.dumps(_state(queue_base.now()))
+        )
         assert sq.cmd_queue_status(str(qdir), True) == 0
         one = json.loads(capsys.readouterr().out)
         assert one["queue_dir"] == str(qdir)
@@ -316,7 +322,9 @@ class TestStatus:
     ) -> None:
         qdir = tmp_path / "q"
         qdir.mkdir()
-        (qdir / sq.STATE).write_text(json.dumps(_state(sq.now())))
+        (qdir / queue_base.STATE).write_text(
+            json.dumps(_state(queue_base.now()))
+        )
         args = argparse.Namespace(json=True, status=str(qdir))
         assert sq.cmd_suite_queue(args) == 0
         assert json.loads(capsys.readouterr().out)["jobs"]["total"] == 5

@@ -24,6 +24,7 @@ from unittest.mock import Mock
 import pytest
 
 from ltvm_pkg import (
+    queue_base,
     suite_queue,
     suite_run,
     timewarp,
@@ -682,7 +683,7 @@ def test_mixed_queue_summary_and_learning(
     assert att["timewarp_requested"] is True
     assert att["timewarp"]["skipped_ns"] == 2_000_000_000
     assert (
-        "timewarp stopped in setup" in (tmp_path / suite_queue.LOG).read_text()
+        "timewarp stopped in setup" in (tmp_path / queue_base.LOG).read_text()
     )
     assert "timewarp_requested" not in ordinary["attempts"][0]
     assert "timewarp" not in ordinary["attempts"][0]
@@ -728,7 +729,7 @@ def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
         tick += 107.0 if forked else 160.0
         return True
 
-    monkeypatch.setattr(suite_queue, "now", lambda: tick)
+    monkeypatch.setattr(queue_base, "now", lambda: tick)
     monkeypatch.setattr(ops, "collect", copy)
     record = Mock(side_effect=TypeError("invalid timing history"))
     monkeypatch.setattr(q.timing, "record_timewarp_rate", record)
@@ -741,7 +742,7 @@ def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
     record.assert_called_once_with(q.timewarp_key(job, 2), 1.0)
     assert (
         "cannot record timewarp wall time"
-        in (tmp_path / suite_queue.LOG).read_text()
+        in (tmp_path / queue_base.LOG).read_text()
     )
 
 
@@ -1335,7 +1336,7 @@ def test_torn_stats(tmp_path: Path) -> None:
 def test_queue_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     queue = tmp_path / "queue"
     queue.mkdir()
-    state = queue / suite_queue.STATE
+    state = queue / queue_base.STATE
     state.write_text(json.dumps({"config": {"timewarp": True}, "jobs": []}))
     args = ltvm.build_parser().parse_args(
         ["suite", "queue", "--resume", str(queue)]
@@ -1658,7 +1659,7 @@ def test_stop_before_launch(
         ops, "_t", lambda vm: suite_run.SuiteTarget(vm, "vm", vm, [vm])
     )
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     suite_queue.prepare_resume(resumed)
     saved = resumed.jobs()[0]
@@ -1680,7 +1681,7 @@ def test_reissue_stop_on_adoption(
     )
     assert q.launch("tt-q1", job) is None
     assert q.launch("tt-q-cl1", cluster) is None
-    path = tmp_path / suite_queue.STATE
+    path = tmp_path / queue_base.STATE
     calls = []
 
     def stop(vm: str, rid: str) -> bool:
@@ -1726,7 +1727,7 @@ def test_restore_after_stop_ack_reissues(
     monkeypatch.setattr(suite_run, "stop_clock", stops)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
     statuses = iter(
@@ -1758,7 +1759,7 @@ def test_failed_cleanup_on_resume_keeps_results(
     monkeypatch.setattr(suite_run, "stop_clock", lambda vm, rid: False)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
     suite_queue.prepare_resume(resumed)
@@ -1793,7 +1794,7 @@ def test_unsaved_stop_is_reported_and_adoption_stops(
     assert "stop intent was not saved" in capsys.readouterr().err
     monkeypatch.setattr(suite_queue.os, "replace", real_replace)
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     monkeypatch.setattr(suite_queue.os, "replace", full)
     suite_queue.prepare_resume(resumed)
@@ -2075,7 +2076,7 @@ def test_terminal_restore_then_timeout_uses_new_progress(
     moment = [1000.0]
     att["started"] = moment[0]
     q.job_timeout = lambda _: 5
-    monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+    monkeypatch.setattr(queue_base, "now", lambda: moment[0])
     statuses = iter(
         [
             suite_run.RunStatus(
@@ -2118,7 +2119,7 @@ def test_terminal_verification_has_job_deadline(
     moment = [1000.0]
     att["started"] = moment[0]
     q.job_timeout = lambda _: 5
-    monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+    monkeypatch.setattr(queue_base, "now", lambda: moment[0])
     q.sleep = lambda _: moment.__setitem__(0, moment[0] + 3)
     monkeypatch.setattr(
         vm_claim,
@@ -2159,7 +2160,7 @@ def test_failed_recollection_on_resume_ignores_old_pass(
     assert ops.collect("tt-q1", first, q.dest(job, 1))
     q.drop_attempt(job)
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
     resumed_job = resumed.jobs()[0]
@@ -2197,7 +2198,7 @@ def test_reboot_during_stop_preserves_crash(
     monkeypatch.setattr(suite_run, "stop_clock", lambda vm, rid: False)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     resumed.sleep = lambda _: None
     rid = resumed.jobs()[0]["attempts"][0]["run_id"]
@@ -2339,11 +2340,11 @@ def test_adopted_failure_after_deadline_is_collected(
     monkeypatch.setattr(suite_run, "stop_clock", stop)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     suite_queue.prepare_resume(resumed)
     resumed.job_timeout = lambda _: 60
-    monkeypatch.setattr(suite_queue, "now", lambda: 1061)
+    monkeypatch.setattr(queue_base, "now", lambda: 1061)
     adopted = resumed.jobs()[0]
     outcome = resumed.follow("tt-q1", adopted)
     att = adopted["attempts"][0]
@@ -2368,7 +2369,7 @@ def test_adopted_running_after_deadline_collects_partial(
     monkeypatch.setattr(suite_run, "stop_clock", Mock(return_value=True))
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / suite_queue.STATE).read_text()), ops
+        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
     monkeypatch.setattr(
         ops,
@@ -2379,7 +2380,7 @@ def test_adopted_running_after_deadline_collects_partial(
     )
     suite_queue.prepare_resume(resumed)
     resumed.job_timeout = lambda _: 60
-    monkeypatch.setattr(suite_queue, "now", lambda: 1061)
+    monkeypatch.setattr(queue_base, "now", lambda: 1061)
     adopted = resumed.jobs()[0]
     outcome = resumed.follow("tt-q1", adopted)
     att = adopted["attempts"][0]
@@ -2688,7 +2689,7 @@ def test_terminal_verification_recovers_after_execution_deadline(
     att["clock_stop_requested"] = True
     q.job_timeout = lambda _: 60
     moment = [1061.0]
-    monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+    monkeypatch.setattr(queue_base, "now", lambda: moment[0])
     q.sleep = lambda seconds: moment.__setitem__(0, moment[0] + seconds)
     monkeypatch.setattr(suite_run, "stop_clock", lambda *a: True)
     lock = vm_claim.deploy_lock
@@ -2723,7 +2724,7 @@ def test_uncollected_failed_terminal_run_stays_failed(
     if verification:
         moment = [1000.0]
         job["attempts"][0]["started"] = moment[0]
-        monkeypatch.setattr(suite_queue, "now", lambda: moment[0])
+        monkeypatch.setattr(queue_base, "now", lambda: moment[0])
         q.sleep = lambda seconds: moment.__setitem__(0, moment[0] + seconds)
         monkeypatch.setattr(
             vm_claim,
@@ -2903,7 +2904,7 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
     q = _queue(tmp_path, jobs, ops, max_vms=1, timewarp=True)
     q.lost_seconds = -1
     q.sleep = lambda _: None
-    t0 = suite_queue.now()
+    t0 = queue_base.now()
     q.state["vms"] = [
         {
             "name": "tt-q1",

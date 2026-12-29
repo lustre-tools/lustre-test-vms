@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_base, suite_run
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_run
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
     _auster_line,
@@ -178,7 +178,7 @@ class TestQueue:
 
         q = tmp_path / "q"
         q.mkdir()
-        (q / sq.STATE).write_text(
+        (q / queue_base.STATE).write_text(
             json.dumps({"config": {"short_timeouts": True}, "jobs": []})
         )
         seen: list[dict[str, Any]] = []

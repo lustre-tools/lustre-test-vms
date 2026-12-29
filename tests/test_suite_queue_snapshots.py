@@ -9,7 +9,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg import disk_floor, disk_reserve, mem_snapshot, run_record
+from ltvm_pkg import (
+    disk_floor,
+    disk_reserve,
+    mem_snapshot,
+    queue_base,
+    run_record,
+)
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 from tests.test_suite_queue_control import _statvfs
@@ -258,7 +264,7 @@ class TestFallbacks:
         assert _starts(jobs) == ["format", "format"]
         assert "mount" not in [w for w, _ in ops.calls]
         assert q.state["vms"][0]["snapshot_off"] == "a shmrdma device"
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "no memory snapshot (a shmrdma device)" in log
 
     def test_a_failed_snapshot_keeps_the_new_mount_once(
@@ -501,7 +507,7 @@ class TestResumeOnAHostWithout:
     ) -> None:
         from tests.test_parser_coverage import ltvm
 
-        (tmp_path / sq.STATE).write_text(
+        (tmp_path / queue_base.STATE).write_text(
             json.dumps({"config": {"snapshots": True}, "jobs": []})
         )
         logged: list[str] = []

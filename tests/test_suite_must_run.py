@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_base
 from ltvm_pkg import suite_changes as sc
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
@@ -589,7 +590,7 @@ class TestMandatoryChecked:
         assert "mandatory: 0 of 1 passed (--require pass)" in out
         assert "MANDATORY NOT PASSED: sanity 2 skipped" in out
         assert "result: fail (mandatory subtest not passed)" in out
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "sanity mandatory 2 skipped; the queue fails" in log
 
     def test_require_ran_allows_the_skip_loudly(
@@ -604,7 +605,7 @@ class TestMandatoryChecked:
         sq.print_summary(s)
         out = capsys.readouterr().out
         assert "warning: mandatory subtest not passed: sanity 2 skipped" in out
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "mandatory 2 skipped; allowed by --require ran" in log
 
     def test_require_ran_still_wants_a_result(self, tmp_path: Path) -> None:

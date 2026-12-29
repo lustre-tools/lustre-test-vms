@@ -52,6 +52,7 @@ from typing import Any
 
 from . import (
     flake_stats,
+    queue_base,
     suite_capture,
     suite_queue,
     suite_run,
@@ -69,7 +70,7 @@ STATE = "farm.json"
 LOG = "farm.log"
 SUMMARY = "summary.json"
 CONTROL = "control.json"
-LOCK = suite_queue.LOCK
+LOCK = queue_base.LOCK
 DEFAULT_PREFIX = "ltvmf"
 DEFAULT_WORKERS = 2
 # ONLY_REPEAT per batch: a batch is one auster run, and the farm counts
@@ -107,7 +108,7 @@ def now() -> float:
 
 
 def _fmt(seconds: float | None) -> str:
-    return suite_queue._fmt(seconds)
+    return queue_base._fmt(seconds)
 
 
 # -- what a batch found ----------------------------------------------------
@@ -164,12 +165,12 @@ def judge(
     that ended badly with neither is infrastructure: the suite did not
     get to the subtest (setup failed), or a framework step failed.
     """
-    rows = [{**r, "name": suite_queue.subname(r["name"])} for r in rows]
+    rows = [{**r, "name": queue_base.subname(r["name"])} for r in rows]
     its = [
         r
         for r in rows
         if r.get("status")
-        and r["name"] not in suite_queue.FRAMEWORK_STEPS
+        and r["name"] not in queue_base.FRAMEWORK_STEPS
         # A subtest that runs another suite (sanity-compr's sanity)
         # logs that suite's subtests too: they are not iterations.
         and (subtests is None or selected(r["name"], subtests))
@@ -177,7 +178,7 @@ def judge(
     framework = [
         r
         for r in rows
-        if r["name"] in suite_queue.FRAMEWORK_STEPS
+        if r["name"] in queue_base.FRAMEWORK_STEPS
         and r.get("status") not in (None, "PASS", "SKIP")
     ]
     failed = [r for r in its if r["status"] not in ("PASS", "SKIP")]
@@ -1062,7 +1063,7 @@ def runner_alive(state: dict[str, Any], fdir: Path | None = None) -> bool:
     """Whether a runner holds the farm: its lock is held, else its
     recorded pid is alive on this host."""
     if fdir is not None and (fdir / LOCK).exists():
-        return suite_queue.runner_alive(fdir)
+        return queue_base.runner_alive(fdir)
     r = state.get("runner") or {}
     if r.get("host") != os.uname()[1] or not r.get("pid"):
         return False
@@ -1386,7 +1387,7 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
         die("name a suite and subtests: ltvm suite flake sanity 56x")
     fdir = _fdir(args.dir) if args.dir else default_fdir(args.suite)
     fdir.mkdir(parents=True, exist_ok=True)
-    held = suite_queue.try_runner_lock(fdir)
+    held = queue_base.try_runner_lock(fdir)
     if held is None:
         die(f"{fdir}: another runner holds this farm")
     if (fdir / STATE).exists():

@@ -14,6 +14,7 @@ import pytest
 
 from ltvm_pkg import (
     mem_snapshot,
+    queue_base,
     queue_hosts,
     suite_fork,
     suite_plan,
@@ -95,7 +96,7 @@ def _saved(tmp_path: Path, **cfg: Any) -> Path:
     qdir.mkdir()
     shapes = suite_shape.shapes_from_args([], {"mdt_disks": 1, "ost_disks": 3})
     config = {"shapes": shapes, "max_vms": 2, **cfg}
-    (qdir / sq.STATE).write_text(
+    (qdir / queue_base.STATE).write_text(
         json.dumps({"version": 1, "config": config, "jobs": [], "vms": []})
     )
     return qdir
@@ -156,7 +157,7 @@ class TestResume:
         }
         assert want.items() <= got.items()
         assert q.ops.cfg is q.cfg
-        assert f"resuming {qdir}" in (qdir / sq.LOG).read_text()
+        assert f"resuming {qdir}" in (qdir / queue_base.LOG).read_text()
 
     def test_keeps_the_rest(self, tmp_path: Path, ran: list[sq.Queue]) -> None:
         kept = dict(
@@ -197,11 +198,11 @@ class TestResume:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         qdir = _saved(tmp_path)
-        before = (qdir / sq.STATE).read_bytes()
+        before = (qdir / queue_base.STATE).read_bytes()
         args = _parse(*words, "--resume", str(qdir))
         assert said in _refused(capsys, args)
-        assert ran == [] and (qdir / sq.STATE).read_bytes() == before
-        assert not (qdir / sq.LOG).exists()
+        assert ran == [] and (qdir / queue_base.STATE).read_bytes() == before
+        assert not (qdir / queue_base.LOG).exists()
 
     def test_same_settings_given_again(
         self, tmp_path: Path, ran: list[sq.Queue], monkeypatch: Any
@@ -214,13 +215,13 @@ class TestResume:
         )
         assert sq.cmd_suite_queue(args) == 7
         assert ran[0].cfg["snapshots"] is True
-        assert "snapshots: off" not in (qdir / sq.LOG).read_text()
+        assert "snapshots: off" not in (qdir / queue_base.LOG).read_text()
 
     def test_no_queue_there(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         said = _refused(capsys, _parse("--resume", str(tmp_path / "none")))
-        assert f"cannot read {tmp_path / 'none' / sq.STATE}" in said
+        assert f"cannot read {tmp_path / 'none' / queue_base.STATE}" in said
 
     def test_spread_queue(
         self,
@@ -331,11 +332,11 @@ class TestRefused:
         tmp_path: Path,
     ) -> None:
         qdir = _saved(tmp_path)
-        before = (qdir / sq.STATE).read_bytes()
+        before = (qdir / queue_base.STATE).read_bytes()
         words = ["sanity", "--queue-dir", str(qdir)]
         said = _refused(capsys, _plan(tree, *words))
         assert f"{qdir} already holds a queue; continue it with" in said
-        assert ran == [] and (qdir / sq.STATE).read_bytes() == before
+        assert ran == [] and (qdir / queue_base.STATE).read_bytes() == before
 
     def test_machines_in_the_way(
         self,
@@ -351,7 +352,7 @@ class TestRefused:
         said = _refused(capsys, _plan(tree, "sanity", *words))
         assert "VM or cluster mine1 exists already; give another" in said
         assert "(mine1 mine2)" in said
-        assert ran == [] and not (qdir / sq.STATE).exists()
+        assert ran == [] and not (qdir / queue_base.STATE).exists()
 
 
 class TestPlan:
@@ -610,7 +611,7 @@ class TestStart:
             *("--queue-dir", str(qdir)),
         )
         assert sq.cmd_suite_queue(args) == 7
-        state = json.loads((qdir / sq.STATE).read_text())
+        state = json.loads((qdir / queue_base.STATE).read_text())
         assert list(state) == [
             *("version", "config", "jobs", "vms", "schedule"),
             *("started", "finished", "must_run"),
@@ -618,7 +619,7 @@ class TestStart:
         assert state["config"]["owner"] == f"suite-queue:{qdir}"
         assert [m["subtest"] for m in state["must_run"]["subtests"]] == ["2"]
         assert state["finished"] is None and state["vms"] == []
-        log = [x[9:] for x in (qdir / sq.LOG).read_text().splitlines()]
+        log = [x[9:] for x in (qdir / queue_base.LOG).read_text().splitlines()]
         assert log == [f"queue in {qdir}", "forks: some"]
         assert not (qdir / "pre-run-results.json").exists()
         out = capsys.readouterr().out

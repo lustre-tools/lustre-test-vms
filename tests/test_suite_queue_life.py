@@ -16,9 +16,9 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_base, suite_run, vm_claim
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg import suite_run, vm_claim
 from ltvm_pkg.mem_watch import Action
 from ltvm_pkg.suite_run import RunStatus, Unreachable
 from tests.test_suite_queue import _job, _pass
@@ -43,7 +43,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Clock:
     c = Clock()
-    monkeypatch.setattr(sq, "now", c)
+    monkeypatch.setattr(queue_base, "now", c)
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
     return c
 
@@ -136,14 +136,16 @@ def _story(
 
 def log(where: Path) -> list[str]:
     """queue.log without the times, and run ids without theirs."""
-    text = (where / sq.LOG).read_text()
+    text = (where / queue_base.LOG).read_text()
     lines = [line.split(" ", 1)[1] for line in text.splitlines()]
     return [re.sub(r"\.\d{8}-\d{6}", ".RUN", line) for line in lines]
 
 
 def on_disk(where: Path) -> dict[str, Any]:
     """The first job as queue.json has it: what --resume would read."""
-    job: dict[str, Any] = json.loads((where / sq.STATE).read_text())["jobs"][0]
+    job: dict[str, Any] = json.loads((where / queue_base.STATE).read_text())[
+        "jobs"
+    ][0]
     return job
 
 
@@ -786,7 +788,7 @@ class Killed(BaseException):
 def _reopen(q: sq.Queue, clock: Clock) -> sq.Queue:
     """`--resume`: a new runner, with the state on disk and the guests
     as they are."""
-    state = json.loads((q.qdir / sq.STATE).read_text())
+    state = json.loads((q.qdir / queue_base.STATE).read_text())
     q.ops.cfg = state["config"]
     new = sq.Queue(q.qdir, state, q.ops)
     new.sleep = clock.sleep
@@ -1017,7 +1019,7 @@ class TestClockStop:
         q, job, ops = self._adopted(tmp_path, clock, script)
         assert q.follow("tt-q1", job).verdict == "done"
         att = job["attempts"][0]
-        assert att["ended"] - att["started"] == 2 * sq.RETRY_PAUSE + 30
+        assert att["ended"] - att["started"] == 2 * queue_base.RETRY_PAUSE + 30
         assert stops == [] and "cleanup_unconfirmed" not in att
 
     @pytest.mark.parametrize(
@@ -1061,7 +1063,7 @@ class TestClockStop:
         assert q.follow("tt-q1", job).verdict == "verification-failed"
         att = job["attempts"][0]
         assert att["cleanup_unconfirmed"] is True
-        assert att["ended"] - att["started"] == MINUTE + sq.RETRY_PAUSE
+        assert att["ended"] - att["started"] == MINUTE + queue_base.RETRY_PAUSE
         assert att["collection_error"] == "terminal verification failed"
         assert "dest" not in att
 
@@ -1378,7 +1380,9 @@ class TestClockStop:
             q.run()
         assert verdicts(job) == ["done"]
         att = job["attempts"][0]
-        assert att["ended"] - att["started"] == 3 * 30 + 2 * sq.RETRY_PAUSE
+        assert (
+            att["ended"] - att["started"] == 3 * 30 + 2 * queue_base.RETRY_PAUSE
+        )
 
     @pytest.mark.parametrize(
         "found, rebooted, confirmed",

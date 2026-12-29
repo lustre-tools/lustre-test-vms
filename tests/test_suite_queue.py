@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_base
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
@@ -251,7 +252,7 @@ def _queue(
         "config": {**ops.cfg, "prefix": "tt-q", "max_vms": max_vms, **cfg},
         "jobs": jobs,
         "vms": [],
-        "started": sq.now(),
+        "started": queue_base.now(),
         "finished": None,
     }
     # One config, as the runner has it.
@@ -453,7 +454,7 @@ class TestFreshJobs:
         assert q.take("tt-q1")["id"] == "sanity.1of1"  # type: ignore[index]
         assert q.take("tt-q1") is None
         q.release(jobs[2])
-        q.live_record("tt-q1")["destroyed"] = sq.now()  # type: ignore[index]
+        q.live_record("tt-q1")["destroyed"] = queue_base.now()  # type: ignore[index]
 
         q.run()
         assert all(j["state"] == "done" for j in jobs)
@@ -622,7 +623,7 @@ class TestWorkers:
         attempts = sq.MAX_SETUP_FAILURES
         assert len(ops.made) == (attempts + 1 if recovers else 2 * attempts)
         assert jobs[0]["state"] == ("done" if recovers else "pending")
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "retrying in" in log
         assert (
             "1 pending jobs left after create or deploy failed" in log
@@ -655,7 +656,7 @@ class TestWorkers:
         q.run()
         assert job["state"] == "done"
         assert not q.unavailable
-        assert "retrying in" not in (tmp_path / sq.LOG).read_text()
+        assert "retrying in" not in (tmp_path / queue_base.LOG).read_text()
 
     @pytest.mark.parametrize("memory, keeps", [(16000, True), (8000, False)])
     def test_idle_worker_reuses_its_shape_if_the_head_can_still_start(
@@ -673,7 +674,7 @@ class TestWorkers:
         q.capacity = sq.suite_schedule.Host(memory, 12, 24, {}, {})
         vm = "tt-q1"
         q.vm_record(vm, 1)
-        q.allocations[vm] = (ended, sq.now())
+        q.allocations[vm] = (ended, queue_base.now())
         assert q.take_ready(vm, "single") is (next_job if keeps else None)
         if keeps:
             selected = q.select_job()
@@ -690,8 +691,8 @@ class TestWorkers:
         q.vm_record("tt-q1", 1)
         q.reserve_job("tt-q1", running)
         t = 1000.0
-        monkeypatch.setattr(sq, "now", lambda: t)
-        log = tmp_path / sq.LOG
+        monkeypatch.setattr(queue_base, "now", lambda: t)
+        log = tmp_path / queue_base.LOG
 
         def look() -> str:
             assert q.select_job() is None
@@ -1108,9 +1109,9 @@ class TestWorkers:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({"sanity": [_pass(["1"])]}))
         q.run()
-        saved = json.loads((tmp_path / sq.STATE).read_text())
+        saved = json.loads((tmp_path / queue_base.STATE).read_text())
         assert saved["jobs"][0]["state"] == "done"
-        assert "tt-q1: destroyed" in (tmp_path / sq.LOG).read_text()
+        assert "tt-q1: destroyed" in (tmp_path / queue_base.LOG).read_text()
 
     def test_take_only_its_kind(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 90)]
@@ -1132,7 +1133,7 @@ class TestResume:
         ]
         ops = FakeOps({"b": [_pass(["1"])], "c": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=2)
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q1",
@@ -1189,7 +1190,7 @@ class TestResume:
         q = _queue(tmp_path, [job], ops, resource_target=85)
         vm = "tt-q1"
         rec = q.vm_record(vm, 1)
-        rec.update(up=sq.now(), result="up")
+        rec.update(up=queue_base.now(), result="up")
         ops.vms.add(vm)
         job.update(
             state="running",
@@ -1200,7 +1201,7 @@ class TestResume:
                     "vm": vm,
                     "run_id": "sanity.original",
                     "only": ["1"],
-                    "started": sq.now(),
+                    "started": queue_base.now(),
                     "ended": None,
                     "verdict": None,
                     "dest": "jobs/sanity",
@@ -1223,7 +1224,7 @@ class TestResume:
             ["suite", "queue", "--resume", str(tmp_path)]
         )
         assert sq.cmd_suite_queue(args) == 0
-        saved = json.loads((tmp_path / sq.STATE).read_text())["jobs"][0]
+        saved = json.loads((tmp_path / queue_base.STATE).read_text())["jobs"][0]
         assert saved["state"] == "done"
         assert [a["run_id"] for a in saved["attempts"]] == ["sanity.original"]
         assert not any(w.startswith("start") for w, _ in ops.calls)
@@ -1341,7 +1342,7 @@ class TestCollection:
         ops = FakeOps({"a": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.lost_seconds = -1
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q1",
@@ -1664,7 +1665,7 @@ class TestCommand:
             sq.cmd_suite_queue(args)
         assert exc.value.code == 1
         assert "VM or cluster tt-q1 exists already" in capsys.readouterr().err
-        assert not (tmp_path / "q" / sq.STATE).exists()
+        assert not (tmp_path / "q" / queue_base.STATE).exists()
 
     @pytest.mark.parametrize(
         "argv, error",
@@ -1872,11 +1873,11 @@ class TestReviewFixes:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({}), max_vms=1)
         q.stop()
-        before = (tmp_path / sq.STATE).read_text()
+        before = (tmp_path / queue_base.STATE).read_text()
         assert q.take("tt-q1") is None
         jobs[0]["state"] = "failed"
         q.save()
-        assert (tmp_path / sq.STATE).read_text() == before
+        assert (tmp_path / queue_base.STATE).read_text() == before
 
     def test_resume_follows_a_vm_that_does_not_answer(
         self, tmp_path: Path
@@ -1884,7 +1885,7 @@ class TestReviewFixes:
         jobs = [_job("a", ["1"], 60)]
         ops = FakeOps({})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q1",
@@ -2079,7 +2080,7 @@ class TestDial:
         args = self._args(ltvm, tree, "--dial", "50", "--queue-dir", str(qdir))
         assert sq.cmd_suite_queue(args) == 0
         assert "dial 50%" in capsys.readouterr().out
-        saved = json.loads((qdir / sq.STATE).read_text())
+        saved = json.loads((qdir / queue_base.STATE).read_text())
         assert saved["dial"]["left_out_by"] == {"sanity": ["2", "4"]}
         assert saved["jobs"][0]["only"] == ["1", "3"]
 
@@ -2177,7 +2178,7 @@ class TestDialOutputs:
         table = qdir / sq.DIAL_TABLE
         assert table.is_file() and table.with_suffix(".json").is_file()
         assert str(table) in capsys.readouterr().out
-        saved = json.loads((qdir / sq.STATE).read_text())
+        saved = json.loads((qdir / queue_base.STATE).read_text())
         assert saved["dial"]["table"] == str(table)
         # The rows stay out of queue.json, which is rewritten often.
         assert "rows" not in saved["dial"]

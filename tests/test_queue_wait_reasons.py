@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import launch_waits
+from ltvm_pkg import launch_waits, queue_base
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps, _statvfs
@@ -30,7 +30,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     c = Clock()
-    monkeypatch.setattr(sq, "now", c)
+    monkeypatch.setattr(queue_base, "now", c)
     return c
 
 
@@ -64,7 +64,7 @@ class LaunchOps(HookOps):
 
 
 def _log(qdir: Path) -> str:
-    return (qdir / sq.LOG).read_text()
+    return (qdir / queue_base.LOG).read_text()
 
 
 def _up_line(qdir: Path) -> str:

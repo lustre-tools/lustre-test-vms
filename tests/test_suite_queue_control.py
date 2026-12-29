@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
+from ltvm_pkg import queue_base
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
@@ -71,12 +72,12 @@ def _starts(ops: FakeOps) -> list[tuple[str, str]]:
 
 
 def _write_control(qdir: Path, **values: Any) -> None:
-    (qdir / sq.CONTROL).write_text(json.dumps(values))
+    (qdir / queue_base.CONTROL).write_text(json.dumps(values))
 
 
 def _log(qdir: Path) -> str:
     try:
-        return (qdir / sq.LOG).read_text()
+        return (qdir / queue_base.LOG).read_text()
     except FileNotFoundError:
         return ""
 
@@ -227,7 +228,7 @@ class TestSet:
             "tt-q3",
         ]
         assert q.cfg["max_vms"] == 3
-        assert not (tmp_path / sq.CONTROL).exists()
+        assert not (tmp_path / queue_base.CONTROL).exists()
         assert "--set: max_vms 1 -> 3" in _log(tmp_path)
 
     def test_raising_the_resource_target_admits_more_machines(
@@ -303,21 +304,27 @@ class TestSet:
         assert rec["destroyed"] is None  # bring_up marks it, not gate
 
     def test_control_values(self) -> None:
-        assert sq.control_values({"max_vms": 3, "at": 1}) == {"max_vms": 3}
-        assert sq.control_values({"max_clusters": 0}) == {"max_clusters": 0}
-        assert sq.control_values({"disk_floor": "30G"}) == {"disk_floor": "30G"}
+        assert queue_base.control_values({"max_vms": 3, "at": 1}) == {
+            "max_vms": 3
+        }
+        assert queue_base.control_values({"max_clusters": 0}) == {
+            "max_clusters": 0
+        }
+        assert queue_base.control_values({"disk_floor": "30G"}) == {
+            "disk_floor": "30G"
+        }
         for bad in ({"max_vms": 0}, {"max_vms": "4"}, {"max_clusters": -1}):
             with pytest.raises(ValueError):
-                sq.control_values(bad)
+                queue_base.control_values(bad)
         with pytest.raises(ValueError):
-            sq.control_values({"disk_floor": "lots"})
+            queue_base.control_values({"disk_floor": "lots"})
 
     def test_a_bad_control_file_is_ignored(self, tmp_path: Path) -> None:
         q = _queue(tmp_path, [], HookOps({}), max_vms=2)
         _write_control(tmp_path, max_vms=0)
         q.apply_control()
         assert q.cfg["max_vms"] == 2
-        assert not (tmp_path / sq.CONTROL).exists()
+        assert not (tmp_path / queue_base.CONTROL).exists()
         assert "ignoring" in _log(tmp_path)
 
 
@@ -332,7 +339,7 @@ def _set_args(qdir: Path, **kw: Any) -> argparse.Namespace:
 
 def _saved(qdir: Path, **cfg: Any) -> None:
     state = {"config": {"max_vms": 4, **cfg}, "jobs": [], "vms": []}
-    (qdir / sq.STATE).write_text(json.dumps(state))
+    (qdir / queue_base.STATE).write_text(json.dumps(state))
 
 
 class TestSetCommand:
@@ -340,26 +347,26 @@ class TestSetCommand:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _saved(tmp_path)
-        held = sq._lock(tmp_path)
+        held = queue_base._lock(tmp_path)
         try:
             assert sq.cmd_queue_set(_set_args(tmp_path, max_vms=20)) == 0
             assert sq.cmd_queue_set(_set_args(tmp_path, max_clusters=2)) == 0
         finally:
             held.close()
-        want = json.loads((tmp_path / sq.CONTROL).read_text())
+        want = json.loads((tmp_path / queue_base.CONTROL).read_text())
         assert want["max_vms"] == 20 and want["max_clusters"] == 2
         # queue.json is the runner's to write.
-        assert json.loads((tmp_path / sq.STATE).read_text())["config"] == {
-            "max_vms": 4
-        }
+        assert json.loads((tmp_path / queue_base.STATE).read_text())[
+            "config"
+        ] == {"max_vms": 4}
         assert "asked the runner" in capsys.readouterr().out
 
     def test_without_one_it_saves_for_resume(self, tmp_path: Path) -> None:
         _saved(tmp_path)
         assert sq.cmd_queue_set(_set_args(tmp_path, max_vms=8)) == 0
-        cfg = json.loads((tmp_path / sq.STATE).read_text())["config"]
+        cfg = json.loads((tmp_path / queue_base.STATE).read_text())["config"]
         assert cfg["max_vms"] == 8
-        assert not (tmp_path / sq.CONTROL).exists()
+        assert not (tmp_path / queue_base.CONTROL).exists()
 
     def test_refuses_nothing_and_bad_values(self, tmp_path: Path) -> None:
         _saved(tmp_path)
@@ -374,8 +381,8 @@ class TestSetCommand:
         self, tmp_path: Path
     ) -> None:
         _saved(tmp_path, max_clusters=1)
-        state = json.loads((tmp_path / sq.STATE).read_text())
-        held = sq._lock(tmp_path)
+        state = json.loads((tmp_path / queue_base.STATE).read_text())
+        held = queue_base._lock(tmp_path)
         try:
             sq.cmd_queue_set(_set_args(tmp_path, max_vms=12))
             st = sq.queue_status(tmp_path, state)
@@ -498,7 +505,7 @@ class TestDiskWatch:
         ops = HookOps({})
         q = _queue(tmp_path, [], ops)
         rec = q.vm_record("tt-q1", 1)
-        rec["booted"] = sq.now()
+        rec["booted"] = queue_base.now()
         free = {"/": 2 * G}
         q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(free))
         ops.states["tt-q1"] = {"tt-q1": "io-error"}
@@ -530,10 +537,10 @@ class TestDiskWatch:
 
         ops.run_states = run_states  # type: ignore[method-assign]
         rec = q.vm_record("tt-q1", 1)
-        rec["booted"] = sq.now()
+        rec["booted"] = queue_base.now()
         gone = q.vm_record("tt-q2", 2)
-        gone["booted"] = sq.now()
-        gone["destroyed"] = sq.now()
+        gone["booted"] = queue_base.now()
+        gone["destroyed"] = queue_base.now()
         q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 100 * G}))
         q.disk.tick()
         assert asked == ["tt-q1"]
@@ -586,11 +593,13 @@ class TestNoSpace:
         q.state["marker"] = 1
         q.save()
         assert _unsaved(q)
-        assert not (tmp_path / f".{sq.STATE}.tmp").exists()
+        assert not (tmp_path / f".{queue_base.STATE}.tmp").exists()
         full[0] = False
         q.save()
         assert not _unsaved(q)
-        assert json.loads((tmp_path / sq.STATE).read_text())["marker"] == 1
+        assert (
+            json.loads((tmp_path / queue_base.STATE).read_text())["marker"] == 1
+        )
 
     def test_log_survives_a_full_disk(
         self,
@@ -599,11 +608,11 @@ class TestNoSpace:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         q = _queue(tmp_path, [], HookOps({}))
-        (tmp_path / sq.LOG).mkdir()  # opening it fails
+        (tmp_path / queue_base.LOG).mkdir()  # opening it fails
         real_open = open
 
         def full_open(path: Any, *a: Any, **kw: Any) -> Any:
-            if str(path).endswith(sq.LOG):
+            if str(path).endswith(queue_base.LOG):
                 raise OSError(errno.ENOSPC, "No space left on device")
             return real_open(path, *a, **kw)
 
@@ -621,8 +630,8 @@ class TestNoSpace:
 _HOLDER = """
 import sys, time
 from pathlib import Path
-from ltvm_pkg import suite_queue as sq
-f = sq._lock(Path(sys.argv[1]))
+from ltvm_pkg import queue_base
+f = queue_base._lock(Path(sys.argv[1]))
 print("locked", flush=True)
 time.sleep(60)
 """
@@ -630,13 +639,13 @@ time.sleep(60)
 
 class TestStop:
     def test_lock_records_the_runner(self, tmp_path: Path) -> None:
-        held = sq._lock(tmp_path)
+        held = queue_base._lock(tmp_path)
         try:
-            info = sq.runner_info(tmp_path)
+            info = queue_base.runner_info(tmp_path)
             assert info is not None
             assert info["pid"] == os.getpid()
-            assert info["start"] == sq.proc_start(os.getpid())
-            assert sq.runner_alive(tmp_path)
+            assert info["start"] == queue_base.proc_start(os.getpid())
+            assert queue_base.runner_alive(tmp_path)
         finally:
             held.close()
 
@@ -659,7 +668,7 @@ class TestStop:
             p.kill()
             p.wait()
         assert "stopped the runner" in capsys.readouterr().out
-        assert not sq.runner_alive(tmp_path)
+        assert not queue_base.runner_alive(tmp_path)
 
     def test_no_runner(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -670,11 +679,11 @@ class TestStop:
 
     def test_refuses_a_reused_pid(self, tmp_path: Path) -> None:
         _saved(tmp_path)
-        held = sq._lock(tmp_path)
+        held = queue_base._lock(tmp_path)
         try:
-            info = sq.runner_info(tmp_path) or {}
+            info = queue_base.runner_info(tmp_path) or {}
             info["start"] = "not when it started"
-            (tmp_path / sq.LOCK).write_text(json.dumps(info))
+            (tmp_path / queue_base.LOCK).write_text(json.dumps(info))
             with pytest.raises(SystemExit):
                 sq.cmd_queue_stop(str(tmp_path))
         finally:

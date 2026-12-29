@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import podman_run
+from ltvm_pkg import podman_run, queue_base
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -199,7 +199,7 @@ class TestShapes:
         shapes["unused"] = {**shapes["single"], "disk": "1T"}
         job = _cjob("a", ["1"], 60, "old")
         state = {"config": {**CFG, "shapes": shapes}, "jobs": [job], "vms": []}
-        (tmp_path / sq.STATE).write_text(json.dumps(state))
+        (tmp_path / queue_base.STATE).write_text(json.dumps(state))
         with pytest.raises(SystemExit):
             sq.cmd_suite_queue(
                 _args(resume=str(tmp_path), suites=[], json=False, max_vms=None)
@@ -779,7 +779,7 @@ class TestMixedQueue:
         jobs = [_cjob("a+cluster", ["1"], 60), _job("b", ["1"], 60)]
         ops = FakeOps({"b": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
-        t0 = sq.now()
+        t0 = queue_base.now()
         q.state["vms"] = [
             {
                 "name": "tt-q-cl1",
@@ -1566,7 +1566,8 @@ class TestReviewFixes2:
         q = _queue(tmp_path, jobs, ops, max_clusters=1)
         q.run()
         assert (
-            "ltvm cluster destroy tt-q-cl1" in (tmp_path / sq.LOG).read_text()
+            "ltvm cluster destroy tt-q-cl1"
+            in (tmp_path / queue_base.LOG).read_text()
         )
 
     def test_setup_and_cleanup_alone_are_a_setup_failure(
@@ -1757,14 +1758,14 @@ class TestChildren:
 
         monkeypatch.setattr(sq.os, "killpg", killpg)
         monkeypatch.setattr(
-            sq,
+            queue_base,
             "time",
             SimpleNamespace(
                 monotonic=lambda: clock[0],
                 sleep=lambda s: clock.__setitem__(0, clock[0] + s),
             ),
         )
-        sq.kill_group(4242)
+        queue_base.kill_group(4242)
         assert clock[0] > stop
         assert signal.SIGKILL not in sent
 
@@ -1784,8 +1785,8 @@ class TestChildren:
             jobs = [_job("a", ["1"], 60)]
             ops = FakeOps({})
             q = _queue(tmp_path, jobs, ops, max_vms=1)
-            t0 = sq.now()
-            child = {"pid": p.pid, "start": sq.proc_start(p.pid)}
+            t0 = queue_base.now()
+            child = {"pid": p.pid, "start": queue_base.proc_start(p.pid)}
             q.state["vms"] = [
                 {
                     "name": "tt-q1",
@@ -1800,7 +1801,7 @@ class TestChildren:
             ]
             ops.existing = {"tt-q1"}
             # A pid that is no longer that process is left alone.
-            assert not sq.stop_child({**child, "start": "0"})
+            assert not queue_base.stop_child({**child, "start": "0"})
             # A dead runner's children are init's, which reaps them; here
             # the test is their parent and must.
             reaper = threading.Thread(target=p.wait, daemon=True)
@@ -1818,7 +1819,7 @@ class TestChildren:
         q = _queue(tmp_path, [], FakeOps({}))
         q.vm_record("tt-q1", 1)
         q.ops.on_child("tt-q1", {"pid": 5, "start": "9"})  # type: ignore[misc]
-        saved = json.loads((tmp_path / sq.STATE).read_text())
+        saved = json.loads((tmp_path / queue_base.STATE).read_text())
         assert saved["vms"][0]["child"] == {"pid": 5, "start": "9"}
         q.ops.on_child("tt-q1", None)  # type: ignore[misc]
         assert "child" not in q.state["vms"][0]

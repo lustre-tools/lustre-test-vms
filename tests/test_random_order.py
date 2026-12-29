@@ -14,8 +14,8 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_base, run_record, suite_run
 from ltvm_pkg import random_order as ro
-from ltvm_pkg import run_record, suite_run
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_plan import results_yml
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -583,8 +583,8 @@ class TestQueue:
     def test_run_order(self) -> None:
         cfg = {"random_order": {"seed": SEED}}
         job = {"suite": "sanity"}
-        assert sq.run_order({}, job, ["2", "1"]) == ["2", "1"]
-        assert sq.run_order(cfg, job, None) is None
-        assert sq.run_order(cfg, job, ["1", "2", "3"]) == ro.order(
+        assert queue_base.run_order({}, job, ["2", "1"]) == ["2", "1"]
+        assert queue_base.run_order(cfg, job, None) is None
+        assert queue_base.run_order(cfg, job, ["1", "2", "3"]) == ro.order(
             SEED, "sanity", ["1", "2", "3"]
         )

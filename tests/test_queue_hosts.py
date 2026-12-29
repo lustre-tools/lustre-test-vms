@@ -15,6 +15,7 @@ import pytest
 
 from ltvm_pkg import (
     bisect_hosts,
+    queue_base,
     queue_hosts,
     rootless,
     suite_queue,
@@ -344,7 +345,7 @@ class World:
         ops = FakeOps(self.scripts)
         q = _queue(qdir, state["jobs"], ops, **{"fork": False})
         q.run()
-        q.state["finished"] = suite_queue.now()
+        q.state["finished"] = queue_base.now()
         q.save()
         (qdir / "summary.json").write_text("{}")
 
@@ -377,7 +378,7 @@ class World:
             "config": cfg,
             "jobs": every,
             "vms": [],
-            "started": suite_queue.now(),
+            "started": queue_base.now(),
             "finished": None,
         }
         (qdir / "queue.json").write_text(json.dumps(state))

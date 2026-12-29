@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_watch
+from ltvm_pkg import mem_packing, mem_watch, queue_base
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action, Reading
 from ltvm_pkg.suite_run import RunStatus
@@ -51,10 +51,10 @@ class WatchOps(FakeOps):
         assert self.watch is not None
         if s.get("evict") and not s.get("acted"):
             s["acted"] = True
-            self.watch.act(Action("kill", vm, "vm", "test"), sq.now())
+            self.watch.act(Action("kill", vm, "vm", "test"), queue_base.now())
         if s.get("pause") and not s.get("acted"):
             s["acted"] = True
-            self.watch.act(Action("pause", vm, "vm", "test"), sq.now())
+            self.watch.act(Action("pause", vm, "vm", "test"), queue_base.now())
 
     def status(self, vm: str, run_id: str) -> RunStatus | None:
         assert vm not in self.paused_now, "status of a paused guest"
@@ -151,7 +151,7 @@ class TestEviction:
     def test_capped_jobs_are_not_candidates(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
         q = _watched(tmp_path, jobs, WatchOps({}))
-        t = sq.now()
+        t = queue_base.now()
         for j, vm in zip(jobs, ("tt-q1", "tt-q2")):
             j["state"], j["vm"] = "running", vm
             j["attempts"] = [{"started": t - 100, "verdict": None}]
@@ -215,7 +215,9 @@ class TestPause:
             if len(spins) == 3:
                 assert q.watch is not None
                 time.sleep(0.05)
-                q.watch.act(Action("resume", "tt-q1", "vm", "test"), sq.now())
+                q.watch.act(
+                    Action("resume", "tt-q1", "vm", "test"), queue_base.now()
+                )
 
         q.sleep = sleep
         q.run()
@@ -233,17 +235,17 @@ class TestPause:
 
     def test_paused_time_extends_the_limit(self) -> None:
         att = {"started": 100.0, "paused_s": 20.0, "paused_at": 150.0}
-        assert sq.paused_seconds(att, 160.0) == 30.0
-        assert sq.paused_seconds({"started": 1}, 5.0) == 0.0
+        assert queue_base.paused_seconds(att, 160.0) == 30.0
+        assert queue_base.paused_seconds({"started": 1}, 5.0) == 0.0
 
     def test_release_all_resumes(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60)]
         ops = WatchOps({})
         q = _watched(tmp_path, jobs, ops)
         jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
-        jobs[0]["attempts"] = [{"started": sq.now(), "verdict": None}]
+        jobs[0]["attempts"] = [{"started": queue_base.now(), "verdict": None}]
         assert q.watch is not None
-        q.watch.act(Action("pause", "tt-q1", "vm", "t"), sq.now())
+        q.watch.act(Action("pause", "tt-q1", "vm", "t"), queue_base.now())
         assert jobs[0]["attempts"][0]["paused_at"]
         q.watch.release_all()
         assert ("resume", "tt-q1") in ops.calls
@@ -297,7 +299,7 @@ class TestGate:
         q.run()
         assert answers == []
         assert jobs[0]["state"] == "done"
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "waiting, host memory" in log
 
     def test_creates_are_staggered(self, tmp_path: Path) -> None:
@@ -332,12 +334,12 @@ class TestGate:
         )
         q = _watched(tmp_path, [], WatchOps({}), packing=packing)
         q.fork_scheduling = scheduled
-        t = sq.now()
+        t = queue_base.now()
         q.gate("tt-1", "single")
         assert q.next_create - t == pytest.approx(100, abs=5)
         turn = q.next_create
         q.gate("tt-2", "single", [512])
-        assert sq.now() - t < 5
+        assert queue_base.now() - t < 5
         assert q.next_create == turn
 
     @pytest.mark.parametrize("scheduled", [False, True])
@@ -368,7 +370,7 @@ class TestGate:
             deploys.append(vm)
             if len(deploys) <= 2:
                 assert q.watch is not None
-                q.watch.build_kills.append(sq.now())
+                q.watch.build_kills.append(queue_base.now())
                 return False
             return True
 
@@ -384,7 +386,7 @@ def test_stagger_grants_ready_creates_in_dispatch_order(tmp_path: Path) -> None:
     jobs = [_job("early", ["1"], 120), _job("late", ["1"], 60)]
     q = _queue(tmp_path, jobs, FakeOps({}), fork=True, resource_target=85)
     q.allocations = {"tt-1": (jobs[0], 1.0), "tt-2": (jobs[1], 2.0)}
-    q.next_create = sq.now() + 10
+    q.next_create = queue_base.now() + 10
     waiting = {name: threading.Event() for name in q.allocations}
     finished = []
 
@@ -418,7 +420,7 @@ class TestTick:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
         ops = WatchOps({})
         q = _watched(tmp_path, jobs, ops)
-        t = sq.now()
+        t = queue_base.now()
         for j, vm, age in zip(jobs, ("tt-q1", "tt-q2"), (500, 20)):
             j["state"], j["vm"] = "running", vm
             j["attempts"] = [{"started": t - age, "verdict": None}]
@@ -429,7 +431,7 @@ class TestTick:
         assert q.watch.evicting == {"tt-q2"}
         ev = q.state["watch_events"]
         assert [(e["what"], e["name"]) for e in ev] == [("kill", "tt-q2")]
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert "memory watch: ok -> kill" in log
 
     def test_builds_freeze_through_their_cgroup(self, tmp_path: Path) -> None:
@@ -445,7 +447,7 @@ class TestTick:
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(sq.mem_pool, "build_age", lambda path: 42.0)
             mp.setattr(sq.mem_pool, "build_owner", lambda path: q.ops.owner)
-            q.watch.tick(sq.now())
+            q.watch.tick(queue_base.now())
         assert (scope / "cgroup.freeze").read_text() == "1"
         assert "build x" in q.watch.paused
         q.watch.release_all()
@@ -468,7 +470,7 @@ class TestTick:
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(sq.mem_pool, "build_age", lambda path: 42.0)
             mp.setattr(sq.mem_pool, "build_owner", lambda path: owner)
-            q.watch.tick(sq.now())
+            q.watch.tick(queue_base.now())
         assert (scope / "cgroup.freeze").read_text() == "0"
         assert (scope / "cgroup.kill").read_text() == "0"
         assert not q.watch.admitting()
@@ -479,7 +481,7 @@ class TestTick:
         jobs = [_job("a", ["1"], 60)]
         ops = WatchOps({})
         q = _watched(tmp_path, jobs, ops)
-        t = sq.now()
+        t = queue_base.now()
         jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
         jobs[0]["attempts"] = [{"started": t - 100, "verdict": None}]
         jobs[0]["no_evict"] = True
@@ -489,7 +491,7 @@ class TestTick:
             q.watch.tick(t + 3 * i)
         assert not [c for c in ops.calls if c[0] in ("pause", "kill")]
         assert not q.watch.admitting()
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert log.count("nothing of this queue's to pause or evict") == 1
         ev = q.state["watch_events"]
         assert [(e["what"], e["kind"]) for e in ev] == [("hold", "host")]
@@ -498,7 +500,7 @@ class TestTick:
         q.watch.tick(t + 20)
         q.watch.read = lambda now: Reading(now, 100)
         q.watch.tick(t + 40)
-        log = (tmp_path / sq.LOG).read_text()
+        log = (tmp_path / queue_base.LOG).read_text()
         assert log.count("nothing of this queue's to pause or evict") == 2
 
 
@@ -513,10 +515,10 @@ class TestWatching:
         assert q.watch is not None
         for j, vm in zip(jobs, ("tt-q1", "tt-q2")):
             j["state"], j["vm"] = "running", vm
-            j["attempts"] = [{"started": sq.now(), "verdict": None}]
+            j["attempts"] = [{"started": queue_base.now(), "verdict": None}]
         jobs[1]["no_evict"] = True
         q.watch.read = lambda now: Reading(now, 50000)
-        q.watch.tick(sq.now())
+        q.watch.tick(queue_base.now())
         owner = q.ops.owner
         assert mem_watch.queue_dir(owner) == q.qdir
         assert mem_watch.evictable(owner, "tt-q1")
@@ -551,7 +553,7 @@ def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
     # The worker notices the dead guest a while later: neither the
     # paused time nor the work lost grows meanwhile.
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(sq, "now", lambda: 1180.0)
+        mp.setattr(queue_base, "now", lambda: 1180.0)
         q.evict_attempt("tt-q1", jobs[0], att)
     assert att["paused_s"] == 30.0
     assert att["lost_s"] == 100.0

@@ -13,10 +13,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import queue_base, vm_cluster
 from ltvm_pkg import run_record as rr
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
-from ltvm_pkg import vm_cluster
 from ltvm_pkg.cli import EXIT_OK
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_cluster_cli import _ns, cmd_cluster
@@ -360,8 +360,10 @@ class TestQueue:
         ]
 
     def test_scripts_tree(self) -> None:
-        assert sq.scripts_tree({"image_lustre": {"scripts": "/s"}}) == "/s"
-        assert sq.scripts_tree({"lustre_tree": "/t"}) == "/t"
+        assert (
+            queue_base.scripts_tree({"image_lustre": {"scripts": "/s"}}) == "/s"
+        )
+        assert queue_base.scripts_tree({"lustre_tree": "/t"}) == "/t"
 
     @pytest.mark.parametrize(
         "dest,flag",

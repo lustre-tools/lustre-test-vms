@@ -22,6 +22,7 @@ from ltvm_pkg import (
     mem_packing,
     nic_cmdline,
     qemu_run,
+    queue_base,
     shmlink,
     shmrdma,
     suite_fork,
@@ -320,7 +321,7 @@ def test_resume_keeps_the_saved_fork_setting(
         if saved.get("fork")
         else {"state": "pending"}
     )
-    (tmp_path / suite_queue.STATE).write_text(
+    (tmp_path / queue_base.STATE).write_text(
         json.dumps({"config": saved, "jobs": [job]})
     )
     calls = []
