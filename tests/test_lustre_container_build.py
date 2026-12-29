@@ -23,6 +23,7 @@ import pytest
 
 from ltvm_pkg import dkms_build, staging_sources
 from ltvm_pkg import lustre_build as lb
+from ltvm_pkg.cross_compile import cross_info
 from tests.test_zfs_wiring import _capture_container_build, _configure_line
 
 KVER = "5.14.0-fake"
@@ -157,6 +158,75 @@ class TestConfigureLineIsPinned:
             " --enable-server --disable-mpitests"
             " --libdir=$CROSS_LIBDIR $CROSS_CONFIGURE"
         )
+
+
+class TestBuildScript:
+    """_build_script for every shape of build, without running one."""
+
+    def _script(self, **kwargs: Any) -> str:
+        args: dict[str, Any] = {
+            "cfg": "./configure --with-linux=/kernel",
+            "cache_key": None,
+            "claim": "rocky9 x86_64 base it's",
+            "force": False,
+            "need_reconf": False,
+            "stale_configure": False,
+            "cross": None,
+            "compiled_token": None,
+            "kver": KVER,
+            "kfabric": False,
+        }
+        return lb._build_script(**{**args, **kwargs})
+
+    @pytest.mark.parametrize("cross", [False, True])
+    @pytest.mark.parametrize("token", [None, "c0ffee"])
+    @pytest.mark.parametrize("reconf", [False, True])
+    def test_is_valid_shell(
+        self, cross: bool, token: str | None, reconf: bool
+    ) -> None:
+        plan = lb._CrossBuild(
+            cross_info("aarch64", "x86_64"),
+            "x86_64",
+            Path("/x/cross-host-tools/k-1"),
+            Path("/x/sysroot"),
+        )
+        script = self._script(
+            cross=plan if cross else None,
+            compiled_token=token,
+            force=reconf,
+            need_reconf=reconf,
+            stale_configure=reconf,
+            cache_key="k" if reconf else None,
+            kfabric=True,
+        )
+        done = subprocess.run(
+            ["bash", "-n"], input=script, capture_output=True, text=True
+        )
+        assert (done.returncode, done.stderr) == (0, "")
+
+    def test_claims_the_tree_between_the_cleanup_and_configure(self) -> None:
+        """The stamp vouches for a tree that is clean, and must be there
+        when the build after it fails."""
+        script = self._script(force=True, need_reconf=True)
+        order = [
+            script.index(step)
+            for step in (
+                "trap ",
+                "make distclean",
+                "rm -rf conftest",
+                "printf '%s\\n' 'rocky9 x86_64 base it'\"'\"'s' >",
+                "FORCE_RECONF=1",
+                "make -j",
+                "rm -rf /staging/",
+                "make install",
+            )
+        ]
+        assert order == sorted(order)
+
+    def test_compile_only_touches_no_staging(self) -> None:
+        script = self._script(compiled_token="c0ffee", kfabric=True)
+        assert "/staging" not in script
+        assert script.endswith(f"echo c0ffee > {lb.COMPILED_MARKER}")
 
 
 class TestReconfigureForFlags:

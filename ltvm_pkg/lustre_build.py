@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from . import build_budget, build_timeout, build_volumes
 from .artifact_lock import uses_artifacts
 from .lustre_version import (
+    LustreVersion,
     check_configured,
     configure_is_stale,
     pin_version,
@@ -1537,6 +1538,18 @@ class _LustreOptions:
 
 
 @dataclass(frozen=True)
+class _KernelUsed:
+    """The kernel a build reads, as it was when the build began."""
+
+    kconfig_hash: str | None
+    symvers_hash: str | None
+    # Mounted for the modules' BTF, or None when they get none.
+    vmlinux: Path | None
+    # Which one that is, as vmlinux_id() has it, or "".
+    vmlinux_id: str
+
+
+@dataclass(frozen=True)
 class _CrossBuild:
     """A build for another architecture than the container's own."""
 
@@ -1546,6 +1559,56 @@ class _CrossBuild:
     # podman volume.
     host_tools_dir: Path | None
     sysroot_dir: Path | None
+
+
+def _pin_and_report_version(lustre_tree: Path) -> LustreVersion:
+    """Decide the version this build carries, and say which it is."""
+    version = pin_version(lustre_tree)
+    if version.source == "default":
+        print(undetermined_warning(version))
+    else:
+        src = "git" if version.source == "git" else "LUSTRE-VERSION-FILE"
+        print(f"  Lustre version: {version.version} (from {src})")
+        if warning := stale_tags_warning(lustre_tree, version):
+            print(warning)
+    return version
+
+
+def _read_kernel(build_tree: Path) -> _KernelUsed:
+    """Note which kernel *build_tree* holds, and ready its vmlinux link
+    (_vmlinux_for_btf)."""
+    kconfig_used = _hash_file(build_tree / ".config")
+    symvers_hash = _hash_file(build_tree / "Module.symvers")
+    vmlinux = _vmlinux_for_btf(build_tree)
+    vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""
+    return _KernelUsed(kconfig_used, symvers_hash, vmlinux, vmlinux_used)
+
+
+def _kernel_rebuilt(used: _KernelUsed, build_tree: Path) -> bool:
+    """Whether *build_tree* no longer holds the kernel a build read."""
+    return (
+        used.kconfig_hash != _hash_file(build_tree / ".config")
+        or used.symvers_hash != _hash_file(build_tree / "Module.symvers")
+        or bool(used.vmlinux_id and used.vmlinux_id != vmlinux_id(build_tree))
+    )
+
+
+def _relink_for_vmlinux(
+    lustre_tree: Path, suffix: str, vmlinux_used: str
+) -> None:
+    """Delete the tree's modules when their BTF is not of this vmlinux."""
+    stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{suffix}"
+    # relink for a new vmlinux, or to drop BTF split against one gone
+    if (vmlinux_used or stamp_vmlinux.is_file()) and (
+        not stamp_vmlinux.is_file()
+        or stamp_vmlinux.read_text().strip() != vmlinux_used
+    ):
+        # their BTF is split against vmlinux: Kbuild relinks them
+        print("  Kernel vmlinux changed, relinking modules for their BTF")
+        stamp_vmlinux.unlink(missing_ok=True)
+        for ko in lustre_tree.rglob("*.ko"):
+            if ".ltvm-staging" not in ko.parts:
+                ko.unlink(missing_ok=True)
 
 
 def _plan_cross_build(
@@ -2427,6 +2490,172 @@ def _give_tree_to(sudo_user: str, lustre_tree: Path) -> None:
         pass
 
 
+def _write_stamp(stamp: Path, value: str | None) -> None:
+    """Record *value* in *stamp*, or remove it when there is none."""
+    if value:
+        stamp.write_text(value + "\n")
+    else:
+        stamp.unlink(missing_ok=True)
+
+
+def _stamp_tree(
+    lustre_tree: Path,
+    build_tree: Path,
+    suffix: str,
+    kver: str,
+    kernel_used: _KernelUsed,
+    *,
+    enable_server: bool,
+    cfg_hash: str,
+    host_staging: Path | None,
+) -> None:
+    """Record per-(target, arch) stamps on the host filesystem so a
+    subsequent build for the OTHER arch sees them as missing and
+    forces a fresh autogen+configure pass.
+
+    Raises RuntimeError, with nothing left that vouches for the build,
+    when the kernel was rebuilt under it.
+    """
+    (lustre_tree / f".ltvm-kernel-{suffix}").write_text(kver + "\n")
+    stamp_kconfig = lustre_tree / f".ltvm-kconfig-{suffix}"
+    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
+    stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{suffix}"
+    if _kernel_rebuilt(kernel_used, build_tree):
+        stamp_kconfig.unlink(missing_ok=True)
+        stamp_symvers.unlink(missing_ok=True)
+        stamp_vmlinux.unlink(missing_ok=True)
+        if host_staging is not None:
+            # it was installed over: nothing may ship or take it as fresh
+            (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
+            (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
+            shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
+        raise RuntimeError(
+            f"The kernel at {build_tree} was rebuilt during this build; "
+            f"build again"
+        )
+    _write_stamp(stamp_kconfig, kernel_used.kconfig_hash)
+    _write_stamp(stamp_symvers, kernel_used.symvers_hash)
+    _write_stamp(stamp_vmlinux, kernel_used.vmlinux_id)
+    (lustre_tree / f".ltvm-server-{suffix}").write_text(
+        str(enable_server) + "\n"
+    )
+    (lustre_tree / f".ltvm-configure-{suffix}").write_text(cfg_hash + "\n")
+
+
+def _finish_compile_only(
+    lustre_tree: Path, version: LustreVersion, cfg: str
+) -> int:
+    """Report a build that stopped after make; how many modules it made."""
+    for line in check_configured(lustre_tree, version):
+        print(line)
+    n_ko = len(built_modules(lustre_tree))
+    if not n_ko and configure_builds_modules(cfg):
+        raise RuntimeError(
+            "Lustre compile check failed: make succeeded but built "
+            "no kernel modules"
+        )
+    print(f"--- Compile complete: {n_ko} kernel modules, nothing installed")
+    return n_ko
+
+
+def _stamp_staging(
+    host_staging: Path, lustre_tree: Path, kver: str, sources_read: int
+) -> str | None:
+    """Drop a build stamp at the staging root.  cmd_deploy uses it as
+    the reference mtime for the source-tree freshness check, so an
+    in-place rewrite of an existing .ko file under
+    lib/modules/.../extra/ (which doesn't update the staging dir's
+    own mtime) still gets a fresh "newer than this" comparison.
+
+    A source saved while the build ran may have missed its compile, so
+    the stamp must then be older than it.  Returns that source, if any.
+    """
+    stamp = host_staging / ".ltvm-staging-stamp"
+    stamp.write_text(kver + "\n")
+    if edited := _source_edited_since(lustre_tree, sources_read):
+        print(
+            f"  {edited} was saved during the build; the next deploy rebuilds"
+        )
+        os.utime(stamp, ns=(sources_read, sources_read))
+    return edited
+
+
+def _staging_meta(
+    *,
+    kver: str,
+    resolved_kernel: str,
+    target: str,
+    arch: str,
+    kernel_used: _KernelUsed,
+    lustre_hash: str,
+    setup_source: dict[str, str] | None,
+    options: _LustreOptions,
+    version: LustreVersion,
+    cfg_hash: str,
+    dkms_built: dict[str, object] | None,
+) -> dict[str, object]:
+    """Per-kernel meta so build-image --with-lustre can invalidate its
+    cache when a rebuilt Lustre lands new modules.  Two separate
+    signals, because they answer different questions:
+      module_symvers_sha256 -- the *kernel's* ABI.  Changes when the
+        kernel is rebuilt (e.g. an edited kernel patch).
+      lustre_modules_sha256 -- the *Lustre* modules just staged.
+        Changes when Lustre source is rebuilt against an unchanged
+        kernel, which the symvers hash cannot see.
+    """
+    from . import lnd_deps
+
+    symvers_hash = kernel_used.symvers_hash
+    zfs_src, zfs_version = options.zfs_src, options.zfs_version
+    lnds = options.lnds
+    return {
+        "kernel_version": kver,
+        "kernel_name": resolved_kernel,
+        "target": target,
+        "arch": arch,
+        "module_symvers_sha256": symvers_hash,
+        # The kernel config configure probed, and the vmlinux the
+        # modules' BTF is split against.
+        "kernel_config_sha256": kernel_used.kconfig_hash or "",
+        "kernel_vmlinux_id": kernel_used.vmlinux_id,
+        "lustre_modules_sha256": lustre_hash,
+        "setup_source": setup_source,
+        "setup_configure": options.extra_configure or [],
+        "setup_version": version.version,
+        # What this staging was configured with.  cmd_deploy's
+        # fast path compares these before deciding it can skip the
+        # build; without them its only input was source-file
+        # mtimes, so a rebuilt kernel or changed configure flags
+        # silently shipped the previous build's modules.
+        "configure_sha256": cfg_hash,
+        "enable_server": options.enable_server,
+        # Which ZFS this Lustre was built against, or None.
+        # deploy-lustre reads it to decide whether to ship the
+        # matching ZFS artifact alongside these modules -- osd_zfs.ko
+        # and mount_osd_zfs.so are useless in a VM without it.
+        "zfs_version": zfs_version,
+        # The ZFS artifact it was linked against: the shared one or,
+        # for a user who cannot write that, their own copy.
+        "zfs_dir": str(Path(zfs_src).parent) if zfs_src else None,
+        # The hardware LNDs built (--lnds), and their pinned deps.
+        **({"lnds": lnd_deps.identity(lnds)} if lnds else {}),
+        # The packages the modules came from (--dkms).
+        **({"dkms": dkms_built} if dkms_built else {}),
+    }
+
+
+def _record_sources(host_staging: Path, lustre_tree: Path) -> None:
+    """Record which source each verbatim-installed file came from, so
+    deploy can catch a script edited after this install (see
+    staging_sources)."""
+    from .staging_sources import write_manifest
+
+    try:
+        write_manifest(host_staging, lustre_tree)
+    except OSError as e:
+        print(f"--- WARNING: could not record staged sources: {e}")
+
+
 def _build_in_container(
     lustre_tree: Path,
     build_tree: Path,
@@ -2466,30 +2695,9 @@ def _build_in_container(
     print(f"  Lustre:    {lustre_tree}")
     print(f"  Kernel:    {build_tree}")
     print(f"  Version:   {kver}")
-    version = pin_version(lustre_tree)
-    if version.source == "default":
-        print(undetermined_warning(version))
-    else:
-        src = "git" if version.source == "git" else "LUSTRE-VERSION-FILE"
-        print(f"  Lustre version: {version.version} (from {src})")
-        if warning := stale_tags_warning(lustre_tree, version):
-            print(warning)
-    kconfig_used = _hash_file(build_tree / ".config")
-    symvers_hash = _hash_file(build_tree / "Module.symvers")
-    vmlinux = _vmlinux_for_btf(build_tree)
-    vmlinux_used = vmlinux_id(build_tree) if vmlinux else ""
-    stamp_vmlinux = lustre_tree / f".ltvm-vmlinux-{suffix}"
-    # relink for a new vmlinux, or to drop BTF split against one gone
-    if (vmlinux_used or stamp_vmlinux.is_file()) and (
-        not stamp_vmlinux.is_file()
-        or stamp_vmlinux.read_text().strip() != vmlinux_used
-    ):
-        # their BTF is split against vmlinux: Kbuild relinks them
-        print("  Kernel vmlinux changed, relinking modules for their BTF")
-        stamp_vmlinux.unlink(missing_ok=True)
-        for ko in lustre_tree.rglob("*.ko"):
-            if ".ltvm-staging" not in ko.parts:
-                ko.unlink(missing_ok=True)
+    version = _pin_and_report_version(lustre_tree)
+    kernel_used = _read_kernel(build_tree)
+    _relink_for_vmlinux(lustre_tree, suffix, kernel_used.vmlinux_id)
 
     # Check for cross-target kernel mismatch BEFORE asking
     # _needs_reconfigure.  _needs_reconfigure only inspects THIS
@@ -2617,7 +2825,7 @@ def _build_in_container(
             build_tree,
             kernel_src,
             options,
-            vmlinux,
+            kernel_used.vmlinux,
             cross.host_tools_dir if cross else None,
         ),
     )
@@ -2651,147 +2859,47 @@ def _build_in_container(
                 version=version.version,
             )
 
-    # Record per-(target, arch) stamps on the host filesystem so a
-    # subsequent build for the OTHER arch sees them as missing and
-    # forces a fresh autogen+configure pass.
-    (lustre_tree / f".ltvm-kernel-{suffix}").write_text(kver + "\n")
-    stamp_kconfig = lustre_tree / f".ltvm-kconfig-{suffix}"
-    stamp_symvers = lustre_tree / f".ltvm-symvers-{suffix}"
-    if (
-        kconfig_used != _hash_file(build_tree / ".config")
-        or symvers_hash != _hash_file(build_tree / "Module.symvers")
-        or (vmlinux_used and vmlinux_used != vmlinux_id(build_tree))
-    ):
-        stamp_kconfig.unlink(missing_ok=True)
-        stamp_symvers.unlink(missing_ok=True)
-        stamp_vmlinux.unlink(missing_ok=True)
-        if host_staging is not None:
-            # it was installed over: nothing may ship or take it as fresh
-            (host_staging / ".ltvm-staging-meta.json").unlink(missing_ok=True)
-            (host_staging / ".ltvm-staging-stamp").unlink(missing_ok=True)
-            shutil.rmtree(host_staging / "lib" / "modules", ignore_errors=True)
-        raise RuntimeError(
-            f"The kernel at {build_tree} was rebuilt during this build; "
-            f"build again"
-        )
-    if kconfig_used:
-        stamp_kconfig.write_text(kconfig_used + "\n")
-    else:
-        stamp_kconfig.unlink(missing_ok=True)
-    if symvers_hash:
-        stamp_symvers.write_text(symvers_hash + "\n")
-    else:
-        stamp_symvers.unlink(missing_ok=True)
-    if vmlinux_used:
-        stamp_vmlinux.write_text(vmlinux_used + "\n")
-    else:
-        stamp_vmlinux.unlink(missing_ok=True)
-    (lustre_tree / f".ltvm-server-{suffix}").write_text(
-        str(enable_server) + "\n"
+    _stamp_tree(
+        lustre_tree,
+        build_tree,
+        suffix,
+        kver,
+        kernel_used,
+        enable_server=enable_server,
+        cfg_hash=cfg_hash,
+        host_staging=host_staging,
     )
-    (lustre_tree / f".ltvm-configure-{suffix}").write_text(cfg_hash + "\n")
     if host_staging is None:
+        ko_count = _finish_compile_only(lustre_tree, version, cfg)
+    else:
+        edited = _stamp_staging(host_staging, lustre_tree, kver, sources_read)
+        meta = _staging_meta(
+            kver=kver,
+            resolved_kernel=resolved_kernel,
+            target=target,
+            arch=arch,
+            kernel_used=kernel_used,
+            lustre_hash=_hash_staged_modules(host_staging),
+            setup_source=None if edited else setup_source,
+            options=options,
+            version=version,
+            cfg_hash=cfg_hash,
+            dkms_built=dkms_built,
+        )
+        (host_staging / ".ltvm-staging-meta.json").write_text(
+            json.dumps(meta, indent=2) + "\n"
+        )
+        _record_sources(host_staging, lustre_tree)
         for line in check_configured(lustre_tree, version):
             print(line)
-        n_ko = len(built_modules(lustre_tree))
-        if not n_ko and configure_builds_modules(cfg):
-            raise RuntimeError(
-                "Lustre compile check failed: make succeeded but built "
-                "no kernel modules"
-            )
-        print(f"--- Compile complete: {n_ko} kernel modules, nothing installed")
-        return {
-            "lustre_tree": str(lustre_tree),
-            "kernel_tree": str(build_tree),
-            "kernel_version": kver,
-            "ko_count": n_ko,
-            "container": container_tag,
-            "staging": None,
-        }
-    # Drop a build stamp at the staging root.  cmd_deploy uses it as
-    # the reference mtime for the source-tree freshness check, so an
-    # in-place rewrite of an existing .ko file under
-    # lib/modules/.../extra/ (which doesn't update the staging dir's
-    # own mtime) still gets a fresh "newer than this" comparison.
-    # A source saved while the build ran may have missed its compile, so
-    # the stamp must then be older than it.
-    stamp = host_staging / ".ltvm-staging-stamp"
-    stamp.write_text(kver + "\n")
-    if edited := _source_edited_since(lustre_tree, sources_read):
-        print(
-            f"  {edited} was saved during the build; the next deploy rebuilds"
-        )
-        os.utime(stamp, ns=(sources_read, sources_read))
-    # Per-kernel meta so build-image --with-lustre can invalidate its
-    # cache when a rebuilt Lustre lands new modules.  Two separate
-    # signals, because they answer different questions:
-    #   module_symvers_sha256 -- the *kernel's* ABI.  Changes when the
-    #     kernel is rebuilt (e.g. an edited kernel patch).
-    #   lustre_modules_sha256 -- the *Lustre* modules just staged.
-    #     Changes when Lustre source is rebuilt against an unchanged
-    #     kernel, which the symvers hash cannot see.
-    lustre_hash = _hash_staged_modules(host_staging)
-    meta_text = json.dumps(
-        {
-            "kernel_version": kver,
-            "kernel_name": resolved_kernel,
-            "target": target,
-            "arch": arch,
-            "module_symvers_sha256": symvers_hash,
-            # The kernel config configure probed, and the vmlinux the
-            # modules' BTF is split against.
-            "kernel_config_sha256": kconfig_used or "",
-            "kernel_vmlinux_id": vmlinux_used,
-            "lustre_modules_sha256": lustre_hash,
-            "setup_source": None if edited else setup_source,
-            "setup_configure": extra_configure or [],
-            "setup_version": version.version,
-            # What this staging was configured with.  cmd_deploy's
-            # fast path compares these before deciding it can skip the
-            # build; without them its only input was source-file
-            # mtimes, so a rebuilt kernel or changed configure flags
-            # silently shipped the previous build's modules.
-            "configure_sha256": cfg_hash,
-            "enable_server": enable_server,
-            # Which ZFS this Lustre was built against, or None.
-            # deploy-lustre reads it to decide whether to ship the
-            # matching ZFS artifact alongside these modules -- osd_zfs.ko
-            # and mount_osd_zfs.so are useless in a VM without it.
-            "zfs_version": zfs_version,
-            # The ZFS artifact it was linked against: the shared one or,
-            # for a user who cannot write that, their own copy.
-            "zfs_dir": str(Path(zfs_src).parent) if zfs_src else None,
-            # The hardware LNDs built (--lnds), and their pinned deps.
-            **(
-                {"lnds": lnd_deps.identity(options.lnds)}
-                if options.lnds
-                else {}
-            ),
-            # The packages the modules came from (--dkms).
-            **({"dkms": dkms_built} if dkms_built else {}),
-        },
-        indent=2,
-    )
-    (host_staging / ".ltvm-staging-meta.json").write_text(meta_text + "\n")
-    # Which source each verbatim-installed file came from, so deploy can
-    # catch a script edited after this install (see staging_sources).
-    from .staging_sources import write_manifest
-
-    try:
-        write_manifest(host_staging, lustre_tree)
-    except OSError as e:
-        print(f"--- WARNING: could not record staged sources: {e}")
-
-    for line in check_configured(lustre_tree, version):
-        print(line)
-    ko_files = list(host_staging.rglob("*.ko"))
-    print(f"--- Build complete: {len(ko_files)} kernel modules")
+        ko_count = len(list(host_staging.rglob("*.ko")))
+        print(f"--- Build complete: {ko_count} kernel modules")
 
     return {
         "lustre_tree": str(lustre_tree),
         "kernel_tree": str(build_tree),
         "kernel_version": kver,
-        "ko_count": len(ko_files),
+        "ko_count": ko_count,
         "container": container_tag,
-        "staging": str(host_staging),
+        "staging": str(host_staging) if host_staging else None,
     }
