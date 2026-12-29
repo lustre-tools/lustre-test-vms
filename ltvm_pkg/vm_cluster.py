@@ -1786,47 +1786,24 @@ def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
     return [group for group in groups.values() if len(group) > 1]
 
 
-def cmd_cluster_create(args: argparse.Namespace) -> None:
-    cluster_name = args.name
-    # Cluster name flows into filesystem paths (SOCKETS/<name>.cluster)
-    # so it needs the same character whitelist as VM names.
-    from .vm_commands import (
-        _validate_disk_options,
-        _validate_kernel_args,
-        _validate_vm_name,
-        parse_nics,
-    )
+def _drop_orphaned_record(name: str, record: Path, dry_run: bool) -> None:
+    """Remove the *record* of an earlier cluster *name* whose VMs are all
+    gone; die on that of any other."""
+    with contextlib.nullcontext() if dry_run else VMInfo(name, "")._info_lock():
+        try:
+            orphaned = ClusterInfo.load(name).orphaned()
+        except ClusterNotFound:
+            orphaned = None
+        except (RuntimeError, ValueError):
+            orphaned = False
+        if orphaned is False:
+            die(f"cluster '{name}' already exists")
+        if orphaned and not dry_run:
+            record.unlink(missing_ok=True)
+            print(f"removed stale cluster record {name}: all its VMs are gone")
 
-    _validate_vm_name(cluster_name)
-    record = ClusterInfo(cluster_name, []).path
-    if record.exists():
-        dry = getattr(args, "dry_run", False)
-        with (
-            contextlib.nullcontext()
-            if dry
-            else VMInfo(cluster_name, "")._info_lock()
-        ):
-            try:
-                orphaned = ClusterInfo.load(cluster_name).orphaned()
-            except ClusterNotFound:
-                orphaned = None
-            except (RuntimeError, ValueError):
-                orphaned = False
-            if orphaned is False:
-                die(f"cluster '{cluster_name}' already exists")
-            if orphaned and not dry:
-                record.unlink(missing_ok=True)
-                print(
-                    f"removed stale cluster record {cluster_name}: "
-                    f"all its VMs are gone"
-                )
 
-    spec_nodes = [parse_node_spec(s) for s in args.nodes]
-    partners = failover_partners(
-        spec_nodes, dict(getattr(args, "failover", None) or {})
-    )
-    node_specs = spec_nodes + partners
-
+def _check_node_names(nodes: list[ClusterNode]) -> None:
     # Refuse a spec that names the same node twice.  Nothing checked,
     # so `cluster create co2 mgs+mds:co2-a:1 oss:co2-a:3` launched two
     # concurrent `ltvm create co2-a` subprocesses racing on one .info,
@@ -1837,7 +1814,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     # computations, pointing at overlapping devices.
     seen_names: set[str] = set()
     dupes: set[str] = set()
-    for n in node_specs:
+    for n in nodes:
         if n.name in seen_names:
             dupes.add(n.name)
         seen_names.add(n.name)
@@ -1851,7 +1828,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     # Report all conflicts up front. Each child rechecks under the IP lock.
     taken = [
         n.name
-        for n in node_specs
+        for n in nodes
         if any((d / f"{n.name}.info").exists() for d in (SOCKETS, remote_dir()))
     ]
     if taken:
@@ -1861,6 +1838,18 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             f"if another node failed.\n"
             f"Destroy them first, or pick different node names."
         )
+
+
+def _cluster_nodes(
+    args: argparse.Namespace,
+) -> tuple[list[ClusterNode], list[ClusterNode]]:
+    """The nodes of the specs, and their failover partners."""
+    spec_nodes = [parse_node_spec(s) for s in args.nodes]
+    partners = failover_partners(
+        spec_nodes, dict(getattr(args, "failover", None) or {})
+    )
+    node_specs = spec_nodes + partners
+    _check_node_names(node_specs)
 
     mgs_count = sum(1 for n in node_specs if n.is_mgs)
     if mgs_count == 0:
@@ -1879,19 +1868,62 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 f"of its own already"
             )
         mgs.mgt_disk = True
+    return spec_nodes, partners
 
+
+def _check_ost_pi(
+    ost_pi: str, spec_nodes: list[ClusterNode], partners: list[ClusterNode]
+) -> None:
+    from . import nvme_pi
+
+    if partners:
+        die("--ost-pi cannot be used with --failover")
+    oss_nodes = [n for n in spec_nodes if n.is_oss]
+    if not oss_nodes:
+        die("--ost-pi requires an OSS")
+    for node in oss_nodes:
+        if problem := nvme_pi.layout_problem(ost_pi, node.ost_disks):
+            die(f"{node.name}: {problem}")
+
+
+def _cluster_nics(args: argparse.Namespace) -> list[Any]:
+    from .vm_commands import parse_nics
+
+    # Multi-NIC: same list of --nic specs applies to every node in the
+    # cluster.  The CLI layer (cli.py::cmd_cluster) collects them into
+    # args.nic; older call sites that don't know about --nic land here
+    # with the attr unset, in which case we pass an empty list through.
+    # Parsed here so a bad spec fails once, before any node exists, and
+    # each node gets the canonical spelling.
+    nic_specs = parse_nics(list(getattr(args, "nic", None) or []))
+    # Validate one common layout before any cluster node can be created.
+    network_issue = nic_network_problem(nic_specs)
+    if network_issue:
+        die(network_issue)
+    return nic_specs
+
+
+def cmd_cluster_create(args: argparse.Namespace) -> None:
+    cluster_name = args.name
+    # Cluster name flows into filesystem paths (SOCKETS/<name>.cluster)
+    # so it needs the same character whitelist as VM names.
+    from .vm_commands import (
+        _validate_disk_options,
+        _validate_kernel_args,
+        _validate_vm_name,
+    )
+
+    _validate_vm_name(cluster_name)
+    dry_run = getattr(args, "dry_run", False)
+    record = ClusterInfo(cluster_name, []).path
+    if record.exists():
+        _drop_orphaned_record(cluster_name, record, dry_run)
+
+    spec_nodes, partners = _cluster_nodes(args)
+    node_specs = spec_nodes + partners
     ost_pi = getattr(args, "ost_pi", None) or ""
     if ost_pi:
-        from . import nvme_pi
-
-        if partners:
-            die("--ost-pi cannot be used with --failover")
-        oss_nodes = [n for n in node_specs if n.is_oss]
-        if not oss_nodes:
-            die("--ost-pi requires an OSS")
-        for node in oss_nodes:
-            if problem := nvme_pi.layout_problem(ost_pi, node.ost_disks):
-                die(f"{node.name}: {problem}")
+        _check_ost_pi(ost_pi, spec_nodes, partners)
 
     node_nvme = _node_nvme_sizes(
         node_specs,
@@ -1944,17 +1976,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         "disk_prealloc": args.disk_prealloc,
         "disk_floor": getattr(args, "disk_floor", None),
     }
-    # Multi-NIC: same list of --nic specs applies to every node in the
-    # cluster.  The CLI layer (cli.py::cmd_cluster) collects them into
-    # args.nic; older call sites that don't know about --nic land here
-    # with the attr unset, in which case we pass an empty list through.
-    # Parsed here so a bad spec fails once, before any node exists, and
-    # each node gets the canonical spelling.
-    nic_specs = parse_nics(list(getattr(args, "nic", None) or []))
-    # Validate one common layout before any cluster node can be created.
-    network_issue = nic_network_problem(nic_specs)
-    if network_issue:
-        die(network_issue)
+    nic_specs = _cluster_nics(args)
     nics = [str(n) for n in nic_specs]
     node_hosts, node_nics, cluster_addrs, ib_addrs = _placement(
         args, spec_nodes, partners, nic_specs
@@ -2011,7 +2033,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     except numa_dist.NumaDistError as e:
         die(str(e))
 
-    if getattr(args, "dry_run", False):
+    if dry_run:
         # Everything above is validation and reads -- name rules,
         # duplicate node names, already-taken VMs, the mgs/mds role
         # rules, owner resolution.  The first thing written is a node,
