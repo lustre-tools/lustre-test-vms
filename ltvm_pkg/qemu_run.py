@@ -1025,7 +1025,7 @@ def pooled_inputs(
                 else guest_reclaim.expected(o),
                 memory=forecast.memory if forecast else None,
                 cpu=forecast.cpu if forecast else None,
-                forked=bool(forecast and forecast.forked),
+                forked=bool(fork or (forecast and forecast.forked)),
                 cgroup=_cgroup_of(o),
                 cluster=clusters.get(o.name, ""),
                 swapped=mem_pool.swapped_mb(o.pid, counters),

@@ -45,6 +45,12 @@ How a guest counts depends on whether a queue's watcher may evict it
   as it stretches the reserved count's budget, down to no less than the
   mean share (fixed_share).  On macOS, where nothing merges or takes
   back their memory, they always count at the worst case.
+- The mean share is of the memory a guest uses, swapped out or not.  What
+  a settled guest nobody may evict has swapped out it had left alone, so
+  that part is not expected back: it is taken off the guest's growth and
+  is in swing.  On Sookie on 2026-12-29, 25 such guests, most of them idle
+  for days, held 2 GB with 11 GB in swap, and room was kept for all of it
+  to come back at once.
 - The mean share is the prior below, moved by what the settled guests
   use now, swapped out memory included (expected_shares).  When they use
   more, it is their mean: a host where KSM merges less than it did where
@@ -52,8 +58,12 @@ How a guest counts depends on whether a queue's watcher may evict it
   mean of both, the prior weighing as LEARN guests, and no lower than
   one standard deviation under the prior, since idle guests may start a
   test.
-- A guest whose RAM KSM cannot merge (--no-ksm, shared memory) is
-  expected to hold all of it.
+- A guest whose RAM KSM cannot merge (--no-ksm, shared memory) needs all
+  of it to start.  Once settled, one that nobody may evict counts as a
+  guest does on a host without KSM, with all of its ``-m`` as its worst
+  case: six 2 GiB ones on Sookie held 0.46 to 0.61 of it while their
+  tests ran.  A queue's, and a fork, whose size is its measured budget,
+  always count whole.
 - A QEMU ltvm did not start (libvirt) may still grow into
   ``packing_foreign`` of the ``-m`` it has not touched: on Sookie two
   libvirt guests grew to 57 GB one night, and one took 8.6 GB in 15
@@ -240,7 +250,7 @@ class Guest:
     reclaim: bool = False
     memory: resource_estimate.Estimate | None = None
     cpu: resource_estimate.Estimate | None = None
-    forked: bool = False
+    forked: bool = False  # mem is its measured budget, not its -m
     cgroup: str = ""  # its QEMU's (cgroup_of)
     cluster: str = ""  # the cluster it is a node of
     # What it has swapped out, MiB; None when what it uses is not known
@@ -323,8 +333,10 @@ class Room:
     held: int = 0
     settled: int = 0
     # Of margin, the most that one thing running may take past what it is
-    # expected to.
+    # expected to, and which that is ("vm x", "cluster x", "build x",
+    # "other QEMUs").
     swing: int = 0
+    swing_of: str = ""
     # What each class of running guest and tenant holds now and is
     # counted at (MiB): "evictable", "fixed" (not evictable), "build",
     # "qemu" (QEMUs ltvm did not start), each {count, held_mb,
@@ -414,6 +426,10 @@ def label(kind: str, reclaim: bool) -> str:
     return f"{kind} reclaim" if reclaim else kind
 
 
+def unmerged_label(kind: str) -> str:
+    return f"{kind} no-ksm"
+
+
 def worst_share(kind: str, ksm: bool) -> float:
     """The most of its -m a guest may hold."""
     if not ksm:
@@ -446,22 +462,30 @@ def expected_shares(
     """The mean share of basis(-m) a guest is expected to hold, per kind
     (and "<kind> reclaim" for guests booted with guest reclaim): the
     prior, moved by what the settled guests of the kind use now where
-    there are at least three.  *reclaim* asks for that label too.  On
-    macOS only evictable guests count that way, so only they teach."""
+    there are at least three.  *reclaim* asks for that label too.
+    Guests KSM cannot merge have their own, "<kind> no-ksm", and the
+    priors without KSM.  On macOS only evictable guests count that way,
+    so only they teach."""
     used = {False, reclaim}
+    unmerged = False
     seen: dict[str, list[float]] = {}
     for g in guests:
         used.add(g.reclaim)
+        unmerged = unmerged or (g.unmerged and not g.forked)
         if (
             g.swapped is not None
             and (g.evictable or not is_macos())
             and not g.forked
             and g.memory is None
-            and not g.unmerged
             and g.age >= SETTLED_S
             and g.mem
         ):
-            seen.setdefault(label(g.kind, reclaims(ksm, g.reclaim)), []).append(
+            name = (
+                unmerged_label(g.kind)
+                if g.unmerged
+                else label(g.kind, reclaims(ksm, g.reclaim))
+            )
+            seen.setdefault(name, []).append(
                 (g.held + g.swapped) / basis(g.mem)
             )
     out = {}
@@ -470,6 +494,9 @@ def expected_shares(
             mean, sd = prior(kind, ksm, r)
             name = label(kind, r)
             out[name] = _learned(mean, sd, seen.get(name, []))
+        if unmerged:
+            name = unmerged_label(kind)
+            out[name] = _learned(*prior(kind, False), seen.get(name, []))
     return out
 
 
@@ -515,11 +542,13 @@ def margin(
     return math.ceil(math.nextafter(math.hypot(sigma, swing) + rise, 0))
 
 
-def _biggest_swing(counts: Iterable[_Count]) -> int:
+def _biggest_swing(counts: Iterable[_Count]) -> tuple[int, str]:
+    """The most that the counts of one group may take together past what
+    they are expected to, and the group."""
     by: dict[str, int] = {}
     for c in counts:
         by[c.group] = by.get(c.group, 0) + c.swing
-    return max(by.values(), default=0)
+    return max(((mb, g) for g, mb in by.items() if mb), default=(0, ""))
 
 
 def plan(
@@ -543,7 +572,8 @@ def plan(
     mean share and adds its variance to the shared margin.  Any other
     guest, a new one that nobody may evict too, counts at its own worst
     case (fixed_share; packing_others instead for a running one when
-    set).
+    set).  A settled guest that nobody may evict is expected to grow to
+    its share less what it has swapped out, which is left to its swing.
 
     The new guests must also fit each of *limits*, the cgroups they will
     live in, beside the running guests and tenants in it.  *shares* are
@@ -569,7 +599,8 @@ def plan(
         share = share_of(g.kind, g.reclaim)
         spread = None
         swing = 0
-        if g.unmerged:
+        settles = g.age >= SETTLED_S and not is_macos()
+        if g.unmerged and (g.evictable or g.forked or not settles):
             want = expect = g.mem
             up = max(0, want + QEMU_EXTRA_MB - g.held)
         elif g.evictable:
@@ -582,19 +613,26 @@ def plan(
             pooled += 1
             up = max(0, want + QEMU_EXTRA_MB - g.held)
         else:
-            use = guest_estimate(g.mem, g.kind, ksm, g.reclaim, share=share)
             peak = packing.others
-            if peak is None:
+            if g.unmerged:
+                peak = 1.0
+                share = shares.get(
+                    unmerged_label(g.kind), prior(g.kind, False)[0]
+                )
+            elif peak is None:
                 peak = fixed_share(
                     g.kind,
                     ksm,
                     expected_share(share, g.mem),
                     packing.overcommit,
                 )
+            use = guest_estimate(
+                g.mem, g.kind, ksm and not g.unmerged, g.reclaim, share=share
+            )
             worst = want = math.ceil(peak * g.mem)
-            if g.age >= SETTLED_S and not is_macos():
+            if settles:
                 settled += 1
-                want = min(worst, math.ceil(use.mean))
+                want = min(worst, math.ceil(use.mean) - (g.swapped or 0))
             expect = max(g.held, want)
             swing = max(0, worst - expect)
             up = max(0, worst + QEMU_EXTRA_MB - g.held) - swing
@@ -657,7 +695,7 @@ def plan(
 
     def margin_of(counts: list[_Count]) -> int:
         spreads = [c.spread for c in counts if c.spread is not None]
-        pool = margin(spreads + new_spreads, packing, _biggest_swing(counts))
+        pool = margin(spreads + new_spreads, packing, _biggest_swing(counts)[0])
         # A few guests need no more than all their worst cases.
         evict = [
             c.spread for c in counts if c.spread is not None and not c.swing
@@ -674,6 +712,7 @@ def plan(
             - QEMU_EXTRA_MB * len(new)
         )
 
+    swing, swing_of = _biggest_swing(counts)
     return Room(
         available=available,
         reserve=reserve,
@@ -687,7 +726,8 @@ def plan(
         pooled=pooled,
         held=len(guests) - pooled,
         settled=settled,
-        swing=_biggest_swing(counts),
+        swing=swing,
+        swing_of=swing_of,
         breakdown=breakdown,
         owners=owners,
         overcommit=packing.overcommit,

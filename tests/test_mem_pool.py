@@ -410,9 +410,86 @@ class TestSettled:
         assert r.growth == self.WORST - 500
         assert (r.settled, r.margin) == (0, 0)
 
-    def test_unmerged_ones_count_whole(self) -> None:
-        r = self._plan(_own("nk", 500, unmerged=True))
+    def test_unmerged_ones_count_as_without_ksm(self) -> None:
+        mean, sd = mem_pool.PRIORS[(False, SINGLE)]
+        expect = math.ceil(mean * 2048)
+        guests = [_own(f"nk{i}", 500, unmerged=True) for i in range(30)]
+        r = self._plan(*guests)
+        assert (r.held, r.settled) == (30, 30)
+        assert r.growth == 30 * (expect - 500)
+        sigma = 3 * sd * 2048 * math.sqrt(30)
+        rise = mem_pool.RISE_MB_S * 4 * math.sqrt(30)
+        assert r.swing == 2048 - expect
+        assert r.margin == math.ceil(math.hypot(sigma, r.swing) + rise)
+        # Neither setting that lowers a merged guest's worst case does.
+        for low in ({"others": 0.5}, {"overcommit": 2.0}):
+            packing = mem_packing.replace(P, **low)
+            assert self._plan(*guests, packing=packing).swing == r.swing
+        # One alone may still take all of its -m.
+        r = self._plan(guests[0])
+        assert r.growth + r.margin == 2048 - 500
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"age": mem_pool.SETTLED_S - 1},
+            # Its size is what it was measured to use, not its -m.
+            {"forked": True},
+        ],
+    )
+    def test_young_unmerged_ones_and_forks_count_whole(
+        self, kw: dict[str, Any]
+    ) -> None:
+        r = self._plan(_own("nk", 500, unmerged=True, **kw))
         assert (r.growth, r.settled, r.margin) == (2048 - 500, 0, 0)
+
+    def test_swapped_out_memory_is_not_expected_back(self) -> None:
+        r = self._plan(_own("idle", 100, swapped=300))
+        assert r.growth == self.EXPECT - 300 - 100
+        # It may come back: alone, the guest still has room for its worst.
+        assert r.swing == self.WORST - (self.EXPECT - 300)
+        assert r.growth + r.margin == self.WORST - 100
+        # More of it than the average leaves nothing to grow.
+        r = self._plan(_own("idle", 100, swapped=1500))
+        assert (r.growth, r.swing) == (0, self.WORST - 100)
+
+    def test_a_cluster_may_take_back_all_it_swapped_out(self) -> None:
+        nodes = [
+            _own(f"c{i}", 50, kind=NODE, cluster="c", swapped=1000)
+            for i in range(4)
+        ]
+        others = [_own(f"d{i}", 50, swapped=900) for i in range(10)]
+        r = self._plan(*nodes, *others)
+        worst = math.ceil(mem_pool.PEAKS[NODE] * 2048)
+        assert (r.growth, r.swing) == (0, 4 * (worst - 50))
+        assert r.swing_of == "cluster c"
+
+    def test_swap_changes_nothing_for_young_and_queue_guests(self) -> None:
+        r = self._plan(_own("new", 500, age=0, swapped=300))
+        assert r.growth == self.WORST - 500
+        r = self._plan(_q("q", 500, mem=2048, swapped=300))
+        assert r.growth == self.EXPECT - 500
+
+    def test_idle_and_timing_guests_leave_room(self) -> None:
+        """Sookie, 2026-12-29: 25 guests idle for days and mostly in
+        swap, 8 --no-ksm ones and 3 libvirt VMs, with 33 GB available,
+        left no room for one more."""
+        packing = mem_packing.replace(P, others=0.5, overcommit=2.0)
+        guests = [
+            *(
+                _own(f"i{i}", 75, swapped=430, reclaim=True, age=2e5)
+                for i in range(25)
+            ),
+            *(
+                _own(f"t{i}", 1150, swapped=170, unmerged=True, reclaim=True)
+                for i in range(8)
+            ),
+        ]
+        qemu = Tenant("libvirt", "qemu", 40400, 0, swing=12939)
+        new = [(3072, SINGLE, False, False)]
+        r = mem_pool.plan(33573, 4096, guests, [qemu], new, packing, True)
+        assert r.fits
+        assert (r.swing, r.swing_of) == (12939, "other QEMUs")
 
     def test_macos_keeps_the_worst_case(
         self, monkeypatch: pytest.MonkeyPatch
@@ -446,6 +523,7 @@ class TestSettled:
         assert r.swing == 7000
         assert r.tenants == 3000
         assert r.breakdown["qemu"]["counted_mb"] == 4000
+        assert r.swing_of == "other QEMUs"
         # Two other QEMUs may be one cluster.
         two = [qemu, Tenant("lv2", "qemu", 100, 0, swing=1000)]
         assert self._plan(tenants=[*two, *builds]).swing == 8000
@@ -492,6 +570,21 @@ class TestExpectedShares:
     def test_swapped_out_memory_is_used(self) -> None:
         guests = [_own(f"d{i}", 200, swapped=1000) for i in range(3)]
         assert self._share(*guests) == pytest.approx(1200 / 2048)
+
+    def test_unmerged_guests_have_their_own(self) -> None:
+        mean = mem_pool.PRIORS[(False, SINGLE)][0]
+        some = [_own("nk", 1900, swapped=0, unmerged=True)]
+        got = mem_pool.expected_shares(some, True)
+        assert got["single no-ksm"] == mean
+        many = [
+            _own(f"nk{i}", 1800, swapped=100, unmerged=True) for i in range(3)
+        ]
+        got = mem_pool.expected_shares(many, True)
+        assert got["single no-ksm"] == pytest.approx(1900 / 2048)
+        assert got[SINGLE] == self.MEAN
+        # A fork's size is its budget, so it says nothing of a share.
+        forks = [mem_pool.replace(g, forked=True) for g in many]
+        assert set(mem_pool.expected_shares(forks, True)) == {SINGLE, NODE}
 
     def test_unknown_use_and_young_guests_are_left_out(self) -> None:
         unknown = [_own(f"u{i}", 1900) for i in range(5)]
@@ -1099,6 +1192,7 @@ class TestAdmission:
             "c-mds": 1500,
             "c-oss": 400,
         }
+        assert [g.name for g in guests if g.forked] == ["c-oss"]
 
     def test_a_clusters_nodes_swing_together(
         self,
