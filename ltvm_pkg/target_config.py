@@ -374,6 +374,29 @@ def resolve_kernel_dir(
 GENERATION_ARTIFACTS = ("kernel", "image")
 
 
+# How _hash_parts composes a hash, recorded as meta.json's hash_scheme
+# (1 when it has none).  An artifact is checked by the scheme that
+# recorded it, so a new scheme makes nothing already built stale.
+#
+#   1  targets.yaml's whole `kernels` block was in every artifact's hash:
+#      declaring a kernel, or moving one kernel's srpm_version, made the
+#      target's container and every kernel and image stale.
+#   2  A kernel's hash has that kernel's own entry.  A container's and an
+#      image's have none of the block; the image follows its kernel
+#      through the kernel's own hash.
+#
+# Scheme 1 can go with the next change that makes everything stale.
+HASH_SCHEME = 2
+HASH_SCHEMES = (2, 1)
+
+
+def hash_scheme(meta: dict[str, Any]) -> int | None:
+    """The scheme of the hash ``meta`` records, or None for one this
+    ltvm does not know (a newer ltvm's), which it cannot check."""
+    scheme = meta.get("hash_scheme", 1)
+    return scheme if scheme in HASH_SCHEMES else None
+
+
 # Components of an artifact's hash that only its build can compute: the
 # Lustre tree's kernel patches, and the Lustre and MOFED modules baked
 # into an image.  moved_inputs leaves them out.
@@ -1381,9 +1404,23 @@ class TargetConfig:
         kernel: str | None = None,
         extra: bytes = b"",
         variant: str | None = None,
+        scheme: int = HASH_SCHEME,
     ) -> str:
         """The staleness key for an artifact: see _hash_parts."""
-        return self._hash_parts(artifact, kernel, extra, variant).digest()
+        return self._hash_parts(
+            artifact, kernel, extra, variant, scheme=scheme
+        ).digest()
+
+    def matches_inputs(
+        self, artifact: str, digest: object, variant: str | None = None
+    ) -> bool:
+        """Whether ``digest`` is this checkout's hash of an artifact, by
+        whichever scheme it was recorded: for a hash kept without its
+        scheme, such as the build container a kernel records."""
+        return any(
+            digest == self.input_hash(artifact, variant=variant, scheme=s)
+            for s in HASH_SCHEMES
+        )
 
     def input_components(
         self,
@@ -1391,6 +1428,7 @@ class TargetConfig:
         kernel: str | None = None,
         extra: bytes = b"",
         variant: str | None = None,
+        scheme: int = HASH_SCHEME,
     ) -> dict[str, str]:
         """Per-input digests behind :meth:`input_hash`.
 
@@ -1398,7 +1436,9 @@ class TargetConfig:
         meta.json to name the input that moved, instead of reporting only
         that something did.
         """
-        return self._hash_parts(artifact, kernel, extra, variant).components()
+        return self._hash_parts(
+            artifact, kernel, extra, variant, scheme=scheme
+        ).components()
 
     def moved_inputs(
         self,
@@ -1417,9 +1457,15 @@ class TargetConfig:
         stored = meta.get("input_components")
         if not isinstance(stored, dict) or not stored:
             return None
+        scheme = hash_scheme(meta)
+        if scheme is None:
+            return [
+                f"hash scheme {meta['hash_scheme']}, a newer ltvm's (this "
+                f"one knows up to {HASH_SCHEME})"
+            ]
         try:
             current = self.input_components(
-                artifact, kernel=kernel, variant=variant
+                artifact, kernel=kernel, variant=variant, scheme=scheme
             )
         except Exception as e:  # noqa: BLE001
             # Explaining staleness must never be what breaks `build status`.
@@ -1476,6 +1522,7 @@ class TargetConfig:
         extra: bytes = b"",
         variant: str | None = None,
         built_kernel: bool = True,
+        scheme: int = HASH_SCHEME,
     ) -> _HashParts:
         """Hash inputs for an artifact to detect staleness.
 
@@ -1508,14 +1555,20 @@ class TargetConfig:
         # its configure-flags stamp via --with-zfs).  Folding it in
         # here would rebuild every container and kernel for a knob
         # they do not read.
+        #
+        # ``kernels`` is excluded because no container or image build
+        # reads it, and a kernel's reads only its own entry and the
+        # config settings, both added below for that kernel alone.
         h.update(self.name.encode())
         h.update(self.arch.encode())
         base_data = {
-            k: v for k, v in self._data.items() if k not in ("variants", "zfs")
+            k: v
+            for k, v in self._data.items()
+            if k not in ("variants", "zfs", "kernels")
         }
-        # kernels.arch_config reaches the kernel hash through
-        # kernel_config_overrides, for its own arch only.
-        if "arch_config" in self._kernels:
+        if scheme == 1:
+            # kernels.arch_config reached the kernel hash through
+            # kernel_config_overrides, for its own arch only.
             base_data["kernels"] = {
                 k: v for k, v in self._kernels.items() if k != "arch_config"
             }
@@ -1545,6 +1598,15 @@ class TargetConfig:
             short_name = self._short_kernel_name(raw)
             h.label("kernel-name")
             h.update(short_name.encode())
+            if scheme > 1:
+                # What targets.yaml sets for this kernel alone (its
+                # srpm_version).
+                h.label("kernels.available entry")
+                h.update(
+                    json.dumps(
+                        self.kernel_overrides(short_name), sort_keys=True
+                    ).encode()
+                )
             h.label("kernels.config")
             for k, v in sorted(self.kernel_config_overrides.items()):
                 h.update(f"{k}={v}".encode())
@@ -1704,7 +1766,9 @@ class TargetConfig:
         cmeta = load_meta_safe(self.meta_path("container", variant=variant))
         if (
             isinstance(cmeta, dict)
-            and cmeta.get("input_hash") == out["container_input_hash"]
+            and self.matches_inputs(
+                "container", cmeta.get("input_hash"), variant
+            )
             and cmeta.get("image_id")
         ):
             out["container_image_id"] = cmeta["image_id"]
@@ -1753,10 +1817,15 @@ class TargetConfig:
             return True
         if artifact in GENERATION_ARTIFACTS and generation_mismatch(meta):
             return True
-        return bool(
+        scheme = hash_scheme(meta)
+        return scheme is None or bool(
             meta.get("input_hash")
             != self.input_hash(
-                artifact, kernel=kernel, extra=extra_hash, variant=v
+                artifact,
+                kernel=kernel,
+                extra=extra_hash,
+                variant=v,
+                scheme=scheme,
             )
         )
 
@@ -1888,6 +1957,7 @@ class TargetConfig:
         meta = {
             "target": self.name,
             "input_hash": parts.digest(),
+            "hash_scheme": HASH_SCHEME,
             # The per-input digests behind that hash, so `build status
             # --why` can name which one moved rather than reporting only
             # that the total did.  Computed from the same inputs,

@@ -262,13 +262,31 @@ deliberate, update the goldens in the same commit -- that
 test failing is the one signal anybody gets before the
 rebuilds start.
 
+An artifact's hash has only what its build reads of the target's
+`kernels` block: a kernel's has that kernel's own entry and the config
+settings, a container's and an image's have nothing of it (an image
+follows its kernel through the kernel's recorded hash).  So declaring a
+kernel makes nothing stale, and a new `srpm_version` only that kernel
+and then its images.
+
+When it is the composition that changes, not an input, nothing has to
+be rebuilt: add a scheme (`HASH_SCHEME` in `target_config.py`) and keep
+the old one in `_hash_parts`.  meta.json records the scheme that made
+its hash (`hash_scheme`, 1 when absent), and staleness, `--why` and
+publish check it by that one.  Release keys follow the newest scheme
+only, so each moves once.  Scheme 1, from before the `kernels` block was
+left out, can go with the next change that makes everything stale
+anyway.  An ltvm from before scheme 2 that shares the artifacts dir
+reads what this one built as stale.
+
 Three cases `--why` answers honestly rather than
 plausibly, all worth preserving: an artifact built before
 the per-input digests existed reports the cause as unknown
 (not "nothing changed"); the kernel's `lustre-tree-inputs`
 component is never blamed, because `build status` has no
-Lustre tree to recompute it from; and a hash that moved with
-no component accounting for it says exactly that.
+Lustre tree to recompute it from (a kernel is "stale" there when
+another of its inputs moved, and unknown otherwise); and a hash that
+moved with no component accounting for it says exactly that.
 
 ```bash
 ltvm build container rocky9
@@ -4261,7 +4279,8 @@ into a guest whose file is missing or empty (images built before this).
 4. `ltvm build all <name> --lustre-tree <path>`.
 
 For a new kernel minor on an **existing** OS, just add
-the short name to `kernels.available` -- no Dockerfile
+the short name to `kernels.available` (which makes nothing
+already built stale) -- no Dockerfile
 changes needed as long as the Lustre tree has the
 `.target` / `.series` / `.config` for it.
 
