@@ -18,9 +18,7 @@ new code over generated cases as well as running the tests.  Many tests
 patch a private name in its module, so a step that moves code across
 modules has to move those patches too.
 
-1. **`cmd_cluster_deploy` in `vm_cluster.py`** (422 lines, 69 branches).
-   PR #129 edits the same file.
-2. **Small helpers with several identical copies** (`_format_bytes`,
+1. **Small helpers with several identical copies** (`_format_bytes`,
    `parse_cpulist`, `_kernel_input_hash` and others), and the loader that
    24 test files repeat.
 
