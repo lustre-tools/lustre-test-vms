@@ -109,9 +109,9 @@ class TestReaders:
         sys.platform != "linux", reason="reads /proc/<pid>/smaps_rollup"
     )
     def test_rss_of_this_process(self) -> None:
-        rss = mem_packing.rss_mb(os.getpid())
+        rss = mem_packing.resident_mb(os.getpid())
         assert rss is not None and rss > 0
-        assert mem_packing.rss_mb(0) is None
+        assert mem_packing.resident_mb(0) is None
 
     def test_pss_of_this_process(self) -> None:
         got = mem_packing.pss_mb(os.getpid())
@@ -150,12 +150,12 @@ class TestExpected:
             assert mem_packing.growth_mb(2560, False, 1, self.P) == 0
         with (
             patch.object(mem_packing, "pss_mb", return_value=None),
-            patch.object(mem_packing, "rss_mb", return_value=900),
+            patch.object(mem_packing, "resident_mb", return_value=900),
         ):
             assert mem_packing.growth_mb(2560, False, 1, self.P) == 124
         with (
             patch.object(mem_packing, "pss_mb", return_value=None),
-            patch.object(mem_packing, "rss_mb", return_value=None),
+            patch.object(mem_packing, "resident_mb", return_value=None),
         ):
             assert mem_packing.growth_mb(2560, False, 1, self.P) == 1024
 

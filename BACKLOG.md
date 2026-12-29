@@ -8,20 +8,6 @@ Sources: the two brainstorms of December 2026 (round 1 in
 `~/brainstorm/TRIAGE.md`, round 2 in `~/brainstorm2/TRIAGE.md`) and
 `lustre_design_docs/plans/ltvm-test-time/ANGLES.md`.
 
-## Refactoring
-
-Wanted before more is built on these functions.  Sizes are of master on
-2026-12-28.  Length alone is a poor guide: the order below weighs
-branches, how often the file changes and what would catch a mistake.
-One branch per step, with no behaviour change in it: compare the old and
-new code over generated cases as well as running the tests.  Many tests
-patch a private name in its module, so a step that moves code across
-modules has to move those patches too.
-
-1. **Small helpers with several identical copies** (`_format_bytes`,
-   `parse_cpulist`, `_kernel_input_hash` and others), and the loader that
-   24 test files repeat.
-
 ## In progress
 
 - **LNet routers and multi-fabric clusters** (PR #129, on hold).  A

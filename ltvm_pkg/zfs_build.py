@@ -47,8 +47,9 @@ from typing import TYPE_CHECKING, BinaryIO
 
 from . import build_budget, build_timeout
 from .artifact_lock import uses_artifacts
-from .paths import load_meta_safe
+from .paths import kver_from_build_tree, load_meta_safe
 from .podman_run import run_podman_with_cleanup
+from .target_config import kernel_input_hash, kernel_marks
 
 if TYPE_CHECKING:
     from .target_config import TargetConfig
@@ -348,25 +349,6 @@ def user_tarball_cache_dir() -> Path:
     return user_cache_root() / "cache" / "zfs"
 
 
-def _kver_from_build_tree(build_tree: Path) -> str:
-    kver_file = build_tree / "include" / "config" / "kernel.release"
-    if not kver_file.is_file():
-        raise FileNotFoundError(
-            f"kernel.release missing under {build_tree} -- build the "
-            f"kernel first"
-        )
-    return kver_file.read_text().strip()
-
-
-def _kernel_input_hash(tc: TargetConfig, kernel: str | None) -> str:
-    """The kernel artifact's recorded input_hash, or "" if unbuilt."""
-    meta = load_meta_safe(tc.meta_path("kernel", kernel))
-    if meta is None:
-        return ""
-    h = meta.get("input_hash")
-    return h if isinstance(h, str) else ""
-
-
 def _input_hash(kver: str, version: str, kernel_hash: str) -> str:
     h = hashlib.sha256()
     for part in (kver, version, kernel_hash):
@@ -374,13 +356,6 @@ def _input_hash(kver: str, version: str, kernel_hash: str) -> str:
         h.update(b"\0")
     h.update(INNER_SCRIPT.read_bytes())
     return h.hexdigest()
-
-
-def _kernel_marks(tc: TargetConfig, kernel: str | None) -> dict[str, object]:
-    """What these modules record of the kernel they are built against."""
-    from .target_config import kernel_abi_marks
-
-    return kernel_abi_marks(load_meta_safe(tc.meta_path("kernel", kernel)))
 
 
 def is_stale(
@@ -398,10 +373,10 @@ def is_stale(
         return True
     build_tree = tc.kernel_output_dir(kernel) / "build-tree"
     try:
-        kver = _kver_from_build_tree(build_tree)
+        kver = kver_from_build_tree(build_tree)
     except FileNotFoundError:
         return True
-    expected = _input_hash(kver, ver, _kernel_input_hash(tc, kernel))
+    expected = _input_hash(kver, ver, kernel_input_hash(tc, kernel))
     if meta.get("input_hash") != expected:
         return True
     from .target_config import kernel_abi_mismatch
@@ -772,8 +747,8 @@ def build_zfs(
             f"storage -- run: ltvm build container {tc.name}"
         )
 
-    kver = _kver_from_build_tree(build_tree)
-    expected_hash = _input_hash(kver, ver, _kernel_input_hash(tc, kernel))
+    kver = kver_from_build_tree(build_tree)
+    expected_hash = _input_hash(kver, ver, kernel_input_hash(tc, kernel))
 
     shared_dir = zfs_dir(tc, kernel, ver)
     user_dir = user_zfs_dir(tc, kernel, ver)
@@ -978,7 +953,7 @@ def _run_build(
         "build_date": datetime.now(timezone.utc).isoformat(),
         "build_seconds": elapsed,
         "modules": kmods,
-        **_kernel_marks(tc, kernel),
+        **kernel_marks(tc, kernel),
     }
     _atomic_write_json(out_dir / "meta.json", meta)
     log.info(

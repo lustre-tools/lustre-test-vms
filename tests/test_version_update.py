@@ -32,25 +32,15 @@ import ltvm_pkg
 from ltvm_pkg import cli as ltvm_cli
 from ltvm_pkg import version_info
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK, cmd_update
+from tests.ltvm_script import load_ltvm
 
 # ---------------------------------------------------------------------------
 # Load the ltvm script (no .py extension) so we can exercise the
 # top-level parser, just like tests/test_ltvm_cli.py does.
 # ---------------------------------------------------------------------------
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
 
-
-def _load_ltvm() -> Any:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ltvm_script = _load_ltvm()
+ltvm_script = load_ltvm()
 
 
 # ---------------------------------------------------------------------------
@@ -617,7 +607,6 @@ class TestVersionRefreshAfterUpdate:
     def test_refresh_picks_up_rewritten_build_info(
         self, tmp_path: Path, monkeypatch: Any
     ) -> None:
-        import importlib.util
         import sys as _sys
 
         import ltvm_pkg

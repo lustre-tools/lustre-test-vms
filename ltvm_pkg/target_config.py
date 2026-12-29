@@ -419,6 +419,20 @@ def kernel_abi_marks(kernel_meta: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def kernel_input_hash(tc: TargetConfig, kernel: str | None) -> str:
+    """The kernel artifact's recorded input_hash, or "" if unbuilt."""
+    meta = load_meta_safe(tc.meta_path("kernel", kernel))
+    if meta is None:
+        return ""
+    h = meta.get("input_hash")
+    return h if isinstance(h, str) else ""
+
+
+def kernel_marks(tc: TargetConfig, kernel: str | None) -> dict[str, Any]:
+    """What modules record of the kernel they are built against."""
+    return kernel_abi_marks(load_meta_safe(tc.meta_path("kernel", kernel)))
+
+
 def kernel_abi_mismatch(
     module_meta: dict[str, Any] | None, kernel_meta: dict[str, Any] | None
 ) -> str | None:

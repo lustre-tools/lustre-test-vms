@@ -46,7 +46,7 @@ from ltvm_pkg.cli.util import (
     _error,
 )
 from ltvm_pkg.completion import complete_targets
-from ltvm_pkg.paths import load_meta_safe
+from ltvm_pkg.paths import dir_size_bytes, format_bytes, load_meta_safe
 from ltvm_pkg.podman_run import rmtree as podman_rmtree
 from ltvm_pkg.target_config import is_prebuilt_kernel, kernel_dir_version_key
 
@@ -70,29 +70,6 @@ class _TargetReport:
     skipped: int = 0  # known-but-protected entries (informational only)
     # What fetches unpacked and may still use, and why it stays.
     fetch_kept: list[tuple[Path, str]] = field(default_factory=list)
-
-
-def _dir_size_bytes(path: Path) -> int:
-    total = 0
-    if not path.exists():
-        return 0
-    for p in path.rglob("*"):
-        try:
-            if p.is_file() and not p.is_symlink():
-                total += p.stat().st_size
-        except OSError:
-            continue
-    return total
-
-
-def _format_bytes(n: int) -> str:
-    units = ["B", "KB", "MB", "GB", "TB"]
-    size = float(n)
-    for u in units:
-        if size < 1024 or u == units[-1]:
-            return f"{size:.1f} {u}" if u != "B" else f"{int(size)} B"
-        size /= 1024
-    return f"{int(n)} B"
 
 
 def _meta_built_at(meta_path: Path) -> datetime | None:
@@ -240,7 +217,7 @@ def _scan_target(
                 arch=arch,
                 kind="fetch-temp",
                 path=d,
-                bytes=_dir_size_bytes(d),
+                bytes=dir_size_bytes(d),
                 reason="left by a fetch that was killed",
                 age_days=age,
             )
@@ -372,7 +349,7 @@ def _scan_target(
                     arch=arch,
                     kind="kernel",
                     path=d,
-                    bytes=_dir_size_bytes(d),
+                    bytes=dir_size_bytes(d),
                     reason=reason,
                     age_days=age,
                 )
@@ -490,7 +467,7 @@ def _scan_target(
                         arch=arch,
                         kind=f"image[{variant_name}]",
                         path=idir,
-                        bytes=_dir_size_bytes(idir),
+                        bytes=dir_size_bytes(idir),
                         reason=reason,
                         age_days=age,
                     )
@@ -527,7 +504,7 @@ def _scan_old_fetches(older_than_days: float | None) -> _TargetReport:
                 arch="*",
                 kind="fetch-temp-image",
                 path=d,
-                bytes=_dir_size_bytes(d),
+                bytes=dir_size_bytes(d),
                 reason="left by a fetch that was killed",
                 age_days=age,
             )
@@ -644,13 +621,13 @@ def _print_idle_vms(idle: list[dict[str, Any]], idle_days: float) -> None:
     total = sum(v["bytes"] for v in idle)
     print(
         f"VMs stopped and untouched for {idle_days:g}+ days "
-        f"({_format_bytes(total)} of disk; clean never removes a VM):"
+        f"({format_bytes(total)} of disk; clean never removes a VM):"
     )
     for v in sorted(idle, key=lambda v: -v["idle_days"]):
         where = f"  cluster {v['cluster']}" if v["cluster"] else ""
         print(
             f"  {v['name']:<24} {v['idle_days']:>5.0f}d "
-            f"{_format_bytes(v['bytes']):>10}{where}"
+            f"{format_bytes(v['bytes']):>10}{where}"
         )
     idle_names = {v["name"] for v in idle}
     whole: list[str] = []
@@ -759,7 +736,7 @@ def _podman_counts(images: list[str], volumes: list[str]) -> str:
 
 def _print_volumes(rep: _VolumeReport) -> None:
     def size(b: int | None) -> str:
-        return _format_bytes(b) if b is not None else "?"
+        return format_bytes(b) if b is not None else "?"
 
     if not rep.checked:
         print(
@@ -808,7 +785,7 @@ def _scan_user_zfs(target_arg: str | None) -> _TargetReport:
                         arch=adir.name,
                         kind="user-zfs",
                         path=kdir,
-                        bytes=_dir_size_bytes(kdir),
+                        bytes=dir_size_bytes(kdir),
                         reason=f"kernel {kdir.name} is no longer in "
                         f"{ARTIFACTS_DIR}",
                         age_days=_entry_age_days(kdir),
@@ -1050,7 +1027,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
     if podman_dead:
         print("Dead ltvm podman images (sizes include layers they share):")
         for t, why in podman_dead:
-            print(f"  {t.label:<44} {_format_bytes(t.size):>10}  {why}")
+            print(f"  {t.label:<44} {format_bytes(t.size):>10}  {why}")
         print()
 
     _print_volumes(volumes)
@@ -1085,7 +1062,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         age = f"{c.age_days:.0f}d" if c.age_days is not None else "?"
         print(
             f"{c.target:<10} {c.arch:<8} {c.kind:<18} "
-            f"{age:>6} {_format_bytes(c.bytes):>10}  {c.path}"
+            f"{age:>6} {format_bytes(c.bytes):>10}  {c.path}"
         )
         print(f"{'':<10} {'':<8} {'':<18} {'':>6} {'':>10}    -> {c.reason}")
 
@@ -1101,7 +1078,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         else:
             print(
                 f"Removed {len(removed)} entries, "
-                f"freed {_format_bytes(total_bytes)}"
+                f"freed {format_bytes(total_bytes)}"
                 + (
                     f", and {_podman_counts(removed_podman, removed_volumes)}."
                     if removed_podman or removed_volumes
@@ -1111,7 +1088,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         return EXIT_ERROR if apply_errors else EXIT_OK
 
     print(
-        f"Would free {_format_bytes(total_bytes)} across "
+        f"Would free {format_bytes(total_bytes)} across "
         f"{len(all_candidates)} entries.  Re-run with --apply to remove."
     )
     return EXIT_OK

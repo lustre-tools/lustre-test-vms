@@ -10,8 +10,6 @@ site names another, but shared disks are always none.
 from __future__ import annotations
 
 import argparse
-import importlib.machinery
-import importlib.util
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -22,6 +20,7 @@ from ltvm_pkg import qemu_run, vm_cluster, vm_commands, whpx_create
 from ltvm_pkg.cli import clean as _clean_mod
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
+from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -980,14 +979,7 @@ class TestCluster:
 
 @pytest.fixture(scope="module")
 def parser() -> argparse.ArgumentParser:
-    loader = importlib.machinery.SourceFileLoader(
-        "ltvm_cli_disk_options",
-        str(Path(__file__).resolve().parent.parent / "ltvm"),
-    )
-    spec = importlib.util.spec_from_loader("ltvm_cli_disk_options", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     return mod.build_parser()
 
 

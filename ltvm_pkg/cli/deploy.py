@@ -28,6 +28,7 @@ from ltvm_pkg.cli.shared_args import (
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
+    _cli_attr,
     _error,
     _output,
 )
@@ -37,13 +38,6 @@ from ltvm_pkg.lustre_build import read_staging_meta
 
 if TYPE_CHECKING:
     from ltvm_pkg.vm_state import VMInfo
-
-
-def _cli_attr(name: str) -> Any:
-    """Look up ``name`` on ``ltvm_pkg.cli`` at call time."""
-    import ltvm_pkg.cli as _cli
-
-    return getattr(_cli, name)
 
 
 def _sources_newer_than(

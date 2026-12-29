@@ -37,7 +37,6 @@ rules ZFS follows (zfs_build).
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -46,12 +45,10 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .artifact_lock import uses_artifacts
+from .artifact_lock import build_lock, uses_artifacts
 from .paths import load_meta_safe
 
 if TYPE_CHECKING:
@@ -244,7 +241,7 @@ def ensure_kfabric(tc: TargetConfig, kernel: str | None) -> Path:
 
     ours = _shared_is_ours(shared, kdir)
     out = shared if ours else user
-    with _lock(out):
+    with build_lock(out):
         if _kfabric_fresh(out, want, kmeta) and (
             out != shared or _untrusted(shared, kdir) is None
         ):
@@ -256,21 +253,6 @@ def ensure_kfabric(tc: TargetConfig, kernel: str | None) -> Path:
         except OSError:
             pass
     return out
-
-
-@contextmanager
-def _lock(out: Path) -> Iterator[None]:
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(
-        out.parent / f".{out.name}.lock",
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-        0o644,
-    )
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
 
 
 def _fetch_kfabric(dest: Path) -> None:

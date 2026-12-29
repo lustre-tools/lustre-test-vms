@@ -9,29 +9,16 @@ must refuse to ``os.execv`` -- otherwise the user gets trapped in
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from typing import Any
 
 import pytest
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
+from tests.ltvm_script import LTVM, load_ltvm
 
-
-def _load_ltvm() -> Any:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ltvm = _load_ltvm()
+ltvm = load_ltvm()
 
 
 class TestVenvFloorHelper:
@@ -187,7 +174,7 @@ class TestFloorHint:
     """
 
     def test_hint_covers_el8_and_el9(self) -> None:
-        src = Path(_LTVM_PATH).read_text()
+        src = LTVM.read_text()
         start = src.index("error: ltvm requires Python 3.10+")
         hint = src[start : src.index("sys.exit(1)", start)]
         assert "Rocky/RHEL 8 or 9" in hint
@@ -226,7 +213,7 @@ class TestMissingDependency:
     def test_the_guard_only_covers_known_deps(self) -> None:
         """A typo'd import inside ltvm_pkg must still raise, not read as
         a missing dependency the user is supposed to install."""
-        src = Path(_LTVM_PATH).read_text()
+        src = LTVM.read_text()
         guard = src[src.index("except ModuleNotFoundError") :]
         assert 'e.name not in ("yaml", "argcomplete")' in guard
         assert "raise" in guard

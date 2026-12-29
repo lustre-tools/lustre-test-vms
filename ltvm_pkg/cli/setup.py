@@ -30,6 +30,7 @@ from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
     _claim_error,
+    _cli_attr,
     _error,
     _output,
     _root_nic,
@@ -44,14 +45,6 @@ from ltvm_pkg.vm_options import add_options
 from ltvm_pkg.vm_state import DEFAULT_TARGET
 
 log = logging.getLogger("ltvm.setup")
-
-
-def _require_root(*a: Any, **kw: Any) -> int | None:
-    """Thunk to ltvm_pkg.cli._require_root so tests patching it at the
-    package level still gate create/destroy/doctor/update."""
-    import ltvm_pkg.cli as _cli
-
-    return _cli._require_root(*a, **kw)
 
 
 def _vm_call(*a: Any, **kw: Any) -> int:
@@ -583,7 +576,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     # (e.g. admin) and everyone else runs ltvm through PATH, so letting
     # the unprivileged caller hit this leaks a git permission error
     # mid-command.  Require root up front so sudo is the obvious fix.
-    err = _require_root(use_json)
+    err: int | None = _cli_attr("_require_root")(use_json)
     if err is not None:
         return err
     repo = _cli._ltvm_repo_root()

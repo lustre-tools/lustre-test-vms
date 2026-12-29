@@ -225,3 +225,19 @@ def uses_artifacts(param: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
         return locked
 
     return wrap
+
+
+@contextlib.contextmanager
+def build_lock(out: Path) -> Iterator[None]:
+    """Serialize builds into the directory *out*; the lock sits beside it."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(
+        out.parent / f".{out.name}.lock",
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o644,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)

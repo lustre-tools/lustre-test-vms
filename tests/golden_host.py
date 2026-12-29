@@ -47,6 +47,7 @@ import pytest
 from ltvm_pkg import mac_host
 from ltvm_pkg.qemu_run import machine_types, newest_machine
 from tests.conftest import _returns, fake_ext4
+from tests.ltvm_script import load_ltvm
 
 REPO = Path(__file__).resolve().parent.parent
 GOLDENS = Path(__file__).resolve().parent / "goldens"
@@ -152,13 +153,7 @@ def ltvm_script() -> Any:
     """The ``ltvm`` script as a module (it has no .py extension)."""
     global _ltvm_module
     if _ltvm_module is None:
-        loader = importlib.machinery.SourceFileLoader(
-            "ltvm_golden_cli", str(REPO / "ltvm")
-        )
-        spec = importlib.util.spec_from_loader("ltvm_golden_cli", loader)
-        assert spec is not None
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        mod = load_ltvm()
         _ltvm_module = mod
     return _ltvm_module
 

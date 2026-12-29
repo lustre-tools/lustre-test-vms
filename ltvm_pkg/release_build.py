@@ -41,6 +41,7 @@ from typing import Any, Protocol, TypeVar, cast
 
 from . import artifact_lock, target_config
 from .build_budget import RUN_CPUS_ENV
+from .vcpu_pin import parse_cpulist
 
 GIB = 1024**3
 # Measured on the #60 rebuild: about 5.4 GiB of artifacts per build,
@@ -283,17 +284,6 @@ def filter_builds(builds: list[Build], only: list[str] | None) -> list[Build]:
 # ------------------------------------------------------------------
 # CPUs
 # ------------------------------------------------------------------
-
-
-def parse_cpulist(text: str) -> list[int]:
-    """Parse a Linux cpulist such as ``0-15,64-79``."""
-    cpus: list[int] = []
-    for part in text.strip().split(","):
-        if not part:
-            continue
-        lo, _, hi = part.partition("-")
-        cpus += range(int(lo), int(hi or lo) + 1)
-    return cpus
 
 
 def format_cpulist(cpus: list[int]) -> str:

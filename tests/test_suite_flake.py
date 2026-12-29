@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -29,19 +27,15 @@ from ltvm_pkg import suite_flake as sf
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.flake_stats import Tally
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
+from tests.ltvm_script import load_ltvm
 from tests.test_suite_plan import results_yml
 
-_LTVM_PATH = str(Path(__file__).parent.parent / "ltvm")
 RID = "flake-0001-120000"
 
 
 @functools.cache
 def _parser() -> argparse.ArgumentParser:
-    loader = importlib.machinery.SourceFileLoader("ltvm", _LTVM_PATH)
-    spec = importlib.util.spec_from_loader("ltvm", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    mod = load_ltvm()
     parser: argparse.ArgumentParser = mod.build_parser()
     return parser
 

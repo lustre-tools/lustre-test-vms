@@ -533,9 +533,9 @@ class TestVmSetCurrentKernel:
         assert check_kernel(vm) is None
 
     def test_parser(self) -> None:
-        from tests.test_ltvm_cli import _load_ltvm
+        from tests.ltvm_script import load_ltvm
 
-        ltvm = _load_ltvm()
+        ltvm = load_ltvm()
         args = ltvm.build_parser().parse_args(
             ["vm", "set", "co1-s", "--current-kernel"]
         )

@@ -37,6 +37,7 @@ from ltvm_pkg.cli.util import (
     KERNEL_UNKNOWN,
     StepTimer,
     _artifact_label,
+    _cli_attr,
     _container_status,
     _error,
     _load_target,
@@ -64,6 +65,7 @@ from ltvm_pkg.image_build import image_status
 from ltvm_pkg.image_store import current_image
 from ltvm_pkg.kernel_build import kernel_status
 from ltvm_pkg.lustre_build import staging_path
+from ltvm_pkg.paths import dir_size_bytes, format_bytes
 from ltvm_pkg.release_package import load_saved_container
 from ltvm_pkg.target_config import LustreMode, TargetConfig
 
@@ -254,17 +256,6 @@ def _podman_machine_autostop() -> Iterator[_AutostopHandle]:
                 stop_podman_machine_macos()
     except Exception:
         pass
-
-
-def _cli_attr(name: str) -> Any:
-    """Look up ``name`` on ``ltvm_pkg.cli`` at call time.
-
-    Lets callers (tests) monkey-patch ``ltvm_pkg.cli._do_build_container``
-    etc. and have the replacement observed by cmd_* in this submodule.
-    """
-    import ltvm_pkg.cli as _cli
-
-    return getattr(_cli, name)
 
 
 def _resolve_lustre_tree(
@@ -1075,30 +1066,6 @@ def cmd_build_image(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------
 
 
-def _dir_size_bytes(path: Path) -> int:
-    """Total size of all regular files under ``path`` (bytes)."""
-    total = 0
-    if not path.exists():
-        return 0
-    for p in path.rglob("*"):
-        try:
-            if p.is_file() and not p.is_symlink():
-                total += p.stat().st_size
-        except OSError:
-            continue
-    return total
-
-
-def _format_bytes(n: int) -> str:
-    units = ["B", "KB", "MB", "GB", "TB"]
-    size = float(n)
-    for u in units:
-        if size < 1024 or u == units[-1]:
-            return f"{size:.1f} {u}" if u != "B" else f"{int(size)} B"
-        size /= 1024
-    return f"{int(n)} B"
-
-
 def cmd_clean(args: argparse.Namespace) -> int:
     """Remove built artifacts for a target.
 
@@ -1150,7 +1117,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
         # rather than orphan the cold copy or fail on the link.
         links = archived_links(p)
         for link, real in links:
-            size = _dir_size_bytes(real)
+            size = dir_size_bytes(real)
             try:
                 podman_rmtree(real)
                 link.unlink()
@@ -1162,7 +1129,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
             p.unlink()
             wiped.append({"path": str(p), "bytes": 0, "removed": True})
         elif p.exists():
-            size = _dir_size_bytes(p)
+            size = dir_size_bytes(p)
             try:
                 podman_rmtree(p)
             except OSError as e:
@@ -1193,11 +1160,11 @@ def cmd_clean(args: argparse.Namespace) -> int:
         any_removed = any(w["removed"] for w in wiped)
         for w in wiped:
             if w["removed"]:
-                print(f"removed {w['path']} ({_format_bytes(w['bytes'])})")
+                print(f"removed {w['path']} ({format_bytes(w['bytes'])})")
             else:
                 print(f"nothing to clean at {w['path']}")
         if any_removed:
-            print(f"total freed: {_format_bytes(total)}")
+            print(f"total freed: {format_bytes(total)}")
         for vol in volumes:
             if vol["removed"]:
                 print(f"removed podman volume {vol['name']}")
