@@ -597,6 +597,27 @@ def test_pause_lost_reply_resumes_every_member(tmp_path, monkeypatch):
     assert resumed == {v.socket_path for v in nodes}
 
 
+def test_a_node_the_suite_powered_off_stays_off(tmp_path, monkeypatch):
+    """QMP cont would boot it before the suite's POWER_UP."""
+    from ltvm_pkg import vm_commands
+
+    ops = sq.Ops({}, tmp_path)
+    nodes = [sq.VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
+    monkeypatch.setattr(ops, "_infos", lambda *a: nodes)
+    monkeypatch.setattr(ops, "nodes", lambda *a: ["a", "b"])
+    monkeypatch.setattr(sq.vm_power, "is_off", lambda vm: vm is nodes[1])
+    sent = []
+    monkeypatch.setattr(
+        vm_commands,
+        "qmp_execute",
+        lambda sock, cmd, *args: sent.append((sock, cmd)),
+    )
+    assert ops.pause("cl", "cluster")
+    assert ops.resume("cl", "cluster")
+    a = nodes[0].socket_path
+    assert sent == [(a, "stop"), (a, "cont")]
+
+
 def test_watch_retries_failed_resume(tmp_path, monkeypatch):
     ops = WatchOps({})
     q = _watched(tmp_path, [], ops)

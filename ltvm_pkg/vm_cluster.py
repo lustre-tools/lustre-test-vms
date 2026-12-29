@@ -2620,6 +2620,20 @@ def _install_guest_helpers(
     return node_name, 0, ""
 
 
+def _set_up_power(cluster: str) -> None:
+    """Give the nodes the host power service, so that ltvm-power cuts a
+    node's power; without it, it crashes the node."""
+    from . import power_api
+
+    try:
+        endpoint = power_api.configure(cluster)
+    except (OSError, power_api.PowerApiError) as e:
+        power_api.warn(str(e))
+        return
+    if endpoint is not None:
+        print(f"  host power service: {endpoint.url}")
+
+
 def _ensure_pdsh(
     node_name: str, node_ip: str, os_family: str
 ) -> tuple[str, int, str]:
@@ -3759,6 +3773,7 @@ def _configure_cluster(
     )
     if failed_helpers:
         die(f"guest helper install failed for: {', '.join(failed_helpers)}")
+    _set_up_power(cluster.name)
     failed_links = _link_lustre_libdirs(nodes, ssh_hosts, node_families)
     if failed_links:
         die(f"Lustre directory links failed for: {', '.join(failed_links)}")
@@ -4190,9 +4205,10 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
                 f"{', '.join(failed)} on their hosts; the record stays"
             )
         cluster.path.unlink(missing_ok=True)
-        from . import mem_snapshot
+        from . import mem_snapshot, power_api
 
         mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cluster.name)
+        power_api.forget(cluster.name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 

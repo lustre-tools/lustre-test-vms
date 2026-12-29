@@ -78,6 +78,7 @@ QEMU
 watcher co1-old 0
 exit 0
 > ltvm stop co1-old
+qmp co1-old query-status
 ssh root@192.168.100.242 sync -f /
 signal SIGTERM co1-old
 exit 0

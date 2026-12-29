@@ -411,7 +411,15 @@ def _holder(fd: int) -> tuple[str, str]:
 
 
 # What may hold a VM's deploy lock, as the refusal names it.
-_DOINGS = ("deploy", "snapshot", "restore", "start", "stop", "set")
+_DOINGS = (
+    "deploy",
+    "snapshot",
+    "restore",
+    "start",
+    "stop",
+    "set",
+    "power",
+)
 
 # VMs whose deploy lock this process holds through deploy_locks(): a
 # deploy_lock() inside that hold (a cluster deploy's per-node deploys,

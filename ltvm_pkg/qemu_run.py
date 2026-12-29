@@ -45,6 +45,7 @@ from . import (
     mem_watch,
     numa_dist,
     page_reporting,
+    power_api,
     queue_share,
     rootless,
     shmrdma,
@@ -3316,7 +3317,8 @@ def _start_qemu(
         netdev = (
             f"user,id=net0,restrict=on,net={subnet}/24,host={gateway},"
             f"ipv6=off,dhcpstart={boot_ip},"
-            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{boot_ip}:22"
+            f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{boot_ip}:22,"
+            + power_api.fork_forward(vm.name, subnet)
         )
         if vm.fork_network:
             network_args = [

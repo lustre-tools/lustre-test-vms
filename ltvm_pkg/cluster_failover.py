@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import vm_claim, whpx_failover
+from . import vm_claim, vm_power, whpx_failover
 from .qemu_run import _signal_qemu, die, is_running
 from .vm_net import run_ssh, sshpass_ssh_argv
 from .vm_state import ClusterInfo, VMInfo, lustre_libdir
@@ -416,6 +416,12 @@ def _unfault(vm: VMInfo, timeout: int, *, frozen: bool = False) -> None:
             die(f"cannot start {vm.name}:\n{(r.stdout + r.stderr).strip()}")
     elif not vm.backend:
         _resume(vm, "freeze")
+        # A suite that ended between POWER_DOWN and POWER_UP.
+        if vm_power.is_off(vm):
+            try:
+                vm_power.on(vm)
+            except vm_power.PowerError as e:
+                die(str(e))
     _wait_ssh(vm, timeout)
 
 

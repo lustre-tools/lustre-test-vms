@@ -52,6 +52,7 @@ from . import (
     ltsh_header,
     ltsh_preflight,
     mount_state,
+    power_api,
     random_order,
     run_record,
     suite_require,
@@ -793,7 +794,7 @@ def probe_script(run_id: str | None, *, timewarp: bool = False) -> str:
 printf 'node\\t%s\\t%s\\t%s\\n' "$(date +%s)" "$(cut -d. -f1 /proc/uptime)" \\
 	"$(cat {BOOT_ID} 2>/dev/null)"
 cd {SUITE_ROOT} 2>/dev/null || exit 0
-[[ -f power ]] && awk '{{print "power\t" $1 "\t" $2}}' power
+[[ -f power ]] && awk '{{print "power\t" $1 "\t" $2 "\t" $3}}' power
 for id in {ids}; do
 	{exists} || continue
 	rc=$(cat "$id/done" 2>/dev/null)
@@ -830,7 +831,7 @@ def _int(text: str) -> int | None:
 def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
     now = uptime = None
     runs: list[dict] = []
-    power: list[tuple[int, str]] = []
+    power: list[tuple[int, str, str]] = []
     for line in text.splitlines():
         f = line.split("\t")
         if f[0] == "node" and len(f) >= 3:
@@ -838,7 +839,8 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
         elif f[0] == "power" and len(f) >= 3:
             when = _int(f[1])
             if when is not None:
-                power.append((when, f[2].strip()))
+                how = f[3].strip() if len(f) > 3 else ""
+                power.append((when, f[2].strip(), how))
         elif f[0] == "run" and len(f) >= 6:
             runs.append(
                 {
@@ -857,9 +859,13 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
             )
     for run in runs:
         started = run["started"]
-        run["powered"] = {
-            n for when, n in power if started is not None and when >= started
-        }
+        during = [
+            (n, how)
+            for when, n, how in power
+            if started is not None and when >= started
+        ]
+        run["powered"] = {n for n, _ in during}
+        run["crashed_off"] = {n for n, how in during if how == "crash"}
     return now, uptime, runs
 
 
@@ -882,6 +888,9 @@ class RunStatus:
     rebooted: list[str] = field(default_factory=list)
     unreachable: list[str] = field(default_factory=list)
     clock_stopped: bool = False
+    # Nodes that a POWER_DOWN crashed, the host power service being out
+    # of reach.
+    crashed_off: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         if self.state == "done":
@@ -897,6 +906,12 @@ class RunStatus:
             )
         for n in self.unreachable:
             out.append(f"{n} does not answer (stopped, hung or rebooting)")
+        for n in self.crashed_off:
+            out.append(
+                f"{n} was crashed, not powered off, for FAILURE_MODE=HARD: "
+                f"it could not reach the host power service (`ltvm cluster "
+                f"deploy` sets it up)"
+            )
         return out
 
 
@@ -950,6 +965,7 @@ def classify(
         rebooted=rebooted,
         unreachable=[n for n, u in uptimes.items() if u is None],
         clock_stopped=run.get("clock_stopped", False),
+        crashed_off=sorted(run.get("crashed_off") or ()),
     )
 
 
@@ -1032,7 +1048,8 @@ def query(
     if any(run["powered"] for run in runs):
         names = _guest_names(t.nodes)
         for run in runs:
-            run["powered"] = {names.get(n, n) for n in run["powered"]}
+            for key in ("powered", "crashed_off"):
+                run[key] = {names.get(n, n) for n in run[key]}
     return [classify(run, now, uptimes, ids, report_done) for run in runs]
 
 
@@ -1902,6 +1919,7 @@ def start(
         from .cluster_failover import require_no_moved_facets
 
         require_no_moved_facets(ClusterInfo.load(t.name), "start a suite")
+        power_api.refresh([t.name])
     trim_targets = not any(vm.disk_prealloc for vm in vms.values())
     if t.kind == "cluster":
         env = cluster_race_env(suite, env, only)

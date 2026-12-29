@@ -14,10 +14,8 @@ from pathlib import Path
 import pytest
 
 from ltvm_pkg.target_config import TARGETS_DIR
-from ltvm_pkg.vm_cluster import GUEST_HELPERS, POWER_HELPER
 
 SETUP_SSH = (TARGETS_DIR / "common" / "setup-ssh.sh").read_text()
-POWER = GUEST_HELPERS[POWER_HELPER]
 
 
 def _wrapper(tmp_path: Path) -> Path:
@@ -288,61 +286,3 @@ class TestSudoPath:
         root = _fake_root(tmp_path, "Defaults env_reset\n", "/usr/local/bin")
         _run_sudo_path(root)
         assert not (root / "etc" / "sudoers.d" / "ltvm-path").exists()
-
-
-def _run_power(
-    tmp_path: Path, action: str, first_rc: int = 0
-) -> tuple[int, list[str]]:
-    """ltvm-power against an ssh stub that logs each call and answers
-    the first with *first_rc*."""
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    log = tmp_path / "ssh.log"
-    count = tmp_path / "count"
-    (bindir / "ssh").write_text(
-        "#!/bin/bash\n"
-        f"n=$(cat {count} 2>/dev/null || echo 0); echo $((n + 1)) > {count}\n"
-        f'printf "%s\\0" "$*" >> {log}\n'
-        f"[[ $n = 0 ]] && exit {first_rc}\n"
-        "exit 0\n"
-    )
-    (bindir / "ssh").chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": f"{bindir}:{os.environ['PATH']}",
-        "HOME": str(tmp_path),
-    }
-    script = POWER.read_text().replace(
-        "/root/ltvm-suite/power", str(tmp_path / "power")
-    )
-    r = subprocess.run(
-        ["bash", "-c", script, "ltvm-power", action, "node1"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    return r.returncode, log.read_text().split("\0")[:-1]
-
-
-class TestPower:
-    @pytest.mark.parametrize("rc", [0, 255])
-    def test_off_closes_the_shared_connection(
-        self, tmp_path: Path, rc: int
-    ) -> None:
-        """After the crash is sent, the node's master goes, so nothing
-        queues behind a dead connection; the crash ssh's status is
-        still what off returns."""
-        got, calls = _run_power(tmp_path, "off", first_rc=rc)
-        assert got == rc
-        assert len(calls) == 2
-        assert "sysrq-trigger" in calls[0]
-        assert calls[1] == "-O exit node1"
-
-    def test_on_quiets_the_console_again(self, tmp_path: Path) -> None:
-        """A power cycle loses /run, so on puts journald's console
-        level back as `ltvm start` does."""
-        got, calls = _run_power(tmp_path, "on")
-        assert got == 0
-        assert calls[0].endswith("node1 true")
-        assert "MaxLevelConsole=notice" in calls[1]
-        assert "/run/systemd/journald.conf.d/" in calls[1]

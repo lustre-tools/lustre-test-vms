@@ -100,6 +100,7 @@ from . import (
     suite_slow,
     vm_claim,
     vm_fork,
+    vm_power,
 )
 from .host_setup import is_macos
 from .qemu_run import die
@@ -701,6 +702,12 @@ class Ops:
                 continue
         return out
 
+    @staticmethod
+    def _powered(nodes: list[VMInfo]) -> list[VMInfo]:
+        """*nodes* less those the suite has powered off, which burn
+        nothing: a resume would boot them before the suite says so."""
+        return [v for v in nodes if not vm_power.is_off(v)]
+
     def pause(self, name: str, shape: str = "single") -> bool:
         nodes = self._infos(name, shape)
         if (
@@ -709,6 +716,7 @@ class Ops:
             or any(v.owner_id != self.owner or v.remote_host for v in nodes)
         ):
             return False
+        nodes = self._powered(nodes)
         try:
             mem_snapshot_qmp.pause_all(nodes)
         except mem_snapshot_qmp.SnapshotQmpError as e:
@@ -721,6 +729,7 @@ class Ops:
         nodes = self._infos(name, shape)
         if any(v.owner_id != self.owner or v.remote_host for v in nodes):
             return False
+        nodes = self._powered(nodes)
         try:
             mem_snapshot_qmp.resume_all(nodes)
         except mem_snapshot_qmp.SnapshotQmpError as e:
@@ -3064,6 +3073,14 @@ class Queue:
                 self.log(
                     f"{vm}: {', '.join(status.rebooted)} rebooted under "
                     f"{job['id']}"
+                )
+            if status.crashed_off and "crashed_off" not in att:
+                with self.lock:
+                    att["crashed_off"] = list(status.crashed_off)
+                self.log(
+                    f"{vm}: {job['id']} crashed "
+                    f"{', '.join(status.crashed_off)} instead of cutting its "
+                    f"power: no host power service in reach"
                 )
             if status.state == "done":
                 if att.get("timewarp_requested"):

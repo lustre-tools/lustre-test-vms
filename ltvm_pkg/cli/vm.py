@@ -115,6 +115,12 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     return _vm_call(_nmi, args, use_json)
 
 
+def cmd_vm_power(args: argparse.Namespace) -> int:
+    from ltvm_pkg.vm_power import cmd_power
+
+    return _vm_call(cmd_power, args, args.json)
+
+
 def _create_problems(name: str, nics: list[str] | None) -> list[str]:
     """What would stop `ltvm create NAME --nic ...` on this host."""
     from ltvm_pkg import host_nics, rootless

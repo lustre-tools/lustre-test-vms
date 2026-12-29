@@ -1,6 +1,7 @@
 # host: linux
 # after: ltvm create co1-vm rocky9 --owner golden
 > ltvm vm snapshot co1-vm d1
+qmp co1-vm query-status
 ssh root@192.168.100.40 sync -f /
 signal SIGTERM co1-vm
 $ @ROOT@/qemu/bin/qemu-img snapshot -c d1 @ROOT@/vms/overlays/co1-vm.qcow2

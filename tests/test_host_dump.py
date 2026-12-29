@@ -230,6 +230,7 @@ class FakeQemu:
         self.commands: list[str] = []
         self.fd: int | None = None
         self.dump_format = ""
+        self.state = "paused"
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(str(path))
         self.server.listen(1)
@@ -287,6 +288,8 @@ class FakeQemu:
             _kdump_file(Path(f"/dev/fd/{self.fd}"))
             os.close(self.fd)
             self._reply({})
+        elif cmd == "query-status":
+            self._reply({"status": self.state})
         elif cmd == "query-dump":
             self._reply({"status": "completed"})
         else:
@@ -392,6 +395,51 @@ class TestWatcher:
         qemu.close()
         t.join(10)
         assert qemu.commands.count("dump-guest-memory") == 1
+
+    def test_a_reset_starts_the_console_over(
+        self, qemu: FakeQemu, sockets: Path
+    ) -> None:
+        """A power cut leaves no panic: the next boot's crash must not
+        come with the console of the one before."""
+        vm = _vm()
+        vm.log_path.write_bytes(b"first boot\n")
+        rebooted = threading.Event()
+        real = host_dump.Console.rebooted
+
+        def saw(console: host_dump.Console) -> None:
+            real(console)
+            rebooted.set()
+
+        with patch.object(host_dump.Console, "rebooted", saw):
+            t, _rc = _watch(vm)
+            assert qemu.connected.wait(10)
+            qemu.event("RESET")
+            assert rebooted.wait(10)
+            with open(vm.log_path, "ab") as f:
+                f.write(b"second boot\n")
+            qemu.event("GUEST_PANICKED")
+            _wait_for(lambda: "cont" in qemu.commands)
+            qemu.close()
+            t.join(10)
+        d = host_dump.latest("co1-single")
+        assert d is not None
+        assert (d / host_dump.DMESG).read_bytes() == b"second boot\n"
+
+    def test_a_node_powered_off_during_its_dump_stays_off(
+        self, qemu: FakeQemu, sockets: Path
+    ) -> None:
+        vm = _vm()
+        vm.log_path.write_bytes(b"")
+        qemu.state = "prelaunch"
+        t, rc = _watch(vm)
+        assert qemu.connected.wait(10)
+        qemu.event("GUEST_PANICKED")
+        _wait_for(lambda: "query-status" in qemu.commands)
+        qemu.close()
+        t.join(10)
+        assert rc == [0]
+        assert "dump-guest-memory" in qemu.commands
+        assert not {"system_reset", "cont"} & set(qemu.commands)
 
     def test_failed_dump_still_resets(
         self, qemu: FakeQemu, sockets: Path
