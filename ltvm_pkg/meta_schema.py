@@ -26,6 +26,8 @@ Common fields present in every meta.json (written by
 ``TargetConfig.write_meta``):
     - ``target``:     target name (e.g. "rocky9")
     - ``input_hash``: 16-hex staleness key
+    - ``hash_scheme``: how that key was put together
+      (target_config.HASH_SCHEME); absent means 1
 """
 
 from __future__ import annotations

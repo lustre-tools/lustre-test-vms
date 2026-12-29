@@ -33,7 +33,7 @@ from ltvm_pkg.kernel_build import (
     parse_lustre_target,
     resolve_lustre_files,
 )
-from ltvm_pkg.target_config import TargetConfig
+from ltvm_pkg.target_config import HASH_SCHEME, TargetConfig
 from tests.conftest import (
     _ROCKY9_YAML,
     _make_config,
@@ -999,6 +999,7 @@ class TestKernelStatus:
         kernel_dir.mkdir(parents=True, exist_ok=True)
         meta = {
             "input_hash": input_hash,
+            "hash_scheme": HASH_SCHEME,
             "kernel_version": "5.14.0-503.26.1.el9_7",
             "srpm": "kernel-5.14.0-503.26.1.el9_7.src.rpm",
         }

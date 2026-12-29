@@ -343,13 +343,6 @@ def _artifact_label(status_dict: dict[str, Any], unknown: str = "?") -> str:
     return "current"
 
 
-# Components whose inputs a given caller cannot reconstruct, and so
-# cannot honestly compare.  `build status` has no Lustre tree on hand,
-# which is the same reason kernel staleness itself shows as unknown
-# there (see kernel_status's extra_hash note).
-_UNCHECKABLE = {"kernel": ("lustre-tree-inputs",), "image": ("extra-inputs",)}
-
-
 def staleness_reasons(
     target_config: _TargetConfig,
     artifact: str,
@@ -383,34 +376,10 @@ def staleness_reasons(
         if artifact in GENERATION_ARTIFACTS
         else None
     )
-    stored = status.get("input_components")
-    if not isinstance(stored, dict) or not stored:
-        return [generation] if generation else []
-    try:
-        current = target_config.input_components(
-            artifact, kernel=kernel, variant=variant
-        )
-    except Exception as e:  # noqa: BLE001
-        # Explaining staleness must never be what breaks `build status`.
-        log.debug("cannot recompute %s components: %s", artifact, e)
-        return []
-
-    skip = _UNCHECKABLE.get(artifact, ())
-    reasons: list[str] = []
-    for name, digest in current.items():
-        if name in skip:
-            continue
-        if name not in stored:
-            reasons.append(f"{name} (new input)")
-        elif stored[name] != digest:
-            reasons.append(f"{name} (changed)")
-    for name in stored:
-        if name in skip or name in current:
-            continue
-        reasons.append(f"{name} (no longer an input)")
-    if generation:
-        reasons.append(generation)
-    return reasons
+    reasons = target_config.moved_inputs(
+        artifact, status, kernel=kernel, variant=variant
+    )
+    return [*(reasons or []), *([generation] if generation else [])]
 
 
 def has_recorded_components(status: dict[str, Any]) -> bool:

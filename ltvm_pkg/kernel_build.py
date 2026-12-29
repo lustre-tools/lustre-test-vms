@@ -1988,10 +1988,12 @@ def kernel_status(
     # accurate staleness check from kernel_build's early-return paths.
     # Otherwise (cmd_status), we cannot honestly compute staleness
     # without the Lustre tree on hand: the round 17 input_hash now
-    # depends on per-patch bytes that target_config can't see.  Return
-    # a tristate (built=True, stale=None) so callers can show "?"
-    # instead of either always-stale (round 17 regression) or
-    # always-not-stale (round 18 over-correction).
+    # depends on per-patch bytes that target_config can't see.  The
+    # other inputs' digests still answer for themselves: one that moved
+    # is a definite "stale".  Otherwise return a tristate (built=True,
+    # stale=None) so callers can show "?" instead of either always-stale
+    # (round 17 regression) or always-not-stale (round 18
+    # over-correction).
     from .target_config import generation_mismatch
 
     stale: bool | None
@@ -1999,7 +2001,9 @@ def kernel_status(
         stale = target_config.is_stale(
             "kernel", kernel=resolved, extra_hash=extra_hash
         )
-    elif generation_mismatch(meta):
+    elif generation_mismatch(meta) or target_config.moved_inputs(
+        "kernel", meta, kernel=resolved
+    ):
         stale = True
     else:
         stale = None

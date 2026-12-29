@@ -181,12 +181,17 @@ key without a Lustre tree or anything built.  A rebuild whose inputs
 or release format changed gets a new tag even when the kernel version
 did not.
 
+Declaring another kernel for a target moves no key.  A change to how
+the input hashes are put together (`HASH_SCHEME` in
+`ltvm_pkg/target_config.py`) makes nothing built stale, but it moves
+every key once.
+
 What a release carries, and what covers it:
 
 - container, kernel, image: their input hashes, which take in this
-  target's whole targets.yaml entry but for `variants` and `zfs`, the
-  variant's own settings (overlays, packages, params such as the MOFED
-  version), the package lists, the Dockerfiles and what they copy, the
+  target's targets.yaml entry but for `variants`, `zfs` and the other
+  kernels it declares, the variant's own settings (overlays, packages,
+  params such as the MOFED version), the package lists, the Dockerfiles and what they copy, the
   kernel config fragments and the kernel build scripts;
 - ZFS: the declared ZFS, above; publish refuses a Lustre built against
   another version (`--zfs-version`);

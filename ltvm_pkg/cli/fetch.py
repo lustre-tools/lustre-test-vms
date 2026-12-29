@@ -1804,7 +1804,8 @@ def _publish_input_mismatches(
         # image in its own.
         if artifact == "kernel":
             which = "the base variant's build container"
-            want_hash = tc.input_hash("container", variant=DEFAULT_VARIANT)
+            c_variant = DEFAULT_VARIANT
+            want_hash = tc.input_hash("container", variant=c_variant)
             base = (
                 load_meta_safe(
                     tc.meta_path("container", variant=DEFAULT_VARIANT)
@@ -1813,11 +1814,14 @@ def _publish_input_mismatches(
             )
             want_id = (
                 base.get("image_id")
-                if base.get("input_hash") == want_hash
+                if tc.matches_inputs(
+                    "container", base.get("input_hash"), c_variant
+                )
                 else None
             )
         else:
             which = "the build container being published"
+            c_variant = variant
             cmeta = metas.get("container") or {}
             want_hash = cmeta.get("input_hash")
             want_id = cmeta.get("image_id")
@@ -1828,7 +1832,16 @@ def _publish_input_mismatches(
                 f"built in (built before ltvm recorded it)"
             )
             return False
-        if want_hash is not None and got != want_hash:
+        # Recorded by different hash schemes, two hashes of one
+        # container differ.
+        if (
+            want_hash is not None
+            and got != want_hash
+            and not all(
+                tc.matches_inputs("container", h, c_variant)
+                for h in (got, want_hash)
+            )
+        ):
             problems.append(
                 f"{artifact}: built in another build container than {which} "
                 f"(its inputs differ)"

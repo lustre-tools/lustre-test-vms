@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -1210,6 +1211,8 @@ class TestLustreBakedImageStaleness:
         out_dir.mkdir(parents=True)
         (out_dir / "base.ext4").write_bytes(b"\x00" * 1024)
         (out_dir / "meta.json").write_text(json.dumps(meta))
+        # The real comparison, over the digests each test gives.
+        tc.moved_inputs = functools.partial(TargetConfig.moved_inputs, tc)
         return tc
 
     def test_a_moved_input_is_stale_even_with_lustre_baked(

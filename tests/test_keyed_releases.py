@@ -1304,6 +1304,41 @@ def test_publish_check_refuses_artifacts_from_another_container(
     assert problems[0].startswith(why)
 
 
+def test_publish_check_reads_a_container_hash_of_an_older_scheme(
+    artifacts: Any,
+) -> None:
+    """A container and the kernel built in it can record its inputs by
+    different hash schemes; other inputs are still refused."""
+    tc = artifacts
+    old = tc.input_hash("container", scheme=1)
+    now = tc.input_hash("container")
+    path = tc.meta_path("container")
+
+    def check() -> list[str]:
+        return list(cli_mod._publish_input_mismatches(tc, K, "base"))
+
+    # The container is from before scheme 2, the kernel and image after.
+    cmeta = json.loads(path.read_text())
+    del cmeta["hash_scheme"]
+    cmeta["input_hash"] = old
+    cmeta["input_components"] = tc.input_components("container", scheme=1)
+    path.write_text(json.dumps(cmeta))
+    assert check() == []
+    # A kernel built now records that container's podman image.
+    assert tc._built_in_container("base") == {
+        "container_input_hash": now,
+        "container_image_id": "sha1",
+    }
+    # The other way: the container was built again since.
+    tc.write_meta("container", image_tag="t", image_id="sha1")
+    for artifact in ("kernel", "image"):
+        _edit_meta(tc.meta_path(artifact, K), container_input_hash=old)
+    assert check() == []
+    _edit_meta(tc.meta_path("image", K), container_input_hash="0" * 16)
+    (problem,) = check()
+    assert problem.startswith("image: built in another build container")
+
+
 def test_kernels_and_images_record_their_build_container(
     tmp_path: Path,
 ) -> None:

@@ -13,13 +13,15 @@ machine goes stale at once.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from ltvm_pkg.cli.util import has_recorded_components, staleness_reasons
-from ltvm_pkg.target_config import TargetConfig
+from ltvm_pkg.kernel_build import kernel_status
+from ltvm_pkg.target_config import HASH_SCHEME, TargetConfig
 
 
 @pytest.fixture
@@ -198,3 +200,105 @@ class TestStalenessReasons:
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("nope")),
         )
         assert staleness_reasons(tc, "container", status) == []
+
+
+class TestKernelStatus:
+    """`build status` has no Lustre tree, so it cannot check a kernel's
+    whole hash.  What it can check still counts."""
+
+    def _built(self, arts: Path) -> tuple[TargetConfig, Path]:
+        tc = TargetConfig("rocky9")
+        tc.write_meta("kernel", extra_hash=b"patches", kernel_version="x")
+        return tc, tc.kernel_output_dir() / "meta.json"
+
+    def test_unknown_while_every_other_input_matches(self, arts: Path) -> None:
+        tc, _ = self._built(arts)
+        assert kernel_status(tc)["stale"] is None
+
+    def test_stale_when_another_input_moved(self, arts: Path) -> None:
+        tc, path = self._built(arts)
+        meta = json.loads(path.read_text())
+        meta["input_components"]["kernels.config"] = "0" * 12
+        path.write_text(json.dumps(meta))
+        status = kernel_status(tc)
+        assert status["stale"] is True
+        assert staleness_reasons(tc, "kernel", status) == [
+            "kernels.config (changed)"
+        ]
+
+    def test_unknown_without_recorded_components(self, arts: Path) -> None:
+        tc, path = self._built(arts)
+        meta = json.loads(path.read_text())
+        del meta["input_components"]
+        path.write_text(json.dumps(meta))
+        assert kernel_status(tc)["stale"] is None
+
+
+class TestSchemeOneArtifacts:
+    """Built before the kernels block left the hash (HASH_SCHEME 2): they
+    are checked as they were built, so nothing had to be rebuilt for it."""
+
+    @pytest.fixture
+    def edit_yaml(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Callable[[str, str], TargetConfig]:
+        """rocky9 from an edited copy of targets.yaml."""
+        import ltvm_pkg.target_config as cfg
+
+        text = cfg.TARGETS_YAML.read_text()
+
+        def edit(old: str, new: str) -> TargetConfig:
+            assert old in text
+            path = tmp_path / "targets.yaml"
+            path.write_text(text.replace(old, new, 1))
+            monkeypatch.setattr(cfg, "TARGETS_YAML", path)
+            return TargetConfig("rocky9")
+
+        return edit
+
+    def _built(self, tc: TargetConfig) -> None:
+        """A container as an ltvm from before scheme 2 recorded it."""
+        tc.write_meta("container", image_tag="t")
+        path = tc.container_output_dir() / "meta.json"
+        meta = json.loads(path.read_text())
+        assert meta.pop("hash_scheme") == HASH_SCHEME
+        meta["input_hash"] = tc.input_hash("container", scheme=1)
+        meta["input_components"] = tc.input_components("container", scheme=1)
+        path.write_text(json.dumps(meta))
+
+    def test_stays_current(self, arts: Path) -> None:
+        tc = TargetConfig("rocky9")
+        self._built(tc)
+        assert tc.input_hash("container") != tc.input_hash(
+            "container", scheme=1
+        )
+        assert not tc.is_stale("container")
+        assert staleness_reasons(tc, "container", _status(tc)) == []
+
+    def test_a_kernel_added_since_makes_only_the_old_one_stale(
+        self, arts: Path, edit_yaml: Callable[[str, str], TargetConfig]
+    ) -> None:
+        """The old hash covers the kernel list, and says so truthfully;
+        built again, it no longer does."""
+        tc = TargetConfig("rocky9")
+        self._built(tc)
+        first = f"      - {tc.declared_kernels()[0]}\n"
+        now = edit_yaml(first, first + "      - 5.14-rhel9.99\n")
+        assert now.is_stale("container")
+        assert staleness_reasons(now, "container", _status(now)) == [
+            "targets.yaml (changed)"
+        ]
+        tc.write_meta("container", image_tag="t")
+        assert "5.14-rhel9.99" in now.declared_kernels()
+        assert not now.is_stale("container")
+
+    def test_a_newer_ltvms_hash_is_stale_and_says_why(self, arts: Path) -> None:
+        tc = TargetConfig("rocky9")
+        tc.write_meta("container", image_tag="t")
+        path = tc.container_output_dir() / "meta.json"
+        meta = json.loads(path.read_text())
+        meta["hash_scheme"] = HASH_SCHEME + 1
+        path.write_text(json.dumps(meta))
+        assert tc.is_stale("container")
+        (why,) = staleness_reasons(tc, "container", _status(tc))
+        assert "a newer ltvm's" in why

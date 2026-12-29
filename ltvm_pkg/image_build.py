@@ -1853,11 +1853,6 @@ def _get_package_manifest(
     return packages
 
 
-# The image's extra bytes -- baked Lustre or MOFED kmods -- are what
-# status cannot reconstruct.  Every other component is fair game.
-_IMAGE_UNCHECKABLE = ("extra-inputs",)
-
-
 def _stale_by_components(
     target_config: TargetConfig,
     meta: dict[str, Any],
@@ -1879,26 +1874,10 @@ def _stale_by_components(
 
     if generation_mismatch(meta):
         return True
-    stored = meta.get("input_components")
-    if not isinstance(stored, dict) or not stored:
-        return None
-    try:
-        current = target_config.input_components(
-            "image", kernel=kernel, variant=variant_name
-        )
-    except Exception as e:  # noqa: BLE001
-        # Staleness reporting must never be what breaks `build status`.
-        log.debug("cannot recompute image components: %s", e)
-        return None
-    for name, digest in current.items():
-        if name in _IMAGE_UNCHECKABLE:
-            continue
-        if name not in stored or stored[name] != digest:
-            return True
-    for name in stored:
-        if name not in _IMAGE_UNCHECKABLE and name not in current:
-            return True
-    return None
+    moved = target_config.moved_inputs(
+        "image", meta, kernel=kernel, variant=variant_name
+    )
+    return True if moved else None
 
 
 def image_status(
