@@ -20,13 +20,14 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from . import guest_reclaim as _reclaim
 from . import (
     host_dump,
     interrupts,
     numa_dist,
+    refusal_log,
     remote_host,
     shmrdma_req,
     vm_claim,
@@ -1740,6 +1741,13 @@ def _require_cluster_memory(
         need = sum(sizes.values())
         if not wait_seconds:
             running, used = counted, sum(m for _, m in counted)
+
+    def refuse(message: str) -> NoReturn:
+        refusal_log.note(
+            sizes, sum(sizes.values()), owner_id, "memory", message
+        )
+        die(message)
+
     biggest = max(sizes.values(), default=0)
     if biggest <= budget.budget_mb and used + need <= limit:
         # Each node's create checks live memory for itself only, so
@@ -1761,7 +1769,7 @@ def _require_cluster_memory(
         fits, total, headroom, live = verdict
         if fits:
             return sizes
-        die(
+        refuse(
             f"not enough free host memory for the cluster's "
             f"{len(node_specs)} nodes now\n"
             f"  requested:    {total} MiB\n"
@@ -1808,7 +1816,7 @@ def _require_cluster_memory(
     if machines:
         hints.append("podman machine set --memory MiB (stop it first)")
     lines.append("  " + ", ".join(hints[:-1]) + ", or " + hints[-1])
-    die("\n".join(lines))
+    refuse("\n".join(lines))
 
 
 def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:

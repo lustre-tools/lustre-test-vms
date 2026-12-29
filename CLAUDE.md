@@ -1546,6 +1546,15 @@ queues.  `--weight` (0.01 to 1000, default 1) is kept in the config;
 `--resume --weight` changes it.  `tests/conftest.py` points
 `LTVM_QUEUE_REGISTRY` at the test's scratch directory.
 
+**Refusals are logged.**  `refusals.jsonl` in the VM directory
+(`refusal_log.py`) has a JSON line for every VM or cluster this host
+refused for want of memory or CPU, and for every one that waited a
+minute or more: the message the user saw, how long it waited, whether it
+started, and what each running guest held, had swapped out and had burned
+in CPU, which tells the idle ones.  A suite queue's guests are left out.
+It is there to show whether idle VMs keep others out before anything is
+built to reclaim them.
+
 **Outputs for a scheduler.**  `ltvm host capacity [--json] [--mem MB]
 [--vcpus N]` (`host_capacity.py`, version 1): `memory` (total,
 available, reserve, `growth_mb` (what everything running is expected to

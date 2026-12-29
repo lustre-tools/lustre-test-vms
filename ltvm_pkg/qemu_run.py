@@ -47,6 +47,7 @@ from . import (
     page_reporting,
     power_api,
     queue_share,
+    refusal_log,
     rootless,
     shmrdma,
     site_config,
@@ -2737,6 +2738,9 @@ def _admit(
     kind = kind or _kind(vm)
     marker: queue_share.Held | None = None
     held_for: str | None = None
+    refusal = ""
+    started = False
+    begun = time.monotonic()
     what = f"VM '{vm.name}'" + (f" and {len(others)} more" if others else "")
     with host_wait.Wait("vm", what, wait_seconds, _MEMORY_POLL_SECONDS) as wait:
         try:
@@ -2776,6 +2780,7 @@ def _admit(
                     _add_wait(waits, "launch_lock", time.monotonic() - asked)
                     # Whoever reserved the room may have ended since.
                     if admitted():
+                        started = True
                         return take(loads)
                     reason = "memory"
                     shortfall = _memory_shortfall(vm, *others, kind=kind)
@@ -2793,7 +2798,9 @@ def _admit(
                             vms, wait.first(_held_for), kind
                         )
                     if shortfall is None:
+                        started = True
                         return take(loads)
+                refusal = shortfall.message
                 if reason != held_for:
                     launch_waits.note(vm.name, reason)
                     held_for = reason
@@ -2823,6 +2830,16 @@ def _admit(
         finally:
             if held_for:
                 launch_waits.note(vm.name, None)
+                if not evict:
+                    refusal_log.note(
+                        [v.name for v in vms],
+                        sum(v.mem for v in vms),
+                        vm.owner_id,
+                        held_for,
+                        refusal,
+                        waited_s=time.monotonic() - begun,
+                        started=started,
+                    )
             if marker is not None:
                 marker.close()
 
