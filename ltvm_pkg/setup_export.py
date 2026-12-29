@@ -165,6 +165,8 @@ def describe(
     members = cluster.get_nodes() if cluster else [ClusterNode(name, [])]
     if not members:
         raise ValueError("empty cluster")
+    if any(n.is_router for n in members):
+        raise ValueError("a cluster with LNet routers cannot be exported yet")
     ids = {
         n.name: n.name.removeprefix(name + "-") if cluster else "vm"
         for n in members

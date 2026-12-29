@@ -583,11 +583,14 @@ def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
     _ccp_specs = ccp.add_argument(
         "specs",
         nargs="+",
-        metavar="[TARGET] ROLES:VM[:DISKS[:OSTS]]",
+        metavar="[TARGET] ROLES:VM[:DISKS[:OSTS]][@NETS]",
         help="Optional OS target, then one or more node specs "
         "(e.g. rocky9 mgs+mds:co2-mds:1 oss:co2-oss:3); a node with "
         "both mds and oss takes DISKS MDTs and OSTS OSTs "
-        "(mgs+mds+oss:co2-srv:2:4), or DISKS of each",
+        "(mgs+mds+oss:co2-srv:2:4), or DISKS of each. ROLES are mgs, mds, "
+        "oss and client joined by +, or router alone. NETS gives the node "
+        "one LNet NIC per item (client:co2-c@tcp2, "
+        "router:co2-r@tcp1,tcp2): docs/LNET_ROUTING.md",
     )
     _ccp_specs.completer = complete_cluster_specs  # type: ignore[attr-defined]
     _ccp_target = ccp.add_argument(

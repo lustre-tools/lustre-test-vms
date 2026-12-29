@@ -2460,10 +2460,12 @@ MDTs.  The queue's cluster shapes take `mdt_placement=consecutive`
 `@NET[/TYPE],...` suffix becomes that node's own `--nic` specs, one per
 item, each with `net=` and the net's fixed subnet (`tcpN` is
 10.210.N.0/24, `o2ibN` 10.211.N.0/24); `ClusterNode.nics` keeps them in
-the record, and `_create_one_node` gets them in place of the cluster's
-`--nic`.  `node_nic_lists` makes it all or nothing, refuses `--nic`,
-`--shmrdma` and `--failover` beside it, and refuses a layout where some
-node cannot reach a server's net.  `router` is a role of its own.  At
+the record, and each node's create gets its own.  `node_nic_lists` makes
+it all or nothing, refuses `--nic` and `--shmrdma` beside it, and refuses
+a layout where some node cannot reach a server's net; `cluster create`
+also refuses `--failover`, `--node-nic` and nodes on different hosts, and
+`ltvm export` a cluster with a router.  A node with a list is never
+forked from another's boot (`_shared_boots`).  `router` is a role of its own.  At
 deploy, `configure_cluster_lnet` plans the routes from each VM's NICs
 (`plan_routes`: shortest paths over a graph of nets joined by routers,
 one gateway per router) and writes `/etc/ltvm/lnet.yaml`,

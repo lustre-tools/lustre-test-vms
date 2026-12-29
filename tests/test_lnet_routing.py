@@ -12,11 +12,18 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import lnet_routing as lr
-from ltvm_pkg import vm_cluster
+from ltvm_pkg import setup_export, vm_cluster
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.nic_spec import NicSpec
-from ltvm_pkg.vm_state import ClusterInfo
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_cluster_cli import _ns, cmd_cluster, tmp_sockets  # noqa: F401
+from tests.test_cluster_create import (  # noqa: F401
+    Children,
+    _args,
+    children,
+    forking,
+)
+from tests.test_cluster_deploy_steps import Host, host  # noqa: F401
 
 # ── the @NET list ────────────────────────────────────────
 
@@ -97,7 +104,7 @@ class TestNodeSpecNets:
 
 def _node(name: str, *nets: str, router: bool = False) -> lr.NodeNets:
     """A node with one NIC per net, at 10.<i>.0.<host> per name."""
-    host = sum(map(ord, name)) % 200 + 10
+    host = sum(map(ord, name)) % 200 + 10  # noqa: F811
     return lr.NodeNets(
         name=name,
         router=router,
@@ -534,3 +541,242 @@ class TestDeployChecksTheVMs:
         ):
             vm_cluster.lnet_graph(cluster)
         assert "has NICs none" in capsys.readouterr().err
+
+
+# ── beside what else a cluster can be ────────────────────
+
+TCP1 = "tcp:net=tcp1,subnet=10.210.1.0/24"
+TCP2 = "tcp:net=tcp2,subnet=10.210.2.0/24"
+ROUTED = ["mgs+mds+oss:s1:1@tcp1", "router:r1@tcp1,tcp2", "client:c1@tcp2"]
+
+
+class TestCreateBesideOtherOptions:
+    def test_node_nic_is_refused(
+        self,
+        children: Children,  # noqa: F811
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit):
+            vm_cluster.cmd_cluster_create(
+                _args(nodes=ROUTED, node_nics={"c1": ["tcp"]})
+            )
+        assert "--node-nic adds to the NICs" in capsys.readouterr().err
+        assert not children.created
+
+    def test_nodes_on_different_hosts_are_refused(
+        self,
+        children: Children,  # noqa: F811
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit):
+            vm_cluster.cmd_cluster_create(
+                _args(nodes=ROUTED, node_hosts={"c1": "h1"})
+            )
+        assert "a net is a wire on one host" in capsys.readouterr().err
+        assert not children.created
+
+    def test_a_cluster_whole_on_another_host_is_placed_there(self) -> None:
+        nodes = [vm_cluster.parse_node_spec(s) for s in ROUTED]
+        hosts = {n.name: "h1" for n in nodes}
+        assert vm_cluster._placement(
+            _args(node_hosts=hosts), nodes, [], []
+        ) == (hosts, {}, {}, {})
+
+    def test_each_node_is_created_with_its_own_nics(
+        self,
+        children: Children,  # noqa: F811
+        forking: dict[str, Any],  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two clients that would share a boot do not: a fork has the
+        NICs of the node it was made from."""
+        argvs: dict[str, list[str]] = {}
+        create = vm_cluster._run_prefixed
+
+        def seen(cmd: list[str], name: str, **kw: Any) -> Any:
+            argvs[name] = cmd
+            return create(cmd, name, **kw)
+
+        monkeypatch.setattr(vm_cluster, "_run_prefixed", seen)
+        nodes = [*ROUTED, "client:c2@tcp2,tcp2"]
+        vm_cluster.cmd_cluster_create(_args(**{**forking, "nodes": nodes}))
+        assert children.boots == {}
+        given = {
+            name: [b for a, b in zip(argv, [*argv[1:], ""]) if a == "--nic"]
+            + [w.partition("=")[2] for w in argv if w.startswith("--nic=")]
+            for name, argv in argvs.items()
+        }
+        assert given == {
+            "s1": [TCP1],
+            "r1": [TCP1, TCP2],
+            "c1": [TCP2],
+            "c2": [TCP2, TCP2],
+        }
+        record = {n.name: n.nics for n in ClusterInfo.load("cx").get_nodes()}
+        assert record == given
+
+
+@pytest.fixture
+def routed(host: Host, monkeypatch: pytest.MonkeyPatch) -> list[Any]:  # noqa: F811
+    """The faked deploy host with a routed cluster; returns what its
+    nodes were told, in order."""
+    nets = {"m": [TCP1], "r": [TCP1, TCP2], "c": [TCP2]}
+    roles = {"m": ["mgs", "mds", "oss"], "r": ["router"], "c": ["client"]}
+    for i, (name, nics) in enumerate(nets.items(), 1):
+        specs = [NicSpec.parse(x) for x in nics]
+        host.vm(
+            name,
+            nics=specs,
+            nic_ips=[f"10.210.{str(n.net)[3:]}.{i}" for n in specs],
+        )
+    ClusterInfo(
+        "cx",
+        [
+            {
+                "name": name,
+                "roles": roles[name],
+                "nics": nics,
+                "ip": VMInfo.load(name).ip,
+                **({"mdt_disks": 1, "ost_disks": 1} if name == "m" else {}),
+            }
+            for name, nics in nets.items()
+        ],
+    ).save()
+    told: list[Any] = []
+
+    def configure(name: str, _ip: str, script: str) -> tuple[str, int, str]:
+        told.append(("config", name, script))
+        return name, 0, ""
+
+    def run_on(name: str, _ip: str, command: str) -> tuple[str, int, str]:
+        told.append(("run", name, command))
+        return name, 0, ""
+
+    monkeypatch.setattr(vm_cluster, "_configure_node_lnet", configure)
+    monkeypatch.setattr(vm_cluster, "_run_on_node", run_on)
+    return told
+
+
+class TestDeploy:
+    def test_routes_are_written_then_the_router_restarted(
+        self,
+        host: Host,  # noqa: F811
+        routed: list[Any],
+    ) -> None:
+        host.deploy()
+        *configs, last = routed
+        scripts = {name: script for _, name, script in configs}
+        assert set(scripts) == {"m", "r", "c"}
+        assert "net: tcp2\n      gateway: 10.210.1.2@tcp1" in scripts["m"]
+        assert "net: tcp1\n      gateway: 10.210.2.2@tcp2" in scripts["c"]
+        assert "enable: 1" in scripts["r"]
+        assert last == ("run", "r", lr.ROUTER_RESTART)
+
+    @pytest.mark.parametrize(
+        "scope",
+        [
+            {"client_only": True},
+            {"server_only": True},
+            {"only_nodes": ["c"]},
+            {"userspace_only": True},
+        ],
+        ids=lambda s: next(iter(s)),
+    )
+    def test_a_router_that_kept_its_modules_is_only_started(
+        self,
+        host: Host,  # noqa: F811
+        routed: list[Any],
+        scope: dict[str, Any],
+    ) -> None:
+        if "userspace_only" in scope:
+            host.deploy()
+            routed.clear()
+            for target, kernel in (
+                ("rocky9", "5.14-rhel9.7"),
+                ("rocky10", "6.12-rhel10.2"),
+            ):
+                host.staging(target, kernel).mkdir(parents=True, exist_ok=True)
+        host.deploy(**scope)
+        assert routed[-1] == ("run", "r", lr.ROUTER_START)
+        assert ("run", "r", lr.ROUTER_RESTART) not in routed
+
+    def test_one_named_router_is_restarted(
+        self,
+        host: Host,  # noqa: F811
+        routed: list[Any],
+    ) -> None:
+        host.deploy(only_nodes=["r"])
+        assert list(host.shipped) == ["r"]
+        assert routed[-1] == ("run", "r", lr.ROUTER_RESTART)
+
+    def test_a_cluster_without_lists_is_not_touched(
+        self,
+        host: Host,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def no(*_a: Any) -> Any:
+            raise AssertionError("a flat cluster has no LNet config")
+
+        monkeypatch.setattr(vm_cluster, "_configure_node_lnet", no)
+        monkeypatch.setattr(vm_cluster, "_run_on_node", no)
+        host.deploy()
+
+    def test_ipv6_is_refused_before_the_build(
+        self,
+        host: Host,  # noqa: F811
+        routed: list[Any],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit):
+            host.deploy(ip_family="ipv6")
+        assert "--ip-family ipv6 is not supported" in capsys.readouterr().err
+        assert not host.builds and not routed
+
+
+class TestMountAndExport:
+    def test_a_mount_starts_the_router_and_leaves_its_modules(
+        self,
+        host: Host,  # noqa: F811
+        routed: list[Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cluster = ClusterInfo.load("cx")
+        swept: list[str] = []
+        monkeypatch.setattr(
+            vm_cluster, "sshpass_ssh_argv", lambda ip, cmd, **_k: [ip, cmd]
+        )
+        monkeypatch.setattr(vm_cluster, "is_running", lambda _vm: True)
+        monkeypatch.setattr(
+            vm_cluster, "_check_mounted", lambda *_a, **_k: None
+        )
+        monkeypatch.setattr(
+            "ltvm_pkg.deploy.drop_page_cache", lambda *_a, **_k: None
+        )
+
+        def run(argv: list[str], **_kw: Any) -> Any:
+            swept.append(argv[0])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def script(
+            _self: Any, argv: list[str], what: str, *_a: Any, **_k: Any
+        ) -> int:
+            if what == "llmount.sh":
+                assert routed == [("run", "r", lr.ROUTER_START)]
+            return 0
+
+        monkeypatch.setattr(vm_cluster, "run", run)
+        monkeypatch.setattr(vm_cluster._NodeWatch, "run", script)
+        vm_cluster._run_llmount(cluster, "rhel")
+        ips = {n: VMInfo.load(n).ip for n in ("m", "r", "c")}
+        assert ips["r"] not in swept
+        assert set(swept) >= {ips["m"], ips["c"]}
+        routed.clear()
+        vm_cluster._run_llmount(cluster, "rhel", cleanup=True)
+        assert not routed
+
+    def test_a_routed_cluster_is_not_exported(
+        self,
+        routed: list[Any],
+    ) -> None:
+        with pytest.raises(ValueError, match="routers cannot be exported"):
+            setup_export.describe("cx")

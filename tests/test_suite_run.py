@@ -1354,6 +1354,45 @@ class TestCmdRun:
         assert exc.value.code == status
         assert said in capsys.readouterr().err
 
+    def test_a_routed_cluster_has_its_router_up_before_the_suite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ltvm_pkg import vm_cluster, vm_commands
+        from ltvm_pkg.lnet_routing import ROUTER_START
+
+        nodes = ["co2-c1", "co2-r", "co2-mds"]
+        target = suite_run.SuiteTarget("co2", "cluster", nodes[0], nodes)
+        roles = dict(zip(nodes, ("client", "router", "mgs")))
+        cluster = ClusterInfo(
+            "co2", [{"name": n, "roles": [roles[n]]} for n in nodes]
+        )
+        told: list[tuple[str, str]] = []
+
+        def run_on(name: str, ip: str, command: str) -> tuple[str, int, str]:
+            told.append((ip, command))
+            return name, 0, ""
+
+        def ssh(
+            node: str, command: str, **_kw: Any
+        ) -> subprocess.CompletedProcess:
+            told.append((node, "suite"))
+            return subprocess.CompletedProcess([], 0, "boot-id\n", "")
+
+        monkeypatch.setattr(
+            suite_run.ClusterInfo, "load", lambda _name: cluster
+        )
+        monkeypatch.setattr(
+            suite_run.VMInfo, "load", lambda name: VMInfo(name, f"{name}.ip")
+        )
+        monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *_: "rhel")
+        monkeypatch.setattr(suite_run, "_ensure_layout", lambda *_: None)
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        monkeypatch.setattr(vm_cluster, "_run_on_node", run_on)
+        suite_run.start(target, RID, "sanity", suite_run.RunOptions(only="1"))
+        assert told[0] == ("co2-r.ip", ROUTER_START)
+        assert [t for t in told if t[1] == ROUTER_START] == told[:1]
+        assert ("co2-c1", "suite") in told
+
     def test_cluster_trim_keeps_rpc_config_available_on_each_node(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -39,6 +39,9 @@ of the same name on different wires.  `--failover` is refused with
 network lists too: the test framework builds a target's `--failnode`
 NID from the partner's hostname and NETTYPE, which names an address on
 the management network rather than one on the partner's nets.
+`--node-nic` (one node's own `--nic`) is refused as `--nic` is.  A net is
+a wire on one host, so nodes on different hosts (`--node-host`) are
+refused; `--host` puts the whole cluster on another one.
 
 ### Examples
 
@@ -208,6 +211,11 @@ A router's `lnetctl stats show` counts forwarded messages
 - `cluster llmount`, `llumount` and `suite run` need every node up,
   routers included, even when an equal-cost router would carry the
   traffic.
+- `cluster deploy --server-only` and `--client-only` leave the routers
+  on the Lustre they have; `--node <router>` deploys to one.  A router
+  needs a deploy (or an image that carries Lustre) before it can route,
+  so a new cluster's first deploy should be to every node.
+- `ltvm export` refuses a cluster that has a router.
 - A deploy that fails after unloading a router leaves it down; the
   next `cluster llmount` or `suite run` starts it again.
 - Multi-hop routes (a net two routers away) and equal-cost routers are

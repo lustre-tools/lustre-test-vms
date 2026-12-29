@@ -951,6 +951,13 @@ def _placement(
     ):
         # They meet on that host's own VM network, as nodes here do.
         return node_hosts, node_nics, {}, {}
+    if any(n.nics for n in spec_nodes):
+        die(
+            "--node-host with @NET lists: a net is a wire on one host (its "
+            "bridge or its shared-memory switch), so nodes on different "
+            "hosts cannot share one; put the whole cluster on one host with "
+            "--host"
+        )
     links: dict[str, set[str]] = {}
     for n in spec_nodes:
         nics = [*nic_specs, *parsed.get(n.name, [])]
@@ -2434,6 +2441,12 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
             "--failover is not supported with @NET lists: the test "
             "framework would give the targets a failover NID on the "
             "management network"
+        )
+    if node_nics and getattr(args, "node_nics", None):
+        die(
+            "--node-nic adds to the NICs that --nic gives every node; with "
+            "@NET lists in the node specs, give each node's NICs there "
+            "instead"
         )
     placement = _Placement(*_placement(args, spec_nodes, partners, nic_specs))
     common = _common_options(args, nic_specs, node_nics, options)
