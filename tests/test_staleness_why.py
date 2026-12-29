@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg.cli.util import has_recorded_components, staleness_reasons
+from ltvm_pkg.kernel_build import kernel_status
 from ltvm_pkg.target_config import TargetConfig
 
 
@@ -198,3 +199,35 @@ class TestStalenessReasons:
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("nope")),
         )
         assert staleness_reasons(tc, "container", status) == []
+
+
+class TestKernelStatus:
+    """`build status` has no Lustre tree, so it cannot check a kernel's
+    whole hash.  What it can check still counts."""
+
+    def _built(self, arts: Path) -> tuple[TargetConfig, Path]:
+        tc = TargetConfig("rocky9")
+        tc.write_meta("kernel", extra_hash=b"patches", kernel_version="x")
+        return tc, tc.kernel_output_dir() / "meta.json"
+
+    def test_unknown_while_every_other_input_matches(self, arts: Path) -> None:
+        tc, _ = self._built(arts)
+        assert kernel_status(tc)["stale"] is None
+
+    def test_stale_when_another_input_moved(self, arts: Path) -> None:
+        tc, path = self._built(arts)
+        meta = json.loads(path.read_text())
+        meta["input_components"]["kernels.config"] = "0" * 12
+        path.write_text(json.dumps(meta))
+        status = kernel_status(tc)
+        assert status["stale"] is True
+        assert staleness_reasons(tc, "kernel", status) == [
+            "kernels.config (changed)"
+        ]
+
+    def test_unknown_without_recorded_components(self, arts: Path) -> None:
+        tc, path = self._built(arts)
+        meta = json.loads(path.read_text())
+        del meta["input_components"]
+        path.write_text(json.dumps(meta))
+        assert kernel_status(tc)["stale"] is None

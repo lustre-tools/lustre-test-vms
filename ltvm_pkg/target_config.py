@@ -374,6 +374,12 @@ def resolve_kernel_dir(
 GENERATION_ARTIFACTS = ("kernel", "image")
 
 
+# Components of an artifact's hash that only its build can compute: the
+# Lustre tree's kernel patches, and the Lustre and MOFED modules baked
+# into an image.  moved_inputs leaves them out.
+UNCHECKABLE = {"kernel": ("lustre-tree-inputs",), "image": ("extra-inputs",)}
+
+
 def build_generation() -> str:
     from .release_package import BUILD_GENERATION
 
@@ -1393,6 +1399,47 @@ class TargetConfig:
         that something did.
         """
         return self._hash_parts(artifact, kernel, extra, variant).components()
+
+    def moved_inputs(
+        self,
+        artifact: str,
+        meta: dict[str, Any],
+        kernel: str | None = None,
+        variant: str | None = None,
+    ) -> list[str] | None:
+        """Which inputs recorded in ``meta`` this checkout no longer
+        matches, one line each; empty when all that can be compared do.
+
+        None when it cannot be told: ``meta`` predates the per-input
+        digests, or they cannot be computed again.  What only the build
+        can compute (UNCHECKABLE) is not compared.
+        """
+        stored = meta.get("input_components")
+        if not isinstance(stored, dict) or not stored:
+            return None
+        try:
+            current = self.input_components(
+                artifact, kernel=kernel, variant=variant
+            )
+        except Exception as e:  # noqa: BLE001
+            # Explaining staleness must never be what breaks `build status`.
+            log.debug("cannot recompute %s components: %s", artifact, e)
+            return None
+        skip = UNCHECKABLE.get(artifact, ())
+        moved: list[str] = []
+        for name, digest in current.items():
+            if name in skip:
+                continue
+            if name not in stored:
+                moved.append(f"{name} (new input)")
+            elif stored[name] != digest:
+                moved.append(f"{name} (changed)")
+        moved += [
+            f"{name} (no longer an input)"
+            for name in stored
+            if name not in skip and name not in current
+        ]
+        return moved
 
     def checkout_input_hash(
         self,
