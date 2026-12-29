@@ -892,16 +892,20 @@ does not answer, and a client import in REPLAY_WAIT, do not.  A suite deletes th
 on its partner, and name the failback to run.
 
 For suites with hard failures, add `--env FAILURE_MODE=HARD`.  The
-framework then crashes a node through `ltvm-power`, and the node
-reboots after 30 seconds.  `ltvm-power` logs this, so `suite status`
-reports only other reboots as crashes.  Each `fail` moves the targets:
-an odd number of them (`ONLY_REPEAT=5` of a test that fails once)
-leaves the targets on the partner, so run `cluster failback` after,
-or use an even repeat count.  When the failback's mount fails, the
-targets are mounted nowhere and it says so: run the failback again,
-or `ltvm cluster llmount`.  A cluster last deployed before
-that log existed still reports these reboots: `cluster deploy` installs
-the new helper.
+framework then cuts a node's power through `ltvm-power`, which asks a
+service on the host, and gives it back once the node is down.
+`ltvm-power` logs this, so `suite status` reports only other reboots
+as crashes.  If `suite status` warns that a node "was crashed, not
+powered off", the service was out of reach: run `cluster deploy`
+again.  From the host, `ltvm vm power <vm> off|on` does the same to
+one VM; a VM that is off still has its QEMU, and `ltvm list` shows it
+as `off`.  Each `fail` moves the targets: an odd number of them
+(`ONLY_REPEAT=5` of a test that fails once) leaves the targets on the
+partner, so run `cluster failback` after, or use an even repeat count.
+When the failback's mount fails, the targets are mounted nowhere and
+it says so: run the failback again, or `ltvm cluster llmount`.  A
+cluster last deployed before that log existed still reports these
+reboots: `cluster deploy` installs the new helper.
 
 A primary has one partner at most.
 

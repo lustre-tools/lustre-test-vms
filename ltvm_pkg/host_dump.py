@@ -38,7 +38,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import site_config, vm_state
+from . import site_config, vm_power, vm_state
 from .qmp import Qmp, QmpClosed
 from .vm_state import VMInfo
 
@@ -486,8 +486,10 @@ def handle_panic(qmp: Qmp, vm: VMInfo, console: Console, how: str) -> None:
         _log(f"{vm.name}: dump failed: {e}")
     finally:
         try:
-            qmp.execute("system_reset")
-            qmp.execute("cont")
+            # A node whose power was cut meanwhile stays off (vm_power).
+            if qmp.execute("query-status")["status"] != vm_power.OFF:
+                qmp.execute("system_reset")
+                qmp.execute("cont")
         except Exception as e:  # noqa: BLE001
             _log(f"{vm.name}: reset failed: {e}")
         console.rebooted()
@@ -515,6 +517,10 @@ def watch(name: str, log_offset: int) -> int:
                 ),
                 "",
             )
+            if not how and any(e.get("event") == "RESET" for e in events):
+                # Its power was cut (vm_power), or it rebooted: what the
+                # console says from here on is another boot's.
+                console.rebooted()
             if not how and console.saw(PANIC_MARKER):
                 # Let the panic finish printing; pvpanic, if the guest
                 # has it, arrives meanwhile.

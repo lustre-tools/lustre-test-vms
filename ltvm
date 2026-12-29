@@ -344,6 +344,7 @@ try:
         cmd_update,
         cmd_validate,
         cmd_vm_link,
+        cmd_vm_power,
         cmd_vm_record,
         cmd_vm_reimage,
         cmd_vm_set,
@@ -2564,6 +2565,27 @@ def build_parser() -> argparse.ArgumentParser:
     _vnp_name = vnp.add_argument("name", help="VM name")
     _vnp_name.completer = complete_vms  # type: ignore[attr-defined]
     vnp.set_defaults(func=cmd_nmi)
+
+    vpwp = vm_sub.add_parser(
+        "power",
+        parents=[common],
+        help="Cut a running VM's power, or give it back (it boots)",
+        description="off stops the VM's CPUs and resets it at once, as "
+        "pulling its plug does: nothing in the guest is flushed, closed or "
+        "told.  Its QEMU stays, so on boots it again with the same memory, "
+        "disks and addresses.  A disk write that the guest was told had "
+        "completed survives, even one it never flushed.",
+    )
+    _vpwp_name = vpwp.add_argument("name", help="VM name")
+    _vpwp_name.completer = complete_vms  # type: ignore[attr-defined]
+    vpwp.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["status", "off", "on"],
+        help="What to do (default: status)",
+    )
+    vpwp.set_defaults(func=cmd_vm_power)
 
     vrecp = vm_sub.add_parser(
         "record",

@@ -45,7 +45,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/tpl-mds1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.100,hostfwd=tcp:127.0.0.1:40001-10.78.0.100:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.100,hostfwd=tcp:127.0.0.1:40001-10.78.0.100:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-mds1
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev
@@ -143,7 +143,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/tpl-oss1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.101,hostfwd=tcp:127.0.0.1:40002-10.78.0.101:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.101,hostfwd=tcp:127.0.0.1:40002-10.78.0.101:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-oss1
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev
@@ -245,7 +245,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/tpl-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.102,hostfwd=tcp:127.0.0.1:40003-10.78.0.102:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.102,hostfwd=tcp:127.0.0.1:40003-10.78.0.102:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-c1
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev
@@ -331,7 +331,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/tpl-c2.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.103,hostfwd=tcp:127.0.0.1:40004-10.78.0.103:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.103,hostfwd=tcp:127.0.0.1:40004-10.78.0.103:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-c2
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev
@@ -482,7 +482,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/wrk-mds1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.100,hostfwd=tcp:127.0.0.1:40005-10.78.0.100:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.100,hostfwd=tcp:127.0.0.1:40005-10.78.0.100:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-mds1
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev
@@ -575,7 +575,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/wrk-oss1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.101,hostfwd=tcp:127.0.0.1:40006-10.78.0.101:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.101,hostfwd=tcp:127.0.0.1:40006-10.78.0.101:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-oss1
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev
@@ -676,7 +676,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/wrk-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.102,hostfwd=tcp:127.0.0.1:40007-10.78.0.102:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.102,hostfwd=tcp:127.0.0.1:40007-10.78.0.102:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-c1
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev
@@ -761,7 +761,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/wrk-c2.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
   -netdev
-  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.103,hostfwd=tcp:127.0.0.1:40008-10.78.0.103:22
+  user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.103,hostfwd=tcp:127.0.0.1:40008-10.78.0.103:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-c2
   -device
   virtio-net-pci,netdev=net0,mac=52:54:00:78:00:15,romfile=
   -netdev

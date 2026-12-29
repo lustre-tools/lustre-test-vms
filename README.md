@@ -636,23 +636,39 @@ sets `ZPOOL=/usr/sbin/ltvm-zpool`, which rereads the partition table of
 a data disk that shows none before a `zpool import`.
 
 A cluster can run `FAILURE_MODE=HARD`. Its `local.sh` sets `POWER_DOWN` and
-`POWER_UP` to `/usr/sbin/ltvm-power`. `off` crashes the node with kdump
-unloaded and tells the host not to dump it, and the kernel reboots it
-after `LTVM_POWER_OFF_SECS` (30 by default). `on` waits for ssh. `off` logs the node in `/root/ltvm-suite/power`
-on the node that drives the suite, so `suite status` does not report that
-reboot as a crash:
+`POWER_UP` to `/usr/sbin/ltvm-power`, which cuts the node's power through
+the host. `off` logs the node in `/root/ltvm-suite/power` on the node that
+drives the suite, so `suite status` does not report that reboot as a
+crash:
 
 ```bash
 ltvm suite run co2 replay-single --only '0a 0b' --env FAILURE_MODE=HARD --wait
 ```
 
-The crash is close to a power loss, but it is not the same. The guest
-loses its page cache, MMP stops, and the node stops answering, as in a
-power loss. But the kernel runs its panic path (panic notifiers and
-console output) before it stops. A real power off needs the QEMU
-process on the host, and the framework calls `POWER_DOWN` from inside
-the client guest, which cannot reach QEMU. For a real power loss, use
-`ltvm cluster failover --how kill` from the host.
+`cluster deploy` starts a small power service on the host for this. A
+guest cannot reach another guest's QEMU, so `ltvm-power` asks the service
+over HTTP at the bridge address. The service then stops the node's CPUs,
+resets it and takes its links down. The guest runs no code on the way
+out: no panic path, no flush, no message to its peers. The node stays off
+until `on`, which boots it and returns at once, so the partner takes over
+while the failed node boots. From the host, `ltvm vm power <vm> off|on`
+does the same.
+
+- The service runs as you, not as root. It accepts only requests with the
+  cluster's own token and only for the cluster's own nodes. It ends a
+  minute after the last node stops, and `ltvm start` and `suite run`
+  start it again.
+- Its paths are those of mob: `POST /v1/vms/<node>/kill` and `/start`,
+  `GET /v1/vms/<node>`. In a guest, `ltvm-power status <node>` asks it.
+- When `ltvm-power` cannot reach the service, it crashes the node over
+  ssh instead, as older versions always did, and the kernel reboots it
+  after `LTVM_POWER_OFF_SECS` (30). It says so, and so does `suite
+  status`. This happens when the client is on another host
+  (`--node-host`). A cluster that an older ltvm deployed needs a new
+  `cluster deploy`.
+- The disks lose nothing that they acknowledged. A write that the guest
+  was told had completed survives even if the guest never flushed it, so
+  this does not test the loss of a disk's write cache.
 
 `cluster failover` takes a primary down by one of 5 methods, then
 mounts its targets on its partner. It moves the targets with the test
@@ -714,6 +730,8 @@ ltvm vm console-log   <name>    Show QEMU serial log (-f to keep streaming;
 ltvm vm crash-collect <name>    Collect the newest vmcore + run lustre_triage
 ltvm vm exec          <name> CMD  Run a command in the VM (ssh; its exit status)
 ltvm vm nmi           <name>    Inject NMI (panic, dump, reboot)
+ltvm vm power         <name> [off|on]  Cut its power, or give it back; with
+                                neither, say which it has
 ltvm vm snapshot      <name>    Snapshot overlay disk (--memory: RAM too)
 ltvm vm restore       <name>    Restore to a snapshot (--memory for one
                                 with RAM)

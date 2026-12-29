@@ -521,3 +521,22 @@ class TestFailbackJson:
         out, err = capsys.readouterr()
         assert out == ""
         assert json.loads(err) == {"error": "g-mds2 is not running"}
+
+
+def test_failback_gives_a_powered_off_primary_its_power(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A suite that ended between POWER_DOWN and POWER_UP leaves it off."""
+    vm = _pair_with_primary().primary
+    on = Mock()
+    monkeypatch.setattr(cluster_failover, "is_running", lambda _: True)
+    monkeypatch.setattr(cluster_failover, "_resume", Mock())
+    monkeypatch.setattr(cluster_failover, "_wait_ssh", Mock())
+    monkeypatch.setattr(cluster_failover.vm_power, "is_off", lambda _: True)
+    monkeypatch.setattr(cluster_failover.vm_power, "on", on)
+    cluster_failover._unfault(vm, 60)
+    on.assert_called_once_with(vm)
+
+    on.side_effect = cluster_failover.vm_power.PowerError("no answer")
+    with pytest.raises(SystemExit):
+        cluster_failover._unfault(vm, 60)

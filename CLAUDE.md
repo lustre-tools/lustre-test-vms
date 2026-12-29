@@ -1029,6 +1029,7 @@ ltvm llumount co1-single              # unmount (= llmount --cleanup)
 ltvm vm console-log co1-single
 ltvm vm console-log co1-single -f     # keep streaming (tail -F semantics)
 ltvm vm nmi co1-single                # inject NMI -> panic + dump
+ltvm vm power co1-single off          # cut its power; `on` boots it
 ltvm vm snapshot co1-single [tag]     # snapshot the overlay disk
 ltvm vm snapshot co1-single --delete tag
 ltvm vm restore co1-single [tag]      # restore (no tag: list them)
@@ -1917,9 +1918,12 @@ QEMU's dumps), then `system_reset` and `cont`.  Dumps live in
 user's `~/.local/state/ltvm/crash/` where that cannot be written) and go
 with `destroy`.  The guest boots `panic=20 oops=panic`: with no watcher
 it reboots without a dump, and `oops=panic` keeps what kdump-tools set
-on Debian and Ubuntu.  `ltvm-power off` (FAILURE_MODE=HARD) logs
-`ltvm-power: off` to the console first, and the watcher leaves that
-panic alone.  `crash-collect`, `suite queue`'s crash saving and
+on Debian and Ubuntu.  `ltvm-power off` (FAILURE_MODE=HARD), when it has
+to crash the node for want of the host power service (Clusters, below),
+logs `ltvm-power: off` to the console first, and the watcher leaves that
+panic alone.  A QMP RESET event starts its view of the console over, and
+a node whose power was cut during its dump is not booted after it.
+`crash-collect`, `suite queue`'s crash saving and
 `--trigger` read the host's dumps; `--kdump` (`create`, `cluster
 create`, `vm set`, or `[crash] kdump = on` in /etc/ltvm.conf) is the
 old path: `crashkernel=512M` (256M under 2 GB), `panic=1`, kdump to
@@ -2457,6 +2461,35 @@ does the rest: `--failnode` (MMP on) and the move on `fail <facet>`.
   pair, and replay-single 0a 0b 0c 1 2a on an MDS pair.
 - HARD mode VM-proven on ZFS (2026-10-19): replay-single 0a 0b 1, 5
   pass.  `ltvm-power` crashed and restarted both MDS nodes and an OSS.
+  With the power cut through the host, on ldiskfs (2026-12-29, x86_64
+  under TCG): replay-single 0a and 1, each `fail` moving both targets of
+  a combined server to its partner or back.
+- `ltvm-power` cuts a node's power through the host
+  ([ltvm_pkg/power_api.py](ltvm_pkg/power_api.py), the act itself in
+  [ltvm_pkg/vm_power.py](ltvm_pkg/vm_power.py), which `ltvm vm power`
+  uses too).  Off is QMP `stop`, `system_reset`, then `set_link` down on
+  every netdev, in the QEMU that is there; its run state is then
+  `prelaunch`, which is the only record that a VM is off.  On is links up
+  and `cont`.  The reset belongs to off: a `cont` from anywhere then
+  boots the node, and never wakes a server whose targets its partner has.
+  Killing QEMU instead would need admission to come back, ends a suite
+  queue's fork for good, and looks to the queue like a lost machine.
+  Hence **nothing may send QMP `cont` to a VM that could be off**: the
+  memory watcher's pause and resume leave out such nodes
+  (`suite_queue.Ops._powered`).
+- The service is one process per cluster, the deploying user's, on the
+  bridge address with a port of its own.  `cluster deploy` starts it and
+  writes `/etc/ltvm-power.conf` (address, token) to the nodes;
+  `_start_vms` and `suite_run.start` start it again on the same port
+  (`refresh`).  Port and token are in `~/.local/state/ltvm/power/`, its
+  log beside them.  A failure to start is a warning, since the helper
+  falls back to crashing the node.
+- A suite queue's fork has no way to the bridge (`restrict=on`).  Its
+  `user` netdev forwards 10.77.0.4:8080 (10.78.0.4 in a cluster) with
+  `guestfwd=...-cmd:` to a `power_api fork VM` per connection, on stdin
+  and stdout.  QEMU gives it the connection as stderr too, so it must
+  print nothing.  The helper takes that address whenever it has one of
+  those networks, since the fork also has its template's conf.
 - `cluster failover/failback` (`cluster_failover.py`) put the fault on
   the host and move facets with `failover-facets.sh` on the first
   client.  That script must run `RPC_MODE=true init_test_env`: without
@@ -2552,7 +2585,8 @@ first, `auster -k -v -r -H`, launched under `setsid nohup keyctl session
 `cluster llmount` runs too).  `status` is "running" while run.sh's pid
 is alive, "done" once it wrote `done`, "died" otherwise; a node whose
 boot_id is not the one recorded at the run's start crashed under it,
-unless `ltvm-power` rebooted it.  `collect`
+unless `ltvm-power` rebooted it.  A node that `ltvm-power` had to crash
+rather than power off is a warning (`RunStatus.crashed_off`).  `collect`
 rsyncs the run dir back without `*.debug_log.*` and parses results.yml
 line by line (a killed suite leaves invalid YAML).  `--debug-logs` (on
 `collect` and on `run --wait`) copies the debug logs too; without it

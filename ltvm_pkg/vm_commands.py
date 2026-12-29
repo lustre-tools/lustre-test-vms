@@ -29,11 +29,13 @@ from . import (
     numa_dist,
     p2pmem,
     page_reporting,
+    power_api,
     remote_host,
     rootless,
     shmrdma,
     shmrdma_req,
     vm_claim,
+    vm_power,
     whpx,
     whpx_create,
     whpx_report,
@@ -52,6 +54,7 @@ from .nic_spec import numa_problem as nic_numa_problem
 from .paths import load_meta_safe
 from .priv import SudoUnavailable, chmod_regular, sudo_prime, sudo_run
 from .qemu_run import (
+    _clusters,
     die,
     host_node_problem,
     hvf_el2_supported,
@@ -2494,7 +2497,7 @@ def cmd_start(args: argparse.Namespace) -> None:
         vms.append(vm)
     # One already running is left to run whatever holds it: a start
     # finds nothing to do there.
-    down = [vm.name for vm in vms if not is_running(vm)]
+    down = [vm.name for vm in vms if not is_running(vm) or vm_power.is_off(vm)]
     wait = getattr(args, "wait", 0)
     # A cluster's nodes start together or not at all.
     together = vms if getattr(args, "together", False) else []
@@ -2510,10 +2513,13 @@ def _start_vms(vms: list[VMInfo], wait: int) -> None:
         # subsequent provision/seed/"started" calls here would still
         # run, producing a contradictory "already running ... started"
         # log.  Gate the whole post-launch sequence on a real launch.
-        if is_running(vm):
+        if not is_running(vm):
+            launch_qemu(vm, wait_seconds=wait)
+        elif vm_power.is_off(vm):
+            vm_power.on(vm)
+        else:
             print(f"{name}: already running")
             continue
-        launch_qemu(vm, wait_seconds=wait)
         # register_before_wait: populate /etc/hosts BEFORE waiting for
         # SSH so a wait_for_ssh timeout doesn't leave a zombie VM
         # running with no DNS entry. deploy_ssh_key is idempotent and
@@ -2526,6 +2532,8 @@ def _start_vms(vms: list[VMInfo], wait: int) -> None:
         _check_shmrdma_nics(vm)
         _check_p2pmem(vm)
         print(f"started {name}")
+    of = _clusters()
+    power_api.refresh(sorted({of[vm.name] for vm in vms if vm.name in of}))
 
 
 # Root's filesystem only (syncfs): a whole-system sync on a Lustre
@@ -2557,7 +2565,7 @@ def _sync_guests(vms: list[VMInfo]) -> None:
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    live = [vm for vm in vms if is_running(vm)]
+    live = [vm for vm in vms if is_running(vm) and not vm_power.is_off(vm)]
     if not live:
         return
     with ThreadPoolExecutor(max_workers=len(live)) as pool:
@@ -2774,6 +2782,7 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         for cname in drop_orphan_clusters(set(args.names)):
             print(f"removed cluster record {cname}: all its VMs are gone")
             mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cname)
+            power_api.forget(cname)
 
 
 def cmd_llmount(args: argparse.Namespace) -> None:
@@ -3003,7 +3012,9 @@ def cmd_list(args: argparse.Namespace) -> None:
         # under it), so ask QEMU itself.
         state = run_state(vm) if status == "running" else None
         paused = state if state and state != "running" else None
-        if paused:
+        if paused == vm_power.OFF:
+            paused = "off"
+        elif paused:
             paused_vms.append((vm, paused))
 
         rss = _vm_rss_mb(vm) if status == "running" else None
@@ -3434,6 +3445,11 @@ def run_state(vm: VMInfo) -> str | None:
 
 def paused_hint(vm: VMInfo, state: str) -> str:
     """What a VM QEMU has paused needs, by its run state."""
+    if state == vm_power.OFF:
+        return (
+            f"{vm.name}: powered off, with its QEMU still there; "
+            f"`ltvm vm power {vm.name} on` boots it"
+        )
     if state == "io-error":
         dirs = sorted({str(vm.overlay_path.parent), str(vm.disk_dir_path)})
         return (

@@ -1001,6 +1001,28 @@ class TestClassify:
         )
         runs = suite_run.parse_probe(out)[2]
         assert runs[0]["powered"] == {"co2-mds"}
+        assert runs[0]["crashed_off"] == set()
+
+    def test_a_node_crashed_for_want_of_power_control_is_reported(
+        self,
+    ) -> None:
+        """ltvm-power's fallback: no crash of the node's own, but not the
+        power cut that the run asked for either."""
+        out = (
+            "node\t2000\t9000\tid\n"
+            "power\t1500\tco2-mds\thost\n"
+            "power\t1500\tco2-mds\tcrash\n"
+            "power\t1600\tco2-oss\thost\n"
+            "run\tsanity-a\t\t1\t1000\t\tco2-mds=old co2-oss=old\n"
+        )
+        now, _, runs = suite_run.parse_probe(out)
+        s = suite_run.classify(
+            runs[0], now, {}, {"co2-mds": "new", "co2-oss": "new"}
+        )
+        assert s.rebooted == []
+        assert s.crashed_off == ["co2-mds"]
+        (warning,) = s.warnings()
+        assert "co2-mds was crashed, not powered off" in warning
 
     def test_a_reboot_after_the_run_finished_is_not_a_crash(self) -> None:
         s = suite_run.classify(_run(rc="1"), 2000, {"co1": 300})
@@ -1023,6 +1045,7 @@ class TestClassify:
             "boots": {},
             "clock_stopped": False,
             "powered": set(),
+            "crashed_off": set(),
         }
         assert runs[1]["rc"] == "0" and not runs[1]["alive"]
 

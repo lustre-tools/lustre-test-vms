@@ -2284,6 +2284,24 @@ class TestCmdStart:
         # Crucially the contradictory "started" log must not appear.
         assert "started up" not in out
 
+    def test_a_powered_off_vm_gets_its_power_back(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Its QEMU runs, but the guest has to boot like a started one."""
+        _seed_vm_files(tmp_vmdir, "up")
+        with (
+            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_power.is_off", return_value=True),
+            patch("ltvm_pkg.vm_power.on") as mock_on,
+            patch("ltvm_pkg.vm_commands.launch_qemu") as mock_launch,
+            patch("ltvm_pkg.vm_commands.provision_vm_ssh") as mock_prov,
+            patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
+        ):
+            vm_commands.cmd_start(argparse.Namespace(names=["up"]))
+        assert mock_launch.call_count == 0
+        assert mock_on.call_count == mock_prov.call_count == 1
+        assert "started up" in capsys.readouterr().out
+
     def test_mixed_running_and_stopped(self, tmp_vmdir: Path) -> None:
         """Two VMs: one already up, one down.  The down one launches,
         the up one just prints 'already running' -- no cross-contamination."""

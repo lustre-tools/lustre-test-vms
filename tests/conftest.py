@@ -253,6 +253,14 @@ def _block_guest_launches(
 
 
 @pytest.fixture(autouse=True)
+def _no_power_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cluster deploy and a start run a service of their own on the
+    bridge, and give the guests its address over ssh."""
+    monkeypatch.setattr("ltvm_pkg.power_api.configure", _returns(None))
+    monkeypatch.setattr("ltvm_pkg.power_api.refresh", _returns(None))
+
+
+@pytest.fixture(autouse=True)
 def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
     """create records the installed QEMU's machine type, and a launch
     asks which types it has: no test may depend on which QEMU the

@@ -526,6 +526,7 @@ _ONE_VM = (
     "restore",
     "set",
     "link",
+    "power",
     "reimage",
 )
 _CHANGES_RECORD = ("restore", "set", "reimage")
@@ -703,8 +704,11 @@ def _many_on_hosts(args: argparse.Namespace) -> int | None:
         args.names = local
         return None
     if args.command == "destroy":
+        from . import power_api
+
         for cname in drop_orphan_clusters(set(args.names)):
             print(f"removed cluster record {cname}: all its VMs are gone")
+            power_api.forget(cname)
     return 0
 
 

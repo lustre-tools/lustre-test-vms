@@ -8,6 +8,7 @@ exit 0
 > ltvm cluster failback co2 co2-mds
 signal SIGCONT co2-mds
 qmp co2-mds set_link {"name": "net0", "up": true}
+qmp co2-mds query-status
 ssh root@192.168.100.39 true
 facets co2-c1 active mds1
 facets co2-c1 drop mds1
