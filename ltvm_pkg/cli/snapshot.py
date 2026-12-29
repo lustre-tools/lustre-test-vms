@@ -7,6 +7,7 @@ import argparse
 import sys
 from typing import Any
 
+from ltvm_pkg.cli.shared_args import Subparsers, _mem_floor_arg, _mem_wait_arg
 from ltvm_pkg.cli.util import (
     EXIT_OK,
     _claim_error,
@@ -15,6 +16,7 @@ from ltvm_pkg.cli.util import (
     _vm_privileges,
     _vms_root_nic,
 )
+from ltvm_pkg.completion import complete_clusters, complete_mem_snapshot_tags
 
 
 def _quiet(use_json: bool) -> Any:
@@ -224,3 +226,61 @@ def cmd_vm_restore_memory(args: argparse.Namespace) -> int:
         return err or _restore(VM, vm.name, args.tag, [vm], None, args)
 
     return _guard(go, use_json)
+
+
+# ------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------
+
+
+def add_snapshot_parsers(
+    cluster_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    """Register ``ltvm cluster snapshot`` and ``restore``."""
+    csnp = cluster_sub.add_parser(
+        "snapshot",
+        parents=[common],
+        help="Save a running cluster whole (RAM, devices, disks), list "
+        "its snapshots, or delete one",
+        description="Pause every node, save each one's RAM, device state "
+        "and disks, and resume them.  `cluster restore` brings the cluster "
+        "back to that moment, as often as wanted.  See "
+        "docs/CLUSTER_SNAPSHOTS.md.",
+    )
+    _csnp_name = csnp.add_argument("name", help="Cluster name")
+    _csnp_name.completer = complete_clusters  # type: ignore[attr-defined]
+    csnp.add_argument(
+        "tag",
+        nargs="?",
+        default=None,
+        help="Snapshot tag (default: snap-<date>-<time>)",
+    )
+    csnp.add_argument(
+        "--list", action="store_true", help="List the cluster's snapshots"
+    )
+    _csnp_delete = csnp.add_argument(
+        "--delete",
+        metavar="TAG",
+        default=None,
+        help="Delete the named snapshot instead of creating one",
+    )
+    _csnp_delete.completer = complete_mem_snapshot_tags  # type: ignore[attr-defined]
+    _mem_floor_arg(csnp)
+    csnp.set_defaults(func=cmd_cluster_snapshot)
+
+    crsp = cluster_sub.add_parser(
+        "restore",
+        parents=[common],
+        help="Restore a cluster to a snapshot (or list them if no tag)",
+    )
+    _crsp_name = crsp.add_argument("name", help="Cluster name")
+    _crsp_name.completer = complete_clusters  # type: ignore[attr-defined]
+    _crsp_tag = crsp.add_argument(
+        "tag",
+        nargs="?",
+        default=None,
+        help="Snapshot tag to restore (omit to list snapshots)",
+    )
+    _crsp_tag.completer = complete_mem_snapshot_tags  # type: ignore[attr-defined]
+    _mem_wait_arg(crsp)
+    crsp.set_defaults(func=cmd_cluster_restore)
