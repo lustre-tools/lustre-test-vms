@@ -15,6 +15,7 @@ from ltvm_pkg import (
     mem_snapshot,
     queue_base,
     queue_summary,
+    queue_watch,
     run_record,
 )
 from ltvm_pkg import suite_queue as sq
@@ -403,7 +404,7 @@ class TestPlanAndRoom:
                 "--nvme=1G",
             ],
         )
-        watch = sq.DiskWatch(q, 15 * G)
+        watch = queue_watch.DiskWatch(q, 15 * G)
         assert watch.snapshot_room("tt-q1", "single")[1] == 6 * G
         q.cfg["create_opts"].append("--disk-prealloc=full")
         assert watch.snapshot_room("tt-q1", "single")[1] == 8 * G
@@ -413,7 +414,9 @@ class TestPlanAndRoom:
     ) -> None:
         q = _queue(tmp_path, [], SnapOps({}), snapshots=True, disk_size="2G")
         # 3G of root, 6G of data, and a snapshot of 3G RAM plus 6G.
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 33 * G}))
+        q.disk = queue_watch.DiskWatch(
+            q, 15 * G, statvfs=_statvfs({"/": 33 * G})
+        )
         q.vm_record("tt-q1", 1)
         q.vm_record("tt-q2", 2)
         assert q.disk.admit("tt-q1", "single").ok

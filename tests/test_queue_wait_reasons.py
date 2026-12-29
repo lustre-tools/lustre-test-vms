@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import launch_waits, queue_base, queue_summary
+from ltvm_pkg import launch_waits, queue_base, queue_summary, queue_watch
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps, _statvfs
@@ -79,7 +79,9 @@ class TestUpLine:
         q = _queue(tmp_path, [_job("a", ["1"], 60)], ops, max_vms=1)
         ops.qdir = tmp_path
         free = {"/": 0}
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=lambda p: _statvfs(free)(p))
+        q.disk = queue_watch.DiskWatch(
+            q, 15 * G, statvfs=lambda p: _statvfs(free)(p)
+        )
 
         def wait(seconds: float) -> None:
             clock.t += 90

@@ -11,7 +11,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_watch, queue_base, queue_summary
+from ltvm_pkg import (
+    mem_packing,
+    mem_watch,
+    queue_base,
+    queue_summary,
+    queue_watch,
+)
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action, Reading
 from ltvm_pkg.suite_run import RunStatus
@@ -29,7 +35,7 @@ class WatchOps(FakeOps):
 
     def __init__(self, scripts: dict[str, list[dict[str, Any]]]) -> None:
         super().__init__(scripts)
-        self.watch: sq.QueueWatch | None = None
+        self.watch: queue_watch.QueueWatch | None = None
         self.paused_now: set[str] = set()
 
     def pause(self, name: str, shape: str = "single") -> bool:
@@ -86,7 +92,7 @@ def _watched(
     # The owner names the queue's directory, as the runner's does.
     ops.qdir = q.qdir
     lines = mem_watch.Lines.for_host(packing, 8192)
-    q.watch = sq.QueueWatch(
+    q.watch = queue_watch.QueueWatch(
         q, packing, lines, read=lambda t: None, builds=lambda: []
     )
     ops.watch = q.watch

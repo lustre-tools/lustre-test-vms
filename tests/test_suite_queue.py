@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_summary, suite_dial
+from ltvm_pkg import queue_base, queue_summary, queue_watch, suite_dial
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
@@ -531,7 +531,7 @@ class TestWorkers:
         job = _job("sanity", ["1"], 100)
         job["fork_group"] = "group"
         q = _queue(tmp_path, [job], FakeOps({}), resource_target=85, mem=1792)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         q.disk.page_reporting = True
         q.fork_ready["group"] = "digest"
         packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
@@ -554,7 +554,7 @@ class TestWorkers:
         job = _job("sanity", ["1"], 100)
         job["fork_group"] = "group"
         q = _queue(tmp_path, [job], FakeOps({}), resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         key = sq.disk_usage.profile(q.ops.spec("single"), q.cfg)
         estimate = sq.resource_estimate.Estimate
         for mode, cpu in (("ordinary", 0.9), ("fork", 0.3)):
@@ -584,7 +584,7 @@ class TestWorkers:
         jobs[1].update(kind="cluster", shape="cluster")
         ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
             sq.suite_schedule,
             "host",
@@ -613,7 +613,7 @@ class TestWorkers:
         monkeypatch.setattr(ops, "create", recover)
         monkeypatch.setattr(sq, "SHAPE_RETRY_SECONDS", 0)
         q = _queue(tmp_path, jobs, ops, resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
             sq.suite_schedule,
             "host",
@@ -647,7 +647,7 @@ class TestWorkers:
 
         monkeypatch.setattr(ops, "create", transient_error)
         q = _queue(tmp_path, [job], ops, resource_target=85)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
             sq.suite_schedule,
             "host",
@@ -1219,9 +1219,11 @@ class TestResume:
         ops.runs["sanity.original"] = (vm, _pass(["1"]))
         q.save()
         monkeypatch.setattr(sq, "Ops", lambda cfg, qdir: ops)
-        monkeypatch.setattr(sq.QueueWatch, "for_queue", lambda q: None)
+        monkeypatch.setattr(queue_watch.QueueWatch, "for_queue", lambda q: None)
         monkeypatch.setattr(
-            sq.DiskWatch, "for_queue", lambda q: sq.DiskWatch(q, 0)
+            queue_watch.DiskWatch,
+            "for_queue",
+            lambda q: queue_watch.DiskWatch(q, 0),
         )
         monkeypatch.setattr(
             sq.suite_schedule,

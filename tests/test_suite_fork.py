@@ -23,6 +23,7 @@ from ltvm_pkg import (
     nic_cmdline,
     qemu_run,
     queue_base,
+    queue_watch,
     shmlink,
     shmrdma,
     suite_fork,
@@ -703,7 +704,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     (scripts / "sanity.sh").write_text("test_1() { true; }\n")
     suite_queue.plan_forks([job], q.cfg, check=lambda: None)
     q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    q.disk = suite_queue.DiskWatch(q, 0)
+    q.disk = queue_watch.DiskWatch(q, 0)
     forecast_kinds = []
     monkeypatch.setattr(
         q.disk.history,

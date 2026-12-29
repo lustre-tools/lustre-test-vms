@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import queue_base
+from ltvm_pkg import queue_base, queue_watch
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
@@ -237,7 +237,7 @@ class TestSet:
         jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(3)]
         ops = HookOps({j["id"]: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=3, resource_target=25)
-        q.disk = sq.DiskWatch(q, 0)
+        q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
             sq.suite_schedule,
             "host",
@@ -294,7 +294,7 @@ class TestSet:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.slots = {"single": {1, 2}}
         assert q.over_limit("single")
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 0}))
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 0}))
         q.disk.wait = lambda seconds: None  # type: ignore[method-assign]
         rec = q.vm_record("tt-q2", 2)
         with pytest.raises(sq.Retire):
@@ -416,7 +416,7 @@ class TestDiskWatch:
             create_opts=["--backend=whpx"],
         )
         free = _statvfs({str(native): 1 * G, str(windows): 30 * G})
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=free)
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=free)
         q.vm_record("tt-q1", 1)
         assert q.disk.admit("tt-q1", "single").ok
         assert q.disk.reservation is not None
@@ -431,7 +431,9 @@ class TestDiskWatch:
     def test_admits_one_at_a_time(self, tmp_path: Path) -> None:
         q = _queue(tmp_path, [], HookOps({}), disk_size="2G")
         # A single VM: 3G of root and 6G of data; 15G floor.
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 30 * G}))
+        q.disk = queue_watch.DiskWatch(
+            q, 15 * G, statvfs=_statvfs({"/": 30 * G})
+        )
         q.vm_record("tt-q1", 1)
         q.vm_record("tt-q2", 2)
         assert q.disk.admit("tt-q1", "single").ok
@@ -446,7 +448,7 @@ class TestDiskWatch:
         ops = HookOps({"a": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         free = {"/": 1 * G}
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(free))
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(free))
         t = threading.Thread(target=q.run, daemon=True)
         t.start()
         deadline = time.monotonic() + 5
@@ -470,7 +472,9 @@ class TestDiskWatch:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 50)]
         ops = HookOps({"a": [_pass(["1"])], "b": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=2, disk_size="2G")
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 30 * G}))
+        q.disk = queue_watch.DiskWatch(
+            q, 15 * G, statvfs=_statvfs({"/": 30 * G})
+        )
         q.disk.wait = lambda seconds: time.sleep(0.01)  # type: ignore[method-assign]
         t = threading.Thread(target=q.run, daemon=True)
         t.start()
@@ -507,7 +511,7 @@ class TestDiskWatch:
         rec = q.vm_record("tt-q1", 1)
         rec["booted"] = queue_base.now()
         free = {"/": 2 * G}
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs(free))
+        q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(free))
         ops.states["tt-q1"] = {"tt-q1": "io-error"}
         q.disk.tick()
         assert q.disk.low
@@ -541,7 +545,9 @@ class TestDiskWatch:
         gone = q.vm_record("tt-q2", 2)
         gone["booted"] = queue_base.now()
         gone["destroyed"] = queue_base.now()
-        q.disk = sq.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 100 * G}))
+        q.disk = queue_watch.DiskWatch(
+            q, 15 * G, statvfs=_statvfs({"/": 100 * G})
+        )
         q.disk.tick()
         assert asked == ["tt-q1"]
 
