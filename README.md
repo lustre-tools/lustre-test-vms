@@ -1271,6 +1271,13 @@ ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
 ltvm suite queue --status     # every queue running on this host
 ```
 
+For the results, `ltvm suite results DIR` prints a queue's or a run's
+outcome and failures as JSON, and `ltvm suite logs DIR [SUITE
+[SUBTEST]]` lists, searches or prints its logs, down to a subtest's part
+of each node's serial console. `--full-results` keeps more of each
+failure. See [docs/CI_RESULTS.md](docs/CI_RESULTS.md) for the document
+that a CI system reads.
+
 If a queue cannot save a known crash dump, it keeps the machine and
 reports the copy error. Save the dump before destroying the machine.
 The flake runner and upgrade chains also check for host dumps at teardown.

@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import log_cuts, suite_results
+from ltvm_pkg import failure_capture, log_cuts, suite_results
 from tests.results_fixture import (
     EPOCH,
     LBUG,
@@ -184,6 +184,7 @@ class TestQueue:
         assert client.splitlines()[-1].endswith("Connection was lost")
         crash = doc["runs"][0]["crashes"][0]
         assert crash["node"] == "cl1-oss1" and crash["kind"] == "assertion"
+        assert first["error"] == crash["line"]
         assert crash["function"] == "osd_trans_start"
         assert crash["at"] == "osd_handler.c:1889"
         assert crash["line"].startswith("LustreError: 4411:0:(osd_handler.c")
@@ -625,6 +626,19 @@ class TestRun:
             suite_results.document(tmp_path)
         with pytest.raises(suite_results.NoResults, match="not a directory"):
             suite_results.document(tmp_path / "none")
+
+
+def test_the_documentation_names_every_status_and_kind() -> None:
+    doc = Path(__file__).parent.parent / "docs/CI_RESULTS.md"
+    text = doc.read_text()
+    assert f'"{suite_results.SCHEMA}"' in text
+    for name in (
+        *suite_results.FAILED,
+        *suite_results._KINDS.values(),
+        *failure_capture.KINDS,
+        failure_capture.OPTION,
+    ):
+        assert f"`{name}`" in text, name
 
 
 class TestOnDisk:
