@@ -35,7 +35,11 @@ def cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Compile forknet once for all of these tests."""
     if not shmrdma._compiler():
         pytest.skip("needs a C compiler")
-    return tmp_path_factory.mktemp("forknet-cache")
+    made = tmp_path_factory.mktemp("forknet-cache")
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("XDG_CACHE_HOME", str(made))
+        shmrdma.FORKNET.build()
+    return made
 
 
 @pytest.fixture
