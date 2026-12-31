@@ -26,6 +26,7 @@ History:
   9: shared IPv4 reservations for the Linux bridge.
   10: QEMU 11.2.0-2 on macOS, which gives guest memory back.
   13: back to QEMU 11.2.0-2 on macOS (11 and 12 were withdrawn).
+  14: vm.max_map_count raised for forked guests, now and at boot.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-HOST_SETUP_VERSION = 13
+HOST_SETUP_VERSION = 14
 
 NOTICE_INTERVAL = timedelta(hours=24)
 

@@ -24,6 +24,7 @@ from ltvm_pkg import (
     host_cpufreq,
     host_firewall,
     host_ksm,
+    host_map_count,
     host_setup,
     host_setup_version,
     host_uninstall,
@@ -158,6 +159,11 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSudo:
         m(host_setup_version, name, root / "var/lib/ltvm/host-setup.json")
     m(host_cpufreq, "TMPFILES", root / "etc/tmpfiles.d/ltvm-cpufreq.conf")
     m(host_ksm, "TMPFILES", root / "etc/tmpfiles.d/ltvm-ksm.conf")
+    m(
+        host_map_count,
+        "CONF",
+        root / "etc/sysctl.d/00-ltvm-map-count.conf",
+    )
     m(
         vhost_net,
         "MODULES_LOAD",
@@ -602,13 +608,14 @@ def test_linux_removes_what_install_made(
 
 
 def test_linux_removes_what_acts_at_boot(host: FakeSudo) -> None:
-    """Left behind, they set the governor and KSM, load vhost_net and
-    name a group that is gone, at every boot."""
+    """Left behind, they set the governor, KSM and vm.max_map_count, load
+    vhost_net and name a group that is gone, at every boot."""
     ours = [
         _touch(p)
         for p in (
             host_cpufreq.TMPFILES,
             host_ksm.TMPFILES,
+            host_map_count.CONF,
             vhost_net.MODULES_LOAD,
             vhost_net.UDEV_RULE,
         )
