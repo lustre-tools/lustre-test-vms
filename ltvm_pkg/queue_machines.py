@@ -530,8 +530,8 @@ class Machines:
             return
         kind = self.q.kind_of(shape)
         with self.q.lock:
-            allocation = self.scheduler.allocations.get(vm)
-            suite = allocation[0]["suite"] if allocation is not None else None
+            job = self.scheduler.allocated(vm)
+            suite = job["suite"] if job is not None else None
         since: float | None = None
         with contextlib.ExitStack() as hold:
             while not self.q.stopping:

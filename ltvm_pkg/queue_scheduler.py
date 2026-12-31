@@ -46,8 +46,9 @@ SHORT_LOG_SECONDS = 60.0
 class Scheduler:
     """The machines that hold room (allocations), the shapes that cannot
     be made, and the choice of the next job.  suite_schedule has the
-    arithmetic.  All of it is under the queue's lock but refresh_resources
-    while it measures the host."""
+    arithmetic.  The caller of allocate, let_go, select_job, dead_end and
+    reserve_job has the queue's lock; the others take it, and
+    refresh_resources measures the host outside it."""
 
     def __init__(self, q: QueueState, forks: Forks, mounts: Mounts) -> None:
         self.q = q
@@ -72,6 +73,33 @@ class Scheduler:
             tuple[disk_reserve.Machine, dict[str, resource_estimate.Estimate]],
         ] = {}
         self.resource_dirty = True
+
+    def allocate(self, name: str, job: dict[str, Any]) -> None:
+        """Set aside the room of machine *name*, planned for *job*."""
+        self.allocations[name] = (job, queue_base.now())
+
+    def allocated(self, name: str) -> dict[str, Any] | None:
+        """The job *name* has its room for."""
+        allocation = self.allocations.get(name)
+        return allocation[0] if allocation is not None else None
+
+    def let_go(self, name: str, *, gone: bool) -> None:
+        """No thread has *name* any more: its room is free if it is gone."""
+        if gone:
+            self.allocations.pop(name, None)
+        else:
+            self.left_over.add(name)
+
+    def unused_index(self, kind: str, shape: str) -> int | None:
+        for idx in range(1, len(self.q.jobs()) + 1):
+            vm = self.q.machine_name(kind, idx)
+            if (
+                vm not in self.allocations
+                and self.q.live_record(vm) is None
+                and not self.q.ops.exists(vm, shape)
+            ):
+                return idx
+        return None
 
     def over_limit(self, kind: str) -> bool:
         """More slots of *kind* run than its limit allows (--set)."""
@@ -131,6 +159,10 @@ class Scheduler:
                 f"{shape}: {reason}, retrying in {_fmt(SHAPE_RETRY_SECONDS)}"
             )
 
+    def unblock(self, shape: str) -> None:
+        with self.q.lock:
+            self.unavailable.pop(shape, None)
+
     def count_error(self, shape: str) -> None:
         """Give *shape* up after as many worker errors in a row as failed
         setups: its next job would only meet the same one, all night."""
@@ -138,6 +170,9 @@ class Scheduler:
             self.worker_errors[shape] += 1
             if self.worker_errors[shape] >= 2 * MAX_SETUP_FAILURES:
                 self.unavailable[shape] = (math.inf, "worker errors")
+
+    def clear_errors(self, shape: str) -> None:
+        self.worker_errors.pop(shape, None)
 
     def resource_key(
         self, job: dict[str, Any], vm: str | None = None
@@ -380,10 +415,33 @@ class Scheduler:
             self.q.state["short"] = entry
             self.q.save()
 
+    def dead_end(self) -> list[str] | None:
+        """No worker is left and select_job() found nothing: why the
+        pending jobs will not run, or None when one's shape is to be
+        tried again."""
+        pending = Counter(
+            job_shape(j) for j in self.q.jobs() if j["state"] == "pending"
+        )
+        blocked = {
+            s: self.unavailable[s] for s in pending if s in self.unavailable
+        }
+        if any(
+            retry < math.inf and self.q.max_of(self.q.kind_of(shape)) > 0
+            for shape, (retry, _) in blocked.items()
+        ):
+            return None
+        return [
+            *(
+                f"{shape}: {pending[shape]} pending jobs left after {reason}"
+                for shape, (_, reason) in blocked.items()
+            ),
+            *(f"pending jobs left: {r}" for r in self.short.values()),
+        ]
+
     def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
         job["state"] = "assigned"
         job["vm"] = vm
-        self.allocations[vm] = (job, queue_base.now())
+        self.allocate(vm, job)
         self.q.save()
 
     def take_ready(self, vm: str, shape: str) -> dict[str, Any] | None:

@@ -36,10 +36,8 @@ differ from the first attempt's) and summary.json.
 from __future__ import annotations
 
 import errno
-import math
 import sys
 import threading
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -135,8 +133,7 @@ class Queue(QueueState):
         another, and destroy it when it is to run no more."""
         vm = self.machine_name(kind, idx)
         up = adopt is not None
-        allocation = self.scheduler.allocations.get(vm)
-        planned = allocation[0] if not up and allocation is not None else None
+        planned = None if up else self.scheduler.allocated(vm)
         starting = adopt if adopt is not None else planned
         shape = job_shape(starting) if starting is not None else ""
         job = adopt
@@ -209,8 +206,7 @@ class Queue(QueueState):
                             )
                             break
                         continue
-                    with self.lock:
-                        self.scheduler.unavailable.pop(shape, None)
+                    self.scheduler.unblock(shape)
                 job = job or planned or self.scheduler.take_ready(vm, shape)
                 planned = None
                 if job is None:
@@ -219,7 +215,7 @@ class Queue(QueueState):
                     vm, job
                 )
                 job = None
-                self.scheduler.worker_errors.pop(shape, None)
+                self.scheduler.clear_errors(shape)
                 if self.retire_after_job(vm, shape, outcome):
                     if not self.machines.tear_down(vm, shape):
                         return
@@ -296,15 +292,15 @@ class Queue(QueueState):
             with self.lock:
                 self.scheduler.slots.get(kind, set()).discard(idx)
                 vm = self.machine_name(kind, idx)
-                allocation = self.scheduler.allocations.get(vm)
-                if allocation is not None and not self.stopping:
-                    j = allocation[0]
-                    if j["state"] == "assigned" and j.get("vm") == vm:
-                        self.release(j)
-                if self.live_record(vm) is None:
-                    self.scheduler.allocations.pop(vm, None)
-                else:
-                    self.scheduler.left_over.add(vm)
+                j = self.scheduler.allocated(vm)
+                if (
+                    j is not None
+                    and not self.stopping
+                    and j["state"] == "assigned"
+                    and j.get("vm") == vm
+                ):
+                    self.release(j)
+                self.scheduler.let_go(vm, gone=self.live_record(vm) is None)
                 self.changed.set()
 
     def schedule_template(self, group: str) -> None:
@@ -313,7 +309,7 @@ class Queue(QueueState):
         name = self.forks.source_name(index)
         self.forks.building.add(group)
         self.forks.sources.add(name)
-        self.scheduler.allocations[name] = (job, queue_base.now())
+        self.scheduler.allocate(name, job)
 
         def build() -> None:
             try:
@@ -322,11 +318,10 @@ class Queue(QueueState):
                 pass
             finally:
                 with self.lock:
-                    if not self.ops.exists(name, job_shape(job)):
-                        self.scheduler.allocations.pop(name, None)
+                    gone = not self.ops.exists(name, job_shape(job))
+                    self.scheduler.let_go(name, gone=gone)
+                    if gone:
                         self.forks.sources.discard(name)
-                    else:
-                        self.scheduler.left_over.add(name)
                     self.scheduler.resource_dirty = True
                     self.changed.set()
 
@@ -340,7 +335,7 @@ class Queue(QueueState):
             for j in self.jobs():
                 if j["state"] == "running" and (vm := j.get("vm")):
                     self.log(f"{vm}: following {j['id']}")
-                    self.scheduler.allocations[vm] = (j, queue_base.now())
+                    self.scheduler.allocate(vm, j)
                     self.spawn(self.kind_of(job_shape(j)), self.index_of(vm), j)
         refresh = 0.0
         while not self.stopping:
@@ -355,46 +350,25 @@ class Queue(QueueState):
                         self.schedule_template(group)
                         continue
                     kind = selected.demand.kind
-                    for idx in range(1, len(self.jobs()) + 1):
-                        vm = self.machine_name(kind, idx)
-                        if (
-                            vm not in self.scheduler.allocations
-                            and self.live_record(vm) is None
-                            and not self.ops.exists(vm, selected.shape)
-                        ):
-                            break
-                    else:
+                    idx = self.scheduler.unused_index(kind, selected.shape)
+                    if idx is None:
                         self.scheduler.block_shape(
                             selected.shape, "no unused machine name"
                         )
                         continue
-                    self.scheduler.reserve_job(vm, selected.entry)
+                    self.scheduler.reserve_job(
+                        self.machine_name(kind, idx), selected.entry
+                    )
                     self.spawn(kind, idx, None)
                 self.scheduler.note_short()
                 self.threads = [t for t in self.threads if t.is_alive()]
-                if not self.threads:
-                    pending = Counter(
-                        job_shape(j)
-                        for j in self.jobs()
-                        if j["state"] == "pending"
-                    )
-                    blocked = {
-                        s: self.scheduler.unavailable[s]
-                        for s in pending
-                        if s in self.scheduler.unavailable
-                    }
-                    if not any(
-                        retry < math.inf
-                        and self.max_of(self.kind_of(shape)) > 0
-                        for shape, (retry, _) in blocked.items()
-                    ):
-                        for shape, (_, reason) in blocked.items():
-                            self.log(
-                                f"{shape}: {pending[shape]} pending jobs left after {reason}"
-                            )
-                        for reason in self.scheduler.short.values():
-                            self.log(f"pending jobs left: {reason}")
-                        break
+                if (
+                    not self.threads
+                    and (left := self.scheduler.dead_end()) is not None
+                ):
+                    for line in left:
+                        self.log(line)
+                    break
             self.changed.wait(1)
             self.changed.clear()
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import subprocess
 import sys
@@ -32,7 +33,6 @@ from ltvm_pkg import (
     whpx_create,
     whpx_launch,
 )
-from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps
 
@@ -1016,9 +1016,7 @@ def test_measured_growth_pools_across_queue_reservations(
             claims=scan.claims,
         )
         assert room.ok
-        assert room.filesystems[0].owed == 200 * M + sq.math.ceil(
-            150 * M * 2**0.5
-        )
+        assert room.filesystems[0].owed == 200 * M + math.ceil(150 * M * 2**0.5)
         old = qd.room(
             15 * G,
             first.new() + second.new(),
