@@ -15,8 +15,9 @@ The planner lists a suite's subtests from its run_test lines merged
 with `<suite>.d/*.ltsh` the way ltsh.sh merges them (`merge_ltsh`,
 `sort_key`). It cuts contiguous jobs without splitting a bare number
 from its lettered subtests (ONLY=56 runs every 56*). With neither
-option given, `cut_for_resources` compares cuts up to the default
-40-minute chunk length and chooses the earliest projected finish.
+`--target-minutes` nor `--chunk-minutes`, `cut_for_resources` compares
+cuts up to the default 40-minute chunk length and chooses the earliest
+projected finish.
 It tries cutting singles and clusters independently. For equal
 projected finishes, it reduces splittable jobs that would occupy
 more than two thirds of the queue and then prefers fewer jobs.
@@ -135,10 +136,10 @@ with at least 690 MiB available, where the 2-MDT VM kept 705 MiB through
 
 ## Subtest needs: `SUBTEST_NEEDS`
 
-The few subtests that need more than that, or less, are in
-`suite_shape.SUBTEST_NEEDS`: per suite and subtest, either bounds
-(`mem>=MIB`, `mdts>=N`, `osts>=N`, `disk>=SIZE`, or `<=` of any: sanity
-300m and 300ui want one MDT) or a cluster SPEC.  `remote` is a combined
+The few subtests that need more than the queue's single VM or its 4-MDT
+copy, or less, are in `suite_shape.SUBTEST_NEEDS`: per suite and
+subtest, either bounds (`mem>=MIB`, `mdts>=N`, `osts>=N`, `disk>=SIZE`,
+or `<=` of any: sanity 300m and 300ui want one MDT) or a cluster SPEC.  `remote` is a combined
 server and one client (sanity 27T, 78, 100: a client apart from the
 servers; with `disk>=5G` for sanity 300k, whose client fail_loc must not
 reach the MDS), and `MDS2` two MDS hosts (sanity 24H, 48f: MDT1 on
@@ -181,9 +182,8 @@ MiB, none of 5 at 3072, 2 of 2 at 2048): the crash depends on what the
 lu_site cache holds, and on a fresh 3072 MiB VM it crashed in all 12
 runs after 51f and in none of 9 without it, on both backends.
 
-Cluster jobs ignore the table.  A single-VM sanity-compr job gets 3072
-MiB (`SUITE_MEM`) when a suite it invokes was not cut out of it (Suites
-inside a subtest, below).
+A single-VM sanity-compr job gets 3072 MiB (`SUITE_MEM`) when a suite it
+invokes was not cut out of it (Suites inside a subtest, below).
 
 ## Suites inside a subtest
 

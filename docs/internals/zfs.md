@@ -53,7 +53,7 @@ suspend.
 
 ## The ARC cap
 
-It also caps the ARC (`deploy.configure_zfs_arc`), in
+A ZFS deploy also caps the ARC (`deploy.configure_zfs_arc`), in
 `/etc/modprobe.d/ltvm-zfs-arc.conf` and on the loaded module.  ZFS's own
 `zfs_arc_max` on Linux is 5/8 of memory or all but 1 GiB, whichever is
 more, and a VM running the client and every server on ZFS ran out of

@@ -109,7 +109,7 @@ off in the machine: the boots are ltvm's own starts.
 
 ### The slow boot
 
-Those boots are also what made the starts fail every time
+The machine's many boots are also what made the starts fail every time
 (2026-11-13).  Fedora CoreOS's `coreos-ignition-write-issues.service`
 searches the journal for the first boot's Ignition run, and pam_nologin
 refuses `core` -- the user podman's start check logs in as -- until it

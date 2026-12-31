@@ -105,8 +105,8 @@ suites, spans) behave as before: their skips are legal.
 ## What a run used: `inputs.json`
 
 Every collect of an ended run (`run --wait`, `collect`, and the queue's,
-before it destroys the machine) writes it beside the results, so a
-rerun, a bisect step or a crash analysis can use the same inputs.  It
+before it destroys the machine) writes `inputs.json` beside the results,
+so a rerun, a bisect step or a crash analysis can use the same inputs.  It
 holds the subtests the `out` file shows starting, in order and with
 repeats; the auster command line and its `--env`; the backend; each node
 as ltvm made it (OS, kernel, disks, cluster roles); the allowlisted

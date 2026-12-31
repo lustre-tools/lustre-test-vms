@@ -140,8 +140,10 @@ cannot launch VMs charges every run, so with more runs a commit than
 a span, 60-70, for each subtest in it, as ONLY takes them (`matches`); a
 span holding a subtest that skips still makes the run a `skip` when none
 failed, so name the subtest that matters with `--judge`; only the job's
-own suite's results count, `suite_blocks`, and `--suite sanity.sh` is
-taken as `sanity`, the name results carry): `fail` (one has status FAIL
+own suite's results count (`suite_blocks`), and `--suite sanity.sh` is
+taken as `sanity`, the name results carry.
+
+A run's outcome is one of: `fail` (one has status FAIL
 in this attempt's results, however the run then ended: copied whole, and
 from an attempt that ran, not a launch that failed; or the guest crashed
 or hung past the job limit while one had started and had no status: a
