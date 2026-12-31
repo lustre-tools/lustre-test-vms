@@ -69,6 +69,21 @@ class TestSetting:
         monkeypatch.setenv("LTVM_VHOST_NET", "0")
         assert qemu_run.vhost_net_setting() == "off"
 
+    def test_a_bad_value_is_named_once(
+        self, no_site_config: Path, monkeypatch, capsys
+    ) -> None:
+        monkeypatch.setattr(qemu_run, "_host_settings_warned", set())
+        no_site_config.write_text("[network]\nvhost_net = maybe\n")
+        for _ in range(2):
+            assert qemu_run.vhost_net_setting() == "auto"
+        assert capsys.readouterr().err == (
+            f"warning: ignoring [network] vhost_net in {no_site_config}: "
+            "it must be auto or off, not 'maybe'\n"
+        )
+        monkeypatch.setenv("LTVM_VHOST_NET", "perhaps")
+        assert qemu_run.vhost_net_setting() == "auto"
+        assert "ignoring LTVM_VHOST_NET: " in capsys.readouterr().err
+
 
 class TestUsable:
     @pytest.fixture

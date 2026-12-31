@@ -23,7 +23,6 @@ from . import (
     guest_reclaim,
     host_dump,
     host_ksm,
-    host_memory,
     host_nics,
     l3_bind,
     numa_dist,
@@ -709,21 +708,21 @@ VHOST_NET = Path("/dev/vhost-net")
 def vhost_net_setting() -> str:
     """``auto`` or ``off``: LTVM_VHOST_NET, else /etc/ltvm.conf's
     ``[network] vhost_net``, else auto."""
-    value = os.environ.get("LTVM_VHOST_NET")
+    where = "LTVM_VHOST_NET"
+    value = os.environ.get(where)
     if value is None:
+        where = f"[network] vhost_net in {site_config.path()}"
         try:
             parser = site_config.load()
             value = parser.get("network", "vhost_net", fallback="auto")
         except configparser.Error as e:
-            host_memory._warn_site_config(str(e))
+            _warn_ignored(where, str(e))
             value = "auto"
     value = value.strip().lower()
     if value in ("off", "0", "no", "false"):
         return "off"
     if value not in ("auto", "on", "1", "yes", "true", ""):
-        host_memory._warn_site_config(
-            f"[network] vhost_net must be auto or off, not {value!r}"
-        )
+        _warn_ignored(where, f"it must be auto or off, not {value!r}")
     return "auto"
 
 
@@ -874,33 +873,31 @@ HOST_CLOCKSOURCE = Path(
 def _host_setting(key: str, settings: tuple[str, ...]) -> str:
     """``[host] key`` from /etc/ltvm.conf: one of *settings*, the first
     when the file does not say or says something else."""
+    where = f"[host] {key} in {site_config.path()}"
     try:
         parser = site_config.load()
         setting = parser.get("host", key, fallback=settings[0]).strip()
     except configparser.Error as e:
-        _warn_host_setting(key, str(e))
+        _warn_ignored(where, str(e))
         return settings[0]
     if setting not in settings:
-        _warn_host_setting(
-            key,
+        _warn_ignored(
+            where,
             f"{key} must be one of {', '.join(settings)}, not {setting!r}",
         )
         return settings[0]
     return setting
 
 
-# What _warn_host_setting has said: a setting is read at every start.
+# What _warn_ignored has said: a setting is read at every start.
 _host_settings_warned: set[str] = set()
 
 
-def _warn_host_setting(key: str, problem: str) -> None:
-    if (warned := f"{key}: {problem}") not in _host_settings_warned:
+def _warn_ignored(setting: str, problem: str) -> None:
+    warned = f"warning: ignoring {setting}: {problem}"
+    if warned not in _host_settings_warned:
         _host_settings_warned.add(warned)
-        print(
-            f"warning: ignoring [host] {key} in {site_config.path()}: "
-            f"{problem}",
-            file=sys.stderr,
-        )
+        print(warned, file=sys.stderr)
 
 
 def periodic_tick() -> bool:
