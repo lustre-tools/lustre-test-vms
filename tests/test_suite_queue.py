@@ -57,6 +57,7 @@ class FakeOps(sq.Ops):
         self.lock = threading.Lock()
         self.vms: set[str] = set()
         self.runs: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.failures: list[tuple[Path, dict[str, Any]]] = []
         self.fail_create: set[str] = set()
         self.existing: set[str] = set()
         self.foreign: set[str] = set()
@@ -243,7 +244,13 @@ class FakeOps(sq.Ops):
     def save_crash(self, vm: str, dest: Path) -> None:
         self._call("save_crash", vm)
 
-    def save_console(self, vm: str, dest: Path) -> None:
+    def save_failure(
+        self, vm: str, run_id: str, dest: Path, **how: Any
+    ) -> None:
+        self._call("save_failure", vm)
+        self.failures.append((dest, how))
+
+    def save_console(self, vm: str, dest: Path, *a: Any) -> None:
         self._call("save_console", vm)
 
 

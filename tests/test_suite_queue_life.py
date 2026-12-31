@@ -27,6 +27,7 @@ from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action
 from ltvm_pkg.suite_run import RunStatus, Unreachable
+from tests.results_fixture import agrees
 from tests.test_suite_queue import _job, _pass
 from tests.test_suite_queue_watch import WatchOps, _watched
 
@@ -158,6 +159,7 @@ def on_disk(where: Path) -> dict[str, Any]:
 def result(q: sq.Queue) -> dict[str, Any]:
     """The first job as the summary reports it."""
     job: dict[str, Any] = queue_summary.summarize(q.qdir, q.state)["jobs"][0]
+    agrees(q.qdir)
     return job
 
 
@@ -203,7 +205,8 @@ class TestEnd:
             "tt-q1: destroyed",
         ]
         assert ops.commands("save_crash", "save_console", "remove") == [
-            "remove"
+            "save_console",
+            "remove",
         ]
         assert result(q)["result"] == "pass"
         assert set(sp.TimingStore().durations("ldiskfs", "sanity")) == {
@@ -237,6 +240,60 @@ class TestEnd:
             "remove",
         ]
         assert result(q)["result"] == "fail"
+
+
+class TestFullResults:
+    """--full-results saves more of a failed attempt, before its
+    machine goes and before its consoles, which the task dump adds to."""
+
+    FAILING = {
+        "verdict": "done",
+        "rc": 1,
+        "results": [("1", "PASS", 3), ("2", "FAIL", 5)],
+    }
+
+    @pytest.mark.parametrize(
+        "script,how",
+        [
+            (FAILING, {"stuck": False, "rebooted": []}),
+            (HANG, {"stuck": True, "rebooted": []}),
+            (CRASH, {"stuck": True, "rebooted": ["tt-q1"]}),
+        ],
+    )
+    def test_a_failed_attempt(
+        self,
+        tmp_path: Path,
+        clock: Clock,
+        script: dict[str, Any],
+        how: dict[str, Any],
+    ) -> None:
+        q, job, ops = _story(
+            tmp_path,
+            clock,
+            [script],
+            job={"max_attempts": 1},
+            full_results=True,
+            job_timeout=5,
+        )
+        q.run()
+        assert ops.failures == [(tmp_path / job["attempts"][0]["dest"], how)]
+        order = ops.commands("save_failure", "save_console", "destroy")
+        assert order[:3] == ["save_failure", "save_console", "destroy"]
+        result(q)
+
+    def test_not_a_passing_one_nor_unasked(
+        self, tmp_path: Path, clock: Clock
+    ) -> None:
+        for name in "ab":
+            (tmp_path / name).mkdir()
+        q, job, ops = _story(
+            tmp_path / "a", clock, [_pass(["1", "2", "3"])], full_results=True
+        )
+        q.run()
+        assert verdicts(job) == ["done"] and ops.failures == []
+        q, job, ops = _story(tmp_path / "b", clock, [self.FAILING])
+        q.run()
+        assert verdicts(job)[0] == "done" and ops.failures == []
 
 
 class TestCrash:
@@ -397,8 +454,10 @@ class TestHang:
         # second to be over it.
         assert first["ended"] - first["started"] == 10 * MINUTE + 1
         assert job["attempts"][1]["only"] == ["3"]
+        # Every attempt keeps its console; the first its dump too.
         assert ops.commands("save_crash", "save_console") == [
             "save_crash",
+            "save_console",
             "save_console",
         ]
         assert (
@@ -534,7 +593,10 @@ class TestNoAnswer:
         assert "collected" not in first and first["counts"] == {}
         assert not (tmp_path / first["dest"] / "logs").exists()
         assert first["interrupted"] == "2" and second["only"] == ["3"]
-        assert ops.commands("save_crash", "save_console") == ["save_console"]
+        assert ops.commands("save_crash", "save_console") == [
+            "save_console",
+            "save_console",
+        ]
         lines = log(tmp_path)
         assert "tt-q1: lost (tt-q1: no answer)" in lines
         # A look every 130 s from the first silent one, at 240 s.
@@ -730,7 +792,14 @@ class TestCopy:
         assert "collection_error" not in first
         assert job["attempts"][1]["only"] == ["1", "2", "3"]
         assert "tt-q1: sanity did not start: no such suite" in log(tmp_path)
-        assert ops.commands("create", "save_console") == ["create", "create"]
+        assert (
+            ops.commands("create", "save_console")
+            == [
+                "create",
+                "save_console",
+            ]
+            * 2
+        )
 
     def test_targets_that_could_not_be_reformatted(
         self, tmp_path: Path, clock: Clock
