@@ -318,7 +318,9 @@ OPTIONS: tuple[Option, ...] = (
         "NAT'd bridge: its TAP joins IFACE when that is a bridge, "
         "else it is a macvtap on IFACE (no change to the host's "
         "network; the VM cannot reach this host through it).  It "
-        "gets no automatic address, and QEMU runs as root.",
+        "gets no automatic address.  lan= needs `sudo ltvm install "
+        "--allow-nic tcp:lan=IFACE` once per host; a passthrough "
+        "device not given to VMs that way makes QEMU run as root.",
         node_help="Extra NIC applied to every node; repeat for multiple. "
         "Same syntax as `ltvm create --nic`.",
     ),
@@ -522,8 +524,8 @@ OPTIONS: tuple[Option, ...] = (
         "frees, which the host then takes back (free page reporting); "
         "the guest keeps all of --mem.  On by default; "
         "--no-page-reporting overrides [memory] page_reporting in "
-        "/etc/ltvm.conf.  Linux only; `ltvm vm set --page-reporting` "
-        "changes it on a stopped VM.",
+        "/etc/ltvm.conf.  On macOS it needs ltvm's own QEMU.  `ltvm vm "
+        "set --page-reporting` changes it on a stopped VM.",
         node_help="Free page reporting on every node, as "
         "`ltvm create --page-reporting`",
     ),
@@ -535,8 +537,8 @@ OPTIONS: tuple[Option, ...] = (
         "KSM on native Linux (guest kernel arguments; --kernel-args can "
         "override each).  On by "
         "default; --no-guest-reclaim overrides [memory] guest_reclaim "
-        "in /etc/ltvm.conf.  Linux only; `ltvm vm set "
-        "--guest-reclaim` changes it on a stopped VM.",
+        "in /etc/ltvm.conf.  On macOS it needs ltvm's own QEMU.  `ltvm "
+        "vm set --guest-reclaim` changes it on a stopped VM.",
         node_help="Guest memory reclaim on every node, as "
         "`ltvm create --guest-reclaim`",
     ),

@@ -313,9 +313,9 @@ class TestImageAssetRequiresBaseExt4:
         # _check_zstd is neutralized because this asserts a guard that
         # runs *before* any tarball is written: without it the test
         # fails on a bare checkout with "zstd not found", which says
-        # nothing about the behaviour under test.  (tests/CLAUDE.md's
-        # unit-vs-integration rule; the real-tarball tests below carry
-        # @needs_host_tools instead.)
+        # nothing about the behaviour under test.  (The unit-vs-integration
+        # rule in docs/internals/testing.md; the real-tarball tests below
+        # carry @needs_host_tools instead.)
         with (
             patch("ltvm_pkg.release_package._check_zstd"),
             patch("ltvm_pkg.release_package.export_build_container") as m,

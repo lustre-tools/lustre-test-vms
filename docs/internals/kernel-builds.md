@@ -1,0 +1,159 @@
+# Kernel builds and the Lustre compatibility gate
+
+Read this before changing `kernel_build.py`, `kernel-build-inner*.sh`,
+`upstream_kernel.py`, `lustre_compat.py`, or the kernel config fragment,
+overlay and build helpers in `targets/common/`; or before adding a
+kernel from a new distro family.  All of those scripts and fragments are
+in every kernel's input hash ([artifacts.md](artifacts.md)).
+
+## Inputs from the Lustre tree
+
+`ltvm build kernel` parses the Lustre tree for the
+target's slice: `lustre/kernel_patches/`
+- `targets/<lustre_target>.target.in` (else the generated `.target`):
+  SRPM version
+- `kernel_configs/kernel-<ver>-<target>-<arch>.config`
+- `series/<target>.series` + `patches/` -- patch series
+
+then merges
+[targets/common/kernel-config.fragment](../../targets/common/kernel-config.fragment)
+(plus the per-target `kernels.config` from `targets.yaml`) and builds
+vmlinux/vmlinuz/modules/build-tree inside the build container.
+
+## Config layers
+
+Two layers of config go on top of the base config:
+
+- **The shared overlay**,
+  [targets/common/kernel-config.overlay](../../targets/common/kernel-config.overlay),
+  is best effort.  It goes in first and is never forced: what the
+  kernel will not take after `olddefconfig` (an unmet dependency, a
+  select, a symbol it lacks) is listed in the build log and in the
+  kernel's meta.json as `config_overlay_missed`, and the build goes on.
+  It holds what every kernel should have but no single target needs to
+  boot: InfiniBand for ko2iblnd, BPF with BTF for bpftrace and drgn,
+  the multi-gen LRU on at boot (as RHEL and Debian ship it), the
+  function and syscall tracers, hung task and lockup reports, THP,
+  netem, the debug and fault-injection facilities, and the hardware a
+  headless microvm never has (DRM, sound, media, wireless, staging)
+  turned off.  The deb-built kernels that start from defconfig get
+  the tooling from here; a distro config already has it.
+- **The forced fragment** is `kernel-config.fragment`, the per-arch
+  `kernel-config-<arch>.fragment`, then the target's `kernels.config`.
+  Its values are forced in before and after `olddefconfig`.  A symbol a
+  target sets drops out of the overlay; a symbol it sets to `null`
+  (`CONFIG_DRM: null`) is whited out of both shared files, which leaves
+  it to the kernel's own config.
+
+The four inner scripts share the overlay logic through
+`targets/common/kernel-config-overlay.sh`, and the build steps that are
+the same for every family (forcing the fragment, the make runs, filling
+`/output`) through `targets/common/kernel-build-common.sh`, both staged
+beside them with `cross-compile-env.sh`.  The overlay, these helpers and
+the whiteouts are all inputs to every kernel's hash.  SRPMs cache under
+`artifacts/<target>/<arch>/cache/` with a Rocky-vault fallback for older
+minors.
+
+## Ownership of the build's files
+
+The container's tar and `rsync -a` run as container root and keep a
+source tarball's owners, so the Ubuntu trees' files (uid 2001 in the
+tarball) landed in build-tree/ as one of the user's subuids, which the
+user cannot delete.  `_run_kernel_podman` therefore hands them back
+after every build, failed ones included, and `target clean` and `ltvm
+clean` do the same when a removal is refused
+(`podman_run.reclaim_ownership`, `podman_run.rmtree`).  This is done in
+Python rather than in the inner scripts, whose bytes are in every
+kernel's hash.
+
+## Lustre/Kernel Compatibility Gate
+
+`ltvm` checks Lustre tree compatibility with the target's
+`lustre.mode` (`server_ldiskfs` / `server_zfs` / `client`)
+before any Lustre-involving build.
+
+```bash
+ltvm target validate rocky9 --lustre-tree ~/lustre-release
+# Exit: 0 compatible (or warning), 1 refused, 2 could not tell
+
+# Bypass a refusal (not hard errors):
+ltvm build all rocky9 --lustre-tree ~/lustre-release --force-compat
+```
+
+A server series comes from `which_patch` when it is listed there.
+Otherwise it is chosen the way Lustre's configure chooses it: by
+version for vanilla and Debian kernels (`vanilla_ldiskfs_series`;
+configure has no Debian case), by base
+version and ABI for Ubuntu ones (`ubuntu_ldiskfs_series`), by
+filename for the rest.  When a kernel build-tree exists, the series is
+then applied in order to a scratch copy of the files it touches, as
+the ldiskfs build stages them -- each patch on top of the ones before,
+with GNU patch, because BSD patch rejects hunks GNU patch's fuzz takes.
+A host with no GNU patch (stock macOS) skips that step and says so.
+
+## Ubuntu servers
+
+This is `ubuntu2604-server`.  configure treats a kernel as Ubuntu's only
+when its utsrelease.h defines `UTS_UBUNTU_RELEASE_ABI`, which Ubuntu's
+packaging writes and a kbuild from linux-source does not, and reads the
+ABI from the release's second field.  So the target pins the exact
+source upload (`kernel_deb_source: linux-source-7.0.0=7.0.0-14.14`),
+sets `CONFIG_LOCALVERSION="-14-lustre"`, and
+`kernel_build._mark_ubuntu_abi` adds the line to the build-tree.  Miss
+either and Lustre quietly builds the vanilla `ldiskfs-7.0-ml` series
+instead.  The kernel is defconfig plus ubuntu2604's options plus the
+target's own.  It needs `CONFIG_KPROBES`, without which every Lustre
+module fails to load with -EOPNOTSUPP (libcfs finds
+`kallsyms_lookup_name` through a kprobe); the shared overlay sets it for
+every target, since arm64's defconfig leaves it off.
+
+## Debian's kernel config
+
+This is `debian13`.  The container stages Debian's own config for both
+arches, from the linux-image packages of the upload the source is pinned
+to, in `$KERNEL_DEB_CONFIG_DIR` (`config-amd64`, `config-arm64`);
+`kernel-build-inner-deb.sh` starts from `config-<deb arch>` there
+instead of defconfig.  Containers that do not stage one (the Ubuntu
+targets) keep defconfig.
+
+## SLES kernels
+
+This is `opensuse156`.  A target with `kernel_suse_source` (the GitHub
+organisation) builds a SLES kernel from SUSE's own release tags, not an
+SRPM: `kernel_build._build_kernel_suse` reads the version
+(`lnxmaj`+`lnxmin`, "6.4.0") and release from Lustre's SLES `.target` (a
+kernels.available `srpm_version: <version>-<release>` picks another tag)
+and downloads `rpm-<version>-<release>` from SUSE/kernel, the expanded
+source, and that tag's `config/<arch>/default` from SUSE/kernel-source.
+The expanded tree matched applying the tag's `series.conf` to the
+vanilla tarball, except one drm CI text file (checked 2026-10-13).  It
+saves applying 60,000 patches: one `patch` process each takes most of an
+hour, and one `patch` run for all of them loses a file that a revert
+deletes and a later patch recreates. `CONFIG_SUSE_KERNEL` is what makes
+Lustre's configure take it for SUSE's (and install modules under
+`updates/`).  The kernel is named `6.4.0-<release>_lustre-default`.  No
+module carries SUSE's "supported" mark, so the image sets
+`allow_unsupported_modules 1`, as SLES sites running Lustre do.  The
+userspace is Leap 15.6 (`os_family: suse`, zypper; systemd runs
+`/etc/init.d/boot.local`, not `/etc/rc.local`). SUSE paths stay in
+`targets/opensuse156/` (`setup-suse.sh` replaces
+`common/setup-kdump.sh`) so no other target's image hash moves.  The
+build container points `CONFIG_SITE` at SUSE's site-config, the
+counterpart of EL's `/usr/share/config.site`, so Lustre installs under
+`/usr/lib64` there too, the path SLES's own Lustre packages use.
+
+## SLES 16
+
+SLES 16 (`opensuse160`, kernel `6.12-sles16.0`, client, x86_64 only) is
+the same build on a Leap 16.0 userspace, which differs from 15.6 in ways
+kept inside `targets/opensuse160/`: the kernel is built with GCC 13
+(`GCC_VERSION` in SUSE's rpm/config.sh; Leap 16's gcc is 15), linked
+first on the container's PATH; site-config's file is
+`<arch>-pc-linux-gnu`; there is no rc-local generator, so the image has
+an `ltvm-rc-local.service`; PAM's and sudo's files live in
+/usr/lib/pam.d and /usr/etc, so `setup-ssh.sh` gets /etc copies; and
+Whamcloud's sles16 e2fsprogs RPMs carry /lib64 and /sbin links that
+collide on the merged /usr, so the target installs them with `rpm
+--excludepath` through its own `install-e2fsprogs-wc.sh`.  Its kernel
+installs modules under the container kmod's `/usr/lib/modules`, which
+`_move_usr_lib_modules` puts back at `modules/lib/modules`.

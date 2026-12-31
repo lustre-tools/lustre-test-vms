@@ -39,7 +39,8 @@ test-fast:
 # These drive the real `ltvm` binary; they skip cleanly when the host
 # can't host them.  NB: tests/test_e2e/ is the live suite -- tests/e2e/
 # holds the three root-filesystem scripts, which write to / and must
-# only be run inside a throwaway machine (see CLAUDE.md).
+# only be run inside a throwaway machine (see
+# docs/internals/export-and-local-install.md).
 test-e2e:
 	$(PYTEST) tests/test_e2e/ -v --no-cov
 
@@ -75,8 +76,9 @@ coverage:
 # CI-friendly check (non-zero exit on any issue)
 check: lint typecheck test test-sh
 
-# Point git at the tracked hooks: ruff/mypy + patch-version bump on
-# commit, build-hash bake afterwards.  Per clone, once.
+# Point git at the tracked hooks: ruff, mypy and the input hash goldens
+# before a commit, the version baked into ltvm_pkg/_build_info.py after
+# it.  Per clone, once.
 hooks:
 	git config core.hooksPath .githooks
 	@echo "git hooks: .githooks (pre-commit, post-commit)"
