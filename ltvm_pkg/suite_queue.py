@@ -63,6 +63,7 @@ from . import (
     disk_floor,
     disk_reserve,
     disk_usage,
+    failure_capture,
     fork_cache,
     fork_net,
     launch_waits,
@@ -1012,6 +1013,24 @@ class Ops:
             if why:
                 failures.append(f"{node}: {why}")
         return ", ".join(failures) or None
+
+    def save_failure(
+        self,
+        vm: str,
+        run_id: str,
+        dest: Path,
+        *,
+        stuck: bool,
+        rebooted: list[str],
+    ) -> None:
+        """What --full-results keeps of a failed run."""
+        try:
+            t = self._t(vm)
+        except (RuntimeError, ValueError):
+            return
+        failure_capture.capture(
+            t, run_id, dest, stuck=stuck, rebooted=rebooted, cfg=self.cfg
+        )
 
     def retire(
         self, name: str, shape: str, dest: Path, *, per_node: bool = True
@@ -2943,6 +2962,15 @@ class Queue:
             "collection-failed",
         ):
             self.save_diagnostics(vm, job, att, verdict, dest)
+        stuck = crashed or verdict in ("crash", "lost", "died", "timeout")
+        if self.cfg.get("full_results") and (stuck or summary["failures"]):
+            self.ops.save_failure(
+                vm,
+                att["run_id"],
+                self.diagnostics_dest(job, att, dest),
+                stuck=stuck,
+                rebooted=att.get("rebooted") or [],
+            )
         self.save_console(vm, job, att, dest)
         self.record_end(att, verdict, end.status, summary)
         if requested and (tripped := suite_run.guard_tripped(att["timewarp"])):

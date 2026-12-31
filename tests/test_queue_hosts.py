@@ -26,6 +26,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.bisect_hosts import Host, HostError
 from ltvm_pkg.queue_hosts import Share, Spread
+from tests.results_fixture import agrees
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 _REPORT = {
@@ -413,6 +414,13 @@ class TestSpread:
         for j in summary["jobs"]:
             assert (s.qdir / j["attempts"][0]["dir"]).is_dir()
         assert summary["cost"]["machines_made"] >= 2
+        agrees(s.qdir)
+        doc = json.loads((s.qdir / "results.json").read_text())
+        assert doc["session"]["counts"] == {"PASS": 6}
+        # The logs are found in each host's copy.
+        far = [x for x in doc["logs"] if x["kind"] == "results"]
+        assert {x["path"].split("/")[1] for x in far} == {"local", "far"}
+        assert all((s.qdir / x["path"]).is_file() for x in doc["logs"])
         out = capsys.readouterr().out
         assert " far: " in out and " local: " in out
 
@@ -452,12 +460,14 @@ class TestSpread:
         assert f"--resume {s.qdir}" in capsys.readouterr().err
         summary = json.loads((s.qdir / "summary.json").read_text())
         assert "no route" in summary["hosts"]["far"]["lost"]
+        assert not (s.qdir / "results.json").exists()
         world.down.clear()
         assert queue_hosts.resume(str(s.qdir), False) == 0
         assert world.started == ["local", "far"]
         summary = json.loads((s.qdir / "summary.json").read_text())
         assert summary["result"] == "pass"
         assert "lost" not in summary["hosts"]["far"]
+        assert (s.qdir / "results.json").exists()
 
     def test_ctrl_c_leaves_the_hosts_working(
         self,
