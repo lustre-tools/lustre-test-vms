@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.bisect_hosts import Host, HostError
 from ltvm_pkg.queue_hosts import Share, Spread
+from tests.host_marks import needs_rsync
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 _REPORT = {
@@ -179,6 +181,7 @@ class TestCheck:
             queue_hosts.probe(h, {"shapes": {}}, [])
 
 
+@needs_rsync
 def test_the_copy_has_the_sources_and_the_targets_staging(
     tmp_path: Path,
 ) -> None:
@@ -323,10 +326,14 @@ class World:
         ) -> None:
             if h.name in world.down:
                 raise HostError(f"{h.name}: no route")
-            if os.path.abspath(src) != os.path.abspath(dest):
-                subprocess.run(
-                    ["rsync", "-a", *(options or []), src, dest], check=True
-                )
+            if os.path.abspath(src) == os.path.abspath(dest):
+                return
+            # In Python, for a host without rsync.  The options filter a
+            # built tree, which this one is not.
+            if os.path.isdir(src):
+                shutil.copytree(src, dest, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dest)
 
         monkeypatch.setattr(Host, "run", run)
         monkeypatch.setattr(Host, "_rsync", rsync)

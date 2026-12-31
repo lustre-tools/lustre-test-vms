@@ -819,6 +819,7 @@ class TestRun:
             return subprocess.CompletedProcess(cmd, 0, "")
 
         monkeypatch.setattr(bh.Host, "run", run)
+        monkeypatch.setattr(bh, "check_controller", lambda hosts: None)
         monkeypatch.setattr(
             bh.Host, "rsync_to", lambda h, src, dest: shutil.copy(src, dest)
         )
