@@ -37,7 +37,8 @@ clusters as for single VMs. On macOS:
   also what a fork comes to hold: 1.8 GB of 1792 MiB a minute into
   recovery-small.
 - Disks are copied with `cp -c`, an APFS clone.
-- Shapes with shared RAM (shmrdma, shmnet) get ordinary VMs.
+- Shapes with shared RAM (shmrdma, shmnet) or simulated NUMA nodes get
+  ordinary VMs.
 
 ## Which jobs can fork
 
@@ -48,6 +49,10 @@ cycles nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's
 own disks, inside the same QEMU. `_ORDINARY_TESTS` lists the subtests
 that a fork's timing breaks, with why.
 
+A template with simulated NUMA nodes (`numa=N`) has one RAM file too.
+Each node's backend maps its part of it, at an `offset`. `ltvm create`
+makes the file, since QEMU would make it as big as the first node.
+
 ## The network of a cluster fork
 
 The nodes of a cluster fork talk through a network of their own
@@ -56,9 +61,9 @@ The nodes of a cluster fork talk through a network of their own
 forknet, the switch behind it: a `shmrdmad -f SOCKET` of the network's
 own, which runs nothing else unless the nodes share their RAM (below).
 Without a C compiler or a cached build, clusters get ordinary VMs
-(`fork_net.problem`); single VMs fork without it.  `forknet.c` is one of
-shmrdmad's sources, so a change to it moves the key of every shared RAM
-template.
+(`fork_net.problem`); single VMs fork without it, unless their RAM is
+shared.  `forknet.c` is one of shmrdmad's sources, so a change to it
+moves the key of every shared RAM template.
 
 - The network lasts while the launcher or a node holds a connection.  It
   is two processes, one of which only waits for the other to end, however
@@ -93,18 +98,25 @@ template.
 
 ## Shared RAM: shmrdma and shmnet
 
-A cluster created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
-forks with shared RAM, which shmrdmad needs. The network's own shmrdmad
-serves those devices too, with its sockets in the `.fn-*` directory
+A VM created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet` forks
+with shared RAM, which shmrdmad needs. The network's own shmrdmad serves
+those devices too, with its sockets in the `.fn-*` directory
 (`shmrdma.fork_daemon`), since all forks of a template have the same
 addresses. So they end with the network, and a crash of that process
 takes the nodes' private segment with it. QEMU starts paused on an empty
 memfd, and the template's RAM is copied into it after memory admission,
-before the device state loads. Such a node counts at its whole `mem`,
-not the measured PSS. In the guest the private segment is eth1 and extra
-NICs start at eth2 (`VMInfo.first_extra_nic`). NICs off the daemon's
-switch, or with a subnet, node or socket of their own, still use
-ordinary VMs, and so do single VMs.
+before the device state loads. Such a VM counts at its whole `mem`, not
+the measured PSS. NICs off the daemon's switch, or with a subnet, node
+or socket of their own, still use ordinary VMs.
+
+- In a cluster fork the private segment is eth1 and extra NICs start at
+  eth2 (`VMInfo.first_extra_nic`).
+- A single fork has no private segment, and a NIC on one would move the
+  PCI addresses of the devices after it. Its network, `.fn-NAME`, is
+  there for the shmrdmad alone, and its QEMU inherits the lease that
+  keeps it up (`fork_net.own`). The template's QEMU does the same.
+- A single fork keeps the MAC addresses of its template, since the saved
+  RDMA device has GIDs made of them.
 
 ## What shares a template
 

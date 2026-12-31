@@ -14,6 +14,7 @@ from ltvm_pkg import (
     queue_command,
     queue_ops,
     queue_plan,
+    shmrdma,
     suite_fork,
     suite_plan,
 )
@@ -40,7 +41,12 @@ def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         ("rdma", "--shmrdma"),
     ],
 )
-def test_a_device_need_makes_an_ordinary_vm(need: str, option: str) -> None:
+@pytest.mark.usefixtures("x86_host")
+def test_a_device_need_makes_a_vm_with_the_device(
+    need: str, option: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
+    monkeypatch.setattr(shmrdma, "replaceable", lambda *a: None)
     shapes = ss.shapes_from_args([], CFG)
     name = ss.fit_need("single", ss.parse_need(need), shapes)
     assert name and name != "single"
@@ -49,7 +55,11 @@ def test_a_device_need_makes_an_ordinary_vm(need: str, option: str) -> None:
     )
     assert option in argv
     job = Job(id="1", suite="sanity", tests=["1"], env=[])
-    assert suite_fork.job_problem(CFG, shapes[name], job)
+    assert suite_fork.job_problem(CFG, shapes[name], job) is None
+    if need.startswith("numa"):
+        monkeypatch.setattr(suite_fork, "is_macos", lambda: True)
+        why = suite_fork.job_problem(CFG, shapes[name], job)
+        assert why and "NUMA" in why
     assert ss.tag(shapes[name], CFG) != ss.tag(shapes["single"], CFG)
 
 
