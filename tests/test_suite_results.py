@@ -423,6 +423,8 @@ class TestQueue:
             job("a", ["1"], [attempt(a, tmp_path, "done")]),
             job("b", ["2", "3"], [going], state="running"),
             job("c", ["4"], [], state="pending"),
+            # taken by a worker that still makes its machine
+            job("d", ["5"], [], state="running"),
         ]
         queue(tmp_path, jobs, finished=None)
         monkeypatch.setattr(
@@ -432,7 +434,8 @@ class TestQueue:
         assert doc["session"]["status"] == "RUNNING"
         assert doc["session"]["ended"] is None
         assert doc["test_sets"][0]["status"] == "RUNNING"
-        assert doc["test_sets"][0]["counts"] == {"FAIL": 1, "PENDING": 3}
+        assert doc["test_sets"][0]["counts"] == {"FAIL": 1, "PENDING": 4}
+        assert doc["test_sets"][0]["errors"] == []
         assert [r["verdict"] for r in doc["runs"]] == ["done", None]
         assert doc["runs"][1]["missing"] == []
         monkeypatch.undo()

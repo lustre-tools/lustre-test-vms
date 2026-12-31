@@ -158,7 +158,10 @@ class Machines:
                     )
                     self.scheduler.resource_dirty = True
                     return None
-                self.forks.leases[digest] = borrowed[1]
+                # Another queue may have rebuilt it since this one last held
+                # it: same key, but files named after other machines.
+                template, self.forks.leases[digest] = borrowed
+                self.forks.templates[digest] = template
             template.references += 1
             rec = self.q.vm_record(vm, idx, shape)
             rec["fork_key"] = digest

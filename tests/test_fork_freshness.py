@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -253,6 +254,36 @@ def test_a_running_queue_stops_forking_an_edited_tree(
     )
     assert queue.machines.bring_up_fork("vf1", 1, fork.jobs[0]) is False
     assert suite_fork.STALE in (queue.qdir / "queue.log").read_text()
+
+
+def test_a_template_another_queue_rebuilt_is_forked_as_it_is_now(
+    fork: _Fork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reclaimed for its disk and built again under the same key, it holds
+    the files of machines with other names."""
+    path = fork.publish()
+    assert fork.missing() == []
+    queue = fork.queue
+    known = queue.forks.templates[path.name]
+    manifest = path / vm_fork.MANIFEST
+    saved = json.loads(manifest.read_text())
+    saved["sources"] = [asdict(VMInfo("tt-t9-rebuilt", "10.77.0.15"))]
+    saved["budgets"] = [512]
+    manifest.chmod(0o600)
+    manifest.write_text(json.dumps(saved))
+    launched = []
+
+    def launch(template: vm_fork.Template, *a: Any, **kw: Any) -> None:
+        launched.append(template)
+        raise RuntimeError("far enough")
+
+    monkeypatch.setattr(queue.machines, "gate", lambda *a: None)
+    monkeypatch.setattr(queue.machines, "tear_down", lambda *a: True)
+    monkeypatch.setattr(vm_fork.Template, "launch", launch)
+    queue.machines.bring_up_fork("vf1", 1, fork.jobs[0])
+    assert [s.name for s in launched[0].sources] == ["tt-t9-rebuilt"]
+    assert launched[0] is queue.forks.templates[path.name] is not known
+    assert launched[0].references == 1
 
 
 @pytest.mark.parametrize("gone", ["", "usr"])
