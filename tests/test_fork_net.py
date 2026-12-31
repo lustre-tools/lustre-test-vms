@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import mmap
 import os
 import signal
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -35,7 +38,11 @@ def cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Compile forknet once for all of these tests."""
     if not shmrdma._compiler():
         pytest.skip("needs a C compiler")
-    return tmp_path_factory.mktemp("forknet-cache")
+    made = tmp_path_factory.mktemp("forknet-cache")
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("XDG_CACHE_HOME", str(made))
+        assert _problem.__wrapped__() is None  # compiles it
+    return made
 
 
 @pytest.fixture
@@ -300,9 +307,9 @@ def test_a_network_that_is_killed_still_cleans_up(
             super().__init__(argv, **kw)
             started.append(self.pid)
 
-    monkeypatch.setattr(fork_net.subprocess, "Popen", Popen)
+    monkeypatch.setattr(subprocess, "Popen", Popen)
     with fork_net.network() as lan:
-        monkeypatch.setattr(fork_net.subprocess, "Popen", popen)
+        monkeypatch.setattr(subprocess, "Popen", popen)
         a, _b = join(lan, 2)
         if left:
             (lan.parent / left).touch()
@@ -318,6 +325,183 @@ def test_a_network_that_is_killed_still_cleans_up(
         with fork_net.rejoin(lan):
             c, d = join(lan, 2)
             assert c.send(ALL, C) == d.recv()
+
+
+class Guest:
+    """A virtio-net NIC on the shmnet segment: the vhost-user messages
+    QEMU sends for it, and what its driver does in the guest's RAM."""
+
+    RAM = 1 << 20
+    BUF = 2048
+    SLOTS = 8
+    HDR = bytes(12)
+
+    def __init__(self, path: Path) -> None:
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(str(path))
+        fd = os.memfd_create("ram")
+        os.ftruncate(fd, self.RAM)
+        self.ram = mmap.mmap(fd, self.RAM)
+        self._ask(2, struct.pack("<Q", 1 << 32 | 1 << 15))  # as Linux's does
+        self._ask(5, struct.pack("<II4Q", 1, 0, 0, self.RAM, 0, 0), fd)
+        os.close(fd)
+        # All that arrives in RX buffers, which each hold one frame.
+        for slot in range(self.SLOTS):
+            self._offer(0, slot, 2, self.BUF)
+        self.kicks = [self._ring(queue) for queue in (0, 1)]
+        self.seen = self.sent = 0
+        # The one with an answer: all before it has been done.
+        self._ask(1, b"")
+        assert len(self.sock.recv(20, socket.MSG_WAITALL)) == 20
+
+    def _ask(self, request: int, payload: bytes, *fds: int) -> None:
+        head = struct.pack("<III", request, 1, len(payload))
+        socket.send_fds(self.sock, [head], list(fds))
+        self.sock.sendall(payload)
+
+    def _ring(self, queue: int) -> int:
+        at = queue << 12
+        kick = os.eventfd(0)
+        self._ask(8, struct.pack("<II", queue, self.SLOTS))
+        self._ask(
+            9, struct.pack("<II4Q", queue, 0, at, at + 2048, at + 1024, 0)
+        )
+        self._ask(12, struct.pack("<Q", queue), kick)
+        return kick
+
+    def _buffer(self, queue: int, slot: int) -> int:
+        return (1 + queue) * 0x10000 + slot * self.BUF
+
+    def _offer(self, queue: int, slot: int, flags: int, size: int) -> None:
+        at = queue << 12
+        where = self._buffer(queue, slot)
+        struct.pack_into(
+            "<QIHH", self.ram, at + 16 * slot, where, size, flags, 0
+        )
+        struct.pack_into("<H", self.ram, at + 1024 + 4 + 2 * slot, slot)
+        struct.pack_into("<H", self.ram, at + 1024 + 2, slot + 1)
+
+    def send(self, dst: bytes, src: bytes, body: bytes = b"") -> bytes:
+        frame = dst + src + b"\x08\x00" + body
+        data = self.HDR + frame
+        where = self._buffer(1, self.sent)
+        self.ram[where : where + len(data)] = data
+        self._offer(1, self.sent, 0, len(data))
+        self.sent += 1
+        os.eventfd_write(self.kicks[1], 1)
+        return frame
+
+    def received(self) -> int:
+        return struct.unpack_from("<H", self.ram, 2048 + 2)[0]
+
+    def recv(self) -> bytes:
+        assert until(lambda: self.received() > self.seen)
+        slot, size = struct.unpack_from(
+            "<II", self.ram, 2048 + 4 + 8 * self.seen
+        )
+        self.seen += 1
+        where = self._buffer(0, slot)
+        return self.ram[where + len(self.HDR) : where + size]
+
+    def close(self) -> None:
+        self.sock.close()
+        for kick in self.kicks:
+            os.close(kick)
+
+
+def server_of(sock: socket.socket) -> int:
+    """The process that listens where *sock* is connected."""
+    cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    return struct.unpack("3i", cred)[0]
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "eventfd") or not hasattr(os, "memfd_create"),
+    reason="its guests have a memfd and eventfds",
+)
+def test_one_process_serves_guests_with_shared_ram(join):
+    with fork_net.network(shared=True) as lan:
+        d = shmrdma.fork_daemon(lan)
+        a, b = join(lan, 2)
+        x, y, z = (Guest(d.net_socket) for _ in range(3))
+        # The nodes' private segment, and shmnet's.
+        assert a.send(ALL, A) == b.recv()
+        assert x.send(ALL, A) == y.recv() == z.recv()
+        # B is a stream port's on one, and nobody's on the other.
+        assert b.send(A, B) == a.recv()
+        assert x.send(B, A) == y.recv() == z.recv()
+        assert y.send(A, B) == x.recv()
+        assert x.send(B, A, b"known") == y.recv()
+        assert z.received() == z.seen
+        assert a.send(B, A, b"streamed") == b.recv()
+        # An address in use on shmnet stays; one of a node's may move.
+        z.send(ALL, B)
+        assert x.send(B, A, b"held") == y.recv()
+        a.send(ALL, B)
+        assert b.recv()[6:12] == B
+        with socket.socket(socket.AF_UNIX) as rdma:
+            rdma.connect(str(d.rdma_socket))
+            servers = {server_of(s) for s in (a.sock, x.sock, rdma)}
+        assert servers == set(children(d.pid()))
+        assert len(servers) == 1
+        for guest in (x, y, z):
+            guest.close()
+    # Its launcher has gone; the nodes' own ports are what it lasts for.
+    time.sleep(0.8)
+    assert b.send(ALL, B) == a.recv()
+    assert d.rdma_socket.exists() and d.net_socket.exists()
+    a.sock.close()
+    b.sock.close()
+    assert until(lambda: not lan.parent.exists())
+    assert not d.pid()
+
+
+def test_a_network_with_shared_ram_that_is_killed_cleans_up(sockets, join):
+    with fork_net.network(shared=True) as lan:
+        d = shmrdma.fork_daemon(lan)
+        a, _b = join(lan, 2)
+        assert until((lan.parent / "net.sock.stats").exists)
+        killed = d.identity()
+        (server,) = children(d.pid())
+        os.kill(server, signal.SIGKILL)
+        with pytest.raises((EOFError, ConnectionError)):
+            a.recv()
+        assert until(lambda: not lan.parent.exists())
+        # Made again, it has all it had.
+        with fork_net.rejoin(lan, shared=True):
+            assert d.rdma_socket.is_socket() and d.net_socket.is_socket()
+            assert killed != d.identity() != ""
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_network_whose_waiting_process_is_killed_cleans_up(
+    sockets, join, shared
+):
+    with fork_net.network(shared=shared) as lan:
+        a, b = join(lan, 2)
+        os.kill(shmrdma.fork_daemon(lan).pid(), signal.SIGKILL)
+    time.sleep(0.8)
+    assert a.send(ALL, A) == b.recv()
+    a.sock.close()
+    b.sock.close()
+    assert until(lambda: not lan.parent.exists())
+
+
+def test_what_an_older_ltvm_left_beside_its_network_goes(sockets):
+    """Its network ran this at its end, for the shmrdmad it had started
+    in the same directory."""
+    directory = sockets / ".fn-old"
+    directory.mkdir(mode=0o700)
+    d = shmrdma.ensure_daemon(shmrdma.fork_daemon(directory / "s"))
+    pid = d.pid()
+    assert pid
+    subprocess.run(
+        [sys.executable, "-m", "ltvm_pkg.fork_net", str(directory)],
+        cwd=shmrdma.SRC_DIR.parent,
+        check=True,
+    )
+    assert not directory.exists()
+    assert not shmrdma._proc_info(pid)[2]
 
 
 def test_no_network_without_a_compiler(tmp_path, monkeypatch):

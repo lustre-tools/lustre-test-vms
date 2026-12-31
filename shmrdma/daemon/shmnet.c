@@ -64,12 +64,8 @@ struct netq {
 };
 
 struct netport {
+	struct ethport eth;	/* first: see net_port() */
 	struct vdev *dev;
-	/* mac_key() of the address it sends from, 0 until it sends; one
-	 * word, read without g_mac_lock; and when it last sent from it */
-	uint64_t mac;
-	uint64_t mac_ns;
-	bool attached;		/* on the switch */
 	plat_spinlock_t rx_lock[NET_MAX_QP];
 	struct netq q[NET_MAX_QP];
 	uint64_t tx_pkts, tx_bytes, rx_pkts, rx_bytes, drops;
@@ -80,15 +76,18 @@ struct netport {
 	uint64_t rx_segs, rx_seg_drops;
 	/* frames for this port it was not given, flooded copies included */
 	uint64_t rx_drops;
-	struct netport *next;
 };
 
-
-static struct netport *g_ports;		/* changed under wlock */
-static plat_spinlock_t g_mac_lock;	/* claiming a source MAC */
-
-/* a port that has not sent from its MAC for this long may lose it */
 #define MAC_HOLD_NS	3000000000ll
+/* its ports are changed under wlock */
+static struct segment g_net = { .mac_hold_ns = MAC_HOLD_NS };
+
+/* the port that e is, or NULL for none */
+static struct netport *net_port(struct ethport *e)
+{
+	return (struct netport *)e;
+}
+
 /* after a hold for a receiver runs out, none for it for this long */
 #define RX_STARVE_NS	100000000ull
 
@@ -104,7 +103,7 @@ static bool fault_net_drop_copy(struct netport *o, uint64_t flen);
 /* the MAC d's port sends from, or 0 */
 static uint64_t dev_port_mac(struct vdev *d)
 {
-	return d->port ? RLX(&d->port->mac) : 0;
+	return d->port ? RLX(&d->port->eth.mac) : 0;
 }
 
 static void mac_bytes(uint64_t k, uint8_t *m)
@@ -920,48 +919,16 @@ bad:
 	return DLV_DROP;
 }
 
-static struct netport *port_by_mac(const uint8_t *mac)
-{
-	uint64_t k = mac_key(mac);
-
-	for (struct netport *p = g_ports; p; p = p->next)
-		if (RLX(&p->mac) == k)
-			return p;
-	return NULL;
-}
-
-/*
- * p sends from mac: learn it, unless another port on the switch holds
- * it and has sent from it lately.  A port that went quiet loses it, as
- * a virtual MAC moves on failover.
- */
+/* p sends from mac: whether it may */
 static bool net_claim_mac(struct netport *p, const uint8_t *mac)
 {
-	uint64_t k = mac_key(mac), t = now_ns();
-	bool ok = true;
+	uint64_t had = RLX(&p->eth.mac);
 
-	if (RLX(&p->mac) == k) {
-		if ((int64_t)(t - RLX(&p->mac_ns)) > MAC_HOLD_NS / 4)
-			REL(&p->mac_ns, t);
-		return true;
-	}
-	plat_spin_lock(&g_mac_lock);
-	for (struct netport *o = g_ports; o; o = o->next) {
-		if (o == p || RLX(&o->mac) != k)
-			continue;
-		if (o->attached &&
-		    (int64_t)(t - RLX(&o->mac_ns)) < MAC_HOLD_NS)
-			ok = false;
-		else
-			REL(&o->mac, 0);
-	}
-	if (ok) {
-		REL(&p->mac_ns, t);
-		REL(&p->mac, k);
+	if (!port_claim_mac(&g_net, &p->eth, mac))
+		return false;
+	if (RLX(&p->eth.mac) != had)
 		FAULT_GEN_BUMP();
-	}
-	plat_spin_unlock(&g_mac_lock);
-	return ok;
+	return true;
 }
 
 /*
@@ -1065,10 +1032,11 @@ static int net_tx_process(struct netq *nq, int budget, bool *stalled)
 			struct netport *dp = NULL;
 			uint32_t fh = net_flow_hash(&frame, flen);
 
-			dp = eth[0] & 1 ? NULL : port_by_mac(eth);
+			dp = eth[0] & 1 ? NULL :
+					  net_port(port_by_mac(&g_net, eth));
 
 			int g = fault_net_gate(nq, dp && dp != p &&
-						   dp->attached ? dp : NULL,
+						   dp->eth.attached ? dp : NULL,
 					       flen, ai, nq->stall_since);
 
 			if (g == FG_WAIT) {
@@ -1079,14 +1047,15 @@ static int net_tx_process(struct netq *nq, int budget, bool *stalled)
 			nq->gated = false;
 			if (g == FG_DROP) {
 				rc = DLV_DROP;
-			} else if (dp && dp != p && dp->attached) {
+			} else if (dp && dp != p && dp->eth.attached) {
 				rc = net_send_to(dp, fh, &h, &frame, flen);
 				if (rc == DLV_DROP)
 					STAT_ADD(dp->rx_drops, 1);
 			} else if (!dp) {
 				/* broadcast, multicast, or no port has it */
-				for (struct netport *o = g_ports; o; o = o->next)
-					if (o != p && o->attached &&
+				for (struct netport *o = net_port(g_net.ports); o;
+				     o = net_port(o->eth.next))
+					if (o != p && o->eth.attached &&
 					    (fault_net_drop_copy(o, flen) ||
 					     net_send_to(o, fh, &h, &frame,
 							 flen) != DLV_OK))
@@ -1165,7 +1134,7 @@ static void netq_serve(struct netq *nq)
 	struct vdev *d = netq_dev(nq);
 	struct worker *best = &g_workers[0];
 
-	if (nq->w || !nq->p->attached ||
+	if (nq->w || !nq->p->eth.attached ||
 	    !vq_ready(&d->vq[NET_TXQ(nq->qi)]))
 		return;
 	for (int i = 1; i < g_nworkers; i++)
@@ -1210,9 +1179,9 @@ static void net_attach(struct vdev *d)
 {
 	struct netport *p = d->port;
 
-	if (p->attached)
+	if (p->eth.attached)
 		return;
-	p->attached = true;
+	p->eth.attached = true;
 	/* a hold or a starved RX queue from before the detach is over */
 	for (int i = 0; i < NET_MAX_QP; i++) {
 		p->q[i].stall_since = 0;
@@ -1231,12 +1200,12 @@ static void net_detach(struct vdev *d)
 {
 	struct netport *p = d->port;
 
-	if (!p->attached)
+	if (!p->eth.attached)
 		return;
 	for (int i = 0; i < NET_MAX_QP; i++)
 		netq_unserve(&p->q[i]);
-	p->attached = false;
-	REL(&p->mac, 0);
+	p->eth.attached = false;
+	REL(&p->eth.mac, 0);
 	FAULT_GEN_BUMP();
 }
 
@@ -1248,7 +1217,7 @@ static int net_port_new(struct vdev *d)
 	if (!p)
 		return -1;
 	wlock();
-	for (struct netport *o = g_ports; o; o = o->next)
+	for (struct ethport *o = g_net.ports; o; o = o->next)
 		need += NET_MAX_QP;
 	/* netq_serve cannot fail: room for every port's queues */
 	for (int i = 0; i < g_nworkers; i++) {
@@ -1273,8 +1242,8 @@ static int net_port_new(struct vdev *d)
 		p->q[i].qi = i;
 	}
 	d->port = p;
-	p->next = g_ports;
-	g_ports = p;
+	p->eth.next = g_net.ports;
+	g_net.ports = &p->eth;
 	wunlock();
 	return 0;
 }
@@ -1285,9 +1254,9 @@ static void net_port_free(struct vdev *d)
 	struct netport *p = d->port;
 
 	net_detach(d);
-	for (struct netport **pp = &g_ports; *pp; pp = &(*pp)->next)
-		if (*pp == p) {
-			*pp = p->next;
+	for (struct ethport **pp = &g_net.ports; *pp; pp = &(*pp)->next)
+		if (*pp == &p->eth) {
+			*pp = p->eth.next;
 			break;
 		}
 	for (int i = 0; i < NET_MAX_QP; i++) {
@@ -1327,17 +1296,18 @@ static void net_write_stats(void)
 		unlink(tmp);
 		return;
 	}
-	for (struct netport *p = g_ports; p; p = p->next) {
+	for (struct netport *p = net_port(g_net.ports); p;
+	     p = net_port(p->eth.next)) {
 		uint64_t ft = p->dev->features;
 		uint8_t m[6];
 
-		mac_bytes(RLX(&p->mac), m);
+		mac_bytes(RLX(&p->eth.mac), m);
 		fprintf(f, "dev=%d mac=%02x:%02x:%02x:%02x:%02x:%02x "
 			"attached=%d queues=%d guest_tso4=%d guest_tso6=%d "
 			"guest_csum=%d",
 			p->dev->id, m[0], m[1], m[2], m[3], m[4], m[5],
-			p->attached,
-			p->attached ? net_rx_queues(p) : 0,
+			p->eth.attached,
+			p->eth.attached ? net_rx_queues(p) : 0,
 			!!(ft & VNET_F_GUEST_TSO4), !!(ft & VNET_F_GUEST_TSO6),
 			!!(ft & VNET_F_GUEST_CSUM));
 #define STAT_OUT(x) fprintf(f, " " #x "=%" PRIu64, RLX(&p->x))

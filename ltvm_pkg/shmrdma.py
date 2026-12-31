@@ -39,7 +39,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,19 +68,16 @@ SHARED_RAM_BACKEND = "memory-backend-memfd" if _LINUX else "memory-backend-shm"
 # The layout of the device state shmrdmad saves for a memory snapshot
 # (ST_FORMAT in state.c).
 STATE_FORMAT = 1
-# What both programs in daemon/ include
-_SHARED_FILES = (
+_DAEMON_FILES = (
+    "daemon/shmrdmad.c",
     "daemon/ether.h",
     "daemon/plat.h",
     "daemon/plat_linux.h",
     "daemon/plat_macos.h",
-)
-_DAEMON_FILES = (
-    "daemon/shmrdmad.c",
-    *_SHARED_FILES,
     "daemon/shmnet.c",
     "daemon/fault.c",
     "daemon/state.c",
+    "daemon/forknet.c",
     "include/shmrdma_abi.h",
 )
 KMOD_FILES = (
@@ -703,8 +700,8 @@ def daemon_for(vm: VMInfo, create: bool = False) -> Daemon:
 
 
 def fork_daemon(network: Path) -> Daemon:
-    """The daemon of the fork network at *network*, which fork_net starts
-    and which ends with it."""
+    """The daemon that serves the fork network at *network*, which
+    fork_net starts and which ends with it."""
     try:
         uid = os.stat(network.parent).st_uid
     except FileNotFoundError:
@@ -712,12 +709,12 @@ def fork_daemon(network: Path) -> Daemon:
     return Daemon(_passwd(uid).pw_name, uid, network.parent)
 
 
-def _cache_dir(program: str = "shmrdmad") -> Path:
+def _cache_dir() -> Path:
     if os.environ.get("XDG_CACHE_HOME"):
         base = Path(os.environ["XDG_CACHE_HOME"])
     else:
         base = Path(_passwd(os.geteuid()).pw_dir) / ".cache"
-    return base / "ltvm" / program
+    return base / "ltvm" / "shmrdmad"
 
 
 def _host_abi() -> str:
@@ -754,92 +751,65 @@ def _compiler() -> list[str] | None:
     return [shutil.which(words[0]) or words[0], *words[1:]]
 
 
-@dataclass(frozen=True)
-class Program:
-    """A program in ``shmrdma/daemon``, built with the host compiler."""
-
-    name: str
-    # The source that is compiled, then what it includes.
-    files: tuple[str, ...]
-
-    def digest(self) -> str:
-        """What the binary is built from: its sources and flags, for this
-        host's arch and libc."""
-        h = hashlib.sha256(_source_hash(self.files).encode())
-        h.update("\0".join(DAEMON_CFLAGS).encode())
-        h.update(b"\0" + _host_abi().encode())
-        return h.hexdigest()[:16]
-
-    def built(self) -> bool:
-        """Whether a binary is cached for the current sources."""
-        return (_cache_dir(self.name) / self.digest() / self.name).is_file()
-
-    def build(self) -> tuple[Path, str]:
-        """The binary for the current sources and their digest, building
-        it if needed.
-
-        A cached binary built by another compiler than the one found now
-        is rebuilt; with no compiler at all, the cached one is used.
-        """
-        name = self.name
-        digest = self.digest()
-        out = _cache_dir(name) / digest / name
-        stamp = out.with_name("cc")
-        cc = _compiler()
-        real_cc = " ".join([os.path.realpath(cc[0]), *cc[1:]]) if cc else None
-        if out.is_file():
-            try:
-                built_by = stamp.read_text().strip()
-            except OSError:
-                built_by = ""
-            if cc is None or built_by == real_cc:
-                return out, digest
-        if not cc:
-            raise RuntimeError(
-                f"{name} is built on the host and needs a C compiler: "
-                "install gcc"
-            )
-        out.parent.mkdir(parents=True, exist_ok=True)
-        # Threads of one queue may build it at once.
-        tmp = out.with_name(f".{name}.{os.getpid()}.{threading.get_ident()}")
-        source = SRC_DIR / self.files[0]
-        try:
-            r = subprocess.run(
-                [*cc, *DAEMON_CFLAGS, "-o", str(tmp), source.name],
-                cwd=source.parent,
-                capture_output=True,
-                text=True,
-            )
-        except OSError as e:
-            raise RuntimeError(
-                f"building {name}: cannot run {cc[0]}: {e.strerror}"
-            ) from None
-        if r.returncode != 0:
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"building {name} failed:\n{r.stderr.strip()}")
-        tmp.replace(out)
-        stamp.write_text(f"{real_cc}\n")
-        return out, digest
-
-
-SHMRDMAD = Program("shmrdmad", _DAEMON_FILES)
-# The network of a cluster fork (fork_net)
-FORKNET = Program("forknet", ("daemon/forknet.c", *_SHARED_FILES))
-
-
 def daemon_digest() -> str:
-    return SHMRDMAD.digest()
+    """What the daemon binary is built from: its sources and flags, for
+    this host's arch and libc."""
+    h = hashlib.sha256(_source_hash(_DAEMON_FILES).encode())
+    h.update("\0".join(DAEMON_CFLAGS).encode())
+    h.update(b"\0" + _host_abi().encode())
+    return h.hexdigest()[:16]
 
 
-def build_daemon() -> tuple[Path, str]:
-    return SHMRDMAD.build()
+def build_daemon(part: str = "shmrdmad") -> tuple[Path, str]:
+    """The shmrdmad binary for the current sources and their digest,
+    building it if needed.  *part* is what an error says is needed.
+
+    A cached binary built by another compiler than the one found now is
+    rebuilt; with no compiler at all, the cached one is used.
+    """
+    digest = daemon_digest()
+    out = _cache_dir() / digest / "shmrdmad"
+    stamp = out.with_name("cc")
+    cc = _compiler()
+    real_cc = " ".join([os.path.realpath(cc[0]), *cc[1:]]) if cc else None
+    if out.is_file():
+        try:
+            built_by = stamp.read_text().strip()
+        except OSError:
+            built_by = ""
+        if cc is None or built_by == real_cc:
+            return out, digest
+    if not cc:
+        raise RuntimeError(
+            f"{part} is built on the host and needs a C compiler: install gcc"
+        )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Threads of one queue may build it at once.
+    tmp = out.with_name(f".shmrdmad.{os.getpid()}.{threading.get_ident()}")
+    try:
+        r = subprocess.run(
+            [*cc, *DAEMON_CFLAGS, "-o", str(tmp), "shmrdmad.c"],
+            cwd=SRC_DIR / "daemon",
+            capture_output=True,
+            text=True,
+        )
+    except OSError as e:
+        raise RuntimeError(
+            f"building {part}: cannot run {cc[0]}: {e.strerror}"
+        ) from None
+    if r.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"building {part} failed:\n{r.stderr.strip()}")
+    tmp.replace(out)
+    stamp.write_text(f"{real_cc}\n")
+    return out, digest
 
 
 def daemon_needs_compiler() -> bool:
     """Whether starting this user's daemon would compile it: no binary
     is cached for the current sources and none runs."""
     try:
-        if SHMRDMAD.built():
+        if (_cache_dir() / daemon_digest() / "shmrdmad").is_file():
             return False
         return not daemon(create=False).pid()
     except (OSError, RuntimeError, KeyError):
@@ -961,83 +931,97 @@ def ensure_daemon(d: Daemon | None = None) -> Daemon:
                     d.pid(),
                 )
             return d
-        binary, digest = build_daemon()
-        # /proc/<pid>/exe is the resolved path, which pid() compares
-        binary = binary.resolve()
         for s in (d.rdma_socket, d.net_socket):
             s.unlink(missing_ok=True)
-        from .vm_state import VMInfo
+        if start(
+            d, lambda: d.rdma_socket.is_socket() and d.net_socket.is_socket()
+        ):
+            return d
+        raise RuntimeError(f"shmrdmad did not come up; see {d.log_path}")
 
-        scope = qemu_scope._guest_scope(
-            VMInfo(name=f"shmrdmad-{d.user}", ip="")
+
+def start(
+    d: Daemon,
+    up: Callable[[], bool],
+    *,
+    shared: bool = True,
+    args: Sequence[str] = (),
+    part: str = "shmrdmad",
+    pass_fds: Sequence[int] = (),
+) -> bool:
+    """Start *d*, for guests with *shared* RAM, and wait until it is
+    *up*.  Whether it came up; one that did not is killed."""
+    from .vm_state import VMInfo
+
+    binary, digest = build_daemon(part)
+    # /proc/<pid>/exe is the resolved path, which pid() compares
+    binary = binary.resolve()
+    argv = [*_shared_argv(d, binary), *args] if shared else [str(binary), *args]
+    scope = qemu_scope._guest_scope(VMInfo(name=f"shmrdmad-{d.user}", ip=""))
+    # As QEMU's launch does: where systemd-run refuses the scope, run
+    # without one rather than not at all.
+    for prefix in (scope, []) if scope else ([],):
+        logfd = _open_private(
+            d.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, d.uid
         )
-        cpus = daemon_cpus()
-        if cpus and not shutil.which("taskset"):
-            log.warning(
-                "shmrdmad nodes are set but taskset is missing; unpinned "
-                "(install util-linux)"
-            )
-            cpus = ""
-        pin = ["taskset", "-c", cpus] if cpus else []
-        extra = os.environ.get("LTVM_SHMRDMAD_ARGS", "").split()
-        argv = [
-            *pin,
-            str(binary),
-            "-s",
-            str(d.rdma_socket),
-            "-n",
-            str(d.net_socket),
-            *extra,
-        ]
-        # As QEMU's launch does: where systemd-run refuses the scope, run
-        # without one rather than not at all.
-        for prefix in (scope, []) if scope else ([],):
-            logfd = _open_private(
-                d.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, d.uid
-            )
-            proc = None
-            # Only the pid file lets a stop find the daemon: one started
-            # without it (Ctrl-C, a failed write) is killed here.
-            try:
-                with os.fdopen(logfd, "a") as logf:
-                    logf.write(
-                        f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} "
-                        f"starting {binary}\n"
-                    )
-                    logf.flush()
-                    logged = os.fstat(logf.fileno()).st_size
-                    proc = _spawn_deferring_sigint(
-                        [*prefix, *argv],
-                        stdin=subprocess.DEVNULL,
-                        stdout=logf,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                pidfd = _open_private(
-                    d.pid_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, d.uid
+        proc = None
+        # Only the pid file lets a stop find the daemon: one started
+        # without it (Ctrl-C, a failed write) is killed here.
+        try:
+            with os.fdopen(logfd, "a") as logf:
+                logf.write(
+                    f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} "
+                    f"starting {binary}\n"
                 )
-                with os.fdopen(pidfd, "w") as f:
-                    f.write(f"{proc.pid} {digest} {binary}\n")
-            except BaseException:
-                if proc is not None:
-                    proc.kill()
-                    proc.wait()
-                    d.pid_path.unlink(missing_ok=True)
-                raise
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    break
-                if d.rdma_socket.is_socket() and d.net_socket.is_socket():
-                    return d
-                time.sleep(0.05)
-            if proc.poll() is None:
+                logf.flush()
+                logged = os.fstat(logf.fileno()).st_size
+                proc = _spawn_deferring_sigint(
+                    [*prefix, *argv],
+                    stdin=subprocess.DEVNULL,
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    pass_fds=pass_fds,
+                )
+            pidfd = _open_private(
+                d.pid_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, d.uid
+            )
+            with os.fdopen(pidfd, "w") as f:
+                f.write(f"{proc.pid} {digest} {binary}\n")
+        except BaseException:
+            if proc is not None:
                 proc.kill()
                 proc.wait()
-            d.pid_path.unlink(missing_ok=True)
-            if not (prefix and qemu_scope._scope_refused(d.log_path, logged)):
+                d.pid_path.unlink(missing_ok=True)
+            raise
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
                 break
-        raise RuntimeError(f"shmrdmad did not come up; see {d.log_path}")
+            if up():
+                return True
+            time.sleep(0.01)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        d.pid_path.unlink(missing_ok=True)
+        if not (prefix and qemu_scope._scope_refused(d.log_path, logged)):
+            break
+    return False
+
+
+def _shared_argv(d: Daemon, binary: Path) -> list[str]:
+    cpus = daemon_cpus()
+    if cpus and not shutil.which("taskset"):
+        log.warning(
+            "shmrdmad nodes are set but taskset is missing; unpinned "
+            "(install util-linux)"
+        )
+        cpus = ""
+    pin = ["taskset", "-c", cpus] if cpus else []
+    extra = os.environ.get("LTVM_SHMRDMAD_ARGS", "").split()
+    socks = ["-s", str(d.rdma_socket), "-n", str(d.net_socket)]
+    return [*pin, str(binary), *socks, *extra]
 
 
 def daemon_nodes() -> list[int]:

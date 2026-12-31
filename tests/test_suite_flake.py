@@ -1180,13 +1180,22 @@ class TestFarm:
         assert ops.calls == []
 
     def test_an_iteration_cap_stops_without_killing(
-        self, tmp_path: Path, guest: Guest
+        self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         guest.scripts = {
             "ltvmf1": [{"pass": True}] * 5,
             "ltvmf2": [{"pass": True}] * 5,
         }
         farm, ops = _farm(tmp_path, guest, "--iterations", "4")
+        # Else the first may reach the cap before the second is made.
+        both = threading.Barrier(2, timeout=10)
+        create = ops.create
+
+        def create_both(name: str, shape: str = "single") -> bool:
+            both.wait()
+            return create(name, shape)
+
+        monkeypatch.setattr(ops, "create", create_both)
         assert _run(farm) == sf.EXIT_OK
         _no_worker_error(farm)
         assert farm.state["stop_reason"] == "iterations"

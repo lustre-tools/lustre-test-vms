@@ -53,17 +53,25 @@ that a fork's timing breaks, with why.
 The nodes of a cluster fork talk through a network of their own
 ([ltvm_pkg/fork_net.py](../../ltvm_pkg/fork_net.py)): a socket in
 `sockets/.fn-*/` that each QEMU's stream netdev connects to, and
-forknet, the switch behind it
-([shmrdma/daemon/forknet.c](../../shmrdma/daemon/forknet.c)).  forknet is
-built on the host at first use and cached as shmrdmad is
-(`shmrdma.Program`).  It shares shmrdmad's `plat.h` and `ether.h`, so a
-change to either also moves shmrdmad's digest, and with it the key of
-every shared RAM template.  Without a C compiler or a cached build,
-clusters get ordinary VMs (`fork_net.problem`); single VMs fork without
-it.
+forknet, the switch behind it: a `shmrdmad -f SOCKET` of the network's
+own, which runs nothing else unless the nodes share their RAM (below).
+Without a C compiler or a cached build, clusters get ordinary VMs
+(`fork_net.problem`); single VMs fork without it.  `forknet.c` is one of
+shmrdmad's sources, so a change to it moves the key of every shared RAM
+template.
 
-- The network lasts while the launcher or a node holds a connection, and
-  its directory stays locked until it has cleaned up.
+- The network lasts while the launcher or a node holds a connection.  It
+  is two processes, one of which only waits for the other to end, however
+  it does, and removes the directory.  Its pid is the one in the pid
+  file.  The directory stays locked until then.
+- The switch
+  ([shmrdma/daemon/forknet.c](../../shmrdma/daemon/forknet.c)) has one
+  thread and shares its address table (`ether.h`) with shmnet's, not its
+  forwarding: shmnet copies from guest to guest, forknet from socket to
+  socket.  The two are separate segments.
+- On shmnet a port that uses a MAC keeps it from others for 3 s.  Here a
+  MAC moves at once: only the nodes of one cluster are on the network,
+  and a test may move an address between two that run.
 - The socket's name says what each frame starts with: `s`, the Ethernet
   header; `v`, a `struct virtio_net_hdr_v1` (`fork_net.has_vnet_hdr`).
   The header lets the guests use TSO and leave checksums out.  The nodes
@@ -78,23 +86,25 @@ it.
 - A node that does not read loses whole frames once 4 MiB wait for it,
   and holds up no other.  A frame may be as long as QEMU's
   `NET_BUFSIZE`; QEMU closes its socket on a longer one.
-- At the end of a network with a shmrdmad, forknet execs `python -m
-  ltvm_pkg.fork_net DIR`.  Networks keep running across an `ltvm
-  update`, so that command line must stay valid.
+- The network of an ltvm from before the two were one program runs
+  `python -m ltvm_pkg.fork_net DIR` at its end when it has a shmrdmad.
+  Networks keep running across an `ltvm update`, so that command line
+  must stay valid.
 
 ## Shared RAM: shmrdma and shmnet
 
 A cluster created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
-forks with shared RAM, which shmrdmad needs. Each fork network starts
-its own daemon in its `.fn-*` directory (`shmrdma.fork_daemon`), since
-all forks of a template have the same addresses, and stops it when the
-network ends. QEMU starts paused on an empty memfd, and the template's
-RAM is copied into it after memory admission, before the device state
-loads. Such a node counts at its whole `mem`, not the measured PSS. In
-the guest the private segment is eth1 and extra NICs start at eth2
-(`VMInfo.first_extra_nic`). NICs off the daemon's switch, or with a
-subnet, node or socket of their own, still use ordinary VMs, and so do
-single VMs.
+forks with shared RAM, which shmrdmad needs. The network's own shmrdmad
+serves those devices too, with its sockets in the `.fn-*` directory
+(`shmrdma.fork_daemon`), since all forks of a template have the same
+addresses. So they end with the network, and a crash of that process
+takes the nodes' private segment with it. QEMU starts paused on an empty
+memfd, and the template's RAM is copied into it after memory admission,
+before the device state loads. Such a node counts at its whole `mem`,
+not the measured PSS. In the guest the private segment is eth1 and extra
+NICs start at eth2 (`VMInfo.first_extra_nic`). NICs off the daemon's
+switch, or with a subnet, node or socket of their own, still use
+ordinary VMs, and so do single VMs.
 
 ## What shares a template
 
