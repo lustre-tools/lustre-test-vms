@@ -113,7 +113,7 @@ fork, where a mounted template takes about a minute to build.
 ## Clusters
 
 The nodes of a cluster fork are let through as one, all of them or none
-(`qemu_run.launch_together`), so clusters come up side by side and none
+(`vm_launch.launch_together`), so clusters come up side by side and none
 waits for memory with half of its nodes up.
 Admission wants the PSS of every running fork, about 30 ms each on a
 busy host, so `launch_together` reads them before it takes the lock

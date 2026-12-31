@@ -23,7 +23,7 @@ no candidate, `QueueWatch.tick` logs it once per spell and records a
 `hold` event; `admitting()` stays false, so creates wait, and nothing
 else is touched.
 
-Lines: soft (`packing_soft`, default `qemu_run.watch_reserve()`, the
+Lines: soft (`packing_soft`, default `host_memory.watch_reserve()`, the
 reserved count's reserve with its 8 GiB cap, not pooled admission's 4
 GiB, so Sookie keeps 8, 4 and 2 GiB), hard (half), kill (a quarter),
 resume halfway between hard and soft.  Under soft, or swap-out over
@@ -78,7 +78,7 @@ and equal use never waits, so two queues cannot hold each other.
 
 The check runs twice: `Queue.share_hold` (from `gate`, polling
 `Ops.share_yield` every POLL_S), so a held queue does not spend create's
-`--wait`, and `qemu_run._share_shortfall` under the launch lock, so the
+`--wait`, and `admission._share_shortfall` under the launch lock, so the
 room a stopping VM frees goes to the queue furthest below its share
 whichever launch looks first.
 
@@ -106,7 +106,7 @@ queue dir, weight, pid, user, start, `target_minutes`) once its watcher
 starts and holds an flock on it for the run; a create waiting for room
 (at the gate, or in `launch_qemu` after its first refusal, for a queue
 guest only) holds one on a `w-*.json` (owner, `want_mb`, `want_cpus`:
-`qemu_run.queue_want`, the KSM prior share of `basis(-m)` and
+`admission.queue_want`, the KSM prior share of `basis(-m)` and
 `CPU_PRIORS`).
 The files are [ltvm_pkg/lockfiles.py](../../ltvm_pkg/lockfiles.py)'s, as
 build slots, places in line and disk reservations are: `Held` makes one
