@@ -417,8 +417,14 @@ class TestAllocIp:
             registry.mkdir(parents=True)
             registry.chmod(0o2770)
         if problem == "unwritable":
+            # Of the registry only: the VMs' own directory is asked too.
+            real_access = os.access
             monkeypatch.setattr(
-                bridge_addresses.os, "access", lambda *a, **kw: False
+                os,
+                "access",
+                lambda p, mode, **kw: (
+                    p != registry and real_access(p, mode, **kw)
+                ),
             )
         elif problem == "world writable":
             registry.chmod(0o2777)
