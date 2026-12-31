@@ -25,6 +25,7 @@ from ltvm_pkg import (
     queue_control,
     queue_ops,
     queue_watch,
+    suite_schedule,
 )
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -223,7 +224,7 @@ class TestSet:
         def raise_limit(n: int, vm: str) -> None:
             if n == 1:
                 _write_control(tmp_path, max_vms=3)
-                q.apply_control()
+                q.scheduler.apply_control()
 
         ops.on_start = raise_limit
         q.run()
@@ -245,9 +246,9 @@ class TestSet:
         q = _queue(tmp_path, jobs, ops, max_vms=3, resource_target=25)
         q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
-            sq.suite_schedule,
+            suite_schedule,
             "host",
-            lambda target, owner, disk, caps: sq.suite_schedule.Host(
+            lambda target, owner, disk, caps: suite_schedule.Host(
                 int(12_000 * target / 100), 10, 24, disk, caps
             ),
         )
@@ -275,7 +276,7 @@ class TestSet:
         def lower(n: int, vm: str) -> None:
             if n == 2:
                 _write_control(tmp_path, max_vms=1)
-                q.apply_control()
+                q.scheduler.apply_control()
 
         ops.on_start = lower
         q.run()
@@ -298,15 +299,15 @@ class TestSet:
         jobs = [_job("a", ["1"], 60)]
         ops = HookOps({"a": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.slots = {"single": {1, 2}}
-        assert q.over_limit("single")
+        q.scheduler.slots = {"single": {1, 2}}
+        assert q.scheduler.over_limit("single")
         q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 0}))
         q.disk.wait = lambda seconds: None  # type: ignore[method-assign]
         rec = q.vm_record("tt-q2", 2)
         with pytest.raises(sq.Retire):
             q.gate("tt-q2")
-        assert q.retire("single", 2)
-        assert not q.retire("single", 1)
+        assert q.scheduler.retire("single", 2)
+        assert not q.scheduler.retire("single", 1)
         assert rec["destroyed"] is None  # bring_up marks it, not gate
 
     def test_control_values(self) -> None:
@@ -328,7 +329,7 @@ class TestSet:
     def test_a_bad_control_file_is_ignored(self, tmp_path: Path) -> None:
         q = _queue(tmp_path, [], HookOps({}), max_vms=2)
         _write_control(tmp_path, max_vms=0)
-        q.apply_control()
+        q.scheduler.apply_control()
         assert q.cfg["max_vms"] == 2
         assert not (tmp_path / queue_base.CONTROL).exists()
         assert "ignoring" in _log(tmp_path)

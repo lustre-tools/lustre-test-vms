@@ -396,9 +396,9 @@ class TestGate:
 def test_stagger_grants_ready_creates_in_dispatch_order(tmp_path: Path) -> None:
     jobs = [_job("early", ["1"], 120), _job("late", ["1"], 60)]
     q = _queue(tmp_path, jobs, FakeOps({}), fork=True, resource_target=85)
-    q.allocations = {"tt-1": (jobs[0], 1.0), "tt-2": (jobs[1], 2.0)}
+    q.scheduler.allocations = {"tt-1": (jobs[0], 1.0), "tt-2": (jobs[1], 2.0)}
     q.next_create = queue_base.now() + 10
-    waiting = {name: threading.Event() for name in q.allocations}
+    waiting = {name: threading.Event() for name in q.scheduler.allocations}
     finished = []
 
     def hold(name: str, reason: str):

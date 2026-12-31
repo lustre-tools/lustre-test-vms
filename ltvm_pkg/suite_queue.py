@@ -51,15 +51,12 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import (
     admission,
-    disk_floor,
-    disk_reserve,
-    disk_usage,
     launch_waits,
     mem_packing,
     mem_pool,
@@ -69,18 +66,15 @@ from . import (
     queue_base,
     queue_share,
     random_order,
-    resource_estimate,
     run_record,
     suite_fork,
     suite_plan,
     suite_require,
     suite_run,
-    suite_schedule,
     suite_shape,
     vm_fork,
 )
 from .queue_base import (
-    CONTROL,
     FRAMEWORK_STEPS,
     MAX_ATTEMPTS,
     MAX_SETUP_FAILURES,
@@ -88,11 +82,9 @@ from .queue_base import (
     WAIT_WINDOW,
     Outcome,
     _fmt,
-    control_values,
     fills_targets,
     fork_group,
     job_shape,
-    machine_caps,
     paused_seconds,
     retry_exclusions,
     run_order,
@@ -101,11 +93,12 @@ from .queue_base import (
     wait_label,
 )
 from .queue_forks import Forks, fork_builder
-from .queue_mounts import Mounts, RestoreLost, run_key, snapshot_key
+from .queue_mounts import Mounts, RestoreLost, run_key
 from .queue_ops import NotOurs, Ops, unmerged
+from .queue_scheduler import Scheduler
 from .queue_state import QueueState
 from .queue_summary import mandatory_report
-from .queue_watch import DISK_POLL_S, DiskWatch, FollowedRun
+from .queue_watch import DISK_POLL_S, FollowedRun
 from .suite_run import RunStatus, Unreachable
 from .suite_shape import keeps_mounted
 from .vm_state import (
@@ -116,11 +109,6 @@ from .vm_state import (
 # How long a node may not answer before its job is lost.  A crash,
 # dumped and rebooted, is back well inside it.
 LOST_SECONDS = 600
-SHAPE_RETRY_SECONDS = 15.0
-
-
-# How long the scheduler finds no disk for a machine before it says so.
-SHORT_LOG_SECONDS = 60.0
 
 
 # -- talking to ltvm and the guest ----------------------------------------
@@ -153,6 +141,7 @@ class Queue(QueueState):
         super().__init__(qdir, state, ops, use_json)
         self.mounts = Mounts(self)
         self.forks = Forks(self, self.mounts)
+        self.scheduler = Scheduler(self, self.forks, self.mounts)
         self.lost_seconds = LOST_SECONDS
         # One cluster create at a time: two that each got some of their
         # nodes would wait on each other for memory.  A fork starts all of
@@ -162,27 +151,8 @@ class Queue(QueueState):
         self.stagger = threading.Condition()
         self.create_order: dict[str, float] = {}
         self.next_create = 0.0
-        # The worker slots running, per kind of machine, by index: a
-        # slot over the kind's limit (lowered by --set) retires when its
-        # job ends.
-        self.slots: dict[str, set[int]] = {}
         self.threads: list[threading.Thread] = []
-        self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
-        # Those of them no worker has any more, whose machine could not
-        # be destroyed: it is still up, so it keeps its room and its place
-        # under the limit.
-        self.left_over: set[str] = set()
-        self.unavailable: dict[str, tuple[float, str]] = {}
-        # Worker errors per shape since one of its jobs last ended.
-        self.worker_errors: Counter[str] = Counter()
-        self.capacity: suite_schedule.Host | None = None
-        self.short: dict[str, str] = {}
-        self.resource_jobs: dict[
-            tuple[str, str, str],
-            tuple[disk_reserve.Machine, dict[str, resource_estimate.Estimate]],
-        ] = {}
         self.changed = threading.Event()
-        self.resource_dirty = True
         self.timing = suite_plan.TimingStore()
 
     def stop(self) -> None:
@@ -214,46 +184,7 @@ class Queue(QueueState):
                 for task in stops:
                     task.result()
 
-    def over_limit(self, kind: str) -> bool:
-        """More slots of *kind* run than its limit allows (--set)."""
-        with self.lock:
-            return len(self.slots.get(kind, ())) > self.max_of(kind)
-
-    def retire(self, kind: str, idx: int) -> bool:
-        """Retire slot *idx* if its kind has more slots than its limit:
-        True when the slot should destroy its machine and stop."""
-        with self.lock:
-            slots = self.slots.get(kind, set())
-            if idx in slots and len(slots) > self.max_of(kind):
-                slots.discard(idx)
-                return True
-            return False
-
     # -- jobs
-
-    def pending_for(
-        self, vm: str, shape: str = "single"
-    ) -> list[dict[str, Any]]:
-        """The pending jobs of *shape* that *vm* may take: not one that
-        gets a fork of its own, nor a fresh one (mark_fresh) once it has
-        run a job."""
-        rec = self.live_record(vm) or {}
-        ran = bool(rec.get("ran"))
-        snap = self.mounts.usable_snapshot(rec, shape)
-        return [
-            j
-            for j in self.jobs()
-            if j["state"] == "pending"
-            and job_shape(j) == shape
-            and not fork_group(j)
-            and not (
-                ran
-                and j.get("fresh")
-                # A restore brings back the guest as it was before any
-                # job ran.
-                and not (snap and snap["key"] == snapshot_key(j))
-            )
-        ]
 
     def job_timeout(self, job: dict[str, Any]) -> float:
         """The limit on one attempt: --job-timeout, else four times the
@@ -506,7 +437,7 @@ class Queue(QueueState):
                         job,
                         template.key,
                     )
-                    self.resource_dirty = True
+                    self.scheduler.resource_dirty = True
                     return None
                 self.forks.leases[digest] = borrowed[1]
             template.references += 1
@@ -658,7 +589,7 @@ class Queue(QueueState):
             self.log(f"{vm}: waiting, host memory {w.level()}")
             with self.held(vm, "memory"):
                 while not self.stopping and not w.admitting():
-                    if self.over_limit(kind):
+                    if self.scheduler.over_limit(kind):
                         raise Retire(vm)
                     w.changed.wait(mem_watch.POLL_S)
         self.share_hold(vm, shape, budgets)
@@ -677,7 +608,7 @@ class Queue(QueueState):
 
     def stagger_scheduled_create(self, vm: str, interval: float) -> None:
         with self.lock:
-            allocation = self.allocations.get(vm)
+            allocation = self.scheduler.allocations.get(vm)
             order = (
                 allocation[1] if allocation is not None else queue_base.now()
             )
@@ -717,7 +648,7 @@ class Queue(QueueState):
             return
         kind = self.kind_of(shape)
         with self.lock:
-            allocation = self.allocations.get(vm)
+            allocation = self.scheduler.allocations.get(vm)
             suite = allocation[0]["suite"] if allocation is not None else None
         since: float | None = None
         with contextlib.ExitStack() as hold:
@@ -725,7 +656,7 @@ class Queue(QueueState):
                 r = d.admit(vm, shape, suite)
                 if r.ok:
                     break
-                if self.over_limit(kind):
+                if self.scheduler.over_limit(kind):
                     raise Retire(vm)
                 if since is None:
                     since = queue_base.now()
@@ -743,7 +674,7 @@ class Queue(QueueState):
         room is further below its share than this one would be without
         it (queue_share.release_to).  Its worker then makes a machine
         again when share_hold lets it."""
-        if self.registration is None or not self.pending_of(shape):
+        if self.registration is None or not self.scheduler.pending_of(shape):
             return False
         other = self.ops.share_release(shape)
         if other is None:
@@ -1753,13 +1684,6 @@ class Queue(QueueState):
 
     # -- workers
 
-    def pending_of(self, shape: str) -> int:
-        return sum(
-            1
-            for j in self.jobs()
-            if j["state"] == "pending" and job_shape(j) == shape
-        )
-
     def retire_after_job(self, vm: str, shape: str, outcome: Outcome) -> bool:
         rec = self.live_record(vm) or {}
         return bool(
@@ -1782,7 +1706,7 @@ class Queue(QueueState):
         another, and destroy it when it is to run no more."""
         vm = self.machine_name(kind, idx)
         up = adopt is not None
-        allocation = self.allocations.get(vm)
+        allocation = self.scheduler.allocations.get(vm)
         planned = allocation[0] if not up and allocation is not None else None
         starting = adopt if adopt is not None else planned
         shape = job_shape(starting) if starting is not None else ""
@@ -1806,7 +1730,7 @@ class Queue(QueueState):
                         return
                     up = False
                 ended = False
-                if self.retire(kind, idx):
+                if self.scheduler.retire(kind, idx):
                     if up or self.live_record(vm) is not None:
                         self.log(
                             f"{vm}: more {kind} machines than the limit of "
@@ -1814,7 +1738,7 @@ class Queue(QueueState):
                         )
                         self.tear_down(vm, shape or None)
                     return
-                if up and not self.pending_for(vm, shape):
+                if up and not self.scheduler.pending_for(vm, shape):
                     # Nothing left of this shape that this machine may
                     # run; a fresh job of it gets a new machine.
                     if not self.tear_down(vm, shape):
@@ -1847,7 +1771,9 @@ class Queue(QueueState):
                     if not up:
                         failures += 1
                         if failures >= MAX_SETUP_FAILURES:
-                            self.block_shape(shape, "create or deploy failed")
+                            self.scheduler.block_shape(
+                                shape, "create or deploy failed"
+                            )
                             self.log(
                                 f"{vm}: could not make the VM "
                                 f"{failures} times; this worker stops"
@@ -1855,14 +1781,14 @@ class Queue(QueueState):
                             break
                         continue
                     with self.lock:
-                        self.unavailable.pop(shape, None)
-                job = job or planned or self.take_ready(vm, shape)
+                        self.scheduler.unavailable.pop(shape, None)
+                job = job or planned or self.scheduler.take_ready(vm, shape)
                 planned = None
                 if job is None:
                     break
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
-                self.worker_errors.pop(shape, None)
+                self.scheduler.worker_errors.pop(shape, None)
                 if self.retire_after_job(vm, shape, outcome):
                     if not self.tear_down(vm, shape):
                         return
@@ -1903,7 +1829,7 @@ class Queue(QueueState):
                 else:
                     errors += 1
                     self.log(f"{vm}: worker error: {e!r}")
-                    self.count_error(shape)
+                    self.scheduler.count_error(shape)
                 if job is not None:
                     self.drop_attempt(job)
                     job = None
@@ -1922,7 +1848,7 @@ class Queue(QueueState):
 
     def spawn(self, kind: str, idx: int, adopt: dict[str, Any] | None) -> None:
         """Start worker slot *idx* of *kind* (under self.lock)."""
-        self.slots.setdefault(kind, set()).add(idx)
+        self.scheduler.slots.setdefault(kind, set()).add(idx)
         t = threading.Thread(
             target=self._slot,
             args=(idx, adopt, kind),
@@ -1937,17 +1863,17 @@ class Queue(QueueState):
             self.worker(idx, adopt, kind)
         finally:
             with self.lock:
-                self.slots.get(kind, set()).discard(idx)
+                self.scheduler.slots.get(kind, set()).discard(idx)
                 vm = self.machine_name(kind, idx)
-                allocation = self.allocations.get(vm)
+                allocation = self.scheduler.allocations.get(vm)
                 if allocation is not None and not self.stopping:
                     j = allocation[0]
                     if j["state"] == "assigned" and j.get("vm") == vm:
                         self.release(j)
                 if self.live_record(vm) is None:
-                    self.allocations.pop(vm, None)
+                    self.scheduler.allocations.pop(vm, None)
                 else:
-                    self.left_over.add(vm)
+                    self.scheduler.left_over.add(vm)
                 self.changed.set()
 
     def record_timewarp(self, j: dict[str, Any], att: dict[str, Any]) -> None:
@@ -1977,300 +1903,13 @@ class Queue(QueueState):
             self.timewarp_key(j, self.planned_vcpus(job_shape(j))), factor
         )
 
-    def block_shape(self, shape: str, reason: str) -> None:
-        with self.lock:
-            t = time.monotonic()
-            if previous := self.unavailable.get(shape):
-                if previous[0] <= t:
-                    self.unavailable[shape] = (math.inf, reason)
-                return
-            self.unavailable[shape] = (t + SHAPE_RETRY_SECONDS, reason)
-            self.log(
-                f"{shape}: {reason}, retrying in {_fmt(SHAPE_RETRY_SECONDS)}"
-            )
-
-    def count_error(self, shape: str) -> None:
-        """Give *shape* up after as many worker errors in a row as failed
-        setups: its next job would only meet the same one, all night."""
-        with self.lock:
-            self.worker_errors[shape] += 1
-            if self.worker_errors[shape] >= 2 * MAX_SETUP_FAILURES:
-                self.unavailable[shape] = (math.inf, "worker errors")
-
-    def resource_key(
-        self, job: dict[str, Any], vm: str | None = None
-    ) -> tuple[str, str, str]:
-        name = vm or job.get("vm")
-        rec = self.live_record(name) if name else None
-        if name in self.forks.sources:
-            mode = disk_usage.TEMPLATE
-        elif rec is not None:
-            mode = DiskWatch.job_kind(rec)
-        else:
-            group = fork_group(job)
-            if group in self.forks.pending:
-                mode = disk_usage.TEMPLATE
-            else:
-                mode = (
-                    disk_usage.FORK
-                    if group in self.forks.ready
-                    else disk_usage.ORDINARY
-                )
-        return job_shape(job), job["suite"], mode
-
-    def refresh_resources(self) -> None:
-        assert self.disk is not None
-        with self.lock:
-            for name in list(self.forks.sources):
-                rec = self.live_record(name)
-                if (
-                    rec
-                    and rec["result"]
-                    in ("template cancelled", "template cleanup pending")
-                    and not self.ops.exists(name, self.shape_of(name))
-                ):
-                    self.not_made(rec)
-                    self.allocations.pop(name, None)
-                    self.forks.sources.remove(name)
-            keys = {self.resource_key(j) for j in self.jobs()}
-            caps = machine_caps(self.cfg)
-            target = self.cfg["resource_target"]
-        resources = {
-            (shape, suite, mode): (
-                self.disk.candidate(shape, suite, kind=mode),
-                self.disk.forecast(shape, [suite], kind=mode),
-            )
-            for shape, suite, mode in keys
-        }
-        room = (
-            self.disk.planning_baseline(m for m, _ in resources.values())
-            if self.disk.floor
-            else None
-        )
-        capacity = suite_schedule.host(
-            target,
-            self.ops.owner,
-            {
-                str(f.path): max(0, f.free - f.owed - room.floor)
-                for f in room.filesystems
-            }
-            if room is not None
-            else {},
-            caps,
-        )
-        if room is not None:
-            capacity = replace(
-                capacity,
-                disk_paths={
-                    path: str(f.path)
-                    for f in room.filesystems
-                    for path in f.paths
-                },
-                disk_k=disk_floor.packing_k(),
-            )
-        with self.lock:
-            self.capacity = capacity
-            self.resource_jobs = resources
-            self.resource_dirty = False
-
-    def scheduled_job(
-        self,
-        j: dict[str, Any],
-        vm: str | None = None,
-        *,
-        active: str | None = None,
-    ) -> suite_schedule.Job:
-        assert self.capacity is not None
-        shape = job_shape(j)
-        spec = self.ops.spec(shape)
-        nodes, _, mem = suite_shape.size(spec)
-        vcpus = self.planned_vcpus(shape)
-        kind = self.kind_of(shape)
-        resource_key = self.resource_key(j, vm or active)
-        rec = self.live_record(active or vm or "")
-        machine, forecast = self.resource_jobs.get(resource_key, (None, {}))
-        if self.disk is not None:
-            if machine is None:
-                _, suite, mode = resource_key
-                machine = self.disk.candidate(shape, suite, kind=mode)
-                forecast = self.disk.forecast(shape, [suite], kind=mode)
-            if active and rec and self.disk._counted(rec):
-                machine = self.disk._machine(rec)
-            if resource_key[2] == disk_usage.TEMPLATE and machine is not None:
-                machine = replace(machine, snap_dir=machine.root_dir)
-        forked = resource_key[2] == disk_usage.FORK
-        source = resource_key[2] == disk_usage.TEMPLATE
-        pooled_working_set = bool(
-            (forked or source)
-            and self.capacity.pool is not None
-            and resource_estimate.MEMORY in forecast
-        )
-        template = (
-            self.forks.templates.get(self.forks.ready.get(fork_group(j), ""))
-            if forked and not pooled_working_set
-            else None
-        )
-        if template is not None:
-            mem = template.working_mb
-        elif forked and rec is not None and not pooled_working_set:
-            mem = int(rec.get("fork_working_mb") or mem)
-        demand = self.capacity.demand(
-            kind,
-            nodes,
-            math.ceil(mem / nodes),
-            vcpus,
-            forked or source or unmerged(self.cfg, spec),
-            machine,
-            forecast,
-            pool_unmerged=pooled_working_set,
-        )
-        if active and self.capacity.held:
-            names = (rec or {}).get("resource_nodes") or suite_shape.node_names(
-                active, spec
-            )
-            held = sum(self.capacity.held.get(name, 0) for name in names)
-            demand = replace(demand, mem=max(demand.mem, held))
-        mount = suite_plan.MOUNT_JOB_SECONDS
-        reuse = mount - float(j.get("setup", mount))
-        if vm and rec and rec.get("mounted") == run_key(j):
-            reuse -= mount - suite_plan.KEPT_MOUNT_JOB_SECONDS
-        setup = reuse if vm else suite_schedule.BRING_UP[kind] + reuse
-        if forked:
-            startup = 8.0 if kind == suite_shape.CLUSTER else 3.0
-            setup += startup
-            if not j.get("fork_base"):
-                setup += suite_plan.KEPT_MOUNT_JOB_SECONDS - mount
-            if not vm:
-                setup -= suite_schedule.BRING_UP[kind]
-        suite, env = run_key(j)
-        key = (suite, *env)
-        return suite_schedule.Job(
-            j,
-            shape,
-            demand,
-            setup,
-            reuse,
-            key if not forked and keeps_mounted(self.cfg, spec) else (),
-            reusable=not forked,
-        )
-
-    def select_job(self, vm: str | None = None) -> suite_schedule.Job | None:
-        if self.capacity is None or self.stopping:
-            return None
-        t = queue_base.now()
-        active = []
-        for name, (entry, since) in self.allocations.items():
-            if name == vm:
-                continue
-            j = self.scheduled_job(entry, active=name)
-            att = (entry.get("attempts") or [{}])[-1]
-            if entry["state"] == "running" and att.get("vm") == name:
-                since = att["started"]
-                j.setup = 0.0
-            reserve = (
-                suite_schedule.BRING_UP[j.demand.kind]
-                + suite_plan.MOUNT_JOB_SECONDS
-                if name in self.forks.sources
-                else j.reserve
-            )
-            left = reserve - (t - since)
-            if name in self.left_over:
-                left = math.inf
-            # An overrun is still holding its entire machine.
-            active.append(
-                suite_schedule.Allocation(
-                    j.demand, left if left > 0 else reserve
-                )
-            )
-        usable = (
-            {id(j) for j in self.pending_for(vm, self.shape_of(vm))}
-            if vm
-            else set()
-        )
-        retry_at = time.monotonic()
-        pending = [
-            self.scheduled_job(j, vm if id(j) in usable else None)
-            for j in self.jobs()
-            if j["state"] == "pending"
-            and fork_group(j) not in self.forks.building
-            and (
-                id(j) in usable
-                or self.unavailable.get(job_shape(j), (0.0, ""))[0] <= retry_at
-            )
-            and self.max_of(self.kind_of(job_shape(j))) > 0
-            and not self.over_limit(self.kind_of(job_shape(j)))
-        ]
-        chosen = suite_schedule.choose(
-            pending, active, self.capacity, reusable=usable
-        )
-        if vm is None:
-            self.short = {}
-            if chosen is None and pending:
-                head = max(pending, key=lambda j: float(j.entry["est"]))
-                self.short = self.capacity.lacks(
-                    [*(a.demand for a in active), head.demand]
-                )
-        return chosen
-
-    def note_short(self) -> None:
-        """Record what keeps the next machine from being made, for
-        --status.  A lack of disk is logged too, once it has lasted: the
-        queue may then sit with few machines, or none."""
-        was = self.state.get("short")
-        if not self.short:
-            if was:
-                self.state["short"] = None
-                self.save()
-            return
-        if was and was["reasons"].keys() == self.short.keys():
-            since, logged = was["since"], was["logged"]
-        else:
-            since, logged = queue_base.now(), False
-        if (
-            "disk" in self.short
-            and not logged
-            and queue_base.now() - since >= SHORT_LOG_SECONDS
-        ):
-            self.log(f"no room for another machine: {self.short['disk']}")
-            logged = True
-        entry = {"reasons": self.short, "since": since, "logged": logged}
-        if entry != was:
-            self.state["short"] = entry
-            self.save()
-
-    def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
-        job["state"] = "assigned"
-        job["vm"] = vm
-        self.allocations[vm] = (job, queue_base.now())
-        self.save()
-
-    def take_ready(self, vm: str, shape: str) -> dict[str, Any] | None:
-        """Reserve the job the scheduler has for *vm*, which is up, or one
-        of the suite *vm* has mounted from its last run when that is at
-        least half as long: it saves the cleanup, format and mount, and
-        the half keeps the long jobs going first."""
-        with self.lock:
-            selected = self.select_job(vm)
-            mine = self.pending_for(vm, shape)
-            if selected is None or selected.entry not in mine:
-                return None
-            job = selected.entry
-            last = (self.live_record(vm) or {}).get("mounted")
-            same = [j for j in mine if last and run_key(j) == last]
-            if same:
-                longest = max(same, key=lambda j: float(j["est"]))
-                if 2 * longest["est"] >= job["est"]:
-                    job = longest
-            self.reserve_job(vm, job)
-            return job
-
     def schedule_template(self, group: str) -> None:
         task = self.forks.pending.pop(group)
         index, job, _ = task
         name = self.forks.source_name(index)
         self.forks.building.add(group)
         self.forks.sources.add(name)
-        self.allocations[name] = (job, queue_base.now())
+        self.scheduler.allocations[name] = (job, queue_base.now())
 
         def build() -> None:
             try:
@@ -2280,11 +1919,11 @@ class Queue(QueueState):
             finally:
                 with self.lock:
                     if not self.ops.exists(name, job_shape(job)):
-                        self.allocations.pop(name, None)
+                        self.scheduler.allocations.pop(name, None)
                         self.forks.sources.discard(name)
                     else:
-                        self.left_over.add(name)
-                    self.resource_dirty = True
+                        self.scheduler.left_over.add(name)
+                    self.scheduler.resource_dirty = True
                     self.changed.set()
 
         thread = threading.Thread(target=build, name=name, daemon=True)
@@ -2297,16 +1936,16 @@ class Queue(QueueState):
             for j in self.jobs():
                 if j["state"] == "running" and (vm := j.get("vm")):
                     self.log(f"{vm}: following {j['id']}")
-                    self.allocations[vm] = (j, queue_base.now())
+                    self.scheduler.allocations[vm] = (j, queue_base.now())
                     self.spawn(self.kind_of(job_shape(j)), self.index_of(vm), j)
         refresh = 0.0
         while not self.stopping:
-            self.apply_control()
-            if queue_base.now() >= refresh or self.resource_dirty:
-                self.refresh_resources()
+            self.scheduler.apply_control()
+            if queue_base.now() >= refresh or self.scheduler.resource_dirty:
+                self.scheduler.refresh_resources()
                 refresh = queue_base.now() + 5.0
             with self.lock:
-                while (selected := self.select_job()) is not None:
+                while (selected := self.scheduler.select_job()) is not None:
                     group = fork_group(selected.entry)
                     if group in self.forks.pending:
                         self.schedule_template(group)
@@ -2315,19 +1954,19 @@ class Queue(QueueState):
                     for idx in range(1, len(self.jobs()) + 1):
                         vm = self.machine_name(kind, idx)
                         if (
-                            vm not in self.allocations
+                            vm not in self.scheduler.allocations
                             and self.live_record(vm) is None
                             and not self.ops.exists(vm, selected.shape)
                         ):
                             break
                     else:
-                        self.block_shape(
+                        self.scheduler.block_shape(
                             selected.shape, "no unused machine name"
                         )
                         continue
-                    self.reserve_job(vm, selected.entry)
+                    self.scheduler.reserve_job(vm, selected.entry)
                     self.spawn(kind, idx, None)
-                self.note_short()
+                self.scheduler.note_short()
                 self.threads = [t for t in self.threads if t.is_alive()]
                 if not self.threads:
                     pending = Counter(
@@ -2336,9 +1975,9 @@ class Queue(QueueState):
                         if j["state"] == "pending"
                     )
                     blocked = {
-                        s: self.unavailable[s]
+                        s: self.scheduler.unavailable[s]
                         for s in pending
-                        if s in self.unavailable
+                        if s in self.scheduler.unavailable
                     }
                     if not any(
                         retry < math.inf
@@ -2349,58 +1988,11 @@ class Queue(QueueState):
                             self.log(
                                 f"{shape}: {pending[shape]} pending jobs left after {reason}"
                             )
-                        for reason in self.short.values():
+                        for reason in self.scheduler.short.values():
                             self.log(f"pending jobs left: {reason}")
                         break
             self.changed.wait(1)
             self.changed.clear()
-
-    def apply_control(self) -> None:
-        """Take the limits `--set` left in CONTROL: under a raised limit
-        more machines start as there is room; a lowered one lets the
-        running jobs finish, and each slot over it then destroys its
-        machine and stops."""
-        path = self.qdir / CONTROL
-        if self.stopping or not path.exists():
-            return
-        taking = self.qdir / f".{CONTROL}.applying"
-        try:
-            os.replace(path, taking)
-            want = json.loads(taking.read_text())
-            if not isinstance(want, dict):
-                raise ValueError("not a JSON object")
-        except (OSError, ValueError) as e:
-            self.log(f"ignoring {path}: {e}")
-            return
-        finally:
-            taking.unlink(missing_ok=True)
-        try:
-            new = control_values(want)
-        except ValueError as e:
-            self.log(f"ignoring {path}: {e}")
-            return
-        changes = []
-        with self.lock:
-            for key, value in new.items():
-                old = self.cfg.get(key)
-                if value != old:
-                    self.resource_dirty = True
-                    changes.append(f"{key} {old} -> {value}")
-                    self.cfg[key] = value
-            if changes:
-                self.save()
-        if not changes:
-            return
-        self.log(f"--set: {', '.join(changes)}")
-        if "disk_floor" in new and self.disk is not None:
-            self.disk.floor = disk_floor.floor_of(self.cfg)
-        for kind in suite_shape.KINDS:
-            surplus = len(self.slots.get(kind, ())) - self.max_of(kind)
-            if surplus > 0:
-                self.log(
-                    f"{surplus} {kind} machine(s) over the limit: each is "
-                    "destroyed when its job ends"
-                )
 
 
 class Retire(Exception):

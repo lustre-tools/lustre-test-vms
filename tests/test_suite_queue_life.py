@@ -158,7 +158,7 @@ def on_disk(where: Path) -> dict[str, Any]:
 
 def _work(q: sq.Queue) -> None:
     """The one job on its machine's worker, in this thread."""
-    q.reserve_job("tt-q1", q.jobs()[0])
+    q.scheduler.reserve_job("tt-q1", q.jobs()[0])
     q.worker(1)
 
 
@@ -1005,7 +1005,7 @@ class TestClockStop:
             tmp_path, clock, [script, *rest], timewarp=True, **cfg
         )
         assert q.bring_up("tt-q1", 1)
-        q.reserve_job("tt-q1", job)
+        q.scheduler.reserve_job("tt-q1", job)
         assert q.launch("tt-q1", job) is None
         looks = script.pop("looks", None)
         new = _reopen(q, clock)

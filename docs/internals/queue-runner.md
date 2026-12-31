@@ -1,7 +1,7 @@
 # The suite queue: how it runs
 
 Read this before changing `suite_queue.py`, `queue_state.py`,
-`queue_ops.py`, `queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
+`queue_scheduler.py`, `queue_ops.py`, `queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
 `queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
 parts of `ltvm suite queue`:
 
@@ -55,6 +55,10 @@ timing store. The option defaults to off.
 - `Queue` (`suite_queue.py`) is that state and the threads that work on
   it: the dispatcher (`run`), a `worker` per machine and the template
   builders.
+- `Scheduler` (`queue_scheduler.py`) decides which pending job goes on
+  which machine, from the room of the host (`refresh_resources`, every 5
+  s), the machines that hold some of it (`allocations`) and the limits,
+  `--set`'s included.  `suite_schedule.py` has the arithmetic.
 - `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
   machine has, and takes and restores the snapshots of `--snapshots`.
 - `Forks` (`queue_forks.py`) has the fork templates: which the pending
@@ -108,7 +112,7 @@ Each queue makes its VMs as its own owner (`suite-queue:<dir>`, whatever
 `LTVM_OWNER_ID` says), and deploys to and destroys only VMs of that
 owner: `ltvm create` on a name that exists converges on that VM. A VM it
 cannot destroy stays in the state, its worker stops, and it keeps its
-room and its place under the caps (`Queue.left_over`), though nothing
+room and its place under the caps (`Scheduler.left_over`), though nothing
 waits for it to end.  Four worker errors in a row on a shape give the
 shape up (`count_error`), as four failed setups do (`block_shape`).
 
@@ -186,7 +190,7 @@ floor option writes `control.json` in the queue dir (`CONTROL`); the
 runner's main loop (`Queue.run`, which looks once a second) renames it
 aside, checks it (`control_values`), applies it to the config, saves and
 logs `--set: max_vms 36 -> 20`.  Worker slots are tracked per kind in
-`Queue.slots`: a raised cap or target lets the dispatcher start more
+`Scheduler.slots`: a raised cap or target lets the dispatcher start more
 machines as room allows. After a decrease, running jobs finish before
 excess machines return their room. A worker waiting to create can retire
 when above its machine cap. With no runner, `--set` writes queue.json

@@ -438,7 +438,7 @@ def plan(
         for h in hosts
         for got in (found[h.name],)
     ]
-    assign([planning.scheduled_job(j) for j in jobs], shares)
+    assign([planning.scheduler.scheduled_job(j) for j in jobs], shares)
     return shares, found
 
 

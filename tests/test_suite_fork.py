@@ -34,6 +34,7 @@ from ltvm_pkg import (
     suite_fork,
     suite_queue,
     suite_run,
+    suite_schedule,
     suite_shape,
     vm_claim,
     vm_commands,
@@ -253,7 +254,7 @@ def test_intel_mac_queues_use_ordinary_vms(
     )
     q.forks.cache = fork_cache.Cache(tmp_path / "cache")
     assert q.forks.plan() == []
-    assert q.pending_for("vf1")
+    assert q.scheduler.pending_for("vf1")
     assert not q.forks.cache.root.exists()
 
 
@@ -666,7 +667,7 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
     launches = []
 
     def prepare(group, task, name):
-        assert not q.pending_for("vf1")
+        assert not q.scheduler.pending_for("vf1")
         barrier.wait(3)
         with q.lock:
             q.forks.ready[group] = group
@@ -730,9 +731,9 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
         lambda *a, kind: forecast_kinds.append(kind) or {},
     )
     monkeypatch.setattr(
-        suite_queue.suite_schedule,
+        suite_schedule,
         "host",
-        lambda target, owner, disk, caps: suite_queue.suite_schedule.Host(
+        lambda target, owner, disk, caps: suite_schedule.Host(
             2000, 10, 24, disk, caps
         ),
     )
@@ -741,11 +742,11 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     monkeypatch.setattr(q.forks, "template_inputs", lambda j, checked=None: key)
 
     def build(name, entry, _key):
-        assert q.allocations[name][0] is entry
-        assert q.scheduled_job(entry, active=name).demand.mem > 512
-        assert q.resource_key(entry, name)[2] == "template"
+        assert q.scheduler.allocations[name][0] is entry
+        assert q.scheduler.scheduled_job(entry, active=name).demand.mem > 512
+        assert q.scheduler.resource_key(entry, name)[2] == "template"
         assert entry["state"] == "pending"
-        assert not q.select_job()
+        assert not q.scheduler.select_job()
         if mode == "build-fails":
             return False
         path = q.forks.cache.root / digest
@@ -765,9 +766,9 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
 
     def fork(template, name, owner, wait, **kwargs):
         assert job["state"] == "assigned"
-        assert q.allocations[name][0] is job
-        assert q.scheduled_job(job, active=name).demand.mem == 512
-        assert q.resource_key(job, name)[2] == "fork"
+        assert q.scheduler.allocations[name][0] is job
+        assert q.scheduler.scheduled_job(job, active=name).demand.mem == 512
+        assert q.scheduler.resource_key(job, name)[2] == "fork"
         if mode == "clone-fails":
             raise RuntimeError("restore failed")
         ops.vms.add(name)
@@ -800,7 +801,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
             )
             == 1
         )
-    assert not q.allocations
+    assert not q.scheduler.allocations
 
 
 def test_cluster_template_releases_create_lock_after_nodes_start(
@@ -1026,7 +1027,7 @@ def test_assigned_forks_retry_when_their_shared_template_is_evicted(tmp_path):
     )
     for idx, job in enumerate((first, second), 1):
         job["fork_group"] = "shared"
-        q.reserve_job(f"tt-{idx}", job)
+        q.scheduler.reserve_job(f"tt-{idx}", job)
 
     assert q.bring_up_fork("tt-1", 1, first) is None
     assert q.bring_up_fork("tt-2", 2, second) is None

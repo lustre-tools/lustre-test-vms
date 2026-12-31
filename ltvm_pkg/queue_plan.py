@@ -1129,10 +1129,10 @@ def interop_lines(cfg: dict[str, Any]) -> list[str]:
 
 
 def project_queue(q: Queue, jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    capacity = q.capacity
+    capacity = q.scheduler.capacity
     assert capacity is not None
     result = suite_schedule.project(
-        [q.scheduled_job(j) for j in jobs],
+        [q.scheduler.scheduled_job(j) for j in jobs],
         capacity,
         capacity.packing.stagger
         if capacity.packing and capacity.packing.pooled
@@ -1156,9 +1156,9 @@ def cut_for_resources(
     if cfg.get("explicit_chunk") or not jobs:
         return jobs
     projection = project_queue(q, jobs)
-    capacity = q.capacity
+    capacity = q.scheduler.capacity
     assert capacity is not None
-    work = [q.scheduled_job(j) for j in jobs]
+    work = [q.scheduler.scheduled_job(j) for j in jobs]
     dimensions = [
         sum(j.demand.mem * j.entry["est"] for j in work) / max(1, capacity.mem),
         sum(j.demand.cpu * j.entry["est"] for j in work) / max(1, capacity.cpu),
@@ -1413,7 +1413,7 @@ class QueuePlanner:
         planning.state["jobs"] = jobs
         planning.disk = DiskWatch(planning, disk_floor.floor_of(cfg))
         planning.forks.plan_pending(expire=False)
-        planning.refresh_resources()
+        planning.scheduler.refresh_resources()
         jobs = cut_for_resources(self.cut, jobs, planning)
         headers.job_checks(jobs)
         if (seed := random_seed(cfg)) is not None:

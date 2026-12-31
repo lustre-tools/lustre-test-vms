@@ -23,6 +23,7 @@ from ltvm_pkg import (
     disk_usage,
     queue_base,
     queue_watch,
+    resource_estimate,
     suite_shape,
     vm_cluster,
     vm_commands,
@@ -377,7 +378,7 @@ def test_history_cannot_discount_preallocated_disks(
         create_opts=["--disk-prealloc", "--disk-size=1G"],
     )
     watch = queue_watch.DiskWatch(q, 15 * G)
-    small = sq.resource_estimate.Estimate(M, 0, M)
+    small = resource_estimate.Estimate(M, 0, M)
     monkeypatch.setattr(
         watch,
         "forecast",

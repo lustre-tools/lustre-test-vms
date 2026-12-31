@@ -16,6 +16,7 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_ops,
+    queue_scheduler,
     queue_watch,
     suite_shape,
 )
@@ -148,7 +149,7 @@ class TestARoundsQueue:
     @pytest.fixture(autouse=True)
     def _host(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(mem_snapshot, "host_problems", lambda: [])
-        monkeypatch.setattr(sq, "SHAPE_RETRY_SECONDS", 0)
+        monkeypatch.setattr(queue_scheduler, "SHAPE_RETRY_SECONDS", 0)
 
     def _round(
         self,
