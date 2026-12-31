@@ -926,6 +926,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         page_reporting,
         priv,
         qemu_run,
+        qemu_scope,
         rootless,
         shmrdma,
         shmrdma_req,
@@ -994,7 +995,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     )
     _everywhere(mp, "is_wsl2", _returns(False))
     fake_sys = _Proxy(sys, platform="darwin" if kind.macos else "linux")
-    for mod in (qemu_run, cluster_failover):
+    for mod in (qemu_run, qemu_scope, cluster_failover):
         mp.setattr(mod, "sys", fake_sys)
     mp.setattr(shmrdma, "_LINUX", not kind.macos)
     mp.setattr(
@@ -1079,8 +1080,8 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     mp.setattr(qemu_run, "vhost_net_usable", _returns(kind.vhost_net))
     mp.setenv("LTVM_GUEST_SCOPE", "1" if kind.guest_scope else "0")
     mp.setenv("XDG_RUNTIME_DIR", f"/run/user/{UID}")
-    mp.setattr(qemu_run, "_manager_outlives_login", _returns(True))
-    mp.setattr(qemu_run.secrets, "token_hex", lambda n=4: "c0ffee00"[: 2 * n])
+    mp.setattr(qemu_scope, "_manager_outlives_login", _returns(True))
+    mp.setattr(qemu_scope.secrets, "token_hex", lambda n=4: "c0ffee00"[: 2 * n])
     # Sleeping only moves the clock, so a wait that never ends fails at
     # its deadline without taking the time.
     elapsed = [0.0]
@@ -1095,7 +1096,14 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         monotonic=lambda: elapsed[0],
         sleep=sleep,
     )
-    for mod in (qemu_run, vcpu_pin, vm_commands, cluster_failover, vm_fork):
+    for mod in (
+        qemu_run,
+        qemu_scope,
+        vcpu_pin,
+        vm_commands,
+        cluster_failover,
+        vm_fork,
+    ):
         mp.setattr(mod, "time", clock)
     mp.setattr(mem_snapshot, "time", clock)
     # Memory, CPU and share admission read the host's RAM and load.

@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import remote_host, vm_power, vm_state
+from . import qemu_scope, remote_host, vm_power, vm_state
 from .priv import invoking_user
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, VMNotFound
 
@@ -388,8 +388,6 @@ def _spawn(
 
 def ensure(cluster: str) -> Endpoint:
     """*cluster*'s service, started unless it runs."""
-    from .qemu_run import _guest_scope
-
     if _under_sudo():
         raise PowerApiError(
             f"the host power service of {cluster} runs as you, not as root: "
@@ -400,7 +398,7 @@ def ensure(cluster: str) -> Endpoint:
         if (endpoint := running(cluster)) is not None:
             return endpoint
         # As its guests' QEMUs: not to end with the session that made it.
-        scope = _guest_scope(VMInfo(name=f"power-{cluster}", ip=""))
+        scope = qemu_scope._guest_scope(VMInfo(name=f"power-{cluster}", ip=""))
         for prefix in [scope, []] if scope else [[]]:
             proc = _spawn(cluster, record, prefix)
             deadline = time.monotonic() + _START_TIMEOUT

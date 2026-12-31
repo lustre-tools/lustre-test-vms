@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import launch_hold, vm_state
+from . import launch_hold, qemu_scope, vm_state
 from .artifact_lock import build_lock
 from .nic_spec import socket_path_problem, sun_path_problem
 from .paths import load_meta_safe
@@ -938,10 +938,11 @@ def ensure_daemon(d: Daemon | None = None) -> Daemon:
         binary = binary.resolve()
         for s in (d.rdma_socket, d.net_socket):
             s.unlink(missing_ok=True)
-        from .qemu_run import _guest_scope, _scope_refused
         from .vm_state import VMInfo
 
-        scope = _guest_scope(VMInfo(name=f"shmrdmad-{d.user}", ip=""))
+        scope = qemu_scope._guest_scope(
+            VMInfo(name=f"shmrdmad-{d.user}", ip="")
+        )
         cpus = daemon_cpus()
         if cpus and not shutil.which("taskset"):
             log.warning(
@@ -1006,7 +1007,7 @@ def ensure_daemon(d: Daemon | None = None) -> Daemon:
                 proc.kill()
                 proc.wait()
             d.pid_path.unlink(missing_ok=True)
-            if not (prefix and _scope_refused(d.log_path, logged)):
+            if not (prefix and qemu_scope._scope_refused(d.log_path, logged)):
                 break
         raise RuntimeError(f"shmrdmad did not come up; see {d.log_path}")
 

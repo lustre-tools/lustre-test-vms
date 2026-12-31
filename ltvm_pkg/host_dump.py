@@ -549,7 +549,7 @@ def watch(name: str, log_offset: int) -> int:
 
 def start_watcher(vm: VMInfo, log_offset: int, prefix: list[str]) -> None:
     """Start *vm*'s watcher in the background; *prefix* puts it in a
-    scope of its own, as QEMU's (qemu_run._guest_scope)."""
+    scope of its own, as QEMU's (qemu_scope._guest_scope)."""
     try:
         root = writable_root(vm.name)
         log = open(root / "watch.log", "a")

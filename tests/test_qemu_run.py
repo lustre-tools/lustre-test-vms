@@ -25,6 +25,7 @@ from ltvm_pkg import (
     mem_packing,
     mem_pool,
     qemu_run,
+    qemu_scope,
     vm_state,
 )
 from ltvm_pkg.nic_spec import NicSpec
@@ -277,7 +278,7 @@ def _run_launch(
         patch("ltvm_pkg.qemu_run.time.time", return_value=1700000000),
         # Command construction, not where the guest's cgroup comes from;
         # TestGuestScope covers that.
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch.object(VMInfo, "update_pid"),
         patch.object(VMInfo, "update_last_boot"),
     ):
@@ -1942,7 +1943,7 @@ class TestAdmissionInALimitedCgroup:
         host("pooled")
         monkeypatch.setenv("LTVM_GUEST_SCOPE", "0")
         monkeypatch.setattr(
-            qemu_run, "_PROC_SELF_CGROUP", self.proc / "self-cgroup"
+            qemu_scope, "_PROC_SELF_CGROUP", self.proc / "self-cgroup"
         )
         (self.proc / "self-cgroup").write_text("0::/\n")
         self._limit("/", 32 * GIB, 0)
@@ -1984,7 +1985,7 @@ class TestAdmissionInALimitedCgroup:
         cgroup."""
         host("pooled")
         monkeypatch.setattr(
-            qemu_run, "_PROC_SELF_CGROUP", self.proc / "self-cgroup"
+            qemu_scope, "_PROC_SELF_CGROUP", self.proc / "self-cgroup"
         )
         (self.proc / "self-cgroup").write_text("0::/caller\n")
         self._limit("/caller", 32 * GIB, 31 * GIB)
@@ -2095,7 +2096,7 @@ class TestMemoryBudgetCheck:
     def _no_cgroup_limit(self) -> Iterator[None]:
         with (
             patch("ltvm_pkg.qemu_run._cgroup_memory_limit_mb", return_value=0),
-            patch("ltvm_pkg.qemu_run._guest_cgroup", return_value=None),
+            patch("ltvm_pkg.qemu_scope._guest_cgroup", return_value=None),
         ):
             yield
 
@@ -2108,7 +2109,7 @@ class TestMemoryBudgetCheck:
         slice_path = "/user.slice/user-1000.slice/user@1000.service/x.slice"
         with (
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=16384),
-            patch("ltvm_pkg.qemu_run._guest_cgroup", return_value=slice_path),
+            patch("ltvm_pkg.qemu_scope._guest_cgroup", return_value=slice_path),
             patch(
                 "ltvm_pkg.qemu_run._cgroup_memory_limit_mb", return_value=0
             ) as limit,
@@ -3243,22 +3244,22 @@ class TestGuestScope:
         if linger:
             (lingering / "alice").touch()
         with (
-            patch("ltvm_pkg.qemu_run._PROC_SELF_CGROUP", proc),
-            patch("ltvm_pkg.qemu_run._LINGER_DIR", lingering),
+            patch("ltvm_pkg.qemu_scope._PROC_SELF_CGROUP", proc),
+            patch("ltvm_pkg.qemu_scope._LINGER_DIR", lingering),
             patch(
-                "ltvm_pkg.qemu_run.pwd.getpwuid",
+                "ltvm_pkg.qemu_scope.pwd.getpwuid",
                 return_value=MagicMock(pw_name="alice"),
             ),
             patch.dict("os.environ", env, clear=True),
-            patch("ltvm_pkg.qemu_run.os.geteuid", return_value=euid),
-            patch("ltvm_pkg.qemu_run.sys.platform", "linux"),
+            patch("ltvm_pkg.qemu_scope.os.geteuid", return_value=euid),
+            patch("ltvm_pkg.qemu_scope.sys.platform", "linux"),
             patch(
-                "ltvm_pkg.qemu_run.shutil.which",
+                "ltvm_pkg.qemu_scope.shutil.which",
                 return_value="/usr/bin/systemd-run",
             ),
-            patch("ltvm_pkg.qemu_run.time.time", return_value=1700000000),
+            patch("ltvm_pkg.qemu_scope.time.time", return_value=1700000000),
         ):
-            return qemu_run._guest_scope(vm)
+            return qemu_scope._guest_scope(vm)
 
     def test_a_user_with_a_manager_gets_a_scope_per_guest(
         self, tmp_vmdir: Path
@@ -3345,7 +3346,7 @@ class TestGuestScope:
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
             patch("ltvm_pkg.qemu_run.rootless.readiness", return_value=ready),
             patch(
-                "ltvm_pkg.qemu_run._guest_scope",
+                "ltvm_pkg.qemu_scope._guest_scope",
                 return_value=["systemd-run", "--user", "--scope", "--"],
             ),
             patch.object(VMInfo, "update_pid"),
@@ -3411,13 +3412,13 @@ class TestGuestCgroup:
         """A user whose guests get a scope, with the real _guest_scope."""
         with (
             patch("os.geteuid", return_value=1000),
-            patch("ltvm_pkg.qemu_run.sys.platform", "linux"),
+            patch("ltvm_pkg.qemu_scope.sys.platform", "linux"),
             patch(
-                "ltvm_pkg.qemu_run.shutil.which",
+                "ltvm_pkg.qemu_scope.shutil.which",
                 return_value="/usr/bin/systemd-run",
             ),
             patch(
-                "ltvm_pkg.qemu_run._manager_outlives_login", return_value=True
+                "ltvm_pkg.qemu_scope._manager_outlives_login", return_value=True
             ),
             patch.dict(
                 "os.environ",
@@ -3433,7 +3434,7 @@ class TestGuestCgroup:
     @pytest.mark.parametrize(
         ("name", "nested"),
         [
-            (qemu_run.GUEST_SLICE, "ltvm.slice/ltvm-guests.slice"),
+            (qemu_scope.GUEST_SLICE, "ltvm.slice/ltvm-guests.slice"),
             ("a-b-c.slice", "a.slice/a-b.slice/a-b-c.slice"),
             ("vms.slice", "vms.slice"),
         ],
@@ -3445,10 +3446,10 @@ class TestGuestCgroup:
         vm = _make_vm(tmp_vmdir)
         with (
             self._own_scope(),
-            patch("ltvm_pkg.qemu_run.GUEST_SLICE", name),
+            patch("ltvm_pkg.qemu_scope.GUEST_SLICE", name),
         ):
-            assert f"--slice={name}" in qemu_run._guest_scope(vm)
-            assert qemu_run._guest_cgroup(vm) == f"{self.MANAGER}/{nested}"
+            assert f"--slice={name}" in qemu_scope._guest_scope(vm)
+            assert qemu_scope._guest_cgroup(vm) == f"{self.MANAGER}/{nested}"
 
     def test_the_budget_reads_the_guests_slice(
         self, tmp_vmdir: Path, tmp_path: Path
@@ -3471,29 +3472,29 @@ class TestGuestCgroup:
             patch("ltvm_pkg.qemu_run._cgroup_memory_limit_mb", read),
             patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=65536),
         ):
-            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            budget = qemu_run.memory_budget(qemu_scope._guest_cgroup(vm))
             assert budget is not None and budget.total_mb == 65536
             (manager / "memory.max").write_text(f"{32 << 30}\n")
-            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            budget = qemu_run.memory_budget(qemu_scope._guest_cgroup(vm))
             assert budget is not None and budget.total_mb == 32768
             guests = manager / "ltvm.slice/ltvm-guests.slice"
             guests.mkdir(parents=True)
             (guests / "memory.max").write_text(f"{16 << 30}\n")
-            budget = qemu_run.memory_budget(qemu_run._guest_cgroup(vm))
+            budget = qemu_run.memory_budget(qemu_scope._guest_cgroup(vm))
             assert budget is not None and budget.total_mb == 16384
 
     def test_no_scope_means_the_callers(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)
         with (
             patch("os.geteuid", return_value=1000),
-            patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+            patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         ):
-            assert qemu_run._guest_cgroup(vm) is None
+            assert qemu_scope._guest_cgroup(vm) is None
 
     def test_root_qemu_stays_in_the_callers(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)
         with patch("os.geteuid", return_value=0):
-            assert qemu_run._guest_cgroup(vm) is None
+            assert qemu_scope._guest_cgroup(vm) is None
 
 
 _MACHINE_HELP = """Supported machines are:

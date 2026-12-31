@@ -13,7 +13,6 @@ import os
 import platform
 import pwd
 import re
-import secrets
 import shutil
 import signal
 import socket
@@ -46,6 +45,7 @@ from . import (
     numa_dist,
     page_reporting,
     power_api,
+    qemu_scope,
     queue_share,
     refusal_log,
     rootless,
@@ -194,7 +194,7 @@ def _cgroup_limits(
     """The cgroup (as for _cgroup_memory_limit_mb) and its parents that
     have a memory.max under ``total_mb``, with what each may still take."""
     limits = []
-    for d in _cgroup_dirs(_PROC_SELF_CGROUP, _CGROUP_ROOT, relative):
+    for d in _cgroup_dirs(qemu_scope._PROC_SELF_CGROUP, _CGROUP_ROOT, relative):
         try:
             top = int((d / "memory.max").read_text())
             used = int((d / "memory.current").read_text())
@@ -434,7 +434,9 @@ def memory_budget(cgroup: str | None = None) -> MemoryBudget | None:
 
 def guest_memory_budget() -> MemoryBudget | None:
     """The budget a plain VM started now from this process is held to."""
-    return memory_budget(_guest_cgroup(VMInfo(name="ltvm-budget", ip="")))
+    return memory_budget(
+        qemu_scope._guest_cgroup(VMInfo(name="ltvm-budget", ip=""))
+    )
 
 
 def charged_mb(mem: int, unmerged: bool, overcommit: float) -> int:
@@ -626,7 +628,7 @@ def _cgroup_of(vm: VMInfo) -> str:
     """The cgroup of *vm*'s QEMU, or the one it is about to start in."""
     if vm.pid:
         return mem_pool.cgroup_of(vm.pid)
-    return _guest_cgroup(vm) or mem_pool.cgroup_of(os.getpid())
+    return qemu_scope._guest_cgroup(vm) or mem_pool.cgroup_of(os.getpid())
 
 
 def working_mb(vm: VMInfo) -> int:
@@ -693,7 +695,7 @@ def live_memory(vm: VMInfo | None = None) -> LiveMemory | None:
         available = _read_meminfo_mb("MemAvailable")
         if available <= 0:
             return None
-        cgroup = _guest_cgroup(vm or VMInfo(name="ltvm-live", ip=""))
+        cgroup = qemu_scope._guest_cgroup(vm or VMInfo(name="ltvm-live", ip=""))
         return LiveMemory(
             available,
             limits=_cgroup_limits(cgroup, _read_meminfo_mb("MemTotal")),
@@ -1353,7 +1355,7 @@ def _memory_shortfall(
     still fit the budget itself.
     """
     needed_mb = sum(v.fork_mb or v.mem for v in (vm, *others))
-    budget = memory_budget(_guest_cgroup(vm))
+    budget = memory_budget(qemu_scope._guest_cgroup(vm))
     if budget is None:
         # Can't read /proc/meminfo (non-Linux test host?); skip the
         # check rather than block legitimate launches.
@@ -2195,73 +2197,6 @@ def _prepare_log(vm: Any) -> None:
     sudo_run(["chmod", "644", str(vm.log_path)], quiet=True)
 
 
-GUEST_SLICE = "ltvm-guests.slice"
-_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
-_LINGER_DIR = Path("/var/lib/systemd/linger")
-_SCOPE_REFUSALS = (
-    "Failed to connect to bus",
-    "Failed to connect to user scope bus",
-    "Failed to start transient scope unit",
-)
-
-
-def _manager_outlives_login(uid: int) -> bool:
-    """Will ``user@UID.service`` outlive the caller's login?
-
-    It stops at logout unless the user lingers, while a login's session
-    scope survives it.  A caller already running under it is tied to it
-    anyway.
-    """
-    try:
-        cgroup = _PROC_SELF_CGROUP.read_text()
-    except OSError:
-        cgroup = ""
-    for line in cgroup.splitlines():
-        if line.startswith("0::"):
-            if f"user@{uid}.service" in line[3:].split("/"):
-                return True
-            break
-    try:
-        user = pwd.getpwuid(uid).pw_name
-    except KeyError:
-        user = None
-    if user is not None:
-        return (_LINGER_DIR / user).exists()
-    if not shutil.which("loginctl"):
-        return False
-    try:
-        r = subprocess.run(
-            ["loginctl", "show-user", str(uid), "-p", "Linger", "--value"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return r.returncode == 0 and r.stdout.strip() == "yes"
-
-
-def _guest_cgroup(vm: VMInfo) -> str | None:
-    """The cgroup a launched guest's QEMU will live in, when not ltvm's own.
-
-    A guest that gets a user scope of its own (``_guest_scope``) leaves the
-    caller's cgroup, so a memory.max on that -- a tool's transient scope, a
-    service -- does not bound it, and GUEST_SLICE does.
-    ``None`` means the caller's cgroup, as for a root QEMU.
-    """
-    if os.geteuid() == 0 or any(host_nics.needs_root(n) for n in vm.nics):
-        return None
-    if not _guest_scope(vm) or not rootless.readiness().ok:
-        return None
-    uid = os.geteuid()
-    # systemd puts a-b.slice inside a.slice.
-    parts = GUEST_SLICE.removesuffix(".slice").split("-")
-    nested = "/".join(
-        "-".join(parts[: i + 1]) + ".slice" for i in range(len(parts))
-    )
-    return f"/user.slice/user-{uid}.slice/user@{uid}.service/{nested}"
-
-
 VHOST_NET = Path("/dev/vhost-net")
 
 
@@ -2361,54 +2296,6 @@ def bridge_netdev(
             return f"tap,id={netdev_id},helper={helper},br={bridge}{on}"
         return f"bridge,id={netdev_id},br={bridge},helper={helper}"
     return f"tap,id={netdev_id},ifname={tap},script=,downscript={on}"
-
-
-def _guest_scope(vm: VMInfo) -> list[str]:
-    """A ``systemd-run`` prefix that gives an unprivileged QEMU a scope of its own.
-
-    QEMU daemonizes but keeps its caller's cgroup, so a guest started from a
-    service, or from a tool in a transient scope, dies when that unit is
-    stopped or killed.  In a user scope of its own it belongs to no caller.
-    ``[]`` where there is no user manager to ask, where the manager stops at
-    logout, or ``LTVM_GUEST_SCOPE=0``.
-    """
-    if os.environ.get("LTVM_GUEST_SCOPE", "1") == "0" or os.geteuid() == 0:
-        return []
-    # Through a variable: mypy evaluates a sys.platform test, so on a Mac
-    # the rest of the function would be "unreachable".
-    linux = sys.platform.startswith("linux")
-    if not linux or not shutil.which("systemd-run"):
-        return []
-    if not (
-        os.environ.get("XDG_RUNTIME_DIR")
-        or os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-    ):
-        return []
-    if not _manager_outlives_login(os.geteuid()):
-        return []
-    name = re.sub(r"[^A-Za-z0-9_.-]", "_", vm.name)
-    return [
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        f"--unit=ltvm-{name}-{int(time.time())}-{secrets.token_hex(4)}.scope",
-        f"--slice={GUEST_SLICE}",
-        f"--description=ltvm guest {vm.name}",
-        "--",
-    ]
-
-
-def _scope_refused(log_path: Path, offset: int) -> bool:
-    """Did systemd-run fail to make the scope, rather than QEMU fail to start?"""
-    try:
-        with open(log_path, "rb") as log:
-            log.seek(offset)
-            text = log.read().decode(errors="replace")
-    except OSError:
-        return False
-    return any(refusal in text for refusal in _SCOPE_REFUSALS)
 
 
 @contextmanager
@@ -3535,7 +3422,7 @@ def _run_qemu(
         # is opened here, unprivileged, and inherited as fd 1/2 --
         # sudo preserves those.
         argv = qemu_args if as_user else _as_root(qemu_args)
-        scope = _guest_scope(vm) if as_user else []
+        scope = qemu_scope._guest_scope(vm) if as_user else []
         log.flush()
         logged = os.fstat(log.fileno()).st_size
         r = subprocess.run(
@@ -3545,7 +3432,11 @@ def _run_qemu(
             env=env,
             pass_fds=fds,
         )
-        if r.returncode != 0 and scope and _scope_refused(vm.log_path, logged):
+        if (
+            r.returncode != 0
+            and scope
+            and qemu_scope._scope_refused(vm.log_path, logged)
+        ):
             r = subprocess.run(
                 argv, stdout=log, stderr=log, env=env, pass_fds=fds
             )
@@ -3754,7 +3645,9 @@ def _start_qemu(
     vm.update_last_boot(int(time.time()))
     if not host_dump.kdump_wanted(vm):
         # QEMU's file chardev truncated the console log, so from 0.
-        host_dump.start_watcher(vm, 0, _guest_scope(vm) if scoped else [])
+        host_dump.start_watcher(
+            vm, 0, qemu_scope._guest_scope(vm) if scoped else []
+        )
     if pin_plan is not None:
         vcpu_pin.apply(vm, pin_plan)
     elif l3 is not None and l3_prefix:

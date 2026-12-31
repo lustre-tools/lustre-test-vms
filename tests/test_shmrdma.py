@@ -649,7 +649,7 @@ def test_daemon_unpinned_without_taskset(
     monkeypatch.setenv("XDG_CACHE_HOME", str(daemon_cache))
     which = shutil.which
     with (
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.daemon_cpus", return_value="0"),
         patch(
             "ltvm_pkg.shmrdma.shutil.which",
@@ -674,7 +674,7 @@ def test_daemon_start_status_stop(
 ) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(daemon_cache))
     with (
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
     ):
         d = shmrdma.ensure_daemon()
         try:
@@ -711,7 +711,7 @@ def test_daemon_starts_when_scope_refused(
         "#!/bin/sh\necho 'Failed to start transient scope unit: x' >&2\nexit 1\n"
     )
     fake.chmod(0o755)
-    with patch("ltvm_pkg.qemu_run._guest_scope", return_value=[str(fake)]):
+    with patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[str(fake)]):
         d = shmrdma.ensure_daemon()
         try:
             assert d.pid() and d.rdma_socket.is_socket()
@@ -1034,7 +1034,7 @@ def test_start_timeout_kills(tmp_vmdir: Path) -> None:  # noqa: F811
     with (
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch("ltvm_pkg.shmrdma.build_daemon", return_value=(Path("/x"), "h")),
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.subprocess.Popen", return_value=proc),
         patch("ltvm_pkg.shmrdma.time.monotonic", side_effect=[0, 11]),
     ):
@@ -1054,7 +1054,7 @@ def test_start_interrupted_before_pid_file_kills(
     with (
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch("ltvm_pkg.shmrdma.build_daemon", return_value=(Path("/x"), "h")),
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.subprocess.Popen", return_value=proc),
         patch(
             "ltvm_pkg.shmrdma.os.fdopen",
@@ -1132,7 +1132,7 @@ def test_pid_file_names_the_resolved_binary(
             "ltvm_pkg.shmrdma.build_daemon",
             return_value=(tmp_vmdir / "cache" / "shmrdmad", "h"),
         ),
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.subprocess.Popen", side_effect=popen),
         patch("ltvm_pkg.shmrdma.time.sleep", side_effect=sleep),
         pytest.raises(RuntimeError, match="stop here"),
