@@ -29,6 +29,7 @@ from . import (
     fork_net,
     guest_reclaim,
     host_dump,
+    host_map_count,
     mem_packing,
     mem_pool,
     mem_snapshot_qmp,
@@ -910,6 +911,13 @@ def _restore(
             alive=lambda: qemu_run.is_running(vm),
         )
 
+    for vm in vms:
+        # Only small reported ranges of private RAM split it much.
+        if (
+            not vm.shared_ram
+            and guest_reclaim.REPORTING_ORDER in guest_reclaim.kernel_args(vm)
+        ):
+            host_map_count.warn_fork(vm.mem)
     with _timed(stages, "launch"):
         qemu_run.launch_together(
             vms, wait_seconds=wait, incoming=True, waits=waits, ram=ram

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from .priv import atomic_write
@@ -56,6 +57,8 @@ CONF_TEXT = (
     "# and aborts when it can have no more.\n"
     f"vm.max_map_count = {WANT}\n"
 )
+
+_warned: set[str] = set()
 
 
 def _read(path: Path) -> str:
@@ -184,3 +187,19 @@ def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
     if ok:
         return [line], [f"  fixed: {done}"], 0
     return [line], [f"  NOT fixed: {done}"], 1
+
+
+def warn_fork(mem_mb: int) -> None:
+    """Say, once per size, that a fork's QEMU may run out of mappings."""
+    have = current()
+    need = mem_mb * PER_MIB + QEMU_OWN
+    if have is None or have >= need:
+        return
+    text = (
+        f"warning: the QEMU of a forked {mem_mb} MiB guest may need {need} "
+        f"mappings, and vm.max_map_count is {have}; at the limit it aborts. "
+        f"`sudo ltvm doctor --fix` on the host raises it"
+    )
+    if text not in _warned:
+        _warned.add(text)
+        print(text, file=sys.stderr)

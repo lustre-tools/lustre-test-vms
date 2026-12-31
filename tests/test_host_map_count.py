@@ -13,7 +13,11 @@ from ltvm_pkg import (
     guest_reclaim,
     host_map_count,
     host_setup,
+    mem_snapshot_qmp,
+    qemu_run,
+    vm_fork,
 )
+from ltvm_pkg.vm_state import VMInfo
 from tests.test_host_cpufreq import _install
 
 WANT = host_map_count.WANT
@@ -35,6 +39,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             "SYSCTL_DIRS",
             (tmp_path / "etc", tmp_path / "missing", tmp_path / "lib"),
         ),
+        patch.object(host_map_count, "_warned", set()),
     ):
         yield tmp_path
 
@@ -232,6 +237,66 @@ def test_install_goes_on_after_a_failed_write(
     _install(monkeypatch, tmp_path)
     said = " ".join(c.args[0] % c.args[1:] for c in log.warning.mock_calls)
     assert "vm.max_map_count: could not write" in said
+
+
+# ── forks ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def restore(monkeypatch: pytest.MonkeyPatch) -> object:
+    """vm_fork._restore() with everything that touches a QEMU stubbed."""
+    for where, name in (
+        (qemu_run, "launch_together"),
+        (mem_snapshot_qmp, "resume_all"),
+        (vm_fork, "_parallel"),
+    ):
+        monkeypatch.setattr(where, name, MagicMock())
+
+    def run(*vms: VMInfo) -> None:
+        vm_fork._restore(list(vms), {}, {}, 0, {}, {})
+
+    return run
+
+
+def _fork(name: str, mem: int, **kw: object) -> VMInfo:
+    return VMInfo(name=name, ip="", mem=mem, fork_ram="/t/guest.ram", **kw)
+
+
+def test_a_fork_over_the_limit_is_warned_about_once(
+    host: Path, restore: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    restore(_fork("a", 3072), _fork("b", 3072))
+    restore(_fork("c", 3072))
+    err = capsys.readouterr().err
+    assert err.count("warning: ") == 1
+    assert "3072 MiB" in err and "vm.max_map_count is 65530" in err
+    assert "ltvm doctor --fix" in err
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"mem": 1024},
+        {"mem": 3072, "guest_reclaim": False},
+        {"mem": 3072, "page_reporting": False},
+        {"mem": 3072, "shmrdma": True},
+    ],
+)
+def test_a_fork_that_cannot_reach_it_is_not(
+    host: Path, restore: object, capsys: pytest.CaptureFixture[str], kw: dict
+) -> None:
+    restore(_fork("a", **kw))
+    assert capsys.readouterr().err == ""
+
+
+def test_the_raised_limit_holds_a_31_gib_guest(
+    host: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _is(WANT)
+    host_map_count.warn_fork(31 * 1024)
+    assert capsys.readouterr().err == ""
+    host_map_count.warn_fork(32 * 1024)
+    assert "warning: " in capsys.readouterr().err
 
 
 def test_forks_report_ranges_of_32_kib() -> None:

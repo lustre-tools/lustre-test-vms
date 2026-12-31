@@ -1221,7 +1221,8 @@ to 32 per MiB, and QEMU aborts when it reaches the host's
 1048576, now and at boot (`/etc/sysctl.d/00-ltvm-map-count.conf`), enough
 for guests of up to 31.5 GiB. They leave a higher value alone, and write
 no file where another sysctl.d file sets the limit. The kernel's default
-is 65530.
+is 65530; a fork that could pass the host's limit gets a warning when it
+starts.
 
 One thing differs in a forked guest. It boots without `init_on_free=1`,
 which ordinary VMs get on a host with KSM: in a fork it costs guest CPU
