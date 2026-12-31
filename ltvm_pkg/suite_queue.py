@@ -1153,6 +1153,8 @@ class Queue:
         self.threads: list[threading.Thread] = []
         self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
         self.unavailable: dict[str, tuple[float, str]] = {}
+        # Worker errors per shape since one of its jobs last ended.
+        self.worker_errors: Counter[str] = Counter()
         self.resource_scheduling = "resource_target" in self.cfg
         self.fork_scheduling = (
             self.resource_scheduling
@@ -3704,6 +3706,7 @@ class Queue:
                         continue
                 outcome = self.launch(vm, job) or self.follow(vm, job)
                 job = None
+                self.worker_errors.pop(shape, None)
                 if self.retire_after_job(vm, shape, outcome):
                     if not self.tear_down(vm, shape):
                         return
@@ -3747,6 +3750,7 @@ class Queue:
                 else:
                     errors += 1
                     self.log(f"{vm}: worker error: {e!r}")
+                    self.count_error(shape)
                 if job is not None:
                     self.drop_attempt(job)
                     job = None
@@ -3832,11 +3836,15 @@ class Queue:
             with self.lock:
                 self.slots.get(kind, set()).discard(idx)
                 vm = self.machine_name(kind, idx)
-                allocation = self.allocations.pop(vm, None)
+                allocation = self.allocations.get(vm)
                 if allocation is not None and not self.stopping:
                     j = allocation[0]
                     if j["state"] == "assigned" and j.get("vm") == vm:
                         self.release(j)
+                # One that could not be destroyed is still up: it keeps
+                # its room, and its place under the limit.
+                if self.live_record(vm) is None:
+                    self.allocations.pop(vm, None)
                 self.changed.set()
 
     def fill_slots(self, kind: str) -> int:
@@ -3927,6 +3935,14 @@ class Queue:
             self.log(
                 f"{shape}: {reason}, retrying in {_fmt(SHAPE_RETRY_SECONDS)}"
             )
+
+    def count_error(self, shape: str) -> None:
+        """Give *shape* up after as many worker errors in a row as failed
+        setups: its next job would only meet the same one, all night."""
+        with self.lock:
+            self.worker_errors[shape] += 1
+            if self.worker_errors[shape] >= 2 * MAX_SETUP_FAILURES:
+                self.unavailable[shape] = (math.inf, "worker errors")
 
     def resource_key(
         self, job: dict[str, Any], vm: str | None = None

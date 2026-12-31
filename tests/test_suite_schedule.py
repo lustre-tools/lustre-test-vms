@@ -13,6 +13,9 @@ from ltvm_pkg import (
 )
 from ltvm_pkg import suite_schedule as sched
 
+# tests/conftest.py stubs it for every test; this is the real one.
+_real_host = sched.host
+
 
 def _job(
     name: str,
@@ -178,7 +181,7 @@ def test_host_uses_observed_working_sets_for_its_own_guests(
         qemu_run, "pooled_inputs", lambda packing: (guests, [], True)
     )
 
-    cap = sched.host(85, "this queue", {}, {})
+    cap = _real_host(85, "this queue", {}, {})
 
     assert cap.mem == int((16384 + 3 * 1024 - 4096) * 0.85)
     assert cap.demand("single", 1, 2048, 4, False, None).mem == 1024

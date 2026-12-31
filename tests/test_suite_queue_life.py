@@ -20,6 +20,7 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_summary,
+    queue_watch,
     suite_run,
     vm_claim,
 )
@@ -153,6 +154,12 @@ def on_disk(where: Path) -> dict[str, Any]:
         "jobs"
     ][0]
     return job
+
+
+def _work(q: sq.Queue) -> None:
+    """The one job on its machine's worker, in this thread."""
+    q.reserve_job("tt-q1", q.jobs()[0])
+    q.worker(1)
 
 
 def result(q: sq.Queue) -> dict[str, Any]:
@@ -797,6 +804,7 @@ def _reopen(q: sq.Queue, clock: Clock) -> sq.Queue:
     state = json.loads((q.qdir / queue_base.STATE).read_text())
     q.ops.cfg = state["config"]
     new = sq.Queue(q.qdir, state, q.ops)
+    new.disk = queue_watch.DiskWatch(new, 0)
     new.sleep = clock.sleep
     queue_command.prepare_resume(new)
     return new
@@ -838,7 +846,7 @@ class TestResume:
         "point, left, starts, machines",
         [
             # Nothing of the run exists yet: the job starts over.
-            ("assigned", "assigned", 1, 2),
+            ("assigned", "assigned", 1, 1),
             ("running", "running", 1, 2),
             ("start", "running", 1, 2),
             # The run is in the guest: the new runner follows it.
@@ -874,7 +882,7 @@ class TestResume:
         else:
             die_in(ops, point)
         with pytest.raises(Killed):
-            q.worker(1)
+            _work(q)
         assert on_disk(tmp_path)["state"] == left
 
         new = _reopen(q, clock)
@@ -904,7 +912,7 @@ class TestResume:
         )
         die_once_saved(q, lambda j: bool(verdicts(j)[-1:] == ["crash"]))
         with pytest.raises(Killed):
-            q.worker(1)
+            _work(q)
         assert on_disk(tmp_path)["state"] == "running"
         new = _reopen(q, clock)
         new.run()
@@ -927,7 +935,7 @@ class TestResume:
         q, job, ops = _story(tmp_path, clock, [failed, _pass(["1", "2", "3"])])
         die_in(ops, "wait")
         with pytest.raises(Killed):
-            q.worker(1)
+            _work(q)
         new = _reopen(q, clock)
         assert new.jobs()[0]["attempts"][0]["seen_done"] == {"rc": 1}
         ops.unreachable.add("tt-q1")
@@ -948,7 +956,7 @@ class TestResume:
         script: dict[str, Any] = dict(_pass(["1", "2", "3"]))
         q, job, ops = _story(tmp_path, clock, [script])
         script["looks"] = [running("1"), running("2", then=q.stop)]
-        q.worker(1)
+        _work(q)
         assert job["state"] == "done"
         saved = on_disk(tmp_path)
         assert saved["state"] == "running" and saved["vm"] == "tt-q1"
@@ -993,12 +1001,12 @@ class TestClockStop:
         **cfg: Any,
     ) -> tuple[sq.Queue, dict[str, Any], Guest]:
         """A resumed queue about to follow the run of *script*."""
-        q, _, ops = _story(
+        q, job, ops = _story(
             tmp_path, clock, [script, *rest], timewarp=True, **cfg
         )
         assert q.bring_up("tt-q1", 1)
-        job = q.take("tt-q1")
-        assert job is not None and q.launch("tt-q1", job) is None
+        q.reserve_job("tt-q1", job)
+        assert q.launch("tt-q1", job) is None
         looks = script.pop("looks", None)
         new = _reopen(q, clock)
         job = new.jobs()[0]
@@ -1147,6 +1155,7 @@ class TestClockStop:
         assert (outcome.verdict, outcome.rebuild) == ("unstarted", True)
         assert job["attempts"] == [] and job["state"] == "pending"
         assert on_disk(tmp_path) == job
+        q.tear_down("tt-q1")
         q.run()
         assert verdicts(job) == ["done"]
 
