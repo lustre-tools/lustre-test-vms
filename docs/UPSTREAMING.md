@@ -160,8 +160,10 @@ with the Windows series.
   build and start where there is no eventfd (a Linux-only header in
   `hw/net/vhost_net.c`, and a kick written to the read end of a pipe).
   A candidate, not yet assessed.
-- `scripts/qemu-private-reporting.patch`, applied to the Linux build.
-  Not assessed.
+- `scripts/qemu/`, applied to the Linux build in the order of the
+  numbers:
+  - `0001-virtio-balloon-reclaim-private-file-RAM.patch`: gives a forked
+    guest's reported pages back to the host. Not assessed.
 
 ## Order of work
 

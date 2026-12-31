@@ -105,7 +105,7 @@ def main() -> None:
                 "-v",
                 f"{inner}:/input/build.sh:ro,z",
                 "-v",
-                f"{inner.with_name('qemu-private-reporting.patch')}:/input/private-reporting.patch:ro,z",
+                f"{inner.with_name('qemu')}:/input/patches:ro,z",
                 "-v",
                 f"{work}:/output:Z",
                 image_id,
