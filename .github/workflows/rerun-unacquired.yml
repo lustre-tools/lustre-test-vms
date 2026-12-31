@@ -1,4 +1,4 @@
-# Rerun a CI run once when its only failures are jobs GitHub never gave
+# Rerun a run once when its only failures are jobs GitHub never gave
 # a runner ("The job was not acquired by Runner of type hosted even after
 # multiple attempts"), which macOS capacity causes.  A run with any other
 # failure is left alone, so a real failure is never retried away.
@@ -10,7 +10,7 @@ name: Rerun jobs with no runner
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, QEMU packages]
     types: [completed]
 
 permissions:
