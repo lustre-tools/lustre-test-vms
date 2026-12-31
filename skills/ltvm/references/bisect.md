@@ -49,7 +49,8 @@ ltvm bisect stop DIR; ltvm bisect resume DIR  # nothing decided is redone
 - Other hosts: `--host NAME:ssh=USER@HOST,port=N,dir=DIR,ltvm=PATH,vms=N`.
   `ltvm=` must be an ltvm with bisect (a checkout copied there will
   do), and commits travel as git bundles (`seed=URL` fetches the bulk
-  from a public URL first).  Name each host's VMs with `prefix=`.
+  from a public URL first).  `vms=` is the most at once; fewer run while
+  the host lacks the room.  Name each host's VMs with `prefix=`.
 - Everything is in the bisect dir (`--dir`): `bisect.json`, `bisect.log`,
   `builds/`, `rounds/<n>/<host>/` (each a suite queue's directory, with
   every run's logs and inputs.json) and `report.json`.

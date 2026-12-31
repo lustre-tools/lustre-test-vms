@@ -171,10 +171,10 @@ available on ldiskfs and 496 on ZFS, and sanityn 16k with 1169 and 1092.
 A placed job holding a subtest with a memory floor is marked `fresh`
 (`mark_fresh`) and runs only on a VM that has run no other job (`ran` in
 its machine record): a VM that has run one leaves it to a new VM
-(`pending_for`), and a new VM takes it first.  At 3072 MiB less kdump's
-512 MiB reserve, as it was then, on ZFS sanity 51f ran out of memory
-after 470 other subtests on one VM, and on a later run after a passing
-sanity job whose mount the floor job reused; on a fresh VM it passed.
+(`pending_for`).  At 3072 MiB less kdump's 512 MiB reserve, as it was
+then, on ZFS sanity 51f ran out of memory after 470 other subtests on
+one VM, and on a later run after a passing sanity job whose mount the
+floor job reused; on a fresh VM it passed.
 
 sanity 857 has no floor although its LBUG, LU-21428, is more likely with
 less memory (on ZFS, with kdump's 512 MiB reserved, 2 of 5 runs at 2560

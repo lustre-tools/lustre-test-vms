@@ -24,11 +24,11 @@ left (each ldiskfs target's `<facet>_dev` is its dm-flakey mapper,
 as the raw disk (sanity 39r).  The facet device variables a suite sees
 were checked identical either way.  A check that fails cleans up and
 formats, as every job did before; `reused` in the run dir says which.
-`take` prefers a pending job of that suite when it is at least half as
-long as the longest pending job of the shape, so long jobs still go
-first.  Failover shapes always clean up, and `--no-keep-mounted` turns
-it off.  The cleanup a job no longer does at its end is done by the next
-job of another suite, before it starts.
+`take_ready` prefers a pending job of that suite when it is at least
+half as long as the one the scheduler has for the machine, so long jobs
+still go first.  Failover shapes always clean up, and
+`--no-keep-mounted` turns it off.  The cleanup a job no longer does at
+its end is done by the next job of another suite, before it starts.
 
 Module state that tests change and a reload resets comes along too. The
 one found so far is the debug buffer: sanity 63c sets it to 512 MB, and

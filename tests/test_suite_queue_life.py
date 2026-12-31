@@ -20,6 +20,7 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_summary,
+    queue_watch,
     suite_run,
     vm_claim,
 )
@@ -27,6 +28,7 @@ from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action
 from ltvm_pkg.suite_run import RunStatus, Unreachable
+from tests.results_fixture import agrees
 from tests.test_suite_queue import _job, _pass
 from tests.test_suite_queue_watch import WatchOps, _watched
 
@@ -155,9 +157,16 @@ def on_disk(where: Path) -> dict[str, Any]:
     return job
 
 
+def _work(q: sq.Queue) -> None:
+    """The one job on its machine's worker, in this thread."""
+    q.reserve_job("tt-q1", q.jobs()[0])
+    q.worker(1)
+
+
 def result(q: sq.Queue) -> dict[str, Any]:
     """The first job as the summary reports it."""
     job: dict[str, Any] = queue_summary.summarize(q.qdir, q.state)["jobs"][0]
+    agrees(q.qdir)
     return job
 
 
@@ -203,7 +212,8 @@ class TestEnd:
             "tt-q1: destroyed",
         ]
         assert ops.commands("save_crash", "save_console", "remove") == [
-            "remove"
+            "save_console",
+            "remove",
         ]
         assert result(q)["result"] == "pass"
         assert set(sp.TimingStore().durations("ldiskfs", "sanity")) == {
@@ -237,6 +247,60 @@ class TestEnd:
             "remove",
         ]
         assert result(q)["result"] == "fail"
+
+
+class TestFullResults:
+    """--full-results saves more of a failed attempt, before its
+    machine goes and before its consoles, which the task dump adds to."""
+
+    FAILING = {
+        "verdict": "done",
+        "rc": 1,
+        "results": [("1", "PASS", 3), ("2", "FAIL", 5)],
+    }
+
+    @pytest.mark.parametrize(
+        "script,how",
+        [
+            (FAILING, {"stuck": False, "rebooted": []}),
+            (HANG, {"stuck": True, "rebooted": []}),
+            (CRASH, {"stuck": True, "rebooted": ["tt-q1"]}),
+        ],
+    )
+    def test_a_failed_attempt(
+        self,
+        tmp_path: Path,
+        clock: Clock,
+        script: dict[str, Any],
+        how: dict[str, Any],
+    ) -> None:
+        q, job, ops = _story(
+            tmp_path,
+            clock,
+            [script],
+            job={"max_attempts": 1},
+            full_results=True,
+            job_timeout=5,
+        )
+        q.run()
+        assert ops.failures == [(tmp_path / job["attempts"][0]["dest"], how)]
+        order = ops.commands("save_failure", "save_console", "destroy")
+        assert order[:3] == ["save_failure", "save_console", "destroy"]
+        result(q)
+
+    def test_not_a_passing_one_nor_unasked(
+        self, tmp_path: Path, clock: Clock
+    ) -> None:
+        for name in "ab":
+            (tmp_path / name).mkdir()
+        q, job, ops = _story(
+            tmp_path / "a", clock, [_pass(["1", "2", "3"])], full_results=True
+        )
+        q.run()
+        assert verdicts(job) == ["done"] and ops.failures == []
+        q, job, ops = _story(tmp_path / "b", clock, [self.FAILING])
+        q.run()
+        assert verdicts(job)[0] == "done" and ops.failures == []
 
 
 class TestCrash:
@@ -397,8 +461,10 @@ class TestHang:
         # second to be over it.
         assert first["ended"] - first["started"] == 10 * MINUTE + 1
         assert job["attempts"][1]["only"] == ["3"]
+        # Every attempt keeps its console; the first its dump too.
         assert ops.commands("save_crash", "save_console") == [
             "save_crash",
+            "save_console",
             "save_console",
         ]
         assert (
@@ -534,7 +600,10 @@ class TestNoAnswer:
         assert "collected" not in first and first["counts"] == {}
         assert not (tmp_path / first["dest"] / "logs").exists()
         assert first["interrupted"] == "2" and second["only"] == ["3"]
-        assert ops.commands("save_crash", "save_console") == ["save_console"]
+        assert ops.commands("save_crash", "save_console") == [
+            "save_console",
+            "save_console",
+        ]
         lines = log(tmp_path)
         assert "tt-q1: lost (tt-q1: no answer)" in lines
         # A look every 130 s from the first silent one, at 240 s.
@@ -730,7 +799,14 @@ class TestCopy:
         assert "collection_error" not in first
         assert job["attempts"][1]["only"] == ["1", "2", "3"]
         assert "tt-q1: sanity did not start: no such suite" in log(tmp_path)
-        assert ops.commands("create", "save_console") == ["create", "create"]
+        assert (
+            ops.commands("create", "save_console")
+            == [
+                "create",
+                "save_console",
+            ]
+            * 2
+        )
 
     def test_targets_that_could_not_be_reformatted(
         self, tmp_path: Path, clock: Clock
@@ -797,6 +873,7 @@ def _reopen(q: sq.Queue, clock: Clock) -> sq.Queue:
     state = json.loads((q.qdir / queue_base.STATE).read_text())
     q.ops.cfg = state["config"]
     new = sq.Queue(q.qdir, state, q.ops)
+    new.disk = queue_watch.DiskWatch(new, 0)
     new.sleep = clock.sleep
     queue_command.prepare_resume(new)
     return new
@@ -838,7 +915,7 @@ class TestResume:
         "point, left, starts, machines",
         [
             # Nothing of the run exists yet: the job starts over.
-            ("assigned", "assigned", 1, 2),
+            ("assigned", "assigned", 1, 1),
             ("running", "running", 1, 2),
             ("start", "running", 1, 2),
             # The run is in the guest: the new runner follows it.
@@ -874,7 +951,7 @@ class TestResume:
         else:
             die_in(ops, point)
         with pytest.raises(Killed):
-            q.worker(1)
+            _work(q)
         assert on_disk(tmp_path)["state"] == left
 
         new = _reopen(q, clock)
@@ -904,7 +981,7 @@ class TestResume:
         )
         die_once_saved(q, lambda j: bool(verdicts(j)[-1:] == ["crash"]))
         with pytest.raises(Killed):
-            q.worker(1)
+            _work(q)
         assert on_disk(tmp_path)["state"] == "running"
         new = _reopen(q, clock)
         new.run()
@@ -927,7 +1004,7 @@ class TestResume:
         q, job, ops = _story(tmp_path, clock, [failed, _pass(["1", "2", "3"])])
         die_in(ops, "wait")
         with pytest.raises(Killed):
-            q.worker(1)
+            _work(q)
         new = _reopen(q, clock)
         assert new.jobs()[0]["attempts"][0]["seen_done"] == {"rc": 1}
         ops.unreachable.add("tt-q1")
@@ -948,7 +1025,7 @@ class TestResume:
         script: dict[str, Any] = dict(_pass(["1", "2", "3"]))
         q, job, ops = _story(tmp_path, clock, [script])
         script["looks"] = [running("1"), running("2", then=q.stop)]
-        q.worker(1)
+        _work(q)
         assert job["state"] == "done"
         saved = on_disk(tmp_path)
         assert saved["state"] == "running" and saved["vm"] == "tt-q1"
@@ -993,12 +1070,12 @@ class TestClockStop:
         **cfg: Any,
     ) -> tuple[sq.Queue, dict[str, Any], Guest]:
         """A resumed queue about to follow the run of *script*."""
-        q, _, ops = _story(
+        q, job, ops = _story(
             tmp_path, clock, [script, *rest], timewarp=True, **cfg
         )
         assert q.bring_up("tt-q1", 1)
-        job = q.take("tt-q1")
-        assert job is not None and q.launch("tt-q1", job) is None
+        q.reserve_job("tt-q1", job)
+        assert q.launch("tt-q1", job) is None
         looks = script.pop("looks", None)
         new = _reopen(q, clock)
         job = new.jobs()[0]
@@ -1147,6 +1224,7 @@ class TestClockStop:
         assert (outcome.verdict, outcome.rebuild) == ("unstarted", True)
         assert job["attempts"] == [] and job["state"] == "pending"
         assert on_disk(tmp_path) == job
+        q.tear_down("tt-q1")
         q.run()
         assert verdicts(job) == ["done"]
 

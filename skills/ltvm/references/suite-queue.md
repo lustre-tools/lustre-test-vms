@@ -50,7 +50,7 @@ length.
 The queue targets 85% of the memory and CPU room left by host admission,
 with the disk floor still in force; `--resource-target PERCENT` changes
 that share.  `--max-vms` and `--max-clusters` are optional caps with no
-default count for new queues.  Resource estimates use the queue's suite
+default count.  Resource estimates use the queue's suite
 and shape history where available; host admission supplies the fallback.
 
 Long jobs go first, and a blocked cluster gets an estimated reservation.
@@ -69,17 +69,34 @@ shape and in all.  Pick a `--prefix` no VM uses: it refuses names that
 exist (VMs `PREFIX1`..., clusters `PREFIX-cl1`...), and never deploys
 to or destroys a VM or cluster another owner made.
 
-To read a failure, start from the summary (`summary.json` in the queue
-dir): `failures` has each failed subtest with its error and job, and
-`jobs[].attempts[].dir` is where that job's results are.  There:
+To read a failure, start with these, which answer in JSON, also while
+the queue runs:
+
+```bash
+ltvm suite results DIR               # outcome; each failure, crash and
+                                     # timeout with its logs
+ltvm suite logs DIR sanity 64e       # every log of one subtest
+ltvm suite logs DIR sanity 64e --kind console --print   # its console
+ltvm suite logs DIR sanity 64e --grep 'evict|LBUG'
+```
+
+A subtest's console is its part of each node's serial console.  Add
+`--full-results` to the queue when a failure will need debugging: it
+keeps the failed subtests' Lustre debug logs, and for a hang the task
+stacks and memory state.  `docs/CI_RESULTS.md` in the ltvm checkout
+describes the document.
+
+The files behind it are in each job's directory
+(`jobs[].attempts[].dir` in `summary.json`):
 
 - `logs/*/*/` has test-framework's logs, `<suite>.test_<N>.test_log.*`
   and `.dmesg.*` from every node, beside results.yml.  The Lustre debug
-  logs are there only with `--debug-logs`; without it they are gone with
-  the VM.
-- After a crash or a hang, `crash-dmesg.txt`, `crash/` (the dump) and
-  `console-tail.log`, in a directory per node for a cluster; crashes.md
-  says how to open the dump.
+  logs are there only with `--debug-logs`, or `--full-results` for the
+  failed subtests; without either they are gone with the VM.
+- `console.<node>.log`, each node's whole serial console.
+- After a crash or a hang, `crash-dmesg.txt` and `crash/` (the dump), in
+  a directory per node for a cluster; crashes.md says how to open the
+  dump.
 - `inputs.json` has the kernel, Lustre and settings to rerun it with.
 
 Then run that subtest alone with `ltvm suite run --only`, or many times

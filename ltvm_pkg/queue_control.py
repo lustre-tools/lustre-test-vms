@@ -25,7 +25,6 @@ from .queue_base import (
     proc_start,
     runner_alive,
     runner_info,
-    slots_of,
     wait_label,
 )
 from .queue_watch import queue_disk_kinds, queue_disk_paths
@@ -148,16 +147,8 @@ def queue_status(
         "eta": None if eta_s is None or not alive else round(t + eta_s),
         "limits": {
             "max_vms": cfg.get("max_vms"),
-            "max_clusters": (
-                cfg.get("max_clusters")
-                if "resource_target" in cfg
-                else slots_of(suite_shape.CLUSTER, cfg)
-            ),
-            **(
-                {"resource_target": cfg["resource_target"]}
-                if "resource_target" in cfg
-                else {}
-            ),
+            "max_clusters": cfg.get("max_clusters"),
+            "resource_target": cfg.get("resource_target"),
         },
         "pending_set": pending_control(qdir) if alive else None,
         "held": held,

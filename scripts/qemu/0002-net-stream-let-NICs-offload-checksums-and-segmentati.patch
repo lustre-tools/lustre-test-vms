@@ -1,0 +1,483 @@
+From 70f2435e034dbe71f0371440dd5f1cc6095b5370 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 04:20:56 +0000
+Subject: [PATCH] net/stream: let NICs offload checksums and segmentation
+
+-netdev stream sends bare Ethernet frames, so a guest has to checksum
+every packet and cut its data into MTU sized ones, though the socket
+could take much larger ones.
+
+With the new option vnet-hdr=on every packet on the socket starts with a
+struct virtio_net_hdr_v1, counted in the length before it.  The backend
+then tells the NIC that it takes such headers, which is what virtio-net
+needs to offer checksum offload and TSO.  The header on the socket is
+always the 12 byte, little-endian one, whatever the NIC uses, so two
+ends need not agree on more than the option.
+
+A NIC without checksum offload gets the checksum completed here.  One
+that does not accept TSO, which a tap device would segment for, loses
+the large packets, with a warning.
+
+The option is off by default and leaves the wire format as it was.
+
+Large packets also need a fix for one that the socket takes in parts.
+net_stream_data_receive() noted how much was sent and left the packet in
+the queue, to go on from there when it came back.  When the NIC was
+reset meanwhile, which purges the queue, the next packet was sent from
+the middle, and the other end lost its place in the stream for good.
+Linux takes a 1.5 KB packet on a Unix socket whole or not at all, but
+not a 64 KB one, and a system_reset of a guest that was sending into a
+full socket ended its networking.  So keep the rest of a partly sent
+packet, report the packet as sent, and send the rest when the socket is
+writable, before anything else.  Drop it when the connection ends.
+
+AI-used-for: all of the code and this message.
+---
+ net/stream.c      |  36 ++++++++++-
+ net/stream_data.c | 148 +++++++++++++++++++++++++++++++++++++++++-----
+ net/stream_data.h |   4 +-
+ qapi/net.json     |   9 ++-
+ qemu-options.hx   |  27 +++++++--
+ 5 files changed, 198 insertions(+), 26 deletions(-)
+
+diff --git a/net/stream.c b/net/stream.c
+index 6df4e251f..db4105fa2 100644
+--- a/net/stream.c
++++ b/net/stream.c
+@@ -32,6 +32,7 @@
+ #include "qapi/qapi-events-net.h"
+ #include "qapi/qapi-visit-sockets.h"
+ #include "qapi/clone-visitor.h"
++#include "standard-headers/linux/virtio_net.h"
+ 
+ #include "stream_data.h"
+ 
+@@ -84,6 +85,7 @@ static void net_stream_cleanup(NetClientState *nc)
+         object_unref(OBJECT(s->data.ioc));
+         s->data.ioc = NULL;
+     }
++    g_clear_pointer(&s->data.unsent, g_byte_array_unref);
+     if (s->data.listen_ioc) {
+         if (s->data.listener) {
+             qio_net_listener_disconnect(s->data.listener);
+@@ -95,11 +97,36 @@ static void net_stream_cleanup(NetClientState *nc)
+     }
+ }
+ 
++static bool net_stream_has_vnet_hdr(NetClientState *nc)
++{
++    return DO_UPCAST(NetStreamData, nc, nc)->vnet_hdr;
++}
++
++static bool net_stream_has_vnet_hdr_len(NetClientState *nc, int len)
++{
++    return net_stream_has_vnet_hdr(nc) &&
++           len <= sizeof(struct virtio_net_hdr_v1);
++}
++
++static void net_stream_set_vnet_hdr_len(NetClientState *nc, int len)
++{
++    /* nc->vnet_hdr_len is all that net_stream_data_receive() needs */
++}
++
++static void net_stream_set_offload(NetClientState *nc, const NetOffloads *ol)
++{
++    DO_UPCAST(NetStreamData, nc, nc)->offloads = *ol;
++}
++
+ static NetClientInfo net_stream_info = {
+     .type = NET_CLIENT_DRIVER_STREAM,
+     .size = sizeof(NetStreamState),
+     .receive = net_stream_receive,
+     .cleanup = net_stream_cleanup,
++    .has_vnet_hdr = net_stream_has_vnet_hdr,
++    .has_vnet_hdr_len = net_stream_has_vnet_hdr_len,
++    .set_vnet_hdr_len = net_stream_set_vnet_hdr_len,
++    .set_offload = net_stream_set_offload,
+ };
+ 
+ static void net_stream_listen(QIONetListener *listener,
+@@ -160,6 +187,7 @@ static int net_stream_server_init(NetClientState *peer,
+                                   const char *model,
+                                   const char *name,
+                                   SocketAddress *addr,
++                                  bool vnet_hdr,
+                                   Error **errp)
+ {
+     NetClientState *nc;
+@@ -170,6 +198,7 @@ static int net_stream_server_init(NetClientState *peer,
+     d = DO_UPCAST(NetStreamData, nc, nc);
+     d->send = net_stream_send;
+     d->listen = net_stream_listen;
++    d->vnet_hdr = vnet_hdr;
+     qemu_set_info_str(&d->nc, "initializing");
+ 
+     d->listen_ioc = QIO_CHANNEL(listen_sioc);
+@@ -230,6 +259,7 @@ static int net_stream_client_init(NetClientState *peer,
+                                   const char *name,
+                                   SocketAddress *addr,
+                                   uint32_t reconnect_ms,
++                                  bool vnet_hdr,
+                                   Error **errp)
+ {
+     NetStreamState *s;
+@@ -244,6 +274,7 @@ static int net_stream_client_init(NetClientState *peer,
+     s->data.nc.link_down = true;
+     s->data.send = net_stream_send;
+     s->data.listen = net_stream_listen;
++    s->data.vnet_hdr = vnet_hdr;
+ 
+     s->reconnect_ms = reconnect_ms;
+     if (reconnect_ms) {
+@@ -268,12 +299,13 @@ int net_init_stream(const Netdev *netdev, const char *name,
+         return net_stream_client_init(peer, "stream", name, sock->addr,
+                                       sock->has_reconnect_ms ?
+                                           sock->reconnect_ms : 0,
+-                                      errp);
++                                      sock->vnet_hdr, errp);
+     }
+     if (sock->has_reconnect_ms) {
+         error_setg(errp, "'reconnect-ms' option is "
+                          "incompatible with socket in server mode");
+         return -1;
+     }
+-    return net_stream_server_init(peer, "stream", name, sock->addr, errp);
++    return net_stream_server_init(peer, "stream", name, sock->addr,
++                                  sock->vnet_hdr, errp);
+ }
+diff --git a/net/stream_data.c b/net/stream_data.c
+index f376d6a18..03f1dd314 100644
+--- a/net/stream_data.c
++++ b/net/stream_data.c
+@@ -9,10 +9,14 @@
+ #include "qemu/osdep.h"
+ #include "qemu/iov.h"
+ #include "qapi/error.h"
++#include "net/checksum.h"
+ #include "net/net.h"
+ #include "io/channel.h"
+ #include "io/net-listener.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
+ #include "qemu/sockets.h"
++#include "standard-headers/linux/virtio_net.h"
+ 
+ #include "stream_data.h"
+ 
+@@ -21,6 +25,19 @@ static gboolean net_stream_data_writable(QIOChannel *ioc,
+ {
+     NetStreamData *d = data;
+ 
++    if (d->unsent) {
++        ssize_t ret = qio_channel_write(d->ioc, (char *)d->unsent->data,
++                                        d->unsent->len, NULL);
++
++        if (ret == QIO_CHANNEL_ERR_BLOCK) {
++            return G_SOURCE_CONTINUE;
++        }
++        if (ret >= 0 && ret < d->unsent->len) {
++            g_byte_array_remove_range(d->unsent, 0, ret);
++            return G_SOURCE_CONTINUE;
++        }
++        g_clear_pointer(&d->unsent, g_byte_array_unref);
++    }
+     d->ioc_write_tag = 0;
+ 
+     qemu_flush_queued_packets(&d->nc);
+@@ -28,42 +45,132 @@ static gboolean net_stream_data_writable(QIOChannel *ioc,
+     return G_SOURCE_REMOVE;
+ }
+ 
++/* Convert a header between the host's byte order and the socket's. */
++static void net_stream_data_swap_vnet_hdr(struct virtio_net_hdr_v1 *hdr)
++{
++    cpu_to_le16s(&hdr->hdr_len);
++    cpu_to_le16s(&hdr->gso_size);
++    cpu_to_le16s(&hdr->csum_start);
++    cpu_to_le16s(&hdr->csum_offset);
++}
++
++static bool net_stream_data_accepts_gso(const NetOffloads *ol, uint8_t gso_type)
++{
++    if ((gso_type & VIRTIO_NET_HDR_GSO_ECN) && !ol->ecn) {
++        return false;
++    }
++
++    switch (gso_type & ~VIRTIO_NET_HDR_GSO_ECN) {
++    case VIRTIO_NET_HDR_GSO_NONE:
++        return true;
++    case VIRTIO_NET_HDR_GSO_TCPV4:
++        return ol->tso4;
++    case VIRTIO_NET_HDR_GSO_TCPV6:
++        return ol->tso6;
++    default:
++        return false;
++    }
++}
++
++/*
++ * Replace the header of a packet from the socket with the one the NIC
++ * uses, which is never longer.  Returns where the packet now starts, or
++ * NULL if the NIC cannot take it.
++ */
++static uint8_t *net_stream_data_rx_vnet_hdr(NetStreamData *d, uint8_t *buf,
++                                            size_t *size)
++{
++    size_t nic_hdr_len = d->nc.vnet_hdr_len;
++    struct virtio_net_hdr_v1 hdr;
++    uint8_t *frame = buf + sizeof(hdr);
++    size_t frame_len;
++
++    if (*size < sizeof(hdr)) {
++        return NULL;
++    }
++    frame_len = *size - sizeof(hdr);
++
++    memcpy(&hdr, buf, sizeof(hdr));
++    net_stream_data_swap_vnet_hdr(&hdr);
++
++    if (!net_stream_data_accepts_gso(&d->offloads, hdr.gso_type)) {
++        warn_report_once("%s: dropping packets that need segmentation, "
++                         "which the NIC does not accept", d->nc.name);
++        return NULL;
++    }
++
++    if ((hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) && !d->offloads.csum) {
++        size_t start = hdr.csum_start;
++        size_t offset = start + hdr.csum_offset;
++
++        if (offset + sizeof(uint16_t) > frame_len) {
++            return NULL;
++        }
++        stw_be_p(frame + offset, net_checksum_finish_nozero(
++                     net_checksum_add(frame_len - start, frame + start)));
++        hdr.flags &= ~VIRTIO_NET_HDR_F_NEEDS_CSUM;
++    }
++
++    frame -= nic_hdr_len;
++    memcpy(frame, &hdr, nic_hdr_len);
++    *size = nic_hdr_len + frame_len;
++    return frame;
++}
++
+ ssize_t net_stream_data_receive(NetStreamData *d, const uint8_t *buf,
+                                 size_t size)
+ {
+-    uint32_t len = htonl(size);
++    struct virtio_net_hdr_v1 hdr = { };
++    size_t hdr_len = d->vnet_hdr ? sizeof(hdr) : 0;
++    size_t nic_hdr_len = MIN(d->nc.vnet_hdr_len, size);
++    uint32_t len = htonl(hdr_len + size - nic_hdr_len);
+     struct iovec iov[] = {
+         {
+             .iov_base = &len,
+             .iov_len  = sizeof(len),
+         }, {
+-            .iov_base = (void *)buf,
+-            .iov_len  = size,
++            .iov_base = &hdr,
++            .iov_len  = hdr_len,
++        }, {
++            .iov_base = (void *)(buf + nic_hdr_len),
++            .iov_len  = size - nic_hdr_len,
+         },
+     };
+-    struct iovec local_iov[2];
+-    unsigned int nlocal_iov;
+-    size_t remaining;
++    size_t total = iov_size(iov, ARRAY_SIZE(iov));
+     ssize_t ret;
+ 
+-    remaining = iov_size(iov, 2) - d->send_index;
+-    nlocal_iov = iov_copy(local_iov, 2, iov, 2, d->send_index, remaining);
+-    ret = qio_channel_writev(d->ioc, local_iov, nlocal_iov, NULL);
++    if (d->ioc_write_tag) {
++        return 0; /* net_stream_data_writable() flushes the queue */
++    }
++    if (hdr_len + size - nic_hdr_len > NET_BUFSIZE) {
++        /* The other end would close the connection */
++        return size;
++    }
++    memcpy(&hdr, buf, nic_hdr_len);
++    net_stream_data_swap_vnet_hdr(&hdr);
++
++    ret = qio_channel_writev(d->ioc, iov, ARRAY_SIZE(iov), NULL);
+     if (ret == QIO_CHANNEL_ERR_BLOCK) {
+         ret = 0; /* handled further down */
+     }
+     if (ret == -1) {
+-        d->send_index = 0;
+         return -errno;
+     }
+-    if (ret < (ssize_t)remaining) {
+-        d->send_index += ret;
++    if (ret < (ssize_t)total) {
+         d->ioc_write_tag = qio_channel_add_watch(d->ioc, G_IO_OUT,
+                                                  net_stream_data_writable, d,
+                                                  NULL);
+-        return 0;
++        if (ret == 0) {
++            return 0;
++        }
++        /*
++         * The rest has to follow whatever happens to the queue, which a
++         * reset of the NIC purges, or the other end loses its place.
++         */
++        d->unsent = g_byte_array_new();
++        g_byte_array_set_size(d->unsent, total - ret);
++        iov_to_buf(iov, ARRAY_SIZE(iov), ret, d->unsent->data, total - ret);
+     }
+-    d->send_index = 0;
+     return size;
+ }
+ 
+@@ -80,9 +187,17 @@ static void net_stream_data_send_completed(NetClientState *nc, ssize_t len)
+ void net_stream_data_rs_finalize(SocketReadState *rs)
+ {
+     NetStreamData *d = container_of(rs, NetStreamData, rs);
++    uint8_t *buf = rs->buf;
++    size_t size = rs->packet_len;
++
++    if (d->vnet_hdr) {
++        buf = net_stream_data_rx_vnet_hdr(d, buf, &size);
++        if (!buf) {
++            return;
++        }
++    }
+ 
+-    if (qemu_send_packet_async(&d->nc, rs->buf,
+-                               rs->packet_len,
++    if (qemu_send_packet_async(&d->nc, buf, size,
+                                net_stream_data_send_completed) == 0) {
+         g_clear_handle_id(&d->ioc_read_tag, g_source_remove);
+     }
+@@ -107,6 +222,7 @@ gboolean net_stream_data_send(QIOChannel *ioc, GIOCondition condition,
+             g_source_remove(d->ioc_write_tag);
+             d->ioc_write_tag = 0;
+         }
++        g_clear_pointer(&d->unsent, g_byte_array_unref);
+         if (d->listener) {
+             qemu_set_info_str(&d->nc, "listening");
+             qio_net_listener_set_client_func(d->listener,
+diff --git a/net/stream_data.h b/net/stream_data.h
+index b86862566..101a5d86e 100644
+--- a/net/stream_data.h
++++ b/net/stream_data.h
+@@ -12,7 +12,9 @@ typedef struct NetStreamData {
+     guint ioc_read_tag;
+     guint ioc_write_tag;
+     SocketReadState rs;
+-    unsigned int send_index;      /* number of bytes sent*/
++    GByteArray *unsent;           /* the rest of a partly sent packet */
++    bool vnet_hdr;                /* packets carry a virtio_net_hdr_v1 */
++    NetOffloads offloads;         /* what the NIC accepts, if vnet_hdr */
+     QIOChannelFunc send;
+     /* server data */
+     QIOChannel *listen_ioc;
+diff --git a/qapi/net.json b/qapi/net.json
+index f0312dfb7..b16739c2a 100644
+--- a/qapi/net.json
++++ b/qapi/net.json
+@@ -868,6 +868,12 @@
+ #     Setting this to zero disables this function.
+ #     (default: 0) (Since: 9.2)
+ #
++# @vnet-hdr: put a little-endian ``struct virtio_net_hdr_v1`` between
++#     the length and the Ethernet frame of every packet, so that the
++#     NIC can use checksum and TCP segmentation offload.  The length
++#     covers the header.  Both ends must use the same setting.
++#     (default: false) (Since: 12.0)
++#
+ # Only `SocketAddress` types 'unix', 'inet' and 'fd' are supported.
+ #
+ # Since: 7.2
+@@ -876,7 +882,8 @@
+   'data': {
+     'addr':   'SocketAddress',
+     '*server': 'bool',
+-    '*reconnect-ms': 'int' } }
++    '*reconnect-ms': 'int',
++    '*vnet-hdr': 'bool' } }
+ 
+ ##
+ # @NetdevDgramOptions:
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 5fe9d73ea..5d11f21d5 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -3081,9 +3081,9 @@ DEF("netdev", HAS_ARG, QEMU_OPTION_netdev,
+     "-netdev socket,id=str[,fd=h][,udp=host:port][,localaddr=host:port]\n"
+     "                configure a network backend to connect to another network\n"
+     "                using an UDP tunnel\n"
+-    "-netdev stream,id=str[,server=on|off],addr.type=inet,addr.host=host,addr.port=port[,to=maxport][,numeric=on|off][,keep-alive=on|off][,mptcp=on|off][,addr.ipv4=on|off][,addr.ipv6=on|off][,reconnect-ms=milliseconds]\n"
+-    "-netdev stream,id=str[,server=on|off],addr.type=unix,addr.path=path[,abstract=on|off][,tight=on|off][,reconnect-ms=milliseconds]\n"
+-    "-netdev stream,id=str[,server=on|off],addr.type=fd,addr.str=file-descriptor[,reconnect-ms=milliseconds]\n"
++    "-netdev stream,id=str[,server=on|off],addr.type=inet,addr.host=host,addr.port=port[,to=maxport][,numeric=on|off][,keep-alive=on|off][,mptcp=on|off][,addr.ipv4=on|off][,addr.ipv6=on|off][,reconnect-ms=milliseconds][,vnet-hdr=on|off]\n"
++    "-netdev stream,id=str[,server=on|off],addr.type=unix,addr.path=path[,abstract=on|off][,tight=on|off][,reconnect-ms=milliseconds][,vnet-hdr=on|off]\n"
++    "-netdev stream,id=str[,server=on|off],addr.type=fd,addr.str=file-descriptor[,reconnect-ms=milliseconds][,vnet-hdr=on|off]\n"
+     "                configure a network backend to connect to another network\n"
+     "                using a socket connection in stream mode.\n"
+     "-netdev dgram,id=str,remote.type=inet,remote.host=maddr,remote.port=port[,local.type=inet,local.host=addr]\n"
+@@ -3691,7 +3691,7 @@ SRST
+                          -device e1000,netdev=n1,mac=52:54:00:12:34:56 \\
+                          -netdev socket,id=n1,mcast=239.192.168.1:1102,localaddr=1.2.3.4
+ 
+-``-netdev stream,id=str[,server=on|off],addr.type=inet,addr.host=host,addr.port=port[,to=maxport][,numeric=on|off][,keep-alive=on|off][,mptcp=on|off][,addr.ipv4=on|off][,addr.ipv6=on|off][,reconnect-ms=milliseconds]``
++``-netdev stream,id=str[,server=on|off],addr.type=inet,addr.host=host,addr.port=port[,to=maxport][,numeric=on|off][,keep-alive=on|off][,mptcp=on|off][,addr.ipv4=on|off][,addr.ipv6=on|off][,reconnect-ms=milliseconds][,vnet-hdr=on|off]``
+     Configure a network backend to connect to another QEMU virtual machine or a proxy using a TCP/IP socket.
+ 
+     ``server=on|off``
+@@ -3722,6 +3722,11 @@ SRST
+         for a client socket, if a socket is disconnected, then attempt a reconnect after the given number of milliseconds.
+         Setting this to zero disables this function.  (default: 0)
+ 
++    ``vnet-hdr=on|off``
++        if ``on``, every packet carries a ``struct virtio_net_hdr_v1``, which lets the NIC use checksum and TCP
++        segmentation offload.  The other end must use the same setting.  A packet too large for a NIC that does
++        not accept segmentation offload is dropped.  (default: off)
++
+     Example (two guests connected using a TCP/IP socket):
+ 
+     .. parsed-literal::
+@@ -3735,7 +3740,7 @@ SRST
+                       -device virtio-net,netdev=net0,mac=52:54:00:12:34:57 \\
+                       -netdev stream,id=net0,server=off,addr.type=inet,addr.host=localhost,addr.port=1234,reconnect-ms=5000
+ 
+-``-netdev stream,id=str[,server=on|off],addr.type=unix,addr.path=path[,abstract=on|off][,tight=on|off][,reconnect-ms=milliseconds]``
++``-netdev stream,id=str[,server=on|off],addr.type=unix,addr.path=path[,abstract=on|off][,tight=on|off][,reconnect-ms=milliseconds][,vnet-hdr=on|off]``
+     Configure a network backend to connect to another QEMU virtual machine or a proxy using a stream oriented unix domain socket.
+ 
+     ``server=on|off``
+@@ -3754,6 +3759,11 @@ SRST
+         for a client socket, if a socket is disconnected, then attempt a reconnect after the given number of milliseconds.
+         Setting this to zero disables this function.  (default: 0)
+ 
++    ``vnet-hdr=on|off``
++        if ``on``, every packet carries a ``struct virtio_net_hdr_v1``, which lets the NIC use checksum and TCP
++        segmentation offload.  The other end must use the same setting.  A packet too large for a NIC that does
++        not accept segmentation offload is dropped.  (default: off)
++
+     Example (using passt as a replacement of -netdev user):
+ 
+     .. parsed-literal::
+@@ -3779,7 +3789,7 @@ SRST
+                       -device virtio-net,netdev=net0,mac=52:54:00:12:34:57 \\
+                       -netdev stream,id=net0,server=off,addr.type=unix,addr.path=/tmp/qemu0,reconnect-ms=5000
+ 
+-``-netdev stream,id=str[,server=on|off],addr.type=fd,addr.str=file-descriptor[,reconnect-ms=milliseconds]``
++``-netdev stream,id=str[,server=on|off],addr.type=fd,addr.str=file-descriptor[,reconnect-ms=milliseconds][,vnet-hdr=on|off]``
+     Configure a network backend to connect to another QEMU virtual machine or a proxy using a stream oriented socket file descriptor.
+ 
+     ``server=on|off``
+@@ -3792,6 +3802,11 @@ SRST
+         for a client socket, if a socket is disconnected, then attempt a reconnect after the given number of milliseconds.
+         Setting this to zero disables this function.  (default: 0)
+ 
++    ``vnet-hdr=on|off``
++        if ``on``, every packet carries a ``struct virtio_net_hdr_v1``, which lets the NIC use checksum and TCP
++        segmentation offload.  The other end must use the same setting.  A packet too large for a NIC that does
++        not accept segmentation offload is dropped.  (default: off)
++
+ ``-netdev dgram,id=str,remote.type=inet,remote.host=maddr,remote.port=port[,local.type=inet,local.host=addr]``
+     Configure a network backend to connect to a multicast address.
+ 

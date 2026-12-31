@@ -71,6 +71,59 @@ def complete_suite_targets(
     return ClusterInfo.all_names() + VMInfo.all_names()
 
 
+def _results(parsed_args: argparse.Namespace | None) -> dict[str, Any]:
+    from pathlib import Path
+
+    from . import suite_results
+
+    where = getattr(parsed_args, "dir", None)
+    return suite_results.load(Path(where).expanduser()) if where else {}
+
+
+@_safe
+def complete_log_suites(
+    prefix: str = "",
+    parsed_args: argparse.Namespace | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    """The test sets of the results directory named before."""
+    return [s["id"] for s in _results(parsed_args)["test_sets"]]
+
+
+@_safe
+def complete_log_subtests(
+    prefix: str = "",
+    parsed_args: argparse.Namespace | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    suite = getattr(parsed_args, "suite", None)
+    return [
+        t["name"].removeprefix("test_")
+        for s in _results(parsed_args)["test_sets"]
+        if suite in (s["id"], s["name"])
+        for t in s["subtests"]
+    ]
+
+
+@_safe
+def complete_log_kinds(
+    prefix: str = "",
+    parsed_args: argparse.Namespace | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    return sorted({x["kind"] for x in _results(parsed_args)["logs"]})
+
+
+@_safe
+def complete_log_nodes(
+    prefix: str = "",
+    parsed_args: argparse.Namespace | None = None,
+    **kwargs: Any,
+) -> list[str]:
+    logs = _results(parsed_args)["logs"]
+    return sorted({x["node"] for x in logs if x["node"]})
+
+
 @_safe
 def complete_kernels(
     prefix: str = "",

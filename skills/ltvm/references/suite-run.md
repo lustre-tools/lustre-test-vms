@@ -44,6 +44,11 @@ them.  The `*.debug_log.*` files stay in the guest unless `collect` or
 `run --wait` is given `--debug-logs`; the summary says how many were
 left.
 
+To read the results, start with `ltvm suite results DIR`, and `ltvm
+suite logs DIR SUITE SUBTEST` for one subtest's logs, its console
+included.  `--full-results` on the run keeps more when it fails; see "To
+read a failure" in suite-queue.md.
+
 ## Did what I asked for run?
 
 A `--only` run reports each requested subtest as passed, failed,

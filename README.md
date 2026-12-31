@@ -1283,6 +1283,13 @@ ltvm suite queue --status DIR # jobs done, running, waiting, failed; work
 ltvm suite queue --status     # every queue running on this host
 ```
 
+For the results, `ltvm suite results DIR` prints a queue's or a run's
+outcome and failures as JSON, and `ltvm suite logs DIR [SUITE
+[SUBTEST]]` lists, searches or prints its logs, down to a subtest's part
+of each node's serial console. `--full-results` keeps more of each
+failure. See [docs/CI_RESULTS.md](docs/CI_RESULTS.md) for the document
+that a CI system reads.
+
 If a queue cannot save a known crash dump, it keeps the machine and
 reports the copy error. Save the dump before destroying the machine.
 The flake runner and upgrade chains also check for host dumps at teardown.
@@ -1322,6 +1329,7 @@ ltvm bisect commits ... --fail-rate 0.5   # a flaky test: more runs a commit
 ltvm bisect commits ... --script check.sh # run a script on the mount instead
 ltvm bisect commits ... --host local:vms=2 \
     --host big:ssh=me@big,dir=/scratch/bisect,ltvm=/scratch/ltvm/ltvm,vms=8
+                                          # at most 8 VMs, as big has room
 ltvm bisect status DIR                    # verdicts so far, the report
 ltvm bisect stop DIR; ltvm bisect resume DIR
 ltvm bisect subtests --lustre-tree ~/lustre-release --suite sanity \

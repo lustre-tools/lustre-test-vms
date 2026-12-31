@@ -955,6 +955,23 @@ def _neutralize_live_host_memory() -> object:
         yield
 
 
+def _roomy_host(
+    target: float, owner: str | None, disk: dict, caps: dict
+) -> object:
+    from ltvm_pkg import suite_schedule
+
+    return suite_schedule.Host(1 << 20, 1000, 4000, disk, caps)
+
+
+@pytest.fixture(autouse=True)
+def _queues_plan_for_a_big_host() -> object:
+    """A suite queue starts the machines its host has room for.  With no
+    memory to read (above) that is one at a time; here only the caps and
+    the disks a test sets hold a machine back."""
+    with patch("ltvm_pkg.suite_schedule.host", new=_roomy_host):
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _neutralize_ensure_pdsh() -> object:
     """Keep cluster deploy from installing pdsh over ssh on fake nodes.

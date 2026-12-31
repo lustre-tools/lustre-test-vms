@@ -505,7 +505,7 @@ def test_two_nodes_do_not_remake_one_network_twice(
     up: list[int] = []
 
     @contextmanager
-    def serve(path: Path) -> Iterator[None]:
+    def serve(path: Path, shared: bool) -> Iterator[None]:
         time.sleep(0.1)
         up.append(1)
         yield

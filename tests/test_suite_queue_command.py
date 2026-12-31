@@ -550,7 +550,8 @@ class TestPlan:
             suite_plan, "ci_means", lambda suite: dict.fromkeys("123", 500.0)
         )
         args = _parse(
-            "--lustre-tree", str(tree), "--dry-run", "--json", "sanity"
+            *("--lustre-tree", str(tree), "--dry-run", "--json"),
+            *("--chunk-minutes", "40", "sanity"),
         )
         assert queue_command.cmd_suite_queue(args) == 0
         (known,) = json.loads(capsys.readouterr().out)["jobs"]

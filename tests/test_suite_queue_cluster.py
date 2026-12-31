@@ -740,9 +740,10 @@ class TestMixedQueue:
         jobs = [_job("a", ["1"], 60), _cjob("b+cluster", ["1"], 90)]
         ops = FakeOps({"a": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=2, max_clusters=1)
-        assert q.take("tt-q1", "single")["id"] == "a"  # type: ignore[index]
-        assert q.take("tt-q1", "single") is None
-        assert q.take("tt-q-cl1", "cluster")["id"] == "b+cluster"  # type: ignore[index]
+        q.refresh_resources()
+        assert q.take_ready("tt-q1", "single") is jobs[0]
+        assert q.take_ready("tt-q1", "single") is None
+        assert q.take_ready("tt-q-cl1", "cluster") is jobs[1]
 
     def test_a_slot_switches_shape_within_its_kind(
         self, tmp_path: Path

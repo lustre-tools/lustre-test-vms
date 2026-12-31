@@ -63,9 +63,8 @@ def _queue(
     from tests.test_parser_coverage import ltvm
 
     argv = ["suite", "queue", "--lustre-tree", str(tree), "--dry-run"]
-    args = ltvm.build_parser().parse_args(
-        [*argv, "--no-ci", "--json", "sanity", *extra]
-    )
+    argv += ["--no-ci", "--chunk-minutes", "40"]
+    args = ltvm.build_parser().parse_args([*argv, "--json", "sanity", *extra])
     assert queue_command.cmd_suite_queue(args) == 0
     out = capsys.readouterr()
     return json.loads(out.out)["jobs"], out.err

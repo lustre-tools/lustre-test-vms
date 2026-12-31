@@ -62,7 +62,9 @@ commit, the default single VM or `--shape SPEC`, with a `lustre_tree`
 key, which `Ops.deploy_argvs` deploys instead of the queue's tree) and
 `start_queue` runs `ltvm suite queue --resume QDIR` detached, so the
 queue's admission, disk floor, memory watcher, fair share with the
-host's other queues, crash capture and inputs.json all apply.
+host's other queues, crash capture and inputs.json all apply.  A commit
+whose machine cannot be made or deployed four times is given up alone;
+the round's other commits run.
 
 The queue's own `lustre_tree` is a path that does not exist: an ltvm
 that does not know shape trees fails its deploys rather than test the
@@ -234,22 +236,24 @@ farm's (PR #131), copied unchanged.
 `--host NAME[:KEY=VAL,...]`, default `local`.  A remote host needs
 `ssh=`, `dir=` (absolute) and `ltvm=` (a checkout with bisect: the queue
 there runs it), and takes `port=`, `vms=` (its queue's `--max-vms`,
-default `--max-vms`), `clusters=`, `builds=`, `prefix=` (VM names,
-default `ltvmb`), `repo=` (default `DIR/lustre.git`, made bare) and
-`seed=URL` (its branches fetched before the first transfer, with
-`--no-tags`: an unrelated tag there could clash, and the version tags
-come from here).  Commits get there as a git bundle (`Git._bundle`, made
-in a scratch bare repository in the bisect dir that borrows the
-checkout's objects through alternates, since a bundle needs refs and the
-user's refs are not touched), less what the host's refs already reach;
-`git push` is not used.  The bundle also carries the tags
-LUSTRE-VERSION-GEN describes each commit by (`git describe --match
-"[0-9]*"`), so a build there gets the version it gets here rather than a
-fallback (the first real run built 2.17.61 there against
-2.17.61_139_gb70f27e here).  git, rsync and flock are needed on every
-host (`check_tools`, at the start), and git, rsync and ssh here when a
-host is remote (`check_controller`).  ssh, rsync and git failures,
-timeouts included, are `HostError`s, so they take the retry paths.
+default `--max-vms`), `clusters=` (both caps: `make_queue` writes the
+default `resource_target`, and the queue starts as many as its host has
+room for), `builds=`, `prefix=` (VM names, default `ltvmb`), `repo=`
+(default `DIR/lustre.git`, made bare) and `seed=URL` (its branches
+fetched before the first transfer, with `--no-tags`: an unrelated tag
+there could clash, and the version tags come from here).  Commits get
+there as a git bundle (`Git._bundle`, made in a scratch bare repository
+in the bisect dir that borrows the checkout's objects through
+alternates, since a bundle needs refs and the user's refs are not
+touched), less what the host's refs already reach; `git push` is not
+used.  The bundle also carries the tags LUSTRE-VERSION-GEN describes
+each commit by (`git describe --match "[0-9]*"`), so a build there gets
+the version it gets here rather than a fallback (the first real run
+built 2.17.61 there against 2.17.61_139_gb70f27e here).  git, rsync and
+flock are needed on every host (`check_tools`, at the start), and git,
+rsync and ssh here when a host is remote (`check_controller`).  ssh,
+rsync and git failures, timeouts included, are `HostError`s, so they
+take the retry paths.
 
 ## State
 

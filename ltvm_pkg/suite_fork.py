@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import mmap
@@ -107,6 +108,26 @@ def host_arch() -> str:
     return "x86_64"
 
 
+def _contains(binary: str, text: bytes) -> bool:
+    with (
+        open(binary, "rb") as f,
+        mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image,
+    ):
+        return image.find(text) != -1
+
+
+@functools.cache
+def _has_vnet_hdr(qemu: str, *_ident: int) -> bool:
+    """Whether ``-netdev stream`` of *qemu* has ltvm's vnet-hdr option.
+    *_ident*, the rest of its file_id, is there for the cache: a queue
+    outlives an installed QEMU."""
+    try:
+        # The name QEMU's generated option parser looks for.
+        return _contains(qemu, b"vnet-hdr\0")
+    except (OSError, ValueError):
+        return False
+
+
 def host_problem() -> str | None:
     arch = host_arch()
     accel = accel_for(arch)
@@ -116,13 +137,9 @@ def host_problem() -> str | None:
     if accel == "hvf":
         return _probe(qemu, arch, "HVF")
     try:
-        with open(qemu, "rb") as binary:
-            with mmap.mmap(
-                binary.fileno(), 0, access=mmap.ACCESS_READ
-            ) as image:
-                # The Linux patch uses this switch and has no QMP property.
-                if image.find(b"QEMU_TEMPLATE_ANON_RECLAIM\0") == -1:
-                    return "QEMU lacks the private page reporting patch"
+        # The Linux patch uses this switch and has no QMP property.
+        if not _contains(qemu, b"QEMU_TEMPLATE_ANON_RECLAIM\0"):
+            return "QEMU lacks the private page reporting patch"
     except (OSError, ValueError):
         return "the QEMU executable is unavailable"
     return _probe(qemu, arch, "KVM")
@@ -447,13 +464,15 @@ def inputs(
         if flag in create:
             i = create.index(flag)
             create = create[:i] + create[i + 2 :]
+    qemu = vm_fork.file_id(Path(qemu_binary_for_arch(arts.arch)))
+    vnet_hdr = spec["kind"] == suite_shape.CLUSTER and _has_vnet_hdr(*qemu)
     return {
         "host": vm_fork.host_inputs(),
         "create": create,
         "deploy": deploy,
         "image": vm_fork.file_id(arts.image),
         "kernel": vm_fork.file_id(arts.kernel),
-        "qemu": vm_fork.file_id(Path(qemu_binary_for_arch(arts.arch))),
+        "qemu": qemu,
         "machine": qemu_machine_for_arch(arts.arch),
         # Its saved device state is part of the template.
         "shmrdmad": shmrdma.daemon_digest() if shared_ram(create) else "",
@@ -463,5 +482,7 @@ def inputs(
         "short_timeouts": not base and bool(cfg.get("short_timeouts")),
         # Part of the key only when set, so other templates stay valid.
         **({"real_nids": True} if cfg.get("real_nids") and not base else {}),
+        # Whether the nodes' network carries offload headers.
+        **({"vnet_hdr": True} if vnet_hdr else {}),
         "staging": staging,
     }

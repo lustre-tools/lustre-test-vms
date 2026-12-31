@@ -251,7 +251,7 @@ def test_intel_mac_queues_use_ordinary_vms(
     )
     q.fork_cache = fork_cache.Cache(tmp_path / "cache")
     assert q.fork_plan() == []
-    assert q.pending_for("vf1", ordinary=True)
+    assert q.pending_for("vf1")
     assert not q.fork_cache.root.exists()
 
 
@@ -651,26 +651,22 @@ def test_template_plan_includes_the_only_job(
 
 
 def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
-    cfg = {"fork": True, "prefix": "vf1", "max_vms": 2}
+    from tests.test_suite_queue import FakeOps, _job, _queue
+
     jobs = [
-        {"state": "pending", "id": group, "fork_group": group, "est": 1}
+        dict(_job(group, ["1"], 60), fork_group=group)
         for group in ("sanity", "replay")
     ]
-    q = suite_queue.Queue(
-        tmp_path,
-        {"config": cfg, "jobs": jobs, "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
-    )
+    q = _queue(tmp_path, jobs, FakeOps({}), fork=True, max_vms=2)
     barrier = threading.Barrier(2)
     launches = []
 
-    def prepare(group, task):
-        assert not q.pending_for("vf1", ordinary=True)
+    def prepare(group, task, name):
+        assert not q.pending_for("vf1")
         barrier.wait(3)
-        with q.fork_changed:
+        with q.lock:
             q.fork_ready[group] = group
             q.fork_building.remove(group)
-            q.fork_changed.notify_all()
 
     def launch(vm, job):
         launches.append(job["id"])
@@ -882,14 +878,10 @@ def test_template_with_no_pending_job_never_takes_admission(
         {"config": cfg, "jobs": [job], "vms": []},
         suite_queue.Ops(cfg, tmp_path),
     )
-    task = (1, job, {})
-    q.fork_pending["sanity"] = task
     monkeypatch.setattr(
         q, "gate", lambda *args: pytest.fail("admitted a source")
     )
-    assert q.claim_template("single") is None
-    q.prepare_fork("sanity", task)
-    assert not q.fork_pending
+    q.prepare_fork("sanity", (1, job, {}), "vf1-t1")
     assert not q.state["vms"]
 
 
@@ -1777,6 +1769,55 @@ def test_only_a_failover_template_replaces_hostname(
     with pytest.raises(RuntimeError, match="deploy did not complete"):
         q._build_template("vf1-t1", {"suite": "mmp", "shape": "c"}, {})
     assert hidden == (q.ops.nodes("vf1-t1", "c") if failover else [])
+
+
+def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
+    """A QEMU with the vnet-hdr option gets clusters that use it, from
+    templates of their own; other templates keep their keys."""
+    cfg = {
+        "prefix": "vf1",
+        "image_lustre": {"version": "x"},
+        "shapes": suite_shape.shapes_from_args([], {}),
+    }
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": [], "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.fork_cache.root.mkdir(parents=True)
+    qemu = tmp_path / "qemu"
+    monkeypatch.setattr(
+        suite_fork,
+        "resolve_os_artifacts",
+        lambda *a, **kw: MagicMock(image=qemu, kernel=qemu, arch="x86_64"),
+    )
+    monkeypatch.setattr(
+        suite_fork, "qemu_binary_for_arch", lambda arch: str(qemu)
+    )
+    monkeypatch.setattr(vm_fork, "host_inputs", lambda: {})
+    monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
+    monkeypatch.setattr(q.ops, "owned", lambda *a: False)
+    made = []
+
+    def network(**kw):
+        made.append(kw)
+        raise RuntimeError("no network")
+
+    monkeypatch.setattr(fork_net, "network", network)
+    keys = {}
+    for has, text in ((False, b"vnet-hdr=on|off\0"), (True, b"\0vnet-hdr\0")):
+        # The same path both times: an upgrade under a running queue.
+        qemu.write_bytes(text)
+        for shape in ("single", "cluster"):
+            job = {"shape": shape, "suite": "sanity"}
+            keys[shape, has] = q._template_inputs(job)
+        with pytest.raises(RuntimeError, match="no network"):
+            q._build_template("vf1-t1", job, keys["cluster", has])
+    assert [kw["vnet_hdr"] for kw in made] == [False, True]
+    assert keys["cluster", True].pop("vnet_hdr") is True
+    for (shape, _), key in keys.items():
+        assert "vnet_hdr" not in key, shape
 
 
 def test_a_cluster_fork_does_not_wait_for_another_cluster(
