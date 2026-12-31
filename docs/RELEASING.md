@@ -447,8 +447,10 @@ one under a published version. The `.sha256` companions are still
 needed by older ltvm versions, which check against them.
 
 Bump the package revision (the `-2` in `11.2.0-2`) for changes to the
-Linux patches or build options. The private RAM page reporting patch is
-Linux specific and is enabled only for forked suite workers.
+Linux patches or build options. The build applies every
+`scripts/qemu/*.patch` in the order of their numbers. The private RAM
+page reporting patch is Linux specific and is enabled only for forked
+suite workers.
 
 ## Rebuilding the macOS QEMU Package
 
