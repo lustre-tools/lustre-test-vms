@@ -71,7 +71,9 @@ to or destroys a VM or cluster another owner made.
 
 The queue retries no subtest.  One whose guest crashed, hung or was lost
 has failed, and its job goes on with the next on a new machine; what a
-second crash or hang of the job left is `not run`.  To see whether a
+second crash or hang of the job left is `not run`.  A hang is a subtest
+that runs far past its usual time (`--hang-minutes`, see "Hangs and
+crashes" in suite-run.md).  To see whether a
 failure repeats, run it again yourself.
 
 To read a failure, start with these, which answer in JSON, also while

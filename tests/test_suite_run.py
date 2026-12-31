@@ -5,6 +5,7 @@ is run here only against a scratch directory standing in for the guest."""
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import re
 import shlex
@@ -1074,6 +1075,7 @@ class TestClassify:
             "current": "== sanity test 42a: x ===",
             "boots": {},
             "clock_stopped": False,
+            "progress": {},
             "powered": set(),
             "crashed_off": set(),
         }
@@ -1132,11 +1134,15 @@ class TestClassify:
             (root / rid).mkdir(parents=True)
             (root / rid / "started").write_text("100\n")
         (root / "a-done" / "done").write_text("rc=0\n")
+        os.utime(root / "a-done" / "done", (400, 400))
         (root / "a-done" / "pid").write_text("1\n")
         run_sh = root / "b-running" / "run.sh"
         run_sh.write_text("sleep 60\n")
         (root / "b-running" / "out").write_text(
-            "== sanity test 1: one ==\n== sanity test 2: two ==\nnoise\n"
+            "== sanity test 1: one == 12:00:00 (150)\nPASS 1 (3s)\n"
+            "== sanity test 1a: a (b) == 12:00:03 (153)\nFAIL 1a (12s)\n"
+            "SKIP 1b (0s)\nPASS or not (4s)\n"
+            "== sanity test 2: two == 12:00:20 (170)\nnoise\n"
         )
         proc = subprocess.Popen(["bash", str(run_sh)])
         dead = subprocess.Popen(["true"])
@@ -1168,8 +1174,17 @@ class TestClassify:
             "b-running": "running",
             "c-died": "died",
         }
-        cur = next(x for x in runs if x["id"] == "b-running")["current"]
-        assert cur == "== sanity test 2: two =="
+        b = next(x for x in runs if x["id"] == "b-running")
+        assert b["current"] == "== sanity test 2: two == 12:00:20 (170)"
+        s = suite_run.classify(b, 200, {})
+        assert (s.took, s.test_took) == (100, 30)
+        assert (s.passed, s.skipped, s.failed) == (1, 1, ["1a (12s)"])
+        assert s.counts() == "1 passed, 1 failed, 1 skipped"
+        a = next(x for x in runs if x["id"] == "a-done")
+        s = suite_run.classify(a, 9000, {})
+        # What it took, however long ago it ended.
+        assert (s.took, s.age, s.test_took) == (300, 8900, None)
+        assert s.counts() == ""
         assert [x["id"] for x in suite_run.parse_probe(single.stdout)[2]] == [
             "c-died"
         ]
@@ -1787,7 +1802,170 @@ class TestResultsPlace:
         assert suite_run.results_dest("/r", "co2", RID) == Path("/r")
 
 
+class TestCutShort:
+    """`suite run --wait` when the run hangs or a node goes away."""
+
+    NODES = ["co2-c1", "co2-mds", "co2-oss"]
+
+    @pytest.fixture(autouse=True)
+    def _guest(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.t = suite_run.SuiteTarget(
+            "co2", "cluster", self.NODES[0], self.NODES
+        )
+        self.dest = tmp_path / "results"
+        self.captured: list[dict[str, Any]] = []
+        self.panicked: set[str] = set()
+        self.now = 0.0
+
+        def collect(t: Any, rid: str, dest: Path, *a: Any, **kw: Any) -> None:
+            assert kw["final"] is False
+            logs = dest / "logs" / "x"
+            logs.mkdir(parents=True)
+            shutil.copy(FIXTURE, logs / "results.yml")
+
+        def pause(t: Any, rid: str, seconds: int) -> None:
+            self.now += seconds
+
+        monkeypatch.setattr(
+            suite_run.suite_watch, "usual_seconds", lambda suite, test: None
+        )
+        monkeypatch.setattr(suite_run, "collect", collect)
+        monkeypatch.setattr(suite_run.run_record, "write", lambda *a: None)
+        monkeypatch.setattr(suite_run.run_console, "save", lambda *a: {})
+        monkeypatch.setattr(
+            "ltvm_pkg.failure_capture.capture",
+            lambda t, rid, dest, **kw: self.captured.append(kw),
+        )
+        monkeypatch.setattr(suite_run, "_pause", pause)
+        monkeypatch.setattr(
+            suite_run,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: self.now,
+                time=lambda: 1000 + self.now,
+                strftime=lambda f: "12:00:00",
+            ),
+        )
+        self.monkeypatch = monkeypatch
+
+    def _wait(
+        self, json: bool = False, unreachable: Any = list, **status: Any
+    ) -> int:
+        if isinstance(unreachable, list):
+            nodes = unreachable
+            unreachable = lambda: nodes  # noqa: E731
+
+        def query(t: Any, rid: str) -> list[suite_run.RunStatus]:
+            return [
+                suite_run.RunStatus(
+                    RID,
+                    "running",
+                    current="== sanity test 1: x ==",
+                    unreachable=unreachable(),
+                    **status,
+                )
+            ]
+
+        self.monkeypatch.setattr(suite_run, "query", query)
+        watch = suite_run.suite_watch.Watch(
+            [], "sanity", minutes=5, clock=lambda: self.now
+        )
+        watch.panicked = self.panicked
+        return suite_run._wait_and_collect(
+            self.t, RID, None, json, self.dest, watch=watch
+        )
+
+    def test_a_hang_saves_the_nodes_and_ends_the_wait(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import json
+
+        assert self._wait(failed=["0a (3s)"]) == suite_run.EXIT_HUNG
+        assert 300 < self.now <= 300 + suite_run.POLL_SECONDS
+        assert self.captured == [{"stuck": True, "rebooted": []}]
+        out, err = capsys.readouterr()
+        assert "12:00:00 FAIL 0a (3s)" in out
+        assert "sanity test 1 has run for 5m" in err
+        assert "`ltvm cluster stop co2`" in err
+        assert "2 pass, 1 fail, 2 skip" in out
+        session = json.loads((self.dest / "results.json").read_text())[
+            "session"
+        ]
+        assert session["fail_reasons"] == ["sanity test 1 has run for 5m"]
+
+    def test_a_server_that_crashed_ends_the_wait_at_once(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The run is on a client, which goes on."""
+        assert self._wait(rebooted=["co2-oss"]) == suite_run.EXIT_ERROR
+        assert self.now == 0
+        assert self.captured == [{"stuck": True, "rebooted": ["co2-oss"]}]
+        err = capsys.readouterr().err
+        assert "co2-oss crashed under the run" in err
+        assert "crash-collect co2-oss" in err
+
+    def test_a_server_that_stays_silent(self) -> None:
+        self.monkeypatch.setattr(suite_run, "LOST_SECONDS", 120)
+        rc = self._wait(unreachable=["co2-mds"])
+        assert rc == suite_run.EXIT_UNREACHABLE
+        assert 120 < self.now < 300
+
+    def test_a_server_that_panics_and_stays_down_crashed(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.panicked = {"co2-oss"}
+        rc = self._wait(unreachable=["co2-oss"])
+        assert (rc, self.now) == (suite_run.EXIT_ERROR, 0)
+        assert "co2-oss crashed under the run" in capsys.readouterr().err
+
+    def test_a_node_the_run_powered_off_is_not_silent(self) -> None:
+        self.monkeypatch.setattr(suite_run, "LOST_SECONDS", 120)
+        rc = self._wait(unreachable=["co2-mds"], powered=["co2-mds"])
+        assert rc == suite_run.EXIT_HUNG
+
+    def test_servers_down_in_turn_are_not_silent(self) -> None:
+        self.monkeypatch.setattr(suite_run, "LOST_SECONDS", 60)
+        down = itertools.cycle(["co2-mds", "co2-oss"])
+        rc = self._wait(unreachable=lambda: [next(down)])
+        assert rc == suite_run.EXIT_HUNG
+
+    def test_json(self, capsys: pytest.CaptureFixture[str]) -> None:
+        import json
+
+        assert self._wait(json=True) == suite_run.EXIT_HUNG
+        data = json.loads(capsys.readouterr().out)
+        assert data["cut_short"] == "sanity test 1 has run for 5m"
+        assert data["status"]["state"] == "timeout"
+
+
 class TestCmdStatus:
+    def test_says_how_a_run_is_going(
+        self,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        failed = "".join(f"{i} (1s)," for i in range(12))
+        guest = FakeGuest(
+            "node\t4000\t9000\n"
+            f"progress\tsanity-a\t1500\t1600\t7\t2\t{failed}\n"
+            "run\tsanity-a\t1\t0\t1000\t\n"
+            "progress\tsanity-b\t3900\t\t3\t0\t\n"
+            "run\tsanity-b\t\t1\t3400\t== sanity test 5: x ==\n"
+        )
+        monkeypatch.setattr(suite_run, "_ssh", guest)
+        suite_run.cmd_suite_status(
+            argparse.Namespace(target="co1-single", run_id=None, json=False)
+        )
+        a, fails, b, current = capsys.readouterr().out.splitlines()
+        assert a.split() == (
+            "sanity-a done rc=1 10m 7 passed, 12 failed, 2 skipped".split()
+        )
+        assert fails.startswith("  failed: 0 (1s), 1 (1s), ")
+        assert fails.endswith("9 (1s) and 2 more")
+        assert b.split() == "sanity-b running 10m 3 passed".split()
+        assert current == "  == sanity test 5: x == (for 100s)"
+
     def test_lists_runs(
         self,
         vm_target: suite_run.SuiteTarget,

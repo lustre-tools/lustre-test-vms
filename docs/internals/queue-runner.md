@@ -118,7 +118,8 @@ its `max_vms` and `max_clusters` stay as caps.
 
 A crash (died with a new boot_id), a VM that does not answer for 10
 minutes, a run that dies, or one past its limit (`--job-timeout`,
-default 4x the estimate and at least an hour over it) saves the crash
+default 4x the estimate and at least an hour over it) or with a subtest
+past its own (`--hang-minutes`, [suite-run.md](suite-run.md#hangs-and-crashes-under---wait)) saves the crash
 dmesg and the VM's dumps (the host's and the guest's /var/crash), and
 remakes the VM.
 

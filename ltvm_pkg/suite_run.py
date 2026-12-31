@@ -58,6 +58,7 @@ from . import (
     run_record,
     suite_require,
     suite_trim,
+    suite_watch,
     vm_claim,
     wait_census,
 )
@@ -73,6 +74,7 @@ from .vm_net import (
 )
 from .vm_state import (
     EXIT_ERROR,
+    EXIT_HUNG,
     EXIT_NOT_FOUND,
     EXIT_OK,
     EXIT_TIMEOUT,
@@ -840,7 +842,9 @@ def probe_script(run_id: str | None, *, timewarp: bool = False) -> str:
     """Shell that reports the node's clock, uptime and boot_id, then one
     tab-separated line per run: id, rc (empty until done), whether
     run.sh is alive, start time, the last `== test` line, and the
-    nodes' boot_ids at the run's start."""
+    nodes' boot_ids at the run's start.  Then one with when that line
+    was printed, when the run ended, how many subtests passed and were
+    skipped, and those that failed, each with its duration."""
     ids = run_id if run_id else "*"
     exists = (
         "[[ -e $id/started || -e $id/run.sh || -e $id/pid || -e $id/done ]]"
@@ -872,8 +876,15 @@ for id in {ids}; do
 		2>/dev/null && alive=1
 	# run.sh may have written done and exited since rc was read
 	(( alive )) || rc=$(cat "$id/done" 2>/dev/null)
-	cur=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ' |
-		cut -c1-100)
+	line=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ')
+	cur=${{line:0:100}}
+	at=${{line##*(}}
+	printf 'progress\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "${{at%)}}" \\
+		"$(stat -c %Y "$id/done" 2>/dev/null)" \\
+		"$(grep -acE '^PASS [^ ]+ \\([0-9]+s\\)' "$id/out" 2>/dev/null)" \\
+		"$(grep -acE '^SKIP [^ ]+ \\([0-9]+s\\)' "$id/out" 2>/dev/null)" \\
+		"$(grep -aoE '^FAIL [^ ]+ \\([0-9]+s\\)' "$id/out" 2>/dev/null |
+			tail -200 | cut -d' ' -f2- | tr '\\n' ',')"
 	{stopped}printf '{fmt}' "$id" "${{rc#rc=}}" \\
 		"$alive" "$(cat "$id/started" 2>/dev/null)" "$cur" \\
 		"$(tr '\\n' ' ' < "$id/boots" 2>/dev/null)"{ack}
@@ -900,6 +911,7 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
     now = uptime = None
     runs: list[dict] = []
     power: list[tuple[int, str, str]] = []
+    progress: dict[str, dict[str, Any]] = {}
     for line in text.splitlines():
         f = line.split("\t")
         if f[0] == "node" and len(f) >= 3:
@@ -909,6 +921,14 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
             if when is not None:
                 how = f[3].strip() if len(f) > 3 else ""
                 power.append((when, f[2].strip(), how))
+        elif f[0] == "progress" and len(f) >= 7:
+            progress[f[1]] = {
+                "test_started": _int(f[2]),
+                "ended": _int(f[3]),
+                "passed": _int(f[4]) or 0,
+                "skipped": _int(f[5]) or 0,
+                "failed": [x.strip() for x in f[6].split(",") if x.strip()],
+            }
         elif f[0] == "run" and len(f) >= 6:
             runs.append(
                 {
@@ -932,6 +952,7 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
             for when, n, how in power
             if started is not None and when >= started
         ]
+        run["progress"] = progress.get(run["id"], {})
         run["powered"] = {n for n, _ in during}
         run["crashed_off"] = {n for n, how in during if how == "crash"}
     return now, uptime, runs
@@ -959,11 +980,32 @@ class RunStatus:
     # Nodes that a POWER_DOWN crashed, the host power service being out
     # of reach.
     crashed_off: list[str] = field(default_factory=list)
+    # How long the run has gone on, or went on until it was done, and
+    # the subtest it is in, by the guest's clock.
+    took: int | None = None
+    test_took: int | None = None
+    # When the guest printed `current`.
+    test_started: int | None = None
+    # Nodes the run itself powered off, for a hard failover.
+    powered: list[str] = field(default_factory=list)
+    passed: int = 0
+    skipped: int = 0
+    # Each as "56x (12s)".
+    failed: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         if self.state == "done":
             return f"done rc={self.rc if self.rc is not None else '?'}"
         return self.state
+
+    def counts(self) -> str:
+        """The subtests that ended, in words, or ""."""
+        n = (
+            (self.passed, "passed"),
+            (len(self.failed), "failed"),
+            (self.skipped, "skipped"),
+        )
+        return ", ".join(f"{k} {what}" for k, what in n if k)
 
     def warnings(self) -> list[str]:
         out = []
@@ -1024,6 +1066,11 @@ def classify(
         rebooted = [n for n, u in uptimes.items() if u is not None and u < age]
     powered = run.get("powered") or set()
     rebooted = [n for n in rebooted if n not in powered]
+    progress = run.get("progress") or {}
+    took = age if state == "running" else None
+    if state == "done" and started is not None and progress.get("ended"):
+        took = max(0, progress["ended"] - started)
+    test_started = progress.get("test_started")
     return RunStatus(
         run_id=run["id"],
         state=state,
@@ -1034,6 +1081,19 @@ def classify(
         unreachable=[n for n, u in uptimes.items() if u is None],
         clock_stopped=run.get("clock_stopped", False),
         crashed_off=sorted(run.get("crashed_off") or ()),
+        took=took,
+        test_took=(
+            max(0, now - test_started)
+            if state == "running"
+            and now is not None
+            and test_started is not None
+            else None
+        ),
+        test_started=test_started,
+        powered=sorted(powered),
+        passed=progress.get("passed", 0),
+        skipped=progress.get("skipped", 0),
+        failed=progress.get("failed", []),
     )
 
 
@@ -2411,6 +2471,9 @@ def _run_suite(args: argparse.Namespace) -> int:
             "--full-results only applies with --wait; without it, give "
             "it to `ltvm suite collect`"
         )
+    hang_minutes = getattr(args, "hang_minutes", None)
+    if hang_minutes is not None and not args.wait:
+        die("--hang-minutes only applies with --wait")
     # None is the default: "pass" for a run with an explicit selection.
     asked = getattr(args, "require", None)
     if asked not in (None, "none") and not args.wait:
@@ -2622,6 +2685,13 @@ def _run_suite(args: argparse.Namespace) -> int:
             timewarp=timewarp,
             marks=marks,
             full=getattr(args, "full_results", False),
+            watch=suite_watch.Watch(
+                t.nodes,
+                args.suite,
+                env=args.env or (),
+                marks=marks,
+                minutes=hang_minutes,
+            ),
         )
     except KeyboardInterrupt:
         if timewarp:
@@ -2714,11 +2784,29 @@ def _wait_and_collect(
     timewarp: bool = False,
     marks: dict[str, dict[str, Any]] | None = None,
     full: bool = False,
+    watch: suite_watch.Watch | None = None,
 ) -> int:
     start = time.monotonic()
     lost_since: float | None = None
+    silent: dict[str, float] = {}
     shown = ""
     warned: set[str] = set()
+    watch = watch or suite_watch.Watch(t.nodes, "", marks=marks)
+
+    def cut_short(status: RunStatus, state: str, why: str, code: int) -> int:
+        return _cut_short(
+            t,
+            replace(status, state=state),
+            why,
+            code,
+            dest,
+            use_json,
+            debug_logs,
+            requested=requested,
+            timewarp=timewarp,
+            marks=marks,
+        )
+
     while True:
         now = time.monotonic()
         try:
@@ -2749,36 +2837,41 @@ def _wait_and_collect(
             if not found:
                 die(f"{run_id} has gone from {t.exec_node}")
             status = found[0]
+            hung = watch.look(status.current, status.test_started)
             if not use_json:
+                at = time.strftime("%H:%M:%S")
+                for f in status.failed:
+                    if f not in warned:
+                        warned.add(f)
+                        print(f"{at} FAIL {f}", flush=True)
                 if status.current and status.current != shown:
                     shown = status.current
-                    print(f"{time.strftime('%H:%M:%S')} {shown}", flush=True)
-                for w in status.warnings():
+                    print(f"{at} {shown}", flush=True)
+                for w in status.warnings() + watch.new_reports:
                     if w not in warned:
                         warned.add(w)
                         print(f"warning: {w}", file=sys.stderr, flush=True)
             if status.state != "running":
                 break
+            if crashed := sorted({*status.rebooted, *watch.panicked}):
+                # Of a cluster, whose run is on another node and goes on.
+                why = f"{', '.join(crashed)} crashed under the run"
+                status = replace(status, rebooted=crashed)
+                return cut_short(status, "crash", why, EXIT_ERROR)
+            if hung:
+                return cut_short(status, "timeout", hung, EXIT_HUNG)
+            silent = {
+                n: silent.get(n, now)
+                for n in status.unreachable
+                if n not in status.powered
+            }
+            if gone := [n for n in silent if now - silent[n] > LOST_SECONDS]:
+                why = f"{', '.join(gone)} has not answered for {LOST_SECONDS}s"
+                return cut_short(status, "lost", why, EXIT_UNREACHABLE)
         if timeout is not None and now - start > timeout:
             if full:
                 # It goes on, but nobody may come back for its end.
-                try:
-                    collect(
-                        t,
-                        run_id,
-                        dest,
-                        debug_logs,
-                        timewarp=timewarp,
-                        final=False,
-                    )
-                    run_record.write(t, run_id, dest)
-                except (
-                    SystemExit,
-                    OSError,
-                    Unreachable,
-                    subprocess.SubprocessError,
-                ) as e:
-                    _warn(f"{run_id}'s results were not copied: {e}")
+                _collect_so_far(t, run_id, dest, debug_logs, timewarp)
                 finish_results(
                     t,
                     RunStatus(run_id, "timeout"),
@@ -2831,6 +2924,67 @@ def _wait_and_collect(
     if failed(status, summary):
         return EXIT_ERROR
     return EXIT_UNMET if unmet else EXIT_OK
+
+
+def _collect_so_far(
+    t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool, timewarp: bool
+) -> tuple[int, int] | None:
+    """Collect a run that goes on; a warning says why when that fails."""
+    try:
+        skipped = collect(
+            t, run_id, dest, debug_logs, timewarp=timewarp, final=False
+        )
+        run_record.write(t, run_id, dest)
+        return skipped
+    except (
+        SystemExit,
+        OSError,
+        Unreachable,
+        subprocess.SubprocessError,
+    ) as e:
+        _warn(f"{run_id}'s results were not copied: {e}")
+        return None
+
+
+def _cut_short(
+    t: SuiteTarget,
+    status: RunStatus,
+    why: str,
+    code: int,
+    dest: Path,
+    use_json: bool,
+    debug_logs: bool,
+    *,
+    requested: dict[str, Any] | None,
+    timewarp: bool,
+    marks: dict[str, dict[str, Any]] | None,
+) -> int:
+    """End the wait for a run that goes on but will come to nothing: keep
+    what every node can still tell, --full-results or not, report, and
+    leave the run and its nodes as they are."""
+    print(
+        f"error: {status.run_id}: {why}; saving every node's stacks and logs",
+        file=sys.stderr,
+        flush=True,
+    )
+    skipped = _collect_so_far(t, status.run_id, dest, debug_logs, timewarp)
+    if requested:
+        suite_require.save(dest, requested)
+    finish_results(t, status, dest, True, marks, [why])
+    summary = summarize(dest, timewarp=timewarp)
+    if use_json:
+        data = _collect_json(t, status, summary, dest, skipped, timewarp)
+        _emit({**data, "cut_short": why})
+    else:
+        print_summary(status, summary, dest, skipped)
+    kind = "cluster " if t.kind == "cluster" else ""
+    print(
+        f"The run was left as it is, for a look at {t.name}: "
+        f"`ltvm suite status {t.name} {status.run_id}`.  To use it again, "
+        f"`ltvm {kind}stop {t.name}` and `ltvm {kind}start {t.name}`.",
+        file=sys.stderr,
+    )
+    return code
 
 
 def fail_reasons(
@@ -2957,11 +3111,21 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
     if not found:
         print(f"no suite runs on {t.exec_node}")
     for s in found:
-        age = f"{s.age // 60}m" if s.age is not None else "?"
-        line = f"{s.run_id:<36} {s.label():<10} {age:>6}"
-        if s.state == "running" and s.current:
-            line += f"  {s.current}"
+        # How long it ran, where the guest says; since it started, else.
+        took = s.took if s.took is not None else s.age
+        ran = f"{took // 60}m" if took is not None else "?"
+        line = f"{s.run_id:<36} {s.label():<10} {ran:>6}"
+        if counts := s.counts():
+            line += f"  {counts}"
         print(line)
+        if s.state == "running" and s.current:
+            print(
+                f"  {s.current}"
+                + (f" (for {s.test_took}s)" if s.test_took is not None else "")
+            )
+        if s.failed:
+            more = f" and {len(s.failed) - 10} more" if s.failed[10:] else ""
+            print(f"  failed: {', '.join(s.failed[:10])}{more}")
         for w in s.warnings():
             print(f"  warning: {w}")
         if collected[s.run_id]:

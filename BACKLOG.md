@@ -190,6 +190,12 @@ Expect shmrdma-sized effort.  Two designs, cheapest to try first:
   ZFS queue.
 - **Lend free slots to clusters.**  About 18 minutes per cluster
   worker.
+- **Do not remake a machine after the limit is lowered.**  When `--set`
+  lowers `--max-vms` and the machine that would stay ends its job first,
+  the scheduler offers it no job while the queue is still over the limit.
+  It is destroyed, then the surplus one too, and one is made again.
+  test_lowering_lets_jobs_finish_then_destroys_the_surplus fails when it
+  happens: once in some 280 runs, under load.
 - **Keep bisect's snapshot across rounds.**  Each round's queue
   destroys its machines, so every round pays one create, deploy and
   mount per machine.  Matters most for `bisect subtests`, where every

@@ -8,7 +8,7 @@ import shutil
 import time
 from typing import Any
 
-from . import queue_base, suite_run, vm_claim
+from . import queue_base, suite_run, suite_watch, vm_claim
 from .queue_base import (
     RETRY_PAUSE,
     WAIT_WINDOW,
@@ -241,6 +241,9 @@ class Attempts:
             if status.state == "died" or status.rebooted:
                 verdict = "crash" if status.rebooted else "died"
                 break
+            if ended := run.watched(status):
+                verdict = ended
+                break
             if run.over_limit():
                 verdict = "timeout"
                 break
@@ -299,6 +302,15 @@ class FollowedRun:
         # The furthest subtest seen starting, and its place in the order.
         self.current: str | None = None
         self.furthest = -1
+        marks: dict[str, dict[str, Any]] = self.att.get("console") or {}
+        self.watch = suite_watch.Watch(
+            list(marks),
+            job.suite,
+            env=job.env or (),
+            marks=marks,
+            minutes=q.cfg.get("hang_minutes"),
+            clock=queue_base.now,
+        )
         # Set when a timewarp run is first seen done.
         self.terminal_deadline: float | None = None
 
@@ -346,6 +358,29 @@ class FollowedRun:
 
     def over_limit(self) -> bool:
         return queue_base.now() > self.deadline()
+
+    def watched(self, status: RunStatus) -> str:
+        """The verdict on a run that goes on with a node of its cluster
+        crashed, or in a subtest that has gone on for too long; else ""."""
+        why = self.watch.look(
+            status.current,
+            status.test_started,
+            paused_seconds(self.att, queue_base.now()),
+        )
+        if self.watch.panicked:
+            down = sorted(self.watch.panicked)
+            with self.q.lock:
+                self.att["rebooted"] = down
+            self.q.log(
+                f"{self.vm}: {', '.join(down)} crashed under {self.job.id}"
+            )
+            return "crash"
+        if not why:
+            return ""
+        with self.q.lock:
+            self.att["hung"] = why
+        self.q.log(f"{self.vm}: {self.job.id} hung: {why}")
+        return "timeout"
 
     def verification_expired(self) -> bool:
         """Is the time up to have a timewarp run's end, or its stopped

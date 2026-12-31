@@ -110,7 +110,8 @@ def job_history(
                 "suite": suite_label(job),
                 "name": f"test_{stopped}",
                 "status": None,
-                "error": f"guest run {att['verdict']} after this subtest started",
+                "error": att.get("hung")
+                or f"guest run {att['verdict']} after this subtest started",
                 "job": job.id,
             }
             history.append(Result(att, stopped, row))

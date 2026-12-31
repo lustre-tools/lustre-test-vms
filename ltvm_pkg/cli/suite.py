@@ -165,6 +165,13 @@ def _budget_seconds(value: str) -> int:
     return seconds
 
 
+def _hang_minutes(text: str) -> float:
+    minutes = float(text)
+    if not 0 <= minutes < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 (off) or more")
+    return minutes
+
+
 def _random_seed(text: str) -> int:
     from ltvm_pkg.random_order import parse_seed
 
@@ -294,6 +301,19 @@ def _add_run_parser(
         metavar="SECONDS",
         help="With --wait, stop waiting after SECONDS (the suite keeps "
         "running)",
+    )
+    srp.add_argument(
+        "--hang-minutes",
+        dest="hang_minutes",
+        type=_hang_minutes,
+        default=None,
+        metavar="M",
+        help="With --wait, a subtest that runs for M minutes is a hang: "
+        "every node's stacks and logs are saved and the wait ends, exit "
+        "6, with the run left as it is.  Default: 10 times what the "
+        "subtest usually takes, at least 30 minutes and at most an hour "
+        "over the usual; from 5 minutes when a node's kernel reports a "
+        "blocked task.  0: off",
     )
     srp.add_argument(
         "--require",
@@ -957,7 +977,16 @@ def _add_queue_parser(
         default=None,
         metavar="MINUTES",
         help="Limit on one job (default 4x its estimate, at least an hour "
-        "over it)",
+        "over it); a subtest has one of its own, --hang-minutes",
+    )
+    sqp.add_argument(
+        "--hang-minutes",
+        dest="hang_minutes",
+        type=_hang_minutes,
+        default=None,
+        metavar="M",
+        help="Limit on one subtest, past which it is a hang (default: from "
+        "what it usually takes, as `suite run --hang-minutes`; 0: off)",
     )
     sqp.add_argument(
         "--create-wait",

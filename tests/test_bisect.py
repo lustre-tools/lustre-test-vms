@@ -606,6 +606,8 @@ class TestRun:
         cfg = q["config"]
         assert cfg["lustre_tree"].endswith("each-shape-has-its-own-tree")
         assert cfg["prefix"] == "co110-b"
+        # A script may take as long as --job-timeout allows.
+        assert cfg["hang_minutes"] == 0
         # How many run at once is up to the host's room; vms= is a cap.
         assert cfg["resource_target"] == suite_schedule.DEFAULT_TARGET
         assert (cfg["max_vms"], cfg["max_clusters"]) == (2, 0)

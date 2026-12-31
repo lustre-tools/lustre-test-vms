@@ -266,6 +266,15 @@ class TestRun:
         rig.chain.run()
         assert [s for _, s in rig.status()] == ["failed", "not run", "not run"]
 
+    def test_so_does_one_whose_wait_was_cut_short(self, tmp_path: Path) -> None:
+        """It has a result, but goes on in the guest."""
+        rig = Rig(tmp_path, "clean", suites=[("sanity", "")])
+        rig.fail["suite run"] = 0
+        rig.suite["status"] = {"state": "timeout"}
+        rig.suite["cut_short"] = "sanity test 1 has run for 30m"
+        rig.chain.run()
+        assert [s for _, s in rig.status()] == ["failed", "not run", "not run"]
+
 
 class TestChecks:
     @pytest.fixture

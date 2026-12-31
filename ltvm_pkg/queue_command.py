@@ -418,6 +418,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         **random_order_config(args),
         "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
+        "hang_minutes": getattr(args, "hang_minutes", None),
         "create_wait": args.create_wait,
         "max_clusters": max_clusters,
         "placed_skips_fail": bool(placed),
@@ -617,6 +618,8 @@ def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
         cfg["weight"] = _weight_arg(args.weight)
     if getattr(args, "disk_floor", None) is not None:
         cfg["disk_floor"] = _disk_floor_arg(args.disk_floor)
+    if getattr(args, "hang_minutes", None) is not None:
+        cfg["hang_minutes"] = args.hang_minutes
 
 
 def resume_queue(args: argparse.Namespace) -> int:
@@ -625,7 +628,8 @@ def resume_queue(args: argparse.Namespace) -> int:
     refuse_new_plan(args)
     if queue_hosts.is_spread(args.resume):
         for flag, dest in _RESUME_CHANGES:
-            if getattr(args, dest, None) not in (None, False):
+            value = getattr(args, dest, None)
+            if value is not None and value is not False:
                 die(
                     f"{flag}: this queue runs on several hosts; change "
                     f"its limits with --set {args.resume}, and give "
@@ -842,6 +846,7 @@ _RESUME_CHANGES = (
     ("--resource-target", "resource_target"),
     ("--disk-floor", "disk_floor"),
     ("--weight", "weight"),
+    ("--hang-minutes", "hang_minutes"),
     ("--no-fork", "no_fork"),
     ("--require", "require"),
     ("--placed-skips-fail", "placed_skips_fail"),

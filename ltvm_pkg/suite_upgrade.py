@@ -497,7 +497,8 @@ class Chain:
             elif not counts.get("PASS"):
                 row["status"] = FAILED
                 step.fail(f"{suite}: no subtest passed")
-        if state == "running":
+        # A wait cut short leaves the suite running.
+        if state == "running" or data.get("cut_short"):
             raise StepFailed(f"{suite} may still be running")
 
     def unmount(self) -> str:

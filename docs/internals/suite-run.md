@@ -47,6 +47,37 @@ options: auster's `run_suites()` unsets ONLY, EXCEPT, START_AT and
 STOP_AT before each suite, so `run` takes them out of `--env` and passes
 them as options (`suite_run.split_selection()`).
 
+## Hangs and crashes under `--wait`
+
+Nothing in the guest ends a subtest that hangs, so `run --wait` and the
+queue ask a `suite_watch.Watch`
+([ltvm_pkg/suite_watch.py](../../ltvm_pkg/suite_watch.py)) after each
+look.  Its limit on a subtest is 10 times what it usually takes (the
+longest median in the timing store, or CI's mean), at least 30 minutes
+and at most an hour over the usual.  Once a node's kernel reports a
+blocked task or an LBUG in that subtest, it is 3 times the usual, at
+least 5 minutes.  A report does not end the wait by itself, because some
+subtests block tasks on purpose; it is printed as it comes.  The reports
+are read from the consoles on the host.  `--hang-minutes` replaces the
+limit, 0 turns it off, and DURATION in the run's environment raises it.
+Without DURATION the recovery-*-scale suites get a day.  A subtest that
+repeats (ONLY_REPEAT) has the limit for each round.  `bisect` turns it
+off, as `--job-timeout` is its limit.  The suite's setup and cleanup keep
+their own limit when `--hang-minutes` is shorter.
+
+`run --wait` also ends when a cluster's node crashed (it booted again, or
+its console has a panic that ltvm-power did not make), or did not answer
+for 10 minutes, while the run went on on its client.  Each of these
+(`_cut_short`) collects the run, saves every node's stacks and logs as
+`--full-results` does, whether it was given or not, and leaves the run
+and the machines as they are.  A hang exits 6 (`EXIT_HUNG`), a crash 1, a
+silent node 4.  In the results document a hang is a `timeout`.
+
+The probe also counts the subtests that passed, failed and were skipped,
+from the PASS, FAIL and SKIP lines in `out`.  `run --wait` prints each
+failure as it comes, and `status` the counts and how long the run and its
+subtest have taken.
+
 ## Where results go
 
 Collected results go to `./ltvm-suite/<target>/<run-id>/` under the

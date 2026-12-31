@@ -1405,6 +1405,33 @@ class TestCollection:
         assert s["jobs"][0]["result"] == "fail"
         assert ("save_crash", "tt-q1") not in ops.calls
 
+    def test_a_subtest_that_hangs_is_cut_off_before_the_jobs_limit(
+        self, tmp_path: Path
+    ) -> None:
+        """The job's own limit is hours away; it goes on after the hung
+        subtest."""
+        job = _job("sanity", ["1", "2", "3"], 60)
+        ops = FakeOps(
+            {
+                "sanity": [
+                    {
+                        "verdict": "hang",
+                        "results": [("1", "PASS", 3)],
+                        "current": "== sanity test 2: hangs == 10:00:00",
+                    },
+                    _pass(["3"]),
+                ]
+            }
+        )
+        q = _queue(tmp_path, [job], ops, max_vms=1, hang_minutes=0.0001)
+        q.run()
+        assert [a["verdict"] for a in job.attempts] == ["timeout", "done"]
+        why = job.attempts[0]["hung"]
+        assert why.startswith("sanity test 2 has run for")
+        s = queue_summary.summarize(tmp_path, q.state)
+        assert why in json.dumps(s)
+        assert "hung" not in job.attempts[1]
+
     def test_an_adopted_run_keeps_its_rc_after_contact_is_lost(
         self, tmp_path: Path
     ) -> None:

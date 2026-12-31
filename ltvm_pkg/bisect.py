@@ -1010,6 +1010,9 @@ class Bisect:
             "short_timeouts": bool(c.get("short_timeouts")),
             "real_nids": bool(c.get("real_nids")),
             "job_timeout": c.get("job_timeout"),
+            # --job-timeout is its limit: a script is one subtest, however
+            # long it takes.
+            "hang_minutes": 0,
             "create_wait": 1800,
             "max_clusters": h.clusters if cluster else 0,
             "placed_skips_fail": False,

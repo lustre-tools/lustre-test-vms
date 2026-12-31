@@ -26,6 +26,7 @@ from ltvm_pkg import (
     queue_plan,
     queue_summary,
     suite_timings,
+    suite_watch,
     vm_fork,
 )
 from ltvm_pkg import suite_plan as sp
@@ -226,6 +227,31 @@ class TestShapes:
         assert "'old'" in err and "not 3000" in err
         with pytest.raises(ss.ShapeError):
             ss._disk_bytes("3000")
+
+    def test_resuming_may_turn_the_hang_limit_off(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ran: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            queue_command, "_run", lambda q, held: ran.append(q.cfg) or 0
+        )
+        cfg = {**CFG, "shapes": ss.shapes_from_args([], CFG)}
+        job = _cjob("a", ["1"], 60, "single")
+        for given, want in ((None, 45.0), (0.0, 0.0)):
+            state = {"config": {**cfg, "hang_minutes": 45.0}, "jobs": [job]}
+            (tmp_path / queue_base.STATE).write_text(
+                dumps({**state, "vms": []})
+            )
+            queue_command.cmd_suite_queue(
+                _args(
+                    resume=str(tmp_path),
+                    suites=[],
+                    json=False,
+                    max_vms=None,
+                    hang_minutes=given,
+                )
+            )
+            assert ran.pop()["hang_minutes"] == want
 
     def test_a_disk_need_wants_a_suffix(self) -> None:
         assert ss.parse_need("disk>=5G") == [("disk", ">=", "5G")]
@@ -1490,6 +1516,26 @@ class TestReviewFixes2:
         assert jobs[0].attempts[1]["only"] == ["3"]
         assert ("save_crash", "tt-q-cl1") in ops.calls
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
+
+    def test_a_server_that_panics_and_stays_down_is_a_crash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its console says so; no status does."""
+        found = iter([{"tt-q-cl1-oss1"}])
+
+        def reports(watch: suite_watch.Watch) -> list[str]:
+            watch.panicked = next(found, set())
+            return []
+
+        monkeypatch.setattr(suite_watch.Watch, "reports", reports)
+        hang = {"verdict": "hang", "results": [("1", "PASS", 3)]}
+        jobs = [_cjob("rs+cluster", ["1", "2"], 300)]
+        ops = FakeOps({"rs+cluster": [hang, _pass(["2"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0].attempts] == ["crash", "done"]
+        assert jobs[0].attempts[0]["rebooted"] == ["tt-q-cl1-oss1"]
+        assert ("save_crash", "tt-q-cl1") in ops.calls
 
     def test_a_reboot_found_when_the_run_ends_remakes_the_cluster(
         self, tmp_path: Path

@@ -124,6 +124,8 @@ a time per VM or cluster. A suite that passes ends unmounted.
 `--wait` exits 1 on any failure, and 5 when nothing failed but a subtest
 named in `--only` was skipped or never ran. A skip is not a pass: read
 `requested: N of M passed` in the summary (`--require ran` allows skips).
+It exits 6 when a subtest hangs, 1 when a cluster node crashes and 4 when
+one stops answering, with the evidence saved and the run left as it is.
 
 **For more than one suite, or one split across VMs, use `ltvm suite
 queue`**, not a VM per suite by hand. It makes, reuses and destroys its

@@ -635,6 +635,9 @@ EXIT_UNREACHABLE = 4
 # failed, but a requested subtest did not pass (or, with --require ran,
 # did not run).
 EXIT_UNMET = 5
+# suite run --wait: a subtest ran far past its usual time, so the wait
+# ended with the run still going.
+EXIT_HUNG = 6
 
 
 # ── VM data ──────────────────────────────────────────────
