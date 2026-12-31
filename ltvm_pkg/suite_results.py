@@ -860,6 +860,8 @@ def document(root: Path) -> dict[str, Any]:
             for att in queue_summary.in_no_subtest(job, history)
         ]
         label = results[job.id]
+        if alive and job.state == "running" and not job.attempts:
+            label = "pending"  # its machine is being made
         labels[tag].add(label)
         if label in ("pending", "running"):
             pending[tag] += len([t for t in job.tests or [] if t not in last])
