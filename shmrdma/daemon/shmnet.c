@@ -44,16 +44,6 @@
 #define NET_RXQ(qi)	(2 * (qi))
 #define NET_TXQ(qi)	(2 * (qi) + 1)
 
-struct vnet_hdr {
-	uint8_t flags;
-	uint8_t gso_type;
-	uint16_t hdr_len;
-	uint16_t gso_size;
-	uint16_t csum_start;
-	uint16_t csum_offset;
-	uint16_t num_buffers;
-} __attribute__((packed));
-
 struct netport;
 
 /* one TX queue of a port: the unit a worker serves */
@@ -115,17 +105,6 @@ static bool fault_net_drop_copy(struct netport *o, uint64_t flen);
 static uint64_t dev_port_mac(struct vdev *d)
 {
 	return d->port ? RLX(&d->port->mac) : 0;
-}
-
-#define MAC_KNOWN	(1ull << 48)
-
-static uint64_t mac_key(const uint8_t *m)
-{
-	uint64_t k = MAC_KNOWN;
-
-	for (int i = 0; i < 6; i++)
-		k |= (uint64_t)m[i] << (8 * i);
-	return k;
 }
 
 static void mac_bytes(uint64_t k, uint8_t *m)
@@ -735,11 +714,6 @@ static void net_fill_csum(struct cursor frame, uint64_t len,
 static uint16_t get_be16(const uint8_t *p)
 {
 	return p[0] << 8 | p[1];
-}
-
-static uint32_t get_be32(const uint8_t *p)
-{
-	return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
 }
 
 static void put_be16(uint8_t *p, uint16_t v)

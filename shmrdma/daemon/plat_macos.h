@@ -40,6 +40,15 @@ static inline int plat_poller_add(int poller, int fd, void *tag, bool edge)
 	return kevent(poller, &kev, 1, NULL, 0, NULL) ? -1 : 0;
 }
 
+static inline int plat_poller_want_write(int poller, int fd, void *tag,
+					 bool on)
+{
+	struct kevent kev;
+
+	EV_SET(&kev, fd, EVFILT_WRITE, on ? EV_ADD : EV_DELETE, 0, 0, tag);
+	return kevent(poller, &kev, 1, NULL, 0, NULL) ? -1 : 0;
+}
+
 static inline void plat_poller_del(int poller, int fd)
 {
 	struct kevent kev;
@@ -64,6 +73,8 @@ static inline int plat_poller_wait(int poller, struct plat_event *evs,
 	for (int i = 0; i < n; i++) {
 		evs[i].tag = e[i].udata;
 		evs[i].hup = e[i].flags & (EV_EOF | EV_ERROR);
+		evs[i].in = e[i].filter == EVFILT_READ;
+		evs[i].out = e[i].filter == EVFILT_WRITE;
 	}
 	return n;
 }

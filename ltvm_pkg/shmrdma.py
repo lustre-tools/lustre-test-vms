@@ -69,6 +69,7 @@ SHARED_RAM_BACKEND = "memory-backend-memfd" if _LINUX else "memory-backend-shm"
 STATE_FORMAT = 1
 _DAEMON_FILES = (
     "daemon/shmrdmad.c",
+    "daemon/ether.h",
     "daemon/plat.h",
     "daemon/plat_linux.h",
     "daemon/plat_macos.h",

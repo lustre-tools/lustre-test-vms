@@ -29,6 +29,17 @@ static inline int plat_poller_add(int poller, int fd, void *tag, bool edge)
 	return 0;
 }
 
+static inline int plat_poller_want_write(int poller, int fd, void *tag,
+					 bool on)
+{
+	struct epoll_event ev = {
+		.events = EPOLLIN | (on ? EPOLLOUT : 0),
+		.data.ptr = tag,
+	};
+
+	return epoll_ctl(poller, EPOLL_CTL_MOD, fd, &ev);
+}
+
 static inline void plat_poller_del(int poller, int fd)
 {
 	epoll_ctl(poller, EPOLL_CTL_DEL, fd, NULL);
@@ -46,6 +57,8 @@ static inline int plat_poller_wait(int poller, struct plat_event *evs,
 	for (int i = 0; i < n; i++) {
 		evs[i].tag = e[i].data.ptr;
 		evs[i].hup = e[i].events & (EPOLLHUP | EPOLLERR);
+		evs[i].in = e[i].events & EPOLLIN;
+		evs[i].out = e[i].events & EPOLLOUT;
 	}
 	return n;
 }
