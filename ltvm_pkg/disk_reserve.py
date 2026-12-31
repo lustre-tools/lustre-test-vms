@@ -32,20 +32,16 @@ nothing of its own.
 from __future__ import annotations
 
 import contextlib
-import errno
-import fcntl
 import functools
-import json
 import os
 import stat
-import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import disk_floor, host_wait, resource_estimate
+from . import disk_floor, host_wait, lockfiles, resource_estimate
 
 ADMIT_LOCK = "disk-admit.lock"
 PREFIX = "d-"
@@ -61,18 +57,13 @@ def reserve_dir() -> Path:
 def host_lock(directory: Path) -> Iterator[None]:
     """The host's admission lock.  When it cannot be opened the caller
     goes on unlocked, as a registry that cannot be used is ignored."""
-    from .build_budget import _open_shared
-
     try:
-        fd = _open_shared(directory / ADMIT_LOCK, os.O_RDONLY | os.O_CREAT)
+        fd = lockfiles.open_shared(directory / ADMIT_LOCK)
     except OSError:
         yield
         return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with lockfiles.flocked(fd):
         yield
-    finally:
-        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -377,16 +368,6 @@ class Scan:
         self.evicting = {path for path in self.evicting if fs(path) in keep}
 
 
-def _probe(fd: int) -> bool:
-    """Whether the file's owner holds its lock (is alive)."""
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except OSError as e:
-        return e.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
-    fcntl.flock(fd, fcntl.LOCK_UN)
-    return False
-
-
 def scan(
     directory: Path,
     skip: Path | None = None,
@@ -399,28 +380,10 @@ def scan(
     out = Scan()
     ignored = set(seen_nodes)
     seen = set(ignored)
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return out
-    for fname in names:
-        if not (fname.startswith(PREFIX) and fname.endswith(".json")):
+    for f in lockfiles.scan(directory, PREFIX, dead=True):
+        alive, data = f.held, f.data
+        if f.path == skip:
             continue
-        path = directory / fname
-        if skip is not None and path == skip:
-            continue
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            continue
-        try:
-            alive = _probe(fd)
-            try:
-                data = json.loads(os.read(fd, 1 << 20) or b"null")
-            except (OSError, ValueError):
-                continue
-        finally:
-            os.close(fd)
         if not isinstance(data, dict) or not isinstance(
             data.get("machines"), list
         ):
@@ -457,33 +420,21 @@ def scan(
             out.running.extend(m.running(roots, datas, alive, out.claims))
         if not alive and not exists:
             with contextlib.suppress(OSError):
-                path.unlink()
+                f.path.unlink()
     out.running.extend((path, size, []) for path, size in out.ram.values())
     return out
-
-
-_seq_lock = threading.Lock()
-_seq = [0]
 
 
 class Reservation:
     """This process's reservation file, locked while the process lives."""
 
     def __init__(self, directory: Path, owner: str) -> None:
-        from .build_budget import _open_shared, _user
-
-        with _seq_lock:
-            _seq[0] += 1
-            n = _seq[0]
-        self.path = directory / f"{PREFIX}{_user()}-{os.getpid()}-{n}.json"
-        self.fd = _open_shared(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
         self.owner = owner
-        self.user = _user()
         self.started = time.time()
         self.machines: dict[str, Machine] = {}
         self.bases: set[SharedBase] = set()
-        self.write()
+        self.file = lockfiles.Held(directory, PREFIX, self._data())
+        self.path = self.file.path
 
     def set(
         self, machines: Iterable[Machine], bases: Iterable[SharedBase] = ()
@@ -500,27 +451,22 @@ class Reservation:
         self.machines[m.name] = m
         self.write()
 
+    def _data(self) -> dict[str, Any]:
+        return {
+            "owner": self.owner,
+            "user": lockfiles.user(),
+            "pid": os.getpid(),
+            "started": self.started,
+            "machines": [m.as_dict() for m in self.machines.values()],
+            "bases": [base.as_dict() for base in self.bases],
+        }
+
     def write(self) -> None:
-        if self.fd < 0:
-            return
-        text = json.dumps(
-            {
-                "owner": self.owner,
-                "user": self.user,
-                "pid": os.getpid(),
-                "started": self.started,
-                "machines": [m.as_dict() for m in self.machines.values()],
-                "bases": [base.as_dict() for base in self.bases],
-            }
-        ).encode()
-        os.ftruncate(self.fd, 0)
-        os.pwrite(self.fd, text, 0)
+        self.file.write(self._data())
 
     def release(self) -> None:
         """Let go of the lock; the file stays while its VMs exist."""
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+        self.file.close(keep=True)
 
 
 # This process's own reservation, for create and cluster create: one

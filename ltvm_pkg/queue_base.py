@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import disk_floor, random_order, suite_plan, suite_shape
+from .lockfiles import is_locked
 from .qemu_run import die
 
 STATE = "queue.json"
@@ -319,14 +320,4 @@ def runner_info(qdir: Path) -> dict[str, Any] | None:
 
 def runner_alive(qdir: Path) -> bool:
     """Whether a runner holds the queue's lock now."""
-    try:
-        fd = os.open(qdir / LOCK, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except OSError:
-        return True
-    finally:
-        os.close(fd)
-    return False
+    return is_locked(qdir / LOCK)

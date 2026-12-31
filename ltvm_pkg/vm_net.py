@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import logging
 import os
@@ -18,11 +17,11 @@ from pathlib import Path
 from typing import IO
 
 from . import bridge_addresses, rootless, vm_state
+from .lockfiles import lock_file
 from .nic_allocation import alloc_vm_addresses as alloc_vm_addresses
 from .nic_allocation import nic_network_problem as nic_network_problem
 from .priv import atomic_write as _priv_atomic_write
 from .priv import ensure_dir as _ensure_dir
-from .priv import ensure_lock_file as _ensure_lock_file
 from .priv import sudo_ready, sudo_run
 from .qemu_run import die, is_running, run
 from .vm_state import (
@@ -223,39 +222,12 @@ def sshpass_scp_argv(
     ]
 
 
-def _open_lock_file(path: Path) -> IO[str]:
-    """Open (creating if needed) a lock file usable by either uid.
-
-    /opt/qemu-vms is root-owned 0755, so the first `sudo ltvm create`
-    leaves these lock files root:root 0644 and a plain open(path, "w")
-    from an unprivileged `ltvm create`/`destroy` -- which are *not*
-    root-gated -- dies with PermissionError before doing anything.
-    Create through priv.ensure_lock_file (which knows how to escalate,
-    and never renames -- see there) at 0666 so either uid can lock
-    later, and fall back to a read-only
-    descriptor for locks already on disk owned by root: flock() needs
-    an open fd, not write access.  Mirrors VMInfo._open_lock_file.
-    """
-    try:
-        _ensure_lock_file(path)
-    except (OSError, RuntimeError):
-        pass
-    try:
-        return open(path, "a")
-    except PermissionError:
-        return open(path)
-
-
 @contextmanager
 def _ip_alloc_lock() -> Iterator[None]:
     """Exclusive file lock serialising IP allocation across concurrent creates."""
     _ensure_dir(_IP_LOCK_PATH.parent)
-    with _open_lock_file(_IP_LOCK_PATH) as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with lock_file(_IP_LOCK_PATH):
+        yield
 
 
 @contextmanager
@@ -267,12 +239,8 @@ def _hosts_lock() -> Iterator[None]:
     read-modify-write on /etc/hosts silently drops entries.
     """
     _ensure_dir(_HOSTS_LOCK_PATH.parent)
-    with _open_lock_file(_HOSTS_LOCK_PATH) as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with lock_file(_HOSTS_LOCK_PATH):
+        yield
 
 
 def _atomic_write(path: Path, content: str) -> None:
