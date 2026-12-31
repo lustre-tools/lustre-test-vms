@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
+import re
 from pathlib import Path
 
 import pytest
 
 from ltvm_pkg import skills
+from tests.ltvm_script import load_ltvm
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+LTVM_SKILL = REPO_ROOT / "skills" / "ltvm"
 
 
 @pytest.fixture
@@ -34,6 +38,17 @@ class TestInstall:
             link = home / ".claude" / "skills" / name
             assert link.is_symlink()
             assert (link / "SKILL.md").is_file()
+
+    def test_a_skills_reference_files_come_with_it(
+        self, tmp_path: Path
+    ) -> None:
+        home = tmp_path / "home"
+        (home / ".codex").mkdir(parents=True)
+        skills.install_skills(REPO_ROOT, home=home)
+        want = sorted(p.name for p in (LTVM_SKILL / "references").iterdir())
+        for agent in (".claude", ".codex"):
+            refs = home / agent / "skills" / "ltvm" / "references"
+            assert sorted(p.name for p in refs.iterdir()) == want
 
     def test_a_directory_without_a_skill_file_is_not_linked(
         self, fake_repo: Path, tmp_path: Path
@@ -139,3 +154,79 @@ def test_the_skill_names_the_target_devices_and_mount_type():
     ).read_text()
     assert "/dev/mapper/<facet>_flakey" in text
     assert "mount -t lustre_tgt" in text
+
+
+class TestTheLtvmSkill:
+    """SKILL.md is loaded on every use; references/ only when needed."""
+
+    # Usage text for one task goes in that task's reference file.
+    MAX_BYTES = 15 * 1024
+
+    def test_skill_md_stays_short(self) -> None:
+        size = (LTVM_SKILL / "SKILL.md").stat().st_size
+        assert size <= self.MAX_BYTES, (
+            "move detail into the skills/ltvm/references/ file for its task"
+        )
+
+    def test_the_index_names_every_reference_file(self) -> None:
+        text = (LTVM_SKILL / "SKILL.md").read_text()
+        named = set(re.findall(r"`references/([a-z-]+\.md)`", text))
+        files = {p.name for p in (LTVM_SKILL / "references").iterdir()}
+        assert named == files
+
+    def test_files_named_in_a_reference_exist(self) -> None:
+        refs = LTVM_SKILL / "references"
+        for page in refs.iterdir():
+            text = page.read_text()
+            for name in re.findall(r"(?<![\w/])([a-z-]+\.md)\b", text):
+                assert (refs / name).is_file(), f"{page.name}: {name}"
+            for name in re.findall(r"\bdocs/\w+\.md\b", text):
+                assert (REPO_ROOT / name).is_file(), f"{page.name}: {name}"
+
+    @pytest.mark.parametrize(
+        "page",
+        sorted(LTVM_SKILL.rglob("*.md")),
+        ids=lambda p: p.stem,
+    )
+    def test_the_commands_shown_exist(self, page: Path) -> None:
+        parser = load_ltvm().build_parser()
+        for command in _shown_commands(page.read_text()):
+            _check_options(parser, command)
+
+
+def _shown_commands(text: str) -> list[str]:
+    """The ltvm command lines in *text*'s bash blocks, comments cut."""
+    out = []
+    for block in re.findall(r"```bash\n(.*?)```", text, re.DOTALL):
+        for line in block.replace("\\\n", " ").splitlines():
+            line = re.split(r"\s#|^#", line)[0]
+            for part in re.split(r"&&|;", line):
+                m = re.search(r"(?:^|\s|/|\()ltvm\s+(.+)", part)
+                if m:
+                    out.append(m[1].replace("[", " ").replace("]", " "))
+    return out
+
+
+def _check_options(parser: argparse.ArgumentParser, command: str) -> None:
+    """Fail if *command* names a subcommand or an option ltvm lacks.
+
+    Placeholders stand where values go, so nothing is parsed whole.
+    """
+    words = command.split()
+    while words:
+        subs = [
+            a
+            for a in parser._actions
+            if isinstance(a, argparse._SubParsersAction)
+        ]
+        if not subs or words[0].startswith("-"):
+            break
+        assert words[0] in subs[0].choices, f"ltvm {command}"
+        parser = subs[0].choices[words.pop(0)]
+    for word in words:
+        if word == "--":
+            break
+        if word.startswith("--"):
+            option = re.split(r"[=)]", word)[0]
+            known = parser._option_string_actions
+            assert option in known, f"ltvm {command}: {option}"
