@@ -604,6 +604,14 @@ def test_no_taps_are_orphans_when_ip_fails(host: Host) -> None:
     assert host.doctor() == CLEAN
 
 
+def test_the_checks_after_the_taps_run_without_ip(host: Host) -> None:
+    """Regression: doctor died there on a host without iproute2."""
+    host.run.side_effect = FileNotFoundError("ip")
+    host.ssh_config.write_text(_entries("gone"))
+    note = "note: no `ip` command (iproute2) here; TAPs not checked"
+    assert host.doctor() == (1, 0, [note, "stale ssh config: gone"])
+
+
 def test_a_mac_has_no_taps_to_list(
     host: Host, swap: pytest.MonkeyPatch
 ) -> None:

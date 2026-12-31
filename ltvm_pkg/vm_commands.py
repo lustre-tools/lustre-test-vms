@@ -5559,7 +5559,12 @@ def _check_taps(
 
     *unreadable*: the VMs _check_vm_records could not load.
     """
-    r = run(["ip", "-o", "link", "show", "type", "tun"])
+    try:
+        r = run(["ip", "-o", "link", "show", "type", "tun"])
+    except FileNotFoundError:
+        # A host `ltvm install` has not set up: the other checks go on.
+        print("note: no `ip` command (iproute2) here; TAPs not checked")
+        return 0, 0
     if r.returncode != 0:
         return 0, 0
     issues = failures = 0
