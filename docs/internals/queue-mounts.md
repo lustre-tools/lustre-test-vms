@@ -23,12 +23,12 @@ left (each ldiskfs target's `<facet>_dev` is its dm-flakey mapper,
 `export_dm_dev`), which a suite finding Lustre mounted otherwise takes
 as the raw disk (sanity 39r).  The facet device variables a suite sees
 were checked identical either way.  A check that fails cleans up and
-formats, as every job did before; `reused` in the run dir says which. A
-machine takes the longest pending job of its shape, whichever suite it
-is of, so a mount is kept only when that job is of the same suite and
-environment.  Failover shapes always clean up, and `--no-keep-mounted`
-turns it off.  The cleanup a job no longer does at its end is done by
-the next job of another suite, before it starts.
+formats, as every job did before; `reused` in the run dir says which.
+`take_ready` prefers a pending job of that suite when it is at least
+half as long as the one the scheduler has for the machine, so long jobs
+still go first.  Failover shapes always clean up, and
+`--no-keep-mounted` turns it off.  The cleanup a job no longer does at
+its end is done by the next job of another suite, before it starts.
 
 Module state that tests change and a reload resets comes along too. The
 one found so far is the debug buffer: sanity 63c sets it to 512 MB, and

@@ -3968,14 +3968,24 @@ class Queue:
         self.save()
 
     def take_ready(self, vm: str, shape: str) -> dict[str, Any] | None:
+        """Reserve the job the scheduler has for *vm*, which is up, or one
+        of the suite *vm* has mounted from its last run when that is at
+        least half as long: it saves the cleanup, format and mount, and
+        the half keeps the long jobs going first."""
         with self.lock:
             selected = self.select_job(vm)
-            if selected is None or selected.entry not in self.pending_for(
-                vm, shape
-            ):
+            mine = self.pending_for(vm, shape)
+            if selected is None or selected.entry not in mine:
                 return None
-            self.reserve_job(vm, selected.entry)
-            return selected.entry
+            job = selected.entry
+            last = (self.live_record(vm) or {}).get("mounted")
+            same = [j for j in mine if last and run_key(j) == last]
+            if same:
+                longest = max(same, key=lambda j: float(j["est"]))
+                if 2 * longest["est"] >= job["est"]:
+                    job = longest
+            self.reserve_job(vm, job)
+            return job
 
     def schedule_template(self, group: str) -> None:
         task = self.fork_pending.pop(group)

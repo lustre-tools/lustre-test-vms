@@ -307,9 +307,11 @@ class TestKeepMounted:
         jobs = [
             _job("sanity.1of2", ["1"], 600),
             _job("sanity.2of2", ["2"], 500),
-            _job("sanityn.1of1", ["1"], 450),
+            _job("sanityn.1of1", ["1"], 550),
         ]
         starts, reused = self._run(tmp_path, jobs)
+        # sanity.2of2 goes before the longer sanityn: half as long is
+        # enough to keep the mount.
         assert starts == ["sanity.1of2", "sanity.2of2", "sanityn.1of1"]
         assert reused == ["sanity.2of2"]
         att = jobs[1]["attempts"][0]

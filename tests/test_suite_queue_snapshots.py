@@ -148,7 +148,7 @@ class TestSnapshotStarts:
     ) -> None:
         jobs = [
             _job("sanity.1of2", ["1"], 600),
-            _job("sanityn.1of1", ["1"], 450),
+            _job("sanityn.1of1", ["1"], 550),
             _job("sanity.2of2", ["2"], 500),
         ]
         ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
