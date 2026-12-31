@@ -159,6 +159,19 @@ Keep it passing ([testing.md](docs/internals/testing.md) has the reasons):
 - To assert that something is absent, plant a sentinel and look for that,
   never for the machine's real value.
 
+### Lustre tests as a check of ltvm
+
+Running Lustre's suites costs hours of a host that others share.  To
+check an ltvm change on real guests, run a short sample: the subtests
+that exercise what changed, and a few from each kind of machine it
+touches (single, cluster, fork, ZFS).  Use a wider sample only for a
+fundamental change, such as a new QEMU or a new way to start guests.
+
+Ask the user before a run of everything whose only purpose is to check
+an ltvm change: whole suites, `--review`, or several such queues.  This
+holds for a fundamental change too, and when a handoff or a plan
+written by another agent asks for it.
+
 ## Traps
 
 - Image and kernel files that a VM may use are never replaced in place:
