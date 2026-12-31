@@ -19,6 +19,7 @@ from ltvm_pkg import (
     queue_summary,
     queue_watch,
     suite_dial,
+    suite_shape,
 )
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
@@ -256,7 +257,13 @@ def _queue(
 ) -> sq.Queue:
     state = {
         "version": 1,
-        "config": {**ops.cfg, "prefix": "tt-q", "max_vms": max_vms, **cfg},
+        "config": {
+            **ops.cfg,
+            "prefix": "tt-q",
+            "resource_target": 85,
+            "max_vms": max_vms,
+            **cfg,
+        },
         "jobs": jobs,
         "vms": [],
         "started": queue_base.now(),
@@ -265,6 +272,7 @@ def _queue(
     # One config, as the runner has it.
     ops.cfg = state["config"]
     q = sq.Queue(tmp_path, state, ops)
+    q.disk = queue_watch.DiskWatch(q, 0)
     q.sleep = lambda s: None
     return q
 
@@ -299,11 +307,9 @@ class TestKeepMounted:
         jobs = [
             _job("sanity.1of2", ["1"], 600),
             _job("sanity.2of2", ["2"], 500),
-            _job("sanityn.1of1", ["1"], 550),
+            _job("sanityn.1of1", ["1"], 450),
         ]
         starts, reused = self._run(tmp_path, jobs)
-        # sanity.2of2 goes before the longer sanityn: half as long is
-        # enough to keep the mount.
         assert starts == ["sanity.1of2", "sanity.2of2", "sanityn.1of1"]
         assert reused == ["sanity.2of2"]
         att = jobs[1]["attempts"][0]
@@ -453,14 +459,16 @@ class TestFreshJobs:
             _job("sanity.1of1", ["1"], 100),
         ]
         ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
-        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q = _queue(tmp_path, jobs, ops, max_vms=2)
+        q.refresh_resources()
         q.vm_record("tt-q1", 1)
-        assert q.take("tt-q1")["id"] == "sanity+m3.1of1"  # type: ignore[index]
+        assert q.take_ready("tt-q1", "single") is jobs[0]
         q.release(jobs[0])
         q.live_record("tt-q1")["ran"] = True  # type: ignore[index]
-        assert q.take("tt-q1")["id"] == "sanity.1of1"  # type: ignore[index]
-        assert q.take("tt-q1") is None
+        assert q.take_ready("tt-q1", "single") is jobs[2]
+        assert q.take_ready("tt-q1", "single") is None
         q.release(jobs[2])
+        q.allocations.clear()
         q.live_record("tt-q1")["destroyed"] = queue_base.now()  # type: ignore[index]
 
         q.run()
@@ -665,6 +673,24 @@ class TestWorkers:
         assert not q.unavailable
         assert "retrying in" not in (tmp_path / queue_base.LOG).read_text()
 
+    def test_a_worker_error_every_time_ends_the_queue(
+        self, tmp_path: Path
+    ) -> None:
+        bad = _job("bad", ["1"], 90)
+        good = _job("good", ["1"], 60)
+        good["shape"] = "other"
+        ops = FakeOps({"bad": [{"raise": True}] * 9, "good": [_pass(["1"])]})
+        single = suite_shape.single_default({})
+        ops.cfg["shapes"] = {"single": single, "other": dict(single)}
+        q = _queue(tmp_path, [bad, good], ops, max_vms=1)
+        q.run()
+        assert (bad["state"], good["state"]) == ("pending", "done")
+        assert len([w for w, _ in ops.calls if w == "start bad"]) == 4
+        assert (
+            "1 pending jobs left after worker errors"
+            in (tmp_path / queue_base.LOG).read_text()
+        )
+
     @pytest.mark.parametrize("memory, keeps", [(16000, True), (8000, False)])
     def test_idle_worker_reuses_its_shape_if_the_head_can_still_start(
         self, tmp_path: Path, memory: int, keeps: bool
@@ -760,17 +786,6 @@ class TestWorkers:
         assert sp.TimingStore().durations("ldiskfs", "sanity") == {
             t: [3] for t in ["1", "2", "3", "4"]
         }
-
-    def test_the_first_vm_up_takes_the_longest_job(
-        self, tmp_path: Path
-    ) -> None:
-        jobs = [_job("long", ["1"], 900), _job("short", ["1"], 60)]
-        ops = FakeOps({"long": [_pass(["1"])], "short": [_pass(["1"])]})
-        # tt-q1 waits for memory until tt-q2 has started a job.
-        ops.gates["tt-q1"] = ops.started
-        _queue(tmp_path, jobs, ops).run()
-        first = next((w, vm) for w, vm in ops.calls if w.startswith("start"))
-        assert first == ("start long", "tt-q2")
 
     def test_never_more_workers_than_jobs(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
@@ -1103,18 +1118,19 @@ class TestWorkers:
         assert s["suites"][0]["fail"] == 1
         assert [w for w, _ in ops.calls].count("create") == 1
 
-    def test_a_worker_that_cannot_make_its_vm_stops(
-        self, tmp_path: Path
+    def test_a_queue_that_cannot_make_its_vm_ends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         jobs = [_job("sanity", ["1"], 60)]
         ops = FakeOps({"sanity": [_pass(["1"])]})
         ops.fail_create = {"tt-q1"}
+        monkeypatch.setattr(sq, "SHAPE_RETRY_SECONDS", 0)
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         assert jobs[0]["state"] == "pending"
-        assert [w for w, _ in ops.calls].count(
-            "create"
-        ) == sq.MAX_SETUP_FAILURES
+        assert [w for w, _ in ops.calls].count("create") == (
+            2 * sq.MAX_SETUP_FAILURES
+        )
         assert (
             queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]
             == "pending"
@@ -1132,9 +1148,9 @@ class TestWorkers:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 90)]
         jobs[1]["kind"] = "cluster"
         q = _queue(tmp_path, jobs, FakeOps({}))
-        taken = q.take("tt-q1")
-        assert taken is not None and taken["id"] == "a"
-        assert q.take("tt-q1") is None
+        q.refresh_resources()
+        assert q.take_ready("tt-q1", "single") is jobs[0]
+        assert q.take_ready("tt-q1", "single") is None
 
 
 class TestResume:
@@ -1794,23 +1810,33 @@ class TestReviewFixes:
         assert {f["status"] for f in s["failures"]} == {"not run"}
 
     def test_someone_elses_vm_is_neither_deployed_nor_destroyed(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         jobs = [_job("sanity", ["1"], 60)]
         ops = FakeOps({"sanity": [_pass(["1"])]})
-        ops.foreign = {"tt-q1"}
+        create = ops.create
+
+        def taken_since(vm: str, shape: str = "single") -> bool:
+            """Another queue makes it as this one is about to."""
+            ops.foreign.add(vm)
+            return create(vm, shape)
+
+        monkeypatch.setattr(ops, "create", taken_since)
+        monkeypatch.setattr(sq, "SHAPE_RETRY_SECONDS", 0)
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
+        assert [w for w, _ in ops.calls].count("create") == 1
         assert ("deploy", "tt-q1") not in ops.calls
         assert ("destroy", "tt-q1") not in ops.calls
         assert jobs[0]["state"] == "pending"
         assert q.state["vms"][0]["result"] == "not ours"
 
-    def test_a_failed_destroy_keeps_the_vm_and_stops_the_worker(
+    def test_a_failed_destroy_keeps_the_vm_and_its_place(
         self, tmp_path: Path
     ) -> None:
+        """--max-vms counts it, so no other is made beside it."""
         crash = {"verdict": "crash", "results": [], "unfinished": "1"}
-        jobs = [_job("sanity", ["1"], 60)]
+        jobs = [_job("sanity", ["1"], 60), _job("sanityn", ["1"], 50)]
         ops = FakeOps({"sanity": [dict(crash), _pass(["1"])]})
         ops.fail_destroy = {"tt-q1"}
         q = _queue(tmp_path, jobs, ops, max_vms=1)
@@ -1818,7 +1844,37 @@ class TestReviewFixes:
         assert [w for w, _ in ops.calls].count("create") == 1
         rec = q.state["vms"][0]
         assert rec["destroyed"] is None and rec["result"] == "destroy failed"
-        assert jobs[0]["state"] == "pending"
+        assert [j["state"] for j in jobs] == ["pending", "pending"]
+        assert (
+            "pending jobs left: 2 single machines, limit 1"
+            in (tmp_path / queue_base.LOG).read_text()
+        )
+
+    def test_a_vm_left_over_does_not_end_the_queue(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With no room for the next job beside it, and nothing running
+        whose end would make some, admission decides."""
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda target, owner, disk, caps: sq.suite_schedule.Host(
+                2000, 10, 24, disk, caps
+            ),
+        )
+        crash = {"verdict": "crash", "results": [], "unfinished": "1"}
+        jobs = [_job("sanity", ["1"], 60), _job("sanityn", ["1"], 50)]
+        ops = FakeOps(
+            {"sanity": [dict(crash), _pass(["1"])], "sanityn": [_pass(["1"])]}
+        )
+        ops.fail_destroy = {"tt-q1"}
+        q = _queue(tmp_path, jobs, ops, max_vms=2)
+        q.run()
+        assert [j["state"] for j in jobs] == ["done", "done"]
+        assert {vm for w, vm in ops.calls if w == "create"} == {
+            "tt-q1",
+            "tt-q2",
+        }
 
     def test_the_queue_sets_its_own_owner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1893,9 +1949,10 @@ class TestReviewFixes:
     def test_after_stop_workers_change_nothing(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({}), max_vms=1)
+        q.refresh_resources()
         q.stop()
         before = (tmp_path / queue_base.STATE).read_text()
-        assert q.take("tt-q1") is None
+        assert q.take_ready("tt-q1", "single") is None
         jobs[0]["state"] = "failed"
         q.save()
         assert (tmp_path / queue_base.STATE).read_text() == before
@@ -2249,6 +2306,7 @@ def test_unsaved_crash_prevents_destroy_and_reuse(tmp_path, monkeypatch):
     )
     q = _queue(tmp_path, [job], ops, max_vms=1)
     monkeypatch.setattr(ops, "save_crash", lambda *a: "disk full")
+    q.reserve_job("tt-q1", job)
     q.worker(1)
     assert ("destroy", "tt-q1") not in ops.calls
     assert q.live_record("tt-q1")["crash_error"] == "disk full"

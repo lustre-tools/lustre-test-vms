@@ -29,6 +29,7 @@ from ltvm_pkg import (
     mem_pool,
     qemu_run,
     qemu_scope,
+    suite_schedule,
     vm_launch,
     vm_state,
 )
@@ -36,10 +37,11 @@ from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.qemu_run import NMI_PANIC_ARGS
 from ltvm_pkg.vm_state import VMInfo
 
-# tests/conftest.py stubs both for every test; these are the real ones.
+# tests/conftest.py stubs these for every test; here are the real ones.
 _real_podman_machine_memory = host_memory.podman_machine_memory
 _real_live_memory = host_memory.live_memory
 _real_guest_memory_budget = host_memory.guest_memory_budget
+_real_queue_host = suite_schedule.host
 
 
 @pytest.fixture(autouse=True)
@@ -2041,7 +2043,7 @@ class TestAdmissionInALimitedCgroup:
     def test_the_queue_plans_and_reports_within_it(
         self, host: Callable[..., None], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ltvm_pkg import host_capacity, suite_schedule
+        from ltvm_pkg import host_capacity
 
         host("pooled")
         monkeypatch.setattr(mem_packing, "cpu_busy", lambda *a, **k: None)
@@ -2049,7 +2051,7 @@ class TestAdmissionInALimitedCgroup:
             host_memory, "guest_memory_budget", _real_guest_memory_budget
         )
         self._limit(self.GUESTS, 32 * GIB, 12 * GIB)
-        assert suite_schedule.host(100, None, {}, {}).mem == 20 << 10
+        assert _real_queue_host(100, None, {}, {}).mem == 20 << 10
         report = host_capacity.report(mem=4096)
         assert report["memory"]["free_to_admit_mb"] == 20 << 10
         assert report["admit_now"]["single"] == 4  # with their QEMUs
@@ -2057,8 +2059,6 @@ class TestAdmissionInALimitedCgroup:
     def test_the_queue_plans_with_what_its_own_guests_hold(
         self, host: Callable[..., None], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ltvm_pkg import suite_schedule
-
         host("pooled")
         monkeypatch.setattr(mem_packing, "cpu_busy", lambda *a, **k: None)
         monkeypatch.setattr(
@@ -2069,7 +2069,7 @@ class TestAdmissionInALimitedCgroup:
         for vm in self.running:
             vm.owner_id = "suite-queue:/q"
         self._limit(self.GUESTS, 32 * GIB, 12 * GIB)
-        got = suite_schedule.host(100, "suite-queue:/q", {}, {})
+        got = _real_queue_host(100, "suite-queue:/q", {}, {})
         assert got.mem == 24 << 10
 
     def test_a_new_guests_spread_counts_in_the_limit(self) -> None:

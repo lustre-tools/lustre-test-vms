@@ -55,6 +55,7 @@ from . import (
     queue_command,
     suite_plan,
     suite_run,
+    suite_schedule,
     suite_shape,
 )
 from .bisect_hosts import Git, Host, HostError
@@ -993,6 +994,9 @@ class Bisect:
             # it again would build again, and lose an installed --script.
             "deploy_opts": [],
             "zfs": bool(c.get("zfs")),
+            # Which of these run at once is the queue's to decide, from the
+            # room its host has: vms= and clusters= only cap it.
+            "resource_target": suite_schedule.DEFAULT_TARGET,
             "max_vms": h.vms,
             "chunk_minutes": float(queue_command.DEFAULT_CHUNK_MINUTES),
             "target_minutes": None,
