@@ -10,7 +10,6 @@ import os
 import time
 from collections import Counter
 from dataclasses import replace
-from typing import Any
 
 from . import (
     disk_floor,
@@ -28,10 +27,12 @@ from .queue_base import (
     _fmt,
     control_values,
     fork_group,
+    job_setup,
     job_shape,
     machine_caps,
 )
 from .queue_forks import Forks
+from .queue_job import Job
 from .queue_mounts import Mounts, run_key, snapshot_key
 from .queue_ops import unmerged
 from .queue_state import QueueState
@@ -58,7 +59,7 @@ class Scheduler:
         # slot over the kind's limit (lowered by --set) retires when its
         # job ends.
         self.slots: dict[str, set[int]] = {}
-        self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
+        self.allocations: dict[str, tuple[Job, float]] = {}
         # Those of them no worker has any more, whose machine could not
         # be destroyed: it is still up, so it keeps its room and its place
         # under the limit.
@@ -74,11 +75,11 @@ class Scheduler:
         ] = {}
         self.resource_dirty = True
 
-    def allocate(self, name: str, job: dict[str, Any]) -> None:
+    def allocate(self, name: str, job: Job) -> None:
         """Set aside the room of machine *name*, planned for *job*."""
         self.allocations[name] = (job, queue_base.now())
 
-    def allocated(self, name: str) -> dict[str, Any] | None:
+    def allocated(self, name: str) -> Job | None:
         """The job *name* has its room for."""
         allocation = self.allocations.get(name)
         return allocation[0] if allocation is not None else None
@@ -116,9 +117,7 @@ class Scheduler:
                 return True
             return False
 
-    def pending_for(
-        self, vm: str, shape: str = "single"
-    ) -> list[dict[str, Any]]:
+    def pending_for(self, vm: str, shape: str = "single") -> list[Job]:
         """The pending jobs of *shape* that *vm* may take: not one that
         gets a fork of its own, nor a fresh one (mark_fresh) once it has
         run a job."""
@@ -128,12 +127,12 @@ class Scheduler:
         return [
             j
             for j in self.q.jobs()
-            if j["state"] == "pending"
+            if j.state == "pending"
             and job_shape(j) == shape
             and not fork_group(j)
             and not (
                 ran
-                and j.get("fresh")
+                and j.fresh
                 # A restore brings back the guest as it was before any
                 # job ran.
                 and not (snap and snap["key"] == snapshot_key(j))
@@ -144,7 +143,7 @@ class Scheduler:
         return sum(
             1
             for j in self.q.jobs()
-            if j["state"] == "pending" and job_shape(j) == shape
+            if j.state == "pending" and job_shape(j) == shape
         )
 
     def block_shape(self, shape: str, reason: str) -> None:
@@ -175,9 +174,9 @@ class Scheduler:
         self.worker_errors.pop(shape, None)
 
     def resource_key(
-        self, job: dict[str, Any], vm: str | None = None
+        self, job: Job, vm: str | None = None
     ) -> tuple[str, str, str]:
-        name = vm or job.get("vm")
+        name = vm or job.vm
         rec = self.q.live_record(name) if name else None
         if name in self.forks.sources:
             mode = disk_usage.TEMPLATE
@@ -193,7 +192,7 @@ class Scheduler:
                     if group in self.forks.ready
                     else disk_usage.ORDINARY
                 )
-        return job_shape(job), job["suite"], mode
+        return job_shape(job), job.suite, mode
 
     def refresh_resources(self) -> None:
         assert self.q.disk is not None
@@ -252,7 +251,7 @@ class Scheduler:
 
     def scheduled_job(
         self,
-        j: dict[str, Any],
+        j: Job,
         vm: str | None = None,
         *,
         active: str | None = None,
@@ -308,14 +307,14 @@ class Scheduler:
             held = sum(self.capacity.held.get(name, 0) for name in names)
             demand = replace(demand, mem=max(demand.mem, held))
         mount = suite_plan.MOUNT_JOB_SECONDS
-        reuse = mount - float(j.get("setup", mount))
+        reuse = mount - job_setup(j)
         if vm and rec and rec.get("mounted") == run_key(j):
             reuse -= mount - suite_plan.KEPT_MOUNT_JOB_SECONDS
         setup = reuse if vm else suite_schedule.BRING_UP[kind] + reuse
         if forked:
             startup = 8.0 if kind == suite_shape.CLUSTER else 3.0
             setup += startup
-            if not j.get("fork_base"):
+            if not j.fork_base:
                 setup += suite_plan.KEPT_MOUNT_JOB_SECONDS - mount
             if not vm:
                 setup -= suite_schedule.BRING_UP[kind]
@@ -340,8 +339,8 @@ class Scheduler:
             if name == vm:
                 continue
             j = self.scheduled_job(entry, active=name)
-            att = (entry.get("attempts") or [{}])[-1]
-            if entry["state"] == "running" and att.get("vm") == name:
+            att = (entry.attempts or [{}])[-1]
+            if entry.state == "running" and att.get("vm") == name:
                 since = att["started"]
                 j.setup = 0.0
             reserve = (
@@ -368,7 +367,7 @@ class Scheduler:
         pending = [
             self.scheduled_job(j, vm if id(j) in usable else None)
             for j in self.q.jobs()
-            if j["state"] == "pending"
+            if j.state == "pending"
             and fork_group(j) not in self.forks.building
             and (
                 id(j) in usable
@@ -383,7 +382,7 @@ class Scheduler:
         if vm is None:
             self.short = {}
             if chosen is None and pending:
-                head = max(pending, key=lambda j: float(j.entry["est"]))
+                head = max(pending, key=lambda j: float(j.entry.est))
                 self.short = self.capacity.lacks(
                     [*(a.demand for a in active), head.demand]
                 )
@@ -420,7 +419,7 @@ class Scheduler:
         pending jobs will not run, or None when one's shape is to be
         tried again."""
         pending = Counter(
-            job_shape(j) for j in self.q.jobs() if j["state"] == "pending"
+            job_shape(j) for j in self.q.jobs() if j.state == "pending"
         )
         blocked = {
             s: self.unavailable[s] for s in pending if s in self.unavailable
@@ -438,13 +437,13 @@ class Scheduler:
             *(f"pending jobs left: {r}" for r in self.short.values()),
         ]
 
-    def reserve_job(self, vm: str, job: dict[str, Any]) -> None:
-        job["state"] = "assigned"
-        job["vm"] = vm
+    def reserve_job(self, vm: str, job: Job) -> None:
+        job.state = "assigned"
+        job.vm = vm
         self.allocate(vm, job)
         self.q.save()
 
-    def take_ready(self, vm: str, shape: str) -> dict[str, Any] | None:
+    def take_ready(self, vm: str, shape: str) -> Job | None:
         """Reserve the job the scheduler has for *vm*, which is up, or one
         of the suite *vm* has mounted from its last run when that is at
         least half as long: it saves the cleanup, format and mount, and
@@ -458,8 +457,8 @@ class Scheduler:
             last = (self.q.live_record(vm) or {}).get("mounted")
             same = [j for j in mine if last and run_key(j) == last]
             if same:
-                longest = max(same, key=lambda j: float(j["est"]))
-                if 2 * longest["est"] >= job["est"]:
+                longest = max(same, key=lambda j: float(j.est))
+                if 2 * longest.est >= job.est:
                     job = longest
             self.reserve_job(vm, job)
             return job

@@ -25,6 +25,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg import random_order as ro
 from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_plan import results_yml
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
@@ -433,9 +434,7 @@ class TestRecord:
 SEED = 99
 
 
-def _seeded(
-    tmp_path: Path, jobs: list[dict[str, Any]], ops: FakeOps
-) -> sq.Queue:
+def _seeded(tmp_path: Path, jobs: list[Job], ops: FakeOps) -> sq.Queue:
     return _queue(
         tmp_path,
         jobs,
@@ -508,8 +507,8 @@ class TestQueue:
         q = _seeded(tmp_path, jobs, ops)
         q.run()
         job = jobs[0]
-        assert job["state"] == "done"
-        assert job["attempts"][1]["only"] == order[2:]
+        assert job.state == "done"
+        assert job.attempts[1]["only"] == order[2:]
         s = queue_summary.summarize(tmp_path, q.state)
         assert s["suites"][0]["pass"] == 6
         assert s["random_order"]["seed"] == SEED
@@ -536,7 +535,7 @@ class TestQueue:
         q = _seeded(tmp_path, jobs, ops)
         q.attempts.job_timeout = lambda job: -1  # type: ignore[method-assign]
         q.run()
-        assert jobs[0]["attempts"][1]["only"] == order[2:]
+        assert jobs[0].attempts[1]["only"] == order[2:]
 
     def test_summary_flags_a_job_not_run_in_order(self, tmp_path: Path) -> None:
         tests = ["1", "2", "3"]
@@ -545,7 +544,7 @@ class TestQueue:
         ops = FakeOps({"sanity": [_pass(order)]})
         q = _seeded(tmp_path, jobs, ops)
         q.run()
-        dest = tmp_path / jobs[0]["attempts"][0]["dest"]
+        dest = tmp_path / jobs[0].attempts[0]["dest"]
         _collected(dest, order, order[::-1], order)
         s = queue_summary.summarize(tmp_path, q.state)
         assert s["random_order"]["not_as_planned"] == ["sanity"]
@@ -592,7 +591,7 @@ class TestQueue:
 
     def test_run_order(self) -> None:
         cfg = {"random_order": {"seed": SEED}}
-        job = {"suite": "sanity"}
+        job = Job(id="1", suite="sanity")
         assert queue_base.run_order({}, job, ["2", "1"]) == ["2", "1"]
         assert queue_base.run_order(cfg, job, None) is None
         assert queue_base.run_order(cfg, job, ["1", "2", "3"]) == ro.order(

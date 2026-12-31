@@ -5,7 +5,6 @@ changes that every part of the runner makes of it.
 from __future__ import annotations
 
 import errno
-import json
 import os
 import sys
 import threading
@@ -14,7 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import queue_base, queue_share, suite_shape
-from .queue_base import LOG, STATE, job_shape, machine_caps, machine_name
+from .queue_base import LOG, STATE, machine_caps, machine_name
+from .queue_job import Job, dumps
 from .queue_ops import Ops
 
 if TYPE_CHECKING:
@@ -63,8 +63,8 @@ class QueueState:
         cfg: dict[str, Any] = self.state["config"]
         return cfg
 
-    def jobs(self) -> list[dict[str, Any]]:
-        jobs: list[dict[str, Any]] = self.state["jobs"]
+    def jobs(self) -> list[Job]:
+        jobs: list[Job] = self.state["jobs"]
         return jobs
 
     def log(self, msg: str) -> None:
@@ -97,7 +97,7 @@ class QueueState:
         with self.lock:
             if self.stopping and not force:
                 return False
-            text = json.dumps(self.state, indent=1)
+            text = dumps(self.state)
             tmp = self.qdir / f".{STATE}.tmp"
             try:
                 with open(tmp, "w") as f:
@@ -144,10 +144,10 @@ class QueueState:
             return int(self.cfg.get("timewarp_vcpus") or vcpus)
         return vcpus
 
-    def timewarp_key(self, job: dict[str, Any], vcpus: int) -> str:
-        spec = self.ops.spec(job_shape(job))
+    def timewarp_key(self, suite: str, shape: str, vcpus: int) -> str:
+        spec = self.ops.spec(shape)
         fs = "zfs" if suite_shape.on_zfs(self.cfg, spec) else "ldiskfs"
-        warp = job_shape(job) in self.cfg.get("timewarp_shapes", ()) or (
+        warp = shape in self.cfg.get("timewarp_shapes", ()) or (
             self.cfg.get("timewarp") and "timewarp_shapes" not in self.cfg
         )
         return "|".join(
@@ -157,7 +157,7 @@ class QueueState:
                 suite_shape.tag(spec, self.cfg),
                 str(vcpus),
                 str(bool(warp)),
-                job["suite"],
+                suite,
             )
         )
 
@@ -230,24 +230,21 @@ class QueueState:
                 rec["child"] = child
             self.save()
 
-    def release(self, job: dict[str, Any]) -> None:
+    def release(self, job: Job) -> None:
         with self.lock:
-            job["state"] = "pending"
-            job["vm"] = None
+            job.state = "pending"
+            job.vm = None
             self.save()
 
-    def drop_attempt(self, job: dict[str, Any]) -> None:
+    def drop_attempt(self, job: Job) -> None:
         """Put a job a worker failed on back to pending, without the
         attempt it had not finished."""
         with self.lock:
-            if job["state"] in ("assigned", "running"):
-                if (
-                    job["attempts"]
-                    and job["attempts"][-1].get("verdict") is None
-                ):
-                    job["attempts"].pop()
-                job["state"] = "pending"
-                job["vm"] = None
+            if job.state in ("assigned", "running"):
+                if job.attempts and job.attempts[-1].get("verdict") is None:
+                    job.attempts.pop()
+                job.state = "pending"
+                job.vm = None
             self.save()
 
     def paused(self, vm: str) -> bool:

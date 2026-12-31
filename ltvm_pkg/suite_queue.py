@@ -54,6 +54,7 @@ from .queue_base import (
 )
 from .queue_collect import Collector
 from .queue_forks import Forks, fork_builder
+from .queue_job import Job
 from .queue_machines import Machines, Retire
 from .queue_mounts import Mounts
 from .queue_ops import NotOurs, Ops
@@ -86,11 +87,11 @@ class Queue(QueueState):
         with self.lock:
             running = []
             for job in self.jobs():
-                if job.get("vm") and job["state"] == "running":
-                    att = job["attempts"][-1]
+                if job.vm and job.state == "running":
+                    att = job.attempts[-1]
                     if att.get("timewarp_requested"):
                         att["clock_stop_requested"] = True
-                        running.append((job["vm"], att["run_id"]))
+                        running.append((job.vm, att["run_id"]))
             if not self.save(force=True) and running:
                 print(
                     "warning: timewarp stop intent was not saved; "
@@ -125,7 +126,7 @@ class Queue(QueueState):
     def worker(
         self,
         idx: int,
-        adopt: dict[str, Any] | None = None,
+        adopt: Job | None = None,
         kind: str = "single",
     ) -> None:
         """Make the machine of slot *idx* of *kind* for the job reserved
@@ -181,8 +182,7 @@ class Queue(QueueState):
                             with self.lock:
                                 if not self.stopping:
                                     if restored is False:
-                                        job.pop("fork_group", None)
-                                        job["fork_fallback"] = True
+                                        job.use_ordinary_vm()
                                     self.release(job)
                             return
                         up = True
@@ -223,15 +223,14 @@ class Queue(QueueState):
                 else:
                     ended = True
             except NotOurs:
-                if job is not None and job["state"] == "assigned":
+                if job is not None and job.state == "assigned":
                     if fork_group(job):
-                        job.pop("fork_group", None)
-                        job["fork_fallback"] = True
+                        job.use_ordinary_vm()
                     self.release(job)
                 self.log(f"{vm}: the name is someone else's VM; worker stops")
                 return
             except Retire:
-                if job is not None and job["state"] == "assigned":
+                if job is not None and job.state == "assigned":
                     self.release(job)
                 self.log(
                     f"{vm}: not made: more {kind} machines than the "
@@ -248,7 +247,7 @@ class Queue(QueueState):
                         f"{vm}: no space left on device"
                         + (f" ({e.filename})" if e.filename else "")
                         + (
-                            f"; {job['id']} back to pending, not counted"
+                            f"; {job.id} back to pending, not counted"
                             if job is not None
                             else ""
                         )
@@ -273,7 +272,7 @@ class Queue(QueueState):
         if up or self.live_record(vm) is not None:
             self.machines.tear_down(vm, shape or None)
 
-    def spawn(self, kind: str, idx: int, adopt: dict[str, Any] | None) -> None:
+    def spawn(self, kind: str, idx: int, adopt: Job | None) -> None:
         """Start worker slot *idx* of *kind* (under self.lock)."""
         self.scheduler.slots.setdefault(kind, set()).add(idx)
         t = threading.Thread(
@@ -285,7 +284,7 @@ class Queue(QueueState):
         self.threads.append(t)
         t.start()
 
-    def _slot(self, idx: int, adopt: dict[str, Any] | None, kind: str) -> None:
+    def _slot(self, idx: int, adopt: Job | None, kind: str) -> None:
         try:
             self.worker(idx, adopt, kind)
         finally:
@@ -296,8 +295,8 @@ class Queue(QueueState):
                 if (
                     j is not None
                     and not self.stopping
-                    and j["state"] == "assigned"
-                    and j.get("vm") == vm
+                    and j.state == "assigned"
+                    and j.vm == vm
                 ):
                     self.release(j)
                 self.scheduler.let_go(vm, gone=self.live_record(vm) is None)
@@ -333,8 +332,8 @@ class Queue(QueueState):
         self.forks.plan_pending()
         with self.lock:
             for j in self.jobs():
-                if j["state"] == "running" and (vm := j.get("vm")):
-                    self.log(f"{vm}: following {j['id']}")
+                if j.state == "running" and (vm := j.vm):
+                    self.log(f"{vm}: following {j.id}")
                     self.scheduler.allocate(vm, j)
                     self.spawn(self.kind_of(job_shape(j)), self.index_of(vm), j)
         refresh = 0.0

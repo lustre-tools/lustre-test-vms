@@ -26,6 +26,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.bisect_hosts import Host, HostError
 from ltvm_pkg.queue_hosts import Share, Spread
+from ltvm_pkg.queue_job import dumps, read_state
 from ltvm_pkg.vm_state import EXIT_ERROR
 from tests.host_marks import needs_rsync
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -98,7 +99,7 @@ class TestAssign:
         jobs += [_sized("sanityn", 900), _sized("lnet-selftest", 100)]
         got = queue_hosts.assign(jobs, [_share("a"), _share("b")])
         where = {
-            j["suite"]: {n for n, js in got.items() if j in js}
+            j.suite: {n for n, js in got.items() if j in js}
             for js in got.values()
             for j in js
         }
@@ -121,7 +122,7 @@ class TestAssign:
     def test_a_machine_too_big_for_a_host_goes_elsewhere(self) -> None:
         jobs = [_sized("big", 600, mem=5000), _sized("small", 10)]
         got = queue_hosts.assign(jobs, [_share("a", 2000), _share("b", 9000)])
-        assert [j["id"] for j in got["b"]] == ["big"]
+        assert [j.id for j in got["b"]] == ["big"]
         with pytest.raises(SystemExit):
             queue_hosts.assign(jobs, [_share("a", 2000)])
 
@@ -348,7 +349,7 @@ class World:
         if self.dies.get(h.name, 0) > 0:
             self.dies[h.name] -= 1
             return
-        state = json.loads((qdir / "queue.json").read_text())
+        state = read_state(qdir / "queue.json")
         self.given[h.name] = state
         ops = FakeOps(self.scripts)
         q = _queue(qdir, state["jobs"], ops, **{"fork": False})
@@ -389,7 +390,7 @@ class World:
             "started": queue_base.now(),
             "finished": None,
         }
-        (qdir / "queue.json").write_text(json.dumps(state))
+        (qdir / "queue.json").write_text(dumps(state))
         found = {s.host.name: dict(_REPORT) for s in shares}
         out = Spread(qdir)
         out.prepare(shares, found, cfg)

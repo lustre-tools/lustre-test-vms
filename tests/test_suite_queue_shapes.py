@@ -19,6 +19,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg import suite_shape as ss
 from ltvm_pkg.queue_attempts import Attempts
+from ltvm_pkg.queue_job import Job
 from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
@@ -47,7 +48,7 @@ def test_a_device_need_makes_an_ordinary_vm(need: str, option: str) -> None:
         "v", name
     )
     assert option in argv
-    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    job = Job(id="1", suite="sanity", tests=["1"], env=[])
     assert suite_fork.job_problem(CFG, shapes[name], job)
     assert ss.tag(shapes[name], CFG) != ss.tag(shapes["single"], CFG)
 
@@ -238,7 +239,8 @@ def test_an_rdma_shape_is_refused_before_a_machine_is_made(
 
     monkeypatch.setattr(queue_plan, "rdma_shape_problem", problem)
     cfg = {**CFG, "shapes": shapes, "target": "rocky9", "kernel": "k9"}
-    jobs = [{"shape": shape, "kind": shapes[shape]["kind"]}]
+    kind = shapes[shape]["kind"]
+    jobs = [Job(id="1", suite="sanity", shape=shape, kind=kind)]
     if not refused:
         queue_plan.check_rdma(cfg, jobs)
         assert not asked
@@ -261,7 +263,7 @@ def test_an_rdma_cluster_forks_only_from_a_private_vm_directory(
 ) -> None:
     shapes = ss.shapes_from_args([], CFG, ["o2ib", "interop"])
     cfg = {**CFG, "shapes": shapes, "target": "rocky9"}
-    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    job = Job(id="1", suite="sanity", tests=["1"], env=[])
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
     monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
     sockets = tmp_path / "v" / "sockets"
@@ -315,7 +317,7 @@ class TestSuiteShape:
         self, env: list[str], limit: int
     ) -> None:
         attempts = SimpleNamespace(q=SimpleNamespace(cfg={}))
-        job = {"est": 2100, "env": env}
+        job = Job(id="1", suite="sanity", est=2100, env=env)
         assert Attempts.job_timeout(cast(Attempts, attempts), job) == limit
 
     def test_own_seconds_replace_autotests(self) -> None:
@@ -423,7 +425,9 @@ def test_create_overrides_match_fork_planning(
     assert mem == nodes * launch.mem == nodes * 4096
     assert launch.disk_size == shape["disk"] == "1G"
     assert (
-        suite_fork.job_problem(cfg, shape, {"suite": "sanity", "tests": ["0"]})
+        suite_fork.job_problem(
+            cfg, shape, Job(id="1", suite="sanity", tests=["0"])
+        )
         is None
     )
     assert ops.spec("single" if kind == "cluster" else "cluster")["vcpus"] == 4
@@ -491,7 +495,7 @@ def test_disk_options_reach_the_same_template(
     ) == disk_floor.Growth.capacity(forwarded.spec(kind), forwarded.cfg)
     assert (
         suite_fork.job_problem(
-            forwarded.cfg, forwarded.spec(kind), {"suite": "sanity"}
+            forwarded.cfg, forwarded.spec(kind), Job(id="1", suite="sanity")
         )
         is None
     )

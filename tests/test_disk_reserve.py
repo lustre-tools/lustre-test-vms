@@ -33,6 +33,7 @@ from ltvm_pkg import (
     whpx_create,
     whpx_launch,
 )
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps
 
@@ -402,7 +403,7 @@ def test_queue_records_disk_end_and_peak(
     q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     q.run()
 
-    att = job["attempts"][0]
+    att = job.attempts[0]
     assert "resource_samples" not in att
     held = qd.allocated([root])
     assert att["resource_usage"]["root"] == [held, 0, held]
@@ -413,8 +414,7 @@ def test_queue_records_disk_end_and_peak(
         == [qd.allocated([root]), qd.allocated([data])]
     )
     assert (
-        q.disk.history.estimate(q.disk._key("single"), [job["suite"]])
-        is not None
+        q.disk.history.estimate(q.disk._key("single"), [job.suite]) is not None
     )
 
 
@@ -453,12 +453,11 @@ def test_learned_admission_and_an_overrun_on_the_host(
     assert not room.ok
 
 
-def _start_attempt(
-    job: dict[str, Any], vm: str, **fields: Any
-) -> dict[str, Any]:
-    attempt = {"started": queue_base.now(), "only": job["only"], **fields}
-    job["attempts"].append(attempt)
-    job.update(state="running", vm=vm)
+def _start_attempt(job: Job, vm: str, **fields: Any) -> dict[str, Any]:
+    attempt = {"started": queue_base.now(), "only": job.only, **fields}
+    job.attempts.append(attempt)
+    job.state = "running"
+    job.vm = vm
     return attempt
 
 
@@ -576,9 +575,9 @@ def test_disk_evictions_learn_peaks_and_stop_at_the_job_limit(
         )
         outcome = q.collector.finish_attempt(vm, job, "evicted", None, None)
         assert outcome.rebuild
-        assert job["state"] == state
-        assert job["disk_evictions"] == job["evictions"] == index
-        assert not job.get("no_evict")
+        assert job.state == state
+        assert job.disk_evictions == job.evictions == index
+        assert not job.no_evict
         assert (
             q.disk.history.estimate(key, ["sanity"]).data == index * 5 * G // 4
         )

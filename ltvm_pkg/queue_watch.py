@@ -27,6 +27,7 @@ from . import (
     suite_shape,
 )
 from .queue_base import job_shape, paused_seconds
+from .queue_job import Job
 from .suite_shape import snapshot_shape_refusal
 from .vm_state import VMInfo, VMNotFound
 
@@ -108,11 +109,7 @@ class QueueWatch:
         their jobs have been evicted packing_evictions times."""
         out: list[str] = []
         with self.q.lock:
-            held = [
-                str(j["vm"])
-                for j in self.q.jobs()
-                if j.get("vm") and j.get("no_evict")
-            ]
+            held = [str(j.vm) for j in self.q.jobs() if j.vm and j.no_evict]
         for vm in held:
             out.append(vm)
             out += self.q.ops.nodes(vm, self._shape(vm))
@@ -156,12 +153,12 @@ class QueueWatch:
         out = []
         with self.q.lock:
             for job in self.q.jobs():
-                vm = job.get("vm")
-                if job["state"] != "running" or not vm or not job["attempts"]:
+                vm = job.vm
+                if job.state != "running" or not vm or not job.attempts:
                     continue
-                att = job["attempts"][-1]
+                att = job.attempts[-1]
                 if (
-                    job.get("no_evict")
+                    job.no_evict
                     or att.get("ending")
                     or att.get("verdict")
                     or vm in self.evicting
@@ -228,8 +225,8 @@ class QueueWatch:
 
     def _attempt(self, vm: str) -> dict[str, Any] | None:
         for job in self.q.jobs():
-            if job.get("vm") == vm and job["state"] == "running":
-                att: dict[str, Any] = job["attempts"][-1]
+            if job.vm == vm and job.state == "running":
+                att: dict[str, Any] = job.attempts[-1]
                 return att
         return None
 
@@ -357,8 +354,11 @@ def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
 
 def queue_disk_kinds(state: dict[str, Any]) -> set[str]:
     kinds = {
-        str(rec.get("kind") or suite_shape.SINGLE)
-        for rec in [*state.get("jobs", []), *state.get("vms", [])]
+        str(kind or suite_shape.SINGLE)
+        for kind in [
+            *(j.kind for j in state.get("jobs", [])),
+            *(rec.get("kind") for rec in state.get("vms", [])),
+        ]
     }
     return kinds or {suite_shape.SINGLE, suite_shape.CLUSTER}
 
@@ -425,7 +425,7 @@ class DiskWatch:
         ] = {}
         self.suites: dict[str, set[str]] = {}
         for job in q.jobs():
-            self.suites.setdefault(job_shape(job), set()).add(job["suite"])
+            self.suites.setdefault(job_shape(job), set()).add(job.suite)
         self.cond = threading.Condition()
         self.done = threading.Event()
         self.thread: threading.Thread | None = None
@@ -746,7 +746,7 @@ class DiskWatch:
         if rec is not None:
             self.sample_job(rec, att, final=True)
 
-    def learn(self, job: dict[str, Any], att: dict[str, Any]) -> None:
+    def learn(self, job: Job, att: dict[str, Any]) -> None:
         usage = {
             metric: estimate
             for metric, row in att.get("resource_usage", {}).items()
@@ -771,7 +771,7 @@ class DiskWatch:
         try:
             self.history.record_job(
                 self._key(job_shape(job)),
-                job["suite"],
+                job.suite,
                 usage,
                 kind=kind,
                 legacy_peak=peak if kind == disk_usage.ORDINARY else None,
@@ -784,9 +784,7 @@ class DiskWatch:
         with q.lock:
             recs = [r for r in q.state["vms"] if self._counted(r)]
             attempts = {
-                j["vm"]: j["attempts"][-1]
-                for j in q.jobs()
-                if j["state"] == "running"
+                j.vm: j.attempts[-1] for j in q.jobs() if j.state == "running"
             }
         for rec in recs:
             att = attempts.get(rec["name"])
@@ -816,9 +814,9 @@ class DiskWatch:
             if q.stopping:
                 return False
             attempts = {
-                j["vm"]: j["attempts"][-1]
+                j.vm: j.attempts[-1]
                 for j in q.jobs()
-                if j["state"] == "running" and j["attempts"]
+                if j.state == "running" and j.attempts
             }
             candidates = [
                 r

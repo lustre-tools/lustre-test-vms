@@ -31,6 +31,7 @@ from .queue_base import (
     Outcome,
     _fmt,
     fills_targets,
+    job_setup,
     job_shape,
     paused_seconds,
     retry_exclusions,
@@ -38,6 +39,7 @@ from .queue_base import (
     scripts_tree,
     subname,
 )
+from .queue_job import Job
 from .queue_mounts import Mounts, run_key
 from .queue_state import QueueState
 from .queue_summary import mandatory_report
@@ -109,13 +111,13 @@ class Collector:
     def finish_attempt(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         verdict: str,
         status: RunStatus | None,
         current: str | None,
         terminal: RunStatus | None = None,
     ) -> Outcome:
-        att = job["attempts"][-1]
+        att = job.attempts[-1]
         if self.q.evicted(vm):
             verdict = "evicted"
         if self.q.disk is not None:
@@ -137,7 +139,7 @@ class Collector:
             else {"counts": {}, "failures": [], "unfinished": []}
         )
         rows = (
-            result_rows(dest, timewarp=requested, nested="outer" in job)
+            result_rows(dest, timewarp=requested, nested=bool(job.outer))
             if dest is not None
             else []
         )
@@ -158,24 +160,24 @@ class Collector:
             self.save_diagnostics(vm, job, att, verdict, dest)
         self.record_end(att, verdict, end.status, summary)
         if requested and (tripped := suite_run.guard_tripped(att["timewarp"])):
-            self.q.log(f"{vm}: {job['id']}: {tripped}")
+            self.q.log(f"{vm}: {job.id}: {tripped}")
         took = _fmt(att["ended"] - att["started"])
         if att.get("uncollected_failure"):
             with self.q.lock:
-                job["state"] = "failed"
-                job["vm"] = None
+                job.state = "failed"
+                job.vm = None
                 self.q.save()
             self.q.log(
-                f"{vm}: {job['id']} {verdict}; run {att['run_id']} "
+                f"{vm}: {job.id} {verdict}; run {att['run_id']} "
                 f"completed with rc={att['rc']} and no accepted results"
             )
             return Outcome(verdict, rebuild=True)
         if verdict == "skip":
             with self.q.lock:
-                job["state"] = "done"
-                job["vm"] = None
+                job.state = "done"
+                job.vm = None
                 self.q.save()
-            self.q.log(f"{vm}: {job['id']} skipped itself after {took}")
+            self.q.log(f"{vm}: {job.id} skipped itself after {took}")
             self.log_mandatory(vm, job)
             return Outcome("skip", rebuild=False)
         if verdict == "done":
@@ -188,9 +190,7 @@ class Collector:
             current = None
         return self.requeue_or_fail(vm, job, att, verdict, rows, current, took)
 
-    def evict_attempt(
-        self, vm: str, job: dict[str, Any], att: dict[str, Any]
-    ) -> Outcome:
+    def evict_attempt(self, vm: str, job: Job, att: dict[str, Any]) -> Outcome:
         """The watcher killed the machine under the attempt: requeue
         the attempt's subtests whole (its results died with the guest),
         neither as a failure nor as the job's one retry."""
@@ -212,50 +212,48 @@ class Collector:
                 att["timewarp"] = {"incomplete": True}
             att["lost_s"] = round(max(0.0, killed - att["started"] - paused), 1)
             att["counts"] = {}
-            job["evictions"] = int(job.get("evictions") or 0) + 1
+            job.evictions += 1
             if disk_eviction:
                 cap = (
                     self.q.disk.eviction_limit
                     if self.q.disk
                     else mem_packing.DEFAULT_EVICTIONS
                 )
-                job["disk_evictions"] = int(job.get("disk_evictions") or 0) + 1
-                exhausted = job["disk_evictions"] >= cap
+                job.disk_evictions += 1
+                exhausted = job.disk_evictions >= cap
             else:
                 cap = self.q.watch.packing.evictions if self.q.watch else 0
-                if job["evictions"] - job.get("disk_evictions", 0) >= cap:
-                    job["no_evict"] = True
-            job["vm"] = None
-            job["state"] = "failed" if exhausted else "pending"
-            job["only"] = att.get("only")
+                if job.evictions - job.disk_evictions >= cap:
+                    job.no_evict = True
+            job.vm = None
+            job.state = "failed" if exhausted else "pending"
+            job.only = att.get("only")
             self.q.save()
         if exhausted:
             self.q.log(
-                f"{vm}: {job['id']} failed after reaching its disk eviction limit "
-                f"({job['disk_evictions']})"
+                f"{vm}: {job.id} failed after reaching its disk eviction limit "
+                f"({job.disk_evictions})"
             )
             return Outcome("evicted", rebuild=True)
-        protect = "; not evicted again" if job.get("no_evict") else ""
+        protect = "; not evicted again" if job.no_evict else ""
         self.q.log(
-            f"{vm}: {job['id']} evicted after {_fmt(att['lost_s'])} of "
-            f"work; requeued whole (eviction {job['evictions']}{protect})"
+            f"{vm}: {job.id} evicted after {_fmt(att['lost_s'])} of "
+            f"work; requeued whole (eviction {job.evictions}{protect})"
         )
         return Outcome("evicted", rebuild=True)
 
-    def dest(self, job: dict[str, Any], attempt: int) -> Path:
+    def dest(self, job: Job, attempt: int) -> Path:
         """jobs/<job> for the first attempt, <job>.retry for the
         second, jobs/.attempts/<job>/<n> past that (an eviction does not
         use the retry, so a job may run more than twice)."""
         if attempt == 1:
-            return self.q.qdir / "jobs" / str(job["id"])
-        name = f"{job['id']}.retry"
-        if attempt == 2 and all(j["id"] != name for j in self.q.jobs()):
+            return self.q.qdir / "jobs" / str(job.id)
+        name = f"{job.id}.retry"
+        if attempt == 2 and all(j.id != name for j in self.q.jobs()):
             return self.q.qdir / "jobs" / name
-        return (
-            self.q.qdir / "jobs" / ".attempts" / str(job["id"]) / str(attempt)
-        )
+        return self.q.qdir / "jobs" / ".attempts" / str(job.id) / str(attempt)
 
-    def collection_dest(self, job: dict[str, Any], att: dict[str, Any]) -> Path:
+    def collection_dest(self, job: Job, att: dict[str, Any]) -> Path:
         base = self.dest(job, att["n"])
         if not base.exists():
             return base
@@ -291,7 +289,7 @@ class Collector:
     def collect_timewarp(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         verdict: str,
         status: RunStatus | None,
@@ -342,7 +340,7 @@ class Collector:
     def collect_ordinary(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         verdict: str,
         status: RunStatus | None,
@@ -378,7 +376,7 @@ class Collector:
     def take_copy(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         dest: Path,
         verdict: str,
@@ -406,7 +404,7 @@ class Collector:
     def compare_inputs(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         rec: dict[str, Any] | None,
     ) -> None:
@@ -414,14 +412,14 @@ class Collector:
         that left a record."""
         if rec is None or att["n"] < 2:
             return
-        for first in job["attempts"][:-1]:
+        for first in job.attempts[:-1]:
             if not first.get("dest"):
                 continue
             old = run_record.load(self.q.qdir / first["dest"])
             if old is None:
                 continue
             lines = run_record.diff(old, rec)
-            what = f"{job['id']} attempt {att['n']}"
+            what = f"{job.id} attempt {att['n']}"
             if not lines:
                 self.q.log(f"{vm}: {what} had attempt {first['n']}'s inputs")
             else:
@@ -434,7 +432,7 @@ class Collector:
     def judge(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         end: RunEnd,
         summary: dict[str, Any],
@@ -446,7 +444,7 @@ class Collector:
         requested = bool(att.get("timewarp_requested"))
         crashed = bool(att.get("rebooted"))
         recorded = dict(rows)
-        tests = att.get("only") or job.get("tests")
+        tests = att.get("only") or job.tests
         if verdict == "done" and status and status.rc == 128 + signal.SIGKILL:
             complete = (
                 all(recorded.get(t) for t in tests)
@@ -457,7 +455,7 @@ class Collector:
             )
             if not complete:
                 verdict = "crash" if crashed else "died"
-        omitted = set(job.get("except") or []) | set(
+        omitted = set(job.except_ or []) | set(
             retry_exclusions(job, att.get("only"))
         )
         if verdict == "done" and not crashed and not requested and dest:
@@ -471,9 +469,7 @@ class Collector:
             verdict = "cleanup-failed" if ran else "setup-fail"
         if verdict == "done" and dest and (dest / "reformat-error").is_file():
             verdict = "cleanup-failed"
-            self.q.log(
-                f"{vm}: {job['id']} could not reformat the filled targets"
-            )
+            self.q.log(f"{vm}: {job.id} could not reformat the filled targets")
         if requested and dest is None and verdict == "done":
             verdict = "collection-failed"
         if (
@@ -497,9 +493,7 @@ class Collector:
             verdict = "skip" if skipped else "setup-fail"
         return verdict
 
-    def learn_times(
-        self, job: dict[str, Any], dest: Path, omitted: set[str]
-    ) -> None:
+    def learn_times(self, job: Job, dest: Path, omitted: set[str]) -> None:
         """Keep the subtests' times for later plans, less *omitted*."""
         spec = self.q.ops.spec(job_shape(job))
         # The plan looks under the queue's backend; a shape with its
@@ -514,15 +508,14 @@ class Collector:
             fstype,
             suite_shape.tag(spec, self.q.cfg),
             # The outer subtest took only this job's share of its time.
-            skip=omitted
-            | ({job["outer"]["subtest"]} if "outer" in job else set()),
+            skip=omitted | ({job.outer["subtest"]} if job.outer else set()),
             timewarp=False,
         )
 
     def save_diagnostics(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         verdict: str,
         dest: Path | None,
@@ -573,7 +566,7 @@ class Collector:
     def settle_done(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         summary: dict[str, Any],
         dest: Path | None,
@@ -597,8 +590,8 @@ class Collector:
             else None
         )
         with self.q.lock:
-            job["state"] = "done"
-            job["vm"] = None
+            job.state = "done"
+            job.vm = None
             rec = self.q.live_record(vm)
             if state is not None:
                 att["mount_state"] = state
@@ -618,7 +611,7 @@ class Collector:
                 else "the next job formats"
             )
             self.q.log(
-                f"{vm}: {job['id']} left {mount_state.describe(state)}; "
+                f"{vm}: {job.id} left {mount_state.describe(state)}; "
                 + after
                 + (
                     f" (ltsh says {', '.join(state['suspects'])} change"
@@ -628,7 +621,7 @@ class Collector:
                 )
             )
         self.q.log(
-            f"{vm}: {job['id']} done in {took}: "
+            f"{vm}: {job.id} done in {took}: "
             f"{summary['counts'].get('PASS', 0)} pass, {fails} fail, "
             f"{summary['counts'].get('SKIP', 0)} skip"
             + ("; a node rebooted, so the machine is remade" if crashed else "")
@@ -640,13 +633,13 @@ class Collector:
             self.q.ops.remove_run(vm, att["run_id"])
         order = summary.get("random_order")
         if order and not order["matches"]:
-            self.q.log(f"{vm}: {job['id']} {random_order.describe(order)}")
+            self.q.log(f"{vm}: {job.id} {random_order.describe(order)}")
         # Every subtest has its result; a machine a node crashed in
         # is not reused.
         return Outcome("done", rebuild=crashed)
 
     def mount_state_check(
-        self, job: dict[str, Any], att: dict[str, Any], dest: Path
+        self, job: Job, att: dict[str, Any], dest: Path
     ) -> dict[str, Any]:
         """Compare the settings a passed job left with those sampled
         after the mount was made (mount_state): its own start sample,
@@ -662,45 +655,47 @@ class Collector:
         out = mount_state.check(self.q.qdir / base, dest)
         out["base"] = base
         if out.get("changed"):
-            out["left_by"] = job["id"]
+            out["left_by"] = job.id
             out["suspects"] = mount_state.suspects(
                 scripts_tree(self.q.cfg),
-                job["suite"],
-                att.get("only") or job.get("tests"),
+                job.suite,
+                att.get("only") or job.tests,
             )
         return out
 
-    def record_timewarp(self, j: dict[str, Any], att: dict[str, Any]) -> None:
+    def record_timewarp(self, j: Job, att: dict[str, Any]) -> None:
         stats = att.get("timewarp") or {}
         if (
             not att.get("collected")
             or not stats.get("enabled")
             or stats.get("overflow")
             or suite_run.guard_tripped(stats)
-            or len(j["attempts"]) != 1
+            or len(j.attempts) != 1
         ):
             return
         elapsed = (
             att["ended"] - att["started"] - paused_seconds(att, att["ended"])
         )
-        setup = float(j.get("setup", suite_plan.MOUNT_JOB_SECONDS))
-        body = sum((j.get("weights") or {}).values())
-        if not j.get("tests"):
-            body = j["est"] - setup
-        body /= float(j.get("wall_factor") or 1)
+        setup = job_setup(j)
+        body = sum((j.weights or {}).values())
+        if not j.tests:
+            body = j.est - setup
+        body /= float(j.wall_factor or 1)
         if (att.get("start") or {}).get("from") == "fork":
             setup = suite_plan.KEPT_MOUNT_JOB_SECONDS
         if body < 60 or elapsed <= setup:
             return
         factor = min(4.0, max(0.05, (elapsed - setup) / body))
+        shape = job_shape(j)
         self.timing.record_timewarp_rate(
-            self.q.timewarp_key(j, self.q.planned_vcpus(job_shape(j))), factor
+            self.q.timewarp_key(j.suite, shape, self.q.planned_vcpus(shape)),
+            factor,
         )
 
     def requeue_or_fail(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         verdict: str,
         rows: list[tuple[str, str | None]],
@@ -709,7 +704,7 @@ class Collector:
     ) -> Outcome:
         """The attempt left subtests without a result: queue them again,
         or fail the job when its attempts are used up."""
-        tests = att.get("only") or job.get("tests")
+        tests = att.get("only") or job.tests
         rest, interrupted = self.remainder(job, att, rows, current, verdict)
         dead = verdict in ("lost", "died")
         advanced = (
@@ -720,34 +715,34 @@ class Collector:
         )
         # A job may cap its attempts (ltvm bisect: a retry would mix a
         # second run into the first's outcome).
-        cap = int(job.get("max_attempts") or MAX_ATTEMPTS)
+        cap = int(job.max_attempts or MAX_ATTEMPTS)
         if cap < MAX_ATTEMPTS:
             advanced = False
         counted = sum(
             a.get("verdict") != "evicted"
             and (
-                (a.get("only") or job.get("tests")) == tests
+                (a.get("only") or job.tests) == tests
                 or (not dead and a.get("verdict") not in ("lost", "died"))
             )
-            for a in job["attempts"]
+            for a in job.attempts
         )
         # A retry that passes would hide the failure.
         uncollected_failure = verdict == "collection-failed" and bool(att["rc"])
         with self.q.lock:
             if advanced and interrupted:
                 att["interrupted"] = interrupted
-            job["vm"] = None
+            job.vm = None
             if uncollected_failure:
-                job["state"] = "failed"
+                job.state = "failed"
                 note = f"failed (rc={att['rc']}, results not collected)"
             elif rest != [] and (advanced or counted < cap):
-                job["state"] = "pending"
-                job["only"] = rest
-                if rest is not None and job.get("weights"):
+                job.state = "pending"
+                job.only = rest
+                if rest is not None and job.weights:
                     # It runs on a remade machine, so it mounts afresh.
-                    job["setup"] = suite_plan.MOUNT_JOB_SECONDS
-                    job["est"] = round(
-                        sum(job["weights"].get(t, 0) for t in rest)
+                    job.setup = suite_plan.MOUNT_JOB_SECONDS
+                    job.est = round(
+                        sum(job.weights.get(t, 0) for t in rest)
                         + suite_plan.MOUNT_JOB_SECONDS
                     )
                 again = (
@@ -755,17 +750,17 @@ class Collector:
                 )
                 note = f"requeued ({again})"
             else:
-                job["state"] = "failed"
+                job.state = "failed"
                 note = "failed"
             self.q.save()
-        self.q.log(f"{vm}: {job['id']} {verdict} after {took}; {note}")
-        if job["state"] == "failed":
+        self.q.log(f"{vm}: {job.id} {verdict} after {took}; {note}")
+        if job.state == "failed":
             self.log_mandatory(vm, job)
         return Outcome(verdict, rebuild=True)
 
     def remainder(
         self,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         rows: list[tuple[str, str | None]],
         current: str | None,
@@ -775,7 +770,7 @@ class Collector:
         Resume after an interruption for a hang or dead run. Retry the
         interrupted subtest after a reboot. None selects the whole job."""
         only: list[str] | None = att.get("only")
-        tests = run_order(self.q.cfg, job, only or job.get("tests"))
+        tests = run_order(self.q.cfg, job, only or job.tests)
         if (
             verdict in ("setup-fail", "launch-failed", "collection-failed")
             or not tests
@@ -802,15 +797,13 @@ class Collector:
             return tests[i:], stopped
         return tests[last + 1 :], None
 
-    def log_mandatory(self, vm: str, job: dict[str, Any]) -> None:
+    def log_mandatory(self, vm: str, job: Job) -> None:
         """Log the outcome of each mandatory subtest *job* ran."""
         try:
             with self.q.lock:
                 rep = mandatory_report(self.q.qdir, self.q.state, job=job)
         except (OSError, ValueError) as e:
-            self.q.log(
-                f"{vm}: {job['id']}: cannot judge mandatory subtests: {e}"
-            )
+            self.q.log(f"{vm}: {job.id}: cannot judge mandatory subtests: {e}")
             return
         if rep is None:
             return
@@ -822,5 +815,5 @@ class Collector:
             else:
                 tail = ""
             self.q.log(
-                f"{vm}: {job['id']} mandatory {suite_require.describe(m)}{tail}"
+                f"{vm}: {job.id} mandatory {suite_require.describe(m)}{tail}"
             )

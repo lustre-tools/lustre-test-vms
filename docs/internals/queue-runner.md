@@ -1,7 +1,7 @@
 # The suite queue: how it runs
 
 Read this before changing `suite_queue.py`, `queue_state.py`,
-`queue_scheduler.py`, `queue_machines.py`, `queue_attempts.py`,
+`queue_job.py`, `queue_scheduler.py`, `queue_machines.py`, `queue_attempts.py`,
 `queue_collect.py`, `queue_ops.py`, `queue_command.py`, `queue_base.py`,
 `queue_control.py`, `queue_watch.py`, `queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
 parts of `ltvm suite queue`:
@@ -85,6 +85,15 @@ timing store. The option defaults to off.
 the dispatcher and the workers share.  Whoever changes the state saves
 before acting on the change, and after `stopping` is set nothing is
 saved: queue.json as the runner left it is what `--resume` reads.
+
+A job is a `Job` (`queue_job.py`) everywhere but in JSON: `read_state`
+and `dumps` turn queue.json's text into jobs and back.  Two versions of
+ltvm may take turns on one queue directory (a bisect writes queue.json
+here and another host's ltvm runs it), so `vars(job)` is the entry
+itself, in its order.  A key that is missing reads as the class's
+default and is not written until something sets it, and one this ltvm
+does not know is written back.  Attempts and machine records are dicts,
+as are the rows of summary.json.
 
 ## The dispatcher and the workers
 

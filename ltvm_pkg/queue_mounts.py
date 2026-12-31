@@ -16,17 +16,18 @@ from .queue_base import (
     _fmt,
     job_shape,
 )
+from .queue_job import Job
 from .queue_ops import SNAPSHOT_TAG
 from .queue_state import QueueState
 from .suite_run import RunStatus, Unreachable
 
 
-def run_key(job: dict[str, Any]) -> list[Any]:
+def run_key(job: Job) -> list[Any]:
     """What two jobs share when one may run on the Lustre the other left
     mounted: the suite auster runs and its environment (the machine fixes
     the shape)."""
-    suite = (job.get("outer") or job)["suite"]
-    return [suite, sorted(job.get("env") or [])]
+    suite = job.outer["suite"] if job.outer else job.suite
+    return [suite, sorted(job.env or [])]
 
 
 # The longest a mount for a snapshot may take: a format and mount, as
@@ -34,11 +35,11 @@ def run_key(job: dict[str, Any]) -> list[Any]:
 MOUNT_TIMEOUT = 1800
 
 
-def snapshot_key(job: dict[str, Any]) -> list[str]:
+def snapshot_key(job: Job) -> list[str]:
     """What a mount depends on beyond the machine: the job's
     environment.  Jobs of any suite with the same one start from the
     same snapshot."""
-    return sorted(job.get("env") or [])
+    return sorted(job.env or [])
 
 
 class RestoreLost(Exception):
@@ -71,7 +72,7 @@ class Mounts:
         return snap
 
     def snapshot_start(
-        self, vm: str, job: dict[str, Any], att: dict[str, Any]
+        self, vm: str, job: Job, att: dict[str, Any]
     ) -> bool | None:
         """Bring *vm* to its snapshot for *job*, taking the snapshot on
         the machine's first job.  True: the job runs on the mount it
@@ -97,11 +98,7 @@ class Mounts:
         fits = bool(snap["key"] == snapshot_key(job))
         if not fits and not dirty:
             return None
-        if (
-            not dirty
-            and not job.get("fresh")
-            and rec.get("mounted") == run_key(job)
-        ):
+        if not dirty and not job.fresh and rec.get("mounted") == run_key(job):
             # A kept mount starts the job sooner than a restore.
             return None
         if fits and rec.get("at_snapshot"):
@@ -117,7 +114,7 @@ class Mounts:
     def first_mount(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         att: dict[str, Any],
         rec: dict[str, Any],
     ) -> bool | None:
@@ -135,7 +132,7 @@ class Mounts:
                 "and format"
             )
             return None
-        run_id = f"{job['id']}.mount.{time.strftime('%Y%m%d-%H%M%S')}"
+        run_id = f"{job.id}.mount.{time.strftime('%Y%m%d-%H%M%S')}"
         self.q.log(f"{vm}: formatting and mounting Lustre for its snapshot")
         t0 = queue_base.now()
         base = self.mount_for_snapshot(vm, job, run_id)
@@ -204,7 +201,7 @@ class Mounts:
     def mount_for_snapshot(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         run_id: str,
         *,
         preparing: bool = False,
@@ -299,7 +296,7 @@ class Mounts:
             return False
         raise RestoreLost(f"the restore failed (see {log})")
 
-    def restore_lost(self, vm: str, job: dict[str, Any], why: str) -> Outcome:
+    def restore_lost(self, vm: str, job: Job, why: str) -> Outcome:
         """The machine has to be remade: the job goes back to pending,
         not counted.  Past MAX_SETUP_FAILURES of these, the shape's
         machines run without snapshots."""
@@ -309,11 +306,11 @@ class Mounts:
             off = n >= MAX_SETUP_FAILURES and shape not in self.snap_off
             if off:
                 self.snap_off[shape] = f"{n} snapshots or restores failed"
-            job["state"] = "pending"
-            job["vm"] = None
+            job.state = "pending"
+            job.vm = None
             self.q.save()
         self.q.log(
-            f"{vm}: {why}; {job['id']} back to pending, not counted, and "
+            f"{vm}: {why}; {job.id} back to pending, not counted, and "
             "the machine is remade"
         )
         if off:

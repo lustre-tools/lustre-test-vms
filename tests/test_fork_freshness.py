@@ -25,6 +25,7 @@ from ltvm_pkg import (
     suite_queue,
     vm_fork,
 )
+from ltvm_pkg.queue_job import Job
 from ltvm_pkg.vm_state import VMInfo
 from tests.host_marks import x86_host  # noqa: F401
 from tests.test_staging_stamp import _Tree
@@ -53,13 +54,15 @@ class _Fork:
             "lustre_tree": str(self.tree.path),
         }
         self.jobs = [
-            {
-                "id": group,
-                "suite": "sanity",
-                "state": "pending",
-                "fork_group": group,
-                "attempts": [],
-            }
+            Job.from_dict(
+                {
+                    "id": group,
+                    "suite": "sanity",
+                    "state": "pending",
+                    "fork_group": group,
+                    "attempts": [],
+                }
+            )
             for group in ("one", "two")
         ]
         self.queue = suite_queue.Queue(
@@ -338,7 +341,7 @@ def test_a_tree_that_never_settles_is_built_once(
     queue.machines.prepare_fork("one", queue.forks.pending.pop("one"), "vf1-t1")
     assert len(builds) == 1
     assert "one" not in queue.forks.pending
-    assert fork.jobs[0]["fork_fallback"]
+    assert fork.jobs[0].fork_fallback
     log = (queue.qdir / "queue.log").read_text()
     assert "using ordinary VMs" in log
     assert suite_fork.STALE in log

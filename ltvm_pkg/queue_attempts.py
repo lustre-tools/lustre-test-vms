@@ -20,6 +20,7 @@ from .queue_base import (
     run_order,
 )
 from .queue_collect import Collector
+from .queue_job import Job
 from .queue_mounts import Mounts, RestoreLost, run_key
 from .queue_state import QueueState
 from .suite_run import RunStatus, Unreachable
@@ -41,15 +42,15 @@ class Attempts:
         self.collector = collector
         self.lost_seconds = LOST_SECONDS
 
-    def launch(self, vm: str, job: dict[str, Any]) -> Outcome | None:
+    def launch(self, vm: str, job: Job) -> Outcome | None:
         """Start the job's next attempt on *vm*; an Outcome when it could
         not start."""
         with self.q.lock:
-            if job["state"] in ("done", "failed"):
-                self.q.log(f"{vm}: {job['id']} is already {job['state']}")
-                return Outcome(job["state"], rebuild=False)
-        n = len(job["attempts"]) + 1
-        run_id = f"{job['id']}.{time.strftime('%Y%m%d-%H%M%S')}"
+            if job.state in ("done", "failed"):
+                self.q.log(f"{vm}: {job.id} is already {job.state}")
+                return Outcome(job.state, rebuild=False)
+        n = len(job.attempts) + 1
+        run_id = f"{job.id}.{time.strftime('%Y%m%d-%H%M%S')}"
         shape = job_shape(job)
         timewarp = self.q.ops.timewarp_for(shape)
         # An attempt a dead runner or failed worker dropped may have
@@ -63,7 +64,7 @@ class Attempts:
             "shape": shape,
             **({"timewarp_requested": True} if timewarp else {}),
             "run_id": run_id,
-            "only": job.get("only"),
+            "only": job.only,
             "started": queue_base.now(),
             "ended": None,
             "verdict": None,
@@ -90,9 +91,9 @@ class Attempts:
         with self.q.lock:
             if self.q.stopping and timewarp:
                 return Outcome("stopped", rebuild=False)
-            job["attempts"].append(att)
-            job["state"] = "running"
-            job["vm"] = vm
+            job.attempts.append(att)
+            job.state = "running"
+            job.vm = vm
             self.q.save()
         with self.q.lock:
             rec = self.q.live_record(vm)
@@ -114,7 +115,7 @@ class Attempts:
                         self.q.disk.forecast_fields(
                             vm,
                             job_shape(job),
-                            [job["suite"]],
+                            [job.suite],
                             kind=self.q.disk.job_kind(rec),
                         )
                     )
@@ -129,7 +130,7 @@ class Attempts:
                 }
             att.setdefault("start", {"from": "mounted" if reuse else "format"})
             self.q.save()
-        est = _fmt(job["est"])
+        est = _fmt(job.est)
         again = {
             "mounted": ", on the mounted Lustre",
             "restore": ", from its restored snapshot",
@@ -137,7 +138,7 @@ class Attempts:
             "fork": ", from a mounted fork template",
             "base": ", mounting on a fork of the base template",
         }.get(att["start"]["from"], "")
-        self.q.log(f"{vm}: start {job['id']} (est {est}, attempt {n}{again})")
+        self.q.log(f"{vm}: start {job.id} (est {est}, attempt {n}{again})")
         if rec is not None and self.q.disk is not None:
             self.q.disk.sample_job(rec, att)
         try:
@@ -148,17 +149,17 @@ class Attempts:
             else:
                 self.q.ops.start(vm, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, OSError) as e:
-            self.q.log(f"{vm}: {job['id']} did not start: {e}")
+            self.q.log(f"{vm}: {job.id} did not start: {e}")
             return self.collector.finish_attempt(
                 vm, job, "launch-failed", None, None
             )
         return None
 
-    def follow(self, vm: str, job: dict[str, Any]) -> Outcome:
+    def follow(self, vm: str, job: Job) -> Outcome:
         """Wait for the running attempt to end, collect it, and decide.
         Time the watcher holds the machine paused counts toward neither
         the job's limit nor the wait for a node that does not answer."""
-        att = job["attempts"][-1]
+        att = job.attempts[-1]
         rid = att["run_id"]
         run = FollowedRun(self, vm, job)
         verdict = ""
@@ -252,14 +253,14 @@ class Attempts:
             vm, job, verdict, run.status, run.current
         )
 
-    def job_timeout(self, job: dict[str, Any]) -> float:
+    def job_timeout(self, job: Job) -> float:
         """The limit on one attempt: --job-timeout, else four times the
         estimate and at least an hour more than it, or than the DURATION
         its environment sets (recovery-*-scale)."""
         if self.q.cfg.get("job_timeout"):
             return float(self.q.cfg["job_timeout"]) * 60
-        est = float(job["est"])
-        env = dict(e.split("=", 1) for e in job.get("env") or [] if "=" in e)
+        est = float(job.est)
+        env = dict(e.split("=", 1) for e in job.env or [] if "=" in e)
         duration = env.get("DURATION", "")
         asked = float(duration) if duration.isdigit() else 0.0
         return max(4 * est, max(est, asked) + 3600)
@@ -274,14 +275,12 @@ class FollowedRun:
     A step that can end the wait returns the attempt's verdict, or ""
     for follow to look again."""
 
-    def __init__(
-        self, attempts: Attempts, vm: str, job: dict[str, Any]
-    ) -> None:
+    def __init__(self, attempts: Attempts, vm: str, job: Job) -> None:
         self.attempts = attempts
         self.q = q = attempts.q
         self.vm = vm
         self.job = job
-        self.att: dict[str, Any] = job["attempts"][-1]
+        self.att: dict[str, Any] = job.attempts[-1]
         self.rid: str = self.att["run_id"]
         # A memory restore can undo even an acknowledged stop.
         self.needs_stop: bool = self.att.get("clock_stop_requested", False)
@@ -290,8 +289,7 @@ class FollowedRun:
         self.order = {
             t: i
             for i, t in enumerate(
-                run_order(q.cfg, job, self.att.get("only") or job.get("tests"))
-                or []
+                run_order(q.cfg, job, self.att.get("only") or job.tests) or []
             )
         }
         # When the node stopped answering; None while it does.
@@ -306,7 +304,7 @@ class FollowedRun:
     def remember_progress(self, progress: str) -> None:
         for line in reversed(progress.splitlines()):
             marker = suite_run.CURRENT_TEST.match(line)
-            if marker and marker[1] == self.job["suite"]:
+            if marker and marker[1] == self.job.suite:
                 position = self.order.get(marker[2], -1)
                 if position >= self.furthest and position >= 0:
                     self.furthest, self.current = position, marker[2]
@@ -330,14 +328,12 @@ class FollowedRun:
             # crashed and came back leaves it going, or ends it.
             with q.lock:
                 att["rebooted"] = list(status.rebooted)
-            q.log(
-                f"{vm}: {', '.join(status.rebooted)} rebooted under {job['id']}"
-            )
+            q.log(f"{vm}: {', '.join(status.rebooted)} rebooted under {job.id}")
         if status.crashed_off and "crashed_off" not in att:
             with q.lock:
                 att["crashed_off"] = list(status.crashed_off)
             q.log(
-                f"{vm}: {job['id']} crashed "
+                f"{vm}: {job.id} crashed "
                 f"{', '.join(status.crashed_off)} instead of cutting its "
                 f"power: no host power service in reach"
             )

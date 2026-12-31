@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import queue_ops, suite_run, wait_census, wait_report
+from ltvm_pkg.queue_job import Job
 from tests.host_marks import needs_bash5, needs_proc
 
 RID = "sanity-20261213-120000"
@@ -309,7 +310,7 @@ class TestStartAndCollect:
         )
         ops = queue_ops.Ops({"wait_census": True}, Path("/q"))
         ops.kinds["q1"] = "single"
-        ops.start("q1", {"suite": "sanity", "only": ["1"]}, "x.1")
+        ops.start("q1", Job(id="1", suite="sanity", only=["1"]), "x.1")
         assert got[0]["census"] is True
 
 

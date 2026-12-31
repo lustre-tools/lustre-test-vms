@@ -22,6 +22,7 @@ from typing import Any
 from . import disk_floor, random_order, suite_plan, suite_shape
 from .lockfiles import is_locked
 from .qemu_run import die
+from .queue_job import Job
 
 STATE = "queue.json"
 LOG = "queue.log"
@@ -84,23 +85,29 @@ def _fmt(seconds: float | None) -> str:
     return f"{s // 3600}h{s % 3600 // 60:02d}m"
 
 
-def suite_label(job: dict[str, Any]) -> str:
+def suite_label(job: Job) -> str:
     """The job's suite as reports name it (SuiteSpec.label)."""
-    if outer := job.get("outer"):
+    if outer := job.outer:
         return f"{outer['suite']}/{outer['subtest']}"
-    return str(job["suite"])
+    return str(job.suite)
 
 
-def job_shape(job: dict[str, Any]) -> str:
+def job_shape(job: Job) -> str:
     """The shape a job runs on; a state from before shapes has only
     its kind."""
-    return str(job.get("shape") or job.get("kind") or "single")
+    return str(job.shape or job.kind or "single")
 
 
-def fork_group(job: dict[str, Any]) -> str:
+def job_setup(job: Job) -> float:
+    """The setup that the job's estimate counts; one that does not say, as
+    from ltvm bisect, counts a mount of its own."""
+    return suite_plan.MOUNT_JOB_SECONDS if job.setup is None else job.setup
+
+
+def fork_group(job: Job) -> str:
     """The fork template *job* starts from, or "" for an ordinary
     machine."""
-    return "" if job.get("fork_fallback") else str(job.get("fork_group") or "")
+    return "" if job.fork_fallback else job.fork_group
 
 
 def machine_name(prefix: str, cluster: bool, idx: int) -> str:
@@ -108,8 +115,8 @@ def machine_name(prefix: str, cluster: bool, idx: int) -> str:
     return f"{prefix}{separator}{idx}"
 
 
-def fills_targets(job: dict[str, Any]) -> bool:
-    return bool(job.get("fills") or job.get("reformat"))
+def fills_targets(job: Job) -> bool:
+    return bool(job.fills or job.reformat)
 
 
 def paused_seconds(att: dict[str, Any], t: float) -> float:
@@ -131,20 +138,20 @@ def random_seed(cfg: dict[str, Any]) -> int | None:
 
 
 def run_order(
-    cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
+    cfg: dict[str, Any], job: Job, tests: list[str] | None
 ) -> list[str] | None:
     """*tests* in the order the job's run takes them: file order, or the
     queue's random order (the same for a retry's fewer subtests)."""
     seed = random_seed(cfg)
     if seed is None or tests is None:
         return tests
-    if planned := job.get("order"):
+    if planned := job.order:
         chosen = set(tests)
         return [t for t in planned if t in chosen]
-    return random_order.order(seed, job["suite"], tests)
+    return random_order.order(seed, job.suite, tests)
 
 
-def retry_exclusions(job: dict[str, Any], only: list[str] | None) -> list[str]:
+def retry_exclusions(job: Job, only: list[str] | None) -> list[str]:
     """Siblings a retry's bare number would include from the original job."""
     selected = set(only or [])
     bare = {
@@ -152,7 +159,7 @@ def retry_exclusions(job: dict[str, Any], only: list[str] | None) -> list[str]:
     }
     return [
         t
-        for t in job.get("tests") or []
+        for t in job.tests or []
         if t not in selected and suite_plan.basetest(t) in bare
     ]
 

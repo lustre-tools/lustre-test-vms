@@ -29,6 +29,7 @@ from ltvm_pkg import (
     suite_schedule,
 )
 from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 G = qd.GIB
@@ -46,7 +47,7 @@ class HookOps(FakeOps):
         self.collect_errors: list[OSError] = []
 
     def start(
-        self, vm: str, job: dict[str, Any], run_id: str, reuse: bool = False
+        self, vm: str, job: Job, run_id: str, reuse: bool = False
     ) -> None:
         if self.on_start is not None:
             with self.lock:
@@ -216,7 +217,7 @@ class TestRoom:
 class TestSet:
     def test_raising_makes_machines_at_once(self, tmp_path: Path) -> None:
         jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(3)]
-        ops = HookOps({j["id"]: [_pass(["1"])] for j in jobs})
+        ops = HookOps({j.id: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         # Every job waits until three have started, which takes three
         # machines: the first one's start raises the limit.
@@ -229,7 +230,7 @@ class TestSet:
 
         ops.on_start = raise_limit
         q.run()
-        assert all(j["state"] == "done" for j in jobs)
+        assert all(j.state == "done" for j in jobs)
         assert sorted(vm for w, vm in ops.calls if w == "create") == [
             "tt-q1",
             "tt-q2",
@@ -243,7 +244,7 @@ class TestSet:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(3)]
-        ops = HookOps({j["id"]: [_pass(["1"])] for j in jobs})
+        ops = HookOps({j.id: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=3, resource_target=25)
         q.disk = queue_watch.DiskWatch(q, 0)
         monkeypatch.setattr(
@@ -261,7 +262,7 @@ class TestSet:
 
         ops.on_start = raise_target
         q.run()
-        assert all(j["state"] == "done" for j in jobs)
+        assert all(j.state == "done" for j in jobs)
         assert len(ops.made) == 3
         assert q.cfg["resource_target"] == 90
         assert "--set: resource_target 25 -> 90.0" in _log(tmp_path)
@@ -270,7 +271,7 @@ class TestSet:
         self, tmp_path: Path
     ) -> None:
         jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(4)]
-        ops = HookOps({j["id"]: [_pass(["1"])] for j in jobs})
+        ops = HookOps({j.id: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=2)
         ops.hold_starts = 2
 
@@ -281,7 +282,7 @@ class TestSet:
 
         ops.on_start = lower
         q.run()
-        assert all(j["state"] == "done" for j in jobs)
+        assert all(j.state == "done" for j in jobs)
         starts = _starts(ops)
         # The two jobs that ran when the limit fell finished; the rest
         # ran on the one machine left.
@@ -479,7 +480,7 @@ class TestDiskWatch:
             q.disk.cond.notify_all()
         t.join(10)
         assert not t.is_alive()
-        assert jobs[0]["state"] == "done"
+        assert jobs[0].state == "done"
         assert "held" in _log(tmp_path)
 
     def test_a_machine_there_is_no_disk_for_is_not_made(
@@ -496,7 +497,7 @@ class TestDiskWatch:
         t.start()
         t.join(10)
         assert not t.is_alive()
-        assert all(j["state"] == "done" for j in jobs)
+        assert all(j.state == "done" for j in jobs)
         assert [vm for w, vm in ops.calls if w == "create"] == ["tt-q1"]
         assert [r["name"] for r in q.state["vms"]] == ["tt-q1"]
         assert ops.vms == set()
@@ -569,9 +570,9 @@ class TestNoSpace:
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         job = jobs[0]
-        assert job["state"] == "done"
+        assert job.state == "done"
         # The attempt the full disk broke is not kept.
-        assert len(job["attempts"]) == 1
+        assert len(job.attempts) == 1
         assert [vm for w, vm in ops.calls if w == "create"] == [
             "tt-q1",
             "tt-q1",

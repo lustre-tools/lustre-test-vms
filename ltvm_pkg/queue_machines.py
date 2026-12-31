@@ -31,6 +31,7 @@ from . import (
 )
 from .queue_base import _fmt, fork_group, job_shape, wait_label
 from .queue_forks import Forks
+from .queue_job import Job, to_json
 from .queue_mounts import run_key
 from .queue_ops import NotOurs, unmerged
 from .queue_scheduler import Scheduler
@@ -131,12 +132,10 @@ class Machines:
         )
         return True
 
-    def bring_up_fork(
-        self, vm: str, idx: int, job: dict[str, Any]
-    ) -> bool | None:
+    def bring_up_fork(self, vm: str, idx: int, job: Job) -> bool | None:
         shape = job_shape(job)
-        group = job.get("fork_group")
-        if not isinstance(group, str):
+        group = job.fork_group
+        if not group:
             return False
         with self.q.lock:
             digest = self.forks.ready.get(group)
@@ -180,7 +179,7 @@ class Machines:
                 raise RuntimeError("template inputs changed during the queue")
             started = time.monotonic()
             spec = self.q.ops.spec(shape)
-            based = bool(job.get("fork_base"))
+            based = bool(job.fork_base)
             waits: dict[str, float] = {}
             stages: dict[str, float] = {}
             workers = template.launch(
@@ -266,7 +265,7 @@ class Machines:
     def prepare_fork(
         self,
         group: str,
-        task: tuple[int, dict[str, Any], dict[str, Any]],
+        task: tuple[int, Job, dict[str, Any]],
         name: str,
     ) -> None:
         index, job, key = task
@@ -294,9 +293,7 @@ class Machines:
             with self.q.lock:
                 needed = not self.q.stopping and self.forks.needed(group)
             if needed:
-                self.q.log(
-                    f"{name}: preparing the fork template for {job['id']}"
-                )
+                self.q.log(f"{name}: preparing the fork template for {job.id}")
                 made = self._prepare_fork(name, job, key)
             if needed:
                 fresh_key = self.forks.template_inputs(job)
@@ -345,9 +342,7 @@ class Machines:
                         rec, result="template ready" if made else "not made"
                     )
 
-    def _prepare_fork(
-        self, name: str, job: dict[str, Any], key: dict[str, Any]
-    ) -> bool:
+    def _prepare_fork(self, name: str, job: Job, key: dict[str, Any]) -> bool:
         with self.q.lock:
             if self.q.stopping or not self.forks.needed(fork_group(job)):
                 return False
@@ -375,7 +370,7 @@ class Machines:
             reader, writer = os.pipe()
             try:
                 with tempfile.TemporaryFile(mode="w+") as data:
-                    json.dump(request, data)
+                    json.dump(request, data, default=to_json)
                     data.seek(0)
                     proc = subprocess.Popen(
                         [
@@ -531,7 +526,7 @@ class Machines:
         kind = self.q.kind_of(shape)
         with self.q.lock:
             job = self.scheduler.allocated(vm)
-            suite = job["suite"] if job is not None else None
+            suite = job.suite if job is not None else None
         since: float | None = None
         with contextlib.ExitStack() as hold:
             while not self.q.stopping:

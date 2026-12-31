@@ -39,6 +39,7 @@ from ltvm_pkg import (
     vm_claim,
     vm_commands,
 )
+from ltvm_pkg.queue_job import Job, read_state
 from ltvm_pkg.vm_state import VMInfo
 from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
@@ -176,9 +177,9 @@ def test_default_attempt(tmp_path: Path, no_clock: None) -> None:
     ops = FakeOps({"sanity": [_pass(["1"])]})
     q = _queue(tmp_path, [job], ops, max_vms=1, timewarp=False)
     q.run()
-    assert job["attempts"][0]["verdict"] == "done"
-    assert "timewarp" not in job["attempts"][0]
-    assert "timewarp_requested" not in job["attempts"][0]
+    assert job.attempts[0]["verdict"] == "done"
+    assert "timewarp" not in job.attempts[0]
+    assert "timewarp_requested" not in job.attempts[0]
     summary = queue_summary.summarize(tmp_path, q.state)
     assert "timewarp" not in summary["jobs"][0]["attempts"][0]
     assert "timewarp_requested" not in summary["jobs"][0]["attempts"][0]
@@ -449,7 +450,7 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
         }
         job = _job("sanity", ["1"], 5)
         assert queue_plan.plan_forks([job], cfg) is None
-        assert job["fork_group"]
+        assert job.fork_group
         queue_plan.plan_timewarp(cfg, [job])
         q = suite_queue.Queue(
             tmp_path,
@@ -482,14 +483,16 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "--timewarp" in ops.create_argv("vm")
     start = Mock()
     monkeypatch.setattr(suite_run, "start", start)
-    ops.start("vm", {"suite": "sanity", "tests": None}, "sanity.1-timewarp")
+    ops.start(
+        "vm", Job(id="1", suite="sanity", tests=None), "sanity.1-timewarp"
+    )
     assert start.call_args.args[3].timewarp
     assert start.call_args.args[3].timewarp_budget is None
     cfg = queue_command.config_from_args(
         parser.parse_args([*enabled, "--timewarp-budget", "600", "sanity"])
     )
     queue_ops.Ops(cfg, tmp_path).start(
-        "vm", {"suite": "sanity", "tests": None}, "sanity.1-timewarp"
+        "vm", Job(id="1", suite="sanity", tests=None), "sanity.1-timewarp"
     )
     assert start.call_args.args[3].timewarp_budget == 600
     sleep = Mock()
@@ -552,7 +555,7 @@ def test_mixed_queue_plan(
     assert "--timewarp" not in ops.create_argv("vm", "c2")
     monkeypatch.setattr(suite_run, "start", start := Mock())
     cfg["timewarp_budget"] = 200
-    ops.start("vm", {"suite": "sanity", "shape": "c2"}, "sanity.1")
+    ops.start("vm", Job(id="1", suite="sanity", shape="c2"), "sanity.1")
     assert start.call_args.args[3].timewarp is False
     assert start.call_args.args[3].timewarp_budget is None
 
@@ -638,7 +641,8 @@ def test_mixed_queue_summary_and_learning(
 ) -> None:
     single = _job("sanity", ["1"], 5)
     cluster = _job("sanity.cluster", ["2"], 5)
-    cluster.update(shape="cluster", kind="cluster")
+    cluster.shape = "cluster"
+    cluster.kind = "cluster"
     ops = FakeOps({"sanity": [_pass(["1"])], "sanity.cluster": [_pass(["2"])]})
     q = _queue(
         tmp_path,
@@ -706,7 +710,8 @@ def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forked: bool
 ) -> None:
     job = _job("sanity", ["1"], 160)
-    job.update(setup=60, weights={"1": 100})
+    job.setup = 60
+    job.weights = {"1": 100}
     ops = FakeOps({"sanity": [_pass(["1"])]})
     q = _queue(tmp_path, [job], ops, resource_target=85, timewarp=True)
     collect = ops.collect
@@ -748,8 +753,8 @@ def test_queue_clock_calibration_uses_setup_and_cannot_fail_job(
         rec.update(fork_key="key", fork_startup_s=5.0, fork_mount="")
     assert q.attempts.launch("tt-q1", job) is None
     assert q.attempts.follow("tt-q1", job).verdict == "done"
-    assert job["state"] == "done" and len(job["attempts"]) == 1
-    record.assert_called_once_with(q.timewarp_key(job, 2), 1.0)
+    assert job.state == "done" and len(job.attempts) == 1
+    record.assert_called_once_with(q.timewarp_key(job.suite, job.shape, 2), 1.0)
     assert (
         "cannot record timewarp wall time"
         in (tmp_path / queue_base.LOG).read_text()
@@ -1273,22 +1278,21 @@ def test_queue_stop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         tmp_path, jobs, FakeOps({}), timewarp=True, timewarp_shapes=["single"]
     )
     for idx, job in enumerate(jobs[:2]):
-        job.update(
-            state="running",
-            vm=f"vm{idx}",
-            attempts=[{"run_id": job["id"]}],
-        )
-    jobs[0]["attempts"][0]["timewarp_requested"] = True
-    jobs[1].update(shape="cluster", kind="cluster")
+        job.state = "running"
+        job.vm = f"vm{idx}"
+        job.attempts = [{"run_id": job.id}]
+    jobs[0].attempts[0]["timewarp_requested"] = True
+    jobs[1].shape = "cluster"
+    jobs[1].kind = "cluster"
     stop = Mock()
     monkeypatch.setattr(suite_run, "stop_clock", stop)
     q.stop()
     stop.assert_called_once_with("vm0", "sanity")
-    assert "clock_stop_requested" not in jobs[1]["attempts"][0]
+    assert "clock_stop_requested" not in jobs[1].attempts[0]
     assert q.attempts.launch("vm2", jobs[2]) == queue_base.Outcome(
         "stopped", False
     )
-    assert not jobs[2]["attempts"]
+    assert not jobs[2].attempts
 
 
 @pytest.mark.parametrize("warped", [True, False])
@@ -1326,7 +1330,7 @@ def test_queue_timeout(
 
     monkeypatch.setattr(ops, "collect", after_stop)
     q.run()
-    assert job["attempts"][0]["verdict"] == "timeout"
+    assert job.attempts[0]["verdict"] == "timeout"
     att = queue_summary.summarize(tmp_path, q.state)["jobs"][0]["attempts"][0]
     assert bool(att.get("cleanup_unconfirmed")) is warped
     assert stop.call_count == int(warped)
@@ -1632,8 +1636,8 @@ def test_missing_stats(
     monkeypatch.setattr(suite_run, "learn", learn)
     q.run()
     learn.assert_not_called()
-    for row in (job, queue_summary.summarize(tmp_path, q.state)["jobs"][0]):
-        att = row["attempts"][0]
+    row = queue_summary.summarize(tmp_path, q.state)["jobs"][0]
+    for att in (job.attempts[0], row["attempts"][0]):
         assert att["timewarp_requested"]
         assert att["timewarp"] == {"incomplete": True}
 
@@ -1655,11 +1659,9 @@ def test_stop_before_launch(
     ops = FakeOps({})
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
-    job.update(
-        vm="tt-q1",
-        state="running",
-        attempts=[{"run_id": "before-timewarp", "timewarp_requested": True}],
-    )
+    job.vm = "tt-q1"
+    job.state = "running"
+    job.attempts = [{"run_id": "before-timewarp", "timewarp_requested": True}]
     q.stop()
     assert (tmp_path / "runs/before-timewarp/clock-stop").is_file()
     launch = suite_run.launch_command("before-timewarp", {}, timewarp=True)
@@ -1671,12 +1673,12 @@ def test_stop_before_launch(
         ops, "_t", lambda vm: suite_run.SuiteTarget(vm, "vm", vm, [vm])
     )
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     queue_command.prepare_resume(resumed)
     saved = resumed.jobs()[0]
-    assert saved["state"] == "pending"
-    assert not saved["attempts"]
+    assert saved.state == "pending"
+    assert not saved.attempts
 
 
 @pytest.mark.parametrize("clean_stop", [False, True])
@@ -1685,7 +1687,8 @@ def test_reissue_stop_on_adoption(
 ) -> None:
     job = _job("sanity", ["1"], 5)
     cluster = _job("sanity.cluster", ["2"], 5)
-    cluster.update(shape="cluster", kind="cluster")
+    cluster.shape = "cluster"
+    cluster.kind = "cluster"
     ops = FakeOps({"sanity": [_pass(["1"])], "sanity.cluster": [_pass(["2"])]})
     ops.vms.update(["tt-q1", "tt-q-cl1"])
     q = _queue(
@@ -1715,16 +1718,16 @@ def test_reissue_stop_on_adoption(
     monkeypatch.setattr(ops, "status", acknowledged)
     if clean_stop:
         q.stop()
-    resumed = suite_queue.Queue(tmp_path, json.loads(path.read_text()), ops)
+    resumed = suite_queue.Queue(tmp_path, read_state(path), ops)
     resumed.sleep = lambda _: None
     queue_command.prepare_resume(resumed)
     adopted, ordinary = resumed.jobs()
-    assert adopted["state"] == ordinary["state"] == "running"
-    assert "clock_stop_requested" not in ordinary["attempts"][0]
+    assert adopted.state == ordinary.state == "running"
+    assert "clock_stop_requested" not in ordinary.attempts[0]
     assert resumed.attempts.follow("tt-q-cl1", ordinary).verdict == "done"
     resumed.attempts.follow("tt-q1", adopted)
-    assert calls == [adopted["attempts"][0]["run_id"]] * (1 + int(clean_stop))
-    assert adopted["attempts"][0]["verdict"] == "done"
+    assert calls == [adopted.attempts[0]["run_id"]] * (1 + int(clean_stop))
+    assert adopted.attempts[0]["verdict"] == "done"
 
 
 def test_restore_after_stop_ack_reissues(
@@ -1739,7 +1742,7 @@ def test_restore_after_stop_ack_reissues(
     monkeypatch.setattr(suite_run, "stop_clock", stops)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     resumed.sleep = lambda _: None
     statuses = iter(
@@ -1771,12 +1774,12 @@ def test_failed_cleanup_on_resume_keeps_results(
     monkeypatch.setattr(suite_run, "stop_clock", lambda vm, rid: False)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     resumed.sleep = lambda _: None
     queue_command.prepare_resume(resumed)
     outcome = resumed.attempts.follow("tt-q1", resumed.jobs()[0])
-    attempt = resumed.jobs()[0]["attempts"][0]
+    attempt = resumed.jobs()[0].attempts[0]
     assert outcome.rebuild
     assert attempt["cleanup_unconfirmed"]
     assert attempt["verdict"] == "cleanup-failed"
@@ -1806,7 +1809,7 @@ def test_unsaved_stop_is_reported_and_adoption_stops(
     assert "stop intent was not saved" in capsys.readouterr().err
     monkeypatch.setattr(os, "replace", real_replace)
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     monkeypatch.setattr(os, "replace", full)
     queue_command.prepare_resume(resumed)
@@ -1814,7 +1817,7 @@ def test_unsaved_stop_is_reported_and_adoption_stops(
         "adopted timewarp stop intent was not saved" in capsys.readouterr().err
     )
     monkeypatch.setattr(os, "replace", real_replace)
-    assert resumed.jobs()[0]["attempts"][0]["clock_stop_requested"]
+    assert resumed.jobs()[0].attempts[0]["clock_stop_requested"]
 
 
 def test_broadcast_timer(
@@ -2004,9 +2007,9 @@ def test_fresh_stop_ack_clears_cleanup_flag(tmp_path: Path) -> None:
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    job["attempts"][0]["cleanup_unconfirmed"] = True
+    job.attempts[0]["cleanup_unconfirmed"] = True
     assert q.attempts.follow("tt-q1", job).verdict == "done"
-    assert not job["attempts"][0].get("cleanup_unconfirmed")
+    assert not job.attempts[0].get("cleanup_unconfirmed")
 
 
 def test_restore_during_collection_restarts_follow(
@@ -2040,7 +2043,7 @@ def test_restore_during_collection_restarts_follow(
     assert outcome.verdict == "done"
     assert tries == 2
     stop.assert_called_once()
-    assert job["attempts"][0]["dest"]
+    assert job.attempts[0]["dest"]
 
 
 def test_terminal_restore_uses_dead_response(
@@ -2067,11 +2070,11 @@ def test_terminal_restore_uses_dead_response(
     )
     monkeypatch.setattr(ops, "status", lambda vm, rid: next(statuses))
     outcome = q.attempts.follow("tt-q1", job)
-    att = job["attempts"][0]
+    att = job.attempts[0]
     assert outcome.verdict == "died" and outcome.rebuild
     assert att["rc"] is None
     assert att["cleanup_unconfirmed"]
-    assert job["only"] == ["2", "3"]
+    assert job.only == ["2", "3"]
 
 
 def test_terminal_restore_then_timeout_uses_new_progress(
@@ -2084,7 +2087,7 @@ def test_terminal_restore_then_timeout_uses_new_progress(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    att = job["attempts"][0]
+    att = job.attempts[0]
     moment = [1000.0]
     att["started"] = moment[0]
     q.attempts.job_timeout = lambda _: 5
@@ -2116,7 +2119,7 @@ def test_terminal_restore_then_timeout_uses_new_progress(
     monkeypatch.setattr(suite_run, "stop_clock", lambda vm, rid: True)
     outcome = q.attempts.follow("tt-q1", job)
     assert outcome.verdict == "timeout" and outcome.rebuild
-    assert job["only"] == ["3"]
+    assert job.only == ["3"]
 
 
 def test_terminal_verification_has_job_deadline(
@@ -2127,7 +2130,7 @@ def test_terminal_verification_has_job_deadline(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    att = job["attempts"][0]
+    att = job.attempts[0]
     moment = [1000.0]
     att["started"] = moment[0]
     q.attempts.job_timeout = lambda _: 5
@@ -2168,18 +2171,18 @@ def test_failed_recollection_on_resume_ignores_old_pass(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    first = job["attempts"][0]["run_id"]
+    first = job.attempts[0]["run_id"]
     assert ops.collect("tt-q1", first, q.collector.dest(job, 1))
     q.drop_attempt(job)
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     resumed.sleep = lambda _: None
     resumed_job = resumed.jobs()[0]
     assert resumed.attempts.launch("tt-q1", resumed_job) is None
-    second = resumed_job["attempts"][0]["run_id"]
+    second = resumed_job.attempts[0]["run_id"]
     if second == first:
-        resumed_job["attempts"][0]["run_id"] = second + ".new"
+        resumed_job.attempts[0]["run_id"] = second + ".new"
         ops.runs[second + ".new"] = ops.runs.pop(second)
     monkeypatch.setattr(ops, "collect", lambda *a, **kw: False)
     outcome = resumed.collector.finish_attempt(
@@ -2190,10 +2193,10 @@ def test_failed_recollection_on_resume_ignores_old_pass(
         None,
     )
     assert outcome.verdict == "collection-failed"
-    assert resumed_job["attempts"][0].get("dest") is None
-    assert resumed_job["attempts"][0]["collection_error"]
+    assert resumed_job.attempts[0].get("dest") is None
+    assert resumed_job.attempts[0]["collection_error"]
     assert queue_summary.job_results(tmp_path, resumed_job) == {}
-    diagnostic = resumed_job["attempts"][0]["diagnostics"]
+    diagnostic = resumed_job.attempts[0]["diagnostics"]
     summary = queue_summary.summarize(tmp_path, resumed.state)
     assert summary["jobs"][0]["attempts"][0]["dir"] == diagnostic
 
@@ -2210,10 +2213,10 @@ def test_reboot_during_stop_preserves_crash(
     monkeypatch.setattr(suite_run, "stop_clock", lambda vm, rid: False)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     resumed.sleep = lambda _: None
-    rid = resumed.jobs()[0]["attempts"][0]["run_id"]
+    rid = resumed.jobs()[0].attempts[0]["run_id"]
     reboot = suite_run.RunStatus(
         rid, "done", rc=0, rebooted=["tt-q1"], clock_stopped=False
     )
@@ -2228,7 +2231,7 @@ def test_reboot_during_stop_preserves_crash(
         )
     monkeypatch.setattr(ops, "status", lambda vm, rid: next(statuses))
     outcome = resumed.attempts.follow("tt-q1", resumed.jobs()[0])
-    att = resumed.jobs()[0]["attempts"][0]
+    att = resumed.jobs()[0].attempts[0]
     assert outcome.verdict == "crash"
     assert att["cleanup_unconfirmed"]
     assert att["rebooted"] == ["tt-q1"]
@@ -2347,19 +2350,19 @@ def test_adopted_failure_after_deadline_is_collected(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    job["attempts"][0]["started"] = 1000
+    job.attempts[0]["started"] = 1000
     stop = Mock(return_value=True)
     monkeypatch.setattr(suite_run, "stop_clock", stop)
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     queue_command.prepare_resume(resumed)
     resumed.attempts.job_timeout = lambda _: 60
     monkeypatch.setattr(queue_base, "now", lambda: 1061)
     adopted = resumed.jobs()[0]
     outcome = resumed.attempts.follow("tt-q1", adopted)
-    att = adopted["attempts"][0]
+    att = adopted.attempts[0]
     assert outcome.verdict == "done"
     assert att["rc"] == 1 and att["counts"]["FAIL"] == 1
     assert att.get("dest") and att.get("collection_error") is None
@@ -2377,11 +2380,11 @@ def test_adopted_running_after_deadline_collects_partial(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    job["attempts"][0]["started"] = 1000
+    job.attempts[0]["started"] = 1000
     monkeypatch.setattr(suite_run, "stop_clock", Mock(return_value=True))
     q.stop()
     resumed = suite_queue.Queue(
-        tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
+        tmp_path, read_state(tmp_path / queue_base.STATE), ops
     )
     monkeypatch.setattr(
         ops,
@@ -2395,7 +2398,7 @@ def test_adopted_running_after_deadline_collects_partial(
     monkeypatch.setattr(queue_base, "now", lambda: 1061)
     adopted = resumed.jobs()[0]
     outcome = resumed.attempts.follow("tt-q1", adopted)
-    att = adopted["attempts"][0]
+    att = adopted.attempts[0]
     assert outcome.verdict == "timeout"
     assert att["counts"]["PASS"] == 1 and att.get("dest")
 
@@ -2486,14 +2489,14 @@ def test_timewarp_record_skips_prior_attempt_without_destination(
     tmp_path: Path,
 ) -> None:
     job = _job("sanity", ["1"], 5)
-    job["attempts"].append({"n": 1, "run_id": "discarded"})
+    job.attempts.append({"n": 1, "run_id": "discarded"})
     record = {"env": {"SHARED_KEY": "same"}}
     ops = FakeOps({"sanity": [{**_pass(["1"]), "record": record}]})
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
     assert q.attempts.follow("tt-q1", job).verdict == "done"
-    dest = tmp_path / job["attempts"][-1]["dest"]
+    dest = tmp_path / job.attempts[-1]["dest"]
     assert json.loads((dest / "inputs.json").read_text()) == record
 
 
@@ -2598,11 +2601,11 @@ def test_ordinary_queue_rejects_timewarp_result_directory(
     monkeypatch.setattr(ops, "record", record)
     monkeypatch.setattr(suite_run, "rsync_argv", copy)
     monkeypatch.setattr(suite_run, "learn", learn)
-    status = suite_run.RunStatus(job["attempts"][0]["run_id"], "done", rc=1)
+    status = suite_run.RunStatus(job.attempts[0]["run_id"], "done", rc=1)
     outcome = q.collector.finish_attempt("tt-q1", job, "done", status, None)
-    att = job["attempts"][0]
+    att = job.attempts[0]
     assert outcome.verdict == "collection-rejected" and outcome.rebuild
-    assert job["state"] == "failed" and att.get("dest") is None
+    assert job.state == "failed" and att.get("dest") is None
     assert att["rc"] == 1 and att["uncollected_failure"]
     assert (dest / "logs" / "results.yml").read_text() == old
     assert not (dest / "inputs.json").exists()
@@ -2621,8 +2624,8 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acknowledged: bool
 ) -> None:
     job = _job("sanity", ["1"], 5)
-    job["tests"] = None
-    job["only"] = None
+    job.tests = None
+    job.only = None
     ops = FakeOps(
         {
             "sanity": [
@@ -2634,7 +2637,7 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    first = job["attempts"][0]
+    first = job.attempts[0]
     status = suite_run.RunStatus(
         first["run_id"], "done", rc=125, clock_stopped=acknowledged
     )
@@ -2646,7 +2649,7 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
         ).rebuild
     assert first["verdict"] == "cleanup-failed"
     assert first["counts"]["FAIL"] == 1
-    assert job["state"] == "pending" and job["only"] is None
+    assert job.state == "pending" and job.only is None
     assert q.attempts.launch("tt-q1", job) is None
     assert q.attempts.follow("tt-q1", job).verdict == "done"
     rows = queue_summary.job_results(tmp_path, job)
@@ -2675,11 +2678,11 @@ def test_cleanup_failure_retries_only_missing_known_tests(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    status = suite_run.RunStatus(job["attempts"][0]["run_id"], "done", rc=125)
+    status = suite_run.RunStatus(job.attempts[0]["run_id"], "done", rc=125)
     assert q.collector.finish_attempt(
         "tt-q1", job, "cleanup-failed", status, None
     ).rebuild
-    assert job["only"] == ["2"]
+    assert job.only == ["2"]
 
 
 def test_terminal_verification_recovers_after_execution_deadline(
@@ -2696,7 +2699,7 @@ def test_terminal_verification_recovers_after_execution_deadline(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    att = job["attempts"][0]
+    att = job.attempts[0]
     att["started"] = 1000
     att["clock_stop_requested"] = True
     q.attempts.job_timeout = lambda _: 60
@@ -2733,10 +2736,10 @@ def test_uncollected_failed_terminal_run_stays_failed(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.attempts.launch("tt-q1", job) is None
-    rid = job["attempts"][0]["run_id"]
+    rid = job.attempts[0]["run_id"]
     if verification:
         moment = [1000.0]
-        job["attempts"][0]["started"] = moment[0]
+        job.attempts[0]["started"] = moment[0]
         monkeypatch.setattr(queue_base, "now", lambda: moment[0])
         q.sleep = lambda seconds: moment.__setitem__(0, moment[0] + seconds)
         monkeypatch.setattr(
@@ -2754,8 +2757,8 @@ def test_uncollected_failed_terminal_run_stays_failed(
         outcome = q.attempts.follow("tt-q1", job)
         assert outcome.verdict == "collection-failed"
         assert collect.call_count == 3
-    att = job["attempts"][0]
-    assert job["state"] == "failed" and att["uncollected_failure"]
+    att = job.attempts[0]
+    assert job.state == "failed" and att["uncollected_failure"]
     assert att["rc"] == 1 and att["run_id"] == rid
     summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] == "fail"
@@ -2811,7 +2814,7 @@ def test_timewarp_discovery_prunes_interrupted_stage(
     assert suite_run.summarize(root, timewarp=True)["counts"] == {"PASS": 1}
     assert queue_collect.result_rows(root, timewarp=True) == [("1", "PASS")]
     job = _job("sanity", ["1", "2"], 5)
-    job["attempts"] = [
+    job.attempts = [
         {
             "dest": "results",
             "timewarp_requested": True,
@@ -2901,8 +2904,8 @@ def test_timeout_whose_copy_has_done_is_done(
         tmp_path, [job], ops, max_vms=1, timewarp=True, job_timeout=0.0001
     )
     q.run()
-    assert [a["verdict"] for a in job["attempts"]] == ["done"]
-    assert job["attempts"][0]["rc"] == 1
+    assert [a["verdict"] for a in job.attempts] == ["done"]
+    assert job.attempts[0]["rc"] == 1
     assert queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"] == (
         "fail"
     )
@@ -2931,8 +2934,9 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
         }
     ]
     ops.vms = {"tt-q1"}
-    jobs[0].update(state="running", vm="tt-q1")
-    jobs[0]["attempts"] = [
+    jobs[0].state = "running"
+    jobs[0].vm = "tt-q1"
+    jobs[0].attempts = [
         {
             "n": 1,
             "vm": "tt-q1",
@@ -2949,13 +2953,13 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
         {"verdict": "done", "rc": 1, "results": [("1", "FAIL", 1)]},
     )
     queue_command.prepare_resume(q)
-    assert jobs[0]["attempts"][0]["seen_done"] == {"rc": 1}
+    assert jobs[0].attempts[0]["seen_done"] == {"rc": 1}
     ops.unreachable = {"tt-q1"}
     outcome = q.attempts.follow("tt-q1", jobs[0])
-    att = jobs[0]["attempts"][0]
+    att = jobs[0].attempts[0]
     assert outcome.verdict in ("lost", "verification-failed")
     assert att["uncollected_failure"]
-    assert jobs[0]["state"] == "failed"
+    assert jobs[0].state == "failed"
 
 
 @guest_side

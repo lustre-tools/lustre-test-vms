@@ -28,15 +28,16 @@ from . import (
     vm_fork,
 )
 from .queue_base import _fmt, fork_group, job_shape
+from .queue_job import Job
 from .queue_mounts import Mounts
 from .queue_ops import BASE_OF, Ops
 from .queue_state import QueueState
 from .vm_state import EXIT_ERROR, EXIT_OK, ClusterInfo, VMInfo
 
 
-def template_shape(job: dict[str, Any]) -> str:
+def template_shape(job: Job) -> str:
     """The shape of the machine *job*'s fork template is made on."""
-    return (BASE_OF if job.get("fork_base") else "") + job_shape(job)
+    return (BASE_OF if job.fork_base else "") + job_shape(job)
 
 
 def template_disk_bytes(spec: dict[str, Any]) -> int:
@@ -60,13 +61,13 @@ class Forks:
         self.templates: dict[str, vm_fork.Template] = {}
         self.ready: dict[str, str] = {}
         self.leases: dict[str, IO[str]] = {}
-        self.pending: dict[str, tuple[int, dict[str, Any], dict[str, Any]]] = {}
+        self.pending: dict[str, tuple[int, Job, dict[str, Any]]] = {}
         self.building: set[str] = set()
         self.sources: set[str] = set()
 
     def template_inputs(
         self,
-        job: dict[str, Any],
+        job: Job,
         checked: dict[Any, list[Any]] | None = None,
     ) -> dict[str, Any]:
         shape = template_shape(job)
@@ -92,7 +93,7 @@ class Forks:
     def build_template(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         key: dict[str, Any],
     ) -> dict[str, Any]:
         shape = template_shape(job)
@@ -143,11 +144,11 @@ class Forks:
                 stamp = partial / "deployment.json"
                 if self.q.stopping or not self.q.ops.deploy(vm, shape, stamp):
                     raise RuntimeError("template deploy did not complete")
-                if job.get("fork_base"):
+                if job.fork_base:
                     base = ""
                     suite_run.trim_root(VMInfo.load(vm))
                 else:
-                    run_id = f"{job['id']}.fork-mount.{time.time_ns()}"
+                    run_id = f"{job.id}.fork-mount.{time.time_ns()}"
                     mounted = self.mounts.mount_for_snapshot(
                         vm, job, run_id, preparing=True
                     )
@@ -234,11 +235,11 @@ class Forks:
 
     def plan(
         self, *, expire: bool = True
-    ) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    ) -> list[tuple[str, Job, dict[str, Any]]]:
         pending = [
             job
             for job in self.q.jobs()
-            if job["state"] == "pending" and fork_group(job)
+            if job.state == "pending" and fork_group(job)
         ]
         if not self.q.cfg.get("fork") or not pending:
             return []
@@ -247,9 +248,9 @@ class Forks:
                 self.cache.expire()
             except OSError as e:
                 self.q.log(f"fork cache cleanup: {e}")
-        groups: dict[str, dict[str, Any]] = {}
+        groups: dict[str, Job] = {}
         for job in pending:
-            groups.setdefault(job["fork_group"], job)
+            groups.setdefault(job.fork_group, job)
         missing = []
         checked: dict[Any, list[Any]] = {}
         for group, job in groups.items():
@@ -273,10 +274,9 @@ class Forks:
     def give_up(self, group: str, reason: str) -> None:
         affected = []
         for job in self.q.jobs():
-            if job["state"] == "pending" and fork_group(job) == group:
-                job.pop("fork_group", None)
-                job["fork_fallback"] = True
-                affected.append(job["id"])
+            if job.state == "pending" and fork_group(job) == group:
+                job.use_ordinary_vm()
+                affected.append(job.id)
         if affected:
             self.q.log(
                 f"{affected[0]}: using ordinary VMs for this template group ({reason})"
@@ -285,7 +285,7 @@ class Forks:
 
     def needed(self, group: str) -> bool:
         return any(
-            job["state"] == "pending" and fork_group(job) == group
+            job.state == "pending" and fork_group(job) == group
             for job in self.q.jobs()
         )
 
@@ -324,7 +324,8 @@ def fork_builder(lease: int) -> int:
     q = QueueState(qdir, {"config": cfg, "jobs": [], "vms": []}, ops)
     forks = Forks(q, Mounts(q))
     forks.cache = fork_cache.Cache(Path(request["cache"]))
-    name, job, key = request["name"], request["job"], request["key"]
+    name, key = request["name"], request["key"]
+    job = Job.from_dict(request["job"])
     cancel = threading.Event()
     ops.cancel = cancel
 

@@ -22,6 +22,7 @@ from ltvm_pkg import (
     vm_state,
 )
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_job import Job
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
 from tests.test_parser_coverage import ltvm
 
@@ -179,7 +180,7 @@ def test_bad_backends(spec: str) -> None:
 
 
 def test_a_mixed_cluster_is_no_fork() -> None:
-    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    job = Job(id="1", suite="sanity", tests=["1"], env=[])
     assert not suite_fork.job_problem(CFG, ss.parse("cluster", CFG), job)
     for spec in ("ost_fs=zfs", "mdt_fs=wbcfs,ost_fs=wbcfs"):
         s = ss.parse(f"cluster:{spec}", CFG)
@@ -346,7 +347,7 @@ def test_variants(spec: str, cluster_wide: list[str], nodes: list[str]) -> None:
     shape = ops.spec("s")
     assert ss.tag(shape) == f"cluster:{spec}"
     assert ss.describe(shape) != ss.describe(ss.parse("cluster", CFG))
-    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    job = Job(id="1", suite="sanity", tests=["1"], env=[])
     problem = suite_fork.job_problem(CFG, shape, job)
     assert bool(problem) == bool(nodes)
 
@@ -383,7 +384,7 @@ def test_a_missing_server_image_stops_the_queue_early(
             raise FileNotFoundError(target)
 
     monkeypatch.setattr(vm_state, "resolve_os_artifacts", resolve)
-    job = {"suite": "sanity", "shape": "s", "kind": "cluster"}
+    job = Job(id="1", suite="sanity", shape="s", kind="cluster")
     good = _ops("cluster:mds_kernel=5.14-rhel9.8,target=rocky9")
     queue_plan.check_variants(good.cfg, [job])
     bad = _ops("cluster:mds_kernel=5.14-rhel9.4,target=rocky9")

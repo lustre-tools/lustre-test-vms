@@ -18,6 +18,7 @@ from ltvm_pkg import (
 from ltvm_pkg import suite_nested as sn
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_queue import FakeOps, _args, _queue
 
 COMPR = """\
@@ -167,7 +168,7 @@ def _plan(
     jobs = sp.plan(
         queue_plan.fit_shapes(specs, cfg), tree, chunk, selections=sel, ci=None
     )
-    return {j["id"]: j for j in jobs}
+    return {j.id: j for j in jobs}
 
 
 class TestFind:
@@ -219,31 +220,29 @@ class TestFind:
 class TestPlan:
     def test_inner_suites_are_cut(self, tree: Path) -> None:
         jobs = _plan(tree, "sanity-compr", "sanity", chunk=40)
-        assert jobs["sanity-compr"]["only"] == ["1000", "fsx"]
+        assert jobs["sanity-compr"].only == ["1000", "fsx"]
         inner = [j for k, j in jobs.items() if k.startswith("sanity-compr.s")]
         by: dict[str, list[str]] = {}
         for j in inner:
-            by.setdefault(j["outer"]["subtest"], []).extend(j["tests"])
-            assert j["outer"]["suite"] == "sanity-compr"
+            by.setdefault(j.outer["subtest"], []).extend(j.tests)
+            assert j.outer["suite"] == "sanity-compr"
         assert by == {
             "sanity": ["1", "2", "3a", "3b", "4", "5", "51f"],
             "sanityn": ["1", "2a"],
         }
         assert len(inner) > 2
         # The wrapper's own memory floor went with the suites it ran.
-        assert {j["shape"] for j in jobs.values()} == {"single"}
-        assert "outer" not in jobs["sanity.1of2"]
+        assert {j.shape for j in jobs.values()} == {"single"}
+        assert "outer" not in vars(jobs["sanity.1of2"])
 
     def test_the_outer_list(self, tree: Path) -> None:
         jobs = _plan(tree, "sanity-dom")
-        assert jobs["sanity-dom.sanity"]["only"] == ["2", "3a", "4", "5"]
+        assert jobs["sanity-dom.sanity"].only == ["2", "3a", "4", "5"]
         # The outer suite takes SANITY_ONLY from the user, and so do we.
         for var in ("SANITY_ONLY", "sanity_ONLY"):
             jobs = _plan(tree, f"sanity-dom:A=b,{var}=51")
-            assert jobs["sanity-dom.sanity+A-b" + f"+{var}-51"]["only"] == [
-                "51f"
-            ]
-            assert jobs["sanity-dom+A-b"]["env"] == ["A=b"]
+            assert jobs["sanity-dom.sanity+A-b" + f"+{var}-51"].only == ["51f"]
+            assert jobs["sanity-dom+A-b"].env == ["A=b"]
 
     def test_selecting_outer_subtests(self, tree: Path) -> None:
         jobs = _plan(tree, "sanity-compr", subtests=["sanity-compr=sanity"])
@@ -253,24 +252,24 @@ class TestPlan:
         )
         assert set(jobs) == {"sanity-compr", "sanity-compr.sanityn"}
         (job,) = _plan(tree, "sanity-compr:ONLY=1000").values()
-        assert job["tests"] == ["1000"]
+        assert job.tests == ["1000"]
 
     def test_selecting_the_plain_suite_leaves_the_inner_one(
         self, tree: Path
     ) -> None:
         jobs = _plan(tree, "sanity-compr", "sanity", subtests=["sanity=2"])
-        assert jobs["sanity"]["tests"] == ["2"]
-        assert len(jobs["sanity-compr.sanity"]["tests"]) == 7
+        assert jobs["sanity"].tests == ["2"]
+        assert len(jobs["sanity-compr.sanity"].tests) == 7
 
     def test_what_stays_whole(self, tree: Path) -> None:
         cfg = _cfg(tree)
         jobs = _plan(tree, "dne_sanity", cfg=cfg)
-        assert jobs["dne_sanity+single-mem6144"]["nested"] == "whole"
+        assert jobs["dne_sanity+single-mem6144"].nested == "whole"
         assert "background" in cfg["nested_whole"]["dne_sanity sanity"]
         # Servers of another version may get another list.
         cfg = _cfg(tree, interop={"server_tree": "x"})
         jobs = _plan(tree, "sanity-dom", cfg=cfg)
-        assert jobs["sanity-dom"]["tests"] == ["1", "sanity"]
+        assert jobs["sanity-dom"].tests == ["1", "sanity"]
         assert "servers' version" in cfg["nested_whole"]["sanity-dom sanity"]
 
     def test_a_split_uses_the_inner_suites_entry(
@@ -291,7 +290,7 @@ class TestPlan:
         jobs = _plan(
             tree, "sanity-compr", subtests_file=str(f), subtests_key="split"
         )
-        assert {k: j["tests"] for k, j in jobs.items() if "sanityn" in k} == {
+        assert {k: j.tests for k, j in jobs.items() if "sanityn" in k} == {
             "sanity-compr.sanityn": ["1"],
             "sanity-compr.sanityn+cluster": ["2a"],
         }
@@ -315,9 +314,9 @@ class TestPlan:
         store.record("ldiskfs", [{"name": "sanity", "subtests": plain}])
         assert store.durations("ldiskfs", "sanity") == {"1": [7], "2": [7]}
         jobs = _plan(tree, "sanity-compr", "sanity")
-        assert jobs["sanity"]["weights"]["1"] == 7
+        assert jobs["sanity"].weights["1"] == 7
         # Its own time, else the plain suite's.
-        weights = jobs["sanity-compr.sanity"]["weights"]
+        weights = jobs["sanity-compr.sanity"].weights
         assert (weights["1"], weights["2"]) == (40, 7)
 
     def test_must_run_covers_the_inner_subtests(self, tree: Path) -> None:
@@ -362,12 +361,9 @@ class TestRun:
             lambda t, rid, suite, options: got.update(vars(options)),
         )
         monkeypatch.setattr(queue_ops.Ops, "_t", lambda self, vm: None)
-        job = {
-            "suite": "dne_sanity",
-            "env": [],
-            "only": ["sanity"],
-            "nested": "whole",
-        }
+        job = Job(
+            id="1", suite="dne_sanity", env=[], only=["sanity"], nested="whole"
+        )
         queue_ops.Ops({"vcpus": 2, "mem": 2048}, tmp_path).start(
             "vm", job, "r1"
         )
@@ -423,14 +419,14 @@ def _run(
     tmp_path: Path,
     scripts: list[list[dict[str, Any]]],
     chunk: float = 2400,
-) -> tuple[sq.Queue, dict[str, Any]]:
+) -> tuple[sq.Queue, Job]:
     jobs = list(
         _plan(
             tree, "sanity-compr", subtests=["sanity-compr=sanity"], chunk=chunk
         ).values()
     )
     assert len(jobs) == len(scripts)
-    ops = NestedOps({j["id"]: s for j, s in zip(jobs, scripts)})
+    ops = NestedOps({j.id: s for j, s in zip(jobs, scripts)})
     q = _queue(tmp_path, jobs, ops, max_vms=1)
     q.run()
     return q, queue_summary.summarize(tmp_path, q.state)
@@ -543,7 +539,7 @@ class TestResults:
         }
         q, s = _run(tree, tmp_path, [[crash, _done("3a 3b 4 5 51f")]])
         (job,) = q.state["jobs"]
-        assert job["attempts"][1]["only"] == ["3a", "3b", "4", "5", "51f"]
+        assert job.attempts[1]["only"] == ["3a", "3b", "4", "5", "51f"]
         assert s["failures"] == [] and s["result"] == "pass"
         by = dict(zip(s["suite_tags"], s["suites"]))
         assert by["sanity-compr.sanity"]["pass"] == 7

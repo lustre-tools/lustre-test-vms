@@ -19,6 +19,7 @@ from ltvm_pkg import (
     suite_plan,
 )
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_job import Job
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
 
@@ -119,7 +120,9 @@ def test_the_shape_deploys_zfs_on_an_ordinary_vm() -> None:
     assert "--zfs" in ops.deploy_argv("v", "z")
     assert "--zfs" not in ops.deploy_argv("v", "single")
     assert ss.tag(z, cfg) == "single:zfs=1"
-    assert suite_fork.job_problem(cfg, z, {"suite": "s"}) == "ZFS mounts"
+    assert (
+        suite_fork.job_problem(cfg, z, Job(id="1", suite="s")) == "ZFS mounts"
+    )
     assert disk_usage.queue_memory(z, cfg, disk_usage.ORDINARY) is None
 
 

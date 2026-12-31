@@ -62,6 +62,7 @@ from . import (
 )
 from .flake_stats import StopRule, Tally
 from .qemu_run import die
+from .queue_job import Job
 from .suite_run import SuiteTarget, Unreachable
 from .vm_state import (
     EXIT_ERROR,
@@ -387,17 +388,18 @@ class Farm:
         self.save()
         t = self.target(name)
         subtests = list(cfg["subtests"])
-        job = {
-            "shape": self.shape(),
-            "suite": cfg["suite"],
-            "only": subtests,
-            "stop_on_error": stop_list(subtests),
-            "env": [
+        job = Job(
+            id=run_id,
+            shape=self.shape(),
+            suite=cfg["suite"],
+            only=subtests,
+            stop_on_error=stop_list(subtests),
+            env=[
                 *cfg.get("env", []),
                 f"ONLY_REPEAT={repeat}",
                 f"ONLY_MINUTES={cfg['batch_minutes']}",
             ],
-        }
+        )
         try:
             self.ops.start(name, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, SystemExit) as e:

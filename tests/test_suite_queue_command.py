@@ -24,6 +24,7 @@ from ltvm_pkg import (
     suite_shape,
 )
 from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import Job
 from tests.test_parser_coverage import ltvm
 from tests.test_queue_hosts import _REPORT
 from tests.test_suite_nested import DNE
@@ -491,14 +492,14 @@ class TestPlan:
         so with rates on record the jobs are cut a second time."""
         shapes = ["single"]
 
-        def eligible(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+        def eligible(cfg: dict[str, Any], jobs: list[Job]) -> None:
             cfg["timewarp_shapes"] = shapes
 
         monkeypatch.setattr(queue_plan, "plan_timewarp", eligible)
         monkeypatch.setattr(
             sq.Queue,
             "timewarp_key",
-            lambda self, job, vcpus: f"s|{job['suite']}",
+            lambda self, suite, shape, vcpus: f"s|{suite}",
         )
 
         def factors(*suites: str) -> dict[str, Any]:
@@ -646,7 +647,7 @@ class TestStart:
         assert not (qdir / "pre-run-results.json").exists()
         out = capsys.readouterr().out
         assert out.index("sanity") < out.index(f"queue in {qdir}")
-        assert ran[0].jobs() == state["jobs"]
+        assert [j.as_dict() for j in ran[0].jobs()] == state["jobs"]
 
     def test_json_prints_no_plan(
         self,

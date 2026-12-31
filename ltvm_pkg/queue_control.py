@@ -27,6 +27,7 @@ from .queue_base import (
     runner_info,
     wait_label,
 )
+from .queue_job import Job, read_state
 from .queue_ops import Ops
 from .queue_watch import queue_disk_kinds, queue_disk_paths
 from .vm_state import EXIT_ERROR, EXIT_OK
@@ -47,9 +48,10 @@ def queue_status(
     left: dict[str, float] = {}
     longest: dict[str, float] = {}
     vm_s = 0.0
-    for job in state["jobs"]:
+    jobs: list[Job] = state["jobs"]
+    for job in jobs:
         counts["total"] += 1
-        st = job["state"]
+        st = job.state
         if st == "done":
             counts["done"] += 1
         elif st == "failed":
@@ -58,7 +60,7 @@ def queue_status(
             counts["running"] += 1
         else:
             counts["waiting"] += 1
-        atts = job.get("attempts") or []
+        atts = job.attempts or []
         if st in ("done", "failed") and atts:
             c = atts[-1].get("counts") or {}
             subtests["pass"] += int(c.get("PASS", 0))
@@ -68,7 +70,7 @@ def queue_status(
             )
         if st in ("done", "failed"):
             continue
-        est = float(job.get("est") or 0)
+        est = float(job.est or 0)
         if st == "running" and atts and not atts[-1].get("ended"):
             att = atts[-1]
             ran = t - float(att["started"]) - paused_seconds(att, t)
@@ -285,7 +287,7 @@ def cmd_queue_status(where: str, use_json: bool) -> int:
     out = []
     for qdir in dirs:
         try:
-            state = json.loads((qdir / STATE).read_text())
+            state = read_state(qdir / STATE)
         except (OSError, ValueError) as e:
             if where:
                 die(f"cannot read {qdir / STATE}: {e}")

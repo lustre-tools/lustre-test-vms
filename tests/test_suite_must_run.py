@@ -23,6 +23,7 @@ from ltvm_pkg import (
 from ltvm_pkg import suite_changes as sc
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_job import Job
 from ltvm_pkg.vm_state import EXIT_ERROR, EXIT_OK
 
 FIX = Path(__file__).parent / "fixtures" / "suite" / "lu20869"
@@ -309,13 +310,13 @@ class TestPlan:
         before = sp.Dial(50, VALUES, {"single": 2.0})
         jobs = _plan(repo, before, None)
         assert before.record["left_out_by"] == {"sanity": ["123ac", "123ad"]}
-        assert jobs[0]["only"] == ["123aa", "123ab"]
+        assert jobs[0].only == ["123aa", "123ab"]
 
         ch = sc.between(repo, "HEAD~1", "HEAD")
         req = sp.MustRun(ch.wants, ch.helpers, ch.notes)
         after = sp.Dial(50, VALUES, {"single": 2.0})
         jobs = _plan(repo, after, req)
-        assert jobs[0]["only"] == ["123aa", "123ac", "123ad"]
+        assert jobs[0].only == ["123aa", "123ac", "123ad"]
         r = after.record
         # The budget is half of the two ranked subtests' cost.
         assert (r["subtests"], r["left_out"]) == (2, 1)
@@ -473,20 +474,22 @@ class TestPlanCost:
         cfg["shapes"] = ss.shapes_from_args([], {**cfg, "ost_disks": 2})
         over = 90.0
         jobs = [
-            {
-                "suite": "sanity",
-                "shape": "single",
-                "setup": over,
-                "est": 3600 + over,
-                "weights": {"1": 1800.0, "2": 1800.0},
-            },
-            {
-                "suite": "sanity",
-                "shape": "cluster",
-                "setup": over,
-                "est": 1800 + over,
-                "weights": {"3": 1800.0},
-            },
+            Job(
+                id="1",
+                suite="sanity",
+                shape="single",
+                setup=over,
+                est=3600 + over,
+                weights={"1": 1800.0, "2": 1800.0},
+            ),
+            Job(
+                id="1",
+                suite="sanity",
+                shape="cluster",
+                setup=over,
+                est=1800 + over,
+                weights={"3": 1800.0},
+            ),
         ]
         rows = [
             {"decision": sp.KEPT, "cost_gb_h": 1.0},

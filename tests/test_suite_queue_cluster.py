@@ -5,6 +5,7 @@ the guest are replaced, as in test_suite_queue."""
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import signal
@@ -30,6 +31,7 @@ from ltvm_pkg import (
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_job import Job, dumps
 from ltvm_pkg.vm_state import (
     EXIT_ERROR,
     EXIT_OK,
@@ -51,8 +53,8 @@ def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 def _cjob(jid: str, tests: list[str], est: int, shape: str = "cluster"):
     j = _job(jid, tests, est)
-    j["shape"] = shape
-    j["kind"] = "cluster" if shape.startswith("c") else "single"
+    j.shape = shape
+    j.kind = "cluster" if shape.startswith("c") else "single"
     return j
 
 
@@ -215,7 +217,7 @@ class TestShapes:
         shapes["unused"] = {**shapes["single"], "disk": "1T"}
         job = _cjob("a", ["1"], 60, "old")
         state = {"config": {**CFG, "shapes": shapes}, "jobs": [job], "vms": []}
-        (tmp_path / queue_base.STATE).write_text(json.dumps(state))
+        (tmp_path / queue_base.STATE).write_text(dumps(state))
         with pytest.raises(SystemExit):
             queue_command.cmd_suite_queue(
                 _args(resume=str(tmp_path), suites=[], json=False, max_vms=None)
@@ -502,7 +504,7 @@ class TestClusterOps:
         )
         ops = self._ops(defs=["mgt=single:mgs=1"])
         job = _cjob("conf-sanity+mgt", ["5f"], 60, shape="mgt")
-        job["env"] = ["A=1"]
+        job.env = ["A=1"]
         ops.start("tt-q1", job, "x.1")
         assert got[0]["env"] == ["MDSCOUNT=1", "MGSDEV=/dev/vdc", "A=1"]
         assert got[0]["slow"] is False
@@ -652,7 +654,7 @@ class TestSelinuxShapes:
         )
         ops = self._ops(wanted=("dne-selinux-ssk",))
         job = _cjob("sanity-sec+dne", ["0"], 60, shape="dne-selinux-ssk")
-        job["env"] = ["SK_FLAVOR=ski"]
+        job.env = ["SK_FLAVOR=ski"]
         ops.start("q-cl1", job, "a")
         assert got[0]["env"] == ["SHARED_KEY=true", "SK_FLAVOR=ski"]
 
@@ -712,11 +714,11 @@ class TestMixedQueue:
             _cjob("rs+cluster", ["61d", "66b"], 250),
             _cjob("sn+cluster", ["0"], 100),
         ]
-        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = FakeOps({j.id: [_pass(j.tests)] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
-        assert all(j["state"] == "done" for j in jobs)
-        on = {j["id"]: j["attempts"][0]["vm"] for j in jobs}
+        assert all(j.state == "done" for j in jobs)
+        on = {j.id: j.attempts[0]["vm"] for j in jobs}
         assert on == {
             "rs.1of2": "tt-q1",
             "rs.2of2": "tt-q1",
@@ -762,7 +764,7 @@ class TestMixedQueue:
             _cjob("b+mgt", ["5f"], 100, shape="mgt"),
             _job("c", ["2"], 200),
         ]
-        ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = FakeOps({j.id: [_pass(j.tests)] for j in jobs})
         q = _queue(
             tmp_path,
             jobs,
@@ -771,7 +773,7 @@ class TestMixedQueue:
             shapes=_shapes("mgt=single:mgs=1"),
         )
         q.run()
-        assert all(j["state"] == "done" for j in jobs)
+        assert all(j.state == "done" for j in jobs)
         # Both single-shape jobs on one VM, then that VM remade as mgt.
         assert ops.made == [("tt-q1", "single"), ("tt-q1", "mgt")]
         assert [r["shape"] for r in q.state["vms"]] == ["single", "mgt"]
@@ -788,7 +790,7 @@ class TestMixedQueue:
         ops = FakeOps({"rs+cluster": [crash, _pass(["2", "3"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
-        assert jobs[0]["state"] == "done"
+        assert jobs[0].state == "done"
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
         assert ("save_crash", "tt-q-cl1") in ops.calls
 
@@ -820,8 +822,9 @@ class TestMixedQueue:
             },
         ]
         ops.vms = {"tt-q-cl1", "tt-q1"}
-        jobs[0].update(state="running", vm="tt-q-cl1")
-        jobs[0]["attempts"] = [
+        jobs[0].state = "running"
+        jobs[0].vm = "tt-q-cl1"
+        jobs[0].attempts = [
             {
                 "n": 1,
                 "vm": "tt-q-cl1",
@@ -839,8 +842,8 @@ class TestMixedQueue:
         assert ("destroy", "tt-q1") in ops.calls
         assert ("destroy", "tt-q-cl1") not in ops.calls
         q.run()
-        assert [j["state"] for j in jobs] == ["done", "done"]
-        assert jobs[1]["attempts"][0]["vm"] == "tt-q1"
+        assert [j.state for j in jobs] == ["done", "done"]
+        assert jobs[1].attempts[0]["vm"] == "tt-q1"
         assert ops.vms == set()
 
 
@@ -859,15 +862,15 @@ class TestCostPerShape:
         single = _job("a", ["1"], 60)
         cl = _cjob("b+cluster", ["1"], 60)
         for j, vm, sh in ((single, "v1", "single"), (cl, "c1", "cluster")):
-            j["state"] = "done"
-            j["attempts"] = [
+            j.state = "done"
+            j.attempts = [
                 {
                     "vm": vm,
                     "shape": sh,
                     "started": 1100.0,
                     "ended": 1700.0,
                     "verdict": "done",
-                    "dest": f"jobs/{j['id']}",
+                    "dest": f"jobs/{j.id}",
                 }
             ]
         recs = [
@@ -918,7 +921,7 @@ class TestCostPerShape:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         jobs = [_job("a", ["1"], 60), _cjob("b+cluster", ["1"], 60)]
-        ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
+        ops = FakeOps({j.id: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
         queue_summary.print_summary(queue_summary.summarize(tmp_path, q.state))
@@ -983,19 +986,19 @@ class TestSplit:
         self, tmp_path: Path
     ) -> None:
         _, specs, jobs, _ = _split(tmp_path, ["rs"])
-        by = {j["shape"]: j for j in jobs}
+        by = {j.shape: j for j in jobs}
         assert set(by) == {"single", "cluster"}
         # 80 is in single and unsure: the cluster has it.  90 is in no
         # list: the cluster too.
-        assert by["single"]["only"] == ["0a", "0b", "75"]
-        assert by["cluster"]["only"] == ["61d", "75a", "80", "90"]
-        assert by["single"]["kind"] == "single"
-        assert by["cluster"]["kind"] == "cluster"
-        assert by["cluster"]["id"] == "rs+cluster"
+        assert by["single"].only == ["0a", "0b", "75"]
+        assert by["cluster"].only == ["61d", "75a", "80", "90"]
+        assert by["single"].kind == "single"
+        assert by["cluster"].kind == "cluster"
+        assert by["cluster"].id == "rs+cluster"
         # --only 75 would run 75a too, which is the cluster's.
-        assert by["single"]["except"] == ["75a"]
-        assert by["cluster"]["except"] == []
-        ran = [t for j in jobs for t in j["only"]]
+        assert by["single"].except_ == ["75a"]
+        assert by["cluster"].except_ == []
+        ran = [t for j in jobs for t in j.only]
         assert sorted(ran) == sorted(sp.list_subtests(_tree_of(tmp_path), "rs"))
 
     def test_file_keys_with_environment_and_whole_suites(
@@ -1004,7 +1007,7 @@ class TestSplit:
         _, specs, jobs, _ = _split(
             tmp_path, ["sec", "sec:SHARED_KEY=true", "krb", "plain"]
         )
-        got = {(j["id"], j["shape"]): j["only"] for j in jobs}
+        got = {(j.id, j.shape): j.only for j in jobs}
         assert got == {
             ("sec", "single"): ["1"],
             ("sec+cluster", "cluster"): ["2"],
@@ -1033,14 +1036,14 @@ class TestSplit:
             defs=["c3=cluster:clients=3"],
             subtests=["rs=0a..61d"],
         )
-        assert [(j["id"], j["shape"], j["kind"]) for j in jobs] == [
+        assert [(j.id, j.shape, j.kind) for j in jobs] == [
             ("rs+c3", "c3", "cluster")
         ]
-        assert jobs[0]["only"] == ["0a", "0b", "61d"]
+        assert jobs[0].only == ["0a", "0b", "61d"]
 
     def test_command_line_narrows_both_shapes(self, tmp_path: Path) -> None:
         _, _, jobs, _ = _split(tmp_path, ["rs"], subtests=["rs=0b..75a"])
-        assert {j["shape"]: j["only"] for j in jobs} == {
+        assert {j.shape: j.only for j in jobs} == {
             "single": ["0b", "75"],
             "cluster": ["61d", "75a"],
         }
@@ -1064,7 +1067,7 @@ class TestSplit:
         )
         specs, sel = queue_plan.selections_from_args(args, {})
         jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
-        assert {j["id"]: j["only"] for j in jobs} == {
+        assert {j.id: j.only for j in jobs} == {
             "sec+SHARED_KEY-true": ["1", "2"],
             "sec": ["2"],
         }
@@ -1095,14 +1098,14 @@ class TestSplitToNamedShapes:
             },
             ["mgt=single:mgs=1", "c3=cluster:clients=3"],
         )
-        got = {j["shape"]: (j["only"], j["except"]) for j in jobs}
+        got = {j.shape: (j.only, j.except_) for j in jobs}
         assert got == {
             "single": (["1", "30"], ["30a"]),
             "mgt": (["5f", "21d"], []),
             "c3": (["24a", "30a"], []),
             "cluster": (["40"], []),
         }
-        ran = sorted(t for j in jobs for t in j["only"])
+        ran = sorted(t for j in jobs for t in j.only)
         assert ran == sorted(["1", "5f", "21d", "24a", "30", "30a", "40"])
 
     def test_a_whole_suite_cluster_leaves_out_a_shapes_list(
@@ -1117,7 +1120,7 @@ class TestSplitToNamedShapes:
             },
             ["fo=cluster:failover=mds"],
         )
-        got = {j["shape"]: j["only"] for j in jobs}
+        got = {j.shape: j.only for j in jobs}
         assert got == {
             "fo": ["40"],
             "cluster": ["1", "5f", "21d", "24a", "30", "30a"],
@@ -1172,8 +1175,8 @@ class TestTimingsPerShape:
             ci=lambda s: {"2": 40.0},
             shape_tags={"cluster": "cluster"},
         )
-        assert jobs[0]["weights"] == {"1": 50.0, "2": 20.0, "3": 5.0, "4": 10.0}
-        assert jobs[0]["sources"] == {
+        assert jobs[0].weights == {"1": 50.0, "2": 20.0, "3": 5.0, "4": 10.0}
+        assert jobs[0].sources == {
             "local": 1,
             "ci": 1,
             "single": 1,
@@ -1231,8 +1234,8 @@ class TestCommandWithShapes:
         cfg = {"shapes": ss.shapes_from_args([], {}), "default_shape": "single"}
         specs = queue_plan.fit_shapes([sp.SuiteSpec("sanity-compr")], cfg)
         [job] = sp.plan(specs, tmp_path, 2400, ci=None)
-        assert job["only"] is None
-        assert cfg["shapes"][job["shape"]]["mem"] == 3072
+        assert job.only is None
+        assert cfg["shapes"][job.shape]["mem"] == 3072
 
     @pytest.mark.parametrize("option", ["--mem", "--me"])
     def test_floor_respects_suite_only_and_overrides_low_create_memory(
@@ -1481,10 +1484,10 @@ class TestReviewFixes2:
         ops = FakeOps({"rs+cluster": [crash, _pass(["2", "3"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
-        assert jobs[0]["state"] == "done"
-        assert [a["verdict"] for a in jobs[0]["attempts"]] == ["crash", "done"]
-        assert jobs[0]["attempts"][0]["rebooted"] == ["tt-q-cl1-oss1"]
-        assert jobs[0]["attempts"][1]["only"] == ["2", "3"]
+        assert jobs[0].state == "done"
+        assert [a["verdict"] for a in jobs[0].attempts] == ["crash", "done"]
+        assert jobs[0].attempts[0]["rebooted"] == ["tt-q-cl1-oss1"]
+        assert jobs[0].attempts[1]["only"] == ["2", "3"]
         assert ("save_crash", "tt-q-cl1") in ops.calls
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
 
@@ -1496,8 +1499,8 @@ class TestReviewFixes2:
         ops = FakeOps({"a+cluster": [done_crash], "b+cluster": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
-        assert [j["state"] for j in jobs] == ["done", "done"]
-        assert len(jobs[0]["attempts"]) == 1
+        assert [j.state for j in jobs] == ["done", "done"]
+        assert len(jobs[0].attempts) == 1
         assert ("save_crash", "tt-q-cl1") in ops.calls
         # Not reused for b, and its times kept out of the store.
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
@@ -1512,7 +1515,7 @@ class TestReviewFixes2:
         q = _queue(tmp_path, jobs, ops, max_clusters=1, job_timeout=1e-9)
         q.run()
         assert ("save_crash", "tt-q-cl1") in ops.calls
-        assert jobs[0]["attempts"][0]["verdict"] == "timeout"
+        assert jobs[0].attempts[0]["verdict"] == "timeout"
 
     def test_overlap_is_between_subtests_not_spellings(
         self, tmp_path: Path
@@ -1528,9 +1531,9 @@ class TestReviewFixes2:
             )
             specs, sel = queue_plan.selections_from_args(args, cfg)
             jobs = sp.plan(specs, tree, 3600, selections=sel, ci=None)
-            return {
-                j["shape"]: j["only"] for j in jobs
-            }, queue_plan.unclassified(args, specs, tree)
+            return {j.shape: j.only for j in jobs}, queue_plan.unclassified(
+                args, specs, tree
+            )
 
         got, left = plan({"single": ["1", "56"], "cluster": ["56a", "57"]})
         assert got == {"single": ["1", "56b"], "cluster": ["56a", "57"]}
@@ -1600,7 +1603,7 @@ class TestReviewFixes2:
         ops = FakeOps({"sanity": [dict(steps), _pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        assert [a["verdict"] for a in jobs[0]["attempts"]] == [
+        assert [a["verdict"] for a in jobs[0].attempts] == [
             "setup-fail",
             "done",
         ]
@@ -1609,7 +1612,7 @@ class TestReviewFixes2:
         self, tmp_path: Path
     ) -> None:
         job = _job("sanity", ["75"], 60)
-        job["except"] = ["75a"]
+        job.except_ = ["75a"]
         rows = [("75", "PASS", 5), ("75a", "SKIP", 0)]
         ops = FakeOps({"sanity": [{"verdict": "done", "results": rows}]})
         q = _queue(tmp_path, [job], ops, max_vms=1)
@@ -1653,20 +1656,20 @@ class TestReviewFixes2:
             specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
         )
         assert asked == ["rs"]
-        assert jobs[0]["sources"] == {"local": 1}
-        assert jobs[1]["sources"] == {"ci": 1}
+        assert jobs[0].sources == {"local": 1}
+        assert jobs[1].sources == {"ci": 1}
 
     def test_one_cluster_create_at_a_time(self, tmp_path: Path) -> None:
         jobs = [_cjob(f"c{i}+cluster", ["1"], 60) for i in range(3)] + [
             _job(f"s{i}", ["1"], 60) for i in range(3)
         ]
-        ops = FakeOps({j["id"]: [_pass(["1"])] for j in jobs})
+        ops = FakeOps({j.id: [_pass(["1"])] for j in jobs})
         ops.create_seconds = 0.05
         # Two single VMs are made at once however the threads are run.
         ops.overlap = {"single": 2}
         q = _queue(tmp_path, jobs, ops, max_vms=3, max_clusters=3)
         q.run()
-        assert all(j["state"] == "done" for j in jobs)
+        assert all(j.state == "done" for j in jobs)
         assert ops.most_in_create["cluster"] == 1
         assert ops.most_in_create["single"] > 1
 
@@ -2049,7 +2052,7 @@ def _config(tmp_path: Path, **kw: Any) -> dict[str, Any]:
 class TestPlacedSubtests:
     def _jobs(
         self, tmp_path: Path, scripts: dict[str, str], entry: dict[str, Any]
-    ) -> list[dict[str, Any]]:
+    ) -> list[Job]:
         tree = _tree(tmp_path, scripts)
         f = tmp_path / "subsets.json"
         f.write_text(json.dumps(entry))
@@ -2078,7 +2081,7 @@ class TestPlacedSubtests:
                 }
             },
         )
-        got = {j["shape"]: (j["only"], j["placed"]) for j in jobs}
+        got = {j.shape: (j.only, j.placed) for j in jobs}
         assert got == {
             "single": (["1"], False),
             "c2": (["2"], True),
@@ -2111,13 +2114,13 @@ class TestPlacedSubtests:
                 },
             },
         )
-        assert sorted((j["id"], j["only"]) for j in jobs) == [
+        assert sorted((j.id, j.only) for j in jobs) == [
             ("nfs+c3", ["1", "2"]),
             ("nfs+cluster", None),
             ("ssk+c2", ["1", "2"]),
         ]
-        rest = next(j for j in jobs if j["id"] == "nfs+cluster")
-        assert "EXCEPT=1 2" in rest["env"]
+        rest = next(j for j in jobs if j.id == "nfs+cluster")
+        assert "EXCEPT=1 2" in rest.env
 
     def test_a_wrapper_suite_lists_what_it_runs(self, tmp_path: Path) -> None:
         jobs = self._jobs(
@@ -2135,9 +2138,7 @@ class TestPlacedSubtests:
                 },
             },
         )
-        assert [(j["id"], j["only"]) for j in jobs] == [
-            ("nfsv3+c3", ["1", "2"])
-        ]
+        assert [(j.id, j.only) for j in jobs] == [("nfsv3+c3", ["1", "2"])]
 
     def test_an_unlistable_whole_suite_with_names_left_keeps_its_rest(
         self, tmp_path: Path
@@ -2153,9 +2154,9 @@ class TestPlacedSubtests:
                 },
             },
         )
-        rest = [j for j in jobs if j["shape"] == "cluster"]
-        assert len(rest) == 1 and rest[0]["only"] is None
-        assert "EXCEPT=1" in rest[0]["env"]
+        rest = [j for j in jobs if j.shape == "cluster"]
+        assert len(rest) == 1 and rest[0].only is None
+        assert "EXCEPT=1" in rest[0].env
 
 
 def _skips_state(tmp_path: Path, check: bool) -> dict[str, Any]:
@@ -2178,10 +2179,10 @@ def _skips_state(tmp_path: Path, check: bool) -> dict[str, Any]:
         ]
     (dest / "results.yml").write_text("\n".join(out) + "\n")
     placed = _cjob("rs+c2", ["1", "2", "3", "4"], 60, shape="c2")
-    placed["placed"] = True
-    placed["suite"] = "rs"
-    placed["state"] = "done"
-    placed["attempts"] = [
+    placed.placed = True
+    placed.suite = "rs"
+    placed.state = "done"
+    placed.attempts = [
         {
             "vm": "q-cl1",
             "verdict": "done",
@@ -2190,11 +2191,11 @@ def _skips_state(tmp_path: Path, check: bool) -> dict[str, Any]:
             "ended": 2.0,
         }
     ]
-    rest = json.loads(json.dumps(placed))
-    rest["id"] = "rs+cluster"
-    rest["tag"] = "rs+cluster"
-    rest["shape"] = "cluster"
-    rest["placed"] = False
+    rest = copy.deepcopy(placed)
+    rest.id = "rs+cluster"
+    rest.tag = "rs+cluster"
+    rest.shape = "cluster"
+    rest.placed = False
     return {
         "config": {**CFG, "placed_skips_fail": check},
         "jobs": [placed, rest],
@@ -2220,8 +2221,8 @@ class TestPlacedSkips:
         self, tmp_path: Path
     ) -> None:
         state = _skips_state(tmp_path, True)
-        state["jobs"][0]["attempts"][0]["verdict"] = "skip"
-        state["jobs"][0]["attempts"][0]["dest"] = "jobs/none"
+        state["jobs"][0].attempts[0]["verdict"] = "skip"
+        state["jobs"][0].attempts[0]["dest"] = "jobs/none"
         state["jobs"] = state["jobs"][:1]
         s = queue_summary.summarize(tmp_path, state)
         assert [(p["name"], p["error"]) for p in s["placed_skips"]] == [

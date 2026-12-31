@@ -48,6 +48,7 @@ from .queue_base import (
     retry_exclusions,
     run_order,
 )
+from .queue_job import Job
 from .suite_run import RunOptions, RunStatus, SuiteTarget, Unreachable
 from .suite_shape import keeps_mounted, snapshot_shape_refusal
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, VMNotFound
@@ -78,7 +79,7 @@ def _note(f: Any, text: str) -> None:
 
 
 def job_order_record(
-    cfg: dict[str, Any], job: dict[str, Any], tests: list[str] | None
+    cfg: dict[str, Any], job: Job, tests: list[str] | None
 ) -> dict[str, Any]:
     """What a job's run keeps as random_order.RECORD_FILE.  Its replay
     is one `suite run` of the job's subtests, which gives them the same
@@ -88,21 +89,21 @@ def job_order_record(
     planned = run_order(cfg, job, tests)
     replay = None
     # `suite run` cannot order the subtests of an inner suite.
-    if tests and "outer" not in job:
+    if tests and not job.outer:
         replay = shlex.join(
             [
                 "ltvm",
                 "suite",
                 "run",
                 "VM",
-                job["suite"],
+                job.suite,
                 "--only",
                 " ".join(tests),
                 "--random-seed",
                 str(seed),
             ]
         )
-    return random_order.record(seed, job["suite"], planned, replay)
+    return random_order.record(seed, job.suite, planned, replay)
 
 
 def unmerged(cfg: dict[str, Any], spec: dict[str, Any]) -> bool:
@@ -672,19 +673,19 @@ class Ops:
         return None
 
     def mount(
-        self, vm: str, job: dict[str, Any], run_id: str, *, fresh: bool = False
+        self, vm: str, job: Job, run_id: str, *, fresh: bool = False
     ) -> None:
         """Start the run that formats and mounts Lustre as *job* would,
         and stops there (RunOptions.mount_only)."""
         spec = self.spec(job_shape(job))
         env, _sel = suite_run.split_selection(
-            suite_shape.env(spec) + list(job.get("env") or [])
+            suite_shape.env(spec) + list(job.env or [])
         )
         try:
             suite_run.start(
                 self._t(vm),
                 run_id,
-                job["suite"],
+                job.suite,
                 RunOptions(
                     env=env,
                     # Jobs of any suite and either SLOW start from a template.
@@ -786,7 +787,7 @@ class Ops:
     def start(
         self,
         vm: str,
-        job: dict[str, Any],
+        job: Job,
         run_id: str,
         reuse: bool = False,
         *,
@@ -796,22 +797,22 @@ class Ops:
         # environment, so they go as its options.
         spec = self.spec(job_shape(job))
         env, sel = suite_run.split_selection(
-            suite_shape.env(spec) + list(job.get("env") or [])
+            suite_shape.env(spec) + list(job.env or [])
         )
-        only = job.get("only")
-        omitted = (job.get("except") or []) + retry_exclusions(job, only)
+        only = job.only
+        omitted = (job.except_ or []) + retry_exclusions(job, only)
         excl = " ".join(x for x in [sel.get("except_"), " ".join(omitted)] if x)
         seed = random_seed(self.cfg)
         order_rec = (
-            job_order_record(self.cfg, job, only or job.get("tests"))
+            job_order_record(self.cfg, job, only or job.tests)
             if seed is not None
             else None
         )
         timewarp = suite_run.is_timewarp_run_id(run_id)
         options: dict[str, Any] = {}
-        if stop := job.get("stop_on_error"):
+        if stop := job.stop_on_error:
             options["stop_on_error"] = stop
-        if checks := job.get("header_checks"):
+        if checks := job.header_checks:
             options["header_checks"] = {
                 t: req for t, req in checks.items() if not only or t in only
             }
@@ -819,19 +820,17 @@ class Ops:
             options["reformat_after"] = True
             reuse = False
             fork_mount = None
-        if outer := job.get("outer"):
+        if outer := job.outer:
             options["outer"] = (outer["suite"], outer["subtest"])
-        elif job.get("nested") == "whole" and only:
+        elif job.nested == "whole" and only:
             # auster's --only would also reach the suite the subtest runs.
-            env.append(
-                f"{suite_nested.only_var(job['suite'])}={' '.join(only)}"
-            )
+            env.append(f"{suite_nested.only_var(job.suite)}={' '.join(only)}")
             only = None
         try:
             suite_run.start(
                 self._t(vm),
                 run_id,
-                job["suite"],
+                job.suite,
                 RunOptions(
                     only=" ".join(only) if only else sel.get("only"),
                     except_=excl or None,

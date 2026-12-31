@@ -15,6 +15,7 @@ from . import (
     suite_plan,
     suite_shape,
 )
+from .queue_job import Job
 
 
 class QueueHeaders:
@@ -150,10 +151,10 @@ class QueueHeaders:
         needs = self.needs(suite, test)
         return bool(needs and needs.fills)
 
-    def job_checks(self, jobs: list[dict[str, Any]]) -> None:
+    def job_checks(self, jobs: list[Job]) -> None:
         for job in jobs:
-            tests = job.get("tests") or []
-            plan = self.suites[job["suite"]]
+            tests = job.tests or []
+            plan = self.suites[job.suite]
             if check := {
                 t: {
                     k[9:]: v
@@ -163,17 +164,17 @@ class QueueHeaders:
                 for t in tests
                 if t in plan and (header := plan[t].header) is not None
             }:
-                job["header_checks"] = {
+                job.header_checks = {
                     t: {
                         k: self.predictions.get(
-                            (job["suite"], job["shape"], t), {}
+                            (job.suite, job.shape, t), {}
                         ).get(k, "unknown")
                         for k in req
                     }
                     for t, req in check.items()
                 }
 
-    def order_jobs(self, seed: int, jobs: list[dict[str, Any]]) -> None:
+    def order_jobs(self, seed: int, jobs: list[Job]) -> None:
         tree = self.inventory.tree
         order_by_suite = {}
         for suite, entries in self.suites.items():
@@ -191,14 +192,14 @@ class QueueHeaders:
                     boundaries,
                 )
         for job in jobs:
-            suite = job["suite"]
+            suite = job.suite
             listed = order_by_suite.get(suite)
-            tests = job.get("only") or job.get("tests")
+            tests = job.only or job.tests
             if listed and tests:
                 selected = set(tests)
-                job["order"] = [t for t in listed if t in selected]
+                job.order = [t for t in listed if t in selected]
             else:
-                job["order"] = (
+                job.order = (
                     random_order.order(seed, suite, tests)
                     if tests is not None
                     else None

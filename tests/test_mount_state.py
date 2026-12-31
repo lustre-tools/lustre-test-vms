@@ -204,7 +204,7 @@ class TestQueue:
             for i in range(len(plays))
         ]
         ops = StateOps(
-            {j["id"]: [{**_pass(j["tests"]), **p}] for j, p in zip(jobs, plays)}
+            {j.id: [{**_pass(j.tests), **p}] for j, p in zip(jobs, plays)}
         )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
@@ -224,11 +224,9 @@ class TestQueue:
         )
         assert reused == ["sanity.2of3"]
         jobs = q.state["jobs"]
-        st = jobs[1]["attempts"][0]["mount_state"]
+        st = jobs[1].attempts[0]["mount_state"]
         # compared with the sample taken after sanity.1of3 mounted
-        assert st["base"] == str(
-            Path(jobs[0]["attempts"][0]["dest"]) / ms.START
-        )
+        assert st["base"] == str(Path(jobs[0].attempts[0]["dest"]) / ms.START)
         assert st["changed"] == [
             {"name": "co1 debug_mb", "was": "21", "now": "512"}
         ]
@@ -237,7 +235,7 @@ class TestQueue:
         assert summary["mount_state_changes"] == [
             {
                 "job": "sanity.2of3",
-                "vm": jobs[1]["attempts"][0]["vm"],
+                "vm": jobs[1].attempts[0]["vm"],
                 "changed": st["changed"],
                 "suspects": [],
             }
@@ -258,7 +256,7 @@ class TestQueue:
             ],
         )
         assert reused == ["sanity.2of3"]
-        assert q.state["jobs"][1]["attempts"][0]["mount_state"]["changed"]
+        assert q.state["jobs"][1].attempts[0]["mount_state"]["changed"]
 
     def test_unchanged_settings_keep_the_mount(self, tmp_path: Path) -> None:
         q, _, reused = self._run(
@@ -270,9 +268,9 @@ class TestQueue:
             ],
         )
         assert reused == ["sanity.2of3", "sanity.3of3"]
-        first = str(Path(q.state["jobs"][0]["attempts"][0]["dest"]) / ms.START)
+        first = str(Path(q.state["jobs"][0].attempts[0]["dest"]) / ms.START)
         assert all(
-            j["attempts"][0]["mount_state"]["base"] == first
+            j.attempts[0]["mount_state"]["base"] == first
             for j in q.state["jobs"]
         )
         assert (
@@ -283,5 +281,5 @@ class TestQueue:
     def test_no_sample_leaves_reuse_as_it_was(self, tmp_path: Path) -> None:
         q, _, reused = self._run(tmp_path, [{}, {"reused": "yes"}, {}])
         assert reused == ["sanity.2of3", "sanity.3of3"]
-        st = q.state["jobs"][0]["attempts"][0]["mount_state"]
+        st = q.state["jobs"][0].attempts[0]["mount_state"]
         assert st["unchecked"] == "no sample after mount"
