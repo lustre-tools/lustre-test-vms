@@ -38,11 +38,10 @@ shares, beside the build slots (build_budget): ``/var/tmp/ltvm-queues``,
 A running queue holds an flock on its file ``q-*.json`` (owner id,
 weight, directory, pid, target); a create waiting for room, at the
 queue's gate or in ``launch_qemu``, holds one on a ``w-*.json`` (owner
-id, the memory and CPU it waits for).  A file whose lock can be taken
-belongs to a process that is gone: it is ignored and removed when this
-user may.  A file that cannot be read or parsed is ignored, so that
-queue gets no share and its guests count as load outside the queues,
-as an ordinary VM's do.
+id, the memory and CPU it waits for), which lockfiles.scan tells from
+those of processes that are gone.  A file that cannot be read or parsed
+is ignored, so that queue gets no share and its guests count as load
+outside the queues, as an ordinary VM's do.
 """
 
 from __future__ import annotations
