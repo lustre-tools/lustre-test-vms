@@ -12,12 +12,14 @@ import pytest
 from ltvm_pkg import (
     disk_usage,
     queue_command,
+    queue_ops,
     queue_plan,
     suite_fork,
     suite_needs,
+    suite_plan,
 )
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_job import Job
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
 
@@ -114,11 +116,13 @@ def test_the_shape_deploys_zfs_on_an_ordinary_vm() -> None:
     z = shapes["z"]
     assert z["mem"] == ss.SINGLE_MEM_ZFS
     assert shapes["s"]["mem"] == 3000
-    ops = sq.Ops(cfg, Path("/q"))
+    ops = queue_ops.Ops(cfg, Path("/q"))
     assert "--zfs" in ops.deploy_argv("v", "z")
     assert "--zfs" not in ops.deploy_argv("v", "single")
     assert ss.tag(z, cfg) == "single:zfs=1"
-    assert suite_fork.job_problem(cfg, z, {"suite": "s"}) == "ZFS mounts"
+    assert (
+        suite_fork.job_problem(cfg, z, Job(id="1", suite="s")) == "ZFS mounts"
+    )
     assert disk_usage.queue_memory(z, cfg, disk_usage.ORDINARY) is None
 
 
@@ -153,11 +157,11 @@ def test_a_header_run_time_reaches_the_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(queue_plan, "zfs_shape_problem", lambda *_: None)
-    monkeypatch.setattr(sq.suite_plan, "CI_SCALE", 1.0)
+    monkeypatch.setattr(suite_plan, "CI_SCALE", 1.0)
     plan, _ = _plan(tmp_path, capsys)
     weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}
     assert weights["2"] == 77.0
-    assert weights["1"] == sq.suite_plan.DEFAULT_SUBTEST_SECONDS
+    assert weights["1"] == suite_plan.DEFAULT_SUBTEST_SECONDS
 
 
 @pytest.mark.parametrize(

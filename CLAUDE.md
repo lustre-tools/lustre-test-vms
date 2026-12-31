@@ -61,13 +61,17 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 |---|---|
 | `suite_run.py`, `suite_require.py`, `run_record.py`, `random_order.py`, `wait_census.py`, `wait-census.sh`, `wait_report.py`, `suite_trim.py` | [suite-run.md](docs/internals/suite-run.md) |
 | `suite_results.py`, `results_command.py`, `log_cuts.py`, `run_console.py`, `failure_capture.py`, `crash_text.py`; `suite results`, `suite logs`, `--full-results` | [ci-results.md](docs/internals/ci-results.md), [CI_RESULTS.md](docs/CI_RESULTS.md) |
+<<<<<<< HEAD
+| `suite_queue.py`, `queue_state.py`, `queue_job.py`, `queue_scheduler.py`, `queue_machines.py`, `queue_attempts.py`, `queue_collect.py`, `queue_ops.py`, `queue_command.py`, `queue_control.py`, `queue_watch.py` (disk), `queue_summary.py`, `queue_hosts.py`, `queue_base.py`, `suite_schedule.py` | [queue-runner.md](docs/internals/queue-runner.md), which lists the other queue files |
+=======
 | `suite_queue.py`, `queue_command.py`, `queue_control.py`, `queue_watch.py` (disk), `queue_summary.py`, `queue_hosts.py`, `queue_base.py`, `suite_schedule.py` | [queue-runner.md](docs/internals/queue-runner.md), which lists the other queue files |
+>>>>>>> land-block
 | `queue_watch.py` (memory), `mem_watch.py`, `queue_share.py`, `host_capacity.py`; evictions, `suite queue --status` | [queue-host-sharing.md](docs/internals/queue-host-sharing.md) |
 | `suite_plan.py`, `queue_plan.py`, `suite_needs.py`, `suite_mdts.py`, `suite_nested.py`, `suite_slow.py`, `suite_inspect.py`, `suite_timings.py`, `ltsh_*.py`, `suite-data/` | [queue-planning.md](docs/internals/queue-planning.md) |
 | `suite_dial.py`, `suite_changes.py`; `--dial`, `--must-run`, `--changed-since` | [queue-dial.md](docs/internals/queue-dial.md) |
 | `suite_shape.py`; `--shape`, the VMs' default size | [queue-shapes.md](docs/internals/queue-shapes.md) |
-| `suite_fork.py`, `vm_fork.py`, `fork_net.py`, `fork_cache.py`, `shmrdma/daemon/forknet.c` | [queue-forks.md](docs/internals/queue-forks.md) |
-| `mount_state.py`; mounts kept between jobs, `suite queue --snapshots` | [queue-mounts.md](docs/internals/queue-mounts.md) |
+| `queue_forks.py`, `suite_fork.py`, `vm_fork.py`, `fork_net.py`, `fork_cache.py`, `shmrdma/daemon/forknet.c` | [queue-forks.md](docs/internals/queue-forks.md) |
+| `queue_mounts.py`, `mount_state.py`; mounts kept between jobs, `suite queue --snapshots` | [queue-mounts.md](docs/internals/queue-mounts.md) |
 | `suite_upgrade.py`, `upgrade-files.sh`; `suite queue --server-tree` | [interop-and-upgrade.md](docs/internals/interop-and-upgrade.md) |
 | `suite_flake.py`, `flake_stats.py`, `suite_capture.py` | [flake-farm.md](docs/internals/flake-farm.md), [FLAKE_FARM.md](docs/FLAKE_FARM.md) |
 | `bisect.py`, `bisect_search.py`, `bisect_hosts.py`, `cli/bisect.py` | [bisect.md](docs/internals/bisect.md) |

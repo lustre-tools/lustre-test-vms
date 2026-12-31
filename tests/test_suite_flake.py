@@ -22,9 +22,8 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import host_dump, queue_base, suite_run
+from ltvm_pkg import host_dump, queue_base, queue_ops, suite_run
 from ltvm_pkg import suite_flake as sf
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.flake_stats import Tally
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
 from tests.ltvm_script import load_ltvm
@@ -421,7 +420,7 @@ class TestConfig:
     def test_cluster(self, tmp_path: Path) -> None:
         cfg = _cfg(tmp_path, "--shape", "cluster")
         assert cfg["shape"] == "cluster"
-        assert sq.Ops(cfg, tmp_path).is_cluster(cfg["shape"])
+        assert queue_ops.Ops(cfg, tmp_path).is_cluster(cfg["shape"])
 
     def test_a_preset(self, tmp_path: Path) -> None:
         cfg = _cfg(tmp_path, "--shape", "ipv6")
@@ -796,7 +795,7 @@ class Guest:
         }
 
 
-class FakeOps(sq.Ops):
+class FakeOps(queue_ops.Ops):
     """Machines that exist once created, and a collect that writes the
     guest's scripted results.yml."""
 
@@ -1658,7 +1657,7 @@ class TestReleaseAndThaw:
         ops = FakeOps(st["config"], fdir, guest)
         ops.vms = {"own1"}
         ops.foreign = {"own3"}
-        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
         assert sf.cmd_release(str(fdir), True) == sf.EXIT_OK
         out = json.loads(capsys.readouterr().out)
         assert out == {
@@ -1688,7 +1687,7 @@ class TestReleaseAndThaw:
         del st["ended"]
         (fdir / sf.STATE).write_text(json.dumps(st))
         ops = FakeOps(st["config"], fdir, guest)
-        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
         with pytest.raises(SystemExit):
             sf.cmd_release(str(fdir), False)
         assert ops.calls == [] and guest.thawed == []
@@ -1722,7 +1721,7 @@ class TestReleaseAndThaw:
         ops = FakeOps(st["config"], fdir, guest)
         ops.vms = {"own1"}
         ops.fail_destroy = {"own1"}
-        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
         assert sf.cmd_release(str(fdir), False) == sf.EXIT_ERROR
         assert "own1: destroy failed" in capsys.readouterr().out
         after = json.loads((fdir / sf.STATE).read_text())["workers"]
@@ -1740,7 +1739,7 @@ class TestReleaseAndThaw:
         d = self._host_dump("own1")
         ops = FakeOps(st["config"], fdir, guest)
         ops.vms = {"own1"}
-        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
         assert sf.cmd_release(str(fdir), False) == sf.EXIT_OK
         assert ops.did("destroy", "own1") == 1
         saved = fdir / "frozen" / "own1" / "own1" / "crash" / d.name
@@ -1757,7 +1756,7 @@ class TestReleaseAndThaw:
         self._host_dump("own1")
         ops = FakeOps(st["config"], fdir, guest)
         ops.vms = {"own1"}
-        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
 
         def full(src: Path, dest: Path) -> None:
             raise OSError(28, "No space left on device")
@@ -1778,7 +1777,7 @@ class TestReleaseAndThaw:
         locked = self._host_dump("own1").parent
         ops = FakeOps(st["config"], fdir, guest)
         ops.vms = {"own1"}
-        monkeypatch.setattr(sf.suite_queue, "Ops", lambda cfg, d: ops)
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
         locked.chmod(0)
         try:
             if os.access(locked, os.R_OK):

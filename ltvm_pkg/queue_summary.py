@@ -28,6 +28,7 @@ from .queue_base import (
     suite_label,
     wait_label,
 )
+from .queue_job import Job
 from .vm_state import EXIT_ERROR, EXIT_OK, EXIT_UNMET
 
 # Skips the run's own exclusions make (EXCEPT, ALWAYS_EXCEPT, SLOW,
@@ -47,25 +48,25 @@ class Result:
     path: Path | None = None
 
 
-def job_results(qdir: Path, job: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def job_results(qdir: Path, job: Job) -> dict[str, dict[str, Any]]:
     """Each subtest's last word over the job's attempts.  In a job of an
     inner suite, the outer suite's rows are keyed SUITE/NAME."""
     return job_history(qdir, job)[1]
 
 
 def job_history(
-    qdir: Path, job: dict[str, Any]
+    qdir: Path, job: Job
 ) -> tuple[list[Result], dict[str, dict[str, Any]]]:
     """Every result of every attempt in the order they came, and
     job_results(), whose rows are some of the same objects."""
     history: list[Result] = []
     out: dict[str, dict[str, Any]] = {}
-    nested = "outer" in job
+    nested = bool(job.outer)
     # Siblings a job excluded (--only 75 --except 75a) are recorded as
     # skipped; they are another job's.
-    others = set(job.get("except") or []) - set(job.get("tests") or [])
+    others = set(job.except_ or []) - set(job.tests or [])
     protected: set[str] = set()
-    for att in job["attempts"]:
+    for att in job.attempts:
         excluded = others | set(retry_exclusions(job, att.get("only")))
         if att.get("dest") and (
             not att.get("timewarp_requested") or not att.get("collection_error")
@@ -87,7 +88,7 @@ def job_history(
                             name = f"{label}/{name}"
                         if name in excluded:
                             continue
-                        row = {"suite": label, **t, "job": job["id"]}
+                        row = {"suite": label, **t, "job": job.id}
                         history.append(Result(att, name, row, p))
                         if name in protected and t.get("status") in (
                             "PASS",
@@ -110,29 +111,27 @@ def job_history(
                 "name": f"test_{stopped}",
                 "status": None,
                 "error": f"guest run {att['verdict']} after this subtest started",
-                "job": job["id"],
+                "job": job.id,
             }
             history.append(Result(att, stopped, row))
             out[stopped] = row
     return history, out
 
 
-def not_run(
-    job: dict[str, Any], results: dict[str, dict[str, Any]]
-) -> list[str]:
+def not_run(job: Job, results: dict[str, dict[str, Any]]) -> list[str]:
     """Planned subtests with no result at all: the suite stopped early,
     or a retry began past them.  A finished run leaves every planned
     subtest a result, a skip included."""
-    if job["state"] not in ("done", "failed") or job.get("tests") is None:
+    if job.state not in ("done", "failed") or job.tests is None:
         return []
     skipped: set[str] = set()
-    if job["attempts"] and job["attempts"][-1].get("verdict") == "skip":
-        skipped.update(job["attempts"][-1].get("only") or job["tests"])
-    return [t for t in job["tests"] if t not in results and t not in skipped]
+    if job.attempts and job.attempts[-1].get("verdict") == "skip":
+        skipped.update(job.attempts[-1].get("only") or job.tests)
+    return [t for t in job.tests if t not in results and t not in skipped]
 
 
 def outer_result(
-    job: dict[str, Any], results: dict[str, dict[str, Any]]
+    job: Job, results: dict[str, dict[str, Any]]
 ) -> dict[str, Any] | None:
     """What a job of an inner suite says of the outer subtest: its own
     row, but FAIL when anything inside failed, since sanity-compr's
@@ -141,11 +140,12 @@ def outer_result(
     label = job_label(job, results, missing)
     if label in ("pending", "running", "not run"):
         return None
-    test = job["outer"]["subtest"]
+    outer = job.outer or {}
+    test = outer["subtest"]
     row = {
-        "suite": job["outer"]["suite"],
+        "suite": outer["suite"],
         "name": f"test_{test}",
-        "job": job["id"],
+        "job": job.id,
         "status": "PASS",
         **results.get(suite_label(job), {}),
     }
@@ -164,23 +164,23 @@ def outer_result(
 
 
 def outer_results(
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
     results: dict[str, dict[str, dict[str, Any]]],
     excluded: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Each outer subtest over the jobs its inner suite was cut into (one
     entry per suite, environment and subtest)."""
-    parts: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    parts: dict[tuple[str, ...], list[Job]] = {}
     for job in jobs:
-        if "outer" in job:
-            key = (suite_label(job), *sorted(job.get("env") or []))
+        if job.outer:
+            key = (suite_label(job), *sorted(job.env or []))
             parts.setdefault(key, []).append(job)
     out = []
     for mine in parts.values():
-        rows = [outer_result(j, results[j["id"]]) for j in mine]
+        rows = [outer_result(j, results[j.id]) for j in mine]
         ran = [r for r in rows if r]
         bad = [r for r in ran if r["status"] not in ("PASS", "SKIP")]
-        tags = {j.get("tag") for j in mine}
+        tags = {j.tag for j in mine}
         broken = [
             f"failed before the run: {x['subtest']}"
             for x in excluded
@@ -196,10 +196,10 @@ def outer_results(
             status = "PASS"
         out.append(
             {
-                **mine[0]["outer"],
-                "env": mine[0].get("env") or [],
+                **(mine[0].outer or {}),
+                "env": mine[0].env or [],
                 "shape": job_shape(mine[0]),
-                "inner_suite": mine[0]["suite"],
+                "inner_suite": mine[0].suite,
                 "status": status,
                 "duration": sum(
                     int(r["duration"])
@@ -215,7 +215,7 @@ def outer_results(
                         + broken
                     )
                 ),
-                "jobs": [j["id"] for j in mine],
+                "jobs": [j.id for j in mine],
                 "failed_jobs": [r["job"] for r in bad],
             }
         )
@@ -223,16 +223,16 @@ def outer_results(
 
 
 def job_label(
-    job: dict[str, Any],
+    job: Job,
     results: dict[str, dict[str, Any]],
     missing: list[str] | None = None,
 ) -> str:
-    if not job["attempts"]:
-        return "not run" if job["state"] != "pending" else "pending"
-    last = job["attempts"][-1]["verdict"]
-    if job["state"] == "running":
+    if not job.attempts:
+        return "not run" if job.state != "pending" else "pending"
+    last = job.attempts[-1]["verdict"]
+    if job.state == "running":
         return "running"
-    if any(a.get("uncollected_failure") for a in job["attempts"]):
+    if any(a.get("uncollected_failure") for a in job.attempts):
         return "fail"
     if last in ("done", "skip"):
         bad = missing or any(
@@ -258,12 +258,12 @@ def _default_size(cfg: dict[str, Any], shape: str) -> tuple[int, int, int]:
     return suite_shape.size(spec)
 
 
-def placed_skip(job: dict[str, Any], r: dict[str, Any]) -> bool:
+def placed_skip(job: Job, r: dict[str, Any]) -> bool:
     """A skip of a subtest the split file put on this job's shape, for
     a reason other than the run's own exclusions: the shape may be too
     small for it."""
     return (
-        bool(job.get("placed"))
+        bool(job.placed)
         and r.get("status") == "SKIP"
         and not _EXCLUDED_SKIP.match(str(r.get("error") or ""))
     )
@@ -279,7 +279,7 @@ def mandatory_report(
     qdir: Path,
     state: dict[str, Any],
     results: dict[str, dict[str, dict[str, Any]]] | None = None,
-    job: dict[str, Any] | None = None,
+    job: Job | None = None,
 ) -> dict[str, Any] | None:
     """Each mandatory subtest's outcome (suite_require's report) in
     every queued selection that runs it, only *job*'s with *job*, and
@@ -292,17 +292,18 @@ def mandatory_report(
         "require"
     ) or suite_require.DEFAULT_MODE
     cache = dict(results or {})
+    jobs: list[Job] = state["jobs"]
     tests: list[dict[str, Any]] = []
     for m in rec.get("subtests", ()):
         name = m["subtest"]
         for tag in m.get("jobs") or []:
             runs = [
                 j
-                for j in state["jobs"]
-                if j.get("tag", j["suite"]) == tag
+                for j in jobs
+                if (j.tag or j.suite) == tag
                 and (
-                    j.get("tests") is None
-                    or name in j["tests"]
+                    j.tests is None
+                    or name in j.tests
                     or runs_outer(j, m["suite"], name)
                 )
             ]
@@ -310,16 +311,16 @@ def mandatory_report(
                 continue
             rows = []
             for j in runs:
-                if j["id"] not in cache:
-                    cache[j["id"]] = job_results(qdir, j)
+                if j.id not in cache:
+                    cache[j.id] = job_results(qdir, j)
                 if runs_outer(j, m["suite"], name):
-                    if row := outer_result(j, cache[j["id"]]):
+                    if row := outer_result(j, cache[j.id]):
                         rows.append(row)
-                elif name in cache[j["id"]]:
-                    rows.append(cache[j["id"]][name])
+                elif name in cache[j.id]:
+                    rows.append(cache[j.id][name])
             entry = suite_require.outcome(name, rows)
             if not rows and any(
-                j["attempts"] and j["attempts"][-1].get("verdict") == "skip"
+                j.attempts and j.attempts[-1].get("verdict") == "skip"
                 for j in runs
             ):
                 entry.update(
@@ -333,7 +334,7 @@ def mandatory_report(
                     "suite": m["suite"],
                     "tag": tag,
                     **entry,
-                    "jobs": [j["id"] for j in runs],
+                    "jobs": [j.id for j in runs],
                     "why": m.get("reasons") or [],
                 }
             )
@@ -366,9 +367,9 @@ def mandatory_report(
     return report
 
 
-def runs_outer(job: dict[str, Any], suite: str, test: str) -> bool:
+def runs_outer(job: Job, suite: str, test: str) -> bool:
     """Is the job a share of *suite*'s *test*, which runs a suite?"""
-    return job.get("outer") == {"suite": suite, "subtest": test}
+    return job.outer == {"suite": suite, "subtest": test}
 
 
 def mandatory_line(m: dict[str, Any]) -> str:
@@ -387,6 +388,7 @@ def _order_check(qdir: Path, att: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
+    jobs: list[Job] = state["jobs"]
     suites: dict[str, dict[str, Any]] = {}
     jobs_out: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
@@ -414,18 +416,18 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             },
         )
 
-    for job in state["jobs"]:
-        res = results[job["id"]] = job_results(qdir, job)
+    for job in jobs:
+        res = results[job.id] = job_results(qdir, job)
         missing = not_run(job, res)
         label = job_label(job, res, missing)
-        tag = job.get("tag", job["suite"])
-        s = bucket(tag, suite_label(job), job_shape(job), job["env"])
+        tag = job.tag or job.suite
+        s = bucket(tag, suite_label(job), job_shape(job), job.env or [])
         s["jobs"] += 1
         if label not in ("pass", "fail", "skip"):
             s["jobs_failed"] += 1
         for name, r in res.items():
             st = r.get("status")
-            if "outer" in job and name == suite_label(job):
+            if job.outer and name == suite_label(job):
                 continue  # outer_results
             if name.rpartition("/")[2] in FRAMEWORK_STEPS and st in (
                 "PASS",
@@ -446,13 +448,13 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                             "name": name,
                             "shape": job_shape(job),
                             "error": r.get("error", ""),
-                            "job": job["id"],
+                            "job": job.id,
                         }
                     )
             else:
                 s["fail"] += 1
                 failures.append(r)
-        for att in job["attempts"]:
+        for att in job.attempts:
             if att.get("uncollected_failure"):
                 s["fail"] += 1
                 failures.append(
@@ -461,19 +463,19 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                         "name": f"run {att['run_id']}",
                         "status": "results unavailable",
                         "error": f"completed with rc={att.get('rc')}",
-                        "job": job["id"],
+                        "job": job.id,
                     }
                 )
-        if check_placed and job.get("placed") and label == "skip":
+        if check_placed and job.placed and label == "skip":
             # The suite skipped itself before any subtest (too few
             # clients for it, say): every placed subtest went unrun.
             placed_skips.append(
                 {
                     "suite": suite_label(job),
-                    "name": " ".join(job.get("tests") or []) or "(suite)",
+                    "name": " ".join(job.tests or []) or "(suite)",
                     "shape": job_shape(job),
                     "error": "the suite skipped itself",
-                    "job": job["id"],
+                    "job": job.id,
                 }
             )
         s["not_run"] += len(missing)
@@ -483,11 +485,11 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                     "suite": suite_label(job),
                     "name": f"test_{t}",
                     "status": "not run",
-                    "job": job["id"],
+                    "job": job.id,
                 }
             )
         wall = 0.0
-        for att in job["attempts"]:
+        for att in job.attempts:
             if att.get("ended"):
                 took = att["ended"] - att["started"]
                 wall += took
@@ -495,14 +497,14 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                 busy[sh] = busy.get(sh, 0.0) + took
         jobs_out.append(
             {
-                "id": job["id"],
+                "id": job.id,
                 "suite": suite_label(job),
                 "shape": job_shape(job),
                 "result": label,
-                "state": job["state"],
-                "est_s": job["est"],
+                "state": job.state,
+                "est_s": job.est,
                 "wall_s": round(wall),
-                "evictions": int(job.get("evictions") or 0),
+                "evictions": int(job.evictions or 0),
                 "attempts": [
                     {
                         "vm": a["vm"],
@@ -552,7 +554,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                         **({"start": a["start"]} if a.get("start") else {}),
                         **_order_check(qdir, a),
                     }
-                    for a in job["attempts"]
+                    for a in job.attempts
                 ],
             }
         )
@@ -574,16 +576,14 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                     "job": "pre-run",
                 }
             )
-    outers = outer_results(state["jobs"], results, excluded)
+    outers = outer_results(jobs, results, excluded)
     for o in outers:
         # Beside the outer suite's other subtests, if any ran.
         tag = next(
             (
-                j.get("tag", j["suite"])
-                for j in state["jobs"]
-                if j["suite"] == o["suite"]
-                and "outer" not in j
-                and j["env"] == o["env"]
+                (j.tag or j.suite)
+                for j in jobs
+                if j.suite == o["suite"] and not j.outer and j.env == o["env"]
             ),
             suite_plan.SuiteSpec(o["suite"], o["env"]).tag,
         )
@@ -618,8 +618,8 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         "suites": list(suites.values()),
         "slow_left_out": [
             f"{suite_label(job)} {name.removeprefix('test_')}"
-            for job in state["jobs"]
-            for name, r in results[job["id"]].items()
+            for job in jobs
+            for name, r in results[job.id].items()
             if r.get("status") == "SKIP"
             and str(r.get("error") or "").startswith("skipping SLOW test ")
         ],
@@ -639,13 +639,13 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         "placed_skips": placed_skips,
         "mount_state_changes": [
             {
-                "job": j["id"],
+                "job": j.id,
                 "vm": a["vm"],
                 "changed": a["mount_state"]["changed"],
                 "suspects": a["mount_state"].get("suspects") or [],
             }
-            for j in state["jobs"]
-            for a in j["attempts"]
+            for j in jobs
+            for a in j.attempts
             if (a.get("mount_state") or {}).get("changed")
         ],
         "cost": cost,
@@ -689,8 +689,8 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
     out["result"] = "fail" if reasons else "pass"
     out["fail_reasons"] = reasons
     preflight = []
-    for job in state["jobs"]:
-        for attempt in job["attempts"]:
+    for job in jobs:
+        for attempt in job.attempts:
             if not attempt.get("dest"):
                 continue
             report = qdir / attempt["dest"] / ltsh_preflight.REPORT
@@ -701,7 +701,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                         test, key, message = parts
                         preflight.append(
                             {
-                                "job": job["id"],
+                                "job": job.id,
                                 "suite": suite_label(job),
                                 "subtest": test,
                                 "field": key,
@@ -733,10 +733,11 @@ def _snapshot_summary(state: dict[str, Any]) -> dict[str, Any] | None:
     snapshots and restores took."""
     if not (state.get("config") or {}).get("snapshots"):
         return None
+    jobs: list[Job] = state["jobs"]
     starts: dict[str, int] = {}
     restore_s: list[float] = []
-    for j in state["jobs"]:
-        for a in j["attempts"]:
+    for j in jobs:
+        for a in j.attempts:
             st = a.get("start") or {}
             how = str(st.get("from") or "unknown")
             starts[how] = starts.get(how, 0) + 1
@@ -771,7 +772,8 @@ def _watch_summary(
     """Evictions and pauses, and the test work they cost: an evicted
     attempt's run, less its time paused, is run again; a pause holds
     the machine with its job stopped."""
-    atts = [a for j in state["jobs"] for a in j["attempts"]]
+    jobs: list[Job] = state["jobs"]
+    atts = [a for j in jobs for a in j.attempts]
     events = state.get("watch_events") or []
     if not events and not any(
         a.get("verdict") == "evicted" or a.get("pauses") for a in atts

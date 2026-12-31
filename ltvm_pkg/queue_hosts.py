@@ -36,6 +36,7 @@ from . import (
     queue_base,
     queue_command,
     queue_control,
+    queue_ops,
     queue_plan,
     queue_summary,
     suite_queue,
@@ -46,6 +47,7 @@ from . import (
 from .bisect_hosts import Host, HostError
 from .qemu_run import die
 from .queue_base import LOG, STATE, _fmt, job_shape
+from .queue_job import Job, dumps, read_state
 from .vm_state import EXIT_ERROR, EXIT_OK
 
 HOSTS = "hosts.json"
@@ -147,9 +149,9 @@ def _refusal(fn: Any, *args: Any) -> str | None:
     return None
 
 
-def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    """What this host has for a queue of *cfg* whose jobs, as {"shape",
-    "kind"}, are *jobs*, and what would stop it."""
+def report(cfg: dict[str, Any], jobs: list[Job]) -> dict[str, Any]:
+    """What this host has for a queue of *cfg* whose jobs are *jobs* (from
+    another host, only their shapes and kinds), and what would stop it."""
     from . import rootless
     from .suite_run import state_root
 
@@ -185,7 +187,7 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
     q = suite_queue.Queue(
         here,
         {"config": cfg, "jobs": jobs, "vms": []},
-        suite_queue.Ops(cfg, here),
+        queue_ops.Ops(cfg, here),
     )
     if names := queue_command.machines_in_the_way(q):
         problems.append(
@@ -208,7 +210,7 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _boots(
-    cfg: dict[str, Any], jobs: list[dict[str, Any]]
+    cfg: dict[str, Any], jobs: list[Job]
 ) -> tuple[dict[str, str], list[str]]:
     """The kernel this host boots for each target, kernel and variant the
     jobs' machines ask for, and which of them it has no image for."""
@@ -240,20 +242,19 @@ def _boots(
 def answer_probe(text: str) -> int:
     """`ltvm suite queue --probe-host JSON`, run on a queue's host."""
     request = json.loads(text)
-    print(json.dumps(report(request["config"], request["jobs"])))
+    jobs = [Job.from_dict(j) for j in request["jobs"]]
+    print(json.dumps(report(request["config"], jobs)))
     return EXIT_OK
 
 
-def probe(
-    h: Host, cfg: dict[str, Any], jobs: list[dict[str, Any]]
-) -> dict[str, Any]:
+def probe(h: Host, cfg: dict[str, Any], jobs: list[Job]) -> dict[str, Any]:
     """report(), on *h*."""
     used = {job_shape(j) for j in jobs}
     asked = {**host_config(h, cfg), "random_order": None}
     asked["shapes"] = {n: s for n, s in cfg["shapes"].items() if n in used}
-    kinds = [{"shape": job_shape(j), "kind": j["kind"]} for j in jobs]
     if not h.remote:
-        return report(asked, kinds)
+        return report(asked, jobs)
+    kinds = [{"shape": job_shape(j), "kind": j.kind} for j in jobs]
     request = json.dumps({"config": asked, "jobs": kinds})
     p = h.run(
         [
@@ -302,7 +303,7 @@ def on_all(hosts: list[Host], fn: Any) -> dict[str, Any]:
 
 
 def check_hosts(
-    hosts: list[Host], cfg: dict[str, Any], jobs: list[dict[str, Any]]
+    hosts: list[Host], cfg: dict[str, Any], jobs: list[Job]
 ) -> dict[str, dict[str, Any]]:
     """Each host's report(); dies when one cannot take part, or they
     would not test the same thing."""
@@ -347,7 +348,7 @@ class Share:
 
     host: Host
     room: suite_schedule.Host
-    jobs: list[dict[str, Any]] = field(default_factory=list)
+    jobs: list[Job] = field(default_factory=list)
     work: float = 0.0
     longest: float = 0.0
 
@@ -384,12 +385,12 @@ class Share:
 
 def assign(
     jobs: list[suite_schedule.Job], shares: list[Share]
-) -> dict[str, list[dict[str, Any]]]:
+) -> dict[str, list[Job]]:
     """Give each suite, longest first, to the host that would then finish
     earliest.  A suite is never split."""
     suites: dict[str, list[suite_schedule.Job]] = {}
     for j in jobs:
-        suites.setdefault(j.entry.get("tag", j.entry["suite"]), []).append(j)
+        suites.setdefault(j.entry.tag or j.entry.suite, []).append(j)
     for tag, suite in sorted(
         suites.items(), key=lambda kv: -sum(j.estimate for j in kv[1])
     ):
@@ -406,16 +407,16 @@ def assign(
         shares[i].work, shares[i].longest = got
         shares[i].jobs += [j.entry for j in suite]
     # In the plan's order, which a random order set.
-    at = {j.entry["id"]: n for n, j in enumerate(jobs)}
+    at = {j.entry.id: n for n, j in enumerate(jobs)}
     for s in shares:
-        s.jobs.sort(key=lambda e: at[e["id"]])
+        s.jobs.sort(key=lambda e: at[e.id])
     return {s.host.name: s.jobs for s in shares}
 
 
 def plan(
     texts: list[str],
     cfg: dict[str, Any],
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
     planning: suite_queue.Queue,
 ) -> tuple[list[Share], dict[str, dict[str, Any]]]:
     hosts = parse_hosts(texts)
@@ -438,7 +439,7 @@ def plan(
         for h in hosts
         for got in (found[h.name],)
     ]
-    assign([planning.scheduled_job(j) for j in jobs], shares)
+    assign([planning.scheduler.scheduled_job(j) for j in jobs], shares)
     return shares, found
 
 
@@ -447,7 +448,7 @@ def share_lines(shares: list[Share]) -> list[str]:
     for s in shares:
         tags: dict[str, int] = {}
         for j in s.jobs:
-            tag = j.get("tag", j["suite"])
+            tag = j.tag or j.suite
             tags[tag] = tags.get(tag, 0) + 1
         out.append(
             f"host {s.host.name}: "
@@ -470,7 +471,7 @@ def _key(what: str) -> str:
     ]
 
 
-def tree_targets(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> set[str]:
+def tree_targets(cfg: dict[str, Any], jobs: list[Job]) -> set[str]:
     from .vm_state import DEFAULT_TARGET
 
     return {
@@ -596,7 +597,7 @@ class Spread:
                 each_tree(theirs, place)
             local.mkdir(parents=True, exist_ok=True)
             (local / STATE).write_text(
-                json.dumps(
+                dumps(
                     {
                         "version": 1,
                         "config": theirs,
@@ -604,8 +605,7 @@ class Spread:
                         "vms": [],
                         "started": queue_base.now(),
                         "finished": None,
-                    },
-                    indent=1,
+                    }
                 )
             )
             self.hosts[h.name] = h
@@ -614,7 +614,7 @@ class Spread:
                 "qdir": there,
                 "trees": trees,
                 "targets": sorted(tree_targets(cfg, s.jobs)),
-                "jobs": [j["id"] for j in s.jobs],
+                "jobs": [j.id for j in s.jobs],
                 "sent": False,
                 "launches": 0,
                 "copied": False,
@@ -775,7 +775,7 @@ class Spread:
         if not lost:
             state["finished"] = queue_base.now()
         tmp = self.qdir / f".{STATE}.tmp"
-        tmp.write_text(json.dumps(state, indent=1))
+        tmp.write_text(dumps(state))
         os.replace(tmp, self.qdir / STATE)
         summary = queue_summary.summarize(self.qdir, state)
         summary["hosts"] = {
@@ -804,28 +804,29 @@ class Spread:
         """The plan's state with each job as its host left it: paths
         relative to this queue's directory, and machines named
         HOST:NAME."""
-        state: dict[str, Any] = json.loads((self.qdir / STATE).read_text())
-        ran: dict[str, dict[str, Any]] = {}
+        state = read_state(self.qdir / STATE)
+        ran: dict[str, Job] = {}
         vms: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
         for name in self.record["hosts"]:
             try:
-                theirs = json.loads((self.copy_of(name) / STATE).read_text())
+                theirs = read_state(self.copy_of(name) / STATE)
             except (OSError, ValueError):
                 continue
-            for job in theirs["jobs"]:
-                if job.get("vm"):
-                    job["vm"] = f"{name}:{job['vm']}"
-                for a in job["attempts"]:
+            jobs: list[Job] = theirs["jobs"]
+            for job in jobs:
+                if job.vm:
+                    job.vm = f"{name}:{job.vm}"
+                for a in job.attempts:
                     a["vm"] = f"{name}:{a['vm']}"
                     for key in ("dest", "diagnostics"):
                         if a.get(key):
                             a[key] = f"hosts/{name}/{a[key]}"
-                ran[job["id"]] = job
+                ran[job.id] = job
             for rec in theirs["vms"]:
                 vms.append({**rec, "name": f"{name}:{rec['name']}"})
             events += theirs.get("watch_events") or []
-        state["jobs"] = [ran.get(j["id"], j) for j in state["jobs"]]
+        state["jobs"] = [ran.get(j.id, j) for j in state["jobs"]]
         state["vms"] = vms
         if events:
             state["watch_events"] = events
@@ -848,7 +849,7 @@ def start(
 ) -> int:
     """Run the planned queue *state*, in *qdir*, on its hosts."""
     spread = Spread(qdir, use_json)
-    (qdir / STATE).write_text(json.dumps(state, indent=1))
+    (qdir / STATE).write_text(dumps(state))
     spread.prepare(shares, found, state["config"])
     spread.log(f"queue in {qdir}")
     return spread.run()

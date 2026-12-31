@@ -353,17 +353,24 @@ class TestJudge:
             "jobs": [
                 {
                     "id": "j1",
+                    "suite": "sanity",
                     "state": "done",
                     "attempts": [{"verdict": "evicted", "dest": "x"}, a],
                     "bisect": {"commit": "c1"},
                 },
                 {
                     "id": "j2",
+                    "suite": "sanity",
                     "state": "pending",
                     "attempts": [],
                     "bisect": {"commit": "c2"},
                 },
-                {"id": "other", "state": "done", "attempts": [a]},
+                {
+                    "id": "other",
+                    "suite": "sanity",
+                    "state": "done",
+                    "attempts": [a],
+                },
             ]
         }
         (tmp_path / queue_base.STATE).write_text(json.dumps(state))

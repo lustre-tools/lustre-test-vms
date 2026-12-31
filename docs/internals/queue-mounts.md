@@ -1,7 +1,7 @@
 # The suite queue: kept mounts and snapshots
 
-Read this before changing `mount_state.py`, `keep_mounted`, `reuse` and
-`run_key` in `suite_queue.py` and `suite_run.py`, or `suite queue
+Read this before changing `queue_mounts.py`, `mount_state.py`,
+`keep_mounted` and `reuse` in `suite_run.py`, or `suite queue
 --snapshots`.  Memory snapshots themselves are in
 [docs/CLUSTER_SNAPSHOTS.md](../CLUSTER_SNAPSHOTS.md).
 

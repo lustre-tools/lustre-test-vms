@@ -15,6 +15,7 @@ from ltvm_pkg import (
     mem_snapshot,
     queue_base,
     queue_command,
+    queue_ops,
     queue_plan,
     queue_summary,
     queue_watch,
@@ -22,6 +23,7 @@ from ltvm_pkg import (
     suite_shape,
 )
 from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 from tests.test_suite_queue_control import _statvfs
 
@@ -45,7 +47,7 @@ class SnapOps(FakeOps):
     def snapshot_refusal(self, name: str, shape: str) -> str | None:
         return self.refusal
 
-    def mount(self, vm: str, job: dict[str, Any], run_id: str) -> None:
+    def mount(self, vm: str, job: Job, run_id: str) -> None:
         self._call("mount", vm)
         verdict = "died" if self.mount_fails else "done"
         self.runs[run_id] = (vm, {"verdict": verdict, "results": []})
@@ -61,7 +63,7 @@ class SnapOps(FakeOps):
         self._call("snapshot", name)
         if self.snapshot_fails:
             return None
-        return {"tag": sq.SNAPSHOT_TAG, "bytes": 2 * G, "timings": {}}
+        return {"tag": queue_ops.SNAPSHOT_TAG, "bytes": 2 * G, "timings": {}}
 
     def restore(self, name: str, shape: str) -> dict[str, Any] | None:
         self._call("restore", name)
@@ -71,7 +73,7 @@ class SnapOps(FakeOps):
                 self.stopped.add(name)
             return None
         self.stopped.discard(name)
-        return {"tag": sq.SNAPSHOT_TAG, "timings": {"total_s": 3.0}}
+        return {"tag": queue_ops.SNAPSHOT_TAG, "timings": {"total_s": 3.0}}
 
     def run_states(self, name: str, shape: str) -> dict[str, str]:
         if name in self.stopped or name not in self.vms:
@@ -93,13 +95,11 @@ def _steps(ops: FakeOps) -> list[str]:
     return out
 
 
-def _starts(jobs: list[dict[str, Any]]) -> list[str]:
-    return [a["start"]["from"] for j in jobs for a in j["attempts"]]
+def _starts(jobs: list[Job]) -> list[str]:
+    return [a["start"]["from"] for j in jobs for a in j.attempts]
 
 
-def _run(
-    tmp_path: Path, jobs: list[dict[str, Any]], ops: SnapOps, **cfg: Any
-) -> sq.Queue:
+def _run(tmp_path: Path, jobs: list[Job], ops: SnapOps, **cfg: Any) -> sq.Queue:
     q = _queue(tmp_path, jobs, ops, max_vms=1, snapshots=True, **cfg)
     q.run()
     return q
@@ -114,7 +114,7 @@ class TestSnapshotStarts:
             _job("sanityn.1of2", ["1"], 550),
             _job("sanity-dom.1of1", ["2"], 500),
         ]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         q = _run(tmp_path, jobs, ops)
         assert _steps(ops) == [
             "create",
@@ -138,7 +138,7 @@ class TestSnapshotStarts:
         assert _starts(jobs) == ["snapshot", "restore", "restore"]
         base = q.state["vms"][0]["snapshot"]["base"]
         assert base and (tmp_path / base).is_file()
-        assert all(a["state_base"] == base for j in jobs for a in j["attempts"])
+        assert all(a["state_base"] == base for j in jobs for a in j.attempts)
         summary = queue_summary.summarize(tmp_path, q.state)
         assert summary["snapshots"]["starts"] == {"restore": 2, "snapshot": 1}
         assert summary["snapshots"]["restores"] == 2
@@ -151,7 +151,7 @@ class TestSnapshotStarts:
             _job("sanityn.1of1", ["1"], 550),
             _job("sanity.2of2", ["2"], 500),
         ]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         _run(tmp_path, jobs, ops)
         assert _steps(ops) == [
             "create",
@@ -199,7 +199,7 @@ class TestSnapshotStarts:
         assert [w for w, _ in ops.calls].count("create") == 1
         assert "save_crash" in [w for w, _ in ops.calls]
         assert _starts(jobs) == ["snapshot", "restore"]
-        assert jobs[0]["state"] == "done"
+        assert jobs[0].state == "done"
 
     def test_a_fresh_job_runs_on_a_restored_machine(
         self, tmp_path: Path
@@ -209,8 +209,8 @@ class TestSnapshotStarts:
             _job("sanity.64", ["64"], 300),
         ]
         for j in jobs:
-            j["fresh"] = True
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+            j.fresh = True
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         _run(tmp_path, jobs, ops)
         # Without snapshots the second needs a VM of its own.
         assert [w for w, _ in ops.calls].count("create") == 1
@@ -223,8 +223,8 @@ class TestSnapshotStarts:
         # leaves its mount, but a fresh job never takes it.
         jobs = [_job(f"sanity.r{i}", ["1"], 600 - i) for i in range(3)]
         for j in jobs:
-            j["fresh"] = True
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+            j.fresh = True
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         _run(tmp_path, jobs, ops)
         assert [w for w, _ in ops.calls].count("create") == 1
         assert _starts(jobs) == ["snapshot", "restore", "restore"]
@@ -234,8 +234,8 @@ class TestSnapshotStarts:
     ) -> None:
         jobs = [_job(f"sanity.r{i}", ["1"], 600 - i) for i in range(2)]
         for j in jobs:
-            j["fresh"] = True
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+            j.fresh = True
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         ops.refusal = "local NVMe disks"
         _run(tmp_path, jobs, ops)
         assert [w for w, _ in ops.calls].count("create") == 2
@@ -243,15 +243,15 @@ class TestSnapshotStarts:
 
     def test_another_environment_formats(self, tmp_path: Path) -> None:
         jobs = [_job("sanity.1", ["1"], 600), _job("sanity.2", ["2"], 500)]
-        jobs[1]["env"] = ["SHARED_KEY=true"]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        jobs[1].env = ["SHARED_KEY=true"]
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         _run(tmp_path, jobs, ops)
         assert _starts(jobs) == ["snapshot", "format"]
         assert "restore" not in [w for w, _ in ops.calls]
 
     def test_without_the_flag_nothing_changes(self, tmp_path: Path) -> None:
         jobs = [_job("sanity.1", ["1"], 600), _job("sanityn.1", ["1"], 500)]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
         calls = [w for w, _ in ops.calls]
@@ -263,7 +263,7 @@ class TestSnapshotStarts:
 class TestFallbacks:
     def test_a_refused_machine_formats(self, tmp_path: Path) -> None:
         jobs = [_job("sanity.1", ["1"], 600), _job("sanityn.1", ["1"], 500)]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         ops.refusal = "a shmrdma device"
         q = _run(tmp_path, jobs, ops)
         assert _starts(jobs) == ["format", "format"]
@@ -276,7 +276,7 @@ class TestFallbacks:
         self, tmp_path: Path
     ) -> None:
         jobs = [_job("sanity.1", ["1"], 600), _job("sanityn.1", ["1"], 500)]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         ops.snapshot_fails = True
         _run(tmp_path, jobs, ops)
         assert _starts(jobs) == ["mounted", "format"]
@@ -287,7 +287,7 @@ class TestFallbacks:
         ops.mount_fails = True
         _run(tmp_path, jobs, ops)
         assert _starts(jobs) == ["format"]
-        assert jobs[0]["attempts"][0]["start"]["mount_failed"]
+        assert jobs[0].attempts[0]["start"]["mount_failed"]
 
     def test_a_refused_restore_cleans_up_and_formats(
         self, tmp_path: Path
@@ -297,26 +297,26 @@ class TestFallbacks:
             _job("sanityn.1", ["1"], 500),
             _job("sanity-dom.1", ["2"], 400),
         ]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         ops.restore_fails = ["refused"]
         _run(tmp_path, jobs, ops)
         # The job the restore failed for formats; so does the next, by
         # the rule without snapshots (another suite than the last).
         assert _starts(jobs) == ["snapshot", "format", "format"]
         assert [w for w, _ in ops.calls].count("restore") == 1
-        assert jobs[1]["attempts"][0]["start"]["restore_failed"]
+        assert jobs[1].attempts[0]["start"]["restore_failed"]
 
     def test_a_restore_that_stops_the_machine_remakes_it(
         self, tmp_path: Path
     ) -> None:
         jobs = [_job("sanity.1", ["1"], 600), _job("sanityn.1", ["1"], 500)]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         ops.restore_fails = ["stopped"]
         _run(tmp_path, jobs, ops)
         assert [w for w, _ in ops.calls].count("create") == 2
         # Not counted against the job: one attempt, on the new machine.
-        assert len(jobs[1]["attempts"]) == 1
-        assert jobs[1]["state"] == "done"
+        assert len(jobs[1].attempts) == 1
+        assert jobs[1].state == "done"
         assert _starts(jobs) == ["snapshot", "snapshot"]
 
     def test_repeated_lost_restores_turn_the_shape_off(
@@ -328,11 +328,11 @@ class TestFallbacks:
             _job("c.1", ["1"], 400),
             _job("d.1", ["1"], 300),
         ]
-        ops = SnapOps({j["id"]: [_pass(j["tests"])] for j in jobs})
+        ops = SnapOps({j.id: [_pass(j.tests)] for j in jobs})
         ops.restore_fails = ["stopped", "stopped"]
         q = _run(tmp_path, jobs, ops)
-        assert all(j["state"] == "done" for j in jobs)
-        assert q.snap_off == {"single": "2 snapshots or restores failed"}
+        assert all(j.state == "done" for j in jobs)
+        assert q.mounts.snap_off == {"single": "2 snapshots or restores failed"}
         assert _starts(jobs)[-1] == "format"
 
 
@@ -343,17 +343,17 @@ class TestPlanAndRoom:
         from ltvm_pkg.whpx import SNAPSHOT_QUEUE_ENV
 
         cfg = {"vcpus": 2, "mem": 1024, "snapshots": True}
-        assert sq.Ops(cfg, tmp_path)._snapshot_env("single") == {
+        assert queue_ops.Ops(cfg, tmp_path)._snapshot_env("single") == {
             SNAPSHOT_QUEUE_ENV: "1"
         }
         assert (
-            sq.Ops(
+            queue_ops.Ops(
                 {**cfg, "create_opts": ["--ost-pi"]}, tmp_path
             )._snapshot_env("single")
             == {}
         )
         assert (
-            sq.Ops({**cfg, "snapshots": False}, tmp_path)._snapshot_env(
+            queue_ops.Ops({**cfg, "snapshots": False}, tmp_path)._snapshot_env(
                 "single"
             )
             == {}
@@ -501,14 +501,12 @@ class TestRecord:
 
     def test_the_queue_writes_how_a_job_started(self, tmp_path: Path) -> None:
         jobs = [_job("sanity.1", ["1"], 600), _job("sanityn.1", ["1"], 500)]
-        scripts = {j["id"]: [_pass(j["tests"])] for j in jobs}
+        scripts = {j.id: [_pass(j.tests)] for j in jobs}
         for j in jobs:
-            scripts[j["id"]][0]["record"] = {"schema": 1}
+            scripts[j.id][0]["record"] = {"schema": 1}
         ops = SnapOps(scripts)
         _run(tmp_path, jobs, ops)
-        recs = [
-            run_record.load(tmp_path / j["attempts"][0]["dest"]) for j in jobs
-        ]
+        recs = [run_record.load(tmp_path / j.attempts[0]["dest"]) for j in jobs]
         assert [r and r["start"]["from"] for r in recs] == [
             "snapshot",
             "restore",
@@ -528,7 +526,7 @@ class TestResumeOnAHostWithout:
         seen: list[dict[str, Any]] = []
 
         def init(
-            self: sq.Queue, qdir: Path, state: dict, ops: sq.Ops, j: bool
+            self: sq.Queue, qdir: Path, state: dict, ops: queue_ops.Ops, j: bool
         ) -> None:
             self.ops = ops
             self.log = logged.append  # type: ignore[method-assign]

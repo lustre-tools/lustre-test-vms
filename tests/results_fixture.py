@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ltvm_pkg import queue_summary, suite_results
+from ltvm_pkg.queue_job import read_state
 
 EPOCH = 1798690800
 _EQUALS = "=" * 56
@@ -39,7 +40,7 @@ def text_of(root: Path, log: dict[str, Any]) -> str:
 def agrees(root: Path) -> None:
     """The results document of the queue in *root* counts what its
     summary.json does."""
-    state = json.loads((root / "queue.json").read_text())
+    state = read_state(root / "queue.json")
     summary = queue_summary.summarize(root, state)
     doc = suite_results.document(root)
     if state.get("finished"):

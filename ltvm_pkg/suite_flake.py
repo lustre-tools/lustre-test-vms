@@ -53,14 +53,16 @@ from typing import Any
 from . import (
     flake_stats,
     queue_base,
+    queue_collect,
     queue_command,
+    queue_ops,
     suite_capture,
-    suite_queue,
     suite_run,
     suite_shape,
 )
 from .flake_stats import StopRule, Tally
 from .qemu_run import die
+from .queue_job import Job
 from .suite_run import SuiteTarget, Unreachable
 from .vm_state import (
     EXIT_ERROR,
@@ -118,7 +120,7 @@ def _fmt(seconds: float | None) -> str:
 def batch_rows(dest: Path) -> list[dict[str, Any]]:
     """Every subtest entry in a collected batch, framework steps left
     out: with ONLY_REPEAT each iteration is an entry of its own."""
-    return list(suite_queue.result_entries(dest))
+    return list(queue_collect.result_entries(dest))
 
 
 def _duration(row: dict[str, Any]) -> float | None:
@@ -241,7 +243,7 @@ class Farm:
     ) -> None:
         self.fdir = fdir
         self.state = state
-        self.ops = ops or suite_queue.Ops(self.cfg, fdir)
+        self.ops = ops or queue_ops.Ops(self.cfg, fdir)
         self.lock = threading.RLock()
         self.stopping: str | None = state.get("stop_reason")
         self.kill_runs = False
@@ -321,7 +323,7 @@ class Farm:
                 if self.stopped():
                     return None
                 ok = self.ops.create_owned(name, shape)
-        except suite_queue.NotOurs:
+        except queue_ops.NotOurs:
             with self.lock:
                 self.worker_rec(name)["not_ours"] = True
             return f"{name} is not this farm's after create"
@@ -386,17 +388,18 @@ class Farm:
         self.save()
         t = self.target(name)
         subtests = list(cfg["subtests"])
-        job = {
-            "shape": self.shape(),
-            "suite": cfg["suite"],
-            "only": subtests,
-            "stop_on_error": stop_list(subtests),
-            "env": [
+        job = Job(
+            id=run_id,
+            shape=self.shape(),
+            suite=cfg["suite"],
+            only=subtests,
+            stop_on_error=stop_list(subtests),
+            env=[
                 *cfg.get("env", []),
                 f"ONLY_REPEAT={repeat}",
                 f"ONLY_MINUTES={cfg['batch_minutes']}",
             ],
-        }
+        )
         try:
             self.ops.start(name, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, SystemExit) as e:
@@ -1184,7 +1187,7 @@ def cmd_release(where: str, use_json: bool) -> int:
     state = load(fdir)
     if runner_alive(state, fdir):
         die(f"{fdir}: the farm is still running; --stop it first")
-    ops = suite_queue.Ops(state["config"], fdir)
+    ops = queue_ops.Ops(state["config"], fdir)
     shape = state["config"]["shape"]
     kind = suite_shape.CLUSTER if ops.is_cluster(shape) else suite_shape.SINGLE
     out: dict[str, str] = {}
@@ -1345,7 +1348,7 @@ def default_fdir(suite: str) -> Path:
 
 def machine_names(cfg: dict[str, Any], cluster: bool, n: int) -> list[str]:
     return [
-        suite_queue.machine_name(cfg["prefix"], cluster, i)
+        queue_base.machine_name(cfg["prefix"], cluster, i)
         for i in range(1, n + 1)
     ]
 
@@ -1394,7 +1397,7 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
     if (fdir / STATE).exists():
         die(f"{fdir} already holds a farm; give another --dir")
     cfg = config_from_args(args, fdir)
-    ops = suite_queue.Ops(cfg, fdir)
+    ops = queue_ops.Ops(cfg, fdir)
     if args.on:
         names = list(dict.fromkeys(args.on))
         ops.kinds.update(_check_on(names))

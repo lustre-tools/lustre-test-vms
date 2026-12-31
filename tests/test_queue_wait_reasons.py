@@ -93,7 +93,7 @@ class TestUpLine:
             free["/"] = 100 * G
 
         q.disk.wait = wait  # type: ignore[method-assign]
-        assert q.bring_up("tt-q1", 1)
+        assert q.machines.bring_up("tt-q1", 1)
         line = _up_line(tmp_path)
         assert "memory" not in line
         assert "1m30s disk space" in line
@@ -107,7 +107,7 @@ class TestUpLine:
         ops = LaunchOps(clock, "cpu", 40)
         q = _queue(tmp_path, [_job("a", ["1"], 60)], ops, max_vms=1)
         ops.qdir = tmp_path
-        assert q.bring_up("tt-q1", 1)
+        assert q.machines.bring_up("tt-q1", 1)
         line = _up_line(tmp_path)
         assert "memory" not in line
         assert "40s host CPUs" in line
@@ -119,14 +119,14 @@ class TestUpLine:
         ops = LaunchOps(clock, "memory", 30)
         q = _queue(tmp_path, [_job("a", ["1"], 60)], ops, max_vms=1)
         ops.qdir = tmp_path
-        assert q.bring_up("tt-q1", 1)
+        assert q.machines.bring_up("tt-q1", 1)
         assert "30s host memory" in _up_line(tmp_path)
 
     def test_no_wait_says_none(self, tmp_path: Path, clock: Clock) -> None:
         ops = LaunchOps(clock, "cpu", 0)
         q = _queue(tmp_path, [_job("a", ["1"], 60)], ops, max_vms=1)
         ops.qdir = tmp_path
-        assert q.bring_up("tt-q1", 1)
+        assert q.machines.bring_up("tt-q1", 1)
         assert "(" not in _up_line(tmp_path)
 
 

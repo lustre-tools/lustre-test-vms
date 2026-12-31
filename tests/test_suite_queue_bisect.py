@@ -15,6 +15,8 @@ from ltvm_pkg import (
     mem_snapshot,
     queue_base,
     queue_command,
+    queue_ops,
+    queue_scheduler,
     queue_watch,
     suite_shape,
 )
@@ -28,9 +30,9 @@ def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
 
 
-def _ops(shapes: dict) -> sq.Ops:
+def _ops(shapes: dict) -> queue_ops.Ops:
     cfg = {"lustre_tree": "/queue/tree", "shapes": shapes}
-    return sq.Ops(cfg, Path("/nonexistent"))
+    return queue_ops.Ops(cfg, Path("/nonexistent"))
 
 
 class TestShapeTree:
@@ -66,11 +68,11 @@ class TestAttemptCap:
         self, tmp_path: Path
     ) -> None:
         job = _job("sanity", ["1"], 60)
-        job["max_attempts"] = 1
+        job.max_attempts = 1
         ops = FakeOps({"sanity": [self._crash()]})
         _queue(tmp_path, [job], ops, max_vms=1).run()
-        assert job["state"] == "failed"
-        assert [a["verdict"] for a in job["attempts"]] == ["crash"]
+        assert job.state == "failed"
+        assert [a["verdict"] for a in job.attempts] == ["crash"]
 
     def test_an_uncapped_job_is(self, tmp_path: Path) -> None:
         job = _job("sanity", ["1"], 60)
@@ -83,13 +85,13 @@ class TestAttemptCap:
             }
         )
         _queue(tmp_path, [job], ops, max_vms=1).run()
-        assert [a["verdict"] for a in job["attempts"]] == ["crash", "done"]
+        assert [a["verdict"] for a in job.attempts] == ["crash", "done"]
 
     def test_a_capped_dead_run_with_progress_is_not_requeued(
         self, tmp_path: Path
     ) -> None:
         job = _job("sanity", ["1", "2"], 60)
-        job["max_attempts"] = 1
+        job.max_attempts = 1
         ops = FakeOps(
             {
                 "sanity": [
@@ -102,8 +104,8 @@ class TestAttemptCap:
             }
         )
         _queue(tmp_path, [job], ops, max_vms=1).run()
-        assert job["state"] == "failed"
-        assert len(job["attempts"]) == 1
+        assert job.state == "failed"
+        assert len(job.attempts) == 1
 
 
 class TestResumeKeepsAJudgedAttempt:
@@ -113,16 +115,16 @@ class TestResumeKeepsAJudgedAttempt:
         # The runner judged the attempt and died before settling the
         # job: resume must not throw the failure away and run it again.
         job = _job("sanity", ["1"], 60)
-        job["max_attempts"] = 1
-        job["state"] = "running"
-        job["vm"] = "vm1"
-        job["attempts"] = [
+        job.max_attempts = 1
+        job.state = "running"
+        job.vm = "vm1"
+        job.attempts = [
             {"run_id": "r1", "dest": "jobs/x", "verdict": "done", "rc": 1}
         ]
         q = _queue(tmp_path, [job], FakeOps({}), max_vms=1)
         queue_command.prepare_resume(q)
-        assert job["state"] == "done"
-        assert [a["verdict"] for a in job["attempts"]] == ["done"]
+        assert job.state == "done"
+        assert [a["verdict"] for a in job.attempts] == ["done"]
 
 
 class RoundOps(SnapOps):
@@ -147,7 +149,7 @@ class TestARoundsQueue:
     @pytest.fixture(autouse=True)
     def _host(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(mem_snapshot, "host_problems", lambda: [])
-        monkeypatch.setattr(sq, "SHAPE_RETRY_SECONDS", 0)
+        monkeypatch.setattr(queue_scheduler, "SHAPE_RETRY_SECONDS", 0)
 
     def _round(
         self,
@@ -176,7 +178,7 @@ class TestARoundsQueue:
         h = bisect_hosts.parse_host(host, 2, "tt-q")
         trees = {sha: f"/wt/{sha}" for sha in runs}
         state, _ = b.make_queue(h, {"n": 1, "runs": runs}, trees)
-        ops = RoundOps({j["id"]: [_pass(["1"])] for j in state["jobs"]})
+        ops = RoundOps({j.id: [_pass(["1"])] for j in state["jobs"]})
         if crash:
             ops.scripts[crash] = [
                 {"verdict": "crash", "results": [], "unfinished": "1"}
@@ -194,19 +196,19 @@ class TestARoundsQueue:
             tmp_path, {"aaaa": 4, "bbbb": 4, "cccc": 4}, crash="bbbb-r1-2"
         )
         q.run()
-        assert [len(j["attempts"]) for j in q.jobs()] == [1] * 12
-        states = {j["id"]: j["state"] for j in q.jobs()}
+        assert [len(j.attempts) for j in q.jobs()] == [1] * 12
+        states = {j.id: j.state for j in q.jobs()}
         assert states.pop("bbbb-r1-2") == "failed"
         assert set(states.values()) == {"done"}
         for j in q.jobs():
             rec = next(
                 r
                 for r in q.state["vms"]
-                if r["name"] == j["attempts"][0]["vm"]
-                and r["created"] <= j["attempts"][0]["started"]
-                and j["attempts"][0]["ended"] <= r["destroyed"]
+                if r["name"] == j.attempts[0]["vm"]
+                and r["created"] <= j.attempts[0]["started"]
+                and j.attempts[0]["ended"] <= r["destroyed"]
             )
-            assert rec["shape"] == j["shape"]
+            assert rec["shape"] == j.shape
         assert ops.most_up <= 2 and ops.vms == set()
         # Fresh runs: a machine's first mount, or a restore of it.
         assert set(_starts(q.jobs())) == {"snapshot", "restore"}
@@ -218,10 +220,10 @@ class TestARoundsQueue:
         q, ops = self._round(tmp_path, {"aaaa": 3, "bbbb": 3, "cccc": 3})
         ops.broken = frozenset({"caaaa"})
         q.run()
-        done = [j["id"][:4] for j in q.jobs() if j["state"] == "done"]
+        done = [j.id[:4] for j in q.jobs() if j.state == "done"]
         assert done == ["bbbb"] * 3 + ["cccc"] * 3
-        left = [j for j in q.jobs() if j["state"] == "pending"]
-        assert len(left) == 3 and not any(j["attempts"] for j in left)
+        left = [j for j in q.jobs() if j.state == "pending"]
+        assert len(left) == 3 and not any(j.attempts for j in left)
         log = (tmp_path / queue_base.LOG).read_text()
         assert "caaaa: 3 pending jobs left after create or deploy failed" in log
 
@@ -233,7 +235,7 @@ class TestARoundsQueue:
             shape=suite_shape.cluster_default({}),
         )
         q.run()
-        assert all(j["state"] == "done" for j in q.jobs())
+        assert all(j.state == "done" for j in q.jobs())
         assert ops.most_up == 1
 
     def test_an_older_ltvms_round_goes_on(
@@ -249,26 +251,27 @@ class TestARoundsQueue:
         done, going = q.jobs()[:2]
         t = queue_base.now()
         for job, vm in ((done, "tt-q2"), (going, "tt-q1")):
-            job["attempts"] = [
+            job.attempts = [
                 {
                     "n": 1,
                     "vm": vm,
-                    "run_id": f"{job['id']}.old",
+                    "run_id": f"{job.id}.old",
                     "only": ["1"],
                     "started": t,
                     "ended": None,
                     "verdict": None,
-                    "dest": f"jobs/{job['id']}",
+                    "dest": f"jobs/{job.id}",
                 }
             ]
-        done["attempts"][0].update(ended=t, verdict="done")
-        done["state"] = "done"
-        going.update(state="running", vm="tt-q1")
+        done.attempts[0].update(ended=t, verdict="done")
+        done.state = "done"
+        going.state = "running"
+        going.vm = "tt-q1"
         q.vm_record("tt-q1", 1, "caaaa").update(up=t, result="up")
         ops.vms.add("tt-q1")
         for job in (done, going):
-            ops.runs[f"{job['id']}.old"] = ("tt-q1", _pass(["1"]))
-        ops.collect("tt-q2", f"{done['id']}.old", q.dest(done, 1))
+            ops.runs[f"{job.id}.old"] = ("tt-q1", _pass(["1"]))
+        ops.collect("tt-q2", f"{done.id}.old", q.collector.dest(done, 1))
         q.save()
         monkeypatch.setattr(queue_command, "Ops", lambda cfg, qdir: ops)
         monkeypatch.setattr(queue_watch.QueueWatch, "for_queue", lambda q: None)

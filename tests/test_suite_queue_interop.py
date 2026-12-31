@@ -10,9 +10,8 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import deploy, queue_command, queue_plan, queue_summary
+from ltvm_pkg import deploy, queue_command, queue_ops, queue_plan, queue_summary
 from ltvm_pkg import lustre_version as lv
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.test_suite_plan import _script
 
@@ -227,7 +226,7 @@ class TestPlan:
 
 
 class TestOps:
-    def _ops(self, tmp_path: Path, **interop: Any) -> sq.Ops:
+    def _ops(self, tmp_path: Path, **interop: Any) -> queue_ops.Ops:
         cfg: dict[str, Any] = {
             "owner": "suite-queue:/q",
             "target": "rocky8",
@@ -247,7 +246,7 @@ class TestOps:
         cfg["shapes"] = ss.shapes_from_args(
             ["fo=cluster:failover=mds"], cfg, {ss.INTEROP}
         )
-        return sq.Ops(cfg, tmp_path)
+        return queue_ops.Ops(cfg, tmp_path)
 
     def test_create_gives_the_servers_their_target(
         self, tmp_path: Path
@@ -375,7 +374,7 @@ class TestRoles:
         io = cfg["interop"]
         assert io["label"] == "mds2.17.60-oss2.16.1-c2.15.8"
         assert cfg["default_shape"] == ss.CLUSTER
-        ops = sq.Ops(cfg, client.parent)
+        ops = queue_ops.Ops(cfg, client.parent)
         argv = ops.create_argv("v", "s")
         pairs = [
             argv[i + 1] for i, a in enumerate(argv) if a.startswith("--node-")
@@ -407,7 +406,7 @@ class TestRoles:
         client, server = trees
         cfg = self._cfg(client, "--server-tree", f"oss={server}", "--zfs")
         assert cfg["interop"]["label"] == "mds2.15.8-oss2.17.60-c2.15.8"
-        ops = sq.Ops(cfg, client.parent)
+        ops = queue_ops.Ops(cfg, client.parent)
         first, last = ops.deploy_argvs("v", ss.CLUSTER)
         assert "--node=v-oss1" in first and "--zfs" in first
         # The MDS is deployed with the clients, so it brings ZFS too.
@@ -423,7 +422,7 @@ class TestRoles:
             *("--server-tree", f"oss={server}", "--zfs"),
             *("--server-tree", f"mds={older}"),
         )
-        ops = sq.Ops(cfg, client.parent)
+        ops = queue_ops.Ops(cfg, client.parent)
         got = ["--zfs" in d for d in ops.deploy_argvs("v", ss.CLUSTER)]
         assert got == [True, True, False]
 
