@@ -165,8 +165,10 @@ They are per run because a queue's machines need not be alike.
 
 `runs[].crashes` has, for each node that crashed, `kind` (`assertion`,
 `lbug`, `bug`, `oops`, `lockup`, `hung_task` or `panic`), the `line`
-itself, *if* known `function` and `at` (file and line), and the ids of
-its `kernel_log` and `vmcore`.
+itself, *if* known `function` and `at` (file and line), the `subtest`
+the node was in, and the ids of its `kernel_log` and `vmcore`.  That
+subtest need not be the one with status `CRASH`: it can pass after a
+server died, and the run then stops in a later one.
 
 `runs[].missing` has what could not be got, as `kind`, `node` and `why`.
 Read it before concluding that a log is absent because nothing
