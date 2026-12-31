@@ -28,15 +28,15 @@ every option.
 | ZFS; configure flags; a build that fails; a refused target; more OSTs than disks; compile-check several targets | `references/build-deploy.md` |
 | A cluster with mixed OSes, kernels or Lustre versions (interop), SLES or 16K-page clients, SSK or Kerberos, the images' own Lustre; wait until a cluster has recovered | `references/clusters.md` |
 | LNet on o2ib/RDMA, a fast path between VMs, breaking a link under Lustre, IPv6 NIDs | `references/networks.md` |
-| Move targets between servers, cut a server's power, `FAILURE_MODE=HARD` | `references/failover.md` |
+| A server with a failover partner: make the pair, move targets, cut its power, `FAILURE_MODE=HARD` | `references/failover.md` |
 | Save a mounted VM or cluster and restore it in seconds | `references/memory-snapshots.md` |
 | VMs on another host; one cluster over several hosts; InfiniBand or the hosts' own Ethernet | `references/multi-host.md` |
 | Random order, short timeouts, real NIDs, debug logs, where a run's time goes | `references/suite-run.md` |
 | Run a test by hand inside the VM, or on fewer targets than it has | `references/suite-by-hand.md` |
-| Run several suites, or split one; test a patch as Autotest's review does; skip idle time (`--timewarp`); control or read a running queue | `references/suite-queue.md` |
+| Run several suites, or split one; test a patch as Autotest's review does; skip idle time (`--timewarp`); control a running queue, read its failures | `references/suite-queue.md` |
 | Choose what machines a queue's suites run on: more MDTs, a cluster, IPv6, o2ib, SELinux, two Lustre versions | `references/queue-shapes.md` |
-| Reproduce an intermittent failure, or measure how often it fails | `references/flaky.md` |
-| Find the commit that broke a test, or the earlier subtests a failure needs | `references/bisect.md` |
+| Run one subtest many times: reproduce an intermittent failure, or measure how often it fails | `references/flaky.md` |
+| Find the commit that broke a test (a flaky one too), or the earlier subtests a failure needs | `references/bisect.md` |
 | A guest crashed or hangs; collect or trigger a vmcore | `references/crashes.md` |
 | Lustre on Google Cloud; install Lustre on the machine ltvm itself runs on | `references/cloud.md` |
 
@@ -212,7 +212,7 @@ exec/snapshot/restore/nmi/power/link/crash-collect/set/reimage` and the
 cluster commands) refuses one another live session has claimed, and
 `ltvm list` shows `claimed=<owner>`. When refused, use another VM or ask
 the user; do not `ltvm release --force` someone else's claim on your own.
-Plain `ssh` is not gated, so claim before ssh-only work too.
+Plain `ssh` and `cluster ssh` are not gated: claim before ssh-only work too.
 
 A Claude Code session is recognised by itself (`claude:<session-id>`), and
 its claims end when it exits. Another agent exports `LTVM_OWNER_ID` and
@@ -281,7 +281,9 @@ rest refuse it.
 This skill's directory is a link into the ltvm checkout (`readlink -f` it,
 then `../..`). `docs/` there has operator notes, among them WHPX.md
 (`--backend whpx`, faster VMs on Windows), PORTABLE_SETUPS.md (`ltvm
-export`/`import`) and SOFTROCE_SETUP.md. `CLAUDE.md` there leads to the
-developer reference: target configuration, package lists, adding a target
-OS, variants, artifact layout, the release schema, export formats.
+export`/`import`) and SOFTROCE_SETUP.md. How ltvm works is in
+`docs/internals/`, indexed by `CLAUDE.md`: targets, package lists, a new
+OS, variants (`targets-and-images.md`), artifact layout (`artifacts.md`),
+the release schema (`release-format.md`), export formats
+(`export-and-local-install.md`).
 Upgrade and downgrade chains: `ltvm suite upgrade --help`.

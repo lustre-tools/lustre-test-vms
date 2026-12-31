@@ -34,9 +34,9 @@ instances from that image with `--network-interface=nic-type=GVNIC`.
 - Project, bucket and spending rules belong to whoever owns the cloud
   account; ltvm does not choose them.
 
-The developer reference (start from `CLAUDE.md` in the ltvm checkout) has
-the details: the disk format GCE needs, root growth at boot, and the
-machine checks `make-install` makes.
+`docs/internals/export-and-local-install.md` in the ltvm checkout has the
+details: the disk format GCE needs, root growth at boot, and the machine
+checks `make-install` makes.
 
 ## Installing Lustre on the machine ltvm runs on
 

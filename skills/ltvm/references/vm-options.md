@@ -75,9 +75,9 @@ VM) turns it off for one VM, for example to compare a race with and
 without it; `[host] l3_bind = off` in /etc/ltvm.conf is the admin's
 switch for the host.
 
-Every VM has a virtio-balloon with free page reporting, so memory the
-guest frees goes back to the host within seconds instead of staying
-with the VM. The guest keeps all of its `--mem`; nothing to do. A guest
+Every VM has a virtio-balloon with free page reporting (on a Mac, with
+ltvm's own QEMU only), so memory the guest frees goes back to the host
+within seconds instead of staying with the VM. The guest keeps all of its `--mem`; nothing to do. A guest
 running tests frees little (it keeps its page cache), so on a host with
 KSM on it makes no room for more VMs; with KSM off it saves about a
 tenth. It can be turned off per VM with `--no-page-reporting` (`ltvm vm

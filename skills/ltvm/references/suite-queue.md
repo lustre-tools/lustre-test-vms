@@ -69,6 +69,22 @@ shape and in all.  Pick a `--prefix` no VM uses: it refuses names that
 exist (VMs `PREFIX1`..., clusters `PREFIX-cl1`...), and never deploys
 to or destroys a VM or cluster another owner made.
 
+To read a failure, start from the summary (`summary.json` in the queue
+dir): `failures` has each failed subtest with its error and job, and
+`jobs[].attempts[].dir` is where that job's results are.  There:
+
+- `logs/*/*/` has test-framework's logs, `<suite>.test_<N>.test_log.*`
+  and `.dmesg.*` from every node, beside results.yml.  The Lustre debug
+  logs are there only with `--debug-logs`; without it they are gone with
+  the VM.
+- After a crash or a hang, `crash-dmesg.txt`, `crash/` (the dump) and
+  `console-tail.log`, in a directory per node for a cluster; crashes.md
+  says how to open the dump.
+- `inputs.json` has the kernel, Lustre and settings to rerun it with.
+
+Then run that subtest alone with `ltvm suite run --only`, or many times
+with `ltvm suite flake` (flaky.md) when it may be intermittent.
+
 ## While it runs
 
 To see where things stand:

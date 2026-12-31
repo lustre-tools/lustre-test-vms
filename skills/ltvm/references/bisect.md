@@ -31,7 +31,7 @@ ltvm bisect stop DIR; ltvm bisect resume DIR  # nothing decided is redone
   on the good one or passes on the bad one, the bisect stops (exit 3)
   and says so.
 - Flaky test: give `--fail-rate P` (how often one run fails on a bad
-  commit).  A commit is good after enough passes, and the last good
+  commit; `ltvm suite flake`, in flaky.md, measures it there).  A commit is good after enough passes, and the last good
   commit gets more runs before the end, so the boundary holds with
   `--confidence` (0.95) over the whole search; the report gives the
   probability.  Each run then gets a fresh VM, since runs that share a

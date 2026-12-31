@@ -70,6 +70,18 @@ on a copy of their shape with 8 OST disks (`single-osts8`).
 
 ## ZFS
 
+```bash
+ltvm create bl1-zfs rocky9 --mdt-disks 2 --ost-disks 4 --mem 4096
+ltvm deploy-lustre bl1-zfs --lustre-tree <tree> --zfs --mount
+ltvm cluster deploy bl2 --build <tree> --zfs --mount
+```
+
+A build with `--zfs` has both backends. A deploy with it also puts the
+targets on ZFS, and later deploys keep that; add `--fstype ldiskfs` to
+install ZFS and stay on ldiskfs. Give a single VM 2048 MiB or more, the
+suite queue's size for ZFS. Fetched artifacts have no ZFS, so it needs a
+tree to build.
+
 ZFS comes from the target's release (`--zfs`), another release
 (`--zfs-version 2.4.3`, any OpenZFS release tag), or your own OpenZFS
 tree with a fix in it (`--zfs-source ~/src/zfs`, a git checkout or an

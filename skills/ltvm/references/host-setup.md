@@ -61,18 +61,21 @@ doctor --fix` installs it on a host that predates it.
   runs as the user who typed it, and `sudo ltvm start` as the VM's
   owner.
 - **Otherwise** the single-VM lifecycle runs as the invoking user and
-  prompts once for sudo, and `cluster create/destroy` need root. So do,
-  through sudo, the commands that stop, start or change a VM's record:
-  `cluster start/stop`, `vm set`, `vm reimage`, and `vm snapshot` and `vm
-  restore` of a running VM. Memory snapshots are refused there.
+  prompts once for sudo, and `cluster create/destroy` need root. Sudo is
+  also asked for by the commands that stop, start or signal a VM or
+  change its record: `cluster start/stop`, `cluster failover/failback`,
+  `vm set`, `vm reimage`, and `vm snapshot` and `vm restore` of a running
+  VM; and by a `cluster deploy` that changes a setting the cluster's
+  record keeps (the backend, the OST count). Memory snapshots are refused
+  there.
 - **Always root:** `install` and `update`, and a VM with a `passthrough`
   NIC whose device `ltvm install --allow-nic passthrough:BDF` has not
   given to the group.
 - **Never:** `list`, `build *`, `target *` except `target export` (it
   asks for sudo to mount the image), `deploy-lustre`, `llmount`,
-  `cluster deploy/exec/status/ssh`, `suite run/status/collect`, and the
-  `vm` commands that only read or signal (`exec`, `console-log`,
-  `crash-collect`, `nmi`). `suite queue`, `suite flake` and `bisect` make
+  `cluster deploy` (but see above), `cluster exec/status/ssh`, `suite
+  run/status/collect`, and the `vm` commands that only read or signal
+  (`exec`, `console-log`, `crash-collect`, `nmi`). `suite queue`, `suite flake` and `bisect` make
   and destroy VMs, so they need what those commands need.
 
 If `doctor` reports that this user is not in the `ltvm` group, that is

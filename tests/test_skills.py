@@ -178,10 +178,17 @@ class TestTheLtvmSkill:
         refs = LTVM_SKILL / "references"
         for page in refs.iterdir():
             text = page.read_text()
-            for name in re.findall(r"(?<![\w/])([a-z-]+\.md)\b", text):
+            for name in re.findall(r"(?<![\w/-])([a-z-]+\.md)\b", text):
                 assert (refs / name).is_file(), f"{page.name}: {name}"
-            for name in re.findall(r"\bdocs/\w+\.md\b", text):
+            for name in re.findall(r"\bdocs/[\w/-]+\.md\b", text):
                 assert (REPO_ROOT / name).is_file(), f"{page.name}: {name}"
+
+    def test_files_named_in_skill_md_exist(self) -> None:
+        dirs = [LTVM_SKILL, LTVM_SKILL / "references", REPO_ROOT]
+        dirs += [REPO_ROOT / "docs", REPO_ROOT / "docs" / "internals"]
+        text = (LTVM_SKILL / "SKILL.md").read_text()
+        for name in re.findall(r"(?<![\w/-])[\w/-]+\.md\b", text):
+            assert any((d / name).is_file() for d in dirs), name
 
     @pytest.mark.parametrize(
         "page",
