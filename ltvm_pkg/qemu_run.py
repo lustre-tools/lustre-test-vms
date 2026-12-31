@@ -405,6 +405,9 @@ def host_node_problem(node: int, *, backend: str = "") -> str | None:
     return None
 
 
+_FILE_BACKEND = "memory-backend-file"
+
+
 def smp_args(
     vcpus: int,
     mem: int,
@@ -429,7 +432,8 @@ def smp_args(
     *shared* backs guest RAM with a shared memfd (POSIX shm on macOS),
     which a vhost-user backend (shmrdmad) can map.  *host_node* binds
     guest RAM to that host NUMA node. Without guest NUMA nodes, -machine
-    must name the explicit backend using *ram_id*.
+    must name the explicit backend using *ram_id*.  A memory-backend-file's
+    file, named in *ram_options*, holds the RAM of every node in turn.
     """
     shared_backend = shared_backend or shmrdma.SHARED_RAM_BACKEND
     backend = shared_backend if shared else ram_backend
@@ -460,9 +464,10 @@ def smp_args(
         size = per_mem if i < nodes - 1 else mem - per_mem * (nodes - 1)
         first = i * per_cpu
         cpus = f"{first}-{first + per_cpu - 1}" if per_cpu > 1 else f"{first}"
+        part = f",offset={i * per_mem}M" if backend == _FILE_BACKEND else ""
         args += [
             "-object",
-            f"{backend},id=numa{i},size={size}M{options}",
+            f"{backend},id=numa{i},size={size}M{options}{part}",
             "-numa",
             f"node,nodeid={i},cpus={cpus},memdev=numa{i}",
         ]
@@ -1227,23 +1232,29 @@ _RNG_DRIVER = "virtio-rng-pci"
 
 
 def _is_fork(vm: VMInfo) -> bool:
-    """Whether *vm* is a fork or the template of one, whose RAM is the
-    pc.ram backend of _fork_args."""
+    """Whether *vm* is a fork or the template of one, whose RAM is that
+    of _fork_ram_backend."""
     return bool(vm.fork_ram) or vm.cluster_fork
 
 
 def _machine_args(
-    vm: VMInfo, qemu_bin: str, accel: Accel, bind_node: int
+    vm: VMInfo,
+    qemu_bin: str,
+    accel: Accel,
+    bind_node: int,
+    fork_ram: tuple[str, str] | None,
 ) -> list[str]:
     """The QEMU binary, then the machine, CPUs and memory of *vm*."""
-    fork = _is_fork(vm)
-    shared = vm.shared_ram and not fork
+    shared = vm.shared_ram and not fork_ram
     machine = accel.machine
     if (shared or bind_node >= 0) and vm.numa_nodes <= 1:
         machine = f"{machine},memory-backend=ram0"
-    if fork:
+    if fork_ram and vm.numa_nodes <= 1:
         machine += ",memory-backend=pc.ram"
     machine += mem_merge_arg(vm.no_ksm)
+    ram_backend, ram_options = "memory-backend-ram", ""
+    if fork_ram and vm.numa_nodes > 1:
+        ram_backend, ram_options = fork_ram
     return [
         *ksmtuned_visible(qemu_bin, accel.name == "kvm"),
         "-name",
@@ -1260,6 +1271,8 @@ def _machine_args(
             vm.numa_dist,
             shared=shared,
             host_node=bind_node,
+            ram_backend=ram_backend,
+            ram_options=ram_options,
         ),
     ]
 
@@ -1426,41 +1439,36 @@ def _maps_template_privately(
 
 def _fork_ram_backend(
     vm: VMInfo, incoming: bool, ram: Path | None, macos: bool
-) -> str:
-    """The -object that is a fork's or a fork template's RAM."""
+) -> tuple[str, str]:
+    """The kind of backend that is a fork's or a fork template's RAM, and
+    its options but the id and size."""
     if (vm.fork_mb and not incoming) or (vm.cluster_fork and ram is None):
         # Never the template's file, which a boot would write to.
         if vm.shared_ram:
-            return (
-                f"{shmrdma.SHARED_RAM_BACKEND},id=pc.ram,"
-                f"size={vm.mem}M,share=on"
-            )
-        return f"memory-backend-ram,id=pc.ram,size={vm.mem}M"
+            return shmrdma.SHARED_RAM_BACKEND, ",share=on"
+        return "memory-backend-ram", ""
     if incoming and vm.shared_ram:
         # A private mapping of the template's file would hide the
         # guest's writes from shmrdmad.
         assert ram is not None
-        return (
-            f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-            f"mem-path={ram},merge=off,share=on"
-        )
+        return _FILE_BACKEND, f",mem-path={ram},merge=off,share=on"
     fork_ram = vm.fork_ram or str(ram)
     merge = "on" if incoming and not (vm.no_ksm or macos) else "off"
     return (
-        f"memory-backend-file,id=pc.ram,size={vm.mem}M,"
-        f"mem-path={fork_ram.replace(',', ',,')},merge={merge},"
-        + ("share=off,readonly=on,rom=off" if incoming else "share=on")
+        _FILE_BACKEND,
+        f",mem-path={fork_ram.replace(',', ',,')},merge={merge},"
+        + ("share=off,readonly=on,rom=off" if incoming else "share=on"),
     )
 
 
-def _fork_args(
-    vm: VMInfo, incoming: bool, ram: Path | None, macos: bool
-) -> list[str]:
-    """What a fork or a fork template has that no other VM does: its RAM,
-    and the port through which the guest is given a new identity."""
+def _fork_args(vm: VMInfo, fork_ram: tuple[str, str]) -> list[str]:
+    """What a fork or a fork template has that no other VM does: its RAM
+    (a NUMA guest's is with its nodes, in _machine_args), and the port
+    through which the guest is given a new identity."""
+    backend, options = fork_ram
+    ram = ["-object", f"{backend},id=pc.ram,size={vm.mem}M{options}"]
     return [
-        "-object",
-        _fork_ram_backend(vm, incoming, ram, macos),
+        *(ram if vm.numa_nodes <= 1 else []),
         "-uuid",
         str(uuid.uuid4()),
         # An aarch64 guest boots without ACPI, which describes it.
@@ -1633,9 +1641,13 @@ def _start_qemu(
     # In-kernel virtio-net datapath, where QEMU will be able to use it.
     vhost = not (macos or vm.fork_ram) and vhost_net_usable(as_user)
 
+    fork_ram = (
+        _fork_ram_backend(vm, incoming, ram, macos) if _is_fork(vm) else None
+    )
+
     # The order of the devices decides their PCI addresses in the guest.
     qemu_args = [
-        *_machine_args(vm, qemu_bin, accel, bind_node),
+        *_machine_args(vm, qemu_bin, accel, bind_node, fork_ram),
         "-kernel",
         str(kernel),
         "-append",
@@ -1684,9 +1696,9 @@ def _start_qemu(
     qemu_args += page_reporting.qemu_args(vm)
     env = None
     private = _maps_template_privately(vm, incoming, ram)
-    if _is_fork(vm):
+    if fork_ram:
         vm.identity_path.unlink(missing_ok=True)
-        qemu_args += _fork_args(vm, incoming, ram, macos)
+        qemu_args += _fork_args(vm, fork_ram)
         env = _fork_env(private, macos)
     if incoming:
         qemu_args += ["-S", "-incoming", "defer"]

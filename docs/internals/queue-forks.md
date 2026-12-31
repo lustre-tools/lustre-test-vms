@@ -37,7 +37,8 @@ clusters as for single VMs. On macOS:
   also what a fork comes to hold: 1.8 GB of 1792 MiB a minute into
   recovery-small.
 - Disks are copied with `cp -c`, an APFS clone.
-- Shapes with shared RAM (shmrdma, shmnet) get ordinary VMs.
+- Shapes with shared RAM (shmrdma, shmnet) or simulated NUMA nodes get
+  ordinary VMs.
 
 ## Which jobs can fork
 
@@ -47,6 +48,10 @@ before the suite starts, and a suite that formats, reboots or power
 cycles nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's
 own disks, inside the same QEMU. `_ORDINARY_TESTS` lists the subtests
 that a fork's timing breaks, with why.
+
+A template with simulated NUMA nodes (`numa=N`) has one RAM file too.
+Each node's backend maps its part of it, at an `offset`. `ltvm create`
+makes the file, since QEMU would make it as big as the first node.
 
 ## The network of a cluster fork
 

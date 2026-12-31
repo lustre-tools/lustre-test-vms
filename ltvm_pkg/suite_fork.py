@@ -234,8 +234,8 @@ def job_problem(
     # A cluster fork gets a shmrdmad of its own.
     if not cluster and spec.get(suite_shape.RDMA):
         return "a shmrdma device"
-    if int(spec.get("numa") or 1) > 1:
-        return "simulated NUMA nodes"
+    if is_macos() and int(spec.get("numa") or 1) > 1:
+        return "simulated NUMA nodes on macOS"
     if (
         cluster
         and (spec.get(suite_shape.RDMA) or shared_ram(opts))
