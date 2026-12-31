@@ -52,15 +52,17 @@ The dispatcher reserves the longest job that fits the host resource
 target and gives a blocked head cluster an estimated reservation. It
 starts single VMs and clusters up to 85% of the memory and CPU room
 remaining after host admission, adjustable with `--resource-target`.
-`--max-vms` and `--max-clusters` add optional caps. New queues have no
-default count.
+`--max-vms` and `--max-clusters` add optional caps. There is no default
+count.
 
 Workers make machines with this checkout's `ltvm create` and
 `deploy-lustre`, or `cluster create` and `cluster deploy`. The create
 waits still use host admission. Each worker starts its assigned job with
 `suite_run.start`, waits with `wait_for`, collects and reuses the
-machine when its next job fits. A saved queue from before resource
-scheduling keeps its fixed worker behavior when resumed.
+machine when its next job fits. `--resume` gives a saved queue without a
+`resource_target` (from an ltvm before the resource scheduler, or an
+older bisect's round) the default one and logs it; what ran stands, and
+its `max_vms` and `max_clusters` stay as caps.
 
 ### Crashes, hangs and lost machines
 
@@ -81,7 +83,10 @@ A suite that skips itself (lnet-selftest without `lst`) counts as done.
 Each queue makes its VMs as its own owner (`suite-queue:<dir>`, whatever
 `LTVM_OWNER_ID` says), and deploys to and destroys only VMs of that
 owner: `ltvm create` on a name that exists converges on that VM. A VM it
-cannot destroy stays in the state and its worker stops.
+cannot destroy stays in the state, its worker stops, and it keeps its
+room and its place under the caps (`Queue.left_over`), though nothing
+waits for it to end.  Four worker errors in a row on a shape give the
+shape up (`count_error`), as four failed setups do (`block_shape`).
 
 Ctrl-C leaves the guests' runs and the ltvm children going (they run in
 their own sessions) and stops the workers changing the state.
@@ -209,16 +214,9 @@ of 193 machines in one night's queues 32 outgrew it, the largest holding
 6 GiB of 57. One with no forecast still owes its whole disk.
 
 A machine let through is marked `disk_admitted` and counts from then, so
-two creates never take the same room.  Once its gates let it through
-(and again after the cluster create lock), a create checks that it still
-has work (`Queue.still_wanted`): if the jobs it was claimed for ran
-meanwhile on machines already up, so pending jobs of its shape no longer
-outnumber the other machines being made, it is not made (`NoWork`,
-record result `not made`).  Its claim goes back at once, so of two
-waiting for one job one is still made, and its disk room is published as
-free at once (`DiskWatch.unreserve`).  A bisect round whose jobs all
-finished during a 4 minute disk wait used to make, deploy and destroy
-the second VM anyway.
+two creates never take the same room.  The dispatcher binds a job to
+each machine before it is made, and starts one only when its disks fit,
+so none is made without work.
 
 The room is the host's: `admit` holds the host lock (`disk_reserve`),
 counts every other queue's and create's reservation on the filesystems

@@ -240,7 +240,8 @@ def _bisect_run_args(bp: argparse.ArgumentParser) -> None:
         type=int,
         default=2,
         metavar="N",
-        help="VMs at once on a host that gives no vms= (default 2)",
+        help="At most this many VMs at once on a host that gives no "
+        "vms= (default 2); fewer while the host lacks the room",
     )
     bp.add_argument(
         "--prefix",

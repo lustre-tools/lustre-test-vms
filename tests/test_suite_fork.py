@@ -251,7 +251,7 @@ def test_intel_mac_queues_use_ordinary_vms(
     )
     q.fork_cache = fork_cache.Cache(tmp_path / "cache")
     assert q.fork_plan() == []
-    assert q.pending_for("vf1", ordinary=True)
+    assert q.pending_for("vf1")
     assert not q.fork_cache.root.exists()
 
 
@@ -651,26 +651,22 @@ def test_template_plan_includes_the_only_job(
 
 
 def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
-    cfg = {"fork": True, "prefix": "vf1", "max_vms": 2}
+    from tests.test_suite_queue import FakeOps, _job, _queue
+
     jobs = [
-        {"state": "pending", "id": group, "fork_group": group, "est": 1}
+        dict(_job(group, ["1"], 60), fork_group=group)
         for group in ("sanity", "replay")
     ]
-    q = suite_queue.Queue(
-        tmp_path,
-        {"config": cfg, "jobs": jobs, "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
-    )
+    q = _queue(tmp_path, jobs, FakeOps({}), fork=True, max_vms=2)
     barrier = threading.Barrier(2)
     launches = []
 
-    def prepare(group, task):
-        assert not q.pending_for("vf1", ordinary=True)
+    def prepare(group, task, name):
+        assert not q.pending_for("vf1")
         barrier.wait(3)
-        with q.fork_changed:
+        with q.lock:
             q.fork_ready[group] = group
             q.fork_building.remove(group)
-            q.fork_changed.notify_all()
 
     def launch(vm, job):
         launches.append(job["id"])
@@ -882,14 +878,10 @@ def test_template_with_no_pending_job_never_takes_admission(
         {"config": cfg, "jobs": [job], "vms": []},
         suite_queue.Ops(cfg, tmp_path),
     )
-    task = (1, job, {})
-    q.fork_pending["sanity"] = task
     monkeypatch.setattr(
         q, "gate", lambda *args: pytest.fail("admitted a source")
     )
-    assert q.claim_template("single") is None
-    q.prepare_fork("sanity", task)
-    assert not q.fork_pending
+    q.prepare_fork("sanity", (1, job, {}), "vf1-t1")
     assert not q.state["vms"]
 
 

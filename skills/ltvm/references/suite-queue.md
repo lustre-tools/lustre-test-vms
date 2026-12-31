@@ -50,7 +50,7 @@ length.
 The queue targets 85% of the memory and CPU room left by host admission,
 with the disk floor still in force; `--resource-target PERCENT` changes
 that share.  `--max-vms` and `--max-clusters` are optional caps with no
-default count for new queues.  Resource estimates use the queue's suite
+default count.  Resource estimates use the queue's suite
 and shape history where available; host admission supplies the fallback.
 
 Long jobs go first, and a blocked cluster gets an estimated reservation.
