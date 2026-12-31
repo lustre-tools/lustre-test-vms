@@ -314,6 +314,8 @@ class TestGate:
     def test_creates_are_staggered(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
         ops = WatchOps({"a": [_pass(["1"])], "b": [_pass(["1"])]})
+        # Else the first machine may run both jobs before the second starts.
+        ops.overlap = {"single": 2}
         packing = mem_packing.Packing(0.5, 4.0, 5.0, mode="pooled", stagger=0.2)
         q = _watched(tmp_path, jobs, ops, packing=packing, max_vms=2)
         # Each gate's release time, read under the gate's lock: when
