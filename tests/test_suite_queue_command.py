@@ -699,6 +699,9 @@ class TestHosts:
         monkeypatch.setattr(
             queue_hosts, "probe", lambda h, cfg, jobs: dict(_REPORT)
         )
+        monkeypatch.setattr(
+            queue_hosts.bisect_hosts, "check_controller", lambda hosts: None
+        )
 
     WORDS = ("sanity", "sanityn", "--host", "a", "--host", "b")
 

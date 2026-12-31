@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import shutil
@@ -11,7 +12,7 @@ import tempfile
 import textwrap
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -40,6 +41,11 @@ os.environ.update(
         "GIT_COMMITTER_EMAIL": "test@example.invalid",
     }
 )
+
+# `sudo make test` is root, not root for the user who ran sudo: with
+# SUDO_USER in its environment ltvm hands files and children to them.
+for _var in ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND"):
+    os.environ.pop(_var, None)
 
 # Past eight workers the suite gets no faster, only dearer: each one
 # loads every test file.
@@ -443,12 +449,15 @@ def _isolate_user_state(
     claims.chmod(0o1777)
     monkeypatch.setattr("ltvm_pkg.vm_claim.CLAIMS_DIR", claims)
     # Whether a missing claims dir can be made is asked of its parent,
-    # and VM names are registered under a lock beside it: both the real
-    # /opt/qemu-vms otherwise, which a CI runner has not got -- making
-    # it went to the real sudo.
+    # and VM names and addresses are given out under locks beside it: all
+    # the real /opt/qemu-vms otherwise, which a CI runner has not got --
+    # making it went to the real sudo.
     monkeypatch.setattr("ltvm_pkg.vm_claim.VM_DIR", root)
     monkeypatch.setattr(
         "ltvm_pkg.vm_net._HOSTS_LOCK_PATH", root / ".hosts.lock"
+    )
+    monkeypatch.setattr(
+        "ltvm_pkg.vm_net._IP_LOCK_PATH", root / ".ip-alloc.lock"
     )
     # The update check has no kill switch and would otherwise `git
     # ls-remote` once per test, so it is patched out.  Telemetry needs
@@ -501,6 +510,8 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
     that needs its own directory patches SOCKETS again inside this one.
     """
     with (
+        # The launch locks are here: a test held up the host's own starts.
+        patch("ltvm_pkg.vm_state.VM_DIR", _scratch(_scratch_base, "vm-dir")),
         patch("ltvm_pkg.vm_state.SOCKETS", _scratch(_scratch_base, "sockets")),
         patch(
             "ltvm_pkg.refusal_log.path",
@@ -1077,3 +1088,48 @@ def reserved_packing(
     site.write_text("[memory]\npacking = reserved\n")
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
     return site
+
+
+_ORDINARY_UID = 1000
+
+
+@pytest.fixture
+def ordinary_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not root, for tests of what ltvm does for a user who is not.
+
+    It changes something only where root runs the suite, as in a
+    container.  Anyone else stays who they are, since the files a test
+    makes are theirs.
+    """
+    if os.geteuid() == 0:
+        monkeypatch.setattr(os, "geteuid", lambda: _ORDINARY_UID)
+        monkeypatch.setattr(os, "getuid", lambda: _ORDINARY_UID)
+
+
+def users_own(path: Path) -> Path:
+    """*path*, which the test made, as a user's: root gives it away."""
+    if path.stat().st_uid == 0:
+        os.chown(path, _ORDINARY_UID, -1)
+    return path
+
+
+@contextlib.contextmanager
+def unwritable(directory: Path) -> Iterator[None]:
+    """*directory* without write permission, which root is told of too."""
+    real = os.access
+
+    def access(path: Any, mode: int, **kw: Any) -> bool:
+        if str(path) == str(directory) and mode & os.W_OK:
+            return False
+        return real(path, mode, **kw)
+
+    directory.chmod(0o555)
+    try:
+        with (
+            patch.object(os, "access", access)
+            if real(directory, os.W_OK)
+            else contextlib.nullcontext()
+        ):
+            yield
+    finally:
+        directory.chmod(0o755)

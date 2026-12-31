@@ -48,7 +48,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 |---|---|
 | `vm_commands.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
 | `disk_floor.py`, `disk_reserve.py`, `disk_usage.py`; `--disk-*`, `--root-size` | [vm-disks.md](docs/internals/vm-disks.md) |
-| `qemu_run.py` (starting QEMU), `host_wait.py`, `launch_hold.py`, `launch_waits.py`, `bridge_addresses.py`, `vcpu_pin.py`, `l3_bind.py` | [vm-launch.md](docs/internals/vm-launch.md) |
+| `qemu_run.py` (starting QEMU), `host_wait.py`, `lockfiles.py`, `launch_hold.py`, `launch_waits.py`, `bridge_addresses.py`, `vcpu_pin.py`, `l3_bind.py` | [vm-launch.md](docs/internals/vm-launch.md) |
 | `qemu_run.py` (admission), `mem_pool.py`, `mem_packing.py`, `mac_host.py`, `resource_estimate.py`, `refusal_log.py`; `[memory]` in `/etc/ltvm.conf` | [memory-admission.md](docs/internals/memory-admission.md) |
 | `page_reporting.py`, `guest_reclaim.py`; `--no-ksm`, the page cache drop | [guest-memory.md](docs/internals/guest-memory.md) |
 | `nic_*.py`, `numa_dist.py`; `--nic`, `--numa-*`, `--nesting` | [vm-devices.md](docs/internals/vm-devices.md) |
@@ -142,10 +142,9 @@ make shellcheck   # after touching a .sh file
 ```
 
 The suite passes both on a provisioned host and on a bare checkout with
-no `ltvm`, `zstd`, `rsync`, `fakeroot` or `mke2fs`, on Linux and macOS.
-Run it as an ordinary user: as root dozens of tests, about half of them
-in `tests/test_rootless.py`, fail on any tree.  Keep it passing
-([testing.md](docs/internals/testing.md) has the reasons):
+no `ltvm`, `zstd`, `rsync`, `fakeroot` or `mke2fs`, on Linux and macOS,
+as root and as an ordinary user.  CI runs macOS for pull requests only.
+Keep it passing ([testing.md](docs/internals/testing.md) has the reasons):
 
 - A unit test depends on no host tool; one that really drives a tool
   skips by name when it is missing (`@needs_host_tools`,

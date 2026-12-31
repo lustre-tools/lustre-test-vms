@@ -108,9 +108,14 @@ starts and holds an flock on it for the run; a create waiting for room
 guest only) holds one on a `w-*.json` (owner, `want_mb`, `want_cpus`:
 `qemu_run.queue_want`, the KSM prior share of `basis(-m)` and
 `CPU_PRIORS`).
-Files are opened `O_NOFOLLOW`, written 0644 and closed on exec.  A
-file whose lock can be taken is a dead holder's: skipped and removed
-when this user may.  One that cannot be opened or parsed is skipped,
+The files are [ltvm_pkg/lockfiles.py](../../ltvm_pkg/lockfiles.py)'s, as
+build slots, places in line and disk reservations are: `Held` makes one
+that this process keeps locked while it lives, `scan` lists those whose
+process does and removes the dead ones when this user may.  Older ltvm
+processes read and write the same files, so neither names nor locks may
+change.  A new file or lock of this kind uses it: `Held`, `lock_file`
+for a lock in the VM directory, `flocked` for one opened elsewhere.  A
+registry file that cannot be opened or parsed is skipped,
 so that queue gets no share and its guests count as load outside the
 queues.  `--weight` (0.01 to 1000, default 1) is kept in the config;
 `--resume --weight` changes it.  `tests/conftest.py` points

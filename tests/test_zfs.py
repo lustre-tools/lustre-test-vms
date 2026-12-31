@@ -33,7 +33,7 @@ import pytest
 import yaml
 
 from ltvm_pkg import zfs_build as zb
-from tests.conftest import _make_config, _write_targets_yaml
+from tests.conftest import _make_config, _write_targets_yaml, users_own
 from tests.host_marks import x86_host  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("x86_host")
@@ -879,12 +879,14 @@ class TestOnlyTheOwnerBuildsShared:
         assert out == zb.zfs_dir(tc, None, "2.4.0")
         assert not zb.user_zfs_dir(tc, None, "2.4.0").exists()
 
+    @pytest.mark.usefixtures("ordinary_user")
     def test_zfs_dir_made_by_another_user_is_not_ours(
         self, tmp_targets: Path
     ) -> None:
         tc = _zfs_tc(tmp_targets)
         kdir = _seed_kernel(tc)
         shared = zb.zfs_dir(tc, None, "2.4.0")
+        users_own(kdir)
         # "/" stands in for a directory someone else owns.
         assert not zb._shared_is_ours(shared, Path("/"))
         assert zb._shared_is_ours(shared, kdir)
@@ -973,6 +975,7 @@ class TestSharedBuildIsOnlyUsedWhenTrusted:
         tc = _zfs_tc(tmp_targets)
         _seed_kernel(tc)
         shared = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        users_own(shared)
         assert "not owned" in (zb._untrusted(shared, Path("/")) or "")
 
     def test_trusted_shared_wins_over_user(self, tmp_targets: Path) -> None:

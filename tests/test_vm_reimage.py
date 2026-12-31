@@ -13,6 +13,7 @@ from ltvm_pkg import vm_commands
 from ltvm_pkg.vm_state import VMInfo
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestReimage:
     @pytest.fixture(autouse=True)
     def _host(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:

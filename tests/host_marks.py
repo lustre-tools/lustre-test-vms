@@ -1,4 +1,4 @@
-"""Marks and fixtures for tests that assume a Linux x86_64 host.
+"""Marks and fixtures for tests that assume a Linux x86_64 host, or a tool.
 
 The suite also runs on macOS on Apple Silicon, where guest-side shell
 (GNU sed, a bash newer than 3.2), /proc and the host architecture all
@@ -8,6 +8,7 @@ differ.
 from __future__ import annotations
 
 import platform
+import shutil
 import subprocess
 import sys
 
@@ -46,6 +47,10 @@ needs_bash5 = pytest.mark.skipif(
 )
 needs_proc = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="reads /proc"
+)
+needs_rsync = pytest.mark.skipif(
+    shutil.which("rsync") is None,
+    reason="copies with the real rsync, which this host lacks (install rsync)",
 )
 
 
