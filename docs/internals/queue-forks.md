@@ -1,7 +1,7 @@
 # The suite queue: forking workers from templates
 
-Read this before changing `suite_fork.py`, `vm_fork.py`, `fork_net.py`,
-`fork_cache.py`, or `--no-fork`.  A `ltvm create` or `cluster create`
+Read this before changing `queue_forks.py`, `suite_fork.py`,
+`vm_fork.py`, `fork_net.py`, `fork_cache.py`, or `--no-fork`.  A `ltvm create` or `cluster create`
 that shares a boot goes through the same code.
 
 ## When a queue forks

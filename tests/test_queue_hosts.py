@@ -20,13 +20,13 @@ from ltvm_pkg import (
     queue_control,
     queue_hosts,
     rootless,
-    suite_queue,
     suite_schedule,
     suite_shape,
     vm_state,
 )
 from ltvm_pkg.bisect_hosts import Host, HostError
 from ltvm_pkg.queue_hosts import Share, Spread
+from ltvm_pkg.vm_state import EXIT_ERROR
 from tests.host_marks import needs_rsync
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
@@ -440,7 +440,7 @@ class TestSpread:
         world.scripts["sanityn"] = [
             {"verdict": "done", "results": [("1", "FAIL", 3), ("2", "PASS", 1)]}
         ]
-        assert s.run() == suite_queue.EXIT_ERROR
+        assert s.run() == EXIT_ERROR
         summary = json.loads((s.qdir / "summary.json").read_text())
         assert [f["job"] for f in summary["failures"]] == ["sanityn"]
 
@@ -455,7 +455,7 @@ class TestSpread:
     ) -> None:
         s = world.spread(local=["sanity"], far=["sanityn"])
         world.down.add("far")
-        assert s.run() == suite_queue.EXIT_ERROR
+        assert s.run() == EXIT_ERROR
         assert f"--resume {s.qdir}" in capsys.readouterr().err
         summary = json.loads((s.qdir / "summary.json").read_text())
         assert "no route" in summary["hosts"]["far"]["lost"]
@@ -478,7 +478,7 @@ class TestSpread:
             raise KeyboardInterrupt
 
         monkeypatch.setattr(Spread, "_follow_all", interrupt)
-        assert s.run() == suite_queue.EXIT_ERROR
+        assert s.run() == EXIT_ERROR
         assert "The hosts' queues go on" in capsys.readouterr().out
         assert s.stopping.is_set()
 

@@ -25,6 +25,7 @@ from ltvm_pkg import (
     qemu_run,
     queue_base,
     queue_command,
+    queue_forks,
     queue_ops,
     queue_plan,
     queue_watch,
@@ -250,10 +251,10 @@ def test_intel_mac_queues_use_ordinary_vms(
         {"config": cfg, "jobs": jobs, "vms": []},
         queue_ops.Ops(cfg, tmp_path),
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    assert q.fork_plan() == []
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
+    assert q.forks.plan() == []
     assert q.pending_for("vf1")
-    assert not q.fork_cache.root.exists()
+    assert not q.forks.cache.root.exists()
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -488,9 +489,9 @@ def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
     monkeypatch.setenv("LTVM_BACKEND", "whpx")
 
     q = _queue(tmp_path, [job], FakeOps({}), **cfg)
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
     with pytest.raises(RuntimeError, match="the WHPX backend"):
-        q._template_inputs(job)
+        q.forks.template_inputs(job)
 
     # A template made while the default was native is still ready.
     key = {"shape": kind}
@@ -499,14 +500,14 @@ def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
     monkeypatch.setattr(
         template, "launch", lambda *a, **kw: pytest.fail("launched a fork")
     )
-    q.fork_ready[group] = digest
-    q.templates[digest] = template
-    q.fork_leases[digest] = open(os.devnull)
+    q.forks.ready[group] = digest
+    q.forks.templates[digest] = template
+    q.forks.leases[digest] = open(os.devnull)
     monkeypatch.setattr(q, "gate", lambda *args: None)
     monkeypatch.setattr(q, "tear_down", lambda *args: True)
     assert q.bring_up_fork("tt-1", 1, job) is False
 
-    assert q.fork_plan() == []
+    assert q.forks.plan() == []
     assert "fork_group" not in job and job["fork_fallback"]
 
 
@@ -644,10 +645,12 @@ def test_template_plan_includes_the_only_job(
         borrowed.append(group)
         return warm
 
-    monkeypatch.setattr(q, "_template_inputs", lambda job, checked=None: {})
-    monkeypatch.setattr(q, "borrow_template", borrow)
-    monkeypatch.setattr(q.fork_cache, "expire", lambda: None)
-    assert len(q.fork_plan()) == builds
+    monkeypatch.setattr(
+        q.forks, "template_inputs", lambda job, checked=None: {}
+    )
+    monkeypatch.setattr(q.forks, "borrow", borrow)
+    monkeypatch.setattr(q.forks.cache, "expire", lambda: None)
+    assert len(q.forks.plan()) == builds
     assert borrowed == ["sanity"]
 
 
@@ -666,8 +669,8 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
         assert not q.pending_for("vf1")
         barrier.wait(3)
         with q.lock:
-            q.fork_ready[group] = group
-            q.fork_building.remove(group)
+            q.forks.ready[group] = group
+            q.forks.building.remove(group)
 
     def launch(vm, job):
         launches.append(job["id"])
@@ -675,11 +678,11 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
         return queue_base.Outcome("pass", False)
 
     def fork(vm, idx, job):
-        assert job["fork_group"] in q.fork_ready
+        assert job["fork_group"] in q.forks.ready
         return True
 
     monkeypatch.setattr(
-        q, "fork_plan", lambda **kw: [(j["fork_group"], j, {}) for j in jobs]
+        q.forks, "plan", lambda **kw: [(j["fork_group"], j, {}) for j in jobs]
     )
     monkeypatch.setattr(q, "prepare_fork", prepare)
     monkeypatch.setattr(q, "bring_up_fork", fork)
@@ -718,7 +721,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     scripts.mkdir(parents=True)
     (scripts / "sanity.sh").write_text("test_1() { true; }\n")
     queue_plan.plan_forks([job], q.cfg, check=lambda: None)
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
     q.disk = queue_watch.DiskWatch(q, 0)
     forecast_kinds = []
     monkeypatch.setattr(
@@ -735,7 +738,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     )
     key = {"shape": "single"}
     digest = vm_fork.template_id(key)
-    monkeypatch.setattr(q, "_template_inputs", lambda j, checked=None: key)
+    monkeypatch.setattr(q.forks, "template_inputs", lambda j, checked=None: key)
 
     def build(name, entry, _key):
         assert q.allocations[name][0] is entry
@@ -745,7 +748,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
         assert not q.select_job()
         if mode == "build-fails":
             return False
-        path = q.fork_cache.root / digest
+        path = q.forks.cache.root / digest
         path.mkdir(parents=True)
         (path / vm_fork.MANIFEST).write_text(
             json.dumps(
@@ -776,7 +779,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     )
     monkeypatch.setattr(vm_fork.Template, "launch", fork)
     q.run()
-    q.close_forks()
+    q.forks.close()
     assert job["state"] == "done"
     fallback = mode.endswith("fails")
     assert bool(job.get("fork_fallback")) == fallback
@@ -909,13 +912,13 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     queue = suite_queue.Queue(
         tmp_path, {"config": {}, "jobs": []}, queue_ops.Ops({}, tmp_path)
     )
-    queue.fork_cache = cache
-    assert queue.borrow_template("sanity", key)
-    saved = queue.templates[digest]
+    queue.forks.cache = cache
+    assert queue.forks.borrow("sanity", key)
+    saved = queue.forks.templates[digest]
     saved.references = 1
-    queue.release_fork(digest)
+    queue.forks.release(digest)
     assert saved.references == 0
-    queue.close_forks()
+    queue.forks.close()
 
     cache.expire()
     borrowed = cache.borrow(digest)
@@ -1014,12 +1017,12 @@ def test_assigned_forks_retry_when_their_shared_template_is_evicted(tmp_path):
     q = _queue(
         tmp_path, [first, second], FakeOps({}), fork=True, resource_target=85
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
     key = {"shape": "single"}
     digest = vm_fork.template_id(key)
-    q.fork_ready["shared"] = digest
-    q.templates[digest] = vm_fork.Template(
-        q.fork_cache.root / digest, [], [512], 1, key
+    q.forks.ready["shared"] = digest
+    q.forks.templates[digest] = vm_fork.Template(
+        q.forks.cache.root / digest, [], [512], 1, key
     )
     for idx, job in enumerate((first, second), 1):
         job["fork_group"] = "shared"
@@ -1027,9 +1030,9 @@ def test_assigned_forks_retry_when_their_shared_template_is_evicted(tmp_path):
 
     assert q.bring_up_fork("tt-1", 1, first) is None
     assert q.bring_up_fork("tt-2", 2, second) is None
-    assert "shared" in q.fork_pending
-    assert not q.fork_ready
-    assert q.templates[digest].references == 0
+    assert "shared" in q.forks.pending
+    assert not q.forks.ready
+    assert q.forks.templates[digest].references == 0
 
 
 def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
@@ -1048,13 +1051,13 @@ def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
     monkeypatch.setattr(queue_ops.Ops, "_infos", lambda *args: [])
     monkeypatch.setattr(
-        suite_queue.Queue,
-        "_build_template",
+        queue_forks.Forks,
+        "build_template",
         lambda self, name, *args: built.append(name),
     )
     reader, writer = os.pipe()
     try:
-        assert suite_queue._fork_builder(reader) == 0
+        assert queue_forks.fork_builder(reader) == 0
     finally:
         os.close(writer)
     assert built == ["vf1"]
@@ -1749,15 +1752,15 @@ def test_only_a_failover_template_replaces_hostname(
         {"config": cfg, "jobs": [], "vms": []},
         queue_ops.Ops(cfg, tmp_path),
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    q.fork_cache.root.mkdir(parents=True)
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache.root.mkdir(parents=True)
     hidden = []
     monkeypatch.setattr(
         vm_fork.fork_net,
         "network",
         lambda **kw: contextlib.nullcontext(tmp_path),
     )
-    monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
+    monkeypatch.setattr(q.forks, "disk_bytes", lambda shape: 0)
     monkeypatch.setattr(q.ops, "create", lambda *a: True)
     monkeypatch.setattr(q.ops, "owned", lambda *a: True)
     monkeypatch.setattr(q.ops, "destroy", lambda *a: True)
@@ -1768,7 +1771,7 @@ def test_only_a_failover_template_replaces_hostname(
         vm_fork, "hide_management_address", lambda vm: hidden.append(vm.name)
     )
     with pytest.raises(RuntimeError, match="deploy did not complete"):
-        q._build_template("vf1-t1", {"suite": "mmp", "shape": "c"}, {})
+        q.forks.build_template("vf1-t1", {"suite": "mmp", "shape": "c"}, {})
     assert hidden == (q.ops.nodes("vf1-t1", "c") if failover else [])
 
 
@@ -1785,8 +1788,8 @@ def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
         {"config": cfg, "jobs": [], "vms": []},
         queue_ops.Ops(cfg, tmp_path),
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    q.fork_cache.root.mkdir(parents=True)
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache.root.mkdir(parents=True)
     qemu = tmp_path / "qemu"
     monkeypatch.setattr(
         suite_fork,
@@ -1797,7 +1800,7 @@ def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
         suite_fork, "qemu_binary_for_arch", lambda arch: str(qemu)
     )
     monkeypatch.setattr(vm_fork, "host_inputs", lambda: {})
-    monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
+    monkeypatch.setattr(q.forks, "disk_bytes", lambda shape: 0)
     monkeypatch.setattr(q.ops, "owned", lambda *a: False)
     made = []
 
@@ -1812,9 +1815,9 @@ def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
         qemu.write_bytes(text)
         for shape in ("single", "cluster"):
             job = {"shape": shape, "suite": "sanity"}
-            keys[shape, has] = q._template_inputs(job)
+            keys[shape, has] = q.forks.template_inputs(job)
         with pytest.raises(RuntimeError, match="no network"):
-            q._build_template("vf1-t1", job, keys["cluster", has])
+            q.forks.build_template("vf1-t1", job, keys["cluster", has])
     assert [kw["vnet_hdr"] for kw in made] == [False, True]
     assert keys["cluster", True].pop("vnet_hdr") is True
     for (shape, _), key in keys.items():
@@ -1833,16 +1836,16 @@ def test_a_cluster_fork_does_not_wait_for_another_cluster(
         tmp_path, [], [512, 512], 1, {}, ClusterInfo("t1", nodes=[])
     )
     digest = vm_fork.template_id({})
-    q.fork_ready["shared"] = digest
-    q.templates[digest] = template
-    q.fork_leases[digest] = contextlib.nullcontext()
+    q.forks.ready["shared"] = digest
+    q.forks.templates[digest] = template
+    q.forks.leases[digest] = contextlib.nullcontext()
     held, waiting = [], []
 
     def inputs(job):
         waiting.append(q.live_record("tt-cl1")["waiting"]["reason"])
         return {}
 
-    monkeypatch.setattr(q, "_template_inputs", inputs)
+    monkeypatch.setattr(q.forks, "template_inputs", inputs)
     monkeypatch.setattr(suite_fork, "layout", lambda spec: None)
 
     def launch(self, name, owner, wait, *, layout, waits, stages):
@@ -2007,7 +2010,7 @@ def test_base_template_is_one_machine_for_its_shapes(tmp_path):
     jobs, cfg = _planned(shapes, list(shapes))
     ops = queue_ops.Ops(cfg, tmp_path)
     argvs = {
-        tuple(ops.create_argv("t", suite_queue.template_shape(j))) for j in jobs
+        tuple(ops.create_argv("t", queue_forks.template_shape(j))) for j in jobs
     }
     assert len(argvs) == 1
     argv = argvs.pop()
@@ -2112,8 +2115,8 @@ def test_kerberos_setup_is_part_of_the_template_key(tmp_path, monkeypatch):
         suite_fork, "qemu_binary_for_arch", lambda arch: str(image)
     )
     monkeypatch.setattr(vm_fork, "host_inputs", lambda: {})
-    plain = queue._template_inputs({"shape": "cluster", "suite": "sanity"})
-    kerberos = queue._template_inputs({"shape": "k", "suite": "sanity"})
+    plain = queue.forks.template_inputs({"shape": "cluster", "suite": "sanity"})
+    kerberos = queue.forks.template_inputs({"shape": "k", "suite": "sanity"})
     assert vm_fork.template_id(plain) != vm_fork.template_id(kerberos)
     deployed = []
     monkeypatch.setattr(

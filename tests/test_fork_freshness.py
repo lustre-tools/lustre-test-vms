@@ -18,6 +18,7 @@ import pytest
 
 from ltvm_pkg import (
     fork_cache,
+    queue_forks,
     queue_ops,
     staging_sources,
     suite_fork,
@@ -66,7 +67,7 @@ class _Fork:
             {"config": self.cfg, "jobs": self.jobs, "vms": []},
             queue_ops.Ops(self.cfg, root),
         )
-        self.queue.fork_cache = fork_cache.Cache(root / "cache")
+        self.queue.forks.cache = fork_cache.Cache(root / "cache")
 
     def git_add(self) -> None:
         subprocess.run(["git", "-C", str(self.tree.path), "add", "."])
@@ -75,11 +76,11 @@ class _Fork:
         staging_sources.refresh(self.tree.staging, self.tree.path)
 
     def key(self) -> dict:
-        return self.queue._template_inputs(self.jobs[0])
+        return self.queue.forks.template_inputs(self.jobs[0])
 
     def publish(self) -> Path:
         key = self.key()
-        path = self.queue.fork_cache.root / vm_fork.template_id(key)
+        path = self.queue.forks.cache.root / vm_fork.template_id(key)
         path.mkdir(parents=True)
         (path / vm_fork.MANIFEST).write_text(
             json.dumps(
@@ -89,8 +90,8 @@ class _Fork:
         return path
 
     def missing(self) -> list[str]:
-        self.queue.fork_ready.clear()
-        return [group for group, _, _ in self.queue.fork_plan()]
+        self.queue.forks.ready.clear()
+        return [group for group, _, _ in self.queue.forks.plan()]
 
 
 @pytest.fixture
@@ -307,13 +308,13 @@ def test_builder_publishes_only_an_up_to_date_staging(
     monkeypatch.setattr(vm_fork, "freeze", freeze)
     monkeypatch.setattr(queue.mounts, "mount_for_snapshot", lambda *a, **kw: "")
     if settles:
-        after = queue._build_template("vf1", fork.jobs[0], fork.key())
+        after = queue.forks.build_template("vf1", fork.jobs[0], fork.key())
         assert after == fork.key()
         assert frozen == [old.parent / vm_fork.template_id(after)]
         assert frozen != [old]
     else:
         with pytest.raises(RuntimeError, match=suite_fork.STALE):
-            queue._build_template("vf1", fork.jobs[0], fork.key())
+            queue.forks.build_template("vf1", fork.jobs[0], fork.key())
         assert not frozen
 
 
@@ -331,10 +332,10 @@ def test_a_tree_that_never_settles_is_built_once(
 
     monkeypatch.setattr(queue, "gate", lambda *a: None)
     monkeypatch.setattr(queue, "_prepare_fork", prepare)
-    queue.plan_pending_forks()
-    queue.prepare_fork("one", queue.fork_pending.pop("one"), "vf1-t1")
+    queue.forks.plan_pending()
+    queue.prepare_fork("one", queue.forks.pending.pop("one"), "vf1-t1")
     assert len(builds) == 1
-    assert "one" not in queue.fork_pending
+    assert "one" not in queue.forks.pending
     assert fork.jobs[0]["fork_fallback"]
     log = (queue.qdir / "queue.log").read_text()
     assert "using ordinary VMs" in log
@@ -347,7 +348,7 @@ def test_disk_admission_counts_a_base_image_to_copy(
 ) -> None:
     queue = fork.queue
     monkeypatch.setattr(queue.ops, "spec", lambda shape: {"kind": "single"})
-    monkeypatch.setattr(suite_queue, "template_disk_bytes", lambda spec: 1000)
+    monkeypatch.setattr(queue_forks, "template_disk_bytes", lambda spec: 1000)
     image = Path(suite_fork.resolve_os_artifacts().image)
     image.write_bytes(b"x" * 8192)
     held = image.stat().st_blocks * 512
@@ -365,15 +366,15 @@ def test_disk_admission_counts_a_base_image_to_copy(
         vm_fork, "_copy_disk", lambda src, dst, reflink: shutil.copy(src, dst)
     )
     want = 1000 if linkable else 1000 + held
-    assert queue.template_disk_bytes("single") == want
-    assert queue.template_disk_bytes("single") == want
+    assert queue.forks.disk_bytes("single") == want
+    assert queue.forks.disk_bytes("single") == want
     assert len(tried) == 1
-    root = queue.fork_cache.root
+    root = queue.forks.cache.root
     assert not list(root.iterdir())
     # The copy is shared: the next template needs no other.
     (root / "t").mkdir()
     vm_fork._freeze_base(str(image), root / "t" / "base1.ext4")
-    assert queue.template_disk_bytes("single") == 1000
+    assert queue.forks.disk_bytes("single") == 1000
 
 
 CPUINFO = """\
@@ -474,7 +475,7 @@ def test_another_checkouts_template_is_kept(
     assert path.exists()
     shutil.rmtree(host)
     vm_fork.code_id.cache_clear()
-    fork.queue.fork_cache.expire()
+    fork.queue.forks.cache.expire()
     assert not path.exists()
 
 

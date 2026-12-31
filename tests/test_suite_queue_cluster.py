@@ -29,7 +29,7 @@ from ltvm_pkg import (
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
-from ltvm_pkg.vm_state import ClusterNotFound, VMNotFound
+from ltvm_pkg.vm_state import EXIT_ERROR, EXIT_OK, ClusterNotFound, VMNotFound
 from tests.test_suite_plan import _script, _tree
 from tests.test_suite_queue import FakeOps, _args, _job, _pass, _queue
 
@@ -2237,13 +2237,11 @@ class TestPlacedSkips:
         q = sq.Queue(tmp_path / "again", state, ops)
         q.run = lambda: None  # type: ignore[method-assign]
         held = open(tmp_path / "lock", "a")
-        assert queue_command._run(q, held) == sq.EXIT_ERROR
+        assert queue_command._run(q, held) == EXIT_ERROR
         state = _skips_state(tmp_path / "third", False)
         q = sq.Queue(tmp_path / "third", state, FakeOps({}))
         q.run = lambda: None  # type: ignore[method-assign]
-        assert (
-            queue_command._run(q, open(tmp_path / "lock2", "a")) == sq.EXIT_OK
-        )
+        assert queue_command._run(q, open(tmp_path / "lock2", "a")) == EXIT_OK
 
 
 class TestFileShapes:

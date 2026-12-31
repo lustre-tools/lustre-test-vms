@@ -453,7 +453,7 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
             {"config": cfg, "jobs": [job], "vms": []},
             queue_ops.Ops(cfg, tmp_path),
         )
-        keys[clock] = q._template_inputs(job)
+        keys[clock] = q.forks.template_inputs(job)
     assert "--timewarp" in keys["timewarp"]["create"]
     keys["timewarp"]["create"].remove("--timewarp")
     assert keys["timewarp"] == keys["ordinary"]

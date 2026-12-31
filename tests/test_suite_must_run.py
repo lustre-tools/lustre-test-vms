@@ -22,8 +22,8 @@ from ltvm_pkg import (
 )
 from ltvm_pkg import suite_changes as sc
 from ltvm_pkg import suite_plan as sp
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.vm_state import EXIT_ERROR, EXIT_OK
 
 FIX = Path(__file__).parent / "fixtures" / "suite" / "lu20869"
 # The subtests the fixture's run_test lines name.
@@ -578,7 +578,7 @@ class TestMandatoryChecked:
         assert s["result"] == "pass" and s["fail_reasons"] == []
         assert s["mandatory"]["counts"]["passed"] == 1
         assert s["jobs"][0]["mandatory"][0]["result"] == "passed"
-        assert queue_summary.queue_exit(s) == sq.EXIT_OK
+        assert queue_summary.queue_exit(s) == EXIT_OK
 
     def test_a_skip_fails_the_queue(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -607,9 +607,7 @@ class TestMandatoryChecked:
             [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)],
             require="ran",
         )
-        assert (
-            s["result"] == "pass" and queue_summary.queue_exit(s) == sq.EXIT_OK
-        )
+        assert s["result"] == "pass" and queue_summary.queue_exit(s) == EXIT_OK
         queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "warning: mandatory subtest not passed: sanity 2 skipped" in out
@@ -639,14 +637,14 @@ class TestMandatoryChecked:
             queue_summary.JOB_FAILED,
             queue_summary.MANDATORY_UNMET,
         ]
-        assert queue_summary.queue_exit(s) == sq.EXIT_ERROR
+        assert queue_summary.queue_exit(s) == EXIT_ERROR
 
     def test_a_failed_mandatory_subtest(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(
             tmp_path, [("1", "PASS", 1), ("2", "FAIL", 1), ("3", "PASS", 1)]
         )
         assert s["mandatory"]["unmet"][0]["result"] == "failed"
-        assert queue_summary.queue_exit(s) == sq.EXIT_ERROR
+        assert queue_summary.queue_exit(s) == EXIT_ERROR
 
     def test_an_old_queue_is_checked_too(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(

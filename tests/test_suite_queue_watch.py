@@ -344,7 +344,7 @@ class TestGate:
             0.5, 4.0, 5.0, mode="pooled", stagger=100.0
         )
         q = _watched(tmp_path, [], WatchOps({}), packing=packing)
-        q.fork_scheduling = scheduled
+        q.forks.scheduling = scheduled
         t = queue_base.now()
         q.gate("tt-1", "single")
         assert q.next_create - t == pytest.approx(100, abs=5)
@@ -361,7 +361,7 @@ class TestGate:
         scheduled: bool,
     ) -> None:
         q = _watched(tmp_path, [], WatchOps({}))
-        q.fork_scheduling = scheduled
+        q.forks.scheduling = scheduled
         assert q.watch is not None
         answers = iter([False, False, True])
         monkeypatch.setattr(q.watch, "admitting", lambda: next(answers))

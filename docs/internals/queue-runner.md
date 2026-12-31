@@ -57,6 +57,10 @@ timing store. The option defaults to off.
   builders.
 - `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
   machine has, and takes and restores the snapshots of `--snapshots`.
+- `Forks` (`queue_forks.py`) has the fork templates: which the pending
+  jobs need, which are leased from the cache or being built, and how one
+  is built.  The build runs in a process of its own (`fork_builder`),
+  which has a `QueueState` but no `Queue`.
 - `Ops` (`queue_ops.py`) is every ltvm command the queue runs and all it
   asks of a machine or a guest.  It knows nothing of the queue's state,
   and the tests replace it whole.

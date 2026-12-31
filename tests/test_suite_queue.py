@@ -551,7 +551,7 @@ class TestWorkers:
         q = _queue(tmp_path, [job], FakeOps({}), resource_target=85, mem=1792)
         q.disk = queue_watch.DiskWatch(q, 0)
         q.disk.page_reporting = True
-        q.fork_ready["group"] = "digest"
+        q.forks.ready["group"] = "digest"
         packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
         pool = sq.mem_pool.plan(10000, 2000, [], [], [], packing, True)
         q.capacity = sq.suite_schedule.Host(
@@ -587,12 +587,14 @@ class TestWorkers:
         q.refresh_resources()
         assert q.scheduled_job(job).demand.cpu == 0.9
 
-        monkeypatch.setattr(q, "fork_ready", {"group": "digest"}, raising=False)
+        monkeypatch.setattr(
+            q.forks, "ready", {"group": "digest"}, raising=False
+        )
         assert q.scheduled_job(job).demand.cpu == 0.3
 
         vm = q.vm_record("tt-q1", 1)
         vm.update(fork_key="digest", fork_path=str(tmp_path / "digest"))
-        monkeypatch.setattr(q, "fork_ready", {}, raising=False)
+        monkeypatch.setattr(q.forks, "ready", {}, raising=False)
         assert q.scheduled_job(job, active="tt-q1").demand.cpu == 0.3
 
     def test_resource_room_moves_from_singles_to_clusters(

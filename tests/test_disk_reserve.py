@@ -1149,8 +1149,8 @@ def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
     from ltvm_pkg import fork_cache
 
     q = _queue(tmp_path, [], HookOps({}))
-    q.fork_cache = fork_cache.Cache(tmp_path / "fork-cache")
-    directory = q.fork_cache.root / ("a" * 64)
+    q.forks.cache = fork_cache.Cache(tmp_path / "fork-cache")
+    directory = q.forks.cache.root / ("a" * 64)
     directory.mkdir(parents=True)
     path = _write(directory / "guest.ram", 8 * M)
     size = qd.allocated([path])

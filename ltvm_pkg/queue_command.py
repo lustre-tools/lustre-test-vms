@@ -806,7 +806,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         if getattr(args, "host", None)
         else (None, {})
     )
-    planner.planning.close_forks()
+    planner.planning.forks.close()
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
@@ -929,7 +929,7 @@ def _run_held(q: Queue, held: Any) -> int:
         if q.watch is not None:
             q.watch.stop()
         q.disk.stop()
-        q.close_forks()
+        q.forks.close()
         held.close()
     with q.lock:
         q.state["finished"] = queue_base.now()

@@ -1412,7 +1412,7 @@ class QueuePlanner:
             jobs = self.cut({})
         planning.state["jobs"] = jobs
         planning.disk = DiskWatch(planning, disk_floor.floor_of(cfg))
-        planning.plan_pending_forks(expire=False)
+        planning.forks.plan_pending(expire=False)
         planning.refresh_resources()
         jobs = cut_for_resources(self.cut, jobs, planning)
         headers.job_checks(jobs)

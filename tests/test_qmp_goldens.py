@@ -338,7 +338,7 @@ def test_fork_golden(
     nodes = ops.nodes("tpl", shape)
     clustered = ops.is_cluster(shape)
     config = {}
-    # The addresses are those Queue._build_template gives.
+    # The addresses are those Forks.build_template gives.
     for i, node in enumerate(nodes, 100):
         (partial / node).mkdir(parents=True)
         config[node] = {

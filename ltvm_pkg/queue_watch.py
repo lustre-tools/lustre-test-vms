@@ -781,8 +781,8 @@ class DiskWatch:
     def _shared_bases(self) -> set[disk_reserve.SharedBase]:
         # A cache lease can exist before the first fork and after the last one.
         with self.q.lock:
-            templates = getattr(self.q, "templates", {})
-            leases = getattr(self.q, "fork_leases", {})
+            templates = self.q.forks.templates
+            leases = self.q.forks.leases
             return {
                 disk_reserve.SharedBase(key, template.path)
                 for key, template in templates.items()
@@ -822,7 +822,7 @@ class DiskWatch:
                 rec.get("template_path")
                 or self.root_dir(shape) / ".unused-fork-build"
             )
-            snap = self.q.template_disk_bytes(shape)
+            snap = self.q.forks.disk_bytes(shape)
         else:
             snap_dir, snap = self.snapshot_room(name, shape)
         return disk_reserve.Machine(
@@ -1106,8 +1106,8 @@ class DiskWatch:
             ]
         running: list[tuple[Path, int, list[Path]]] = []
         freed: list[tuple[Path, list[Path]]] = []
-        if release_ours and (cache := getattr(q, "fork_cache", None)):
-            freed.append((self.fork_dir, cache.reclaimable()))
+        if release_ours:
+            freed.append((self.fork_dir, q.forks.cache.reclaimable()))
         mine: set[str] = set()
         evicting: set[Path] = set()
         claims: list[disk_floor.DiskClaim] = []
@@ -1326,8 +1326,8 @@ class DiskWatch:
             fields["template_path"] = template_path
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
             r = self.room(self._machine(fields))
-            cache = getattr(self.q, "fork_cache", None)
-            while not r.ok and cache is not None:
+            cache = self.q.forks.cache
+            while not r.ok:
                 short = max(
                     (
                         r.floor
@@ -1397,8 +1397,7 @@ class DiskWatch:
         self._sample_running()
         with disk_reserve.host_lock(self.reserve_dir):
             r = self.room()
-            cache = getattr(q, "fork_cache", None)
-            if cache is not None and self.floor:
+            if self.floor:
                 short = max(
                     (
                         self.floor + DISK_GUARD - fs.free
@@ -1407,7 +1406,7 @@ class DiskWatch:
                     ),
                     default=0,
                 )
-                if short > 0 and cache.trim(reclaim=short):
+                if short > 0 and q.forks.cache.trim(reclaim=short):
                     r = self.room()
             evicted = self._protect(r)
             self.publish()
