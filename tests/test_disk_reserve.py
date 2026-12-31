@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from ltvm_pkg import (
     disk_usage,
     queue_base,
     queue_watch,
+    resource_estimate,
     suite_shape,
     vm_cluster,
     vm_commands,
@@ -31,7 +33,7 @@ from ltvm_pkg import (
     whpx_create,
     whpx_launch,
 )
-from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps
 
@@ -377,7 +379,7 @@ def test_history_cannot_discount_preallocated_disks(
         create_opts=["--disk-prealloc", "--disk-size=1G"],
     )
     watch = queue_watch.DiskWatch(q, 15 * G)
-    small = sq.resource_estimate.Estimate(M, 0, M)
+    small = resource_estimate.Estimate(M, 0, M)
     monkeypatch.setattr(
         watch,
         "forecast",
@@ -401,7 +403,7 @@ def test_queue_records_disk_end_and_peak(
     q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs(100 * G))
     q.run()
 
-    att = job["attempts"][0]
+    att = job.attempts[0]
     assert "resource_samples" not in att
     held = qd.allocated([root])
     assert att["resource_usage"]["root"] == [held, 0, held]
@@ -412,8 +414,7 @@ def test_queue_records_disk_end_and_peak(
         == [qd.allocated([root]), qd.allocated([data])]
     )
     assert (
-        q.disk.history.estimate(q.disk._key("single"), [job["suite"]])
-        is not None
+        q.disk.history.estimate(q.disk._key("single"), [job.suite]) is not None
     )
 
 
@@ -452,19 +453,18 @@ def test_learned_admission_and_an_overrun_on_the_host(
     assert not room.ok
 
 
-def _start_attempt(
-    job: dict[str, Any], vm: str, **fields: Any
-) -> dict[str, Any]:
-    n = len(job["attempts"]) + 1
+def _start_attempt(job: Job, vm: str, **fields: Any) -> dict[str, Any]:
+    n = len(job.attempts) + 1
     attempt = {
         "n": n,
         "run_id": f"r{n}",
         "started": queue_base.now(),
-        "only": job["only"],
+        "only": job.only,
         **fields,
     }
-    job["attempts"].append(attempt)
-    job.update(state="running", vm=vm)
+    job.attempts.append(attempt)
+    job.state = "running"
+    job.vm = vm
     return attempt
 
 
@@ -580,11 +580,11 @@ def test_disk_evictions_learn_peaks_and_stop_at_the_job_limit(
         att = _start_attempt(
             job, vm, disk_eviction=True, disk_peak=[512 * M, index * G]
         )
-        outcome = q.finish_attempt(vm, job, "evicted", None, None)
+        outcome = q.collector.finish_attempt(vm, job, "evicted", None, None)
         assert outcome.rebuild
-        assert job["state"] == state
-        assert job["disk_evictions"] == job["evictions"] == index
-        assert not job.get("no_evict")
+        assert job.state == state
+        assert job.disk_evictions == job.evictions == index
+        assert not job.no_evict
         assert (
             q.disk.history.estimate(key, ["sanity"]).data == index * 5 * G // 4
         )
@@ -1022,9 +1022,7 @@ def test_measured_growth_pools_across_queue_reservations(
             claims=scan.claims,
         )
         assert room.ok
-        assert room.filesystems[0].owed == 200 * M + sq.math.ceil(
-            150 * M * 2**0.5
-        )
+        assert room.filesystems[0].owed == 200 * M + math.ceil(150 * M * 2**0.5)
         old = qd.room(
             15 * G,
             first.new() + second.new(),
@@ -1156,8 +1154,8 @@ def test_disk_admission_reclaims_an_idle_fork_template(tmp_path, rdir):
     from ltvm_pkg import fork_cache
 
     q = _queue(tmp_path, [], HookOps({}))
-    q.fork_cache = fork_cache.Cache(tmp_path / "fork-cache")
-    directory = q.fork_cache.root / ("a" * 64)
+    q.forks.cache = fork_cache.Cache(tmp_path / "fork-cache")
+    directory = q.forks.cache.root / ("a" * 64)
     directory.mkdir(parents=True)
     path = _write(directory / "guest.ram", 8 * M)
     size = qd.allocated([path])

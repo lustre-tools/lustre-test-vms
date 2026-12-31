@@ -9,8 +9,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_command
-from ltvm_pkg import suite_queue as sq
+from ltvm_pkg import queue_command, queue_ops
 from ltvm_pkg import suite_shape as ss
 from ltvm_pkg.suite_mdts import ltsh_needs, mdt_needs, script_needs
 from tests.test_suite_plan import _tree
@@ -232,7 +231,9 @@ class TestQueue:
         assert shapes["single-mdts4"]["mdts"] == 4
         # Admitted by its own size, which is the default VM's memory.
         assert shapes["single-mdts4"]["mem"] == shapes["single"]["mem"]
-        argv = sq.Ops(out["config"], tmp_path).create_argv("q1", "single-mdts4")
+        argv = queue_ops.Ops(out["config"], tmp_path).create_argv(
+            "q1", "single-mdts4"
+        )
         assert argv[argv.index("--mdt-disks") + 1] == "4"
 
     def test_a_suite_on_mdt4_runs_whole(

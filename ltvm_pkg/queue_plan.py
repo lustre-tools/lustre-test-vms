@@ -34,15 +34,18 @@ from .queue_base import (
     _fmt,
     _named_roles,
     fills_targets,
+    job_setup,
     job_shape,
     random_seed,
     scripts_tree,
     suite_label,
 )
+from .queue_job import Job, to_json
+from .queue_ops import Ops
 from .queue_summary import print_exclusions
 from .queue_watch import DiskWatch
 from .suite_dial import dial_from_args, dial_lines
-from .suite_queue import Ops, Queue
+from .suite_queue import Queue
 from .suite_shape import keeps_mounted, snapshot_shape_refusal
 from .vm_state import EXIT_ERROR, EXIT_OK
 
@@ -51,7 +54,7 @@ if TYPE_CHECKING:
 
 
 def mark_fresh(
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
     headers: dict[str, dict[str, suite_needs.Needs]] | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> None:
@@ -64,24 +67,24 @@ def mark_fresh(
         config.get("default_shape", "single"), {}
     )
     for j in jobs:
-        needs = (headers or {}).get(j["suite"], {})
-        tests = j.get("tests") or []
+        needs = (headers or {}).get(j.suite, {})
+        tests = j.tests or []
         fills = {
             t: needs[t].fills for t in tests if t in needs and needs[t].fills
         }
         if fills:
-            j["fills"] = fills
+            j.fills = fills
         if (
-            j.get("placed")
-            and j["kind"] == suite_shape.SINGLE
+            j.placed
+            and j.kind == suite_shape.SINGLE
             and any(
                 needs[t].vm_memory > default.get("mem", 0)
                 if t in needs and "memory" in needs[t].fields
-                else suite_shape.memory_floor(j["suite"], t)
+                else suite_shape.memory_floor(j.suite, t)
                 for t in tests
             )
         ):
-            j["fresh"] = True
+            j.fresh = True
 
 
 def random_order_lines(cfg: dict[str, Any]) -> list[str]:
@@ -132,7 +135,7 @@ def variant_problem(cfg: dict[str, Any], shape: dict[str, Any]) -> str | None:
     return None
 
 
-def check_variants(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+def check_variants(cfg: dict[str, Any], jobs: list[Job]) -> None:
     """Refuse, before any machine is made, a queue whose shapes cannot
     boot."""
     for name in sorted({job_shape(j) for j in jobs}):
@@ -155,7 +158,7 @@ def own_shape(
     return name
 
 
-def check_rdma(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+def check_rdma(cfg: dict[str, Any], jobs: list[Job]) -> None:
     """Refuse, before any machine is made, a queue with a job on an rdma
     shape this host cannot make."""
     for name in sorted({job_shape(j) for j in jobs}):
@@ -170,7 +173,7 @@ def check_rdma(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
                 die(f"shape {name}: {problem}")
 
 
-def plan_timewarp(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+def plan_timewarp(cfg: dict[str, Any], jobs: list[Job]) -> None:
     if not cfg.get("timewarp"):
         if cfg.get("timewarp_budget") is not None:
             die("--timewarp-budget needs --timewarp")
@@ -821,7 +824,7 @@ MIN_CHUNK_SECONDS = 300.0
 
 
 def plan_cost(
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
     cfg: dict[str, Any],
     dial_rows: list[dict[str, Any]] | None = None,
     must_run: dict[str, Any] | None = None,
@@ -839,7 +842,7 @@ def plan_cost(
     per: dict[str, dict[str, Any]] = {}
     mandatory = 0.0
     for j in jobs:
-        over = float(j.get("setup", suite_plan.MOUNT_JOB_SECONDS))
+        over = job_setup(j)
         shape = job_shape(j)
         spec = shapes.get(shape) or suite_shape.single_default(cfg)
         gb = suite_shape.size(spec)[2] / 1024
@@ -847,14 +850,14 @@ def plan_cost(
             shape, {"jobs": 0, "subtests": 0.0, "fixed": 0.0, "total": 0.0}
         )
         p["jobs"] += 1
-        p["subtests"] += max(0.0, j["est"] - over) * gb / 3600
-        p["fixed"] += min(over, j["est"]) * gb / 3600
-        p["total"] += j["est"] * gb / 3600
+        p["subtests"] += max(0.0, j.est - over) * gb / 3600
+        p["fixed"] += min(over, j.est) * gb / 3600
+        p["total"] += j.est * gb / 3600
         mandatory += math.fsum(
             w * gb / 3600
-            for t, w in (j.get("weights") or {}).items()
+            for t, w in (j.weights or {}).items()
             if (suite_label(j), t) in need
-            or tuple((j.get("outer") or {}).values()) in need
+            or tuple((j.outer or {}).values()) in need
         )
     subtests = math.fsum(p["subtests"] for p in per.values())
     ranked = (
@@ -903,17 +906,15 @@ def cost_lines(c: dict[str, Any]) -> list[str]:
 
 
 def plan_forks(
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
     cfg: dict[str, Any],
     *,
     check: Callable[[], str | None] | None = None,
 ) -> str | None:
-    pending = [job for job in jobs if job["state"] in ("pending", "assigned")]
+    pending = [job for job in jobs if job.state in ("pending", "assigned")]
     for job in pending:
-        job.pop("fork_group", None)
-        job.pop("fork_base", None)
-        job.pop("fork_reason", None)
-        job.pop("fork_fallback", None)
+        for key in ("fork_group", "fork_base", "fork_reason", "fork_fallback"):
+            vars(job).pop(key, None)
     if not cfg.get("fork") or not pending:
         return None
     if host := (check or suite_fork.host_problem)():
@@ -933,10 +934,10 @@ def plan_forks(
             else suite_fork.job_problem(cfg, spec, job)
         )
         if reason:
-            job["fork_reason"] = reason
+            job.fork_reason = reason
             ordinary.append(reason)
         else:
-            job["fork_group"] = suite_fork.group(spec, job)
+            job.fork_group = suite_fork.group(spec, job)
             forked.append((job, suite_fork.base_group(cfg, spec)))
     suite_fork.use_bases(forked)
     if ordinary:
@@ -949,7 +950,7 @@ def plan_forks(
 
 
 def print_plan(
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
     cfg: dict[str, Any],
     dial: dict[str, Any] | None = None,
     must_run: dict[str, Any] | None = None,
@@ -962,15 +963,15 @@ def print_plan(
         verbose=bool(cfg.get("verbose_exclusions")),
     )
     ops = Ops(cfg, Path("."))
-    show_start = any(job.get("fork_group") for job in jobs)
+    show_start = any(job.fork_group for job in jobs)
     for j in suite_plan.deal_order(jobs):
-        tests = j["tests"]
+        tests = j.tests
         span = (
             f"{len(tests)} subtests {tests[0]}..{tests[-1]}"
             if tests
             else "whole suite"
         )
-        src = " ".join(f"{k}={v}" for k, v in sorted(j["sources"].items()))
+        src = " ".join(f"{k}={v}" for k, v in sorted(j.sources.items()))
         shape = job_shape(j)
         clock = ""
         if cfg.get("timewarp"):
@@ -986,20 +987,18 @@ def print_plan(
             )
         startup = ""
         if show_start:
-            startup = (
-                "  fork when ready" if j.get("fork_group") else "  ordinary"
-            )
+            startup = "  fork when ready" if j.fork_group else "  ordinary"
         print(
-            f"  {j['id']:<32} est {_fmt(j['est']):>7}  {span}  "
+            f"  {j.id:<32} est {_fmt(j.est):>7}  {span}  "
             f"{shape}  [{src}]{clock}{startup}"
         )
     shapes = cfg.get("shapes") or {}
-    by: dict[str, list[dict[str, Any]]] = {}
+    by: dict[str, list[Job]] = {}
     for j in jobs:
         by.setdefault(job_shape(j), []).append(j)
     for shape, js in by.items():
         spec = shapes.get(shape) or suite_shape.single_default(cfg)
-        total = sum(j["est"] for j in js)
+        total = sum(j.est for j in js)
         gbh = ((cost or {}).get("shapes") or {}).get(shape)
         print(
             f"{shape} ({suite_shape.describe(spec)}): {len(js)} jobs, "
@@ -1127,11 +1126,11 @@ def interop_lines(cfg: dict[str, Any]) -> list[str]:
     ]
 
 
-def project_queue(q: Queue, jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    capacity = q.capacity
+def project_queue(q: Queue, jobs: list[Job]) -> dict[str, Any]:
+    capacity = q.scheduler.capacity
     assert capacity is not None
     result = suite_schedule.project(
-        [q.scheduled_job(j) for j in jobs],
+        [q.scheduler.scheduled_job(j) for j in jobs],
         capacity,
         capacity.packing.stagger
         if capacity.packing and capacity.packing.pooled
@@ -1146,30 +1145,29 @@ def project_queue(q: Queue, jobs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def cut_for_resources(
-    cut: Callable[[dict[str, float]], list[dict[str, Any]]],
-    jobs: list[dict[str, Any]],
+    cut: Callable[[dict[str, float]], list[Job]],
+    jobs: list[Job],
     q: Queue,
-) -> list[dict[str, Any]]:
+) -> list[Job]:
     """Try coarser and finer legal cuts, using one host snapshot for all."""
     cfg = q.cfg
     if cfg.get("explicit_chunk") or not jobs:
         return jobs
     projection = project_queue(q, jobs)
-    capacity = q.capacity
+    capacity = q.scheduler.capacity
     assert capacity is not None
-    work = [q.scheduled_job(j) for j in jobs]
+    work = [q.scheduler.scheduled_job(j) for j in jobs]
     dimensions = [
-        sum(j.demand.mem * j.entry["est"] for j in work) / max(1, capacity.mem),
-        sum(j.demand.cpu * j.entry["est"] for j in work) / max(1, capacity.cpu),
+        sum(j.demand.mem * j.entry.est for j in work) / max(1, capacity.mem),
+        sum(j.demand.cpu * j.entry.est for j in work) / max(1, capacity.cpu),
     ]
     dimensions.extend(
-        sum(j.demand.disk_mean(path) * j.entry["est"] for j in work)
-        / max(1, room)
+        sum(j.demand.disk_mean(path) * j.entry.est for j in work) / max(1, room)
         for path, room in capacity.disk.items()
         if room > 0
     )
     dimensions.extend(
-        sum(j.entry["est"] for j in work if j.demand.kind == kind) / cap
+        sum(j.entry.est for j in work if j.demand.kind == kind) / cap
         for kind, cap in capacity.caps.items()
         if cap > 0
     )
@@ -1191,15 +1189,15 @@ def cut_for_resources(
         )
     if not target:
         half = max(MIN_CHUNK_SECONDS, whole / 2)
-        long_kinds = {j.demand.kind for j in work if j.entry["est"] > half}
+        long_kinds = {j.demand.kind for j in work if j.entry.est > half}
         proposals.extend({kind: half} for kind in sorted(long_kinds))
 
-    def cut_risk(candidate: list[dict[str, Any]], finish: float) -> float:
+    def cut_risk(candidate: list[Job], finish: float) -> float:
         longest = max(
             (
-                float(j["est"])
+                float(j.est)
                 for j in candidate
-                if len(suite_plan.groups(j.get("tests") or [])) > 1
+                if len(suite_plan.groups(j.tests or [])) > 1
             ),
             default=0.0,
         )
@@ -1332,9 +1330,7 @@ class QueuePlanner:
             return 1.0
         if "timewarp_shapes" in cfg and shape not in cfg["timewarp_shapes"]:
             return 1.0
-        key = planning.timewarp_key(
-            {"suite": suite, "shape": shape}, planning.planned_vcpus(shape)
-        )
+        key = planning.timewarp_key(suite, shape, planning.planned_vcpus(shape))
         profile = key.rsplit("|", 1)[0]
         values = self.rates.get(key) or [
             v
@@ -1369,7 +1365,7 @@ class QueuePlanner:
             return []
         return self.slow_subtests(spec.suite)
 
-    def cut(self, limits: dict[str, float]) -> list[dict[str, Any]]:
+    def cut(self, limits: dict[str, float]) -> list[Job]:
         cfg, headers = self.cfg, self.headers
         result = suite_plan.plan(
             self.fitted,
@@ -1394,7 +1390,7 @@ class QueuePlanner:
         )
         self.slow_out.clear()
         for j in result:
-            for t in j.get("left_out") or []:
+            for t in j.left_out or []:
                 self.slow_out.setdefault(f"{suite_label(j)} {t}")
         mark_fresh(result, headers.suites, cfg)
         self.fork_note = plan_forks(
@@ -1402,7 +1398,7 @@ class QueuePlanner:
         )
         return result
 
-    def plan(self) -> list[dict[str, Any]]:
+    def plan(self) -> list[Job]:
         """The queue's jobs."""
         cfg, headers, planning = self.cfg, self.headers, self.planning
         jobs = self.cut({})
@@ -1411,8 +1407,8 @@ class QueuePlanner:
             jobs = self.cut({})
         planning.state["jobs"] = jobs
         planning.disk = DiskWatch(planning, disk_floor.floor_of(cfg))
-        planning.plan_pending_forks(expire=False)
-        planning.refresh_resources()
+        planning.forks.plan_pending(expire=False)
+        planning.scheduler.refresh_resources()
         jobs = cut_for_resources(self.cut, jobs, planning)
         headers.job_checks(jobs)
         if (seed := random_seed(cfg)) is not None:
@@ -1460,21 +1456,21 @@ class QueuePlanner:
             )
 
 
-def check_plan(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
+def check_plan(cfg: dict[str, Any], jobs: list[Job]) -> None:
     """Refuse a job on a shape that cannot run it."""
     from . import nvme_pi
 
     for j in jobs:
         shape = job_shape(j)
         if cfg["shapes"][shape].get("ost_pi"):
-            if problem := nvme_pi.suite_problem(j["suite"]):
+            if problem := nvme_pi.suite_problem(j.suite):
                 die(problem)
             if suite_shape.on_zfs(
                 cfg, cfg["shapes"][shape]
-            ) or "FSTYPE=zfs" in j.get("env", []):
+            ) or "FSTYPE=zfs" in (j.env or []):
                 die(f"shape {shape}: NVMe PI requires ldiskfs")
     if cfg.get("interop"):
-        lone = sorted({job_shape(j) for j in jobs if j["kind"] != "cluster"})
+        lone = sorted({job_shape(j) for j in jobs if j.kind != "cluster"})
         if lone:
             die(
                 f"--server-tree runs on clusters; shape {lone[0]} is a single "
@@ -1486,7 +1482,7 @@ def check_plan(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> None:
                 if problem:
                     die(f"shape {shape} has no {role} of its own: {problem}")
     if cfg["max_clusters"] == 0 and any(
-        j["kind"] == suite_shape.CLUSTER for j in jobs
+        j.kind == suite_shape.CLUSTER for j in jobs
     ):
         die("cluster jobs are planned but --max-clusters is 0")
 
@@ -1513,7 +1509,7 @@ class QueuePlan:
     from."""
 
     cfg: dict[str, Any]
-    jobs: list[dict[str, Any]]
+    jobs: list[Job]
     exclusions: list[dict[str, str]]
     dial: suite_plan.Dial | None
     # The mandatory subtests (suite_plan.MustRun.record).
@@ -1556,7 +1552,7 @@ def report_dry_run(plan: QueuePlan, use_json: bool) -> int:
         else:
             out["hosts"] = {
                 s.host.name: {
-                    "jobs": [j["id"] for j in s.jobs],
+                    "jobs": [j.id for j in s.jobs],
                     "estimate_s": round(s.finish),
                 }
                 for s in plan.shares
@@ -1568,7 +1564,7 @@ def report_dry_run(plan: QueuePlan, use_json: bool) -> int:
         if plan.dial:
             out["dial"] = plan.dial.record
             out["dial_table"] = plan.dial.rows
-        print(json.dumps(out, indent=2))
+        print(json.dumps(out, indent=2, default=to_json))
     else:
         plan.show()
     return (

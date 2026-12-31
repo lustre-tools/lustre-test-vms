@@ -9,8 +9,9 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_command, run_record, suite_run
+from ltvm_pkg import queue_command, queue_ops, run_record, suite_run
 from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
     _run_args,
@@ -168,7 +169,7 @@ def test_queue_keeps_it_and_passes_it_on(
         "start",
         lambda t, rid, suite, options: got.append(vars(options)),
     )
-    ops = sq.Ops(cfg, tmp_path)
-    job = {"suite": "sanity", "tests": None}
+    ops = queue_ops.Ops(cfg, tmp_path)
+    job = Job(id="1", suite="sanity", tests=None)
     ops.start("tt-q1", job, "sanity.1")
     assert got[0]["real_nids"] is True

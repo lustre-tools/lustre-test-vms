@@ -25,6 +25,9 @@ from ltvm_pkg import (
     qemu_run,
     queue_base,
     queue_command,
+    queue_forks,
+    queue_machines,
+    queue_ops,
     queue_plan,
     queue_watch,
     shmlink,
@@ -32,6 +35,7 @@ from ltvm_pkg import (
     suite_fork,
     suite_queue,
     suite_run,
+    suite_schedule,
     suite_shape,
     vm_claim,
     vm_commands,
@@ -41,6 +45,7 @@ from ltvm_pkg import (
     whpx,
 )
 from ltvm_pkg.nic_spec import NicSpec
+from ltvm_pkg.queue_job import Job
 from ltvm_pkg.vm_net import ssh_endpoint
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.host_marks import needs_bash4, x86_host  # noqa: F401
@@ -161,7 +166,7 @@ def test_arm64_linux_forks_its_own_guests(tmp_path, monkeypatch):
     assert probed == [(str(qemu), "aarch64", "KVM")]
     cfg = {"target": "rocky9"}
     spec = suite_shape.single_default(cfg)
-    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    job = Job(id="1", suite="sanity", tests=["1"], env=[])
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "aarch64")
     assert suite_fork.job_problem(cfg, spec, job) is None
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
@@ -172,7 +177,7 @@ def test_a_mac_forks_its_own_guests_without_shared_memory(monkeypatch):
     monkeypatch.setattr(suite_fork, "is_macos", lambda: True)
     cfg = {"target": "rocky9"}
     spec = suite_shape.single_default(cfg)
-    job = {"suite": "sanity", "tests": ["1"], "env": []}
+    job = Job(id="1", suite="sanity", tests=["1"], env=[])
     assert suite_fork.job_problem(cfg, spec, job) == "guest architecture"
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "aarch64")
     assert suite_fork.job_problem(cfg, spec, job) is None
@@ -237,22 +242,22 @@ def test_intel_mac_queues_use_ordinary_vms(
         suite_fork.subprocess, "run", lambda *a, **kw: pytest.fail("ran QEMU")
     )
     cfg = {"fork": True, "lustre_tree": str(tmp_path), "target": target}
-    jobs = [{"id": "1", "suite": "sanity", "tests": ["1"], "state": "pending"}]
+    jobs = [Job(id="1", suite="sanity", tests=["1"], state="pending")]
     note = queue_plan.plan_forks(jobs, cfg, check=_probe_host)
     assert note is not None
     assert note.startswith("Skipping mounted templates for this queue")
     assert "accelerator" in note
-    assert "fork_group" not in jobs[0]
+    assert "fork_group" not in vars(jobs[0])
 
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": jobs, "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    assert q.fork_plan() == []
-    assert q.pending_for("vf1")
-    assert not q.fork_cache.root.exists()
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
+    assert q.forks.plan() == []
+    assert q.scheduler.pending_for("vf1")
+    assert not q.forks.cache.root.exists()
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -337,7 +342,7 @@ def test_resume_keeps_the_saved_fork_setting(
 
     def run(queue, held):
         assert bool(queue.cfg.get("fork")) is enabled
-        assert "fork_group" not in queue.jobs()[0]
+        assert "fork_group" not in vars(queue.jobs()[0])
         return 0
 
     monkeypatch.setattr(suite_fork, "host_problem", probe)
@@ -355,7 +360,7 @@ def test_resume_keeps_the_saved_fork_setting(
 @pytest.mark.parametrize("suite", ["sanity", "conf-sanity", "a-new-suite"])
 @pytest.mark.parametrize("kind", ["single", "cluster"])
 def test_any_suite_can_fork(kind, suite, env):
-    job = {"suite": suite, "tests": None, "env": env}
+    job = Job(id="1", suite=suite, tests=None, env=env)
     assert suite_fork.job_problem({}, {"kind": kind}, job) is None
 
 
@@ -364,7 +369,7 @@ def test_any_suite_can_fork(kind, suite, env):
     ("tests", "forks"), [(["5b"], True), (["5b", "5c"], False), (None, False)]
 )
 def test_a_subtest_that_fails_on_a_fork_keeps_its_job_ordinary(tests, forks):
-    job = {"suite": "replay-vbr", "tests": tests}
+    job = Job(id="1", suite="replay-vbr", tests=tests)
     problem = suite_fork.job_problem({}, {"kind": "single"}, job)
     assert (problem is None) == forks
 
@@ -372,30 +377,31 @@ def test_a_subtest_that_fails_on_a_fork_keeps_its_job_ordinary(tests, forks):
 @pytest.mark.usefixtures("x86_host")
 def test_failover_pairs_can_fork():
     spec = suite_shape.parse("cluster:failover=mds+oss", {})
-    job = {"suite": "mmp", "shape": "fo", "state": "pending"}
+    job = Job(id="1", suite="mmp", shape="fo", state="pending")
     cfg = {"fork": True, "shapes": {"fo": spec}}
     assert queue_plan.plan_forks([job], cfg, check=lambda: None) is None
-    assert job["fork_group"]
+    assert job.fork_group
 
 
 @pytest.mark.usefixtures("x86_host")
-def test_only_clusters_need_a_fork_network(monkeypatch):
+def test_clusters_and_shared_memory_need_a_fork_network(monkeypatch):
     monkeypatch.setattr(fork_net, "problem", lambda: "install gcc")
+    kinds = ("single", "cluster", "single:rdma=1")
     jobs = [
-        {"suite": "sanity", "tests": ["1"], "shape": kind, "state": "pending"}
-        for kind in ("single", "cluster")
+        Job(id="1", suite="sanity", tests=["1"], shape=kind, state="pending")
+        for kind in kinds
     ]
-    shapes = {kind: suite_shape.parse(kind, {}) for kind in suite_shape.KINDS}
+    shapes = {kind: suite_shape.parse(kind, {}) for kind in kinds}
     cfg = {"fork": True, "shapes": shapes}
     note = queue_plan.plan_forks(jobs, cfg, check=lambda: None)
-    assert "1 of 2 jobs (no fork network: install gcc)" in note
-    assert [bool(job.get("fork_group")) for job in jobs] == [True, False]
+    assert "2 of 3 jobs (no fork network: install gcc)" in note
+    assert [bool(job.fork_group) for job in jobs] == [True, False, False]
 
 
 @pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize("env", ["mds_HOST=external", "OST1_HOST=external"])
 def test_shared_network_environment_is_ineligible(env):
-    job = {"suite": "sanity", "tests": ["1"], "env": [env]}
+    job = Job(id="1", suite="sanity", tests=["1"], env=[env])
     assert (
         suite_fork.job_problem({}, {"kind": "single"}, job)
         == "shared network settings"
@@ -406,7 +412,7 @@ def test_shared_network_environment_is_ineligible(env):
     ("spec", "opts"), [({"ost_pi": "type1"}, []), ({}, ["--nvme=1G"])]
 )
 def test_nvme_shapes_are_ineligible(spec, opts):
-    job = {"suite": "sanity", "tests": ["1"]}
+    job = Job(id="1", suite="sanity", tests=["1"])
     assert suite_fork.job_problem(
         {"create_opts": opts}, {"kind": "single", **spec}, job
     )
@@ -431,14 +437,14 @@ def whpx_plan(tmp_path, monkeypatch):
             "shapes": {kind: shape},
             **cfg,
         }
-        job = {
-            "id": "1",
-            "suite": "sanity",
-            "tests": ["1"],
-            "state": "pending",
-            "est": 1,
-            "shape": kind,
-        }
+        job = Job(
+            id="1",
+            suite="sanity",
+            tests=["1"],
+            state="pending",
+            est=1,
+            shape=kind,
+        )
         note = queue_plan.plan_forks([job], cfg, check=lambda: None)
         return cfg, job, note
 
@@ -450,17 +456,17 @@ def whpx_plan(tmp_path, monkeypatch):
 @pytest.mark.parametrize("timewarp", [False, True])
 def test_whpx_machines_are_never_planned_as_forks(whpx_plan, kind, timewarp):
     _cfg, job, note = whpx_plan(kind, "", timewarp=timewarp)
-    assert "fork_group" in job and note is None
+    assert "fork_group" in vars(job) and note is None
 
     _cfg, job, note = whpx_plan(kind, "whpx", timewarp=timewarp)
-    assert "fork_group" not in job
-    assert job["fork_reason"] == "the WHPX backend"
+    assert "fork_group" not in vars(job)
+    assert job.fork_reason == "the WHPX backend"
     assert "the WHPX backend" in note
 
     key = "create_opts" if kind == "single" else "cluster_create_opts"
     for opts in (["--backend", "whpx"], ["--backend=whpx"]):
         _cfg, job, _note = whpx_plan(kind, "", timewarp=timewarp, **{key: opts})
-        assert job["fork_reason"] == "the WHPX backend"
+        assert job.fork_reason == "the WHPX backend"
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -481,15 +487,15 @@ def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
     from tests.test_suite_queue import FakeOps, _queue
 
     cfg, job, _note = whpx_plan(kind, "", timewarp=timewarp)
-    group = job["fork_group"]
+    group = job.fork_group
     if base:
-        job["fork_base"] = True
+        job.fork_base = True
     monkeypatch.setenv("LTVM_BACKEND", "whpx")
 
     q = _queue(tmp_path, [job], FakeOps({}), **cfg)
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
     with pytest.raises(RuntimeError, match="the WHPX backend"):
-        q._template_inputs(job)
+        q.forks.template_inputs(job)
 
     # A template made while the default was native is still ready.
     key = {"shape": kind}
@@ -498,15 +504,15 @@ def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
     monkeypatch.setattr(
         template, "launch", lambda *a, **kw: pytest.fail("launched a fork")
     )
-    q.fork_ready[group] = digest
-    q.templates[digest] = template
-    q.fork_leases[digest] = open(os.devnull)
-    monkeypatch.setattr(q, "gate", lambda *args: None)
-    monkeypatch.setattr(q, "tear_down", lambda *args: True)
-    assert q.bring_up_fork("tt-1", 1, job) is False
+    q.forks.ready[group] = digest
+    q.forks.templates[digest] = template
+    q.forks.leases[digest] = open(os.devnull)
+    monkeypatch.setattr(q.machines, "gate", lambda *args: None)
+    monkeypatch.setattr(q.machines, "tear_down", lambda *args: True)
+    assert q.machines.bring_up_fork("tt-1", 1, job) is False
 
-    assert q.fork_plan() == []
-    assert "fork_group" not in job and job["fork_fallback"]
+    assert q.forks.plan() == []
+    assert "fork_group" not in vars(job) and job.fork_fallback
 
 
 def test_a_whpx_vm_is_never_launched_as_a_fork(tmp_path, monkeypatch):
@@ -562,7 +568,7 @@ def test_a_whpx_vm_with_a_forks_record_does_not_start(
 @pytest.mark.usefixtures("x86_host")
 def test_timewarp_jobs_can_fork_but_snapshots_cannot(monkeypatch):
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
-    spec, job = {"kind": "single"}, {"suite": "sanity", "tests": ["1"]}
+    spec, job = {"kind": "single"}, Job(id="1", suite="sanity", tests=["1"])
     cfg = {"timewarp": True}
     assert suite_fork.job_problem(cfg, spec, job) is None
     cfg["snapshots"] = True
@@ -603,14 +609,16 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(
         suite_fork.staging_sources, "needs_refresh", lambda *a: False
     )
-    spec, job = {"kind": "single"}, {"suite": "sanity"}
+    spec, job = {"kind": "single"}, Job(id="1", suite="sanity")
     cfg = {"lustre_tree": str(tree)}
     real = suite_fork.inputs(cfg, spec, job, [], [])
     # Jobs share a template whatever suite they run, but not a mount.
-    other = {"suite": "sanityn"}
+    other = Job(id="1", suite="sanityn")
     assert real == suite_fork.inputs(cfg, {**spec, "slow": 1}, other, [], [])
     for change in (
-        suite_fork.inputs(cfg, spec, {**job, "env": ["A=1"]}, [], []),
+        suite_fork.inputs(
+            cfg, spec, Job(id="1", suite="sanity", env=["A=1"]), [], []
+        ),
         suite_fork.inputs({**cfg, "short_timeouts": True}, spec, job, [], []),
         suite_fork.inputs({**cfg, "real_nids": True}, spec, job, [], []),
         suite_fork.inputs(cfg, spec, job, ["--disk", "5G"], []),
@@ -629,13 +637,15 @@ def test_template_plan_includes_the_only_job(
 ):
     cfg = {"fork": True}
     pending = [
-        {"id": str(i), "state": "pending", "fork_group": "sanity"}
+        Job.from_dict(
+            {"id": str(i), "state": "pending", "fork_group": "sanity"}
+        )
         for i in range(jobs)
     ]
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": pending},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     borrowed = []
 
@@ -643,50 +653,51 @@ def test_template_plan_includes_the_only_job(
         borrowed.append(group)
         return warm
 
-    monkeypatch.setattr(q, "_template_inputs", lambda job, checked=None: {})
-    monkeypatch.setattr(q, "borrow_template", borrow)
-    monkeypatch.setattr(q.fork_cache, "expire", lambda: None)
-    assert len(q.fork_plan()) == builds
+    monkeypatch.setattr(
+        q.forks, "template_inputs", lambda job, checked=None: {}
+    )
+    monkeypatch.setattr(q.forks, "borrow", borrow)
+    monkeypatch.setattr(q.forks.cache, "expire", lambda: None)
+    assert len(q.forks.plan()) == builds
     assert borrowed == ["sanity"]
 
 
 def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
     from tests.test_suite_queue import FakeOps, _job, _queue
 
-    jobs = [
-        dict(_job(group, ["1"], 60), fork_group=group)
-        for group in ("sanity", "replay")
-    ]
+    jobs = [_job(group, ["1"], 60) for group in ("sanity", "replay")]
+    for job in jobs:
+        job.fork_group = job.id
     q = _queue(tmp_path, jobs, FakeOps({}), fork=True, max_vms=2)
     barrier = threading.Barrier(2)
     launches = []
 
     def prepare(group, task, name):
-        assert not q.pending_for("vf1")
+        assert not q.scheduler.pending_for("vf1")
         barrier.wait(3)
         with q.lock:
-            q.fork_ready[group] = group
-            q.fork_building.remove(group)
+            q.forks.ready[group] = group
+            q.forks.building.remove(group)
 
     def launch(vm, job):
-        launches.append(job["id"])
-        job["state"] = "done"
-        return suite_queue.Outcome("pass", False)
+        launches.append(job.id)
+        job.state = "done"
+        return queue_base.Outcome("pass", False)
 
     def fork(vm, idx, job):
-        assert job["fork_group"] in q.fork_ready
+        assert job.fork_group in q.forks.ready
         return True
 
     monkeypatch.setattr(
-        q, "fork_plan", lambda **kw: [(j["fork_group"], j, {}) for j in jobs]
+        q.forks, "plan", lambda **kw: [(j.fork_group, j, {}) for j in jobs]
     )
-    monkeypatch.setattr(q, "prepare_fork", prepare)
-    monkeypatch.setattr(q, "bring_up_fork", fork)
+    monkeypatch.setattr(q.machines, "prepare_fork", prepare)
+    monkeypatch.setattr(q.machines, "bring_up_fork", fork)
     monkeypatch.setattr(
-        q, "bring_up", lambda *args: pytest.fail("ordinary start")
+        q.machines, "bring_up", lambda *args: pytest.fail("ordinary start")
     )
-    monkeypatch.setattr(q, "launch", launch)
-    monkeypatch.setattr(q, "tear_down", lambda *args: True)
+    monkeypatch.setattr(q.attempts, "launch", launch)
+    monkeypatch.setattr(q.machines, "tear_down", lambda *args: True)
     q.run()
     assert sorted(launches) == ["replay", "sanity"]
 
@@ -717,7 +728,7 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
     scripts.mkdir(parents=True)
     (scripts / "sanity.sh").write_text("test_1() { true; }\n")
     queue_plan.plan_forks([job], q.cfg, check=lambda: None)
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
     q.disk = queue_watch.DiskWatch(q, 0)
     forecast_kinds = []
     monkeypatch.setattr(
@@ -726,25 +737,25 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
         lambda *a, kind: forecast_kinds.append(kind) or {},
     )
     monkeypatch.setattr(
-        suite_queue.suite_schedule,
+        suite_schedule,
         "host",
-        lambda target, owner, disk, caps: suite_queue.suite_schedule.Host(
+        lambda target, owner, disk, caps: suite_schedule.Host(
             2000, 10, 24, disk, caps
         ),
     )
     key = {"shape": "single"}
     digest = vm_fork.template_id(key)
-    monkeypatch.setattr(q, "_template_inputs", lambda j, checked=None: key)
+    monkeypatch.setattr(q.forks, "template_inputs", lambda j, checked=None: key)
 
     def build(name, entry, _key):
-        assert q.allocations[name][0] is entry
-        assert q.scheduled_job(entry, active=name).demand.mem > 512
-        assert q.resource_key(entry, name)[2] == "template"
-        assert entry["state"] == "pending"
-        assert not q.select_job()
+        assert q.scheduler.allocations[name][0] is entry
+        assert q.scheduler.scheduled_job(entry, active=name).demand.mem > 512
+        assert q.scheduler.resource_key(entry, name)[2] == "template"
+        assert entry.state == "pending"
+        assert not q.scheduler.select_job()
         if mode == "build-fails":
             return False
-        path = q.fork_cache.root / digest
+        path = q.forks.cache.root / digest
         path.mkdir(parents=True)
         (path / vm_fork.MANIFEST).write_text(
             json.dumps(
@@ -760,27 +771,27 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
         return True
 
     def fork(template, name, owner, wait, **kwargs):
-        assert job["state"] == "assigned"
-        assert q.allocations[name][0] is job
-        assert q.scheduled_job(job, active=name).demand.mem == 512
-        assert q.resource_key(job, name)[2] == "fork"
+        assert job.state == "assigned"
+        assert q.scheduler.allocations[name][0] is job
+        assert q.scheduler.scheduled_job(job, active=name).demand.mem == 512
+        assert q.scheduler.resource_key(job, name)[2] == "fork"
         if mode == "clone-fails":
             raise RuntimeError("restore failed")
         ops.vms.add(name)
         return [VMInfo(name, "10.77.0.15", fork_mb=512)]
 
-    monkeypatch.setattr(q, "_prepare_fork", build)
+    monkeypatch.setattr(q.machines, "_prepare_fork", build)
     monkeypatch.setattr(
-        q, "check_fork_mount", lambda *args: "export MOUNT=yes\n"
+        q.machines, "check_fork_mount", lambda *args: "export MOUNT=yes\n"
     )
     monkeypatch.setattr(vm_fork.Template, "launch", fork)
     q.run()
-    q.close_forks()
-    assert job["state"] == "done"
+    q.forks.close()
+    assert job.state == "done"
     fallback = mode.endswith("fails")
-    assert bool(job.get("fork_fallback")) == fallback
-    assert ("fork_group" in job) == (mode == "fork")
-    assert job["attempts"][0]["start"]["from"] == (
+    assert bool(job.fork_fallback) == fallback
+    assert ("fork_group" in vars(job)) == (mode == "fork")
+    assert job.attempts[0]["start"]["from"] == (
         "fork" if mode == "fork" else "format"
     )
     assert sum(what == "create" for what, _ in ops.calls) == (mode != "fork")
@@ -796,46 +807,59 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
             )
             == 1
         )
-    assert not q.allocations
+    assert not q.scheduler.allocations
 
 
 def test_cluster_template_releases_create_lock_after_nodes_start(
     tmp_path, monkeypatch
 ):
     cfg = {"prefix": "vf1", "max_vms": 1}
-    job = {"state": "pending", "fork_group": "sanity", "shape": "cluster"}
+    job = Job.from_dict(
+        {
+            "id": "sanity",
+            "suite": "sanity",
+            "state": "pending",
+            "fork_group": "sanity",
+            "shape": "cluster",
+        }
+    )
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [job], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     nodes = q.ops.nodes("vf1-t1", "cluster")
     checks = iter([True, False])
 
     class Builder:
         def wait(self, timeout):
-            assert q.cluster_create.locked() == next(checks)
-            if q.cluster_create.locked():
+            assert q.machines.cluster_create.locked() == next(checks)
+            if q.machines.cluster_create.locked():
                 raise subprocess.TimeoutExpired("builder", timeout)
             return 0
 
-    monkeypatch.setattr(
-        suite_queue.subprocess, "Popen", lambda *a, **kw: Builder()
-    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: Builder())
     monkeypatch.setattr(
         q.ops, "_infos", lambda *a: [VMInfo(n, "") for n in nodes]
     )
     monkeypatch.setattr(qemu_run, "is_running", lambda vm: True)
-    assert q._prepare_fork("vf1-t1", job, {})
+    assert q.machines._prepare_fork("vf1-t1", job, {})
 
 
 def test_cancelled_template_does_not_wait_for_the_helper(tmp_path, monkeypatch):
     cfg = {"prefix": "vf1", "max_vms": 1}
-    job = {"state": "pending", "fork_group": "sanity"}
+    job = Job.from_dict(
+        {
+            "id": "sanity",
+            "suite": "sanity",
+            "state": "pending",
+            "fork_group": "sanity",
+        }
+    )
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [job], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     wait_started = threading.Event()
     child = []
@@ -851,15 +875,15 @@ def test_cancelled_template_does_not_wait_for_the_helper(tmp_path, monkeypatch):
         child.append(reader)
         return Builder()
 
-    monkeypatch.setattr(suite_queue.subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "Popen", popen)
     worker = threading.Thread(
-        target=q._prepare_fork, args=("vf1-t1", job, {}), daemon=True
+        target=q.machines._prepare_fork, args=("vf1-t1", job, {}), daemon=True
     )
     worker.start()
     try:
         assert wait_started.wait(3)
         with q.lock:
-            job["state"] = "done"
+            job.state = "done"
         worker.join(1)
         assert not worker.is_alive()
         assert os.read(child[0], 1) == b""
@@ -872,16 +896,23 @@ def test_template_with_no_pending_job_never_takes_admission(
     tmp_path, monkeypatch
 ):
     cfg = {"prefix": "vf1", "max_vms": 1}
-    job = {"state": "done", "fork_group": "sanity"}
+    job = Job.from_dict(
+        {
+            "id": "sanity",
+            "suite": "sanity",
+            "state": "done",
+            "fork_group": "sanity",
+        }
+    )
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [job], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     monkeypatch.setattr(
-        q, "gate", lambda *args: pytest.fail("admitted a source")
+        q.machines, "gate", lambda *args: pytest.fail("admitted a source")
     )
-    q.prepare_fork("sanity", (1, job, {}), "vf1-t1")
+    q.machines.prepare_fork("sanity", (1, job, {}), "vf1-t1")
     assert not q.state["vms"]
 
 
@@ -906,15 +937,15 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     )
 
     queue = suite_queue.Queue(
-        tmp_path, {"config": {}, "jobs": []}, suite_queue.Ops({}, tmp_path)
+        tmp_path, {"config": {}, "jobs": []}, queue_ops.Ops({}, tmp_path)
     )
-    queue.fork_cache = cache
-    assert queue.borrow_template("sanity", key)
-    saved = queue.templates[digest]
+    queue.forks.cache = cache
+    assert queue.forks.borrow("sanity", key)
+    saved = queue.forks.templates[digest]
     saved.references = 1
-    queue.release_fork(digest)
+    queue.forks.release(digest)
     assert saved.references == 0
-    queue.close_forks()
+    queue.forks.close()
 
     cache.expire()
     borrowed = cache.borrow(digest)
@@ -1013,22 +1044,22 @@ def test_assigned_forks_retry_when_their_shared_template_is_evicted(tmp_path):
     q = _queue(
         tmp_path, [first, second], FakeOps({}), fork=True, resource_target=85
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
     key = {"shape": "single"}
     digest = vm_fork.template_id(key)
-    q.fork_ready["shared"] = digest
-    q.templates[digest] = vm_fork.Template(
-        q.fork_cache.root / digest, [], [512], 1, key
+    q.forks.ready["shared"] = digest
+    q.forks.templates[digest] = vm_fork.Template(
+        q.forks.cache.root / digest, [], [512], 1, key
     )
     for idx, job in enumerate((first, second), 1):
-        job["fork_group"] = "shared"
-        q.reserve_job(f"tt-{idx}", job)
+        job.fork_group = "shared"
+        q.scheduler.reserve_job(f"tt-{idx}", job)
 
-    assert q.bring_up_fork("tt-1", 1, first) is None
-    assert q.bring_up_fork("tt-2", 2, second) is None
-    assert "shared" in q.fork_pending
-    assert not q.fork_ready
-    assert q.templates[digest].references == 0
+    assert q.machines.bring_up_fork("tt-1", 1, first) is None
+    assert q.machines.bring_up_fork("tt-2", 2, second) is None
+    assert "shared" in q.forks.pending
+    assert not q.forks.ready
+    assert q.forks.templates[digest].references == 0
 
 
 def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
@@ -1045,15 +1076,15 @@ def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
     }
     built = []
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
-    monkeypatch.setattr(suite_queue.Ops, "_infos", lambda *args: [])
+    monkeypatch.setattr(queue_ops.Ops, "_infos", lambda *args: [])
     monkeypatch.setattr(
-        suite_queue.Queue,
-        "_build_template",
+        queue_forks.Forks,
+        "build_template",
         lambda self, name, *args: built.append(name),
     )
     reader, writer = os.pipe()
     try:
-        assert suite_queue._fork_builder(reader) == 0
+        assert queue_forks.fork_builder(reader) == 0
     finally:
         os.close(writer)
     assert built == ["vf1"]
@@ -1163,7 +1194,13 @@ def test_a_shared_segment_has_a_daemon_that_ends_with_it(
         pids = [d.pid() for d in daemons]
         assert all(pids)
         assert pids[0] != pids[1]
-        node = VMInfo("t-c1", "", fork_network=str(first), shmrdma="auto")
+        node = VMInfo(
+            "t-c1",
+            "",
+            fork_ram="/t/t-c1/guest.ram",
+            fork_network=str(first),
+            shmrdma="auto",
+        )
         assert shmrdma.daemon_for(node).pid() == pids[0]
         # A node that starts later uses the daemon the others have.
         with fork_net.rejoin(first, shared=True):
@@ -1174,6 +1211,50 @@ def test_a_shared_segment_has_a_daemon_that_ends_with_it(
         time.sleep(0.05)
     assert not first.parent.exists()
     assert not any(d.pid() for d in daemons)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("cc"),
+    reason="builds shmrdmad for forks, which are Linux only",
+)
+def test_a_single_fork_has_a_daemon_that_ends_with_its_qemu(
+    socket_dir, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(vm_state, "SOCKETS", socket_dir)
+    vm = VMInfo("w1", "10.77.0.15", fork_ram="/t/tpl/guest.ram", shmrdma="auto")
+    daemon = shmrdma.daemon_for(vm)
+    # A host crash leaves the directory of a network that runs no more.
+    vm.fork_lan.parent.mkdir()
+    vm.fork_lan.touch()
+    pids = []
+    for _start in range(2):
+        fds: list[int] = []
+        with vm_launch._fork_lan(vm, True, fds):
+            pids.append(daemon.pid())
+        # QEMU's copy holds it, whatever becomes of the launcher.
+        time.sleep(1)  # twice forknet.c's LINGER_NS
+        assert daemon.pid() == pids[-1] is not None
+        # Started again at once, it waits for the old one's end.
+        os.close(fds.pop())
+    assert pids[0] != pids[1]
+    fork_net._wait_ended(vm.fork_lan.parent)
+    assert not vm.fork_lan.parent.exists()
+
+
+def test_a_single_fork_has_the_addresses_and_macs_of_its_template(tmp_path):
+    nics = [NicSpec.parse("shmnet"), NicSpec.parse("shmrdma")]
+    ips, _ip6s = fork_net.nic_addresses("10.77.0.15", 2)
+    assert ips == ["10.79.0.1", "10.79.0.2"]
+    source = VMInfo("tpl", "10.77.0.15", nics=nics, nic_ips=ips, mac="02:01")
+    (tmp_path / "tpl").mkdir()
+    (tmp_path / "tpl" / vm_fork.ROOT).touch()
+    template = vm_fork.Template(tmp_path, [source], [1536], 1, {})
+    fork = template._worker(source, "w1", "me", None, 1536)
+    assert fork.mac == source.mac
+    macs = [(i, mac) for i, _n, _t, mac in source.extra_nics()]
+    assert [(i, mac) for i, _n, _t, mac in fork.extra_nics()] == macs
+    assert [i for i, _mac in macs] == [1, 2]
 
 
 def test_nodes_of_a_fork_have_different_extra_addresses():
@@ -1201,14 +1282,13 @@ def test_nodes_of_a_fork_have_different_extra_addresses():
     ],
 )
 @pytest.mark.usefixtures("x86_host")
-def test_clusters_on_the_shared_memory_switch_can_fork(opts, why):
-    spec = suite_shape.parse("cluster:clients=1", {})
-    job = {"suite": "sanity"}
-    problem = suite_fork.job_problem({"cluster_create_opts": opts}, spec, job)
-    assert problem is None if why is None else why in problem
-    # One VM has nobody to reach over it.
-    single = suite_shape.parse("single", {})
-    assert suite_fork.job_problem({"create_opts": opts}, single, job)
+def test_guests_on_the_shared_memory_switch_can_fork(opts, why):
+    job = Job(id="1", suite="sanity")
+    for shape in ("cluster:clients=1", "single"):
+        spec = suite_shape.parse(shape, {})
+        cfg = {"cluster_create_opts": opts, "create_opts": opts}
+        problem = suite_fork.job_problem(cfg, spec, job)
+        assert problem is None if why is None else why in problem
 
 
 def test_a_loaded_template_has_its_nics(tmp_path):
@@ -1231,6 +1311,7 @@ def _fork_with_nics():
     vm = VMInfo(
         "vf1-c1",
         "10.77.0.101",
+        fork_ram="/t/t1-c1/guest.ram",
         fork_network="/n/s",
         fork_hostname="t1-c1",
         nics=[NicSpec.parse("shmrdma:net=o2ib1"), NicSpec.parse("shmnet")],
@@ -1746,17 +1827,17 @@ def test_only_a_failover_template_replaces_hostname(
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    q.fork_cache.root.mkdir(parents=True)
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache.root.mkdir(parents=True)
     hidden = []
     monkeypatch.setattr(
         vm_fork.fork_net,
         "network",
         lambda **kw: contextlib.nullcontext(tmp_path),
     )
-    monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
+    monkeypatch.setattr(q.forks, "disk_bytes", lambda shape: 0)
     monkeypatch.setattr(q.ops, "create", lambda *a: True)
     monkeypatch.setattr(q.ops, "owned", lambda *a: True)
     monkeypatch.setattr(q.ops, "destroy", lambda *a: True)
@@ -1767,7 +1848,9 @@ def test_only_a_failover_template_replaces_hostname(
         vm_fork, "hide_management_address", lambda vm: hidden.append(vm.name)
     )
     with pytest.raises(RuntimeError, match="deploy did not complete"):
-        q._build_template("vf1-t1", {"suite": "mmp", "shape": "c"}, {})
+        q.forks.build_template(
+            "vf1-t1", Job(id="1", suite="mmp", shape="c"), {}
+        )
     assert hidden == (q.ops.nodes("vf1-t1", "c") if failover else [])
 
 
@@ -1782,10 +1865,10 @@ def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
-    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
-    q.fork_cache.root.mkdir(parents=True)
+    q.forks.cache = fork_cache.Cache(tmp_path / "cache")
+    q.forks.cache.root.mkdir(parents=True)
     qemu = tmp_path / "qemu"
     monkeypatch.setattr(
         suite_fork,
@@ -1796,7 +1879,7 @@ def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
         suite_fork, "qemu_binary_for_arch", lambda arch: str(qemu)
     )
     monkeypatch.setattr(vm_fork, "host_inputs", lambda: {})
-    monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
+    monkeypatch.setattr(q.forks, "disk_bytes", lambda shape: 0)
     monkeypatch.setattr(q.ops, "owned", lambda *a: False)
     made = []
 
@@ -1810,10 +1893,10 @@ def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
         # The same path both times: an upgrade under a running queue.
         qemu.write_bytes(text)
         for shape in ("single", "cluster"):
-            job = {"shape": shape, "suite": "sanity"}
-            keys[shape, has] = q._template_inputs(job)
+            job = Job(id="1", suite="sanity", shape=shape)
+            keys[shape, has] = q.forks.template_inputs(job)
         with pytest.raises(RuntimeError, match="no network"):
-            q._build_template("vf1-t1", job, keys["cluster", has])
+            q.forks.build_template("vf1-t1", job, keys["cluster", has])
     assert [kw["vnet_hdr"] for kw in made] == [False, True]
     assert keys["cluster", True].pop("vnet_hdr") is True
     for (shape, _), key in keys.items():
@@ -1826,37 +1909,41 @@ def test_a_cluster_fork_does_not_wait_for_another_cluster(
     from tests.test_suite_queue import FakeOps, _job, _queue
 
     job = _job("sanity", ["1"], 50)
-    job.update(shape="cluster", fork_group="shared", fork_base=True)
+    job.shape = "cluster"
+    job.fork_group = "shared"
+    job.fork_base = True
     q = _queue(tmp_path, [job], FakeOps({}), fork=True, resource_target=85)
     template = vm_fork.Template(
         tmp_path, [], [512, 512], 1, {}, ClusterInfo("t1", nodes=[])
     )
     digest = vm_fork.template_id({})
-    q.fork_ready["shared"] = digest
-    q.templates[digest] = template
-    q.fork_leases[digest] = contextlib.nullcontext()
+    q.forks.ready["shared"] = digest
+    q.forks.templates[digest] = template
+    q.forks.leases[digest] = contextlib.nullcontext()
     held, waiting = [], []
 
     def inputs(job):
         waiting.append(q.live_record("tt-cl1")["waiting"]["reason"])
         return {}
 
-    monkeypatch.setattr(q, "_template_inputs", inputs)
+    monkeypatch.setattr(q.forks, "template_inputs", inputs)
     monkeypatch.setattr(suite_fork, "layout", lambda spec: None)
 
     def launch(self, name, owner, wait, *, layout, waits, stages):
-        held.append(q.cluster_create.locked())
+        held.append(q.machines.cluster_create.locked())
         waits["launch_lock"] = 40.0
         stages["load"] = 0.5
         return [VMInfo(f"{name}-{n}", "", last_boot=5) for n in ("a", "b")]
 
     monkeypatch.setattr(vm_fork.Template, "launch", launch)
     clock = iter([100.0, 145.0, 146.0])
-    monkeypatch.setattr(suite_queue, "time", MagicMock(wraps=time))
-    monkeypatch.setattr(suite_queue.time, "monotonic", lambda: next(clock))
-    with q.cluster_create:
+    monkeypatch.setattr(queue_machines, "time", MagicMock(wraps=time))
+    monkeypatch.setattr(queue_machines.time, "monotonic", lambda: next(clock))
+    with q.machines.cluster_create:
         worker = threading.Thread(
-            target=q.bring_up_fork, args=("tt-cl1", 1, job), daemon=True
+            target=q.machines.bring_up_fork,
+            args=("tt-cl1", 1, job),
+            daemon=True,
         )
         worker.start()
         worker.join(5)
@@ -1913,7 +2000,7 @@ def test_suites_on_one_shape_are_one_group(tmp_path, monkeypatch):
         "disk5g": _single(disk="5G"),
     }
     jobs = [
-        {"suite": suite, "shape": shape, "env": env, "tests": ["1"]}
+        Job(id="1", suite=suite, shape=shape, env=env, tests=["1"])
         for suite, shape, env in (
             ("sanity", "single", []),
             ("sanityn", "single", []),
@@ -1923,10 +2010,10 @@ def test_suites_on_one_shape_are_one_group(tmp_path, monkeypatch):
         )
     ]
     for job in jobs:
-        job["state"] = "pending"
+        job.state = "pending"
     cfg = {"fork": True, "lustre_tree": str(tmp_path), "shapes": shapes}
     assert queue_plan.plan_forks(jobs, cfg, check=lambda: None) is None
-    first, *others = [job["fork_group"] for job in jobs]
+    first, *others = [job.fork_group for job in jobs]
     assert others[:2] == [first, first]
     assert len({first, *others}) == 3
 
@@ -1938,11 +2025,11 @@ def _single(**settings):
 
 def _planned(shapes, names, **cfg):
     jobs = [
-        {"id": str(i), "suite": "sanity", "shape": n, "tests": ["1"]}
+        Job(id=str(i), suite="sanity", shape=n, tests=["1"])
         for i, n in enumerate(names)
     ]
     for job in jobs:
-        job["state"] = "pending"
+        job.state = "pending"
     cfg = {"fork": True, "lustre_tree": "/t", "shapes": shapes} | cfg
     assert queue_plan.plan_forks(jobs, cfg, check=lambda: None) is None
     return jobs, cfg
@@ -1961,31 +2048,31 @@ def test_shapes_with_few_jobs_share_the_base_template():
     }
     names = ["single"] * 4 + ["mgt"] * 3 + list(shapes)[2:]
     jobs, _ = _planned(shapes, names)
-    based = {j["shape"] for j in jobs if j.get("fork_base")}
+    based = {j.shape for j in jobs if j.fork_base}
     # mem2560 is another node, for which one base would serve one shape.
     assert based == {"mgt", "osts8", "disk5g"}
-    assert len({j["fork_group"] for j in jobs if j.get("fork_base")}) == 1
-    assert len({j["fork_group"] for j in jobs}) == 5
+    assert len({j.fork_group for j in jobs if j.fork_base}) == 1
+    assert len({j.fork_group for j in jobs}) == 5
 
 
 @pytest.mark.usefixtures("x86_host")
 def test_whpx_shapes_get_no_base_template(monkeypatch):
     shapes = {"a": _single(mgs=1), "b": _single(osts=8)}
     jobs, cfg = _planned(shapes, list(shapes))
-    assert all(job["fork_base"] for job in jobs)
+    assert all(job.fork_base for job in jobs)
 
     monkeypatch.setenv("LTVM_BACKEND", "whpx")
     assert queue_plan.plan_forks(jobs, cfg, check=lambda: None)
     for job in jobs:
-        assert not {"fork_base", "fork_group"} & set(job)
-        assert job["fork_reason"] == "the WHPX backend"
+        assert not {"fork_base", "fork_group"} & set(vars(job))
+        assert job.fork_reason == "the WHPX backend"
 
 
 @pytest.mark.usefixtures("x86_host")
 def test_one_small_shape_keeps_its_mounted_template():
     shapes = {"single": _single(), "mgt": _single(mgs=1)}
     jobs, _ = _planned(shapes, ["single"] * 4 + ["mgt"])
-    assert not any(j.get("fork_base") for j in jobs)
+    assert not any(j.fork_base for j in jobs)
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -1993,7 +2080,7 @@ def test_time_warp_and_larger_queue_disks_stay_off_the_base():
     shapes = {"mgt": _single(mgs=1), "osts8": _single(osts=8)}
     for cfg in ({"timewarp_shapes": ["mgt"]}, {"disk_size": "1G"}):
         jobs, _ = _planned(shapes, list(shapes), **cfg)
-        assert not any(j.get("fork_base") for j in jobs)
+        assert not any(j.fork_base for j in jobs)
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -2004,9 +2091,9 @@ def test_base_template_is_one_machine_for_its_shapes(tmp_path):
         "disk5g": _single(disk="5G", slow=1),
     }
     jobs, cfg = _planned(shapes, list(shapes))
-    ops = suite_queue.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     argvs = {
-        tuple(ops.create_argv("t", suite_queue.template_shape(j))) for j in jobs
+        tuple(ops.create_argv("t", queue_forks.template_shape(j))) for j in jobs
     }
     assert len(argvs) == 1
     argv = argvs.pop()
@@ -2096,7 +2183,7 @@ def test_kerberos_setup_is_part_of_the_template_key(tmp_path, monkeypatch):
         "image_lustre": {"version": "x"},
         "shapes": suite_shape.shapes_from_args(["k=cluster:krb5=1"], {}),
     }
-    ops = suite_queue.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     queue = suite_queue.Queue(
         tmp_path, {"config": cfg, "jobs": [], "vms": []}, ops
     )
@@ -2111,8 +2198,10 @@ def test_kerberos_setup_is_part_of_the_template_key(tmp_path, monkeypatch):
         suite_fork, "qemu_binary_for_arch", lambda arch: str(image)
     )
     monkeypatch.setattr(vm_fork, "host_inputs", lambda: {})
-    plain = queue._template_inputs({"shape": "cluster", "suite": "sanity"})
-    kerberos = queue._template_inputs({"shape": "k", "suite": "sanity"})
+    plain, kerberos = (
+        queue.forks.template_inputs(Job(id="1", suite="sanity", shape=shape))
+        for shape in ("cluster", "k")
+    )
     assert vm_fork.template_id(plain) != vm_fork.template_id(kerberos)
     deployed = []
     monkeypatch.setattr(

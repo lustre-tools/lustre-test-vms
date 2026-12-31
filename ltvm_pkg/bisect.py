@@ -71,6 +71,7 @@ from .bisect_search import (
     confidence_line,
 )
 from .qemu_run import die
+from .queue_job import Job, dumps, read_state
 from .vm_state import EXIT_ERROR, EXIT_OK
 
 STATE = "bisect.json"
@@ -357,24 +358,22 @@ def judge_queue(
     from its last attempt that was not evicted; a job never run is
     infrastructure."""
     try:
-        state = json.loads((qdir / queue_base.STATE).read_text())
+        state = read_state(qdir / queue_base.STATE)
     except (OSError, ValueError):
         return []
     out: list[dict[str, Any]] = []
-    for job in state.get("jobs") or []:
-        commit = (job.get("bisect") or {}).get("commit")
+    jobs: list[Job] = state.get("jobs") or []
+    for job in jobs:
+        ours = job.bisect or {}
+        commit = ours.get("commit")
         if not commit:
             continue
-        atts = [
-            a
-            for a in job.get("attempts") or []
-            if a.get("verdict") != "evicted"
-        ]
+        atts = [a for a in job.attempts if a.get("verdict") != "evicted"]
         done = [a for a in atts if a.get("verdict")]
         if not done:
             rec: dict[str, Any] = {
                 "outcome": INFRA,
-                "why": f"never ran (job {job.get('state')})",
+                "why": f"never ran (job {job.state})",
                 "verdict": None,
                 "dest": None,
             }
@@ -385,13 +384,13 @@ def judge_queue(
                 decisive,
                 setup_fail_is_bad,
                 iterations,
-                job.get("suite"),
+                job.suite,
                 exact,
             )
         rec["commit"] = commit
-        if (job.get("bisect") or {}).get("case"):
-            rec["case"] = job["bisect"]["case"]
-        rec["job"] = job["id"]
+        if ours.get("case"):
+            rec["case"] = ours["case"]
+        rec["job"] = job.id
         out.append(rec)
     return out
 
@@ -928,7 +927,7 @@ class Bisect:
         qdir = f"{base}/rounds/{rnd['n']}/{h.name}"
         shape0 = c["shape"]
         shapes: dict[str, dict[str, Any]] = {}
-        jobs: list[dict[str, Any]] = []
+        jobs: list[Job] = []
         env = list(c.get("env") or [])
         if int(c.get("iterations") or 1) > 1:
             env.append(f"ONLY_REPEAT={int(c['iterations'])}")
@@ -939,26 +938,26 @@ class Bisect:
             only = u["only"]
             for k in range(u["runs"]):
                 jobs.append(
-                    {
-                        "id": f"{u['id']}-r{rnd['n']}-{k + 1}",
-                        "tag": c["suite"],
-                        "kind": shape0["kind"],
-                        "shape": name,
-                        "suite": c["suite"],
-                        "env": env,
-                        "tests": only,
-                        "only": only,
-                        "except": list(u.get("except") or []),
-                        "weights": {},
-                        "est": int(c.get("est") or DEFAULT_EST),
-                        "sources": {},
-                        "placed": False,
-                        "state": "pending",
-                        "attempts": [],
-                        "max_attempts": 1,
-                        "fresh": bool(c.get("fresh_vm")),
-                        "bisect": {**u["bisect"], "round": rnd["n"]},
-                    }
+                    Job(
+                        id=f"{u['id']}-r{rnd['n']}-{k + 1}",
+                        tag=c["suite"],
+                        kind=shape0["kind"],
+                        shape=name,
+                        suite=c["suite"],
+                        env=env,
+                        tests=only,
+                        only=only,
+                        except_=list(u.get("except") or []),
+                        weights={},
+                        est=int(c.get("est") or DEFAULT_EST),
+                        sources={},
+                        placed=False,
+                        state="pending",
+                        attempts=[],
+                        max_attempts=1,
+                        fresh=bool(c.get("fresh_vm")),
+                        bisect={**u["bisect"], "round": rnd["n"]},
+                    )
                 )
         cluster = shape0["kind"] == suite_shape.CLUSTER
         no_snap = self.snapshot_refusal(h)
@@ -1041,7 +1040,7 @@ class Bisect:
         state, qdir = self.make_queue(h, rnd, built)
         local = self.local_qdir(h, rnd)
         local.mkdir(parents=True, exist_ok=True)
-        (local / queue_base.STATE).write_text(json.dumps(state, indent=1))
+        (local / queue_base.STATE).write_text(dumps(state))
         if h.remote:
             h.run(["mkdir", "-p", qdir], timeout=120, check=True)
             h.rsync_to(local / queue_base.STATE, f"{qdir}/{queue_base.STATE}")
@@ -1083,11 +1082,11 @@ class Bisect:
         each attempt's results directory, as copied."""
         local = self.local_qdir(h, rnd)
         try:
-            st = json.loads((local / queue_base.STATE).read_text())
+            st = read_state(local / queue_base.STATE)
         except (OSError, ValueError):
             return False
         for job in st.get("jobs") or []:
-            for a in job.get("attempts") or []:
+            for a in job.attempts:
                 if (
                     a.get("collected")
                     and not (local / str(a.get("dest"))).is_dir()

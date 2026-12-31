@@ -141,6 +141,18 @@ def _free_port(taken: set[int]) -> int:
             return port
 
 
+def _fork_lan(
+    vm: VMInfo, incoming: bool, fds: list[int]
+) -> contextlib.AbstractContextManager[object]:
+    """What *vm*'s QEMU connects to as a fork, up until it has."""
+    if vm.fork_ram and vm.shared_ram and not vm.fork_network:
+        return fork_net.own(vm, fds)
+    if vm.fork_network and vm.fork_mb and not incoming:
+        return fork_net.rejoin(vm.fork_lan, shared=vm.shared_ram)
+    # Whoever started its cluster has the network up.
+    return contextlib.nullcontext()
+
+
 def launch_together(
     vms: Sequence[VMInfo],
     *,
@@ -191,12 +203,7 @@ def launch_together(
             admitted=admitted,
         )
         for v, place in zip(vms, places, strict=True):
-            with (
-                fork_net.rejoin(Path(v.fork_network), shared=v.shared_ram)
-                if v.fork_network and v.fork_mb and not incoming
-                else contextlib.nullcontext(),
-                host_nics.Ports() as ports,
-            ):
+            with host_nics.Ports() as ports, _fork_lan(v, incoming, ports.fds):
                 qemu_run._start_qemu(
                     v,
                     incoming=incoming,

@@ -32,6 +32,7 @@ from .cli.util import arch_for
 from .host_setup import is_macos
 from .lustre_build import staging_path
 from .nic_spec import NicSpec
+from .queue_job import Job
 from .vm_state import (
     DEFAULT_TARGET,
     DISK_SIZE_BYTES,
@@ -219,15 +220,15 @@ def shared_ram(create: list[str]) -> bool:
     return bool(split_switch_opts(create, include_external=True)[0])
 
 
-def mount_env(spec: dict[str, Any], job: dict[str, Any]) -> list[str]:
+def mount_env(spec: dict[str, Any], job: Job) -> list[str]:
     env, _ = suite_run.split_selection(
-        suite_shape.env(spec) + list(job.get("env") or [])
+        suite_shape.env(spec) + list(job.env or [])
     )
     return env
 
 
 def job_problem(
-    cfg: dict[str, Any], spec: dict[str, Any], job: dict[str, Any]
+    cfg: dict[str, Any], spec: dict[str, Any], job: Job
 ) -> str | None:
     """Why *job* needs an ordinary VM.  What its suite does to the mount
     or the nodes is never a reason: in an ordinary run auster also mounts
@@ -246,17 +247,14 @@ def job_problem(
         return "ZFS mounts"
     if cfg.get("snapshots"):
         return "per-VM snapshots"
-    if is_macos() and (spec.get(suite_shape.RDMA) or shared_ram(opts)):
+    # Such a fork has a shmrdmad of its own.
+    shared = bool(spec.get(suite_shape.RDMA)) or shared_ram(opts)
+    if is_macos() and shared:
         return "shared memory devices on macOS"
-    # A cluster fork gets a shmrdmad of its own.
-    if not cluster and suite_shape.device_args(spec):
-        return "extra devices or boot arguments"
-    if (
-        cluster
-        and (spec.get(suite_shape.RDMA) or shared_ram(opts))
-        and shmrdma.replaceable(
-            str(vm_state.SOCKETS / ".fn-"), {0, os.geteuid()}
-        )
+    if is_macos() and int(spec.get("numa") or 1) > 1:
+        return "simulated NUMA nodes on macOS"
+    if shared and shmrdma.replaceable(
+        str(vm_state.SOCKETS / ".fn-"), {0, os.geteuid()}
     ):
         return "a VM directory other users can replace"
     if (
@@ -266,7 +264,7 @@ def job_problem(
         or suite_shape.nic_args(spec)
     ):
         return "extra network or storage devices"
-    for opt in split_switch_opts(opts)[1] if cluster else opts:
+    for opt in split_switch_opts(opts)[1]:
         # Every fork on a Mac runs without nesting (so --nesting, which
         # is not in the list below, gets ordinary VMs).
         if opt == "--disable-nesting" and is_macos():
@@ -280,11 +278,11 @@ def job_problem(
         return "guest architecture"
     if any(_REMOTE_ENV.match(e) for e in env):
         return "shared network settings"
-    tests = job.get("tests") or job.get("only")
+    tests = job.tests or job.only
     for (suite, test), why in _ORDINARY_TESTS.items():
-        if job["suite"] == suite and (not tests or test in tests):
+        if job.suite == suite and (not tests or test in tests):
             return why
-    if cluster and (problem := fork_net.problem()):
+    if (cluster or shared) and (problem := fork_net.problem()):
         return f"no fork network: {problem}"
     return None
 
@@ -378,7 +376,7 @@ def artifacts(
     return target, variant, arts
 
 
-def group(spec: dict[str, Any], job: dict[str, Any]) -> str:
+def group(spec: dict[str, Any], job: Job) -> str:
     """The jobs of one queue with the same *inputs* have the same group."""
     machine = {k: v for k, v in spec.items() if k != "slow"}
     return json.dumps([machine, mount_env(spec, job)], sort_keys=True)
@@ -413,26 +411,26 @@ def base_group(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
     return json.dumps(["base", base], sort_keys=True)
 
 
-def use_bases(jobs: list[tuple[dict[str, Any], str | None]]) -> None:
+def use_bases(jobs: list[tuple[Job, str | None]]) -> None:
     """Move the forked *jobs*, each with its base_group, to the base
     template where their own mounted ones would each serve few jobs."""
-    nodes: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    nodes: dict[str, dict[str, list[Job]]] = {}
     for job, base in jobs:
         if base:
             groups = nodes.setdefault(base, {})
-            groups.setdefault(job["fork_group"], []).append(job)
+            groups.setdefault(job.fork_group, []).append(job)
     for base, groups in nodes.items():
         small = [g for g in groups.values() if len(g) <= BASE_MAX_JOBS]
         if len(small) > 1:
             for job in (job for group in small for job in group):
-                job["fork_group"] = base
-                job["fork_base"] = True
+                job.fork_group = base
+                job.fork_base = True
 
 
 def inputs(
     cfg: dict[str, Any],
     spec: dict[str, Any],
-    job: dict[str, Any],
+    job: Job,
     create: list[str],
     deploy: list[list[str]],
     checked: dict[Any, list[Any]] | None = None,
@@ -446,7 +444,7 @@ def inputs(
         suite_shape.create_opts(cfg, spec["kind"])
     ):
         raise RuntimeError(problem)
-    base = bool(job.get("fork_base"))
+    base = bool(job.fork_base)
     target, variant, arts = artifacts(cfg, spec)
     tree = spec.get("lustre_tree") or cfg.get("lustre_tree")
     staging = None

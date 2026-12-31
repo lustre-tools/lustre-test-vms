@@ -1,8 +1,9 @@
 # The suite queue: how it runs
 
-Read this before changing `suite_queue.py`, `queue_command.py`,
-`queue_base.py`, `queue_control.py`, `queue_watch.py`,
-`queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
+Read this before changing `suite_queue.py`, `queue_state.py`,
+`queue_job.py`, `queue_scheduler.py`, `queue_machines.py`, `queue_attempts.py`,
+`queue_collect.py`, `queue_ops.py`, `queue_command.py`, `queue_base.py`,
+`queue_control.py`, `queue_watch.py`, `queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
 parts of `ltvm suite queue`:
 
 - [queue-planning.md](queue-planning.md): which subtests go in which job,
@@ -21,7 +22,8 @@ parts of `ltvm suite queue`:
 
 `ltvm suite queue` runs many suites over short-lived VMs and clusters.
 `suite_plan` plans them and `suite_queue` runs the jobs; its siblings
-are `queue_command` (options, start, resume), `queue_plan`,
+are `queue_ops` (every ltvm command it runs and all it asks of a
+machine), `queue_command` (options, start, resume), `queue_plan`,
 `queue_watch` (memory and disk), `queue_control` (`--status`, `--set`,
 `--stop`), `queue_summary`, `suite_dial`, `suite_timings` and
 `queue_base`, which they share.  Use it rather than a VM per suite: a
@@ -45,6 +47,54 @@ Queue `--timewarp` applies to jobs on single VMs of the targets
 NVMe PI shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
+
+### The runner's classes
+
+- `QueueState` (`queue_state.py`) is queue.json in memory with the lock
+  that guards it, the log, the machine records, and what the
+  configuration says of a shape.
+- `Queue` (`suite_queue.py`) is that state and the threads that work on
+  it: the dispatcher (`run`), a `worker` per machine and the template
+  builders.
+- `Scheduler` (`queue_scheduler.py`) decides which pending job goes on
+  which machine, from the room of the host (`refresh_resources`, every 5
+  s), the machines that hold some of it (`allocations`) and the limits,
+  `--set`'s included.  `suite_schedule.py` has the arithmetic.
+- `Machines` (`queue_machines.py`) makes a machine, or a fork of a
+  template, or a template, once the gates let it through, and destroys
+  it.  Its methods wait in the thread of the machine they are about.
+- `Attempts` (`queue_attempts.py`) starts a job's run in the guest
+  (`launch`) and waits for it to end (`follow`, whose steps are
+  `FollowedRun`'s).
+- `Collector` (`queue_collect.py`) has what comes then
+  (`finish_attempt`): the results are copied back (`collect_ordinary`,
+  `collect_timewarp`) and judged (`judge`), the consoles and dumps are
+  kept with them (`save_console`, `save_diagnostics`), and the job is
+  settled, retried from where it stopped (`remainder`), or queued again
+  whole after an eviction (`evict_attempt`).
+- `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
+  machine has, and takes and restores the snapshots of `--snapshots`.
+- `Forks` (`queue_forks.py`) has the fork templates: which the pending
+  jobs need, which are leased from the cache or being built, and how one
+  is built.  The build runs in a process of its own (`fork_builder`),
+  which has a `QueueState` but no `Queue`.
+- `Ops` (`queue_ops.py`) is every ltvm command the queue runs and all it
+  asks of a machine or a guest.  It knows nothing of the queue's state,
+  and the tests replace it whole.
+
+`QueueState.lock` is one reentrant lock for the state dict and whatever
+the dispatcher and the workers share.  Whoever changes the state saves
+before acting on the change, and after `stopping` is set nothing is
+saved: queue.json as the runner left it is what `--resume` reads.
+
+A job is a `Job` (`queue_job.py`) everywhere but in JSON: `read_state`
+and `dumps` turn queue.json's text into jobs and back.  Two versions of
+ltvm may take turns on one queue directory (a bisect writes queue.json
+here and another host's ltvm runs it), so `vars(job)` is the entry
+itself, in its order.  A key that is missing reads as the class's
+default and is not written until something sets it, and one this ltvm
+does not know is written back.  Attempts and machine records are dicts,
+as are the rows of summary.json.
 
 ## The dispatcher and the workers
 
@@ -84,7 +134,7 @@ Each queue makes its VMs as its own owner (`suite-queue:<dir>`, whatever
 `LTVM_OWNER_ID` says), and deploys to and destroys only VMs of that
 owner: `ltvm create` on a name that exists converges on that VM. A VM it
 cannot destroy stays in the state, its worker stops, and it keeps its
-room and its place under the caps (`Queue.left_over`), though nothing
+room and its place under the caps (`Scheduler.left_over`), though nothing
 waits for it to end.  Four worker errors in a row on a shape give the
 shape up (`count_error`), as four failed setups do (`block_shape`).
 
@@ -136,7 +186,7 @@ and a node that rebooted while the run went is a crash (saved, machine
 remade, rest retried); one found as the run ended keeps the results but
 the machine is still remade, and its times stay out of the store.
 
-Cluster creates run one at a time (`Queue.cluster_create`): two that
+Cluster creates run one at a time (`Machines.cluster_create`): two that
 each got part of their nodes would wait on each other for memory. The
 queue passes `--require-new` when creating a single VM or a single VM
 template. If another VM has taken the name since the queue checked it,
@@ -166,7 +216,7 @@ floor option writes `control.json` in the queue dir (`CONTROL`); the
 runner's main loop (`Queue.run`, which looks once a second) renames it
 aside, checks it (`control_values`), applies it to the config, saves and
 logs `--set: max_vms 36 -> 20`.  Worker slots are tracked per kind in
-`Queue.slots`: a raised cap or target lets the dispatcher start more
+`Scheduler.slots`: a raised cap or target lets the dispatcher start more
 machines as room allows. After a decrease, running jobs finish before
 excess machines return their room. A worker waiting to create can retire
 when above its machine cap. With no runner, `--set` writes queue.json
@@ -195,7 +245,7 @@ check is in [vm-disks.md](vm-disks.md)).  On 2026-12-17 a queue at
 host, other users' included, in its io-error state, and the workers died
 with ENOSPC tracebacks.
 
-Every create now waits (`Queue.disk_hold`, ahead of the memory gate,
+Every create now waits (`Machines.disk_hold`, ahead of the memory gate,
 whatever the packing mode) until each filesystem its disks go on -- the
 one holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
 `--create-opt`/`--cluster-create-opt` -- keeps the floor free after the
@@ -240,8 +290,8 @@ left to it.  Only the queue's own guests: other users' VMs are never
 asked or resumed.  The queue passes its `--disk-floor` on to `create`
 and `cluster create`.
 
-A full filesystem no longer kills a worker: `Queue.save` keeps the state
-in memory and writes it on the next save, `Queue.log` drops the file
+A full filesystem no longer kills a worker: `QueueState.save` keeps the state
+in memory and writes it on the next save, `QueueState.log` drops the file
 line with one notice, an ltvm child whose log cannot be opened runs
 without it (a destroy is what frees the space), and ENOSPC in a worker
 puts its job back to pending without the attempt (not counted, as after

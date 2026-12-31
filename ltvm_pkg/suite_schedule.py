@@ -17,6 +17,7 @@ from . import (
     host_memory,
     mem_packing,
     mem_pool,
+    queue_job,
     resource_estimate,
     suite_plan,
     suite_shape,
@@ -237,7 +238,7 @@ def host(
 
 @dataclass
 class Job:
-    entry: dict[str, Any]
+    entry: queue_job.Job
     shape: str
     demand: Demand
     setup: float
@@ -247,11 +248,11 @@ class Job:
 
     @property
     def estimate(self) -> float:
-        return float(self.entry["est"]) + self.setup
+        return float(self.entry.est) + self.setup
 
     @property
     def reserve(self) -> float:
-        return self.estimate + float(self.entry.get("spread", 0))
+        return self.estimate + self.entry.spread
 
 
 @dataclass(frozen=True)
@@ -277,7 +278,7 @@ def choose(
     """
     if not pending:
         return None
-    ordered = sorted(pending, key=lambda j: -float(j.entry["est"]))
+    ordered = sorted(pending, key=lambda j: -float(j.entry.est))
     head = ordered[0]
     current = [a.demand for a in active]
     if host.fits([*current, head.demand]):
@@ -338,7 +339,7 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
             choices = []
             for j in waiting:
                 same = [i for i, x in enumerate(idle) if x.shape == j.shape]
-                if j.entry.get("fresh") or not j.reusable or not same:
+                if j.entry.fresh or not j.reusable or not same:
                     choices.append(j)
                     continue
                 mounted = next(
@@ -381,9 +382,7 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
                     next_cluster = start + CLUSTER_CREATE_SECONDS
             active.append((start + max(1.0, chosen.estimate), j))
             wanted = {
-                j.shape
-                for j in waiting
-                if j.reusable and not j.entry.get("fresh")
+                j.shape for j in waiting if j.reusable and not j.entry.fresh
             }
             idle = [j for j in idle if j.shape in wanted]
             running = [j.demand for _, j in active]
@@ -392,7 +391,7 @@ def project(jobs: list[Job], capacity: Host, stagger: float) -> dict[str, Any]:
             ):
                 idle.pop()
         reusable_shapes = {
-            j.shape for j in waiting if j.reusable and not j.entry.get("fresh")
+            j.shape for j in waiting if j.reusable and not j.entry.fresh
         }
         idle = [j for j in idle if j.shape in reusable_shapes]
         shapes = dict(

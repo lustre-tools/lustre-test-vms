@@ -44,6 +44,8 @@ from .queue_base import (
     stop_child,
 )
 from .queue_control import cmd_queue_set, cmd_queue_status, cmd_queue_stop
+from .queue_job import read_state
+from .queue_ops import Ops
 from .queue_plan import (
     QueuePlan,
     QueuePlanner,
@@ -60,7 +62,7 @@ from .queue_plan import (
 from .queue_summary import print_summary, queue_exit, summarize
 from .queue_watch import DiskWatch, QueueWatch
 from .suite_dial import DIAL_TABLE, write_dial_table
-from .suite_queue import Ops, Queue
+from .suite_queue import Queue
 from .suite_run import Unreachable
 from .vm_state import DISK_CACHE_MODES, EXIT_ERROR
 
@@ -84,18 +86,18 @@ def prepare_resume(q: Queue) -> None:
     keep: set[str] = set()
     adopted_clock = False
     for job in q.jobs():
-        if job["state"] == "assigned":
-            job["state"], job["vm"] = "pending", None
-        elif job["state"] == "running":
-            vm = job.get("vm")
-            att = job["attempts"][-1] if job["attempts"] else None
-            cap = int(job.get("max_attempts") or MAX_ATTEMPTS)
+        if job.state == "assigned":
+            job.state, job.vm = "pending", None
+        elif job.state == "running":
+            vm = job.vm
+            att = job.attempts[-1] if job.attempts else None
+            cap = int(job.max_attempts or MAX_ATTEMPTS)
             if att and att.get("verdict") and cap < MAX_ATTEMPTS:
                 # The last runner judged this attempt and died before
                 # it settled the job.  Its one attempt stands.
                 ok = att["verdict"] in ("done", "skip")
-                job["state"], job["vm"] = ("done" if ok else "failed"), None
-                q.log(f"{job['id']}: its attempt ended {att['verdict']}")
+                job.state, job.vm = ("done" if ok else "failed"), None
+                q.log(f"{job.id}: its attempt ended {att['verdict']}")
                 continue
             alive = False
             if vm and att and q.ops.owned(vm, q.shape_of(vm)):
@@ -127,9 +129,9 @@ def prepare_resume(q: Queue) -> None:
                 keep.add(vm)
                 continue
             if att:
-                job["attempts"].pop()
-            job["state"], job["vm"] = "pending", None
-            q.log(f"{job['id']}: its VM or run is gone; pending again")
+                job.attempts.pop()
+            job.state, job.vm = "pending", None
+            q.log(f"{job.id}: its VM or run is gone; pending again")
     if not q.save() and adopted_clock:
         print(
             "warning: adopted timewarp stop intent was not saved; "
@@ -146,7 +148,7 @@ def prepare_resume(q: Queue) -> None:
                         f"{rec['name']}: save the dump and destroy the VM before resuming"
                     )
                 q.log(f"{rec['name']}: left by the last runner; destroying")
-                q.tear_down(rec["name"], shape)
+                q.machines.tear_down(rec["name"], shape)
             elif q.ops.exists(rec["name"], shape):
                 rec["destroyed"] = rec.get("up") or rec["created"]
                 rec["result"] = "not ours"
@@ -629,7 +631,7 @@ def resume_queue(args: argparse.Namespace) -> int:
         return queue_hosts.resume(args.resume, args.json)
     qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
     try:
-        saved: dict[str, Any] = json.loads((qdir / STATE).read_text())
+        saved = read_state(qdir / STATE)
     except (OSError, ValueError) as e:
         die(f"cannot read {qdir / STATE}: {e}")
     _resolve_create_options(saved["config"])
@@ -809,7 +811,7 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         if getattr(args, "host", None)
         else (None, {})
     )
-    planner.planning.close_forks()
+    planner.planning.forks.close()
     table = getattr(args, "dial_table", None)
     if dial and table:
         dial.record["table"] = str(write_dial_table(dial.rows, Path(table)))
@@ -935,7 +937,7 @@ def _run_held(q: Queue, held: Any) -> int:
         if q.watch is not None:
             q.watch.stop()
         q.disk.stop()
-        q.close_forks()
+        q.forks.close()
         held.close()
     with q.lock:
         q.state["finished"] = queue_base.now()

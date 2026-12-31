@@ -1,4 +1,5 @@
-"""A private Ethernet segment for the QEMU stream backends of one cluster.
+"""A private Ethernet segment for the QEMU stream backends of one cluster,
+or of a single VM that needs what comes with it.
 
 The segment is a socket in a directory of its own and a shmrdmad that
 switches frames between the nodes connected to it
@@ -22,7 +23,7 @@ from pathlib import Path
 
 from . import shmrdma
 from .priv import ensure_lock_file
-from .vm_state import SOCKETS, nic_ip6
+from .vm_state import SOCKETS, VMInfo, nic_ip6
 
 # The socket's name, which outlives the segment in each node's record, says
 # what its frames start with.
@@ -35,9 +36,10 @@ _NODE_NICS = 8
 
 
 def nic_addresses(ip: str, nics: int) -> tuple[list[str], list[str]]:
-    """The IPv4 and IPv6 addresses of the extra NICs of the node at *ip*.
-    Every cluster uses the same ones, each on its own daemon's switch."""
-    node = int(ip.rsplit(".", 1)[1]) - 100
+    """The IPv4 and IPv6 addresses of the extra NICs of the node at *ip*,
+    a single VM's when below 100.  Every fork uses the same ones, each on
+    its own daemon's switch."""
+    node = max(0, int(ip.rsplit(".", 1)[1]) - 100)
     first = 1 + node * _NODE_NICS
     if nics > _NODE_NICS or first + nics > 255:
         raise ValueError(f"no addresses for {nics} extra NICs of {ip}")
@@ -142,7 +144,23 @@ def network(*, shared: bool = False, vnet_hdr: bool = False) -> Iterator[Path]:
 
 
 @contextlib.contextmanager
-def _serve(path: Path, shared: bool) -> Iterator[None]:
+def own(vm: VMInfo, fds: list[int]) -> Iterator[None]:
+    """A network for *vm* alone, a single VM that needs only its shmrdmad.
+    Nothing will connect to it, so *fds* gets the lease that keeps it up,
+    for *vm*'s QEMU to inherit: it ends when that QEMU does."""
+    directory = vm.fork_lan.parent
+    # The one of the QEMU before, or what a host crash left of it.
+    _wait_ended(directory)
+    with contextlib.suppress(FileNotFoundError):
+        shutil.rmtree(directory)
+    directory.mkdir(mode=0o700)
+    with _serve(vm.fork_lan, shared=True) as lease:
+        fds.append(os.dup(lease))
+        yield
+
+
+@contextlib.contextmanager
+def _serve(path: Path, shared: bool) -> Iterator[int]:
     read_fd, lease = os.pipe()
     try:
         header = _VNET_HDR_SIZE if has_vnet_hdr(path) else 0
@@ -164,7 +182,7 @@ def _serve(path: Path, shared: bool) -> Iterator[None]:
     finally:
         os.close(read_fd)
     try:
-        yield
+        yield lease
     finally:
         # The network stays while either the launcher or at least one QEMU
         # has a connection, including when the queue stops for --resume.

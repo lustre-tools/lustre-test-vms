@@ -13,6 +13,7 @@ import pytest
 
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_run
+from ltvm_pkg.queue_job import Job
 
 
 def _tree(tmp_path: Path, scripts: dict[str, str]) -> Path:
@@ -406,23 +407,23 @@ class TestPlan:
             store=store,
             ci=None,
         )
-        ids = [j["id"] for j in jobs]
+        ids = [j.id for j in jobs]
         assert ids == ["sanity.1of3", "sanity.2of3", "sanity.3of3", "pfl"]
-        assert [t for j in jobs[:3] for t in j["only"]] == names
+        assert [t for j in jobs[:3] for t in j.only] == names
         # The suite's first job mounts; the next two run on its mount.
-        assert jobs[0]["est"] == 400 + sp.MOUNT_JOB_SECONDS
-        assert [j["setup"] for j in jobs] == [
+        assert jobs[0].est == 400 + sp.MOUNT_JOB_SECONDS
+        assert [j.setup for j in jobs] == [
             sp.MOUNT_JOB_SECONDS,
             sp.KEPT_MOUNT_JOB_SECONDS,
             sp.KEPT_MOUNT_JOB_SECONDS,
             sp.MOUNT_JOB_SECONDS,
         ]
-        assert jobs[1]["est"] == 400 + sp.KEPT_MOUNT_JOB_SECONDS
-        assert jobs[0]["sources"] == {"local": 4}
+        assert jobs[1].est == 400 + sp.KEPT_MOUNT_JOB_SECONDS
+        assert jobs[0].sources == {"local": 4}
         # A suite run whole passes no --only, so nothing the parse
         # missed is left out.
-        assert jobs[3]["only"] is None and jobs[3]["tests"] == ["1"]
-        assert jobs[3]["kind"] == "single"
+        assert jobs[3].only is None and jobs[3].tests == ["1"]
+        assert jobs[3].kind == "single"
 
     def test_every_job_mounts_where_mounts_are_not_kept(
         self, tmp_path: Path
@@ -439,7 +440,7 @@ class TestPlan:
             keeps_mount=lambda shape: False,
         )
         assert len(jobs) == 3
-        assert {j["setup"] for j in jobs} == {sp.MOUNT_JOB_SECONDS}
+        assert {j.setup for j in jobs} == {sp.MOUNT_JOB_SECONDS}
 
     def test_local_comes_first_and_ci_is_asked_once(
         self, tmp_path: Path
@@ -454,12 +455,12 @@ class TestPlan:
         store = self._store(tmp_path, {"1": 5, "2": 5})
         jobs = sp.plan([sp.SuiteSpec("sanity")], tree, 600, store=store, ci=ci)
         assert asked == ["sanity"]
-        assert jobs[0]["weights"] == {
+        assert jobs[0].weights == {
             "1": 5.0,
             "2": 5.0,
             "3": sp.DEFAULT_SUBTEST_SECONDS,
         }
-        assert jobs[0]["sources"] == {"local": 2, "default": 1}
+        assert jobs[0].sources == {"local": 2, "default": 1}
 
     def test_wall_clock_factor_changes_slice_lengths(
         self, tmp_path: Path
@@ -476,7 +477,7 @@ class TestPlan:
         )
         assert len(ordinary) == 3
         assert len(warp) == 2
-        assert sum(sum(j["weights"].values()) for j in warp) == 120
+        assert sum(sum(j.weights.values()) for j in warp) == 120
 
     def test_a_suite_moved_whole_leaves_no_job_behind(
         self, tmp_path: Path
@@ -492,7 +493,7 @@ class TestPlan:
             ci=lambda suite: {},
             subtest_shape=lambda spec, test: ("mdt4", "single"),
         )
-        assert [(j["shape"], j["only"]) for j in jobs] == [("mdt4", ["2"])]
+        assert [(j.shape, j.only) for j in jobs] == [("mdt4", ["2"])]
 
     def test_selection_keeps_order_and_passes_only(
         self, tmp_path: Path
@@ -507,7 +508,7 @@ class TestPlan:
             ci=None,
             selections={"sanity": sp.Selection(["4", "1..2"])},
         )
-        assert [j["only"] for j in jobs] == [["1", "2", "4"]]
+        assert [j.only for j in jobs] == [["1", "2", "4"]]
 
     def test_selection_leaving_nothing_makes_no_job(
         self, tmp_path: Path
@@ -536,8 +537,8 @@ class TestPlan:
             selections={"pjd": sp.Selection(None, ["7"])},
         )
         assert len(jobs) == 1
-        assert jobs[0]["only"] is None and jobs[0]["tests"] is None
-        assert jobs[0]["env"] == ["A=1", "EXCEPT=7"]
+        assert jobs[0].only is None and jobs[0].tests is None
+        assert jobs[0].env == ["A=1", "EXCEPT=7"]
 
     def test_missing_script_and_duplicates(self, tmp_path: Path) -> None:
         tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
@@ -555,11 +556,11 @@ class TestPlan:
 
     def test_deal_order_is_longest_first(self) -> None:
         jobs = [
-            {"id": "a", "est": 10},
-            {"id": "b", "est": 30},
-            {"id": "c", "est": 30},
+            Job(suite="sanity", id="a", est=10),
+            Job(suite="sanity", id="b", est=30),
+            Job(suite="sanity", id="c", est=30),
         ]
-        assert [j["id"] for j in sp.deal_order(jobs)] == ["b", "c", "a"]
+        assert [j.id for j in sp.deal_order(jobs)] == ["b", "c", "a"]
 
 
 def test_ci_means_reads_the_bundled_snapshot(
@@ -602,7 +603,7 @@ class TestReviewFixesPlan:
             ["55", "56a", "56b", "57"],
             selections={"sanity": sp.Selection(["56"])},
         )
-        assert jobs[0]["only"] == ["56a", "56b"]
+        assert jobs[0].only == ["56a", "56b"]
 
     def test_excluding_a_sibling_of_a_bare_number(self, tmp_path: Path) -> None:
         jobs = self._plan(
@@ -610,8 +611,8 @@ class TestReviewFixesPlan:
             ["184", "185", "185a", "186"],
             selections={"sanity": sp.Selection(None, ["185a"])},
         )
-        assert jobs[0]["only"] == ["184", "185", "186"]
-        assert jobs[0]["except"] == ["185a"]
+        assert jobs[0].only == ["184", "185", "186"]
+        assert jobs[0].except_ == ["185a"]
 
     def test_spec_selection_variables_select(self, tmp_path: Path) -> None:
         jobs = self._plan(
@@ -623,8 +624,8 @@ class TestReviewFixesPlan:
                 )
             ],
         )
-        assert jobs[0]["only"] == ["2", "4"]
-        assert jobs[0]["env"] == ["A=1"]
+        assert jobs[0].only == ["2", "4"]
+        assert jobs[0].env == ["A=1"]
 
     def test_command_line_stays_strict_with_a_file(
         self, tmp_path: Path
@@ -654,7 +655,7 @@ class TestReviewFixesPlan:
                 ]
             },
         )
-        assert jobs[0]["only"] == ["1", "2"]
+        assert jobs[0].only == ["1", "2"]
 
 
 def test_bundled_cluster_subsets_split() -> None:
@@ -719,7 +720,7 @@ class TestDial:
             {"sanity": {"1": 3600, "2": 3 * 3600, "3": 3600, "4": 3600}},
             dial,
         )
-        assert [j["only"] for j in jobs] == [["1", "3", "4"]]
+        assert [j.only for j in jobs] == [["1", "3", "4"]]
         r = dial.record
         assert r["left_out_by"] == {"sanity": ["2"]}
         assert (r["subtests"], r["kept"], r["left_out"]) == (4, 3, 1)
@@ -819,7 +820,7 @@ class TestDial:
             dial,
             specs,
         )
-        assert [j["id"] for j in jobs] == ["sanity"]
+        assert [j.id for j in jobs] == ["sanity"]
         assert dial.record["left_out_by"] == {"sanity+cluster": ["2"]}
         assert dial.record["gb_hours"] == 11
 
@@ -835,7 +836,7 @@ class TestDial:
             {"sanity": {"1": 60, "2": 60}},
             dial,
         )
-        got = {j["id"]: (j["tests"], j["only"]) for j in jobs}
+        got = {j.id: (j.tests, j.only) for j in jobs}
         # 2 is newer than the data, pfl has none, pjd runs whole.
         assert got == {
             "sanity": (["2"], ["2"]),
@@ -857,7 +858,7 @@ class TestDial:
             {"sanity": {"1": 60}, "pfl": {"1": 60}},
             dial,
         )
-        assert [j["id"] for j in jobs] == ["sanity"]
+        assert [j.id for j in jobs] == ["sanity"]
 
     def test_100_keeps_everything_as_if_off(self, tmp_path: Path) -> None:
         scripts = {"sanity": ["1", "2", "3"], "pfl": ["1"]}
@@ -880,8 +881,8 @@ class TestDial:
             dial,
         )
         # --only 185 would run 185a too.
-        assert job["only"] == ["184", "185", "186"]
-        assert job["except"] == ["185a"]
+        assert job.only == ["184", "185", "186"]
+        assert job.except_ == ["185a"]
 
     def test_a_left_out_bare_number_keeps_its_sibling(
         self, tmp_path: Path
@@ -895,8 +896,8 @@ class TestDial:
             {"sanity": {n: 60 for n in names}},
             dial,
         )
-        assert job["only"] == ["184", "185a", "186"]
-        assert job["except"] == []
+        assert job.only == ["184", "185a", "186"]
+        assert job.except_ == []
 
     def test_rotation_is_fixed_by_the_key(self, tmp_path: Path) -> None:
         names = [str(i) for i in range(200)]

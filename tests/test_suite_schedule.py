@@ -14,6 +14,7 @@ from ltvm_pkg import (
     suite_plan,
 )
 from ltvm_pkg import suite_schedule as sched
+from ltvm_pkg.queue_job import Job
 
 # tests/conftest.py stubs it for every test; this is the real one.
 _real_host = sched.host
@@ -27,7 +28,7 @@ def _job(
     **resources: float,
 ) -> sched.Job:
     return sched.Job(
-        {"id": name, "est": seconds},
+        Job(id=name, suite=name, est=seconds),
         kind,
         sched.Demand(kind, mem, resources.get("cpu", 1), 1),
         0,
@@ -57,7 +58,7 @@ def test_a_duration_quantile_can_rule_out_backfill() -> None:
     host = sched.Host(12, 12, 12, {}, {})
     gang = _job("gang", 100, 10, "cluster")
     short = _job("short", 20, 3)
-    short.entry["spread"] = 11
+    short.entry.spread = 11
     active = [sched.Allocation(sched.Demand("single", 6, 1, 1), 30)]
     assert sched.choose([gang, short], active, host) is None
 

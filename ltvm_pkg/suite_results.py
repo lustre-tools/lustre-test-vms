@@ -39,6 +39,7 @@ from . import (
     suite_run,
 )
 from .queue_base import FRAMEWORK_STEPS, STATE, subname, suite_label
+from .queue_job import Job
 
 SCHEMA = "ltvm-results/1"
 FILE = "results.json"
@@ -126,7 +127,7 @@ def _node_yml(path: Path) -> dict[str, Any]:
 class _Run:
     """One attempt's directory: its files, consoles and nodes."""
 
-    def __init__(self, root: Path, job: dict, att: dict, tag: str) -> None:
+    def __init__(self, root: Path, job: Job, att: dict, tag: str) -> None:
         self.root, self.job, self.att, self.tag = root, job, att, tag
         self.id = str(att["run_id"])
         where = att.get("dest") or att.get("diagnostics")
@@ -362,7 +363,7 @@ class _Run:
             )
         return {
             "id": self.id,
-            "job": self.job["id"],
+            "job": self.job.id,
             "attempt": att["n"],
             "test_set": self.tag,
             "machine": att["vm"],
@@ -506,13 +507,13 @@ def _status(row: dict[str, Any], run: _Run) -> str:
     return _ENDED.get(verdict, "UNFINISHED")
 
 
-def _suites(row: dict[str, Any], job: dict[str, Any], run: _Run) -> list[str]:
+def _suites(row: dict[str, Any], job: Job, run: _Run) -> list[str]:
     """The suites the logs may have a result under, likeliest first."""
     inner = row.get("within")
     if not inner:
         return [row["suite"]]
-    if "outer" in job:
-        return [job["suite"]]
+    if job.outer:
+        return [job.suite]
     # results.yml does not name the suite that ran inside a subtest,
     # which is nearly always named for it (sanity-dom's test_sanityn).
     others = {s for s, _ in run.by_test} | {
@@ -523,7 +524,7 @@ def _suites(row: dict[str, Any], job: dict[str, Any], run: _Run) -> list[str]:
 
 
 def _subtests(
-    job: dict[str, Any],
+    job: Job,
     runs: list[_Run],
     history: list[queue_summary.Result],
     last: dict[str, dict[str, Any]],
@@ -550,7 +551,7 @@ def _subtests(
                 mine.remove(made)
                 if last.get(made.name) is made.row:
                     last[made.name] = half[-1].row
-        if "outer" in job:
+        if job.outer:
             # One result over all its jobs, in the outer suite's set.
             mine = [r for r in mine if r.name != label]
         keys = [(r.row.get("within"), r.name) for r in mine]
@@ -694,6 +695,7 @@ def _queue_state(root: Path) -> dict[str, Any]:
     state = _load(root / STATE)
     if state is None or not isinstance(state.get("jobs"), list):
         raise NoResults(f"{root / STATE} is not a queue's state")
+    state["jobs"] = [Job.from_dict(j) for j in state["jobs"]]
     return state
 
 
@@ -737,15 +739,14 @@ def _run_state(root: Path) -> dict[str, Any]:
     if "timewarp" in results:
         att["timewarp_requested"] = True
     env = rec.get("env") or {}
-    job = {
-        "id": run_id,
-        "suite": rec.get("suite") or (suites[0]["name"] if suites else "?"),
-        "env": [f"{k}={v}" for k, v in env.items() if not _OURS.match(k)],
-        "tests": requested["tests"] if requested else None,
-        "state": "running" if verdict is None else "done",
-        "est": 0,
-        "attempts": [att],
-    }
+    job = Job(
+        id=run_id,
+        suite=rec.get("suite") or (suites[0]["name"] if suites else "?"),
+        env=[f"{k}={v}" for k, v in env.items() if not _OURS.match(k)],
+        tests=requested["tests"] if requested else None,
+        state="running" if verdict is None else "done",
+        attempts=[att],
+    )
     return {
         "config": {"timewarp": "timewarp" in results},
         "started": started,
@@ -815,6 +816,7 @@ def document(root: Path) -> dict[str, Any]:
         raise NoResults(f"{root} is not a directory")
     queue = (root / STATE).is_file()
     state = _queue_state(root) if queue else _run_state(root)
+    jobs: list[Job] = state["jobs"]
     cfg = state.get("config") or {}
     summary = queue_summary.summarize(root, state)
     finished = state.get("finished")
@@ -830,12 +832,12 @@ def document(root: Path) -> dict[str, Any]:
     pending: Counter[str] = Counter()
     runs: list[dict[str, Any]] = []
     logs = _session_logs(root) if queue else []
-    for job in state["jobs"]:
-        tag = job.get("tag", job["suite"])
+    for job in jobs:
+        tag = job.tag or job.suite
         into = sets[tag]
         history, last = queue_summary.job_history(root, job)
         missing = queue_summary.not_run(job, last)
-        mine = [_Run(root, job, att, tag) for att in job["attempts"]]
+        mine = [_Run(root, job, att, tag) for att in job.attempts]
         rows = _subtests(job, mine, history, last, missing)
         into["subtests"] += rows
         for run in mine:
@@ -850,17 +852,15 @@ def document(root: Path) -> dict[str, Any]:
                         "its results could not be collected",
                     }
                 )
-        label = results[job["id"]]
+        label = results[job.id]
         labels[tag].add(label)
         if label in ("pending", "running"):
-            pending[tag] += len(
-                [t for t in job.get("tests") or [] if t not in last]
-            )
+            pending[tag] += len([t for t in job.tests or [] if t not in last])
         elif label not in ("pass", "skip", "fail"):
             into["errors"].append(
                 {
                     "run": mine[-1].id if mine else None,
-                    "error": f"job {job['id']} ended with: {label}",
+                    "error": f"job {job.id} ended with: {label}",
                 }
             )
     for x in cfg.get("header_exclusions") or ():
@@ -876,7 +876,7 @@ def document(root: Path) -> dict[str, Any]:
         if alive and o["status"] == "not run":
             pending[o["tag"]] += 1
         else:
-            _outer(sets, o, state["jobs"])
+            _outer(sets, o, jobs)
     for tag, test_set in sets.items():
         _settle(test_set, pending[tag], labels[tag], alive)
     total: Counter[str] = Counter()
@@ -894,7 +894,7 @@ def document(root: Path) -> dict[str, Any]:
         "schema": SCHEMA,
         "generated": int(time.time()),
         "session": {
-            "id": root.resolve().name if queue else state["jobs"][0]["id"],
+            "id": root.resolve().name if queue else jobs[0].id,
             "kind": "queue" if queue else "run",
             "status": (
                 "RUNNING"
@@ -925,11 +925,11 @@ def document(root: Path) -> dict[str, Any]:
 def _outer(
     sets: dict[str, dict[str, Any]],
     o: dict[str, Any],
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
 ) -> None:
     """The subtest that ran a suite the queue cut into jobs: one result
     over all of them, in the set of the suite it belongs to."""
-    inner = [j.get("tag", j["suite"]) for j in jobs if j["id"] in o["jobs"]]
+    inner = [j.tag or j.suite for j in jobs if j.id in o["jobs"]]
     row = _row(
         f"test_{o['subtest']}",
         "NOT_RUN" if o["status"] == "not run" else o["status"],

@@ -11,6 +11,7 @@ import pytest
 
 from ltvm_pkg import queue_command, queue_plan, suite_fork, suite_needs
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_job import Job
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
 
@@ -127,7 +128,7 @@ def test_only_the_shared_key_machines_have_keys() -> None:
     assert "SHARED_KEY=true" in ss.env(c)
     assert not any("SHARED_KEY" in e for e in ss.env(shapes["single"]))
     assert ss.tag(c, {}) != ss.tag({**c, "ssk": 0}, {})
-    job = {"suite": "sanity-sec"}
+    job = Job(id="1", suite="sanity-sec")
     assert suite_fork.group(c, job) != suite_fork.group({**c, "ssk": 0}, job)
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_command, queue_plan, vm_cluster
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_ops,
+    queue_plan,
+    vm_cluster,
+)
 from ltvm_pkg import run_record as rr
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -320,7 +327,7 @@ class TestRecord:
 # ── suite queue --image-lustre ───────────────────────────
 
 
-def _ops(**cfg: Any) -> sq.Ops:
+def _ops(**cfg: Any) -> queue_ops.Ops:
     base: dict[str, Any] = {
         "vcpus": 2,
         "mem": 3072,
@@ -335,7 +342,7 @@ def _ops(**cfg: Any) -> sq.Ops:
     }
     base.update(cfg)
     base["shapes"] = ss.shapes_from_args(list(cfg.get("defs", [])), base, ())
-    return sq.Ops(base, Path("/q"))
+    return queue_ops.Ops(base, Path("/q"))
 
 
 class TestQueue:
@@ -404,7 +411,7 @@ class TestQueue:
     ) -> None:
         d = self._image(tmp_path, {"lustre_version": VERSION})
         monkeypatch.setattr(sq.suite_run, "state_root", lambda: tmp_path / "st")
-        monkeypatch.setattr(sq.shutil, "which", lambda name: "/sbin/debugfs")
+        monkeypatch.setattr(shutil, "which", lambda name: "/sbin/debugfs")
         calls: list[list[str]] = []
 
         def debugfs(argv: list[str], **kw: Any) -> Any:
@@ -415,7 +422,7 @@ class TestQueue:
             (out / "tests" / "sanity.sh").write_text("run_test 1 x\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        monkeypatch.setattr(sq.subprocess, "run", debugfs)
+        monkeypatch.setattr(subprocess, "run", debugfs)
         with patch("ltvm_pkg.target_config.TargetConfig", self._tc(d)):
             img = queue_command.image_lustre_from_args(self._args())
             again = queue_command.image_lustre_from_args(self._args())

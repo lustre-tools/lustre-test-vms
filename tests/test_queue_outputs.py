@@ -24,10 +24,11 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_control,
+    queue_ops,
     queue_share,
     suite_shape,
 )
-from ltvm_pkg import suite_queue as sq
+from ltvm_pkg.queue_job import dumps
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 P = mem_packing.Packing(
@@ -76,7 +77,7 @@ class TestHold:
         ops.qdir = q.qdir
         q.registration = queue_share.register(ops.owner, q.qdir, 1.0)
         try:
-            q.share_hold("tt-q1", "single")
+            q.machines.share_hold("tt-q1", "single")
         finally:
             assert q.registration is not None
             q.registration.close()
@@ -100,7 +101,7 @@ class TestHold:
         finally:
             assert q.registration is not None
             q.registration.close()
-        assert all(j["state"] == "done" for j in jobs)
+        assert all(j.state == "done" for j in jobs)
         # The first job's machine was destroyed and made again for the
         # second; with no job left the last ask is not made.
         assert [c for c in ops.calls if c[0] in ("create", "destroy")] == [
@@ -120,12 +121,12 @@ class TestHold:
         ops = ShareOps({"sanity": [_pass(["1"])]})
         ops.holds = 5
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.share_hold("tt-q1", "single")
-        assert not q.machine_yields("tt-q1", "single")
+        q.machines.share_hold("tt-q1", "single")
+        assert not q.machines.machine_yields("tt-q1", "single")
         assert ops.asked == 0 and ops.released == 0
 
     def test_children_name_their_machine(self) -> None:
-        ops = sq.Ops({"vcpus": 2, "mem": 2048}, Path("/q"))
+        ops = queue_ops.Ops({"vcpus": 2, "mem": 2048}, Path("/q"))
         seen: dict[str, str] = {}
 
         class P:
@@ -140,7 +141,7 @@ class TestHold:
 
         with (
             patch("subprocess.Popen", side_effect=popen),
-            patch.object(sq, "proc_start", return_value="1"),
+            patch.object(queue_ops, "proc_start", return_value="1"),
             patch.object(Path, "mkdir"),
             patch("builtins.open"),
         ):
@@ -169,15 +170,15 @@ def _state(t: float) -> dict[str, Any]:
         _job("b.1", ["1"], 1800),
         _job("c.1", ["1"], 600),
     ]
-    jobs[0]["state"] = "done"
-    jobs[0]["attempts"] = [
+    jobs[0].state = "done"
+    jobs[0].attempts = [
         {"started": t - 600, "ended": t - 1, "counts": {"PASS": 4, "FAIL": 1}}
     ]
-    jobs[1]["state"] = "running"
-    jobs[1]["attempts"] = [{"started": t - 600, "ended": None}]
-    jobs[3]["shape"] = "cl"
-    jobs[3]["kind"] = "cluster"
-    jobs[4]["state"] = "failed"
+    jobs[1].state = "running"
+    jobs[1].attempts = [{"started": t - 600, "ended": None}]
+    jobs[3].shape = "cl"
+    jobs[3].kind = "cluster"
+    jobs[4].state = "failed"
     return {
         "config": {
             "prefix": "q",
@@ -266,7 +267,7 @@ class TestStatus:
     def test_paused_time_is_not_progress(self, tmp_path: Path) -> None:
         t = 10000.0
         state = _state(t)
-        state["jobs"][1]["attempts"][0]["paused_s"] = 300
+        state["jobs"][1].attempts[0]["paused_s"] = 300
         with patch.object(queue_control, "runner_alive", return_value=True):
             st = queue_control.queue_status(tmp_path, state, t)
         assert st["work_left"]["single_minutes"] == 30.0
@@ -299,9 +300,7 @@ class TestStatus:
     ) -> None:
         qdir = tmp_path / "q"
         qdir.mkdir()
-        (qdir / queue_base.STATE).write_text(
-            json.dumps(_state(queue_base.now()))
-        )
+        (qdir / queue_base.STATE).write_text(dumps(_state(queue_base.now())))
         assert queue_control.cmd_queue_status(str(qdir), True) == 0
         one = json.loads(capsys.readouterr().out)
         assert one["queue_dir"] == str(qdir)
@@ -325,9 +324,7 @@ class TestStatus:
     ) -> None:
         qdir = tmp_path / "q"
         qdir.mkdir()
-        (qdir / queue_base.STATE).write_text(
-            json.dumps(_state(queue_base.now()))
-        )
+        (qdir / queue_base.STATE).write_text(dumps(_state(queue_base.now())))
         args = argparse.Namespace(json=True, status=str(qdir))
         assert queue_command.cmd_suite_queue(args) == 0
         assert json.loads(capsys.readouterr().out)["jobs"]["total"] == 5

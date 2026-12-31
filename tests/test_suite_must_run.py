@@ -22,8 +22,9 @@ from ltvm_pkg import (
 )
 from ltvm_pkg import suite_changes as sc
 from ltvm_pkg import suite_plan as sp
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_job import Job
+from ltvm_pkg.vm_state import EXIT_ERROR, EXIT_OK
 
 FIX = Path(__file__).parent / "fixtures" / "suite" / "lu20869"
 # The subtests the fixture's run_test lines name.
@@ -309,13 +310,13 @@ class TestPlan:
         before = sp.Dial(50, VALUES, {"single": 2.0})
         jobs = _plan(repo, before, None)
         assert before.record["left_out_by"] == {"sanity": ["123ac", "123ad"]}
-        assert jobs[0]["only"] == ["123aa", "123ab"]
+        assert jobs[0].only == ["123aa", "123ab"]
 
         ch = sc.between(repo, "HEAD~1", "HEAD")
         req = sp.MustRun(ch.wants, ch.helpers, ch.notes)
         after = sp.Dial(50, VALUES, {"single": 2.0})
         jobs = _plan(repo, after, req)
-        assert jobs[0]["only"] == ["123aa", "123ac", "123ad"]
+        assert jobs[0].only == ["123aa", "123ac", "123ad"]
         r = after.record
         # The budget is half of the two ranked subtests' cost.
         assert (r["subtests"], r["left_out"]) == (2, 1)
@@ -473,20 +474,22 @@ class TestPlanCost:
         cfg["shapes"] = ss.shapes_from_args([], {**cfg, "ost_disks": 2})
         over = 90.0
         jobs = [
-            {
-                "suite": "sanity",
-                "shape": "single",
-                "setup": over,
-                "est": 3600 + over,
-                "weights": {"1": 1800.0, "2": 1800.0},
-            },
-            {
-                "suite": "sanity",
-                "shape": "cluster",
-                "setup": over,
-                "est": 1800 + over,
-                "weights": {"3": 1800.0},
-            },
+            Job(
+                id="1",
+                suite="sanity",
+                shape="single",
+                setup=over,
+                est=3600 + over,
+                weights={"1": 1800.0, "2": 1800.0},
+            ),
+            Job(
+                id="1",
+                suite="sanity",
+                shape="cluster",
+                setup=over,
+                est=1800 + over,
+                weights={"3": 1800.0},
+            ),
         ]
         rows = [
             {"decision": sp.KEPT, "cost_gb_h": 1.0},
@@ -578,7 +581,7 @@ class TestMandatoryChecked:
         assert s["result"] == "pass" and s["fail_reasons"] == []
         assert s["mandatory"]["counts"]["passed"] == 1
         assert s["jobs"][0]["mandatory"][0]["result"] == "passed"
-        assert queue_summary.queue_exit(s) == sq.EXIT_OK
+        assert queue_summary.queue_exit(s) == EXIT_OK
 
     def test_a_skip_fails_the_queue(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -607,9 +610,7 @@ class TestMandatoryChecked:
             [("1", "PASS", 1), ("2", "SKIP", 1), ("3", "PASS", 1)],
             require="ran",
         )
-        assert (
-            s["result"] == "pass" and queue_summary.queue_exit(s) == sq.EXIT_OK
-        )
+        assert s["result"] == "pass" and queue_summary.queue_exit(s) == EXIT_OK
         queue_summary.print_summary(s)
         out = capsys.readouterr().out
         assert "warning: mandatory subtest not passed: sanity 2 skipped" in out
@@ -639,14 +640,14 @@ class TestMandatoryChecked:
             queue_summary.JOB_FAILED,
             queue_summary.MANDATORY_UNMET,
         ]
-        assert queue_summary.queue_exit(s) == sq.EXIT_ERROR
+        assert queue_summary.queue_exit(s) == EXIT_ERROR
 
     def test_a_failed_mandatory_subtest(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(
             tmp_path, [("1", "PASS", 1), ("2", "FAIL", 1), ("3", "PASS", 1)]
         )
         assert s["mandatory"]["unmet"][0]["result"] == "failed"
-        assert queue_summary.queue_exit(s) == sq.EXIT_ERROR
+        assert queue_summary.queue_exit(s) == EXIT_ERROR
 
     def test_an_old_queue_is_checked_too(self, tmp_path: Path) -> None:
         _, s = _mandatory_queue(

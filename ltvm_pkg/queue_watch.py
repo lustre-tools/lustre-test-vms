@@ -1,6 +1,5 @@
-"""What a running suite queue watches: the run of each job a worker follows
-(FollowedRun), the host's memory (QueueWatch) and the free space for its
-machines' disks (DiskWatch).
+"""What a running suite queue watches: the host's memory (QueueWatch) and
+the free space for its machines' disks (DiskWatch).
 """
 
 from __future__ import annotations
@@ -25,231 +24,21 @@ from . import (
     page_reporting,
     queue_base,
     resource_estimate,
-    suite_run,
     suite_shape,
-    vm_claim,
 )
-from .queue_base import RETRY_PAUSE, job_shape, paused_seconds, run_order
-from .suite_run import RunStatus, Unreachable
+from .queue_base import job_shape, paused_seconds
+from .queue_job import Job
 from .suite_shape import snapshot_shape_refusal
 from .vm_state import VMInfo, VMNotFound
 
 if TYPE_CHECKING:
-    from .suite_queue import Outcome, Queue
+    from .suite_queue import Queue
 
 
 # How often the disk watch measures free space and asks the queue's
 # guests whether QEMU paused them on a write error.
 DISK_POLL_S = 10
 DISK_GUARD = disk_floor.GUARD
-TERMINAL_RECOVERY_SECONDS = 60
-
-
-class FollowedRun:
-    """What Queue.follow knows of the attempt it watches, and the steps
-    that change it.  Only the thread in follow uses it; what the watcher
-    threads and a later --resume read is in the attempt's record,
-    written under the queue's lock.
-
-    A step that can end the wait returns the attempt's verdict, or ""
-    for follow to look again."""
-
-    def __init__(self, q: Queue, vm: str, job: dict[str, Any]) -> None:
-        self.q = q
-        self.vm = vm
-        self.job = job
-        self.att: dict[str, Any] = job["attempts"][-1]
-        self.rid: str = self.att["run_id"]
-        # A memory restore can undo even an acknowledged stop.
-        self.needs_stop: bool = self.att.get("clock_stop_requested", False)
-        self.stop_attempted = False
-        self.limit = q.job_timeout(job)
-        self.order = {
-            t: i
-            for i, t in enumerate(
-                run_order(q.cfg, job, self.att.get("only") or job.get("tests"))
-                or []
-            )
-        }
-        # When the node stopped answering; None while it does.
-        self.lost_since: float | None = None
-        self.status: RunStatus | None = None
-        # The furthest subtest seen starting, and its place in the order.
-        self.current: str | None = None
-        self.furthest = -1
-        # Set when a timewarp run is first seen done.
-        self.terminal_deadline: float | None = None
-
-    def remember_progress(self, progress: str) -> None:
-        for line in reversed(progress.splitlines()):
-            marker = suite_run.CURRENT_TEST.match(line)
-            if marker and marker[1] == self.job["suite"]:
-                position = self.order.get(marker[2], -1)
-                if position >= self.furthest and position >= 0:
-                    self.furthest, self.current = position, marker[2]
-                    break
-
-    def remember_reboot(self, found: RunStatus | None) -> None:
-        if found is not None and found.rebooted:
-            with self.q.lock:
-                self.att["rebooted"] = list(found.rebooted)
-
-    def remember_ack(self, found: RunStatus | None) -> None:
-        if found is not None and found.clock_stopped:
-            with self.q.lock:
-                if self.att.pop("cleanup_unconfirmed", None):
-                    self.q.save()
-
-    def log_crashes(self, status: RunStatus) -> None:
-        q, vm, job, att = self.q, self.vm, self.job, self.att
-        if status.rebooted:
-            # On a cluster the run lives on a client: a server that
-            # crashed and came back leaves it going, or ends it.
-            with q.lock:
-                att["rebooted"] = list(status.rebooted)
-            q.log(
-                f"{vm}: {', '.join(status.rebooted)} rebooted under {job['id']}"
-            )
-        if status.crashed_off and "crashed_off" not in att:
-            with q.lock:
-                att["crashed_off"] = list(status.crashed_off)
-            q.log(
-                f"{vm}: {job['id']} crashed "
-                f"{', '.join(status.crashed_off)} instead of cutting its "
-                f"power: no host power service in reach"
-            )
-
-    def deadline(self) -> float:
-        """When the job is over its limit, by the time paused so far."""
-        paused = paused_seconds(self.att, queue_base.now())
-        return float(self.att["started"] + self.limit + paused)
-
-    def over_limit(self) -> bool:
-        return queue_base.now() > self.deadline()
-
-    def verification_expired(self) -> bool:
-        """Is the time up to have a timewarp run's end, or its stopped
-        clock, confirmed?  Then the record says it was not."""
-        deadline = (
-            self.terminal_deadline
-            if self.terminal_deadline is not None
-            else self.deadline()
-        )
-        if queue_base.now() <= deadline:
-            return False
-        with self.q.lock:
-            self.att["clock_stop_requested"] = True
-            self.att["cleanup_unconfirmed"] = True
-            self.q.save()
-        return True
-
-    def ended_unconfirmed(self) -> str:
-        """The run ended and its clock was never seen stopped."""
-        with self.q.lock:
-            self.att["cleanup_unconfirmed"] = True
-        return "crash" if self.att.get("rebooted") else "cleanup-failed"
-
-    def stop_unanswered(self) -> str:
-        """The guest did not confirm that it stopped the run's clock:
-        see what became of the run."""
-        q, vm, rid = self.q, self.vm, self.rid
-        try:
-            status = q.ops.status(vm, rid)
-        except Unreachable:
-            status = None
-        self.status = status
-        self.remember_reboot(status)
-        self.remember_ack(status)
-        if status is not None and status.clock_stopped:
-            self.needs_stop = False
-            self.lost_since = None
-            return ""
-        if status is not None and status.state != "running":
-            return self.ended_unconfirmed()
-        if status is not None:
-            self.lost_since = None
-            if self.over_limit():
-                return "timeout"
-            q.sleep(RETRY_PAUSE)
-            return ""
-        self.lost_since = self.lost_since or queue_base.now()
-        if self.verification_expired():
-            return "verification-failed"
-        if queue_base.now() - self.lost_since > q.lost_seconds:
-            q.log(f"{vm}: no clock stop acknowledgement for {rid}")
-            return "lost"
-        q.sleep(RETRY_PAUSE)
-        return ""
-
-    def start_over(self, found: RunStatus | None) -> None:
-        """Know only what *found* says: the guest may be back at an
-        earlier time than was seen."""
-        self.status = found
-        self.current = None
-        self.furthest = -1
-        if found is not None:
-            self.remember_progress(found.current)
-            self.remember_reboot(found)
-            self.remember_ack(found)
-
-    def rewound(self, found: RunStatus | None) -> str:
-        """The end that was seen no longer holds, as after a memory
-        restore: follow the run from *found*, its clock to be stopped
-        again, unless it died or the time to confirm its end is up."""
-        self.start_over(found)
-        self.needs_stop = True
-        with self.q.lock:
-            self.att["clock_stop_requested"] = True
-            self.q.save()
-        if found is not None and found.state == "died":
-            if not found.clock_stopped:
-                with self.q.lock:
-                    self.att["cleanup_unconfirmed"] = True
-            return "crash" if self.att.get("rebooted") else "died"
-        return "verification-failed" if self.verification_expired() else ""
-
-    def settle(self) -> Outcome | str:
-        """A timewarp run was seen done.  With deploys to its node held
-        off, see that it still is and finish the attempt; the outcome
-        then, else as any step."""
-        q, vm, job, att = self.q, self.vm, self.job, self.att
-        if self.terminal_deadline is None:
-            self.terminal_deadline = (
-                queue_base.now() + TERMINAL_RECOVERY_SECONDS
-            )
-        try:
-            with vm_claim.deploy_lock(q.ops._t(vm).exec_node, required=True):
-                fresh = q.ops.status(vm, self.rid)
-                if (
-                    fresh is None
-                    or fresh.state != "done"
-                    or not fresh.clock_stopped
-                ):
-                    return self.rewound(fresh)
-                self.start_over(fresh)
-                with q.lock:
-                    att["ending"] = True
-                try:
-                    return q.finish_attempt(
-                        vm, job, "done", fresh, self.current, terminal=fresh
-                    )
-                except suite_run.TerminalChanged:
-                    with q.lock:
-                        att.pop("ending", None)
-                    try:
-                        fresh = q.ops.status(vm, self.rid)
-                    except Unreachable:
-                        fresh = None
-                    return self.rewound(fresh)
-        except (
-            vm_claim.DeployInProgress,
-            vm_claim.ClaimError,
-            Unreachable,
-        ):
-            if self.verification_expired():
-                return "verification-failed"
-            q.sleep(RETRY_PAUSE)
-            return ""
 
 
 class QueueWatch:
@@ -320,11 +109,7 @@ class QueueWatch:
         their jobs have been evicted packing_evictions times."""
         out: list[str] = []
         with self.q.lock:
-            held = [
-                str(j["vm"])
-                for j in self.q.jobs()
-                if j.get("vm") and j.get("no_evict")
-            ]
+            held = [str(j.vm) for j in self.q.jobs() if j.vm and j.no_evict]
         for vm in held:
             out.append(vm)
             out += self.q.ops.nodes(vm, self._shape(vm))
@@ -368,12 +153,12 @@ class QueueWatch:
         out = []
         with self.q.lock:
             for job in self.q.jobs():
-                vm = job.get("vm")
-                if job["state"] != "running" or not vm or not job["attempts"]:
+                vm = job.vm
+                if job.state != "running" or not vm or not job.attempts:
                     continue
-                att = job["attempts"][-1]
+                att = job.attempts[-1]
                 if (
-                    job.get("no_evict")
+                    job.no_evict
                     or att.get("ending")
                     or att.get("verdict")
                     or vm in self.evicting
@@ -440,8 +225,8 @@ class QueueWatch:
 
     def _attempt(self, vm: str) -> dict[str, Any] | None:
         for job in self.q.jobs():
-            if job.get("vm") == vm and job["state"] == "running":
-                att: dict[str, Any] = job["attempts"][-1]
+            if job.vm == vm and job.state == "running":
+                att: dict[str, Any] = job.attempts[-1]
                 return att
         return None
 
@@ -569,8 +354,11 @@ def queue_disk_paths(cfg: dict[str, Any], kind: str) -> tuple[Path, Path]:
 
 def queue_disk_kinds(state: dict[str, Any]) -> set[str]:
     kinds = {
-        str(rec.get("kind") or suite_shape.SINGLE)
-        for rec in [*state.get("jobs", []), *state.get("vms", [])]
+        str(kind or suite_shape.SINGLE)
+        for kind in [
+            *(j.kind for j in state.get("jobs", [])),
+            *(rec.get("kind") for rec in state.get("vms", [])),
+        ]
     }
     return kinds or {suite_shape.SINGLE, suite_shape.CLUSTER}
 
@@ -637,7 +425,7 @@ class DiskWatch:
         ] = {}
         self.suites: dict[str, set[str]] = {}
         for job in q.jobs():
-            self.suites.setdefault(job_shape(job), set()).add(job["suite"])
+            self.suites.setdefault(job_shape(job), set()).add(job.suite)
         self.cond = threading.Condition()
         self.done = threading.Event()
         self.thread: threading.Thread | None = None
@@ -781,8 +569,8 @@ class DiskWatch:
     def _shared_bases(self) -> set[disk_reserve.SharedBase]:
         # A cache lease can exist before the first fork and after the last one.
         with self.q.lock:
-            templates = getattr(self.q, "templates", {})
-            leases = getattr(self.q, "fork_leases", {})
+            templates = self.q.forks.templates
+            leases = self.q.forks.leases
             return {
                 disk_reserve.SharedBase(key, template.path)
                 for key, template in templates.items()
@@ -822,7 +610,7 @@ class DiskWatch:
                 rec.get("template_path")
                 or self.root_dir(shape) / ".unused-fork-build"
             )
-            snap = self.q.template_disk_bytes(shape)
+            snap = self.q.forks.disk_bytes(shape)
         else:
             snap_dir, snap = self.snapshot_room(name, shape)
         return disk_reserve.Machine(
@@ -958,7 +746,7 @@ class DiskWatch:
         if rec is not None:
             self.sample_job(rec, att, final=True)
 
-    def learn(self, job: dict[str, Any], att: dict[str, Any]) -> None:
+    def learn(self, job: Job, att: dict[str, Any]) -> None:
         usage = {
             metric: estimate
             for metric, row in att.get("resource_usage", {}).items()
@@ -983,7 +771,7 @@ class DiskWatch:
         try:
             self.history.record_job(
                 self._key(job_shape(job)),
-                job["suite"],
+                job.suite,
                 usage,
                 kind=kind,
                 legacy_peak=peak if kind == disk_usage.ORDINARY else None,
@@ -996,9 +784,7 @@ class DiskWatch:
         with q.lock:
             recs = [r for r in q.state["vms"] if self._counted(r)]
             attempts = {
-                j["vm"]: j["attempts"][-1]
-                for j in q.jobs()
-                if j["state"] == "running"
+                j.vm: j.attempts[-1] for j in q.jobs() if j.state == "running"
             }
         for rec in recs:
             att = attempts.get(rec["name"])
@@ -1028,9 +814,9 @@ class DiskWatch:
             if q.stopping:
                 return False
             attempts = {
-                j["vm"]: j["attempts"][-1]
+                j.vm: j.attempts[-1]
                 for j in q.jobs()
-                if j["state"] == "running" and j["attempts"]
+                if j.state == "running" and j.attempts
             }
             candidates = [
                 r
@@ -1106,8 +892,8 @@ class DiskWatch:
             ]
         running: list[tuple[Path, int, list[Path]]] = []
         freed: list[tuple[Path, list[Path]]] = []
-        if release_ours and (cache := getattr(q, "fork_cache", None)):
-            freed.append((self.fork_dir, cache.reclaimable()))
+        if release_ours:
+            freed.append((self.fork_dir, q.forks.cache.reclaimable()))
         mine: set[str] = set()
         evicting: set[Path] = set()
         claims: list[disk_floor.DiskClaim] = []
@@ -1326,8 +1112,8 @@ class DiskWatch:
             fields["template_path"] = template_path
         with self._admit, disk_reserve.host_lock(self.reserve_dir):
             r = self.room(self._machine(fields))
-            cache = getattr(self.q, "fork_cache", None)
-            while not r.ok and cache is not None:
+            cache = self.q.forks.cache
+            while not r.ok:
                 short = max(
                     (
                         r.floor
@@ -1397,8 +1183,7 @@ class DiskWatch:
         self._sample_running()
         with disk_reserve.host_lock(self.reserve_dir):
             r = self.room()
-            cache = getattr(q, "fork_cache", None)
-            if cache is not None and self.floor:
+            if self.floor:
                 short = max(
                     (
                         self.floor + DISK_GUARD - fs.free
@@ -1407,7 +1192,7 @@ class DiskWatch:
                     ),
                     default=0,
                 )
-                if short > 0 and cache.trim(reclaim=short):
+                if short > 0 and q.forks.cache.trim(reclaim=short):
                     r = self.room()
             evicted = self._protect(r)
             self.publish()

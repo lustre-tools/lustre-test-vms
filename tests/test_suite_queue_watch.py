@@ -13,15 +13,21 @@ import pytest
 
 from ltvm_pkg import (
     mem_packing,
+    mem_pool,
     mem_watch,
+    qemu_run,
     queue_base,
     queue_command,
+    queue_ops,
     queue_summary,
     queue_watch,
+    vm_power,
 )
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action, Reading
+from ltvm_pkg.queue_job import Job
 from ltvm_pkg.suite_run import RunStatus
+from ltvm_pkg.vm_state import VMInfo
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 P = mem_packing.Packing(
@@ -84,7 +90,7 @@ class WatchOps(FakeOps):
 
 def _watched(
     tmp_path: Path,
-    jobs: list[dict[str, Any]],
+    jobs: list[Job],
     ops: WatchOps,
     packing: mem_packing.Packing = P,
     **cfg: Any,
@@ -116,22 +122,22 @@ class TestEviction:
         q = _watched(tmp_path, jobs, ops, max_vms=1)
         q.run()
         job = jobs[0]
-        assert job["state"] == "done"
-        assert [a["verdict"] for a in job["attempts"]] == [
+        assert job.state == "done"
+        assert [a["verdict"] for a in job.attempts] == [
             "evicted",
             "crash",
             "done",
         ]
         # The eviction requeued every subtest; the crash, as before,
         # from the one it stopped in, and it still had its retry.
-        assert job["attempts"][1]["only"] == ["1", "2", "3"]
-        assert job["attempts"][2]["only"] == ["2", "3"]
-        assert [a.get("dest") for a in job["attempts"]] == [
+        assert job.attempts[1]["only"] == ["1", "2", "3"]
+        assert job.attempts[2]["only"] == ["2", "3"]
+        assert [a.get("dest") for a in job.attempts] == [
             "jobs/sanity",
             "jobs/sanity.retry",
             "jobs/.attempts/sanity/3",
         ]
-        assert job["evictions"] == 1
+        assert job.evictions == 1
         assert ("kill", "tt-q1") in ops.calls
         # The killed machine was destroyed and made again.
         assert [w for w, _ in ops.calls].count("create") == 3
@@ -150,30 +156,30 @@ class TestEviction:
         ops = WatchOps({"sanity": [_evict(), _evict(), _pass(["1"])]})
         q = _watched(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        assert jobs[0]["state"] == "done"
-        assert jobs[0]["evictions"] == 2
+        assert jobs[0].state == "done"
+        assert jobs[0].evictions == 2
         # At the cap (2) it is protected from further evictions.
-        assert jobs[0]["no_evict"] is True
+        assert jobs[0].no_evict is True
 
     def test_capped_jobs_are_not_candidates(self, tmp_path: Path) -> None:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 60)]
         q = _watched(tmp_path, jobs, WatchOps({}))
         t = queue_base.now()
         for j, vm in zip(jobs, ("tt-q1", "tt-q2")):
-            j["state"], j["vm"] = "running", vm
-            j["attempts"] = [{"started": t - 100, "verdict": None}]
-        jobs[1]["no_evict"] = True
+            j.state, j.vm = "running", vm
+            j.attempts = [{"started": t - 100, "verdict": None}]
+        jobs[1].no_evict = True
         assert q.watch is not None
         got = q.watch.candidates(t)
         assert [(c.name, round(c.work)) for c in got] == [("tt-q1", 100)]
         # Nor one whose results are being collected.
-        jobs[0]["attempts"][-1]["ending"] = True
+        jobs[0].attempts[-1]["ending"] = True
         assert q.watch.candidates(t) == []
 
     def test_summary_counts_the_waste(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
-        jobs[0]["state"] = "done"
-        jobs[0]["attempts"] = [
+        jobs[0].state = "done"
+        jobs[0].attempts = [
             {
                 "vm": "v",
                 "started": 0,
@@ -230,7 +236,7 @@ class TestPause:
 
         q.sleep = sleep
         q.run()
-        att = jobs[0]["attempts"][0]
+        att = jobs[0].attempts[0]
         assert att["verdict"] == "done"
         assert att["pauses"] == 1
         assert att["paused_s"] >= 0.05
@@ -251,14 +257,14 @@ class TestPause:
         jobs = [_job("a", ["1"], 60)]
         ops = WatchOps({})
         q = _watched(tmp_path, jobs, ops)
-        jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
-        jobs[0]["attempts"] = [{"started": queue_base.now(), "verdict": None}]
+        jobs[0].state, jobs[0].vm = "running", "tt-q1"
+        jobs[0].attempts = [{"started": queue_base.now(), "verdict": None}]
         assert q.watch is not None
         q.watch.act(Action("pause", "tt-q1", "vm", "t"), queue_base.now())
-        assert jobs[0]["attempts"][0]["paused_at"]
+        assert jobs[0].attempts[0]["paused_at"]
         q.watch.release_all()
         assert ("resume", "tt-q1") in ops.calls
-        assert "paused_at" not in jobs[0]["attempts"][0]
+        assert "paused_at" not in jobs[0].attempts[0]
 
     def test_resume_unpauses_what_a_dead_runner_left(
         self, tmp_path: Path
@@ -279,8 +285,8 @@ class TestPause:
             }
         )
         ops.start("tt-q1", jobs[0], "a.r1")
-        jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
-        jobs[0]["attempts"] = [
+        jobs[0].state, jobs[0].vm = "running", "tt-q1"
+        jobs[0].attempts = [
             {
                 "n": 1,
                 "vm": "tt-q1",
@@ -293,7 +299,7 @@ class TestPause:
         ]
         queue_command.prepare_resume(q)
         assert ("resume", "tt-q1") in ops.calls
-        assert "paused_at" not in jobs[0]["attempts"][0]
+        assert "paused_at" not in jobs[0].attempts[0]
 
 
 class TestGate:
@@ -307,7 +313,7 @@ class TestGate:
         q.watch.changed.wait = lambda t=None: False  # type: ignore[method-assign]
         q.run()
         assert answers == []
-        assert jobs[0]["state"] == "done"
+        assert jobs[0].state == "done"
         log = (tmp_path / queue_base.LOG).read_text()
         assert "waiting, host memory" in log
 
@@ -321,17 +327,17 @@ class TestGate:
         # Each gate's release time, read under the gate's lock: when
         # ops.create is called is up to the scheduler.
         released: list[float] = []
-        lock = q.stagger
+        lock = q.machines.stagger
 
         class Recording:
             def __enter__(self) -> None:
                 lock.acquire()
 
             def __exit__(self, *exc: object) -> None:
-                released.append(q.next_create - packing.stagger)
+                released.append(q.machines.next_create - packing.stagger)
                 lock.release()
 
-        q.stagger = Recording()  # type: ignore[assignment]
+        q.machines.stagger = Recording()  # type: ignore[assignment]
         q.run()
         assert len(released) == 2
         assert released[1] - released[0] >= 0.199
@@ -344,14 +350,14 @@ class TestGate:
             0.5, 4.0, 5.0, mode="pooled", stagger=100.0
         )
         q = _watched(tmp_path, [], WatchOps({}), packing=packing)
-        q.fork_scheduling = scheduled
+        q.forks.scheduling = scheduled
         t = queue_base.now()
-        q.gate("tt-1", "single")
-        assert q.next_create - t == pytest.approx(100, abs=5)
-        turn = q.next_create
-        q.gate("tt-2", "single", [512])
+        q.machines.gate("tt-1", "single")
+        assert q.machines.next_create - t == pytest.approx(100, abs=5)
+        turn = q.machines.next_create
+        q.machines.gate("tt-2", "single", [512])
         assert queue_base.now() - t < 5
-        assert q.next_create == turn
+        assert q.machines.next_create == turn
 
     @pytest.mark.parametrize("scheduled", [False, True])
     def test_a_fork_waits_while_the_host_is_short(
@@ -361,12 +367,12 @@ class TestGate:
         scheduled: bool,
     ) -> None:
         q = _watched(tmp_path, [], WatchOps({}))
-        q.fork_scheduling = scheduled
+        q.forks.scheduling = scheduled
         assert q.watch is not None
         answers = iter([False, False, True])
         monkeypatch.setattr(q.watch, "admitting", lambda: next(answers))
-        monkeypatch.setattr(sq.mem_watch, "POLL_S", 0.01)
-        q.gate("tt-1", "single", [512])
+        monkeypatch.setattr(mem_watch, "POLL_S", 0.01)
+        q.machines.gate("tt-1", "single", [512])
         assert next(answers, None) is None
 
     def test_a_build_killed_in_setup_is_not_a_failure(
@@ -389,27 +395,27 @@ class TestGate:
         q.run()
         # Two failed setups would stop the worker; these were the
         # watcher's doing.
-        assert jobs[0]["state"] == "done"
+        assert jobs[0].state == "done"
         assert len(deploys) == 3
 
 
 def test_stagger_grants_ready_creates_in_dispatch_order(tmp_path: Path) -> None:
     jobs = [_job("early", ["1"], 120), _job("late", ["1"], 60)]
     q = _queue(tmp_path, jobs, FakeOps({}), fork=True, resource_target=85)
-    q.allocations = {"tt-1": (jobs[0], 1.0), "tt-2": (jobs[1], 2.0)}
-    q.next_create = queue_base.now() + 10
-    waiting = {name: threading.Event() for name in q.allocations}
+    q.scheduler.allocations = {"tt-1": (jobs[0], 1.0), "tt-2": (jobs[1], 2.0)}
+    q.machines.next_create = queue_base.now() + 10
+    waiting = {name: threading.Event() for name in q.scheduler.allocations}
     finished = []
 
     def hold(name: str, reason: str):
         waiting[name].set()
         return q_held(name, reason)
 
-    q_held = q.held
-    q.held = hold  # type: ignore[method-assign]
+    q_held = q.machines.held
+    q.machines.held = hold  # type: ignore[method-assign]
 
     def start(name: str) -> None:
-        q.stagger_scheduled_create(name, 0.05)
+        q.machines.stagger_scheduled_create(name, 0.05)
         finished.append(name)
 
     late = threading.Thread(target=start, args=("tt-2",), daemon=True)
@@ -418,9 +424,9 @@ def test_stagger_grants_ready_creates_in_dispatch_order(tmp_path: Path) -> None:
     assert waiting["tt-2"].wait(2)
     early.start()
     assert waiting["tt-1"].wait(2)
-    with q.stagger:
-        q.next_create = 0
-        q.stagger.notify_all()
+    with q.machines.stagger:
+        q.machines.next_create = 0
+        q.machines.stagger.notify_all()
     early.join(2)
     late.join(2)
     assert finished == ["tt-1", "tt-2"]
@@ -433,8 +439,8 @@ class TestTick:
         q = _watched(tmp_path, jobs, ops)
         t = queue_base.now()
         for j, vm, age in zip(jobs, ("tt-q1", "tt-q2"), (500, 20)):
-            j["state"], j["vm"] = "running", vm
-            j["attempts"] = [{"started": t - age, "verdict": None}]
+            j.state, j.vm = "running", vm
+            j.attempts = [{"started": t - age, "verdict": None}]
         assert q.watch is not None
         q.watch.read = lambda now: Reading(now, 100)
         q.watch.tick(t)
@@ -456,8 +462,8 @@ class TestTick:
         q.watch.builds = lambda: [Tenant("build x", "build", 1, 1, str(scope))]
         q.watch.read = lambda now: Reading(now, 3000)
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(sq.mem_pool, "build_age", lambda path: 42.0)
-            mp.setattr(sq.mem_pool, "build_owner", lambda path: q.ops.owner)
+            mp.setattr(mem_pool, "build_age", lambda path: 42.0)
+            mp.setattr(mem_pool, "build_owner", lambda path: q.ops.owner)
             q.watch.tick(queue_base.now())
         assert (scope / "cgroup.freeze").read_text() == "1"
         assert "build x" in q.watch.paused
@@ -479,8 +485,8 @@ class TestTick:
         q.watch.builds = lambda: [Tenant("build y", "build", 1, 1, str(scope))]
         q.watch.read = lambda now: Reading(now, 100)
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(sq.mem_pool, "build_age", lambda path: 42.0)
-            mp.setattr(sq.mem_pool, "build_owner", lambda path: owner)
+            mp.setattr(mem_pool, "build_age", lambda path: 42.0)
+            mp.setattr(mem_pool, "build_owner", lambda path: owner)
             q.watch.tick(queue_base.now())
         assert (scope / "cgroup.freeze").read_text() == "0"
         assert (scope / "cgroup.kill").read_text() == "0"
@@ -493,9 +499,9 @@ class TestTick:
         ops = WatchOps({})
         q = _watched(tmp_path, jobs, ops)
         t = queue_base.now()
-        jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
-        jobs[0]["attempts"] = [{"started": t - 100, "verdict": None}]
-        jobs[0]["no_evict"] = True
+        jobs[0].state, jobs[0].vm = "running", "tt-q1"
+        jobs[0].attempts = [{"started": t - 100, "verdict": None}]
+        jobs[0].no_evict = True
         assert q.watch is not None
         q.watch.read = lambda now: Reading(now, 100)
         for i in range(5):
@@ -525,9 +531,9 @@ class TestWatching:
         q = _watched(tmp_path, jobs, WatchOps({}))
         assert q.watch is not None
         for j, vm in zip(jobs, ("tt-q1", "tt-q2")):
-            j["state"], j["vm"] = "running", vm
-            j["attempts"] = [{"started": queue_base.now(), "verdict": None}]
-        jobs[1]["no_evict"] = True
+            j.state, j.vm = "running", vm
+            j.attempts = [{"started": queue_base.now(), "verdict": None}]
+        jobs[1].no_evict = True
         q.watch.read = lambda now: Reading(now, 50000)
         q.watch.tick(queue_base.now())
         owner = q.ops.owner
@@ -554,14 +560,14 @@ def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
     jobs = [_job("a", ["1"], 60)]
     ops = WatchOps({})
     q = _watched(tmp_path, jobs, ops)
-    jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
+    jobs[0].state, jobs[0].vm = "running", "tt-q1"
     att: dict[str, Any] = {
         "n": 1,
         "run_id": "r1",
         "started": 1000.0,
         "verdict": None,
     }
-    jobs[0]["attempts"] = [att]
+    jobs[0].attempts = [att]
     assert q.watch is not None
     q.watch.act(Action("pause", "tt-q1", "vm", "t"), 1100.0)
     q.watch.act(Action("kill", "tt-q1", "vm", "t"), 1130.0)
@@ -570,23 +576,23 @@ def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
     # paused time nor the work lost grows meanwhile.
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(queue_base, "now", lambda: 1180.0)
-        q.evict_attempt("tt-q1", jobs[0], att)
+        q.collector.evict_attempt("tt-q1", jobs[0], att)
     assert att["paused_s"] == 30.0
     assert att["lost_s"] == 100.0
     assert att["verdict"] == "evicted"
 
 
 def test_eviction_checks_owner_and_process_identity(tmp_path, monkeypatch):
-    ops = sq.Ops({}, tmp_path)
-    vm = sq.VMInfo("old", "", pid=1024, owner_id=ops.owner)
+    ops = queue_ops.Ops({}, tmp_path)
+    vm = VMInfo("old", "", pid=1024, owner_id=ops.owner)
     monkeypatch.setattr(ops, "_infos", lambda *a: [vm])
     sent = []
     monkeypatch.setattr(
-        sq.qemu_run, "_signal_qemu", lambda v, sig: sent.append(v) or True
+        qemu_run, "_signal_qemu", lambda v, sig: sent.append(v) or True
     )
-    monkeypatch.setattr(sq.qemu_run, "is_running", lambda v: False)
+    monkeypatch.setattr(qemu_run, "is_running", lambda v: False)
     assert not ops.kill("old")
-    monkeypatch.setattr(sq.qemu_run, "is_running", lambda v: True)
+    monkeypatch.setattr(qemu_run, "is_running", lambda v: True)
     vm.owner_id = "somebody-else"
     assert not ops.kill("old")
     assert not sent
@@ -598,8 +604,8 @@ def test_eviction_checks_owner_and_process_identity(tmp_path, monkeypatch):
 def test_pause_lost_reply_resumes_every_member(tmp_path, monkeypatch):
     from ltvm_pkg import vm_commands
 
-    ops = sq.Ops({}, tmp_path)
-    nodes = [sq.VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
+    ops = queue_ops.Ops({}, tmp_path)
+    nodes = [VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
     monkeypatch.setattr(ops, "_infos", lambda *a: nodes)
     monkeypatch.setattr(ops, "nodes", lambda *a: ["a", "b"])
     resumed = set()
@@ -619,11 +625,11 @@ def test_a_node_the_suite_powered_off_stays_off(tmp_path, monkeypatch):
     """QMP cont would boot it before the suite's POWER_UP."""
     from ltvm_pkg import vm_commands
 
-    ops = sq.Ops({}, tmp_path)
-    nodes = [sq.VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
+    ops = queue_ops.Ops({}, tmp_path)
+    nodes = [VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
     monkeypatch.setattr(ops, "_infos", lambda *a: nodes)
     monkeypatch.setattr(ops, "nodes", lambda *a: ["a", "b"])
-    monkeypatch.setattr(sq.vm_power, "is_off", lambda vm: vm is nodes[1])
+    monkeypatch.setattr(vm_power, "is_off", lambda vm: vm is nodes[1])
     sent = []
     monkeypatch.setattr(
         vm_commands,

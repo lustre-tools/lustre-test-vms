@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_ops
 from tests.golden_host import (
     GOLDENS,
     LINUX,
@@ -286,10 +287,12 @@ def test_qmp_golden(
     check_golden(DIR / f"{case.name}.txt", "\n".join(lines) + "\n")
 
 
-# Each fixture's shape and cluster create options.  A QEMU with ltvm's
-# vnet-hdr option gets a network that uses it (its socket is "v").
+# Each fixture's shape and create options.  A QEMU with ltvm's vnet-hdr
+# option gets a network that uses it (its socket is "v").
 FORK_SHAPES = {
     "single": (LINUX, "single", []),
+    "single-numa": (LINUX, "single", ["--numa-nodes=2"]),
+    "single-shmrdma": (LINUX, "single", ["--shmrdma", "--nic=shmnet:net=tcp1"]),
     "cluster": (LINUX, "cluster", []),
     "cluster-vnet-hdr": (LINUX, "cluster", []),
     "cluster-shmrdma": (
@@ -312,7 +315,7 @@ def test_fork_golden(
     """A suite queue's fork template and a worker started from it: the
     queue's own create, vm_fork.freeze and Template.launch.  The deploy
     and mount between them are guest work, which launches nothing."""
-    from ltvm_pkg import suite_queue, vm_fork
+    from ltvm_pkg import vm_fork
     from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
     kind, shape, opts = FORK_SHAPES[name]
@@ -326,10 +329,11 @@ def test_fork_golden(
 
     cache = host.root / "forks"
     partial = cache / ".new"
-    ops = suite_queue.Ops(
+    ops = queue_ops.Ops(
         {
             "target": "rocky9",
             "owner": "golden",
+            "create_opts": opts,
             "cluster_create_opts": opts,
         },
         host.root / "queue",
@@ -337,7 +341,7 @@ def test_fork_golden(
     nodes = ops.nodes("tpl", shape)
     clustered = ops.is_cluster(shape)
     config = {}
-    # The addresses are those Queue._build_template gives.
+    # The addresses are those Forks.build_template gives.
     for i, node in enumerate(nodes, 100):
         (partial / node).mkdir(parents=True)
         config[node] = {
@@ -351,6 +355,10 @@ def test_fork_golden(
     assert ops.create("tpl", shape, source), capsys.readouterr().err
     source.unlink()
     record("create the template")
+    if name == "single-numa":
+        # QEMU makes a missing file as big as the first node alone.
+        ram = partial / "tpl" / vm_fork.RAM
+        assert ram.stat().st_size == VMInfo.load("tpl").mem << 20
 
     template = vm_fork.freeze(
         [VMInfo.load(node) for node in nodes],

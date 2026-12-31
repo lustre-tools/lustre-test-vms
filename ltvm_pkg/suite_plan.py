@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from . import ltsh_header, suite_shape
+from .queue_job import Job
 
 # A subtest whose duration nothing knows.  The December run on Sookie
 # averaged 6 s per sanity subtest; most suites run longer ones.
@@ -817,7 +818,7 @@ def plan(
     keeps_mount: Callable[[str], bool] | None = None,
     chunk_by_kind: Mapping[str, float] | None = None,
     wall_factor: Callable[[str, str], float] | None = None,
-) -> list[dict[str, Any]]:
+) -> list[Job]:
     """The jobs for *specs*, in suite order.  Each job is a dict kept in
     the queue's state file: id, kind (single or cluster: the workers that
     run it), shape (the queue's name for what it runs on), suite, env,
@@ -898,7 +899,7 @@ def plan(
         must_run.record = mark_must_run(resolved, must_run, tree)
     if dial is not None:
         dial.record = apply_dial(resolved, dial)
-    jobs: list[dict[str, Any]] = []
+    jobs: list[Job] = []
     mounted: set[tuple[str, str, tuple[str, ...]]] = set()
 
     def setup(spec: SuiteSpec, env: list[str]) -> float:
@@ -933,7 +934,7 @@ def plan(
                 )
             )
             if factor != 1.0:
-                jobs[-1]["wall_factor"] = factor
+                jobs[-1].wall_factor = factor
             continue
         if not tests:
             continue
@@ -1006,14 +1007,14 @@ def plan(
                 )
             )
             if filling:
-                jobs[-1]["reformat"] = True
+                jobs[-1].reformat = True
             if out := [t for t in piece if t in r.left_out]:
-                jobs[-1]["left_out"] = out
+                jobs[-1].left_out = out
             variance = sum(r.variances.get(t, 0.0) for t in piece)
             if multiplier != 1.0:
-                jobs[-1]["wall_factor"] = multiplier
+                jobs[-1].wall_factor = multiplier
             if variance:
-                jobs[-1]["spread"] = round(
+                jobs[-1].spread = round(
                     0.674 * math.sqrt(variance) * multiplier, 1
                 )
     return jobs
@@ -1633,37 +1634,33 @@ def _job(
     sources: dict[str, int],
     except_: list[str] | None = None,
     setup: float = MOUNT_JOB_SECONDS,
-) -> dict[str, Any]:
-    nested: dict[str, Any] = {}
-    if spec.outer:
-        nested["outer"] = {"suite": spec.outer[0], "subtest": spec.outer[1]}
-    elif spec.nested == "whole":
-        nested["nested"] = "whole"
-    return {
-        "id": jid,
-        "tag": spec.tag,
-        "kind": kind,
-        "shape": spec.shape or "single",
-        "suite": spec.suite,
-        "env": env,
-        "tests": tests,
-        "only": only,
-        "except": list(except_ or []),
-        "weights": weights,
-        "setup": setup,
-        "est": round(subtest_seconds + setup),
-        "sources": sources,
-        "placed": spec.placed,
-        **nested,
-        "state": "pending",
-        "attempts": [],
-    }
+) -> Job:
+    return Job(
+        id=jid,
+        tag=spec.tag,
+        kind=kind,
+        shape=spec.shape or "single",
+        suite=spec.suite,
+        env=env,
+        tests=tests,
+        only=only,
+        except_=list(except_ or []),
+        weights=weights,
+        setup=setup,
+        est=round(subtest_seconds + setup),
+        sources=sources,
+        placed=spec.placed,
+        outer={"suite": spec.outer[0], "subtest": spec.outer[1]}
+        if spec.outer
+        else None,
+        nested="whole" if not spec.outer and spec.nested == "whole" else None,
+    )
 
 
-def deal_order(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def deal_order(jobs: list[Job]) -> list[Job]:
     """Longest first, so the long jobs start while there are VMs to share
     the short ones out at the end; ties keep plan order."""
-    return sorted(jobs, key=lambda j: -j["est"])
+    return sorted(jobs, key=lambda j: -j.est)
 
 
 FULL_SUITES = SUITE_DATA / "full-suites.json"

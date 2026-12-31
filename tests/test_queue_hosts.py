@@ -20,13 +20,14 @@ from ltvm_pkg import (
     queue_control,
     queue_hosts,
     rootless,
-    suite_queue,
     suite_schedule,
     suite_shape,
     vm_state,
 )
 from ltvm_pkg.bisect_hosts import Host, HostError
 from ltvm_pkg.queue_hosts import Share, Spread
+from ltvm_pkg.queue_job import dumps, read_state
+from ltvm_pkg.vm_state import EXIT_ERROR
 from tests.host_marks import needs_rsync
 from tests.results_fixture import agrees
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
@@ -99,7 +100,7 @@ class TestAssign:
         jobs += [_sized("sanityn", 900), _sized("lnet-selftest", 100)]
         got = queue_hosts.assign(jobs, [_share("a"), _share("b")])
         where = {
-            j["suite"]: {n for n, js in got.items() if j in js}
+            j.suite: {n for n, js in got.items() if j in js}
             for js in got.values()
             for j in js
         }
@@ -122,7 +123,7 @@ class TestAssign:
     def test_a_machine_too_big_for_a_host_goes_elsewhere(self) -> None:
         jobs = [_sized("big", 600, mem=5000), _sized("small", 10)]
         got = queue_hosts.assign(jobs, [_share("a", 2000), _share("b", 9000)])
-        assert [j["id"] for j in got["b"]] == ["big"]
+        assert [j.id for j in got["b"]] == ["big"]
         with pytest.raises(SystemExit):
             queue_hosts.assign(jobs, [_share("a", 2000)])
 
@@ -349,7 +350,7 @@ class World:
         if self.dies.get(h.name, 0) > 0:
             self.dies[h.name] -= 1
             return
-        state = json.loads((qdir / "queue.json").read_text())
+        state = read_state(qdir / "queue.json")
         self.given[h.name] = state
         ops = FakeOps(self.scripts)
         q = _queue(qdir, state["jobs"], ops, **{"fork": False})
@@ -390,7 +391,7 @@ class World:
             "started": queue_base.now(),
             "finished": None,
         }
-        (qdir / "queue.json").write_text(json.dumps(state))
+        (qdir / "queue.json").write_text(dumps(state))
         found = {s.host.name: dict(_REPORT) for s in shares}
         out = Spread(qdir)
         out.prepare(shares, found, cfg)
@@ -448,7 +449,7 @@ class TestSpread:
         world.scripts["sanityn"] = [
             {"verdict": "done", "results": [("1", "FAIL", 3), ("2", "PASS", 1)]}
         ]
-        assert s.run() == suite_queue.EXIT_ERROR
+        assert s.run() == EXIT_ERROR
         summary = json.loads((s.qdir / "summary.json").read_text())
         assert [f["job"] for f in summary["failures"]] == ["sanityn"]
 
@@ -463,7 +464,7 @@ class TestSpread:
     ) -> None:
         s = world.spread(local=["sanity"], far=["sanityn"])
         world.down.add("far")
-        assert s.run() == suite_queue.EXIT_ERROR
+        assert s.run() == EXIT_ERROR
         assert f"--resume {s.qdir}" in capsys.readouterr().err
         summary = json.loads((s.qdir / "summary.json").read_text())
         assert "no route" in summary["hosts"]["far"]["lost"]
@@ -488,7 +489,7 @@ class TestSpread:
             raise KeyboardInterrupt
 
         monkeypatch.setattr(Spread, "_follow_all", interrupt)
-        assert s.run() == suite_queue.EXIT_ERROR
+        assert s.run() == EXIT_ERROR
         assert "The hosts' queues go on" in capsys.readouterr().out
         assert s.stopping.is_set()
 
