@@ -142,10 +142,9 @@ make shellcheck   # after touching a .sh file
 ```
 
 The suite passes both on a provisioned host and on a bare checkout with
-no `ltvm`, `zstd`, `rsync`, `fakeroot` or `mke2fs`, on Linux and macOS.
-Run it as an ordinary user: as root dozens of tests, about half of them
-in `tests/test_rootless.py`, fail on any tree.  Keep it passing
-([testing.md](docs/internals/testing.md) has the reasons):
+no `ltvm`, `zstd`, `rsync`, `fakeroot` or `mke2fs`, on Linux and macOS,
+as root and as an ordinary user.  CI runs macOS for pull requests only.
+Keep it passing ([testing.md](docs/internals/testing.md) has the reasons):
 
 - A unit test depends on no host tool; one that really drives a tool
   skips by name when it is missing (`@needs_host_tools`,

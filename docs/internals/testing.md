@@ -14,14 +14,13 @@ machines, and keeping both green is the standard:
   no `ltvm` on PATH: the tests that genuinely drive those tools skip,
   naming what is missing, and nothing fails.
 
-Run it as an ordinary user.  As root, tests of what ltvm does for a user
-without root fail on any tree (about half are in tests/test_rootless.py),
-because root may write everywhere and `os.geteuid()` says 0.  In a
-container that only has root, clone the checkout and run the suite there
-under another uid before believing a failure (some tests read the git
-history).  A new test that needs one or the other patches `os.geteuid`;
-one that needs the kernel to refuse a write carries
-`@pytest.mark.skipif(os.geteuid() == 0, ...)`.
+It also passes as root, as in a container, and under `sudo` (conftest
+drops sudo's variables).  A test of what ltvm does for a user who is not
+root says so with the `ordinary_user` fixture.  The files it makes are
+still root's there: `users_own(path)` gives one to a user, and
+`unwritable(directory)` is a directory without write permission, which
+root would otherwise ignore.  All three are in `tests/conftest.py`; the
+first two change nothing for a user who is not root.
 
 ## Rules for tests
 
@@ -66,7 +65,7 @@ Linux x86_64 host says so with
 [tests/host_marks.py](../../tests/host_marks.py): the `x86_host` fixture for
 the x86_64 default targets, `needs_gnu_sed`, `needs_bash4` and
 `needs_bash5` for guest-side shell run on the host (macOS has bash 3.2),
-`needs_proc` for /proc.  No test may reach the real `sudo`,
+`needs_proc` for /proc, `needs_rsync` for the real rsync.  No test may reach the real `sudo`,
 which prompts in a terminal and fails without one: stub
 `_vm_privileges`, `sudo_prime` or `sudo_run` where the code under test
 elevates.
