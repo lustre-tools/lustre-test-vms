@@ -28,6 +28,9 @@ There are two ways in:
 Sources: `shmrdma/` (`daemon/`, `kmod/`, `include/`, the libibverbs
 provider in `provider/`, `tools/`, and the benchmark scripts in
 `bench/`).
+`daemon/` also holds forknet, a small switch between the nodes of a
+suite queue's forked cluster.  It moves frames through QEMU's stream
+sockets, not guest memory, and shares shmrdmad's platform layer.
 
 ## Using it
 

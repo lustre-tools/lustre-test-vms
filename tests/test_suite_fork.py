@@ -377,6 +377,20 @@ def test_failover_pairs_can_fork():
 
 
 @pytest.mark.usefixtures("x86_host")
+def test_only_clusters_need_a_fork_network(monkeypatch):
+    monkeypatch.setattr(fork_net, "problem", lambda: "install gcc")
+    jobs = [
+        {"suite": "sanity", "tests": ["1"], "shape": kind, "state": "pending"}
+        for kind in ("single", "cluster")
+    ]
+    shapes = {kind: suite_shape.parse(kind, {}) for kind in suite_shape.KINDS}
+    cfg = {"fork": True, "shapes": shapes}
+    note = queue_plan.plan_forks(jobs, cfg, check=lambda: None)
+    assert "1 of 2 jobs (no fork network: install gcc)" in note
+    assert [bool(job.get("fork_group")) for job in jobs] == [True, False]
+
+
+@pytest.mark.usefixtures("x86_host")
 @pytest.mark.parametrize("env", ["mds_HOST=external", "OST1_HOST=external"])
 def test_shared_network_environment_is_ineligible(env):
     job = {"suite": "sanity", "tests": ["1"], "env": [env]}
@@ -1055,6 +1069,8 @@ def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
 def socket_dir():
     """A directory short enough for a Unix socket path: pytest's own is
     too long on macOS, where the limit is 104 bytes."""
+    if not shmrdma._compiler():
+        pytest.skip("needs a C compiler, for forknet")
     with tempfile.TemporaryDirectory(prefix="ltvm-", dir="/tmp") as d:
         yield Path(d)
 
@@ -1131,7 +1147,7 @@ def test_a_segment_found_ending_stays_for_the_node_that_starts(
         pass
     # Its launcher just let go, so it still answers but is about to end.
     with fork_net.rejoin(lan):
-        time.sleep(2 * fork_net._LINGER)
+        time.sleep(1)  # twice forknet.c's LINGER_NS
         with socket.socket(socket.AF_UNIX) as node:
             node.connect(str(lan))
 

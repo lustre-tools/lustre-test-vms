@@ -823,6 +823,8 @@ class Program:
 
 
 SHMRDMAD = Program("shmrdmad", _DAEMON_FILES)
+# The network of a cluster fork (fork_net)
+FORKNET = Program("forknet", ("daemon/forknet.c", *_SHARED_FILES))
 
 
 def daemon_digest() -> str:
