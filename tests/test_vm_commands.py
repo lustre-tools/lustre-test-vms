@@ -1873,7 +1873,9 @@ class TestCmdCreateChown:
             sudo_calls.append(list(cmd))
             return MagicMock(returncode=0, stdout="", stderr="")
 
-        env = {"SUDO_USER": sudo_user} if sudo_user else {}
+        env = {k: v for k, v in os.environ.items() if k != "SUDO_USER"}
+        if sudo_user:
+            env["SUDO_USER"] = sudo_user
 
         with (
             patch("ltvm_pkg.vm_commands.resolve_os_artifacts") as mock_arts,

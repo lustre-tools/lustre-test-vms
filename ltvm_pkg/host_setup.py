@@ -4247,6 +4247,17 @@ def run_setup(
     if host_ksm.running() is not None and not host_ksm.ksmtuned_installed():
         log.info("KSM: %s", host_ksm.KSMTUNED_HINT)
 
+    from ltvm_pkg import host_map_count
+
+    if host_map_count.problem() and (why := host_map_count.left_alone()):
+        log.info("vm.max_map_count: left as is (%s)", why)
+    elif host_map_count.problem():
+        ok, done = host_map_count.apply()
+        if ok:
+            log.info("%s", done)
+        else:
+            log.warning("vm.max_map_count: %s", done)
+
     if all_steps:
         _record_host_setup()
         log.info("")

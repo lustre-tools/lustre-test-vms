@@ -5557,7 +5557,12 @@ def _check_taps(
 
     *unreadable*: the VMs _check_vm_records could not load.
     """
-    r = run(["ip", "-o", "link", "show", "type", "tun"])
+    try:
+        r = run(["ip", "-o", "link", "show", "type", "tun"])
+    except FileNotFoundError:
+        # A host `ltvm install` has not set up: the other checks go on.
+        print("note: no `ip` command (iproute2) here; TAPs not checked")
+        return 0, 0
     if r.returncode != 0:
         return 0, 0
     issues = failures = 0
@@ -5630,6 +5635,13 @@ def _check_ksm(fix: bool) -> tuple[int, int]:
     from ltvm_pkg import host_ksm
 
     return _print_lines(*host_ksm.doctor_report(fix))
+
+
+def _check_map_count(fix: bool) -> tuple[int, int]:
+    """The host's vm.max_map_count.  Returns (issues, failures)."""
+    from ltvm_pkg import host_map_count
+
+    return _print_lines(*host_map_count.doctor_report(fix))
 
 
 def _check_podman_machine() -> tuple[int, int]:
@@ -5749,6 +5761,7 @@ def _run_checks(args: argparse.Namespace) -> Iterator[tuple[int, int]]:
         yield _check_subids()
     yield _check_cpufreq(fix)
     yield _check_ksm(fix)
+    yield _check_map_count(fix)
 
     # Disk-usage probe.  Always prints the info line so the user has a
     # capacity reference; counts as an issue only when free space is

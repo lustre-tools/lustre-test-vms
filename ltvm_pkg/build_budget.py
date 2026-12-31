@@ -47,24 +47,19 @@ from __future__ import annotations
 
 import configparser
 import contextlib
-import errno
-import fcntl
-import getpass
 import json
 import math
 import os
 import re
-import stat
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import host_wait, site_config
+from . import host_wait, lockfiles, site_config
 
 SLOTS_ENV = "LTVM_BUILD_SLOTS"
 DEFAULT_SLOTS = Path("/var/tmp/ltvm-build-slots")
@@ -379,92 +374,21 @@ def _wanted(place: host_wait.Place | None) -> Grant | None:
 # -- the slot directory -------------------------------------------------
 
 
-def _user_slots() -> Path:
-    from .host_uninstall import cache_dir
-
-    return cache_dir() / "build-slots"
-
-
-def _usable_dir(path: Path) -> str:
-    """Why *path* cannot serve as the slot directory, or empty."""
-    try:
-        st = path.lstat()
-    except FileNotFoundError:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.mkdir(mode=0o700)
-            # Every user's builds share it: world-writable, sticky so
-            # none can remove another's slot.
-            path.chmod(0o1777)
-        except FileExistsError:
-            pass
-        except OSError as e:
-            return f"cannot create it: {e.strerror}"
-        st = path.lstat()
-    if not stat.S_ISDIR(st.st_mode):
-        return "it is not a directory"
-    if not os.access(path, os.W_OK | os.X_OK):
-        return "it is not writable by this user"
-    return ""
-
-
-_dir_cache: dict[Path, Path] = {}
-
-
 def slots_dir(s: Settings) -> Path:
     """The slot directory to use: the configured one, or a per-user one
     (budgeting this user's builds only) when it cannot be used."""
-    if s.slots in _dir_cache:
-        return _dir_cache[s.slots]
-    why = _usable_dir(s.slots)
-    chosen = s.slots
+    chosen, why = lockfiles.shared_dir(s.slots, "build-slots")
     if why:
-        chosen = _user_slots()
         _warn(
             f"build slots at {s.slots} cannot be used ({why}); budgeting "
             f"this user's builds only, in {chosen}.  Set [build] slots in "
             f"{site_config.path()} to a directory every ltvm user can write"
         )
-        chosen.mkdir(parents=True, exist_ok=True)
-    _dir_cache[s.slots] = chosen
     return chosen
 
 
-def _open_shared(path: Path, flags: int) -> int:
-    """Open or create a file in the slot directory without following a
-    link, and leave it readable by every user.
-
-    Never O_CREAT an existing file: with fs.protected_regular that fails
-    in a sticky world-writable directory for a file another user created.
-    """
-    flags |= os.O_NOFOLLOW | os.O_CLOEXEC
-    while True:
-        if not flags & os.O_EXCL:
-            try:
-                fd = os.open(path, flags & ~os.O_CREAT)
-                break
-            except FileNotFoundError:
-                pass
-        try:
-            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
-            break
-        except FileExistsError:
-            if flags & os.O_EXCL:
-                raise
-    with contextlib.suppress(OSError):
-        if os.fstat(fd).st_uid == os.getuid():
-            os.fchmod(fd, 0o644)
-    return fd
-
-
-@contextlib.contextmanager
-def _admission(directory: Path) -> Iterator[None]:
-    fd = _open_shared(directory / ADMIT_LOCK, os.O_RDONLY | os.O_CREAT)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+def _admission(directory: Path) -> contextlib.AbstractContextManager[None]:
+    return lockfiles.flocked(lockfiles.open_shared(directory / ADMIT_LOCK))
 
 
 def _clamp(value: Any, top: int) -> int:
@@ -475,100 +399,27 @@ def _clamp(value: Any, top: int) -> int:
 
 
 def live_slots(directory: Path, own: Path | None = None) -> list[Holder]:
-    """The slots in *directory* whose holder is alive (its lock is held).
-
-    A slot whose lock can be taken belongs to a process that is gone:
-    it is skipped, and removed when this user may remove it.
-    """
+    """The slots in *directory* whose holder is alive, but for *own*.
+    Call with _admission held.  One that cannot be read still counts as
+    a build."""
     out: list[Holder] = []
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return out
-    for name in names:
-        if not name.endswith(".json"):
+    for f in lockfiles.scan(directory, ""):
+        if f.path == own:
             continue
-        path = directory / name
-        if own is not None and path == own:
-            continue
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            continue
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except OSError as e:
-                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    continue
-            else:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-                continue
-            try:
-                data = json.loads(os.read(fd, 65536) or b"{}")
-            except ValueError:
-                data = {}
-            if not isinstance(data, dict):
-                data = {}
-            out.append(
-                Holder(
-                    jobs=_clamp(data.get("jobs"), 1 << 16),
-                    mem_mb=_clamp(data.get("mem_mb"), 1 << 30),
-                    pid=_clamp(data.get("pid"), 1 << 31),
-                    user=str(data.get("user", ""))[:64],
-                    kind=str(data.get("kind", ""))[:16],
-                    what=str(data.get("what", ""))[:200],
-                    since=float(_clamp(data.get("since"), 1 << 40)),
-                    waiting=bool(data.get("waiting", False)),
-                )
+        data = f.data if isinstance(f.data, dict) else {}
+        out.append(
+            Holder(
+                jobs=_clamp(data.get("jobs"), 1 << 16),
+                mem_mb=_clamp(data.get("mem_mb"), 1 << 30),
+                pid=_clamp(data.get("pid"), 1 << 31),
+                user=str(data.get("user", ""))[:64],
+                kind=str(data.get("kind", ""))[:16],
+                what=str(data.get("what", ""))[:200],
+                since=float(_clamp(data.get("since"), 1 << 40)),
+                waiting=bool(data.get("waiting", False)),
             )
-        finally:
-            os.close(fd)
+        )
     return out
-
-
-def _user() -> str:
-    sudo_user = os.environ.get("SUDO_USER")
-    if sudo_user and os.getuid() == 0:
-        return sudo_user
-    try:
-        return getpass.getuser()
-    except Exception:  # noqa: BLE001
-        return str(os.getuid())
-
-
-_seq_lock = threading.Lock()
-_seq = [0]
-
-
-def _new_slot(directory: Path) -> tuple[Path, int]:
-    with _seq_lock:
-        _seq[0] += 1
-        n = _seq[0]
-    path = (
-        directory / f"{_user()}-{os.getpid()}-{threading.get_ident()}-{n}.json"
-    )
-    fd = _open_shared(path, os.O_RDWR | os.O_CREAT | os.O_EXCL)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return path, fd
-
-
-def _write_slot(fd: int, holder: Holder) -> None:
-    data = json.dumps(
-        {
-            "jobs": holder.jobs,
-            "mem_mb": holder.mem_mb,
-            "pid": holder.pid,
-            "user": holder.user,
-            "kind": holder.kind,
-            "what": holder.what,
-            "since": holder.since,
-            "waiting": holder.waiting,
-        }
-    ).encode()
-    os.ftruncate(fd, 0)
-    os.pwrite(fd, data, 0)
 
 
 @dataclass
@@ -768,14 +619,13 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
         jobs=0,
         mem_mb=0,
         pid=os.getpid(),
-        user=_user(),
+        user=lockfiles.user(),
         kind=kind,
         what=what,
         since=time.time(),
         waiting=True,
     )
-    path: Path | None = None
-    fd = -1
+    held: lockfiles.Held | None = None
     line = host_wait.Wait(
         "build", f"{kind} build {what}".rstrip(), math.inf, POLL_SECONDS
     )
@@ -783,21 +633,21 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
 
     def recharge(jobs: int, mem_mb: int) -> int:
         nonlocal me
+        assert held is not None
         with _admission(directory):
-            free = _free_mb(s, live_slots(directory, own=path))
+            free = _free_mb(s, live_slots(directory, own=held.path))
             mem_mb = max(me.mem_mb, min(mem_mb, free or 0))
             me = replace(me, jobs=jobs, mem_mb=mem_mb)
-            _write_slot(fd, me)
+            held.write(asdict(me))
         return mem_mb
 
     try:
         with _admission(directory):
-            path, fd = _new_slot(directory)
-            _write_slot(fd, me)
+            held = lockfiles.Held(directory, "", asdict(me))
         time.sleep(SETTLE_SECONDS)
         while True:
             with _admission(directory):
-                others = live_slots(directory, own=path)
+                others = live_slots(directory, own=held.path)
                 avail = _meminfo().get("MemAvailable")
                 first = line.first(lambda w: w.get("slots") == str(directory))
                 grant = plan(
@@ -816,7 +666,7 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
                         since=time.time(),
                         waiting=False,
                     )
-                    _write_slot(fd, me)
+                    held.write(asdict(me))
                     break
             line.again(
                 "",
@@ -850,8 +700,5 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
         yield Slot(kind, grant.jobs, grant.mem_mb, limit, recharge=recharge)
     finally:
         line.leave()
-        if path is not None:
-            with contextlib.suppress(OSError):
-                path.unlink()
-        if fd >= 0:
-            os.close(fd)
+        if held is not None:
+            held.close()

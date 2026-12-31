@@ -756,6 +756,7 @@ def test_config_is_never_seen_half_written(
     assert telemetry._load_config()["enabled"] is False
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestApplyUpdateInterpreterPinning:
     """`_apply_update` must invoke the installer under the same Python
     that's currently running ltvm -- not via the script's shebang.

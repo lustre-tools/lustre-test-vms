@@ -25,6 +25,7 @@ from ltvm_pkg import (
     build_volumes,
     host_cpufreq,
     host_ksm,
+    host_map_count,
     host_nics,
     host_setup,
     host_subids,
@@ -603,6 +604,14 @@ def test_no_taps_are_orphans_when_ip_fails(host: Host) -> None:
     assert host.doctor() == CLEAN
 
 
+def test_the_checks_after_the_taps_run_without_ip(host: Host) -> None:
+    """Regression: doctor died there on a host without iproute2."""
+    host.run.side_effect = FileNotFoundError("ip")
+    host.ssh_config.write_text(_entries("gone"))
+    note = "note: no `ip` command (iproute2) here; TAPs not checked"
+    assert host.doctor() == (1, 0, [note, "stale ssh config: gone"])
+
+
 def test_a_mac_has_no_taps_to_list(
     host: Host, swap: pytest.MonkeyPatch
 ) -> None:
@@ -744,6 +753,7 @@ def test_completion_without_argcomplete_or_unreadable() -> None:
         (vm_commands, "_check_completion"),
         (host_cpufreq, "doctor_report"),
         (host_ksm, "doctor_report"),
+        (host_map_count, "doctor_report"),
     ],
 )
 @pytest.mark.parametrize("fix", [False, True])
@@ -881,6 +891,7 @@ def broken(host: Host, swap: pytest.MonkeyPatch) -> Host:
     says(host_subids, "doctor_report", ["subids"])
     says(host_cpufreq, "doctor_report", (["cpufreq"], [], 0))
     says(host_ksm, "doctor_report", (["ksm"], [], 0))
+    says(host_map_count, "doctor_report", (["map count"], [], 0))
     says(vm_commands, "_check_artifacts_disk_usage", (["disk"], None))
     says(vm_commands, "_check_vm_disk_usage", (["VM disk"], []))
     says(host_setup, "podman_machine_report", (["podman machine"], []))
@@ -922,6 +933,7 @@ def test_checks_run_in_their_order(broken: Host) -> None:
         "subids",
         "cpufreq",
         "ksm",
+        "map count",
         "disk",
         "VM disk",
         "podman machine",

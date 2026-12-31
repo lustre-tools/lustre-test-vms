@@ -511,10 +511,12 @@ class TestCreateVMInfoPersistence:
         vm = VMInfo.load("co1-alice")
         assert vm.creator == "alice"
 
-    def test_creator_falls_back_to_invoking_user(self, tmp_vmdir: Path) -> None:
+    def test_creator_falls_back_to_invoking_user(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SUDO_USER", raising=False)
         with (
             _create_env(tmp_vmdir),
-            patch.dict("os.environ", {}, clear=True),
             patch("getpass.getuser", return_value="patrick"),
         ):
             vm_commands.cmd_create(_create_args(name="co1-asroot"))

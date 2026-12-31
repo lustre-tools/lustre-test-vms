@@ -17,6 +17,7 @@ from ltvm_pkg.cli import cluster as cli_cluster
 from ltvm_pkg.cli import util as cli_util
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import MARKER
+from tests.conftest import unwritable, users_own
 from tests.test_qemu_run import _LaunchHarness, _make_vm, _run_launch
 
 HELPER = Path("/usr/lib/qemu/qemu-bridge-helper")
@@ -165,18 +166,15 @@ class TestReadiness:
             patch.object(rootless, "bridge_allowed", return_value=True),
         ):
             yield dirs
-        for d in dirs:
-            d.chmod(0o755)
 
     def test_ready_when_everything_is_in_place(self, dirs: list[Path]) -> None:
         r = rootless.readiness()
         assert r.ok, r.problems
         assert r.helper == HELPER
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anything")
     def test_unwritable_dir_names_the_group(self, dirs: list[Path]) -> None:
-        dirs[2].chmod(0o555)
-        r = rootless.readiness()
+        with unwritable(dirs[2]):
+            r = rootless.readiness()
         assert not r.ok
         assert "'ltvm' group" in r.problems[0]
 
@@ -225,8 +223,6 @@ class TestMacosReadiness:
                 "script": script,
                 "sockets": dirs[2],
             }
-        for d in dirs:
-            d.chmod(0o755)
 
     def test_ready_without_a_helper(self, host: dict[str, Path]) -> None:
         r = rootless.readiness()
@@ -266,8 +262,8 @@ class TestMacosReadiness:
         script.parent.mkdir()
         script.write_text("#!/bin/sh\n")
         script.chmod(0o755)
+        users_own(script)
         r = rootless.readiness()
-        # tmp_path is the user's, not root's.
         assert "is not root's alone" in r.problems[0]
         with patch.object(rootless, "root_only", return_value=True):
             assert rootless.readiness().ok
@@ -287,13 +283,11 @@ class TestMacosReadiness:
         assert not rootless.root_only(link)
         # /bin/sh is a link to dash on Debian and Ubuntu.
         assert rootless.root_only(Path("/bin/sh").resolve())
-        if os.geteuid() != 0:
-            assert not rootless.root_only(f)
+        assert not rootless.root_only(users_own(f))
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anything")
     def test_unwritable_dir(self, host: dict[str, Path]) -> None:
-        host["sockets"].chmod(0o555)
-        r = rootless.readiness()
+        with unwritable(host["sockets"]):
+            r = rootless.readiness()
         assert "'ltvm' group" in r.problems[0]
 
 
@@ -481,7 +475,7 @@ def linux_host() -> Iterator[None]:
         yield
 
 
-@pytest.mark.usefixtures("linux_host")
+@pytest.mark.usefixtures("linux_host", "ordinary_user")
 class TestHelperLaunch:
     def _launch(self, vm: Any, ready: rootless.Readiness) -> _LaunchHarness:
         h = _LaunchHarness()
@@ -531,6 +525,7 @@ class TestHelperLaunch:
         assert h.qemu_args[0] == "sudo"
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestMacosLaunch:
     """socket_vmnet needs no helper: a ready Mac runs QEMU as the user."""
 
@@ -570,6 +565,7 @@ class TestMacosLaunch:
         assert h.qemu_args[0] == "sudo"
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestAnotherDirectorysTap:
     """Regression: a VM refused for the TAP of a running VM in another VM
     directory deleted that TAP when it was rolled back or destroyed."""
@@ -654,6 +650,7 @@ class TestAnotherDirectorysTap:
         assert f"TAP device {vm.tap}" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestHelperStop:
     def _kill(self, vm: Any, sys_taps: set[str]) -> MagicMock:
         real_exists = Path.exists
@@ -724,11 +721,8 @@ class TestSharedRegistration:
     ) -> None:
         # The user owns the file but not its directory, as on a Mac
         # where /etc/hosts was handed over: a write would still prompt.
-        paths["etc"].parent.chmod(0o555)
-        try:
+        with unwritable(paths["etc"].parent):
             vm_net.register_ssh_name("co1-a", "192.168.100.7")
-        finally:
-            paths["etc"].parent.chmod(0o755)
         assert (hosts_dir / "co1-a").exists()
         assert "co1-a" not in paths["etc"].read_text()
         paths["reload"].assert_not_called()
@@ -772,11 +766,8 @@ class TestSharedRegistration:
         self, paths: dict, hosts_dir: Path
     ) -> None:
         vm_net.register_ssh_name("co1-a", "192.168.100.7")
-        paths["etc"].parent.chmod(0o555)
-        try:
+        with unwritable(paths["etc"].parent):
             vm_net.unregister_ssh_name("co1-a")
-        finally:
-            paths["etc"].parent.chmod(0o755)
         assert not (hosts_dir / "co1-a").exists()
         # /etc/hosts could not be edited without a prompt, so it stays.
         assert f"{MARKER}:co1-a" in paths["etc"].read_text()
@@ -962,6 +953,7 @@ class TestClusterPrivileges:
             assert cli_cluster._cluster_privileges(False, drop=True) is None
         need_root.assert_not_called()
 
+    @pytest.mark.usefixtures("ordinary_user")
     def test_otherwise_root_is_required(self) -> None:
         with patch("ltvm_pkg.cli._require_root", return_value=2) as nr:
             assert cli_cluster._cluster_privileges(False, drop=True) == 2
@@ -1417,10 +1409,13 @@ class TestBaseImageReadable:
 # ── another user's VM ───────────────────────────────────
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestOtherUsersVm:
     def _vm(self, tmp_vmdir: Path) -> Any:
         vm = _make_vm(tmp_vmdir)
-        (tmp_vmdir / "sockets" / f"{vm.name}.info").write_text("")
+        info = tmp_vmdir / "sockets" / f"{vm.name}.info"
+        info.write_text("")
+        users_own(info)
         return vm
 
     def _stat_owner(self, uid: int) -> Any:
@@ -1494,6 +1489,7 @@ class TestOtherUsersVm:
         sp.assert_not_called()
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestRootQemu:
     """Our own VM whose QEMU was started as root, before the host was set up
     for unprivileged VMs."""
@@ -1551,6 +1547,7 @@ class TestRootQemu:
         sp.assert_not_called()
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestStickyRename:
     def test_rename_refused_goes_through_sudo(self, tmp_path: Path) -> None:
         dest = tmp_path / "co1.info"

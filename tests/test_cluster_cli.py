@@ -696,40 +696,29 @@ class TestClusterCreateArgs:
 # ─────────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestClusterCreateRoot:
     def test_create_requires_root(self) -> None:
         """Without root, create errors before invoking the handler."""
-        with (
-            patch("ltvm_pkg.vm_cluster.cmd_cluster_create") as m,
-            patch("os.getuid", return_value=1000),
-        ):
+        with patch("ltvm_pkg.vm_cluster.cmd_cluster_create") as m:
             rc = cmd_cluster(_ns("create", "co1", "mgs+mds:co1-mds:1"))
         assert rc == EXIT_ERROR
         assert not m.called
 
     def test_destroy_requires_root(self) -> None:
-        with (
-            patch("ltvm_pkg.vm_cluster.cmd_cluster_destroy") as m,
-            patch("os.getuid", return_value=1000),
-        ):
+        with patch("ltvm_pkg.vm_cluster.cmd_cluster_destroy") as m:
             rc = cmd_cluster(_ns("destroy", "co1"))
         assert rc == EXIT_ERROR
         assert not m.called
 
     def test_deploy_does_not_require_root(self) -> None:
-        with (
-            patch("ltvm_pkg.vm_cluster.cmd_cluster_deploy") as m,
-            patch("os.getuid", return_value=1000),
-        ):
+        with patch("ltvm_pkg.vm_cluster.cmd_cluster_deploy") as m:
             rc = cmd_cluster(_ns("deploy", "co1"))
         assert rc == EXIT_OK
         assert m.called
 
     def test_list_does_not_require_root(self) -> None:
-        with (
-            patch("ltvm_pkg.vm_cluster.cmd_cluster_list") as m,
-            patch("os.getuid", return_value=1000),
-        ):
+        with patch("ltvm_pkg.vm_cluster.cmd_cluster_list") as m:
             rc = cmd_cluster(_ns("list"))
         assert rc == EXIT_OK
         assert m.called
@@ -3005,6 +2994,7 @@ class TestClusterCreateDryRun:
                 cmd_cluster(_ns("create", "co8b", "mgs+mds:co8b-mds:1", "-n"))
         assert not req.called
 
+    @pytest.mark.usefixtures("ordinary_user")
     def test_a_real_create_still_requires_root(self, tmp_sockets: Path) -> None:
         """The bypass must be scoped to --dry-run and nothing else."""
         with patch(

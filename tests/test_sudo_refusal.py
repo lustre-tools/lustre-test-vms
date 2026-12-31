@@ -95,6 +95,7 @@ class TestDoctorWithoutSudo:
         assert rc == 1
 
 
+@pytest.mark.usefixtures("ordinary_user")
 class TestLifecycleWithoutSudo:
     def test_create_reports_refusal(
         self, capsys: pytest.CaptureFixture[str]

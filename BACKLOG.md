@@ -154,7 +154,25 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   between commands.
 - **Host-side timewarp through KVM, no guest module.**  Works for every
   guest kernel and for clusters without nesting.  A QEMU patch and a
-  coordinator; weeks.
+  coordinator; weeks.  Wanted for a single VM too, to be rid of the
+  module, if it is about as fast.  Not started; it needs a KVM host to
+  measure on.  From reading Linux 6.8 and QEMU 11.2, nothing tried:
+  - A vCPU blocked in KVM has nothing pending, so the module's tracking
+    of IPIs, timers and runnable tasks goes away.  QEMU knows its disk
+    requests in flight and the frames on `user` and `stream` netdevs, but
+    not vhost-net's, so start with forks, which have no vhost-net.  The
+    fork network's hub sees every frame between nodes and is the place
+    for a cluster's coordinator.
+  - The guest keeps its own clock source and its vDSO: about 60 ns for
+    four time reads, against 332 to 373 on the module's.
+  - KVM does not tell QEMU that a vCPU halted.  QEMU would poll the
+    per-vCPU `blocking` stat, then take every vCPU out of KVM_RUN to read
+    its TSC deadline, move `KVM_VCPU_TSC_OFFSET` and write the deadline
+    again so that KVM rearms the timer.  Whether that is fast enough is
+    the open question.  Under HVF and TCG QEMU handles the halt itself.
+  - First step: a small program on /dev/kvm that times one such jump with
+    4 vCPUs, times the `jumps` in the `timewarp.json` of past runs.
+  - A guest supervisor stays, for the time services and the runaway guard.
 
 ### Host and guest cost
 

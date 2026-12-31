@@ -1122,7 +1122,9 @@ job already evicted `packing_evictions` times are never touched. When
 the host is short and the queue has nothing left it may pause or
 evict, it starts nothing more and says so in its log. Each setting is in
 `[memory]` (`packing_k`, `packing_soft`, `packing_hard`, `packing_kill`
-as MiB, `NG` or `N%`, and the rest in `CLAUDE.md`), and
+as MiB, `NG` or `N%`, and the rest in
+[memory-admission.md](docs/internals/memory-admission.md) and
+[queue-host-sharing.md](docs/internals/queue-host-sharing.md)), and
 `LTVM_SITE_CONFIG` points one run at its own file.
 
 A queue's guests are admitted on the CPU the host burns, not on the
@@ -1215,6 +1217,15 @@ the extra NICs start at eth2.
 KSM merges the memory a fork has written, unless the queue was given
 `--no-ksm`. Pages it has not written stay shared with the template.
 
+The memory a fork gives back splits its RAM into many small mappings, up
+to 32 per MiB, and QEMU aborts when it reaches the host's
+`vm.max_map_count`. `ltvm install` and `ltvm doctor --fix` raise that to
+1048576, now and at boot (`/etc/sysctl.d/00-ltvm-map-count.conf`), enough
+for guests of up to 31.5 GiB. They leave a higher value alone, and write
+no file where another sysctl.d file sets the limit. The kernel's default
+is 65530; a fork that could pass the host's limit gets a warning when it
+starts.
+
 One thing differs in a forked guest. It boots without `init_on_free=1`,
 which ordinary VMs get on a host with KSM: in a fork it costs guest CPU
 and saves little memory. So a test that reads freed memory may see its
@@ -1258,7 +1269,8 @@ has died drops out on its own, and one whose entry cannot be read
 counts as ordinary load.
 
 Two commands report what a scheduler above ltvm needs. Both take
-`--json`, with stable keys documented in `CLAUDE.md`:
+`--json`, with stable keys documented in
+[queue-host-sharing.md](docs/internals/queue-host-sharing.md):
 
 ```bash
 ltvm host capacity            # memory free to admit and what holds the
@@ -1628,6 +1640,10 @@ ltvm skills --uninstall  # remove the links this checkout made
 ltvm doctor              # reports missing links; `--fix` makes them
 ```
 
+The skill's `SKILL.md` has the ordinary session; the files in its
+`references/` hold the rest, one per task, and an agent reads one when it
+needs it.
+
 They are symlinks into the checkout, so `git pull` or `ltvm update` keeps
 them current. A skill directory of the same name that you wrote yourself
 is never replaced.
@@ -1701,9 +1717,11 @@ it each user keeps their own schedule, as before.
 
 ## More
 
-See [CLAUDE.md](CLAUDE.md) for the full developer reference. Agents get
-what they need from the `ltvm` skill above, which `ltvm install` links
-into their skill directories.
+To work on ltvm itself, start with [CLAUDE.md](CLAUDE.md): the rules for
+any change, and which file under [docs/internals/](docs/internals/)
+describes each part. Agents that use ltvm get what they need from the
+`ltvm` skill above, which `ltvm install` links into their skill
+directories.
 
 ltvm carries patches to QEMU.
 [docs/UPSTREAMING.md](docs/UPSTREAMING.md) lists the ones that could

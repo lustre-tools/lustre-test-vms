@@ -1,0 +1,286 @@
+# Building Lustre
+
+Read this before changing `lustre_build.py`, `lustre_version.py`,
+`lustre_tree.py`, `staging_sources.py`, `cross_compile.py`,
+`lnd_deps.py`, `build_budget.py` or `build_timeout.py`, or anything that
+starts a build container.  Streaming the result into a VM is in
+[deploy.md](deploy.md), `ltvm build check` in
+[build-check.md](build-check.md), and what differs on a Mac in
+[macos-podman.md](macos-podman.md).
+
+## `ltvm build lustre`
+
+```bash
+ltvm build lustre rocky9 --lustre-tree ~/lustre-release
+```
+
+Builds inside the target's build container against the
+target's kernel build tree.  Output goes to the Lustre
+tree's `.ltvm-staging/<target>/<arch>/<kernel>[/<variant>]/`.
+
+## Cross builds
+
+A cross build (`--arch aarch64` on x86_64, or the reverse) keeps two
+things between runs, both under `~/.cache/ltvm/`:
+
+- `cross-sysroot/<container tag>-<image id>-<host arch>/`, mounted at
+  `/sysroot-<arch>`: the target arch's -devel packages and the
+  WhamCloud e2fsprogs.  It is filled once, under a flock, and marked
+  `.ltvm-ready`; a rebuilt container gets a new one and the old one is
+  removed.  Filling it took most of a cross build's setup; it used to
+  happen on every build, inside a container that was then discarded.
+- `cross-host-tools/<target>-<arch>-<kernel>-<input hash>-<host arch>/`:
+  host programs for a kernel tree built on the other arch.  A release
+  kernel published from an arm64 host carries arm64 fixdep, modpost,
+  genksyms, sign-file and resolve_btfids, which an x86_64 container
+  cannot run, so the first Lustre probe failed.  For a cross build the
+  tree is mounted as a throwaway overlay (`:O`), and
+  `targets/common/cross-host-tools.sh` rebuilds those programs in it
+  (`modules_prepare`, then resolve_btfids), puts the tree's own
+  include/config and include/generated back (syncconfig rewrites them
+  for the cross compiler), and caches what it built.  The artifact
+  itself is never written.
+
+On macOS the kernel tree is a podman volume, not a bind mount, so
+neither applies there.
+
+## o2ib
+
+configure gets `--with-o2ib=yes` (the in-kernel ko2iblnd, for SoftRoCE),
+which fails outright on a kernel without InfiniBand.  Every kernel gets
+IB from the shared overlay ([kernel-builds.md](kernel-builds.md)), so
+one without it is either meant to be (its target sets
+`CONFIG_INFINIBAND` or `CONFIG_INFINIBAND_ADDR_TRANS` to n, or whites
+one out with null, in kernels.config or a shared fragment) or wrong:
+built before the overlay, or the overlay missed it.  The kernel build
+records the first as `infiniband_opt_out` in meta.json
+(`kernel_build.infiniband_opt_out`). `lustre_build.o2ib_configure_flag`
+reads the build-tree -- rdma_cm's `rdma_destroy_id` in Module.symvers,
+else `CONFIG_INFINIBAND` and `CONFIG_INFINIBAND_ADDR_TRANS` in .config
+or autoconf.h -- and for a kernel without IB configures `--with-o2ib=no`
+with a one-line note when the opt-out is recorded, and otherwise refuses
+the build, naming the cause (no record, predates the overlay, or the
+`config_overlay_missed` entry) and the fixes.  A refusal rather than a
+quiet `=no`, because a Lustre built without ko2iblnd surfaces much
+later, as an o2ib or SoftRoCE LNet setup with no LND.  An o2ib setting
+in configure_args or `--configure` skips all of it; it is appended after
+the default and wins.  Every Lustre build goes through it: `build
+lustre`/`all`, deploy-lustre, cluster deploy and make-install.
+
+## The hardware LNDs: `--lnds`
+
+`--lnds kfi,efa` (on `build lustre` and `deploy-lustre`; `all` for
+both) builds the two hardware LNDs whose code lives outside the kernel,
+for compile-checking: `ltvm_pkg/lnd_deps.py`.  `kfi` builds only the
+core `kfabric.ko` of HPE's shs-kfabric (pinned `KFABRIC_COMMIT`,
+fetched by commit id) in the build container, cached per kernel under
+`kernels/<k>/lnds/kfabric-<commit12>/` (or `~/.cache/ltvm/lnds/...`
+for a user who does not own the kernel, by ZFS's rules), mounted at
+`/kfi` for `--with-kfi=/kfi`; kfabric's own `kfi_cxi_ext.h` satisfies
+configure's kfi_cxi probes, so the CXI provider and cxi-ss1 are not
+built.  `efa` fetches `efa_verbs.h` from amzn-drivers (pinned
+`EFA_COMMIT` and sha256) into `~/.cache/ltvm/lnds/efa-<commit12>/`,
+mounted at `/efa` for `--enable-efa=/efa`.  The pins go into the
+configure stamp (`configure_stamp_hash`'s `lnd_id`; a build without
+`--lnds` hashes as before), and `kfabric.ko` is installed into the
+staging under `extra/kfabric/` so kkfilnd can load.  Opt-in, not
+default: neither LND can run in a VM.  kfilnd accepts only the CXI
+provider (it takes the NIC from a `struct kcxi_addr` and opens the CXI
+fabric and domain ops), which needs cxi-ss1 and a Cassini NIC or HPE's
+netsim, which is not public; efalnd needs an EFA device, and nothing
+emulates one.  Cross-arch builds refuse `kfi`.
+
+## Time limit
+
+The container runs under `podman run --timeout`, as the ZFS and
+MOFED-kmod builds do ([ltvm_pkg/build_timeout.py](../../ltvm_pkg/build_timeout.py)):
+3600s for Lustre, 1800s for the other two.  `LTVM_BUILD_TIMEOUT`,
+then `[build] timeout` in `/etc/ltvm.conf`, override all three, and
+`0` drops the flag.  podman reports a stop only as rc=255, so a build
+that failed after running for the limit names it and both settings
+instead of dumping config.log.  It was 600s for Lustre, which a first
+build overran on a macOS podman machine shared by several builds.
+
+## Host build budget
+
+Every Lustre, ZFS, MOFED and kernel build container takes a slot before
+it starts, shared by every ltvm process and every user on the host.  A
+build used to size itself from the whole host (one job per CPU, capped
+by MemAvailable at 512 MB a job), so fifty builds started together each
+took the same large -j and nothing bounded their memory; one -j128 build
+hung Sookie for six hours.
+
+A slot is a JSON file in `[build] slots` (default
+`/var/tmp/ltvm-build-slots`, created 1777; `LTVM_BUILD_SLOTS` moves it,
+and `tests/conftest.py` points it at scratch), flocked by its holder for
+the life of the build, so a dead holder frees it: a file whose lock can
+be taken is skipped and removed. Admission runs under `.admit` in the
+same directory.  A directory this user cannot use falls back, with a
+warning, to a per-user one in the cache dir.
+
+A build registers as waiting, waits `SETTLE_SECONDS` so builds started
+together see each other, then asks `plan` for jobs: its fair share of
+`[build] max_jobs` (default the usable CPUs, or in a slot `build
+release` pins, all its slots' CPUs together, which it passes in
+`LTVM_BUILD_RUN_CPUS`) among the builds running and waiting, at least
+`min_jobs` (4), at most `max_jobs_per_build` (default `max_jobs` when
+that is set, else the usable CPUs) and the jobs free; and memory, where
+MemAvailable less `reserve` (10% of MemTotal, 1 to 4 GiB; MiB, NM, NG or
+N%) less the charges of the running builds must hold `base + jobs *
+job_mb` (`job_mb` 512; base 1 GiB, 6 GiB for a kernel, whose pahole
+alone passed 5 GiB). Running builds count at their whole charge although
+part of it is already out of MemAvailable, which errs towards fewer
+builds, never more.  A build alone always runs, at -j1 at worst;
+otherwise one that cannot get `min_jobs` waits in line, printing who
+holds what every ten minutes. What the first in line wants is left for
+it.
+
+`--jobs` and `LTVM_KERNEL_JOBS` are granted as given and wait until they
+fit. `container_command` puts JOBS and OMP_NUM_THREADS (coreutils nproc
+follows it, which keeps Lustre configure's `TEST_JOBS` probes inside the
+grant), `--memory`/`--memory-swap` at the charge (`[build] memory_limit
+= off` drops them; so does a podman without the memory cgroup
+controller), and an `--entrypoint` that runs the build under a bash that
+turns a failure after an OOM kill in its own cgroup into exit 137: the
+kernel usually kills one cc1 and make then exits 2.
+
+`Slot.run` runs a 137 once more at half the jobs and, under a limit, at
+up to twice that limit, as far as MemAvailable (on macOS the podman
+machine's memory) less the reserve and the other builds' charges has it.
+
+Not covered: a holder killed with SIGKILL frees its slot while its
+container runs on, and a local user can hold `.admit` or plant slots to
+stall others' builds.
+
+## Files installed without compiling
+
+Uncompiled installs -- test scripts, cfg files, man pages,
+headers -- are also kept in step without a rebuild: the build
+records which source each verbatim-installed staged file came
+from (`.ltvm-staging-sources.json`, matched by identical
+content), and every `deploy-lustre` compares the pairs by
+content and copies across what changed, `--userspace-only`
+included (`ltvm_pkg/staging_sources.py`).  Sources come from
+`git ls-files --cached --others --exclude-standard` in a git
+tree, so gitignored build output (files generated from `.in`)
+is never a source; ELF, `!<arch>` archives, `.a`/`.la`/`.pc`
+and anything under `.libs/` are left out either way.  A staging
+from before the manifest still gets `lustre/tests/` checked by
+path.  Refresh writes its temp files in a
+`.ltvm-refresh-*` dir beside the staging tree, never inside the
+one deploy streams.  Mtimes are not trusted for this: an
+mtime-preserving copy slips past the `find -newer` fast path.
+`--userspace-only`'s warning about sources it cannot ship
+counts only files git tracks.
+
+## The staging lock and the build turn
+
+Each staging dir has a flock beside it (`.<kernel>[__<variant>].lock`,
+`lustre_build.staging_lock`): `build lustre` and a refresh that copies
+take it exclusive, and streaming into VMs (`deploy-lustre`, `cluster
+deploy`) takes it shared, so deploys of one tree stream side by side but
+never while another rewrites the staging.  A deploy looks for stale
+staged sources (`staging_sources.stale_sources`) under the shared lock
+and takes it exclusive only if it finds some: otherwise each deploy that
+starts while others stream waited for all of them to finish.  A deploy
+holds no lock while its child `build lustre` runs -- that child's
+exclusive request would wait on it forever.
+
+What a deploy holds instead is its build turn (`lustre_build.build_turn`,
+`.<kernel>[__<variant>].build.lock`), across the freshness check
+(`cli.deploy.staging_is_fresh`) and the build.  Deploys that start
+together then build a stale staging once: the rest wait and find it
+fresh.  Before, a suite queue's fourteen deploys each found it stale
+and built in turn.  `cluster deploy` makes the same check per build
+group and skips a fresh staging; it used to build every time, and
+without ZFS, which on a tree a ZFS queue shared reconfigured away the
+ZFS build, so every ZFS deploy after it rebuilt.  A deploy without
+ZFS takes a staging built with it (it has ldiskfs too).
+
+## Incremental builds
+
+Incremental by default: repeating the command rebuilds
+only what changed.  `make distclean` runs for `--force`,
+or when `.ltvm-last-build` -- a claim stamp naming the
+`<target> <arch> <variant> <kver>` the tree's shared
+autoconf state (config.h, config.cache, `.deps`, staged
+ldiskfs sources) currently belongs to -- names anything
+other than the build about to run.  So switching targets
+in one source tree distcleans on each switch, and staying
+on one target never does.  autogen + configure re-run on
+a narrower condition still (`_needs_reconfigure`).
+
+## The configure cache
+
+When configure does run, it goes through the configure cache
+(`configure_cache_block` in lustre_build.py): each configure's
+`config.status` is kept in `/ccache/ltvm-configure/`, keyed on
+the configure script with its version masked, the flags, the
+kernel (`.config`, `Module.symvers`, release), the container
+image and libtool, and a later configure with the same key
+replays it through `./config.status` -- about 1s instead of
+20-60s.  That is what a fresh tree pays on its first build,
+and Patch Watcher clones one per run.  The replay puts the new
+version back (the string, and the four numbers
+`config/lustre-version.m4` derives) and checks config.h; an
+entry whose numbers do not match its own version's derivation
+is not replayed.  Cross and ZFS builds configure for real;
+`LTVM_CONFIGURE_CACHE=0` turns it off.
+
+## The Lustre version
+
+The Lustre version is decided on the host
+(`ltvm_pkg/lustre_version.py`): `git describe` fails in the
+container for a git worktree (its gitdir is not mounted) and
+for a rootful build (safe.directory), and LUSTRE-VERSION-GEN
+then falls back to DEFAULT_VERSION, which skips every
+version-gated test.  The host writes LUSTRE-VERSION-FILE,
+which LUSTRE-VERSION-GEN reads when its own describe fails.
+autoconf cannot see a version change (it arrives through
+`m4_esyscmd`), so an autogen run whose `configure` carries
+another version removes it and `autom4te.cache` first.  A
+version nothing can determine (no tags, no version file) is a
+WARNING at the start and the end of the build.
+
+### Missing tags
+
+A checkout that lacks the newest tag describes itself from an older
+one: without `2.17.90`, the tree that tag sits on builds as 2.17.61,
+and subtests gated on 2.17.90 skip (replay-single 0e, 33c, 93c).
+The commit each release tag sits on also sets DEFAULT_VERSION in
+LUSTRE-VERSION-GEN, so a described release older than the tree's own
+DEFAULT_VERSION means the tag is missing (`stale_tags_warning`): the
+build warns, and so do `deploy-lustre` and `cluster deploy` when they
+skip the build (`version_warning`), naming `git fetch --tags`.  Those
+deploys also warn when the last build's release (config.h) differs
+from what git describes now: tags fetched after a build change no
+source, so the staging looks current and keeps the old version until
+`ltvm build lustre` runs.  It runs git locally and never fetches.
+
+### Without a reconfigure
+
+A build that skips configure would keep the last configure's
+version, so after a commit the tools report the old one.
+`refresh_configured_version` puts HEAD's in place without a
+reconfigure: it rewrites the version and `LUSTRE_FIX` in config.h
+and config.status (an LU-21490 tree's `lustre_build_version.h`)
+with their mtimes kept, since every object depends on config.h.
+It then touches only the sources that show the version at run time
+(`VISIBLE_PREFIXES`): obdclass's `obd_sysfs.c` and `class_obd.c`
+(`lctl get_param version`, the version ioctl) and the userspace
+tools under `lib/`, `lustre/utils/` and `lnet/utils/` (`lctl
+--version`, `lfs --version`, mkfs.lustre, mount.lustre), so a
+one-commit build costs a few seconds more, not a rebuild.  Every
+other compiled-in use stays stale until the next real configure:
+each module's MODULE_VERSION (what `modinfo` shows; obdclass's is
+current), the `ocd_version` sent in connect data, and the generated
+Makefiles, spec and .pc files.  It reconfigures instead when
+MAJOR.MINOR.PATCH changed, or when FIX moved from or to 0 or across
+an `OBD_OCD_VERSION(M, m, p, F)` the tree compares against, since a
+conditional could then flip.  A `_dirty` change alone is left be.
+
+## Interactive container shell
+
+```bash
+ltvm build shell rocky9
+```

@@ -23,6 +23,7 @@ import pytest
 from ltvm_pkg import host_memory, qemu_run, shmrdma
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
+from tests.conftest import users_own
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -327,10 +328,12 @@ def test_launch_refuses_another_users_socket(
 def test_launch_refuses_a_root_socket_for_a_users_vm(
     tmp_vmdir: Path,  # noqa: F811
     daemon_socket: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     vm = _make_vm(tmp_vmdir)
     vm.shmrdma = str(daemon_socket)
     vm.save()
+    users_own(vm.info_path)
     real = os.lstat
 
     def lstat(p, *a, **kw):
@@ -344,6 +347,7 @@ def test_launch_refuses_a_root_socket_for_a_users_vm(
     with patch("ltvm_pkg.shmrdma.os.lstat", side_effect=lstat):
         with pytest.raises(SystemExit):
             _run_launch(vm, _LaunchHarness())
+    assert f"{daemon_socket} belongs to uid 0" in capsys.readouterr().err
 
 
 class TestReplaceable:
@@ -405,6 +409,7 @@ class TestReplaceable:
     def test_foreign_dir(self, tmp_path: Path) -> None:
         d = tmp_path / "d"
         d.mkdir(mode=0o700)
+        users_own(d)
         why = shmrdma.replaceable(str(d / "s.sock"), {0})
         assert why is not None and "belongs to uid" in why
 

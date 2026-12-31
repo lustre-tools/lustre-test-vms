@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import fcntl
 import json
 import logging
 import os
@@ -13,9 +12,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 
 from . import whpx_state
+from .lockfiles import lock_file
 from .nic_spec import NicSpec, NicSpecError, load_stored, parse_speed
 from .qemu_config import QEMU_PREFIX, qemu_bin_dir
 
@@ -1033,27 +1033,6 @@ class VMInfo:
     def _lock_path(self) -> Path:
         return SOCKETS / f".{self.name}.info.lock"
 
-    def _open_lock_file(self, *, noninteractive: bool = False) -> IO[str]:
-        """Open the per-VM lock file, creating it if needed.
-
-        SOCKETS is root-owned and not user-writable, so a plain
-        open(.., "w") from an unprivileged ltvm fails outright -- which
-        is what made `ltvm cluster deploy` die with PermissionError on
-        a lock that `sudo ltvm cluster create` had left behind.  Create
-        through _atomic_write (which knows how to escalate) and mode
-        0o666 so either uid can lock it later, and fall back to a
-        read-only descriptor for locks already on disk owned by root:
-        flock() needs an open fd, not write access.
-        """
-        from .priv import ensure_lock_file
-
-        path = self._lock_path
-        ensure_lock_file(path, noninteractive=noninteractive)
-        try:
-            return open(path, "a")
-        except PermissionError:
-            return open(path)
-
     @contextmanager
     def _info_lock(self, *, noninteractive: bool = False) -> Iterator[None]:
         """Per-VM exclusive lock for read-modify-write of the .info file.
@@ -1066,13 +1045,9 @@ class VMInfo:
         try:
             SOCKETS.mkdir(parents=True, exist_ok=True)
         except PermissionError:
-            pass  # _atomic_write escalates to create it if it must
-        with self._open_lock_file(noninteractive=noninteractive) as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+            pass  # lock_file escalates to create the file if it must
+        with lock_file(self._lock_path, noninteractive=noninteractive):
+            yield
 
     def _update_fields(
         self, fields: dict, *, noninteractive: bool = False

@@ -38,7 +38,7 @@ from contextlib import (
 from pathlib import Path
 from typing import Any
 
-from . import queue_share, vm_state
+from . import lockfiles, queue_share, vm_state
 from .priv import ensure_dir, ensure_lock_file
 from .vm_state import VMInfo
 
@@ -80,20 +80,8 @@ def _older_kept_out() -> AbstractContextManager[None]:
 def _flock(name: str, mode: int) -> Iterator[None]:
     path = vm_state.VM_DIR / name
     ensure_dir(path.parent)
-    try:
-        ensure_lock_file(path)
-    except (OSError, RuntimeError):
-        pass
-    try:
-        fh = open(path, "a")
-    except PermissionError:
-        fh = open(path)
-    with fh:
-        fcntl.flock(fh, mode)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with lockfiles.lock_file(path, mode):
+        yield
 
 
 def _path(name: str) -> Path:
@@ -102,17 +90,7 @@ def _path(name: str) -> Path:
 
 def held(name: str) -> bool:
     """Whether a live process is starting VM *name*."""
-    try:
-        fd = os.open(_path(name), os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(fd)
-    return False
+    return lockfiles.is_locked(_path(name))
 
 
 def _try(path: Path) -> int | None:

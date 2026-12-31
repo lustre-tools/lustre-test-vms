@@ -311,9 +311,9 @@ recompiles that one file everywhere; the rest is overhead.
   trip to macOS: in the podman machine an up-to-date `make` takes 0.8
   s on the machine's own disk and 3.0 s (10 s cold) over virtiofs.  So
   on macOS the kernel build-tree and ccache come from podman volumes
-  (CLAUDE.md, "Building on macOS").  The Lustre tree stays a bind
-  mount, since it is edited on macOS; moving it too would take the
-  full build to 139 s.
+  ([internals/macos-podman.md](internals/macos-podman.md)).  The Lustre
+  tree stays a bind mount, since it is edited on macOS; moving it too
+  would take the full build to 139 s.
 - **The podman machine's lifecycle.**  ltvm stops the machine once
   it has been idle for 30 minutes (`LTVM_PODMAN_IDLE_STOP`) to give its
   memory back.  The next build pays about 12 s to start it, and the

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -48,6 +47,7 @@ from ltvm_pkg.completion import (
     complete_targets,
     complete_variants,
 )
+from ltvm_pkg.lockfiles import flocked
 
 log = logging.getLogger("ltvm")
 
@@ -920,21 +920,12 @@ def _fetch_lock(target: str, arch: str) -> Iterator[None]:
         # Not this user's tree to write: the fetch itself will say so.
         yield
         return
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(
-                f"  waiting for another fetch of {target} ({arch}) to "
-                f"finish...",
-                file=sys.stderr,
-                flush=True,
-            )
-            fcntl.flock(fd, fcntl.LOCK_EX)
+    with flocked(
+        fd,
+        waiting=f"  waiting for another fetch of {target} ({arch}) to finish...",
+    ):
         remove_stale_staging(target, arch, ARTIFACTS_DIR / target / arch)
         yield
-    finally:
-        os.close(fd)
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
