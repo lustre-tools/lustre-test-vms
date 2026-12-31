@@ -15,7 +15,14 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_pool, mem_watch, qemu_run, queue_share
+from ltvm_pkg import (
+    lockfiles,
+    mem_packing,
+    mem_pool,
+    mem_watch,
+    qemu_run,
+    queue_share,
+)
 from ltvm_pkg.queue_share import Capacity, QueueUse
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_mem_pool import (
@@ -299,7 +306,7 @@ class TestRegistry:
                 queue_share.running()
             real(fd, op)
 
-        monkeypatch.setattr(queue_share.fcntl, "flock", flock)
+        monkeypatch.setattr(lockfiles.fcntl, "flock", flock)
         held = queue_share.register("suite-queue:/a", tmp_path / "a", 1)
         assert held is not None
         assert [q.owner for q in queue_share.running()] == ["suite-queue:/a"]
@@ -409,7 +416,7 @@ class TestRegistry:
         blocker = tmp_path / "file"
         blocker.write_text("")
         monkeypatch.setenv(queue_share.REGISTRY_ENV, str(blocker))
-        queue_share._dir_cache.clear()
+        lockfiles.shared_dir.cache_clear()
         got = queue_share.registry_dir()
         assert got != blocker and got.is_dir()
 

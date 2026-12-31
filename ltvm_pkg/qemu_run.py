@@ -57,10 +57,11 @@ from . import (
 )
 from .host_setup import is_macos, socket_vmnet_socket_path
 from .kernel_store import initramfs_for
+from .lockfiles import lock_file
 from .mem_packing import resident_mb
 from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import NicSpec, speed_device_opts
-from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
+from .priv import ensure_dir, invoking_user, sudo_run
 from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
@@ -1586,20 +1587,8 @@ def _older_kept_out() -> contextlib.AbstractContextManager[None]:
 def _flock(name: str, mode: int) -> Iterator[None]:
     path = vm_state.VM_DIR / name
     ensure_dir(path.parent)
-    try:
-        ensure_lock_file(path)
-    except (OSError, RuntimeError):
-        pass
-    try:
-        fh = open(path, "a")
-    except PermissionError:
-        fh = open(path)
-    with fh:
-        fcntl.flock(fh, mode)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with lock_file(path, mode):
+        yield
 
 
 def is_running(vm: VMInfo) -> bool:

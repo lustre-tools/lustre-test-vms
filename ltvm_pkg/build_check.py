@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .lockfiles import is_locked
+
 GIB = 1024**3
 MIB = 1024**2
 
@@ -378,17 +380,7 @@ def run_lock(trees_dir: Path, run_id: str) -> Any:
 
 
 def _running(trees_dir: Path, run_id: str) -> bool:
-    import fcntl
-
-    try:
-        with open(trees_dir / f"{run_id}.lock") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-    except OSError:
-        pass
-    return False
+    return is_locked(trees_dir / f"{run_id}.lock")
 
 
 def prune(

@@ -88,7 +88,7 @@ def _places(line: str) -> list[tuple[tuple[float, str], Place]]:
             since,
             want,
         )
-        out.append(((since, e.name), place))
+        out.append(((since, e.path.name), place))
     return sorted(out, key=lambda p: p[0])
 
 

@@ -38,39 +38,31 @@ shares, beside the build slots (build_budget): ``/var/tmp/ltvm-queues``,
 A running queue holds an flock on its file ``q-*.json`` (owner id,
 weight, directory, pid, target); a create waiting for room, at the
 queue's gate or in ``launch_qemu``, holds one on a ``w-*.json`` (owner
-id, the memory and CPU it waits for).  A file whose lock can be taken
-belongs to a process that is gone: it is ignored and removed when this
-user may.  A file that cannot be read or parsed is ignored, so that
-queue gets no share and its guests count as load outside the queues,
-as an ordinary VM's do.
+id, the memory and CPU it waits for), which lockfiles.scan tells from
+those of processes that are gone.  A file that cannot be read or parsed
+is ignored, so that queue gets no share and its guests count as load
+outside the queues, as an ordinary VM's do.
 """
 
 from __future__ import annotations
 
 import configparser
 import contextlib
-import errno
-import fcntl
-import json
 import math
 import os
-import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import site_config
+from . import lockfiles, site_config
+from .lockfiles import Held
 
 REGISTRY_ENV = "LTVM_QUEUE_REGISTRY"
 DEFAULT_REGISTRY = Path("/var/tmp/ltvm-queues")
 QUEUE_PREFIX = "q-"
 WAIT_PREFIX = "w-"
-# A file under its hidden name this old was left by a killed process.
-LEFTOVER_SECONDS = 60
-# The most of an entry that is read: a big cluster's names each node.
-ENTRY_BYTES = 1 << 20
 # Set by a suite queue on its ltvm children: the machine (VM or
 # cluster) they make, so a node of a cluster already partly running is
 # not held (qemu_run._share_shortfall).
@@ -283,89 +275,27 @@ def configured_dir() -> Path:
     return Path(raw) if raw else DEFAULT_REGISTRY
 
 
-_dir_cache: dict[Path, Path] = {}
-
-
 def registry_dir() -> Path:
     """The registry to use: the configured one, or a per-user one (fair
     among this user's queues only) when it cannot be used."""
-    from .build_budget import _usable_dir
-
     want = configured_dir()
-    if want in _dir_cache:
-        return _dir_cache[want]
-    chosen = want
-    why = _usable_dir(want)
+    chosen, why = lockfiles.shared_dir(want, "queues")
     if why:
-        from .host_uninstall import cache_dir
-
-        chosen = cache_dir() / "queues"
         _warn(
             f"queue registry at {want} cannot be used ({why}); sharing "
             f"the host among this user's queues only, in {chosen}"
         )
-        chosen.mkdir(parents=True, exist_ok=True)
-    _dir_cache[want] = chosen
     return chosen
 
 
-@dataclass(frozen=True)
-class Entry:
-    """A registry file whose holder is alive."""
-
-    name: str
-    renewed: float  # when its holder last wrote or renewed it
-    data: dict[str, Any]
-
-
-def _live(directory: Path, prefix: str) -> list[dict[str, Any]]:
-    return [e.data for e in entries(directory, prefix)]
-
-
-def entries(directory: Path, prefix: str) -> list[Entry]:
+def entries(directory: Path, prefix: str) -> list[lockfiles.File]:
     """The readable entries in *directory* named *prefix*\\*.json whose
-    holder is alive (its lock is held).  A file whose lock can be taken
-    is skipped, and removed when this user may; one that cannot be
-    opened or parsed is skipped.  The hidden files a killed Held left
-    are removed too."""
-    out: list[Entry] = []
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return out
-    for name in names:
-        hidden = name.startswith(f".{prefix}")
-        if not ((hidden or name.startswith(prefix)) and name.endswith(".json")):
-            continue
-        path = directory / name
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            continue
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except OSError as e:
-                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    continue
-            else:
-                # A new hidden one is about to be locked by its maker.
-                age = time.time() - os.fstat(fd).st_mtime
-                if not hidden or age > LEFTOVER_SECONDS:
-                    with contextlib.suppress(OSError):
-                        path.unlink()
-                continue
-            if hidden:
-                continue
-            try:
-                data = json.loads(os.read(fd, ENTRY_BYTES) or b"null")
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(data, dict) and isinstance(data.get("owner"), str):
-                out.append(Entry(name, os.fstat(fd).st_mtime, data))
-        finally:
-            os.close(fd)
-    return out
+    holder is alive."""
+    return [
+        f
+        for f in lockfiles.scan(directory, prefix)
+        if isinstance(f.data, dict) and isinstance(f.data.get("owner"), str)
+    ]
 
 
 def _weight(value: Any) -> float:
@@ -393,10 +323,10 @@ def running(directory: Path | None = None) -> list[QueueUse]:
     lingers) counts once."""
     d = directory or registry_dir()
     waits: dict[str, list[dict[str, Any]]] = {}
-    for w in _live(d, WAIT_PREFIX):
-        waits.setdefault(w["owner"], []).append(w)
+    for w in entries(d, WAIT_PREFIX):
+        waits.setdefault(w.data["owner"], []).append(w.data)
     out: dict[str, QueueUse] = {}
-    for e in _live(d, QUEUE_PREFIX):
+    for e in (f.data for f in entries(d, QUEUE_PREFIX)):
         owner = e["owner"]
         if owner in out:
             continue
@@ -419,68 +349,19 @@ def running(directory: Path | None = None) -> list[QueueUse]:
     return list(out.values())
 
 
-_seq_lock = threading.Lock()
-_seq = [0]
-
-
-class Held:
-    """A registry file this process holds the lock on."""
-
-    def __init__(self, directory: Path, prefix: str, data: dict[str, Any]):
-        from .build_budget import _open_shared, _user
-
-        with _seq_lock:
-            _seq[0] += 1
-            n = _seq[0]
-        name = (
-            f"{prefix}{_user()}-{os.getpid()}-{threading.get_ident()}-{n}.json"
-        )
-        self.path = directory / name
-        # _live() removes an entry it finds unlocked and skips an empty
-        # one, so the file gets its entry name only once it is locked and
-        # written.
-        new = directory / f".{name}"
-        self.fd = _open_shared(new, os.O_RDWR | os.O_CREAT | os.O_EXCL)
-        try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
-            self.write(data)
-            new.rename(self.path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                new.unlink()
-            os.close(self.fd)
-            raise
-
-    def write(self, data: dict[str, Any]) -> None:
-        text = json.dumps(data).encode()
-        os.ftruncate(self.fd, 0)
-        os.pwrite(self.fd, text, 0)
-
-    def renew(self) -> None:
-        """Say the holder still looks at what it waits for."""
-        with contextlib.suppress(OSError):
-            os.utime(self.fd)
-
-    def close(self) -> None:
-        if self.fd < 0:
-            return
-        with contextlib.suppress(OSError):
-            self.path.unlink()
-        os.close(self.fd)
-        self.fd = -1
+def _enter(prefix: str, data: dict[str, Any]) -> Held:
+    return Held(
+        registry_dir(),
+        prefix,
+        {"pid": os.getpid(), "user": lockfiles.user(), **data},
+    )
 
 
 def hold(prefix: str, data: dict[str, Any]) -> Held | None:
     """A *prefix* entry of this process's in the registry, there until
     the handle is closed; None when it cannot be written."""
-    from .build_budget import _user
-
     try:
-        return Held(
-            registry_dir(),
-            prefix,
-            {"pid": os.getpid(), "user": _user(), **data},
-        )
+        return _enter(prefix, data)
     except OSError:
         return None
 
@@ -493,18 +374,13 @@ def register(
 ) -> Held | None:
     """Enter a running queue in the registry for as long as the returned
     handle is open; None when the registry cannot be written."""
-    from .build_budget import _user
-
     try:
-        return Held(
-            registry_dir(),
+        return _enter(
             QUEUE_PREFIX,
             {
                 "owner": owner,
                 "queue_dir": str(qdir),
                 "weight": _weight(weight),
-                "pid": os.getpid(),
-                "user": _user(),
                 "started": time.time(),
                 "target_minutes": target_minutes,
             },

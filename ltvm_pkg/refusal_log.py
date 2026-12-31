@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from . import mem_pool, resource_estimate, vm_state
+from .lockfiles import open_shared
 
 NAME = "refusals.jsonl"
 # A shorter wait that ended in a start is not worth a line.
@@ -95,21 +96,10 @@ def _running() -> list[dict[str, Any]]:
     return out
 
 
-def _open(p: Path) -> int:
-    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW
-    try:
-        # Without O_CREAT: fs.protected_regular refuses that on another
-        # user's file in a sticky directory.
-        return os.open(p, flags)
-    except FileNotFoundError:
-        fd = os.open(p, flags | os.O_CREAT, 0o666)
-        os.fchmod(fd, 0o666)
-        return fd
-
-
 def _append(entry: dict[str, Any]) -> None:
     line = json.dumps(entry).encode() + b"\n"
-    with os.fdopen(_open(path()), "r+b") as f:
+    fd = open_shared(path(), os.O_RDWR | os.O_APPEND, 0o666)
+    with os.fdopen(fd, "r+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         size = f.seek(0, os.SEEK_END)
         if size > MAX_BYTES:
