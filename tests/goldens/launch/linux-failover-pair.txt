@@ -63,19 +63,19 @@ QEMU
   -device
   virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-blk-pci,drive=disk2,iothread=diskio,share-rw=on
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-blk-pci,drive=disk3,iothread=diskio,share-rw=on
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-blk-pci,drive=disk4,iothread=diskio,share-rw=on
   -drive
-  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co2-mds 0
@@ -140,19 +140,19 @@ QEMU
   -device
   virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-blk-pci,drive=disk2,iothread=diskio,share-rw=on
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-blk-pci,drive=disk3,iothread=diskio,share-rw=on
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-blk-pci,drive=disk4,iothread=diskio,share-rw=on
   -drive
-  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co2-mds-fo 0

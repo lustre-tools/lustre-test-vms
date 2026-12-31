@@ -9,7 +9,7 @@ import pytest
 from ltvm_pkg import disk_io, vm_state
 from ltvm_pkg.vm_state import VMInfo
 
-PATCHED = b"x" * 9000 + b"inline-max\0"
+LTVMS = b"x" * 9000 + b"inline-max\0libaio.so.1t64\0"
 
 
 def _qcow2(path: Path, backing: Path) -> Path:
@@ -28,7 +28,7 @@ def _qcow2(path: Path, backing: Path) -> Path:
 @pytest.fixture
 def qemu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     binary = tmp_path / "qemu-system-x86_64"
-    binary.write_bytes(PATCHED)
+    binary.write_bytes(LTVMS)
     monkeypatch.setattr(disk_io, "qemu_mentions", vm_state.qemu_mentions)
     monkeypatch.setattr(
         disk_io, "qemu_binary_for_arch", lambda arch: str(binary)
@@ -65,11 +65,33 @@ def test_a_header_the_guest_wrote_is_data(
 
 
 @pytest.mark.parametrize("cache", ["none", "directsync"])
-def test_nothing_is_inline_without_the_page_cache(
+def test_native_aio_without_the_page_cache(
     qemu: Path, vm: VMInfo, tmp_path: Path, cache: str
 ) -> None:
     disk = tmp_path / "disk1.img"
-    assert "inline" not in disk_io.drive_options(vm, disk, "raw", cache)
+    assert disk_io.drive_options(vm, disk, "raw", cache) == ",aio=native"
+
+
+@pytest.mark.parametrize("cache", ["unsafe", "writeback", "writethrough"])
+def test_no_native_aio_with_the_page_cache(
+    qemu: Path, vm: VMInfo, tmp_path: Path, cache: str
+) -> None:
+    # QEMU refuses it there.
+    disk = tmp_path / "disk1.img"
+    assert "aio" not in disk_io.drive_options(vm, disk, "raw", cache)
+
+
+def test_native_aio_on_the_main_loop_needs_preallocation(
+    qemu: Path, vm: VMInfo, tmp_path: Path
+) -> None:
+    def options() -> str:
+        return disk_io.drive_options(
+            vm, tmp_path / "nvme0.img", "raw", "none", iothread=False
+        )
+
+    assert options() == ""
+    vm.disk_prealloc = "falloc"
+    assert options() == ",aio=native"
 
 
 def test_nothing_is_inline_on_the_main_loop(
@@ -81,15 +103,18 @@ def test_nothing_is_inline_on_the_main_loop(
     assert "inline" not in options
 
 
-def test_a_qemu_without_the_patch_gets_only_the_iothread(
+def test_another_qemu_gets_only_the_iothread(
     qemu: Path, vm: VMInfo, tmp_path: Path
 ) -> None:
     qemu.write_bytes(b"x" * 9000)
     assert disk_io.iothread_args(vm) == ["-object", "iothread,id=diskio"]
     assert disk_io.device_options(vm) == ",iothread=diskio"
-    assert "inline" not in disk_io.drive_options(
-        vm, tmp_path / "disk1.img", "raw", "unsafe"
-    )
+    for cache in ("unsafe", "none"):
+        options = disk_io.drive_options(
+            vm, tmp_path / "disk1.img", "raw", cache
+        )
+        assert "inline" not in options
+        assert "aio" not in options
 
 
 @pytest.mark.parametrize("where", ["macos", "whpx"])

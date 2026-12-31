@@ -11,6 +11,15 @@ in scripts/qemu/).  Such a write can block while the host throttles
 writers, which must never happen on the main loop, so NVMe disks, which
 cannot leave it, go without.
 
+O_DIRECT requests (cache none and directsync) go to the kernel's native
+AIO, where QEMU was built with libaio, for less than half the CPU time
+worker threads take.  Its io_submit() can block too, while the file system
+allocates blocks, so an NVMe disk gets it only when it is preallocated.
+io_uring is as fast, but EL9 and EL10 turn it off by sysctl, and a QEMU
+built with it moves its whole event loop to it.  QEMU falls back to worker
+threads, with a warning, when the host is out of AIO contexts
+(fs.aio-max-nr has room for about 32 such VMs by default).
+
 A snapshot or a fork's template records none of this: either side of a
 restore may have it or not.
 """
@@ -27,7 +36,7 @@ from .vm_state import VMInfo, qemu_binary_for_arch, qemu_mentions
 IOTHREAD = "diskio"
 # Above 64 KiB the copy costs more than the worker does.
 INLINE_MAX = 64 << 10
-_CACHED = ("writeback", "writethrough", "unsafe")
+_DIRECT = ("none", "directsync")
 
 
 def _applies(vm: VMInfo) -> bool:
@@ -51,12 +60,14 @@ def drive_options(
     """What the ``-drive`` of *disk* ends with."""
     if not _applies(vm):
         return ""
+    qemu = qemu_binary_for_arch(vm.arch)
+    if cache in _DIRECT:
+        native = iothread or vm.disk_prealloc
+        if native and qemu_mentions(qemu, b"libaio.so.1"):
+            return ",aio=native"
+        return ""
     options = []
-    if (
-        iothread
-        and cache in _CACHED
-        and qemu_mentions(qemu_binary_for_arch(vm.arch), b"inline-max")
-    ):
+    if iothread and qemu_mentions(qemu, b"inline-max"):
         options.append(f"inline-max={INLINE_MAX}")
     return "".join(
         f",{node}.{option}"

@@ -64,7 +64,7 @@ QEMU
   -device
   virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co2-mds 0

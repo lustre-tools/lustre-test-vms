@@ -2488,19 +2488,16 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
             _fetch_prebuilt_qemu(asset, stage)
             if QEMU_PREFIX == DEFAULT_QEMU_PREFIX:
                 if host.pkg_mgr == "apt":
-                    glib = (
-                        "libglib2.0-0"
-                        if distro in ("ubuntu2204", "debian12")
-                        else "libglib2.0-0t64"
-                    )
+                    t64 = "" if distro in ("ubuntu2204", "debian12") else "t64"
                     _pkg_install(
                         host,
-                        glib,
+                        f"libglib2.0-0{t64}",
                         "libpixman-1-0",
                         "libfdt1",
                         "libcap-ng0",
                         "libslirp0",
                         "libnuma1",
+                        f"libaio1{t64}",
                         no_recommends=True,
                     )
                 else:
@@ -2512,6 +2509,7 @@ def install_qemu(host: HostInfo, force: bool = False) -> None:
                         "libcap-ng",
                         "libslirp",
                         "numactl-libs",
+                        "libaio",
                         no_recommends=True,
                     )
             _validate_linux_qemu(stage)
