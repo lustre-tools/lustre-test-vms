@@ -5,6 +5,8 @@
 name: QEMU packages
 
 on:
+  push:
+    branches: [claude/qemu-packages]
   workflow_dispatch:
 
 permissions:
