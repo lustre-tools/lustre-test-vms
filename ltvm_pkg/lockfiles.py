@@ -33,6 +33,7 @@ import itertools
 import json
 import os
 import stat
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -62,10 +63,17 @@ def _let_go(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def flocked(fd: int, op: int = fcntl.LOCK_EX) -> Iterator[None]:
-    """Wait for the flock on *fd*, hold it, and close *fd* after."""
+def flocked(
+    fd: int, op: int = fcntl.LOCK_EX, *, waiting: str = ""
+) -> Iterator[None]:
+    """Take the flock on *fd*, saying *waiting* when another has it, hold
+    it, and close *fd* after."""
     try:
-        fcntl.flock(fd, op)
+        try:
+            fcntl.flock(fd, op | fcntl.LOCK_NB if waiting else op)
+        except BlockingIOError:
+            print(waiting, file=sys.stderr, flush=True)
+            fcntl.flock(fd, op)
         yield
     finally:
         _let_go(fd)
@@ -79,7 +87,13 @@ def lock_file(
     it is made there for every user to lock (priv.ensure_lock_file)."""
     ensure_lock_file(path, noninteractive=noninteractive)
     # Read only: it may be another user's, and flock asks for no more.
-    with flocked(os.open(path, _READ), op):
+    try:
+        # A destroy may have removed it since.
+        fd = os.open(path, _READ | os.O_CREAT, 0o666)
+    except PermissionError:
+        # fs.protected_regular: another user's, and there all the same.
+        fd = os.open(path, _READ)
+    with flocked(fd, op):
         yield
 
 
@@ -166,9 +180,11 @@ def open_shared(path: Path, flags: int = os.O_RDONLY, mode: int = 0o644) -> int:
         except FileExistsError:
             if flags & os.O_EXCL:
                 raise
-    # The umask took some of the mode.
+    # The umask took some of the mode.  A second link may be one another
+    # user planted, to a file of this user's that is nobody else's.
     with contextlib.suppress(OSError):
-        if os.fstat(fd).st_uid == os.getuid():
+        st = os.fstat(fd)
+        if st.st_uid == os.getuid() and st.st_nlink == 1:
             os.fchmod(fd, mode)
     return fd
 

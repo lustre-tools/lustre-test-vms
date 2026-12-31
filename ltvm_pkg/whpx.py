@@ -31,7 +31,6 @@ import configparser
 import contextlib
 import csv
 import dataclasses
-import fcntl
 import functools
 import hashlib
 import json
@@ -55,8 +54,9 @@ from typing import IO, Any
 from . import site_config, vm_state, whpx_qmp, whpx_state
 from .host_setup import HOST_CONFIG_DIR, is_wsl2
 from .kernel_store import initramfs_for
+from .lockfiles import lock_file
 from .nic_spec import NicSpec
-from .priv import SudoUnavailable, ensure_lock_file, invoking_user, sudo_run
+from .priv import SudoUnavailable, invoking_user, sudo_run
 
 BACKEND = "whpx"
 MACHINE = "q35"
@@ -902,21 +902,13 @@ def _listening(port: int, timeout: float = 0.5) -> bool:
 # ── the store: images, kernels ───────────────────────────
 
 
-@contextlib.contextmanager
-def _lock(name: str) -> Iterator[None]:
+def _lock(name: str) -> contextlib.AbstractContextManager[None]:
     """Serialise work on the store between ltvm processes.
 
     The lock file is in VM_DIR: flock is not dependable on a Windows
     drive.
     """
-    path = vm_state.VM_DIR / f".whpx-{name}.lock"
-    ensure_lock_file(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+    return lock_file(vm_state.VM_DIR / f".whpx-{name}.lock")
 
 
 def _cache_name(src: Path, suffix: str = "", *, legacy: bool = False) -> str:

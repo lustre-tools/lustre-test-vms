@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, BinaryIO
 
 from . import build_budget, build_timeout
 from .artifact_lock import uses_artifacts
+from .lockfiles import flocked
 from .paths import kver_from_build_tree, load_meta_safe
 from .podman_run import run_podman_with_cleanup
 from .target_config import kernel_input_hash, kernel_marks
@@ -812,23 +813,13 @@ def build_zfs(
 @contextlib.contextmanager
 def _build_lock(out_dir: Path) -> Iterator[None]:
     """Serialize builds into one ZFS dir; the lock sits beside it."""
-    import fcntl
-
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     lock = out_dir.parent / f".{out_dir.name}.lock"
-    with lock.open("a") as fp:
-        try:
-            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(
-                f"  ZFS: waiting for another build of {out_dir}...",
-                file=sys.stderr,
-            )
-            fcntl.flock(fp, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fp, fcntl.LOCK_UN)
+    with flocked(
+        os.open(lock, os.O_WRONLY | os.O_CREAT, 0o666),
+        waiting=f"  ZFS: waiting for another build of {out_dir}...",
+    ):
+        yield
 
 
 def _locked_build(

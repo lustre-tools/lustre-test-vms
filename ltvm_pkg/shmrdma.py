@@ -21,7 +21,6 @@ Two halves, both built from the sources under ``shmrdma/``:
 from __future__ import annotations
 
 import errno
-import fcntl
 import getpass
 import grp
 import hashlib
@@ -47,6 +46,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import launch_hold, vm_state
 from .artifact_lock import build_lock
+from .lockfiles import flocked
 from .nic_spec import socket_path_problem, sun_path_problem
 from .paths import load_meta_safe
 
@@ -872,12 +872,8 @@ def _attached(d: Daemon) -> list[VMInfo]:
 def _daemon_lock(d: Daemon) -> Iterator[None]:
     # root only opens the user's lock: a file it created would be root's
     flags = os.O_RDWR | os.O_CREAT if os.geteuid() == d.uid else os.O_RDONLY
-    fd = _open_private(d.lock_path, flags, d.uid)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with flocked(_open_private(d.lock_path, flags, d.uid)):
         yield
-    finally:
-        os.close(fd)
 
 
 def _spawn_deferring_sigint(

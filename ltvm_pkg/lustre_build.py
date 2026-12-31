@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from . import build_budget, build_timeout, build_volumes
 from .artifact_lock import uses_artifacts
+from .lockfiles import flocked
 from .lustre_version import (
     LustreVersion,
     check_configured,
@@ -232,31 +233,19 @@ def staging_lock(staging: Path, *, exclusive: bool) -> Iterator[None]:
     holds it shared: flock counts each open as a separate owner, so
     that waits forever.
     """
-    lock_path = staging_lock_path(staging)
-    fd = _open_staging_lock(lock_path)
+    fd = _open_staging_lock(staging_lock_path(staging))
     if fd is None:
         # A tree this user cannot write, whose owner never made the lock:
         # this process can only read the staging, never rewrite it.
         yield
         return
-    op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    try:
-        try:
-            fcntl.flock(fd, op | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(
-                f"  waiting for another ltvm deploy or build of this "
-                f"Lustre tree to finish with {staging}...",
-                file=sys.stderr,
-                flush=True,
-            )
-            fcntl.flock(fd, op)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    with flocked(
+        fd,
+        fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH,
+        waiting=f"  waiting for another ltvm deploy or build of this "
+        f"Lustre tree to finish with {staging}...",
+    ):
+        yield
 
 
 def build_turn_lock_path(staging: Path) -> Path:
@@ -277,22 +266,10 @@ def build_turn(staging: Path) -> Iterator[None]:
     if fd is None:
         yield
         return
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(
-                f"  waiting for another deploy's build of {staging}...",
-                file=sys.stderr,
-                flush=True,
-            )
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    with flocked(
+        fd, waiting=f"  waiting for another deploy's build of {staging}..."
+    ):
+        yield
 
 
 def _hash_file(path: Path) -> str | None:

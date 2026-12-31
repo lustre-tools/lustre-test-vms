@@ -335,6 +335,20 @@ class TestLocks:
             pass
         assert target.exists() is not dangling
 
+    def test_a_planted_hard_link_keeps_its_mode(self, tmp_path: Path) -> None:
+        secret = tmp_path / "secret"
+        secret.touch(mode=0o600)
+        os.link(secret, tmp_path / "lock")
+        os.close(lockfiles.open_shared(tmp_path / "lock"))
+        assert secret.stat().st_mode & 0o777 == 0o600
+
+    def test_a_file_left_private_is_opened_up(self, tmp_path: Path) -> None:
+        """Its maker was killed before it set the mode."""
+        path = tmp_path / "lock"
+        path.touch(mode=0o600)
+        os.close(lockfiles.open_shared(path))
+        assert path.stat().st_mode & 0o777 == 0o644
+
 
 class TestSharedDir:
     def test_made_for_every_user(self, tmp_path: Path) -> None:
