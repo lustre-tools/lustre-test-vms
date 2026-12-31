@@ -1205,14 +1205,14 @@ before the job starts, to within about a second. Where Lustre has a
 `ping_interval` parameter, the step waits about 2 seconds for client
 pings, so the server does not evict them for the time they were saved.
 
-A cluster created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
-(through `--cluster-create-opt`) forks too. Each fork gets a `shmrdmad`
-of its own, which ends with it, because all forks of a template have the
-same addresses. The daemon needs RAM it can share with the guests, so
-each node starts with a full copy of the template's RAM instead of a
-private mapping of it, and counts at its whole `--mem`. In the guest the
-private segment is eth1, which `--shmrdma` uses in place of eth0, and
-the extra NICs start at eth2.
+A VM or cluster created with `--shmrdma`, `--nic shmrdma` or `--nic
+shmnet` (through `--create-opt` or `--cluster-create-opt`) forks too.
+Each fork gets a `shmrdmad` of its own, which ends with it, because all
+forks of a template have the same addresses. The daemon needs RAM it can
+share with the guests, so each VM starts with a full copy of the
+template's RAM instead of a private mapping of it, and counts at its
+whole `--mem`. In a cluster's guests the private segment is eth1, which
+`--shmrdma` uses in place of eth0, and the extra NICs start at eth2.
 
 KSM merges the memory a fork has written, unless the queue was given
 `--no-ksm`. Pages it has not written stay shared with the template.

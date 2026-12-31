@@ -116,11 +116,11 @@ ltvm vm link co1-d eth2 up
   it for any other shape.  On a single VM LNet carries all of Lustre's
   own traffic over 0@lo, so `single:rdma=1` has o2ib NIDs but does not
   exercise o2iblnd.
-- **Forked clusters.** `ltvm suite queue` forks clusters that use the
-  daemon (README.md, "Forked suite workers"). Each fork has its own
-  daemon, which is also its network, in that network's
+- **Forks.** `ltvm suite queue` forks clusters and single VMs that use
+  the daemon (README.md, "Forked suite workers"). Each fork has its own
+  daemon, which is also a cluster fork's network, in a
   `/opt/qemu-vms/sockets/.fn-*/` directory.
-  `ltvm vm link` works on a fork's nodes; `ltvm vm shmrdmad status`
+  `ltvm vm link` works on a fork's VMs; `ltvm vm shmrdmad status`
   shows only the daemon of the ordinary VMs.
 - **It is never restarted behind a VM's back.** QEMU's vhost-user
   devices do not reconnect, so a daemon restart breaks every attached

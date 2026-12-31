@@ -379,17 +379,22 @@ def test_failover_pairs_can_fork():
 
 
 @pytest.mark.usefixtures("x86_host")
-def test_only_clusters_need_a_fork_network(monkeypatch):
+def test_clusters_and_shared_memory_need_a_fork_network(monkeypatch):
     monkeypatch.setattr(fork_net, "problem", lambda: "install gcc")
+    kinds = ("single", "cluster", "single:rdma=1")
     jobs = [
         {"suite": "sanity", "tests": ["1"], "shape": kind, "state": "pending"}
-        for kind in ("single", "cluster")
+        for kind in kinds
     ]
-    shapes = {kind: suite_shape.parse(kind, {}) for kind in suite_shape.KINDS}
+    shapes = {kind: suite_shape.parse(kind, {}) for kind in kinds}
     cfg = {"fork": True, "shapes": shapes}
     note = queue_plan.plan_forks(jobs, cfg, check=lambda: None)
-    assert "1 of 2 jobs (no fork network: install gcc)" in note
-    assert [bool(job.get("fork_group")) for job in jobs] == [True, False]
+    assert "2 of 3 jobs (no fork network: install gcc)" in note
+    assert [bool(job.get("fork_group")) for job in jobs] == [
+        True,
+        False,
+        False,
+    ]
 
 
 @pytest.mark.usefixtures("x86_host")
@@ -1171,7 +1176,13 @@ def test_a_shared_segment_has_a_daemon_that_ends_with_it(
         pids = [d.pid() for d in daemons]
         assert all(pids)
         assert pids[0] != pids[1]
-        node = VMInfo("t-c1", "", fork_network=str(first), shmrdma="auto")
+        node = VMInfo(
+            "t-c1",
+            "",
+            fork_ram="/t/t-c1/guest.ram",
+            fork_network=str(first),
+            shmrdma="auto",
+        )
         assert shmrdma.daemon_for(node).pid() == pids[0]
         # A node that starts later uses the daemon the others have.
         with fork_net.rejoin(first, shared=True):
@@ -1182,6 +1193,50 @@ def test_a_shared_segment_has_a_daemon_that_ends_with_it(
         time.sleep(0.05)
     assert not first.parent.exists()
     assert not any(d.pid() for d in daemons)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("cc"),
+    reason="builds shmrdmad for forks, which are Linux only",
+)
+def test_a_single_fork_has_a_daemon_that_ends_with_its_qemu(
+    socket_dir, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(vm_state, "SOCKETS", socket_dir)
+    vm = VMInfo("w1", "10.77.0.15", fork_ram="/t/tpl/guest.ram", shmrdma="auto")
+    daemon = shmrdma.daemon_for(vm)
+    # A host crash leaves the directory of a network that runs no more.
+    vm.fork_lan.parent.mkdir()
+    vm.fork_lan.touch()
+    pids = []
+    for _start in range(2):
+        fds: list[int] = []
+        with vm_launch._fork_lan(vm, True, fds):
+            pids.append(daemon.pid())
+        # QEMU's copy holds it, whatever becomes of the launcher.
+        time.sleep(1)  # twice forknet.c's LINGER_NS
+        assert daemon.pid() == pids[-1] is not None
+        # Started again at once, it waits for the old one's end.
+        os.close(fds.pop())
+    assert pids[0] != pids[1]
+    fork_net._wait_ended(vm.fork_lan.parent)
+    assert not vm.fork_lan.parent.exists()
+
+
+def test_a_single_fork_has_the_addresses_and_macs_of_its_template(tmp_path):
+    nics = [NicSpec.parse("shmnet"), NicSpec.parse("shmrdma")]
+    ips, _ip6s = fork_net.nic_addresses("10.77.0.15", 2)
+    assert ips == ["10.79.0.1", "10.79.0.2"]
+    source = VMInfo("tpl", "10.77.0.15", nics=nics, nic_ips=ips, mac="02:01")
+    (tmp_path / "tpl").mkdir()
+    (tmp_path / "tpl" / vm_fork.ROOT).touch()
+    template = vm_fork.Template(tmp_path, [source], [1536], 1, {})
+    fork = template._worker(source, "w1", "me", None, 1536)
+    assert fork.mac == source.mac
+    macs = [(i, mac) for i, _n, _t, mac in source.extra_nics()]
+    assert [(i, mac) for i, _n, _t, mac in fork.extra_nics()] == macs
+    assert [i for i, _mac in macs] == [1, 2]
 
 
 def test_nodes_of_a_fork_have_different_extra_addresses():
@@ -1209,14 +1264,13 @@ def test_nodes_of_a_fork_have_different_extra_addresses():
     ],
 )
 @pytest.mark.usefixtures("x86_host")
-def test_clusters_on_the_shared_memory_switch_can_fork(opts, why):
-    spec = suite_shape.parse("cluster:clients=1", {})
+def test_guests_on_the_shared_memory_switch_can_fork(opts, why):
     job = {"suite": "sanity"}
-    problem = suite_fork.job_problem({"cluster_create_opts": opts}, spec, job)
-    assert problem is None if why is None else why in problem
-    # One VM has nobody to reach over it.
-    single = suite_shape.parse("single", {})
-    assert suite_fork.job_problem({"create_opts": opts}, single, job)
+    for shape in ("cluster:clients=1", "single"):
+        spec = suite_shape.parse(shape, {})
+        cfg = {"cluster_create_opts": opts, "create_opts": opts}
+        problem = suite_fork.job_problem(cfg, spec, job)
+        assert problem is None if why is None else why in problem
 
 
 def test_a_loaded_template_has_its_nics(tmp_path):
@@ -1239,6 +1293,7 @@ def _fork_with_nics():
     vm = VMInfo(
         "vf1-c1",
         "10.77.0.101",
+        fork_ram="/t/t1-c1/guest.ram",
         fork_network="/n/s",
         fork_hostname="t1-c1",
         nics=[NicSpec.parse("shmrdma:net=o2ib1"), NicSpec.parse("shmnet")],

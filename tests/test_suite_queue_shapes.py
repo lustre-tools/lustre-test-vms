@@ -10,7 +10,7 @@ from typing import Any, cast
 
 import pytest
 
-from ltvm_pkg import queue_command, queue_plan, suite_fork, suite_plan
+from ltvm_pkg import queue_command, queue_plan, shmrdma, suite_fork, suite_plan
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.host_marks import x86_host  # noqa: F401
@@ -26,25 +26,26 @@ def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "need,option,why",
+    "need,option",
     [
-        ("numa>=2", "--numa-nodes=2", None),
-        ("cgroup1", f"--kernel-args={ss.CGROUP1_KERNEL_ARGS}", None),
-        ("rdma", "--shmrdma", "a shmrdma device"),
+        ("numa>=2", "--numa-nodes=2"),
+        ("cgroup1", f"--kernel-args={ss.CGROUP1_KERNEL_ARGS}"),
+        ("rdma", "--shmrdma"),
     ],
 )
 @pytest.mark.usefixtures("x86_host")
 def test_a_device_need_makes_a_vm_with_the_device(
-    need: str, option: str, why: str | None, monkeypatch: pytest.MonkeyPatch
+    need: str, option: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
+    monkeypatch.setattr(shmrdma, "replaceable", lambda *a: None)
     shapes = ss.shapes_from_args([], CFG)
     name = ss.fit_need("single", ss.parse_need(need), shapes)
     assert name and name != "single"
     argv = sq.Ops({**CFG, "shapes": shapes}, Path("/q")).create_argv("v", name)
     assert option in argv
     job = {"suite": "sanity", "tests": ["1"], "env": []}
-    assert suite_fork.job_problem(CFG, shapes[name], job) == why
+    assert suite_fork.job_problem(CFG, shapes[name], job) is None
     if need.startswith("numa"):
         monkeypatch.setattr(suite_fork, "is_macos", lambda: True)
         why = suite_fork.job_problem(CFG, shapes[name], job)

@@ -829,6 +829,12 @@ class VMInfo:
         return SOCKETS / f"{self.name}.identity"
 
     @property
+    def fork_lan(self) -> Path:
+        """The socket of a fork's or fork template's network: its
+        cluster's or, for a single VM with shared RAM, one of its own."""
+        return Path(self.fork_network or SOCKETS / f".fn-{self.name}" / "s")
+
+    @property
     def info_path(self) -> Path:
         if self.remote_host:
             return remote_dir() / f"{self.name}.info"
@@ -922,7 +928,9 @@ class VMInfo:
         from .vm_net import extra_mac_for_name, extra_tap_for_name
 
         # A fork's devices keep the MACs its guest was saved with.
-        mac_name = self.fork_hostname or self.name
+        mac_name = (
+            Path(self.fork_ram).parent.name if self.fork_ram else self.name
+        )
         return [
             (
                 idx,

@@ -290,6 +290,7 @@ def test_qmp_golden(
 FORK_SHAPES = {
     "single": (LINUX, "single", []),
     "single-numa": (LINUX, "single", ["--numa-nodes=2"]),
+    "single-shmrdma": (LINUX, "single", ["--shmrdma", "--nic=shmnet:net=tcp1"]),
     "cluster": (LINUX, "cluster", []),
     "cluster-shmrdma": (
         LINUX,

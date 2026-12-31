@@ -229,19 +229,14 @@ def job_problem(
         return "ZFS mounts"
     if cfg.get("snapshots"):
         return "per-VM snapshots"
-    if is_macos() and (spec.get(suite_shape.RDMA) or shared_ram(opts)):
+    # Such a fork has a shmrdmad of its own.
+    shared = bool(spec.get(suite_shape.RDMA)) or shared_ram(opts)
+    if is_macos() and shared:
         return "shared memory devices on macOS"
-    # A cluster fork gets a shmrdmad of its own.
-    if not cluster and spec.get(suite_shape.RDMA):
-        return "a shmrdma device"
     if is_macos() and int(spec.get("numa") or 1) > 1:
         return "simulated NUMA nodes on macOS"
-    if (
-        cluster
-        and (spec.get(suite_shape.RDMA) or shared_ram(opts))
-        and shmrdma.replaceable(
-            str(vm_state.SOCKETS / ".fn-"), {0, os.geteuid()}
-        )
+    if shared and shmrdma.replaceable(
+        str(vm_state.SOCKETS / ".fn-"), {0, os.geteuid()}
     ):
         return "a VM directory other users can replace"
     if (
@@ -251,7 +246,7 @@ def job_problem(
         or suite_shape.nic_args(spec)
     ):
         return "extra network or storage devices"
-    for opt in split_switch_opts(opts)[1] if cluster else opts:
+    for opt in split_switch_opts(opts)[1]:
         # Every fork on a Mac runs without nesting (so --nesting, which
         # is not in the list below, gets ordinary VMs).
         if opt == "--disable-nesting" and is_macos():
@@ -269,7 +264,7 @@ def job_problem(
     for (suite, test), why in _ORDINARY_TESTS.items():
         if job["suite"] == suite and (not tests or test in tests):
             return why
-    if cluster and (problem := fork_net.problem()):
+    if (cluster or shared) and (problem := fork_net.problem()):
         return f"no fork network: {problem}"
     return None
 

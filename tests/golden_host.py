@@ -901,6 +901,14 @@ def _fake_forks(host: Host) -> None:
     mp.setattr(fork_net, "network", network)
 
     @contextlib.contextmanager
+    def own(vm: Any, fds: list[int]) -> Iterator[None]:
+        host.note(f"shmrdmad of {vm.name} up")
+        yield
+        host.note(f"shmrdmad of {vm.name} left to its QEMU")
+
+    mp.setattr(fork_net, "own", own)
+
+    @contextlib.contextmanager
     def shared_ram(vm: Any) -> Iterator[Path]:
         # The simulated save writes no RAM file to copy.
         Path(vm.fork_ram).touch()

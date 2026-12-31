@@ -754,7 +754,8 @@ class Template:
             ssh_port=0,
             owner_id=owner,
             creation_id="",
-            mac=source.mac if link else mac.hex(":"),
+            # The saved RDMA device has GIDs of eth0's address.
+            mac=source.mac if link or source.shared_ram else mac.hex(":"),
             image_id=f"{disk.st_size}:{disk.st_mtime_ns}",
             created=int(time.time()),
             last_boot=0,
