@@ -9,8 +9,8 @@ lands upstream is one ltvm stops rebasing.
 
 ## State on 2026-12-22
 
-- ltvm carries 26 QEMU patches: 23 for the Windows (WHPX) build, 2 for
-  the macOS build and 1 for the Linux build.
+- ltvm carries 29 QEMU patches: 23 for the Windows (WHPX) build, 4 for
+  the macOS build, 1 for the Linux build and 1 for both of those.
 - 9 of the Windows patches can be sent on their own. One more fix was
   dropped from the series because ltvm no longer needs it, and is
   still a valid upstream fix.
@@ -160,10 +160,21 @@ with the Windows series.
   build and start where there is no eventfd (a Linux-only header in
   `hw/net/vhost_net.c`, and a kick written to the read end of a pipe).
   A candidate, not yet assessed.
+- `shmrdma/macos/qemu-migration-zero-pages.patch` and
+  `qemu-hvf-release-ram.patch`: not assessed.
 - `scripts/qemu/`, applied to the Linux build in the order of the
   numbers:
   - `0001-virtio-balloon-reclaim-private-file-RAM.patch`: gives a forked
     guest's reported pages back to the host. Not assessed.
+  - `0002-net-stream-let-NICs-offload-checksums-and-segmentati.patch`:
+    `-netdev stream,vnet-hdr=on` puts a virtio-net header on each packet,
+    so guests can use checksum offload and TSO. The macOS build applies
+    it too. A candidate, as two patches: the option, and the fix it
+    contains for a packet that the socket takes in parts (a NIC reset
+    then broke the stream's framing), which stands on its own. A
+    reviewer will ask about NICs that do not accept TSO, whose large
+    packets are dropped rather than segmented, about `-netdev dgram`, and
+    for a qtest.
 
 ## Order of work
 

@@ -16,6 +16,8 @@
 # qemu-migration-zero-pages.patch keeps a guest restored from a file from
 # holding its empty flash (128 MB), and qemu-hvf-release-ram.patch makes
 # free page reporting give a guest's free memory back to macOS.
+# The -netdev stream patch, for the nodes of a forked cluster, is the
+# Linux build's.
 #
 #   build-qemu.sh [OUTDIR]       default OUTDIR: .
 #
@@ -60,7 +62,8 @@ fi
 cd "$src"
 set -- "$here/qemu-vhost-user-non-linux.patch" "$here/qemu-ivshmem-non-linux.patch" \
 	"$here/qemu-migration-zero-pages.patch" \
-	"$here/qemu-hvf-release-ram.patch"
+	"$here/qemu-hvf-release-ram.patch" \
+	"$here/../../scripts/qemu/0002-net-stream-let-NICs-offload-checksums-and-segmentati.patch"
 for p in "$@"; do
 	if ! git apply --reverse --check "$p" 2>/dev/null; then
 		git apply "$p"

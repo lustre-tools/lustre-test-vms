@@ -450,7 +450,10 @@ Bump the package revision (the `-2` in `11.2.0-2`) for changes to the
 Linux patches or build options. The build applies every
 `scripts/qemu/*.patch` in the order of their numbers. The private RAM
 page reporting patch is Linux specific and is enabled only for forked
-suite workers.
+suite workers. The `-netdev stream` patch is in the macOS build too, so a
+change to it means a new revision of both packages. ltvm looks for its
+`vnet-hdr` option in the installed QEMU and forks clusters without
+offloads where it is missing.
 
 ## Rebuilding the macOS QEMU Package
 
@@ -475,7 +478,8 @@ the Homebrew packages the build needs.
 4. Before shipping the ltvm update, upload to the
    `qemu-macos-<version>` GitHub release:
    - the archive and its `.sha256`;
-   - the QEMU source tarball and the patches in `shmrdma/macos/`;
+   - the QEMU source tarball and the patches the build applied, which
+     are in the archive's `share/doc/ltvm-qemu/`;
    - the source of each LGPL library in the archive (glib, gettext),
      with Homebrew's patch and formula for it.  The notes of release
      `qemu-macos-11.1.3-1` show how.
