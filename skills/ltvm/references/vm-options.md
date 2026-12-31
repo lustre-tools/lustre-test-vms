@@ -21,13 +21,12 @@ ltvm create co1-hdd --disk-dir /mnt/hdd/ltvm --disk-cache none --disk-prealloc
 ```
 
 `--disk-dir` must be an absolute directory that already exists;
-`--disk-cache` is passed to QEMU as `cache=` on the root overlay and
-the data and NVMe disks (none, writeback, writethrough, directsync,
-unsafe). Unset is `unsafe`, or `[storage] disk_cache` in
-/etc/ltvm.conf: guest flushes then cost no host fsync, and only a host
-crash can lose data, which a disposable VM can afford. A failover
-pair's shared disks are always `none`;
-`--disk-prealloc` allocates the files up front (falloc, or
+`--disk-cache` is passed to QEMU as `cache=` on the root overlay and the
+data and NVMe disks (none, writeback, writethrough, directsync, unsafe).
+Unset is `unsafe`, or `[storage] disk_cache` in /etc/ltvm.conf: guest
+flushes then cost no host fsync, and only a host crash can lose data,
+which a disposable VM can afford. A failover pair's shared disks are
+always `none`. `--disk-prealloc` allocates the files up front (falloc, or
 `--disk-prealloc=full` to write them out) and stops the guest's discards
 from punching holes back in them. `cluster create` takes all three for
 every node. `--disk-cache` alone can change later, with `ltvm vm set
@@ -40,7 +39,8 @@ for the disks in the wrong place.
 vCPUs and memory can change later without recreating the VM: stop it,
 then `ltvm vm set <name> --vcpus 2 --mem 4096`, and the new size applies
 at the next start. Use it to shrink idle VMs on a crowded host rather
-than destroying them.
+than destroying them. How big a VM the host has room for:
+host-room.md.
 
 ## Timing runs
 
@@ -68,7 +68,8 @@ for one), each VM's QEMU runs on the CPUs of one L3 group, the one with
 the fewest bound vCPUs, so the vCPUs keep their cache: on Sookie it cut
 host CPU 9%. Nothing to do; the start prints the group and `ltvm list`
 shows `l3=<cpus>`. A VM with more vCPUs than a group has CPUs, a `--pin`
-VM, and any VM on WSL2, macOS or a cloud VM are left alone.
+VM (each vCPU on a host core of its own), and any VM on macOS, a cloud VM
+or WSL2's native backend are left alone.
 `--no-l3-bind` (or `ltvm vm set <name> --l3-bind off` on the stopped
 VM) turns it off for one VM, for example to compare a race with and
 without it; `[host] l3_bind = off` in /etc/ltvm.conf is the admin's
@@ -79,10 +80,9 @@ guest frees goes back to the host within seconds instead of staying
 with the VM. The guest keeps all of its `--mem`; nothing to do. A guest
 running tests frees little (it keeps its page cache), so on a host with
 KSM on it makes no room for more VMs; with KSM off it saves about a
-tenth. It can
-be turned off per VM with `--no-page-reporting` (`ltvm vm set <name>
---page-reporting off` on a stopped VM), or for the host with `[memory]
-page_reporting = off` in `/etc/ltvm.conf`.
+tenth. It can be turned off per VM with `--no-page-reporting` (`ltvm vm
+set <name> --page-reporting off` on a stopped VM), or for the host with
+`[memory] page_reporting = off` in `/etc/ltvm.conf`.
 
 Guest reclaim, also on by default, has the guest report smaller free
 blocks and zero the pages it frees (`init_on_free=1`), which cuts what a
@@ -139,6 +139,8 @@ auto-tunes `conns_per_peer` to 4 as on a real 100G node rather than the
 1 it uses for a NIC with no speed. `--nic tcp:speed=MBPS` and
 `--eth0-speed MBPS` change it; `0` or `none` advertises nothing, which
 is what upstream CI's VMs do (sanity-lnet test_291 expects that).
+Other NIC types (RDMA, shared memory, IPv6, the host's own network) are
+in networks.md and multi-host.md.
 
 ## Kernel arguments and debugging
 

@@ -28,27 +28,29 @@ instances from that image with `--network-interface=nic-type=GVNIC`.
   asset (and an image made from it) already has the `lustre=` you want
   before exporting again with `--force`.
 - To change Lustre on a running node instead: `ltvm make-install`
-  (above), which needs podman and `ltvm target fetch` on the node.
+  (below), which needs podman and `ltvm target fetch` on the node.
 - The image is ltvm's lab build with password SSH off: do not open
   port 22 to the world for longer than a test.
 - Project, bucket and spending rules belong to whoever owns the cloud
   account; ltvm does not choose them.
 
-`CLAUDE.md` ("Exporting Images", "Running ltvm inside a VM it built")
-has the details: the disk format GCE needs, root growth at boot, and
-the machine checks `make-install` makes.
+The developer reference (start from `CLAUDE.md` in the ltvm checkout) has
+the details: the disk format GCE needs, root growth at boot, and the
+machine checks `make-install` makes.
 
-## Inside a VM rather than on the host
+## Installing Lustre on the machine ltvm runs on
 
 `deploy-lustre` pushes Lustre into a VM from the host. The `make-*`
-commands are the other direction -- ltvm running inside a machine it
-built, installing onto that machine's own root:
+commands are the other direction: ltvm running inside a machine it built
+(an ltvm VM, or a cloud node from the export above), installing onto that
+machine's own root:
 
 ```bash
 ltvm make-install --lustre-tree <tree>
+ltvm make-reinstall --lustre-tree <tree>
 ltvm make-uninstall
 ```
 
-Both refuse unless the machine is one ltvm built and the working
+They refuse unless the machine is one ltvm built and the working
 directory, or `--lustre-tree`, is a Lustre tree. On EL8/EL9 images ltvm
 restarts itself under the image's `python3.11`; install podman first.

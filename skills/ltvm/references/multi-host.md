@@ -11,11 +11,12 @@ ltvm cluster create co3 mgs+mds:co3-mds1:2 oss:co3-oss1:4 client:co3-c1 \
     --host big1                                      # a whole cluster there
 ```
 
-Every command about the VM works from here (what runs where is under
-the next heading), `vm reimage` too.  A cluster that is whole on one
-host needs no NIC on a shared network: its nodes meet on that host's
-own VM network.  `--host` with `--node-host NODE=OTHER` (or `=local`)
-puts some nodes elsewhere, and then the next heading's rules apply.
+Every command about the VM works from here, `vm reimage` too.  A cluster
+that is whole on one host needs no NIC on a shared network: its nodes
+meet on that host's own VM network.  `--host` with `--node-host
+NODE=OTHER` (or `=local`) puts some nodes elsewhere, and then the rules
+for a cluster across hosts apply.  A suite queue spreads over hosts with
+its own `--host` (suite-queue.md).
 
 An interrupted create, by Ctrl-C, a kill or a lost terminal, destroys
 what it had made, on every host.  `kill -9` cannot be caught: `ltvm
@@ -84,9 +85,9 @@ node, and says which command is missing where.
   holds is still taken: `ltvm create` refuses it.
 - `tcp:lan=IFACE`: the NIC's TAP joins IFACE if it is a bridge (br0),
   else the NIC is a macvtap port on IFACE, which leaves the host's own
-  use of it alone.  Wired Ethernet only: Wi-Fi, and switches or clouds that allow
-  one MAC per port, drop the VMs' frames.  A macvtap VM cannot reach
-  its own host through that NIC (it does not need to).
+  use of it alone.  Wired Ethernet only: Wi-Fi, and switches or clouds
+  that allow one MAC per port, drop the VMs' frames.  A macvtap VM cannot
+  reach its own host through that NIC (it does not need to).
 - One port per host is enough: the port the host itself uses works,
   and the host keeps its address.  When that port is in a bridge or a
   bond, name the bridge or bond (`lan=br0`); ltvm refuses the member

@@ -1,9 +1,12 @@
 # Setting up a host, and keeping ltvm current
 
+Run these from the ltvm checkout the first time; `install` puts `ltvm` on
+PATH.
+
 ```bash
 ltvm doctor                     # is the host set up?
 sudo ./ltvm install             # QEMU, bridge, dnsmasq, SSH, ltvm on PATH
-ltvm target fetch rocky9        # pre-built artifacts -- much faster than building
+ltvm target fetch rocky9        # pre-built artifacts: much faster than building
 ltvm build status               # what is stale
 ```
 
@@ -58,15 +61,19 @@ doctor --fix` installs it on a host that predates it.
   runs as the user who typed it, and `sudo ltvm start` as the VM's
   owner.
 - **Otherwise** the single-VM lifecycle runs as the invoking user and
-  prompts once for sudo, and `cluster create/destroy` need root.
+  prompts once for sudo, and `cluster create/destroy` need root. So do,
+  through sudo, the commands that stop, start or change a VM's record:
+  `cluster start/stop`, `vm set`, `vm reimage`, and `vm snapshot` and `vm
+  restore` of a running VM. Memory snapshots are refused there.
 - **Always root:** `install` and `update`, and a VM with a `passthrough`
   NIC whose device `ltvm install --allow-nic passthrough:BDF` has not
   given to the group.
 - **Never:** `list`, `build *`, `target *` except `target export` (it
   asks for sudo to mount the image), `deploy-lustre`, `llmount`,
-  `cluster deploy/exec/status/ssh`, and `vm *` except `vm
-  create/start/stop/destroy` (the lifecycle commands again) and `vm
-  restore --memory`, which need what the lifecycle needs.
+  `cluster deploy/exec/status/ssh`, `suite run/status/collect`, and the
+  `vm` commands that only read or signal (`exec`, `console-log`,
+  `crash-collect`, `nmi`). `suite queue`, `suite flake` and `bisect` make
+  and destroy VMs, so they need what those commands need.
 
 If `doctor` reports that this user is not in the `ltvm` group, that is
 for the human to fix (`sudo usermod -aG ltvm <user>`, then a new login);
@@ -88,9 +95,13 @@ that has already imported the old code, so the rest of the task then
 reads new files with old logic. Finish what you are doing, update
 between tasks, and re-run.
 
+A second notice, `ltvm: host setup is older than this ltvm (N < M). Run:
+sudo /usr/local/bin/ltvm install`, means an update added an install step
+this host has not run. Treat it the same way.
+
 The notice repeats at most once a day while an update is pending, so
-seeing it once in a session is the expected behaviour -- not a signal
-that a previous update attempt failed.
+seeing it once in a session is expected, not a signal that an earlier
+update failed.
 
 In auto-update mode an interactive run pulls and reinstalls first, then
 exits without running the command.  `--no-update` (before or after the

@@ -1,9 +1,7 @@
 # Crashes and hangs
 
 ```bash
-ltvm vm console-log co1-single
-ltvm vm snapshot co1-single before-test
-ltvm vm restore co1-single [tag]
+ltvm vm console-log co1-single                # the serial console's tail
 ltvm vm exec co1-single lctl dl               # run a command; exit = its rc
 ltvm vm nmi co1-single                        # NMI -> panic + dump
 ltvm vm crash-collect co1-single --mod-dir <build>
@@ -29,7 +27,10 @@ A command whose ssh drops mid-run (`vm exec` exits 255) may mean the
 guest panicked: `vm exec` says so and names `console-log` and
 `crash-collect` for it.
 
-`crash-collect` takes the newest dump (from the host, or from the
+## Collecting the dump
+
+`crash-collect` copies to `~/ltvm-crashes` (`--outdir DIR`); `--trigger`
+panics the VM first. It takes the newest dump (from the host, or from the
 guest's `/var/crash` under `--kdump`), resolves the matching vmlinux
 itself and verifies its ELF build-id against the running kernel, exiting
 non-zero when it finds no vmlinux at all. When the only vmlinux is from
@@ -37,6 +38,6 @@ another build, or either build-id cannot be read (a stopped VM has no
 running kernel to ask), it uses that vmlinux and prints a warning naming
 it: do not trust symbols from it until you have checked. A host dump is
 collected from a stopped VM too. Pass the `.ko` directory of the build
-that **crashed**
--- a `git checkout` does not rebuild, so the modules on disk are
-whatever was built last. For reading the dump afterwards, see the crash triage skill.
+that **crashed**: a `git checkout` does not rebuild, so the modules on
+disk are whatever was built last. For reading the dump afterwards, see
+the crash triage skill, if you have one.

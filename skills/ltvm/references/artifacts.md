@@ -3,10 +3,11 @@
 `ltvm target fetch` is the fast path, and a fetched image already has
 Lustre baked in -- `ltvm create` then `ltvm llmount` gives a mounted
 filesystem with no build at all, and `ltvm cluster create ...
---image-lustre --mount` a mounted cluster (see Clusters). Build locally only when a target has no
-release, or when the kernel or image genuinely needs to change:
-`ltvm build all rocky9 --lustre-tree <tree>` rebuilds only what is stale,
-`--force` rebuilds everything, and `ltvm build status` shows what is.
+--image-lustre --mount` a mounted cluster (clusters.md). Build locally
+only when a target has no release, or when the kernel or image genuinely
+needs to change: `ltvm build all rocky9 --lustre-tree <tree>` rebuilds
+only what is stale, `--force` rebuilds everything, and `ltvm build
+status` shows what is (`--why` names the input that moved).
 
 When a local container, kernel or image turns stale after `ltvm update`
 or a pull, check for a newer release before rebuilding: an update that
@@ -16,6 +17,8 @@ from 20 minutes to over an hour. Rebuild locally when no release has
 caught up (`ltvm target fetch <target> --dry-run` says what it would
 take). A release rebuilt for the same kernel version (new config or
 image) makes fetch stop and ask for `--replace`.
+
+## Which kernel an image and a VM go with
 
 Images are per-kernel. A target with two kernels has an image for each,
 so `--kernel <name>` on `build image` and on `create` picks which one,
@@ -37,10 +40,10 @@ disks, a few GB each. A build warns when the disk is nearly full;
 `ltvm clean` then previews what can go (superseded kernels and images,
 dead ltvm podman images, your suite queue templates unused for a week)
 and lists VMs idle for two weeks, and `ltvm clean --apply` removes all
-but the VMs.  `--template-days 0` takes every template no VM uses; the
-next queue builds what it needs again.  It leaves podman images
-alone while another ltvm builds, loads or removes some, and says so: run
-it again after.
+but the VMs. `--template-days 0` takes every template no VM uses; the
+next queue builds what it needs again. It leaves podman images alone
+while another ltvm builds, loads or removes some, and says so: run it
+again after.
 
 ## Sharing what was built
 

@@ -4,7 +4,7 @@
 ltvm cluster create co2 mgs+mds:co2-mds:1 oss:co2-oss:3 client:co2-client
 ltvm cluster deploy co2 --build <tree> --mount
 ltvm cluster exec co2 oss 'lctl dl'        # every node with the role
-ltvm cluster exec co2 co2-oss2 'lctl dl'   # one node by name
+ltvm cluster exec co2 co2-client 'lfs df'  # one node by name
 ltvm cluster status co2
 ltvm cluster llumount co2                  # llmount to mount it again
 ltvm cluster stop co2                      # start to bring it back
@@ -26,38 +26,25 @@ cluster on a kernel an older branch still supports:
 ltvm cluster create co2 --kernel 5.14-rhel9.3 mgs+mds:co2-mds:1 oss:co2-oss:2
 ```
 
-`--variant` and `--wait` work the same way. `cluster start` takes
-`--wait`, and `cluster destroy` accepts `--force`/`--yes` though it
-never prompts.
+`--variant` works the same way. `--wait SECONDS`, on `cluster create` and
+`cluster start`, waits for room on the host (host-room.md), and `cluster
+destroy` accepts `--force`/`--yes` though it never prompts.
 
 `cluster create` and `cluster destroy` need `sudo` in front on a host
-that is not set up for unprivileged VMs (see Root).
+that is not set up for unprivileged VMs (`ltvm doctor` says).
 
 Every node's `/etc/hosts` names every member of its cluster, written by
 `cluster create` and again by each `cluster deploy`, so the nodes find
 each other without the host's DNS. A cluster created by an older ltvm
 gets it at its next `cluster deploy`.
 
-With two or more clients, `cluster deploy` mounts the first client's NFS share
-at `/mnt/shared` on every node and defaults `SHARED_DIRECTORY` to
+With two or more clients, `cluster deploy` mounts the first client's NFS
+share at `/mnt/shared` on every node and defaults `SHARED_DIRECTORY` to
 it. Lustre's sanity-pcc and sanity-hsm suites need this shared path.
 
 A cluster record whose VMs are all gone, because they were destroyed one
 by one, is removed with the last of them, and `cluster create` replaces
 one it finds.
-
-## Waiting for ssh
-
-Create and start wait up to 120 seconds (cluster create, 400 per node)
-for a guest to answer ssh,
-longer (up to 600) while its console shows it still booting, and stop
-sooner if its QEMU exits. A host busy enough to run out of that ("SSH
-not ready after ...") wants `LTVM_SSH_TIMEOUT=<seconds>` exported, not a
-retry. That error ends with the last thing ssh said: read it
-before blaming a slow boot. An ssh that fails on the host itself, such
-as a config file with bad owner or permissions, stops the wait at once
-with "fails on this host, not in the guest"; `ltvm doctor` checks the
-ssh client config.
 
 ## Is it healthy? Recovery state
 
@@ -83,7 +70,6 @@ later deploys keep it until `--mdt-placement round-robin`.
 
 ## The images' own Lustre, with no tree or build
 
-**A cluster on the images' Lustre, with no tree or build:**
 `--image-lustre` runs the Lustre each node's image was built with (a
 fetched image's packaged Lustre, `lustre_version` in the image's
 `meta.json`), for a reference run or to check whether a failure happens
@@ -94,7 +80,7 @@ and that no deploy has replaced it, and prints each node's version.
 ldiskfs only: the published images have no ZFS.
 
 ```bash
-sudo ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 \
+ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 \
     client:co2-c --image-lustre --mount        # one command, mounted
 ltvm cluster deploy co2 --image-lustre --mount  # an existing cluster
 ltvm suite run co2 sanity --wait
@@ -113,10 +99,11 @@ target, so one cluster can mix targets.  That node boots its target's
 default kernel and base variant (`--kernel` and `--variant` name things
 in the cluster-wide target); `--node-kernel VM=KERNEL` gives it another
 of its own target's kernels, and `--node-variant VM=VARIANT` one of its
-variants (`--node-variant co9-c1=selinux` for an SELinux client).  `cluster deploy` builds Lustre once per
-distinct target and kernel.  Targets that install Lustre in different
-places (Debian and Ubuntu under /usr/lib, the rest under /usr/lib64)
-mix too: deploy links each node's directory under the other name.
+variants (`--node-variant co9-c1=selinux` for an SELinux client).
+`cluster deploy` builds Lustre once per distinct target and kernel.
+Targets that install Lustre in different places (Debian and Ubuntu under
+/usr/lib, the rest under /usr/lib64) mix too: deploy links each node's
+directory under the other name.
 
 ```bash
 ltvm cluster create co7 rocky9 mgs+mds+oss:co7-srv:4 client:co7-c16k \
@@ -127,7 +114,7 @@ ltvm cluster create co7 rocky9 mgs+mds+oss:co7-srv:4 client:co7-c16k \
 role. `--node-nvme co2-client=2G` adds a drive to one node. Repeat
 either flag for more drives. `cluster status` shows each node's drives.
 
-### Two Lustre trees on one cluster (interop)
+## Two Lustre trees on one cluster (interop)
 
 `cluster deploy --server-only` builds for and deploys to the server
 nodes alone, and `--client-only` to the pure clients alone; the other
@@ -145,22 +132,24 @@ ltvm cluster deploy co8 --build $CO/1 --client-only --mount
 `--server-only --mount` mounts the servers only, from the MGS node with
 the servers' own scripts; a 2.15.x llmount.sh lacks `--server-only`,
 and ltvm does what it does instead.  A node that is both a server and a
-client counts as a server.  A mount that leaves a target, or the
+client counts as a server.  `--node VM` (repeatable) deploys to the nodes
+you name.  To run whole suites on two versions, use a queue
+(queue-shapes.md, "Interop").  A mount that leaves a target, or the
 client, unmounted fails even when llmount.sh exits 0.
 
-### Page sizes larger than 4 KiB
+## Page sizes larger than 4 KiB
 
 `rocky10-16k` (aarch64, 6.12-rhel10.2) is rocky10 with
-`CONFIG_ARM64_16K_PAGES`, for finding Lustre `PAGE_SIZE > 4096` bugs.
-It runs at full speed under Apple Silicon HVF, whose CPUs have only the
-4K and 16K translation granules; `rocky9-64k` cannot boot there except
-under `LTVM_FORCE_TCG=1` (emulated, very slow).  Neither has a
-published release: `ltvm build all rocky10-16k --lustre-tree <tree>`.
-Start with a 16K client against 4K servers (as above); move the servers
-to 16K once that passes.  Distro userspace needs nothing special: EL
-aarch64 binaries are built with 64K segment alignment.
+`CONFIG_ARM64_16K_PAGES`, for finding Lustre `PAGE_SIZE > 4096` bugs. It
+runs at full speed under Apple Silicon HVF, whose CPUs have only the 4K
+and 16K translation granules; `rocky9-64k` cannot boot there except under
+`LTVM_FORCE_TCG=1` (emulated, very slow).  Neither has a published
+release: `ltvm build all rocky10-16k --lustre-tree <tree>`. Start with a
+16K client against 4K servers (`cluster create co7` above); move the
+servers to 16K once that passes.  Distro userspace needs nothing special:
+EL aarch64 binaries are built with 64K segment alignment.
 
-### SLES clients
+## SLES clients
 
 `opensuse156` (x86_64, client only) is a SLES 15 kernel on an openSUSE
 Leap 15.6 userspace: `6.4-sles15sp7` (the default, Lustre's SLES client
@@ -173,6 +162,9 @@ picks SP6:
 ltvm cluster create co8 rocky9 mgs+mds+oss:co8-srv:4 client:co8-sles \
     --node-target co8-sles=opensuse156 --node-kernel co8-sles=6.4-sles15sp6
 ```
+
+`opensuse160` (x86_64, client only) is SLES 16's kernel,
+`6.12-sles16.0`, on a Leap 16.0 userspace.
 
 ## Shared keys (SSK) and Kerberos
 

@@ -61,8 +61,8 @@ ltvm vm link co3-srv eth2 up
 
 `down` behaves as a dead port does: an RDMA send over it waits until
 the QP's retries run out (`--retry MS` sets that time, 13000 for what
-a ConnectX HCA was seen to take), connects time out, and frames are dropped.
-`--silent` keeps the VM's own carrier up.  docs/SHMRDMA.md has the
+a ConnectX HCA was seen to take), connects time out, and frames are
+dropped. `--silent` keeps the VM's own carrier up.  docs/SHMRDMA.md has the
 detail.
 
 ## IPv6 NIDs
@@ -82,4 +82,4 @@ for n in co6-mds co6-oss co6-c1; do ssh $n lctl list_nids; done
 Mounting needs Lustre 2.17.60 or later (LU-18041); older trees fail
 the mount with "target UUID must be 40 characters or less".  For
 Autotest's review-dne-ipv6 group, use the suite queue's `ipv6` shape
-(below).  docs/IPV6.md in the ltvm checkout has the rest.
+(queue-shapes.md).  docs/IPV6.md in the ltvm checkout has the rest.

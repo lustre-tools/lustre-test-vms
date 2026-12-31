@@ -14,8 +14,8 @@ installs by wildcard (`sanity.d/*.ltsh`, `except/*.ex`) follow the tree
 too: a new or renamed one is added, and one deleted or renamed away is
 removed from the staging and from the VM. `cluster deploy --userspace-only`
 does the same on every node, from the staging an earlier `cluster deploy`
-built. **The tree flag is never positional** -- `--lustre-tree <path>`
-(`cluster deploy` also accepts `--build`).
+built. **The tree flag is never positional**: `--lustre-tree <path>` or
+`--build <path>`, on `deploy-lustre` and `cluster deploy` alike.
 
 On a loaded host the deploy's limits are about progress, not totals: the
 copy stops only after 10 minutes without moving a byte, and each guest
@@ -44,7 +44,7 @@ uses the target's defaults, so a tree built with `build lustre
 ## Two build failures that look like something else
 
 ltvm's build path detects two staleness traps that a host build still
-walks into, and both look like something else:
+walks into:
 
 - `modpost: "ldiskfs_<sym>" [osd_ldiskfs.ko] undefined!` is stale ldiskfs
   staging. The tree's `sources` stamp depends on the series file but not
@@ -62,7 +62,7 @@ walks into, and both look like something else:
 For more OSTs than disks -- sanity-ec wants 8 -- deploy with
 `deploy-lustre --ost-count 8` (or `cluster deploy --ost-count 8`): the
 OSTs past the disks are files in the root filesystem, sized to fit it,
-and later deploys keep the count until `--ost-count 0`.  Later deploys,
+and later deploys keep the count until `--ost-count 0`. Later deploys,
 `--userspace-only` included, keep the `FSTYPE` and the cluster block
 too; `--fstype zfs` with `--userspace-only` pins ZFS on a VM that has it.
 `ltvm suite queue` gives sanity-ec its 8 OSTs by itself: its jobs run
@@ -81,12 +81,12 @@ artifacts are not yours, ZFS builds into `~/.cache/ltvm`.
 
 A ZFS deploy caps the ARC at a quarter of the guest's memory (at least
 640 MiB, below which a large Lustre transaction can hang), since ZFS's
-own default of most of memory runs a VM out of it. `--zfs-arc-max` on `deploy-lustre` and `cluster deploy`, or
-`LTVM_ZFS_ARC_MAX` in the environment (which reaches `suite queue`'s
-deploys), takes `auto`, `off` (ZFS's default), a size (`768M`) or a
-share (`30%`).
+own default of most of memory runs a VM out of it. `--zfs-arc-max` on
+`deploy-lustre` and `cluster deploy`, or `LTVM_ZFS_ARC_MAX` in the
+environment (which reaches `suite queue`'s deploys), takes `auto`, `off`
+(ZFS's default), a size (`768M`) or a share (`30%`).
 
-## Compatibility gate
+## A target refused: the compatibility gate
 
 Before any Lustre-involving build, ltvm checks the tree against the
 target's `lustre.mode`:
@@ -144,6 +144,7 @@ commit) once per kernel and configures `--with-kfi`; `efa` fetches
 Amazon's `efa_verbs.h` (pinned, sha256-checked) for `--enable-efa`. The
 staging gets `kkfilnd.ko`, `kefalnd.ko` and `kfabric.ko`, so after a
 deploy `modprobe kkfilnd kefalnd` works, but `lnetctl net add` fails
-(-ENODATA for kfi, -ENODEV for efa) and nothing more can run them: kfilnd needs a CXI NIC (its
-only provider; HPE's Cassini simulator is not public) and efalnd an EFA
-device, and no software stand-in exists for either.
+(-ENODATA for kfi, -ENODEV for efa) and nothing more can run them:
+kfilnd needs a CXI NIC (its only provider; HPE's Cassini simulator is not
+public) and efalnd an EFA device, and no software stand-in exists for
+either.

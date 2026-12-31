@@ -19,16 +19,23 @@ ltvm vm restore co1-single base --memory
 - A restore refuses, before stopping anything, if a node's config
   (vCPUs, memory, NICs, disks, kernel) changed since the snapshot, or
   QEMU did, except to a newer one for a VM whose machine type ltvm
-  recorded (`MACHINE=` in its .info).  Redeploying is fine: restore puts the old deploy back.
+  recorded (`MACHINE=` in its .info).  Redeploying is fine: restore puts
+  the old deploy back.
 - Guest wall clocks resume from the snapshot's moment, so they lag the
   host by the snapshot's age.  Do not step them: Lustre would evict.
-- Refused: `--p2pmem`, passthrough NICs,
-  `--ost-pi`, `--nvme` disks on QEMU before 11.1, macOS.  Failover pairs, shmrdma, shmnet, SoftRoCE and extra TCP NICs,
+- Refused: `--p2pmem`, passthrough NICs, `--ost-pi`, `--nvme` disks on
+  QEMU before 11.1, macOS, and a host not set up for unprivileged VMs.
+  Failover pairs, shmrdma, shmnet, SoftRoCE and extra TCP NICs,
   `--disk-prealloc` and aarch64 guests are verified.
 - A failed restore leaves the nodes stopped: restore again.
 - `cluster destroy` and `destroy` delete the snapshots.  Details:
-  docs/CLUSTER_SNAPSHOTS.md in the ltvm repo.
+  docs/CLUSTER_SNAPSHOTS.md in the ltvm checkout.
 - `ltvm suite queue --snapshots` does this for every machine: it mounts
   once, saves the mount, and restores it before each later job instead
   of cleaning up and formatting.  Shapes it cannot save (failover
-  pairs, the devices above) format as before; the plan says which.
+  pairs, shmrdma, shmnet, the refused devices above) format as before;
+  the plan says which.
+- Without `--memory`, `ltvm vm snapshot co1-single before-test` and `ltvm
+  vm restore co1-single [tag]` (no tag: list them) save and put back the
+  root disk alone, not the MDT and OST disks, and stop and restart a
+  running VM to do it.

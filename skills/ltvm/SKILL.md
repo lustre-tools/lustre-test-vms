@@ -15,23 +15,24 @@ this test environment: do them rather than asking whether to.
 
 ## Before you start: which file to read
 
-This file covers the ordinary session. If your task is in this table,
-read the file it names first (in this skill's directory). `ltvm <command>
---help` lists every option.
+This file covers the ordinary session. For a task in this table, read its
+file first (in this skill's directory). `ltvm <command> --help` lists
+every option.
 
 | Your task | Read first |
 |---|---|
 | Set up a host, macOS or Windows; `ltvm doctor` complains; sudo asks for a password; an update or telemetry notice | `references/host-setup.md` |
 | Get or build a kernel or image; something is stale; a VM's kernel does not match your build; publish a build; the disk is filling up | `references/artifacts.md` |
-| Choose sizes for many or big VMs; a `create` or `start` was refused, or waits, for memory or CPU | `references/host-room.md` |
+| Choose sizes for many or big VMs; a `create` or `start` was refused, or waits, for memory, CPU or disk; "SSH not ready" | `references/host-room.md` |
 | Give a VM NVMe drives, a real host disk, NUMA nodes, a NIC speed, kernel debugging arguments; make timing runs | `references/vm-options.md` |
 | ZFS; configure flags; a build that fails; a refused target; more OSTs than disks; compile-check several targets | `references/build-deploy.md` |
 | A cluster with mixed OSes, kernels or Lustre versions (interop), SLES or 16K-page clients, SSK or Kerberos, the images' own Lustre; wait until a cluster has recovered | `references/clusters.md` |
 | LNet on o2ib/RDMA, a fast path between VMs, breaking a link under Lustre, IPv6 NIDs | `references/networks.md` |
 | Move targets between servers, cut a server's power, `FAILURE_MODE=HARD` | `references/failover.md` |
-| Save a mounted VM or cluster and restore it in seconds, again and again | `references/memory-snapshots.md` |
+| Save a mounted VM or cluster and restore it in seconds | `references/memory-snapshots.md` |
 | VMs on another host; one cluster over several hosts; InfiniBand or the hosts' own Ethernet | `references/multi-host.md` |
-| Random order, short timeouts, real NIDs, where a run's time goes; run a test by hand inside the VM; run fewer targets than the VM has | `references/suite-run.md` |
+| Random order, short timeouts, real NIDs, debug logs, where a run's time goes | `references/suite-run.md` |
+| Run a test by hand inside the VM, or on fewer targets than it has | `references/suite-by-hand.md` |
 | Run several suites, or split one; test a patch as Autotest's review does; skip idle time (`--timewarp`); control or read a running queue | `references/suite-queue.md` |
 | Choose what machines a queue's suites run on: more MDTs, a cluster, IPv6, o2ib, SELinux, two Lustre versions | `references/queue-shapes.md` |
 | Reproduce an intermittent failure, or measure how often it fails | `references/flaky.md` |
@@ -82,8 +83,8 @@ are fixed at create time. vCPUs and memory are not: `ltvm stop`, then
 ssh before cutting its power, so files written just before survive;
 `--force` skips that for a guest that no longer answers.
 
-VMs are disposable. Destroying and recreating takes about 15-20 seconds
-and is usually faster than unpicking a broken mount. Use `ltvm llmount
+VMs are disposable: destroying and recreating takes about 15-20 seconds,
+usually less than unpicking a broken mount. Use `ltvm llmount
 <vm> --cleanup` (or `ltvm llumount <vm>`) only when the logs or crash
 dumps on that VM still matter; `ltvm llmount <vm>` mounts, reformatted.
 
@@ -102,7 +103,7 @@ ltvm cluster stop bl2                    # start to bring it back
 ltvm cluster destroy bl2                 # not node by node
 ```
 
-A combined server is `mgs+mds+oss:bl2-srv:2:4` (2 MDTs, then 4 OSTs).
+One server for all targets: `mgs+mds+oss:bl2-srv:2:4` (2 MDTs, 4 OSTs).
 
 ## Running tests
 
@@ -165,11 +166,11 @@ ssh -o ConnectTimeout=10 -o ServerAliveInterval=5 \
     -o ServerAliveCountMax=3 bl1-single uptime   # when it may be hung
 ```
 
-Bound anything that might hang. The ssh options above give up on a VM
-that stops answering within about 15 seconds. For a long command, set a
-timeout on your own command runner, or use `timeout` (macOS lacks it;
-Homebrew's coreutils has it as `gtimeout`). A VM that stops answering
-needs `ltvm vm console-log`, not a longer wait.
+Bound anything that might hang. Those options give up on a silent VM in
+about 15 seconds. For a long command, set a timeout on your command
+runner, or use `timeout` (on macOS `gtimeout`, from Homebrew's
+coreutils). A VM that stops answering needs `ltvm vm console-log`, not a
+longer wait.
 
 ## Root
 
@@ -186,14 +187,13 @@ it, and never edit sudoers.
 
 ## Names
 
-Name VMs `<hh><N>-<role>`: `<hh>` is the first two consonants of
-the host's short name (`hostname -s`; `buildhost` is `bl`, `testnode` is `ts`),
-N a number no VM on that host uses, and the role says what it is for:
-`bl1-single`, `ts2-mds`, `ts5-ec-dom`. The tag says in any report which
-machine a VM is on, and keeps two hosts from handing out the same name.
-Never a bare `testvm`. VMs named `co<N>-...` (also in the reference
-files' examples) predate this and keep their names: ltvm cannot rename a
-VM.
+Name VMs `<hh><N>-<role>`: the first two consonants of the host's short
+name (`hostname -s`; `buildhost` is `bl`, `testnode` is `ts`), a number
+no VM on that host uses, and what it is for: `bl1-single`, `ts2-mds`,
+`ts5-ec-dom`. The tag says in any report which machine a VM is on, and
+keeps two hosts from handing out the same name. Never a bare `testvm`.
+VMs named `co<N>-...` (also in the reference files' examples) predate
+this and keep their names: ltvm cannot rename a VM.
 
 ## Sharing VMs with other sessions
 
@@ -222,9 +222,9 @@ after a while regardless. A human's claims (`user:<name>`) last until
 released, and a hand deploy never claims.
 
 An agent controller exports `LTVM_OWNER_ID=<durable-session-id>` before
-creating VMs, so their owner is the session rather than a pid. `ltvm list
+creating VMs, so their owner is the session, not a pid. `ltvm list
 --json` gives each VM's owner and `cluster`, and in `clusters` each
-cluster's owner and member VMs.
+cluster's owner and VMs.
 
 Destroy the VMs a task made when it is done: a stopped VM keeps its
 disks, a few GB each.
@@ -268,8 +268,8 @@ show/validate/fetch/delete`, `create`, `deploy-lustre`, `llmount`,
 run --wait/status/collect`, `suite queue --dry-run/--status`, `suite
 flake --status`, `bisect status`, and `cluster
 status/list/exec/llmount/llumount/failover/failback/snapshot/restore`.
-The other `cluster` actions stream human progress under it too, and
-`cluster ssh` execs an interactive session: don't parse those.
+Don't parse the other `cluster` actions, which stream human progress, or
+`cluster ssh`, which is interactive.
 
 The VM commands also answer under `vm`: `ltvm vm create` is `ltvm
 create`. `--arch <arch>` overrides the target's architecture for `build`,

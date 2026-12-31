@@ -2,22 +2,7 @@
 
 **For more than one suite, or a suite split across VMs, use `ltvm
 suite queue`** rather than making a VM per suite by hand.  It cuts the
-suites into jobs using local timings and the host's expected capacity.
-The planner compares cuts up to the default 40-minute chunk length and
-normally picks the earliest projected finish. `--target-minutes M` picks the
-first cut projected to finish within M minutes, starting with the coarsest.
-If none meets M, it picks the fastest cut. Use `--chunk-minutes` on its own
-to fix the nominal chunk length. The queue targets 85% of the memory and
-CPU room left by host admission, with the disk floor still in force.
-Resource estimates use the queue's suite and shape history where available.
-Host admission supplies the fallback estimates.
-`--resource-target PERCENT` changes that share. `--max-vms` and
-`--max-clusters` are optional caps with no default count for new queues.
-Long jobs go first, and a blocked cluster
-gets an estimated reservation. Other jobs can fill spare room while preserving
-that start. Workers reuse the machines that fit their next job and destroy
-machines whose room the rest of the queue can use. A dry run shows the
-estimated finish and mix of machines over time.
+suites into jobs, makes the machines, reuses them and destroys them.
 
 ```bash
 ltvm suite queue sanity sanity-pfl sanity-sec:SHARED_KEY=true \
@@ -35,6 +20,10 @@ ltvm suite queue --review [--zfs] ... # the suites review testing runs on a patc
 ltvm suite queue ... --host local --host big1   # suites spread over hosts
 ```
 
+The runner stays in the foreground, so start it in the background and
+read `--status DIR`.  Which machines a suite runs on, and how to give it
+others, is in queue-shapes.md.
+
 A suite inside a subtest (sanity-compr's and sanity-dom's sanity and
 sanityn) is cut into jobs too, reported as `sanity-compr/sanity`, and
 any failure inside fails sanity-compr's `test_sanity`. Select it with
@@ -48,6 +37,28 @@ scripts, which ltvm reads out of the image file (debugfs, no VM), and
 its last line names the version.  It does not go with `--zfs`,
 `--server-tree`, `--deploy-opt` or `--changed-since`.
 
+## How many machines, and how long the jobs
+
+The queue cuts suites into jobs using local timings and the host's
+expected capacity.  The planner compares cuts up to the default 40-minute
+chunk length and normally picks the earliest projected finish.
+`--target-minutes M` picks the first cut projected to finish within M
+minutes, starting with the coarsest.  If none meets M, it picks the
+fastest cut.  Use `--chunk-minutes` on its own to fix the nominal chunk
+length.
+
+The queue targets 85% of the memory and CPU room left by host admission,
+with the disk floor still in force; `--resource-target PERCENT` changes
+that share.  `--max-vms` and `--max-clusters` are optional caps with no
+default count for new queues.  Resource estimates use the queue's suite
+and shape history where available; host admission supplies the fallback.
+
+Long jobs go first, and a blocked cluster gets an estimated reservation.
+Other jobs can fill spare room while preserving that start.  Workers
+reuse the machines that fit their next job and destroy machines whose
+room the rest of the queue can use.  A dry run shows the estimated finish
+and mix of machines over time.
+
 ## Results
 
 Results land in the queue dir (`./ltvm-suite/queue-<date>-<time>/`,
@@ -60,26 +71,7 @@ to or destroys a VM or cluster another owner made.
 
 ## While it runs
 
-Change a running queue's target with `--set DIR --resource-target PERCENT`,
-or set a machine cap with `--max-vms N` or `--max-clusters N`. A decrease
-allows active jobs to finish before reclaiming their machines. Stop a runner with
-`--stop DIR`, never `pkill -f` (its pattern also matches your own ssh
-command line): it ends as Ctrl-C does, the guests' runs go on, and
-`--resume DIR` picks them up.  The queue makes a machine only while the
-filesystem holding the VM disks keeps `--disk-floor` (default 15G) free
-after the machines have grown, waits otherwise (`ltvm create` refuses,
-or waits under `--wait`, by the same floor for the VM it makes), and resumes its own
-guests QEMU paused on a full disk (io-error) once there is room;
-`--status` shows the free space, any such guests, and what the queue is
-short of when it makes no more machines.
-
-Several queues on one host share it by `--weight` (default 1): each
-gets its weight over the sum of the running queues' weights, a queue
-needing less leaves the rest to the others, and freed room goes to the
-queue furthest below its share. A queue started on a full host reaches
-its share as the others' jobs finish; nothing is evicted for it. VMs
-you make by hand are admitted as before and are never held for a
-queue. To see where things stand:
+To see where things stand:
 
 ```bash
 ltvm suite queue --status DIR --json   # jobs, work left, finish estimate
@@ -87,6 +79,30 @@ ltvm suite queue --status              # every queue running here
 ltvm host capacity --json              # room to admit now, and each
                                        # queue's weight, share and use
 ```
+
+Change a running queue's target with `--set DIR --resource-target
+PERCENT`, or set a machine cap with `--max-vms N` or `--max-clusters N`.
+A decrease allows active jobs to finish before reclaiming their machines.
+
+Stop a runner with `--stop DIR`, never `pkill -f` (its pattern also
+matches your own ssh command line): it ends as Ctrl-C does, the guests'
+runs go on, and `--resume DIR` picks them up.
+
+The queue makes a machine only while the filesystem holding the VM disks
+keeps `--disk-floor` (default 15G) free after the machines have grown,
+waits otherwise (`ltvm create` refuses, or waits under `--wait`, by the
+same floor for the VM it makes), and resumes its own guests QEMU paused
+on a full disk (io-error) once there is room; `--status` shows the free
+space, any such guests, and what the queue is short of when it makes no
+more machines.
+
+Several queues on one host share it by `--weight` (default 1): each
+gets its weight over the sum of the running queues' weights, a queue
+needing less leaves the rest to the others, and freed room goes to the
+queue furthest below its share. A queue started on a full host reaches
+its share as the others' jobs finish; nothing is evicted for it. VMs
+you make by hand are admitted as before and are never held for a
+queue.
 
 ## A patch: which subtests to run
 
@@ -101,6 +117,7 @@ the queue fails (exit 5 when nothing else failed) if one fails, skips
 or has no result, and the summary lists each one's outcome.
 `--require ran` lets a mandatory subtest skip (still printed as a
 warning); `--require none` only reports.
+
 The plan ends with the whole queue's estimated cost in GB-hours of
 guest RAM: what the dial ranked and kept, mandatory subtests, those
 that always run, and each job's fixed setup.  The dial's own share is
@@ -120,26 +137,27 @@ dial` explains how it works and where the numbers come from.
 
 ## Skipping idle time
 
-`--timewarp` skips idle guest time on single x86_64 Rocky 8/9/10,
-Debian 13, mainline or Ubuntu 26.04 server VMs, and on aarch64 Rocky 9/10
-VMs on arm64 Linux or an Apple silicon Mac. Cluster jobs and single
-VMs on unsupported targets or with NVMe PI run in ordinary time. The option defaults to off.
-Try `ltvm suite queue --review --subtests-key split --timewarp
---lustre-tree <tree> --dry-run` to see the clock mode of each job.
-Resume keeps the planned modes.
-Results record the skipped time, and only ordinary jobs train the
-timing store. A phase (setup, a subtest, cleanup) that skips more than
+`--timewarp` skips idle guest time on single x86_64 Rocky 8/9/10, Debian
+13, mainline or Ubuntu 26.04 server VMs, and on aarch64 Rocky 9/10 VMs on
+arm64 Linux or an Apple silicon Mac. Cluster jobs and single VMs on
+unsupported targets or with NVMe PI run in ordinary time. The option
+defaults to off. (For one VM without a queue: `ltvm create --timewarp`,
+then `ltvm suite run --timewarp`.) Try `ltvm suite queue --review
+--subtests-key split --timewarp --lustre-tree <tree> --dry-run` to see
+the clock mode of each job. Resume keeps the planned modes. Results
+record the skipped time, and only ordinary jobs train the timing store. A
+phase (setup, a subtest, cleanup) that skips more than
 `--timewarp-budget` guest seconds (1800 by default) without
-test-framework progress returns the run to ordinary time, so a hung
-test ends by the queue's deadline; `guard` in timewarp.json names it.
+test-framework progress returns the run to ordinary time, so a hung test
+ends by the queue's deadline; `guard` in timewarp.json names it.
 `--timewarp-vcpus N` gives the time warp jobs' VMs N vCPUs instead of
 `--vcpus`. On recovery-small, 2 vCPUs ran about as fast as 4 on two
-thirds of the host CPU, but fewer vCPUs can hide races.
-Read `docs/TIMEWARP.md` before relying on it.
+thirds of the host CPU, but fewer vCPUs can hide races. Read
+`docs/TIMEWARP.md` before relying on it.
 
 ## One queue over several hosts
 
-**One queue over several hosts:** `--host`, once for each.
+Give `--host` once for each host:
 
 ```bash
 ltvm suite queue --review --lustre-tree ~/lustre-release --kernel 5.14-rhel9.9 \
