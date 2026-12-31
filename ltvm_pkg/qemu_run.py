@@ -1442,6 +1442,11 @@ def _fork_ram_backend(
 ) -> tuple[str, str]:
     """The kind of backend that is a fork's or a fork template's RAM, and
     its options but the id and size."""
+    if vm.shared_ram and macos:
+        # macOS memory has no path by which ltvm could fill it.  QEMU saves
+        # and loads it with the devices, as x-ignore-shared leaves out only
+        # the RAM in a file.
+        return shmrdma.SHARED_RAM_BACKEND, ",share=on"
     if (vm.fork_mb and not incoming) or (vm.cluster_fork and ram is None):
         # Never the template's file, which a boot would write to.
         if vm.shared_ram:
