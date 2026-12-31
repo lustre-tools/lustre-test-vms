@@ -1,0 +1,178 @@
+Optionally carry out small page cache requests in the calling thread
+
+Handing a request to a worker thread and waking up for its completion costs
+more than copying a few pages.  With inline-max=SIZE the file driver does
+buffered requests of up to SIZE itself: reads when all the data is cached,
+writes when they need no page read first.  O_DIRECT, FUA, zoned and misaligned
+requests go to a worker thread as before, and so does everything by default.
+
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -166,6 +166,7 @@
+     uint64_t locked_shared_perm;
+ 
+     uint64_t aio_max_batch;
++    uint64_t inline_max;
+ 
+     int perm_change_fd;
+     int perm_change_flags;
+@@ -624,6 +625,11 @@
+             .type = QEMU_OPT_BOOL,
+             .help = "invalidate page cache during live migration (default: on)",
+         },
++        {
++            .name = "inline-max",
++            .type = QEMU_OPT_SIZE,
++            .help = "largest cached request to do without a thread (default: 0)",
++        },
+ #endif
+         {
+             .name = "x-check-cache-dropped",
+@@ -693,6 +699,7 @@
+ #endif
+ 
+     s->aio_max_batch = qemu_opt_get_number(opts, "aio-max-batch", 0);
++    s->inline_max = qemu_opt_get_size(opts, "inline-max", 0);
+ 
+     locking = qapi_enum_parse(&OnOffAuto_lookup,
+                               qemu_opt_get(opts, "locking"),
+@@ -2575,6 +2582,73 @@
+ }
+ #endif
+ 
++#ifdef __linux__
++/*
++ * Read from the page cache.  Returns false, leaving the request to a worker
++ * thread, if any of the data is not there, on a short read and on errors.
++ */
++static bool raw_read_cached(int fd, const struct iovec *iov, int niov,
++                            off_t offset, size_t bytes)
++{
++#if defined(CONFIG_PREADV2) && defined(RWF_NOWAIT)
++    return preadv2(fd, iov, niov, offset, RWF_NOWAIT) == bytes;
++#else
++    return false;
++#endif
++}
++
++/*
++ * Whether a write that starts or ends at @offset would not have to read the
++ * page there from the disk first.
++ */
++static bool raw_write_edge_cached(int fd, uint64_t offset)
++{
++    char c;
++    struct iovec iov = { .iov_base = &c, .iov_len = 1 };
++
++    return QEMU_IS_ALIGNED(offset, qemu_real_host_page_size()) ||
++           raw_read_cached(fd, &iov, 1, offset, 1);
++}
++
++/*
++ * Handing a request to a worker thread takes many times longer than copying a
++ * few pages to or from the page cache, so carry out small requests here if
++ * they are not expected to wait for the disk.  A write can still block, for
++ * example when the host throttles writers because too much memory is dirty.
++ * That is why this is opt-in.
++ *
++ * Returns false if the request must go to a worker thread.
++ */
++static bool raw_rw_inline(BlockDriverState *bs, RawPosixAIOData *acb,
++                          int flags, int *ret)
++{
++    BDRVRawState *s = bs->opaque;
++    uint64_t end = acb->aio_offset + acb->aio_nbytes;
++
++    if (!s->inline_max || acb->aio_nbytes > s->inline_max ||
++        (s->open_flags & O_DIRECT) || bs->bl.zoned != BLK_Z_NONE) {
++        return false;
++    }
++
++    switch (acb->aio_type) {
++    case QEMU_AIO_READ:
++        *ret = 0;
++        return raw_read_cached(acb->aio_fildes, acb->io.iov, acb->io.niov,
++                               acb->aio_offset, acb->aio_nbytes);
++    case QEMU_AIO_WRITE:
++        if ((flags & BDRV_REQ_FUA) ||
++            !raw_write_edge_cached(acb->aio_fildes, acb->aio_offset) ||
++            !raw_write_edge_cached(acb->aio_fildes, end)) {
++            return false;
++        }
++        *ret = handle_aiocb_rw(acb);
++        return true;
++    default:
++        return false;
++    }
++}
++#endif /* __linux__ */
++
+ static int coroutine_fn GRAPH_RDLOCK
+ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
+            QEMUIOVector *qiov, int type, int flags)
+@@ -2654,6 +2728,11 @@
+     };
+ 
+     assert(qiov->size == bytes);
++#ifdef __linux__
++    if (raw_rw_inline(bs, &acb, flags, &ret)) {
++        goto out;
++    }
++#endif
+     ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
+     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
+         /* TODO Use pwritev2() instead if it's available */
+--- a/meson.build
++++ b/meson.build
+@@ -2632,6 +2632,7 @@
+ config_host_data.set('CONFIG_MEMALIGN', cc.has_function('memalign'))
+ config_host_data.set('CONFIG_PPOLL', cc.has_function('ppoll'))
+ config_host_data.set('CONFIG_PREADV', cc.has_function('preadv', prefix: '#include <sys/uio.h>'))
++config_host_data.set('CONFIG_PREADV2', cc.has_function('preadv2'))
+ config_host_data.set('CONFIG_PTHREAD_FCHDIR_NP', cc.has_function('pthread_fchdir_np'))
+ config_host_data.set('CONFIG_SENDFILE', cc.has_function('sendfile'))
+ config_host_data.set('CONFIG_SETNS', cc.has_function('setns') and cc.has_function('unshare'))
+--- a/qapi/block-core.json
++++ b/qapi/block-core.json
+@@ -3360,6 +3360,16 @@
+ #     cache.direct=off.  Currently only supported on Linux hosts.
+ #     (default: on, since: 4.0)
+ #
++# @inline-max: largest request, in bytes, to carry out in the thread
++#     that submits it rather than in a worker thread.  Applies only to
++#     @aio 'threads' with cache.direct=off, to reads that the page
++#     cache can serve and to writes that need no read from the disk
++#     and no flush.  A write can still block, for example while the
++#     host throttles writers, and holds up everything else in the
++#     thread, so the device should have an IOThread.  0 disables this.
++#     Currently only supported on Linux hosts.  (default: 0, since
++#     12.0)
++#
+ # @x-check-cache-dropped: whether to check that page cache was dropped
+ #     on live migration.  May cause noticeable delays if the image
+ #     file is large, do not use in production.  (default: off)
+@@ -3387,6 +3397,8 @@
+             '*aio-max-batch': 'int',
+             '*drop-cache': {'type': 'bool',
+                             'if': 'CONFIG_LINUX'},
++            '*inline-max': {'type': 'size',
++                            'if': 'CONFIG_LINUX'},
+             '*x-check-cache-dropped': { 'type': 'bool',
+                                         'features': [ 'unstable' ] } },
+   'features': [ { 'name': 'dynamic-auto-read-only',
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -1579,6 +1579,13 @@
+             Descriptor API if available, otherwise no lock is applied.
+             (auto/on/off, default: auto)
+ 
++        ``inline-max``
++            With ``aio=threads`` and the host page cache, requests of up to
++            this many bytes that are not expected to wait for the disk are
++            carried out without a worker thread. This saves host CPU time,
++            but a write that blocks after all holds up the thread, so give
++            the device an ``iothread``. Linux only. (default: 0, never)
++
+         Example:
+ 
+         ::

@@ -39,10 +39,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co3-srv.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co3-srv.qcow2,format=qcow2,if=none,discard=unmap,cache=writeback
+  id=rootfs,file=@ROOT@/vms/overlays/co3-srv.qcow2,format=qcow2,if=none,discard=unmap,cache=writeback,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
@@ -63,17 +65,17 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1
+  virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co3-srv-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback
+  id=disk1,file=@ROOT@/vms/overlays/co3-srv-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback,file.drop-cache=off,file.inline-max=65536
   -drive
-  id=pi-ost1,file=@ROOT@/vms/overlays/co3-srv-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback
+  id=pi-ost1,file=@ROOT@/vms/overlays/co3-srv-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback,file.drop-cache=off
   -device
   nvme,id=pi-ost1,serial=ltpi0cb04678a0c4002d
   -device
   nvme-ns,bus=pi-ost1,drive=pi-ost1,nsid=1,ms=8,mset=0,pi=1,logical_block_size=4096,physical_block_size=4096
   -drive
-  id=pi-ost2,file=@ROOT@/vms/overlays/co3-srv-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback
+  id=pi-ost2,file=@ROOT@/vms/overlays/co3-srv-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback,file.drop-cache=off
   -device
   nvme,id=pi-ost2,serial=ltpi92460878134c91eb
   -device
@@ -119,10 +121,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co3-c1.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co3-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=writeback
+  id=rootfs,file=@ROOT@/vms/overlays/co3-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=writeback,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
@@ -143,7 +147,7 @@ QEMU
   -device
   pvpanic
   -drive
-  id=nvme0,file=@ROOT@/vms/overlays/co3-c1-nvme0.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback
+  id=nvme0,file=@ROOT@/vms/overlays/co3-c1-nvme0.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=writeback,file.drop-cache=off
   -device
   nvme,drive=nvme0,serial=ltvm-co3-c1-nvme0
   -device

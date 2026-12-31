@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import page_reporting, vm_cluster, vm_commands
+from ltvm_pkg import page_reporting, vm_cluster, vm_commands, vm_state
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.ltvm_script import load_ltvm
@@ -152,8 +152,11 @@ class TestLaunch:
             ("empty", b"", False),
         ):
             (tmp_path / name).write_bytes(content)
-            assert page_reporting._has_release(str(tmp_path / name)) is has
-        assert not page_reporting._has_release("/no/such/qemu")
+            found = vm_state.qemu_mentions(
+                str(tmp_path / name), page_reporting._RELEASES
+            )
+            assert found is has
+        assert not vm_state.qemu_mentions("/no/such/qemu", b"x")
         vm = VMInfo(name="m", ip="", arch="aarch64")
         monkeypatch.setattr(page_reporting, "is_macos", lambda: True)
         assert page_reporting.qemu_args(vm) == []

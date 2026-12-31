@@ -279,6 +279,14 @@ def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _plain_disk_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Linux host whose QEMU lacks ltvm's additions, whatever this
+    machine is and has."""
+    monkeypatch.setattr("ltvm_pkg.disk_io.is_macos", _returns(False))
+    monkeypatch.setattr("ltvm_pkg.disk_io.qemu_mentions", _returns(False))
+
+
+@pytest.fixture(autouse=True)
 def _real_artifacts_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
     """A test that did not move ARTIFACTS_DIR must not hold off, or wait
     for, a fetch or a build of the machine it runs on."""

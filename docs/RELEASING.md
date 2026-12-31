@@ -453,7 +453,9 @@ page reporting patch is Linux specific and is enabled only for forked
 suite workers. The `-netdev stream` patch is in the macOS build too, so a
 change to it means a new revision of both packages. ltvm looks for its
 `vnet-hdr` option in the installed QEMU and forks clusters without
-offloads where it is missing.
+offloads where it is missing. From the revision after `-2` the packages
+need libaio, which `ltvm install` installs with them: bump
+`HOST_SETUP_VERSION` together with the version.
 
 ## Rebuilding the macOS QEMU Package
 

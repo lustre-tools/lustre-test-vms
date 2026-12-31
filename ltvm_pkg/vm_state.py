@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import logging
+import mmap
 import os
 import re
 import sys
@@ -69,6 +71,20 @@ def qemu_binary_for_arch(
     ):
         return shutil.which(name) or str(candidate)
     return str(candidate)
+
+
+@functools.cache
+def qemu_mentions(qemu: str, text: bytes) -> bool:
+    """Whether *text* is in the binary *qemu*, for a feature that no
+    option of QEMU's lists."""
+    try:
+        with (
+            open(qemu, "rb") as f,
+            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image,
+        ):
+            return image.find(text) != -1
+    except (OSError, ValueError):
+        return False
 
 
 def accel_for(arch: str) -> str:

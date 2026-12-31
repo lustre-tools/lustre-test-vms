@@ -28,13 +28,11 @@ against 1193 at the end.
 from __future__ import annotations
 
 import configparser
-import functools
-import mmap
 import sys
 
 from . import site_config
 from .host_setup import is_macos
-from .vm_state import VMInfo, qemu_binary_for_arch
+from .vm_state import VMInfo, qemu_binary_for_arch, qemu_mentions
 
 DEFAULT = True
 DEVICE = (
@@ -53,21 +51,9 @@ def site_default() -> bool:
         return DEFAULT
 
 
-@functools.cache
-def _has_release(qemu: str) -> bool:
-    try:
-        with (
-            open(qemu, "rb") as f,
-            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image,
-        ):
-            return image.find(_RELEASES) != -1
-    except (OSError, ValueError):
-        return False
-
-
 def macos_qemu_releases(arch: str) -> bool:
     """Whether a Mac's QEMU for *arch* gives reported memory back."""
-    return _has_release(qemu_binary_for_arch(arch))
+    return qemu_mentions(qemu_binary_for_arch(arch), _RELEASES)
 
 
 def label(value: bool | None) -> str:
