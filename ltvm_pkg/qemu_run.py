@@ -1306,10 +1306,13 @@ def _eth0_args(vm: VMInfo, net: _Network, vhost: bool) -> list[str]:
         + ("" if vm.fork_network else speed),
     ]
     if vm.fork_ram and vm.fork_network:
+        # Lets the nodes send each other 64 KiB segments without checksums.
+        vnet = fork_net.has_vnet_hdr(Path(vm.fork_network))
         args += [
             "-netdev",
             "stream,id=forklan,addr.type=unix,server=off,addr.path="
-            + vm.fork_network.replace(",", ",,"),
+            + vm.fork_network.replace(",", ",,")
+            + (",vnet-hdr=on" if vnet else ""),
             "-device",
             f"{_NET_DRIVER},netdev=forklan,mac={vm.mac}{nic_opts}" + speed,
         ]

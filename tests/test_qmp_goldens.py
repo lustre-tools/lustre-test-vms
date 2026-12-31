@@ -286,10 +286,12 @@ def test_qmp_golden(
     check_golden(DIR / f"{case.name}.txt", "\n".join(lines) + "\n")
 
 
-# Each fixture's shape and cluster create options.
+# Each fixture's shape and cluster create options.  A QEMU with ltvm's
+# vnet-hdr option gets a network that uses it (its socket is "v").
 FORK_SHAPES = {
     "single": (LINUX, "single", []),
     "cluster": (LINUX, "cluster", []),
+    "cluster-vnet-hdr": (LINUX, "cluster", []),
     "cluster-shmrdma": (
         LINUX,
         "cluster",
@@ -342,7 +344,8 @@ def test_fork_golden(
             "ram": str(partial / node / vm_fork.RAM),
             "ip": f"10.77.0.{i if clustered else 15}",
         }
-    network = str(host.sockets / ".fn-tpl" / "s") if clustered else ""
+    lan = "v" if name.endswith("vnet-hdr") else "s"
+    network = str(host.sockets / ".fn-tpl" / lan) if clustered else ""
     source = partial / "source.json"
     source.write_text(json.dumps({"network": network, "nodes": config}))
     assert ops.create("tpl", shape, source), capsys.readouterr().err

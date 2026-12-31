@@ -893,9 +893,11 @@ def _fake_forks(host: Host) -> None:
     mp.setattr(mem_packing, "pss_mb", _returns(1000))
 
     @contextlib.contextmanager
-    def network(*, shared: bool = False) -> Iterator[Path]:
+    def network(
+        *, shared: bool = False, vnet_hdr: bool = False
+    ) -> Iterator[Path]:
         host.note("fork network up")
-        yield host.sockets / ".fn-golden" / "s"
+        yield host.sockets / ".fn-golden" / ("v" if vnet_hdr else "s")
         host.note("fork network released by the launcher")
 
     mp.setattr(fork_net, "network", network)

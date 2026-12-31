@@ -1779,6 +1779,55 @@ def test_only_a_failover_template_replaces_hostname(
     assert hidden == (q.ops.nodes("vf1-t1", "c") if failover else [])
 
 
+def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
+    """A QEMU with the vnet-hdr option gets clusters that use it, from
+    templates of their own; other templates keep their keys."""
+    cfg = {
+        "prefix": "vf1",
+        "image_lustre": {"version": "x"},
+        "shapes": suite_shape.shapes_from_args([], {}),
+    }
+    q = suite_queue.Queue(
+        tmp_path,
+        {"config": cfg, "jobs": [], "vms": []},
+        suite_queue.Ops(cfg, tmp_path),
+    )
+    q.fork_cache = fork_cache.Cache(tmp_path / "cache")
+    q.fork_cache.root.mkdir(parents=True)
+    qemu = tmp_path / "qemu"
+    monkeypatch.setattr(
+        suite_fork,
+        "resolve_os_artifacts",
+        lambda *a, **kw: MagicMock(image=qemu, kernel=qemu, arch="x86_64"),
+    )
+    monkeypatch.setattr(
+        suite_fork, "qemu_binary_for_arch", lambda arch: str(qemu)
+    )
+    monkeypatch.setattr(vm_fork, "host_inputs", lambda: {})
+    monkeypatch.setattr(q, "template_disk_bytes", lambda shape: 0)
+    monkeypatch.setattr(q.ops, "owned", lambda *a: False)
+    made = []
+
+    def network(**kw):
+        made.append(kw)
+        raise RuntimeError("no network")
+
+    monkeypatch.setattr(fork_net, "network", network)
+    keys = {}
+    for has, text in ((False, b"vnet-hdr=on|off\0"), (True, b"\0vnet-hdr\0")):
+        # The same path both times: an upgrade under a running queue.
+        qemu.write_bytes(text)
+        for shape in ("single", "cluster"):
+            job = {"shape": shape, "suite": "sanity"}
+            keys[shape, has] = q._template_inputs(job)
+        with pytest.raises(RuntimeError, match="no network"):
+            q._build_template("vf1-t1", job, keys["cluster", has])
+    assert [kw["vnet_hdr"] for kw in made] == [False, True]
+    assert keys["cluster", True].pop("vnet_hdr") is True
+    for (shape, _), key in keys.items():
+        assert "vnet_hdr" not in key, shape
+
+
 def test_a_cluster_fork_does_not_wait_for_another_cluster(
     tmp_path, monkeypatch
 ):

@@ -787,8 +787,12 @@ class Template:
         with contextlib.ExitStack() as stack:
             cluster = self.cluster
             shared = any(src.shared_ram for src in self.sources)
+            # The device state the forks load has the offloads negotiated.
+            vnet_hdr = fork_net.has_vnet_hdr(Path(self.sources[0].fork_network))
             link = (
-                stack.enter_context(fork_net.network(shared=shared))
+                stack.enter_context(
+                    fork_net.network(shared=shared, vnet_hdr=vnet_hdr)
+                )
                 if cluster
                 else None
             )
