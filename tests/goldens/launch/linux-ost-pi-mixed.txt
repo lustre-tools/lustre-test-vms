@@ -39,10 +39,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co1-vm.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
@@ -59,23 +61,23 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1
+  virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co1-vm-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk1,file=@ROOT@/vms/overlays/co1-vm-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536
   -drive
-  id=pi-ost1,file=@ROOT@/vms/overlays/co1-vm-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=pi-ost1,file=@ROOT@/vms/overlays/co1-vm-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off
   -device
   nvme,id=pi-ost1,serial=ltpiaa9e2dddb7b0f7ad
   -device
   nvme-ns,bus=pi-ost1,drive=pi-ost1,nsid=1,ms=8,mset=0,pi=1,logical_block_size=4096,physical_block_size=4096
   -drive
-  id=pi-ost2,file=@ROOT@/vms/overlays/co1-vm-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=pi-ost2,file=@ROOT@/vms/overlays/co1-vm-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off
   -device
   nvme,id=pi-ost2,serial=ltpi9d9f7b69f44136d3
   -device
   nvme-ns,bus=pi-ost2,drive=pi-ost2,nsid=1,ms=8,mset=0,pi=1,logical_block_size=512,physical_block_size=4096
   -drive
-  id=pi-ost3,file=@ROOT@/vms/overlays/co1-vm-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=pi-ost3,file=@ROOT@/vms/overlays/co1-vm-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off
   -device
   nvme,id=pi-ost3,serial=ltpi172860fff6627225
   -device

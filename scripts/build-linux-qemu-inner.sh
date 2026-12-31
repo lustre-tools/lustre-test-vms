@@ -17,7 +17,7 @@ case "$ID" in
 		apt-get install -y --no-install-recommends build-essential \
 			python3-venv ninja-build pkg-config libglib2.0-dev \
 			libpixman-1-dev libfdt-dev libcap-ng-dev libslirp-dev \
-			libnuma-dev \
+			libnuma-dev libaio-dev \
 			bison flex patch xz-utils
 		if [[ $VERSION_ID == 22.04 || $VERSION_ID == 12 ]]; then
 			python3 -m venv /tmp/qemu-python
@@ -38,14 +38,16 @@ case "$ID" in
 		dnf install -y --enablerepo="$repo" "$compiler" make python3.12 \
 			python3.12-pip ninja-build pkgconf-pkg-config glib2-devel \
 			pixman-devel libfdt-devel libcap-ng-devel libslirp-devel \
-			numactl-devel \
+			numactl-devel libaio-devel \
 			bison flex patch xz \
 			bzip2 tar gzip zlib-devel
 		;;
 esac
 
 tar -xJf "/input/qemu-$version.tar.xz" -C /tmp
-patch -d "/tmp/qemu-$version" -p1 < /input/private-reporting.patch
+for patch in /input/patches/*.patch; do
+	patch -d "/tmp/qemu-$version" -p1 < "$patch"
+done
 if [[ $ID == rocky && ${VERSION_ID%%.*} == 8 ]]; then
 	# EL8's glib2 is older than QEMU's minimum.
 	export PATH="/opt/rh/gcc-toolset-14/root/usr/bin:$PATH"
@@ -93,7 +95,7 @@ cd /tmp/qemu-build
 	--with-pkgversion="$package" --enable-slirp \
 	--enable-kvm --enable-tcg --enable-vhost-kernel --enable-vhost-net \
 	--enable-vhost-user --enable-fdt=system --enable-cap-ng --enable-numa \
-	--disable-docs
+	--enable-linux-aio --disable-docs
 ninja -j "$jobs"
 DESTDIR=/tmp/qemu-install ninja install
 stage=/tmp/qemu-install/opt/qemu

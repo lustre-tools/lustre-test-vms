@@ -1,7 +1,7 @@
 # VM disks: the free space floor, sizes, cache modes
 
 Read this before changing `disk_floor.py`, `disk_reserve.py`,
-`disk_usage.py`, or `--disk-size`, `--root-size`, `--disk-dir`,
+`disk_usage.py`, `disk_io.py`, or `--disk-size`, `--root-size`, `--disk-dir`,
 `--disk-cache`, `--disk-prealloc` and `--disk-floor`.  How a suite queue
 uses the floor is in [queue-runner.md](queue-runner.md), and what a base
 image file must not do in [artifacts.md](artifacts.md).
@@ -82,10 +82,8 @@ no disks of its own.
   explicit mode is refused there; such a VM's root overlay and NVMe
   disks still take the default.  `create`, `create --dry-run`,
   `cluster create --dry-run` and `list --json` (`disk_cache: {root,
-  data}`) report the mode, and run records carry it.  ltvm sets no
-  `aio=`, so QEMU uses its thread pool, which works with every mode;
-  `aio=native` would need none or directsync.  none and directsync open
-  the file `O_DIRECT`, which the filesystem must support (tmpfs did not
+  data}`) report the mode, and run records carry it.  none and
+  directsync open the file `O_DIRECT`, which the filesystem must support (tmpfs did not
   before 6.6); `discard=unmap,detect-zeroes=unmap` work under any mode.
 - `--disk-prealloc` (`DISK_PREALLOC`) makes the disks with `qemu-img
   create -f raw -o preallocation=falloc` instead of `truncate`, falling
@@ -103,3 +101,32 @@ with ltvm's default cache rather than QEMU's.  An older ltvm ignores
 the keys: it looks for a `--disk-dir` VM's disks in `overlays/` and
 refuses to start it, starts every VM with QEMU's default cache, and its
 `vm set` (a full `.info` rewrite) drops all three.
+
+## How QEMU does the I/O
+
+[ltvm_pkg/disk_io.py](../../ltvm_pkg/disk_io.py), on Linux only: whpx
+VMs and Macs use QEMU's defaults.
+
+A VM's virtio-blk disks, root included, share one iothread (`-object
+iothread,id=diskio`), so disk I/O does not run in QEMU's main loop.
+`-object` takes no PCI slot, and a snapshot or a fork's template loads
+whether either side had the iothread or not.  NVMe disks cannot use one.
+
+- Through the page cache: `drop-cache=off` keeps the files, the base
+  image and a fork's template among them, in the host's page cache when
+  a guest resumes after a restore, a fork or a snapshot.
+  `inline-max=65536`, an option of ltvm's own (`scripts/qemu/0003-*`),
+  has the iothread do small cached requests itself rather than hand each
+  to a worker thread.  Both go on every file of the backing chain
+  (`backing.file.`), since a file does not take them from the overlay
+  above it.
+- `O_DIRECT` (none, directsync): `aio=native`, for an NVMe disk only
+  when it is preallocated, since submitting can block on allocation.
+  Each such VM takes 2048 of the host's `fs.aio-max-nr` (65536 by
+  default).  When they run out QEMU warns and uses worker threads.
+
+`inline-max` and libaio come with the QEMU package after 11.2.0-2.
+`vm_state.qemu_mentions()` looks for each in the QEMU binary, once per
+binary, and a QEMU without one does not get its option.
+`tests/conftest.py` (`_plain_disk_io`) hides the host's own QEMU; the
+simulated host of the goldens has ltvm's, so they carry these options.

@@ -20,6 +20,7 @@ from typing import Any, NoReturn
 
 from . import (
     bridge_addresses,
+    disk_io,
     guest_reclaim,
     host_dump,
     host_ksm,
@@ -472,7 +473,14 @@ def smp_args(
 
 
 def _disk_arg(
-    drive_id: str, disk: Path, cache: str, prealloc: str, fmt: str = "raw"
+    vm: VMInfo,
+    drive_id: str,
+    disk: Path,
+    cache: str,
+    prealloc: str,
+    fmt: str = "raw",
+    *,
+    iothread: bool = True,
 ) -> str:
     # Discard and zero writes would punch holes in a preallocated disk.
     zeroes = (
@@ -481,7 +489,11 @@ def _disk_arg(
         else "discard=unmap,detect-zeroes=unmap"
     )
     drive = f"id={drive_id},file={disk},format={fmt},if=none,{zeroes}"
-    return f"{drive},cache={cache}" if cache else drive
+    if cache:
+        drive += f",cache={cache}"
+    return drive + disk_io.drive_options(
+        vm, disk, fmt, cache, iothread=iothread
+    )
 
 
 def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
@@ -535,12 +547,14 @@ def data_disk_args(vm: VMInfo, blk_driver: str = "virtio-blk-pci") -> list[str]:
     for n, disk in enumerate(disks, start=1):
         if not disk.exists():
             die(f"disk{n} missing for '{vm.name}': {disk}")
-        device = f"{blk_driver},drive=disk{n}"
+        device = f"{blk_driver},drive=disk{n}{disk_io.device_options(vm)}"
         if shared:
             device += ",share-rw=on"
         # Two QEMUs cannot both write a qcow2, so a pair has raw copies.
         fmt = "qcow2" if vm.fork_mb and not shared else "raw"
-        drive = _disk_arg(f"disk{n}", disk, cache, source.disk_prealloc, fmt)
+        drive = _disk_arg(
+            vm, f"disk{n}", disk, cache, source.disk_prealloc, fmt
+        )
         args += ["-device", device, "-drive", drive]
     return args
 
@@ -559,7 +573,14 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
                 "ltvm"
                 + hashlib.blake2s(serial.encode(), digest_size=8).hexdigest()
             )
-        drive = _disk_arg(drive_id, disk, vm.cache_mode, vm.disk_prealloc)
+        drive = _disk_arg(
+            vm,
+            drive_id,
+            disk,
+            vm.cache_mode,
+            vm.disk_prealloc,
+            iothread=False,
+        )
         args += [
             "-drive",
             drive,
@@ -575,11 +596,13 @@ def nvme_disk_args(vm: VMInfo) -> list[str]:
             if not disk.exists():
                 die(f"{drive_id} missing for '{vm.name}': {disk}")
             drive = _disk_arg(
+                vm,
                 drive_id,
                 disk,
                 vm.cache_mode,
                 vm.disk_prealloc,
                 "qcow2" if vm.backend else "raw",
+                iothread=False,
             )
             args += [
                 "-drive",
@@ -1655,11 +1678,13 @@ def _start_qemu(
         "chardev:serial0",
         "-chardev",
         f"file,id=serial0,path={vm.log_path}",
+        *disk_io.iothread_args(vm),
         "-device",
-        f"{_BLK_DRIVER},drive=rootfs",
+        f"{_BLK_DRIVER},drive=rootfs{disk_io.device_options(vm)}",
         "-drive",
         f"id=rootfs,file={vm.overlay_path},format=qcow2,if=none,"
-        f"discard=unmap,cache={vm.cache_mode}",
+        f"discard=unmap,cache={vm.cache_mode}"
+        + disk_io.drive_options(vm, vm.overlay_path, "qcow2", vm.cache_mode),
         *_eth0_args(vm, net, vhost),
         "-daemonize",
         "-pidfile",

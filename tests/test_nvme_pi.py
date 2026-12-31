@@ -30,7 +30,7 @@ def test_ost_qemu_disks(
         path.touch()
 
     assert qemu_run.data_disk_args(vm, "virtio-blk-pci")[1::4] == [
-        "virtio-blk-pci,drive=disk1"
+        "virtio-blk-pci,drive=disk1,iothread=diskio"
     ]
     args = qemu_run.nvme_disk_args(vm)
     assert args[3].startswith("nvme,drive=nvme0,serial=")
