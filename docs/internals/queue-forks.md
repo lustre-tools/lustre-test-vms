@@ -43,7 +43,6 @@ clusters as for single VMs. On macOS:
   device state: `x-ignore-shared` leaves out only the RAM in a file.
   The template has no RAM file, and `devices.state` holds what the guest
   had touched.
-- Shapes with simulated NUMA nodes get ordinary VMs.
 
 ## Which jobs can fork
 
