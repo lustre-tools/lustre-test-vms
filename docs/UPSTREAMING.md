@@ -164,6 +164,10 @@ with the Windows series.
   numbers:
   - `0001-virtio-balloon-reclaim-private-file-RAM.patch`: gives a forked
     guest's reported pages back to the host. Not assessed.
+  - `0003-file-posix-inline-max.patch`: an opt-in option of the file
+    driver, `inline-max`, that does small page cache I/O without a worker
+    thread. A candidate. A reviewer will ask about a write that blocks
+    after all (dirty page throttling) and for numbers on fast storage.
 
 ## Order of work
 
