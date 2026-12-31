@@ -29,8 +29,6 @@ LOCK = ".runner.lock"
 CONTROL = "control.json"
 RETRY_PAUSE = 10
 MAX_ATTEMPTS = 2
-DEFAULT_MAX_VMS = 4
-DEFAULT_MAX_CLUSTERS = 1
 # What auster records beside the subtests: counted only when they fail.
 FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
 
@@ -186,24 +184,9 @@ def control_values(want: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def slots_of(kind: str, cfg: dict[str, Any], available: int = 0) -> int:
-    if kind == suite_shape.CLUSTER:
-        key, old = "max_clusters", DEFAULT_MAX_CLUSTERS
-    else:
-        key, old = "max_vms", DEFAULT_MAX_VMS
-    cap = cfg.get(key)
-    return (
-        int(cap)
-        if cap is not None
-        else available
-        if "resource_target" in cfg
-        else old
-    )
-
-
 def machine_caps(cfg: dict[str, Any]) -> dict[str, int]:
     return {
-        kind: slots_of(kind, cfg)
+        kind: int(cfg[key])
         for kind, key in (
             (suite_shape.SINGLE, "max_vms"),
             (suite_shape.CLUSTER, "max_clusters"),

@@ -386,7 +386,7 @@ class TestSetCommand:
     def test_status_shows_limits_and_what_is_asked(
         self, tmp_path: Path
     ) -> None:
-        _saved(tmp_path, max_clusters=1)
+        _saved(tmp_path, max_clusters=1, resource_target=85.0)
         state = json.loads((tmp_path / queue_base.STATE).read_text())
         held = queue_base._lock(tmp_path)
         try:
@@ -394,7 +394,11 @@ class TestSetCommand:
             st = queue_control.queue_status(tmp_path, state)
         finally:
             held.close()
-        assert st["limits"] == {"max_vms": 4, "max_clusters": 1}
+        assert st["limits"] == {
+            "max_vms": 4,
+            "max_clusters": 1,
+            "resource_target": 85.0,
+        }
         assert st["pending_set"]["max_vms"] == 12
         assert st["disk"]["floor"] == qd.DEFAULT_FLOOR
         assert st["disk"]["io_error"] == {}

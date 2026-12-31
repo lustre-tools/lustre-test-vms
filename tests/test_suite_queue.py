@@ -459,14 +459,16 @@ class TestFreshJobs:
             _job("sanity.1of1", ["1"], 100),
         ]
         ops = FakeOps({j["id"]: [_pass(j["tests"])] for j in jobs})
-        q = _queue(tmp_path, jobs, ops, max_vms=1)
+        q = _queue(tmp_path, jobs, ops, max_vms=2)
+        q.refresh_resources()
         q.vm_record("tt-q1", 1)
-        assert q.take("tt-q1")["id"] == "sanity+m3.1of1"  # type: ignore[index]
+        assert q.take_ready("tt-q1", "single") is jobs[0]
         q.release(jobs[0])
         q.live_record("tt-q1")["ran"] = True  # type: ignore[index]
-        assert q.take("tt-q1")["id"] == "sanity.1of1"  # type: ignore[index]
-        assert q.take("tt-q1") is None
+        assert q.take_ready("tt-q1", "single") is jobs[2]
+        assert q.take_ready("tt-q1", "single") is None
         q.release(jobs[2])
+        q.allocations.clear()
         q.live_record("tt-q1")["destroyed"] = queue_base.now()  # type: ignore[index]
 
         q.run()
@@ -1146,9 +1148,9 @@ class TestWorkers:
         jobs = [_job("a", ["1"], 60), _job("b", ["1"], 90)]
         jobs[1]["kind"] = "cluster"
         q = _queue(tmp_path, jobs, FakeOps({}))
-        taken = q.take("tt-q1")
-        assert taken is not None and taken["id"] == "a"
-        assert q.take("tt-q1") is None
+        q.refresh_resources()
+        assert q.take_ready("tt-q1", "single") is jobs[0]
+        assert q.take_ready("tt-q1", "single") is None
 
 
 class TestResume:
@@ -1917,9 +1919,10 @@ class TestReviewFixes:
     def test_after_stop_workers_change_nothing(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1"], 60)]
         q = _queue(tmp_path, jobs, FakeOps({}), max_vms=1)
+        q.refresh_resources()
         q.stop()
         before = (tmp_path / queue_base.STATE).read_text()
-        assert q.take("tt-q1") is None
+        assert q.take_ready("tt-q1", "single") is None
         jobs[0]["state"] = "failed"
         q.save()
         assert (tmp_path / queue_base.STATE).read_text() == before

@@ -331,7 +331,7 @@ def test_a_tree_that_never_settles_is_built_once(
     monkeypatch.setattr(queue, "gate", lambda *a: None)
     monkeypatch.setattr(queue, "_prepare_fork", prepare)
     queue.plan_pending_forks()
-    queue.prepare_fork("one", queue.fork_pending.pop("one"))
+    queue.prepare_fork("one", queue.fork_pending.pop("one"), "vf1-t1")
     assert len(builds) == 1
     assert "one" not in queue.fork_pending
     assert fork.jobs[0]["fork_fallback"]
