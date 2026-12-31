@@ -302,6 +302,11 @@ FORK_SHAPES = {
     ),
     "single-macos": (MACOS, "single", []),
     "cluster-macos": (MACOS, "cluster", []),
+    "cluster-shmrdma-macos": (
+        MACOS,
+        "cluster",
+        ["--shmrdma", "--nic=shmnet:net=tcp1"],
+    ),
 }
 
 

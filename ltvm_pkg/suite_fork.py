@@ -249,10 +249,6 @@ def job_problem(
         return "per-VM snapshots"
     # Such a fork has a shmrdmad of its own.
     shared = bool(spec.get(suite_shape.RDMA)) or shared_ram(opts)
-    if is_macos() and shared:
-        return "shared memory devices on macOS"
-    if is_macos() and int(spec.get("numa") or 1) > 1:
-        return "simulated NUMA nodes on macOS"
     if shared and shmrdma.replaceable(
         str(vm_state.SOCKETS / ".fn-"), {0, os.geteuid()}
     ):

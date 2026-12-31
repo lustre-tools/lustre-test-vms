@@ -37,8 +37,12 @@ clusters as for single VMs. On macOS:
   also what a fork comes to hold: 1.8 GB of 1792 MiB a minute into
   recovery-small.
 - Disks are copied with `cp -c`, an APFS clone.
-- Shapes with shared RAM (shmrdma, shmnet) or simulated NUMA nodes get
-  ordinary VMs.
+- Shared RAM is a POSIX shared memory object that QEMU makes and no
+  path names, so ltvm cannot copy the template's RAM into it (below).
+  Template and forks both have such RAM, and it goes through the saved
+  device state: `x-ignore-shared` leaves out only the RAM in a file.
+  The template has no RAM file, and `devices.state` holds what the guest
+  had touched.
 
 ## Which jobs can fork
 
@@ -103,11 +107,11 @@ with shared RAM, which shmrdmad needs. The network's own shmrdmad serves
 those devices too, with its sockets in the `.fn-*` directory
 (`shmrdma.fork_daemon`), since all forks of a template have the same
 addresses. So they end with the network, and a crash of that process
-takes the nodes' private segment with it. QEMU starts paused on an empty
-memfd, and the template's RAM is copied into it after memory admission,
-before the device state loads. Such a VM counts at its whole `mem`, not
-the measured PSS. NICs off the daemon's switch, or with a subnet, node
-or socket of their own, still use ordinary VMs.
+takes the nodes' private segment with it. On Linux QEMU starts paused on
+an empty memfd, and the template's RAM is copied into it after memory
+admission, before the device state loads. Such a VM counts at its whole
+`mem`, not the measured PSS. NICs off the daemon's switch, or with a
+subnet, node or socket of their own, still use ordinary VMs.
 
 - In a cluster fork the private segment is eth1 and extra NICs start at
   eth2 (`VMInfo.first_extra_nic`).
