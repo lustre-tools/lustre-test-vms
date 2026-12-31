@@ -413,14 +413,28 @@ the tip fetches.  Whether it is at the tip is asked again just before
 each prune, as the branch may have moved on while an upload or a
 promote ran.
 
+## Building the QEMU Packages
+
+The "QEMU packages" workflow (`.github/workflows/qemu-packages.yml`)
+builds all of them, for every distro and host architecture and for
+macOS, each on a native runner. Start it from the Actions tab on the
+branch that bumps the version. It publishes nothing: the archives are the
+run's artifacts, with the sources of the LGPL libraries in the macOS
+one. The two sections below say what becomes of them, and how to build
+one by hand.
+
+```bash
+gh run download <run-id> --dir ./qemu-release
+```
+
 ## Rebuilding Linux QEMU Packages
 
 Linux setup uses the QEMU release and distro images listed in
 `ltvm_pkg/qemu_config.py`. Rocky builds supply the packages for the other
 EL distributions with the same major version. Each archive contains both
 guest emulators, `qemu-img`, the bridge helper and the firmware. The
-architecture in the filename is the **host** architecture. Build both
-host architectures, using native builders where available.
+architecture in the filename is the **host** architecture. A release
+needs both.
 
 ```bash
 for distro in el8 el9 el10 ubuntu2204 ubuntu2404 ubuntu2604 debian12 debian13; do
@@ -446,16 +460,15 @@ the package. Rebuilding an archive changes its digest, so never replace
 one under a published version. The `.sha256` companions are still
 needed by older ltvm versions, which check against them.
 
-Bump the package revision (the `-2` in `11.2.0-2`) for changes to the
+Bump the package revision (the `-3` in `11.2.0-3`) for changes to the
 Linux patches or build options. The build applies every
 `scripts/qemu/*.patch` in the order of their numbers. The private RAM
 page reporting patch is Linux specific and is enabled only for forked
 suite workers. The `-netdev stream` patch is in the macOS build too, so a
 change to it means a new revision of both packages. ltvm looks for its
 `vnet-hdr` option in the installed QEMU and forks clusters without
-offloads where it is missing. From the revision after `-2` the packages
-need libaio, which `ltvm install` installs with them: bump
-`HOST_SETUP_VERSION` together with the version.
+offloads where it is missing. Bump `HOST_SETUP_VERSION` together with
+the version, or installed hosts are not told to run `ltvm install`.
 
 ## Rebuilding the macOS QEMU Package
 
