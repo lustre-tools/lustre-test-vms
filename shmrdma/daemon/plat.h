@@ -36,6 +36,12 @@
 #include <immintrin.h>
 #endif
 
+#define ACQ(p)		__atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define RLX(p)		__atomic_load_n((p), __ATOMIC_RELAXED)
+#ifndef REL
+#define REL(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#endif
+
 /* one event from plat_poller_wait() */
 struct plat_event {
 	void *tag;		/* what plat_poller_add() was given */

@@ -51,12 +51,11 @@
 #define LINGER_NS	500000000ull
 
 struct netport {
+	/* first: see net_port().  No longer attached, it is freed once the
+	 * events at hand are done. */
+	struct ethport eth;
 	int fd;
-	bool closed;		/* freed once the events at hand are done */
 	bool blocked;		/* its socket is full */
-	/* mac_key() of the address it last sent from, or 0 */
-	uint64_t mac;
-	struct netport *next;
 	uint32_t in_len;
 	/* the frames that wait for it: a ring in out[] */
 	uint32_t out_head, out_len;
@@ -64,41 +63,23 @@ struct netport {
 	uint8_t out[BACKLOG];
 };
 
-static struct netport *g_ports;
+/* No mac_hold_ns: unlike shmnet's, a port cannot keep a MAC from
+ * another.  These are all nodes of one cluster, and a test may move an
+ * address between two that run. */
+static struct segment g_lan;
 static int g_poller;
 static uint32_t g_eth_offset;
 
-static struct netport *port_by_mac(const uint8_t *mac)
+/* the port that e is, or NULL for none */
+static struct netport *net_port(struct ethport *e)
 {
-	uint64_t k = mac_key(mac);
-
-	for (struct netport *p = g_ports; p; p = p->next)
-		if (p->mac == k)
-			return p;
-	return NULL;
-}
-
-/*
- * p sends from mac: it is there now, wherever it was.  Unlike shmnet's,
- * a port cannot keep a MAC from another: these are all nodes of one
- * cluster, and a test may move an address between two that run.
- */
-static void net_claim_mac(struct netport *p, const uint8_t *mac)
-{
-	uint64_t k = mac_key(mac);
-
-	if (p->mac == k || mac[0] & 1)
-		return;
-	for (struct netport *o = g_ports; o; o = o->next)
-		if (o->mac == k)
-			o->mac = 0;
-	p->mac = k;
+	return (struct netport *)e;
 }
 
 static void port_close(struct netport *p)
 {
-	p->closed = true;
-	p->mac = 0;
+	p->eth.attached = false;
+	p->eth.mac = 0;
 }
 
 /* a frame, its length included, for p; dropped when p has no room */
@@ -152,21 +133,22 @@ static void port_flush(struct netport *p)
 static void net_forward(struct netport *p, const uint8_t *data, uint32_t len)
 {
 	const uint8_t *eth = data + LEN_SIZE + g_eth_offset;
-	struct netport *dp;
+	struct ethport *dp;
 
 	if (len < LEN_SIZE + g_eth_offset + ETH_HLEN)
 		return;
-	net_claim_mac(p, eth + 6);
-	dp = eth[0] & 1 ? NULL : port_by_mac(eth);
+	if (!(eth[6] & 1))
+		port_claim_mac(&g_lan, &p->eth, eth + 6);
+	dp = eth[0] & 1 ? NULL : port_by_mac(&g_lan, eth);
 	if (dp) {
-		if (dp != p)
-			port_queue(dp, data, len);
+		if (dp != &p->eth)
+			port_queue(net_port(dp), data, len);
 		return;
 	}
 	/* broadcast, multicast, or no port has it */
-	for (struct netport *o = g_ports; o; o = o->next)
-		if (o != p)
-			port_queue(o, data, len);
+	for (struct ethport *o = g_lan.ports; o; o = o->next)
+		if (o != &p->eth)
+			port_queue(net_port(o), data, len);
 }
 
 static void port_read(struct netport *p)
@@ -195,8 +177,9 @@ static void port_read(struct netport *p)
 	}
 	p->in_len -= at;
 	memmove(p->in, p->in + at, p->in_len);
-	for (struct netport *o = g_ports; o; o = o->next)
-		if (o->out_len && !o->blocked && !o->closed)
+	for (struct netport *o = net_port(g_lan.ports); o;
+	     o = net_port(o->eth.next))
+		if (o->out_len && !o->blocked && o->eth.attached)
 			port_flush(o);
 }
 
@@ -223,12 +206,11 @@ static void net_port_new(int lsock)
 		free(p);
 		return;
 	}
+	p->eth = (struct ethport){ .attached = true, .next = g_lan.ports };
 	p->fd = fd;
-	p->closed = p->blocked = false;
-	p->mac = 0;
+	p->blocked = false;
 	p->in_len = p->out_head = p->out_len = 0;
-	p->next = g_ports;
-	g_ports = p;
+	g_lan.ports = &p->eth;
 }
 
 /* free the closed ports; whether there were any */
@@ -236,14 +218,14 @@ static bool net_ports_free(void)
 {
 	bool any = false;
 
-	for (struct netport **pp = &g_ports; *pp;) {
-		struct netport *p = *pp;
+	for (struct ethport **pp = &g_lan.ports; *pp;) {
+		struct netport *p = net_port(*pp);
 
-		if (!p->closed) {
-			pp = &p->next;
+		if (p->eth.attached) {
+			pp = &p->eth.next;
 			continue;
 		}
-		*pp = p->next;
+		*pp = p->eth.next;
 		close(p->fd);
 		free(p);
 		any = true;
@@ -257,6 +239,7 @@ static int net_run(int lsock, int lease)
 	uint64_t end = 0;
 
 	signal(SIGPIPE, SIG_IGN);
+	plat_spin_init(&g_lan.mac_lock);
 	g_poller = plat_poller_new();
 	if (g_poller < 0 || plat_poller_add(g_poller, lsock, &lsock, false) ||
 	    plat_poller_add(g_poller, lease, &lease, false))
@@ -265,7 +248,7 @@ static int net_run(int lsock, int lease)
 		struct plat_event evs[32];
 		int n, timeout = -1;
 
-		if (lease < 0 && !g_ports) {
+		if (lease < 0 && !g_lan.ports) {
 			uint64_t now = now_ns();
 
 			timeout = now < end ? (end - now) / 1000000 + 1 : 0;
@@ -284,9 +267,9 @@ static int net_run(int lsock, int lease)
 				lease = -1;
 				end = now_ns() + LINGER_NS;
 			} else {
-				if (evs[i].out && !p->closed)
+				if (evs[i].out && p->eth.attached)
 					port_flush(p);
-				if ((evs[i].in || evs[i].hup) && !p->closed)
+				if ((evs[i].in || evs[i].hup) && p->eth.attached)
 					port_read(p);
 			}
 		}

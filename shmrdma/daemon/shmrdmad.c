@@ -55,11 +55,6 @@ static int g_verbose;
 		_ts.tv_nsec / 1000000, ##__VA_ARGS__); } while (0)
 #define DBG(fmt, ...) do { if (g_verbose) LOG(fmt, ##__VA_ARGS__); } while (0)
 
-#define ACQ(p)		__atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define RLX(p)		__atomic_load_n((p), __ATOMIC_RELAXED)
-#ifndef REL
-#define REL(p, v)	__atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#endif
 #define FENCE()		__atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define STAT_ADD(x, v)	__atomic_add_fetch(&(x), (v), __ATOMIC_RELAXED)
 
@@ -3360,7 +3355,7 @@ static int handle_msg(struct vdev *d)
 				if (d->vq[NET_RXQ(0)].started &&
 				    d->vq[NET_TXQ(0)].started)
 					net_attach(d);
-				if (d->port->attached)
+				if (d->port->eth.attached)
 					netq_serve(&d->port->q[idx / 2]);
 			} else if (d->stopped) {
 				dev_restart(d, q);
@@ -3552,10 +3547,11 @@ static void dump_stats(void)
 {
 	char gs[64];
 
-	for (struct netport *p = g_ports; p; p = p->next) {
+	for (struct netport *p = net_port(g_net.ports); p;
+	     p = net_port(p->eth.next)) {
 		uint8_t m[6];
 
-		mac_bytes(RLX(&p->mac), m);
+		mac_bytes(RLX(&p->eth.mac), m);
 		LOG("dev%d: net %02x:%02x:%02x:%02x:%02x:%02x tx %" PRIu64
 		    "/%" PRIu64 " rx %" PRIu64 "/%" PRIu64 " drops %" PRIu64,
 		    p->dev->id, m[0], m[1], m[2], m[3], m[4], m[5],
@@ -3649,7 +3645,7 @@ int main(int argc, char **argv)
 	raise_nofile();
 	g_spare_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 	plat_init();
-	plat_spin_init(&g_mac_lock);
+	plat_spin_init(&g_net.mac_lock);
 
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGUSR1, on_usr1);

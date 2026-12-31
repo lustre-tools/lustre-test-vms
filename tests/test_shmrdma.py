@@ -1536,25 +1536,25 @@ static void test_vq_map(void)
 static void test_mac_claim(void)
 {
 	static struct vdev d1, d2;
-	static struct netport p1 = { .dev = &d1, .attached = true };
-	static struct netport p2 = { .dev = &d2, .attached = true };
+	static struct netport p1 = { .dev = &d1, .eth.attached = true };
+	static struct netport p2 = { .dev = &d2, .eth.attached = true };
 	const uint8_t m[6] = { 2, 0, 0, 0, 0, 1 };
 
-	plat_spin_init(&g_mac_lock);
-	p1.next = &p2;
-	g_ports = &p1;
+	plat_spin_init(&g_net.mac_lock);
+	p1.eth.next = &p2.eth;
+	g_net.ports = &p1.eth;
 	CHECK(net_claim_mac(&p1, m));
 	CHECK(!net_claim_mac(&p2, m));
-	CHECK(p1.mac == mac_key(m));
+	CHECK(p1.eth.mac == mac_key(m));
 	/* the holder went quiet: the address moves */
-	p1.mac_ns = now_ns() - MAC_HOLD_NS - 1;
+	p1.eth.mac_ns = now_ns() - MAC_HOLD_NS - 1;
 	CHECK(net_claim_mac(&p2, m));
-	CHECK(p1.mac == 0 && p2.mac == mac_key(m));
+	CHECK(p1.eth.mac == 0 && p2.eth.mac == mac_key(m));
 	CHECK(!net_claim_mac(&p1, m));
 	/* the holder sent after the claimer read the clock */
-	p2.mac_ns = now_ns() + 1000000;
+	p2.eth.mac_ns = now_ns() + 1000000;
 	CHECK(!net_claim_mac(&p1, m));
-	CHECK(p2.mac == mac_key(m));
+	CHECK(p2.eth.mac == mac_key(m));
 }
 
 int main(void)
