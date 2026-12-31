@@ -7,6 +7,10 @@
  * share=on).  Work requests that the guest posts in its own memory are
  * executed here as memcpy between the two guests' RAM: one copy per
  * byte, no intermediate buffer.
+ *
+ * With -f it serves one forked cluster instead, whose nodes' own network
+ * is a switch between QEMU's stream netdevs (forknet.c): that alone, or
+ * all of the above beside it when -s is given.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -3435,6 +3439,8 @@ out:
 	return rc;
 }
 
+#include "forknet.c"
+
 /* held so that a connection can still be taken and closed with no fds left */
 static int g_spare_fd = -1;
 
@@ -3583,20 +3589,27 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"usage: shmrdmad [-s rdma_socket] [-n net_socket] [-C ctl_socket] "
-		"[-w workers] [-c copiers] [-p spin_us] [-v]\n");
+		"[-w workers] [-c copiers] [-p spin_us] [-v]\n"
+		"       shmrdmad -f stream_socket -l lease_fd [-o eth_offset] "
+		"[-s rdma_socket ...]\n");
 	exit(2);
 }
 
 int main(int argc, char **argv)
 {
-	int opt;
+	const char *lan_path = NULL;
+	int opt, lease = -1, eth_offset = 0;
+	bool shared = false;
 
-	while ((opt = getopt(argc, argv, "s:n:C:w:p:c:v")) != -1) {
+	while ((opt = getopt(argc, argv, "s:n:C:w:p:c:vf:l:o:")) != -1) {
 		switch (opt) {
+		case 'f': lan_path = optarg; break;
+		case 'l': lease = atoi(optarg); break;
+		case 'o': eth_offset = atoi(optarg); break;
 		case 'C': g_ctl_path = optarg; break;
 		case 'n': g_net_sock_path = optarg; break;
 		case 'c': g_ncopiers = atoi(optarg); break;
-		case 's': g_sock_path = optarg; break;
+		case 's': g_sock_path = optarg; shared = true; break;
 		case 'w': g_nworkers = atoi(optarg); break;
 		case 'p': g_spin_ns = strtoull(optarg, NULL, 0) * 1000; break;
 		case 'v': g_verbose++; break;
@@ -3651,6 +3664,15 @@ int main(int argc, char **argv)
 	signal(SIGUSR1, on_usr1);
 	setvbuf(stderr, NULL, _IOLBF, 0);
 
+	/* It forks, so before there are threads. */
+	if (lan_path) {
+		if (forknet_start(lan_path, lease, eth_offset)) {
+			LOG("no network at %s: %s", lan_path, strerror(errno));
+			return 1;
+		}
+		if (!shared)
+			forknet_run(NULL);
+	}
 	if (start_workers())
 		return 1;
 
@@ -3708,6 +3730,15 @@ int main(int argc, char **argv)
 	}
 	LOG("listening on %s, %d workers, %d copiers, spin %" PRIu64 " us",
 	    g_sock_path, g_nworkers, g_ncopiers, g_spin_ns / 1000);
+	if (lan_path) {
+		pthread_t lan;
+
+		/* Last: once it answers, ltvm takes the rest as ready. */
+		if (pthread_create(&lan, NULL, forknet_run, NULL)) {
+			LOG("no thread for %s", lan_path);
+			return 1;
+		}
+	}
 
 	uint64_t next_stats = 0;
 

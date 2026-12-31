@@ -1,8 +1,9 @@
 """A private Ethernet segment for the QEMU stream backends of one cluster.
 
-The segment is a socket in a directory of its own and the program that
-switches frames between the nodes connected to it, forknet
-(``shmrdma/daemon/forknet.c``).  It ends with its last node.
+The segment is a socket in a directory of its own and a shmrdmad that
+switches frames between the nodes connected to it
+(``shmrdma/daemon/forknet.c``) and, when they share their RAM with it,
+serves their shmrdma and shmnet devices too.  It ends with its last node.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import functools
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -55,7 +55,7 @@ def has_vnet_hdr(path: str | Path) -> bool:
 def problem() -> str | None:
     """Why this host cannot run a network, or None."""
     try:
-        shmrdma.FORKNET.build()
+        shmrdma.build_daemon("forknet")
     except (RuntimeError, OSError) as e:
         return str(e).splitlines()[0].rstrip(":")
     return None
@@ -87,7 +87,8 @@ def _wait_ended(directory: Path) -> None:
     except FileNotFoundError:
         return
     try:
-        # Stopping a shmrdmad may take 5 s, after a Python has started.
+        # An older ltvm's may take 5 s to stop its shmrdmad, after a Python
+        # has started.
         deadline = time.monotonic() + 15
         while True:
             try:
@@ -117,9 +118,7 @@ def rejoin(path: Path, *, shared: bool = False) -> Iterator[Path]:
                 _wait_ended(path.parent)
                 path.unlink(missing_ok=True)
                 path.parent.mkdir(mode=0o700, exist_ok=True)
-                stack.enter_context(_serve(path))
-            if shared:
-                shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
+                stack.enter_context(_serve(path, shared))
         yield path
 
 
@@ -134,69 +133,48 @@ def _rejoin_lock() -> Iterator[None]:
 
 @contextlib.contextmanager
 def network(*, shared: bool = False, vnet_hdr: bool = False) -> Iterator[Path]:
-    """A new network, with a shmrdmad of its own for *shared* RAM guests.
-    *vnet_hdr*: see has_vnet_hdr()."""
+    """A new network, whose shmrdmad also serves the devices of *shared*
+    RAM guests.  *vnet_hdr*: see has_vnet_hdr()."""
     directory = Path(tempfile.mkdtemp(prefix=".fn-", dir=SOCKETS))
     path = directory / (_VNET_HDR if vnet_hdr else _PLAIN)
-    with _serve(path):
-        if shared:
-            shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
+    with _serve(path, shared):
         yield path
 
 
 @contextlib.contextmanager
-def _serve(path: Path) -> Iterator[None]:
-    directory = path.parent
+def _serve(path: Path, shared: bool) -> Iterator[None]:
     read_fd, lease = os.pipe()
     try:
-        program, _digest = shmrdma.FORKNET.build()
-        process = subprocess.Popen(
-            [
-                str(program),
-                str(path),
-                str(read_fd),
-                str(_VNET_HDR_SIZE if has_vnet_hdr(path) else 0),
-                # What it runs at its end; see the bottom of this file.
-                *(sys.executable, "-m", __name__, str(directory)),
-            ],
-            cwd=Path(__file__).resolve().parent.parent,
-            start_new_session=True,
+        header = _VNET_HDR_SIZE if has_vnet_hdr(path) else 0
+        up = shmrdma.start(
+            shmrdma.fork_daemon(path),
+            lambda: _answers(path),
+            shared=shared,
+            args=["-f", str(path), "-l", str(read_fd), "-o", str(header)],
+            part="forknet",
             pass_fds=(read_fd,),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
+        if not up:
+            raise RuntimeError("could not start the fork network")
     except BaseException:
+        # start() kills its waiting process; the other ends with the lease.
         os.close(lease)
-        with contextlib.suppress(OSError):
-            directory.rmdir()
+        shutil.rmtree(path.parent, ignore_errors=True)
         raise
     finally:
         os.close(read_fd)
     try:
-        deadline = time.monotonic() + 5
-        while True:
-            if _answers(path):
-                break
-            if process.poll() is not None or time.monotonic() >= deadline:
-                if process.poll() is not None:
-                    path.unlink(missing_ok=True)
-                    with contextlib.suppress(OSError):
-                        directory.rmdir()
-                raise RuntimeError("could not start the fork network")
-            time.sleep(0.01)
         yield
     finally:
-        # The program stays while either the launcher or at least one QEMU
+        # The network stays while either the launcher or at least one QEMU
         # has a connection, including when the queue stops for --resume.
         os.close(lease)
-        process.poll()
 
 
 if __name__ == "__main__":
-    # forknet becomes this process when its network has ended and a shmrdmad
-    # has files in the directory too, whose lock it passes on (_wait_ended).
-    # A checkout that was updated since runs its own copy of this.
+    # The network of an older ltvm, which had a shmrdmad of its own beside
+    # it, becomes this process at its end and passes on its directory's lock
+    # (_wait_ended).
     ended = Path(sys.argv[1])
     shmrdma.stop_dir(ended, os.geteuid())
     shutil.rmtree(ended)

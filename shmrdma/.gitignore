@@ -1,5 +1,4 @@
 /daemon/shmrdmad
-/daemon/forknet
 /daemon/*.o
 /kmod/*.o
 /kmod/*.ko

@@ -28,9 +28,10 @@ There are two ways in:
 Sources: `shmrdma/` (`daemon/`, `kmod/`, `include/`, the libibverbs
 provider in `provider/`, `tools/`, and the benchmark scripts in
 `bench/`).
-`daemon/` also holds forknet, a small switch between the nodes of a
-suite queue's forked cluster.  It moves frames through QEMU's stream
-sockets, not guest memory, and shares shmrdmad's platform layer.
+`shmrdmad -f` is also the network of a suite queue's forked cluster
+(`daemon/forknet.c`), a switch between the nodes' QEMU stream sockets
+that needs no guest memory
+([internals/queue-forks.md](internals/queue-forks.md)).
 
 ## Using it
 
@@ -117,7 +118,8 @@ ltvm vm link co1-d eth2 up
   exercise o2iblnd.
 - **Forked clusters.** `ltvm suite queue` forks clusters that use the
   daemon (README.md, "Forked suite workers"). Each fork has its own
-  daemon, in its network's `/opt/qemu-vms/sockets/.fn-*/` directory.
+  daemon, which is also its network, in that network's
+  `/opt/qemu-vms/sockets/.fn-*/` directory.
   `ltvm vm link` works on a fork's nodes; `ltvm vm shmrdmad status`
   shows only the daemon of the ordinary VMs.
 - **It is never restarted behind a VM's back.** QEMU's vhost-user

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Platform primitives for shmrdmad's worker and copy paths, and for
- * forknet's sockets.  Windows uses Win32 events and the device transport
+ * Platform primitives for shmrdmad's worker and copy paths, and for its
+ * sockets.  Windows uses Win32 events and the device transport
  * in win32-transport.c.
  *
  * On Unix, in plat_linux.h or plat_macos.h:
@@ -17,7 +17,7 @@
  *
  * By arch, here: now_ns, cpu_relax, the non-temporal bulk copy.
  *
- * Everything is static inline: each program is one translation unit
+ * Everything is static inline: shmrdmad is one translation unit
  * (ltvm builds it with a single cc call), and spinlocks and notifiers
  * sit on the hot path.
  */
