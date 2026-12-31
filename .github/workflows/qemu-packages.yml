@@ -1,0 +1,100 @@
+# Builds ltvm's own QEMU for every host it is packaged for, each on a
+# machine of that architecture.  It publishes nothing: the archives are
+# the run's artifacts, and docs/RELEASING.md says how they become a
+# release.
+name: QEMU packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  distros:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.distros.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: distros
+        run: >-
+          python3 -c 'import json;
+          from ltvm_pkg.qemu_config import LINUX_BUILD_IMAGES;
+          print("list=" + json.dumps(list(LINUX_BUILD_IMAGES)))'
+          >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: distros
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: ${{ fromJSON(needs.distros.outputs.list) }}
+        host:
+          - {arch: x86_64, os: ubuntu-24.04}
+          - {arch: aarch64, os: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.host.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: podman
+        run: command -v podman || sudo apt-get install -y podman
+      - name: build
+        run: >-
+          python3 scripts/build-linux-qemu.py ${{ matrix.distro }} out
+          --arch ${{ matrix.host.arch }}
+      - name: digest
+        run: cat out/*.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-${{ matrix.distro }}-${{ matrix.host.arch }}
+          path: out/
+          compression-level: 0
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Homebrew packages
+        run: brew install ninja pkgconf glib pixman libslirp zstd
+      # Not inside the checkout: `git apply` there skips every file of a
+      # tree that is not the repository's.
+      - name: source
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          from ltvm_pkg import qemu_config as q
+          print(f"VERSION={q.QEMU_SOURCE_VERSION}")
+          print(f"SHA256={q.QEMU_SOURCE_SHA256}")
+          PY
+          source "$GITHUB_ENV"
+          cd "$RUNNER_TEMP"
+          curl -fLSs --retry 2 -O "https://download.qemu.org/qemu-$VERSION.tar.xz"
+          echo "$SHA256  qemu-$VERSION.tar.xz" | shasum -a 256 -c
+          tar -xJf "qemu-$VERSION.tar.xz"
+      - name: build
+        run: |
+          mkdir out
+          QEMU_SRC="$RUNNER_TEMP/qemu-$VERSION" \
+            shmrdma/macos/build-qemu.sh out
+          cat out/*.sha256
+      # The release has to carry the source of the LGPL libraries in the
+      # archive, as Homebrew built them.
+      - name: LGPL sources
+        run: |
+          mkdir lgpl
+          for lib in glib gettext; do
+            brew cat "$lib" > "lgpl/homebrew-$lib.rb"
+            brew fetch --build-from-source "$lib"
+            cp "$(brew --cache --build-from-source "$lib")" lgpl/
+          done
+          ls -l lgpl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-macos-arm64
+          path: |
+            out/
+            lgpl/
+          compression-level: 0
+          if-no-files-found: error
