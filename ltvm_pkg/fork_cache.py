@@ -197,6 +197,14 @@ class Cache:
             return None
         return age if age >= days else None
 
+    def ages(self) -> list[float]:
+        """Seconds since the last use of each template, half-built ones
+        included."""
+        if not self.root.is_dir():
+            return []
+        days = (self._unused_days(path, 0) for path in self.root.iterdir())
+        return [d * 86400 for d in days if d is not None]
+
     def expire(self) -> None:
         if not self.root.is_dir():
             return

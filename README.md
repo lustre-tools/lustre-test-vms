@@ -1238,6 +1238,9 @@ host kernel and CPU with the same `/etc/ltvm.conf` settings for guests.
 A template is not used after its Lustre tree was edited: a new one is
 made, which builds the tree first. A fork-enabled queue prunes templates
 that no longer match once no workers use them.
+A template that no queue has used for 15 minutes is removed, also when no
+other queue runs. Set `LTVM_FORK_CACHE_IDLE` to another number of minutes,
+to 0 to keep none once a queue has ended, or to `never`.
 The cache limit defaults to a quarter of its filesystem size, up to
 128 GiB. Set `LTVM_FORK_CACHE_LIMIT` to a size such as `64G` to change
 the limit. The queue evicts the least recently used idle templates to

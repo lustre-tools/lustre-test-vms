@@ -51,10 +51,11 @@ nothing more.
 The same scan offers this user's suite queue templates
 (`overlays/.fork-cache-<uid>/`, `fork_cache.Cache.unused`)
 that no queue has used for `--template-days` (7), and what
-a killed template build left.  A queue drops stale templates
-and holds the cache to its limit, but only while it runs, so
-the last queue's stayed for good: 64 GB on Sookie on
-2026-12-29.  Each use touches the template's directory, and
+a killed template build left.  That is for what a reboot or
+`LTVM_FORK_CACHE_IDLE=never` leaves: the last queue's own go
+15 minutes after their last use
+([queue-forks.md](queue-forks.md), "What removes a template").
+Each use touches the template's directory, and
 removing one takes its lock and looks again.  One a VM on
 this host was forked from always stays.
 

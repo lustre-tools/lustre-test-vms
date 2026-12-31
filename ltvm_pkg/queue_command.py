@@ -21,6 +21,7 @@ from typing import Any
 
 from . import (
     disk_floor,
+    fork_idle,
     ltsh_placement,
     queue_base,
     queue_share,
@@ -940,6 +941,7 @@ def _run_held(q: Queue, held: Any) -> int:
             q.watch.stop()
         q.disk.stop()
         q.forks.close()
+        fork_idle.schedule(q.forks.cache)
         held.close()
     with q.lock:
         q.state["finished"] = queue_base.now()

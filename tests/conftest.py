@@ -370,6 +370,8 @@ def _isolate_user_state(
     monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
     monkeypatch.setenv("LTVM_TELEMETRY", "0")
+    # A queue's end starts a process that outlives the test.
+    monkeypatch.setenv("LTVM_FORK_CACHE_IDLE", "never")
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(root / "no-such-ltvm.conf"))
     # [host] clock = auto follows the host's clock, so no host has one.
     from ltvm_pkg import qemu_run
