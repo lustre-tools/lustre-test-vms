@@ -793,7 +793,7 @@ class TestCacheReport:
     ) -> None:
         import json
 
-        from ltvm_pkg.qemu_run import MemoryBudget
+        from ltvm_pkg.host_memory import MemoryBudget
 
         _vm("d-a", ost=1)
         _vm("d-b", mdt=1, share_disks=True)
@@ -801,7 +801,9 @@ class TestCacheReport:
         budget = MemoryBudget(11264, "MemTotal", 1024, 2.0)
         with (
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
         ):
             vm_commands.cmd_list(argparse.Namespace(json=True))
         data = json.loads(capsys.readouterr().out)

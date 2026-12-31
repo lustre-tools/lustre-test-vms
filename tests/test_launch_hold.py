@@ -1,4 +1,4 @@
-"""Starts that overlap: launch_hold and qemu_run.launch_together."""
+"""Starts that overlap: launch_hold and vm_launch.launch_together."""
 
 from __future__ import annotations
 
@@ -15,15 +15,19 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import (
+    admission,
     bridge_addresses,
     disk_reserve,
     fork_net,
+    host_memory,
     l3_bind,
     launch_hold,
+    mem_packing,
     mem_pool,
     qemu_run,
     shmrdma,
     vcpu_pin,
+    vm_launch,
 )
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import _make_vm, tmp_vmdir  # noqa: F401
@@ -43,13 +47,13 @@ def _vm(tmp: Path, name: str, **fields: object) -> VMInfo:
 class TestHold:
     def test_counts_until_it_ends(self, tmp_vmdir: Path) -> None:  # noqa: F811
         vm = _vm(tmp_vmdir, "a", pid=0)
-        assert not qemu_run._running_vms()
+        assert not admission._running_vms()
         with launch_hold.hold(["a"]):
             assert launch_hold.held("a")
-            assert [(v.name, v.pid) for v in qemu_run._running_vms()] == [
+            assert [(v.name, v.pid) for v in admission._running_vms()] == [
                 ("a", 0)
             ]
-            assert not qemu_run._running_vms(skip="a")
+            assert not admission._running_vms(skip="a")
             disks = disk_reserve.node_disks("a")
             assert disks is not None and disks.running
             # Recorded and still held: one VM, at its pid.
@@ -57,14 +61,14 @@ class TestHold:
             with patch.object(
                 qemu_run, "is_running", side_effect=lambda v: v.pid == 41
             ):
-                assert [v.pid for v in qemu_run._running_vms()] == [41]
+                assert [v.pid for v in admission._running_vms()] == [41]
         assert not launch_hold.held("a")
         assert not list(tmp_vmdir.glob("sockets/.*.launch.lock"))
 
     def test_a_stale_pid_reads_as_none(self, tmp_vmdir: Path) -> None:  # noqa: F811
         _vm(tmp_vmdir, "a", pid=99999999)
         with launch_hold.hold(["a"]):
-            assert [v.pid for v in qemu_run._running_vms()] == [0]
+            assert [v.pid for v in admission._running_vms()] == [0]
 
     def test_a_second_start_of_the_vm_is_refused(
         self, monkeypatch: pytest.MonkeyPatch
@@ -95,13 +99,13 @@ class TestHold:
         assert child.stdout is not None
         try:
             assert child.stdout.readline() == "held\n"
-            assert launch_hold.held("a") and qemu_run._running_vms()
+            assert launch_hold.held("a") and admission._running_vms()
         finally:
             child.kill()
             child.communicate()
         # The file is still there, and means nothing.
         assert (tmp_vmdir / "sockets" / ".a.launch.lock").exists()
-        assert not launch_hold.held("a") and not qemu_run._running_vms()
+        assert not launch_hold.held("a") and not admission._running_vms()
         with launch_hold.hold(["a"]):
             assert launch_hold.held("a")
 
@@ -127,19 +131,20 @@ class Host:
 @pytest.fixture
 def host(monkeypatch: pytest.MonkeyPatch) -> Host:
     host = Host()
-    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+    monkeypatch.setattr(admission, "is_macos", lambda: False)
+    monkeypatch.setattr(vm_launch, "is_macos", lambda: False)
     monkeypatch.setattr(qemu_run, "is_running", lambda vm: vm.pid in host.live)
     monkeypatch.setattr(qemu_run, "_start_qemu", host.start_qemu)
-    monkeypatch.setattr(qemu_run, "_cpu_shortfall", lambda *a: None)
-    monkeypatch.setattr(qemu_run, "_share_shortfall", lambda *a: None)
-    monkeypatch.setattr(qemu_run, "live_admits", lambda *a, **kw: None)
+    monkeypatch.setattr(admission, "_cpu_shortfall", lambda *a: None)
+    monkeypatch.setattr(admission, "_share_shortfall", lambda *a: None)
+    monkeypatch.setattr(admission, "live_admits", lambda *a, **kw: None)
     _budget(monkeypatch, 100_000)
     return host
 
 
 def _budget(monkeypatch: pytest.MonkeyPatch, mb: int) -> None:
-    budget = qemu_run.MemoryBudget(mb, "MemTotal", 0, 1.0)
-    monkeypatch.setattr(qemu_run, "memory_budget", lambda *a: budget)
+    budget = host_memory.MemoryBudget(mb, "MemTotal", 0, 1.0)
+    monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
 
 
 def _launch(*groups: list[VMInfo]) -> list[int]:
@@ -147,7 +152,7 @@ def _launch(*groups: list[VMInfo]) -> list[int]:
 
     def one(vms: list[VMInfo]) -> int:
         try:
-            qemu_run.launch_together(vms)
+            vm_launch.launch_together(vms)
         except SystemExit as exc:
             return int(exc.code or 0)
         return 0
@@ -229,7 +234,7 @@ class TestLaunchTogether:
         vm = _vm(tmp_vmdir, "a")
         stale = VMInfo.load("a")
         assert _launch([vm]) == [0]
-        with patch.object(qemu_run, "_launchable", return_value=True):
+        with patch.object(vm_launch, "_launchable", return_value=True):
             assert _launch([stale]) == [1]
         assert "already running" in capsys.readouterr().err
 
@@ -261,15 +266,15 @@ class TestKeepRoom:
         _budget(monkeypatch, 1500)
         vm, other = _vm(tmp_vmdir, "a"), _vm(tmp_vmdir, "b")
         assert _launch([vm]) == [0]
-        with qemu_run.keep_room([vm]) as kept:
+        with admission.keep_room([vm]) as kept:
             assert kept == {"a"}
             host.live.clear()
             vm.update_pid(0)
             assert _launch([other]) == [1]
-            qemu_run.launch_qemu(vm, kept=True)
+            vm_launch.launch_qemu(vm, kept=True)
         assert host.started == ["a", "a"]
         assert not launch_hold.held("a")
-        assert [v.name for v in qemu_run._running_vms()] == ["a"]
+        assert [v.name for v in admission._running_vms()] == ["a"]
 
     def test_it_comes_back_on_a_host_that_filled_up(
         self,
@@ -280,12 +285,12 @@ class TestKeepRoom:
         vm = _vm(tmp_vmdir, "a")
         assert _launch([vm]) == [0]
         for name in ("live_admits", "_cpu_shortfall", "_share_shortfall"):
-            monkeypatch.setattr(qemu_run, name, lambda *a, **kw: pytest.fail())
+            monkeypatch.setattr(admission, name, lambda *a, **kw: pytest.fail())
         _budget(monkeypatch, 500)
-        with qemu_run.keep_room([vm]):
+        with admission.keep_room([vm]):
             host.live.clear()
             vm.update_pid(0)
-            qemu_run.launch_qemu(vm, kept=True)
+            vm_launch.launch_qemu(vm, kept=True)
         assert host.started == ["a", "a"]
 
     def test_a_stopped_vm_has_none_to_keep(
@@ -296,10 +301,10 @@ class TestKeepRoom:
     ) -> None:
         vm = _vm(tmp_vmdir, "a")
         _budget(monkeypatch, 500)
-        with qemu_run.keep_room([vm]) as kept:
+        with admission.keep_room([vm]) as kept:
             assert kept == set() and not launch_hold.held("a")
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(vm)
+                vm_launch.launch_qemu(vm)
         assert host.started == []
 
 
@@ -358,8 +363,8 @@ class TestPlacement:
             def getsockname(self) -> tuple[str, int]:
                 return "", next(ports)
 
-        monkeypatch.setattr(qemu_run.socket, "socket", Listener)
-        assert qemu_run._free_port({5001}) == 5002
+        monkeypatch.setattr(vm_launch.socket, "socket", Listener)
+        assert vm_launch._free_port({5001}) == 5002
 
 
 class TestReaders:
@@ -403,14 +408,14 @@ class TestReaders:
         host: Host,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(qemu_run.mem_packing, "host_cpus", lambda: 10)
-        monkeypatch.setattr(qemu_run, "_expected_cpus", lambda *a: 2.0)
+        monkeypatch.setattr(mem_packing, "host_cpus", lambda: 10)
+        monkeypatch.setattr(admission, "_expected_cpus", lambda *a: 2.0)
         host.live = {1, 2}
         _vm(tmp_vmdir, "old", pid=1, last_boot=100)
         _vm(tmp_vmdir, "new", pid=2, last_boot=201)
         _vm(tmp_vmdir, "next")
         with launch_hold.hold(["next"]):
-            assert qemu_run._with_new_guests(0.1, 200.5, "") == pytest.approx(
+            assert admission._with_new_guests(0.1, 200.5, "") == pytest.approx(
                 0.5
             )
 

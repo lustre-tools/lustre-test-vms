@@ -877,12 +877,12 @@ def _run_sequential(
 def _fake_forks(host: Host) -> None:
     """Give fork templates and workers fixed names for what they draw at
     random, and stand in for their guests and the cluster network."""
-    from ltvm_pkg import fork_net, mem_packing, qemu_run, vm_fork
+    from ltvm_pkg import fork_net, mem_packing, qemu_run, vm_fork, vm_launch
 
     mp = host.monkeypatch
     drawn = iter(range(1, 1000))
     mp.setattr(_Port, "taken", 0)
-    mp.setattr(qemu_run, "socket", _Proxy(socket, socket=_Port))
+    mp.setattr(vm_launch, "socket", _Proxy(socket, socket=_Port))
     mp.setattr(
         qemu_run, "uuid", _Proxy(uuid, uuid4=lambda: uuid.UUID(int=next(drawn)))
     )
@@ -915,6 +915,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     """Build the simulated host under *root* and point ltvm at it."""
     _import_everything()
     from ltvm_pkg import (
+        admission,
         bridge_addresses,
         cluster_failover,
         host_dump,
@@ -926,6 +927,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         page_reporting,
         priv,
         qemu_run,
+        qemu_scope,
         rootless,
         shmrdma,
         shmrdma_req,
@@ -994,7 +996,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     )
     _everywhere(mp, "is_wsl2", _returns(False))
     fake_sys = _Proxy(sys, platform="darwin" if kind.macos else "linux")
-    for mod in (qemu_run, cluster_failover):
+    for mod in (qemu_run, qemu_scope, cluster_failover):
         mp.setattr(mod, "sys", fake_sys)
     mp.setattr(shmrdma, "_LINUX", not kind.macos)
     mp.setattr(
@@ -1079,8 +1081,8 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     mp.setattr(qemu_run, "vhost_net_usable", _returns(kind.vhost_net))
     mp.setenv("LTVM_GUEST_SCOPE", "1" if kind.guest_scope else "0")
     mp.setenv("XDG_RUNTIME_DIR", f"/run/user/{UID}")
-    mp.setattr(qemu_run, "_manager_outlives_login", _returns(True))
-    mp.setattr(qemu_run.secrets, "token_hex", lambda n=4: "c0ffee00"[: 2 * n])
+    mp.setattr(qemu_scope, "_manager_outlives_login", _returns(True))
+    mp.setattr(qemu_scope.secrets, "token_hex", lambda n=4: "c0ffee00"[: 2 * n])
     # Sleeping only moves the clock, so a wait that never ends fails at
     # its deadline without taking the time.
     elapsed = [0.0]
@@ -1095,12 +1097,20 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         monotonic=lambda: elapsed[0],
         sleep=sleep,
     )
-    for mod in (qemu_run, vcpu_pin, vm_commands, cluster_failover, vm_fork):
+    for mod in (
+        admission,
+        qemu_run,
+        qemu_scope,
+        vcpu_pin,
+        vm_commands,
+        cluster_failover,
+        vm_fork,
+    ):
         mp.setattr(mod, "time", clock)
     mp.setattr(mem_snapshot, "time", clock)
     # Memory, CPU and share admission read the host's RAM and load.
     for name in ("_memory_shortfall", "_cpu_shortfall", "_share_shortfall"):
-        mp.setattr(qemu_run, name, _returns(None))
+        mp.setattr(admission, name, _returns(None))
 
     # -- the processes QEMU runs as --
     mp.setattr(os, "kill", host._os_kill)

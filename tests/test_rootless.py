@@ -469,6 +469,7 @@ def linux_host() -> Iterator[None]:
 
     with (
         patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+        patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
         patch("ltvm_pkg.qemu_run.sudo_run", side_effect=routed),
     ):
         yield
@@ -535,6 +536,7 @@ class TestMacosLaunch:
         with (
             patch.object(rootless, "readiness", return_value=ready),
             patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=True),
             patch(
                 "ltvm_pkg.qemu_run.socket_vmnet_socket_path",
                 return_value=self._SOCK,
@@ -632,12 +634,14 @@ class TestAnotherDirectorysTap:
         vm = self._vm(tmp_vmdir, running_qemu)
         with (
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
             patch.object(rootless, "readiness", return_value=_ready()),
         ):
             _run_launch(vm, h := _LaunchHarness())
         assert h.qemu_args is not None
         with (
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
             patch.object(rootless, "readiness", return_value=_not_ready()),
             pytest.raises(SystemExit),
         ):

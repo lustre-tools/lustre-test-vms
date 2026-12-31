@@ -91,7 +91,7 @@ set aside and 86 GB at their worst cases (design docs, script and data:
 plans/ltvm-test-time/scripts/pool_backtest.py).
 The reserve is held back from MemAvailable:
 25% of MemTotal, at most 4 GiB unless ``[memory] reserve`` says
-(qemu_run._memory_reserve).
+(host_memory._memory_reserve).
 
 KSM merging (ksm_merging) means ``run`` is 1 and either the pages KSM
 saves (``pages_sharing`` plus ``ksm_zero_pages``) are at least

@@ -22,11 +22,14 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    admission,
     bridge_addresses,
     disk_reserve,
     guest_reclaim,
     host_dump,
+    host_memory,
     l3_bind,
+    launch_hold,
     mem_packing,
     mem_pool,
     mem_snapshot,
@@ -36,6 +39,7 @@ from ltvm_pkg import (
     suite_shape,
     vcpu_pin,
     vm_commands,
+    vm_launch,
     whpx,
     whpx_create,
     whpx_launch,
@@ -54,8 +58,8 @@ from tests.conftest import _returns
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """VM_DIR and a WHPX store under tmp_path on a simulated Linux host."""
-    monkeypatch.setattr(guest_reclaim, "is_macos", lambda: False)
-    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+    for module in (admission, guest_reclaim, host_memory, vm_launch):
+        monkeypatch.setattr(module, "is_macos", lambda: False)
     sockets = tmp_path / "sockets"
     sockets.mkdir()
     (tmp_path / "overlays").mkdir()
@@ -1264,7 +1268,7 @@ def test_a_running_guest_takes_no_room_from_the_wsl_cgroups(
 ) -> None:
     """Its RAM is in Windows; the process in WSL is a stub."""
     limit = mem_pool.Limit("/guests.slice", 8192, 6000)
-    live = qemu_run.LiveMemory(20000, limits=(limit,))
+    live = host_memory.LiveMemory(20000, limits=(limit,))
     settings = {
         "reserved": None,
         "measured": mem_packing.Packing(0.5, 1.0, 5.0),
@@ -1275,13 +1279,13 @@ def test_a_running_guest_takes_no_room_from_the_wsl_cgroups(
     monkeypatch.setattr(mem_pool, "PROC", store)
     monkeypatch.setattr(mem_pool, "cgroup_of", _returns("/guests.slice"))
     monkeypatch.setattr(mem_pool, "builds", _returns([]))
-    monkeypatch.setattr(qemu_run, "live_memory", _returns(live))
-    monkeypatch.setattr(qemu_run, "_read_meminfo_mb", _returns(32000))
-    monkeypatch.setattr(qemu_run, "resident_mb", _returns(10))
+    monkeypatch.setattr(host_memory, "live_memory", _returns(live))
+    monkeypatch.setattr(host_memory, "_read_meminfo_mb", _returns(32000))
+    monkeypatch.setattr(admission, "resident_mb", _returns(10))
 
     def room(*vms: VMInfo) -> int:
-        monkeypatch.setattr(qemu_run, "_running_vms", lambda skip="": [*vms])
-        found = qemu_run.live_headroom()
+        monkeypatch.setattr(admission, "_running_vms", lambda skip="": [*vms])
+        found = admission.live_headroom()
         assert found is not None
         return found[0]
 
@@ -2273,12 +2277,12 @@ class TestLaunch:
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
-        monkeypatch.setattr(qemu_run, "_launch_lock", launch_lock)
+        monkeypatch.setattr(launch_hold, "_launch_lock", launch_lock)
         monkeypatch.setattr(whpx_launch, "prepare", prepare)
         monkeypatch.setattr(whpx, "ensure_network", step("network", False))
         monkeypatch.setattr(whpx, "memory_shortfall", step("admit", True))
         monkeypatch.setattr(whpx_launch, "_start", step("spawn", True))
-        qemu_run.launch_qemu(vm)
+        vm_launch.launch_qemu(vm)
         assert steps == ["prepare", "network", "admit", "spawn"]
 
     def test_only_native_vms_of_a_group_use_the_native_path(
@@ -2299,18 +2303,18 @@ class TestLaunch:
 
         monkeypatch.setattr(Path, "exists", _returns(True))
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
-        monkeypatch.setattr(qemu_run, "is_macos", _returns(False))
-        monkeypatch.setattr(qemu_run, "_running_vms", _returns([]))
+        monkeypatch.setattr(vm_launch, "is_macos", _returns(False))
+        monkeypatch.setattr(admission, "_running_vms", _returns([]))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
-        monkeypatch.setattr(qemu_run, "_launch_lock", nullcontext)
-        monkeypatch.setattr(qemu_run, "_older_kept_out", nullcontext)
-        monkeypatch.setattr(qemu_run.launch_hold, "hold", nullcontext)
-        monkeypatch.setattr(qemu_run, "_refuse_started", _returns(None))
-        monkeypatch.setattr(qemu_run, "_claim", _returns(None))
-        monkeypatch.setattr(qemu_run, "_memory_shortfall", admit)
-        monkeypatch.setattr(qemu_run, "_cpu_shortfall", _returns(None))
-        monkeypatch.setattr(qemu_run, "_share_shortfall", _returns(None))
+        monkeypatch.setattr(launch_hold, "_launch_lock", nullcontext)
+        monkeypatch.setattr(launch_hold, "_older_kept_out", nullcontext)
+        monkeypatch.setattr(launch_hold, "hold", nullcontext)
+        monkeypatch.setattr(vm_launch, "_refuse_started", _returns(None))
+        monkeypatch.setattr(vm_launch, "_claim", _returns(None))
+        monkeypatch.setattr(admission, "_memory_shortfall", admit)
+        monkeypatch.setattr(admission, "_cpu_shortfall", _returns(None))
+        monkeypatch.setattr(admission, "_share_shortfall", _returns(None))
         monkeypatch.setattr(
             qemu_run, "_shmrdma_preflight", lambda vm: preflight.append(vm.name)
         )
@@ -2322,7 +2326,7 @@ class TestLaunch:
             "launch",
             lambda vm, **kw: windows.append((vm.name, kw)),
         )
-        qemu_run.launch_together(
+        vm_launch.launch_together(
             [ours[0], native[0], ours[1], native[1]],
             wait_seconds=7,
             incoming=False,
@@ -2338,7 +2342,7 @@ class TestLaunch:
 
         windows.clear()
         admitted.clear()
-        qemu_run.launch_qemu(ours[1], incoming=True, plans={"co1-w1": plan})
+        vm_launch.launch_qemu(ours[1], incoming=True, plans={"co1-w1": plan})
         assert windows == [
             ("co1-w1", {"wait_seconds": 0, "incoming": True, "plan": plan})
         ]
@@ -2436,9 +2440,9 @@ class TestMemoryBudget:
     ) -> None:
         native = _vm(name="co1-a", backend="")
         monkeypatch.setattr(
-            qemu_run, "_running_vms", _returns([native, _vm(name="co1-b")])
+            admission, "_running_vms", _returns([native, _vm(name="co1-b")])
         )
-        assert qemu_run._memory_vms() == [native]
+        assert admission._memory_vms() == [native]
 
     def test_list_does_not_show_the_stubs_memory(
         self, store: Path, monkeypatch: pytest.MonkeyPatch

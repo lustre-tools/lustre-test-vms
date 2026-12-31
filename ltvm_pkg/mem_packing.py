@@ -18,7 +18,7 @@ watcher that pauses or evicts only its own guests when the host runs
 short (queue_watch.QueueWatch).  It never falls back to the reserved
 count, which would admit under the watcher's lines.  An evictable
 guest is admitted on CPU by the host's measured busy share plus its
-expected use (qemu_run._pooled_cpu_shortfall); any other guest only
+expected use (admission._pooled_cpu_shortfall); any other guest only
 by a loose ceiling on vCPUs.
 
 ``reserved`` counts each running guest at its ``-m``, which
@@ -45,18 +45,18 @@ running and uses the reserved count without it.  In measured mode:
   one whose PSS cannot be read (another user's QEMU) holds its RSS.
 - A guest the reserved count would admit is admitted too, short of
   memory pressure, so measured never packs tighter than reserved
-  (``qemu_run.live_admits``).
+  (``admission.live_admits``).
 - Nothing is admitted while the host is short of memory: memory PSI's
   ``some avg10`` above ``packing_psi`` percent.  The kernel's reclaim
   shows there well before the OOM killer runs.
 - Packed by memory, a host runs more guests than it has cores, so the
   running guests' vCPUs together may be at most ``packing_vcpu_ratio``
   times the host's CPUs, and nothing is admitted while CPU PSI's
-  ``some avg10`` is above ``packing_cpu_psi`` (``qemu_run._cpu_shortfall``).
+  ``some avg10`` is above ``packing_cpu_psi`` (``admission._cpu_shortfall``).
 
 measured is Linux only, since it needs KSM.  pooled covers a suite
 queue's guests on macOS; the rest keep the reserved count there
-(qemu_run.macos_fixed), and mac_host reads what /proc says on Linux.
+(admission.macos_fixed), and mac_host reads what /proc says on Linux.
 """
 
 from __future__ import annotations
@@ -96,7 +96,7 @@ DEFAULT_EVICTIONS = 2
 DEFAULT_PSI_HARD = 20.0
 DEFAULT_SWAP_SOFT = 64.0
 # pooled admits on the CPU the host burns, not the vCPUs it hands out
-# (qemu_run._pooled_cpu_shortfall, mem_pool.CPU_PRIORS): busy share
+# (admission._pooled_cpu_shortfall, mem_pool.CPU_PRIORS): busy share
 # plus the new guest's expected use at most CPU_TARGET of the CPUs.
 # On Sookie, CPU PSI some avg10 sat at 7 to 13 with the host 70 to 100%
 # busy, so the pooled PSI line is above that, and the vCPU ratio is only

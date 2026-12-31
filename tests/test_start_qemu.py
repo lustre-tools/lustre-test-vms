@@ -20,7 +20,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import bridge_addresses, host_nics, launch_hold, qemu_run
+from ltvm_pkg import (
+    bridge_addresses,
+    host_nics,
+    launch_hold,
+    qemu_run,
+    vm_launch,
+)
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
 from tests.golden_host import (
@@ -140,7 +146,7 @@ class TestRefusals:
         self, host: Host, vm: VMInfo, capsys: pytest.CaptureFixture[str]
     ) -> str:
         with pytest.raises(SystemExit) as stop:
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         assert stop.value.code == 1
         assert host.events == []
         assert not launch_hold.held(vm.name)
@@ -234,7 +240,7 @@ class TestLanNic:
         started = record_launches(monkeypatch)
         vm = make_vm(host, "tcp", "tcp:lan=eno1", "tcp:lan=eno2,speed=25000")
         macs = [mac for _i, _n, _t, mac in vm.extra_nics()]
-        qemu_run.launch_qemu(vm)
+        vm_launch.launch_qemu(vm)
 
         assert [(iface, mac) for iface, mac, _t, _l in lan_port] == [
             ("eno1", macs[1]),
@@ -260,7 +266,7 @@ class TestLanNic:
     ) -> None:
         host = on(VHOST)
         vm = make_vm(host, "tcp:lan=eno1")
-        qemu_run.launch_qemu(vm)
+        vm_launch.launch_qemu(vm)
         assert option(argv_of(host.events), "-netdev", "tap,id=net1") == (
             f"tap,id=net1,fd={lan_port[0][2]},vhost=on"
         )
@@ -273,7 +279,7 @@ class TestLanNic:
     ) -> None:
         host = on(LINUX)
         monkeypatch.setattr(host_nics, "is_bridge", lambda i: i == "br0")
-        qemu_run.launch_qemu(make_vm(host, "tcp:lan=br0"))
+        vm_launch.launch_qemu(make_vm(host, "tcp:lan=br0"))
         assert lan_port == []
         assert option(argv_of(host.events), "-netdev", "bridge,id=net1") == (
             "bridge,id=net1,br=br0,helper=/usr/lib/qemu/qemu-bridge-helper"
@@ -289,7 +295,7 @@ def test_a_passthrough_nic_given_to_users_needs_no_root(
     monkeypatch.setattr(
         host_nics, "lift_memlock", lambda: host.note("memlock lifted")
     )
-    qemu_run.launch_qemu(make_vm(host, f"passthrough:{PASSTHROUGH_BDF}"))
+    vm_launch.launch_qemu(make_vm(host, f"passthrough:{PASSTHROUGH_BDF}"))
     assert host.events[:2] == ["memlock lifted", "QEMU"]
     argv = argv_of(host.events)
     assert "sudo" not in argv
@@ -369,7 +375,7 @@ class TestFailedLaunch:
     ) -> None:
         fail(host, vm, mp)
         with pytest.raises(error):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         assert re.search(message, capsys.readouterr().err)
         # Not recorded as started, not watched, free to start again.
         assert VMInfo.load(vm.name).pid == 0
@@ -443,7 +449,7 @@ class TestFailedLaunch:
         slept: list[float] = []
         monkeypatch.setattr(qemu_run.time, "sleep", slept.append)
         with pytest.raises(SystemExit):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         assert slept == [0.1] * 20
 
 
@@ -474,7 +480,7 @@ def test_a_log_only_root_can_make_is_handed_over_before_qemu(
         return None
 
     host.responders.append(qemu)
-    qemu_run.launch_qemu(vm)
+    vm_launch.launch_qemu(vm)
     events = host.take()
     start = events.index("QEMU")
     assert events[start - 3 : start] == [
@@ -504,7 +510,7 @@ def test_the_sockets_are_handed_over_and_kept_private(
         real_chmod(path, mode, **kwargs)
 
     monkeypatch.setattr(os, "chmod", chmod)
-    qemu_run.launch_qemu(vm)
+    vm_launch.launch_qemu(vm)
     owner = f"{USER}:{USER}"
     after = [
         e for e in host.events[host.events.index("QEMU") :] if e[0] not in " Q"
@@ -541,7 +547,7 @@ def test_a_refused_scope_is_retried_with_the_same_environment(
         return None
 
     host.responders.append(refuse)
-    qemu_run.launch_qemu(vm)
+    vm_launch.launch_qemu(vm)
     [(scoped, first), (plain, second)] = started
     assert scoped[:3] == ["systemd-run", "--user", "--scope"]
     assert scoped[scoped.index("--") + 1 :] == plain
@@ -568,7 +574,7 @@ def test_an_l3_group_nothing_binds_qemu_to_is_given_back(
         return None
 
     host.responders.append(qemu)
-    qemu_run.launch_qemu(vm)
+    vm_launch.launch_qemu(vm)
     assert chosen == ["0-1,8-9"]
     assert VMInfo.load(NAME).l3_cpus == ""
     assert "taskset" not in argv_of(host.events)
@@ -586,7 +592,7 @@ def test_a_shared_ram_fork_that_boots_gets_ram_of_its_own(
     host = on(LINUX)
     ram = str(host.root / "template.ram")
     vm = make_vm(host, fork_ram=ram, fork_mb=512, mem=2048, shmrdma="auto")
-    qemu_run.launch_qemu(vm)
+    vm_launch.launch_qemu(vm)
     argv = argv_of(host.events)
     assert option(argv, "-object", "memory-backend-memfd") == (
         "memory-backend-memfd,id=pc.ram,size=2048M,share=on"

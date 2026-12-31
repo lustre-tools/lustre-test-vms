@@ -39,7 +39,7 @@ guests by their command line, which launch_qemu shapes for it (see
 
 The admission check does not see what KSM saves on its own: it counts
 each guest at its ``-m``.  ``[memory] overcommit`` in /etc/ltvm.conf is
-how an admin says how much KSM saves (see ``qemu_run.memory_budget``).
+how an admin says how much KSM saves (see ``host_memory.memory_budget``).
 """
 
 from __future__ import annotations

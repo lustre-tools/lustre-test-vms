@@ -36,6 +36,7 @@ from . import (
     qemu_run,
     suite_run,
     vm_claim,
+    vm_launch,
     vm_state,
     whpx_state,
 )
@@ -919,7 +920,7 @@ def _restore(
         ):
             host_map_count.warn_fork(vm.mem)
     with _timed(stages, "launch"):
-        qemu_run.launch_together(
+        vm_launch.launch_together(
             vms, wait_seconds=wait, incoming=True, waits=waits, ram=ram
         )
     stages["launch"] -= sum(waits.values())
@@ -1009,7 +1010,7 @@ def boot_node(vm: VMInfo, directory: Path, wait: int, ssh_timeout: int) -> None:
             if (source / RAM).exists():
                 raise RuntimeError("a previous cluster boot failed")
             print(f"Booting {vm.name} for matching cluster nodes", flush=True)
-            qemu_run.launch_together([vm], wait_seconds=wait, ram=ram)
+            vm_launch.launch_together([vm], wait_seconds=wait, ram=ram)
             provision_vm_ssh(vm, ssh_timeout)
             _quiesce(vm)
             mem_snapshot_qmp.pause_all([vm])

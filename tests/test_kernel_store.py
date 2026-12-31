@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import kernel_store
+from ltvm_pkg import kernel_store, vm_launch
 from ltvm_pkg.kernel_store import (
     CURRENT,
     check_kernel,
@@ -484,7 +484,7 @@ class TestCheckKernel:
             patch.object(qemu_run, "_start_qemu") as start,
             pytest.raises(SystemExit),
         ):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         start.assert_not_called()
 
 

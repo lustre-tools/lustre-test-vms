@@ -14,12 +14,13 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import (
+    admission,
     guest_reclaim,
     host_capacity,
+    host_memory,
     mem_packing,
     mem_pool,
     mem_watch,
-    qemu_run,
     queue_base,
     queue_command,
     queue_control,
@@ -371,20 +372,20 @@ class TestCapacity:
             with (
                 patch.object(mem_packing, "settings", return_value=P),
                 patch(
-                    "ltvm_pkg.qemu_run.live_memory",
-                    return_value=__import__(
-                        "ltvm_pkg.qemu_run", fromlist=["LiveMemory"]
-                    ).LiveMemory(40000),
+                    "ltvm_pkg.host_memory.live_memory",
+                    return_value=host_memory.LiveMemory(40000),
                 ),
                 patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
                 patch.object(mem_packing, "cpu_busy", return_value=0.25),
                 patch.object(mem_packing, "host_cpus", return_value=32),
                 patch(
-                    "ltvm_pkg.qemu_run.pooled_inputs",
+                    "ltvm_pkg.admission.pooled_inputs",
                     return_value=(guests, tenants, True),
                 ),
-                patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=65536),
-                patch("ltvm_pkg.qemu_run._running_vms", return_value=[]),
+                patch(
+                    "ltvm_pkg.host_memory._read_meminfo_mb", return_value=65536
+                ),
+                patch("ltvm_pkg.admission._running_vms", return_value=[]),
                 patch.object(mem_pool, "ksm_counters", return_value={"run": 1}),
             ):
                 r = host_capacity.report()
@@ -441,18 +442,18 @@ class TestCapacity:
     def test_report_counts_a_new_guest_as_admission_does(
         self, reclaim: bool
     ) -> None:
-        live = qemu_run.LiveMemory(40000)
+        live = host_memory.LiveMemory(40000)
         with (
             patch.object(mem_packing, "settings", return_value=P),
-            patch.object(qemu_run, "live_memory", return_value=live),
+            patch.object(host_memory, "live_memory", return_value=live),
             patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
             patch.object(mem_packing, "cpu_busy", return_value=None),
             patch.object(mem_packing, "host_cpus", return_value=1000),
             patch.object(
-                qemu_run, "pooled_inputs", return_value=([], [], True)
+                admission, "pooled_inputs", return_value=([], [], True)
             ),
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=65536),
-            patch.object(qemu_run, "_running_vms", return_value=[]),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=65536),
+            patch.object(admission, "_running_vms", return_value=[]),
             patch.object(mem_pool, "ksm_counters", return_value={"run": 1}),
             patch.object(mem_watch, "evictable", return_value=True),
             patch.object(guest_reclaim, "expected", return_value=reclaim),
@@ -460,7 +461,7 @@ class TestCapacity:
             n = host_capacity.report(mem=2048)["admit_now"]["queue_single"]
 
             def admits(count: int) -> bool:
-                pool, _ = qemu_run.pooled_room(
+                pool, _ = admission.pooled_room(
                     [2048] * count, False, "", P, live, reclaim=reclaim
                 )
                 return pool.fits

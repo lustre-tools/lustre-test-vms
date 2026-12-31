@@ -35,7 +35,7 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU emulator 9.2.2")
     monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
     monkeypatch.setattr("ltvm_pkg.page_reporting.is_macos", lambda: False)
-    monkeypatch.setattr("ltvm_pkg.qemu_run._cluster_nodes", lambda: set())
+    monkeypatch.setattr("ltvm_pkg.admission._cluster_nodes", lambda: set())
     monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
     monkeypatch.setattr(ms.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(ms, "run_state", lambda vm: "running")
@@ -238,7 +238,7 @@ class TestRefusals:
     ) -> None:
         monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: True)
         monkeypatch.setattr(
-            "ltvm_pkg.qemu_run._cluster_nodes", lambda: {"co1-a"}
+            "ltvm_pkg.admission._cluster_nodes", lambda: {"co1-a"}
         )
         (why,) = ms.refusals([_vm("co1-a")], single=True)
         assert "cluster snapshot" in why
@@ -585,7 +585,7 @@ class Host:
             lambda vm: vm.name not in self.killed,
         )
         monkeypatch.setattr("ltvm_pkg.qemu_run.kill_qemu", self.kill)
-        monkeypatch.setattr("ltvm_pkg.qemu_run.launch_qemu", self.launch)
+        monkeypatch.setattr("ltvm_pkg.vm_launch.launch_qemu", self.launch)
         monkeypatch.setattr(ms, "overlay_tags", lambda vm: self.tags)
         monkeypatch.setattr(ms, "_qemu_img", self.qemu_img)
         self.deployed: dict[str, tuple] = {}
