@@ -1256,6 +1256,11 @@ def _allocate_and_persist_vm(
         if backend:
             whpx_create.check_vm(vm)
 
+        if vm.fork_ram and vm.numa_nodes > 1:
+            # QEMU would make it as big as the first node.
+            with open(vm.fork_ram, "wb") as ram_file:
+                ram_file.truncate(vm.mem << 20)
+
         if _create_disks(vm, backing):
             _chown_disks_to_sudo_user(vm)
 
