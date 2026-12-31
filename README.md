@@ -1310,6 +1310,7 @@ ltvm bisect commits ... --fail-rate 0.5   # a flaky test: more runs a commit
 ltvm bisect commits ... --script check.sh # run a script on the mount instead
 ltvm bisect commits ... --host local:vms=2 \
     --host big:ssh=me@big,dir=/scratch/bisect,ltvm=/scratch/ltvm/ltvm,vms=8
+                                          # at most 8 VMs, as big has room
 ltvm bisect status DIR                    # verdicts so far, the report
 ltvm bisect stop DIR; ltvm bisect resume DIR
 ltvm bisect subtests --lustre-tree ~/lustre-release --suite sanity \

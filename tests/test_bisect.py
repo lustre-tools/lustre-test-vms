@@ -19,7 +19,7 @@ import pytest
 
 from ltvm_pkg import bisect as bi
 from ltvm_pkg import bisect_hosts as bh
-from ltvm_pkg import mem_snapshot, queue_base, suite_run
+from ltvm_pkg import mem_snapshot, queue_base, suite_run, suite_schedule
 from ltvm_pkg.bisect_search import FAIL, INFRA, MISSING, PASS, SKIP
 from tests.test_suite_plan import results_yml
 
@@ -599,6 +599,9 @@ class TestRun:
         cfg = q["config"]
         assert cfg["lustre_tree"].endswith("each-shape-has-its-own-tree")
         assert cfg["prefix"] == "co110-b"
+        # How many run at once is up to the host's room; vms= is a cap.
+        assert cfg["resource_target"] == suite_schedule.DEFAULT_TARGET
+        assert (cfg["max_vms"], cfg["max_clusters"]) == (2, 0)
         # Fresh runs start from a restore of the commit's first mount.
         assert cfg["snapshots"] is True and cfg["keep_mounted"] is True
         # The builds took --configure; a deploy given it would build again.

@@ -637,9 +637,20 @@ def resume_queue(args: argparse.Namespace) -> int:
             except suite_shape.ShapeError as e:
                 die(f"cannot resume {qdir}: {e}")
     change_resumed(args, saved["config"])
+    # Written before the resource scheduler, or by the bisect of such an
+    # ltvm on another host.  Its jobs, runs and caps mean the same here.
+    old = "resource_target" not in saved["config"]
+    if old:
+        saved["config"]["resource_target"] = suite_schedule.DEFAULT_TARGET
     held = _lock(qdir)
     q = Queue(qdir, saved, Ops(saved["config"], qdir), args.json)
     q.log(f"resuming {qdir}")
+    if old:
+        q.log(
+            "an older ltvm's queue: it now starts machines as the host has "
+            f"room, --resource-target {suite_schedule.DEFAULT_TARGET:g}, "
+            "within its --max-vms and --max-clusters"
+        )
     if saved["config"].get("snapshots"):
         from .mem_snapshot import host_problems
 
