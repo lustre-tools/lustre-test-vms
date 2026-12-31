@@ -298,7 +298,9 @@ def test_a_network_that_is_killed_still_cleans_up(
     class Popen(popen):  # type: ignore[misc,valid-type]
         def __init__(self, argv, **kw):
             super().__init__(argv, **kw)
-            started.append(self.pid)
+            # Not the compiler, when this is the first test to need forknet.
+            if Path(argv[0]).name.startswith("forknet"):
+                started.append(self.pid)
 
     monkeypatch.setattr(fork_net.subprocess, "Popen", Popen)
     with fork_net.network() as lan:
