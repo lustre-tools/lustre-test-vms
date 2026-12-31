@@ -68,20 +68,22 @@ class TestVMInfoFields:
 
 
 class TestDataDiskArgs:
-    def test_plain_vm_is_unchanged(self, vm_dirs: Any) -> None:
+    def test_plain_vm(self, vm_dirs: Any) -> None:
         vm = _vm("g-a", mdt=1, ost=1)
         args = qemu_run.data_disk_args(vm)
         assert args == [
             "-device",
-            "virtio-blk-pci,drive=disk1",
+            "virtio-blk-pci,drive=disk1,iothread=diskio",
             "-drive",
             f"id=disk1,file={vm.disk_path(1)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap,cache=unsafe",
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe,"
+            "file.drop-cache=off",
             "-device",
-            "virtio-blk-pci,drive=disk2",
+            "virtio-blk-pci,drive=disk2,iothread=diskio",
             "-drive",
             f"id=disk2,file={vm.disk_path(2)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap,cache=unsafe",
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe,"
+            "file.drop-cache=off",
         ]
 
     def test_shared_disks_allow_a_second_writer(self, vm_dirs: Any) -> None:

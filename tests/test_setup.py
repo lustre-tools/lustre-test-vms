@@ -1862,6 +1862,40 @@ class TestPackagedLinuxQemu:
             hs.install_qemu(host, force=True)
         assert current.resolve() == installed
 
+    @pytest.mark.parametrize(
+        ("distro", "version", "manager", "aio", "glib"),
+        [
+            ("ubuntu", "22.04", "apt", "libaio1", "libglib2.0-0"),
+            ("ubuntu", "24.04", "apt", "libaio1t64", "libglib2.0-0t64"),
+            ("debian", "12", "apt", "libaio1", "libglib2.0-0"),
+            ("debian", "13", "apt", "libaio1t64", "libglib2.0-0t64"),
+            ("rocky", "9.7", "dnf", "libaio", "glib2"),
+        ],
+    )
+    def test_packaged_qemu_gets_its_libraries(
+        self, tmp_path, monkeypatch, distro, version, manager, aio, glib
+    ):
+        import ltvm_pkg.host_setup as hs
+
+        monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(hs, "QEMU_PREFIX", tmp_path)
+        monkeypatch.setattr(hs, "DEFAULT_QEMU_PREFIX", tmp_path)
+        monkeypatch.setattr(hs.shutil, "which", lambda tool: f"/bin/{tool}")
+        install = MagicMock()
+        for name in (
+            "_fetch_prebuilt_qemu",
+            "_validate_linux_qemu",
+            "_setup_bridge_helper",
+            "_install_qemu_path_profile",
+        ):
+            monkeypatch.setattr(hs, name, MagicMock())
+        monkeypatch.setattr(hs, "_pkg_install", install)
+        host = MagicMock(id=distro, version=version, pkg_mgr=manager)
+
+        hs.install_qemu(host)
+
+        assert {aio, glib} <= set(install.call_args.args)
+
     def test_verify_needs_only_the_aarch64_qemu(
         self,
         monkeypatch: pytest.MonkeyPatch,

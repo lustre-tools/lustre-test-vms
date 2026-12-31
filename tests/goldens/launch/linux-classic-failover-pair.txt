@@ -45,10 +45,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-mds.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-mds,script=,downscript=
   -device
@@ -65,21 +67,21 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1,share-rw=on
+  virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
-  virtio-blk-pci,drive=disk2,share-rw=on
+  virtio-blk-pci,drive=disk2,iothread=diskio,share-rw=on
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
-  virtio-blk-pci,drive=disk3,share-rw=on
+  virtio-blk-pci,drive=disk3,iothread=diskio,share-rw=on
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
-  virtio-blk-pci,drive=disk4,share-rw=on
+  virtio-blk-pci,drive=disk4,iothread=diskio,share-rw=on
   -drive
-  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 $ sudo chown golden-user:golden-user @ROOT@/vms/sockets/co2-mds.pid
@@ -128,10 +130,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-mds-fo.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-mds-fo,script=,downscript=
   -device
@@ -148,21 +152,21 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1,share-rw=on
+  virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
-  virtio-blk-pci,drive=disk2,share-rw=on
+  virtio-blk-pci,drive=disk2,iothread=diskio,share-rw=on
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk2,file=@ROOT@/vms/overlays/co2-mds-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
-  virtio-blk-pci,drive=disk3,share-rw=on
+  virtio-blk-pci,drive=disk3,iothread=diskio,share-rw=on
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk3,file=@ROOT@/vms/overlays/co2-mds-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
-  virtio-blk-pci,drive=disk4,share-rw=on
+  virtio-blk-pci,drive=disk4,iothread=diskio,share-rw=on
   -drive
-  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
+  id=disk4,file=@ROOT@/vms/overlays/co2-mds-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 $ sudo chown golden-user:golden-user @ROOT@/vms/sockets/co2-mds-fo.pid
