@@ -14,6 +14,14 @@ machines, and keeping both green is the standard:
   no `ltvm` on PATH: the tests that genuinely drive those tools skip,
   naming what is missing, and nothing fails.
 
+Run it as an ordinary user.  As root, tests of what ltvm does for a user
+without root fail on any tree (about half are in tests/test_rootless.py),
+because root may write everywhere and `os.geteuid()` says 0.  In a
+container that only has root, copy the checkout and run the suite there
+under another uid before believing a failure.  A new test that needs one
+or the other patches `os.geteuid`; one that needs the kernel to refuse a
+write carries `@pytest.mark.skipif(os.geteuid() == 0, ...)`.
+
 ## Rules for tests
 
 Two rules keep that true, and both came from tests that quietly wanted a

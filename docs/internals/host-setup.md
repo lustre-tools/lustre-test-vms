@@ -119,7 +119,8 @@ VM's `.info` through sudo, and `cluster deploy` writes the `.cluster`
 file through sudo when the deploy settings recorded there change.
 `target export` needs sudo for losetup and mount on
 any host.  `cluster start` and `cluster stop` elevate as `start` and
-`stop` do, and so does `vm snapshot` of a running VM.  Memory snapshots
+`stop` do, and so do `cluster failover`, `cluster failback` and `vm
+snapshot` of a running VM.  Memory snapshots
 are refused on a classic host.
 
 Verified 2026-09-11 by running the whole lifecycle as a non-root user.
@@ -251,3 +252,12 @@ alone.
 
 Links, not copies: `git pull` or `ltvm update` updates the skill with the
 ltvm it describes. It covers *using* ltvm; target configuration, artifact
+internals and release mechanics stay in the developer docs.
+
+`SKILL.md` is loaded on every use, so it holds only the ordinary session
+and an index by task; the detail is in `skills/ltvm/references/`, one
+file per task. Usage text for a new command or option goes in the
+reference file for its task, not in `SKILL.md`. `tests/test_skills.py`
+holds `SKILL.md` to 15 KB, checks that its index names every reference
+file, and checks each subcommand and option the skill's examples show
+against the parser.

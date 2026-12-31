@@ -15,15 +15,15 @@ an `@` import would load them into every session again.
 
 ## What to read first
 
-Modules are in `ltvm_pkg/` unless a path says otherwise.  For one that is
-not listed: `grep -l <name> docs/internals/*.md docs/*.md`, else its
-docstring.
+Modules are in `ltvm_pkg/` unless a path says otherwise.  A `cli/` module
+goes with the modules it calls.  For one that is not listed: `grep -l
+<name> docs/internals/*.md docs/*.md`, else its docstring.
 
 ### Host and command line
 
 | Files and commands | Read |
 |---|---|
-| `host_setup.py`, `host_setup_version.py`, `host_uninstall.py`, `host_subids.py`, `host_nics.py`, `vfio.py`, `vhost_net.py`, `host_firewall.py`, `host_cpufreq.py`, `host_ksm.py`, `vm_net.py`, `rootless.py`, `priv.py`, `skills.py`; `ltvm install`, `uninstall`, `doctor --fix`; anything that elevates or writes under `/opt/qemu-vms` | [host-setup.md](docs/internals/host-setup.md) |
+| `host_setup.py`, `host_setup_version.py`, `host_uninstall.py`, `host_subids.py`, `host_nics.py`, `vfio.py`, `vhost_net.py`, `host_firewall.py`, `host_cpufreq.py`, `host_ksm.py`, `vm_net.py`, `rootless.py`, `priv.py`, `skills.py`, `host-config/`; `ltvm install`, `uninstall`, `doctor --fix`; anything that elevates or writes under `/opt/qemu-vms` | [host-setup.md](docs/internals/host-setup.md) |
 | `ltvm`, `cli/` (a new command or option), `vm_options.py`, `completion.py`, `shell_completion.py`, `version_info.py`, `update_check.py`, `telemetry.py` | [cli.md](docs/internals/cli.md) |
 
 ### Artifacts and builds
@@ -32,13 +32,13 @@ docstring.
 |---|---|
 | `target_config.py`, `meta_schema.py`, `image_store.py`, `kernel_store.py`, `artifact_lock.py`, `cli/fetch.py`; `build status`, `target fetch` | [artifacts.md](docs/internals/artifacts.md) |
 | `storage.py`, `podman_gc.py`, `podman_store.py`, `cli/clean.py`; `ltvm clean`, `target archive`, `restore`, `delete` | [storage-and-pruning.md](docs/internals/storage-and-pruning.md) |
-| `targets/` (targets.yaml, Dockerfiles, package lists, setup scripts), `image_build.py`, `mofed_kmod_build.py`; adding a target, kernel or variant | [targets-and-images.md](docs/internals/targets-and-images.md) |
+| `targets/` (targets.yaml, Dockerfiles, package lists, setup scripts), `image_build.py`, `mofed_kmod_build.py`, `mofed-kmod-build-inner.sh`; adding a target, kernel or variant; the e2fsprogs tag | [targets-and-images.md](docs/internals/targets-and-images.md) |
 | `kernel_build.py`, `kernel-build-inner*.sh`, `upstream_kernel.py`, `lustre_compat.py`, `targets/common/kernel-*` | [kernel-builds.md](docs/internals/kernel-builds.md) |
 | `lustre_build.py`, `lustre_version.py`, `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`, `lnd_deps.py`, `build_budget.py`, `build_timeout.py`; anything that starts a build container | [lustre-build.md](docs/internals/lustre-build.md) |
 | `build_check.py`, `cli/check.py` | [build-check.md](docs/internals/build-check.md) |
 | `build_volumes.py`, `podman_idle.py`, `podman_run.py`, the podman machine in `host_setup.py` | [macos-podman.md](docs/internals/macos-podman.md) |
 | `zfs_build.py`, `zfs-build-inner.sh`, `dkms_build.py`, `dkms-build-inner.sh`; `--zfs*`, `--dkms` | [zfs.md](docs/internals/zfs.md) |
-| `deploy.py`, `cli/deploy.py`, `e2fsprogs.py` | [deploy.md](docs/internals/deploy.md) |
+| `deploy.py`, `cli/deploy.py`, `e2fsprogs.py` (`--e2fsprogs`) | [deploy.md](docs/internals/deploy.md) |
 | `image_export.py`, `local_install.py`, `cli/make.py` | [export-and-local-install.md](docs/internals/export-and-local-install.md) |
 | `release_package.py`, `release_tags.py`, `release_build.py`, `cli/release.py`; `target publish`, `promote`, `build release` | [release-format.md](docs/internals/release-format.md), [RELEASING.md](docs/RELEASING.md) |
 
@@ -46,13 +46,13 @@ docstring.
 
 | Files and commands | Read |
 |---|---|
-| `vm_commands.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `remote_host.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
+| `vm_commands.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
 | `disk_floor.py`, `disk_reserve.py`, `disk_usage.py`; `--disk-*`, `--root-size` | [vm-disks.md](docs/internals/vm-disks.md) |
 | `qemu_run.py` (starting QEMU), `host_wait.py`, `launch_hold.py`, `launch_waits.py`, `bridge_addresses.py`, `vcpu_pin.py`, `l3_bind.py` | [vm-launch.md](docs/internals/vm-launch.md) |
 | `qemu_run.py` (admission), `mem_pool.py`, `mem_packing.py`, `mac_host.py`, `resource_estimate.py`, `refusal_log.py`; `[memory]` in `/etc/ltvm.conf` | [memory-admission.md](docs/internals/memory-admission.md) |
 | `page_reporting.py`, `guest_reclaim.py`; `--no-ksm`, the page cache drop | [guest-memory.md](docs/internals/guest-memory.md) |
 | `nic_*.py`, `numa_dist.py`; `--nic`, `--numa-*`, `--nesting` | [vm-devices.md](docs/internals/vm-devices.md) |
-| `vm_cluster.py`, `cluster_krb5.py`, `cluster_lustre_state.py`, `cli/cluster.py`; a cluster's cfg/local.sh | [clusters.md](docs/internals/clusters.md) |
+| `vm_cluster.py`, `cluster_krb5.py`, `krb5-*.sh`, `cluster_lustre_state.py`, `cli/cluster.py`; a cluster's cfg/local.sh | [clusters.md](docs/internals/clusters.md) |
 | `cluster_failover.py`, `failover-facets.sh`, `power_api.py`, `vm_power.py`, `ltvm-power.sh`, `ltvm-zpool.sh`; anything that sends QMP `stop` or `cont` | [failover.md](docs/internals/failover.md) |
 
 ### Suites
@@ -60,7 +60,7 @@ docstring.
 | Files and commands | Read |
 |---|---|
 | `suite_run.py`, `suite_require.py`, `run_record.py`, `random_order.py`, `wait_census.py`, `wait-census.sh`, `wait_report.py`, `suite_trim.py` | [suite-run.md](docs/internals/suite-run.md) |
-| `suite_queue.py`, `queue_command.py`, `queue_control.py`, `queue_watch.py`, `queue_summary.py`, `queue_hosts.py`, `queue_base.py`, `suite_schedule.py` | [queue-runner.md](docs/internals/queue-runner.md), which lists the other queue files |
+| `suite_queue.py`, `queue_command.py`, `queue_control.py`, `queue_watch.py` (disk), `queue_summary.py`, `queue_hosts.py`, `queue_base.py`, `suite_schedule.py` | [queue-runner.md](docs/internals/queue-runner.md), which lists the other queue files |
 | `queue_watch.py` (memory), `mem_watch.py`, `queue_share.py`, `host_capacity.py`; evictions, `suite queue --status` | [queue-host-sharing.md](docs/internals/queue-host-sharing.md) |
 | `suite_plan.py`, `queue_plan.py`, `suite_needs.py`, `suite_mdts.py`, `suite_nested.py`, `suite_slow.py`, `suite_inspect.py`, `suite_timings.py`, `ltsh_*.py`, `suite-data/` | [queue-planning.md](docs/internals/queue-planning.md) |
 | `suite_dial.py`, `suite_changes.py`; `--dial`, `--must-run`, `--changed-since` | [queue-dial.md](docs/internals/queue-dial.md) |
@@ -88,6 +88,7 @@ docstring.
 | `--real-nids` | [REAL_NIDS.md](docs/REAL_NIDS.md) |
 | guest tick, clock, exits, L3 binding: the measurements | [VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) |
 | subtests a review still skips | [SKIPPED_TESTS.md](docs/SKIPPED_TESTS.md) |
+| `nvme_pi.py`; `--ost-pi` | [README.md](README.md), "NVMe OSTs with T10 protection information" |
 | owner IDs and claims: the contract | [VM_OWNERSHIP.md](docs/VM_OWNERSHIP.md) |
 | nested hypervisors; SoftRoCE; first setup | [NESTED_VIRTUALIZATION.md](docs/NESTED_VIRTUALIZATION.md), [SOFTROCE_SETUP.md](docs/SOFTROCE_SETUP.md), [GETTING_STARTED.md](docs/GETTING_STARTED.md) |
 
@@ -99,7 +100,8 @@ docstring.
   Its inputs are nearly everything the builds read under `targets/`, the
   `kernel-build-inner*.sh` scripts, `shmrdma/kmod/`, and the bytes
   `target_config.py`'s `_hash_parts` puts together; a comment in a script
-  or Dockerfile counts.
+  or Dockerfile counts.  `zfs-build-inner.sh` and
+  `mofed-kmod-build-inner.sh` are in the hashes of what they build.
   `tests/test_input_hash_stability.py` pins it.  If that fails, assume you
   changed the hash by accident; when it is meant, update the goldens in
   the same commit.  [artifacts.md](docs/internals/artifacts.md)
@@ -126,8 +128,8 @@ docstring.
 - **ltvm's users are agents** that read the `ltvm` skill (`skills/ltvm/`)
   first, every time.  So the order of commands and options in `--help`
   need not be preserved: take whichever is simplest.  A change in how
-  ltvm is *used* belongs in the skill, a change in how it works in a
-  topic file.
+  ltvm is *used* belongs in the skill, in the file for its task under
+  `skills/ltvm/references/`; a change in how it works in a topic file.
 
 ### Checks
 
@@ -141,7 +143,9 @@ make shellcheck   # after touching a .sh file
 
 The suite passes both on a provisioned host and on a bare checkout with
 no `ltvm`, `zstd`, `rsync`, `fakeroot` or `mke2fs`, on Linux and macOS.
-Keep it so ([testing.md](docs/internals/testing.md) has the reasons):
+Run it as an ordinary user: as root dozens of tests, about half of them
+in `tests/test_rootless.py`, fail on any tree.  Keep it passing
+([testing.md](docs/internals/testing.md) has the reasons):
 
 - A unit test depends on no host tool; one that really drives a tool
   skips by name when it is missing (`@needs_host_tools`,

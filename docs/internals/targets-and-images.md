@@ -81,6 +81,9 @@ into a guest whose file is missing or empty (images built before this).
    `image.Dockerfile`, `packages-os.txt`.
 3. `package-map.txt` if non-RHEL.
 4. `ltvm build all <name> --lustre-tree <path>`.
+5. Add its container, kernel and image to `GOLDEN` in
+   `tests/test_input_hash_stability.py`; nothing fails without them, and
+   nothing then guards the target's hashes.
 
 For a new kernel minor on an **existing** OS, just add
 the short name to `kernels.available` (which makes nothing

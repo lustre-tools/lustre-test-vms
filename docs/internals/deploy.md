@@ -59,6 +59,9 @@ names the kernels that do have one.
 
 ## Another e2fsprogs: `--e2fsprogs`
 
+The one the images carry is pinned by `DEFAULT_E2FS_TAG`
+([targets-and-images.md](targets-and-images.md#e2fsprogs)).
+
 `--e2fsprogs BUILD` (`deploy-lustre`, `cluster deploy`) installs another
 build over the image's, after Lustre and before anything is formatted,
 as Autotest's e2fsprogs-reviews sessions do on servers and clients: a
