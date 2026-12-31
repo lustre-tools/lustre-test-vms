@@ -66,6 +66,15 @@ it.
   its directory stays locked until it has cleaned up.
 - The socket's name says what each frame starts with: `s`, the Ethernet
   header; `v`, a `struct virtio_net_hdr_v1` (`fork_net.has_vnet_hdr`).
+  The header lets the guests use TSO and leave checksums out.  The nodes
+  get it where the installed QEMU has ltvm's `vnet-hdr` option
+  (`scripts/qemu/0002-*.patch`; `suite_fork._has_vnet_hdr` looks for its
+  name in the binary).
+- A template's saved device state has the negotiated offloads, so its
+  forks' networks must be of the same kind, and the option is in the
+  template's key.
+- QEMU drops a segment over the MTU for a NIC that does not accept TSO
+  (`ethtool -K eth1 rx-gro-hw off`, XDP) and warns once in the VM's log.
 - A node that does not read loses whole frames once 4 MiB wait for it,
   and holds up no other.  A frame may be as long as QEMU's
   `NET_BUFSIZE`; QEMU closes its socket on a longer one.

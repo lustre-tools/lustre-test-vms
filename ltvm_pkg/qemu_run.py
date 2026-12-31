@@ -20,6 +20,7 @@ from typing import Any, NoReturn
 
 from . import (
     bridge_addresses,
+    fork_net,
     guest_reclaim,
     host_dump,
     host_ksm,
