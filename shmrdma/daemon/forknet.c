@@ -1,29 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * forknet: the Ethernet segment between the nodes of one forked cluster.
- *
- *	forknet SOCKET LEASE_FD ETH_OFFSET CLEANUP...
+ * forknet: the network of one forked cluster, shmrdmad -f SOCKET.
  *
  * Each node's QEMU connects to SOCKET (-netdev stream) and is a port of
  * a learning switch, as a virtio-net NIC is one of shmnet.c's.  Both
  * ways a frame is its length, 4 bytes big-endian, and that many bytes,
- * the Ethernet header ETH_OFFSET bytes in: 0, or 12 behind a struct
+ * the Ethernet header g_eth_offset bytes in: 0, or 12 behind a struct
  * vnet_hdr.
  *
  * A port that does not keep up loses frames, always whole ones, and
  * holds up nobody.
  *
- * The other half of its life is in ltvm_pkg/fork_net.py.  LEASE_FD is a
- * pipe whose write end the launcher holds.  The segment ends once that
- * is closed and there has been no port for LINGER_NS.  One process
- * switches; the other only waits for it, however it ends, then removes
- * the socket and its directory, or execs CLEANUP when the directory
- * holds more than the socket.
+ * The other half of its life is in ltvm_pkg/fork_net.py.  The lease is
+ * a pipe whose write end the launcher holds.  The network ends once that
+ * is closed and there has been no port for LINGER_NS, and with it all
+ * that shmrdmad does for its nodes.  One process serves; the other only
+ * waits for it, however it ends, then removes the network's directory.
+ *
+ * Included by shmrdmad.c, and runs on one thread, which shares nothing
+ * with the others.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -50,13 +49,12 @@
 #define BACKLOG		(4 << 20)
 #define LINGER_NS	500000000ull
 
-struct netport {
+struct lanport {
+	/* first: see lan_port().  No longer attached, it is freed once the
+	 * events at hand are done. */
+	struct ethport eth;
 	int fd;
-	bool closed;		/* freed once the events at hand are done */
 	bool blocked;		/* its socket is full */
-	/* mac_key() of the address it last sent from, or 0 */
-	uint64_t mac;
-	struct netport *next;
 	uint32_t in_len;
 	/* the frames that wait for it: a ring in out[] */
 	uint32_t out_head, out_len;
@@ -64,45 +62,32 @@ struct netport {
 	uint8_t out[BACKLOG];
 };
 
-static struct netport *g_ports;
-static int g_poller;
+/* No mac_hold_ns: unlike shmnet's, a port cannot keep a MAC from
+ * another.  These are all nodes of one cluster, and a test may move an
+ * address between two that run. */
+static struct segment g_lan;
+static int g_lan_poller;
 static uint32_t g_eth_offset;
+static struct sockaddr_un g_lan_addr = { .sun_family = AF_UNIX };
+static char g_lan_dir[sizeof(g_lan_addr.sun_path)];
+static int g_lan_dirfd;
+static pid_t g_waiter;		/* who removes the directory */
+static int g_lease;
 
-static struct netport *port_by_mac(const uint8_t *mac)
+/* the port that e is, or NULL for none */
+static struct lanport *lan_port(struct ethport *e)
 {
-	uint64_t k = mac_key(mac);
-
-	for (struct netport *p = g_ports; p; p = p->next)
-		if (p->mac == k)
-			return p;
-	return NULL;
+	return (struct lanport *)e;
 }
 
-/*
- * p sends from mac: it is there now, wherever it was.  Unlike shmnet's,
- * a port cannot keep a MAC from another: these are all nodes of one
- * cluster, and a test may move an address between two that run.
- */
-static void net_claim_mac(struct netport *p, const uint8_t *mac)
+static void lan_close(struct lanport *p)
 {
-	uint64_t k = mac_key(mac);
-
-	if (p->mac == k || mac[0] & 1)
-		return;
-	for (struct netport *o = g_ports; o; o = o->next)
-		if (o->mac == k)
-			o->mac = 0;
-	p->mac = k;
-}
-
-static void port_close(struct netport *p)
-{
-	p->closed = true;
-	p->mac = 0;
+	p->eth.attached = false;
+	p->eth.mac = 0;
 }
 
 /* a frame, its length included, for p; dropped when p has no room */
-static void port_queue(struct netport *p, const uint8_t *data, uint32_t len)
+static void lan_queue(struct lanport *p, const uint8_t *data, uint32_t len)
 {
 	uint32_t tail = (p->out_head + p->out_len) % BACKLOG;
 	uint32_t n = BACKLOG - tail;
@@ -117,7 +102,7 @@ static void port_queue(struct netport *p, const uint8_t *data, uint32_t len)
 }
 
 /* send p what its socket takes of what waits for it */
-static void port_flush(struct netport *p)
+static void lan_flush(struct lanport *p)
 {
 	uint32_t n = BACKLOG - p->out_head;
 
@@ -133,7 +118,7 @@ static void port_flush(struct netport *p)
 
 	if (sent < 0) {
 		if (errno != EAGAIN && errno != ENOBUFS && errno != EINTR) {
-			port_close(p);
+			lan_close(p);
 			return;
 		}
 		sent = 0;
@@ -143,40 +128,41 @@ static void port_flush(struct netport *p)
 	p->out_head = p->out_len ? (p->out_head + sent) % BACKLOG : 0;
 	if (p->blocked != !!p->out_len) {
 		p->blocked = !p->blocked;
-		if (plat_poller_want_write(g_poller, p->fd, p, p->blocked))
-			port_close(p);
+		if (plat_poller_want_write(g_lan_poller, p->fd, p, p->blocked))
+			lan_close(p);
 	}
 }
 
 /* a frame p sent, its length included */
-static void net_forward(struct netport *p, const uint8_t *data, uint32_t len)
+static void lan_forward(struct lanport *p, const uint8_t *data, uint32_t len)
 {
 	const uint8_t *eth = data + LEN_SIZE + g_eth_offset;
-	struct netport *dp;
+	struct ethport *dp;
 
 	if (len < LEN_SIZE + g_eth_offset + ETH_HLEN)
 		return;
-	net_claim_mac(p, eth + 6);
-	dp = eth[0] & 1 ? NULL : port_by_mac(eth);
+	if (!(eth[6] & 1))
+		port_claim_mac(&g_lan, &p->eth, eth + 6);
+	dp = eth[0] & 1 ? NULL : port_by_mac(&g_lan, eth);
 	if (dp) {
-		if (dp != p)
-			port_queue(dp, data, len);
+		if (dp != &p->eth)
+			lan_queue(lan_port(dp), data, len);
 		return;
 	}
 	/* broadcast, multicast, or no port has it */
-	for (struct netport *o = g_ports; o; o = o->next)
-		if (o != p)
-			port_queue(o, data, len);
+	for (struct ethport *o = g_lan.ports; o; o = o->next)
+		if (o != &p->eth)
+			lan_queue(lan_port(o), data, len);
 }
 
-static void port_read(struct netport *p)
+static void lan_read(struct lanport *p)
 {
 	ssize_t n = recv(p->fd, p->in + p->in_len, READ_SIZE - p->in_len, 0);
 	uint32_t at = 0;
 
 	if (n <= 0) {
 		if (!n || (errno != EAGAIN && errno != EINTR))
-			port_close(p);
+			lan_close(p);
 		return;
 	}
 	p->in_len += n;
@@ -184,20 +170,21 @@ static void port_read(struct netport *p)
 		uint32_t len = get_be32(p->in + at);
 
 		if (!len || len > MAX_FRAME) {
-			port_close(p);
+			lan_close(p);
 			break;
 		}
 		len += LEN_SIZE;
 		if (p->in_len - at < len)
 			break;
-		net_forward(p, p->in + at, len);
+		lan_forward(p, p->in + at, len);
 		at += len;
 	}
 	p->in_len -= at;
 	memmove(p->in, p->in + at, p->in_len);
-	for (struct netport *o = g_ports; o; o = o->next)
-		if (o->out_len && !o->blocked && !o->closed)
-			port_flush(o);
+	for (struct lanport *o = lan_port(g_lan.ports); o;
+	     o = lan_port(o->eth.next))
+		if (o->out_len && !o->blocked && o->eth.attached)
+			lan_flush(o);
 }
 
 static int set_nonblocking(int fd)
@@ -205,11 +192,11 @@ static int set_nonblocking(int fd)
 	return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 }
 
-static void net_port_new(int lsock)
+static void lan_port_new(int lsock)
 {
 	int fd = plat_accept(lsock);
 	int room = READ_SIZE;
-	struct netport *p;
+	struct lanport *p;
 
 	if (fd < 0)
 		return;
@@ -218,32 +205,31 @@ static void net_port_new(int lsock)
 	/* not calloc: most ports never use most of it */
 	p = malloc(sizeof(*p));
 	if (!p || set_nonblocking(fd) ||
-	    plat_poller_add(g_poller, fd, p, false)) {
+	    plat_poller_add(g_lan_poller, fd, p, false)) {
 		close(fd);
 		free(p);
 		return;
 	}
+	p->eth = (struct ethport){ .attached = true, .next = g_lan.ports };
 	p->fd = fd;
-	p->closed = p->blocked = false;
-	p->mac = 0;
+	p->blocked = false;
 	p->in_len = p->out_head = p->out_len = 0;
-	p->next = g_ports;
-	g_ports = p;
+	g_lan.ports = &p->eth;
 }
 
 /* free the closed ports; whether there were any */
-static bool net_ports_free(void)
+static bool lan_ports_free(void)
 {
 	bool any = false;
 
-	for (struct netport **pp = &g_ports; *pp;) {
-		struct netport *p = *pp;
+	for (struct ethport **pp = &g_lan.ports; *pp;) {
+		struct lanport *p = lan_port(*pp);
 
-		if (!p->closed) {
-			pp = &p->next;
+		if (p->eth.attached) {
+			pp = &p->eth.next;
 			continue;
 		}
-		*pp = p->next;
+		*pp = p->eth.next;
 		close(p->fd);
 		free(p);
 		any = true;
@@ -251,87 +237,112 @@ static bool net_ports_free(void)
 	return any;
 }
 
-/* switch frames until the lease is closed and the last port gone */
-static int net_run(int lsock, int lease)
+/* remove the network's directory and what shmrdmad and shmrdma.py's
+ * Daemon put there */
+static void lan_remove(void)
 {
+	static const char *const names[] = {
+		"rdma.sock", "rdma.sock.ctl", "net.sock", "net.sock.stats",
+		"net.sock.stats.tmp", "shmrdmad.pid", "shmrdmad.log",
+		"shmrdmad.lock",
+	};
+
+	/* not by path: there may be another network there by now */
+	unlinkat(g_lan_dirfd, strrchr(g_lan_addr.sun_path, '/') + 1, 0);
+	for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+		unlinkat(g_lan_dirfd, names[i], 0);
+	rmdir(g_lan_dir);
+}
+
+/*
+ * Lock the directory of the socket path and fork.  Returns 0 as the
+ * process that is to serve the network, and only then.
+ */
+int forknet_start(const char *path, int lease, uint32_t eth_offset)
+{
+	const char *slash = strrchr(path, '/');
+	pid_t pid;
+
+	if (!slash || strlen(path) >= sizeof(g_lan_dir)) {
+		errno = EINVAL;
+		return 1;
+	}
+	strcpy(g_lan_addr.sun_path, path);
+	memcpy(g_lan_dir, path, slash - path);
+	g_lease = lease;
+	g_eth_offset = eth_offset;
+	/* until all is cleaned up: fork_net.py's _wait_ended() */
+	g_lan_dirfd = open(g_lan_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (g_lan_dirfd < 0 || flock(g_lan_dirfd, LOCK_EX))
+		return 1;
+	g_waiter = getpid();
+	pid = fork();
+	if (pid < 0)
+		return 1;
+	if (!pid)
+		return 0;
+	close(lease);
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+		;
+	lan_remove();
+	exit(0);
+}
+
+/* switch frames until the lease is closed and the last port gone */
+static int lan_run(void)
+{
+	int lsock = plat_unix_socket();
 	uint64_t end = 0;
 
-	signal(SIGPIPE, SIG_IGN);
-	g_poller = plat_poller_new();
-	if (g_poller < 0 || plat_poller_add(g_poller, lsock, &lsock, false) ||
-	    plat_poller_add(g_poller, lease, &lease, false))
+	plat_spin_init(&g_lan.mac_lock);
+	g_lan_poller = plat_poller_new();
+	if (lsock < 0 || g_lan_poller < 0 ||
+	    bind(lsock, (struct sockaddr *)&g_lan_addr, sizeof(g_lan_addr)) ||
+	    listen(lsock, 64) || set_nonblocking(lsock) ||
+	    plat_poller_add(g_lan_poller, lsock, &lsock, false) ||
+	    plat_poller_add(g_lan_poller, g_lease, &g_lease, false))
 		return 1;
 	for (;;) {
 		struct plat_event evs[32];
 		int n, timeout = -1;
 
-		if (lease < 0 && !g_ports) {
+		if (g_lease < 0 && !g_lan.ports) {
 			uint64_t now = now_ns();
 
 			timeout = now < end ? (end - now) / 1000000 + 1 : 0;
 		}
-		n = plat_poller_wait(g_poller, evs, 32, timeout);
+		n = plat_poller_wait(g_lan_poller, evs, 32, timeout);
 		/* time is up, and nobody waits to be accepted */
 		if (!n && !timeout)
 			return 0;
 		for (int i = 0; i < n; i++) {
-			struct netport *p = evs[i].tag;
+			struct lanport *p = evs[i].tag;
 
 			if (evs[i].tag == &lsock) {
-				net_port_new(lsock);
-			} else if (evs[i].tag == &lease) {
-				close(lease);
-				lease = -1;
+				lan_port_new(lsock);
+			} else if (evs[i].tag == &g_lease) {
+				close(g_lease);
+				g_lease = -1;
 				end = now_ns() + LINGER_NS;
 			} else {
-				if (evs[i].out && !p->closed)
-					port_flush(p);
-				if ((evs[i].in || evs[i].hup) && !p->closed)
-					port_read(p);
+				if (evs[i].out && p->eth.attached)
+					lan_flush(p);
+				if ((evs[i].in || evs[i].hup) && p->eth.attached)
+					lan_read(p);
 			}
 		}
-		if (net_ports_free())
+		if (lan_ports_free())
 			end = now_ns() + LINGER_NS;
 	}
 }
 
-int main(int argc, char **argv)
+/* a pthread_create() function: serve the network, and exit with it */
+void *forknet_run(void *arg)
 {
-	struct sockaddr_un sa = { .sun_family = AF_UNIX };
-	char dir[sizeof(sa.sun_path)], *slash;
-	int dirfd, lsock, lease;
-	pid_t pid;
+	int rc = lan_run();
 
-	if (argc < 5 || strlen(argv[1]) >= sizeof(sa.sun_path))
-		return 2;
-	strcpy(sa.sun_path, argv[1]);
-	strcpy(dir, argv[1]);
-	lease = atoi(argv[2]);
-	g_eth_offset = atoi(argv[3]);
-	slash = strrchr(dir, '/');
-	if (!slash)
-		return 2;
-	*slash = 0;
-	/* Locked until all is cleaned up, by CLEANUP too, so not closed on
-	 * exec: fork_net.py's _wait_ended() waits for it. */
-	dirfd = open(dir, O_RDONLY | O_DIRECTORY);
-	if (dirfd < 0 || flock(dirfd, LOCK_EX))
-		return 1;
-	lsock = plat_unix_socket();
-	if (lsock < 0 || bind(lsock, (struct sockaddr *)&sa, sizeof(sa)) ||
-	    listen(lsock, 64) || set_nonblocking(lsock))
-		return 1;
-
-	pid = fork();
-	if (!pid)
-		return net_run(lsock, lease);
-	close(lsock);
-	close(lease);
-	while (pid > 0 && waitpid(pid, NULL, 0) < 0 && errno == EINTR)
-		;
-	unlink(argv[1]);
-	if (!rmdir(dir) || errno == ENOENT)
-		return 0;
-	execv(argv[4], argv + 4);
-	return 1;
+	(void)arg;
+	if (getppid() != g_waiter)
+		lan_remove();
+	_exit(rc);
 }

@@ -589,7 +589,7 @@ static void *xfer_main(void *arg)
 	size_t off = 0;
 
 	while (!x->failed && (x->load || off < x->b.len)) {
-		static __thread uint8_t chunk[65536];
+		uint8_t chunk[65536];
 		ssize_t n = x->load ? read(x->fd, chunk, sizeof(chunk)) :
 				      write(x->fd, x->b.p + off, x->b.len - off);
 
