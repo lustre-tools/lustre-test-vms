@@ -2108,7 +2108,7 @@ def podman_idle_lock() -> Iterator[bool]:
 # and the tarball's sha256 with it: it is unpacked as root, so its sum
 # is pinned here rather than read from the release it came with.
 _QEMU_MACOS_SHA256 = (
-    "69b2d50d90465f7dbb4b26cdde5c8c3594b6c17de0d8ce7d12649b9d376ae64f"
+    "6865ebb82ee79ddb6ab6d4a36e35807587b4ba555c86463a39a93f5057f3a70d"
 )
 _QEMU_MACOS_TAG = f"qemu-macos-{QEMU_MACOS_VERSION}"
 _QEMU_MACOS_ASSET = f"qemu-{QEMU_MACOS_VERSION}-macos-arm64.tar.gz"

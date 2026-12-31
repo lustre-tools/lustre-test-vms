@@ -125,7 +125,7 @@ whether either side had the iothread or not.  NVMe disks cannot use one.
   Each such VM takes 2048 of the host's `fs.aio-max-nr` (65536 by
   default).  When they run out QEMU warns and uses worker threads.
 
-`inline-max` and libaio come with the QEMU package after 11.2.0-2.
+`inline-max` and libaio come with QEMU package 11.2.0-3 and later.
 `vm_state.qemu_mentions()` looks for each in the QEMU binary, once per
 binary, and a QEMU without one does not get its option.
 `tests/conftest.py` (`_plain_disk_io`) hides the host's own QEMU; the

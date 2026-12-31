@@ -6,10 +6,10 @@ import os
 from pathlib import Path
 
 QEMU_SOURCE_VERSION = "11.2.0"
-QEMU_VERSION = f"{QEMU_SOURCE_VERSION}-2"
+QEMU_VERSION = f"{QEMU_SOURCE_VERSION}-3"
 QEMU_PACKAGE = f"ltvm-{QEMU_VERSION}"
 # Built from the same source; only the package revision is its own.
-QEMU_MACOS_VERSION = f"{QEMU_SOURCE_VERSION}-2"
+QEMU_MACOS_VERSION = f"{QEMU_SOURCE_VERSION}-3"
 QEMU_SOURCE_SHA256 = (
     "baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5"
 )
@@ -164,6 +164,56 @@ QEMU_LINUX_SHA256 = {
         ),
         "qemu-11.2.0-2-ubuntu2604-x86_64.tar.gz": (
             "3e2b3f4306ebe4f2d48269168d73a1b8a74d7e68ff410377c1a60f203dabaa1d"
+        ),
+    },
+    "11.2.0-3": {
+        "qemu-11.2.0-3-debian12-aarch64.tar.gz": (
+            "ce7a2aab4d6bb904fb027d5d96f370f1b06dee564a50d421779f7b7833077003"
+        ),
+        "qemu-11.2.0-3-debian12-x86_64.tar.gz": (
+            "273e304764e05614108b65936d2486a2afa163c91323faf1a97cdcebb8e38a2e"
+        ),
+        "qemu-11.2.0-3-debian13-aarch64.tar.gz": (
+            "9a9ba1448387cd58375ea3e133b1b2b6b77ea1e69bc3a900308830a2f35d9fcf"
+        ),
+        "qemu-11.2.0-3-debian13-x86_64.tar.gz": (
+            "b2da6bbc8ac856c83929d9e9ecb720dffad4148b656c061aabee2adfd71a3b8a"
+        ),
+        "qemu-11.2.0-3-el10-aarch64.tar.gz": (
+            "4f6374d08bf8792d942a044871c243a0d55a7ba7a409ecbc5ae41ed55792983f"
+        ),
+        "qemu-11.2.0-3-el10-x86_64.tar.gz": (
+            "bf781c55bff184af58d460dcefa84d15756aed7cf44286c36872b76d992492c6"
+        ),
+        "qemu-11.2.0-3-el8-aarch64.tar.gz": (
+            "ac0a7f4f155b84af6166a536114e37cea8a753ac3b2e7b38240cd6cba6a1b2da"
+        ),
+        "qemu-11.2.0-3-el8-x86_64.tar.gz": (
+            "3900fb544d682ee213bf42bf19891ada2e8279575d97df940dc7517a8a1e8e34"
+        ),
+        "qemu-11.2.0-3-el9-aarch64.tar.gz": (
+            "0a15fdc12caf1035f0574249cbccdb7e83822504c09eef78cd74c2a0ba0eb561"
+        ),
+        "qemu-11.2.0-3-el9-x86_64.tar.gz": (
+            "38e6ff04b3ebafa1b3d8b64147a8959374e143540f33f9133f554640425d0094"
+        ),
+        "qemu-11.2.0-3-ubuntu2204-aarch64.tar.gz": (
+            "c54507d7c6532ba8fbb572a3bfb68e2b93b395009359862b2b0c850e38fdff08"
+        ),
+        "qemu-11.2.0-3-ubuntu2204-x86_64.tar.gz": (
+            "61ce0b5ec7b04438d9bb63710a9f178e44dfe1fe1c3471a080dfd21818f16155"
+        ),
+        "qemu-11.2.0-3-ubuntu2404-aarch64.tar.gz": (
+            "7b730e9b2f2abd46c0095b18710320c5d3c0cabc7f99fdfe0ab49cef8cc979c0"
+        ),
+        "qemu-11.2.0-3-ubuntu2404-x86_64.tar.gz": (
+            "edfee40194cae012c021957e3fd04c454819f265bc251bcc202bfed7af876000"
+        ),
+        "qemu-11.2.0-3-ubuntu2604-aarch64.tar.gz": (
+            "e45265dc38d4c71a022b013ce1eaae7bdb055aefeb9a7f44692ddec1c5c19071"
+        ),
+        "qemu-11.2.0-3-ubuntu2604-x86_64.tar.gz": (
+            "22381a9570eb63ac4d97bea9b2b5fd9f91c0457d64445051898185e36d0c5de9"
         ),
     },
 }

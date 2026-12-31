@@ -27,6 +27,7 @@ History:
   10: QEMU 11.2.0-2 on macOS, which gives guest memory back.
   13: back to QEMU 11.2.0-2 on macOS (11 and 12 were withdrawn).
   14: vm.max_map_count raised for forked guests, now and at boot.
+  15: QEMU 11.2.0-3 on Linux and macOS, and libaio on Linux.
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-HOST_SETUP_VERSION = 14
+HOST_SETUP_VERSION = 15
 
 NOTICE_INTERVAL = timedelta(hours=24)
 
