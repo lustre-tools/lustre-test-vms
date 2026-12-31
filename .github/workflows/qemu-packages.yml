@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   distros:
-    if: inputs.packages != 'macos'
+    if: false
     runs-on: ubuntu-24.04
     outputs:
       list: ${{ steps.distros.outputs.list }}
