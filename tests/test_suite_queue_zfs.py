@@ -12,6 +12,7 @@ import pytest
 from ltvm_pkg import (
     disk_usage,
     queue_command,
+    queue_ops,
     queue_plan,
     suite_fork,
     suite_needs,
@@ -114,7 +115,7 @@ def test_the_shape_deploys_zfs_on_an_ordinary_vm() -> None:
     z = shapes["z"]
     assert z["mem"] == ss.SINGLE_MEM_ZFS
     assert shapes["s"]["mem"] == 3000
-    ops = sq.Ops(cfg, Path("/q"))
+    ops = queue_ops.Ops(cfg, Path("/q"))
     assert "--zfs" in ops.deploy_argv("v", "z")
     assert "--zfs" not in ops.deploy_argv("v", "single")
     assert ss.tag(z, cfg) == "single:zfs=1"

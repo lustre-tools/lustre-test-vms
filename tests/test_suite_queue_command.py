@@ -17,6 +17,7 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_hosts,
+    queue_ops,
     queue_plan,
     suite_fork,
     suite_plan,
@@ -59,7 +60,7 @@ def ran(monkeypatch: pytest.MonkeyPatch) -> list[sq.Queue]:
         return 7
 
     monkeypatch.setattr(queue_command, "_run", run)
-    monkeypatch.setattr(sq.Ops, "exists", lambda *a: False)
+    monkeypatch.setattr(queue_ops.Ops, "exists", lambda *a: False)
     return queues
 
 
@@ -359,7 +360,7 @@ class TestRefused:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
-        monkeypatch.setattr(sq.Ops, "exists", lambda *a: True)
+        monkeypatch.setattr(queue_ops.Ops, "exists", lambda *a: True)
         qdir = tmp_path / "q"
         words = ["--prefix", "mine", "--max-vms", "2", "--queue-dir", str(qdir)]
         said = _refused(capsys, _plan(tree, "sanity", *words))

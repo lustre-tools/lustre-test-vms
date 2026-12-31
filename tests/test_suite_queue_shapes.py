@@ -10,7 +10,13 @@ from typing import Any, cast
 
 import pytest
 
-from ltvm_pkg import queue_command, queue_plan, suite_fork, suite_plan
+from ltvm_pkg import (
+    queue_command,
+    queue_ops,
+    queue_plan,
+    suite_fork,
+    suite_plan,
+)
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.host_marks import x86_host  # noqa: F401
@@ -37,7 +43,9 @@ def test_a_device_need_makes_an_ordinary_vm(need: str, option: str) -> None:
     shapes = ss.shapes_from_args([], CFG)
     name = ss.fit_need("single", ss.parse_need(need), shapes)
     assert name and name != "single"
-    argv = sq.Ops({**CFG, "shapes": shapes}, Path("/q")).create_argv("v", name)
+    argv = queue_ops.Ops({**CFG, "shapes": shapes}, Path("/q")).create_argv(
+        "v", name
+    )
     assert option in argv
     job = {"suite": "sanity", "tests": ["1"], "env": []}
     assert suite_fork.job_problem(CFG, shapes[name], job)
@@ -50,7 +58,9 @@ def test_remote_rdma_is_a_cluster_on_shmrdma() -> None:
     assert name
     spec = shapes[name]
     assert (spec["kind"], spec["clients"], spec["rdma"]) == ("cluster", 1, 1)
-    argv = sq.Ops({**CFG, "shapes": shapes}, Path("/q")).create_argv("v", name)
+    argv = queue_ops.Ops({**CFG, "shapes": shapes}, Path("/q")).create_argv(
+        "v", name
+    )
     assert "--shmrdma" in argv
     assert suite_fork.shared_ram(argv)
 
@@ -136,7 +146,9 @@ def test_server_target_is_the_server_nodes_own(tmp_path: Path) -> None:
     """Autotest runs one distro on the clients and another on the
     servers, from one Lustre tree."""
     s = ss.parse("cluster:target=ubuntu2404,server_target=rocky9", CFG)
-    ops = sq.Ops({**CFG, "lustre_tree": "/t", "shapes": {"m": s}}, tmp_path)
+    ops = queue_ops.Ops(
+        {**CFG, "lustre_tree": "/t", "shapes": {"m": s}}, tmp_path
+    )
     argv = ops.create_argv("v", "m")
     assert argv[argv.index("--target") + 1] == "ubuntu2404"
     at = [i for i, a in enumerate(argv) if a == "--node-target"]
@@ -149,7 +161,9 @@ def test_krb5_is_set_up_after_the_deploy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shapes = {n: ss.parse(f"cluster:krb5={n}", CFG) for n in "01"}
-    ops = sq.Ops({**CFG, "lustre_tree": "/t", "shapes": shapes}, tmp_path)
+    ops = queue_ops.Ops(
+        {**CFG, "lustre_tree": "/t", "shapes": shapes}, tmp_path
+    )
     ran: list[list[str]] = []
     ok = True
 
@@ -401,7 +415,7 @@ def test_create_overrides_match_fork_planning(
         ]
     )
     cfg = queue_command.config_from_args(args)
-    ops = sq.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     shape = ops.spec(kind)
     nodes, cpus, mem = ss.size(shape)
     launch = ltvm.parse_cli(parser, ops.create_argv("co1", kind))
@@ -438,8 +452,8 @@ def test_queue_owner_cannot_be_overridden(option, tmp_path):
 )
 def test_unmerged_even_when_ineligible_for_a_private_switch(opts):
     cfg = {"cluster_create_opts": opts}
-    assert sq.unmerged(cfg, ss.cluster_default(cfg))
-    assert not sq.unmerged(cfg, ss.single_default(cfg))
+    assert queue_ops.unmerged(cfg, ss.cluster_default(cfg))
+    assert not queue_ops.unmerged(cfg, ss.single_default(cfg))
     assert suite_fork.split_switch_opts(opts)[0] == []
 
 
@@ -458,7 +472,7 @@ def test_disk_options_reach_the_same_template(
     parser = ltvm.build_parser()
 
     def ops(*extra):
-        return sq.Ops(
+        return queue_ops.Ops(
             queue_command.config_from_args(
                 parser.parse_args(args + list(extra))
             ),
@@ -505,7 +519,7 @@ def test_template_uses_the_kernel_selected_for_create(
         ]
     )
     cfg = queue_command.config_from_args(args)
-    ops = sq.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     argv = ops.create_argv("template", "named")
     assert (
         argv[argv.index("--kernel") + 1] if "--kernel" in argv else None

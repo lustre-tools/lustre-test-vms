@@ -18,6 +18,7 @@ import pytest
 
 from ltvm_pkg import (
     fork_cache,
+    queue_ops,
     staging_sources,
     suite_fork,
     suite_queue,
@@ -63,7 +64,7 @@ class _Fork:
         self.queue = suite_queue.Queue(
             root,
             {"config": self.cfg, "jobs": self.jobs, "vms": []},
-            suite_queue.Ops(self.cfg, root),
+            queue_ops.Ops(self.cfg, root),
         )
         self.queue.fork_cache = fork_cache.Cache(root / "cache")
 

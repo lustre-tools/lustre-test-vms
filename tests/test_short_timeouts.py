@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_command, suite_run
+from ltvm_pkg import queue_base, queue_command, queue_ops, suite_run
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
@@ -167,7 +167,7 @@ class TestQueue:
             "start",
             lambda t, rid, suite, options: got.append(vars(options)),
         )
-        ops = sq.Ops(cfg, tmp_path)
+        ops = queue_ops.Ops(cfg, tmp_path)
         ops.start("tt-q1", {"suite": "sanity", "tests": None}, "sanity.1")
         assert got[0]["short_timeouts"] is True
 
@@ -199,7 +199,7 @@ class TestQueue:
 
 
 def _fake_init(
-    self: sq.Queue, qdir: Path, state: dict, ops: sq.Ops, use_json: bool
+    self: sq.Queue, qdir: Path, state: dict, ops: queue_ops.Ops, use_json: bool
 ) -> None:
     self.ops = ops
 

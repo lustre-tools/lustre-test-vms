@@ -49,7 +49,7 @@ on) and the move on `fail <facet>`.
   queue's fork for good, and looks to the queue like a lost machine.
   Hence **nothing may send QMP `cont` to a VM that could be off**: the
   memory watcher's pause and resume leave out such nodes
-  (`suite_queue.Ops._powered`).
+  (`queue_ops.Ops._powered`).
 - The service is one process per cluster, the deploying user's, on the
   bridge address with a port of its own.  `cluster deploy` starts it and
   writes `/etc/ltvm-power.conf` (address, token) to the nodes;

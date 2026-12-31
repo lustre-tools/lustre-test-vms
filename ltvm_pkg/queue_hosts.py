@@ -36,6 +36,7 @@ from . import (
     queue_base,
     queue_command,
     queue_control,
+    queue_ops,
     queue_plan,
     queue_summary,
     suite_queue,
@@ -184,7 +185,7 @@ def report(cfg: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]:
     q = suite_queue.Queue(
         here,
         {"config": cfg, "jobs": jobs, "vms": []},
-        suite_queue.Ops(cfg, here),
+        queue_ops.Ops(cfg, here),
     )
     if names := queue_command.machines_in_the_way(q):
         problems.append(

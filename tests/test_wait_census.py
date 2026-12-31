@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_run, wait_census, wait_report
+from ltvm_pkg import queue_ops, suite_run, wait_census, wait_report
 from tests.host_marks import needs_bash5, needs_proc
 
 RID = "sanity-20261213-120000"
@@ -307,7 +307,7 @@ class TestStartAndCollect:
             "start",
             lambda t, rid, suite, options: got.append(vars(options)),
         )
-        ops = sq.Ops({"wait_census": True}, Path("/q"))
+        ops = queue_ops.Ops({"wait_census": True}, Path("/q"))
         ops.kinds["q1"] = "single"
         ops.start("q1", {"suite": "sanity", "only": ["1"]}, "x.1")
         assert got[0]["census"] is True

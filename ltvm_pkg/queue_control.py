@@ -27,8 +27,8 @@ from .queue_base import (
     runner_info,
     wait_label,
 )
+from .queue_ops import Ops
 from .queue_watch import queue_disk_kinds, queue_disk_paths
-from .suite_queue import Ops
 from .vm_state import EXIT_ERROR, EXIT_OK
 
 

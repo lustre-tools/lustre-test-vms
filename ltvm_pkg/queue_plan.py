@@ -39,10 +39,11 @@ from .queue_base import (
     scripts_tree,
     suite_label,
 )
+from .queue_ops import Ops
 from .queue_summary import print_exclusions
 from .queue_watch import DiskWatch
 from .suite_dial import dial_from_args, dial_lines
-from .suite_queue import Ops, Queue
+from .suite_queue import Queue
 from .suite_shape import keeps_mounted, snapshot_shape_refusal
 from .vm_state import EXIT_ERROR, EXIT_OK
 

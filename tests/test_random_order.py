@@ -17,6 +17,7 @@ import pytest
 from ltvm_pkg import (
     queue_base,
     queue_command,
+    queue_ops,
     queue_plan,
     queue_summary,
     run_record,
@@ -456,7 +457,9 @@ class TestQueue:
             got.update(vars(options))
 
         monkeypatch.setattr(sq.suite_run, "start", fake_start)
-        ops = sq.Ops({"random_order": {"seed": SEED, "replay": "r"}}, tmp_path)
+        ops = queue_ops.Ops(
+            {"random_order": {"seed": SEED, "replay": "r"}}, tmp_path
+        )
         monkeypatch.setattr(ops, "_t", lambda vm: None)
         monkeypatch.setattr(ops, "spec", lambda shape: {"kind": "single"})
         job = _job("sanity", ["1", "2", "3", "4"], 60)
@@ -477,7 +480,7 @@ class TestQueue:
             "start",
             lambda t, rid, suite, options: got.update(vars(options)),
         )
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         monkeypatch.setattr(ops, "_t", lambda vm: None)
         monkeypatch.setattr(ops, "spec", lambda shape: {"kind": "single"})
         ops.start("vm1", _job("sanity", ["1"], 60), "rid")

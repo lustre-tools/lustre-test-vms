@@ -8,7 +8,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_plan, queue_summary, suite_run, suite_shape
+from ltvm_pkg import (
+    queue_ops,
+    queue_plan,
+    queue_summary,
+    suite_run,
+    suite_shape,
+)
 from ltvm_pkg import suite_nested as sn
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
@@ -355,14 +361,16 @@ class TestRun:
             "start",
             lambda t, rid, suite, options: got.update(vars(options)),
         )
-        monkeypatch.setattr(sq.Ops, "_t", lambda self, vm: None)
+        monkeypatch.setattr(queue_ops.Ops, "_t", lambda self, vm: None)
         job = {
             "suite": "dne_sanity",
             "env": [],
             "only": ["sanity"],
             "nested": "whole",
         }
-        sq.Ops({"vcpus": 2, "mem": 2048}, tmp_path).start("vm", job, "r1")
+        queue_ops.Ops({"vcpus": 2, "mem": 2048}, tmp_path).start(
+            "vm", job, "r1"
+        )
         assert got["only"] is None
         assert got["env"] == ["DNE_SANITY_ONLY=sanity"]
 

@@ -25,6 +25,7 @@ from ltvm_pkg import (
     qemu_run,
     queue_base,
     queue_command,
+    queue_ops,
     queue_plan,
     queue_watch,
     shmlink,
@@ -247,7 +248,7 @@ def test_intel_mac_queues_use_ordinary_vms(
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": jobs, "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     q.fork_cache = fork_cache.Cache(tmp_path / "cache")
     assert q.fork_plan() == []
@@ -635,7 +636,7 @@ def test_template_plan_includes_the_only_job(
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": pending},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     borrowed = []
 
@@ -807,7 +808,7 @@ def test_cluster_template_releases_create_lock_after_nodes_start(
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [job], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     nodes = q.ops.nodes("vf1-t1", "cluster")
     checks = iter([True, False])
@@ -835,7 +836,7 @@ def test_cancelled_template_does_not_wait_for_the_helper(tmp_path, monkeypatch):
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [job], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     wait_started = threading.Event()
     child = []
@@ -876,7 +877,7 @@ def test_template_with_no_pending_job_never_takes_admission(
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [job], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     monkeypatch.setattr(
         q, "gate", lambda *args: pytest.fail("admitted a source")
@@ -906,7 +907,7 @@ def test_cache_keeps_template_across_queues_and_expires_changed_build(
     )
 
     queue = suite_queue.Queue(
-        tmp_path, {"config": {}, "jobs": []}, suite_queue.Ops({}, tmp_path)
+        tmp_path, {"config": {}, "jobs": []}, queue_ops.Ops({}, tmp_path)
     )
     queue.fork_cache = cache
     assert queue.borrow_template("sanity", key)
@@ -1045,7 +1046,7 @@ def test_detached_builder_accepts_dynamic_queue_config(tmp_path, monkeypatch):
     }
     built = []
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
-    monkeypatch.setattr(suite_queue.Ops, "_infos", lambda *args: [])
+    monkeypatch.setattr(queue_ops.Ops, "_infos", lambda *args: [])
     monkeypatch.setattr(
         suite_queue.Queue,
         "_build_template",
@@ -1746,7 +1747,7 @@ def test_only_a_failover_template_replaces_hostname(
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     q.fork_cache = fork_cache.Cache(tmp_path / "cache")
     q.fork_cache.root.mkdir(parents=True)
@@ -1782,7 +1783,7 @@ def test_a_new_qemu_decides_the_templates_network(tmp_path, monkeypatch):
     q = suite_queue.Queue(
         tmp_path,
         {"config": cfg, "jobs": [], "vms": []},
-        suite_queue.Ops(cfg, tmp_path),
+        queue_ops.Ops(cfg, tmp_path),
     )
     q.fork_cache = fork_cache.Cache(tmp_path / "cache")
     q.fork_cache.root.mkdir(parents=True)
@@ -2004,7 +2005,7 @@ def test_base_template_is_one_machine_for_its_shapes(tmp_path):
         "disk5g": _single(disk="5G", slow=1),
     }
     jobs, cfg = _planned(shapes, list(shapes))
-    ops = suite_queue.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     argvs = {
         tuple(ops.create_argv("t", suite_queue.template_shape(j))) for j in jobs
     }
@@ -2096,7 +2097,7 @@ def test_kerberos_setup_is_part_of_the_template_key(tmp_path, monkeypatch):
         "image_lustre": {"version": "x"},
         "shapes": suite_shape.shapes_from_args(["k=cluster:krb5=1"], {}),
     }
-    ops = suite_queue.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     queue = suite_queue.Queue(
         tmp_path, {"config": cfg, "jobs": [], "vms": []}, ops
     )

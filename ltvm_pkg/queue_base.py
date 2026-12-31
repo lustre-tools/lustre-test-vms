@@ -83,6 +83,11 @@ def job_shape(job: dict[str, Any]) -> str:
     return str(job.get("shape") or job.get("kind") or "single")
 
 
+def machine_name(prefix: str, cluster: bool, idx: int) -> str:
+    separator = "-cl" if cluster else "-" if prefix[-1:].isdigit() else ""
+    return f"{prefix}{separator}{idx}"
+
+
 def fills_targets(job: dict[str, Any]) -> bool:
     return bool(job.get("fills") or job.get("reformat"))
 

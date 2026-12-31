@@ -1,7 +1,7 @@
 # The suite queue: how it runs
 
-Read this before changing `suite_queue.py`, `queue_command.py`,
-`queue_base.py`, `queue_control.py`, `queue_watch.py`,
+Read this before changing `suite_queue.py`, `queue_ops.py`,
+`queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
 `queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
 parts of `ltvm suite queue`:
 
@@ -21,7 +21,8 @@ parts of `ltvm suite queue`:
 
 `ltvm suite queue` runs many suites over short-lived VMs and clusters.
 `suite_plan` plans them and `suite_queue` runs the jobs; its siblings
-are `queue_command` (options, start, resume), `queue_plan`,
+are `queue_ops` (every ltvm command it runs and all it asks of a
+machine), `queue_command` (options, start, resume), `queue_plan`,
 `queue_watch` (memory and disk), `queue_control` (`--status`, `--set`,
 `--stop`), `queue_summary`, `suite_dial`, `suite_timings` and
 `queue_base`, which they share.  Use it rather than a VM per suite: a

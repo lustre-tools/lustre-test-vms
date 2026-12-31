@@ -13,7 +13,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import queue_base, queue_command, queue_plan, vm_cluster
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_ops,
+    queue_plan,
+    vm_cluster,
+)
 from ltvm_pkg import run_record as rr
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
@@ -320,7 +326,7 @@ class TestRecord:
 # ── suite queue --image-lustre ───────────────────────────
 
 
-def _ops(**cfg: Any) -> sq.Ops:
+def _ops(**cfg: Any) -> queue_ops.Ops:
     base: dict[str, Any] = {
         "vcpus": 2,
         "mem": 3072,
@@ -335,7 +341,7 @@ def _ops(**cfg: Any) -> sq.Ops:
     }
     base.update(cfg)
     base["shapes"] = ss.shapes_from_args(list(cfg.get("defs", [])), base, ())
-    return sq.Ops(base, Path("/q"))
+    return queue_ops.Ops(base, Path("/q"))
 
 
 class TestQueue:

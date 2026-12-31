@@ -16,8 +16,10 @@ from ltvm_pkg import (
     mem_watch,
     queue_base,
     queue_command,
+    queue_ops,
     queue_summary,
     queue_watch,
+    vm_power,
 )
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.mem_watch import Action, Reading
@@ -570,7 +572,7 @@ def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
 
 
 def test_eviction_checks_owner_and_process_identity(tmp_path, monkeypatch):
-    ops = sq.Ops({}, tmp_path)
+    ops = queue_ops.Ops({}, tmp_path)
     vm = sq.VMInfo("old", "", pid=1024, owner_id=ops.owner)
     monkeypatch.setattr(ops, "_infos", lambda *a: [vm])
     sent = []
@@ -591,7 +593,7 @@ def test_eviction_checks_owner_and_process_identity(tmp_path, monkeypatch):
 def test_pause_lost_reply_resumes_every_member(tmp_path, monkeypatch):
     from ltvm_pkg import vm_commands
 
-    ops = sq.Ops({}, tmp_path)
+    ops = queue_ops.Ops({}, tmp_path)
     nodes = [sq.VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
     monkeypatch.setattr(ops, "_infos", lambda *a: nodes)
     monkeypatch.setattr(ops, "nodes", lambda *a: ["a", "b"])
@@ -612,11 +614,11 @@ def test_a_node_the_suite_powered_off_stays_off(tmp_path, monkeypatch):
     """QMP cont would boot it before the suite's POWER_UP."""
     from ltvm_pkg import vm_commands
 
-    ops = sq.Ops({}, tmp_path)
+    ops = queue_ops.Ops({}, tmp_path)
     nodes = [sq.VMInfo(n, "", owner_id=ops.owner) for n in ("a", "b")]
     monkeypatch.setattr(ops, "_infos", lambda *a: nodes)
     monkeypatch.setattr(ops, "nodes", lambda *a: ["a", "b"])
-    monkeypatch.setattr(sq.vm_power, "is_off", lambda vm: vm is nodes[1])
+    monkeypatch.setattr(vm_power, "is_off", lambda vm: vm is nodes[1])
     sent = []
     monkeypatch.setattr(
         vm_commands,

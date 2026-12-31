@@ -15,6 +15,7 @@ from ltvm_pkg import (
     mem_snapshot,
     queue_base,
     queue_command,
+    queue_ops,
     queue_plan,
     queue_summary,
     queue_watch,
@@ -61,7 +62,7 @@ class SnapOps(FakeOps):
         self._call("snapshot", name)
         if self.snapshot_fails:
             return None
-        return {"tag": sq.SNAPSHOT_TAG, "bytes": 2 * G, "timings": {}}
+        return {"tag": queue_ops.SNAPSHOT_TAG, "bytes": 2 * G, "timings": {}}
 
     def restore(self, name: str, shape: str) -> dict[str, Any] | None:
         self._call("restore", name)
@@ -71,7 +72,7 @@ class SnapOps(FakeOps):
                 self.stopped.add(name)
             return None
         self.stopped.discard(name)
-        return {"tag": sq.SNAPSHOT_TAG, "timings": {"total_s": 3.0}}
+        return {"tag": queue_ops.SNAPSHOT_TAG, "timings": {"total_s": 3.0}}
 
     def run_states(self, name: str, shape: str) -> dict[str, str]:
         if name in self.stopped or name not in self.vms:
@@ -343,17 +344,17 @@ class TestPlanAndRoom:
         from ltvm_pkg.whpx import SNAPSHOT_QUEUE_ENV
 
         cfg = {"vcpus": 2, "mem": 1024, "snapshots": True}
-        assert sq.Ops(cfg, tmp_path)._snapshot_env("single") == {
+        assert queue_ops.Ops(cfg, tmp_path)._snapshot_env("single") == {
             SNAPSHOT_QUEUE_ENV: "1"
         }
         assert (
-            sq.Ops(
+            queue_ops.Ops(
                 {**cfg, "create_opts": ["--ost-pi"]}, tmp_path
             )._snapshot_env("single")
             == {}
         )
         assert (
-            sq.Ops({**cfg, "snapshots": False}, tmp_path)._snapshot_env(
+            queue_ops.Ops({**cfg, "snapshots": False}, tmp_path)._snapshot_env(
                 "single"
             )
             == {}
@@ -528,7 +529,7 @@ class TestResumeOnAHostWithout:
         seen: list[dict[str, Any]] = []
 
         def init(
-            self: sq.Queue, qdir: Path, state: dict, ops: sq.Ops, j: bool
+            self: sq.Queue, qdir: Path, state: dict, ops: queue_ops.Ops, j: bool
         ) -> None:
             self.ops = ops
             self.log = logged.append  # type: ignore[method-assign]

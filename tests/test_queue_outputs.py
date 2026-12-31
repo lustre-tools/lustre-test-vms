@@ -24,10 +24,10 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_control,
+    queue_ops,
     queue_share,
     suite_shape,
 )
-from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 P = mem_packing.Packing(
@@ -125,7 +125,7 @@ class TestHold:
         assert ops.asked == 0 and ops.released == 0
 
     def test_children_name_their_machine(self) -> None:
-        ops = sq.Ops({"vcpus": 2, "mem": 2048}, Path("/q"))
+        ops = queue_ops.Ops({"vcpus": 2, "mem": 2048}, Path("/q"))
         seen: dict[str, str] = {}
 
         class P:
@@ -140,7 +140,7 @@ class TestHold:
 
         with (
             patch("subprocess.Popen", side_effect=popen),
-            patch.object(sq, "proc_start", return_value="1"),
+            patch.object(queue_ops, "proc_start", return_value="1"),
             patch.object(Path, "mkdir"),
             patch("builtins.open"),
         ):

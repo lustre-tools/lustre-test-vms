@@ -10,9 +10,8 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_command, queue_plan
+from ltvm_pkg import queue_command, queue_ops, queue_plan
 from ltvm_pkg import suite_plan as sp
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.test_suite_plan import _script, _tree
 
@@ -37,7 +36,7 @@ class TestFit:
         assert s == {**shapes["single"], "osts": 8}
         # Its timings are its own, not the 2-OST VM's.
         assert ss.tag(s, CFG) == "single:osts=8"
-        ops = sq.Ops({**CFG, "shapes": shapes}, Path("/q"))
+        ops = queue_ops.Ops({**CFG, "shapes": shapes}, Path("/q"))
         argv = ops.create_argv("v", "single-osts8")
         assert argv[argv.index("--ost-disks") + 1] == "8"
         # Asked again, the same shape.
@@ -339,7 +338,7 @@ class TestNeedsInTheQueue:
             (["2", "5"], "single-mdts4", "single", True),
             (["3", "7"], "single-remote", "cluster", True),
         ]
-        argv = sq.Ops(out["config"], tmp_path).create_argv(
+        argv = queue_ops.Ops(out["config"], tmp_path).create_argv(
             "q-cl1", "single-remote"
         )
         assert argv[:3] == ["cluster", "create", "q-cl1"]

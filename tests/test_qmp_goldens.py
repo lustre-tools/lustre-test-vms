@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from ltvm_pkg import queue_ops
 from tests.golden_host import (
     GOLDENS,
     LINUX,
@@ -312,7 +313,7 @@ def test_fork_golden(
     """A suite queue's fork template and a worker started from it: the
     queue's own create, vm_fork.freeze and Template.launch.  The deploy
     and mount between them are guest work, which launches nothing."""
-    from ltvm_pkg import suite_queue, vm_fork
+    from ltvm_pkg import vm_fork
     from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
     kind, shape, opts = FORK_SHAPES[name]
@@ -326,7 +327,7 @@ def test_fork_golden(
 
     cache = host.root / "forks"
     partial = cache / ".new"
-    ops = suite_queue.Ops(
+    ops = queue_ops.Ops(
         {
             "target": "rocky9",
             "owner": "golden",

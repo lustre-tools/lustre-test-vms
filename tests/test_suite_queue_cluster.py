@@ -21,6 +21,7 @@ from ltvm_pkg import (
     podman_run,
     queue_base,
     queue_command,
+    queue_ops,
     queue_plan,
     queue_summary,
     suite_timings,
@@ -114,7 +115,7 @@ class TestShapes:
         assert ss.single_env(_shapes()["single"]) == []
         assert ss.tag(_shapes()["single"], CFG) == ""
         assert ss.tag(ss.parse("cluster:nics=2", CFG)) == "cluster:nics=2"
-        ops = sq.Ops({**CFG, "shapes": {"mgt": s}}, Path("/q"))
+        ops = queue_ops.Ops({**CFG, "shapes": {"mgt": s}}, Path("/q"))
         argv = ops.create_argv("v", "mgt")
         assert argv[argv.index("--mdt-disks") + 1] == "5"
 
@@ -144,7 +145,7 @@ class TestShapes:
             "fs3ost_DEV=/dev/vdi",
         ]
         assert ss.tag(s, CFG) == "single:mdts=2,mgs=1,fs2=1"
-        ops = sq.Ops({**CFG, "shapes": {"fs2": s}}, Path("/q"))
+        ops = queue_ops.Ops({**CFG, "shapes": {"fs2": s}}, Path("/q"))
         argv = ops.create_argv("v", "fs2")
         assert argv[argv.index("--mdt-disks") + 1] == "4"
         assert argv[argv.index("--ost-disks") + 1] == "4"
@@ -159,11 +160,11 @@ class TestShapes:
 
     def test_a_single_shape_sets_its_own_disk_size(self) -> None:
         s = ss.parse("single:disk=400M", CFG)
-        ops = sq.Ops({**CFG, "shapes": {"small": s}}, Path("/q"))
+        ops = queue_ops.Ops({**CFG, "shapes": {"small": s}}, Path("/q"))
         argv = ops.create_argv("v", "small")
         assert argv[argv.index("--disk-size") + 1] == "400M"
         cfg = {**CFG, "disk_size": "3G"}
-        ops = sq.Ops(
+        ops = queue_ops.Ops(
             {**cfg, "shapes": ss.shapes_from_args([], cfg)}, Path("/q")
         )
         argv = ops.create_argv("v", "single")
@@ -303,7 +304,7 @@ class TestShapes:
 
 
 class TestClusterOps:
-    def _ops(self, **cfg: Any) -> sq.Ops:
+    def _ops(self, **cfg: Any) -> queue_ops.Ops:
         base = {
             **CFG,
             "owner": "suite-queue:/q",
@@ -316,7 +317,7 @@ class TestClusterOps:
         base["shapes"] = ss.shapes_from_args(
             list(cfg.get("defs", [])), base, cfg.get("wanted", ())
         )
-        return sq.Ops(base, Path("/q"))
+        return queue_ops.Ops(base, Path("/q"))
 
     @pytest.mark.parametrize("source", [None, Path("/q/source.json")])
     def test_queue_never_nests_a_cluster_fork(self, source, monkeypatch):
@@ -533,7 +534,7 @@ class TestSelinuxShapes:
             **cfg,
         }
         base["shapes"] = ss.shapes_from_args(list(defs), base, wanted)
-        return sq.Ops(base, Path("/q"))
+        return queue_ops.Ops(base, Path("/q"))
 
     def test_the_preset_is_autotests_layout(self) -> None:
         s = ss.shapes_from_args([], CFG, ["dne-selinux-ssk"])["dne-selinux-ssk"]
@@ -1268,7 +1269,7 @@ class TestCommandWithShapes:
             "51f": 2.5,
             "398d": 2.0,
         }
-        ops = sq.Ops(out["config"], tmp_path)
+        ops = queue_ops.Ops(out["config"], tmp_path)
         for job, mem in zip(jobs, (2048, 2560), strict=True):
             argv = ops.create_argv("test-q1", job["shape"])
             assert argv[argv.index("--mem") + 1] == str(mem)
@@ -1330,7 +1331,7 @@ class TestCommandWithShapes:
             **cfg["shapes"]["chosen"],
             "mem": mem,
         }
-        argv = sq.Ops(cfg, tmp_path).create_argv("test-q1", big_shape)
+        argv = queue_ops.Ops(cfg, tmp_path).create_argv("test-q1", big_shape)
         assert argv[argv.index("--mem") + 1] == str(mem)
 
     @pytest.mark.parametrize("zfs", [True, False])
@@ -1432,7 +1433,7 @@ class TestCommandWithShapes:
     ) -> None:
         tree, _ = _subsets_tree(tmp_path)
         monkeypatch.setattr(
-            sq.Ops,
+            queue_ops.Ops,
             "exists",
             lambda self, vm, shape="single": vm == "tt-q-cl1",
         )
@@ -1562,7 +1563,7 @@ class TestReviewFixes2:
             raise AssertionError(f"looked up cluster {name}")
 
         monkeypatch.setattr(sq.ClusterInfo, "load", staticmethod(no))
-        ops = sq.Ops({}, Path("/q"))
+        ops = queue_ops.Ops({}, Path("/q"))
         ops.kinds["tt-q1"] = "single"
         assert ops._t("tt-q1").kind == "vm"
 
@@ -1677,10 +1678,10 @@ class TestChildren:
             ],
         )
         monkeypatch.setattr(
-            sq, "kill_group", lambda pg, child: sq.os.killpg(pg, 9)
+            queue_ops, "kill_group", lambda pg, child: os.killpg(pg, 9)
         )
         seen: list[Any] = []
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         ops.on_child = lambda name, child: seen.append(child)
         t0 = time.monotonic()
         assert not ops._ltvm("tt-q-cl1", [], 1)
@@ -1711,7 +1712,7 @@ class TestChildren:
                 "x",
             ],
         )
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         ops.cancel = cancel = threading.Event()
 
         def stop() -> None:
@@ -1729,7 +1730,7 @@ class TestChildren:
         monkeypatch.setattr(
             "ltvm_pkg.vm_cluster._ltvm", lambda: ["sleep", "300"]
         )
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         t0 = time.monotonic()
         assert not ops._ltvm("tt-q-1", [], 0.1)
         assert time.monotonic() - t0 < 10
@@ -1746,7 +1747,7 @@ class TestChildren:
 
         monkeypatch.setattr(sq.os, "killpg", spy)
         p = subprocess.Popen(["sleep", "300"], start_new_session=True)
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         ops.cancel = threading.Event()
         ops.cancel.set()
         assert ops._wait_child(p, 60) is None
@@ -1782,7 +1783,7 @@ class TestChildren:
     def test_failover_clusters_get_two_waits(self) -> None:
         cfg = {**CFG, "create_wait": 100}
         cfg["shapes"] = ss.shapes_from_args(["fo=cluster:failover=mds"], cfg)
-        ops = sq.Ops(cfg, Path("/q"))
+        ops = queue_ops.Ops(cfg, Path("/q"))
         assert ops.create_timeout("single") == 1000
         assert ops.create_timeout("cluster") == 1900
         assert ops.create_timeout("fo") == 2000
@@ -1888,7 +1889,7 @@ class TestCombinedServers:
 
     def test_cluster_create_gets_the_combined_node(self) -> None:
         c2 = ss.parse("cluster:servers=combined,clients=1", CFG)
-        ops = sq.Ops({**CFG, "shapes": {"c2": c2}}, Path("/q"))
+        ops = queue_ops.Ops({**CFG, "shapes": {"c2": c2}}, Path("/q"))
         argv = ops.create_argv("q-cl1", "c2")
         assert "mgs+mds+oss:q-cl1-srv:2:4" in argv
         assert "client:q-cl1-c1" in argv
@@ -2418,7 +2419,7 @@ def test_pi_subtest_routing(
     assert queue_command.cmd_suite_queue(args) == 0
     data = json.loads(capsys.readouterr().out)
     assert {n: j["shape"] for j in data["jobs"] for n in j["tests"]} == expected
-    ops = sq.Ops(data["config"], tmp_path)
+    ops = queue_ops.Ops(data["config"], tmp_path)
     for shape in set(expected.values()) - {"single"}:
         argv = ops.create_argv("sample-vm", shape)
         assert argv[argv.index("--ost-pi") + 1] == ops.spec(shape)["ost_pi"]

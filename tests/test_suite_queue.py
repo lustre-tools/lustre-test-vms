@@ -15,6 +15,7 @@ import pytest
 from ltvm_pkg import (
     queue_base,
     queue_command,
+    queue_ops,
     queue_plan,
     queue_summary,
     queue_watch,
@@ -46,7 +47,7 @@ def _job(
     }
 
 
-class FakeOps(sq.Ops):
+class FakeOps(queue_ops.Ops):
     """Each run plays the next script for its job: a list of what the
     guest does, consumed attempt by attempt.  A script is a dict:
     verdict (done/crash/died/hang/lost), results (rows ran), rc."""
@@ -397,7 +398,7 @@ class TestRemoveRun:
             "_ssh",
             lambda node, cmd, **kw: got.append((node, cmd)),
         )
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         monkeypatch.setattr(
             ops, "_t", lambda vm: SuiteTarget(vm, "cluster", "c1", ["c1", "s1"])
         )
@@ -1069,7 +1070,7 @@ class TestWorkers:
             queue_summary.job_results(tmp_path, job)["2a"].get("status") is None
         )
 
-        actual = sq.Ops(q.cfg, tmp_path)
+        actual = queue_ops.Ops(q.cfg, tmp_path)
         monkeypatch.setattr(actual, "_t", lambda vm: vm)
         calls: list[dict[str, Any]] = []
         monkeypatch.setattr(
@@ -1675,7 +1676,9 @@ class TestCommand:
 
         tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
         monkeypatch.setattr(
-            sq.Ops, "exists", lambda self, vm, shape="single": vm == "tt-q1"
+            queue_ops.Ops,
+            "exists",
+            lambda self, vm, shape="single": vm == "tt-q1",
         )
 
         def unexpected_run(*args):
@@ -1718,7 +1721,7 @@ class TestCommand:
             sq.subprocess.run(argv, check=True)
 
     def test_create_argv_passes_the_shape_through(self) -> None:
-        ops = sq.Ops(
+        ops = queue_ops.Ops(
             {
                 "target": "rocky9",
                 "vcpus": 2,
@@ -1894,7 +1897,7 @@ class TestReviewFixes:
 
         monkeypatch.setenv("LTVM_OWNER_ID", "claude:someone")
         monkeypatch.setattr(sq.subprocess, "Popen", Popen)
-        ops = sq.Ops({"owner": "suite-queue:/q"}, tmp_path)
+        ops = queue_ops.Ops({"owner": "suite-queue:/q"}, tmp_path)
         assert ops.destroy("tt-q1")
         assert seen["env"]["LTVM_OWNER_ID"] == "suite-queue:/q"
         assert seen["start_new_session"] is True
@@ -1908,7 +1911,7 @@ class TestReviewFixes:
             "start",
             lambda t, rid, suite, options: got.append(vars(options)),
         )
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         job = _job("pjd", ["1"], 60, only=False)
         job["tests"] = None
         job["env"] = ["A=1", "EXCEPT=7", "START_AT=3"]
@@ -1930,7 +1933,7 @@ class TestReviewFixes:
         monkeypatch.setattr(
             sq.suite_run, "collect", lambda *a, **kw: got.append(kw)
         )
-        ops = sq.Ops({}, tmp_path)
+        ops = queue_ops.Ops({}, tmp_path)
         monkeypatch.setattr(ops, "_t", lambda vm: vm)
         assert ops.collect("tt-q1", "sanity.1", tmp_path)
         assert ops.collect("tt-q1", "sanity.2-timewarp", tmp_path)
@@ -2148,7 +2151,7 @@ class TestDial:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         tree, ltvm = self._setup(tmp_path, monkeypatch)
-        monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
+        monkeypatch.setattr(queue_ops.Ops, "exists", lambda *a, **kw: False)
         monkeypatch.setattr(queue_command, "prepare_resume", lambda q: None)
         seen: list[sq.Queue] = []
 
@@ -2247,7 +2250,7 @@ class TestDialOutputs:
     ) -> None:
         t = TestDial()
         tree, ltvm = t._setup(tmp_path, monkeypatch)
-        monkeypatch.setattr(sq.Ops, "exists", lambda *a, **kw: False)
+        monkeypatch.setattr(queue_ops.Ops, "exists", lambda *a, **kw: False)
         seen: list[sq.Queue] = []
 
         def run(q: sq.Queue, held: Any) -> int:

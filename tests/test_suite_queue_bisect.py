@@ -15,6 +15,7 @@ from ltvm_pkg import (
     mem_snapshot,
     queue_base,
     queue_command,
+    queue_ops,
     queue_watch,
     suite_shape,
 )
@@ -28,9 +29,9 @@ def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
 
 
-def _ops(shapes: dict) -> sq.Ops:
+def _ops(shapes: dict) -> queue_ops.Ops:
     cfg = {"lustre_tree": "/queue/tree", "shapes": shapes}
-    return sq.Ops(cfg, Path("/nonexistent"))
+    return queue_ops.Ops(cfg, Path("/nonexistent"))
 
 
 class TestShapeTree:

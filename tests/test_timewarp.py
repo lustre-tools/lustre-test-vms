@@ -26,6 +26,7 @@ import pytest
 from ltvm_pkg import (
     queue_base,
     queue_command,
+    queue_ops,
     queue_plan,
     queue_summary,
     suite_queue,
@@ -153,7 +154,7 @@ def test_default_run(
         )
         cfg = queue_command.config_from_args(args)
         assert "timewarp" not in cfg
-        ops = suite_queue.Ops(cfg, tmp_path)
+        ops = queue_ops.Ops(cfg, tmp_path)
         assert_ordinary(" ".join(ops.create_argv(vm_target.name)))
         ops.start(vm_target.name, _job("sanity", ["1"], 5), "run1")
     else:
@@ -450,7 +451,7 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
         q = suite_queue.Queue(
             tmp_path,
             {"config": cfg, "jobs": [job], "vms": []},
-            suite_queue.Ops(cfg, tmp_path),
+            queue_ops.Ops(cfg, tmp_path),
         )
         keys[clock] = q._template_inputs(job)
     assert "--timewarp" in keys["timewarp"]["create"]
@@ -474,7 +475,7 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         parser.parse_args([*enabled, "sanity"])
     )
     assert cfg["timewarp"]
-    ops = suite_queue.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     assert "--timewarp" in ops.create_argv("vm")
     start = Mock()
     monkeypatch.setattr(suite_run, "start", start)
@@ -484,7 +485,7 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = queue_command.config_from_args(
         parser.parse_args([*enabled, "--timewarp-budget", "600", "sanity"])
     )
-    suite_queue.Ops(cfg, tmp_path).start(
+    queue_ops.Ops(cfg, tmp_path).start(
         "vm", {"suite": "sanity", "tests": None}, "sanity.1-timewarp"
     )
     assert start.call_args.args[3].timewarp_budget == 600
@@ -542,7 +543,7 @@ def test_mixed_queue_plan(
     )
     cfg = json.loads(capsys.readouterr().out)["config"]
     assert cfg["timewarp_shapes"] == ["el10", "el9"]
-    ops = suite_queue.Ops(cfg, tmp_path)
+    ops = queue_ops.Ops(cfg, tmp_path)
     assert "--timewarp" in ops.create_argv("vm", "el9")
     assert "--timewarp" not in ops.create_argv("vm", "single")
     assert "--timewarp" not in ops.create_argv("vm", "c2")
@@ -1659,7 +1660,7 @@ def test_stop_before_launch(
     launch = suite_run.launch_command("before-timewarp", {}, timewarp=True)
     assert shell("tt-q1", launch).returncode != 0
     monkeypatch.setattr(
-        ops, "status", lambda vm, rid: suite_queue.Ops.status(ops, vm, rid)
+        ops, "status", lambda vm, rid: queue_ops.Ops.status(ops, vm, rid)
     )
     monkeypatch.setattr(
         ops, "_t", lambda vm: suite_run.SuiteTarget(vm, "vm", vm, [vm])
@@ -2584,7 +2585,7 @@ def test_ordinary_queue_rejects_timewarp_result_directory(
     monkeypatch.setattr(
         ops,
         "collect",
-        lambda vm, rid, where: suite_queue.Ops.collect(ops, vm, rid, where),
+        lambda vm, rid, where: queue_ops.Ops.collect(ops, vm, rid, where),
     )
     record = Mock(side_effect=AssertionError("rejected destination recorded"))
     copy = Mock(side_effect=AssertionError("rejected destination copied"))
@@ -2975,7 +2976,7 @@ def test_queue_ops_choose_the_mode_by_run_id(
 ) -> None:
     """A --timewarp queue also runs ordinary runs (a --snapshots mount),
     which must be followed and collected as ordinary ones."""
-    ops = suite_queue.Ops({"timewarp": True}, tmp_path)
+    ops = queue_ops.Ops({"timewarp": True}, tmp_path)
     monkeypatch.setattr(ops, "_t", lambda name: SimpleNamespace(name=name))
     collect = Mock()
     query = Mock(return_value=[])

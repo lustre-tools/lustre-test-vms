@@ -15,12 +15,12 @@ import pytest
 from ltvm_pkg import (
     cluster_failover,
     disk_floor,
+    queue_ops,
     queue_plan,
     suite_fork,
     vm_cluster,
     vm_state,
 )
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode
 from tests.test_parser_coverage import ltvm
@@ -34,10 +34,10 @@ CFG: dict[str, Any] = {
 }
 
 
-def _ops(spec: str, **cfg: Any) -> sq.Ops:
+def _ops(spec: str, **cfg: Any) -> queue_ops.Ops:
     full = {**CFG, **cfg}
     shapes = {"s": ss.parse(spec, full)}
-    return sq.Ops({**full, "shapes": shapes}, Path("/q"))
+    return queue_ops.Ops({**full, "shapes": shapes}, Path("/q"))
 
 
 def _options(argv: list[str], flag: str) -> list[str]:

@@ -19,7 +19,13 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import disk_floor as qd
-from ltvm_pkg import queue_base, queue_command, queue_control, queue_watch
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_control,
+    queue_ops,
+    queue_watch,
+)
 from ltvm_pkg import suite_queue as sq
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
@@ -800,7 +806,9 @@ class TestCreateFloor:
         assert free["/"] == 100 * G
 
     def test_the_queue_passes_its_floor_on(self) -> None:
-        ops = sq.Ops({"vcpus": 2, "mem": 2048, "disk_floor": "40G"}, Path("/q"))
+        ops = queue_ops.Ops(
+            {"vcpus": 2, "mem": 2048, "disk_floor": "40G"}, Path("/q")
+        )
         argv = ops.create_argv("tt-q1")
         assert argv[argv.index("--disk-floor") + 1] == "40G"
         argv = ops.create_argv("tt-q-cl1", "cluster")
