@@ -3216,17 +3216,19 @@ class TestClusterMemoryPreflight:
         podman: list | None = None,
         room: Any = None,
     ) -> None:
-        from ltvm_pkg.qemu_run import MemoryBudget
+        from ltvm_pkg.host_memory import MemoryBudget
 
         specs = [
             vm_cluster.parse_node_spec(f"oss:co9-n{i}:1") for i in range(nodes)
         ]
         budget = MemoryBudget(27107, "cgroup memory.max", 2710, 1.0)
         with (
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
             patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=running),
             patch(
-                "ltvm_pkg.qemu_run.podman_machine_memory",
+                "ltvm_pkg.host_memory.podman_machine_memory",
                 return_value=podman or [],
             ),
             patch("ltvm_pkg.qemu_run.live_headroom", return_value=room),
@@ -3273,7 +3275,7 @@ class TestClusterMemoryPreflight:
     ) -> None:
         """Each node's create checks live memory for itself, so without
         this the first nodes start and the last roll them back."""
-        from ltvm_pkg.qemu_run import LiveMemory
+        from ltvm_pkg.host_memory import LiveMemory
 
         with pytest.raises(SystemExit):
             self._check(4096, [], room=(12000, LiveMemory(14000)))

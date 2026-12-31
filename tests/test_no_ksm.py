@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qemu_run, vm_cluster, vm_commands
+from ltvm_pkg import host_memory, qemu_run, vm_cluster, vm_commands
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.ltvm_script import load_ltvm
@@ -95,7 +95,9 @@ class TestBudget:
         assert vm.unmerged_ram is False
         vm.no_ksm = True
         assert vm.unmerged_ram is True
-        assert qemu_run.charged_mb(vm.mem, vm.unmerged_ram, 2.0) == 2 * vm.mem
+        assert (
+            host_memory.charged_mb(vm.mem, vm.unmerged_ram, 2.0) == 2 * vm.mem
+        )
 
     def test_running_vm_is_charged_overcommit_times(
         self,
@@ -121,11 +123,11 @@ class TestBudget:
         with (
             patch.object(qemu_run, "is_running", return_value=True),
             patch.object(qemu_run, "resident_mb", return_value=1096),
-            patch.object(qemu_run, "_memory_overcommit", return_value=2.0),
+            patch.object(host_memory, "_memory_overcommit", return_value=2.0),
             patch.object(
-                qemu_run,
+                host_memory,
                 "live_memory",
-                return_value=qemu_run.LiveMemory(20000),
+                return_value=host_memory.LiveMemory(20000),
             ),
         ):
             room = qemu_run.live_headroom()
@@ -138,7 +140,7 @@ class TestBudget:
         tmp_vmdir: Path,  # noqa: F811
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from ltvm_pkg.qemu_run import MemoryBudget
+        from ltvm_pkg.host_memory import MemoryBudget
 
         VMInfo(
             name="k-off", ip="10.0.0.9", pid=42, mem=4096, no_ksm=True
@@ -151,7 +153,9 @@ class TestBudget:
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
         ):
             vm_commands.cmd_list(argparse.Namespace(json=True))
             data = json.loads(capsys.readouterr().out)
@@ -263,7 +267,7 @@ class TestCluster:
         assert "ksm:     off" in capsys.readouterr().out
 
     def test_memory_check_counts_nodes_in_full(self) -> None:
-        from ltvm_pkg.qemu_run import MemoryBudget
+        from ltvm_pkg.host_memory import MemoryBudget
 
         nodes = [
             vm_cluster.parse_node_spec("mgs+mds:k-mds1:1"),
@@ -272,7 +276,9 @@ class TestCluster:
         # 8 GiB budget, 16 GiB limit: two 6 GiB nodes fit merged, not in full.
         budget = MemoryBudget(9216, "MemTotal", 1024, 2.0)
         with (
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
             patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=[]),
         ):
             vm_cluster._require_cluster_memory(nodes, 6144, {}, None, 0)

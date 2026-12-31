@@ -26,6 +26,7 @@ from ltvm_pkg import (
     disk_reserve,
     guest_reclaim,
     host_dump,
+    host_memory,
     l3_bind,
     mem_packing,
     mem_pool,
@@ -54,8 +55,8 @@ from tests.conftest import _returns
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """VM_DIR and a WHPX store under tmp_path on a simulated Linux host."""
-    monkeypatch.setattr(guest_reclaim, "is_macos", lambda: False)
-    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+    for module in (guest_reclaim, host_memory, qemu_run):
+        monkeypatch.setattr(module, "is_macos", lambda: False)
     sockets = tmp_path / "sockets"
     sockets.mkdir()
     (tmp_path / "overlays").mkdir()
@@ -1264,7 +1265,7 @@ def test_a_running_guest_takes_no_room_from_the_wsl_cgroups(
 ) -> None:
     """Its RAM is in Windows; the process in WSL is a stub."""
     limit = mem_pool.Limit("/guests.slice", 8192, 6000)
-    live = qemu_run.LiveMemory(20000, limits=(limit,))
+    live = host_memory.LiveMemory(20000, limits=(limit,))
     settings = {
         "reserved": None,
         "measured": mem_packing.Packing(0.5, 1.0, 5.0),
@@ -1275,8 +1276,8 @@ def test_a_running_guest_takes_no_room_from_the_wsl_cgroups(
     monkeypatch.setattr(mem_pool, "PROC", store)
     monkeypatch.setattr(mem_pool, "cgroup_of", _returns("/guests.slice"))
     monkeypatch.setattr(mem_pool, "builds", _returns([]))
-    monkeypatch.setattr(qemu_run, "live_memory", _returns(live))
-    monkeypatch.setattr(qemu_run, "_read_meminfo_mb", _returns(32000))
+    monkeypatch.setattr(host_memory, "live_memory", _returns(live))
+    monkeypatch.setattr(host_memory, "_read_meminfo_mb", _returns(32000))
     monkeypatch.setattr(qemu_run, "resident_mb", _returns(10))
 
     def room(*vms: VMInfo) -> int:

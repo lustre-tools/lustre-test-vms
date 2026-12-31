@@ -13,6 +13,7 @@ from . import (
     disk_floor,
     disk_reserve,
     guest_reclaim,
+    host_memory,
     mem_packing,
     mem_pool,
     qemu_run,
@@ -96,7 +97,9 @@ class Host:
             charge = nodes * math.ceil(estimate.mean)
             spreads = (estimate.spread,) * nodes
         else:
-            charge = nodes * qemu_run.charged_mb(mem, unmerged, self.overcommit)
+            charge = nodes * host_memory.charged_mb(
+                mem, unmerged, self.overcommit
+            )
         disk: dict[str, int] = {}
         pooled: dict[str, disk_floor.Remaining] = {}
         if machine is not None:
@@ -157,9 +160,9 @@ def host(
 ) -> Host:
     """Queue room after external users, before charging this queue's work."""
     cpus = mem_packing.host_cpus()
-    budget = qemu_run.guest_memory_budget()
+    budget = host_memory.guest_memory_budget()
     packing = budget.packing if budget is not None else None
-    live = qemu_run.live_memory()
+    live = host_memory.live_memory()
     overcommit = budget.overcommit if budget is not None else 1.0
     pool = None
     held: dict[str, int] = {}
@@ -181,7 +184,9 @@ def host(
         pool = qemu_run.pooled_ceiling(
             mem_pool.plan(
                 live.available_mb + sum(g.held for g in mine),
-                qemu_run.watch_reserve(qemu_run._read_meminfo_mb("MemTotal")),
+                host_memory.watch_reserve(
+                    host_memory._read_meminfo_mb("MemTotal")
+                ),
                 others,
                 tenants,
                 [],

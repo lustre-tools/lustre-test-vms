@@ -20,6 +20,7 @@ from ltvm_pkg import (
     host_cpufreq,
     host_dump,
     host_ksm,
+    host_memory,
     l3_bind,
     mem_packing,
     page_reporting,
@@ -57,9 +58,9 @@ READERS: dict[str, tuple[Callable[[], Any], bool]] = {
         lambda: qemu_run._host_setting("clock", ("auto", "kvm-clock")),
         True,
     ),
-    "qemu_run_overcommit": (qemu_run._memory_overcommit, True),
+    "qemu_run_overcommit": (host_memory._memory_overcommit, True),
     "qemu_run_reserve": (
-        lambda: qemu_run._memory_reserve(65536, pooled=False),
+        lambda: host_memory._memory_reserve(65536, pooled=False),
         True,
     ),
     "qemu_run_vhost_net": (qemu_run.vhost_net_setting, True),
@@ -87,8 +88,9 @@ def conf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(mem_packing, "is_macos", lambda: False)
-    # Three readers there share one warning, given once per process.
-    monkeypatch.setattr(qemu_run, "_site_config_warned", set())
+    # Each warning is given once per process.
+    monkeypatch.setattr(host_memory, "_site_config_warned", set())
+    monkeypatch.setattr(qemu_run, "_host_settings_warned", set())
     return site
 
 

@@ -18,6 +18,7 @@ from ltvm_pkg import (
     bridge_addresses,
     disk_reserve,
     fork_net,
+    host_memory,
     l3_bind,
     launch_hold,
     mem_pool,
@@ -138,8 +139,8 @@ def host(monkeypatch: pytest.MonkeyPatch) -> Host:
 
 
 def _budget(monkeypatch: pytest.MonkeyPatch, mb: int) -> None:
-    budget = qemu_run.MemoryBudget(mb, "MemTotal", 0, 1.0)
-    monkeypatch.setattr(qemu_run, "memory_budget", lambda *a: budget)
+    budget = host_memory.MemoryBudget(mb, "MemTotal", 0, 1.0)
+    monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
 
 
 def _launch(*groups: list[VMInfo]) -> list[int]:

@@ -10,7 +10,14 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_watch, qemu_run, refusal_log, vm_cluster
+from ltvm_pkg import (
+    host_memory,
+    mem_packing,
+    mem_watch,
+    qemu_run,
+    refusal_log,
+    vm_cluster,
+)
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
 
 
@@ -100,8 +107,8 @@ def test_a_queues_guests_are_not(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_cluster_refused_before_its_nodes_are_made(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    budget = qemu_run.MemoryBudget(8192, "host", 1024, 1.0)
-    monkeypatch.setattr(qemu_run, "guest_memory_budget", lambda: budget)
+    budget = host_memory.MemoryBudget(8192, "host", 1024, 1.0)
+    monkeypatch.setattr(host_memory, "guest_memory_budget", lambda: budget)
     monkeypatch.setattr(qemu_run, "running_vm_memory", lambda **k: [])
     nodes = [ClusterNode(name=n, roles=["client"]) for n in ("c1", "c2")]
     with pytest.raises(SystemExit):

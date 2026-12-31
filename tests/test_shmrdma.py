@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qemu_run, shmrdma
+from ltvm_pkg import host_memory, qemu_run, shmrdma
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import (  # noqa: F401
@@ -565,9 +565,9 @@ def test_launch_shmnet_only(
 
 class TestMemoryCharge:
     def test_shared_counts_overcommit_times(self) -> None:
-        assert qemu_run.charged_mb(4096, True, 2.0) == 8192
-        assert qemu_run.charged_mb(4096, False, 2.0) == 4096
-        assert qemu_run.charged_mb(4096, True, 1.0) == 4096
+        assert host_memory.charged_mb(4096, True, 2.0) == 8192
+        assert host_memory.charged_mb(4096, False, 2.0) == 4096
+        assert host_memory.charged_mb(4096, True, 1.0) == 4096
 
 
 OLD_IMG = "base-20261001T000000-aaaaaa.ext4"

@@ -892,7 +892,7 @@ def _neutralize_guest_memory_budget() -> object:
 
     Tests that check either patch it with a budget of their own.
     """
-    with patch("ltvm_pkg.qemu_run.guest_memory_budget", new=_returns(None)):
+    with patch("ltvm_pkg.host_memory.guest_memory_budget", new=_returns(None)):
         yield
 
 
@@ -903,8 +903,8 @@ def _neutralize_live_host_memory() -> object:
     them back.
     """
     with (
-        patch("ltvm_pkg.qemu_run.podman_machine_memory", new=_returns([])),
-        patch("ltvm_pkg.qemu_run.live_memory", new=_returns(None)),
+        patch("ltvm_pkg.host_memory.podman_machine_memory", new=_returns([])),
+        patch("ltvm_pkg.host_memory.live_memory", new=_returns(None)),
         patch("ltvm_pkg.mem_packing.cpu_busy", new=_returns(None)),
         patch(
             "ltvm_pkg.page_reporting.macos_qemu_releases", new=_returns(False)

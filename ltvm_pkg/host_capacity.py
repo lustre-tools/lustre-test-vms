@@ -32,8 +32,13 @@ import math
 import os
 from typing import Any
 
-from . import guest_reclaim, mem_packing, mem_pool, queue_share
-from .qemu_run import LiveMemory
+from . import (
+    guest_reclaim,
+    host_memory,
+    mem_packing,
+    mem_pool,
+    queue_share,
+)
 from .vm_state import VMInfo
 
 VERSION = 1
@@ -112,7 +117,7 @@ def admit_counts(
 
 
 def fixed_admits(
-    packing: mem_packing.Packing, live: LiveMemory, mem: int
+    packing: mem_packing.Packing, live: host_memory.LiveMemory, mem: int
 ) -> int | None:
     """How many guests of *mem* MiB that no queue may evict macOS takes
     now (qemu_run.macos_fixed); None where admit_counts says."""
@@ -120,7 +125,7 @@ def fixed_admits(
 
     if not qemu_run.macos_fixed(packing, None):
         return None
-    budget = qemu_run.memory_budget()
+    budget = host_memory.memory_budget()
     if budget is None:
         return None
     limit, counted = qemu_run.fixed_count(budget)
@@ -143,7 +148,7 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
         out["error"] = "host capacity needs [memory] packing = pooled"
         return out
     out["packing"] = "pooled"
-    live = qemu_run.live_memory()
+    live = host_memory.live_memory()
     if live is None:
         out["error"] = "cannot read the host's memory"
         return out
@@ -152,14 +157,14 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
         live = dataclasses.replace(
-            live, pressure=qemu_run.REFUSING_PRESSURE, psi=psi
+            live, pressure=host_memory.REFUSING_PRESSURE, psi=psi
         )
     guests, tenants, ksm = qemu_run.pooled_inputs(packing)
-    total = qemu_run._read_meminfo_mb("MemTotal")
+    total = host_memory._read_meminfo_mb("MemTotal")
     pool = qemu_run.pooled_ceiling(
         mem_pool.plan(
             live.available_mb,
-            qemu_run._memory_reserve(total, pooled=True),
+            host_memory._memory_reserve(total, pooled=True),
             guests,
             tenants,
             [],

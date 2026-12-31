@@ -25,6 +25,7 @@ from typing import Any, NoReturn
 from . import guest_reclaim as _reclaim
 from . import (
     host_dump,
+    host_memory,
     interrupts,
     numa_dist,
     refusal_log,
@@ -1549,13 +1550,9 @@ def _require_cluster_memory(
     a cluster too big for an idle host is refused.
     """
     from .qemu_run import (
-        PODMAN_LABEL,
-        charged_mb,
         fixed_count,
-        guest_memory_budget,
         live_admits,
         macos_fixed,
-        podman_machine_memory,
         running_vm_memory,
     )
     from .target_config import TargetConfig
@@ -1565,7 +1562,7 @@ def _require_cluster_memory(
             node_specs, mem, node_targets, os_target, p2pmem, wait_seconds
         )
         return {}
-    budget = guest_memory_budget()
+    budget = host_memory.guest_memory_budget()
     if budget is None:
         return {}
     sizes: dict[str, int] = {}
@@ -1579,11 +1576,12 @@ def _require_cluster_memory(
         except (ValueError, FileNotFoundError):
             return {}
     need = sum(
-        charged_mb(m, unmerged_ram, budget.overcommit) for m in sizes.values()
+        host_memory.charged_mb(m, unmerged_ram, budget.overcommit)
+        for m in sizes.values()
     )
     # Waiting can stop VMs, but not shrink the podman machine.
     running = (
-        podman_machine_memory()
+        host_memory.podman_machine_memory()
         if wait_seconds
         else running_vm_memory(overcommit=budget.overcommit)
     )
@@ -1651,8 +1649,12 @@ def _require_cluster_memory(
         )
         + ")",
     ]
-    vms = [(n, m) for n, m in running if not n.startswith(PODMAN_LABEL)]
-    machines = [(n, m) for n, m in running if n.startswith(PODMAN_LABEL)]
+    vms = [
+        (n, m) for n, m in running if not n.startswith(host_memory.PODMAN_LABEL)
+    ]
+    machines = [
+        (n, m) for n, m in running if n.startswith(host_memory.PODMAN_LABEL)
+    ]
     for label, entries in (
         ("running VM(s)", vms),
         ("podman machine(s)", machines),

@@ -18,6 +18,7 @@ import pytest
 from ltvm_pkg import (
     build_budget,
     disk_floor,
+    host_memory,
     host_wait,
     launch_hold,
     qemu_run,
@@ -166,7 +167,7 @@ class TestVMs:
     def _host(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.started: list[str] = []
         self.up: set[str] = set()
-        budget = qemu_run.MemoryBudget(2000, "MemTotal", 0, 1.0)
+        budget = host_memory.MemoryBudget(2000, "MemTotal", 0, 1.0)
 
         def start(vm: VMInfo, **_kw: object) -> None:
             self.started.append(vm.name)
@@ -177,11 +178,11 @@ class TestVMs:
             "is_running": lambda vm: vm.name in self.up,
             "is_macos": lambda: False,
             "_cpu_shortfall": lambda *a: None,
-            "memory_budget": lambda *a: budget,
-            "_read_meminfo_mb": lambda _k: 40000,
             "_MEMORY_POLL_SECONDS": 0.02,
         }.items():
             monkeypatch.setattr(qemu_run, name, value)
+        monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
+        monkeypatch.setattr(host_memory, "_read_meminfo_mb", lambda _k: 40000)
 
     def _vm(self, tmp: Path, name: str, mem: int) -> VMInfo:
         vm = _make_vm(tmp, name=name, mem=mem)
@@ -455,8 +456,8 @@ class TestMixed:
         monkeypatch: pytest.MonkeyPatch,
         unmerged_first: bool,
     ) -> None:
-        budget = qemu_run.MemoryBudget(3000, "MemTotal", 1000, 2.0)
-        monkeypatch.setattr(qemu_run, "memory_budget", lambda c=None: budget)
+        budget = host_memory.MemoryBudget(3000, "MemTotal", 1000, 2.0)
+        monkeypatch.setattr(host_memory, "memory_budget", lambda c=None: budget)
         monkeypatch.setattr(qemu_run, "_live_shortfall", lambda *a, **k: None)
         vms = [
             VMInfo(name="a", ip="", mem=1000, no_ksm=unmerged_first),
@@ -470,7 +471,7 @@ class TestMixed:
     def test_live(
         self, monkeypatch: pytest.MonkeyPatch, unmerged: list[bool]
     ) -> None:
-        live = qemu_run.LiveMemory(9000)
+        live = host_memory.LiveMemory(9000)
         monkeypatch.setattr(qemu_run.mem_packing, "settings", lambda: None)
         monkeypatch.setattr(qemu_run, "live_headroom", lambda **k: (5000, live))
         monkeypatch.setattr(

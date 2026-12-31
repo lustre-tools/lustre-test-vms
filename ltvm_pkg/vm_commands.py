@@ -26,7 +26,9 @@ from . import (
     fork_net,
     guest_reclaim,
     host_dump,
+    host_memory,
     kernel_store,
+    mem_packing,
     numa_dist,
     p2pmem,
     page_reporting,
@@ -2867,9 +2869,7 @@ def _rss_mb(pid: int) -> int | None:
     list of VMs the difference is the useful part: which of these is
     actually using the host's memory.
     """
-    from .qemu_run import resident_mb
-
-    return resident_mb(pid)
+    return mem_packing.resident_mb(pid)
 
 
 def _vm_rss_mb(vm: VMInfo) -> int | None:
@@ -2939,17 +2939,11 @@ def _cluster_rows() -> list[dict[str, Any]]:
 def cmd_list(args: argparse.Namespace) -> None:
     # What create and start admit against, which in a container is its
     # cgroup's memory.max rather than the host's RAM.
-    from .qemu_run import (
-        charged_mb,
-        fixed_count,
-        guest_memory_budget,
-        macos_fixed,
-        podman_machine_memory,
-    )
+    from .qemu_run import fixed_count, macos_fixed
 
-    budget = guest_memory_budget()
+    budget = host_memory.guest_memory_budget()
     # Counted against the budget like a VM (qemu_run.running_vm_memory).
-    podman = podman_machine_memory()
+    podman = host_memory.podman_machine_memory()
     overcommit = budget.overcommit if budget else 1.0
     total_vcpus = 0
     total_mem = 0
@@ -3000,7 +2994,9 @@ def cmd_list(args: argparse.Namespace) -> None:
             running_count += 1
             total_vcpus += vm.vcpus
             if not vm.backend:
-                total_mem += charged_mb(vm.mem, vm.unmerged_ram, overcommit)
+                total_mem += host_memory.charged_mb(
+                    vm.mem, vm.unmerged_ram, overcommit
+                )
                 total_rss += rss or 0
         else:
             stopped_count += 1

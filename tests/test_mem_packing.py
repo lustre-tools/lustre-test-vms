@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_pool, qemu_run, vm_cluster
+from ltvm_pkg import host_memory, mem_packing, mem_pool, qemu_run, vm_cluster
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
 
@@ -181,21 +181,23 @@ class TestAdmission:
     def _live(self, available: int, psi: float | None = 0.0) -> object:
         return (
             patch.object(
-                qemu_run,
+                host_memory,
                 "live_memory",
-                return_value=qemu_run.LiveMemory(available),
+                return_value=host_memory.LiveMemory(available),
             ),
             patch.object(mem_packing, "psi_some_avg10", return_value=psi),
             patch.object(qemu_run, "is_running", return_value=True),
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=16384),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=16384),
         )
 
     def test_budget_takes_the_cap(self, measured: Path) -> None:
         with (
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=16384),
-            patch.object(qemu_run, "_cgroup_memory_limit_mb", return_value=0),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=16384),
+            patch.object(
+                host_memory, "_cgroup_memory_limit_mb", return_value=0
+            ),
         ):
-            budget = qemu_run.memory_budget()
+            budget = host_memory.memory_budget()
         assert budget is not None
         assert budget.packing == mem_packing.Packing(0.5, 3.0, 5.0)
         assert budget.overcommit == 3.0
@@ -206,8 +208,8 @@ class TestAdmission:
 
     def test_reserved_budget_is_unchanged(self, site: Path) -> None:
         site.write_text("[memory]\npacking = reserved\novercommit = 2\n")
-        with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
-            budget = qemu_run.memory_budget()
+        with patch.object(host_memory, "_read_meminfo_mb", return_value=16384):
+            budget = host_memory.memory_budget()
         assert budget is not None
         assert budget.packing is None
         assert budget.overcommit == 2.0
@@ -293,8 +295,8 @@ class TestAdmission:
         measured.write_text(
             "[memory]\npacking = measured\novercommit = 4\nreserve = 1G\n"
         )
-        with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
-            budget = qemu_run.memory_budget()
+        with patch.object(host_memory, "_read_meminfo_mb", return_value=16384):
+            budget = host_memory.memory_budget()
         assert budget is not None and budget.overcommit == 4.0
 
     def test_reserved_mode_wants_the_whole_size(
@@ -321,7 +323,7 @@ class TestAdmission:
         )
         new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
         with (
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=4096),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=4096),
             patch.object(qemu_run, "is_running", return_value=True),
         ):
             short = qemu_run._memory_shortfall(new)
@@ -334,12 +336,14 @@ class TestAdmission:
             vm_cluster.parse_node_spec("mgs+mds:k-mds1:1"),
             vm_cluster.parse_node_spec("client:k-c"),
         ]
-        budget = qemu_run.MemoryBudget(
+        budget = host_memory.MemoryBudget(
             16384, "MemTotal", 1024, 3.0, mem_packing.Packing(0.5, 3.0, 5.0)
         )
-        live = qemu_run.LiveMemory(5000)
+        live = host_memory.LiveMemory(5000)
         with (
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
             patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=[]),
             patch("ltvm_pkg.qemu_run.live_headroom", return_value=(2100, live)),
         ):

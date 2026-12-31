@@ -5,6 +5,7 @@ import pytest
 from ltvm_pkg import (
     disk_reserve,
     guest_reclaim,
+    host_memory,
     mem_packing,
     mem_pool,
     qemu_run,
@@ -147,16 +148,16 @@ def test_host_uses_observed_working_sets_for_its_own_guests(
 ) -> None:
     packing = mem_packing.Packing(0.5, 4, 5, mode="pooled")
     monkeypatch.setattr(
-        qemu_run,
+        host_memory,
         "guest_memory_budget",
-        lambda: qemu_run.MemoryBudget(32768, "MemTotal", 4096, 4, packing),
+        lambda: host_memory.MemoryBudget(32768, "MemTotal", 4096, 4, packing),
     )
     monkeypatch.setattr(
-        qemu_run, "live_memory", lambda: qemu_run.LiveMemory(16384)
+        host_memory, "live_memory", lambda: host_memory.LiveMemory(16384)
     )
     # macOS also caps the room at a share of all of the host's memory
-    monkeypatch.setattr(qemu_run, "_read_meminfo_mb", lambda key: 32768)
-    monkeypatch.setattr(qemu_run, "watch_reserve", lambda total: 4096)
+    monkeypatch.setattr(host_memory, "_read_meminfo_mb", lambda key: 32768)
+    monkeypatch.setattr(host_memory, "watch_reserve", lambda total: 4096)
     monkeypatch.setattr(qemu_run, "_running_vms", lambda: [])
     monkeypatch.setattr(mem_packing, "cpu_busy", lambda window: 0.0)
     monkeypatch.setattr(guest_reclaim, "site_default", lambda: True)

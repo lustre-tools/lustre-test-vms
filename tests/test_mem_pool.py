@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_pool, mem_watch, qemu_run
+from ltvm_pkg import host_memory, mem_packing, mem_pool, mem_watch, qemu_run
 from ltvm_pkg.mem_pool import NODE, SINGLE, Guest, Tenant
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
@@ -28,8 +28,8 @@ P = mem_packing.Packing(0.5, 4.0, 5.0, mode="pooled", k=3.0, react=4.0)
 def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     conf = tmp_path / "ltvm.conf"
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
-    monkeypatch.setattr(mem_packing, "is_macos", lambda: False)
-    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+    for module in (mem_packing, host_memory, qemu_run):
+        monkeypatch.setattr(module, "is_macos", lambda: False)
     monkeypatch.setattr(mem_packing.host_ksm, "running", lambda: False)
     mem_packing._warned.clear()
     return conf
@@ -1015,13 +1015,13 @@ class TestAdmission:
         page = os.sysconf("SC_PAGE_SIZE")
         with (
             patch.object(
-                qemu_run,
+                host_memory,
                 "live_memory",
-                return_value=qemu_run.LiveMemory(available),
+                return_value=host_memory.LiveMemory(available),
             ),
             patch.object(mem_packing, "psi_some_avg10", return_value=psi),
             patch.object(qemu_run, "is_running", return_value=True),
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=65536),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=65536),
             patch.object(mem_pool, "held_mb", return_value=held),
             patch.object(mem_pool, "swapped_mb", return_value=None),
             patch.object(mem_pool, "started", return_value=None),
@@ -1111,7 +1111,7 @@ class TestAdmission:
                 False,
                 "q3",
                 mem_packing.settings(),  # type: ignore[arg-type]
-                qemu_run.LiveMemory(20000),
+                host_memory.LiveMemory(20000),
                 owner=queue,
             )
         assert (room.pooled, room.held) == (1, 1)
@@ -1277,8 +1277,8 @@ class TestAdmission:
         assert need == 2560
 
     def test_budget_describes_pooled(self, pooled: Path) -> None:
-        with patch.object(qemu_run, "_read_meminfo_mb", return_value=16384):
-            budget = qemu_run.memory_budget()
+        with patch.object(host_memory, "_read_meminfo_mb", return_value=16384):
+            budget = host_memory.memory_budget()
         assert budget is not None
         assert budget.overcommit == mem_packing.DEFAULT_POOLED_CAP
         assert "packing pooled (k 3, cap 4)" in budget.describe()
@@ -1305,32 +1305,32 @@ class TestReserve:
         watch: int,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+        monkeypatch.setattr(host_memory, "is_macos", lambda: False)
         site.write_text("[memory]\npacking = pooled\n")
-        assert qemu_run._memory_reserve(total) == pooled
-        assert qemu_run.watch_reserve(total) == watch
+        assert host_memory._memory_reserve(total) == pooled
+        assert host_memory.watch_reserve(total) == watch
         site.write_text("[memory]\npacking = reserved\n")
-        assert qemu_run._memory_reserve(total) == watch
+        assert host_memory._memory_reserve(total) == watch
 
     def test_explicit_reserve_wins(self, site: Path) -> None:
         site.write_text("[memory]\npacking = pooled\nreserve = 10G\n")
-        assert qemu_run._memory_reserve(102400) == 10240
-        assert qemu_run.watch_reserve(102400) == 10240
+        assert host_memory._memory_reserve(102400) == 10240
+        assert host_memory.watch_reserve(102400) == 10240
 
     def test_macos_lines_come_from_the_pooled_reserve(
         self, site: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(qemu_run, "is_macos", lambda: True)
-        assert qemu_run.watch_reserve(24576) == 1536
+        monkeypatch.setattr(host_memory, "is_macos", lambda: True)
+        assert host_memory.watch_reserve(24576) == 1536
 
     def test_sookies_lines_do_not_move(
         self, site: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+        monkeypatch.setattr(host_memory, "is_macos", lambda: False)
         site.write_text("[memory]\npacking = pooled\n")
         p = mem_packing.settings()
         assert p is not None
-        lines = mem_watch.Lines.for_host(p, qemu_run.watch_reserve(102400))
+        lines = mem_watch.Lines.for_host(p, host_memory.watch_reserve(102400))
         assert (lines.soft, lines.hard, lines.kill) == (8192, 4096, 2048)
 
     def test_pooled_admission_uses_the_cap(
@@ -1340,8 +1340,10 @@ class TestReserve:
     ) -> None:
         site.write_text("[memory]\npacking = pooled\n")
         with (
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=102400),
-            patch.object(qemu_run, "_cgroup_memory_limit_mb", return_value=0),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=102400),
+            patch.object(
+                host_memory, "_cgroup_memory_limit_mb", return_value=0
+            ),
             patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
             patch.object(mem_pool, "foreign_qemus", return_value=[]),
             patch.object(mem_pool, "builds", return_value=[]),
@@ -1351,9 +1353,9 @@ class TestReserve:
                 False,
                 "new",
                 mem_packing.settings(),  # type: ignore[arg-type]
-                qemu_run.LiveMemory(50000),
+                host_memory.LiveMemory(50000),
             )
-            budget = qemu_run.memory_budget()
+            budget = host_memory.memory_budget()
         assert room.reserve == 4096
         assert budget is not None and budget.reserve_mb == 4096
 
@@ -1412,10 +1414,12 @@ class TestNoReservedFallback:
         # a 2560 MiB guest; pooled keeps its 8 GiB reserve.
         with (
             patch.object(
-                qemu_run, "live_memory", return_value=qemu_run.LiveMemory(4096)
+                host_memory,
+                "live_memory",
+                return_value=host_memory.LiveMemory(4096),
             ),
             patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=65536),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=65536),
             patch.object(mem_pool, "foreign_qemus", return_value=[]),
             patch.object(mem_pool, "builds", return_value=[]),
         ):

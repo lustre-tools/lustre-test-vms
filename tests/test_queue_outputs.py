@@ -16,6 +16,7 @@ import pytest
 from ltvm_pkg import (
     guest_reclaim,
     host_capacity,
+    host_memory,
     mem_packing,
     mem_pool,
     mem_watch,
@@ -371,10 +372,8 @@ class TestCapacity:
             with (
                 patch.object(mem_packing, "settings", return_value=P),
                 patch(
-                    "ltvm_pkg.qemu_run.live_memory",
-                    return_value=__import__(
-                        "ltvm_pkg.qemu_run", fromlist=["LiveMemory"]
-                    ).LiveMemory(40000),
+                    "ltvm_pkg.host_memory.live_memory",
+                    return_value=host_memory.LiveMemory(40000),
                 ),
                 patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
                 patch.object(mem_packing, "cpu_busy", return_value=0.25),
@@ -383,7 +382,9 @@ class TestCapacity:
                     "ltvm_pkg.qemu_run.pooled_inputs",
                     return_value=(guests, tenants, True),
                 ),
-                patch("ltvm_pkg.qemu_run._read_meminfo_mb", return_value=65536),
+                patch(
+                    "ltvm_pkg.host_memory._read_meminfo_mb", return_value=65536
+                ),
                 patch("ltvm_pkg.qemu_run._running_vms", return_value=[]),
                 patch.object(mem_pool, "ksm_counters", return_value={"run": 1}),
             ):
@@ -441,17 +442,17 @@ class TestCapacity:
     def test_report_counts_a_new_guest_as_admission_does(
         self, reclaim: bool
     ) -> None:
-        live = qemu_run.LiveMemory(40000)
+        live = host_memory.LiveMemory(40000)
         with (
             patch.object(mem_packing, "settings", return_value=P),
-            patch.object(qemu_run, "live_memory", return_value=live),
+            patch.object(host_memory, "live_memory", return_value=live),
             patch.object(mem_packing, "psi_some_avg10", return_value=0.0),
             patch.object(mem_packing, "cpu_busy", return_value=None),
             patch.object(mem_packing, "host_cpus", return_value=1000),
             patch.object(
                 qemu_run, "pooled_inputs", return_value=([], [], True)
             ),
-            patch.object(qemu_run, "_read_meminfo_mb", return_value=65536),
+            patch.object(host_memory, "_read_meminfo_mb", return_value=65536),
             patch.object(qemu_run, "_running_vms", return_value=[]),
             patch.object(mem_pool, "ksm_counters", return_value={"run": 1}),
             patch.object(mem_watch, "evictable", return_value=True),

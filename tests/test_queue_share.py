@@ -15,7 +15,14 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_pool, mem_watch, qemu_run, queue_share
+from ltvm_pkg import (
+    host_memory,
+    mem_packing,
+    mem_pool,
+    mem_watch,
+    qemu_run,
+    queue_share,
+)
 from ltvm_pkg.queue_share import Capacity, QueueUse
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_mem_pool import (
@@ -483,7 +490,7 @@ class TestLaunchHold:
                 False,
                 "qa9",
                 mem_packing.settings(),  # type: ignore[arg-type]
-                qemu_run.LiveMemory(100000),
+                host_memory.LiveMemory(100000),
                 owner=qa,
             )
         return 100000 - pool.room + pool.need
