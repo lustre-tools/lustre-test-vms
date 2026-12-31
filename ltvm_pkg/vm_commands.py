@@ -5396,25 +5396,42 @@ def _check_orphan_socket_files(fix: bool) -> tuple[int, int]:
     return issues, failures
 
 
-def _check_shmrdmad() -> tuple[int, int]:
+def _check_shmrdmad(fix: bool) -> tuple[int, int]:
     """Running VMs whose shmrdmad is gone, or was replaced: their shmrdma
-    device and shmnet NICs are dead until each VM restarts.
+    device and shmnet NICs are dead until each VM restarts.  And a
+    shmrdmad that an ltvm of other sources started, which keeps running
+    until it is stopped.
 
     Returns (issues, failures).
     """
     try:
-        shm: shmrdma.Daemon | None = shmrdma.daemon(create=False)
+        shm = shmrdma.daemon(create=False)
     except (KeyError, OSError, RuntimeError):
         # a uid with no passwd entry (a container) has no daemon dir
-        shm = None
-    orphans = shmrdma.orphaned_vms(shm) if shm is not None else []
-    if not orphans:
         return 0, 0
-    print(
-        f"the shmrdmad {', '.join(orphans)} started against is gone: "
-        f"restart them (`ltvm stop`, `ltvm start`) to bring it back"
-    )
-    return 1, 0
+    issues = failures = 0
+    orphans = shmrdma.orphaned_vms(shm)
+    if orphans:
+        print(
+            f"the shmrdmad {', '.join(orphans)} started against is gone: "
+            f"restart them (`ltvm stop`, `ltvm start`) to bring it back"
+        )
+        issues += 1
+    if shmrdma.outdated(shm):
+        users = shmrdma.attached_vms(shm)
+        print(
+            f"shmrdmad (pid {shm.pid()}) was built from other sources than "
+            f"this ltvm's"
+            + (f"; in use by {', '.join(users)}" if users else "")
+        )
+        issues += 1
+        if fix:
+            try:
+                print(f"  fixed: {shmrdma.renew_daemon()}")
+            except (OSError, RuntimeError) as e:
+                print(f"  not fixed: {e}")
+                failures += 1
+    return issues, failures
 
 
 def _check_clusters(fix: bool) -> tuple[int, int]:
@@ -5736,7 +5753,7 @@ def _run_checks(args: argparse.Namespace) -> Iterator[tuple[int, int]]:
     yield _check_disk_dirs(fix)
     yield _check_vm_kernels(fix)
     yield _check_orphan_socket_files(fix)
-    yield _check_shmrdmad()
+    yield _check_shmrdmad(fix)
     yield _check_clusters(fix)
 
     # Running VMs of every VM directory: the host's names and TAPs are

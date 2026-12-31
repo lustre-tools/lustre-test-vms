@@ -24,6 +24,7 @@ from ltvm_pkg import host_memory, qemu_run, shmrdma
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
 from tests.conftest import users_own
+from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -723,6 +724,96 @@ def test_daemon_starts_when_scope_refused(
             assert "transient scope" in d.log_path.read_text()
         finally:
             shmrdma.stop_daemon()
+
+
+@pytest.mark.skipif(
+    not (shutil.which("cc") or shutil.which("gcc")),
+    reason="needs a C compiler",
+)
+def test_renew_outdated_daemon(
+    tmp_vmdir: Path,  # noqa: F811
+    daemon_cache: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(daemon_cache))
+    with patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]):
+        d = shmrdma.ensure_daemon()
+        try:
+            assert not shmrdma.outdated(d)
+            pid = d.pid()
+            # As if other sources: the pid file is "pid digest binary".
+            old = d.pid_path.read_text().split(" ", 2)
+            d.pid_path.write_text(" ".join([old[0], "0" * 16, old[2]]))
+            assert shmrdma.outdated(d)
+
+            with patch(
+                "ltvm_pkg.shmrdma.build_daemon", side_effect=RuntimeError("cc")
+            ):
+                with pytest.raises(RuntimeError, match="cc"):
+                    shmrdma.renew_daemon()
+            assert d.pid() == pid
+
+            with patch("ltvm_pkg.shmrdma.attached_vms", return_value=["co1-a"]):
+                with pytest.raises(RuntimeError, match="in use by co1-a"):
+                    shmrdma.renew_daemon()
+            assert d.pid() == pid
+
+            done = shmrdma.renew_daemon()
+            assert d.pid() not in (0, pid)
+            assert done == (
+                f"stopped shmrdmad (pid {pid}), started pid {d.pid()}"
+            )
+            assert not shmrdma.outdated(d)
+        finally:
+            shmrdma.stop_daemon()
+    assert not shmrdma.outdated(d)  # none runs
+
+
+def test_renew_as_root_only_stops(tmp_vmdir: Path) -> None:  # noqa: F811
+    d = shmrdma.Daemon("tester", os.geteuid() + 1, tmp_vmdir)
+    with (
+        patch("ltvm_pkg.shmrdma.daemon", return_value=d),
+        patch("ltvm_pkg.shmrdma.stop_daemon", return_value="stopped"),
+        patch("ltvm_pkg.shmrdma.build_daemon") as build,
+        patch("ltvm_pkg.shmrdma.ensure_daemon") as ensure,
+    ):
+        assert shmrdma.renew_daemon().startswith("stopped; the next VM")
+    build.assert_not_called()
+    ensure.assert_not_called()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_install_renews_an_outdated_daemon(
+    tmp_vmdir: Path,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    fails: bool,
+) -> None:
+    """A daemon that cannot be replaced does not fail the install."""
+    from ltvm_pkg.cli import setup
+
+    def install(*argv: str) -> int:
+        args = load_ltvm().build_parser().parse_args(["install", *argv])
+        return setup.cmd_setup(args)
+
+    renew = MagicMock(
+        side_effect=RuntimeError("in use by co1-a") if fails else ["renewed"]
+    )
+    with (
+        patch("ltvm_pkg.host_setup.run_setup"),
+        patch("ltvm_pkg.cli.setup._link_skills"),
+        patch("ltvm_pkg.shmrdma.renew_daemon", renew),
+        patch("ltvm_pkg.shmrdma.outdated", return_value=False) as outdated,
+    ):
+        assert install() == 0
+        renew.assert_not_called()
+        outdated.return_value = True
+        assert install("--qemu") == 0
+        renew.assert_not_called()
+        assert install() == 0
+    renew.assert_called_once()
+    assert ("renewed" in capsys.readouterr().out) != fails
+    assert ("not replaced: in use by co1-a" in caplog.text) == fails
 
 
 def test_stop_refuses_with_vms(tmp_vmdir: Path) -> None:  # noqa: F811

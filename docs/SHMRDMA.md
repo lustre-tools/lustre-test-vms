@@ -126,9 +126,11 @@ ltvm vm link co1-d eth2 up
   devices do not reconnect, so a daemon restart breaks every attached
   guest's device until that VM restarts. `ltvm vm shmrdmad stop`
   refuses while running VMs use it (`--force` overrides), and a daemon
-  built from older sources keeps running until stopped; `status` says
-  so. `ltvm doctor` reports running VMs whose daemon is gone or was
-  replaced since they started.
+  built from other sources than ltvm's keeps running until stopped.
+  `status` and `ltvm doctor` say so, and `ltvm install` and `ltvm doctor
+  --fix` replace it when no running VM uses it. `ltvm doctor` also
+  reports running VMs whose daemon is gone or was replaced since they
+  started.
 - **A daemon of your own.** `--shmrdma SOCKET` and `--nic
   shmnet:SOCKET` connect to a daemon you run yourself
   (`shmrdmad -s RDMA_SOCKET -n NET_SOCKET`, with its link fault

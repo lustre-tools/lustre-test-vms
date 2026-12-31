@@ -245,8 +245,28 @@ def cmd_setup(args: argparse.Namespace) -> int:
             _link_skills(use_json)
         except Exception as e:  # noqa: BLE001
             log.warning("skills not linked: %s", e)
+        try:
+            _renew_shmrdmad(use_json)
+        except Exception as e:  # noqa: BLE001
+            log.warning("the running shmrdmad was not replaced: %s", e)
 
     return EXIT_OK
+
+
+def _renew_shmrdmad(use_json: bool) -> None:
+    """Replace a shmrdmad that an ltvm of other sources started, which
+    would run on for as long as the host is up."""
+    from ltvm_pkg import shmrdma
+
+    try:
+        d = shmrdma.daemon(create=False)
+    except KeyError:
+        return  # a uid with no passwd entry (a container) has none
+    if not shmrdma.outdated(d):
+        return
+    done = shmrdma.renew_daemon()
+    if not use_json:
+        print(done)
 
 
 def active_steps(steps: list[str] | None) -> list[str]:

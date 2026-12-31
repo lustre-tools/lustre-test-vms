@@ -1082,11 +1082,33 @@ def _stop_locked(d: Daemon, force: bool) -> str:
         raise RuntimeError(
             f"shmrdmad is in use by {', '.join(users)}: their shmrdma "
             f"devices and shmnet NICs stop working until they restart.  "
-            f"Stop them first, or pass --force"
+            f"Stop them first, or run `ltvm vm shmrdmad stop --force`"
         )
     _kill(d, pid)
     _remove_files(d)
     return f"stopped shmrdmad (pid {pid})"
+
+
+def outdated(d: Daemon) -> bool:
+    """Whether *d* runs and was built from other sources than this ltvm's."""
+    return bool(d.pid()) and d.binary_hash() != daemon_digest()
+
+
+def renew_daemon() -> str:
+    """Replace this user's outdated shmrdmad; raise RuntimeError while VMs
+    use it.  What was done.
+
+    Under sudo it is only stopped: the user's next VM that needs one
+    starts it, and root never does (ensure_daemon)."""
+    d = daemon(create=False)
+    as_user = os.geteuid() == d.uid
+    if as_user:
+        # A build that fails must leave the old one running.
+        build_daemon()
+    done = stop_daemon()
+    if not as_user:
+        return f"{done}; the next VM that needs it starts the new one"
+    return f"{done}, started pid {ensure_daemon().pid()}"
 
 
 def _remove_files(d: Daemon) -> None:

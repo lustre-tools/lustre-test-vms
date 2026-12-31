@@ -1357,6 +1357,50 @@ class TestDoctorShmrdmad:
         out = capsys.readouterr().out
         assert "the shmrdmad co1-a started against is gone" in out
 
+    @pytest.mark.parametrize("fix", [False, True])
+    def test_outdated_daemon(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+        fix: bool,
+    ) -> None:
+        with (
+            patch("ltvm_pkg.shmrdma.outdated", return_value=True),
+            patch("ltvm_pkg.shmrdma.Daemon.pid", return_value=77),
+            patch(
+                "ltvm_pkg.shmrdma.renew_daemon", return_value="stopped"
+            ) as renew,
+        ):
+            rc = vm_commands.cmd_doctor(_make_args(fix=fix))
+        out = capsys.readouterr().out
+        assert "shmrdmad (pid 77) was built from other sources" in out
+        assert "in use" not in out
+        assert ("  fixed: stopped" in out) == fix
+        assert (rc == 0) == fix
+        assert renew.call_count == fix
+
+    def test_outdated_daemon_in_use_is_not_fixed(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with (
+            patch("ltvm_pkg.shmrdma.outdated", return_value=True),
+            patch("ltvm_pkg.shmrdma.attached_vms", return_value=["co1-a"]),
+            patch(
+                "ltvm_pkg.shmrdma.renew_daemon",
+                side_effect=RuntimeError("shmrdmad is in use by co1-a"),
+            ),
+        ):
+            rc = vm_commands.cmd_doctor(_make_args(fix=True))
+        assert rc != 0
+        out = capsys.readouterr().out
+        assert "than this ltvm's; in use by co1-a" in out
+        assert "  not fixed: shmrdmad is in use by co1-a" in out
+        assert "1 could not be fixed" in out
+
 
 @pytest.mark.parametrize(
     ("value", "interactive"),
