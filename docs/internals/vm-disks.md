@@ -1,0 +1,105 @@
+# VM disks: the free space floor, sizes, cache modes
+
+Read this before changing `disk_floor.py`, `disk_reserve.py`,
+`disk_usage.py`, or `--disk-size`, `--root-size`, `--disk-dir`,
+`--disk-cache`, `--disk-prealloc` and `--disk-floor`.  How a suite queue
+uses the floor is in [queue-runner.md](queue-runner.md), and what a base
+image file must not do in [artifacts.md](artifacts.md).
+
+## The disk floor
+
+A new VM (`create`, or a whole `cluster create`) is refused, or under
+`--wait` waited on, while the filesystem for its overlay or its data
+disks (`--disk-dir`) would keep less than the floor free once it has
+grown: 3 GiB of root overlay and half its data disks, or all of them
+with `--disk-prealloc` (`disk_floor.wait_for_room`, in line: host_wait;
+a failover partner counts no data disks).  The floor is `--disk-floor
+SIZE` (0 turns the check off), else `[storage] vm_free_floor` in
+/etc/ltvm.conf, else 15G.  It runs after the dry run and before anything
+is written, and the time it waits comes off the memory `--wait`.
+Converging an existing VM is not checked.  On 2026-12-17 a full overlays
+filesystem paused every guest on Sookie in QEMU's io-error state.
+`tests/conftest.py` gives `disk_floor._statvfs` a petabyte free.
+
+Admission is host wide
+([ltvm_pkg/disk_reserve.py](../../ltvm_pkg/disk_reserve.py)): under one
+flock (`disk-admit.lock` in the queue registry) each admitter subtracts
+every live reservation on the filesystems its own disks go on, each
+queue's and each create's, then writes its own (a `d-*.json` it holds
+locked while it lives).  `cluster create` reserves the whole cluster
+before any node, so each node's create finds its VM reserved and adds
+nothing.  A reservation outlives its owner while one of its VMs runs,
+and is removed once none of its VMs exist.  What a VM's files hold is
+subtracted from its reservation, and a file or VM listed twice counts
+once.
+
+## Sizes
+
+`--disk-size` sizes the MDT/OST scratch disks; `--root-size` sizes the
+VM's own OS disk (default 8G, floor 1G, and never smaller than the base
+image it overlays).  The guest's rc.local grows the root filesystem into
+whatever the overlay is, so the flag is the whole mechanism.  Both are
+fixed at create time -- `ltvm create` against an existing VM warns that
+a differing value was ignored.  `cluster create` takes `--root-size` too
+and applies it to every node.
+
+## Where the data disks live and how QEMU opens them
+
+Three create options, for measuring I/O on a real host device.  `cluster
+create` passes all three to every node but a failover partner, which has
+no disks of its own.
+
+- `--disk-dir DIR` (`DISK_DIR`) puts the MDT/OST disks in DIR, which must
+  be absolute, exist (ltvm never makes it: an unmounted mount point is
+  the usual reason it does not) and hold no comma (QEMU's `-drive`
+  parser splits on them).  The root overlay stays in `overlays/`.
+  `VMInfo.disk_path` is the one place the path is made; destroy finds
+  the disks through the `.info` (`_disk_dir_files`, an exact
+  `<vm>-disk<N>.img` match, since the directory is the user's), `ltvm
+  clean` counts them, and doctor reports a VM whose disks or directory
+  are missing and orphans in the directories VMs use, which `--fix`
+  leaves alone.  Written as the user when the user can, else through
+  sudo and chowned back, as `overlays/` is.  A disk snapshot covers only
+  the overlay, so nothing there changes; a memory snapshot copies these
+  disks, and its restore replaces them.
+- `--disk-cache MODE` (`DISK_CACHE`: none, writeback, writethrough,
+  directsync, unsafe) sets `cache=MODE` on the root overlay's, each data
+  disk's and each NVMe disk's `-drive`.  Unset (an empty `DISK_CACHE`,
+  which is also what an older `.info` loads as) is ltvm's default,
+  `VMInfo.cache_mode`, read at every start: `[storage] disk_cache` in
+  /etc/ltvm.conf, else `unsafe`.  QEMU turns each guest flush into a
+  host fdatasync under every other mode; unsafe keeps the flushes'
+  ordering inside the guest and drops only their durability across a
+  host crash, which a test VM does not need, and a sanity VM spent 7%
+  of its time in those flushes.  QEMU still writes everything to the
+  host page cache, so host reads (snapshot copies, `qemu-img` on a
+  stopped VM) see it.  Nothing that must outlive a VM is opened through
+  this path: base images are the overlays' read-only backing files, and
+  image builds run no QEMU.  `ltvm vm set --disk-cache MODE|default`
+  changes it on a stopped VM.  A shared disk (`--share-disks`,
+  `--disks-from`) is always `cache=none` (`SHARED_DISK_CACHE`,
+  `VMInfo.data_cache_mode`) whatever the default, and any other
+  explicit mode is refused there; such a VM's root overlay and NVMe
+  disks still take the default.  `create`, `create --dry-run`,
+  `cluster create --dry-run` and `list --json` (`disk_cache: {root,
+  data}`) report the mode, and run records carry it.  ltvm sets no
+  `aio=`, so QEMU uses its thread pool, which works with every mode;
+  `aio=native` would need none or directsync.  none and directsync open
+  the file `O_DIRECT`, which the filesystem must support (tmpfs did not
+  before 6.6); `discard=unmap,detect-zeroes=unmap` work under any mode.
+- `--disk-prealloc` (`DISK_PREALLOC`) makes the disks with `qemu-img
+  create -f raw -o preallocation=falloc` instead of `truncate`, falling
+  back to `full` (and recording that) when falloc fails for any reason
+  but ENOSPC; `--disk-prealloc=full` asks for full, which writes the
+  zeros so the host has no unwritten extents to convert on the first
+  write.  A preallocated disk is attached `discard=ignore,
+  detect-zeroes=off`: mkfs discards the whole device, and with `unmap`
+  that punched the allocation back out.  Mind the optional argument:
+  `--disk-prealloc rocky9` reads the target as the mode and is refused.
+
+All three keys load as empty from an older `.info`, which is exactly
+the old behaviour, except that an empty `DISK_CACHE` now starts the VM
+with ltvm's default cache rather than QEMU's.  An older ltvm ignores
+the keys: it looks for a `--disk-dir` VM's disks in `overlays/` and
+refuses to start it, starts every VM with QEMU's default cache, and its
+`vm set` (a full `.info` rewrite) drops all three.

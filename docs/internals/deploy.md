@@ -1,0 +1,75 @@
+# Deploying Lustre into a VM
+
+Read this before changing `deploy.py`, `cli/deploy.py`, `e2fsprogs.py`
+or what a deploy leaves in a guest.  Two deploys into one VM are kept
+apart by a lock ([vm-lifecycle.md](vm-lifecycle.md), Claims); the
+staging lock and the build turn are in
+[lustre-build.md](lustre-build.md), ZFS's own steps in [zfs.md](zfs.md),
+and a cluster's deploy in [clusters.md](clusters.md).
+
+## Time limits, and the guest password
+
+A deploy's guest steps (depmod, ldconfig, cfg/local.sh) may each take
+`LTVM_DEPLOY_TIMEOUT` seconds (default 600), and the tar|gzip|ssh copy
+stops only after that long without progress
+([ltvm_pkg/deploy.py](../../ltvm_pkg/deploy.py) `step_timeout`).  A fixed 120s
+on the whole copy failed every deploy of a 380 MB staging on a host at
+load 60; ssh's keepalives catch a dead guest in 30s, so the limits only
+bound a command that is still running.  llmount.sh under `--mount` gets
+`llmount_timeout()`, which grows with the target count and triples per
+target on ZFS; `--mount-timeout` overrides it.  ssh and scp get the
+guest password through `SSHPASS` (`sshpass -e`), never argv, so no
+exception or `ps` listing shows it.
+
+## What a deploy keeps of cfg/local.sh
+
+Every deploy streams the staging's stock `cfg/local.sh`
+over the VM's, so `deploy_to_vm` reads ltvm's OST count,
+FSTYPE and cluster blocks first and puts back those it did
+not rewrite (`read_kept_blocks`/`restore_kept_blocks`).
+That is what makes `--ost-count` and `--fstype` sticky,
+and keeps a cluster member's cluster block through a
+single-node deploy.  A `cluster deploy` takes its backend
+from the cluster record when no flag gives one, and
+`cluster llmount` refuses a first client without the
+cluster block rather than format a one-node filesystem.
+
+## Files a later deploy removes
+
+Copying a staging tree into a VM only adds and replaces.  Beyond the
+modules and the wildcard-installed test files, each deploy records what
+it installed in the guest's `/var/lib/ltvm/deployed-files`
+(`deploy.DEPLOYED_FILES`), and the next removes what that record names
+and the new staging lacks, never a file a package owns.  A VM with no
+record yet has nothing removed by it.
+
+## Without `--lustre-tree`: the bundled Lustre
+
+`deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
+`ltvm fetch` (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
+`.ltvm-snapshot.json`) for the kernel the VM boots, straight from the
+artifacts dir, with nothing written there but the lock file
+([artifacts.md](artifacts.md)): on a shared host or in a Patch Watcher
+run that dir is read-only, and a deploy there goes on without the lock.
+It used to look under the target's default kernel whatever the VM
+booted, and to mirror the snapshot into a staging dir beneath itself,
+which failed with EROFS. With no bundle for the VM's kernel it falls
+back to the current directory, and if that is no Lustre tree, the error
+names the kernels that do have one.
+
+## Another e2fsprogs: `--e2fsprogs`
+
+`--e2fsprogs BUILD` (`deploy-lustre`, `cluster deploy`) installs another
+build over the image's, after Lustre and before anything is formatted,
+as Autotest's e2fsprogs-reviews sessions do on servers and clients: a
+directory of RPMs, a Whamcloud release (`1.47.4-wc2`), a Jenkins build
+(`e2fsprogs-reviews/1612`, whose run for the node's distro and arch is
+used) or the URL of a page that links the RPMs
+([ltvm_pkg/e2fsprogs.py](../../ltvm_pkg/e2fsprogs.py)).  Review builds
+keep the release's version, so the install is checked by package header
+digest.  It stays on the VM through later deploys.  RPM families only: a
+cluster's Debian and Ubuntu nodes keep their own, and a single one is
+refused.  Lustre itself still builds against the build container's
+e2fsprogs.  Autotest's two groups are conf-sanity, and sanity with mmp:
+`ltvm suite queue conf-sanity sanity mmp --deploy-opt=--e2fsprogs=B
+--cluster-deploy-opt=--e2fsprogs=B`.
