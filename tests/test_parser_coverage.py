@@ -512,6 +512,8 @@ _SUITE_ARGS: dict[str, list[str]] = {
     "timings": ["sanity"],
     "dial": ["--zfs"],
     "waits": ["/runs"],
+    "results": ["/runs", "--all"],
+    "logs": ["/runs", "sanity", "64e", "--kind", "console", "--print"],
     "upgrade": ["clean", "--old", "/old", "--new", "/new"],
 }
 
@@ -559,11 +561,11 @@ class TestSuiteActionsDispatch:
             ["suite", action, *_SUITE_ARGS[action]]
         )
         name = f"cmd_suite_{action}"
-        target = (
-            "ltvm_pkg.suite_inspect.command"
-            if action == "needs"
-            else f"ltvm_pkg.suite_run.{name}"
-        )
+        target = {
+            "needs": "ltvm_pkg.suite_inspect.command",
+            "results": f"ltvm_pkg.results_command.{name}",
+            "logs": f"ltvm_pkg.results_command.{name}",
+        }.get(action, f"ltvm_pkg.suite_run.{name}")
         with patch(target, return_value=0) as fn:
             assert args.func(args) == 0
         fn.assert_called_once_with(args)

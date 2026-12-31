@@ -29,6 +29,12 @@ results.yml line by line (a killed suite leaves invalid YAML).
 `--debug-logs` (on `collect` and on `run --wait`) copies the debug logs
 too; without it the summary counts the ones left in the guest
 (`debug_logs_skipped` under `--json`); the queue does not count them.
+`--full-results` (on `collect`, `run --wait` and `suite queue`, whose
+`--resume` keeps it or can add it) copies the failed subtests' debug
+logs compressed, and more of a hang or a crash.  `run --wait` and
+`collect` also leave each node's console, `status.json` (what ltvm last
+knew of the run) and `results.json` ([ci-results.md](ci-results.md)).
+
 The run dir stays in the guest after `suite run`, so `collect` can copy
 it again.  The queue deletes a job's run dir once the job passed and is
 settled in its state (`Ops.remove_run`), so a kept VM's root disk does

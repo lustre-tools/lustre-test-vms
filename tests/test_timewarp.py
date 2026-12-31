@@ -2605,7 +2605,9 @@ def test_ordinary_queue_rejects_timewarp_result_directory(
     learn.assert_not_called()
     summary = queue_summary.summarize(tmp_path, q.state)
     assert summary["jobs"][0]["result"] != "pass"
-    assert summary["jobs"][0]["attempts"][0]["dir"] is None
+    # Its console alone, in a directory of its own.
+    kept = tmp_path / summary["jobs"][0]["attempts"][0]["dir"]
+    assert kept != dest and not list(kept.rglob("results.yml"))
     assert status.run_id in summary["failures"][0]["name"]
     assert "rc=1" in summary["failures"][0]["error"]
 
