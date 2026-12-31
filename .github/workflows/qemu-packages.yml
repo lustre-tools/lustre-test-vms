@@ -5,8 +5,6 @@
 name: QEMU packages
 
 on:
-  push:
-    branches: [claude/qemu-packages]
   workflow_dispatch:
     inputs:
       packages:
@@ -20,7 +18,7 @@ permissions:
 
 jobs:
   distros:
-    if: false
+    if: inputs.packages != 'macos'
     runs-on: ubuntu-24.04
     outputs:
       list: ${{ steps.distros.outputs.list }}
