@@ -574,7 +574,7 @@ def test_disk_evictions_learn_peaks_and_stop_at_the_job_limit(
         att = _start_attempt(
             job, vm, disk_eviction=True, disk_peak=[512 * M, index * G]
         )
-        outcome = q.finish_attempt(vm, job, "evicted", None, None)
+        outcome = q.collector.finish_attempt(vm, job, "evicted", None, None)
         assert outcome.rebuild
         assert job["state"] == state
         assert job["disk_evictions"] == job["evictions"] == index

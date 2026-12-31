@@ -15,6 +15,7 @@ import pytest
 
 from ltvm_pkg import (
     disk_usage,
+    mem_packing,
     mem_pool,
     queue_base,
     queue_command,
@@ -412,7 +413,7 @@ class TestRemoveRun:
         assert got == [("c1", "rm -rf /root/ltvm-suite/sanity.1")]
 
         def unreachable(*a: Any, **kw: Any) -> None:
-            raise sq.Unreachable("no answer")
+            raise Unreachable("no answer")
 
         monkeypatch.setattr(sq.suite_run, "_ssh", unreachable)
         ops.remove_run("tt-q1", "sanity.1")
@@ -558,7 +559,7 @@ class TestWorkers:
         q.disk = queue_watch.DiskWatch(q, 0)
         q.disk.page_reporting = True
         q.forks.ready["group"] = "digest"
-        packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
+        packing = mem_packing.Packing(0.5, 4, 5, mode="pooled")
         pool = mem_pool.plan(10000, 2000, [], [], [], packing, True)
         q.scheduler.capacity = suite_schedule.Host(
             8000, 4, 10, {}, {}, packing, pool, held={"tt-q1": 940}
@@ -766,11 +767,11 @@ class TestWorkers:
         job["state"] = state
         ops = FakeOps({})
         q = _queue(tmp_path, [job], ops)
-        dest = q.dest(job, 1)
+        dest = q.collector.dest(job, 1)
         dest.mkdir(parents=True)
         marker = dest / "saved"
         marker.touch()
-        assert q.launch("tt-q1", job) == queue_base.Outcome(
+        assert q.attempts.launch("tt-q1", job) == queue_base.Outcome(
             state, rebuild=False
         )
         assert marker.exists()
@@ -915,7 +916,7 @@ class TestWorkers:
         jobs = [_job("sanity", ["1", "2"], 60)]
         ops = FakeOps({"sanity": [{"verdict": "lost"}, _pass(["1", "2"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.lost_seconds = -1
+        q.attempts.lost_seconds = -1
         q.run()
         assert [a["verdict"] for a in jobs[0]["attempts"]] == ["lost", "done"]
         assert jobs[0]["attempts"][1]["only"] == ["1", "2"]
@@ -938,7 +939,7 @@ class TestWorkers:
             }
         )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.lost_seconds = -1
+        q.attempts.lost_seconds = -1
         q.run()
         atts = jobs[0]["attempts"]
         assert [a["only"] for a in atts] == [
@@ -995,7 +996,7 @@ class TestWorkers:
             }
         )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.lost_seconds = -1
+        q.attempts.lost_seconds = -1
         q.run()
         assert [a["only"] for a in jobs[0]["attempts"]] == [
             ["1", "2"],
@@ -1053,7 +1054,7 @@ class TestWorkers:
             }
         )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.lost_seconds = -1
+        q.attempts.lost_seconds = -1
         q.run()
         s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
@@ -1391,7 +1392,7 @@ class TestCollection:
         jobs = [_job("a", ["1"], 60)]
         ops = FakeOps({"a": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.lost_seconds = -1
+        q.attempts.lost_seconds = -1
         t0 = queue_base.now()
         q.state["vms"] = [
             {

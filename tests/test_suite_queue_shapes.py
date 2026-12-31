@@ -17,8 +17,8 @@ from ltvm_pkg import (
     suite_fork,
     suite_plan,
 )
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
+from ltvm_pkg.queue_attempts import Attempts
 from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
@@ -314,9 +314,9 @@ class TestSuiteShape:
     def test_a_longer_duration_raises_the_time_limit(
         self, env: list[str], limit: int
     ) -> None:
-        queue = SimpleNamespace(cfg={})
+        attempts = SimpleNamespace(q=SimpleNamespace(cfg={}))
         job = {"est": 2100, "env": env}
-        assert sq.Queue.job_timeout(cast(sq.Queue, queue), job) == limit
+        assert Attempts.job_timeout(cast(Attempts, attempts), job) == limit
 
     def test_own_seconds_replace_autotests(self) -> None:
         means = suite_plan.ci_means("recovery-mds-scale")

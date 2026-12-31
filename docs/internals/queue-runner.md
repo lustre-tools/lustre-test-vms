@@ -1,9 +1,9 @@
 # The suite queue: how it runs
 
 Read this before changing `suite_queue.py`, `queue_state.py`,
-`queue_scheduler.py`, `queue_machines.py`, `queue_ops.py`,
-`queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
-`queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
+`queue_scheduler.py`, `queue_machines.py`, `queue_attempts.py`,
+`queue_collect.py`, `queue_ops.py`, `queue_command.py`, `queue_base.py`,
+`queue_control.py`, `queue_watch.py`, `queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
 parts of `ltvm suite queue`:
 
 - [queue-planning.md](queue-planning.md): which subtests go in which job,
@@ -63,6 +63,14 @@ timing store. The option defaults to off.
 - `Machines` (`queue_machines.py`) makes a machine, or a fork of a
   template, or a template, once the gates let it through, and destroys
   it.  Its methods wait in the thread of the machine they are about.
+- `Attempts` (`queue_attempts.py`) starts a job's run in the guest
+  (`launch`) and waits for it to end (`follow`, whose steps are
+  `FollowedRun`'s).
+- `Collector` (`queue_collect.py`) has what comes then
+  (`finish_attempt`): the results are copied back (`collect_ordinary`,
+  `collect_timewarp`), judged (`judge`) and recorded, and the job is
+  settled, retried from where it stopped (`remainder`), or queued again
+  whole after an eviction (`evict_attempt`).
 - `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
   machine has, and takes and restores the snapshots of `--snapshots`.
 - `Forks` (`queue_forks.py`) has the fork templates: which the pending

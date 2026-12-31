@@ -691,7 +691,7 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
     monkeypatch.setattr(
         q.machines, "bring_up", lambda *args: pytest.fail("ordinary start")
     )
-    monkeypatch.setattr(q, "launch", launch)
+    monkeypatch.setattr(q.attempts, "launch", launch)
     monkeypatch.setattr(q.machines, "tear_down", lambda *args: True)
     q.run()
     assert sorted(launches) == ["replay", "sanity"]

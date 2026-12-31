@@ -1007,7 +1007,7 @@ class TestClockStop:
         )
         assert q.machines.bring_up("tt-q1", 1)
         q.scheduler.reserve_job("tt-q1", job)
-        assert q.launch("tt-q1", job) is None
+        assert q.attempts.launch("tt-q1", job) is None
         looks = script.pop("looks", None)
         new = _reopen(q, clock)
         job = new.jobs()[0]
@@ -1032,7 +1032,7 @@ class TestClockStop:
             ],
         }
         q, job, ops = self._adopted(tmp_path, clock, script)
-        assert q.follow("tt-q1", job).verdict == "done"
+        assert q.attempts.follow("tt-q1", job).verdict == "done"
         att = job["attempts"][0]
         assert att["ended"] - att["started"] == 2 * queue_base.RETRY_PAUSE + 30
         assert stops == [] and "cleanup_unconfirmed" not in att
@@ -1060,7 +1060,7 @@ class TestClockStop:
             "looks": looks,
         }
         q, job, ops = self._adopted(tmp_path, clock, script)
-        outcome = q.follow("tt-q1", job)
+        outcome = q.attempts.follow("tt-q1", job)
         att = job["attempts"][0]
         assert (outcome.verdict, outcome.rebuild) == (verdict, True)
         assert att["cleanup_unconfirmed"] is True
@@ -1075,7 +1075,7 @@ class TestClockStop:
         q, job, ops = self._adopted(
             tmp_path, clock, script, _pass(["3"]), job_timeout=1
         )
-        assert q.follow("tt-q1", job).verdict == "verification-failed"
+        assert q.attempts.follow("tt-q1", job).verdict == "verification-failed"
         att = job["attempts"][0]
         assert att["cleanup_unconfirmed"] is True
         assert att["ended"] - att["started"] == MINUTE + queue_base.RETRY_PAUSE
@@ -1092,7 +1092,7 @@ class TestClockStop:
             tmp_path, clock, dict(HANG), _pass(["3"]), job_timeout=1
         )
         clock.sleep(2 * MINUTE)
-        assert q.follow("tt-q1", job).verdict == "timeout"
+        assert q.attempts.follow("tt-q1", job).verdict == "timeout"
         assert stops == []
         assert job["attempts"][0]["cleanup_unconfirmed"] is True
         # No look after an answered request saw subtest 2 start.
@@ -1116,7 +1116,7 @@ class TestClockStop:
             tmp_path, clock, dict(HANG), job_timeout=limit
         )
         ops.unreachable.add("tt-q1")
-        assert q.follow("tt-q1", job).verdict == verdict
+        assert q.attempts.follow("tt-q1", job).verdict == verdict
         att = job["attempts"][0]
         assert att["ended"] - att["started"] == minutes * MINUTE + 10
         said = any("no clock stop acknowledgement" in x for x in log(tmp_path))
@@ -1134,7 +1134,7 @@ class TestClockStop:
             q, lambda j: bool(j["attempts"][0].get("cleanup_unconfirmed"))
         )
         with pytest.raises(Killed):
-            q.follow("tt-q1", job)
+            q.attempts.follow("tt-q1", job)
         saved = on_disk(tmp_path)["attempts"][0]
         assert saved["cleanup_unconfirmed"] is True and stops == []
         new = _reopen(q, clock)
@@ -1152,7 +1152,7 @@ class TestClockStop:
             tmp_path, clock, dict(HANG), _pass(["1", "2", "3"])
         )
         ops.runs.clear()
-        outcome = q.follow("tt-q1", job)
+        outcome = q.attempts.follow("tt-q1", job)
         assert (outcome.verdict, outcome.rebuild) == ("unstarted", True)
         assert job["attempts"] == [] and job["state"] == "pending"
         assert on_disk(tmp_path) == job
@@ -1365,8 +1365,8 @@ class TestClockStop:
 
         monkeypatch.setattr(ops, "collect", changing)
         assert q.machines.bring_up("tt-q1", 1)
-        assert q.launch("tt-q1", job) is None
-        assert q.follow("tt-q1", job).verdict == "verification-failed"
+        assert q.attempts.launch("tt-q1", job) is None
+        assert q.attempts.follow("tt-q1", job).verdict == "verification-failed"
         att = job["attempts"][0]
         # First seen at 20 s.
         assert 80 < att["ended"] - att["started"] <= 100

@@ -270,7 +270,7 @@ class TestARoundsQueue:
         ops.vms.add("tt-q1")
         for job in (done, going):
             ops.runs[f"{job['id']}.old"] = ("tt-q1", _pass(["1"]))
-        ops.collect("tt-q2", f"{done['id']}.old", q.dest(done, 1))
+        ops.collect("tt-q2", f"{done['id']}.old", q.collector.dest(done, 1))
         q.save()
         monkeypatch.setattr(queue_command, "Ops", lambda cfg, qdir: ops)
         monkeypatch.setattr(queue_watch.QueueWatch, "for_queue", lambda q: None)

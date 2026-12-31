@@ -1,7 +1,7 @@
 # Suite queues on a shared host: watcher, evictions, fair share, status
 
 Read this before changing `mem_watch.py`, the memory half of
-`queue_watch.py`, `queue_share.py`, evictions in `suite_queue.py`, the
+`queue_watch.py`, `queue_share.py`, evictions in `queue_collect.py`, the
 queue registry, or what `ltvm suite queue --status` (`queue_control.py`)
 and `ltvm host capacity` (`host_capacity.py`) print.  How pooled packing
 counts guests is in [memory-admission.md](memory-admission.md); the disk

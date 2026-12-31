@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -410,7 +411,7 @@ class TestQueue:
     ) -> None:
         d = self._image(tmp_path, {"lustre_version": VERSION})
         monkeypatch.setattr(sq.suite_run, "state_root", lambda: tmp_path / "st")
-        monkeypatch.setattr(sq.shutil, "which", lambda name: "/sbin/debugfs")
+        monkeypatch.setattr(shutil, "which", lambda name: "/sbin/debugfs")
         calls: list[list[str]] = []
 
         def debugfs(argv: list[str], **kw: Any) -> Any:

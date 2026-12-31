@@ -249,3 +249,16 @@ class QueueState:
                 job["state"] = "pending"
                 job["vm"] = None
             self.save()
+
+    def paused(self, vm: str) -> bool:
+        """The watcher paused the machine, or QEMU did on a disk write
+        error: either way the guest is not running, so the time counts
+        toward neither the job's limit nor the wait for a lost node."""
+        if self.disk is not None and vm in self.disk.io_error:
+            return True
+        return self.watch is not None and vm in self.watch.paused
+
+    def evicted(self, vm: str) -> bool:
+        return (self.disk is not None and self.disk.evicted(vm)) or (
+            self.watch is not None and vm in self.watch.evicting
+        )

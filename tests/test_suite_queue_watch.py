@@ -568,7 +568,7 @@ def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
     # paused time nor the work lost grows meanwhile.
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(queue_base, "now", lambda: 1180.0)
-        q.evict_attempt("tt-q1", jobs[0], att)
+        q.collector.evict_attempt("tt-q1", jobs[0], att)
     assert att["paused_s"] == 30.0
     assert att["lost_s"] == 100.0
     assert att["verdict"] == "evicted"

@@ -534,7 +534,7 @@ class TestQueue:
             }
         )
         q = _seeded(tmp_path, jobs, ops)
-        q.job_timeout = lambda job: -1  # type: ignore[method-assign]
+        q.attempts.job_timeout = lambda job: -1  # type: ignore[method-assign]
         q.run()
         assert jobs[0]["attempts"][1]["only"] == order[2:]
 

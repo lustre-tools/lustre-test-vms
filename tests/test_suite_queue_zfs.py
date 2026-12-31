@@ -16,8 +16,8 @@ from ltvm_pkg import (
     queue_plan,
     suite_fork,
     suite_needs,
+    suite_plan,
 )
-from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree
@@ -154,11 +154,11 @@ def test_a_header_run_time_reaches_the_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(queue_plan, "zfs_shape_problem", lambda *_: None)
-    monkeypatch.setattr(sq.suite_plan, "CI_SCALE", 1.0)
+    monkeypatch.setattr(suite_plan, "CI_SCALE", 1.0)
     plan, _ = _plan(tmp_path, capsys)
     weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}
     assert weights["2"] == 77.0
-    assert weights["1"] == sq.suite_plan.DEFAULT_SUBTEST_SECONDS
+    assert weights["1"] == suite_plan.DEFAULT_SUBTEST_SECONDS
 
 
 @pytest.mark.parametrize(

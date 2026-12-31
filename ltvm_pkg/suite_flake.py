@@ -53,10 +53,10 @@ from typing import Any
 from . import (
     flake_stats,
     queue_base,
+    queue_collect,
     queue_command,
     queue_ops,
     suite_capture,
-    suite_queue,
     suite_run,
     suite_shape,
 )
@@ -119,7 +119,7 @@ def _fmt(seconds: float | None) -> str:
 def batch_rows(dest: Path) -> list[dict[str, Any]]:
     """Every subtest entry in a collected batch, framework steps left
     out: with ONLY_REPEAT each iteration is an entry of its own."""
-    return list(suite_queue.result_entries(dest))
+    return list(queue_collect.result_entries(dest))
 
 
 def _duration(row: dict[str, Any]) -> float | None:
