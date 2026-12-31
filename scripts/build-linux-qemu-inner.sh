@@ -45,7 +45,9 @@ case "$ID" in
 esac
 
 tar -xJf "/input/qemu-$version.tar.xz" -C /tmp
-patch -d "/tmp/qemu-$version" -p1 < /input/private-reporting.patch
+for patch in /input/patches/*.patch; do
+	patch -d "/tmp/qemu-$version" -p1 < "$patch"
+done
 if [[ $ID == rocky && ${VERSION_ID%%.*} == 8 ]]; then
 	# EL8's glib2 is older than QEMU's minimum.
 	export PATH="/opt/rh/gcc-toolset-14/root/usr/bin:$PATH"

@@ -1528,7 +1528,8 @@ class Queue:
                         fork_net.network(
                             shared=suite_fork.shared_ram(
                                 self.ops.create_argv("template", shape)
-                            )
+                            ),
+                            vnet_hdr=key.get("vnet_hdr", False),
                         )
                     )
                     if cluster_job
