@@ -915,6 +915,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     """Build the simulated host under *root* and point ltvm at it."""
     _import_everything()
     from ltvm_pkg import (
+        admission,
         bridge_addresses,
         cluster_failover,
         host_dump,
@@ -1097,6 +1098,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         sleep=sleep,
     )
     for mod in (
+        admission,
         qemu_run,
         qemu_scope,
         vcpu_pin,
@@ -1108,7 +1110,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     mp.setattr(mem_snapshot, "time", clock)
     # Memory, CPU and share admission read the host's RAM and load.
     for name in ("_memory_shortfall", "_cpu_shortfall", "_share_shortfall"):
-        mp.setattr(qemu_run, name, _returns(None))
+        mp.setattr(admission, name, _returns(None))
 
     # -- the processes QEMU runs as --
     mp.setattr(os, "kill", host._os_kill)

@@ -3226,12 +3226,12 @@ class TestClusterMemoryPreflight:
             patch(
                 "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
             ),
-            patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=running),
+            patch("ltvm_pkg.admission.running_vm_memory", return_value=running),
             patch(
                 "ltvm_pkg.host_memory.podman_machine_memory",
                 return_value=podman or [],
             ),
-            patch("ltvm_pkg.qemu_run.live_headroom", return_value=room),
+            patch("ltvm_pkg.admission.live_headroom", return_value=room),
         ):
             vm_cluster._require_cluster_memory(
                 specs, mem, {s.name: None for s in specs}, "rocky10", wait

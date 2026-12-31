@@ -16,11 +16,13 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    admission,
     build_budget,
     disk_floor,
     host_memory,
     host_wait,
     launch_hold,
+    mem_packing,
     qemu_run,
     queue_share,
     vm_launch,
@@ -177,11 +179,11 @@ class TestVMs:
         for name, value in {
             "_start_qemu": start,
             "is_running": lambda vm: vm.name in self.up,
-            "_cpu_shortfall": lambda *a: None,
-            "_MEMORY_POLL_SECONDS": 0.02,
         }.items():
             monkeypatch.setattr(qemu_run, name, value)
-        for module in (qemu_run, vm_launch):
+        monkeypatch.setattr(admission, "_cpu_shortfall", lambda *a: None)
+        monkeypatch.setattr(admission, "_MEMORY_POLL_SECONDS", 0.02)
+        for module in (admission, vm_launch):
             monkeypatch.setattr(module, "is_macos", lambda: False)
         monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
         monkeypatch.setattr(host_memory, "_read_meminfo_mb", lambda _k: 40000)
@@ -276,12 +278,12 @@ class TestVMs:
         nodes = [self._vm(tmp_vmdir, f"c-{i}", 800) for i in range(2)]
         self._old(tmp_vmdir, 1000)
         with pytest.raises(SystemExit):
-            with qemu_run.room_for(nodes):
+            with admission.room_for(nodes):
                 pytest.fail("let in with room for one node")
         assert launch_hold.reserved() == []
         self.up.clear()
         late = self._vm(tmp_vmdir, "late", 500)
-        with qemu_run.room_for(nodes):
+        with admission.room_for(nodes):
             assert {v.name for v in launch_hold.reserved()} == {"c-0", "c-1"}
             with pytest.raises(SystemExit):
                 vm_launch.launch_qemu(late)
@@ -301,7 +303,7 @@ class TestVMs:
 
         def cluster(name: str) -> None:
             nodes = [self._vm(tmp_vmdir, f"{name}{i}", 900) for i in range(2)]
-            with qemu_run.room_for(nodes, 30):
+            with admission.room_for(nodes, 30):
                 for vm in nodes:
                     vm_launch.launch_qemu(vm, wait_seconds=30)
             done.append(name)
@@ -330,16 +332,16 @@ class TestReserved:
     ) -> None:
         node = VMInfo(name="c-0", ip="", mem=700, no_ksm=True, owner_id="me")
         with launch_hold.reserve([node]):
-            [seen] = qemu_run._running_vms()
+            [seen] = admission._running_vms()
             assert (seen.name, seen.mem, seen.pid) == ("c-0", 700, 0)
             assert seen.unmerged_ram and seen.owner_id == "me"
-            assert "c-0" in qemu_run._cluster_nodes()
-            assert qemu_run._running_vms(skip="c-0") == []
+            assert "c-0" in admission._cluster_nodes()
+            assert admission._running_vms(skip="c-0") == []
             vm = _make_vm(tmp_vmdir, name="c-0", mem=700)
             vm.pid = 41
             vm.save()
             monkeypatch.setattr(qemu_run, "is_running", lambda v: True)
-            assert [v.pid for v in qemu_run._running_vms()] == [41]
+            assert [v.pid for v in admission._running_vms()] == [41]
         assert launch_hold.reserved() == []
 
     def test_another_vm_directory_has_its_own(
@@ -410,15 +412,15 @@ class TestReserved:
             qemu_run, "_start_qemu", lambda v, **k: started.append(v.name)
         )
         monkeypatch.setattr(
-            qemu_run,
+            admission,
             "_memory_shortfall",
-            lambda *a, **k: qemu_run._Shortfall("no room", False),
+            lambda *a, **k: admission._Shortfall("no room", False),
         )
         kept = launch_hold.reserve([node])
         kept.__enter__()
         if ends:
             monkeypatch.setattr(
-                qemu_run,
+                admission,
                 "_read_working_sets",
                 lambda: kept.__exit__(None, None, None),
             )
@@ -437,11 +439,11 @@ class TestReserved:
         vm.fork_mb = 500
         asked = []
         monkeypatch.setattr(
-            qemu_run,
+            admission,
             "_memory_shortfall",
             lambda v, *o, **k: asked.append(v.fork_mb or v.mem),
         )
-        with qemu_run.room_for([vm]):
+        with admission.room_for([vm]):
             [seen] = launch_hold.reserved()
             assert seen.mem == 1600
         assert asked == [1600]
@@ -460,26 +462,28 @@ class TestMixed:
     ) -> None:
         budget = host_memory.MemoryBudget(3000, "MemTotal", 1000, 2.0)
         monkeypatch.setattr(host_memory, "memory_budget", lambda c=None: budget)
-        monkeypatch.setattr(qemu_run, "_live_shortfall", lambda *a, **k: None)
+        monkeypatch.setattr(admission, "_live_shortfall", lambda *a, **k: None)
         vms = [
             VMInfo(name="a", ip="", mem=1000, no_ksm=unmerged_first),
             VMInfo(name="b", ip="", mem=1000, no_ksm=not unmerged_first),
         ]
-        assert qemu_run._memory_shortfall(*vms) is None
+        assert admission._memory_shortfall(*vms) is None
         vms[1].mem += 1
-        assert qemu_run._memory_shortfall(*vms) is not None
+        assert admission._memory_shortfall(*vms) is not None
 
     @pytest.mark.parametrize("unmerged", [[True, False], [False, True]])
     def test_live(
         self, monkeypatch: pytest.MonkeyPatch, unmerged: list[bool]
     ) -> None:
         live = host_memory.LiveMemory(9000)
-        monkeypatch.setattr(qemu_run.mem_packing, "settings", lambda: None)
-        monkeypatch.setattr(qemu_run, "live_headroom", lambda **k: (5000, live))
+        monkeypatch.setattr(mem_packing, "settings", lambda: None)
         monkeypatch.setattr(
-            qemu_run, "admitted_mb", lambda m, u: m * (2 if u else 1)
+            admission, "live_headroom", lambda **k: (5000, live)
         )
-        verdict = qemu_run.live_admits([1000, 1000], unmerged)
+        monkeypatch.setattr(
+            admission, "admitted_mb", lambda m, u: m * (2 if u else 1)
+        )
+        verdict = admission.live_admits([1000, 1000], unmerged)
         assert verdict is not None and verdict[:2] == (True, 3000)
 
 
@@ -633,7 +637,7 @@ class TestWindows:
         monkeypatch.setattr(w.whpx, "ensure_network", lambda: "net")
         monkeypatch.setattr(w.launch_hold, "_launch_lock", nullcontext)
         monkeypatch.setattr(w.qemu_run, "is_running", lambda vm: False)
-        monkeypatch.setattr(w.qemu_run, "_MEMORY_POLL_SECONDS", 0.01)
+        monkeypatch.setattr(w.admission, "_MEMORY_POLL_SECONDS", 0.01)
         monkeypatch.setattr(
             w.whpx,
             "memory_shortfall",

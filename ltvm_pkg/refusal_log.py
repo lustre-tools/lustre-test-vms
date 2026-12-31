@@ -72,12 +72,12 @@ def note(
 
 
 def _running() -> list[dict[str, Any]]:
-    from . import qemu_run
+    from . import admission
 
     counters = mem_pool.ksm_counters()
     now = time.time()
     out = []
-    for vm in qemu_run._memory_vms():
+    for vm in admission._memory_vms():
         if not vm.pid:
             continue
         since = mem_pool.started(vm.pid)

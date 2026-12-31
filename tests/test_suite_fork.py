@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ltvm_pkg import (
+    admission,
     fork_cache,
     fork_net,
     mem_packing,
@@ -1838,7 +1839,7 @@ def test_worker_ssh_is_pinned_and_admission_counts_pss(tmp_path, monkeypatch):
     assert f"UserKnownHostsFile={vm.fork_key_path}" in opts
     assert "Port=32001" in opts
     monkeypatch.setattr(mem_packing, "pss_mb", lambda pid: 780)
-    assert qemu_run.working_mb(vm) == 780
+    assert admission.working_mb(vm) == 780
     template = vm_fork.Template(tmp_path, [vm], [1200], 1, {})
     monkeypatch.setattr(mem_packing, "pss_mb", lambda pid: 300)
     template.measure_workers([vm])

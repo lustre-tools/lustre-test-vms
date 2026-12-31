@@ -1,5 +1,5 @@
 """Starting VMs: check each, wait until the host has room for all of them
-together, claim what no other start may take, and start their QEMUs.
+(admission), claim what no other start may take, and start their QEMUs.
 
 A start holds its VMs (launch_hold) from the moment admission lets them
 through until their QEMUs' pids are recorded, so starts overlap.
@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from . import (
+    admission,
     fork_net,
     host_nics,
     l3_bind,
@@ -120,7 +121,7 @@ def _claim(vm: VMInfo, loads: dict[int, float]) -> qemu_run._Place:
         vm.ssh_port = _free_port(
             {
                 o.ssh_port
-                for o in qemu_run._running_vms(skip=vm.name)
+                for o in admission._running_vms(skip=vm.name)
                 if not o.pid
             }
         )
@@ -182,7 +183,7 @@ def launch_together(
             _refuse_started(vms)
             return [_claim(v, loads) for v in vms]
 
-        places = qemu_run._admit(
+        places = admission._admit(
             vms,
             take,
             wait_seconds=wait_seconds,

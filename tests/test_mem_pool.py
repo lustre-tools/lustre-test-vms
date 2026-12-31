@@ -13,7 +13,16 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import host_memory, mem_packing, mem_pool, mem_watch, qemu_run
+from ltvm_pkg import (
+    admission,
+    guest_reclaim,
+    host_ksm,
+    host_memory,
+    mem_packing,
+    mem_pool,
+    mem_watch,
+    qemu_run,
+)
 from ltvm_pkg.mem_pool import NODE, SINGLE, Guest, Tenant
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
@@ -28,7 +37,7 @@ P = mem_packing.Packing(0.5, 4.0, 5.0, mode="pooled", k=3.0, react=4.0)
 def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     conf = tmp_path / "ltvm.conf"
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
-    for module in (mem_packing, host_memory, qemu_run):
+    for module in (mem_packing, host_memory, admission):
         monkeypatch.setattr(module, "is_macos", lambda: False)
     monkeypatch.setattr(mem_packing.host_ksm, "running", lambda: False)
     mem_packing._warned.clear()
@@ -289,7 +298,7 @@ class TestEvictability:
             9e9, 0, [], [], [(1024, SINGLE, False, True)], P, False
         )
         assert r.need == 1024
-        assert qemu_run.queue_want(1536, SINGLE, False)[0] == full.need
+        assert admission.queue_want(1536, SINGLE, False)[0] == full.need
 
     def test_observed_share_is_of_prior_mem_under_it(self) -> None:
         guests = [_q(f"g{i}", 1200, mem=1536) for i in range(3)]
@@ -1031,7 +1040,7 @@ class TestAdmission:
                 return_value={"run": 1, "pages_sharing": 10**7},
             ),
             patch.object(
-                qemu_run.host_ksm,
+                host_ksm,
                 "guest_pages",
                 return_value=(8 << 30) // page,
             ),
@@ -1053,7 +1062,7 @@ class TestAdmission:
             ("dev", 2560, "claude:abc"),
         )
         with self._host(20000):
-            fits, need, room, live = qemu_run.live_admits(
+            fits, need, room, live = admission.live_admits(
                 [2560], False, owner=queue
             )
         mean, sd = mem_pool.PRIORS[(True, SINGLE)]
@@ -1071,7 +1080,7 @@ class TestAdmission:
     ) -> None:
         _running(tmp_vmdir, ("dev", 2560, "claude:abc"))
         with self._host(20000):
-            _, need, room, _ = qemu_run.live_admits(
+            _, need, room, _ = admission.live_admits(
                 [2560], False, owner="claude:def"
             )
         worst = math.ceil(mem_pool.PEAKS[SINGLE] * 2560)
@@ -1090,7 +1099,7 @@ class TestAdmission:
         assert qdir is not None
         mem_watch.stop_watching(qdir)
         with self._host(20000):
-            _, need, room, _ = qemu_run.live_admits([2560], False, owner=queue)
+            _, need, room, _ = admission.live_admits([2560], False, owner=queue)
         worst = math.ceil(mem_pool.PEAKS[SINGLE] * 2560)
         assert need == worst
         assert room == 20000 - 1024 - (worst - 500)
@@ -1106,7 +1115,7 @@ class TestAdmission:
         assert qdir is not None
         mem_watch.write_watching(qdir, ["q2"])
         with self._host(20000):
-            room, _ = qemu_run.pooled_room(
+            room, _ = admission.pooled_room(
                 [2560],
                 False,
                 "q3",
@@ -1124,7 +1133,7 @@ class TestAdmission:
     ) -> None:
         new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
         with self._host(1024 + 1500):
-            short = qemu_run._live_shortfall(new)
+            short = admission._live_shortfall(new)
         assert short is not None
         assert "pooled:" in short.message and "margin:" in short.message
         assert "not evictable" in short.message
@@ -1135,7 +1144,7 @@ class TestAdmission:
         tmp_vmdir: Path,  # noqa: F811
     ) -> None:
         with self._host(60000, psi=9.0):
-            fits, *_ = qemu_run.live_admits([2560], False)
+            fits, *_ = admission.live_admits([2560], False)
         assert not fits
 
     def test_cluster_nodes_use_the_node_prior(
@@ -1145,10 +1154,10 @@ class TestAdmission:
         tmp_vmdir: Path,  # noqa: F811
     ) -> None:
         with self._host(60000):
-            _, need, _, _ = qemu_run.live_admits(
+            _, need, _, _ = admission.live_admits(
                 [2048, 2048], False, kind="node", owner=queue
             )
-            _, worst, _, _ = qemu_run.live_admits(
+            _, worst, _, _ = admission.live_admits(
                 [2048, 2048], False, kind="node"
             )
         assert need == 2 * math.ceil(mem_pool.PRIORS[(True, NODE)][0] * 2048)
@@ -1166,7 +1175,7 @@ class TestAdmission:
             self._host(60000),
             patch.object(mem_pool, "started", return_value=since),
         ):
-            [guest], *_ = qemu_run.pooled_inputs(P)
+            [guest], *_ = admission.pooled_inputs(P)
         assert 10 <= guest.age < mem_pool.SETTLED_S
 
     def test_a_cluster_forks_shared_pages_count_once(
@@ -1187,7 +1196,7 @@ class TestAdmission:
             self._host(60000, held=1500),
             patch.object(mem_packing, "recent_pss_mb", return_value=400),
         ):
-            guests, *_ = qemu_run.pooled_inputs(P)
+            guests, *_ = admission.pooled_inputs(P)
         assert {g.name: g.held for g in guests} == {
             "c-mds": 1500,
             "c-oss": 400,
@@ -1217,7 +1226,7 @@ class TestAdmission:
         ]
         ClusterInfo(name="c", nodes=nodes).save()
         with self._host(60000):
-            guests, *_ = qemu_run.pooled_inputs(P)
+            guests, *_ = admission.pooled_inputs(P)
         got = {g.name: (g.kind, g.cluster) for g in guests}
         assert got == {
             "c-mds": (NODE, "c"),
@@ -1242,15 +1251,15 @@ class TestAdmission:
         with (
             self._host(60000),
             patch.object(
-                qemu_run.guest_reclaim,
+                guest_reclaim,
                 "booted_with",
                 side_effect=lambda pid: booted[pid],
             ),
         ):
-            _, need, room, _ = qemu_run.live_admits(
+            _, need, room, _ = admission.live_admits(
                 [2048], False, owner=queue, reclaim=True
             )
-            _, base_need, _, _ = qemu_run.live_admits(
+            _, base_need, _, _ = admission.live_admits(
                 [2048], False, owner=queue
             )
         rmean, rsd = mem_pool.RECLAIM_PRIORS[SINGLE]
@@ -1273,7 +1282,7 @@ class TestAdmission:
             self._host(60000),
             patch.object(mem_pool, "ksm_merging", return_value=False),
         ):
-            _, need, _, _ = qemu_run.live_admits([2560], False)
+            _, need, _, _ = admission.live_admits([2560], False)
         assert need == 2560
 
     def test_budget_describes_pooled(self, pooled: Path) -> None:
@@ -1348,7 +1357,7 @@ class TestReserve:
             patch.object(mem_pool, "foreign_qemus", return_value=[]),
             patch.object(mem_pool, "builds", return_value=[]),
         ):
-            room, _ = qemu_run.pooled_room(
+            room, _ = admission.pooled_room(
                 [2048],
                 False,
                 "new",
@@ -1423,7 +1432,7 @@ class TestNoReservedFallback:
             patch.object(mem_pool, "foreign_qemus", return_value=[]),
             patch.object(mem_pool, "builds", return_value=[]),
         ):
-            got = qemu_run.live_admits([2560], False)
+            got = admission.live_admits([2560], False)
         assert got is not None and got[0] is False
 
 
@@ -1453,10 +1462,10 @@ class TestPooledCpu:
             patch.object(mem_packing, "host_cpus", return_value=8),
             patch.object(mem_packing, "cpu_psi_some_avg10", return_value=psi),
             patch.object(
-                qemu_run, "_cluster_nodes", return_value=nodes or set()
+                admission, "_cluster_nodes", return_value=nodes or set()
             ),
         ):
-            return qemu_run._cpu_shortfall(new, busy, evictable)
+            return admission._cpu_shortfall(new, busy, evictable)
 
     def test_an_ordinary_guest_ignores_busy_and_pressure(
         self,
@@ -1467,7 +1476,7 @@ class TestPooledCpu:
         # reserved count; the ceiling still holds.
         assert self._check(site, [4], 0.99, psi=90.0, evictable=False) is None
         short = self._check(site, [4] * 16, 0.1, evictable=False)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert "ceiling 64" in short.message
 
     def test_evictable_is_looked_up_by_owner(
@@ -1480,9 +1489,9 @@ class TestPooledCpu:
         with (
             patch.object(mem_packing, "host_cpus", return_value=8),
             patch.object(mem_packing, "cpu_psi_some_avg10", return_value=1.0),
-            patch.object(qemu_run, "_cluster_nodes", return_value=set()),
+            patch.object(admission, "_cluster_nodes", return_value=set()),
         ):
-            assert qemu_run._cpu_shortfall(new, 0.99) is None
+            assert admission._cpu_shortfall(new, 0.99) is None
 
     def test_defaults(self, site: Path) -> None:
         site.write_text("[memory]\npacking = pooled\n")
@@ -1510,7 +1519,7 @@ class TestPooledCpu:
     ) -> None:
         # 6.4 of 8 busy + 0.72 > 0.85 x 8 = 6.8.
         short = self._check(site, [4], 0.8)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert short.fits_when_idle
         assert "host busy:    6.4 of 8 CPUs" in short.message
 
@@ -1539,7 +1548,7 @@ class TestPooledCpu:
     ) -> None:
         assert self._check(site, [], 0.2, psi=15.0) is None
         short = self._check(site, [], 0.2, psi=25.0)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert "PSI some avg10 25%" in short.message
 
     def test_the_vcpu_ceiling(
@@ -1550,10 +1559,10 @@ class TestPooledCpu:
         # 8 x 8 CPUs = 64 vCPUs.
         assert self._check(site, [4] * 15, 0.1) is None
         short = self._check(site, [4] * 16, 0.1)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert "64 vCPUs, ceiling 64" in short.message
         short = self._check(site, [], 0.1, vcpus=72)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert not short.fits_when_idle
 
     def test_unreadable_busy_admits_on_the_rest(
@@ -1578,7 +1587,7 @@ class TestPooledCpu:
             patch.object(mem_packing, "cpu_psi_some_avg10", return_value=0.0),
         ):
             # Idle by /proc/stat, but 12 vCPUs pass 1 x 8.
-            assert qemu_run._cpu_shortfall(new, 0.0) is not None
+            assert admission._cpu_shortfall(new, 0.0) is not None
 
 
 class TestCpuBusy:

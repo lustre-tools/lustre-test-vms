@@ -1,7 +1,7 @@
 """``ltvm host capacity``: what this host would admit now, for a
 scheduler above ltvm that decides which patch runs where.
 
-It reads the host the way pooled admission does (qemu_run.pooled_room,
+It reads the host the way pooled admission does (admission.pooled_room,
 mem_pool.plan) and reports, under stable JSON keys (version 1):
 
 - ``memory``: MemTotal, MemAvailable, the reserve and margin admission
@@ -33,6 +33,7 @@ import os
 from typing import Any
 
 from . import (
+    admission,
     guest_reclaim,
     host_memory,
     mem_packing,
@@ -120,18 +121,16 @@ def fixed_admits(
     packing: mem_packing.Packing, live: host_memory.LiveMemory, mem: int
 ) -> int | None:
     """How many guests of *mem* MiB that no queue may evict macOS takes
-    now (qemu_run.macos_fixed); None where admit_counts says."""
-    from . import qemu_run
-
-    if not qemu_run.macos_fixed(packing, None):
+    now (admission.macos_fixed); None where admit_counts says."""
+    if not admission.macos_fixed(packing, None):
         return None
     budget = host_memory.memory_budget()
     if budget is None:
         return None
-    limit, counted = qemu_run.fixed_count(budget)
+    limit, counted = admission.fixed_count(budget)
     left = min(
         limit - sum(mb for _, mb in counted),
-        qemu_run._reserved_room(live, "", 1, fixed=True),
+        admission._reserved_room(live, "", 1, fixed=True),
     )
     return max(0, left) // max(1, mem)
 
@@ -139,8 +138,6 @@ def fixed_admits(
 def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
     """The capacity report; ``{"version", "packing", "error"}`` when
     the host's packing is not pooled or its memory cannot be read."""
-    from . import qemu_run
-
     packing = mem_packing.settings()
     out: dict[str, Any] = {"version": VERSION}
     if packing is None or not packing.pooled:
@@ -159,9 +156,9 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
         live = dataclasses.replace(
             live, pressure=host_memory.REFUSING_PRESSURE, psi=psi
         )
-    guests, tenants, ksm = qemu_run.pooled_inputs(packing)
+    guests, tenants, ksm = admission.pooled_inputs(packing)
     total = host_memory._read_meminfo_mb("MemTotal")
-    pool = qemu_run.pooled_ceiling(
+    pool = admission.pooled_ceiling(
         mem_pool.plan(
             live.available_mb,
             host_memory._memory_reserve(total, pooled=True),
@@ -174,9 +171,9 @@ def report(mem: int = 1792, vcpus: int = 4) -> dict[str, Any]:
         )
     )
     ordinary = fixed_admits(packing, live, mem)
-    cap, room_cpus = qemu_run.fill_queues(pool, queues, packing, busy)
+    cap, room_cpus = admission.fill_queues(pool, queues, packing, busy)
     cpus = mem_packing.host_cpus()
-    vcpus_used = sum(o.vcpus for o in qemu_run._running_vms())
+    vcpus_used = sum(o.vcpus for o in admission._running_vms())
     counters = mem_pool.ksm_counters()
     page = os.sysconf("SC_PAGE_SIZE")
     bd = pool.breakdown

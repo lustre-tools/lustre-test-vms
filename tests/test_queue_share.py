@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import (
+    admission,
     host_memory,
     mem_packing,
     mem_pool,
@@ -486,7 +487,7 @@ class TestLaunchHold:
 
     def _room(self, qa: str) -> int:
         with self._host(100000):
-            pool, _ = qemu_run.pooled_room(
+            pool, _ = admission.pooled_room(
                 [2048],
                 False,
                 "qa9",
@@ -508,16 +509,16 @@ class TestLaunchHold:
         # Room for one more guest, not two.
         avail = self._room(qa) + 400
         with self._host(avail):
-            assert qemu_run._share_shortfall(vm, None, True) is None
+            assert admission._share_shortfall(vm, None, True) is None
             with queue_share.waiting(qb, 950, 0.72):
-                got = qemu_run._share_shortfall(vm, None, True)
+                got = admission._share_shortfall(vm, None, True)
                 assert got is not None and got.fits_when_idle
                 assert "further below its fair share" in got.message
                 # An ordinary guest is not held.
-                assert qemu_run._share_shortfall(vm, None, False) is None
+                assert admission._share_shortfall(vm, None, False) is None
         with self._host(avail + 2000), queue_share.waiting(qb, 950, 0.72):
             # Room for both.
-            assert qemu_run._share_shortfall(vm, None, True) is None
+            assert admission._share_shortfall(vm, None, True) is None
 
     def test_a_half_made_cluster_is_finished(
         self,
@@ -536,9 +537,9 @@ class TestLaunchHold:
         avail = self._room(qa) + 400
         monkeypatch.setenv(queue_share.MACHINE_ENV, "qa-cl1")
         with self._host(avail), queue_share.waiting(qb, 950, 0.72):
-            assert qemu_run._share_shortfall(vm, None, True) is None
+            assert admission._share_shortfall(vm, None, True) is None
             monkeypatch.setenv(queue_share.MACHINE_ENV, "qa-cl2")
-            assert qemu_run._share_shortfall(vm, None, True) is not None
+            assert admission._share_shortfall(vm, None, True) is not None
 
     def test_launch_says_it_waits(
         self,
@@ -553,7 +554,7 @@ class TestLaunchHold:
         vm.overlay_path.parent.mkdir(parents=True, exist_ok=True)
         vm.overlay_path.write_text("")
         seen = []
-        short = qemu_run._Shortfall("no room", True)
+        short = admission._Shortfall("no room", True)
         answers = iter([short, short, None])
 
         def wait(*_a: object) -> None:
@@ -566,15 +567,15 @@ class TestLaunchHold:
             patch("ltvm_pkg.kernel_store.check_kernel", return_value=None),
             patch.object(qemu_run, "_shmrdma_preflight"),
             patch.object(
-                qemu_run,
+                admission,
                 "_memory_shortfall",
                 side_effect=lambda v, **_kw: next(answers),
             ),
-            patch.object(qemu_run, "_cpu_shortfall", return_value=None),
-            patch.object(qemu_run, "_share_shortfall", return_value=None),
-            patch.object(qemu_run, "wait_launch", side_effect=wait),
+            patch.object(admission, "_cpu_shortfall", return_value=None),
+            patch.object(admission, "_share_shortfall", return_value=None),
+            patch.object(admission, "wait_launch", side_effect=wait),
             patch.object(qemu_run, "_start_qemu") as start,
-            patch.object(qemu_run, "_cluster_nodes", return_value=set()),
+            patch.object(admission, "_cluster_nodes", return_value=set()),
         ):
             vm_launch.launch_qemu(vm, wait_seconds=60)
         assert start.called

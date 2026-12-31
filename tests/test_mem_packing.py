@@ -9,7 +9,14 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import host_memory, mem_packing, mem_pool, qemu_run, vm_cluster
+from ltvm_pkg import (
+    admission,
+    host_memory,
+    mem_packing,
+    mem_pool,
+    qemu_run,
+    vm_cluster,
+)
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
 
@@ -223,7 +230,7 @@ class TestAdmission:
         _running(tmp_vmdir, ("a", 2560, False), ("b", 2048, True))
         a, b, c, d = self._live(10000)
         with a, b, c, d, patch.object(mem_packing, "pss_mb", return_value=800):
-            room = qemu_run.live_headroom()
+            room = admission.live_headroom()
         # a may grow 1280 - 800, b (not merged) 2048 - 800; 1 GiB reserve.
         assert room is not None
         assert room[0] == 10000 - 480 - 1248 - 1024
@@ -237,10 +244,10 @@ class TestAdmission:
         # Room for 1280 (half its -m) but not for 2560.
         a, b, c, d = self._live(1024 + 1300)
         with a, b, c, d:
-            assert qemu_run._live_shortfall(new) is None
+            assert admission._live_shortfall(new) is None
         a, b, c, d = self._live(1024 + 1200)
         with a, b, c, d:
-            short = qemu_run._live_shortfall(new)
+            short = admission._live_shortfall(new)
         assert short is not None and short.fits_when_idle
         assert "expected:     1280 MiB" in short.message
 
@@ -252,12 +259,12 @@ class TestAdmission:
         new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
         a, b, c, d = self._live(12000, psi=7.5)
         with a, b, c, d:
-            short = qemu_run._live_shortfall(new)
+            short = admission._live_shortfall(new)
         assert short is not None
         assert "critical (PSI some avg10 7.5%)" in short.message
         a, b, c, d = self._live(12000, psi=None)
         with a, b, c, d:
-            assert qemu_run._live_shortfall(new) is None
+            assert admission._live_shortfall(new) is None
 
     def test_never_stricter_than_reserved(
         self,
@@ -275,11 +282,11 @@ class TestAdmission:
             c,
             d,
             patch.object(mem_packing, "pss_mb", return_value=100),
-            patch.object(qemu_run, "resident_mb", return_value=4000),
+            patch.object(admission, "resident_mb", return_value=4000),
         ):
-            room = qemu_run.live_headroom()
+            room = admission.live_headroom()
             assert room is not None and room[0] < 1280
-            assert qemu_run._live_shortfall(new) is None
+            assert admission._live_shortfall(new) is None
         a, b, c, d = self._live(1024 + 2560 + 500, psi=7.5)
         with (
             a,
@@ -287,9 +294,9 @@ class TestAdmission:
             c,
             d,
             patch.object(mem_packing, "pss_mb", return_value=100),
-            patch.object(qemu_run, "resident_mb", return_value=4000),
+            patch.object(admission, "resident_mb", return_value=4000),
         ):
-            assert qemu_run._live_shortfall(new) is not None
+            assert admission._live_shortfall(new) is not None
 
     def test_cap_is_at_least_the_overcommit(self, measured: Path) -> None:
         measured.write_text(
@@ -307,7 +314,7 @@ class TestAdmission:
         new = VMInfo(name="new", ip="10.0.0.9", mem=2560)
         a, b, c, d = self._live(1024 + 2000)
         with a, b, c, d:
-            assert qemu_run._live_shortfall(new) is not None
+            assert admission._live_shortfall(new) is not None
 
     def test_cap_refuses(
         self,
@@ -326,7 +333,7 @@ class TestAdmission:
             patch.object(host_memory, "_read_meminfo_mb", return_value=4096),
             patch.object(qemu_run, "is_running", return_value=True),
         ):
-            short = qemu_run._memory_shortfall(new)
+            short = admission._memory_shortfall(new)
         assert short is not None
         assert "packing:      measured" in short.message
         assert "packing_cap 3" in short.message
@@ -344,8 +351,10 @@ class TestAdmission:
             patch(
                 "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
             ),
-            patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=[]),
-            patch("ltvm_pkg.qemu_run.live_headroom", return_value=(2100, live)),
+            patch("ltvm_pkg.admission.running_vm_memory", return_value=[]),
+            patch(
+                "ltvm_pkg.admission.live_headroom", return_value=(2100, live)
+            ),
         ):
             # Two 2048 nodes are expected to hold 2048 together.
             vm_cluster._require_cluster_memory(nodes, 2048, {}, None, 0)
@@ -387,11 +396,11 @@ def test_cpu_admission_counts_every_node(
     monkeypatch.setattr(mem_packing, "host_cpus", lambda: cpus)
     monkeypatch.setattr(mem_packing, "cpu_psi_some_avg10", lambda: 0.0)
     nodes = [VMInfo(f"cl1-n{i}", "", vcpus=4) for i in range(4)]
-    monkeypatch.setattr(qemu_run, "_running_vms", lambda skip="": [])
+    monkeypatch.setattr(admission, "_running_vms", lambda skip="": [])
     monkeypatch.setattr(
-        qemu_run, "_cluster_nodes", lambda: {n.name for n in nodes}
+        admission, "_cluster_nodes", lambda: {n.name for n in nodes}
     )
-    got = qemu_run._cpu_shortfall(nodes[0], busy, True, nodes[1:])
+    got = admission._cpu_shortfall(nodes[0], busy, True, nodes[1:])
     assert (got is None) == fits
 
 
@@ -413,7 +422,7 @@ class TestCpu:
             patch.object(mem_packing, "host_cpus", return_value=8),
             patch.object(mem_packing, "cpu_psi_some_avg10", return_value=psi),
         ):
-            return qemu_run._cpu_shortfall(new)
+            return admission._cpu_shortfall(new)
 
     def test_reserved_mode_ignores_cpu(
         self,
@@ -436,7 +445,7 @@ class TestCpu:
         tmp_vmdir: Path,  # noqa: F811
     ) -> None:
         short = self._check(tmp_vmdir, [4, 4], 0.0)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert short.fits_when_idle
         assert "8 vCPUs of 8" in short.message
 
@@ -446,7 +455,7 @@ class TestCpu:
         tmp_vmdir: Path,  # noqa: F811
     ) -> None:
         short = self._check(tmp_vmdir, [], 0.0, vcpus=32)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert not short.fits_when_idle
 
     def test_cpu_pressure_refuses(
@@ -455,7 +464,7 @@ class TestCpu:
         tmp_vmdir: Path,  # noqa: F811
     ) -> None:
         short = self._check(tmp_vmdir, [4], 35.0)
-        assert isinstance(short, qemu_run._Shortfall)
+        assert isinstance(short, admission._Shortfall)
         assert "PSI some avg10 35%" in short.message
 
     def test_settings(self, site: Path) -> None:

@@ -3,7 +3,7 @@
 A start checks the host for room under the launch lock
 (``_launch_lock``), takes a hold on its VMs there, and starts
 QEMU with only the hold, so starts overlap.  Whatever counts running VMs
-(``qemu_run._running_vms``) counts a held VM too, at pid 0, holding none
+(``admission._running_vms``) counts a held VM too, at pid 0, holding none
 of the memory it will use.
 
 A hold is a flock on ``.<name>.launch.lock`` in the sockets directory.

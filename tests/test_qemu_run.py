@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import (
+    admission,
     host_ksm,
     host_memory,
     host_wait,
@@ -55,6 +56,7 @@ def _force_linux_host() -> Any:
         return qemu_run.run(cmd, check=check, capture_output=quiet)
 
     with (
+        patch("ltvm_pkg.admission.is_macos", return_value=False),
         patch("ltvm_pkg.host_memory.is_macos", return_value=False),
         patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
         patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
@@ -280,7 +282,7 @@ def _run_launch(
         # Skip the host-memory budget check so command-construction
         # tests don't depend on the test host's RAM.  See
         # TestMemoryBudgetCheck for direct coverage of the check.
-        patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+        patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
         patch("ltvm_pkg.qemu_run.time.time", return_value=1700000000),
         # Command construction, not where the guest's cgroup comes from;
         # TestGuestScope covers that.
@@ -1143,7 +1145,7 @@ class TestLaunchQemuCommand:
                 "ltvm_pkg.qemu_run.subprocess.run", side_effect=h.subprocess_run
             ),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
         ):
             with pytest.raises(SystemExit):
                 vm_launch.launch_qemu(vm)
@@ -1167,7 +1169,7 @@ class TestLaunchQemuCommand:
                 "ltvm_pkg.qemu_run.subprocess.run", side_effect=h.subprocess_run
             ),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
         ):
             with pytest.raises(SystemExit):
                 vm_launch.launch_qemu(vm)
@@ -1215,7 +1217,7 @@ class TestLaunchQemuCommand:
             patch("ltvm_pkg.qemu_run.run", side_effect=h.run),
             patch("ltvm_pkg.qemu_run.subprocess.run", side_effect=bad_qemu),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
         ):
             with pytest.raises(SystemExit):
                 vm_launch.launch_qemu(vm)
@@ -1250,7 +1252,7 @@ class TestLaunchQemuCommand:
                 "ltvm_pkg.qemu_run.subprocess.run", side_effect=h.subprocess_run
             ),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
             patch("ltvm_pkg.qemu_run.time.sleep", side_effect=fake_sleep),
             patch("ltvm_pkg.qemu_run.time.time", return_value=1700000000),
             patch.object(VMInfo, "update_pid"),
@@ -1396,7 +1398,7 @@ class TestLaunchQemuMacos:
                 side_effect=h.subprocess_run,
             ),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
             patch("ltvm_pkg.qemu_run.time.time", return_value=1700000000),
             patch.object(VMInfo, "update_pid"),
             patch.object(VMInfo, "update_last_boot"),
@@ -1779,14 +1781,14 @@ class TestAdmissionInALimitedCgroup:
             {"MemTotal": 256 << 10, "MemAvailable": 200 << 10}.__getitem__,
         )
         monkeypatch.setattr(
-            qemu_run, "_running_vms", lambda skip="": self.running
+            admission, "_running_vms", lambda skip="": self.running
         )
-        monkeypatch.setattr(qemu_run, "resident_mb", mem_pool.rss_mb)
+        monkeypatch.setattr(admission, "resident_mb", mem_pool.rss_mb)
         monkeypatch.setattr(mem_packing, "pss_mb", mem_pool.rss_mb)
         monkeypatch.setattr(mem_packing, "psi_some_avg10", lambda *a: 0.0)
         monkeypatch.setattr(mem_pool, "ksm_counters", lambda: {"run": 0})
         # The host these tests describe, whatever they run on.
-        for module in (mem_packing, host_memory, qemu_run):
+        for module in (mem_packing, host_memory, admission):
             monkeypatch.setattr(module, "is_macos", lambda: False)
         monkeypatch.setattr(host_ksm, "running", lambda: True)
 
@@ -1829,7 +1831,7 @@ class TestAdmissionInALimitedCgroup:
 
     @staticmethod
     def _fits(mem: int = 4096) -> bool:
-        verdict = qemu_run.live_admits([mem], False)
+        verdict = admission.live_admits([mem], False)
         assert verdict is not None
         return verdict[0]
 
@@ -1902,7 +1904,7 @@ class TestAdmissionInALimitedCgroup:
         """No reserve is held back in the cgroup, which is the host's,
         but what QEMU uses beside the guest's RAM is."""
         host(mode)
-        verdict = qemu_run.live_admits([4096], False)
+        verdict = admission.live_admits([4096], False)
         assert verdict is not None
         need = verdict[1] + mem_pool.QEMU_EXTRA_MB
         self._limit(self.GUESTS, 16 * GIB, 16 * GIB - (need << 20))
@@ -1922,7 +1924,7 @@ class TestAdmissionInALimitedCgroup:
         for mb in held:
             self._guest(self.GUESTS, 2048, mb)
         used = sum(held)
-        verdict = qemu_run.live_admits([2048], False)
+        verdict = admission.live_admits([2048], False)
         assert verdict is not None
         expected = verdict[1]  # of a guest of 2048, in this mode
         still = sum(max(0, expected + extra - mb) for mb in [*held, 0])
@@ -1936,14 +1938,14 @@ class TestAdmissionInALimitedCgroup:
         self, host: Callable[..., None], mode: str
     ) -> None:
         host(mode)
-        verdict = qemu_run.live_admits([2048] * 3, False)
+        verdict = admission.live_admits([2048] * 3, False)
         assert verdict is not None
         room = verdict[1] + 3 * mem_pool.QEMU_EXTRA_MB
         self._limit(self.GUESTS, room << 20)
-        verdict = qemu_run.live_admits([2048] * 3, False)
+        verdict = admission.live_admits([2048] * 3, False)
         assert verdict is not None and verdict[0]
         self._limit(self.GUESTS, (room - 1) << 20)
-        verdict = qemu_run.live_admits([2048] * 3, False)
+        verdict = admission.live_admits([2048] * 3, False)
         assert verdict is not None and not verdict[0]
 
     def test_a_guest_in_ltvms_own_cgroup(
@@ -1968,7 +1970,7 @@ class TestAdmissionInALimitedCgroup:
         host("pooled")
         monkeypatch.setattr(mem_packing, "psi_some_avg10", lambda: 99.0)
         self._limit(self.GUESTS, 32 * GIB)
-        verdict = qemu_run.live_admits([1024], False)
+        verdict = admission.live_admits([1024], False)
         assert verdict is not None and not verdict[0]
         assert verdict[3].pressure and verdict[3].limits
 
@@ -1978,7 +1980,7 @@ class TestAdmissionInALimitedCgroup:
     ) -> None:
         host(mode)
         self._limit(self.GUESTS, 32 * GIB, 31 * GIB)
-        shortfall = qemu_run._live_shortfall(_make_vm(tmp_vmdir, mem=4096))
+        shortfall = admission._live_shortfall(_make_vm(tmp_vmdir, mem=4096))
         assert shortfall is not None
         assert (
             f"1024 MiB left of memory.max 32768 MiB in {self.GUESTS}"
@@ -2000,9 +2002,9 @@ class TestAdmissionInALimitedCgroup:
         (self.proc / "self-cgroup").write_text("0::/caller\n")
         self._limit("/caller", 32 * GIB, 31 * GIB)
         vm = _make_vm(tmp_vmdir, mem=4096)
-        assert qemu_run._live_shortfall(vm) is None
+        assert admission._live_shortfall(vm) is None
         vm.nics = [NicSpec(type="passthrough", bdf="0000:01:00.0")]
-        shortfall = qemu_run._live_shortfall(vm)
+        shortfall = admission._live_shortfall(vm)
         assert shortfall is not None
         assert "32768 MiB in /caller" in shortfall.message
 
@@ -2013,13 +2015,13 @@ class TestAdmissionInALimitedCgroup:
         host("pooled")
         where = self.GUESTS if inside else self.GUESTS.replace("1000", "1001")
         self._limit(self.GUESTS, 32 * GIB)
-        before = qemu_run.live_headroom()
+        before = admission.live_headroom()
         d = self.proc / "800000"
         d.mkdir()
         (d / "cgroup").write_text(f"0::{where}/other.scope\n")
         (d / "statm").write_text("0 0 0\n")
         (d / "cmdline").write_text("qemu-system-x86_64\0-m\x008192")
-        after = qemu_run.live_headroom()
+        after = admission.live_headroom()
         assert before is not None and after is not None
         assert before[0] - after[0] == (2048 if inside else 0)
 
@@ -2032,7 +2034,7 @@ class TestAdmissionInALimitedCgroup:
         (scope / "memory.current").write_text("0\n")
         (scope / "memory.max").write_text(f"{6 * GIB}\n")
         self._limit(self.MANAGER, 32 * GIB)
-        built = qemu_run.live_headroom()
+        built = admission.live_headroom()
         assert built is not None
         assert after[0] - built[0] == (6144 if inside else 0)
 
@@ -2127,7 +2129,7 @@ class TestMemoryBudgetCheck:
             ) as limit,
             patch.object(VMInfo, "all_names", return_value=[]),
         ):
-            assert qemu_run._memory_shortfall(vm) is None
+            assert admission._memory_shortfall(vm) is None
         limit.assert_called_once_with(relative=slice_path)
 
     def test_a_cgroup_limit_below_memtotal_is_the_budget(
@@ -2144,7 +2146,7 @@ class TestMemoryBudgetCheck:
             ),
             patch.object(VMInfo, "all_names", return_value=[]),
         ):
-            shortfall = qemu_run._memory_shortfall(vm)
+            shortfall = admission._memory_shortfall(vm)
         assert shortfall is not None
         assert "cgroup memory.max 16384 MiB" in shortfall.message
 
@@ -2160,7 +2162,7 @@ class TestMemoryBudgetCheck:
             ),
             patch.object(VMInfo, "all_names", return_value=[]),
         ):
-            assert qemu_run._memory_shortfall(vm) is None
+            assert admission._memory_shortfall(vm) is None
 
     def test_passes_when_budget_has_room(self, tmp_vmdir: Path) -> None:
         """Plenty of host RAM, no other VMs -> check returns silently."""
@@ -2169,13 +2171,13 @@ class TestMemoryBudgetCheck:
             patch("ltvm_pkg.host_memory._read_meminfo_mb", return_value=16384),
             patch.object(VMInfo, "all_names", return_value=[]),
         ):
-            assert qemu_run._memory_shortfall(vm) is None
+            assert admission._memory_shortfall(vm) is None
 
     def test_skips_when_meminfo_unreadable(self, tmp_vmdir: Path) -> None:
         """If MemTotal can't be read (e.g. non-Linux test host), don't block."""
         vm = _make_vm(tmp_vmdir, mem=999999)
         with patch("ltvm_pkg.host_memory._read_meminfo_mb", return_value=0):
-            assert qemu_run._memory_shortfall(vm) is None
+            assert admission._memory_shortfall(vm) is None
 
     def test_refuses_when_request_exceeds_empty_host(
         self, tmp_vmdir: Path
@@ -2187,7 +2189,7 @@ class TestMemoryBudgetCheck:
             patch("ltvm_pkg.host_memory._read_meminfo_mb", return_value=8192),
             patch.object(VMInfo, "all_names", return_value=[]),
         ):
-            shortfall = qemu_run._memory_shortfall(vm)
+            shortfall = admission._memory_shortfall(vm)
         assert shortfall is not None
         # No amount of waiting makes room for it.
         assert not shortfall.fits_when_idle
@@ -2221,7 +2223,7 @@ class TestMemoryBudgetCheck:
             patch("ltvm_pkg.host_memory._read_meminfo_mb", return_value=10240),
             patch("ltvm_pkg.qemu_run.is_running", side_effect=fake_is_running),
         ):
-            shortfall = qemu_run._memory_shortfall(new_vm)
+            shortfall = admission._memory_shortfall(new_vm)
 
         assert shortfall is not None
         # Stopping the running VMs would make room, so it is worth waiting.
@@ -2253,7 +2255,7 @@ class TestMemoryBudgetCheck:
             patch("ltvm_pkg.host_memory._read_meminfo_mb", return_value=8192),
             patch("ltvm_pkg.qemu_run.is_running", return_value=True),
         ):
-            assert qemu_run._memory_shortfall(vm) is None
+            assert admission._memory_shortfall(vm) is None
 
     @staticmethod
     def _site(
@@ -2276,7 +2278,7 @@ class TestMemoryBudgetCheck:
     @staticmethod
     def _shortfall_with_running(
         tmp_vmdir: Path, running_mb: list[int], new_mb: int
-    ) -> qemu_run._Shortfall | None:
+    ) -> admission._Shortfall | None:
         """Check a new VM on a 12 GiB host (budget 9216 MiB)."""
         for i, mb in enumerate(running_mb):
             _make_vm(tmp_vmdir, name=f"co1-run{i}", mem=mb).save()
@@ -2288,7 +2290,7 @@ class TestMemoryBudgetCheck:
                 side_effect=lambda o: o.name.startswith("co1-run"),
             ),
         ):
-            return qemu_run._memory_shortfall(new_vm)
+            return admission._memory_shortfall(new_vm)
 
     def test_overcommit_admits_past_the_budget(
         self,
@@ -2453,7 +2455,7 @@ class TestMemoryBudgetCheck:
                 return_value=[("podman machine pm", 16384)],
             ),
         ):
-            shortfall = qemu_run._memory_shortfall(new_vm)
+            shortfall = admission._memory_shortfall(new_vm)
         assert shortfall is not None
         assert shortfall.fits_when_idle
         assert "podman machine pm" in shortfall.message
@@ -2474,7 +2476,7 @@ class TestMemoryBudgetCheck:
                 ],
             ),
         ):
-            shortfall = qemu_run._memory_shortfall(new_vm)
+            shortfall = admission._memory_shortfall(new_vm)
         assert shortfall is not None
         msg = shortfall.message
         assert "0 running VM(s) and 2 podman machine(s)" in msg
@@ -2495,7 +2497,7 @@ class TestMemoryBudgetCheck:
                 return_value=[("podman machine pm", 16384)],
             ),
         ):
-            shortfall = qemu_run._memory_shortfall(new_vm)
+            shortfall = admission._memory_shortfall(new_vm)
         assert shortfall is not None
         assert not shortfall.fits_when_idle
 
@@ -2504,7 +2506,7 @@ class TestMemoryBudgetCheck:
         tmp_vmdir: Path,
         live: host_memory.LiveMemory,
         resident: int | None,
-    ) -> qemu_run._Shortfall | None:
+    ) -> admission._Shortfall | None:
         """A 4 GiB VM beside one running 8 GiB VM on a 64 GiB host: the
         committed count always has room."""
         _make_vm(tmp_vmdir, name="co1-run", mem=8192).save()
@@ -2516,9 +2518,9 @@ class TestMemoryBudgetCheck:
                 side_effect=lambda o: o.name == "co1-run",
             ),
             patch("ltvm_pkg.host_memory.live_memory", return_value=live),
-            patch("ltvm_pkg.qemu_run.resident_mb", return_value=resident),
+            patch("ltvm_pkg.admission.resident_mb", return_value=resident),
         ):
-            return qemu_run._memory_shortfall(new_vm)
+            return admission._memory_shortfall(new_vm)
 
     def test_live_room_admits(self, tmp_vmdir: Path) -> None:
         # 20000 available - (8192 - 2192) untouched - 1024 margin = 12976
@@ -2582,7 +2584,7 @@ class TestMemoryBudgetCheck:
 class TestLaunchWaitsForMemory:
     """launch_qemu refuses a full host at once, or with a wait waits for it."""
 
-    FULL = qemu_run._Shortfall(
+    FULL = admission._Shortfall(
         "not enough host memory to start VM 'co1-single'\n  requested: 2048 MiB",
         fits_when_idle=True,
     )
@@ -2608,7 +2610,7 @@ class TestLaunchWaitsForMemory:
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
             patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
             patch(
-                "ltvm_pkg.qemu_run._memory_shortfall",
+                "ltvm_pkg.admission._memory_shortfall",
                 side_effect=lambda _vm, **_kw: next(answers),
             ),
             patch(
@@ -2638,7 +2640,7 @@ class TestLaunchWaitsForMemory:
         vm = _make_vm(tmp_vmdir)
         self._launch(vm, [self.FULL, self.FULL, None], wait_seconds=60)
         assert self.started == [vm]
-        assert self.slept == [qemu_run._MEMORY_POLL_SECONDS] * 2
+        assert self.slept == [admission._MEMORY_POLL_SECONDS] * 2
         err = capsys.readouterr().err
         assert "waiting up to 60s" in err
         assert err.count("waiting up to") == 1
@@ -2663,12 +2665,12 @@ class TestLaunchWaitsForMemory:
         with (
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
             patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
             patch(
-                "ltvm_pkg.qemu_run._cpu_shortfall",
+                "ltvm_pkg.admission._cpu_shortfall",
                 side_effect=lambda *a: next(cpu),
             ),
-            patch("ltvm_pkg.qemu_run._share_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._share_shortfall", return_value=None),
             patch("ltvm_pkg.qemu_run._start_qemu"),
             patch(
                 "ltvm_pkg.qemu_run.time.monotonic", side_effect=lambda: clock[0]
@@ -2680,7 +2682,7 @@ class TestLaunchWaitsForMemory:
         ):
             vm_launch.launch_qemu(vm, wait_seconds=60)
         assert launch_waits.read(waits) == (
-            {"cpu": 2 * qemu_run._MEMORY_POLL_SECONDS},
+            {"cpu": 2 * admission._MEMORY_POLL_SECONDS},
             None,
         )
 
@@ -2703,7 +2705,7 @@ class TestLaunchWaitsForMemory:
     def test_a_vm_no_idle_host_could_hold_is_not_waited_for(
         self, tmp_vmdir: Path
     ) -> None:
-        hopeless = qemu_run._Shortfall(
+        hopeless = admission._Shortfall(
             "not enough host memory", fits_when_idle=False
         )
         with pytest.raises(SystemExit):
@@ -2734,7 +2736,9 @@ class TestLaunchWaitsForMemory:
             patch("ltvm_pkg.launch_hold._launch_lock", lock),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
             patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", side_effect=shortfall),
+            patch(
+                "ltvm_pkg.admission._memory_shortfall", side_effect=shortfall
+            ),
             patch(
                 "ltvm_pkg.qemu_run._start_qemu",
                 side_effect=lambda _vm, **_kw: events.append(
@@ -2794,12 +2798,12 @@ class TestLaunchTogether:
         monkeypatch.setattr(launch_hold, "_launch_lock", lock)
         monkeypatch.setattr(qemu_run, "_start_qemu", start)
         monkeypatch.setattr(qemu_run, "is_running", lambda vm: False)
-        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+        monkeypatch.setattr(admission, "is_macos", lambda: False)
         monkeypatch.setattr(vm_launch, "is_macos", lambda: False)
         monkeypatch.setattr(
-            qemu_run, "_running_vms", lambda skip="": self.running
+            admission, "_running_vms", lambda skip="": self.running
         )
-        monkeypatch.setattr(qemu_run, "_cpu_shortfall", lambda *a: None)
+        monkeypatch.setattr(admission, "_cpu_shortfall", lambda *a: None)
 
     def _nodes(self, tmp_vmdir: Path, n: int = 2) -> list[VMInfo]:
         nodes = []
@@ -2835,7 +2839,7 @@ class TestLaunchTogether:
         def admits(mems: list[int], *a: object, **kw: object) -> None:
             asked.append(mems)
 
-        monkeypatch.setattr(qemu_run, "live_admits", admits)
+        monkeypatch.setattr(admission, "live_admits", admits)
         self._budget(monkeypatch, 9000)
         vm_launch.launch_together(self._nodes(tmp_vmdir, 3), incoming=True)
         assert asked == [[1000, 1000, 1000]]
@@ -2851,7 +2855,7 @@ class TestLaunchTogether:
         )
         vm_launch.launch_together(self._nodes(tmp_vmdir), incoming=True)
         assert self.events == ["pss", "lock", "unlock", "cl1-n0", "cl1-n1"]
-        assert qemu_run.working_mb(fork) == 700
+        assert admission.working_mb(fork) == 700
 
     def test_waits_are_split_by_reason(
         self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
@@ -2870,10 +2874,10 @@ class TestLaunchTogether:
         answers = iter([full, None])
         monkeypatch.setattr(launch_hold, "_launch_lock", lock)
         monkeypatch.setattr(
-            qemu_run, "_memory_shortfall", lambda *_vms, **_kw: next(answers)
+            admission, "_memory_shortfall", lambda *_vms, **_kw: next(answers)
         )
         fake = MagicMock(wraps=time, monotonic=lambda: clock[0], sleep=sleep)
-        monkeypatch.setattr(qemu_run, "time", fake)
+        monkeypatch.setattr(admission, "time", fake)
         monkeypatch.setattr(host_wait, "time", fake)
         waits: dict[str, float] = {}
         vm_launch.launch_together(
@@ -2881,7 +2885,7 @@ class TestLaunchTogether:
         )
         assert waits == {
             "launch_lock": 6.0,
-            "memory": qemu_run._MEMORY_POLL_SECONDS,
+            "memory": admission._MEMORY_POLL_SECONDS,
         }
 
 
@@ -3144,7 +3148,7 @@ class TestLaunchQemuSocketPerms:
                 side_effect=h.subprocess_run,
             ),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
             patch("ltvm_pkg.qemu_run.time.time", return_value=1700000000),
             patch.object(VMInfo, "update_pid"),
             patch.object(VMInfo, "update_last_boot"),
@@ -3363,7 +3367,7 @@ class TestGuestScope:
                 "ltvm_pkg.qemu_run.subprocess.run", side_effect=subprocess_run
             ),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
+            patch("ltvm_pkg.admission._memory_shortfall", return_value=None),
             patch("ltvm_pkg.qemu_run.os.geteuid", return_value=1001),
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
             patch("ltvm_pkg.vm_launch.is_macos", return_value=False),

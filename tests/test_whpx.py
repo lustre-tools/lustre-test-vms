@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    admission,
     bridge_addresses,
     disk_reserve,
     guest_reclaim,
@@ -57,7 +58,7 @@ from tests.conftest import _returns
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """VM_DIR and a WHPX store under tmp_path on a simulated Linux host."""
-    for module in (guest_reclaim, host_memory, qemu_run, vm_launch):
+    for module in (admission, guest_reclaim, host_memory, vm_launch):
         monkeypatch.setattr(module, "is_macos", lambda: False)
     sockets = tmp_path / "sockets"
     sockets.mkdir()
@@ -1280,11 +1281,11 @@ def test_a_running_guest_takes_no_room_from_the_wsl_cgroups(
     monkeypatch.setattr(mem_pool, "builds", _returns([]))
     monkeypatch.setattr(host_memory, "live_memory", _returns(live))
     monkeypatch.setattr(host_memory, "_read_meminfo_mb", _returns(32000))
-    monkeypatch.setattr(qemu_run, "resident_mb", _returns(10))
+    monkeypatch.setattr(admission, "resident_mb", _returns(10))
 
     def room(*vms: VMInfo) -> int:
-        monkeypatch.setattr(qemu_run, "_running_vms", lambda skip="": [*vms])
-        found = qemu_run.live_headroom()
+        monkeypatch.setattr(admission, "_running_vms", lambda skip="": [*vms])
+        found = admission.live_headroom()
         assert found is not None
         return found[0]
 
@@ -2303,17 +2304,17 @@ class TestLaunch:
         monkeypatch.setattr(Path, "exists", _returns(True))
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
         monkeypatch.setattr(vm_launch, "is_macos", _returns(False))
-        monkeypatch.setattr(qemu_run, "_running_vms", _returns([]))
+        monkeypatch.setattr(admission, "_running_vms", _returns([]))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
         monkeypatch.setattr(launch_hold, "_launch_lock", nullcontext)
         monkeypatch.setattr(launch_hold, "_older_kept_out", nullcontext)
-        monkeypatch.setattr(qemu_run.launch_hold, "hold", nullcontext)
+        monkeypatch.setattr(launch_hold, "hold", nullcontext)
         monkeypatch.setattr(vm_launch, "_refuse_started", _returns(None))
         monkeypatch.setattr(vm_launch, "_claim", _returns(None))
-        monkeypatch.setattr(qemu_run, "_memory_shortfall", admit)
-        monkeypatch.setattr(qemu_run, "_cpu_shortfall", _returns(None))
-        monkeypatch.setattr(qemu_run, "_share_shortfall", _returns(None))
+        monkeypatch.setattr(admission, "_memory_shortfall", admit)
+        monkeypatch.setattr(admission, "_cpu_shortfall", _returns(None))
+        monkeypatch.setattr(admission, "_share_shortfall", _returns(None))
         monkeypatch.setattr(
             qemu_run, "_shmrdma_preflight", lambda vm: preflight.append(vm.name)
         )
@@ -2439,9 +2440,9 @@ class TestMemoryBudget:
     ) -> None:
         native = _vm(name="co1-a", backend="")
         monkeypatch.setattr(
-            qemu_run, "_running_vms", _returns([native, _vm(name="co1-b")])
+            admission, "_running_vms", _returns([native, _vm(name="co1-b")])
         )
-        assert qemu_run._memory_vms() == [native]
+        assert admission._memory_vms() == [native]
 
     def test_list_does_not_show_the_stubs_memory(
         self, store: Path, monkeypatch: pytest.MonkeyPatch

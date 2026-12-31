@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    admission,
     bridge_addresses,
     fork_net,
     guest_reclaim,
@@ -43,6 +44,7 @@ from . import (
     whpx_create,
     whpx_report,
 )
+from .admission import _clusters, room_for
 from .deploy import (
     configure_single_lnet,
     configure_test_disks,
@@ -57,7 +59,6 @@ from .nic_spec import numa_problem as nic_numa_problem
 from .paths import format_bytes, load_meta_safe
 from .priv import SudoUnavailable, chmod_regular, sudo_prime, sudo_run
 from .qemu_run import (
-    _clusters,
     die,
     host_node_problem,
     hvf_el2_supported,
@@ -66,7 +67,6 @@ from .qemu_run import (
     newest_machine,
     numa_problem,
     qemu_supports_hvf_vgic,
-    room_for,
     run,
 )
 from .qmp import qmp_execute
@@ -2939,10 +2939,8 @@ def _cluster_rows() -> list[dict[str, Any]]:
 def cmd_list(args: argparse.Namespace) -> None:
     # What create and start admit against, which in a container is its
     # cgroup's memory.max rather than the host's RAM.
-    from .qemu_run import fixed_count, macos_fixed
-
     budget = host_memory.guest_memory_budget()
-    # Counted against the budget like a VM (qemu_run.running_vm_memory).
+    # Counted against the budget like a VM (admission.running_vm_memory).
     podman = host_memory.podman_machine_memory()
     overcommit = budget.overcommit if budget else 1.0
     total_vcpus = 0
@@ -3064,10 +3062,14 @@ def cmd_list(args: argparse.Namespace) -> None:
     podman_mb = sum(mb for _, mb in podman) if budget else 0
     mem_free_mb = mem_limit_mb - total_mem - podman_mb
     mem_max_mb = budget.budget_mb if budget else host_mem_mb
-    if budget and budget.packing and macos_fixed(budget.packing, None):
+    if (
+        budget
+        and budget.packing
+        and admission.macos_fixed(budget.packing, None)
+    ):
         # What a VM made by hand is held to; a suite queue's are not
         # counted against it.
-        mem_limit_mb, counted = fixed_count(budget)
+        mem_limit_mb, counted = admission.fixed_count(budget)
         mem_free_mb = mem_limit_mb - sum(mb for _, mb in counted)
         mem_max_mb = mem_limit_mb
 

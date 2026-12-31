@@ -3,12 +3,12 @@ from pathlib import Path
 import pytest
 
 from ltvm_pkg import (
+    admission,
     disk_reserve,
     guest_reclaim,
     host_memory,
     mem_packing,
     mem_pool,
-    qemu_run,
     resource_estimate,
     suite_plan,
 )
@@ -158,7 +158,7 @@ def test_host_uses_observed_working_sets_for_its_own_guests(
     # macOS also caps the room at a share of all of the host's memory
     monkeypatch.setattr(host_memory, "_read_meminfo_mb", lambda key: 32768)
     monkeypatch.setattr(host_memory, "watch_reserve", lambda total: 4096)
-    monkeypatch.setattr(qemu_run, "_running_vms", lambda: [])
+    monkeypatch.setattr(admission, "_running_vms", lambda: [])
     monkeypatch.setattr(mem_packing, "cpu_busy", lambda window: 0.0)
     monkeypatch.setattr(guest_reclaim, "site_default", lambda: True)
     guests = [
@@ -176,7 +176,7 @@ def test_host_uses_observed_working_sets_for_its_own_guests(
         for i in range(3)
     ]
     monkeypatch.setattr(
-        qemu_run, "pooled_inputs", lambda packing: (guests, [], True)
+        admission, "pooled_inputs", lambda packing: (guests, [], True)
     )
 
     cap = sched.host(85, "this queue", {}, {})

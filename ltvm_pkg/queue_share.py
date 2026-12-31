@@ -73,7 +73,7 @@ LEFTOVER_SECONDS = 60
 ENTRY_BYTES = 1 << 20
 # Set by a suite queue on its ltvm children: the machine (VM or
 # cluster) they make, so a node of a cluster already partly running is
-# not held (qemu_run._share_shortfall).
+# not held (admission._share_shortfall).
 MACHINE_ENV = "LTVM_QUEUE_MACHINE"
 MIN_WEIGHT = 0.01
 MAX_WEIGHT = 1000.0

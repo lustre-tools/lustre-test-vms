@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_memory, qemu_run, vm_cluster, vm_commands
+from ltvm_pkg import admission, host_memory, qemu_run, vm_cluster, vm_commands
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
 from tests.ltvm_script import load_ltvm
@@ -108,7 +108,7 @@ class TestBudget:
         ).save()
         VMInfo(name="k-on", ip="10.0.0.8", pid=43, mem=1024).save()
         with patch.object(qemu_run, "is_running", return_value=True):
-            got = dict(qemu_run.running_vm_memory(overcommit=2.0))
+            got = dict(admission.running_vm_memory(overcommit=2.0))
         assert got == {"k-off": 8192, "k-on": 1024}
 
     @pytest.mark.usefixtures("reserved_packing")
@@ -122,7 +122,7 @@ class TestBudget:
         VMInfo(name="k-on", ip="10.0.0.8", pid=43, mem=4096).save()
         with (
             patch.object(qemu_run, "is_running", return_value=True),
-            patch.object(qemu_run, "resident_mb", return_value=1096),
+            patch.object(admission, "resident_mb", return_value=1096),
             patch.object(host_memory, "_memory_overcommit", return_value=2.0),
             patch.object(
                 host_memory,
@@ -130,7 +130,7 @@ class TestBudget:
                 return_value=host_memory.LiveMemory(20000),
             ),
         ):
-            room = qemu_run.live_headroom()
+            room = admission.live_headroom()
         # 3000 MiB to come from each: whole for k-off, half for k-on.
         assert room is not None
         assert room[0] == 20000 - 3000 - 1500 - 1024
@@ -279,7 +279,7 @@ class TestCluster:
             patch(
                 "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
             ),
-            patch("ltvm_pkg.qemu_run.running_vm_memory", return_value=[]),
+            patch("ltvm_pkg.admission.running_vm_memory", return_value=[]),
         ):
             vm_cluster._require_cluster_memory(nodes, 6144, {}, None, 0)
             with pytest.raises(SystemExit):

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    admission,
     bridge_addresses,
     disk_floor,
     disk_reserve,
@@ -128,7 +129,7 @@ def ram_room(
 def _first_mb(want: dict[str, Any]) -> int:
     """What is held for a waiting VM: its RAM, or nothing for a big one."""
     mb = int(queue_share.number(want.get("mem_mb")))
-    return mb if mb <= qemu_run.HELD_MB else 0
+    return mb if mb <= admission.HELD_MB else 0
 
 
 def _shortfall(
@@ -199,7 +200,7 @@ def launch(
         disk_reserve.reserve_dir() if plan.ram_dir is not None else None
     )
     with host_wait.Wait(
-        "whpx", f"VM '{vm.name}'", wait_seconds, qemu_run._MEMORY_POLL_SECONDS
+        "whpx", f"VM '{vm.name}'", wait_seconds, admission._MEMORY_POLL_SECONDS
     ) as wait:
         while True:
             try:
@@ -235,7 +236,7 @@ def launch(
                             return
             except (OSError, whpx.WhpxError) as exc:
                 qemu_run.die(f"{vm.name}: {exc}")
-            qemu_run.wait_launch(wait, *problem, {"mem_mb": vm.mem})
+            admission.wait_launch(wait, *problem, {"mem_mb": vm.mem})
 
 
 def _start(
