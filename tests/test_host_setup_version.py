@@ -253,10 +253,13 @@ class TestRunInstall:
     def test_macos_under_sudo_drops_to_the_user(self, tmp_path: Path) -> None:
         import pwd
 
-        me = pwd.getpwuid(update_check.os.getuid())
-        ok, calls = self._run(
-            tmp_path, "Darwin", 0, env={"SUDO_USER": me.pw_name}
+        me = pwd.struct_passwd(
+            ("alice", "x", 1234, 1234, "", "/home/alice", "/bin/sh")
         )
+        with patch("pwd.getpwnam", return_value=me):
+            ok, calls = self._run(
+                tmp_path, "Darwin", 0, env={"SUDO_USER": me.pw_name}
+            )
         assert ok
         cmd, kw = calls[0]
         assert cmd[0] == sys.executable
