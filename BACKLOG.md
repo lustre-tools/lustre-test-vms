@@ -124,7 +124,7 @@ memory savers (`docs/VM_EXIT_OVERHEAD.md`).
 Start once the single VM version is solid in real use.  Every node
 moves together, since Lustre compares times across nodes for leases
 and recovery.  A jump needs every node idle and nothing on the wire.
-Expect shmrdma-sized effort.  Three designs, cheapest to try first:
+Expect shmrdma-sized effort.  Two designs, cheapest to try first:
 
 - **Nest the cluster in one outer VM.**  The nodes run as KVM guests
   inside one VM that runs the single VM timewarp.  The outer kernel
@@ -158,34 +158,6 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   persistent node-to-node ssh connections the image now keeps
   (ControlMaster) would block every jump.  Exempt them or close them
   between commands.
-- **Host-side timewarp through KVM, no guest module.**  Works for every
-  guest kernel and for clusters without nesting.  A QEMU patch and a
-  coordinator; weeks.  Wanted for a single VM too, to be rid of the
-  module, if it is about as fast.  Only the jump has been tried; the rest
-  is from reading Linux 6.8 and QEMU 11.2:
-  - A vCPU blocked in KVM has nothing pending, so the module's tracking
-    of IPIs, timers and runnable tasks goes away.  QEMU knows its disk
-    requests in flight and the frames on `user` and `stream` netdevs, but
-    not vhost-net's, so start with forks, which have no vhost-net.  The
-    fork network's hub sees every frame between nodes and is the place
-    for a cluster's coordinator.
-  - The guest keeps its own clock source and its vDSO: about 60 ns for
-    four time reads, against 332 to 373 on the module's.
-  - KVM does not tell QEMU that a vCPU halted.  QEMU would poll the
-    per-vCPU `blocking` stat, then take every vCPU out of KVM_RUN to read
-    its TSC deadline, move `KVM_VCPU_TSC_OFFSET` and write the deadline
-    again so that KVM rearms the timer.  Under HVF and TCG QEMU handles
-    the halt itself.
-  - It is fast enough.  A small program on /dev/kvm (2026-12-31, 4 vCPUs,
-    no QEMU and no Linux guest) took 85 us from one jump to the next on an
-    Intel host nested under Hyper-V and 104 us on an EPYC 7551; 16 vCPUs
-    took about 220 us.  Past runs made about 70 jumps per skipped second,
-    so jumps would cost under 1% of the time they skip.  Most of a jump
-    is getting the vCPUs out of KVM_RUN.  Polling every 50 us rather than
-    all the time adds about 55 us, and KVM's halt polling adds 90 to 140,
-    so turn it off for the VM (`KVM_CAP_HALT_POLL`).
-  - Next: the same in QEMU with a Linux guest on a fork's network, one VM.
-  - A guest supervisor stays, for the time services and the runaway guard.
 
 ### Host and guest cost
 
