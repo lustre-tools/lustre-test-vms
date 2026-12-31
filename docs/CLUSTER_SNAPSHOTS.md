@@ -522,7 +522,8 @@ starts from the same saved state.  It is the default; `--no-snapshots`
 turns it off, and runs that may share a VM, a shape or host the queue
 cannot snapshot, and a round with no more runs than the host's VMs
 (each run has a machine of its own, and the snapshot would only cost
-its first job) run as before.  CLAUDE.md has the details.
+its first job) run as before.  [internals/bisect.md](internals/bisect.md)
+has the details.
 
 Restores of one snapshot do not hand the guest the same random
 numbers: 16 bytes read from /dev/urandom after each of two restores of

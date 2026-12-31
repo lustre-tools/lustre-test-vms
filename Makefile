@@ -39,7 +39,8 @@ test-fast:
 # These drive the real `ltvm` binary; they skip cleanly when the host
 # can't host them.  NB: tests/test_e2e/ is the live suite -- tests/e2e/
 # holds the three root-filesystem scripts, which write to / and must
-# only be run inside a throwaway machine (see CLAUDE.md).
+# only be run inside a throwaway machine (see
+# docs/internals/export-and-local-install.md).
 test-e2e:
 	$(PYTEST) tests/test_e2e/ -v --no-cov
 

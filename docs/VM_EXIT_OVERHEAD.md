@@ -128,7 +128,8 @@ guest that booted on the TSC to kvm-clock, and leaves it there.
 
 Binding each VM's QEMU to the CPUs of one L3 cache group is now the
 default on a bare-metal Linux host with more than one group
-(`ltvm_pkg/l3_bind.py`; CLAUDE.md "L3 binding").  On Zen 1 a group is
+(`ltvm_pkg/l3_bind.py`; "L3 binding" in
+[internals/vm-launch.md](internals/vm-launch.md)).  On Zen 1 a group is
 one CCX: 4 cores, 8 threads, 8 MB of L3; Sookie has 16.  Unbound, the
 scheduler moves a vCPU thread between CCXs and the guest loses its warm
 cache each time.  In the whole suite run above, binding alone took 9%

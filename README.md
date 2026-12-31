@@ -1122,7 +1122,9 @@ job already evicted `packing_evictions` times are never touched. When
 the host is short and the queue has nothing left it may pause or
 evict, it starts nothing more and says so in its log. Each setting is in
 `[memory]` (`packing_k`, `packing_soft`, `packing_hard`, `packing_kill`
-as MiB, `NG` or `N%`, and the rest in `CLAUDE.md`), and
+as MiB, `NG` or `N%`, and the rest in
+[memory-admission.md](docs/internals/memory-admission.md) and
+[queue-host-sharing.md](docs/internals/queue-host-sharing.md)), and
 `LTVM_SITE_CONFIG` points one run at its own file.
 
 A queue's guests are admitted on the CPU the host burns, not on the
@@ -1258,7 +1260,8 @@ has died drops out on its own, and one whose entry cannot be read
 counts as ordinary load.
 
 Two commands report what a scheduler above ltvm needs. Both take
-`--json`, with stable keys documented in `CLAUDE.md`:
+`--json`, with stable keys documented in
+[queue-host-sharing.md](docs/internals/queue-host-sharing.md):
 
 ```bash
 ltvm host capacity            # memory free to admit and what holds the
@@ -1701,9 +1704,11 @@ it each user keeps their own schedule, as before.
 
 ## More
 
-See [CLAUDE.md](CLAUDE.md) for the full developer reference. Agents get
-what they need from the `ltvm` skill above, which `ltvm install` links
-into their skill directories.
+To work on ltvm itself, start with [CLAUDE.md](CLAUDE.md): the rules for
+any change, and which file under [docs/internals/](docs/internals/)
+describes each part. Agents that use ltvm get what they need from the
+`ltvm` skill above, which `ltvm install` links into their skill
+directories.
 
 ltvm carries patches to QEMU.
 [docs/UPSTREAMING.md](docs/UPSTREAMING.md) lists the ones that could

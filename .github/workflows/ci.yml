@@ -43,7 +43,7 @@ jobs:
 
   # The suite must pass on a bare checkout (tests that need host tools
   # skip, naming them), at the 3.10 floor and on a current Python, and on
-  # macOS on Apple Silicon -- see "Test suite" in CLAUDE.md.
+  # macOS on Apple Silicon -- see docs/internals/testing.md.
   tests:
     strategy:
       fail-fast: false
