@@ -6,6 +6,7 @@ import fcntl
 import itertools
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -3018,6 +3019,51 @@ class TestKillQemu:
             qemu_run.kill_qemu(vm)
         mock_update.assert_not_called()
         assert [c.args[0][1] for c in sudo.mock_calls] == ["-15", "-9"]
+
+    def _kill_blocked(
+        self, tmp_vmdir: Path, exits_after: float
+    ) -> tuple[MagicMock, float]:
+        """kill_qemu of our own QEMU, which exits that long after SIGKILL."""
+        vm = _make_vm(tmp_vmdir)
+        vm.pid = 555
+        clock = [0.0]
+        killed: list[float] = []
+
+        def fake_kill(pid: int, sig: int) -> None:
+            if sig == signal.SIGKILL:
+                killed.append(clock[0])
+            if killed and clock[0] - killed[0] >= exits_after:
+                raise ProcessLookupError
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (
+            patch("ltvm_pkg.qemu_run.run"),
+            patch("ltvm_pkg.qemu_run.os.kill", side_effect=fake_kill),
+            patch("ltvm_pkg.qemu_run.time.sleep", side_effect=sleep),
+            patch("ltvm_pkg.qemu_run.is_running", return_value=True),
+            patch.object(VMInfo, "update_pid") as update,
+        ):
+            qemu_run.kill_qemu(vm)
+        return update, clock[0] - killed[0]
+
+    def test_waits_for_a_killed_qemu_blocked_on_disk(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """SIGKILL takes effect only when the I/O in progress ends."""
+        update, waited = self._kill_blocked(tmp_vmdir, 30)
+        update.assert_called_once_with(0)
+        assert 30 <= waited < 31
+
+    def test_killed_qemu_that_stays_is_not_called_another_users(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            self._kill_blocked(tmp_vmdir, 1e6)
+        err = capsys.readouterr().err
+        assert "has not exited" in err
+        assert "another user" not in err
 
 
 class TestPidfileFallback:
