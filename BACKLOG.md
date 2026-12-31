@@ -86,6 +86,12 @@ memory savers (`docs/VM_EXIT_OVERHEAD.md`).
   one-way completion signal from the guest (virtio-serial or vsock)
   avoids it.  The same channel is what timewarp for clusters needs to
   take ltvm's control traffic off the cluster network.
+- **Any command under timewarp, not only suites.**  `ltvm vm exec` runs
+  on ordinary time, and an ssh connection open for the length of the
+  command would hold the clock anyway.  `timewarp/guest.py` already takes
+  any command, so an option could start it detached and poll: short polls
+  3 s apart did not slow a run (recovery-small 138, 22 s with and
+  without), an open one did (52 s).
 - **Plan timewarp jobs by their timewarp time.**  Chunks are cut by
   ordinary durations, so under timewarp recovery chunks finish in
   minutes while sanity chunks set the tail.  Keep a second timing
@@ -155,8 +161,8 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
 - **Host-side timewarp through KVM, no guest module.**  Works for every
   guest kernel and for clusters without nesting.  A QEMU patch and a
   coordinator; weeks.  Wanted for a single VM too, to be rid of the
-  module, if it is about as fast.  Not started; it needs a KVM host to
-  measure on.  From reading Linux 6.8 and QEMU 11.2, nothing tried:
+  module, if it is about as fast.  Only the jump has been tried; the rest
+  is from reading Linux 6.8 and QEMU 11.2:
   - A vCPU blocked in KVM has nothing pending, so the module's tracking
     of IPIs, timers and runnable tasks goes away.  QEMU knows its disk
     requests in flight and the frames on `user` and `stream` netdevs, but
@@ -168,10 +174,17 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   - KVM does not tell QEMU that a vCPU halted.  QEMU would poll the
     per-vCPU `blocking` stat, then take every vCPU out of KVM_RUN to read
     its TSC deadline, move `KVM_VCPU_TSC_OFFSET` and write the deadline
-    again so that KVM rearms the timer.  Whether that is fast enough is
-    the open question.  Under HVF and TCG QEMU handles the halt itself.
-  - First step: a small program on /dev/kvm that times one such jump with
-    4 vCPUs, times the `jumps` in the `timewarp.json` of past runs.
+    again so that KVM rearms the timer.  Under HVF and TCG QEMU handles
+    the halt itself.
+  - It is fast enough.  A small program on /dev/kvm (2026-12-31, 4 vCPUs,
+    no QEMU and no Linux guest) took 85 us from one jump to the next on an
+    Intel host nested under Hyper-V and 104 us on an EPYC 7551; 16 vCPUs
+    took about 220 us.  Past runs made about 70 jumps per skipped second,
+    so jumps would cost under 1% of the time they skip.  Most of a jump
+    is getting the vCPUs out of KVM_RUN.  Polling every 50 us rather than
+    all the time adds about 55 us, and KVM's halt polling adds 90 to 140,
+    so turn it off for the VM (`KVM_CAP_HALT_POLL`).
+  - Next: the same in QEMU with a Linux guest on a fork's network, one VM.
   - A guest supervisor stays, for the time services and the runaway guard.
 
 ### Host and guest cost
