@@ -1,7 +1,8 @@
 # The suite queue: how it runs
 
 Read this before changing `suite_queue.py`, `queue_state.py`,
-`queue_scheduler.py`, `queue_ops.py`, `queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
+`queue_scheduler.py`, `queue_machines.py`, `queue_ops.py`,
+`queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
 `queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
 parts of `ltvm suite queue`:
 
@@ -59,6 +60,9 @@ timing store. The option defaults to off.
   which machine, from the room of the host (`refresh_resources`, every 5
   s), the machines that hold some of it (`allocations`) and the limits,
   `--set`'s included.  `suite_schedule.py` has the arithmetic.
+- `Machines` (`queue_machines.py`) makes a machine, or a fork of a
+  template, or a template, once the gates let it through, and destroys
+  it.  Its methods wait in the thread of the machine they are about.
 - `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
   machine has, and takes and restores the snapshots of `--snapshots`.
 - `Forks` (`queue_forks.py`) has the fork templates: which the pending
@@ -160,7 +164,7 @@ and a node that rebooted while the run went is a crash (saved, machine
 remade, rest retried); one found as the run ended keeps the results but
 the machine is still remade, and its times stay out of the store.
 
-Cluster creates run one at a time (`Queue.cluster_create`): two that
+Cluster creates run one at a time (`Machines.cluster_create`): two that
 each got part of their nodes would wait on each other for memory. The
 queue passes `--require-new` when creating a single VM or a single VM
 template. If another VM has taken the name since the queue checked it,
@@ -219,7 +223,7 @@ check is in [vm-disks.md](vm-disks.md)).  On 2026-12-17 a queue at
 host, other users' included, in its io-error state, and the workers died
 with ENOSPC tracebacks.
 
-Every create now waits (`Queue.disk_hold`, ahead of the memory gate,
+Every create now waits (`Machines.disk_hold`, ahead of the memory gate,
 whatever the packing mode) until each filesystem its disks go on -- the
 one holding `vm_state.OVERLAYS`, and a `--disk-dir` passed in
 `--create-opt`/`--cluster-create-opt` -- keeps the floor free after the

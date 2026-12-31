@@ -25,11 +25,19 @@ from ltvm_pkg import (
     queue_plan,
     queue_summary,
     suite_timings,
+    vm_fork,
 )
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg import suite_shape as ss
-from ltvm_pkg.vm_state import EXIT_ERROR, EXIT_OK, ClusterNotFound, VMNotFound
+from ltvm_pkg.vm_state import (
+    EXIT_ERROR,
+    EXIT_OK,
+    ClusterInfo,
+    ClusterNotFound,
+    VMInfo,
+    VMNotFound,
+)
 from tests.test_suite_plan import _script, _tree
 from tests.test_suite_queue import FakeOps, _args, _job, _pass, _queue
 
@@ -329,7 +337,7 @@ class TestClusterOps:
         assert ops.create("co1-cl", "cluster", source)
         _, argv, _, env = calls.pop()
         assert ("--no-fork" in argv) == (source is None)
-        assert env.get(sq.vm_fork.SOURCE_NODES) == (
+        assert env.get(vm_fork.SOURCE_NODES) == (
             str(source) if source else None
         )
         assert "--require-new" not in argv
@@ -354,7 +362,7 @@ class TestClusterOps:
         assert ops.create("co1-cl", "cluster")
         _, argv, _, env = calls.pop()
         assert ("--no-fork" in argv) is disable
-        assert sq.vm_fork.SOURCE_NODES not in env
+        assert vm_fork.SOURCE_NODES not in env
 
     def test_create_and_deploy_argv(self) -> None:
         ops = self._ops(cluster_create_opts=["--pin"], zfs=True)
@@ -442,8 +450,8 @@ class TestClusterOps:
                 get_nodes=lambda: [SimpleNamespace(name=n) for n in vms],
             )
 
-        monkeypatch.setattr(sq.VMInfo, "load", staticmethod(vm_load))
-        monkeypatch.setattr(sq.ClusterInfo, "load", staticmethod(cl_load))
+        monkeypatch.setattr(VMInfo, "load", staticmethod(vm_load))
+        monkeypatch.setattr(ClusterInfo, "load", staticmethod(cl_load))
 
     def test_owned_only_when_the_cluster_and_every_node_are(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1562,7 +1570,7 @@ class TestReviewFixes2:
         def no(name: str) -> Any:
             raise AssertionError(f"looked up cluster {name}")
 
-        monkeypatch.setattr(sq.ClusterInfo, "load", staticmethod(no))
+        monkeypatch.setattr(ClusterInfo, "load", staticmethod(no))
         ops = queue_ops.Ops({}, Path("/q"))
         ops.kinds["tt-q1"] = "single"
         assert ops._t("tt-q1").kind == "vm"
@@ -1745,7 +1753,7 @@ class TestChildren:
             kills.append(sig)
             killpg(pgid, sig)
 
-        monkeypatch.setattr(sq.os, "killpg", spy)
+        monkeypatch.setattr(os, "killpg", spy)
         p = subprocess.Popen(["sleep", "300"], start_new_session=True)
         ops = queue_ops.Ops({}, tmp_path)
         ops.cancel = threading.Event()
@@ -1767,7 +1775,7 @@ class TestChildren:
                 raise ProcessLookupError
             sent.append(sig)
 
-        monkeypatch.setattr(sq.os, "killpg", killpg)
+        monkeypatch.setattr(os, "killpg", killpg)
         monkeypatch.setattr(
             queue_base,
             "time",

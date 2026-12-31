@@ -29,6 +29,7 @@ from ltvm_pkg import (
     queue_ops,
     queue_plan,
     queue_summary,
+    suite_fork,
     suite_queue,
     suite_run,
     suite_timings,
@@ -416,21 +417,21 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tree = _tree(tmp_path, {"sanity.sh": "test_1() {\n\ttrue\n}\n"})
-    monkeypatch.setattr(suite_queue.suite_fork, "host_problem", lambda: None)
-    monkeypatch.setattr(suite_queue.suite_fork, "is_macos", lambda: False)
-    monkeypatch.setattr(suite_queue.suite_fork, "arch_for", lambda *a: "x86_64")
+    monkeypatch.setattr(suite_fork, "host_problem", lambda: None)
+    monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
+    monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
     monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
     artifact = tmp_path / "kernel"
     artifact.touch()
     monkeypatch.setattr(
-        suite_queue.suite_fork,
+        suite_fork,
         "resolve_os_artifacts",
         lambda *a, **kw: SimpleNamespace(
             image=artifact, kernel=artifact, arch="x86_64"
         ),
     )
     monkeypatch.setattr(
-        suite_queue.suite_fork, "qemu_binary_for_arch", lambda a: str(artifact)
+        suite_fork, "qemu_binary_for_arch", lambda a: str(artifact)
     )
     keys = {}
     for clock in ("ordinary", "timewarp"):
@@ -1789,26 +1790,26 @@ def test_unsaved_stop_is_reported_and_adoption_stops(
     ops.vms.add("tt-q1")
     q = _queue(tmp_path, [job], ops, timewarp=True)
     assert q.launch("tt-q1", job) is None
-    real_replace = suite_queue.os.replace
+    real_replace = os.replace
 
     def full(src: object, dst: object) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(suite_queue.os, "replace", full)
+    monkeypatch.setattr(os, "replace", full)
     stops = Mock(return_value=True)
     monkeypatch.setattr(suite_run, "stop_clock", stops)
     q.stop()
     assert "stop intent was not saved" in capsys.readouterr().err
-    monkeypatch.setattr(suite_queue.os, "replace", real_replace)
+    monkeypatch.setattr(os, "replace", real_replace)
     resumed = suite_queue.Queue(
         tmp_path, json.loads((tmp_path / queue_base.STATE).read_text()), ops
     )
-    monkeypatch.setattr(suite_queue.os, "replace", full)
+    monkeypatch.setattr(os, "replace", full)
     queue_command.prepare_resume(resumed)
     assert (
         "adopted timewarp stop intent was not saved" in capsys.readouterr().err
     )
-    monkeypatch.setattr(suite_queue.os, "replace", real_replace)
+    monkeypatch.setattr(os, "replace", real_replace)
     assert resumed.jobs()[0]["attempts"][0]["clock_stop_requested"]
 
 
@@ -1911,7 +1912,7 @@ def test_ordinary_stop_save_failure_has_no_clock_warning(
     def full(src: object, dst: object) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(suite_queue.os, "replace", full)
+    monkeypatch.setattr(os, "replace", full)
     q.stop()
     assert "timewarp stop intent" not in capsys.readouterr().err
 

@@ -241,12 +241,14 @@ def test_a_running_queue_stops_forking_an_edited_tree(
     fork.publish()
     assert fork.missing() == []
     queue = fork.queue
-    monkeypatch.setattr(queue, "gate", lambda *a: _edit(fork, "lnet.c"))
-    monkeypatch.setattr(queue, "tear_down", lambda *a: True)
+    monkeypatch.setattr(
+        queue.machines, "gate", lambda *a: _edit(fork, "lnet.c")
+    )
+    monkeypatch.setattr(queue.machines, "tear_down", lambda *a: True)
     monkeypatch.setattr(
         vm_fork.Template, "launch", lambda *a, **kw: pytest.fail("forked")
     )
-    assert queue.bring_up_fork("vf1", 1, fork.jobs[0]) is False
+    assert queue.machines.bring_up_fork("vf1", 1, fork.jobs[0]) is False
     assert suite_fork.STALE in (queue.qdir / "queue.log").read_text()
 
 
@@ -264,12 +266,12 @@ def test_a_staging_that_vanishes_during_the_check_is_not_forked(
         return answer
 
     monkeypatch.setattr(staging_sources, "needs_refresh", vanish)
-    monkeypatch.setattr(queue, "gate", lambda *a: None)
-    monkeypatch.setattr(queue, "tear_down", lambda *a: True)
+    monkeypatch.setattr(queue.machines, "gate", lambda *a: None)
+    monkeypatch.setattr(queue.machines, "tear_down", lambda *a: True)
     monkeypatch.setattr(
         vm_fork.Template, "launch", lambda *a, **kw: pytest.fail("forked")
     )
-    assert queue.bring_up_fork("vf1", 1, fork.jobs[0]) is False
+    assert queue.machines.bring_up_fork("vf1", 1, fork.jobs[0]) is False
     assert fork_cache.Cache._stale(path, {})
 
 
@@ -330,10 +332,10 @@ def test_a_tree_that_never_settles_is_built_once(
         builds.append(name)
         return built
 
-    monkeypatch.setattr(queue, "gate", lambda *a: None)
-    monkeypatch.setattr(queue, "_prepare_fork", prepare)
+    monkeypatch.setattr(queue.machines, "gate", lambda *a: None)
+    monkeypatch.setattr(queue.machines, "_prepare_fork", prepare)
     queue.forks.plan_pending()
-    queue.prepare_fork("one", queue.forks.pending.pop("one"), "vf1-t1")
+    queue.machines.prepare_fork("one", queue.forks.pending.pop("one"), "vf1-t1")
     assert len(builds) == 1
     assert "one" not in queue.forks.pending
     assert fork.jobs[0]["fork_fallback"]

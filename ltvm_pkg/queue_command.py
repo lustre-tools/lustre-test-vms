@@ -146,7 +146,7 @@ def prepare_resume(q: Queue) -> None:
                         f"{rec['name']}: save the dump and destroy the VM before resuming"
                     )
                 q.log(f"{rec['name']}: left by the last runner; destroying")
-                q.tear_down(rec["name"], shape)
+                q.machines.tear_down(rec["name"], shape)
             elif q.ops.exists(rec["name"], shape):
                 rec["destroyed"] = rec.get("up") or rec["created"]
                 rec["result"] = "not ours"

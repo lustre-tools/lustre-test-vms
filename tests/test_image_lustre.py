@@ -421,7 +421,7 @@ class TestQueue:
             (out / "tests" / "sanity.sh").write_text("run_test 1 x\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        monkeypatch.setattr(sq.subprocess, "run", debugfs)
+        monkeypatch.setattr(subprocess, "run", debugfs)
         with patch("ltvm_pkg.target_config.TargetConfig", self._tc(d)):
             img = queue_command.image_lustre_from_args(self._args())
             again = queue_command.image_lustre_from_args(self._args())

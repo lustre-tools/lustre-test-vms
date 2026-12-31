@@ -26,6 +26,7 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_forks,
+    queue_machines,
     queue_ops,
     queue_plan,
     queue_watch,
@@ -504,9 +505,9 @@ def test_a_queue_planned_before_whpx_became_the_default_does_not_fork(
     q.forks.ready[group] = digest
     q.forks.templates[digest] = template
     q.forks.leases[digest] = open(os.devnull)
-    monkeypatch.setattr(q, "gate", lambda *args: None)
-    monkeypatch.setattr(q, "tear_down", lambda *args: True)
-    assert q.bring_up_fork("tt-1", 1, job) is False
+    monkeypatch.setattr(q.machines, "gate", lambda *args: None)
+    monkeypatch.setattr(q.machines, "tear_down", lambda *args: True)
+    assert q.machines.bring_up_fork("tt-1", 1, job) is False
 
     assert q.forks.plan() == []
     assert "fork_group" not in job and job["fork_fallback"]
@@ -685,13 +686,13 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
     monkeypatch.setattr(
         q.forks, "plan", lambda **kw: [(j["fork_group"], j, {}) for j in jobs]
     )
-    monkeypatch.setattr(q, "prepare_fork", prepare)
-    monkeypatch.setattr(q, "bring_up_fork", fork)
+    monkeypatch.setattr(q.machines, "prepare_fork", prepare)
+    monkeypatch.setattr(q.machines, "bring_up_fork", fork)
     monkeypatch.setattr(
-        q, "bring_up", lambda *args: pytest.fail("ordinary start")
+        q.machines, "bring_up", lambda *args: pytest.fail("ordinary start")
     )
     monkeypatch.setattr(q, "launch", launch)
-    monkeypatch.setattr(q, "tear_down", lambda *args: True)
+    monkeypatch.setattr(q.machines, "tear_down", lambda *args: True)
     q.run()
     assert sorted(launches) == ["replay", "sanity"]
 
@@ -774,9 +775,9 @@ def test_resource_dispatch_admits_template_then_reserves_worker(
         ops.vms.add(name)
         return [VMInfo(name, "10.77.0.15", fork_mb=512)]
 
-    monkeypatch.setattr(q, "_prepare_fork", build)
+    monkeypatch.setattr(q.machines, "_prepare_fork", build)
     monkeypatch.setattr(
-        q, "check_fork_mount", lambda *args: "export MOUNT=yes\n"
+        q.machines, "check_fork_mount", lambda *args: "export MOUNT=yes\n"
     )
     monkeypatch.setattr(vm_fork.Template, "launch", fork)
     q.run()
@@ -819,19 +820,17 @@ def test_cluster_template_releases_create_lock_after_nodes_start(
 
     class Builder:
         def wait(self, timeout):
-            assert q.cluster_create.locked() == next(checks)
-            if q.cluster_create.locked():
+            assert q.machines.cluster_create.locked() == next(checks)
+            if q.machines.cluster_create.locked():
                 raise subprocess.TimeoutExpired("builder", timeout)
             return 0
 
-    monkeypatch.setattr(
-        suite_queue.subprocess, "Popen", lambda *a, **kw: Builder()
-    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: Builder())
     monkeypatch.setattr(
         q.ops, "_infos", lambda *a: [VMInfo(n, "") for n in nodes]
     )
     monkeypatch.setattr(qemu_run, "is_running", lambda vm: True)
-    assert q._prepare_fork("vf1-t1", job, {})
+    assert q.machines._prepare_fork("vf1-t1", job, {})
 
 
 def test_cancelled_template_does_not_wait_for_the_helper(tmp_path, monkeypatch):
@@ -856,9 +855,9 @@ def test_cancelled_template_does_not_wait_for_the_helper(tmp_path, monkeypatch):
         child.append(reader)
         return Builder()
 
-    monkeypatch.setattr(suite_queue.subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "Popen", popen)
     worker = threading.Thread(
-        target=q._prepare_fork, args=("vf1-t1", job, {}), daemon=True
+        target=q.machines._prepare_fork, args=("vf1-t1", job, {}), daemon=True
     )
     worker.start()
     try:
@@ -884,9 +883,9 @@ def test_template_with_no_pending_job_never_takes_admission(
         queue_ops.Ops(cfg, tmp_path),
     )
     monkeypatch.setattr(
-        q, "gate", lambda *args: pytest.fail("admitted a source")
+        q.machines, "gate", lambda *args: pytest.fail("admitted a source")
     )
-    q.prepare_fork("sanity", (1, job, {}), "vf1-t1")
+    q.machines.prepare_fork("sanity", (1, job, {}), "vf1-t1")
     assert not q.state["vms"]
 
 
@@ -1029,8 +1028,8 @@ def test_assigned_forks_retry_when_their_shared_template_is_evicted(tmp_path):
         job["fork_group"] = "shared"
         q.scheduler.reserve_job(f"tt-{idx}", job)
 
-    assert q.bring_up_fork("tt-1", 1, first) is None
-    assert q.bring_up_fork("tt-2", 2, second) is None
+    assert q.machines.bring_up_fork("tt-1", 1, first) is None
+    assert q.machines.bring_up_fork("tt-2", 2, second) is None
     assert "shared" in q.forks.pending
     assert not q.forks.ready
     assert q.forks.templates[digest].references == 0
@@ -1850,18 +1849,20 @@ def test_a_cluster_fork_does_not_wait_for_another_cluster(
     monkeypatch.setattr(suite_fork, "layout", lambda spec: None)
 
     def launch(self, name, owner, wait, *, layout, waits, stages):
-        held.append(q.cluster_create.locked())
+        held.append(q.machines.cluster_create.locked())
         waits["launch_lock"] = 40.0
         stages["load"] = 0.5
         return [VMInfo(f"{name}-{n}", "", last_boot=5) for n in ("a", "b")]
 
     monkeypatch.setattr(vm_fork.Template, "launch", launch)
     clock = iter([100.0, 145.0, 146.0])
-    monkeypatch.setattr(suite_queue, "time", MagicMock(wraps=time))
-    monkeypatch.setattr(suite_queue.time, "monotonic", lambda: next(clock))
-    with q.cluster_create:
+    monkeypatch.setattr(queue_machines, "time", MagicMock(wraps=time))
+    monkeypatch.setattr(queue_machines.time, "monotonic", lambda: next(clock))
+    with q.machines.cluster_create:
         worker = threading.Thread(
-            target=q.bring_up_fork, args=("tt-cl1", 1, job), daemon=True
+            target=q.machines.bring_up_fork,
+            args=("tt-cl1", 1, job),
+            daemon=True,
         )
         worker.start()
         worker.join(5)

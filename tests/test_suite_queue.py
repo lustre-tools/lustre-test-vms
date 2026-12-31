@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 
 from ltvm_pkg import (
     disk_usage,
+    mem_pool,
     queue_base,
     queue_command,
     queue_ops,
@@ -557,7 +559,7 @@ class TestWorkers:
         q.disk.page_reporting = True
         q.forks.ready["group"] = "digest"
         packing = sq.mem_packing.Packing(0.5, 4, 5, mode="pooled")
-        pool = sq.mem_pool.plan(10000, 2000, [], [], [], packing, True)
+        pool = mem_pool.plan(10000, 2000, [], [], [], packing, True)
         q.scheduler.capacity = suite_schedule.Host(
             8000, 4, 10, {}, {}, packing, pool, held={"tt-q1": 940}
         )
@@ -1730,7 +1732,7 @@ class TestCommand:
     )
     def test_unit_guest_launch_guard(self, argv: list[str], error: str) -> None:
         with pytest.raises(AssertionError, match=error):
-            sq.subprocess.run(argv, check=True)
+            subprocess.run(argv, check=True)
 
     def test_create_argv_passes_the_shape_through(self) -> None:
         ops = queue_ops.Ops(
@@ -1908,7 +1910,7 @@ class TestReviewFixes:
                 return 0
 
         monkeypatch.setenv("LTVM_OWNER_ID", "claude:someone")
-        monkeypatch.setattr(sq.subprocess, "Popen", Popen)
+        monkeypatch.setattr(subprocess, "Popen", Popen)
         ops = queue_ops.Ops({"owner": "suite-queue:/q"}, tmp_path)
         assert ops.destroy("tt-q1")
         assert seen["env"]["LTVM_OWNER_ID"] == "suite-queue:/q"
@@ -2130,7 +2132,7 @@ class TestDial:
             ran.append(argv)
             return argparse.Namespace(stdout="abc123\n")
 
-        monkeypatch.setattr(sq.subprocess, "run", run)
+        monkeypatch.setattr(subprocess, "run", run)
 
         def dial(*extra: str) -> Any:
             args = self._args(ltvm, tree, *extra)

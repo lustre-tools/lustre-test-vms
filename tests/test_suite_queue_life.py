@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -1004,7 +1005,7 @@ class TestClockStop:
         q, job, ops = _story(
             tmp_path, clock, [script, *rest], timewarp=True, **cfg
         )
-        assert q.bring_up("tt-q1", 1)
+        assert q.machines.bring_up("tt-q1", 1)
         q.scheduler.reserve_job("tt-q1", job)
         assert q.launch("tt-q1", job) is None
         looks = script.pop("looks", None)
@@ -1155,7 +1156,7 @@ class TestClockStop:
         assert (outcome.verdict, outcome.rebuild) == ("unstarted", True)
         assert job["attempts"] == [] and job["state"] == "pending"
         assert on_disk(tmp_path) == job
-        q.tear_down("tt-q1")
+        q.machines.tear_down("tt-q1")
         q.run()
         assert verdicts(job) == ["done"]
 
@@ -1363,7 +1364,7 @@ class TestClockStop:
             raise suite_run.TerminalChanged("sanity")
 
         monkeypatch.setattr(ops, "collect", changing)
-        assert q.bring_up("tt-q1", 1)
+        assert q.machines.bring_up("tt-q1", 1)
         assert q.launch("tt-q1", job) is None
         assert q.follow("tt-q1", job).verdict == "verification-failed"
         att = job["attempts"][0]
@@ -1450,7 +1451,7 @@ class TestClockStop:
             timewarp=True,
             job_timeout=5,
         )
-        replace, full = sq.os.replace, []
+        replace, full = os.replace, []
 
         def writing(src: Any, dst: Any) -> None:
             att = job["attempts"][-1] if job["attempts"] else {}
@@ -1459,7 +1460,7 @@ class TestClockStop:
                 raise OSError(errno.ENOSPC, "No space left on device")
             replace(src, dst)
 
-        monkeypatch.setattr(sq.os, "replace", writing)
+        monkeypatch.setattr(os, "replace", writing)
         q.run()
         assert len(full) == 1 and verdicts(job) == ["timeout", "done"]
         assert (

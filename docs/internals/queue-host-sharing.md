@@ -28,7 +28,7 @@ reserved count's reserve with its 8 GiB cap, not pooled admission's 4
 GiB, so Sookie keeps 8, 4 and 2 GiB), hard (half), kill (a quarter),
 resume halfway between hard and soft.  Under soft, or swap-out over
 `packing_swap_soft` MB/s or memory PSI some over `packing_psi`,
-`admitting()` is false and `Queue.gate` holds every create; creates are
+`admitting()` is false and `Machines.gate` holds every create; creates are
 also spaced `packing_stagger` (5 s) apart, but not forks, which do not
 boot, deploy or format.  Under hard (or PSI full over
 `packing_psi_hard`) it pauses a build, else the queue job with the least
@@ -76,14 +76,14 @@ left after this create would not take that queue's next machine; a
 machine that could never fit in the shared capacity is not waited for,
 and equal use never waits, so two queues cannot hold each other.
 
-The check runs twice: `Queue.share_hold` (from `gate`, polling
+The check runs twice: `Machines.share_hold` (from `gate`, polling
 `Ops.share_yield` every POLL_S), so a held queue does not spend create's
 `--wait`, and `admission._share_shortfall` under the launch lock, so the
 room a stopping VM frees goes to the queue furthest below its share
 whichever launch looks first.
 
 A queue reuses its machines, so it would never create again; when a job
-ends and jobs of the shape remain, `Queue.machine_yields` asks
+ends and jobs of the shape remain, `Machines.machine_yields` asks
 `Ops.share_release` (`queue_share.release_to`: `yield_to` with this
 queue's use taken without the machine, so two queues at their shares do
 not hand one back and forth) and destroys the machine instead of taking
@@ -165,7 +165,7 @@ the tree, image and host; forks that ask together share one check, which
 begins after they ask) and `launch_lock` (another machine's check), and
 its `fork_startup_s` leaves all of its waits out; `fork_stages` splits
 that time.  The queue's
-gates set `waiting` in the machine's record (`Queue.held`) and add the
+gates set `waiting` in the machine's record (`Machines.held`) and add the
 time to its `waits`; inside `ltvm create`, `launch_qemu` appends each
 change of reason to `vms/<name>.waits`, named by `LTVM_LAUNCH_WAITS`
 ([ltvm_pkg/launch_waits.py](../../ltvm_pkg/launch_waits.py)).  The "up after"

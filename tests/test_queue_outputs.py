@@ -76,7 +76,7 @@ class TestHold:
         ops.qdir = q.qdir
         q.registration = queue_share.register(ops.owner, q.qdir, 1.0)
         try:
-            q.share_hold("tt-q1", "single")
+            q.machines.share_hold("tt-q1", "single")
         finally:
             assert q.registration is not None
             q.registration.close()
@@ -120,8 +120,8 @@ class TestHold:
         ops = ShareOps({"sanity": [_pass(["1"])]})
         ops.holds = 5
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.share_hold("tt-q1", "single")
-        assert not q.machine_yields("tt-q1", "single")
+        q.machines.share_hold("tt-q1", "single")
+        assert not q.machines.machine_yields("tt-q1", "single")
         assert ops.asked == 0 and ops.released == 0
 
     def test_children_name_their_machine(self) -> None:

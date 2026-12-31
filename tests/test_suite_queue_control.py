@@ -23,6 +23,7 @@ from ltvm_pkg import (
     queue_base,
     queue_command,
     queue_control,
+    queue_machines,
     queue_ops,
     queue_watch,
     suite_schedule,
@@ -304,8 +305,8 @@ class TestSet:
         q.disk = queue_watch.DiskWatch(q, 15 * G, statvfs=_statvfs({"/": 0}))
         q.disk.wait = lambda seconds: None  # type: ignore[method-assign]
         rec = q.vm_record("tt-q2", 2)
-        with pytest.raises(sq.Retire):
-            q.gate("tt-q2")
+        with pytest.raises(queue_machines.Retire):
+            q.machines.gate("tt-q2")
         assert q.scheduler.retire("single", 2)
         assert not q.scheduler.retire("single", 1)
         assert rec["destroyed"] is None  # bring_up marks it, not gate
@@ -592,7 +593,7 @@ class TestNoSpace:
                 raise OSError(errno.ENOSPC, "No space left on device")
             real(fd)
 
-        monkeypatch.setattr(sq.os, "fsync", fsync)
+        monkeypatch.setattr(os, "fsync", fsync)
         q.state["marker"] = 1
         q.save()
         assert _unsaved(q)
