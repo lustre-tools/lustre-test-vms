@@ -47,6 +47,7 @@ from pathlib import Path
 from . import (
     host_cpufreq,
     host_ksm,
+    host_map_count,
     host_nics,
     host_setup,
     host_setup_version,
@@ -495,8 +496,9 @@ def left_in_place(s: Survey, c: Choices | None = None) -> list[str]:
         "...): other software may use them",
         "/etc/modules-load.d/br_netfilter.conf, and net.ipv4.ip_forward "
         "until the next reboot",
-        "the CPU governor, the KSM settings, the vhost_net module and the "
-        "group of /dev/vhost-net as install set them, until the next reboot",
+        "the CPU governor, the KSM settings, vm.max_map_count, the "
+        "vhost_net module and the group of /dev/vhost-net as install set "
+        "them, until the next reboot",
         "the subordinate uid and gid ranges in /etc/subuid and /etc/subgid, "
         "which rootless podman uses",
         "membership of the kvm group",
@@ -912,6 +914,7 @@ def _linux_files() -> str | None:
         DK_FILTER,
         host_cpufreq.TMPFILES,
         host_ksm.TMPFILES,
+        host_map_count.CONF,
         vhost_net.MODULES_LOAD,
         vhost_net.UDEV_RULE,
     )

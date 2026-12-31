@@ -622,6 +622,19 @@ def _isolate_ksm(_scratch_base: Path) -> object:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_map_count(_scratch_base: Path) -> object:
+    """Keep doctor, install and forks off the host's real
+    vm.max_map_count and /etc/sysctl.d.  No file reads as macOS."""
+    tmp = _scratch(_scratch_base, "map-count")
+    with (
+        patch("ltvm_pkg.host_map_count.SYSCTL", tmp / "max_map_count"),
+        patch("ltvm_pkg.host_map_count.CONF", tmp / "00-ltvm-map-count.conf"),
+        patch("ltvm_pkg.host_map_count.SYSCTL_DIRS", (tmp,)),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_podman_preflight() -> object:
     """Suppress the macOS podman-machine preflight for unit tests.
 

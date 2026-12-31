@@ -1215,6 +1215,14 @@ the extra NICs start at eth2.
 KSM merges the memory a fork has written, unless the queue was given
 `--no-ksm`. Pages it has not written stay shared with the template.
 
+The memory a fork gives back splits its RAM into many small mappings, up
+to 32 per MiB, and QEMU aborts when it reaches the host's
+`vm.max_map_count`. `ltvm install` and `ltvm doctor --fix` raise that to
+1048576, now and at boot (`/etc/sysctl.d/00-ltvm-map-count.conf`), enough
+for guests of up to 31.5 GiB. They leave a higher value alone, and write
+no file where another sysctl.d file sets the limit. The kernel's default
+is 65530.
+
 One thing differs in a forked guest. It boots without `init_on_free=1`,
 which ordinary VMs get on a host with KSM: in a fork it costs guest CPU
 and saves little memory. So a test that reads freed memory may see its

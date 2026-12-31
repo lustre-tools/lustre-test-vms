@@ -5634,6 +5634,13 @@ def _check_ksm(fix: bool) -> tuple[int, int]:
     return _print_lines(*host_ksm.doctor_report(fix))
 
 
+def _check_map_count(fix: bool) -> tuple[int, int]:
+    """The host's vm.max_map_count.  Returns (issues, failures)."""
+    from ltvm_pkg import host_map_count
+
+    return _print_lines(*host_map_count.doctor_report(fix))
+
+
 def _check_podman_machine() -> tuple[int, int]:
     """macOS: the podman machine's memory.  Returns (issues, failures)."""
     from . import host_setup
@@ -5751,6 +5758,7 @@ def _run_checks(args: argparse.Namespace) -> Iterator[tuple[int, int]]:
         yield _check_subids()
     yield _check_cpufreq(fix)
     yield _check_ksm(fix)
+    yield _check_map_count(fix)
 
     # Disk-usage probe.  Always prints the info line so the user has a
     # capacity reference; counts as an issue only when free space is
