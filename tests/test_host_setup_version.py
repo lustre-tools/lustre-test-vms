@@ -385,6 +385,7 @@ class TestUpdateRunsInstall:
         assert rc == EXIT_ERROR
         assert "`ltvm install` failed" in capsys.readouterr().err
 
+    @pytest.mark.usefixtures("state")
     def test_a_full_install_after_a_failed_update(
         self,
         tmp_path: Path,

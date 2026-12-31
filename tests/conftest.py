@@ -449,12 +449,15 @@ def _isolate_user_state(
     claims.chmod(0o1777)
     monkeypatch.setattr("ltvm_pkg.vm_claim.CLAIMS_DIR", claims)
     # Whether a missing claims dir can be made is asked of its parent,
-    # and VM names are registered under a lock beside it: both the real
-    # /opt/qemu-vms otherwise, which a CI runner has not got -- making
-    # it went to the real sudo.
+    # and VM names and addresses are given out under locks beside it: all
+    # the real /opt/qemu-vms otherwise, which a CI runner has not got --
+    # making it went to the real sudo.
     monkeypatch.setattr("ltvm_pkg.vm_claim.VM_DIR", root)
     monkeypatch.setattr(
         "ltvm_pkg.vm_net._HOSTS_LOCK_PATH", root / ".hosts.lock"
+    )
+    monkeypatch.setattr(
+        "ltvm_pkg.vm_net._IP_LOCK_PATH", root / ".ip-alloc.lock"
     )
     # The update check has no kill switch and would otherwise `git
     # ls-remote` once per test, so it is patched out.  Telemetry needs
@@ -507,6 +510,8 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
     that needs its own directory patches SOCKETS again inside this one.
     """
     with (
+        # The launch locks are here: a test held up the host's own starts.
+        patch("ltvm_pkg.vm_state.VM_DIR", _scratch(_scratch_base, "vm-dir")),
         patch("ltvm_pkg.vm_state.SOCKETS", _scratch(_scratch_base, "sockets")),
         patch(
             "ltvm_pkg.refusal_log.path",
