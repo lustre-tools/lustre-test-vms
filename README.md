@@ -1628,6 +1628,10 @@ ltvm skills --uninstall  # remove the links this checkout made
 ltvm doctor              # reports missing links; `--fix` makes them
 ```
 
+The skill's `SKILL.md` has the ordinary session; the files in its
+`references/` hold the rest, one per task, and an agent reads one when it
+needs it.
+
 They are symlinks into the checkout, so `git pull` or `ltvm update` keeps
 them current. A skill directory of the same name that you wrote yourself
 is never replaced.
