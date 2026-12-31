@@ -420,7 +420,7 @@ builds all of them, for every distro and host architecture and for
 macOS, each on a native runner. Start it from the Actions tab on the
 branch that bumps the version. It publishes nothing: the archives are the
 run's artifacts, with the sources of the LGPL libraries in the macOS
-one. The two sections below say what becomes of them, and how to build
+one beside it. The two sections below say what becomes of them, and how to build
 one by hand.
 
 ```bash
@@ -496,5 +496,6 @@ the Homebrew packages the build needs.
    - the QEMU source tarball and the patches the build applied, which
      are in the archive's `share/doc/ltvm-qemu/`;
    - the source of each LGPL library in the archive (glib, gettext),
-     with Homebrew's patch and formula for it.  The notes of release
-     `qemu-macos-11.1.3-1` show how.
+     with Homebrew's patch and formula for it, as
+     `shmrdma/macos/lgpl-sources.py` fetches them.  The notes of release
+     `qemu-macos-11.2.0-2` show how.
