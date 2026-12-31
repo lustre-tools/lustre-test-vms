@@ -20,6 +20,7 @@ from . import (
     guest_reclaim,
     host_dump,
     host_wait,
+    launch_hold,
     p2pmem,
     page_reporting,
     qemu_run,
@@ -205,7 +206,7 @@ def launch(
                 with whpx.network_launch():
                     guest_socket = whpx.ensure_network()
                     with (
-                        qemu_run._launch_lock(),
+                        launch_hold._launch_lock(),
                         disk_reserve.host_lock(reserve_dir)
                         if reserve_dir is not None
                         else nullcontext(),

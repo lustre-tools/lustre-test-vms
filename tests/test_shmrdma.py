@@ -283,7 +283,7 @@ def test_daemon_starts_outside_the_launch_lock(
     vm = _make_vm(tmp_vmdir)
     vm.shmrdma = "auto"
     vm.save()
-    with patch("ltvm_pkg.qemu_run._launch_lock", lock):
+    with patch("ltvm_pkg.launch_hold._launch_lock", lock):
         _run_launch(vm, _LaunchHarness())
     ensure.assert_called_once()
 
@@ -723,7 +723,7 @@ def test_daemon_starts_when_scope_refused(
 def test_stop_refuses_with_vms(tmp_vmdir: Path) -> None:  # noqa: F811
     d = shmrdma.Daemon("tester", os.geteuid(), tmp_vmdir)
     with (
-        patch("ltvm_pkg.qemu_run._launch_lock") as launch_lock,
+        patch("ltvm_pkg.launch_hold._launch_lock") as launch_lock,
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch.object(shmrdma.Daemon, "pid", return_value=4242),
         patch("ltvm_pkg.shmrdma.attached_vms", return_value=["co1-a"]),
@@ -1237,7 +1237,7 @@ def test_stop_holds_the_daemon_lock(tmp_vmdir: Path) -> None:  # noqa: F811
             os.close(fd)
 
     with (
-        patch("ltvm_pkg.qemu_run._launch_lock"),
+        patch("ltvm_pkg.launch_hold._launch_lock"),
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch.object(shmrdma.Daemon, "pid", side_effect=[4242, 4242, 4242, 0]),
         patch("ltvm_pkg.shmrdma.attached_vms", return_value=[]),

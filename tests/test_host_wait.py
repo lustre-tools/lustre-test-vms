@@ -629,7 +629,7 @@ class TestWindows:
         plan = SimpleNamespace(ram_dir=None)
         monkeypatch.setattr(w.whpx, "network_launch", nullcontext)
         monkeypatch.setattr(w.whpx, "ensure_network", lambda: "net")
-        monkeypatch.setattr(w.qemu_run, "_launch_lock", nullcontext)
+        monkeypatch.setattr(w.launch_hold, "_launch_lock", nullcontext)
         monkeypatch.setattr(w.qemu_run, "is_running", lambda vm: False)
         monkeypatch.setattr(w.qemu_run, "_MEMORY_POLL_SECONDS", 0.01)
         monkeypatch.setattr(

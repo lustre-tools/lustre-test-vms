@@ -1,7 +1,7 @@
 """VMs that are being started: admitted, with no QEMU pid recorded yet.
 
 A start checks the host for room under the launch lock
-(``qemu_run._launch_lock``), takes a hold on its VMs there, and starts
+(``_launch_lock``), takes a hold on its VMs there, and starts
 QEMU with only the hold, so starts overlap.  Whatever counts running VMs
 (``qemu_run._running_vms``) counts a held VM too, at pid 0, holding none
 of the memory it will use.
@@ -29,12 +29,17 @@ import fcntl
 import os
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    contextmanager,
+    suppress,
+)
 from pathlib import Path
 from typing import Any
 
 from . import queue_share, vm_state
-from .priv import ensure_lock_file
+from .priv import ensure_dir, ensure_lock_file
 from .vm_state import VMInfo
 
 # How long another process may look at a lock file (held) and so keep it
@@ -46,6 +51,49 @@ RESERVE_PREFIX = "r-"
 
 class Starting(RuntimeError):
     """Another ltvm is starting the VM."""
+
+
+@contextmanager
+def _launch_lock() -> Iterator[None]:
+    """Serialise the check for room with the count of what it lets
+    through.
+
+    Two launches that each find room in the same free memory would
+    otherwise both start and overcommit the host, and memory freed by a
+    stopping VM wakes every waiting ``--wait`` at once.  Held until the
+    new VMs are (``hold``), with the CPUs they take recorded, or
+    their pids are.
+
+    Two files, for an older ltvm in the same VM directory.  It starts
+    its QEMU under ``.launch.lock`` alone and knows no holds, so every
+    start shares that one (_older_kept_out) until its pids are recorded.
+    """
+    with _older_kept_out(), _flock(".admit.lock", fcntl.LOCK_EX):
+        yield
+
+
+def _older_kept_out() -> AbstractContextManager[None]:
+    return _flock(".launch.lock", fcntl.LOCK_SH)
+
+
+@contextmanager
+def _flock(name: str, mode: int) -> Iterator[None]:
+    path = vm_state.VM_DIR / name
+    ensure_dir(path.parent)
+    try:
+        ensure_lock_file(path)
+    except (OSError, RuntimeError):
+        pass
+    try:
+        fh = open(path, "a")
+    except PermissionError:
+        fh = open(path)
+    with fh:
+        fcntl.flock(fh, mode)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def _path(name: str) -> Path:

@@ -28,6 +28,7 @@ from ltvm_pkg import (
     host_dump,
     host_memory,
     l3_bind,
+    launch_hold,
     mem_packing,
     mem_pool,
     mem_snapshot,
@@ -2274,7 +2275,7 @@ class TestLaunch:
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
-        monkeypatch.setattr(qemu_run, "_launch_lock", launch_lock)
+        monkeypatch.setattr(launch_hold, "_launch_lock", launch_lock)
         monkeypatch.setattr(whpx_launch, "prepare", prepare)
         monkeypatch.setattr(whpx, "ensure_network", step("network", False))
         monkeypatch.setattr(whpx, "memory_shortfall", step("admit", True))
@@ -2304,8 +2305,8 @@ class TestLaunch:
         monkeypatch.setattr(qemu_run, "_running_vms", _returns([]))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
-        monkeypatch.setattr(qemu_run, "_launch_lock", nullcontext)
-        monkeypatch.setattr(qemu_run, "_older_kept_out", nullcontext)
+        monkeypatch.setattr(launch_hold, "_launch_lock", nullcontext)
+        monkeypatch.setattr(launch_hold, "_older_kept_out", nullcontext)
         monkeypatch.setattr(qemu_run.launch_hold, "hold", nullcontext)
         monkeypatch.setattr(qemu_run, "_refuse_started", _returns(None))
         monkeypatch.setattr(qemu_run, "_claim", _returns(None))

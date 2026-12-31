@@ -1049,14 +1049,12 @@ def daemon_cpus() -> str:
 
 def stop_daemon(force: bool = False) -> str:
     """Stop this user's shmrdmad; refuse while VMs use it unless *force*."""
-    from .qemu_run import _launch_lock
-
     d = daemon(create=False)
     # Under the launch lock, no start can take its hold (launch_hold)
     # between the count of the daemon's VMs and the kill.  Then the
     # daemon's lock, in the order a launch takes them, so a `vm shmrdmad
     # start` cannot slip a new daemon in before the files are removed.
-    with _launch_lock():
+    with launch_hold._launch_lock():
         if not d.pid():
             return "shmrdmad is not running"
         with _daemon_lock(d):

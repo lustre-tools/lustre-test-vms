@@ -22,6 +22,7 @@ from ltvm_pkg import (
     host_ksm,
     host_memory,
     host_wait,
+    launch_hold,
     launch_waits,
     mem_packing,
     mem_pool,
@@ -2726,7 +2727,7 @@ class TestLaunchWaitsForMemory:
             return next(answers)
 
         with (
-            patch("ltvm_pkg.qemu_run._launch_lock", lock),
+            patch("ltvm_pkg.launch_hold._launch_lock", lock),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
             patch("ltvm_pkg.qemu_run._memory_shortfall", side_effect=shortfall),
@@ -2760,7 +2761,7 @@ class TestLaunchWaitsForMemory:
                     return True
             return False
 
-        with qemu_run._launch_lock():
+        with launch_hold._launch_lock():
             assert refused(".admit.lock", fcntl.LOCK_EX)
             # What an older ltvm's launch asks for.
             assert refused(".launch.lock", fcntl.LOCK_EX)
@@ -2786,7 +2787,7 @@ class TestLaunchTogether:
         def start(vm: VMInfo, **_kw: object) -> None:
             self.events.append(vm.name)
 
-        monkeypatch.setattr(qemu_run, "_launch_lock", lock)
+        monkeypatch.setattr(launch_hold, "_launch_lock", lock)
         monkeypatch.setattr(qemu_run, "_start_qemu", start)
         monkeypatch.setattr(qemu_run, "is_running", lambda vm: False)
         monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
@@ -2862,7 +2863,7 @@ class TestLaunchTogether:
 
         full = TestLaunchWaitsForMemory.FULL
         answers = iter([full, None])
-        monkeypatch.setattr(qemu_run, "_launch_lock", lock)
+        monkeypatch.setattr(launch_hold, "_launch_lock", lock)
         monkeypatch.setattr(
             qemu_run, "_memory_shortfall", lambda *_vms, **_kw: next(answers)
         )

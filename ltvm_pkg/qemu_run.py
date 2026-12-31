@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import configparser
 import contextlib
-import fcntl
 import functools
 import hashlib
 import math
@@ -64,7 +63,7 @@ from .kernel_store import initramfs_for
 from .mem_packing import resident_mb
 from .nic_cmdline import fork_nics, network_names, prefixes
 from .nic_spec import NicSpec, speed_device_opts
-from .priv import ensure_dir, ensure_lock_file, invoking_user, sudo_run
+from .priv import invoking_user, sudo_run
 from .vm_state import (
     BRIDGE,
     EXIT_ERROR,
@@ -1076,49 +1075,6 @@ def _pooled_cpu_shortfall(
     return _Shortfall("\n".join(lines), vcpus <= limit)
 
 
-@contextmanager
-def _launch_lock() -> Iterator[None]:
-    """Serialise the check for room with the count of what it lets
-    through.
-
-    Two launches that each find room in the same free memory would
-    otherwise both start and overcommit the host, and memory freed by a
-    stopping VM wakes every waiting ``--wait`` at once.  Held until the
-    new VMs are (launch_hold), with the CPUs they take recorded, or
-    their pids are.
-
-    Two files, for an older ltvm in the same VM directory.  It starts
-    its QEMU under ``.launch.lock`` alone and knows no holds, so every
-    start shares that one (_older_kept_out) until its pids are recorded.
-    """
-    with _older_kept_out(), _flock(".admit.lock", fcntl.LOCK_EX):
-        yield
-
-
-def _older_kept_out() -> contextlib.AbstractContextManager[None]:
-    return _flock(".launch.lock", fcntl.LOCK_SH)
-
-
-@contextmanager
-def _flock(name: str, mode: int) -> Iterator[None]:
-    path = vm_state.VM_DIR / name
-    ensure_dir(path.parent)
-    try:
-        ensure_lock_file(path)
-    except (OSError, RuntimeError):
-        pass
-    try:
-        fh = open(path, "a")
-    except PermissionError:
-        fh = open(path)
-    with fh:
-        fcntl.flock(fh, mode)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
-
-
 def is_running(vm: VMInfo) -> bool:
     """True iff vm.pid is alive AND points at a qemu process for this VM.
 
@@ -1822,7 +1778,7 @@ def keep_room(vms: Sequence[VMInfo]) -> Iterator[set[str]]:
     that has since filled up refuses to have the VM back.
     """
     with contextlib.ExitStack() as holds:
-        with _launch_lock():
+        with launch_hold._launch_lock():
             kept = {vm.name for vm in vms if not vm.backend and is_running(vm)}
             try:
                 holds.enter_context(launch_hold.hold(sorted(kept)))
@@ -2002,7 +1958,7 @@ def launch_together(
     with contextlib.ExitStack() as holds:
 
         def take(loads: dict[int, float]) -> list[_Place]:
-            holds.enter_context(_older_kept_out())
+            holds.enter_context(launch_hold._older_kept_out())
             if not kept:
                 try:
                     holds.enter_context(launch_hold.hold(v.name for v in vms))
@@ -2157,7 +2113,7 @@ def _admit(
                 asked = time.monotonic()
                 if held_for:
                     _add_wait(waits, held_for, asked - since)
-                with _launch_lock():
+                with launch_hold._launch_lock():
                     _add_wait(waits, "launch_lock", time.monotonic() - asked)
                     # Whoever reserved the room may have ended since.
                     if admitted():

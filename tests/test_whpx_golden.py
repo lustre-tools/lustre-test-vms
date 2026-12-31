@@ -20,6 +20,7 @@ from ltvm_pkg import (
     host_dump,
     image_store,
     kernel_store,
+    launch_hold,
     qemu_run,
     vm_commands,
     whpx,
@@ -97,7 +98,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         monkeypatch.setattr(f"ltvm_pkg.{module}.is_macos", _returns(False))
     monkeypatch.setattr(image_store, "check_backing", _returns())
     monkeypatch.setattr(kernel_store, "check_kernel", _returns())
-    monkeypatch.setattr(qemu_run, "_launch_lock", nullcontext)
+    monkeypatch.setattr(launch_hold, "_launch_lock", nullcontext)
     for name in (
         "host_problem",
         "ensure_qemu",
