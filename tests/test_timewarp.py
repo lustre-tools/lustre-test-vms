@@ -2622,7 +2622,7 @@ def test_ordinary_queue_rejects_timewarp_result_directory(
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
-def test_cleanup_failure_preserves_failed_row_after_retry(
+def test_cleanup_failure_ends_a_suite_run_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acknowledged: bool
 ) -> None:
     job = _job("sanity", ["1"], 5)
@@ -2631,8 +2631,7 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
     ops = FakeOps(
         {
             "sanity": [
-                {"verdict": "done", "rc": 125, "results": [("1", "FAIL", 1)]},
-                _pass(["1"]),
+                {"verdict": "done", "rc": 125, "results": [("1", "FAIL", 1)]}
             ]
         }
     )
@@ -2651,28 +2650,26 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
         ).rebuild
     assert first["verdict"] == "cleanup-failed"
     assert first["counts"]["FAIL"] == 1
-    assert job.state == "pending" and job.only is None
-    assert q.attempts.launch("tt-q1", job) is None
-    assert q.attempts.follow("tt-q1", job).verdict == "done"
+    assert job.state == "failed"
     rows = queue_summary.job_results(tmp_path, job)
     assert rows["1"]["status"] == "FAIL"
     summary = queue_summary.summarize(tmp_path, q.state)
-    assert summary["jobs"][0]["result"] == "fail"
+    assert summary["jobs"][0]["result"] == "cleanup-failed"
     assert summary["suites"][0]["fail"] == 1
 
 
-def test_cleanup_failure_retries_only_missing_known_tests(
+def test_cleanup_failure_leaves_only_what_did_not_start(
     tmp_path: Path,
 ) -> None:
-    job = _job("sanity", ["1", "2", "3"], 5)
+    job = _job("sanity", ["1", "2", "3", "4"], 5)
     ops = FakeOps(
         {
             "sanity": [
                 {
                     "verdict": "done",
                     "rc": 125,
-                    "results": [("1", "FAIL", 1), ("3", "PASS", 1)],
-                    "unfinished": "2",
+                    "results": [("1", "FAIL", 1), ("2", "PASS", 1)],
+                    "unfinished": "3",
                 }
             ]
         }
@@ -2684,7 +2681,7 @@ def test_cleanup_failure_retries_only_missing_known_tests(
     assert q.collector.finish_attempt(
         "tt-q1", job, "cleanup-failed", status, None
     ).rebuild
-    assert job.only == ["2"]
+    assert job.only == ["4"] and job.attempts[0]["interrupted"] == "3"
 
 
 def test_terminal_verification_recovers_after_execution_deadline(

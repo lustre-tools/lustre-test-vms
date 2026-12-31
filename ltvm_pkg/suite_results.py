@@ -852,6 +852,13 @@ def document(root: Path) -> dict[str, Any]:
                         "its results could not be collected",
                     }
                 )
+        into["errors"] += [
+            {
+                "run": str(att["run_id"]),
+                "error": f"ended with: {att['verdict']}, in no known subtest",
+            }
+            for att in queue_summary.in_no_subtest(job, history)
+        ]
         label = results[job.id]
         labels[tag].add(label)
         if label in ("pending", "running"):

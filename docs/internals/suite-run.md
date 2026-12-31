@@ -131,8 +131,8 @@ pins it.
 
 Inputs it cannot resolve (bash `$RANDOM`) are listed as `unknown`.  A
 field it cannot read goes under `errors`; a record never fails a run.
-The queue logs how a retry's inputs differ from its first attempt's
-(`run_record.diff`); `suite run` has no retry to compare.
+The queue logs how a later attempt's inputs differ from the first one's
+(`run_record.diff`); `suite run` has only one.
 
 ## Short timeouts: `--short-timeouts`
 
@@ -227,7 +227,7 @@ script (parallel-scale-nfsv3) keeps file order.
 
 Because the order is a sort by key, two subtests keep their relative
 order in any selection with the same seed: a narrower `--only`, a queue
-job, a retry.
+job, what is left of one.
 
 ltvm computes the same order (`random_order.order`) on the host.  With
 no seed it picks one (`new_seed`, below 10^9), prints it on stderr with
@@ -252,8 +252,8 @@ job's subtests in file order first, so `tests`, `only` and the plan's
 spans stay in file order, and `order` in the job is its run order.
 Every job's run gets the seed (a job run whole too), and the worker's
 progress and `remainder` read the attempt's subtests in run order
-(`run_order`): a crash retries from the interrupted subtest and the
-rest of the run order, a hang or loss from the one after.  Kept mounts
+(`run_order`): after a crash, a hang or a loss the job goes on with the
+one after the interrupted subtest in that order.  Kept mounts
 and snapshots are unchanged: the mount-state check still decides
 whether a mount is reused.  Mandatory subtests are judged by name, so
 `--require` checks them whatever the order.  Each attempt's check is in

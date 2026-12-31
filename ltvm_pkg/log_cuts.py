@@ -72,13 +72,20 @@ class Cuts:
         A suite whose script runs another's (parallel-scale-nfsv3) may
         print that one's name, so in a log of a single suite the
         subtest's name is enough."""
-        any_suite = suite not in self.suites and len(self.suites) == 1
         return [
             c
             for c in self._by_test.get(test, ())
-            if (any_suite or c.suite == suite)
-            and iteration in (None, c.iteration)
+            if self._is_of(c, suite) and iteration in (None, c.iteration)
         ]
+
+    def _is_of(self, cut: Cut, suite: str) -> bool:
+        return cut.suite == suite or (
+            suite not in self.suites and len(self.suites) == 1
+        )
+
+    def started(self, suite: str) -> set[str]:
+        """The subtests of *suite* that start in the log."""
+        return {c.test for c in self.cuts if self._is_of(c, suite)}
 
     def last_open(self) -> Cut | None:
         """The subtest the log ends in."""

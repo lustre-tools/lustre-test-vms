@@ -420,8 +420,8 @@ the run's inputs.json says how it began: `snapshot` (the first job, on
 the mount just saved), `restore` (with `restore_s` and the restore's
 own timings), `mounted` (a kept mount, as without the flag), or
 `format`, with `mount_failed`, `snapshot_failed` or `restore_failed`
-when a fallback put it there.  `run_record.diff` reports a retry that
-started another way.  The summary's `snapshots` counts the starts, the
+when a fallback put it there.  `run_record.diff` reports a later
+attempt that started another way.  The summary's `snapshots` counts the starts, the
 snapshots taken and their mount and save times, the restores and their
 mean time, and the machines that ran without one.
 

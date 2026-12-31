@@ -1,5 +1,5 @@
 """The end of an attempt at a suite queue's job: its results are copied
-back, judged and recorded, and the job is settled or queued again.
+back, judged and recorded, and the job is settled or goes on.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    log_cuts,
     mem_packing,
     mount_state,
     queue_base,
@@ -34,9 +35,9 @@ from .queue_base import (
     job_setup,
     job_shape,
     paused_seconds,
-    retry_exclusions,
     run_order,
     scripts_tree,
+    sibling_exclusions,
     subname,
 )
 from .queue_job import Job
@@ -45,6 +46,9 @@ from .queue_state import QueueState
 from .queue_summary import mandatory_report
 from .suite_run import RunStatus, Unreachable
 from .suite_shape import keeps_mounted
+
+# The verdicts of runs that something stopped on the way.
+CUT_OFF = ("crash", "timeout", "lost", "died", "vanished")
 
 
 @dataclass
@@ -192,18 +196,12 @@ class Collector:
             return Outcome("skip", rebuild=False)
         if verdict == "done":
             return self.settle_done(vm, job, att, summary, dest, took)
-        if (
-            requested
-            and dest is None
-            and verdict not in ("lost", "died", "crash", "timeout")
-        ):
-            current = None
-        return self.requeue_or_fail(vm, job, att, verdict, rows, current, took)
+        return self.go_on_or_fail(vm, job, att, verdict, rows, current, took)
 
     def evict_attempt(self, vm: str, job: Job, att: dict[str, Any]) -> Outcome:
         """The watcher killed the machine under the attempt: requeue
-        the attempt's subtests whole (its results died with the guest),
-        neither as a failure nor as the job's one retry."""
+        the attempt's subtests whole.  That is no failure of theirs, and
+        their results died with the guest."""
         self.save_console(
             vm, job, att, self.q.qdir / att["dest"] if "dest" in att else None
         )
@@ -469,7 +467,7 @@ class Collector:
             if not complete:
                 verdict = "crash" if crashed else "died"
         omitted = set(job.except_ or []) | set(
-            retry_exclusions(job, att.get("only"))
+            sibling_exclusions(job, att.get("only"))
         )
         if verdict == "done" and not crashed and not requested and dest:
             self.learn_times(job, dest, omitted)
@@ -725,7 +723,7 @@ class Collector:
             factor,
         )
 
-    def requeue_or_fail(
+    def go_on_or_fail(
         self,
         vm: str,
         job: Job,
@@ -735,58 +733,44 @@ class Collector:
         current: str | None,
         took: str,
     ) -> Outcome:
-        """The attempt left subtests without a result: queue them again,
-        or fail the job when its attempts are used up."""
-        tests = att.get("only") or job.tests
+        """The attempt is no good.  Queue the subtests its run had not
+        started, or fail the job when there are none, or when too many of
+        its runs crashed or hung.  What is seen to have started never
+        runs again."""
         rest, interrupted = self.remainder(job, att, rows, current, verdict)
-        dead = verdict in ("lost", "died")
-        advanced = (
-            dead
-            and rest is not None
-            and tests is not None
-            and len(rest) < len(tests)
-        )
-        # A job may cap its attempts (ltvm bisect: a retry would mix a
-        # second run into the first's outcome).
-        cap = int(job.max_attempts or MAX_ATTEMPTS)
-        if cap < MAX_ATTEMPTS:
-            advanced = False
-        counted = sum(
-            a.get("verdict") != "evicted"
-            and (
-                (a.get("only") or job.tests) == tests
-                or (not dead and a.get("verdict") not in ("lost", "died"))
-            )
+        # A run that died or was lost is most likely the host's doing.  A
+        # guest that crashes or hangs again and again has its Lustre to
+        # blame, and each time costs a machine and a dump.
+        crashes = sum(
+            a.get("verdict") not in ("evicted", "lost", "died")
             for a in job.attempts
         )
-        # A retry that passes would hide the failure.
-        uncollected_failure = verdict == "collection-failed" and bool(att["rc"])
+        # ltvm bisect: one run is one outcome, not two halves of one.
+        single = job.max_attempts == 1
+        go_on = bool(rest) and not single and crashes < MAX_ATTEMPTS
         with self.q.lock:
-            if advanced and interrupted:
+            if interrupted and not single:
                 att["interrupted"] = interrupted
             job.vm = None
-            if uncollected_failure:
-                job.state = "failed"
-                note = f"failed (rc={att['rc']}, results not collected)"
-            elif rest != [] and (advanced or counted < cap):
+            if go_on:
                 job.state = "pending"
                 job.only = rest
-                if rest is not None and job.weights:
+                if job.weights:
                     # It runs on a remade machine, so it mounts afresh.
                     job.setup = suite_plan.MOUNT_JOB_SECONDS
                     job.est = round(
                         sum(job.weights.get(t, 0) for t in rest)
                         + suite_plan.MOUNT_JOB_SECONDS
                     )
-                again = (
-                    "whole" if rest is None else f"{len(rest)} subtests left"
-                )
-                note = f"requeued ({again})"
+                note = f"going on with the {len(rest)} subtests left"
             else:
                 job.state = "failed"
                 note = "failed"
+                if verdict == "collection-failed":
+                    note += f" (rc={att['rc']}, results not collected)"
             self.q.save()
-        self.q.log(f"{vm}: {job.id} {verdict} after {took}; {note}")
+        where = f" in {interrupted}" if interrupted else ""
+        self.q.log(f"{vm}: {job.id} {verdict}{where} after {took}; {note}")
         if job.state == "failed":
             self.log_mandatory(vm, job)
         return Outcome(verdict, rebuild=True)
@@ -798,37 +782,41 @@ class Collector:
         rows: list[tuple[str, str | None]],
         current: str | None,
         verdict: str,
-    ) -> tuple[list[str] | None, str | None]:
-        """The retry's selection and the interrupted subtest.
-        Resume after an interruption for a hang or dead run. Retry the
-        interrupted subtest after a reboot. None selects the whole job."""
-        only: list[str] | None = att.get("only")
-        tests = run_order(self.q.cfg, job, only or job.tests)
-        if (
-            verdict in ("setup-fail", "launch-failed", "collection-failed")
-            or not tests
-        ):
-            return only, None
+    ) -> tuple[list[str], str | None]:
+        """The subtests that did not start, and the one the run was in.
+        None are left of a run that got to no subtest, or that ended by
+        itself: it had its go at all of them."""
+        tests = run_order(self.q.cfg, job, att.get("only") or job.tests) or []
+        cut_off = verdict in CUT_OFF or (verdict == "cleanup-failed" and rows)
+        if not cut_off:
+            return [], None
         recorded = dict(rows)
-        if verdict == "cleanup-failed" and att.get("timewarp_requested"):
-            return [t for t in tests if not recorded.get(t)], None
-        stopped = next(
-            (
-                n
-                for n, st in reversed(rows)
-                if not st and n in tests and not recorded[n]
-            ),
-            None,
-        )
-        stopped = stopped or current
-        done = {name for name, st in recorded.items() if st}
-        last = max((i for i, t in enumerate(tests) if t in done), default=-1)
-        if stopped in tests:
-            i = tests.index(stopped)
-            if verdict in ("timeout", "lost", "died"):
-                return tests[max(i, last) + 1 :], stopped if i > last else None
-            return tests[i:], stopped
-        return tests[last + 1 :], None
+        started = {*recorded, current, *self.seen_starting(job, att)}
+        last = max((i for i, t in enumerate(tests) if t in started), default=-1)
+        if last < 0:
+            return [], None
+        inside = None if recorded.get(tests[last]) else tests[last]
+        return tests[last + 1 :], inside
+
+    def seen_starting(self, job: Job, att: dict[str, Any]) -> set[str]:
+        """The job's subtests that the attempt's logs show starting.  A
+        guest that crashed can lose the end of what it wrote; the host
+        has its console."""
+        where = att.get("dest") or att.get("diagnostics")
+        if not where:
+            return set()
+        directory = self.q.qdir / where
+        seen: set[str] = set()
+        for pattern, read in (
+            ("console.*.log", log_cuts.of_console),
+            ("**/*.suite_log.*.log", log_cuts.of_suite_log),
+        ):
+            for path in directory.glob(pattern):
+                try:
+                    seen |= read(path).started(job.suite)
+                except OSError:
+                    continue
+        return seen
 
     def log_mandatory(self, vm: str, job: Job) -> None:
         """Log the outcome of each mandatory subtest *job* ran."""

@@ -139,9 +139,7 @@ class TestQueue:
             "s2b": "done",
         }
 
-    def test_a_server_crashed_and_the_retry_passed(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_server_crashed_and_the_rest_passed(self, tmp_path: Path) -> None:
         nodes = ["cl1-c1", "cl1-oss1"]
         a = Attempt(tmp_path / "jobs/sanity", "s1", nodes)
         a.test("1")
@@ -150,7 +148,6 @@ class TestQueue:
         a.print("cl1-c1", "Lustre: lustre-OST0000: Connection was lost")
         a.write()
         b = Attempt(tmp_path / "jobs/sanity.retry", "s2", nodes)
-        b.test("2")
         b.test("3")
         b.finish()
         b.write()
@@ -161,7 +158,13 @@ class TestQueue:
                     "sanity",
                     ["1", "2", "3"],
                     [
-                        attempt(a, tmp_path, "crash", rebooted=["cl1-oss1"]),
+                        attempt(
+                            a,
+                            tmp_path,
+                            "crash",
+                            rebooted=["cl1-oss1"],
+                            interrupted="2",
+                        ),
                         attempt(b, tmp_path, "done", 2),
                     ],
                 )
@@ -169,13 +172,11 @@ class TestQueue:
         )
         doc = suite_results.document(tmp_path)
         agrees(tmp_path)
-        assert doc["session"]["status"] == "PASS"
-        assert doc["session"]["counts"] == {"PASS": 3}
-        first, second = [
-            t for t in doc["test_sets"][0]["subtests"] if t["name"] == "test_2"
-        ]
-        assert (first["status"], first["final"]) == ("CRASH", False)
-        assert (second["status"], second["final"]) == ("PASS", True)
+        assert doc["session"]["status"] == "FAIL"
+        assert doc["session"]["counts"] == {"PASS": 2, "CRASH": 1}
+        assert doc["test_sets"][0]["errors"] == []
+        first = by_name(doc)["2"]
+        assert (first["status"], first["final"]) == ("CRASH", True)
         assert first["crashed"] == ["cl1-oss1"]
         server = text_of(tmp_path, log_of(first, "console", "cl1-oss1"))
         assert "ASSERTION( oh->ot_handle ) failed" in server

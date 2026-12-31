@@ -64,7 +64,7 @@ keep mounts).  Measured on Sookie, December 2026: 22 to 24 s for a VM's
 first job, 46 s for one that formats after another suite, 6 to 7 s on a
 kept mount.  The planner cannot tell which job a VM runs first, so a
 suite split across more VMs than one pays more mounts than it counts.
-A remainder requeued after a failure runs on a remade machine, so it
+What is left of a job after a crash runs on a remade machine, so it
 gets `MOUNT_JOB_SECONDS`.  Longer jobs pay setup less often, at the
 price of coarser packing at the end of a queue, which longest-first
 dealing mostly absorbs.
@@ -218,8 +218,8 @@ A plain `--only sanity` would also reach sanity-compr's inner suite as
   `--subtests sanity=...` applies to the plain suite alone.
 - Reports, summary.json and the timing store name the inner suite
   `sanity-compr/sanity`.  Estimates start from the plain suite's times
-  and use its own once it has them.  A retry goes on from the inner
-  subtest.
+  and use its own once it has them.  After a crash the job goes on
+  with the next inner subtest.
 - The outer subtest gets one result over all its jobs (`outer_results`;
   `nested` in summary.json, and one count in the outer suite's row).  It
   fails if anything inside failed or did not run, whatever the script

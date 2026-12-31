@@ -1112,9 +1112,9 @@ most 8 GiB), not pooled admission's 4 GiB, so a 100 GB host keeps its
 - Under the kill line (a quarter of the reserve), or after a pause of
   `packing_pause` seconds (60) that did not help, it destroys that
   guest and runs the job again from the start. That is an eviction: it
-  is not a failure and does not use up the job's retry, and a job
-  evicted `packing_evictions` times (2) is not evicted again. The
-  summary counts evictions and the test time they threw away.
+  is not a failure, and a job evicted `packing_evictions` times (2) is
+  not evicted again. The summary counts evictions and the test time they
+  threw away.
 
 Only the queue's own guests and build containers are paused or
 evicted. A developer's VM, another session's VM or build, and a queue

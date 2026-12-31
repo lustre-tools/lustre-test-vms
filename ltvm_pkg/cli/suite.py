@@ -541,7 +541,8 @@ def _add_queue_parser(
             "for the purpose: each worker makes a machine of the shape the "
             "longest pending job wants, runs the jobs of that shape, and "
             "destroys it when none is left.  A machine that crashes or "
-            "hangs is remade and its job's remaining subtests are requeued."
+            "hangs is remade, and its job goes on with the subtests that had "
+            "not started.  No subtest is retried."
         ),
     )
     sqp.add_argument(

@@ -31,6 +31,7 @@ LOCK = ".runner.lock"
 # within a second and removes it.
 CONTROL = "control.json"
 RETRY_PAUSE = 10
+# A job gives up when this many of its runs crashed or hung.
 MAX_ATTEMPTS = 2
 # What auster records beside the subtests: counted only when they fail.
 FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
@@ -141,7 +142,7 @@ def run_order(
     cfg: dict[str, Any], job: Job, tests: list[str] | None
 ) -> list[str] | None:
     """*tests* in the order the job's run takes them: file order, or the
-    queue's random order (the same for a retry's fewer subtests)."""
+    queue's random order (the same for the fewer subtests of a rest)."""
     seed = random_seed(cfg)
     if seed is None or tests is None:
         return tests
@@ -151,8 +152,9 @@ def run_order(
     return random_order.order(seed, job.suite, tests)
 
 
-def retry_exclusions(job: Job, only: list[str] | None) -> list[str]:
-    """Siblings a retry's bare number would include from the original job."""
+def sibling_exclusions(job: Job, only: list[str] | None) -> list[str]:
+    """The job's other subtests that a bare number of *only* would also
+    run."""
     selected = set(only or [])
     bare = {
         t for t in selected if t[:1].isdigit() and t == suite_plan.basetest(t)

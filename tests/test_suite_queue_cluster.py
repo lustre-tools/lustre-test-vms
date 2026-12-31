@@ -1481,13 +1481,13 @@ class TestReviewFixes2:
             "unfinished": "2",
         }
         jobs = [_cjob("rs+cluster", ["1", "2", "3"], 300)]
-        ops = FakeOps({"rs+cluster": [crash, _pass(["2", "3"])]})
+        ops = FakeOps({"rs+cluster": [crash, _pass(["3"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
         assert jobs[0].state == "done"
         assert [a["verdict"] for a in jobs[0].attempts] == ["crash", "done"]
         assert jobs[0].attempts[0]["rebooted"] == ["tt-q-cl1-oss1"]
-        assert jobs[0].attempts[1]["only"] == ["2", "3"]
+        assert jobs[0].attempts[1]["only"] == ["3"]
         assert ("save_crash", "tt-q-cl1") in ops.calls
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
 
@@ -1600,13 +1600,10 @@ class TestReviewFixes2:
             "results": [("setup", "PASS", 4), ("cleanup", "PASS", 1)],
         }
         jobs = [_job("sanity", ["1"], 60)]
-        ops = FakeOps({"sanity": [dict(steps), _pass(["1"])]})
+        ops = FakeOps({"sanity": [steps]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        assert [a["verdict"] for a in jobs[0].attempts] == [
-            "setup-fail",
-            "done",
-        ]
+        assert [a["verdict"] for a in jobs[0].attempts] == ["setup-fail"]
 
     def test_excluded_siblings_are_neither_counted_nor_timed(
         self, tmp_path: Path

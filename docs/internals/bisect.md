@@ -70,11 +70,10 @@ The queue's own `lustre_tree` is a path that does not exist: an ltvm
 that does not know shape trees fails its deploys rather than test the
 wrong commit.
 
-Jobs carry `max_attempts: 1` (`finish_attempt` honours it: no retry
-after a crash, a hang or a dead run, which would mix a second run into
-the first's outcome; `prepare_resume` keeps such a job's attempt once it
-has a verdict, rather than run it again), `keep_mounted` is off (each
-run formats) unless snapshots are on (below), and `--fresh-vm`, or
+Jobs carry `max_attempts: 1` (`finish_attempt` honours it: the job does
+not go on after a crash, a hang or a dead run, which would mix a second
+run into the first's outcome; `prepare_resume` keeps such a job's
+attempt once it has a verdict), `keep_mounted` is off (each run formats) unless snapshots are on (below), and `--fresh-vm`, or
 `--fail-rate`, marks them `fresh`: runs that share a boot are not the
 independent trials the confidence assumes.
 

@@ -69,6 +69,11 @@ shape and in all.  Pick a `--prefix` no VM uses: it refuses names that
 exist (VMs `PREFIX1`..., clusters `PREFIX-cl1`...), and never deploys
 to or destroys a VM or cluster another owner made.
 
+The queue retries no subtest.  One whose guest crashed, hung or was lost
+has failed, and its job goes on with the next on a new machine; what a
+second crash or hang of the job left is `not run`.  To see whether a
+failure repeats, run it again yourself.
+
 To read a failure, start with these, which answer in JSON, also while
 the queue runs:
 

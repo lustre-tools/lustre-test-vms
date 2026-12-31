@@ -70,8 +70,8 @@ timing store. The option defaults to off.
   (`finish_attempt`): the results are copied back (`collect_ordinary`,
   `collect_timewarp`) and judged (`judge`), the consoles and dumps are
   kept with them (`save_console`, `save_diagnostics`), and the job is
-  settled, retried from where it stopped (`remainder`), or queued again
-  whole after an eviction (`evict_attempt`).
+  settled, queued again for the subtests its run had not started
+  (`remainder`), or whole after an eviction (`evict_attempt`).
 - `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
   machine has, and takes and restores the snapshots of `--snapshots`.
 - `Forks` (`queue_forks.py`) has the fork templates: which the pending
@@ -120,13 +120,32 @@ A crash (died with a new boot_id), a VM that does not answer for 10
 minutes, a run that dies, or one past its limit (`--job-timeout`,
 default 4x the estimate and at least an hour over it) saves the crash
 dmesg and the VM's dumps (the host's and the guest's /var/crash), and
-remakes the VM.  After a crash that reboots the guest, it
-retries from the interrupted subtest once.  After a hang, it retries
-once from the next subtest.  When the guest stops answering or the run
-dies, it requeues the suffix after the last subtest seen starting, even
-if an earlier attempt also died.  That subtest still counts as
-unfinished if the queue could not collect a result.  When no progress is
-known, it retries the same selection once.
+remakes the VM.
+
+**The queue retries no subtest.**  The one the run stopped in has failed
+(`interrupted` in the attempt, a `CRASH`, `TIMEOUT` or `ABORT` in
+results.json), and the job goes on with those after it, which had not
+started.  How far a run got is the furthest subtest that its results,
+the looks at it, or its consoles and suite logs show starting
+(`seen_starting`): a guest that crashes loses the end of what it wrote,
+and the host has its console.
+
+- A job goes on after one crash or hang; the second fails it
+  (`MAX_ATTEMPTS`), and what it had not started is `not run`.  Runs that
+  died or were lost do not count, as long as each gets further.
+- A run that got to no subtest fails its job: a setup that failed, a
+  suite that did not start, a guest lost before the first one.  So does
+  one whose results could not be copied, since its subtests ran.
+- A job with such an attempt fails (`broke_off`), even when every other
+  subtest passed.  A crash in no known subtest, between two say, is a
+  failure of its own (`in_no_subtest`).
+- An attempt the queue cut off itself runs again whole: an eviction, or
+  a full host disk (ENOSPC).  So does one whose machine is gone when
+  `--resume` comes to it with no verdict recorded.  An error in the
+  worker's own code fails the job (`worker-error`).
+
+Making a machine is tried again (four times a shape), as no test has run
+by then.
 
 A suite that skips itself (lnet-selftest without `lst`) counts as done.
 
@@ -161,8 +180,7 @@ console from its launch to its end, `console.<node>.log`, and
 Under `[memory] packing = pooled` (the default) the queue also runs the
 memory watcher ([queue-host-sharing.md](queue-host-sharing.md)): it
 holds creates while the host is short and may pause or evict the queue's
-own machines, never anything else.  An evicted job reruns whole and its
-retry is untouched. It also shares the host with the other queues
+own machines, never anything else.  An evicted job reruns whole. It also shares the host with the other queues
 running there by `--weight` (Fair share between queues, in the same
 file), and `--status` reports its progress.
 
@@ -183,7 +201,7 @@ The run lives on client 1, so a server that crashes leaves it going: the
 queue asks for every node's boot_id on each look
 (`query(report_done=True)`, which also checks a run that has just ended)
 and a node that rebooted while the run went is a crash (saved, machine
-remade, rest retried); one found as the run ended keeps the results but
+remade, the job goes on); one found as the run ended keeps the results but
 the machine is still remade, and its times stay out of the store.
 
 Cluster creates run one at a time (`Machines.cluster_create`): two that

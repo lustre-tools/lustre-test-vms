@@ -46,8 +46,8 @@ from .queue_base import (
     kill_group,
     proc_start,
     random_seed,
-    retry_exclusions,
     run_order,
+    sibling_exclusions,
 )
 from .queue_job import Job
 from .suite_run import RunOptions, RunStatus, SuiteTarget, Unreachable
@@ -801,7 +801,7 @@ class Ops:
             suite_shape.env(spec) + list(job.env or [])
         )
         only = job.only
-        omitted = (job.except_ or []) + retry_exclusions(job, only)
+        omitted = (job.except_ or []) + sibling_exclusions(job, only)
         excl = " ".join(x for x in [sel.get("except_"), " ".join(omitted)] if x)
         seed = random_seed(self.cfg)
         order_rec = (

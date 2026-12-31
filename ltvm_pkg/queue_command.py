@@ -35,7 +35,6 @@ from . import (
 from .qemu_run import die
 from .queue_base import (
     LOG,
-    MAX_ATTEMPTS,
     STATE,
     _lock,
     _named_roles,
@@ -91,13 +90,12 @@ def prepare_resume(q: Queue) -> None:
         elif job.state == "running":
             vm = job.vm
             att = job.attempts[-1] if job.attempts else None
-            cap = int(job.max_attempts or MAX_ATTEMPTS)
-            if att and att.get("verdict") and cap < MAX_ATTEMPTS:
-                # The last runner judged this attempt and died before
-                # it settled the job.  Its one attempt stands.
-                ok = att["verdict"] in ("done", "skip")
-                job.state, job.vm = ("done" if ok else "failed"), None
-                q.log(f"{job.id}: its attempt ended {att['verdict']}")
+            # The last runner judged this attempt and died before it
+            # settled the job.
+            judged = att.get("verdict") if att else None
+            if judged and job.max_attempts == 1:
+                q.settle_judged(job)
+                q.log(f"{job.id}: its attempt ended {judged}")
                 continue
             alive = False
             if vm and att and q.ops.owned(vm, q.shape_of(vm)):
@@ -127,6 +125,10 @@ def prepare_resume(q: Queue) -> None:
                         f"{vm}: stopping adopted timewarp run {att['run_id']}"
                     )
                 keep.add(vm)
+                continue
+            if judged:
+                q.settle_judged(job)
+                q.log(f"{job.id}: its attempt ended {judged}")
                 continue
             if att:
                 job.attempts.pop()

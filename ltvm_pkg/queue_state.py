@@ -236,16 +236,30 @@ class QueueState:
             job.vm = None
             self.save()
 
-    def drop_attempt(self, job: Job) -> None:
-        """Put a job a worker failed on back to pending, without the
-        attempt it had not finished."""
+    def drop_attempt(self, job: Job, verdict: str | None = None) -> None:
+        """Let go of a job whose worker failed on it.  An attempt that
+        was judged stands.  Any other ends with *verdict*, or without one
+        is forgotten and the job pending again."""
         with self.lock:
-            if job.state in ("assigned", "running"):
-                if job.attempts and job.attempts[-1].get("verdict") is None:
+            if job.state == "running" and job.attempts:
+                att = job.attempts[-1]
+                if verdict and not att.get("verdict"):
+                    att.update(verdict=verdict, ended=queue_base.now(), rc=None)
+                    att.setdefault("counts", {})
+                if att.get("verdict"):
+                    self.settle_judged(job)
+                else:
                     job.attempts.pop()
+            if job.state in ("assigned", "running"):
                 job.state = "pending"
                 job.vm = None
             self.save()
+
+    def settle_judged(self, job: Job) -> None:
+        """The verdict of the job's last attempt stands."""
+        ok = job.attempts[-1]["verdict"] in ("done", "skip")
+        job.state = "done" if ok else "failed"
+        job.vm = None
 
     def paused(self, vm: str) -> bool:
         """The watcher paused the machine, or QEMU did on a disk write
