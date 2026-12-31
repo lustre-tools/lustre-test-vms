@@ -83,6 +83,12 @@ def job_shape(job: dict[str, Any]) -> str:
     return str(job.get("shape") or job.get("kind") or "single")
 
 
+def fork_group(job: dict[str, Any]) -> str:
+    """The fork template *job* starts from, or "" for an ordinary
+    machine."""
+    return "" if job.get("fork_fallback") else str(job.get("fork_group") or "")
+
+
 def machine_name(prefix: str, cluster: bool, idx: int) -> str:
     separator = "-cl" if cluster else "-" if prefix[-1:].isdigit() else ""
     return f"{prefix}{separator}{idx}"

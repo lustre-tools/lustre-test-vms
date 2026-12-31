@@ -1,7 +1,7 @@
 # The suite queue: how it runs
 
-Read this before changing `suite_queue.py`, `queue_ops.py`,
-`queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
+Read this before changing `suite_queue.py`, `queue_state.py`,
+`queue_ops.py`, `queue_command.py`, `queue_base.py`, `queue_control.py`, `queue_watch.py`,
 `queue_summary.py`, `queue_hosts.py` or `suite_schedule.py`.  The other
 parts of `ltvm suite queue`:
 
@@ -46,6 +46,23 @@ Queue `--timewarp` applies to jobs on single VMs of the targets
 NVMe PI shapes, use ordinary time. The dry run labels each job with its clock
 mode. Resume keeps the plan, and ordinary jobs still train the
 timing store. The option defaults to off.
+
+### The runner's classes
+
+- `QueueState` (`queue_state.py`) is queue.json in memory with the lock
+  that guards it, the log, the machine records, and what the
+  configuration says of a shape.
+- `Queue` (`suite_queue.py`) is that state and the threads that work on
+  it: the dispatcher (`run`), a `worker` per machine and the template
+  builders.
+- `Ops` (`queue_ops.py`) is every ltvm command the queue runs and all it
+  asks of a machine or a guest.  It knows nothing of the queue's state,
+  and the tests replace it whole.
+
+`QueueState.lock` is one reentrant lock for the state dict and whatever
+the dispatcher and the workers share.  Whoever changes the state saves
+before acting on the change, and after `stopping` is set nothing is
+saved: queue.json as the runner left it is what `--resume` reads.
 
 ## The dispatcher and the workers
 
@@ -237,8 +254,8 @@ left to it.  Only the queue's own guests: other users' VMs are never
 asked or resumed.  The queue passes its `--disk-floor` on to `create`
 and `cluster create`.
 
-A full filesystem no longer kills a worker: `Queue.save` keeps the state
-in memory and writes it on the next save, `Queue.log` drops the file
+A full filesystem no longer kills a worker: `QueueState.save` keeps the state
+in memory and writes it on the next save, `QueueState.log` drops the file
 line with one notice, an ltvm child whose log cannot be opened runs
 without it (a destroy is what frees the space), and ENOSPC in a worker
 puts its job back to pending without the attempt (not counted, as after
