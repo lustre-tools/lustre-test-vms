@@ -267,6 +267,8 @@ def choose(
     At each running job's projected completion test whether the whole
     cluster fits. Backfill may overlap that time if both fit then.
     Active allocations are never assumed to have ended for immediate fit.
+    One with no end (until is infinite) holds its room and its place under
+    the cap, but nothing waits for it.
     """
     if not pending:
         return None
@@ -285,16 +287,23 @@ def choose(
                 head,
             )
         return head
-    if not active:
+    ends = sorted({a.until for a in active if a.until < math.inf})
+    if not ends:
         # A shape can exceed a soft target. Try it alone through admission.
+        up = Counter(d.kind for d in current)
         return next(
-            (j for j in ordered if host.caps.get(j.demand.kind, 1) > 0), None
+            (
+                j
+                for j in ordered
+                if up[j.demand.kind] < host.caps.get(j.demand.kind, math.inf)
+            ),
+            None,
         )
     if head.demand.kind == suite_shape.SINGLE:
         return next(
             (j for j in ordered[1:] if host.fits([*current, j.demand])), None
         )
-    for end in sorted({a.until for a in active}):
+    for end in ends:
         reserved = [head.demand, *(a.demand for a in active if a.until > end)]
         if host.fits(reserved):
             return next(

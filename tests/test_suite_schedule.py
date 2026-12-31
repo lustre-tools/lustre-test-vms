@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import pytest
@@ -58,6 +59,25 @@ def test_a_duration_quantile_can_rule_out_backfill() -> None:
     short.entry["spread"] = 11
     active = [sched.Allocation(sched.Demand("single", 6, 1, 1), 30)]
     assert sched.choose([gang, short], active, host) is None
+
+
+def test_nothing_waits_for_an_allocation_without_an_end() -> None:
+    """A machine that could not be destroyed: up, with no job to end."""
+    left = sched.Allocation(sched.Demand("single", 4, 1, 1), math.inf)
+    big = _job("big", 100, 10)
+    gang = _job("gang", 50, 7, "cluster")
+    host = sched.Host(12, 12, 12, {}, {})
+    # Tried alone, as on an empty host, while no cap is reached.
+    assert sched.choose([big], [left], host) is big
+    host = sched.Host(12, 12, 12, {}, {"single": 1})
+    assert sched.choose([big], [left], host) is None
+    # What fits beside it still does, and a cluster's room is found at a
+    # running job's end with it still there.
+    active = [left, sched.Allocation(sched.Demand("cluster", 6, 1, 1), 30)]
+    host = sched.Host(12, 12, 12, {}, {})
+    one, two = _job("one", 40, 1), _job("two", 40, 2)
+    assert sched.choose([gang, two], active, host) is None
+    assert sched.choose([gang, two, one], active, host) is one
 
 
 def test_disk_cpu_and_machine_caps_all_count() -> None:

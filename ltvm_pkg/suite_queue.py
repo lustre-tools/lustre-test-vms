@@ -1147,6 +1147,10 @@ class Queue:
         self.slots: dict[str, set[int]] = {}
         self.threads: list[threading.Thread] = []
         self.allocations: dict[str, tuple[dict[str, Any], float]] = {}
+        # Those of them no worker has any more, whose machine could not
+        # be destroyed: it is still up, so it keeps its room and its place
+        # under the limit.
+        self.left_over: set[str] = set()
         self.unavailable: dict[str, tuple[float, str]] = {}
         # Worker errors per shape since one of its jobs last ended.
         self.worker_errors: Counter[str] = Counter()
@@ -3645,10 +3649,10 @@ class Queue:
                     j = allocation[0]
                     if j["state"] == "assigned" and j.get("vm") == vm:
                         self.release(j)
-                # One that could not be destroyed is still up: it keeps
-                # its room, and its place under the limit.
                 if self.live_record(vm) is None:
                     self.allocations.pop(vm, None)
+                else:
+                    self.left_over.add(vm)
                 self.changed.set()
 
     def timewarp_key(self, job: dict[str, Any], vcpus: int) -> str:
@@ -3898,6 +3902,8 @@ class Queue:
                 else j.reserve
             )
             left = reserve - (t - since)
+            if name in self.left_over:
+                left = math.inf
             # An overrun is still holding its entire machine.
             active.append(
                 suite_schedule.Allocation(
@@ -3994,6 +4000,8 @@ class Queue:
                     if not self.ops.exists(name, job_shape(job)):
                         self.allocations.pop(name, None)
                         self.fork_sources.discard(name)
+                    else:
+                        self.left_over.add(name)
                     self.resource_dirty = True
                     self.changed.set()
 
@@ -4059,6 +4067,8 @@ class Queue:
                             self.log(
                                 f"{shape}: {pending[shape]} pending jobs left after {reason}"
                             )
+                        for reason in self.short.values():
+                            self.log(f"pending jobs left: {reason}")
                         break
             self.changed.wait(1)
             self.changed.clear()

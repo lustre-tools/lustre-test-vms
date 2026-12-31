@@ -1845,6 +1845,36 @@ class TestReviewFixes:
         rec = q.state["vms"][0]
         assert rec["destroyed"] is None and rec["result"] == "destroy failed"
         assert [j["state"] for j in jobs] == ["pending", "pending"]
+        assert (
+            "pending jobs left: 2 single machines, limit 1"
+            in (tmp_path / queue_base.LOG).read_text()
+        )
+
+    def test_a_vm_left_over_does_not_end_the_queue(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With no room for the next job beside it, and nothing running
+        whose end would make some, admission decides."""
+        monkeypatch.setattr(
+            sq.suite_schedule,
+            "host",
+            lambda target, owner, disk, caps: sq.suite_schedule.Host(
+                2000, 10, 24, disk, caps
+            ),
+        )
+        crash = {"verdict": "crash", "results": [], "unfinished": "1"}
+        jobs = [_job("sanity", ["1"], 60), _job("sanityn", ["1"], 50)]
+        ops = FakeOps(
+            {"sanity": [dict(crash), _pass(["1"])], "sanityn": [_pass(["1"])]}
+        )
+        ops.fail_destroy = {"tt-q1"}
+        q = _queue(tmp_path, jobs, ops, max_vms=2)
+        q.run()
+        assert [j["state"] for j in jobs] == ["done", "done"]
+        assert {vm for w, vm in ops.calls if w == "create"} == {
+            "tt-q1",
+            "tt-q2",
+        }
 
     def test_the_queue_sets_its_own_owner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
