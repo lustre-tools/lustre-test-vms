@@ -1,7 +1,7 @@
 """Starts a WHPX guest: a Windows QEMU launched from WSL2.
 
-qemu_run.launch_together checks what every backend shares (the overlay, its
-image, the kernel) and hands its WHPX VMs to launch_ours() here. The command
+vm_launch.launch_together checks what every backend shares (the overlay,
+its image, the kernel) and hands its WHPX VMs to launch_ours() here. The command
 line is separate from the native one in qemu_run._start_qemu: a change
 there does not reach WHPX guests.
 """

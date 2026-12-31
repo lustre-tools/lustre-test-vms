@@ -38,6 +38,7 @@ from ltvm_pkg import (
     suite_shape,
     vcpu_pin,
     vm_commands,
+    vm_launch,
     whpx,
     whpx_create,
     whpx_launch,
@@ -56,7 +57,7 @@ from tests.conftest import _returns
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """VM_DIR and a WHPX store under tmp_path on a simulated Linux host."""
-    for module in (guest_reclaim, host_memory, qemu_run):
+    for module in (guest_reclaim, host_memory, qemu_run, vm_launch):
         monkeypatch.setattr(module, "is_macos", lambda: False)
     sockets = tmp_path / "sockets"
     sockets.mkdir()
@@ -2280,7 +2281,7 @@ class TestLaunch:
         monkeypatch.setattr(whpx, "ensure_network", step("network", False))
         monkeypatch.setattr(whpx, "memory_shortfall", step("admit", True))
         monkeypatch.setattr(whpx_launch, "_start", step("spawn", True))
-        qemu_run.launch_qemu(vm)
+        vm_launch.launch_qemu(vm)
         assert steps == ["prepare", "network", "admit", "spawn"]
 
     def test_only_native_vms_of_a_group_use_the_native_path(
@@ -2301,15 +2302,15 @@ class TestLaunch:
 
         monkeypatch.setattr(Path, "exists", _returns(True))
         monkeypatch.setattr(qemu_run, "is_running", _returns(False))
-        monkeypatch.setattr(qemu_run, "is_macos", _returns(False))
+        monkeypatch.setattr(vm_launch, "is_macos", _returns(False))
         monkeypatch.setattr(qemu_run, "_running_vms", _returns([]))
         monkeypatch.setattr(image_store, "check_backing", _returns(None))
         monkeypatch.setattr(kernel_store, "check_kernel", _returns(None))
         monkeypatch.setattr(launch_hold, "_launch_lock", nullcontext)
         monkeypatch.setattr(launch_hold, "_older_kept_out", nullcontext)
         monkeypatch.setattr(qemu_run.launch_hold, "hold", nullcontext)
-        monkeypatch.setattr(qemu_run, "_refuse_started", _returns(None))
-        monkeypatch.setattr(qemu_run, "_claim", _returns(None))
+        monkeypatch.setattr(vm_launch, "_refuse_started", _returns(None))
+        monkeypatch.setattr(vm_launch, "_claim", _returns(None))
         monkeypatch.setattr(qemu_run, "_memory_shortfall", admit)
         monkeypatch.setattr(qemu_run, "_cpu_shortfall", _returns(None))
         monkeypatch.setattr(qemu_run, "_share_shortfall", _returns(None))
@@ -2324,7 +2325,7 @@ class TestLaunch:
             "launch",
             lambda vm, **kw: windows.append((vm.name, kw)),
         )
-        qemu_run.launch_together(
+        vm_launch.launch_together(
             [ours[0], native[0], ours[1], native[1]],
             wait_seconds=7,
             incoming=False,
@@ -2340,7 +2341,7 @@ class TestLaunch:
 
         windows.clear()
         admitted.clear()
-        qemu_run.launch_qemu(ours[1], incoming=True, plans={"co1-w1": plan})
+        vm_launch.launch_qemu(ours[1], incoming=True, plans={"co1-w1": plan})
         assert windows == [
             ("co1-w1", {"wait_seconds": 0, "incoming": True, "plan": plan})
         ]

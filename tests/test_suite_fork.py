@@ -35,6 +35,7 @@ from ltvm_pkg import (
     vm_claim,
     vm_commands,
     vm_fork,
+    vm_launch,
     vm_state,
     whpx,
 )
@@ -527,7 +528,7 @@ def test_a_whpx_vm_with_a_forks_record_does_not_start(
     monkeypatch.setattr(Path, "exists", lambda path: True)
     monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
     monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
-    monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+    monkeypatch.setattr(vm_launch, "is_macos", lambda: False)
     monkeypatch.setattr(whpx, "host_problem", lambda: None)
     monkeypatch.setattr(whpx, "ensure_qemu", lambda: None)
     monkeypatch.setattr(
@@ -538,7 +539,7 @@ def test_a_whpx_vm_with_a_forks_record_does_not_start(
     )
     for incoming in (False, True):
         with pytest.raises(SystemExit):
-            qemu_run.launch_qemu(vm, incoming=incoming)
+            vm_launch.launch_qemu(vm, incoming=incoming)
         assert "a WHPX VM cannot be a fork" in capsys.readouterr().err
     assert vm.fork_mb == budget
 
@@ -1583,7 +1584,7 @@ def _launchable(tmp_path, monkeypatch, sources, cluster=None, key=None):
         lambda **kw: contextlib.nullcontext(tmp_path),
     )
     monkeypatch.setattr(vm_fork, "_parallel", lambda vms, work: None)
-    monkeypatch.setattr(qemu_run, "launch_together", lambda vms, **kw: None)
+    monkeypatch.setattr(vm_launch, "launch_together", lambda vms, **kw: None)
     monkeypatch.setattr(vm_fork.mem_snapshot_qmp, "resume_all", lambda vms: 0)
     return vm_fork.Template(
         tmp_path, sources, [512] * len(sources), 2, key or {}, cluster
@@ -1640,7 +1641,7 @@ def test_a_cluster_fork_starts_its_nodes_together(tmp_path, monkeypatch):
         assert (wait_seconds, incoming) == (7, True)
         waits["launch_lock"] = 3.0
 
-    monkeypatch.setattr(qemu_run, "launch_together", launch_together)
+    monkeypatch.setattr(vm_launch, "launch_together", launch_together)
     waits: dict[str, float] = {}
     stages: dict[str, float] = {}
     template.launch("vf1", "suite-queue:/q", 7, waits=waits, stages=stages)
@@ -2008,7 +2009,7 @@ def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
         assert vm.overlay_path.read_text() == path.read_text()
         vm.overlay_path.write_text("private")
 
-    monkeypatch.setattr(qemu_run, "launch_together", launch)
+    monkeypatch.setattr(vm_launch, "launch_together", launch)
     monkeypatch.setattr(qemu_run, "kill_qemu", lambda vm: None)
     monkeypatch.setattr(vm_net, "provision_vm_ssh", lambda *a: None)
     monkeypatch.setattr(vm_fork, "_quiesce", lambda vm: "")

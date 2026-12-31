@@ -877,12 +877,12 @@ def _run_sequential(
 def _fake_forks(host: Host) -> None:
     """Give fork templates and workers fixed names for what they draw at
     random, and stand in for their guests and the cluster network."""
-    from ltvm_pkg import fork_net, mem_packing, qemu_run, vm_fork
+    from ltvm_pkg import fork_net, mem_packing, qemu_run, vm_fork, vm_launch
 
     mp = host.monkeypatch
     drawn = iter(range(1, 1000))
     mp.setattr(_Port, "taken", 0)
-    mp.setattr(qemu_run, "socket", _Proxy(socket, socket=_Port))
+    mp.setattr(vm_launch, "socket", _Proxy(socket, socket=_Port))
     mp.setattr(
         qemu_run, "uuid", _Proxy(uuid, uuid4=lambda: uuid.UUID(int=next(drawn)))
     )

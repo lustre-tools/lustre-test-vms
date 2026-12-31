@@ -585,7 +585,7 @@ class Host:
             lambda vm: vm.name not in self.killed,
         )
         monkeypatch.setattr("ltvm_pkg.qemu_run.kill_qemu", self.kill)
-        monkeypatch.setattr("ltvm_pkg.qemu_run.launch_qemu", self.launch)
+        monkeypatch.setattr("ltvm_pkg.vm_launch.launch_qemu", self.launch)
         monkeypatch.setattr(ms, "overlay_tags", lambda vm: self.tags)
         monkeypatch.setattr(ms, "_qemu_img", self.qemu_img)
         self.deployed: dict[str, tuple] = {}

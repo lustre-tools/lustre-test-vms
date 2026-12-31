@@ -23,6 +23,7 @@ from ltvm_pkg import (
     launch_hold,
     qemu_run,
     queue_share,
+    vm_launch,
     whpx_launch,
 )
 from ltvm_pkg.vm_state import VMInfo
@@ -176,11 +177,12 @@ class TestVMs:
         for name, value in {
             "_start_qemu": start,
             "is_running": lambda vm: vm.name in self.up,
-            "is_macos": lambda: False,
             "_cpu_shortfall": lambda *a: None,
             "_MEMORY_POLL_SECONDS": 0.02,
         }.items():
             monkeypatch.setattr(qemu_run, name, value)
+        for module in (qemu_run, vm_launch):
+            monkeypatch.setattr(module, "is_macos", lambda: False)
         monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
         monkeypatch.setattr(host_memory, "_read_meminfo_mb", lambda _k: 40000)
 
@@ -211,18 +213,18 @@ class TestVMs:
         small = self._vm(tmp_vmdir, "small", 500)
         with _waiting("vm", self._want(1500)):
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(small, wait_seconds=1)
+                vm_launch.launch_qemu(small, wait_seconds=1)
             assert self.started == []
             err = capsys.readouterr().err
             assert "held for the other" in err and "1500 MiB" in err
             # One that does not wait takes what there is.
-            qemu_run.launch_qemu(small)
+            vm_launch.launch_qemu(small)
         assert self.started == ["small"]
 
     def test_room_for_both_holds_no_one(self, tmp_vmdir: Path) -> None:  # noqa: F811
         with _waiting("vm", self._want(1000)):
             vm = self._vm(tmp_vmdir, "small", 500)
-            qemu_run.launch_qemu(vm, wait_seconds=1)
+            vm_launch.launch_qemu(vm, wait_seconds=1)
         assert self.started == ["small"]
 
     def test_nothing_is_held_for_a_quarter_of_the_host(
@@ -231,7 +233,7 @@ class TestVMs:
     ) -> None:
         with _waiting("vm", self._want(6000, 6000)):
             vm = self._vm(tmp_vmdir, "small", 500)
-            qemu_run.launch_qemu(vm, wait_seconds=1)
+            vm_launch.launch_qemu(vm, wait_seconds=1)
         assert self.started == ["small"]
 
     def test_starts_go_in_the_order_they_came(
@@ -243,7 +245,7 @@ class TestVMs:
         for name, mem in (("big", 1500), ("small", 600), ("late", 700)):
             vm = self._vm(tmp_vmdir, name, mem)
             t = threading.Thread(
-                target=qemu_run.launch_qemu,
+                target=vm_launch.launch_qemu,
                 args=(vm,),
                 kwargs={"wait_seconds": 30},
             )
@@ -282,10 +284,10 @@ class TestVMs:
         with qemu_run.room_for(nodes):
             assert {v.name for v in launch_hold.reserved()} == {"c-0", "c-1"}
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(late)
+                vm_launch.launch_qemu(late)
             # The nodes start on the room they were given, unchecked.
             for vm in nodes:
-                qemu_run.launch_qemu(vm)
+                vm_launch.launch_qemu(vm)
         assert self.started == ["c-0", "c-1"]
         assert launch_hold.reserved() == []
 
@@ -301,7 +303,7 @@ class TestVMs:
             nodes = [self._vm(tmp_vmdir, f"{name}{i}", 900) for i in range(2)]
             with qemu_run.room_for(nodes, 30):
                 for vm in nodes:
-                    qemu_run.launch_qemu(vm, wait_seconds=30)
+                    vm_launch.launch_qemu(vm, wait_seconds=30)
             done.append(name)
             self.up.difference_update(vm.name for vm in nodes)
 
@@ -403,7 +405,7 @@ class TestReserved:
         node = VMInfo(name="c-0", ip="", mem=700)
         vm = _make_vm(tmp_vmdir, name="c-0", mem=mem)
         started = []
-        monkeypatch.setattr(qemu_run, "_launchable", lambda v, i: True)
+        monkeypatch.setattr(vm_launch, "_launchable", lambda v, i: True)
         monkeypatch.setattr(
             qemu_run, "_start_qemu", lambda v, **k: started.append(v.name)
         )
@@ -421,7 +423,7 @@ class TestReserved:
                 lambda: kept.__exit__(None, None, None),
             )
         with nullcontext() if starts else pytest.raises(SystemExit):
-            qemu_run.launch_together([vm])
+            vm_launch.launch_together([vm])
         assert started == (["c-0"] if starts else [])
         if not ends:
             kept.__exit__(None, None, None)

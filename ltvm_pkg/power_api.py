@@ -55,7 +55,7 @@ from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, VMNotFound
 # Where ltvm-power.sh reads the service's address and token.
 CONF = "/etc/ltvm-power.conf"
 # The host part of the address a fork's QEMU forwards, on its management
-# network (qemu_run.launch_qemu); ltvm-power.sh knows it too.
+# network (fork_forward); ltvm-power.sh knows it too.
 FORK_HOST = 4
 FORK_PORT = 8080
 

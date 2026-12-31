@@ -63,7 +63,6 @@ from .qemu_run import (
     hvf_el2_supported,
     is_running,
     kill_qemu,
-    launch_qemu,
     newest_machine,
     numa_problem,
     qemu_supports_hvf_vgic,
@@ -71,6 +70,7 @@ from .qemu_run import (
     run,
 )
 from .qmp import qmp_execute
+from .vm_launch import launch_qemu
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
     HOSTS_FILE,

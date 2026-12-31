@@ -22,6 +22,7 @@ from ltvm_pkg import (
     mem_watch,
     qemu_run,
     queue_share,
+    vm_launch,
 )
 from ltvm_pkg.queue_share import Capacity, QueueUse
 from ltvm_pkg.vm_state import VMInfo
@@ -560,7 +561,7 @@ class TestLaunchHold:
 
         with (
             patch.object(qemu_run, "is_running", return_value=False),
-            patch.object(qemu_run, "is_macos", return_value=False),
+            patch.object(vm_launch, "is_macos", return_value=False),
             patch("ltvm_pkg.image_store.check_backing", return_value=None),
             patch("ltvm_pkg.kernel_store.check_kernel", return_value=None),
             patch.object(qemu_run, "_shmrdma_preflight"),
@@ -575,7 +576,7 @@ class TestLaunchHold:
             patch.object(qemu_run, "_start_qemu") as start,
             patch.object(qemu_run, "_cluster_nodes", return_value=set()),
         ):
-            qemu_run.launch_qemu(vm, wait_seconds=60)
+            vm_launch.launch_qemu(vm, wait_seconds=60)
         assert start.called
         assert [sorted(x) for x in seen] == [[False, True]] * 2
         assert not any(q.waiting for q in queue_share.running())

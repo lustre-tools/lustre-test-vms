@@ -28,6 +28,7 @@ from ltvm_pkg import (
     mem_pool,
     qemu_run,
     qemu_scope,
+    vm_launch,
     vm_state,
 )
 from ltvm_pkg.nic_spec import NicSpec
@@ -44,9 +45,10 @@ _real_guest_memory_budget = host_memory.guest_memory_budget
 def _force_linux_host() -> Any:
     """Existing tests assert Linux /proc behaviour; pin is_macos() off.
 
-    host_memory and qemu_run branch on the platform so host memory and
-    is_running checks can run on macOS.  These tests drive the Linux code
-    paths; without this pin they'd fail when the test runner is Darwin.
+    These modules branch on the platform so that launches, host memory
+    and is_running checks can run on macOS.  These tests drive the Linux
+    code paths; without this pin they'd fail when the test runner is
+    Darwin.
     """
 
     def routed_sudo_run(cmd, *, check=True, quiet=False):
@@ -55,6 +57,7 @@ def _force_linux_host() -> Any:
     with (
         patch("ltvm_pkg.host_memory.is_macos", return_value=False),
         patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+        patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
         patch("ltvm_pkg.qemu_run.sudo_run", side_effect=routed_sudo_run),
     ):
         yield
@@ -285,7 +288,7 @@ def _run_launch(
         patch.object(VMInfo, "update_pid"),
         patch.object(VMInfo, "update_last_boot"),
     ):
-        qemu_run.launch_qemu(vm, incoming=incoming)
+        vm_launch.launch_qemu(vm, incoming=incoming)
 
 
 class TestLaunchQemuCommand:
@@ -1143,7 +1146,7 @@ class TestLaunchQemuCommand:
             patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
         ):
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(vm)
+                vm_launch.launch_qemu(vm)
 
     def test_missing_overlay_errors(self, tmp_vmdir: Path) -> None:
         """No overlay -> die() before spawning qemu."""
@@ -1151,7 +1154,7 @@ class TestLaunchQemuCommand:
         vm.overlay_path.unlink()
         with patch("ltvm_pkg.qemu_run.is_running", return_value=False):
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(vm)
+                vm_launch.launch_qemu(vm)
 
     def test_missing_kernel_errors(self, tmp_vmdir: Path) -> None:
         """Empty vm.kernel -> die() with a helpful message."""
@@ -1167,7 +1170,7 @@ class TestLaunchQemuCommand:
             patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
         ):
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(vm)
+                vm_launch.launch_qemu(vm)
 
     def test_running_vm_short_circuits(self, tmp_vmdir: Path) -> None:
         """launch_qemu on an already-running VM is a no-op (no qemu spawn)."""
@@ -1180,7 +1183,7 @@ class TestLaunchQemuCommand:
             ),
             patch("ltvm_pkg.qemu_run.is_running", return_value=True),
         ):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         assert h.qemu_args is None
 
     def test_tap_setup_sequence(self, tmp_vmdir: Path) -> None:
@@ -1215,7 +1218,7 @@ class TestLaunchQemuCommand:
             patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
         ):
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(vm)
+                vm_launch.launch_qemu(vm)
         # Two "link del <tap>" calls: initial stale cleanup + rollback
         del_calls = [
             c
@@ -1253,7 +1256,7 @@ class TestLaunchQemuCommand:
             patch.object(VMInfo, "update_pid"),
             patch.object(VMInfo, "update_last_boot"),
         ):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         assert sleep_calls["n"] >= 1
 
 
@@ -1378,6 +1381,7 @@ class TestLaunchQemuMacos:
         vm.pid_path.write_text("12345\n")
         with (
             patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=True),
             patch(
                 "ltvm_pkg.qemu_run.socket_vmnet_socket_path",
                 return_value=Path(self._SOCK),
@@ -1397,7 +1401,7 @@ class TestLaunchQemuMacos:
             patch.object(VMInfo, "update_pid"),
             patch.object(VMInfo, "update_last_boot"),
         ):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
 
     @pytest.mark.parametrize(
         ("macos", "el2", "vgic", "nesting", "want"),
@@ -2602,7 +2606,7 @@ class TestLaunchWaitsForMemory:
         answers = iter(answers)
         with (
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
             patch(
                 "ltvm_pkg.qemu_run._memory_shortfall",
                 side_effect=lambda _vm, **_kw: next(answers),
@@ -2616,7 +2620,7 @@ class TestLaunchWaitsForMemory:
             ),
             patch("ltvm_pkg.qemu_run.time.sleep", side_effect=sleep),
         ):
-            qemu_run.launch_qemu(vm, wait_seconds=wait_seconds)
+            vm_launch.launch_qemu(vm, wait_seconds=wait_seconds)
 
     def test_a_full_host_is_refused_at_once(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
@@ -2658,7 +2662,7 @@ class TestLaunchWaitsForMemory:
         vm = _make_vm(tmp_vmdir)
         with (
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
             patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
             patch(
                 "ltvm_pkg.qemu_run._cpu_shortfall",
@@ -2674,7 +2678,7 @@ class TestLaunchWaitsForMemory:
                 "ltvm_pkg.launch_waits.time.time", side_effect=lambda: clock[0]
             ),
         ):
-            qemu_run.launch_qemu(vm, wait_seconds=60)
+            vm_launch.launch_qemu(vm, wait_seconds=60)
         assert launch_waits.read(waits) == (
             {"cpu": 2 * qemu_run._MEMORY_POLL_SECONDS},
             None,
@@ -2729,7 +2733,7 @@ class TestLaunchWaitsForMemory:
         with (
             patch("ltvm_pkg.launch_hold._launch_lock", lock),
             patch("ltvm_pkg.qemu_run.is_running", return_value=False),
-            patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
             patch("ltvm_pkg.qemu_run._memory_shortfall", side_effect=shortfall),
             patch(
                 "ltvm_pkg.qemu_run._start_qemu",
@@ -2742,7 +2746,7 @@ class TestLaunchWaitsForMemory:
                 side_effect=lambda _s: events.append(("sleep", held[0])),
             ),
         ):
-            qemu_run.launch_qemu(_make_vm(tmp_vmdir), wait_seconds=60)
+            vm_launch.launch_qemu(_make_vm(tmp_vmdir), wait_seconds=60)
         assert events == [
             ("check", True),
             ("sleep", False),
@@ -2791,6 +2795,7 @@ class TestLaunchTogether:
         monkeypatch.setattr(qemu_run, "_start_qemu", start)
         monkeypatch.setattr(qemu_run, "is_running", lambda vm: False)
         monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+        monkeypatch.setattr(vm_launch, "is_macos", lambda: False)
         monkeypatch.setattr(
             qemu_run, "_running_vms", lambda skip="": self.running
         )
@@ -2815,11 +2820,11 @@ class TestLaunchTogether:
         nodes = self._nodes(tmp_vmdir)
         self._budget(monkeypatch, 1500)
         with pytest.raises(SystemExit):
-            qemu_run.launch_together(nodes, incoming=True)
+            vm_launch.launch_together(nodes, incoming=True)
         assert self.events == ["lock", "unlock"]
 
         self._budget(monkeypatch, 2000)
-        qemu_run.launch_together(nodes, incoming=True)
+        vm_launch.launch_together(nodes, incoming=True)
         assert self.events[2:] == ["lock", "unlock", "cl1-n0", "cl1-n1"]
 
     def test_the_live_count_takes_every_node(
@@ -2832,7 +2837,7 @@ class TestLaunchTogether:
 
         monkeypatch.setattr(qemu_run, "live_admits", admits)
         self._budget(monkeypatch, 9000)
-        qemu_run.launch_together(self._nodes(tmp_vmdir, 3), incoming=True)
+        vm_launch.launch_together(self._nodes(tmp_vmdir, 3), incoming=True)
         assert asked == [[1000, 1000, 1000]]
 
     def test_working_sets_are_read_before_the_lock(
@@ -2844,7 +2849,7 @@ class TestLaunchTogether:
         monkeypatch.setattr(
             mem_packing, "pss_mb", lambda pid: self.events.append("pss") or 700
         )
-        qemu_run.launch_together(self._nodes(tmp_vmdir), incoming=True)
+        vm_launch.launch_together(self._nodes(tmp_vmdir), incoming=True)
         assert self.events == ["pss", "lock", "unlock", "cl1-n0", "cl1-n1"]
         assert qemu_run.working_mb(fork) == 700
 
@@ -2871,7 +2876,7 @@ class TestLaunchTogether:
         monkeypatch.setattr(qemu_run, "time", fake)
         monkeypatch.setattr(host_wait, "time", fake)
         waits: dict[str, float] = {}
-        qemu_run.launch_together(
+        vm_launch.launch_together(
             self._nodes(tmp_vmdir), wait_seconds=60, incoming=True, waits=waits
         )
         assert waits == {
@@ -3145,7 +3150,7 @@ class TestLaunchQemuSocketPerms:
             patch.object(VMInfo, "update_last_boot"),
             patch("ltvm_pkg.qemu_run.os.chmod", side_effect=fake_chmod),
         ):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
 
         socket_str = str(vm.socket_path)
         chmod_for_socket = [(p, m) for p, m in chmod_calls if p == socket_str]
@@ -3361,6 +3366,7 @@ class TestGuestScope:
             patch("ltvm_pkg.qemu_run._memory_shortfall", return_value=None),
             patch("ltvm_pkg.qemu_run.os.geteuid", return_value=1001),
             patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
             patch("ltvm_pkg.qemu_run.rootless.readiness", return_value=ready),
             patch(
                 "ltvm_pkg.qemu_scope._guest_scope",
@@ -3369,7 +3375,7 @@ class TestGuestScope:
             patch.object(VMInfo, "update_pid"),
             patch.object(VMInfo, "update_last_boot"),
         ):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         return launched
 
     def test_an_unprivileged_guest_starts_in_its_scope(

@@ -1,4 +1,4 @@
-"""Starts that overlap: launch_hold and qemu_run.launch_together."""
+"""Starts that overlap: launch_hold and vm_launch.launch_together."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from ltvm_pkg import (
     qemu_run,
     shmrdma,
     vcpu_pin,
+    vm_launch,
 )
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import _make_vm, tmp_vmdir  # noqa: F401
@@ -129,6 +130,7 @@ class Host:
 def host(monkeypatch: pytest.MonkeyPatch) -> Host:
     host = Host()
     monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+    monkeypatch.setattr(vm_launch, "is_macos", lambda: False)
     monkeypatch.setattr(qemu_run, "is_running", lambda vm: vm.pid in host.live)
     monkeypatch.setattr(qemu_run, "_start_qemu", host.start_qemu)
     monkeypatch.setattr(qemu_run, "_cpu_shortfall", lambda *a: None)
@@ -148,7 +150,7 @@ def _launch(*groups: list[VMInfo]) -> list[int]:
 
     def one(vms: list[VMInfo]) -> int:
         try:
-            qemu_run.launch_together(vms)
+            vm_launch.launch_together(vms)
         except SystemExit as exc:
             return int(exc.code or 0)
         return 0
@@ -230,7 +232,7 @@ class TestLaunchTogether:
         vm = _vm(tmp_vmdir, "a")
         stale = VMInfo.load("a")
         assert _launch([vm]) == [0]
-        with patch.object(qemu_run, "_launchable", return_value=True):
+        with patch.object(vm_launch, "_launchable", return_value=True):
             assert _launch([stale]) == [1]
         assert "already running" in capsys.readouterr().err
 
@@ -267,7 +269,7 @@ class TestKeepRoom:
             host.live.clear()
             vm.update_pid(0)
             assert _launch([other]) == [1]
-            qemu_run.launch_qemu(vm, kept=True)
+            vm_launch.launch_qemu(vm, kept=True)
         assert host.started == ["a", "a"]
         assert not launch_hold.held("a")
         assert [v.name for v in qemu_run._running_vms()] == ["a"]
@@ -286,7 +288,7 @@ class TestKeepRoom:
         with qemu_run.keep_room([vm]):
             host.live.clear()
             vm.update_pid(0)
-            qemu_run.launch_qemu(vm, kept=True)
+            vm_launch.launch_qemu(vm, kept=True)
         assert host.started == ["a", "a"]
 
     def test_a_stopped_vm_has_none_to_keep(
@@ -300,7 +302,7 @@ class TestKeepRoom:
         with qemu_run.keep_room([vm]) as kept:
             assert kept == set() and not launch_hold.held("a")
             with pytest.raises(SystemExit):
-                qemu_run.launch_qemu(vm)
+                vm_launch.launch_qemu(vm)
         assert host.started == []
 
 
@@ -359,8 +361,8 @@ class TestPlacement:
             def getsockname(self) -> tuple[str, int]:
                 return "", next(ports)
 
-        monkeypatch.setattr(qemu_run.socket, "socket", Listener)
-        assert qemu_run._free_port({5001}) == 5002
+        monkeypatch.setattr(vm_launch.socket, "socket", Listener)
+        assert vm_launch._free_port({5001}) == 5002
 
 
 class TestReaders:

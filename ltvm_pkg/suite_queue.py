@@ -1125,7 +1125,7 @@ class Queue:
         self.creating: dict[str, int] = {}
         # One cluster create at a time: two that each got some of their
         # nodes would wait on each other for memory.  A fork starts all of
-        # its nodes or none (qemu_run.launch_together) and needs no turn.
+        # its nodes or none (vm_launch.launch_together) and needs no turn.
         self.cluster_create = threading.Lock()
         ops.on_child = self.note_child
         for rec in state.get("vms") or []:

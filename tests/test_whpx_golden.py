@@ -23,6 +23,7 @@ from ltvm_pkg import (
     launch_hold,
     qemu_run,
     vm_commands,
+    vm_launch,
     whpx,
     whpx_placement,
     whpx_qmp,
@@ -94,7 +95,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     monkeypatch.setattr(qemu_run, "GATEWAY", "192.168.100.1")
     monkeypatch.setenv("LTVM_WHPX_STORE", "/mnt/c/s")
     monkeypatch.setenv("LTVM_WHPX_QEMU", "/mnt/c/qemu")
-    for module in ("guest_reclaim", "page_reporting", "qemu_run"):
+    for module in ("guest_reclaim", "page_reporting", "vm_launch"):
         monkeypatch.setattr(f"ltvm_pkg.{module}.is_macos", _returns(False))
     monkeypatch.setattr(image_store, "check_backing", _returns())
     monkeypatch.setattr(kernel_store, "check_kernel", _returns())
@@ -182,7 +183,7 @@ def test_launch(
         **CASES[case],
     }
     vm = VMInfo(**fields)
-    qemu_run.launch_qemu(vm, incoming=case.endswith("-incoming"))
+    vm_launch.launch_qemu(vm, incoming=case.endswith("-incoming"))
     (argv,) = host
     got = {
         "argv": argv,
@@ -232,9 +233,9 @@ def test_a_cold_start_leaves_a_machine_type_windows_qemu_lacks(
         backend="whpx",
         machine="pc-q35-12.0",
     )
-    qemu_run.launch_qemu(vm, incoming=True)
+    vm_launch.launch_qemu(vm, incoming=True)
     assert "pc-q35-12.0,hpet=off" in host[0]
-    qemu_run.launch_qemu(vm)
+    vm_launch.launch_qemu(vm)
     assert "pc-q35-11.2,hpet=off" in host[1]
     assert asked == [("x86_64", "/mnt/c/qemu/qemu-system-x86_64.exe")]
 
@@ -250,7 +251,7 @@ def test_an_address_in_use_stops_the_launch(
     monkeypatch.setattr(bridge_addresses, "verify_start", taken)
     vm = VMInfo(name="co1-a", ip="192.168.100.50", kernel="/k", backend="whpx")
     with pytest.raises(SystemExit):
-        qemu_run.launch_qemu(vm)
+        vm_launch.launch_qemu(vm)
     assert "192.168.100.50 already used" in capsys.readouterr().err
     assert host == []
 
