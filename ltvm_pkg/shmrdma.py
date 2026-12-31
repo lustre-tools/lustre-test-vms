@@ -37,6 +37,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -67,11 +68,16 @@ SHARED_RAM_BACKEND = "memory-backend-memfd" if _LINUX else "memory-backend-shm"
 # The layout of the device state shmrdmad saves for a memory snapshot
 # (ST_FORMAT in state.c).
 STATE_FORMAT = 1
-_DAEMON_FILES = (
-    "daemon/shmrdmad.c",
+# What both programs in daemon/ include
+_SHARED_FILES = (
+    "daemon/ether.h",
     "daemon/plat.h",
     "daemon/plat_linux.h",
     "daemon/plat_macos.h",
+)
+_DAEMON_FILES = (
+    "daemon/shmrdmad.c",
+    *_SHARED_FILES,
     "daemon/shmnet.c",
     "daemon/fault.c",
     "daemon/state.c",
@@ -706,13 +712,12 @@ def fork_daemon(network: Path) -> Daemon:
     return Daemon(_passwd(uid).pw_name, uid, network.parent)
 
 
-def _cache_dir(uid: int | None = None) -> Path:
-    uid = os.geteuid() if uid is None else uid
-    if uid == os.geteuid() and os.environ.get("XDG_CACHE_HOME"):
+def _cache_dir(program: str = "shmrdmad") -> Path:
+    if os.environ.get("XDG_CACHE_HOME"):
         base = Path(os.environ["XDG_CACHE_HOME"])
     else:
-        base = Path(_passwd(uid).pw_dir) / ".cache"
-    return base / "ltvm" / "shmrdmad"
+        base = Path(_passwd(os.geteuid()).pw_dir) / ".cache"
+    return base / "ltvm" / program
 
 
 def _host_abi() -> str:
@@ -729,15 +734,6 @@ def _host_abi() -> str:
     else:
         libc = platform.mac_ver()[0]
     return f"{platform.system()} {platform.machine()} {libc}"
-
-
-def daemon_digest() -> str:
-    """What the daemon binary is built from: its sources and flags, for
-    this host's arch and libc."""
-    h = hashlib.sha256(_source_hash(_DAEMON_FILES).encode())
-    h.update("\0".join(DAEMON_CFLAGS).encode())
-    h.update(b"\0" + _host_abi().encode())
-    return h.hexdigest()[:16]
 
 
 def _compiler() -> list[str] | None:
@@ -758,54 +754,92 @@ def _compiler() -> list[str] | None:
     return [shutil.which(words[0]) or words[0], *words[1:]]
 
 
-def build_daemon() -> tuple[Path, str]:
-    """The shmrdmad binary for the current sources, building it if needed.
+@dataclass(frozen=True)
+class Program:
+    """A program in ``shmrdma/daemon``, built with the host compiler."""
 
-    A cached binary built by another compiler than the one found now is
-    rebuilt; with no compiler at all, the cached one is used.
-    """
-    digest = daemon_digest()
-    out = _cache_dir() / digest / "shmrdmad"
-    stamp = out.with_name("cc")
-    cc = _compiler()
-    real_cc = " ".join([os.path.realpath(cc[0]), *cc[1:]]) if cc else None
-    if out.is_file():
+    name: str
+    # The source that is compiled, then what it includes.
+    files: tuple[str, ...]
+
+    def digest(self) -> str:
+        """What the binary is built from: its sources and flags, for this
+        host's arch and libc."""
+        h = hashlib.sha256(_source_hash(self.files).encode())
+        h.update("\0".join(DAEMON_CFLAGS).encode())
+        h.update(b"\0" + _host_abi().encode())
+        return h.hexdigest()[:16]
+
+    def built(self) -> bool:
+        """Whether a binary is cached for the current sources."""
+        return (_cache_dir(self.name) / self.digest() / self.name).is_file()
+
+    def build(self) -> tuple[Path, str]:
+        """The binary for the current sources and their digest, building
+        it if needed.
+
+        A cached binary built by another compiler than the one found now
+        is rebuilt; with no compiler at all, the cached one is used.
+        """
+        name = self.name
+        digest = self.digest()
+        out = _cache_dir(name) / digest / name
+        stamp = out.with_name("cc")
+        cc = _compiler()
+        real_cc = " ".join([os.path.realpath(cc[0]), *cc[1:]]) if cc else None
+        if out.is_file():
+            try:
+                built_by = stamp.read_text().strip()
+            except OSError:
+                built_by = ""
+            if cc is None or built_by == real_cc:
+                return out, digest
+        if not cc:
+            raise RuntimeError(
+                f"{name} is built on the host and needs a C compiler: "
+                "install gcc"
+            )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # Threads of one queue may build it at once.
+        tmp = out.with_name(f".{name}.{os.getpid()}.{threading.get_ident()}")
+        source = SRC_DIR / self.files[0]
         try:
-            built_by = stamp.read_text().strip()
-        except OSError:
-            built_by = ""
-        if cc is None or built_by == real_cc:
-            return out, digest
-    if not cc:
-        raise RuntimeError(
-            "shmrdmad is built on the host and needs a C compiler: install gcc"
-        )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".shmrdmad.{os.getpid()}")
-    try:
-        r = subprocess.run(
-            [*cc, *DAEMON_CFLAGS, "-o", str(tmp), "shmrdmad.c"],
-            cwd=SRC_DIR / "daemon",
-            capture_output=True,
-            text=True,
-        )
-    except OSError as e:
-        raise RuntimeError(
-            f"building shmrdmad: cannot run {cc[0]}: {e.strerror}"
-        ) from None
-    if r.returncode != 0:
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"building shmrdmad failed:\n{r.stderr.strip()}")
-    tmp.replace(out)
-    stamp.write_text(f"{real_cc}\n")
-    return out, digest
+            r = subprocess.run(
+                [*cc, *DAEMON_CFLAGS, "-o", str(tmp), source.name],
+                cwd=source.parent,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as e:
+            raise RuntimeError(
+                f"building {name}: cannot run {cc[0]}: {e.strerror}"
+            ) from None
+        if r.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"building {name} failed:\n{r.stderr.strip()}")
+        tmp.replace(out)
+        stamp.write_text(f"{real_cc}\n")
+        return out, digest
+
+
+SHMRDMAD = Program("shmrdmad", _DAEMON_FILES)
+# The network of a cluster fork (fork_net)
+FORKNET = Program("forknet", ("daemon/forknet.c", *_SHARED_FILES))
+
+
+def daemon_digest() -> str:
+    return SHMRDMAD.digest()
+
+
+def build_daemon() -> tuple[Path, str]:
+    return SHMRDMAD.build()
 
 
 def daemon_needs_compiler() -> bool:
     """Whether starting this user's daemon would compile it: no binary
     is cached for the current sources and none runs."""
     try:
-        if (_cache_dir() / daemon_digest() / "shmrdmad").is_file():
+        if SHMRDMAD.built():
             return False
         return not daemon(create=False).pid()
     except (OSError, RuntimeError, KeyError):
@@ -885,8 +919,6 @@ def _spawn_deferring_sigint(
     A handler, not a blocked mask: exec resets the handler in the child,
     but a blocked mask would be inherited by the daemon.
     """
-    import threading
-
     if threading.current_thread() is not threading.main_thread():
         return subprocess.Popen(argv, **kw)
     pending: list[int] = []

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Platform primitives for shmrdmad's worker and copy paths. Windows uses
- * Win32 events and the device transport in win32-transport.c.
+ * Platform primitives for shmrdmad's worker and copy paths, and for
+ * forknet's sockets.  Windows uses Win32 events and the device transport
+ * in win32-transport.c.
  *
  * On Unix, in plat_linux.h or plat_macos.h:
  *   - poller: a set of fds that wakes one thread (epoll / kqueue);
@@ -16,7 +17,7 @@
  *
  * By arch, here: now_ns, cpu_relax, the non-temporal bulk copy.
  *
- * Everything is static inline: the daemon is one translation unit
+ * Everything is static inline: each program is one translation unit
  * (ltvm builds it with a single cc call), and spinlocks and notifiers
  * sit on the hot path.
  */
@@ -39,6 +40,8 @@
 struct plat_event {
 	void *tag;		/* what plat_poller_add() was given */
 	bool hup;		/* the peer hung up, or the fd is in error */
+	bool in;		/* there is something to read */
+	bool out;		/* room to write, if plat_poller_want_write() */
 };
 
 #ifdef _WIN32
@@ -63,6 +66,9 @@ typedef int plat_notifier_t;
  *   int  plat_poller_new(void);
  *   int  plat_poller_add(int poller, int fd, void *tag, bool edge);
  *		0, also when fd was already there
+ *   int  plat_poller_want_write(int poller, int fd, void *tag, bool on);
+ *		start or stop reporting room to write on an fd
+ *		added without edge
  *   void plat_poller_del(int poller, int fd);
  *   int  plat_poller_wait(int poller, struct plat_event *evs, int max,
  *			   int timeout_ms);
@@ -131,11 +137,11 @@ static inline void cpu_relax(void)
  * 50 GB/s per thread from DRAM (tools/memcpy_bw.c), so plat_have_nt
  * stays false there.
  */
-static bool plat_have_nt;
+__attribute__((unused)) static bool plat_have_nt;
 
 #if defined(__x86_64__)
 __attribute__((target("avx2")))
-static void plat_copy_nt(uint8_t *dst, const uint8_t *src, uint64_t n)
+static inline void plat_copy_nt(uint8_t *dst, const uint8_t *src, uint64_t n)
 {
 	uint64_t head = (32 - ((uintptr_t)dst & 31)) & 31;
 

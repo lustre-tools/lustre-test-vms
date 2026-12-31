@@ -48,6 +48,31 @@ cycles nodes (conf-sanity, `FAILURE_MODE=HARD`) does so on the fork's
 own disks, inside the same QEMU. `_ORDINARY_TESTS` lists the subtests
 that a fork's timing breaks, with why.
 
+## The network of a cluster fork
+
+The nodes of a cluster fork talk through a network of their own
+([ltvm_pkg/fork_net.py](../../ltvm_pkg/fork_net.py)): a socket in
+`sockets/.fn-*/` that each QEMU's stream netdev connects to, and
+forknet, the switch behind it
+([shmrdma/daemon/forknet.c](../../shmrdma/daemon/forknet.c)).  forknet is
+built on the host at first use and cached as shmrdmad is
+(`shmrdma.Program`).  It shares shmrdmad's `plat.h` and `ether.h`, so a
+change to either also moves shmrdmad's digest, and with it the key of
+every shared RAM template.  Without a C compiler or a cached build,
+clusters get ordinary VMs (`fork_net.problem`); single VMs fork without
+it.
+
+- The network lasts while the launcher or a node holds a connection, and
+  its directory stays locked until it has cleaned up.
+- The socket's name says what each frame starts with: `s`, the Ethernet
+  header; `v`, a `struct virtio_net_hdr_v1` (`fork_net.has_vnet_hdr`).
+- A node that does not read loses whole frames once 4 MiB wait for it,
+  and holds up no other.  A frame may be as long as QEMU's
+  `NET_BUFSIZE`; QEMU closes its socket on a longer one.
+- At the end of a network with a shmrdmad, forknet execs `python -m
+  ltvm_pkg.fork_net DIR`.  Networks keep running across an `ltvm
+  update`, so that command line must stay valid.
+
 ## Shared RAM: shmrdma and shmnet
 
 A cluster created with `--shmrdma`, `--nic shmrdma` or `--nic shmnet`

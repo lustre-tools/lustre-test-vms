@@ -18,6 +18,7 @@ from typing import Any
 
 from . import (
     disk_floor,
+    fork_net,
     shmrdma,
     staging_sources,
     suite_run,
@@ -266,6 +267,8 @@ def job_problem(
     for (suite, test), why in _ORDINARY_TESTS.items():
         if job["suite"] == suite and (not tests or test in tests):
             return why
+    if cluster and (problem := fork_net.problem()):
+        return f"no fork network: {problem}"
     return None
 
 

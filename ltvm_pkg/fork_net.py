@@ -1,10 +1,15 @@
-"""A private Ethernet segment for the QEMU stream backends of one cluster."""
+"""A private Ethernet segment for the QEMU stream backends of one cluster.
+
+The segment is a socket in a directory of its own and the program that
+switches frames between the nodes connected to it, forknet
+(``shmrdma/daemon/forknet.c``).  It ends with its last node.
+"""
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import fcntl
+import functools
 import os
 import shutil
 import socket
@@ -19,9 +24,11 @@ from . import shmrdma
 from .priv import ensure_lock_file
 from .vm_state import SOCKETS, nic_ip6
 
-_MAX_FRAME = 1 << 17
-_MAX_BACKLOG = 1 << 20
-_LINGER = 0.5
+# The socket's name, which outlives the segment in each node's record, says
+# what its frames start with.
+_PLAIN = "s"
+_VNET_HDR = "v"
+_VNET_HDR_SIZE = 12
 # Extra NICs share a subnet of their own, one address per node and NIC.
 _NIC_NET = "10.79.0"
 _NODE_NICS = 8
@@ -36,6 +43,22 @@ def nic_addresses(ip: str, nics: int) -> tuple[list[str], list[str]]:
         raise ValueError(f"no addresses for {nics} extra NICs of {ip}")
     v4 = [f"{_NIC_NET}.{first + i}" for i in range(nics)]
     return v4, [nic_ip6(address) for address in v4]
+
+
+def has_vnet_hdr(path: str | Path) -> bool:
+    """Whether each frame on the network at *path* starts with a struct
+    virtio_net_hdr_v1."""
+    return Path(path).name == _VNET_HDR
+
+
+@functools.cache
+def problem() -> str | None:
+    """Why this host cannot run a network, or None."""
+    try:
+        shmrdma.FORKNET.build()
+    except (RuntimeError, OSError) as e:
+        return str(e).splitlines()[0].rstrip(":")
+    return None
 
 
 def _connect(path: Path) -> socket.socket | None:
@@ -58,13 +81,14 @@ def _answers(path: Path) -> bool:
 
 
 def _wait_ended(directory: Path) -> None:
-    """Wait until a helper that no longer answers has cleaned up."""
+    """Wait until a network that no longer answers has cleaned up."""
     try:
         fd = os.open(directory, os.O_RDONLY)
     except FileNotFoundError:
         return
     try:
-        deadline = time.monotonic() + 5
+        # Stopping a shmrdmad may take 5 s, after a Python has started.
+        deadline = time.monotonic() + 15
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -87,7 +111,7 @@ def rejoin(path: Path, *, shared: bool = False) -> Iterator[Path]:
         with _rejoin_lock():
             held = _connect(path)
             if held is not None:
-                # The connection keeps the helper until the node has its own.
+                # The connection keeps the network until the node has its own.
                 stack.enter_context(held)
             else:
                 _wait_ended(path.parent)
@@ -109,9 +133,11 @@ def _rejoin_lock() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def network(*, shared: bool = False) -> Iterator[Path]:
-    """A new network, with a shmrdmad of its own for *shared* RAM guests."""
-    path = Path(tempfile.mkdtemp(prefix=".fn-", dir=SOCKETS)) / "s"
+def network(*, shared: bool = False, vnet_hdr: bool = False) -> Iterator[Path]:
+    """A new network, with a shmrdmad of its own for *shared* RAM guests.
+    *vnet_hdr*: see has_vnet_hdr()."""
+    directory = Path(tempfile.mkdtemp(prefix=".fn-", dir=SOCKETS))
+    path = directory / (_VNET_HDR if vnet_hdr else _PLAIN)
     with _serve(path):
         if shared:
             shmrdma.ensure_daemon(shmrdma.fork_daemon(path))
@@ -123,8 +149,16 @@ def _serve(path: Path) -> Iterator[None]:
     directory = path.parent
     read_fd, lease = os.pipe()
     try:
+        program, _digest = shmrdma.FORKNET.build()
         process = subprocess.Popen(
-            [sys.executable, "-m", __name__, str(path), str(read_fd)],
+            [
+                str(program),
+                str(path),
+                str(read_fd),
+                str(_VNET_HDR_SIZE if has_vnet_hdr(path) else 0),
+                # What it runs at its end; see the bottom of this file.
+                *(sys.executable, "-m", __name__, str(directory)),
+            ],
             cwd=Path(__file__).resolve().parent.parent,
             start_new_session=True,
             pass_fds=(read_fd,),
@@ -134,7 +168,8 @@ def _serve(path: Path) -> Iterator[None]:
         )
     except BaseException:
         os.close(lease)
-        directory.rmdir()
+        with contextlib.suppress(OSError):
+            directory.rmdir()
         raise
     finally:
         os.close(read_fd)
@@ -146,71 +181,22 @@ def _serve(path: Path) -> Iterator[None]:
             if process.poll() is not None or time.monotonic() >= deadline:
                 if process.poll() is not None:
                     path.unlink(missing_ok=True)
-                    directory.rmdir()
+                    with contextlib.suppress(OSError):
+                        directory.rmdir()
                 raise RuntimeError("could not start the fork network")
-            time.sleep(0.05)
+            time.sleep(0.01)
         yield
     finally:
-        # The helper stays while either the launcher or at least one QEMU
+        # The program stays while either the launcher or at least one QEMU
         # has a connection, including when the queue stops for --resume.
         os.close(lease)
         process.poll()
 
 
-async def serve(path: Path, lease: int) -> None:
-    peers: set[asyncio.StreamWriter] = set()
-    ended = asyncio.Event()
-    leased = True
-
-    def end_if_unused() -> None:
-        if not peers and not leased:
-            ended.set()
-
-    def end_lease() -> None:
-        nonlocal leased
-        loop.remove_reader(lease)
-        os.close(lease)
-        leased = False
-        # A node that has just connected may still wait to be accepted.
-        loop.call_later(_LINGER, end_if_unused)
-
-    async def forward(
-        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        peers.add(writer)
-        try:
-            while True:
-                header = await reader.readexactly(4)
-                size = int.from_bytes(header, "big")
-                if not 0 < size <= _MAX_FRAME:
-                    return
-                packet = header + await reader.readexactly(size)
-                for peer in peers:
-                    if peer is not writer and (
-                        peer.transport.get_write_buffer_size() < _MAX_BACKLOG
-                    ):
-                        peer.write(packet)
-        except (asyncio.IncompleteReadError, ConnectionError):
-            pass
-        finally:
-            peers.discard(writer)
-            writer.close()
-            loop.call_later(_LINGER, end_if_unused)
-
-    loop = asyncio.get_running_loop()
-    server = await asyncio.start_unix_server(forward, path=str(path))
-    loop.add_reader(lease, end_lease)
-    async with server:
-        await ended.wait()
-
-
 if __name__ == "__main__":
-    sock = Path(sys.argv[1])
-    # Held until this process ends, see _wait_ended().
-    fcntl.flock(os.open(sock.parent, os.O_RDONLY), fcntl.LOCK_EX)
-    try:
-        asyncio.run(serve(sock, int(sys.argv[2])))
-    finally:
-        sock.unlink(missing_ok=True)
-        shmrdma.stop_dir(sock.parent, os.geteuid())
-        shutil.rmtree(sock.parent)
+    # forknet becomes this process when its network has ended and a shmrdmad
+    # has files in the directory too, whose lock it passes on (_wait_ended).
+    # A checkout that was updated since runs its own copy of this.
+    ended = Path(sys.argv[1])
+    shmrdma.stop_dir(ended, os.geteuid())
+    shutil.rmtree(ended)

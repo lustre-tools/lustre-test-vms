@@ -205,6 +205,8 @@ def _block_guest_launches(
         "ltvm_pkg.suite_fork.host_problem",
         lambda: "unit tests do not probe QEMU",
     )
+    # It compiles the network's program.
+    monkeypatch.setattr("ltvm_pkg.fork_net.problem", lambda: None)
     popen_init = subprocess.Popen.__init__
 
     def guarded(popen, args, *pos, **kw):

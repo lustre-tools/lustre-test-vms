@@ -41,6 +41,7 @@
 
 
 #include "../include/shmrdma_abi.h"
+#include "ether.h"
 #include "plat.h"
 
 /* ---------------------------------------------------------------- */
