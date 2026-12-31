@@ -5,6 +5,7 @@ is run here only against a scratch directory standing in for the guest."""
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import shutil
@@ -686,6 +687,11 @@ class TestRunScript:
         auster.chmod(0o755)
         d = root / RID
         d.mkdir(parents=True)
+        # Not this host's: run.sh asks it for the clients to unmount.
+        lctl = tmp_path / "bin" / "lctl"
+        lctl.parent.mkdir()
+        lctl.write_text("#!/bin/sh\n")
+        lctl.chmod(0o755)
         script = suite_run.run_script(
             RID,
             str(libdir),
@@ -693,7 +699,12 @@ class TestRunScript:
             suite_run.RunOptions(only="42a 39r", env=["SHARED_KEY=true"]),
         )
         (d / "run.sh").write_text(script)
-        subprocess.run(["bash", str(d / "run.sh")], check=True, timeout=30)
+        subprocess.run(
+            ["bash", str(d / "run.sh")],
+            check=True,
+            timeout=30,
+            env={**os.environ, "PATH": f"{lctl.parent}:{os.environ['PATH']}"},
+        )
 
         assert (tests / "cfg" / "local.sh").read_text() == (
             "OSTCOUNT=2\nCLEANUP_DM_DEV=false\n"
@@ -1432,6 +1443,68 @@ class TestCmdRun:
                 check=True,
             )
             assert rpc.stdout.strip() == node
+
+    @pytest.mark.parametrize(
+        "kw, unmounts",
+        [
+            ({}, True),
+            ({"keep_mounted": True}, True),
+            ({"keep_mounted": True, "reuse": True}, False),
+            ({"fork_mount": "mounted.env"}, False),
+            ({"fresh_mount": True}, False),
+        ],
+    )
+    def test_cluster_clients_are_unmounted_before_the_run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        kw: dict[str, Any],
+        unmounts: bool,
+    ) -> None:
+        """On every node, before run.sh stops a server, unless the run
+        takes over the mount or there is none."""
+        from ltvm_pkg import cluster_failover, vm_commands
+
+        nodes = ["co2-c1", "co2-c2", "co2-mds"]
+        did: list[Any] = []
+
+        def ssh(
+            node: str,
+            command: str,
+            *,
+            stdin: str | None = None,
+            timeout: int = 60,
+        ) -> subprocess.CompletedProcess:
+            if stdin is not None and "llmountcleanup.sh" in stdin:
+                did.append("run.sh")
+            return subprocess.CompletedProcess([], 0, "boot-id\n", "")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        monkeypatch.setattr(suite_run.ClusterInfo, "load", lambda _: object())
+        monkeypatch.setattr(
+            cluster_failover, "require_no_moved_facets", lambda *_: None
+        )
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: SimpleNamespace(
+                name=name, ost_pi="", disk_prealloc="full"
+            ),
+        )
+        monkeypatch.setattr(
+            vm_commands, "_os_family_for_vm", lambda vm, _: "rhel"
+        )
+        monkeypatch.setattr(
+            "ltvm_pkg.deploy.unmount_clients", lambda n: did.append(list(n))
+        )
+        suite_run.start(
+            suite_run.SuiteTarget("co2", "cluster", nodes[0], nodes),
+            RID,
+            "sanity",
+            suite_run.RunOptions(**kw),
+        )
+        assert (nodes in did) is unmounts
+        if unmounts:
+            assert did == [nodes, "run.sh"]
 
     def test_refuses_a_cluster_never_deployed(
         self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch

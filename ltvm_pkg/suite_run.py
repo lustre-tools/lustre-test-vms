@@ -61,6 +61,7 @@ from . import (
     vm_claim,
     wait_census,
 )
+from .deploy import UNMOUNT_CLIENTS
 from .qemu_run import die, is_running
 from .suite_nested import only_var
 from .vm_net import (
@@ -593,7 +594,10 @@ def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
 def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
     """The lines that take over the mount the suite is to run on, or
     unmount, so that auster makes a new one."""
-    cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
+    cleanup = (
+        f"{{ {UNMOUNT_CLIENTS}; bash llmountcleanup.sh; }} "
+        f"> {d}/cleanup.log 2>&1"
+    )
     if options.fork_mount is not None:
         return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
@@ -1994,6 +1998,14 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     )
     if options.census:
         start_census(t, run_id, libdir)
+    if t.kind == "cluster" and not (
+        options.reuse or options.fork_mount is not None or options.fresh_mount
+    ):
+        # run.sh takes the mount down, but reaches only its own node's
+        # clients before the servers go.
+        from .deploy import unmount_clients
+
+        unmount_clients(t.nodes)
     if options.timewarp:
         script = payload(exec_vm, script)
     else:

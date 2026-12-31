@@ -61,7 +61,8 @@ used to mean only `llmount.sh --server-only` and required `--mount`,
 while still building the tree for every node's target, the client's
 included; with `--mount` it still mounts the servers only.
 `cluster deploy --node VM` (repeatable) does the same for any nodes.
-A deploy unloads Lustre on the nodes it touches, so
+A deploy unloads Lustre on the nodes it touches, their clients first
+([deploy.md](deploy.md)), so
 unmount first (`cluster llumount`).  No deploy formats anything without
 `--mount`; `cluster llmount --no-format` mounts what the disks hold
 (`NOFORMAT` in the environment, since 2.15's llmount.sh takes no

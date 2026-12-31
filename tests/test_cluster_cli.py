@@ -27,6 +27,7 @@ import os
 import shlex
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -1515,6 +1516,20 @@ class TestCmdClusterLlmountBehavior:
         else:
             assert swept == {f"root@{ip}" for ip in self._IPS.values()}
             assert "llmount.sh" in self._remote()
+
+    @pytest.mark.parametrize("cleanup", [False, True])
+    def test_clients_go_before_any_server(self, cleanup: bool) -> None:
+        ran_before = []
+
+        def unmount(nodes: Iterable[str]) -> None:
+            ran_before.append((set(nodes), self.run.call_count))
+
+        with (
+            patch.object(vm_cluster, "_node_state", return_value="up"),
+            patch("ltvm_pkg.deploy.unmount_clients", side_effect=unmount),
+        ):
+            vm_cluster.cmd_cluster_llmount(self._ns(cleanup=cleanup))
+        assert ran_before == [(set(self._IPS), 0)]
 
     def test_mount_takes_a_mounted_cluster_down_first(self) -> None:
         """Regression: on a mounted cluster the dm sweep ran while the

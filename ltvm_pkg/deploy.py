@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import IO
 
@@ -533,6 +533,15 @@ def _check_btf_base(vm: VMInfo, staging: Path) -> None:
         )
 
 
+def fits_kernel(node: str, staging: Path) -> bool:
+    """Whether a deploy of *staging* to *node* passes _check_btf_base."""
+    try:
+        _check_btf_base(VMInfo.load(node), staging)
+    except (RuntimeError, VMNotFound, OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def _deploy_to_vm(
     vm: VMInfo,
     staging: Path,
@@ -684,17 +693,62 @@ _LUSTRE_MOUNTS = (
     'awk \'$3 == "lustre" || $3 == "lustre_tgt" {print $2}\' /proc/mounts'
 )
 
+# Unmounts the node's clients without -f, when all their servers answer.
+# `umount -f` of a client waits 10 s for a reference that is never dropped
+# (ll_umount_begin(), LU-10824), where a plain one takes 40 ms.  But a
+# plain one waits for a server that is gone, and an import stays FULL for
+# a while after its server died, so each server is pinged too, though not
+# with `lctl ping`, which no signal ends while the peer is gone.  Unless
+# all answer, the clients are left to the forced unmount that follows.
+#
+# A server that answers a ping can still be stuck, or have evicted the
+# client.  Nothing could end an umount that waits for one: `active=0`
+# does nothing once the client has begun to disconnect
+# (client_disconnect_export() has marked the import inactive), and the
+# mount is gone from /proc/mounts, where `umount -f` would look for it.
+# Its lock cancels mostly fail at once instead of waiting, but writing
+# its dirty data waits for as long as the OST does.  So what needs the
+# servers is done while the client is mounted: its locks are given up,
+# which writes its dirty data.  If that takes over 5 s, the imports are
+# deactivated, which ends it, and the client is left to `umount -f`.
+# The imports are looked at again, as one may have dropped meanwhile.
+UNMOUNT_CLIENTS = (
+    "( up() { nids=$(lctl get_param -n 'mgc.*.import' 'mdc.*.import' "
+    "'osc.*.import' 2>/dev/null | awk '"
+    '$1 == "state:" { n++; if ($2 != "FULL" && $2 != "IDLE") bad = 1 } '
+    '$1 == "current_connection:" { gsub(/"/, "", $2); '
+    "if ($2 ~ /@/) nid[$2] } "
+    "END { for (i in nid) print i; exit !n || bad }') || return 1; "
+    'for n in $nids; do [ "$n" = 0@lo ] || '
+    'ping -c 1 -W 2 "${n%@*}" >/dev/null 2>&1 || return 1; done; }; '
+    # Whether process $1 ends within $2 tenths of a second.
+    'ends() { n=0; while kill -0 "$1" 2>/dev/null; do '
+    '[ "$n" -lt "$2" ] || return 1; sleep 0.1; n=$((n + 1)); done; }; '
+    "up || exit 0; "
+    "lctl set_param 'ldlm.namespaces.*-mdc-*.lru_size=clear' "
+    "'ldlm.namespaces.*-osc-*.lru_size=clear' >/dev/null 2>&1 & "
+    "ends $! 50 || { lctl set_param 'mdc.*.active=0' 'osc.*.active=0' "
+    ">/dev/null 2>&1 & ends $! 50; exit 0; }; "
+    "up || exit 0; "
+    "for m in $(awk '$3 == \"lustre\" && $1 ~ /:\\// {print $2}' "
+    "/proc/mounts | tac); do "
+    'umount "$m" >/dev/null 2>&1 & ends $! 300; done; true )'
+)
+
 # libcfs is under every Lustre and LNet module; ldiskfs is the one that
 # is not, and lustre_rmmod unloads it too.
 _UNLOAD_SCRIPT = (
     "[ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || exit 0; "
+    f"all=$({_LUSTRE_MOUNTS} | tac); "
+    # Not on a cluster, where the servers may be going down on another
+    # node at the same time.  unmount_clients() has done it there.
+    f'if [ -n "$single" ]; then {UNMOUNT_CLIENTS}; fi; '
     # Reverse mount order, so a client goes before the targets under it.
-    # Forced, as llmountcleanup.sh does: on a cluster the servers may be
-    # going down on another node at the same time.
+    # Forced, as llmountcleanup.sh does.
     f"mnts=$({_LUSTRE_MOUNTS} | tac); "
     'for m in $mnts; do umount -f "$m"; done; '
     "lustre_rmmod >/dev/null 2>&1; "
-    'echo "unmounted" $mnts; '
+    'echo "unmounted" $all; '
     f'echo "mounted" $({_LUSTRE_MOUNTS}); '
     'echo "loaded" $(cd /sys/module && ls -d libcfs ldiskfs 2>/dev/null)'
 )
@@ -708,9 +762,14 @@ def unload_lustre(vm: VMInfo) -> None:
     its targets were mounted, by llmount.sh or by hand.  Raises when
     anything is still mounted or loaded afterwards.
     """
+    from .admission import _cluster_nodes
+
     restart = f"ltvm stop {vm.name} && ltvm start {vm.name}"
+    single = "" if vm.name in _cluster_nodes() else "1"
     try:
-        r = run_ssh(vm.ssh_host, _UNLOAD_SCRIPT, timeout=180)
+        r = run_ssh(
+            vm.ssh_host, f"single={single}; {_UNLOAD_SCRIPT}", timeout=180
+        )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
             f"unmounting Lustre on {vm.name} timed out after {e.timeout}s; "
@@ -744,6 +803,29 @@ def unload_lustre(vm: VMInfo) -> None:
     print(
         f"  Unloaded the running Lustre on {vm.name}{detail}", file=sys.stderr
     )
+
+
+def unmount_clients(nodes: Iterable[str]) -> None:
+    """Unmount the clients on a cluster's *nodes*, before a server stops.
+
+    The nodes come down at the same time, and a client whose servers are
+    going has to be forced (UNMOUNT_CLIENTS).  Best effort: whatever takes
+    the nodes down next unmounts what is left.
+    """
+
+    def one(node: str) -> None:
+        with contextlib.suppress(
+            subprocess.TimeoutExpired, OSError, VMNotFound
+        ):
+            run_ssh(VMInfo.load(node).ssh_host, UNMOUNT_CLIENTS, timeout=60)
+
+    threads = [
+        threading.Thread(target=one, args=(n,), daemon=True) for n in nodes
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
 
 
 def unstaged_modules_script(staging: Path, root: str = "") -> str:
@@ -1837,6 +1919,7 @@ def premount_cleanup_script(libdir: str) -> str:
     return (
         "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || "
         f'[ -n "$({_LUSTRE_MOUNTS})" ]; then '
+        f"{UNMOUNT_CLIENTS}; "
         f"(cd {libdir}/tests && LUSTRE={libdir} bash llmountcleanup.sh "
         f"2>/dev/null); fi; {premount_sweep_script()}"
     )

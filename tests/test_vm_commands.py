@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import qmp, vm_cluster, vm_commands
-from ltvm_pkg.deploy import premount_cleanup_script
+from ltvm_pkg.deploy import UNMOUNT_CLIENTS, premount_cleanup_script
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_state import (
@@ -1229,7 +1229,10 @@ _MOUNT_CMD = (
     f"( {premount_cleanup_script(LIBDIR)} ) >/dev/null 2>&1;"
     f" cd {LIBDIR}/tests && LUSTRE={LIBDIR} bash llmount.sh"
 )
-_CLEANUP_CMD = f"cd {LIBDIR}/tests && LUSTRE={LIBDIR} bash llmountcleanup.sh && lustre_rmmod"
+_CLEANUP_CMD = (
+    f"{UNMOUNT_CLIENTS}; cd {LIBDIR}/tests && LUSTRE={LIBDIR} "
+    "bash llmountcleanup.sh && lustre_rmmod"
+)
 
 
 class TestCmdLlmount:

@@ -3754,6 +3754,8 @@ def _ship_lustre(
 ) -> dict[str, str]:
     """Send every node its group's staging, all at once, and return each
     node's setup_source."""
+    from .deploy import fits_kernel, unmount_clients
+
     setup_sources: dict[str, str] = {}
     zfs_by_node: dict[str, Path | None] = {}
     # Shared from here to the end of the streams: they may run beside
@@ -3766,6 +3768,18 @@ def _ship_lustre(
             )
             setup_sources.update(dict.fromkeys(group.nodes, record))
             zfs_by_node.update(dict.fromkeys(group.nodes, zfs_staging))
+
+        if not opts.userspace_only:
+            # A node whose kernel these modules do not fit refuses them
+            # below, with its Lustre, and so its client, left as it is.
+            # The other nodes are deployed, and force their clients off.
+            stagings = [
+                (n, d) for g in groups if (d := g.staging(src)) for n in g.nodes
+            ]
+            with ThreadPoolExecutor(max_workers=len(scope.nodes)) as pool:
+                fit = all(pool.map(lambda nd: fits_kernel(*nd), stagings))
+            if fit:
+                unmount_clients(n.name for n in scope.nodes)
 
         print(f"    Deploying to {len(scope.nodes)} nodes in parallel...")
 
@@ -4262,6 +4276,7 @@ def _run_llmount(
     or none yet.  ``no_format`` mounts the targets as the disks hold them.
     """
     from .cluster_failover import require_no_moved_facets
+    from .deploy import unmount_clients
 
     require_no_moved_facets(cluster, "unmount" if cleanup else "mount")
     node = cluster.local_node()
@@ -4284,6 +4299,8 @@ def _run_llmount(
         cmd = f"export NOFORMAT=true; {cmd}"
 
     watch = _NodeWatch([n.name for n in cluster.get_nodes()])
+    # Both ways: llmount.sh starts by taking a mounted cluster down.
+    unmount_clients(n.name for n in cluster.get_nodes())
     if not cleanup:
         # A mounted cluster first comes down as llumount takes it down,
         # from the same node; then every node is swept for what that

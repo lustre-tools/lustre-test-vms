@@ -13,7 +13,8 @@ starts, follows and collects its jobs through the same functions
 test suite detached in the guest and reads it back.  The value is the
 recipe in the generated `run.sh`, each line of which a burndown run got
 wrong without: `CLEANUP_DM_DEV=false` in cfg/local.sh,
-`llmountcleanup.sh` first, `auster -k -v -r -H`, launched under `setsid
+`llmountcleanup.sh` first (after the clients, [deploy.md](deploy.md)),
+`auster -k -v -r -H`, launched under `setsid
 nohup keyctl session -`.  The module docstring says why each one.
 
 A run lives in `/root/ltvm-suite/<run-id>/` on the VM, or on a cluster's

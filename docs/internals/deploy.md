@@ -21,6 +21,26 @@ target on ZFS; `--mount-timeout` overrides it.  ssh and scp get the
 guest password through `SSHPASS` (`sshpass -e`), never argv, so no
 exception or `ps` listing shows it.
 
+## Unmounting the clients first
+
+`umount -f` of a Lustre client waits 10 s (LU-10824), and
+llmountcleanup.sh always forces.  So everything that takes Lustre down
+(a deploy, llmount, llumount, `suite run`) first runs
+`deploy.UNMOUNT_CLIENTS`, which unmounts a node's clients plainly if
+every import is connected and every server answers a ping, and otherwise
+leaves them to the forced unmount.  A server can answer pings and still
+be stuck, and nothing could end an umount that waits for one: once it has
+begun to disconnect `active=0` does nothing, and the mount is already
+gone from /proc/mounts, where `umount -f` would look for it.  So the client
+first gives up its locks (`lru_size=clear`), which writes its dirty data
+while it is still mounted.  If that takes over 5 s, its imports are
+deactivated and it is left to the forced unmount.
+
+On a cluster `unmount_clients()` does this on every node before a server
+stops, but not if a node would refuse the new modules (`fits_kernel()`).
+A node's own unload always forces its clients there, because the servers
+may be going down at the same time.
+
 ## What a deploy keeps of cfg/local.sh
 
 Every deploy streams the staging's stock `cfg/local.sh`

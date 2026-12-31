@@ -998,6 +998,16 @@ def _neutralize_guest_helpers() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_unmount_clients() -> object:
+    """Keep cluster mounts, deploys and suites from an ssh to fake nodes.
+
+    tests/test_deploy.py covers it.
+    """
+    with patch("ltvm_pkg.deploy.unmount_clients", new=_returns()):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_shared_nfs() -> object:
     """Keep cluster deploy from setting up NFS on fake nodes."""
     with patch("ltvm_pkg.vm_cluster._setup_shared_nfs", new=_returns(False)):

@@ -11,7 +11,7 @@ import argparse
 import json
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -247,6 +247,37 @@ def test_the_steps_and_their_locks(host: Host) -> None:
     cluster = ClusterInfo.load("cx")
     assert (cluster.fstype, cluster.ip_family) == ("zfs", "ipv4")
     assert cluster.mdt_placement == "consecutive"
+
+
+@pytest.mark.parametrize(
+    "kw, kernel_id, unmounted",
+    [
+        ({}, "same", ["c", "m", "m2", "o"]),
+        ({"only_nodes": ["c", "o"]}, "same", ["c", "o"]),
+        # A node that will refuse its modules: Lustre is not touched.
+        ({}, "another", None),
+    ],
+)
+def test_the_clients_are_unmounted_before_any_node_is_deployed(
+    host: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    kw: dict[str, Any],
+    kernel_id: str,
+    unmounted: list[str] | None,
+) -> None:
+    seen = []
+
+    def unmount(nodes: Iterable[str]) -> None:
+        seen.append((sorted(nodes), len(host.shipped)))
+
+    monkeypatch.setattr("ltvm_pkg.deploy.unmount_clients", unmount)
+    host.meta["kernel_vmlinux_id"] = "same"
+    monkeypatch.setattr(
+        "ltvm_pkg.vm_commands._vm_kernel_build_id",
+        lambda vm: kernel_id if vm.name == "o" else "same",
+    )
+    host.deploy(**kw)
+    assert seen == ([(unmounted, 0)] if unmounted else [])
 
 
 INTERRUPT, ERROR = KeyboardInterrupt(), RuntimeError("no")
@@ -638,6 +669,10 @@ def test_userspace_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(lustre_version, "version_warning", lambda t: "OLD TAGS")
+    # Its Lustre stays mounted.
+    monkeypatch.setattr(
+        "ltvm_pkg.deploy.unmount_clients", lambda n: pytest.fail("unmounted")
+    )
     fresh.deploy(userspace_only=True, fstype="zfs", zfs_arc_max="1g")
     assert fresh.events()[1:4] == [
         "refresh rocky9: rocky9 staging",

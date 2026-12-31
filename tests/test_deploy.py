@@ -17,8 +17,11 @@ import pytest
 
 from ltvm_pkg import deploy
 from ltvm_pkg.nic_spec import NicSpec
-from ltvm_pkg.vm_state import VMInfo
+from ltvm_pkg.vm_state import VMInfo, VMNotFound
 from tests.host_marks import needs_gnu_sed
+
+# conftest stubs it.
+_unmount_clients = deploy.unmount_clients
 
 
 def _ok(stdout: str = "", stderr: str = "") -> MagicMock:
@@ -280,7 +283,7 @@ class TestDeployToVm:
             with pytest.raises(RuntimeError, match="tar deploy failed"):
                 deploy.deploy_to_vm(vm, staging)
         # The unload, then the read of cfg/local.sh's kept blocks.
-        assert ssh_cmds[0] == deploy._UNLOAD_SCRIPT
+        assert ssh_cmds[0].endswith(deploy._UNLOAD_SCRIPT)
         assert ssh_cmds[1:] == [
             "cat /usr/lib64/lustre/tests/cfg/local.sh 2>/dev/null; true"
         ]
@@ -404,7 +407,7 @@ class TestDeployToVm:
             patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh),
         ):
             deploy.deploy_to_vm(vm, staging)
-        assert ssh_cmds[0] == deploy._UNLOAD_SCRIPT
+        assert ssh_cmds[0].endswith(deploy._UNLOAD_SCRIPT)
         assert ssh_cmds[2] == deploy.unstaged_modules_script(staging)
         assert ssh_cmds[3:] == [
             "depmod -a && ldconfig",
@@ -679,6 +682,139 @@ class TestUnloadLustre:
         assert script.index("umount -f") < script.index("lustre_rmmod")
 
 
+class TestUnmountClients:
+    """UNMOUNT_CLIENTS: plain where every server answers, else nothing,
+    which leaves the clients to the forced unmount after it."""
+
+    MOUNTS = (
+        "/dev/vda / ext4 rw 0 0\n"
+        "/dev/mapper/mds1_flakey /mnt/lustre-mds1 lustre rw 0 0\n"
+        "10.0.0.1@tcp:/lustre /mnt/lustre lustre rw 0 0\n"
+        "10.0.0.1@tcp:/lustre /mnt/lustre2 lustre rw 0 0\n"
+    )
+
+    @pytest.mark.parametrize(
+        "states, ping_rc, unmounted",
+        [
+            (["FULL", "IDLE"], 0, ["/mnt/lustre2", "/mnt/lustre"]),
+            (["FULL", "DISCONN"], 0, []),
+            (["CONNECTING"], 0, []),
+            # The server died and the client has yet to notice.
+            (["FULL", "FULL"], 1, []),
+            # No lctl, or nothing read: nothing says the servers answer.
+            ([], 0, []),
+        ],
+    )
+    def test_only_with_every_server_answering(
+        self,
+        tmp_path: Path,
+        states: list[str],
+        ping_rc: int,
+        unmounted: list[str],
+    ) -> None:
+        mounts, log = tmp_path / "mounts", tmp_path / "log"
+        mounts.write_text(self.MOUNTS)
+        log.write_text("")
+        imports = "".join(
+            f"import:\n    state: {s}\n    connection:\n"
+            '       current_connection: "10.0.0.1@tcp"\n'
+            for s in states
+        )
+        (tmp_path / "imports").write_text(imports)
+        tac = "tac() { sed '1!G;h;$!d'; }"  # macOS has no tac
+        script = (
+            f"lctl() {{ cat {tmp_path}/imports; }}\n{tac}\n"
+            f'ping() {{ [ "$5" = 10.0.0.1 ] && return {ping_rc}; }}\n'
+            f'umount() {{ echo "umount $*" >> {log}; }}\n'
+            + deploy.UNMOUNT_CLIENTS.replace("/proc/mounts", str(mounts))
+        )
+        subprocess.run(["bash", "-c", script], check=False)
+        assert log.read_text().splitlines() == [
+            f"umount {m}" for m in unmounted
+        ]
+
+    @pytest.mark.parametrize(
+        ("clear", "state", "want"),
+        [
+            # A server that answers pings and nothing else: the clear ends
+            # only once the client gives up on it, and the client is left
+            # mounted, for `umount -f`.
+            ("stuck", "FULL", ["clear", "inactive"]),
+            # It dropped the client meanwhile.
+            ("ok", "DISCONN", ["clear"]),
+            ("ok", "FULL", ["clear", "umount /mnt/b", "umount /mnt/lustre"]),
+        ],
+    )
+    def test_the_locks_go_while_it_is_mounted(
+        self, tmp_path: Path, clear: str, state: str, want: list[str]
+    ) -> None:
+        mounts, log = tmp_path / "mounts", tmp_path / "log"
+        mounts.write_text(self.MOUNTS.replace("/mnt/lustre2", "/mnt/b"))
+        log.write_text("")
+        flag, now = tmp_path / "inactive", tmp_path / "state"
+        now.write_text("state: FULL\n")
+        script = (
+            "real=$(command -v sleep)\nsleep() { $real 0.001; }\n"
+            "tac() { sed '1!G;h;$!d'; }\nping() { :; }\n"
+            "lctl() { case $* in\n"
+            f"get_param*) cat {now};;\n"
+            f"*lru_size=clear*) echo clear >> {log}; "
+            f"echo 'state: {state}' > {now}; [ {clear} = ok ] || "
+            f"until [ -e {flag} ]; do $real 0.005; done;;\n"
+            f"*active=0*) echo inactive >> {log}; : > {flag};;\nesac; }}\n"
+            f"umount() {{ echo umount $1 >> {log}; }}\n"
+            + deploy.UNMOUNT_CLIENTS.replace("/proc/mounts", str(mounts))
+        )
+        subprocess.run(["bash", "-c", script], check=True, timeout=20)
+        assert log.read_text().splitlines() == want
+
+    @pytest.mark.parametrize(("nodes", "single"), [((), "1"), (("co",), "")])
+    def test_a_clusters_node_is_only_forced(
+        self, nodes: tuple[str, ...], single: str
+    ) -> None:
+        """Its servers may be going down on another node."""
+        with (
+            patch("ltvm_pkg.admission._cluster_nodes", return_value={*nodes}),
+            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()) as ssh,
+        ):
+            deploy.unload_lustre(_make_vm(name="co"))
+        assert ssh.call_args.args[1] == (
+            f"single={single}; {deploy._UNLOAD_SCRIPT}"
+        )
+        assert f'if [ -n "$single" ]; then {deploy.UNMOUNT_CLIENTS}; fi' in (
+            deploy._UNLOAD_SCRIPT
+        )
+
+    def test_runs_before_the_forced_unmount(self) -> None:
+        script = deploy._UNLOAD_SCRIPT
+        assert script.index(deploy.UNMOUNT_CLIENTS) < script.index("umount -f")
+        script = deploy.premount_cleanup_script("/usr/lib64/lustre")
+        assert script.index(deploy.UNMOUNT_CLIENTS) < script.index(
+            "llmountcleanup.sh"
+        )
+
+    def test_every_node_and_a_dead_one_is_no_error(self) -> None:
+        seen = []
+
+        def fake_ssh(ip: str, cmd: str, **kw: Any) -> MagicMock:
+            seen.append(ip)
+            if ip == "10.0.0.2":
+                raise subprocess.TimeoutExpired(cmd, 60)
+            return _ok()
+
+        def load(name: str) -> VMInfo:
+            if name == "gone":
+                raise VMNotFound(name)
+            return _make_vm(name=name, ip=f"10.0.0.{name[-1]}")
+
+        with (
+            patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh),
+            patch.object(deploy.VMInfo, "load", side_effect=load),
+        ):
+            _unmount_clients(["n1", "n2", "gone", "n3"])
+        assert sorted(seen) == ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+
+
 # ── lustre_mount_vm ──────────────────────────────────────
 
 
@@ -796,7 +932,8 @@ class TestLustreMountVm:
         )
         bindir = tmp_path / "bin"
         bindir.mkdir()
-        for tool in ("dmsetup", "lustre_rmmod", "modprobe"):
+        # lctl too, or the script asks this host's for clients.
+        for tool in ("dmsetup", "lustre_rmmod", "modprobe", "lctl"):
             (bindir / tool).write_text(f"#!/bin/sh\necho {tool} >> {log}\n")
             (bindir / tool).chmod(0o755)
         script = (

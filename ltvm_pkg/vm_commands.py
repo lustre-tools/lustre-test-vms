@@ -46,6 +46,7 @@ from . import (
 )
 from .admission import _clusters, room_for
 from .deploy import (
+    UNMOUNT_CLIENTS,
     configure_single_lnet,
     configure_test_disks,
     premount_cleanup_script,
@@ -2814,6 +2815,7 @@ def _llmount(args: argparse.Namespace, name: str, use_json: bool) -> int:
 
     if cleanup:
         command = (
+            f"{UNMOUNT_CLIENTS}; "
             f"cd {libdir}/tests && LUSTRE={libdir} bash llmountcleanup.sh"
             " && lustre_rmmod"
         )
