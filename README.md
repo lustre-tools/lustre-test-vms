@@ -1011,12 +1011,19 @@ with KSM on, a 2 GiB guest running the review suites held 27% of its
 `--mem` with them against 47% without (a cluster node 22% against 28%),
 and the tests took the same time. `--no-guest-reclaim` leaves them out
 for one VM (`create`, `cluster create`), `[memory] guest_reclaim = off`
-for the host, and `--kernel-args` can override either argument
-(`init_on_free=0`):
+for the host, and `--kernel-args` can override either argument:
 
 ```bash
 ltvm vm set co1-single --guest-reclaim off    # on, off or default
 ```
+
+`init_on_free=1` also has the kernel zero all of the guest's memory as it
+boots: a 4 GiB rocky9 guest is up in 11 to 13 s with it and in 4 s without.
+`--no-init-on-free` (`create`, `cluster create`; `ltvm vm set NAME
+--init-on-free off`) leaves out that argument alone. It helps with a VM
+that you expect to reboot over and over. Do not use it otherwise: the
+guest then holds more of the host's memory for as long as it runs (35% of
+its `--mem` against 27% in the runs above).
 
 #### Packing modes
 

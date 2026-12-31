@@ -94,6 +94,8 @@ CASES = [
     Case(["--no-page-reporting"], ["--no-page-reporting"], alone=True),
     Case(["--guest-reclaim"], ["--guest-reclaim"], alone=True),
     Case(["--no-guest-reclaim"], ["--no-guest-reclaim"]),
+    Case(["--init-on-free"], ["--init-on-free"], alone=True),
+    Case(["--no-init-on-free"], ["--no-init-on-free"]),
     Case(["--kdump"], ["--kdump"]),
     Case(["--no-kdump"], ["--no-kdump"], alone=True),
     Case(["--p2pmem", "64M"], ["--p2pmem", "64M"]),

@@ -879,6 +879,17 @@ def _add_set_parser(
         "in /etc/ltvm.conf), as `ltvm create --guest-reclaim`",
     )
     vsetp.add_argument(
+        "--init-on-free",
+        dest="init_on_free",
+        choices=["on", "off", "default"],
+        default=None,
+        help="Zero freed pages in the guest ('default' for what guest "
+        "reclaim makes of it).  off boots a 4 GiB VM in about 4 s, not 11 "
+        "to 13, on a host with KSM: for a VM that you expect to reboot "
+        "over and over, and not otherwise, as it holds more of the host's "
+        "memory",
+    )
+    vsetp.add_argument(
         "--kdump",
         dest="kdump",
         choices=["on", "off", "default"],

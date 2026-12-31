@@ -92,6 +92,8 @@ def settings(vm: VMInfo) -> Record:
             result[key] = value
     if vm.shmrdma:
         result["shmrdma"] = True
+    if vm.init_on_free is not None:
+        result["init_on_free"] = vm.init_on_free
     return result
 
 

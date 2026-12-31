@@ -74,6 +74,11 @@ zero page merging takes it. `GUEST_RECLAIM` in the `.info` file works
 like `PAGE_REPORTING` (`--guest-reclaim`/`--no-guest-reclaim`, `vm set
 --guest-reclaim on|off|default`, `[memory] guest_reclaim`, on unless
 set; on macOS only the reporting order, with ltvm's QEMU).
+`INIT_ON_FREE` (`--init-on-free`/`--no-init-on-free`, `vm set
+--init-on-free on|off|default`) decides that one argument by itself, off
+for a VM that is rebooted over and over: zeroing all of a 4 GiB guest's
+memory at boot took 9 of `ltvm start`'s 13.5 s.  Admission counts a guest
+without it as one without guest reclaim.
 
 Measured on Sookie with KSM on, 2 GiB guests, the review suites
 (`plans/ltvm-test-time/data/sookie-reclaim-1214`): a single VM's PSS

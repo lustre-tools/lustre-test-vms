@@ -112,6 +112,13 @@ def test_offline(
     assert (tmp_path / "read" / "README").read_text() == "Read before running."
 
 
+@pytest.mark.parametrize("value", [True, False, None])
+def test_init_on_free_goes_along(guest: VMInfo, value: bool | None) -> None:
+    """Only where the VM asked: unset is for the importing host."""
+    guest.init_on_free = value
+    assert setup_export.settings(guest).get("init_on_free") is value
+
+
 def test_cluster_deduplicates(guest: VMInfo, tmp_path: Path) -> None:
     other = VMInfo.load(guest.name)
     other.name = "co7-client"

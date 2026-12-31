@@ -22,7 +22,13 @@ plans/ltvm-test-time/data/sookie-reclaim-1214.
 A kernel whose modules.builtin.modinfo lacks page_reporting_order does
 not get it; one without that file (rocky8's 4.18) gets both, and
 ignores what it does not know.  The user's --kernel-args come after
-these, so either can be overridden there (``init_on_free=0``).
+these, so either can be overridden there.
+
+``init_on_free`` has an option of its own, because it costs a guest most
+of its boot: the kernel zeroes all of its memory once as it starts.  A
+4 GiB rocky9 guest was up in 13.5 s with it and in 4.0 s without.
+``--no-init-on-free`` leaves it out, for a VM that will be rebooted over
+and over, and ``--init-on-free`` puts it in whatever KSM does.
 
 ``[memory] guest_reclaim = off`` in /etc/ltvm.conf turns it off for
 every VM that does not say otherwise (``--guest-reclaim``).  On macOS
@@ -152,15 +158,22 @@ def booted_with(pid: int, proc: Path = Path("/proc")) -> bool:
     return False
 
 
+def _zero_freed(vm: VMInfo, reclaim: bool) -> bool:
+    """Whether *vm* boots with INIT_ON_FREE: as it asked, else with
+    guest reclaim where KSM may merge the zeroed pages."""
+    if vm.init_on_free is not None:
+        return vm.init_on_free
+    return reclaim and not vm.backend and not vm.unmerged_ram and _ksm_may_run()
+
+
 def kernel_args(vm: VMInfo) -> str:
     """The arguments *vm* gets, with a leading space, or ""."""
-    if not wanted(vm):
-        return ""
+    reclaim = wanted(vm)
     parts = []
-    if page_reporting.wanted(vm):
+    if reclaim and page_reporting.wanted(vm):
         info = _modinfo(vm)
         if info is None or _HAS_ORDER in info:
             parts.append(REPORTING_ORDER)
-    if not vm.backend and not vm.unmerged_ram and _ksm_may_run():
+    if _zero_freed(vm, reclaim):
         parts.append(INIT_ON_FREE)
     return "".join(f" {p}" for p in parts)

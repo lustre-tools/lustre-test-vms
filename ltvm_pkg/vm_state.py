@@ -739,6 +739,9 @@ class VMInfo:
     # --guest-reclaim / --no-guest-reclaim, the same way ([memory]
     # guest_reclaim).  See guest_reclaim.py.
     guest_reclaim: bool | None = None
+    # --init-on-free / --no-init-on-free, None for what guest reclaim
+    # makes of it.
+    init_on_free: bool | None = None
     # --kdump / --no-kdump: True or False as the VM asked, None for the
     # host's default ([crash] kdump in /etc/ltvm.conf).  See host_dump.py.
     kdump: bool | None = None
@@ -1025,6 +1028,7 @@ class VMInfo:
             f"NO_KSM={int(self.no_ksm)}\n"
             f"PAGE_REPORTING={'' if self.page_reporting is None else int(self.page_reporting)}\n"
             f"GUEST_RECLAIM={'' if self.guest_reclaim is None else int(self.guest_reclaim)}\n"
+            f"INIT_ON_FREE={'' if self.init_on_free is None else int(self.init_on_free)}\n"
             f"KDUMP={'' if self.kdump is None else int(self.kdump)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
@@ -1248,6 +1252,11 @@ class VMInfo:
             guest_reclaim=(
                 vals["GUEST_RECLAIM"] == "1"
                 if vals.get("GUEST_RECLAIM")
+                else None
+            ),
+            init_on_free=(
+                vals["INIT_ON_FREE"] == "1"
+                if vals.get("INIT_ON_FREE")
                 else None
             ),
             kdump=vals["KDUMP"] == "1" if vals.get("KDUMP") else None,

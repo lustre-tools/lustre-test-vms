@@ -543,6 +543,20 @@ OPTIONS: tuple[Option, ...] = (
         "`ltvm create --guest-reclaim`",
     ),
     Option(
+        ("--init-on-free",),
+        spelling="tristate",
+        help="Boot the guest kernel with init_on_free=1, which zeroes "
+        "each page as it is freed so that the host's KSM can take it "
+        "back.  By default a part of --guest-reclaim, where KSM runs.  "
+        "--no-init-on-free helps a VM that you expect to reboot over and "
+        "over: there a 4 GiB VM boots in about 4 s, not 11 to 13.  Do not "
+        "use it otherwise: "
+        "the VM then holds more of the host's memory for as long as it "
+        "runs.  `ltvm vm set --init-on-free` changes it on a stopped VM.",
+        node_help="init_on_free=1 on every node, as "
+        "`ltvm create --init-on-free`",
+    ),
+    Option(
         ("--kdump",),
         spelling="tristate",
         help="Collect crashes with kdump in the guest, as before: "
@@ -694,11 +708,12 @@ class VMOptions:
     numa_dist: str = ""
     shmrdma: str = ""
     host_node: int = -1
-    # None is the host's default, for these five.
+    # None is the host's default, for these six.
     pin: bool | None = None
     l3_bind: bool | None = None
     page_reporting: bool | None = None
     guest_reclaim: bool | None = None
+    init_on_free: bool | None = None
     kdump: bool | None = None
     p2pmem: str = ""
     eth0_speed: int | None = None

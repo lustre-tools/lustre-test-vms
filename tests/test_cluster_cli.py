@@ -3025,6 +3025,8 @@ class TestClusterCreateDryRun:
             (["--no-page-reporting"], "reports: off"),
             (["--guest-reclaim"], "reclaim: on"),
             (["--no-guest-reclaim"], "reclaim: off"),
+            (["--init-on-free"], "zeroing: on"),
+            (["--no-init-on-free"], "zeroing: off"),
             (["--kdump"], "kdump:   on"),
             (["--no-kdump"], "kdump:   off"),
         ],
