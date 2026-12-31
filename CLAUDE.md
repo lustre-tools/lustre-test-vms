@@ -1834,6 +1834,24 @@ free.  The reserved count counts each guest at its `-m`, so under
 whether KSM is on and suggests 1.2-1.25 to the admin.  `tests/conftest.py` points the module
 at a directory with no KSM, and its tmpfiles.d and /proc at empty ones.
 
+**Host mapping limit:** a fork's QEMU maps fresh memory over each range
+its guest reports free, which splits the private mapping of the template's
+RAM: up to 32 mappings per MiB (32 KiB ranges, guest reclaim's reporting
+order).  At `vm.max_map_count` the next mmap fails and QEMU aborts, and
+the kernel's default is 65530.  `ltvm install` and `ltvm doctor --fix`
+raise it to 1048576, now and at boot
+(`/etc/sysctl.d/00-ltvm-map-count.conf`;
+[ltvm_pkg/host_map_count.py](ltvm_pkg/host_map_count.py)), enough for a
+guest of 31.5 GiB.  A higher value is never lowered: ltvm's file sorts
+ahead of the others and systemd-sysctl lets the last setting win, and it
+is not written where another sysctl.d file sets the limit; one that sets
+less is named, since ltvm's could not win.  There is no opt-out, as a
+limit costs nothing until it is used.  Where /proc/sys is read-only (most
+containers) doctor prints a note and install goes on.
+`vm_fork._restore` warns once per guest size (`warn_fork`) when a fork
+could pass the host's limit.  `tests/conftest.py` points the module at a
+directory with no max_map_count, which reads as macOS.
+
 **Waiting in line:** VM starts (memory, CPUs), new VMs' disk space and
 build slots each count their own room; the wait is one piece of code,
 [ltvm_pkg/host_wait.py](ltvm_pkg/host_wait.py).  A command that finds no
