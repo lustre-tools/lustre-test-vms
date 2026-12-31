@@ -76,8 +76,9 @@ coverage:
 # CI-friendly check (non-zero exit on any issue)
 check: lint typecheck test test-sh
 
-# Point git at the tracked hooks: ruff/mypy + patch-version bump on
-# commit, build-hash bake afterwards.  Per clone, once.
+# Point git at the tracked hooks: ruff, mypy and the input hash goldens
+# before a commit, the version baked into ltvm_pkg/_build_info.py after
+# it.  Per clone, once.
 hooks:
 	git config core.hooksPath .githooks
 	@echo "git hooks: .githooks (pre-commit, post-commit)"
