@@ -27,6 +27,7 @@ from . import (
     random_order,
     suite_plan,
     suite_require,
+    suite_results,
     suite_run,
     suite_schedule,
     suite_shape,
@@ -393,6 +394,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "slow": args.slow,
         "keep_mounted": not getattr(args, "no_keep_mounted", False),
         "debug_logs": args.debug_logs,
+        "full_results": bool(getattr(args, "full_results", False)),
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
         "real_nids": bool(getattr(args, "real_nids", False)),
         "snapshots": bool(getattr(args, "snapshots", False)),
@@ -582,6 +584,8 @@ def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
         die("--resume keeps the queue's own --snapshots setting")
     if getattr(args, "no_fork", False):
         cfg["fork"] = False
+    if getattr(args, "full_results", False):
+        cfg["full_results"] = True
     if getattr(args, "timewarp", False) and not cfg.get("timewarp"):
         die("--resume keeps the queue's own --timewarp setting")
     budget = getattr(args, "timewarp_budget", None)
@@ -837,6 +841,7 @@ _RESUME_CHANGES = (
     ("--require", "require"),
     ("--placed-skips-fail", "placed_skips_fail"),
     ("--snapshots", "snapshots"),
+    ("--full-results", "full_results"),
     ("--timewarp", "timewarp"),
     ("--timewarp-budget", "timewarp_budget"),
     ("--timewarp-vcpus", "timewarp_vcpus"),
@@ -872,6 +877,8 @@ def _run(q: Queue, held: Any) -> int:
 
 
 def _run_held(q: Queue, held: Any) -> int:
+    # It is there only when the queue has ended.
+    (q.qdir / suite_results.FILE).unlink(missing_ok=True)
     q.disk = DiskWatch.for_queue(q)
     q.disk.start()
     q.watch = QueueWatch.for_queue(q)
@@ -935,6 +942,7 @@ def _run_held(q: Queue, held: Any) -> int:
         q.save()
     summary = summarize(q.qdir, q.state)
     (q.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
+    suite_results.write(q.qdir)
     if q.use_json:
         print(json.dumps(summary, indent=2))
     else:
