@@ -38,10 +38,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-oss.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
@@ -58,15 +60,15 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1,share-rw=on
+  virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
   id=disk1,file=@ROOT@/vms/overlays/co2-oss-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -device
-  virtio-blk-pci,drive=disk2,share-rw=on
+  virtio-blk-pci,drive=disk2,iothread=diskio,share-rw=on
   -drive
   id=disk2,file=@ROOT@/vms/overlays/co2-oss-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -device
-  virtio-blk-pci,drive=disk3,share-rw=on
+  virtio-blk-pci,drive=disk3,iothread=diskio,share-rw=on
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co2-oss-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -device
@@ -110,10 +112,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-oss-fo.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-oss-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-oss-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
@@ -130,15 +134,15 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1,share-rw=on
+  virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
   id=disk1,file=@ROOT@/vms/overlays/co2-oss-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -device
-  virtio-blk-pci,drive=disk2,share-rw=on
+  virtio-blk-pci,drive=disk2,iothread=diskio,share-rw=on
   -drive
   id=disk2,file=@ROOT@/vms/overlays/co2-oss-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -device
-  virtio-blk-pci,drive=disk3,share-rw=on
+  virtio-blk-pci,drive=disk3,iothread=diskio,share-rw=on
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co2-oss-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -drive

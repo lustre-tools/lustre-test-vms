@@ -1,0 +1,78 @@
+"""How QEMU does a VM's disk I/O on Linux.
+
+The virtio-blk disks share one iothread, so their I/O runs beside the
+main loop, which holds QEMU's big lock and serves everything else.  One
+thread is plenty: a page cache request takes it 2 to 15 us.  A thread per
+disk would be several hundred on a host with 60 guests of 7 disks.
+
+On that thread, QEMU does cached requests of up to INLINE_MAX itself
+rather than hand each to a worker thread (inline-max, a patch of ltvm's
+in scripts/qemu/).  Such a write can block while the host throttles
+writers, which must never happen on the main loop, so NVMe disks, which
+cannot leave it, go without.
+
+A snapshot or a fork's template records none of this: either side of a
+restore may have it or not.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+from .host_setup import is_macos
+from .image_store import overlay_backing_file
+from .vm_state import VMInfo, qemu_binary_for_arch, qemu_mentions
+
+IOTHREAD = "diskio"
+# Above 64 KiB the copy costs more than the worker does.
+INLINE_MAX = 64 << 10
+_CACHED = ("writeback", "writethrough", "unsafe")
+
+
+def _applies(vm: VMInfo) -> bool:
+    # A Windows QEMU has none of it.  On a Mac it is untested.
+    return not (vm.backend or is_macos())
+
+
+def iothread_args(vm: VMInfo) -> list[str]:
+    """The iothread, which takes no PCI slot."""
+    return ["-object", f"iothread,id={IOTHREAD}"] if _applies(vm) else []
+
+
+def device_options(vm: VMInfo) -> str:
+    """What a virtio-blk ``-device`` of *vm* ends with."""
+    return f",iothread={IOTHREAD}" if _applies(vm) else ""
+
+
+def drive_options(
+    vm: VMInfo, disk: Path, fmt: str, cache: str, *, iothread: bool = True
+) -> str:
+    """What the ``-drive`` of *disk* ends with."""
+    if not _applies(vm):
+        return ""
+    options = []
+    if (
+        iothread
+        and cache in _CACHED
+        and qemu_mentions(qemu_binary_for_arch(vm.arch), b"inline-max")
+    ):
+        options.append(f"inline-max={INLINE_MAX}")
+    return "".join(
+        f",{node}.{option}"
+        for node in _file_nodes(disk, fmt)
+        for option in options
+    )
+
+
+def _file_nodes(disk: Path, fmt: str) -> Iterator[str]:
+    """What QEMU calls *disk*'s file and those of its backing images, none
+    of which take the options of the file on top."""
+    yield "file"
+    # A raw disk holds what the guest wrote, a qcow2 header included.
+    backing = overlay_backing_file(disk) if fmt == "qcow2" else None
+    node = ""
+    while backing is not None:
+        node += "backing."
+        yield f"{node}file"
+        backing = overlay_backing_file(backing)

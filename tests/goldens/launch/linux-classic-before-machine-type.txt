@@ -48,10 +48,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co1-old.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co1-old.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co1-old.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co1-old,script=,downscript=
   -device
@@ -72,17 +74,17 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1
+  virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co1-old-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk1,file=@ROOT@/vms/overlays/co1-old-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
-  virtio-blk-pci,drive=disk2
+  virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co1-old-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk2,file=@ROOT@/vms/overlays/co1-old-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
-  virtio-blk-pci,drive=disk3
+  virtio-blk-pci,drive=disk3,iothread=diskio
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 $ sudo chown golden-user:golden-user @ROOT@/vms/sockets/co1-old.pid
@@ -144,10 +146,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co1-old.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co1-old.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co1-old.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co1-old,script=,downscript=
   -device
@@ -168,17 +172,17 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1
+  virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co1-old-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk1,file=@ROOT@/vms/overlays/co1-old-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
-  virtio-blk-pci,drive=disk2
+  virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co1-old-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk2,file=@ROOT@/vms/overlays/co1-old-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
-  virtio-blk-pci,drive=disk3
+  virtio-blk-pci,drive=disk3,iothread=diskio
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk3,file=@ROOT@/vms/overlays/co1-old-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 $ sudo chown golden-user:golden-user @ROOT@/vms/sockets/co1-old.pid
@@ -234,10 +238,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co1-new.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co1-new.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co1-new.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co1-new,script=,downscript=
   -device
@@ -258,17 +264,17 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1
+  virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co1-new-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk1,file=@ROOT@/vms/overlays/co1-new-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
-  virtio-blk-pci,drive=disk2
+  virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co1-new-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk2,file=@ROOT@/vms/overlays/co1-new-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
-  virtio-blk-pci,drive=disk3
+  virtio-blk-pci,drive=disk3,iothread=diskio
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/co1-new-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk3,file=@ROOT@/vms/overlays/co1-new-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 $ sudo chown golden-user:golden-user @ROOT@/vms/sockets/co1-new.pid

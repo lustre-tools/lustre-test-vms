@@ -917,9 +917,9 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     from ltvm_pkg import (
         bridge_addresses,
         cluster_failover,
+        disk_io,
         host_dump,
         host_setup,
-        image_store,
         l3_bind,
         mem_snapshot,
         mem_snapshot_qmp,
@@ -992,6 +992,8 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     mp.setattr(
         page_reporting, "macos_qemu_releases", lambda arch: arch == "aarch64"
     )
+    # A Linux host has ltvm's own QEMU too.
+    mp.setattr(disk_io, "qemu_mentions", _returns(True))
     _everywhere(mp, "is_wsl2", _returns(False))
     fake_sys = _Proxy(sys, platform="darwin" if kind.macos else "linux")
     for mod in (qemu_run, cluster_failover):
@@ -1148,8 +1150,8 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         return vm_state.OSArtifacts(image, vmlinuz, 2048, arch)
 
     _everywhere(mp, "resolve_os_artifacts", resolve_os_artifacts)
-    mp.setattr(
-        image_store,
+    _everywhere(
+        mp,
         "overlay_backing_file",
         lambda overlay: host.backing.get(str(overlay)),
     )

@@ -309,8 +309,8 @@ class TestDataDiskArgs:
             if arg == "-device" and not argv[i + 1].startswith("virtio-balloon")
         ]
         assert devices[-4:] == [
-            "virtio-blk-pci,drive=disk1",
-            "virtio-blk-pci,drive=disk2",
+            "virtio-blk-pci,drive=disk1,iothread=diskio",
+            "virtio-blk-pci,drive=disk2,iothread=diskio",
             "nvme,drive=nvme0,serial=ltvm-d-a-nvme0",
             "nvme,drive=nvme1,serial=ltvm-d-a-nvme1",
         ]

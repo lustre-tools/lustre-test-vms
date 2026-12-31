@@ -44,10 +44,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-mds.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-mds,script=,downscript=
   -device
@@ -64,7 +66,7 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1,share-rw=on
+  virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
   id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -device
@@ -116,10 +118,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-oss.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-oss,script=,downscript=
   -device
@@ -136,13 +140,13 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1
+  virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/co2-oss-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk1,file=@ROOT@/vms/overlays/co2-oss-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
-  virtio-blk-pci,drive=disk2
+  virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/co2-oss-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=disk2,file=@ROOT@/vms/overlays/co2-oss-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co2-oss 0
@@ -190,10 +194,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-c1.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-c1,script=,downscript=
   -device
@@ -256,10 +262,12 @@ QEMU
   chardev:serial0
   -chardev
   file,id=serial0,path=@ROOT@/vms/sockets/co2-mds-fo.log
+  -object
+  iothread,id=diskio
   -device
-  virtio-blk-pci,drive=rootfs
+  virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-mds-fo,script=,downscript=
   -device
@@ -276,7 +284,7 @@ QEMU
   -device
   pvpanic
   -device
-  virtio-blk-pci,drive=disk1,share-rw=on
+  virtio-blk-pci,drive=disk1,iothread=diskio,share-rw=on
   -drive
   id=disk1,file=@ROOT@/vms/overlays/co2-mds-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none
   -device
