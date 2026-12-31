@@ -14,6 +14,7 @@ from ltvm_pkg import (
     host_map_count,
     host_setup,
     mem_snapshot_qmp,
+    page_reporting,
     qemu_run,
     vm_fork,
 )
@@ -244,7 +245,10 @@ def test_install_goes_on_after_a_failed_write(
 
 @pytest.fixture
 def restore(monkeypatch: pytest.MonkeyPatch) -> object:
-    """vm_fork._restore() with everything that touches a QEMU stubbed."""
+    """vm_fork._restore() on Linux, with everything that touches a QEMU
+    stubbed."""
+    for module in (guest_reclaim, page_reporting):
+        monkeypatch.setattr(module, "is_macos", lambda: False)
     for where, name in (
         (qemu_run, "launch_together"),
         (mem_snapshot_qmp, "resume_all"),
