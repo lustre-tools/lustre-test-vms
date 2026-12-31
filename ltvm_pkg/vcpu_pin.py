@@ -8,7 +8,7 @@ Sookie it took a 4-vCPU guest's sanity subset from 178 s to 153 s and
 made no difference to a 2-vCPU one (docs/VM_EXIT_OVERHEAD.md).
 
 Cores are allocated under the launch lock that every start already
-takes (``qemu_run._launch_lock``), and recorded there.  A VM holds the
+takes (``launch_hold._launch_lock``), and recorded there.  A VM holds the
 CPUs in its ``PIN_CPUS`` only while it starts (launch_hold) and its QEMU
 runs, so a stopped, destroyed or crashed VM holds none, and a host
 reboot frees them all.  Only other

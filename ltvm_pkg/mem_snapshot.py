@@ -324,7 +324,8 @@ def _shmrdmad_problems(vm: VMInfo) -> list[str]:
 
 def refusals(vms: list[VMInfo], *, single: bool) -> list[str]:
     """Every reason the snapshot of *vms* is refused, one line each."""
-    from .qemu_run import _cluster_nodes, is_running
+    from .admission import _cluster_nodes
+    from .qemu_run import is_running
 
     out = host_problems()
     clustered = _cluster_nodes() if single else set()
@@ -1099,7 +1100,7 @@ def _restore(
     wait_seconds: int,
     staged: whpx_snapshot.Restore | None = None,
 ) -> dict[str, float]:
-    from .qemu_run import keep_room, room_for
+    from .admission import keep_room, room_for
 
     # Nothing is stopped until there is room for the nodes that are down.
     with keep_room(vms) as kept, room_for(vms, wait_seconds):
@@ -1113,7 +1114,8 @@ def _restore_kept(
     staged: whpx_snapshot.Restore | None,
     kept: set[str],
 ) -> dict[str, float]:
-    from .qemu_run import is_running, kill_qemu, launch_qemu
+    from .qemu_run import is_running, kill_qemu
+    from .vm_launch import launch_qemu
 
     where = snapshot_dir(manifest["kind"], manifest["name"], manifest["tag"])
     by_name = {vm.name: vm for vm in vms}

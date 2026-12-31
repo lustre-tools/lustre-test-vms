@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from . import (
+    admission,
     deploy,
     disk_floor,
     disk_reserve,
@@ -578,8 +579,6 @@ class Ops:
     ) -> queue_share.QueueUse | None:
         """The queue this one's next machine of *shape* should wait
         for, to share the host fairly (queue_share), or None."""
-        from . import qemu_run
-
         queues = queue_share.running()
         me = next((q for q in queues if q.owner == self.owner), None)
         if me is None or not any(
@@ -589,7 +588,7 @@ class Ops:
         spec = self.spec(shape)
         nodes = suite_shape.size(spec)[0]
         kind = mem_pool.NODE if self.is_cluster(shape) else mem_pool.SINGLE
-        view = qemu_run.share_view(
+        view = admission.share_view(
             budgets or [int(spec["mem"])] * nodes,
             kind,
             self.owner,
@@ -612,8 +611,6 @@ class Ops:
     def share_release(self, shape: str) -> queue_share.QueueUse | None:
         """The queue a running machine of *shape* should be given up
         for when its job ends, to share the host fairly, or None."""
-        from . import qemu_run
-
         queues = queue_share.running()
         me = next((q for q in queues if q.owner == self.owner), None)
         if me is None or not any(
@@ -623,7 +620,7 @@ class Ops:
         spec = self.spec(shape)
         nodes = suite_shape.size(spec)[0]
         kind = mem_pool.NODE if self.is_cluster(shape) else mem_pool.SINGLE
-        view = qemu_run.share_view(
+        view = admission.share_view(
             [],
             kind,
             self.owner,
@@ -632,7 +629,7 @@ class Ops:
         )
         if view is None:
             return None
-        mb, cpus = qemu_run.queue_want(
+        mb, cpus = admission.queue_want(
             int(spec["mem"]), kind, unmerged(self.cfg, spec)
         )
         return queue_share.release_to(
@@ -1125,7 +1122,7 @@ class Queue:
         self.creating: dict[str, int] = {}
         # One cluster create at a time: two that each got some of their
         # nodes would wait on each other for memory.  A fork starts all of
-        # its nodes or none (qemu_run.launch_together) and needs no turn.
+        # its nodes or none (vm_launch.launch_together) and needs no turn.
         self.cluster_create = threading.Lock()
         ops.on_child = self.note_child
         for rec in state.get("vms") or []:
@@ -2258,8 +2255,6 @@ class Queue:
                 if other is None:
                     break
                 if held is None:
-                    from .qemu_run import queue_want
-
                     spec = self.ops.spec(shape)
                     nodes = suite_shape.size(spec)[0]
                     kind = (
@@ -2267,7 +2262,7 @@ class Queue:
                         if self.ops.is_cluster(shape)
                         else mem_pool.SINGLE
                     )
-                    mb, cpus = queue_want(
+                    mb, cpus = admission.queue_want(
                         int(spec["mem"]), kind, unmerged(self.cfg, spec)
                     )
                     held = queue_share.wait_marker(

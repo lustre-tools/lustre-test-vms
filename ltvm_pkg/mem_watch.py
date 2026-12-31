@@ -41,7 +41,7 @@ machine the file protects, is not evictable.
 
 Lines, by default, from the host's ``[memory] reserve`` R, or without
 one the reserved count's default (25%, 1 to 8 GiB,
-qemu_run.watch_reserve), not pooled admission's 4 GiB: soft at R,
+host_memory.watch_reserve), not pooled admission's 4 GiB: soft at R,
 hard at R/2, kill at R/4, resume halfway between hard and soft (a
 paused guest's memory is already out of MemAvailable, so resuming it
 adds only its growth).  On Sookie R is 8 GiB: 8, 4, 2 and 6 GiB.
@@ -67,7 +67,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import mac_host, resource_estimate
+from . import host_memory, mac_host, resource_estimate
 from .host_setup import is_macos
 from .mem_packing import Packing
 
@@ -299,9 +299,7 @@ def read_host(t: float) -> Reading | None:
 
 
 def _read_macos(t: float) -> Reading | None:
-    from .qemu_run import REFUSING_PRESSURE, live_memory
-
-    live = live_memory()
+    live = host_memory.live_memory()
     if live is None:
         return None
     return Reading(
@@ -309,7 +307,7 @@ def _read_macos(t: float) -> Reading | None:
         live.available_mb,
         swapout=mac_host.swapped_out(),
         page_kb=os.sysconf("SC_PAGE_SIZE") // 1024,
-        critical=live.pressure == REFUSING_PRESSURE,
+        critical=live.pressure == host_memory.REFUSING_PRESSURE,
     )
 
 

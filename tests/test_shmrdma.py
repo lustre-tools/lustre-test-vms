@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qemu_run, shmrdma
+from ltvm_pkg import host_memory, qemu_run, shmrdma
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
 from tests.conftest import users_own
@@ -284,7 +284,7 @@ def test_daemon_starts_outside_the_launch_lock(
     vm = _make_vm(tmp_vmdir)
     vm.shmrdma = "auto"
     vm.save()
-    with patch("ltvm_pkg.qemu_run._launch_lock", lock):
+    with patch("ltvm_pkg.launch_hold._launch_lock", lock):
         _run_launch(vm, _LaunchHarness())
     ensure.assert_called_once()
 
@@ -570,9 +570,9 @@ def test_launch_shmnet_only(
 
 class TestMemoryCharge:
     def test_shared_counts_overcommit_times(self) -> None:
-        assert qemu_run.charged_mb(4096, True, 2.0) == 8192
-        assert qemu_run.charged_mb(4096, False, 2.0) == 4096
-        assert qemu_run.charged_mb(4096, True, 1.0) == 4096
+        assert host_memory.charged_mb(4096, True, 2.0) == 8192
+        assert host_memory.charged_mb(4096, False, 2.0) == 4096
+        assert host_memory.charged_mb(4096, True, 1.0) == 4096
 
 
 OLD_IMG = "base-20261001T000000-aaaaaa.ext4"
@@ -654,7 +654,7 @@ def test_daemon_unpinned_without_taskset(
     monkeypatch.setenv("XDG_CACHE_HOME", str(daemon_cache))
     which = shutil.which
     with (
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.daemon_cpus", return_value="0"),
         patch(
             "ltvm_pkg.shmrdma.shutil.which",
@@ -679,7 +679,7 @@ def test_daemon_start_status_stop(
 ) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(daemon_cache))
     with (
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
     ):
         d = shmrdma.ensure_daemon()
         try:
@@ -716,7 +716,7 @@ def test_daemon_starts_when_scope_refused(
         "#!/bin/sh\necho 'Failed to start transient scope unit: x' >&2\nexit 1\n"
     )
     fake.chmod(0o755)
-    with patch("ltvm_pkg.qemu_run._guest_scope", return_value=[str(fake)]):
+    with patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[str(fake)]):
         d = shmrdma.ensure_daemon()
         try:
             assert d.pid() and d.rdma_socket.is_socket()
@@ -728,7 +728,7 @@ def test_daemon_starts_when_scope_refused(
 def test_stop_refuses_with_vms(tmp_vmdir: Path) -> None:  # noqa: F811
     d = shmrdma.Daemon("tester", os.geteuid(), tmp_vmdir)
     with (
-        patch("ltvm_pkg.qemu_run._launch_lock") as launch_lock,
+        patch("ltvm_pkg.launch_hold._launch_lock") as launch_lock,
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch.object(shmrdma.Daemon, "pid", return_value=4242),
         patch("ltvm_pkg.shmrdma.attached_vms", return_value=["co1-a"]),
@@ -1039,7 +1039,7 @@ def test_start_timeout_kills(tmp_vmdir: Path) -> None:  # noqa: F811
     with (
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch("ltvm_pkg.shmrdma.build_daemon", return_value=(Path("/x"), "h")),
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.subprocess.Popen", return_value=proc),
         patch("ltvm_pkg.shmrdma.time.monotonic", side_effect=[0, 11]),
     ):
@@ -1059,7 +1059,7 @@ def test_start_interrupted_before_pid_file_kills(
     with (
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch("ltvm_pkg.shmrdma.build_daemon", return_value=(Path("/x"), "h")),
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.subprocess.Popen", return_value=proc),
         patch(
             "ltvm_pkg.shmrdma.os.fdopen",
@@ -1137,7 +1137,7 @@ def test_pid_file_names_the_resolved_binary(
             "ltvm_pkg.shmrdma.build_daemon",
             return_value=(tmp_vmdir / "cache" / "shmrdmad", "h"),
         ),
-        patch("ltvm_pkg.qemu_run._guest_scope", return_value=[]),
+        patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]),
         patch("ltvm_pkg.shmrdma.subprocess.Popen", side_effect=popen),
         patch("ltvm_pkg.shmrdma.time.sleep", side_effect=sleep),
         pytest.raises(RuntimeError, match="stop here"),
@@ -1242,7 +1242,7 @@ def test_stop_holds_the_daemon_lock(tmp_vmdir: Path) -> None:  # noqa: F811
             os.close(fd)
 
     with (
-        patch("ltvm_pkg.qemu_run._launch_lock"),
+        patch("ltvm_pkg.launch_hold._launch_lock"),
         patch("ltvm_pkg.shmrdma.daemon", return_value=d),
         patch.object(shmrdma.Daemon, "pid", side_effect=[4242, 4242, 4242, 0]),
         patch("ltvm_pkg.shmrdma.attached_vms", return_value=[]),

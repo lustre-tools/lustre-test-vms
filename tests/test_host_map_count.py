@@ -15,8 +15,8 @@ from ltvm_pkg import (
     host_setup,
     mem_snapshot_qmp,
     page_reporting,
-    qemu_run,
     vm_fork,
+    vm_launch,
 )
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_host_cpufreq import _install
@@ -250,7 +250,7 @@ def restore(monkeypatch: pytest.MonkeyPatch) -> object:
     for module in (guest_reclaim, page_reporting):
         monkeypatch.setattr(module, "is_macos", lambda: False)
     for where, name in (
-        (qemu_run, "launch_together"),
+        (vm_launch, "launch_together"),
         (mem_snapshot_qmp, "resume_all"),
         (vm_fork, "_parallel"),
     ):

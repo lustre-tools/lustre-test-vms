@@ -2,8 +2,9 @@
 
 Read this before changing whether a VM or cluster may start:
 `mem_packing.py`, `mem_pool.py`, `mac_host.py`, `refusal_log.py`,
-`resource_estimate.py` and the admission half of `qemu_run.py`; or the
-`[memory]` keys of `/etc/ltvm.conf`.  How a guest comes to hold less
+`resource_estimate.py`, `host_memory.py` (the readers, the budget and
+the reserve) and `admission.py` (whether a VM fits, and the wait for
+room); or the `[memory]` keys of `/etc/ltvm.conf`.  How a guest comes to hold less
 memory is in [guest-memory.md](guest-memory.md), the suite queue's
 watcher, the share between queues and `ltvm host capacity` in
 [queue-host-sharing.md](queue-host-sharing.md), and how starts wait
@@ -16,7 +17,7 @@ The default is pooled packing (below; `mem_packing.DEFAULT_MODE`);
 macOS pooled packing covers the suite queues' guests only (Pooled
 packing on macOS, below). Under the reserved count, `create` and `start`
 admit a VM only when the running VMs' `-m` plus its own fit MemTotal
-less a reserve (`qemu_run._memory_shortfall`): 25%, at least 1 GiB and
+less a reserve (`admission._memory_shortfall`): 25%, at least 1 GiB and
 at most 8 GiB (`_memory_reserve`).  It was 1 GiB or 10%, which let a 24
 GiB Mac admit 22 GiB of guests beside its podman machine and desktop
 apps and swap until the podman machine could not start.
@@ -31,7 +32,7 @@ per-user, because the budget counts every user's guests.
 one VM. It is 1.0 unless set, for hosts running KSM; a value below 1.0
 or not a number warns once per process and counts as 1.0.  In a
 container MemTotal is the host's, so the budget is the cgroup's
-`memory.max` when that is smaller (`qemu_run.memory_budget`).
+`memory.max` when that is smaller (`host_memory.memory_budget`).
 
 `ltvm list` reports the same budget (`mem_available_mb`, `mem_free_mb`
 in `--json`), and `cluster create` checks all its nodes against it
@@ -45,7 +46,7 @@ for new guests; under pooled, `ltvm host capacity` reports that.
 
 On macOS the budget also counts the invoking user's applehv podman
 machines at their configured `Resources.Memory`, running or not
-(`qemu_run.podman_machine_memory`, read from the machine's JSON file
+(`host_memory.podman_machine_memory`, read from the machine's JSON file
 under `$XDG_CONFIG_HOME` or `~/.config`, not `podman machine inspect`,
 since `--wait` polls it and sudo would ask root's podman; inspect is the
 fallback when no file is found and ltvm is not root).
@@ -130,7 +131,7 @@ cluster's).
 
 ### What each guest counts at
 
-`qemu_run.pooled_room` builds `mem_pool.Guest`s from `_running_vms`
+`admission.pooled_room` builds `mem_pool.Guest`s from `_running_vms`
 (`evictable` as above, `node` when the VM is in a cluster record) and
 `Tenant`s (`foreign_qemus`: QEMUs not in ltvm's VM dir, at their RSS;
 `builds`: `libpod-*.scope` cgroups whose processes include make, cc1, ld
@@ -270,7 +271,7 @@ host 963; vmObjectDirty said 989).  Available memory is
 24 GiB Mac with 6 GiB unused, and stays in `LiveMemory.compressible_mb`
 for the reserved rule.  What differs from Linux:
 
-- **Guests nobody may evict** (`qemu_run.macos_fixed`) keep the reserved
+- **Guests nobody may evict** (`admission.macos_fixed`) keep the reserved
   count: `fixed_count` sums the `-m` of the running guests like them and
   the podman machine at its configured size, against MemTotal less the
   reserved count's reserve, and `_reserved_room` is their live check.
@@ -285,7 +286,7 @@ for the reserved rule.  What differs from Linux:
   lines (`watch_reserve`).  macOS compresses idle memory to keep several
   GiB of file cache: with nine guests on a 24 GiB Mac available memory
   stayed above 4.5 GiB and nothing was swapped (2026-12-23).
-- **Ceiling** (`qemu_run.pooled_ceiling`): what is available recovers as
+- **Ceiling** (`admission.pooled_ceiling`): what is available recovers as
   the host compresses and swaps, so it cannot stop admission alone.  What
   the guests, the podman machine and other QEMUs are counted at, which is
   uncompressed, must also fit MemTotal less the reserved count's reserve.

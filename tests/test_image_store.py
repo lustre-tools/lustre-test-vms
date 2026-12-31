@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import image_store
+from ltvm_pkg import image_store, vm_launch
 from ltvm_pkg.image_store import (
     CURRENT,
     LEGACY,
@@ -397,7 +397,7 @@ class TestCheckBacking:
             patch.object(qemu_run, "_start_qemu") as start,
             pytest.raises(SystemExit),
         ):
-            qemu_run.launch_qemu(vm)
+            vm_launch.launch_qemu(vm)
         start.assert_not_called()
 
     def test_legacy_overlay_keeps_booting_after_a_rebuild(

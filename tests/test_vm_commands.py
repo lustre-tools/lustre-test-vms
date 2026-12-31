@@ -2992,7 +2992,7 @@ class TestCmdListBudget:
     ) -> None:
         """Regression: list said 54215 MiB available in a container whose
         create refused past 24397 MiB."""
-        from ltvm_pkg.qemu_run import MemoryBudget
+        from ltvm_pkg.host_memory import MemoryBudget
 
         VMInfo(name="mem-d", ip="10.0.0.9", pid=42, vcpus=2, mem=6144).save()
         budget = MemoryBudget(27107, "cgroup memory.max", 2710, 1.0)
@@ -3002,7 +3002,9 @@ class TestCmdListBudget:
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
             patch(
                 "ltvm_pkg.vm_commands._host_total_mem_mb", return_value=64000
             ),
@@ -3024,7 +3026,7 @@ class TestCmdListBudget:
     ) -> None:
         """create and start count the podman machine against the budget,
         so list leaves it out of what is free and names it."""
-        from ltvm_pkg.qemu_run import MemoryBudget
+        from ltvm_pkg.host_memory import MemoryBudget
 
         VMInfo(name="mem-d", ip="10.0.0.9", pid=42, vcpus=2, mem=6144).save()
         budget = MemoryBudget(49152, "MemTotal", 8192, 1.0)
@@ -3034,9 +3036,11 @@ class TestCmdListBudget:
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
             patch(
-                "ltvm_pkg.qemu_run.podman_machine_memory",
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
+            patch(
+                "ltvm_pkg.host_memory.podman_machine_memory",
                 return_value=[("podman machine pm", 16384)],
             ),
         ):
@@ -3053,7 +3057,7 @@ class TestCmdListBudget:
     ) -> None:
         """Regression: under overcommit list counted a shmrdma VM at its
         -m while create and start charged it overcommit times that."""
-        from ltvm_pkg.qemu_run import MemoryBudget
+        from ltvm_pkg.host_memory import MemoryBudget
 
         VMInfo(
             name="mem-s",
@@ -3071,7 +3075,9 @@ class TestCmdListBudget:
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
-            patch("ltvm_pkg.qemu_run.guest_memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
+            ),
         ):
             vm_commands.cmd_list(argparse.Namespace(json=True))
             totals = json.loads(capsys.readouterr().out)["totals"]

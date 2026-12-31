@@ -22,11 +22,14 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    admission,
     bridge_addresses,
     fork_net,
     guest_reclaim,
     host_dump,
+    host_memory,
     kernel_store,
+    mem_packing,
     numa_dist,
     p2pmem,
     page_reporting,
@@ -41,6 +44,7 @@ from . import (
     whpx_create,
     whpx_report,
 )
+from .admission import _clusters, room_for
 from .deploy import (
     configure_single_lnet,
     configure_test_disks,
@@ -55,20 +59,18 @@ from .nic_spec import numa_problem as nic_numa_problem
 from .paths import format_bytes, load_meta_safe
 from .priv import SudoUnavailable, chmod_regular, sudo_prime, sudo_run
 from .qemu_run import (
-    _clusters,
     die,
     host_node_problem,
     hvf_el2_supported,
     is_running,
     kill_qemu,
-    launch_qemu,
     newest_machine,
     numa_problem,
     qemu_supports_hvf_vgic,
-    room_for,
     run,
 )
 from .qmp import qmp_execute
+from .vm_launch import launch_qemu
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
     HOSTS_FILE,
@@ -2867,9 +2869,7 @@ def _rss_mb(pid: int) -> int | None:
     list of VMs the difference is the useful part: which of these is
     actually using the host's memory.
     """
-    from .qemu_run import resident_mb
-
-    return resident_mb(pid)
+    return mem_packing.resident_mb(pid)
 
 
 def _vm_rss_mb(vm: VMInfo) -> int | None:
@@ -2939,17 +2939,9 @@ def _cluster_rows() -> list[dict[str, Any]]:
 def cmd_list(args: argparse.Namespace) -> None:
     # What create and start admit against, which in a container is its
     # cgroup's memory.max rather than the host's RAM.
-    from .qemu_run import (
-        charged_mb,
-        fixed_count,
-        guest_memory_budget,
-        macos_fixed,
-        podman_machine_memory,
-    )
-
-    budget = guest_memory_budget()
-    # Counted against the budget like a VM (qemu_run.running_vm_memory).
-    podman = podman_machine_memory()
+    budget = host_memory.guest_memory_budget()
+    # Counted against the budget like a VM (admission.running_vm_memory).
+    podman = host_memory.podman_machine_memory()
     overcommit = budget.overcommit if budget else 1.0
     total_vcpus = 0
     total_mem = 0
@@ -3000,7 +2992,9 @@ def cmd_list(args: argparse.Namespace) -> None:
             running_count += 1
             total_vcpus += vm.vcpus
             if not vm.backend:
-                total_mem += charged_mb(vm.mem, vm.unmerged_ram, overcommit)
+                total_mem += host_memory.charged_mb(
+                    vm.mem, vm.unmerged_ram, overcommit
+                )
                 total_rss += rss or 0
         else:
             stopped_count += 1
@@ -3068,10 +3062,14 @@ def cmd_list(args: argparse.Namespace) -> None:
     podman_mb = sum(mb for _, mb in podman) if budget else 0
     mem_free_mb = mem_limit_mb - total_mem - podman_mb
     mem_max_mb = budget.budget_mb if budget else host_mem_mb
-    if budget and budget.packing and macos_fixed(budget.packing, None):
+    if (
+        budget
+        and budget.packing
+        and admission.macos_fixed(budget.packing, None)
+    ):
         # What a VM made by hand is held to; a suite queue's are not
         # counted against it.
-        mem_limit_mb, counted = fixed_count(budget)
+        mem_limit_mb, counted = admission.fixed_count(budget)
         mem_free_mb = mem_limit_mb - sum(mb for _, mb in counted)
         mem_max_mb = mem_limit_mb
 

@@ -1,7 +1,7 @@
 """Starts a WHPX guest: a Windows QEMU launched from WSL2.
 
-qemu_run.launch_together checks what every backend shares (the overlay, its
-image, the kernel) and hands its WHPX VMs to launch_ours() here. The command
+vm_launch.launch_together checks what every backend shares (the overlay,
+its image, the kernel) and hands its WHPX VMs to launch_ours() here. The command
 line is separate from the native one in qemu_run._start_qemu: a change
 there does not reach WHPX guests.
 """
@@ -14,12 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    admission,
     bridge_addresses,
     disk_floor,
     disk_reserve,
     guest_reclaim,
     host_dump,
     host_wait,
+    launch_hold,
     p2pmem,
     page_reporting,
     qemu_run,
@@ -127,7 +129,7 @@ def ram_room(
 def _first_mb(want: dict[str, Any]) -> int:
     """What is held for a waiting VM: its RAM, or nothing for a big one."""
     mb = int(queue_share.number(want.get("mem_mb")))
-    return mb if mb <= qemu_run.HELD_MB else 0
+    return mb if mb <= admission.HELD_MB else 0
 
 
 def _shortfall(
@@ -198,14 +200,14 @@ def launch(
         disk_reserve.reserve_dir() if plan.ram_dir is not None else None
     )
     with host_wait.Wait(
-        "whpx", f"VM '{vm.name}'", wait_seconds, qemu_run._MEMORY_POLL_SECONDS
+        "whpx", f"VM '{vm.name}'", wait_seconds, admission._MEMORY_POLL_SECONDS
     ) as wait:
         while True:
             try:
                 with whpx.network_launch():
                     guest_socket = whpx.ensure_network()
                     with (
-                        qemu_run._launch_lock(),
+                        launch_hold._launch_lock(),
                         disk_reserve.host_lock(reserve_dir)
                         if reserve_dir is not None
                         else nullcontext(),
@@ -234,7 +236,7 @@ def launch(
                             return
             except (OSError, whpx.WhpxError) as exc:
                 qemu_run.die(f"{vm.name}: {exc}")
-            qemu_run.wait_launch(wait, *problem, {"mem_mb": vm.mem})
+            admission.wait_launch(wait, *problem, {"mem_mb": vm.mem})
 
 
 def _start(

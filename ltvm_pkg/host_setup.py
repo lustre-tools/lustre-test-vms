@@ -1549,9 +1549,9 @@ def _podman_machine_list_macos() -> list[dict[str, Any]]:
 
 def _mac_memory_mib() -> int:
     """The Mac's own memory, or 0 when it cannot be read."""
-    from .qemu_run import _read_meminfo_mb
+    from . import host_memory
 
-    return _read_meminfo_mb("MemTotal")
+    return host_memory._read_meminfo_mb("MemTotal")
 
 
 def podman_machine_target_mib() -> int:

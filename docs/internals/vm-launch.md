@@ -1,9 +1,10 @@
 # Starting QEMU: turns, holds, CPU placement, guest clocks
 
 Read this before changing how VMs are started or wait to start
-(`launch_together`, `launch_qemu` and the locks in `qemu_run.py`;
-`host_wait.py`, `launch_hold.py`, `launch_waits.py`,
-`bridge_addresses.py`), or where they run (`vcpu_pin.py`, `l3_bind.py`).
+(`launch_together` and `launch_qemu` in `vm_launch.py`, the launch lock
+in `launch_hold.py`, `host_wait.py`, `launch_waits.py`,
+`bridge_addresses.py`), where they run (`vcpu_pin.py`, `l3_bind.py`), the
+QEMU command line (`qemu_run.py`) or QEMU's cgroup (`qemu_scope.py`).
 Whether there is room is in [memory-admission.md](memory-admission.md).
 The order of QEMU's devices decides the guest's PCI addresses, and
 `tests/goldens/` pins it ([testing.md](testing.md)).
@@ -18,7 +19,7 @@ finds no room joins the line for that kind of room (`vm`, `whpx`,
 holds an flock on, with what it wants, and looks again every few
 seconds.  The longest waiting is first (`Wait.first`; for disk space, on
 each filesystem), and a later waiting command goes ahead of it only when
-there is room for both: `qemu_run._line_shortfall`,
+there is room for both: `admission._line_shortfall`,
 `whpx_launch._shortfall(first_mb=)`, `disk_reserve.in_line` and
 `build_budget.plan(first=)` decide that, each by its own count.  Before
 this, freed room went to whichever command looked first, and a big start
@@ -35,7 +36,7 @@ should use `Wait` too.
 
 A cluster's nodes are started one by one, by an `ltvm create` each, so
 `cluster create`, `cluster start` and a snapshot's restore wrap them in
-`qemu_run.room_for`: it waits until the host has room for every node
+`admission.room_for`: it waits until the host has room for every node
 that is down, then reserves it (`launch_hold.reserve`, an `r-*.json` in
 the registry) until the block ends.  `_running_vms` counts a reserved VM
 that does not run yet, and its own start, if no bigger than reserved,

@@ -10,7 +10,14 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import mem_packing, mem_watch, qemu_run, refusal_log, vm_cluster
+from ltvm_pkg import (
+    admission,
+    host_memory,
+    mem_packing,
+    mem_watch,
+    refusal_log,
+    vm_cluster,
+)
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
 
 
@@ -27,18 +34,18 @@ def _full(monkeypatch: pytest.MonkeyPatch, times: int) -> None:
     """No room the first *times* it is asked."""
     left = [times]
 
-    def shortfall(*_a: Any, **_k: Any) -> qemu_run._Shortfall | None:
+    def shortfall(*_a: Any, **_k: Any) -> admission._Shortfall | None:
         left[0] -= 1
         return (
-            qemu_run._Shortfall("no room\n  why", True)
+            admission._Shortfall("no room\n  why", True)
             if left[0] >= 0
             else None
         )
 
-    monkeypatch.setattr(qemu_run, "_memory_shortfall", shortfall)
-    monkeypatch.setattr(qemu_run, "_cpu_shortfall", lambda *a, **k: None)
-    monkeypatch.setattr(qemu_run, "_share_shortfall", lambda *a, **k: None)
-    monkeypatch.setattr(qemu_run, "_MEMORY_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(admission, "_memory_shortfall", shortfall)
+    monkeypatch.setattr(admission, "_cpu_shortfall", lambda *a, **k: None)
+    monkeypatch.setattr(admission, "_share_shortfall", lambda *a, **k: None)
+    monkeypatch.setattr(admission, "_MEMORY_POLL_SECONDS", 0.01)
 
 
 VMS = [
@@ -50,9 +57,9 @@ VMS = [
 def test_a_refusal_is_logged(monkeypatch: pytest.MonkeyPatch) -> None:
     _full(monkeypatch, 1)
     me = VMInfo(name="up", ip="", mem=3072, pid=os.getpid())
-    monkeypatch.setattr(qemu_run, "_memory_vms", lambda: [me])
+    monkeypatch.setattr(admission, "_memory_vms", lambda: [me])
     with pytest.raises(SystemExit):
-        qemu_run._admit(VMS, lambda _: None)
+        admission._admit(VMS, lambda _: None)
     [e] = _entries()
     assert (e["vms"], e["mem_mb"], e["owner"]) == (["a", "b"], 3072, "me")
     assert (e["reason"], e["message"]) == ("memory", "no room\n  why")
@@ -76,14 +83,14 @@ def test_only_a_long_wait_that_started_is(
 ) -> None:
     _full(monkeypatch, 2)
     monkeypatch.setattr(refusal_log, "LONG_WAIT_S", least)
-    assert qemu_run._admit(VMS, lambda _: "up", wait_seconds=30) == "up"
+    assert admission._admit(VMS, lambda _: "up", wait_seconds=30) == "up"
     assert [e["started"] for e in _entries()] == [True] * logged
 
 
 def test_one_let_in_at_once_is_not(monkeypatch: pytest.MonkeyPatch) -> None:
     _full(monkeypatch, 0)
     monkeypatch.setattr(refusal_log, "LONG_WAIT_S", 0)
-    qemu_run._admit(VMS, lambda _: None)
+    admission._admit(VMS, lambda _: None)
     assert _entries() == []
 
 
@@ -93,16 +100,16 @@ def test_a_queues_guests_are_not(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mem_packing, "settings", lambda: packing)
     monkeypatch.setattr(mem_watch, "evictable", lambda *a, **k: True)
     with pytest.raises(SystemExit):
-        qemu_run._admit(VMS, lambda _: None)
+        admission._admit(VMS, lambda _: None)
     assert _entries() == []
 
 
 def test_a_cluster_refused_before_its_nodes_are_made(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    budget = qemu_run.MemoryBudget(8192, "host", 1024, 1.0)
-    monkeypatch.setattr(qemu_run, "guest_memory_budget", lambda: budget)
-    monkeypatch.setattr(qemu_run, "running_vm_memory", lambda **k: [])
+    budget = host_memory.MemoryBudget(8192, "host", 1024, 1.0)
+    monkeypatch.setattr(host_memory, "guest_memory_budget", lambda: budget)
+    monkeypatch.setattr(admission, "running_vm_memory", lambda **k: [])
     nodes = [ClusterNode(name=n, roles=["client"]) for n in ("c1", "c2")]
     with pytest.raises(SystemExit):
         vm_cluster._require_cluster_memory(

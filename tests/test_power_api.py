@@ -273,7 +273,7 @@ class TestEnsure:
             return spawned[-1]
 
         monkeypatch.setattr(power_api, "_under_sudo", lambda: False)
-        monkeypatch.setattr("ltvm_pkg.qemu_run._guest_scope", lambda vm: [])
+        monkeypatch.setattr("ltvm_pkg.qemu_scope._guest_scope", lambda vm: [])
         monkeypatch.setattr(power_api.subprocess, "Popen", popen)
         try:
             first = power_api.ensure("co2")
@@ -297,7 +297,7 @@ class TestEnsure:
             return subprocess.Popen([sys.executable, "-c", "raise SystemExit"])
 
         monkeypatch.setattr(power_api, "_under_sudo", lambda: False)
-        monkeypatch.setattr("ltvm_pkg.qemu_run._guest_scope", lambda vm: [])
+        monkeypatch.setattr("ltvm_pkg.qemu_scope._guest_scope", lambda vm: [])
         monkeypatch.setattr(power_api, "_spawn", spawn)
         with pytest.raises(power_api.PowerApiError, match="did not start"):
             power_api.ensure("co2")

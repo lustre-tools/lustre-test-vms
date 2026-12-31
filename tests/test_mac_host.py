@@ -14,15 +14,16 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    admission,
     disk_usage,
     guest_reclaim,
     host_capacity,
+    host_memory,
     mac_host,
     mem_packing,
     mem_pool,
     mem_watch,
     page_reporting,
-    qemu_run,
     resource_estimate,
     suite_shape,
     vm_cluster,
@@ -38,7 +39,7 @@ on_macos = pytest.mark.skipif(
 # conftest replaces it on a host with no /proc.
 _real_proc_start = mem_watch._proc_start
 
-PODMAN = f"{qemu_run.PODMAN_LABEL}m"
+PODMAN = f"{host_memory.PODMAN_LABEL}m"
 
 
 @pytest.fixture
@@ -49,7 +50,8 @@ def macos(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         mem_pool,
         mem_watch,
         resource_estimate,
-        qemu_run,
+        host_memory,
+        admission,
     ):
         monkeypatch.setattr(module, "is_macos", lambda: True)
     # A Mac has no /proc, where a test's pids may be this host's.
@@ -129,7 +131,7 @@ class TestHeld:
         assert mac_host.held_mb(1) == 100
         assert mem_packing.pss_mb(2) == 200
         assert mem_pool.held_mb(2, {}) == 200
-        assert qemu_run.resident_mb(2) == 200
+        assert admission.resident_mb(2) == 200
         assert asked == [{1, 2}]
         # One that started since is asked about.
         assert mac_host.held_mb(3) == 300
@@ -221,14 +223,14 @@ class TestWatcher:
     def test_reading(
         self, macos: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        live: list[Any] = [qemu_run.LiveMemory(5000)]
-        monkeypatch.setattr(qemu_run, "live_memory", lambda: live[0])
+        live: list[Any] = [host_memory.LiveMemory(5000)]
+        monkeypatch.setattr(host_memory, "live_memory", lambda: live[0])
         monkeypatch.setattr(mac_host, "swapped_out", lambda: 70)
         page = os.sysconf("SC_PAGE_SIZE") // 1024
         assert mem_watch.read_host(1.0) == Reading(
             1.0, 5000, swapout=70, page_kb=page
         )
-        live[0] = qemu_run.LiveMemory(5000, "critical")
+        live[0] = host_memory.LiveMemory(5000, "critical")
         got = mem_watch.read_host(1.0)
         assert got is not None and got.critical
         live[0] = None
@@ -272,7 +274,7 @@ class TestPodman:
         }
         starts = {10: (100, 0), 11: (50, 0), 12: (101, 0)}
         monkeypatch.setattr(
-            qemu_run, "podman_machine_memory", lambda: [(PODMAN, 8192)]
+            host_memory, "podman_machine_memory", lambda: [(PODMAN, 8192)]
         )
         monkeypatch.setattr(mac_host, "pids", lambda: list(procs))
         monkeypatch.setattr(mac_host, "exe", lambda pid: procs[pid])
@@ -286,14 +288,14 @@ class TestPodman:
         return procs
 
     def test_a_running_machine_may_grow(self, machine: dict[int, str]) -> None:
-        (got,) = qemu_run.podman_tenants(0.25)
+        (got,) = host_memory.podman_tenants(0.25)
         assert (got.held, got.growth) == (2200, (8192 - 2200) // 4)
 
     def test_a_stopped_machine_is_not_counted(
         self, machine: dict[int, str]
     ) -> None:
         del machine[10]
-        assert qemu_run.podman_tenants(0.25) == []
+        assert host_memory.podman_tenants(0.25) == []
 
 
 class TestShares:
@@ -367,13 +369,14 @@ class TestShares:
         macos: None,
         macos_host: bool,
     ) -> None:
-        monkeypatch.setattr(qemu_run, "is_macos", lambda: macos_host)
+        for module in (host_memory, admission):
+            monkeypatch.setattr(module, "is_macos", lambda: macos_host)
         vms = [
             VMInfo(name=n, ip="", mem=1536, pid=0, owner_id="q", fork_ram="/x")
             for n in ("a", "b")
         ]
         memory = resource_estimate.Estimate(450, 0, 1536)
-        monkeypatch.setattr(qemu_run, "_memory_vms", lambda skip="": vms)
+        monkeypatch.setattr(admission, "_memory_vms", lambda skip="": vms)
         monkeypatch.setattr(mem_watch, "evictable", lambda *a: True)
         monkeypatch.setattr(
             mem_watch,
@@ -381,10 +384,10 @@ class TestShares:
             lambda *a: dict.fromkeys("abc", mem_watch.Forecast(memory)),
         )
         monkeypatch.setattr(mac_host, "qemus", lambda: set())
-        monkeypatch.setattr(qemu_run, "podman_machine_memory", lambda: [])
+        monkeypatch.setattr(host_memory, "podman_machine_memory", lambda: [])
         packing = mem_packing.Packing(0.5, 4, 5, mode="pooled", k=0, react=0)
-        room, _ = qemu_run.pooled_room(
-            [1536], True, "c", packing, qemu_run.LiveMemory(9000), owner="q"
+        room, _ = admission.pooled_room(
+            [1536], True, "c", packing, host_memory.LiveMemory(9000), owner="q"
         )
         want = 450 if macos_host else 1536
         assert (room.need, room.growth) == (want, 2 * want)
@@ -421,15 +424,15 @@ class TestShares:
         new = [(1000, "single", True, True)]
         total = 24576
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(qemu_run, "_read_meminfo_mb", lambda k: total)
+            mp.setattr(host_memory, "_read_meminfo_mb", lambda k: total)
             room = mem_pool.plan(9000, 0, guests, [], new, packing, False)
             assert room.fits
-            held = qemu_run.pooled_ceiling(room)
+            held = admission.pooled_ceiling(room)
             # 24576 less the 6144 reserve and the 18000 in use.
             assert (held.fits, held.room) == (False, 432)
             assert any("432 MiB left" in x for x in held.describe())
-            mp.setattr(qemu_run, "is_macos", lambda: False)
-            assert qemu_run.pooled_ceiling(room) is room
+            mp.setattr(admission, "is_macos", lambda: False)
+            assert admission.pooled_ceiling(room) is room
 
     def test_watch_lines_in_percent(
         self, macos: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -443,10 +446,10 @@ class TestShares:
 
     @pytest.mark.usefixtures("macos")
     def test_reserve(self) -> None:
-        assert qemu_run._memory_reserve(24576, pooled=True) == 1536
-        assert qemu_run._memory_reserve(65536, pooled=True) == 4096
-        assert qemu_run._memory_reserve(24576, pooled=False) == 6144
-        assert qemu_run.watch_reserve(24576) == 1536
+        assert host_memory._memory_reserve(24576, pooled=True) == 1536
+        assert host_memory._memory_reserve(65536, pooled=True) == 4096
+        assert host_memory._memory_reserve(24576, pooled=False) == 6144
+        assert host_memory.watch_reserve(24576) == 1536
 
 
 class TestFixedGuests:
@@ -455,24 +458,24 @@ class TestFixedGuests:
     @pytest.fixture
     def shortfall(self, macos: None, monkeypatch: pytest.MonkeyPatch) -> Any:
         packing = mem_packing.Packing(0.5, 4, 5, mode="pooled")
-        budget = qemu_run.MemoryBudget(24576, "MemTotal", 4096, 4, packing)
+        budget = host_memory.MemoryBudget(24576, "MemTotal", 4096, 4, packing)
         others = [
             VMInfo(name="mine", ip="", mem=4096),
             VMInfo(name="q1", ip="", mem=4096, owner_id="suite-queue:/q"),
         ]
-        monkeypatch.setattr(qemu_run, "_memory_vms", lambda skip="": others)
+        monkeypatch.setattr(admission, "_memory_vms", lambda skip="": others)
         monkeypatch.setattr(
-            qemu_run, "podman_machine_memory", lambda: [(PODMAN, 8192)]
+            host_memory, "podman_machine_memory", lambda: [(PODMAN, 8192)]
         )
         monkeypatch.setattr(
             mem_watch, "evictable", lambda owner, *a: bool(owner)
         )
-        return lambda mem, owner=None: qemu_run._fixed_shortfall(
+        return lambda mem, owner=None: admission._fixed_shortfall(
             VMInfo(name="new", ip="", mem=mem, owner_id=owner), budget, ()
         )
 
     def test_a_start_is_held_to_it(self, shortfall: Any) -> None:
-        budget = qemu_run.MemoryBudget(
+        budget = host_memory.MemoryBudget(
             24576,
             "MemTotal",
             4096,
@@ -480,11 +483,11 @@ class TestFixedGuests:
             mem_packing.Packing(0.5, 4, 5, mode="pooled"),
         )
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(qemu_run, "memory_budget", lambda *a: budget)
-            mp.setattr(qemu_run, "_live_shortfall", lambda *a, **_kw: None)
+            mp.setattr(host_memory, "memory_budget", lambda *a: budget)
+            mp.setattr(admission, "_live_shortfall", lambda *a, **_kw: None)
             for owner, refused in ((None, True), ("suite-queue:/q", False)):
                 vm = VMInfo(name="new", ip="", mem=6145, owner_id=owner)
-                got = qemu_run._memory_shortfall(vm)
+                got = admission._memory_shortfall(vm)
                 assert (got is not None) is refused
                 if got:
                     assert "podman machine m" in got.message
@@ -495,17 +498,17 @@ class TestFixedGuests:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        budget = qemu_run.MemoryBudget(
+        budget = host_memory.MemoryBudget(
             24576,
             "MemTotal",
             4096,
             4,
             mem_packing.Packing(0.5, 4, 5, mode="pooled"),
         )
-        live = qemu_run.LiveMemory(9000)
-        monkeypatch.setattr(qemu_run, "guest_memory_budget", lambda: budget)
+        live = host_memory.LiveMemory(9000)
+        monkeypatch.setattr(host_memory, "guest_memory_budget", lambda: budget)
         monkeypatch.setattr(
-            qemu_run, "live_admits", lambda *a, **k: (True, 0, 0, live)
+            admission, "live_admits", lambda *a, **k: (True, 0, 0, live)
         )
         nodes = [
             vm_cluster.parse_node_spec("mgs+mds:k-mds1:1"),
@@ -531,13 +534,13 @@ class TestFixedGuests:
             name="f", ip="", mem=1536, fork_mb=533, fork_ram="/x", owner_id="q"
         )
         packing = mem_packing.Packing(0.5, 4, 5, mode="pooled")
-        monkeypatch.setattr(qemu_run, "_memory_vms", lambda skip="": [fork])
+        monkeypatch.setattr(admission, "_memory_vms", lambda skip="": [fork])
         monkeypatch.setattr(mac_host, "qemus", lambda: set())
-        monkeypatch.setattr(qemu_run, "podman_machine_memory", lambda: [])
+        monkeypatch.setattr(host_memory, "podman_machine_memory", lambda: [])
         monkeypatch.setattr(mem_watch, "forecasts", lambda *a: {})
         for evict, mem in ((True, 533), (False, 1536)):
             monkeypatch.setattr(mem_watch, "evictable", lambda *a, e=evict: e)
-            guests, _, _ = qemu_run.pooled_inputs(packing)
+            guests, _, _ = admission.pooled_inputs(packing)
             assert [g.mem for g in guests] == [mem]
 
     def test_counts_only_guests_like_it(self, shortfall: Any) -> None:
@@ -569,44 +572,44 @@ class TestFixedGuests:
         want: int | None,
     ) -> None:
         packing = mem_packing.Packing(0.5, 4, 5, mode="pooled")
-        live = qemu_run.LiveMemory(6000, compressible_mb=14000)
+        live = host_memory.LiveMemory(6000, compressible_mb=14000)
         monkeypatch.setattr(mem_packing, "settings", lambda: packing)
-        monkeypatch.setattr(qemu_run, "live_memory", lambda vm=None: live)
-        monkeypatch.setattr(qemu_run, "resident_mb", lambda pid: 1000)
+        monkeypatch.setattr(host_memory, "live_memory", lambda vm=None: live)
+        monkeypatch.setattr(admission, "resident_mb", lambda pid: 1000)
         monkeypatch.setattr(guest_reclaim, "expected", lambda vm: True)
         pooled = SimpleNamespace(room=5, need=6)
-        monkeypatch.setattr(qemu_run, "pooled_room", lambda *a: (pooled, live))
-        got = qemu_run.live_admits([2048], False, "new", owner=owner)
+        monkeypatch.setattr(admission, "pooled_room", lambda *a: (pooled, live))
+        got = admission.live_admits([2048], False, "new", owner=owner)
         assert got is not None
         fits, need, room, _ = got
         assert (fits, need, room) == (
             (False, 6, 5) if want is None else (True, 2048, want)
         )
         monkeypatch.setattr(
-            qemu_run,
+            host_memory,
             "live_memory",
-            lambda vm=None: qemu_run.LiveMemory(
+            lambda vm=None: host_memory.LiveMemory(
                 6000, "critical", compressible_mb=14000
             ),
         )
-        got = qemu_run.live_admits([2048], False, "new", owner=owner)
+        got = admission.live_admits([2048], False, "new", owner=owner)
         assert got is not None and not got[0]
 
     def test_host_capacity_reports_it(
         self, shortfall: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         packing = mem_packing.Packing(0.5, 4, 5, mode="pooled")
-        budget = qemu_run.MemoryBudget(24576, "MemTotal", 3072, 4, packing)
-        monkeypatch.setattr(qemu_run, "memory_budget", lambda: budget)
-        monkeypatch.setattr(qemu_run, "resident_mb", lambda pid: 9999)
-        live = qemu_run.LiveMemory(2000, compressible_mb=9000)
+        budget = host_memory.MemoryBudget(24576, "MemTotal", 3072, 4, packing)
+        monkeypatch.setattr(host_memory, "memory_budget", lambda: budget)
+        monkeypatch.setattr(admission, "resident_mb", lambda pid: 9999)
+        live = host_memory.LiveMemory(2000, compressible_mb=9000)
         # 6144 MiB by the count, 7976 by the live numbers.
         assert host_capacity.fixed_admits(packing, live, 2000) == 3
-        live = qemu_run.LiveMemory(2000, compressible_mb=3000)
+        live = host_memory.LiveMemory(2000, compressible_mb=3000)
         assert host_capacity.fixed_admits(packing, live, 1900) == 1
 
     def test_linux_has_no_such_count(
         self, shortfall: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(qemu_run, "is_macos", lambda: False)
+        monkeypatch.setattr(admission, "is_macos", lambda: False)
         assert shortfall(20000) is None

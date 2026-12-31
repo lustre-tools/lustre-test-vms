@@ -22,9 +22,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from . import guest_reclaim as _reclaim
 from . import (
+    admission,
     host_dump,
+    host_memory,
     interrupts,
     numa_dist,
     refusal_log,
@@ -33,12 +34,13 @@ from . import (
     vm_claim,
     whpx_create,
 )
+from . import guest_reclaim as _reclaim
+from .admission import room_for
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
     host_node_problem,
     is_running,
-    room_for,
     run,
     shared_numa_problem,
 )
@@ -1548,16 +1550,6 @@ def _require_cluster_memory(
     them all back.  With --wait the running VMs may yet stop, so only
     a cluster too big for an idle host is refused.
     """
-    from .qemu_run import (
-        PODMAN_LABEL,
-        charged_mb,
-        fixed_count,
-        guest_memory_budget,
-        live_admits,
-        macos_fixed,
-        podman_machine_memory,
-        running_vm_memory,
-    )
     from .target_config import TargetConfig
 
     if backend:
@@ -1565,7 +1557,7 @@ def _require_cluster_memory(
             node_specs, mem, node_targets, os_target, p2pmem, wait_seconds
         )
         return {}
-    budget = guest_memory_budget()
+    budget = host_memory.guest_memory_budget()
     if budget is None:
         return {}
     sizes: dict[str, int] = {}
@@ -1579,21 +1571,24 @@ def _require_cluster_memory(
         except (ValueError, FileNotFoundError):
             return {}
     need = sum(
-        charged_mb(m, unmerged_ram, budget.overcommit) for m in sizes.values()
+        host_memory.charged_mb(m, unmerged_ram, budget.overcommit)
+        for m in sizes.values()
     )
     # Waiting can stop VMs, but not shrink the podman machine.
     running = (
-        podman_machine_memory()
+        host_memory.podman_machine_memory()
         if wait_seconds
-        else running_vm_memory(overcommit=budget.overcommit)
+        else admission.running_vm_memory(overcommit=budget.overcommit)
     )
     used = sum(m for _, m in running)
     limit = budget.limit_mb
     describe = budget.describe()
-    fixed = budget.packing is not None and macos_fixed(budget.packing, owner_id)
+    fixed = budget.packing is not None and admission.macos_fixed(
+        budget.packing, owner_id
+    )
     if fixed:
         describe = f"{budget.source} {budget.total_mb} MiB less the reserve"
-        limit, counted = fixed_count(budget)
+        limit, counted = admission.fixed_count(budget)
         need = sum(sizes.values())
         if not wait_seconds:
             running, used = counted, sum(m for _, m in counted)
@@ -1612,7 +1607,7 @@ def _require_cluster_memory(
         verdict = (
             None
             if wait_seconds
-            else live_admits(
+            else admission.live_admits(
                 list(sizes.values()),
                 unmerged_ram,
                 kind="node",
@@ -1651,8 +1646,12 @@ def _require_cluster_memory(
         )
         + ")",
     ]
-    vms = [(n, m) for n, m in running if not n.startswith(PODMAN_LABEL)]
-    machines = [(n, m) for n, m in running if n.startswith(PODMAN_LABEL)]
+    vms = [
+        (n, m) for n, m in running if not n.startswith(host_memory.PODMAN_LABEL)
+    ]
+    machines = [
+        (n, m) for n, m in running if n.startswith(host_memory.PODMAN_LABEL)
+    ]
     for label, entries in (
         ("running VM(s)", vms),
         ("podman machine(s)", machines),

@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    admission,
     disk_floor,
     disk_reserve,
     guest_reclaim,
+    host_memory,
     mem_packing,
     mem_pool,
-    qemu_run,
     resource_estimate,
     suite_plan,
     suite_shape,
@@ -96,7 +97,9 @@ class Host:
             charge = nodes * math.ceil(estimate.mean)
             spreads = (estimate.spread,) * nodes
         else:
-            charge = nodes * qemu_run.charged_mb(mem, unmerged, self.overcommit)
+            charge = nodes * host_memory.charged_mb(
+                mem, unmerged, self.overcommit
+            )
         disk: dict[str, int] = {}
         pooled: dict[str, disk_floor.Remaining] = {}
         if machine is not None:
@@ -157,9 +160,9 @@ def host(
 ) -> Host:
     """Queue room after external users, before charging this queue's work."""
     cpus = mem_packing.host_cpus()
-    budget = qemu_run.guest_memory_budget()
+    budget = host_memory.guest_memory_budget()
     packing = budget.packing if budget is not None else None
-    live = qemu_run.live_memory()
+    live = host_memory.live_memory()
     overcommit = budget.overcommit if budget is not None else 1.0
     pool = None
     held: dict[str, int] = {}
@@ -167,21 +170,23 @@ def host(
     busy = mem_packing.cpu_busy(window=0.2)
     target_cpus = cpus * (packing.cpu_target if packing else 1.0)
     reclaim = False
-    running = qemu_run._running_vms()
+    running = admission._running_vms()
     own_names = {v.name for v in running if owner and v.owner_id == owner}
     other_vcpus = sum(v.vcpus for v in running if v.name not in own_names)
     if packing is not None:
         vcpus = max(0, int(cpus * packing.vcpu_ratio) - other_vcpus)
     if packing is not None and packing.pooled and live is not None:
         reclaim = guest_reclaim.site_default()
-        guests, tenants, ksm = qemu_run.pooled_inputs(packing)
+        guests, tenants, ksm = admission.pooled_inputs(packing)
         mine = [g for g in guests if owner and g.owner == owner]
         held = {g.name: g.held for g in mine}
         others = [g for g in guests if not owner or g.owner != owner]
-        pool = qemu_run.pooled_ceiling(
+        pool = admission.pooled_ceiling(
             mem_pool.plan(
                 live.available_mb + sum(g.held for g in mine),
-                qemu_run.watch_reserve(qemu_run._read_meminfo_mb("MemTotal")),
+                host_memory.watch_reserve(
+                    host_memory._read_meminfo_mb("MemTotal")
+                ),
                 others,
                 tenants,
                 [],
@@ -210,7 +215,7 @@ def host(
         )
         overcommit = 1.0
     else:
-        charged = qemu_run.running_vm_memory(overcommit=overcommit)
+        charged = admission.running_vm_memory(overcommit=overcommit)
         mem = (budget.limit_mb if budget else 0) - sum(
             mb for name, mb in charged if name not in own_names
         )
