@@ -40,7 +40,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/co1-vm.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device

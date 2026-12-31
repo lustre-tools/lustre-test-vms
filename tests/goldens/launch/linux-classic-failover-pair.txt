@@ -50,7 +50,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-mds,script=,downscript=
   -device
@@ -135,7 +135,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/co2-mds-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   tap,id=net0,ifname=tap-co2-mds-fo,script=,downscript=
   -device

@@ -11,6 +11,12 @@ in scripts/qemu/).  Such a write can block while the host throttles
 writers, which must never happen on the main loop, so NVMe disks, which
 cannot leave it, go without.
 
+When a guest starts running after a migration, and a restore, a fork and
+the end of a snapshot are each one, QEMU drops its disks' files from the
+page cache, in case another host changed them.  None has, and the files
+include the base image and the template that other guests read, so
+drop-cache=off keeps them.
+
 O_DIRECT requests (cache none and directsync) go to the kernel's native
 AIO, where QEMU was built with libaio, for less than half the CPU time
 worker threads take.  Its io_submit() can block too, while the file system
@@ -66,7 +72,7 @@ def drive_options(
         if native and qemu_mentions(qemu, b"libaio.so.1"):
             return ",aio=native"
         return ""
-    options = []
+    options = ["drop-cache=off"]
     if iothread and qemu_mentions(qemu, b"inline-max"):
         options.append(f"inline-max={INLINE_MAX}")
     return "".join(

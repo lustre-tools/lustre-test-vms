@@ -76,12 +76,14 @@ class TestDataDiskArgs:
             "virtio-blk-pci,drive=disk1,iothread=diskio",
             "-drive",
             f"id=disk1,file={vm.disk_path(1)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap,cache=unsafe",
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe,"
+            "file.drop-cache=off",
             "-device",
             "virtio-blk-pci,drive=disk2,iothread=diskio",
             "-drive",
             f"id=disk2,file={vm.disk_path(2)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap,cache=unsafe",
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe,"
+            "file.drop-cache=off",
         ]
 
     def test_shared_disks_allow_a_second_writer(self, vm_dirs: Any) -> None:

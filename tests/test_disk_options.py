@@ -123,7 +123,7 @@ class TestDataDiskArgs:
         vm = _vm("d-a", ost=1)
         assert _drives(vm) == [
             f"id=disk1,file={vm.disk_path(1)},format=raw,if=none,"
-            "discard=unmap,detect-zeroes=unmap,cache=unsafe"
+            "discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off"
         ]
 
     def test_site_default(
@@ -136,7 +136,7 @@ class TestDataDiskArgs:
         site.write_text("[storage]\ndisk_cache = writeback\n")
         monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
         vm = _vm("d-a", ost=1)
-        assert _drives(vm)[0].endswith(",cache=writeback")
+        assert _drives(vm)[0].endswith(",cache=writeback,file.drop-cache=off")
         # The VM's own mode wins over the site's.
         vm.disk_cache = "none"
         assert _drives(vm)[0].endswith(",cache=none")
@@ -152,7 +152,7 @@ class TestDataDiskArgs:
         site.write_text("[storage]\ndisk_cache = fast\n")
         monkeypatch.setenv("LTVM_SITE_CONFIG", str(site))
         vm = _vm("d-a", ost=1)
-        assert _drives(vm)[0].endswith(",cache=unsafe")
+        assert _drives(vm)[0].endswith(",cache=unsafe,file.drop-cache=off")
         assert "'fast' is not one of" in capsys.readouterr().err
 
     def test_shared_disks_stay_none_by_default(self, vm_dirs: Any) -> None:
@@ -169,9 +169,11 @@ class TestDataDiskArgs:
     )
     def test_cache_mode_is_passed(self, vm_dirs: Any, mode: str) -> None:
         vm = _vm("d-a", mdt=1, ost=1, disk_cache=mode)
+        direct = mode in ("none", "directsync")
+        keep = "" if direct else ",file.drop-cache=off"
         for drive in _drives(vm):
             assert drive.endswith(
-                f",discard=unmap,detect-zeroes=unmap,cache={mode}"
+                f",discard=unmap,detect-zeroes=unmap,cache={mode}{keep}"
             )
 
     def test_disk_dir_is_the_file(self, vm_dirs: Any) -> None:
@@ -262,11 +264,12 @@ class TestDataDiskArgs:
     def test_root_overlay_is_unsafe_by_default(self, vm_dirs: Any) -> None:
         argv = self._launch_argv(vm_dirs, ost=1)
         assert self._root_drive(argv).endswith(
-            ",format=qcow2,if=none,discard=unmap,cache=unsafe"
+            ",format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off"
         )
         assert "rootflags=discard" in argv[argv.index("-append") + 1].split()
         assert any(
-            a.startswith("id=disk1,") and a.endswith(",cache=unsafe")
+            a.startswith("id=disk1,")
+            and a.endswith(",cache=unsafe,file.drop-cache=off")
             for a in argv
         )
 
@@ -276,7 +279,9 @@ class TestDataDiskArgs:
 
     def test_shared_vm_root_is_unsafe(self, vm_dirs: Any) -> None:
         argv = self._launch_argv(vm_dirs, mdt=1, share_disks=True)
-        assert self._root_drive(argv).endswith(",cache=unsafe")
+        assert self._root_drive(argv).endswith(
+            ",cache=unsafe,file.drop-cache=off"
+        )
         assert any(
             a.startswith("id=disk1,") and a.endswith(",cache=none")
             for a in argv
@@ -323,7 +328,9 @@ class TestDataDiskArgs:
     def test_nvme_is_unsafe_by_default(self, vm_dirs: Any) -> None:
         vm = _vm("d-a", nvme_sizes=[1 << 30])
         vm.nvme_paths()[0].touch()
-        assert qemu_run.nvme_disk_args(vm)[1].endswith(",cache=unsafe")
+        assert qemu_run.nvme_disk_args(vm)[1].endswith(
+            ",cache=unsafe,file.drop-cache=off"
+        )
 
     def test_long_vm_names_get_distinct_nvme_serials(
         self, vm_dirs: Any

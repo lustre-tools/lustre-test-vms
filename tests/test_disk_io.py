@@ -49,8 +49,9 @@ def test_every_file_of_a_forks_disk(
     root = _qcow2(tmp_path / "root.qcow2", base)
     disk = _qcow2(tmp_path / "d-a.qcow2", root)
     assert disk_io.drive_options(vm, disk, "qcow2", "unsafe") == (
-        ",file.inline-max=65536"
-        ",backing.file.inline-max=65536"
+        ",file.drop-cache=off,file.inline-max=65536"
+        ",backing.file.drop-cache=off,backing.file.inline-max=65536"
+        ",backing.backing.file.drop-cache=off"
         ",backing.backing.file.inline-max=65536"
     )
 
@@ -60,7 +61,7 @@ def test_a_header_the_guest_wrote_is_data(
 ) -> None:
     disk = _qcow2(tmp_path / "disk1.img", tmp_path / "elsewhere")
     assert disk_io.drive_options(vm, disk, "raw", "unsafe") == (
-        ",file.inline-max=65536"
+        ",file.drop-cache=off,file.inline-max=65536"
     )
 
 
@@ -103,7 +104,7 @@ def test_nothing_is_inline_on_the_main_loop(
     assert "inline" not in options
 
 
-def test_another_qemu_gets_only_the_iothread(
+def test_another_qemu_gets_neither_addition(
     qemu: Path, vm: VMInfo, tmp_path: Path
 ) -> None:
     qemu.write_bytes(b"x" * 9000)

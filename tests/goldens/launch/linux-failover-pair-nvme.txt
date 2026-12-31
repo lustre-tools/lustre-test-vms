@@ -43,7 +43,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/co2-oss.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
@@ -117,7 +117,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/co2-oss-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/co2-oss-fo.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   bridge,id=net0,br=fcbr0,helper=/usr/lib/qemu/qemu-bridge-helper
   -device
@@ -146,7 +146,7 @@ QEMU
   -drive
   id=disk3,file=@ROOT@/vms/overlays/co2-oss-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=none,aio=native
   -drive
-  id=nvme0,file=@ROOT@/vms/overlays/co2-oss-fo-nvme0.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe
+  id=nvme0,file=@ROOT@/vms/overlays/co2-oss-fo-nvme0.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off
   -device
   nvme,drive=nvme0,serial=ltvma7c4a24c47449337
   -device

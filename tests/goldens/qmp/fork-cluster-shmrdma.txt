@@ -45,7 +45,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/tpl-mds1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/tpl-mds1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.100,hostfwd=tcp:127.0.0.1:40001-10.78.0.100:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-mds1
   -device
@@ -78,11 +78,11 @@ QEMU
   -device
   virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/tpl-mds1-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
+  id=disk1,file=@ROOT@/vms/overlays/tpl-mds1-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/tpl-mds1-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
+  id=disk2,file=@ROOT@/vms/overlays/tpl-mds1-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
@@ -145,7 +145,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/tpl-oss1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/tpl-oss1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.101,hostfwd=tcp:127.0.0.1:40002-10.78.0.101:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-oss1
   -device
@@ -178,19 +178,19 @@ QEMU
   -device
   virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/tpl-oss1-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
+  id=disk1,file=@ROOT@/vms/overlays/tpl-oss1-disk1.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/tpl-oss1-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
+  id=disk2,file=@ROOT@/vms/overlays/tpl-oss1-disk2.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk3,iothread=diskio
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/tpl-oss1-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
+  id=disk3,file=@ROOT@/vms/overlays/tpl-oss1-disk3.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk4,iothread=diskio
   -drive
-  id=disk4,file=@ROOT@/vms/overlays/tpl-oss1-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536
+  id=disk4,file=@ROOT@/vms/overlays/tpl-oss1-disk4.img,format=raw,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
@@ -249,7 +249,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/tpl-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/tpl-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.102,hostfwd=tcp:127.0.0.1:40003-10.78.0.102:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-c1
   -device
@@ -337,7 +337,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/tpl-c2.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/tpl-c2.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.103,hostfwd=tcp:127.0.0.1:40004-10.78.0.103:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl-c2
   -device
@@ -490,7 +490,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/wrk-mds1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/wrk-mds1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.100,hostfwd=tcp:127.0.0.1:40005-10.78.0.100:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-mds1
   -device
@@ -523,11 +523,11 @@ QEMU
   -device
   virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/wrk-mds1-disk1.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=disk1,file=@ROOT@/vms/overlays/wrk-mds1-disk1.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/wrk-mds1-disk2.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=disk2,file=@ROOT@/vms/overlays/wrk-mds1-disk2.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
@@ -585,7 +585,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/wrk-oss1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/wrk-oss1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.101,hostfwd=tcp:127.0.0.1:40006-10.78.0.101:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-oss1
   -device
@@ -618,19 +618,19 @@ QEMU
   -device
   virtio-blk-pci,drive=disk1,iothread=diskio
   -drive
-  id=disk1,file=@ROOT@/vms/overlays/wrk-oss1-disk1.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=disk1,file=@ROOT@/vms/overlays/wrk-oss1-disk1.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk2,iothread=diskio
   -drive
-  id=disk2,file=@ROOT@/vms/overlays/wrk-oss1-disk2.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=disk2,file=@ROOT@/vms/overlays/wrk-oss1-disk2.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk3,iothread=diskio
   -drive
-  id=disk3,file=@ROOT@/vms/overlays/wrk-oss1-disk3.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=disk3,file=@ROOT@/vms/overlays/wrk-oss1-disk3.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -device
   virtio-blk-pci,drive=disk4,iothread=diskio
   -drive
-  id=disk4,file=@ROOT@/vms/overlays/wrk-oss1-disk4.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=disk4,file=@ROOT@/vms/overlays/wrk-oss1-disk4.img,format=qcow2,if=none,discard=unmap,detect-zeroes=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
   -object
@@ -688,7 +688,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/wrk-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/wrk-c1.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.102,hostfwd=tcp:127.0.0.1:40007-10.78.0.102:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-c1
   -device
@@ -775,7 +775,7 @@ QEMU
   -device
   virtio-blk-pci,drive=rootfs,iothread=diskio
   -drive
-  id=rootfs,file=@ROOT@/vms/overlays/wrk-c2.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.inline-max=65536,backing.file.inline-max=65536
+  id=rootfs,file=@ROOT@/vms/overlays/wrk-c2.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
   user,id=net0,restrict=on,net=10.78.0.0/24,host=10.78.0.2,ipv6=off,dhcpstart=10.78.0.103,hostfwd=tcp:127.0.0.1:40008-10.78.0.103:22,guestfwd=tcp:10.78.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk-c2
   -device
