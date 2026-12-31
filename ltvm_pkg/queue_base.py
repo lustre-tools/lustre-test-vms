@@ -15,6 +15,7 @@ import os
 import signal
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,19 @@ RETRY_PAUSE = 10
 MAX_ATTEMPTS = 2
 # What auster records beside the subtests: counted only when they fail.
 FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
+
+
+# One blocking wait in the guest lasts this long, so the runner looks at
+# the job's time limit in between.
+WAIT_WINDOW = 120
+# A worker whose VM cannot be made this many times in a row stops.
+MAX_SETUP_FAILURES = 2
+
+
+@dataclass
+class Outcome:
+    verdict: str
+    rebuild: bool
 
 
 def now() -> float:

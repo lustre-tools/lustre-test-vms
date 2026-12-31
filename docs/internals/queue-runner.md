@@ -55,6 +55,8 @@ timing store. The option defaults to off.
 - `Queue` (`suite_queue.py`) is that state and the threads that work on
   it: the dispatcher (`run`), a `worker` per machine and the template
   builders.
+- `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
+  machine has, and takes and restores the snapshots of `--snapshots`.
 - `Ops` (`queue_ops.py`) is every ltvm command the queue runs and all it
   asks of a machine or a guest.  It knows nothing of the queue's state,
   and the tests replace it whole.

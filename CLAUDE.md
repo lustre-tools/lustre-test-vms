@@ -66,7 +66,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | `suite_dial.py`, `suite_changes.py`; `--dial`, `--must-run`, `--changed-since` | [queue-dial.md](docs/internals/queue-dial.md) |
 | `suite_shape.py`; `--shape`, the VMs' default size | [queue-shapes.md](docs/internals/queue-shapes.md) |
 | `suite_fork.py`, `vm_fork.py`, `fork_net.py`, `fork_cache.py`, `shmrdma/daemon/forknet.c` | [queue-forks.md](docs/internals/queue-forks.md) |
-| `mount_state.py`; mounts kept between jobs, `suite queue --snapshots` | [queue-mounts.md](docs/internals/queue-mounts.md) |
+| `queue_mounts.py`, `mount_state.py`; mounts kept between jobs, `suite queue --snapshots` | [queue-mounts.md](docs/internals/queue-mounts.md) |
 | `suite_upgrade.py`, `upgrade-files.sh`; `suite queue --server-tree` | [interop-and-upgrade.md](docs/internals/interop-and-upgrade.md) |
 | `suite_flake.py`, `flake_stats.py`, `suite_capture.py` | [flake-farm.md](docs/internals/flake-farm.md), [FLAKE_FARM.md](docs/FLAKE_FARM.md) |
 | `bisect.py`, `bisect_search.py`, `bisect_hosts.py`, `cli/bisect.py` | [bisect.md](docs/internals/bisect.md) |

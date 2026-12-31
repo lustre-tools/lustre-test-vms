@@ -672,7 +672,7 @@ def test_queue_builds_distinct_templates_in_parallel(tmp_path, monkeypatch):
     def launch(vm, job):
         launches.append(job["id"])
         job["state"] = "done"
-        return suite_queue.Outcome("pass", False)
+        return queue_base.Outcome("pass", False)
 
     def fork(vm, idx, job):
         assert job["fork_group"] in q.fork_ready

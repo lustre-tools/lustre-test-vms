@@ -1282,7 +1282,7 @@ def test_queue_stop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     q.stop()
     stop.assert_called_once_with("vm0", "sanity")
     assert "clock_stop_requested" not in jobs[1]["attempts"][0]
-    assert q.launch("vm2", jobs[2]) == suite_queue.Outcome("stopped", False)
+    assert q.launch("vm2", jobs[2]) == queue_base.Outcome("stopped", False)
     assert not jobs[2]["attempts"]
 
 

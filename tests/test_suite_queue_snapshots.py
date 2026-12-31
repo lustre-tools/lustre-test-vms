@@ -333,7 +333,7 @@ class TestFallbacks:
         ops.restore_fails = ["stopped", "stopped"]
         q = _run(tmp_path, jobs, ops)
         assert all(j["state"] == "done" for j in jobs)
-        assert q.snap_off == {"single": "2 snapshots or restores failed"}
+        assert q.mounts.snap_off == {"single": "2 snapshots or restores failed"}
         assert _starts(jobs)[-1] == "format"
 
 

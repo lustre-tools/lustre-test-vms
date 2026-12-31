@@ -624,7 +624,7 @@ class TestWorkers:
         create = ops.create
 
         def recover(vm: str, shape: str) -> bool:
-            if recovers and len(ops.made) == sq.MAX_SETUP_FAILURES:
+            if recovers and len(ops.made) == queue_base.MAX_SETUP_FAILURES:
                 ops.fail_create.clear()
             return create(vm, shape)
 
@@ -638,7 +638,7 @@ class TestWorkers:
             lambda *a: sq.suite_schedule.Host(6500, 4, 10, {}, {}),
         )
         q.run()
-        attempts = sq.MAX_SETUP_FAILURES
+        attempts = queue_base.MAX_SETUP_FAILURES
         assert len(ops.made) == (attempts + 1 if recovers else 2 * attempts)
         assert jobs[0]["state"] == ("done" if recovers else "pending")
         log = (tmp_path / queue_base.LOG).read_text()
@@ -654,7 +654,7 @@ class TestWorkers:
         job = _job("sanity", ["1"], 60)
         ops = FakeOps({"sanity": [_pass(["1"])]})
         create = ops.create
-        remaining = sq.MAX_SETUP_FAILURES
+        remaining = queue_base.MAX_SETUP_FAILURES
 
         def transient_error(vm: str, shape: str) -> bool:
             nonlocal remaining
@@ -758,7 +758,9 @@ class TestWorkers:
         dest.mkdir(parents=True)
         marker = dest / "saved"
         marker.touch()
-        assert q.launch("tt-q1", job) == sq.Outcome(state, rebuild=False)
+        assert q.launch("tt-q1", job) == queue_base.Outcome(
+            state, rebuild=False
+        )
         assert marker.exists()
         assert job["state"] == state and not job["attempts"] and not ops.calls
 
@@ -1132,7 +1134,7 @@ class TestWorkers:
         q.run()
         assert jobs[0]["state"] == "pending"
         assert [w for w, _ in ops.calls].count("create") == (
-            2 * sq.MAX_SETUP_FAILURES
+            2 * queue_base.MAX_SETUP_FAILURES
         )
         assert (
             queue_summary.summarize(tmp_path, q.state)["jobs"][0]["result"]

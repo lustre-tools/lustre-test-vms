@@ -305,7 +305,7 @@ def test_builder_publishes_only_an_up_to_date_staging(
     monkeypatch.setattr(VMInfo, "load", lambda name: VMInfo(name, ""))
     monkeypatch.setattr(vm_fork, "seed_source_name", lambda vm: None)
     monkeypatch.setattr(vm_fork, "freeze", freeze)
-    monkeypatch.setattr(queue, "mount_for_snapshot", lambda *a, **kw: "")
+    monkeypatch.setattr(queue.mounts, "mount_for_snapshot", lambda *a, **kw: "")
     if settles:
         after = queue._build_template("vf1", fork.jobs[0], fork.key())
         assert after == fork.key()
