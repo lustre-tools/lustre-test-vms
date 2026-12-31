@@ -352,6 +352,14 @@ class _Run:
         ):
             self._miss("results", None, "the run left none, or no copy of them")
         crashes = self.crashes()
+        for crash in crashes:
+            # Not always the CRASH one: a subtest can pass and the next
+            # one hang on the dead node.
+            for t in rows:
+                if t["run"] == self.id and crash["node"] in t.get(
+                    "crashed", ()
+                ):
+                    crash["subtest"] = t["name"]
         captured = self.dir and _load(self.dir / failure_capture.RECORD)
         if captured:
             self.missing += captured.get("missing") or []

@@ -185,6 +185,7 @@ class TestQueue:
         assert client.splitlines()[-1].endswith("Connection was lost")
         crash = doc["runs"][0]["crashes"][0]
         assert crash["node"] == "cl1-oss1" and crash["kind"] == "assertion"
+        assert crash["subtest"] == "test_2"
         assert first["error"] == crash["line"]
         assert crash["function"] == "osd_trans_start"
         assert crash["at"] == "osd_handler.c:1889"
@@ -205,6 +206,29 @@ class TestQueue:
                 "roles": ["client", "oss"],
             }
         ]
+
+    def test_a_subtest_passes_with_a_dead_server_and_the_next_hangs(
+        self, tmp_path: Path
+    ) -> None:
+        nodes = ["cl1-c1", "cl1-oss1"]
+        a = Attempt(tmp_path / "jobs/sanity", "s1", nodes)
+        a.start_test("1")
+        a.crash("cl1-oss1")
+        a.mute.add("cl1-oss1")
+        a.end_row("PASS", 9, 0, "")
+        a.start_test("2")
+        a.write()
+        crashed = attempt(
+            a, tmp_path, "crash", rebooted=["cl1-oss1"], interrupted="2"
+        )
+        queue(tmp_path, [job("sanity", ["1", "2"], [crashed])])
+        doc = suite_results.document(tmp_path)
+        agrees(tmp_path)
+        first, second = by_name(doc)["1"], by_name(doc)["2"]
+        assert (first["status"], second["status"]) == ("PASS", "CRASH")
+        assert first["crashed"] == ["cl1-oss1"] and "crashed" not in second
+        crash = doc["runs"][0]["crashes"][0]
+        assert (crash["node"], crash["subtest"]) == ("cl1-oss1", "test_1")
 
     def test_results_lost_with_the_client(self, tmp_path: Path) -> None:
         """A client that crashes loses what it had not written: the
