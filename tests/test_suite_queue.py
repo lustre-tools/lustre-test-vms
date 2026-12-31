@@ -243,7 +243,7 @@ class FakeOps(sq.Ops):
     def save_crash(self, vm: str, dest: Path) -> None:
         self._call("save_crash", vm)
 
-    def save_console(self, vm: str, dest: Path) -> None:
+    def save_console(self, vm: str, dest: Path, *a: Any) -> None:
         self._call("save_console", vm)
 
 

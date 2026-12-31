@@ -54,6 +54,7 @@ from . import (
     mount_state,
     power_api,
     random_order,
+    run_console,
     run_record,
     suite_require,
     suite_trim,
@@ -1938,7 +1939,10 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     libdir = lustre_libdir(os_family)
     boots = {}
     if options.timewarp:
-        boots = boot_ids(t.nodes, before=active_run_check())
+        boots = boot_ids(
+            t.nodes,
+            before=active_run_check() + run_console.note_command(run_id),
+        )
     layout = ""
     # A fork inherits the layout its template mounted.
     if options.timewarp and options.fork_mount is None:
@@ -1998,7 +2002,9 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
             before=(_CHECK_CLOCK if t.kind == "cluster" else "")
             + timeouts_command(options.short_timeouts)
             + "\n"
-            + real_nids_command(options.real_nids),
+            + real_nids_command(options.real_nids)
+            + "\n"
+            + run_console.note_command(run_id),
         )
     r = _ssh(
         t.exec_node,
@@ -2522,6 +2528,7 @@ def _run_suite(args: argparse.Namespace) -> int:
                 f"cannot list {args.suite}'s subtests; the run is ordered "
                 "but its order cannot be checked"
             )
+    marks = run_console.mark(t.nodes)
     try:
         start(
             t,
@@ -2596,6 +2603,7 @@ def _run_suite(args: argparse.Namespace) -> int:
             requested=requested,
             require=require,
             timewarp=timewarp,
+            marks=marks,
         )
     except KeyboardInterrupt:
         if timewarp:
@@ -2686,6 +2694,7 @@ def _wait_and_collect(
     requested: dict[str, Any] | None = None,
     require: str | None = None,
     timewarp: bool = False,
+    marks: dict[str, dict[str, Any]] | None = None,
 ) -> int:
     start = time.monotonic()
     lost_since: float | None = None
@@ -2702,6 +2711,7 @@ def _wait_and_collect(
         except Unreachable as e:
             lost_since = lost_since or now
             if now - lost_since > LOST_SECONDS:
+                run_console.save(t.nodes, dest, run_id, marks)
                 print(
                     f"error: {e}; gave up after {LOST_SECONDS}s.  The run "
                     f"may still finish: ltvm suite status {t.name} {run_id}",
@@ -2740,6 +2750,7 @@ def _wait_and_collect(
         skipped = collect(t, run_id, dest, debug_logs, timewarp=True)
     else:
         skipped = collect(t, run_id, dest, debug_logs)
+    run_console.save(t.nodes, dest, run_id, marks)
     run_record.write(t, run_id, dest)
     if requested:
         suite_require.save(dest, requested)
@@ -2891,6 +2902,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
             getattr(args, "debug_logs", False),
             final=status.state != "running",
         )
+    run_console.save(t.nodes, dest, args.run_id)
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
         if not timewarp:

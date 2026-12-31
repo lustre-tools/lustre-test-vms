@@ -203,7 +203,8 @@ class TestEnd:
             "tt-q1: destroyed",
         ]
         assert ops.commands("save_crash", "save_console", "remove") == [
-            "remove"
+            "save_console",
+            "remove",
         ]
         assert result(q)["result"] == "pass"
         assert set(sp.TimingStore().durations("ldiskfs", "sanity")) == {
@@ -397,8 +398,10 @@ class TestHang:
         # second to be over it.
         assert first["ended"] - first["started"] == 10 * MINUTE + 1
         assert job["attempts"][1]["only"] == ["3"]
+        # Every attempt keeps its console; the first its dump too.
         assert ops.commands("save_crash", "save_console") == [
             "save_crash",
+            "save_console",
             "save_console",
         ]
         assert (
@@ -534,7 +537,10 @@ class TestNoAnswer:
         assert "collected" not in first and first["counts"] == {}
         assert not (tmp_path / first["dest"] / "logs").exists()
         assert first["interrupted"] == "2" and second["only"] == ["3"]
-        assert ops.commands("save_crash", "save_console") == ["save_console"]
+        assert ops.commands("save_crash", "save_console") == [
+            "save_console",
+            "save_console",
+        ]
         lines = log(tmp_path)
         assert "tt-q1: lost (tt-q1: no answer)" in lines
         # A look every 130 s from the first silent one, at 240 s.
@@ -730,7 +736,14 @@ class TestCopy:
         assert "collection_error" not in first
         assert job["attempts"][1]["only"] == ["1", "2", "3"]
         assert "tt-q1: sanity did not start: no such suite" in log(tmp_path)
-        assert ops.commands("create", "save_console") == ["create", "create"]
+        assert (
+            ops.commands("create", "save_console")
+            == [
+                "create",
+                "save_console",
+            ]
+            * 2
+        )
 
     def test_targets_that_could_not_be_reformatted(
         self, tmp_path: Path, clock: Clock

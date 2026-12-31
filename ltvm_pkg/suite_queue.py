@@ -75,8 +75,8 @@ from . import (
     queue_base,
     queue_share,
     random_order,
-    remote_host,
     resource_estimate,
+    run_console,
     run_record,
     suite_capture,
     suite_fork,
@@ -1033,23 +1033,20 @@ class Ops:
             return f"destroy failed. Retry with {command} {name}"
         return None
 
-    def save_console(self, vm: str, dest: Path) -> None:
-        """The last 256 KiB of each VM's serial console."""
-        for node, d in self._per_node(vm, dest):
-            try:
-                d.mkdir(parents=True, exist_ok=True)
-                info = VMInfo.load(node)
-                if info.remote_host:
-                    (d / "console-tail.log").write_bytes(
-                        remote_host.console_tail(info)
-                    )
-                    continue
-                path = info.log_path
-                with open(path, "rb") as f:
-                    f.seek(max(0, path.stat().st_size - (256 << 10)))
-                    (d / "console-tail.log").write_bytes(f.read())
-            except (OSError, VMNotFound):
-                pass
+    def mark_console(self, vm: str) -> dict[str, dict[str, Any]]:
+        """Where each VM's serial console ends as an attempt starts."""
+        return run_console.mark([n for n, _ in self._per_node(vm, Path())])
+
+    def save_console(
+        self,
+        vm: str,
+        dest: Path,
+        run_id: str = "",
+        marks: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Each VM's serial console since *marks*, or all of it."""
+        nodes = [n for n, _ in self._per_node(vm, dest)]
+        run_console.save(nodes, dest, run_id, marks)
 
 
 def run_key(job: dict[str, Any]) -> list[Any]:
@@ -2435,6 +2432,7 @@ class Queue:
                     "seconds": rec["fork_startup_s"],
                 }
             att.setdefault("start", {"from": "mounted" if reuse else "format"})
+            att["console"] = self.ops.mark_console(vm)
             self.save()
         est = _fmt(job["est"])
         again = {
@@ -2945,6 +2943,7 @@ class Queue:
             "collection-failed",
         ):
             self.save_diagnostics(vm, job, att, verdict, dest)
+        self.save_console(vm, job, att, dest)
         self.record_end(att, verdict, end.status, summary)
         if requested and (tripped := suite_run.guard_tripped(att["timewarp"])):
             self.log(f"{vm}: {job['id']}: {tripped}")
@@ -3181,10 +3180,10 @@ class Queue:
         verdict: str,
         dest: Path | None,
     ) -> None:
-        """Keep the console, and the dump of a crash or a hang, with the
-        attempt's results, or on their own when it has none."""
-        where = dest if dest is not None else self.collection_dest(job, att)
+        """Keep the dump of a crash or a hang with the attempt's results,
+        or on its own when it has none."""
         if att.get("rebooted") or verdict in ("crash", "timeout"):
+            where = self.diagnostics_dest(job, att, dest)
             error = self.ops.save_crash(vm, where)
             with self.lock:
                 if (rec := self.live_record(vm)) is not None:
@@ -3193,9 +3192,33 @@ class Queue:
                         rec["crash_error"] = error
                         self.log(f"{vm}: crash dump not saved: {error}")
                     self.save()
-        self.ops.save_console(vm, where)
-        if dest is None:
+
+    def diagnostics_dest(
+        self, job: dict[str, Any], att: dict[str, Any], dest: Path | None
+    ) -> Path:
+        """Where the attempt's consoles and dumps go: with its results,
+        or to a directory of their own when it has none."""
+        if dest is not None:
+            return dest
+        if "diagnostics" not in att:
+            where = self.collection_dest(job, att)
             att["diagnostics"] = str(where.relative_to(self.qdir))
+        return self.qdir / str(att["diagnostics"])
+
+    def save_console(
+        self,
+        vm: str,
+        job: dict[str, Any],
+        att: dict[str, Any],
+        dest: Path | None,
+    ) -> None:
+        """Keep every node's console of the attempt, however it ended."""
+        self.ops.save_console(
+            vm,
+            self.diagnostics_dest(job, att, dest),
+            att["run_id"],
+            att.get("console"),
+        )
 
     def record_end(
         self,
@@ -3420,6 +3443,9 @@ class Queue:
         """The watcher killed the machine under the attempt: requeue
         the attempt's subtests whole (its results died with the guest),
         neither as a failure nor as the job's one retry."""
+        self.save_console(
+            vm, job, att, self.qdir / att["dest"] if "dest" in att else None
+        )
         disk_eviction = bool(att.get("disk_eviction"))
         if disk_eviction and self.disk is not None:
             if "disk_end" not in att:

@@ -553,7 +553,12 @@ def test_the_pause_clock_stops_at_the_kill(tmp_path: Path) -> None:
     ops = WatchOps({})
     q = _watched(tmp_path, jobs, ops)
     jobs[0]["state"], jobs[0]["vm"] = "running", "tt-q1"
-    att: dict[str, Any] = {"started": 1000.0, "verdict": None}
+    att: dict[str, Any] = {
+        "n": 1,
+        "run_id": "r1",
+        "started": 1000.0,
+        "verdict": None,
+    }
     jobs[0]["attempts"] = [att]
     assert q.watch is not None
     q.watch.act(Action("pause", "tt-q1", "vm", "t"), 1100.0)
