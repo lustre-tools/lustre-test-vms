@@ -40,6 +40,7 @@ from . import (
     queue_plan,
     queue_summary,
     suite_queue,
+    suite_results,
     suite_schedule,
     suite_shape,
 )
@@ -750,6 +751,7 @@ class Spread:
         import signal
 
         held = queue_base._lock(self.qdir)
+        (self.qdir / suite_results.FILE).unlink(missing_ok=True)
         old = signal.signal(signal.SIGTERM, queue_command._on_sigterm)
         try:
             self._follow_all()
@@ -782,6 +784,8 @@ class Spread:
             for n, r in self.record["hosts"].items()
         }
         (self.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
+        if not lost:
+            suite_results.write(self.qdir)
         if self.use_json:
             print(json.dumps(summary, indent=2))
         else:

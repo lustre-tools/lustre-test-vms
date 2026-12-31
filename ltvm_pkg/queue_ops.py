@@ -20,6 +20,7 @@ from typing import Any
 from . import (
     admission,
     deploy,
+    failure_capture,
     launch_waits,
     mem_packing,
     mem_pool,
@@ -27,7 +28,7 @@ from . import (
     qemu_run,
     queue_share,
     random_order,
-    remote_host,
+    run_console,
     run_record,
     suite_capture,
     suite_fork,
@@ -961,6 +962,24 @@ class Ops:
                 failures.append(f"{node}: {why}")
         return ", ".join(failures) or None
 
+    def save_failure(
+        self,
+        vm: str,
+        run_id: str,
+        dest: Path,
+        *,
+        stuck: bool,
+        rebooted: list[str],
+    ) -> None:
+        """What --full-results keeps of a failed run."""
+        try:
+            t = self._t(vm)
+        except (RuntimeError, ValueError):
+            return
+        failure_capture.capture(
+            t, run_id, dest, stuck=stuck, rebooted=rebooted, cfg=self.cfg
+        )
+
     def retire(
         self, name: str, shape: str, dest: Path, *, per_node: bool = True
     ) -> str | None:
@@ -981,20 +1000,17 @@ class Ops:
             return f"destroy failed. Retry with {command} {name}"
         return None
 
-    def save_console(self, vm: str, dest: Path) -> None:
-        """The last 256 KiB of each VM's serial console."""
-        for node, d in self._per_node(vm, dest):
-            try:
-                d.mkdir(parents=True, exist_ok=True)
-                info = VMInfo.load(node)
-                if info.remote_host:
-                    (d / "console-tail.log").write_bytes(
-                        remote_host.console_tail(info)
-                    )
-                    continue
-                path = info.log_path
-                with open(path, "rb") as f:
-                    f.seek(max(0, path.stat().st_size - (256 << 10)))
-                    (d / "console-tail.log").write_bytes(f.read())
-            except (OSError, VMNotFound):
-                pass
+    def mark_console(self, vm: str) -> dict[str, dict[str, Any]]:
+        """Where each VM's serial console ends as an attempt starts."""
+        return run_console.mark([n for n, _ in self._per_node(vm, Path())])
+
+    def save_console(
+        self,
+        vm: str,
+        dest: Path,
+        run_id: str = "",
+        marks: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Each VM's serial console since *marks*, or all of it."""
+        nodes = [n for n, _ in self._per_node(vm, dest)]
+        run_console.save(nodes, dest, run_id, marks)

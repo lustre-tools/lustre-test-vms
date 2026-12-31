@@ -426,9 +426,9 @@ snapshots taken and their mount and save times, the restores and their
 mean time, and the machines that ran without one.
 
 **Logs and crashes.**  A job's results, inputs.json, crash dump and
-console tail are collected before anything is restored, and the
-restore starts a new console log, so the tail a later crash collects
-is that job's.  A restored guest dumps from the host as a booted one
+consoles are collected before anything is restored, and the restore
+starts a new console log, so what a later crash collects is that
+job's.  A restored guest dumps from the host as a booted one
 does: the restore's launch starts a new crash dump watcher on the new
 QEMU's `.watch.qmp` socket, and the vmcoreinfo device's state, with the
 guest's VMCOREINFO address, comes back in the migration stream.  A

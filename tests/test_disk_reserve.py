@@ -454,7 +454,14 @@ def test_learned_admission_and_an_overrun_on_the_host(
 
 
 def _start_attempt(job: Job, vm: str, **fields: Any) -> dict[str, Any]:
-    attempt = {"started": queue_base.now(), "only": job.only, **fields}
+    n = len(job.attempts) + 1
+    attempt = {
+        "n": n,
+        "run_id": f"r{n}",
+        "started": queue_base.now(),
+        "only": job.only,
+        **fields,
+    }
     job.attempts.append(attempt)
     job.state = "running"
     job.vm = vm

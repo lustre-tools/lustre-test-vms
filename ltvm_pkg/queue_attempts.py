@@ -129,6 +129,7 @@ class Attempts:
                     "seconds": rec["fork_startup_s"],
                 }
             att.setdefault("start", {"from": "mounted" if reuse else "format"})
+            att["console"] = self.q.ops.mark_console(vm)
             self.q.save()
         est = _fmt(job.est)
         again = {

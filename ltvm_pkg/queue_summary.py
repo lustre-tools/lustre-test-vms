@@ -6,6 +6,7 @@ printed form, and the exit status.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +37,29 @@ from .vm_state import EXIT_ERROR, EXIT_OK, EXIT_UNMET
 _EXCLUDED_SKIP = re.compile(r"^skipping ((ALWAYS )?excluded|SLOW) test ")
 
 
+@dataclass
+class Result:
+    """One row of an attempt's results; *path* is the results.yml that
+    has it, None for a subtest the attempt left without a row."""
+
+    attempt: dict[str, Any]
+    name: str
+    row: dict[str, Any]
+    path: Path | None = None
+
+
 def job_results(qdir: Path, job: Job) -> dict[str, dict[str, Any]]:
     """Each subtest's last word over the job's attempts.  In a job of an
     inner suite, the outer suite's rows are keyed SUITE/NAME."""
+    return job_history(qdir, job)[1]
+
+
+def job_history(
+    qdir: Path, job: Job
+) -> tuple[list[Result], dict[str, dict[str, Any]]]:
+    """Every result of every attempt in the order they came, and
+    job_results(), whose rows are some of the same objects."""
+    history: list[Result] = []
     out: dict[str, dict[str, Any]] = {}
     nested = bool(job.outer)
     # Siblings a job excluded (--only 75 --except 75a) are recorded as
@@ -67,17 +88,15 @@ def job_results(qdir: Path, job: Job) -> dict[str, dict[str, Any]]:
                             name = f"{label}/{name}"
                         if name in excluded:
                             continue
+                        row = {"suite": label, **t, "job": job.id}
+                        history.append(Result(att, name, row, p))
                         if name in protected and t.get("status") in (
                             "PASS",
                             "SKIP",
                         ):
                             continue
                         if t.get("status") or name not in out:
-                            out[name] = {
-                                "suite": label,
-                                **t,
-                                "job": job.id,
-                            }
+                            out[name] = row
                         if (
                             att.get("timewarp_requested")
                             and att.get("verdict") == "cleanup-failed"
@@ -87,14 +106,16 @@ def job_results(qdir: Path, job: Job) -> dict[str, dict[str, Any]]:
         if (stopped := att.get("interrupted")) and out.get(stopped, {}).get(
             "status", True
         ):
-            out[stopped] = {
+            row = {
                 "suite": suite_label(job),
                 "name": f"test_{stopped}",
                 "status": None,
                 "error": f"guest run {att['verdict']} after this subtest started",
                 "job": job.id,
             }
-    return out
+            history.append(Result(att, stopped, row))
+            out[stopped] = row
+    return history, out
 
 
 def not_run(job: Job, results: dict[str, dict[str, Any]]) -> list[str]:
@@ -566,6 +587,7 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             ),
             suite_plan.SuiteSpec(o["suite"], o["env"]).tag,
         )
+        o["tag"] = tag
         info = bucket(tag, o["suite"], o["shape"], o["env"])
         kind = {"not run": "not_run"}.get(o["status"], o["status"].lower())
         info[kind] += 1

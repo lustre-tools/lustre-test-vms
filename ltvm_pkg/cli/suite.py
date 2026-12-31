@@ -1,5 +1,5 @@
 """CLI layer for ``ltvm suite``: run / status / collect / queue /
-timings / waits over ``ltvm_pkg.suite_run``."""
+results / logs / timings / waits."""
 
 from __future__ import annotations
 
@@ -10,6 +10,10 @@ from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_NOT_FOUND, _emit_error, _error
 from ltvm_pkg.completion import (
     complete_directories,
+    complete_log_kinds,
+    complete_log_nodes,
+    complete_log_subtests,
+    complete_log_suites,
     complete_suite_targets,
     complete_targets,
 )
@@ -88,6 +92,20 @@ def cmd_suite_waits(args: argparse.Namespace) -> int:
     return _call("cmd_suite_waits", args)
 
 
+def cmd_suite_results(args: argparse.Namespace) -> int:
+    """Print what a queue or a run came to, as JSON."""
+    from ltvm_pkg import results_command
+
+    return results_command.cmd_suite_results(args)
+
+
+def cmd_suite_logs(args: argparse.Namespace) -> int:
+    """List or print the logs of a queue, a suite or a subtest."""
+    from ltvm_pkg import results_command
+
+    return results_command.cmd_suite_logs(args)
+
+
 # ------------------------------------------------------------------
 # Argument parsing
 # ------------------------------------------------------------------
@@ -99,7 +117,8 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
         "suite",
         parents=[common],
         help="Run Lustre test suites on VMs or clusters "
-        "(run/status/collect/queue/upgrade/needs/flake/dial/timings/waits)",
+        "(run/status/collect/queue/results/logs/upgrade/needs/flake/dial/"
+        "timings/waits)",
     )
     suite_sub = suite_parser.add_subparsers(
         dest="suite_action", metavar="<action>"
@@ -115,6 +134,8 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
     _add_dial_parser(suite_sub, common)
     _add_timings_parser(suite_sub, common)
     _add_waits_parser(suite_sub, common)
+    _add_results_parser(suite_sub, common)
+    _add_logs_parser(suite_sub, common)
 
     def _suite_no_action(args: argparse.Namespace) -> int:
         suite_parser.print_help()
@@ -301,6 +322,7 @@ def _add_run_parser(
         help="With --wait, also copy the Lustre debug logs "
         "(*.debug_log.*), which are left behind by default",
     )
+    _full_results(srp, "With --wait, keep")
     srp.add_argument(
         "--wait-census",
         dest="wait_census",
@@ -309,6 +331,20 @@ def _add_run_parser(
         "CPU use once a second, for `ltvm suite waits`",
     )
     srp.set_defaults(func=cmd_suite_run)
+
+
+def _full_results(
+    p: argparse.ArgumentParser, keep: str, more: str = ""
+) -> None:
+    p.add_argument(
+        "--full-results",
+        dest="full_results",
+        action="store_true",
+        help=f"{keep} more of a failure: a failed subtest's Lustre debug "
+        "logs, compressed, and of a hang or a crash each node's debug "
+        "buffer, kernel log, task stacks and memory state (see "
+        f"docs/CI_RESULTS.md){more}",
+    )
 
 
 def _add_status_parser(
@@ -352,6 +388,7 @@ def _add_collect_parser(
         help="Also copy the Lustre debug logs (*.debug_log.*), which "
         "are left behind by default",
     )
+    _full_results(scp, "Keep")
     scp.add_argument(
         "--timewarp",
         action="store_true",
@@ -904,6 +941,7 @@ def _add_queue_parser(
         action="store_true",
         help="Also collect the Lustre debug logs",
     )
+    _full_results(sqp, "Keep", "; --resume keeps it")
     sqp.add_argument(
         "--wait-census",
         dest="wait_census",
@@ -1391,6 +1429,92 @@ def _add_timings_parser(
     )
     _stp_import.completer = complete_directories  # type: ignore[attr-defined]
     stp.set_defaults(func=cmd_suite_timings)
+
+
+def _results_dir(p: argparse.ArgumentParser) -> None:
+    where = p.add_argument(
+        "dir",
+        metavar="DIR",
+        help="The results directory of a suite queue or a suite run, or a "
+        "copy of one",
+    )
+    where.completer = complete_directories  # type: ignore[attr-defined]
+
+
+def _add_results_parser(
+    suite_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    srp = suite_sub.add_parser(
+        "results",
+        parents=[common],
+        help="What a queue or a run came to, its failures and their logs, "
+        "as JSON (docs/CI_RESULTS.md); also while it runs",
+    )
+    _results_dir(srp)
+    srp.add_argument(
+        "--all",
+        action="store_true",
+        help="The whole document (results.json): every subtest, run, node "
+        "and log",
+    )
+    srp.set_defaults(func=cmd_suite_results)
+
+
+def _add_logs_parser(
+    suite_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    slp = suite_sub.add_parser(
+        "logs",
+        parents=[common],
+        help="List the logs of a queue, a suite or a subtest as JSON, "
+        "search them (--grep) or print them (--print)",
+    )
+    _results_dir(slp)
+    suite = slp.add_argument(
+        "suite", nargs="?", default=None, help="Only this suite's logs"
+    )
+    suite.completer = complete_log_suites  # type: ignore[attr-defined]
+    subtest = slp.add_argument(
+        "subtest",
+        nargs="?",
+        default=None,
+        help="Only this subtest's (64e): its own files, and its part of the "
+        "suite's log and of each node's console",
+    )
+    subtest.completer = complete_log_subtests  # type: ignore[attr-defined]
+    kind = slp.add_argument(
+        "--kind",
+        action="append",
+        metavar="KIND",
+        help="Only logs of this kind: console, suite_log, test_log, dmesg, "
+        "debug_log, ... (repeatable)",
+    )
+    kind.completer = complete_log_kinds  # type: ignore[attr-defined]
+    node = slp.add_argument("--node", default=None, help="Only this node's")
+    node.completer = complete_log_nodes  # type: ignore[attr-defined]
+    slp.add_argument(
+        "--run",
+        default=None,
+        metavar="RUN",
+        help="Only those of this run, one attempt of a queue's job",
+    )
+    slp.add_argument(
+        "--id", default=None, help="The one log with this id, as listed"
+    )
+    slp.add_argument(
+        "--grep",
+        default=None,
+        metavar="REGEX",
+        help="The lines that match, case ignored",
+    )
+    slp.add_argument(
+        "--print",
+        action="store_true",
+        help="Write the logs, or with --grep their matching lines, to "
+        "stdout instead of JSON; each under a line with its id when "
+        "there are several",
+    )
+    slp.set_defaults(func=cmd_suite_logs)
 
 
 def _add_waits_parser(

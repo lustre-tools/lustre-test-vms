@@ -54,6 +54,7 @@ from . import (
     mount_state,
     power_api,
     random_order,
+    run_console,
     run_record,
     suite_require,
     suite_trim,
@@ -1938,7 +1939,10 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     libdir = lustre_libdir(os_family)
     boots = {}
     if options.timewarp:
-        boots = boot_ids(t.nodes, before=active_run_check())
+        boots = boot_ids(
+            t.nodes,
+            before=active_run_check() + run_console.note_command(run_id),
+        )
     layout = ""
     # A fork inherits the layout its template mounted.
     if options.timewarp and options.fork_mount is None:
@@ -1998,7 +2002,9 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
             before=(_CHECK_CLOCK if t.kind == "cluster" else "")
             + timeouts_command(options.short_timeouts)
             + "\n"
-            + real_nids_command(options.real_nids),
+            + real_nids_command(options.real_nids)
+            + "\n"
+            + run_console.note_command(run_id),
         )
     r = _ssh(
         t.exec_node,
@@ -2388,6 +2394,11 @@ def _run_suite(args: argparse.Namespace) -> int:
             "--debug-logs only applies with --wait; without it, give "
             "it to `ltvm suite collect`"
         )
+    if getattr(args, "full_results", False) and not args.wait:
+        die(
+            "--full-results only applies with --wait; without it, give "
+            "it to `ltvm suite collect`"
+        )
     # None is the default: "pass" for a run with an explicit selection.
     asked = getattr(args, "require", None)
     if asked not in (None, "none") and not args.wait:
@@ -2522,6 +2533,7 @@ def _run_suite(args: argparse.Namespace) -> int:
                 f"cannot list {args.suite}'s subtests; the run is ordered "
                 "but its order cannot be checked"
             )
+    marks = run_console.mark(t.nodes)
     try:
         start(
             t,
@@ -2596,6 +2608,8 @@ def _run_suite(args: argparse.Namespace) -> int:
             requested=requested,
             require=require,
             timewarp=timewarp,
+            marks=marks,
+            full=getattr(args, "full_results", False),
         )
     except KeyboardInterrupt:
         if timewarp:
@@ -2686,6 +2700,8 @@ def _wait_and_collect(
     requested: dict[str, Any] | None = None,
     require: str | None = None,
     timewarp: bool = False,
+    marks: dict[str, dict[str, Any]] | None = None,
+    full: bool = False,
 ) -> int:
     start = time.monotonic()
     lost_since: float | None = None
@@ -2702,6 +2718,14 @@ def _wait_and_collect(
         except Unreachable as e:
             lost_since = lost_since or now
             if now - lost_since > LOST_SECONDS:
+                finish_results(
+                    t,
+                    RunStatus(run_id, "lost"),
+                    dest,
+                    full,
+                    marks,
+                    ["the node stopped answering"],
+                )
                 print(
                     f"error: {e}; gave up after {LOST_SECONDS}s.  The run "
                     f"may still finish: ltvm suite status {t.name} {run_id}",
@@ -2724,6 +2748,33 @@ def _wait_and_collect(
             if status.state != "running":
                 break
         if timeout is not None and now - start > timeout:
+            if full:
+                # It goes on, but nobody may come back for its end.
+                try:
+                    collect(
+                        t,
+                        run_id,
+                        dest,
+                        debug_logs,
+                        timewarp=timewarp,
+                        final=False,
+                    )
+                    run_record.write(t, run_id, dest)
+                except (
+                    SystemExit,
+                    OSError,
+                    Unreachable,
+                    subprocess.SubprocessError,
+                ) as e:
+                    _warn(f"{run_id}'s results were not copied: {e}")
+                finish_results(
+                    t,
+                    RunStatus(run_id, "timeout"),
+                    dest,
+                    full,
+                    marks,
+                    [f"still running after {timeout}s"],
+                )
             print(
                 f"error: {run_id} still running after {timeout}s; it was "
                 f"left running: ltvm suite status {t.name} {run_id}",
@@ -2749,6 +2800,9 @@ def _wait_and_collect(
     unmet = (
         suite_require.unmet(summary["requested"], require) if require else []
     )
+    finish_results(
+        t, status, dest, full, marks, fail_reasons(status, summary, unmet)
+    )
     if use_json:
         data = _collect_json(t, status, summary, dest, skipped, timewarp)
         if require and summary["requested"]:
@@ -2765,6 +2819,58 @@ def _wait_and_collect(
     if failed(status, summary):
         return EXIT_ERROR
     return EXIT_UNMET if unmet else EXIT_OK
+
+
+def fail_reasons(
+    status: RunStatus,
+    summary: dict[str, Any],
+    unmet: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Why `suite run --wait` exits non-zero; empty when it does not."""
+    out = []
+    if status.state != "done":
+        out.append(f"the run {status.label()}")
+    elif status.rc != 0:
+        out.append(f"exit status {status.rc}")
+    if summary["failures"]:
+        out.append("a subtest failed")
+    if summary["unfinished"]:
+        out.append("a subtest did not finish")
+    if unmet and not out:
+        out.append("a requested subtest did not pass")
+    return out
+
+
+def finish_results(
+    t: SuiteTarget,
+    status: RunStatus,
+    dest: Path,
+    full: bool,
+    marks: dict[str, dict[str, Any]] | None = None,
+    why: list[str] | None = None,
+) -> None:
+    """The last steps for a run's results directory: what --full-results
+    (*full*) adds when the run failed, every node's console, and
+    results.json over it all.  *why* are the fail_reasons()."""
+    from . import failure_capture, suite_results
+
+    stuck = status.state != "done"
+    if full and (stuck or why):
+        failure_capture.capture(
+            t, status.run_id, dest, stuck=stuck, rebooted=status.rebooted
+        )
+    run_console.save(t.nodes, dest, status.run_id, marks)
+    suite_results.note_status(
+        dest,
+        run_id=status.run_id,
+        target=t.name,
+        state=status.state,
+        rc=status.rc,
+        rebooted=list(status.rebooted),
+        ended=None if status.state == "running" else int(time.time()),
+        fail_reasons=why or [],
+    )
+    suite_results.write(dest)
 
 
 def _collect_json(
@@ -2896,6 +3002,13 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
         if not timewarp:
             learn(dest, timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
+    finish_results(
+        t,
+        status,
+        dest,
+        getattr(args, "full_results", False),
+        why=[] if status.state == "running" else fail_reasons(status, summary),
+    )
     if args.json:
         _emit(_collect_json(t, status, summary, dest, skipped, timewarp))
     else:

@@ -68,7 +68,8 @@ timing store. The option defaults to off.
   `FollowedRun`'s).
 - `Collector` (`queue_collect.py`) has what comes then
   (`finish_attempt`): the results are copied back (`collect_ordinary`,
-  `collect_timewarp`), judged (`judge`) and recorded, and the job is
+  `collect_timewarp`) and judged (`judge`), the consoles and dumps are
+  kept with them (`save_console`, `save_diagnostics`), and the job is
   settled, retried from where it stopped (`remainder`), or queued again
   whole after an eviction (`evict_attempt`).
 - `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
@@ -118,8 +119,8 @@ its `max_vms` and `max_clusters` stay as caps.
 A crash (died with a new boot_id), a VM that does not answer for 10
 minutes, a run that dies, or one past its limit (`--job-timeout`,
 default 4x the estimate and at least an hour over it) saves the crash
-dmesg, the VM's dumps (the host's and the guest's /var/crash) and the
-console tail, remakes the VM.  After a crash that reboots the guest, it
+dmesg and the VM's dumps (the host's and the guest's /var/crash), and
+remakes the VM.  After a crash that reboots the guest, it
 retries from the interrupted subtest once.  After a hang, it retries
 once from the next subtest.  When the guest stops answering or the run
 dies, it requeues the suffix after the last subtest seen starting, even
@@ -153,6 +154,10 @@ run`, which fail the queue), per job wall time, and VM-hours, vCPU-hours
 and GB-hours from each VM's QEMU start (`last_boot`; create's wait for
 host memory is reported apart) to its destroy, with the busy share.
 
+Every attempt, whatever became of it, also has each node's serial
+console from its launch to its end, `console.<node>.log`, and
+`results.json` describes the whole queue: [ci-results.md](ci-results.md).
+
 Under `[memory] packing = pooled` (the default) the queue also runs the
 memory watcher ([queue-host-sharing.md](queue-host-sharing.md)): it
 holds creates while the host is short and may pause or evict the queue's
@@ -171,8 +176,8 @@ the same machine until its capacity is needed elsewhere.
 
 A cluster is made with `cluster create --wait` (the host memory check
 covers every node) and `cluster deploy`, run from its local node like
-`suite run`, and on a crash, timeout or loss every node's crash dump and
-console tail go to `jobs/<job>/<node>/`.
+`suite run`, and on a crash, timeout or loss every node's crash dump
+goes to `jobs/<job>/<node>/`.
 
 The run lives on client 1, so a server that crashes leaves it going: the
 queue asks for every node's boot_id on each look
