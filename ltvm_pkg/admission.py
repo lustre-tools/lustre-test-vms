@@ -684,9 +684,21 @@ def _live_shortfall(
         *(limit.describe() for limit in live.limits),
         f"  room:         {max(0, headroom)} MiB, less what running VMs {less}",
         "",
-        "running VMs and other programs hold this memory; close "
-        "programs, stop VMs, or --wait SECONDS",
     ]
+    budget = host_memory.memory_budget(qemu_scope._guest_cgroup(vm))
+    if budget is not None and (fixed or packing is None or not packing.pooled):
+        # With nothing else on the host.
+        most = budget.total_mb - host_memory._HOST_MEM_RESERVE_FLOOR_MB
+        if need > most:
+            lines.append(
+                f"this host never has more than {most} MiB for VMs; try a "
+                f"smaller --mem{' or fewer nodes' if others else ''}"
+            )
+            return _Shortfall("\n".join(lines), False)
+    lines.append(
+        "running VMs and other programs hold this memory; close "
+        "programs, stop VMs, or --wait SECONDS"
+    )
     # Other programs may let go of it, so waiting can help.
     return _Shortfall("\n".join(lines), True)
 

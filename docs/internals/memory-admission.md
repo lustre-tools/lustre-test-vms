@@ -38,7 +38,9 @@ as 1.0.  In a container MemTotal is the host's, so the budget is the cgroup's
 `ltvm list` reports the same budget (`mem_available_mb`, `mem_free_mb`
 in `--json`).  `cluster create` asks for all its nodes at once before it
 makes any (`admission.room_for`), by the same checks as one VM, and holds
-their room until the last one runs.  Under pooled and
+their room until the last one runs.  Nodes that need more than the host
+would have free with nothing running are refused at once, whatever
+`--wait` says.  Under pooled and
 measured packing `mem_available_mb` is the `-m` ceiling (the budget
 times `packing_cap`, or times `overcommit` when that is larger) and
 `mem_free_mb` is what the running VMs leave of it.  Neither is the room

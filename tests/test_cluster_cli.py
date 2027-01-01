@@ -3266,6 +3266,31 @@ class TestClusterMemoryPreflight:
     def test_fits(self) -> None:
         self._check(4096, [])
 
+    def test_more_than_the_host_has_is_not_waited_for(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Overcommitted, 2 x 6144 MiB is within the budget of an 8 GiB
+        host, which never has that much free: it waited all of --wait."""
+        from ltvm_pkg.host_memory import LiveMemory, MemoryBudget
+
+        vms = [VMInfo(name=n, ip="", mem=6144) for n in ("x1", "x2")]
+        budget = MemoryBudget(8192, "MemTotal", 2048, 2.0)
+        with (
+            patch("ltvm_pkg.host_memory.memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.live_memory",
+                return_value=LiveMemory(8192),
+            ),
+            patch("ltvm_pkg.admission.running_vm_memory", return_value=[]),
+            patch("time.sleep", side_effect=AssertionError("it waited")),
+            pytest.raises(SystemExit),
+            admission.room_for(vms, 3600),
+        ):
+            pass
+        err = capsys.readouterr().err
+        assert "never has more than 7168 MiB for VMs" in err
+        assert "--wait" not in err
+
     def test_running_vms_leave_too_little(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
