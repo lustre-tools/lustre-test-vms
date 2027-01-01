@@ -29,6 +29,12 @@ queue does
 ([suite-run.md](suite-run.md#hangs-and-crashes-under---wait)).  A batch
 that the farm has stopped is not taken as hung.
 
+A hang, a crash, and a failure whose results did not come back are
+named by `Farm.last_subtest`, which asks `queue_collect.what_ran`, as the
+queue does, for the last step that the run was seen in.  A step that the
+farm does not select has no name ("?"): the suite's cleanup, or a subtest
+that `SANITY_ONLY` adds.
+
 ## Freezing a failure
 
 A failure or crash goes to `Farm.freeze`: collect with debug logs,

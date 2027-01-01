@@ -88,7 +88,6 @@ from .vm_state import (
 )
 
 SUITE_ROOT = "/root/ltvm-suite"
-CURRENT_TEST = re.compile(r"^== (\S+) test (\S+?):")
 # A suite or run id becomes a path component and a shell word in the
 # guest, so it is held to characters that need no quoting there.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")

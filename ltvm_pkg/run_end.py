@@ -90,6 +90,15 @@ def furthest(logs: Iterable[Cuts], suite: str | None) -> Cuts | None:
     return max(some, key=lambda x: _reach(_own(x, suite)), default=None)
 
 
+def heard(lines: str, at: int | None = None) -> Cuts:
+    """What *lines* of the suite's output show, the last of them printed
+    at *at*."""
+    seen = scan(lines.encode(), console=False)
+    if at and seen.cuts:
+        seen.cuts[-1].epoch = at
+    return seen
+
+
 def both(new: Cuts, old: Cuts | None, suite: str | None) -> Cuts | None:
     """Two looks at one log in one: that which shows more of *suite*'s
     run, after what only the other has.  A guest that crashed can come

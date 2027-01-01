@@ -301,9 +301,7 @@ class FollowedRun:
     def remember_progress(self, lines: str, at: int | None = None) -> None:
         """Keep *lines* of the suite's output when they show more of the
         run than was seen before.  *at* is when the last was printed."""
-        seen = log_cuts.scan(lines.encode(), console=False)
-        if at and seen.cuts:
-            seen.cuts[-1].epoch = at
+        seen = run_end.heard(lines, at)
         self.live = run_end.both(seen, self.live, self.job.suite)
 
     def remember_reboot(self, found: RunStatus | None) -> None:

@@ -27,6 +27,7 @@ import pytest
 from ltvm_pkg import host_dump, queue_base, queue_ops, suite_run
 from ltvm_pkg import suite_flake as sf
 from ltvm_pkg.flake_stats import Tally
+from ltvm_pkg.queue_job import Job
 from ltvm_pkg.suite_run import RunStatus, SuiteTarget, Unreachable
 from tests.ltvm_script import load_ltvm
 from tests.test_suite_plan import results_yml
@@ -240,12 +241,6 @@ class TestSelection:
         assert out["kind"] == "pass"
         assert [r["name"] for r in out["iterations"]] == ["sanity"]
         assert sf.judge(rows, _done(0))["kind"] == "failure"
-
-    def test_current_subtest(self) -> None:
-        st = RunStatus(RID, "running", current="== sanity test 56x: two ==")
-        assert sf.current_subtest(st) == "56x"
-        assert sf.current_subtest(RunStatus(RID, "running")) is None
-        assert sf.current_subtest(None) is None
 
 
 # -- batch_rows ----------------------------------------------------------------
@@ -1611,6 +1606,56 @@ class TestFarm:
         assert farm.state["stop_reason"] == "failures"
         # The hung run is left as it is, for the evidence.
         assert not any("pkill" in c for _, c in guest.ssh)
+
+    @pytest.mark.parametrize(
+        "suite,only,current,log,want",
+        [
+            ("sanity", "56x", "== sanity test 56x: two ==", "", "56x"),
+            ("sanity", "56", "== sanity test 56x: two ==", "", "56x"),
+            ("sanity", "56x", "", "", None),
+            # Not the farm's: the suite's own steps, one that SANITY_ONLY
+            # adds, and the subtests of a suite that one of them runs.
+            ("sanity", "56x", "== sanity test cleanup: c ==", "", None),
+            ("sanity", "56x", "== sanity test 1: one ==", "", None),
+            (
+                "sanity-compr",
+                "sanity",
+                "== sanity test 27a: inner ==",
+                "== sanity-compr test sanity: all of it == 1 (1798690705)\n"
+                "== sanity test 27a: inner == 1 (1798690706)\n",
+                "sanity",
+            ),
+            ("sanity-compr", "27a", "== sanity test 27a: inner ==", "", None),
+            # What came back of the run goes further than the last look.
+            (
+                "sanity",
+                "56w 56x",
+                "== sanity test 56w: one ==",
+                "== sanity test 56w: one == 1 (1798690705)\n"
+                "== sanity test 56x: two == 1 (1798690709)\n",
+                "56x",
+            ),
+        ],
+    )
+    def test_what_a_batch_was_last_in(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        suite: str,
+        only: str,
+        current: str,
+        log: str,
+        want: str | None,
+    ) -> None:
+        farm, _ = _farm(tmp_path, guest)
+        farm.cfg["subtests"] = only.split()
+        dest = tmp_path / "batch"
+        dest.mkdir()
+        (dest / f"{suite}.suite_log.ltvmf1.log").write_text(log)
+        job = Job(id=RID, suite=suite, only=only.split())
+        at = 1798690705 if current else None
+        st = RunStatus(RID, "running", current=current, test_started=at)
+        assert farm.last_subtest(job, dest, st) == want
 
     def test_hang_minutes_0_is_off(self, tmp_path: Path, guest: Guest) -> None:
         guest.scripts = {"ltvmf1": [{"hang": True}]}

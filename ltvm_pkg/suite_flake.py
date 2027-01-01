@@ -57,6 +57,7 @@ from . import (
     queue_collect,
     queue_command,
     queue_ops,
+    run_end,
     suite_capture,
     suite_plan,
     suite_require,
@@ -229,12 +230,6 @@ def judge(
         if out["kind"] == "infra":
             out["reason"] = f"suite rc={status.rc}"
     return out
-
-
-def current_subtest(status: suite_run.RunStatus | None) -> str | None:
-    """The subtest a run was in, from its last `== suite test N:` line."""
-    m = suite_run.CURRENT_TEST.match(status.current) if status else None
-    return m.group(2) if m else None
 
 
 # -- the farm ---------------------------------------------------------------
@@ -472,6 +467,7 @@ class Farm:
             rows = rows[:-1]
         out = judge(rows, status, subtests, end.nodes)
         out.update(run_id=run_id, dest=str(dest), copied=copied)
+        inside = self.last_subtest(job, dest, status)
         if down or end.verdict in ("lost", "vanished"):
             # What failed after the machine went is its doing.
             out.update(
@@ -489,10 +485,10 @@ class Farm:
             out.pop("reason", None)
             out.update(
                 kind="hang",
-                subtest=current_subtest(status),
+                subtest=inside,
                 failed=[
                     {
-                        "subtest": current_subtest(status) or "?",
+                        "subtest": inside or "?",
                         "status": "HANG",
                         "error": end.why,
                     }
@@ -510,7 +506,7 @@ class Farm:
             out.pop("reason", None)
             out["iterations"] = out["iterations"] + [
                 {
-                    "name": current_subtest(status) or "?",
+                    "name": inside or "?",
                     "status": "FAIL",
                     "duration": None,
                 }
@@ -519,7 +515,7 @@ class Farm:
                 kind="failure",
                 failed=[
                     {
-                        "subtest": current_subtest(status) or "?",
+                        "subtest": inside or "?",
                         "status": "FAIL",
                         "error": "auster stopped on an error (rc 111); "
                         "its results were not copied",
@@ -527,8 +523,25 @@ class Farm:
                 ],
             )
         if out["kind"] == "crash":
-            out["subtest"] = current_subtest(status)
+            out["subtest"] = inside
         return out
+
+    def last_subtest(
+        self, job: Job, dest: Path, status: suite_run.RunStatus | None
+    ) -> str | None:
+        """The one of the farm's subtests that a batch was last seen in,
+        None when it was in another: the suite's cleanup, or one that
+        SANITY_ONLY adds.  Of a suite that one of them runs (sanity-compr's
+        sanity) it is that one."""
+        live = (
+            run_end.heard(status.current, status.test_started)
+            if status
+            else None
+        )
+        att = {"dest": str(dest), "run_id": job.id}
+        last = queue_collect.what_ran(self.fdir, job, att, live).last
+        ours = last and selected(last.test, self.cfg["subtests"])
+        return last.test if last and ours else None
 
     def follow(
         self, name: str, t: SuiteTarget, run_id: str, watch: suite_watch.Watch
