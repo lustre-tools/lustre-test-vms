@@ -32,8 +32,10 @@ from . import (
     host_dump,
     log_cuts,
     queue_base,
+    queue_collect,
     queue_summary,
     run_console,
+    run_end,
     run_record,
     suite_require,
     suite_run,
@@ -255,24 +257,6 @@ class _Run:
         self.missing.append(
             {"kind": kind, **({"node": node} if node else {}), "why": why}
         )
-
-    def stopped_in(self) -> tuple[str, str] | None:
-        """(suite, subtest) the run was in when it ended, from where the
-        logs end: where a node panicked, else the last subtest to start
-        that did not end."""
-        for node, (at, _) in self.panics.items():
-            for cut in reversed(self.scan(self.console_logs[node]).cuts):
-                if cut.start <= at < cut.end:
-                    return cut.suite, cut.test
-        ends = [
-            c
-            for log in [*self.console_logs.values(), *self.suite_logs]
-            if (c := self.scan(log).last_open())
-        ]
-        if not ends:
-            return None
-        last = max(ends, key=lambda c: c.epoch or 0)
-        return last.suite, last.test
 
     # -- what the document says of the run
 
@@ -543,8 +527,6 @@ def _subtests(
     label = suite_label(job)
     out: list[dict[str, Any]] = []
     last = dict(last)
-    # Subtests a run stopped in that its results do not have.
-    found: dict[str, dict[str, Any]] = {}
     for run in runs:
         mine = [r for r in history if r.attempt is run.att]
         for made in [r for r in mine if r.path is None]:
@@ -577,27 +559,7 @@ def _subtests(
                     iteration=seen[key] if times[key] > 1 else 0,
                 )
             )
-        if run.att["verdict"] in (None, "done", "skip") or any(
-            not r.row.get("status") for r in mine
-        ):
-            continue
-        stopped = run.stopped_in()
-        if stopped and all(r.name != stopped[1] for r in mine):
-            suite, short = stopped
-            if short in found:
-                found[short]["final"] = False
-            found[short] = _subtest(
-                run,
-                {"suite": label, "name": f"test_{short}"},
-                [suite],
-                final=short not in last,
-                label=label,
-            )
-            out.append(found[short])
-    for short in missing:
-        if short not in found:
-            out.append(_row(f"test_{short}", "NOT_RUN"))
-    return out
+    return out + [_row(f"test_{short}", "NOT_RUN") for short in missing]
 
 
 def _row(name: str, status: str, **more: Any) -> dict[str, Any]:
@@ -751,7 +713,11 @@ def _run_state(root: Path) -> dict[str, Any]:
     env = rec.get("env") or {}
     job = Job(
         id=run_id,
-        suite=rec.get("suite") or (suites[0]["name"] if suites else "?"),
+        suite=rec.get("suite")
+        or next((s["name"] for s in suites), "")
+        or next(
+            (c.suite for x in run_end.logs(root, run_id) for c in x.cuts), "?"
+        ),
         env=[f"{k}={v}" for k, v in env.items() if not _OURS.match(k)],
         tests=requested["tests"] if requested else None,
         state="running" if verdict is None else "done",
@@ -765,6 +731,19 @@ def _run_state(root: Path) -> dict[str, Any]:
         "vms": [],
         "jobs": [job],
     }
+
+
+def _name_interrupted(root: Path, jobs: list[Job]) -> None:
+    """Say of each run that broke off which subtest it was in, where the
+    queue did not record it: an earlier ltvm's, and a suite run's."""
+    for job in jobs:
+        for att in job.attempts:
+            if att.get("interrupted") or (
+                att.get("verdict") in (None, "done", "skip")
+            ):
+                continue
+            if inside := queue_collect.what_ran(root, job, att).stopped_in:
+                att["interrupted"] = inside
 
 
 def _read(path: Path) -> str:
@@ -827,6 +806,7 @@ def document(root: Path) -> dict[str, Any]:
     queue = (root / STATE).is_file()
     state = _queue_state(root) if queue else _run_state(root)
     jobs: list[Job] = state["jobs"]
+    _name_interrupted(root, jobs)
     cfg = state.get("config") or {}
     summary = queue_summary.summarize(root, state)
     finished = state.get("finished")

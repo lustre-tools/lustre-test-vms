@@ -135,7 +135,8 @@ started.
 
 Two questions follow a run that broke off, and each has its own answer:
 
-- *What was the run doing?*  `run_end.look`, which bisect asks too, reads
+- *What was the run doing?*  `run_end.look`, which bisect and the results
+  document ask too, reads
   the run's own results, its consoles, suite logs and the kernel log of
   the crash, and the looks at it: a guest that crashes loses the end of
   what it wrote, and the host has its console.  All of these logs have

@@ -649,6 +649,36 @@ class TestRun:
             {"kind": "console", "why": "no console was saved with this run"}
         ]
 
+    def test_an_older_ltvms_run_that_lost_its_results(
+        self, tmp_path: Path
+    ) -> None:
+        a = Attempt(tmp_path, "sanity-1", ["co1-single"])
+        a.test("1")
+        a.start_test("2")
+        a.crash("co1-single")
+        a.write(results=False)
+        (tmp_path / "inputs.json").unlink()
+        suite_results.note_status(tmp_path, run_id="sanity-1", state="crash")
+        doc = suite_results.document(tmp_path)
+        assert doc["test_sets"][0]["name"] == "sanity"
+        assert by_name(doc)["2"]["status"] == "CRASH"
+
+    def test_a_crash_in_a_later_round(self, tmp_path: Path) -> None:
+        """Its results have the rounds that passed."""
+        a = Attempt(tmp_path, "sanity-1", ["co1-single"])
+        a.test("1")
+        a.start_test("1")
+        a.crash("co1-single")
+        a.write()
+        suite_results.note_status(
+            tmp_path, run_id="sanity-1", state="crash", rebooted=["co1-single"]
+        )
+        doc = suite_results.document(tmp_path)
+        assert [
+            (t["name"], t["status"], t["final"])
+            for t in doc["test_sets"][0]["subtests"]
+        ] == [("test_1", "PASS", False), ("test_1", "CRASH", True)]
+
     def test_not_a_results_directory(self, tmp_path: Path) -> None:
         with pytest.raises(suite_results.NoResults, match="neither"):
             suite_results.document(tmp_path)

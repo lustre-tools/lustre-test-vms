@@ -88,10 +88,6 @@ class Cuts:
             suite not in self.suites and len(self.suites) == 1
         )
 
-    def last_open(self) -> Cut | None:
-        """The subtest the log ends in."""
-        return next((c for c in reversed(self.cuts) if c.open), None)
-
 
 def _console_lines(data: bytes) -> Iterator[tuple[int, int]]:
     """Each marker in a console: where its text starts and ends."""

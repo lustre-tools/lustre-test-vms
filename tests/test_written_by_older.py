@@ -239,6 +239,14 @@ class TestBisect:
             (shas[3], FAIL),
         ]
         assert got[shas[2]]["why"].startswith("the guest crashed during 27a")
+        doc = suite_results.document(qdir)
+        crashed = [
+            t["name"]
+            for s in doc["test_sets"]
+            for t in s["subtests"]
+            if t["status"] == "CRASH"
+        ]
+        assert crashed == ["test_27a"] * 2
 
     def test_it_is_resumed(
         self,
