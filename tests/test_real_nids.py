@@ -113,22 +113,28 @@ def test_a_run_without_the_option_follows_the_nodes(
     assert (real_nids.KEPT in capsys.readouterr().err) is on
 
 
-def test_a_run_refuses_nodes_that_differ(
+def test_a_run_turns_it_on_where_a_node_lacks_it(
     vm_target: suite_run.SuiteTarget,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    vm_target.nodes = ["co1-single", "co1-oss"]
+    """A node that was made again has lost it."""
+    vm_target.nodes = ["co1-single", "co1-oss", "co1-cli"]
     guest = _Nodes("co1-oss")
     monkeypatch.setattr(suite_run, "_ssh", guest)
     monkeypatch.setattr(
         suite_run.vm_claim, "require_all", lambda vms, verb: None
     )
-    with pytest.raises(SystemExit):
-        suite_run.cmd_suite_run(_run_args())
+    assert suite_run.cmd_suite_run(_run_args()) == 0
+    write = real_nids.write_command(True)
+    wrote = [i for i, (_, c, _) in enumerate(guest.calls) if write in c]
+    assert [guest.calls[i][0] for i in wrote] == ["co1-single", "co1-cli"]
+    # Before the run starts, whose cleanup loads the modules again.
+    assert max(wrote) < len(guest.calls) - 1
+    script = guest.calls[-1][2]
+    assert script is not None and "/real-nids kept" in script
     err = capsys.readouterr().err
-    assert "on for co1-oss but not for co1-single" in err
-    assert not any("keyctl" in c for _, c, _ in guest.calls)
+    assert "co1-cli, co1-single did not have them on and now will" in err
 
 
 @pytest.mark.parametrize("kept", [True, False])

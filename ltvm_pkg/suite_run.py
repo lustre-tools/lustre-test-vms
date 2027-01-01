@@ -1953,15 +1953,15 @@ def _nodes_nids(
     t: SuiteTarget, options: RunOptions, said: dict[str, str]
 ) -> RunOptions:
     """*options* for a run that was not told about real NIDs, with what
-    the nodes have, as real_nids.READ printed it on each."""
+    the nodes have, as real_nids.READ printed it on each.  If only some
+    have them on, turns them on for the others."""
     on = {n: real_nids.SAID in text.split() for n, text in said.items()}
-    try:
-        real = real_nids.on_everywhere(on)
-    except ValueError as e:
-        raise RuntimeError(str(e)) from None
-    if real:
-        print(f"note: {t.name}: {real_nids.KEPT}", file=sys.stderr)
-    return replace(options, real_nids=real)
+    kept = real_nids.kept(on)
+    if kept:
+        print(f"note: {t.name}: {kept}", file=sys.stderr)
+        lacking = [n for n, is_on in on.items() if not is_on]
+        boot_ids(lacking, before=real_nids.write_command(True))
+    return replace(options, real_nids=bool(kept))
 
 
 _Start = Callable[[SuiteTarget, str, str, RunOptions], None]

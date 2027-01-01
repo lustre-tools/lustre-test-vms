@@ -323,14 +323,23 @@ def _require_up(c: ClusterInfo, names: list[str]) -> None:
         die("\n  ".join(off), EXIT_UNREACHABLE)
 
 
-def warn_of_cluster(c: ClusterInfo) -> None:
+def warn_of_cluster(
+    c: ClusterInfo, real: bool | None, mounts: bool = True
+) -> None:
     """Say so if a VM to mount on is a node of a cluster.
 
     Its cfg/local.sh names the other nodes, so llmount.sh mounts on all of
-    them.  Run on a server, it mounts a client there too.
+    them.  Run on a server, it mounts a client there too.  Real NIDs are
+    one setting of the whole cluster, so *real*, the option, is refused.
     """
     cluster = admission._clusters().get(c.name) if c.single else None
-    if cluster:
+    if cluster and real is not None:
+        option = "--real-nids" if real else "--no-real-nids"
+        die(
+            f"{c.name} is a node of cluster {cluster}, and {option} is for a "
+            f"whole cluster: ltvm cluster llmount {cluster} {option}"
+        )
+    if cluster and mounts:
         print(
             f"warning: {c.name} is a node of cluster {cluster}; to mount the "
             f"cluster use `ltvm cluster llmount {cluster}`",
@@ -341,9 +350,9 @@ def warn_of_cluster(c: ClusterInfo) -> None:
 def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
     """What the end of a deploy has to say or refuse, before its build,
     which takes minutes."""
-    if args.mount:
-        warn_of_cluster(c)
-    elif getattr(args, "real_nids", None):
+    real = getattr(args, "real_nids", None)
+    warn_of_cluster(c, real, args.mount)
+    if real and not args.mount:
         die(
             "--real-nids needs --mount: only a mount shows whether this "
             "Lustre uses them"
@@ -712,14 +721,12 @@ def _real_nids(
     because this Lustre does not use real NIDs is taken down first, since
     what is mounted then is what the option is there to avoid.
     """
-    real = o.real_nids
+    real, asked = o.real_nids, o.real_nids is not None
     if real is None:
-        try:
-            real = real_nids.on_everywhere(was)
-        except ValueError as e:
-            die(str(e))
-        if real:
-            print(f"{c.name}: {real_nids.KEPT}")
+        kept = real_nids.kept(was)
+        real = bool(kept)
+        if kept:
+            print(f"{c.name}: {kept}")
     changed = [name for name, on in was.items() if on != real]
 
     def put_back(name: str) -> None:
@@ -738,12 +745,16 @@ def _real_nids(
         _each(changed, put_back)
         die(
             f"{e}\n  {now}; "
-            + ("real NIDs are off, as before" if changed else real_nids.KEPT)
+            + (
+                "real NIDs are off, as before"
+                if asked and not any(was.values())
+                else real_nids.KEPT
+            )
         )
     except BaseException:
         _each(changed, put_back)
         raise
-    if changed:
+    if changed and asked:
         print(
             f"{c.name}: real NIDs are {'on until --no-real-nids' if real else 'off'}"
         )

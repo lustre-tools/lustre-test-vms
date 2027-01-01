@@ -28,8 +28,10 @@ ltvm ran a suite with `--real-nids` may still have it on.
 - A deploy needs `--mount` to turn it on, because only a mount can show
   whether the deployed Lustre uses real NIDs. Without `--mount` a deploy
   says that the setting is on, and `--no-real-nids` works.
-- If only some nodes of a cluster have it, a mount is refused until
-  `--real-nids` or `--no-real-nids` says which is wanted.
+- It is one setting for a whole cluster. A node that was made again or
+  reimaged has lost it, and the next `cluster llmount` or suite run turns
+  it on there and names the node. `llmount` and `deploy-lustre` of a single
+  node do not take the option.
 - `suite queue`, `suite flake` and `bisect` make their own VMs, where it is
   off. Give them the option each time; a queue's `--resume` keeps it.
 

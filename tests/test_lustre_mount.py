@@ -290,6 +290,23 @@ def test_a_clusters_node_mounts_with_a_warning(
     assert "no client is mounted" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("option", ["--real-nids", "--no-real-nids"])
+def test_real_nids_are_not_set_on_one_node_of_a_cluster(
+    guests: Guests, option: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wanted = f"ltvm cluster llmount co1 {option}"
+    assert command("llmount", "co1-oss", option) == EXIT_ERROR
+    assert wanted in capsys.readouterr().err
+    for words in ([option], [option, "--mount"]):
+        args = ltvm.build_parser().parse_args(
+            ["deploy-lustre", "co1-oss", *words]
+        )
+        with pytest.raises(SystemExit):
+            lustre_mount.before_deploy(load_nodes("co1-oss"), args)
+        assert wanted in capsys.readouterr().err
+    assert not guests.sent
+
+
 def test_a_node_that_has_not_the_clusters_block(
     guests: Guests, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -820,16 +837,28 @@ class TestRealNids:
             assert command(*self.MOUNT, "--no-real-nids") == 0
             assert not guests.real_nids
 
-    def test_some_nodes_alone_are_refused(
+    def test_a_node_that_lost_it_gets_it_back(
         self, guests: Guests, capsys: pytest.CaptureFixture[str]
     ) -> None:
+        """One that was reimaged or made again."""
+        for up in (set(), {"co1-cli"}):
+            guests.up = up
+            guests.real_nids = {"co1-oss", "co1-cli"}
+            assert command(*self.MOUNT) == 0
+            assert guests.loaded == guests.real_nids == self.ALL
+            out = capsys.readouterr().out
+            assert out.count("real NIDs") == 1
+            assert f"co1: {real_nids.KEPT}.  co1-cli2, co1-mds did not" in out
+        # A Lustre that does not use them says how to turn them off, and
+        # leaves the nodes as they were.
+        guests.lu_21736 = False
         guests.real_nids = {"co1-oss"}
         assert command(*self.MOUNT) == EXIT_ERROR
         err = capsys.readouterr().err
-        assert "on for co1-oss but not for co1-cli, co1-cli2, co1-mds" in err
-        assert not guests.ran and not _swept(guests)
-        assert command(*self.MOUNT, "--real-nids") == 0
-        assert guests.loaded == self.ALL
+        assert "LU-21736" in err and "--no-real-nids turns them off" in err
+        assert guests.real_nids == {"co1-oss"}
+        assert command(*self.MOUNT, "--no-real-nids") == 0
+        assert not guests.real_nids
 
     @pytest.mark.parametrize(
         ("was", "options", "says"),

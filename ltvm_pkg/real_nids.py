@@ -68,15 +68,16 @@ def connected(imports: str) -> bool:
     return "0@lo" not in imports and "@" in imports
 
 
-def on_everywhere(said: dict[str, bool]) -> bool:
-    """Whether the setting is on, by node name; ValueError if it is on
-    some nodes alone."""
-    on = sorted(name for name, is_on in said.items() if is_on)
-    off = sorted(said.keys() - set(on))
-    if on and off:
-        raise ValueError(
-            f"real NIDs are on for {', '.join(on)} but not for "
-            f"{', '.join(off)}: give --real-nids or --no-real-nids to set "
-            f"every node"
-        )
-    return bool(on)
+def kept(said: dict[str, bool]) -> str:
+    """What a command says that did not ask for real NIDs and finds them on,
+    by node name, or "" if they are off everywhere.
+
+    They are one setting of a cluster.  A node that was made again, or has
+    a new root disk, has lost it, and the command turns it on there.
+    """
+    if not any(said.values()):
+        return ""
+    lacking = sorted(name for name, is_on in said.items() if not is_on)
+    if not lacking:
+        return KEPT
+    return f"{KEPT}.  {', '.join(lacking)} did not have them on and now will"
