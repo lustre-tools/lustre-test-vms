@@ -362,7 +362,8 @@ Top-level:
 ```
 ltvm install                    One-time host setup (sudo)
 ltvm uninstall                  Undo install (no sudo; asks first)
-ltvm update                     git fast-forward ltvm itself
+ltvm update                     git fast-forward ltvm itself; refused
+                                when its checkout has local changes
                                 (any command: --no-update, or
                                 LTVM_NO_UPDATE=1, skips the self-update
                                 check, auto mode included)

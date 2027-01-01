@@ -112,7 +112,9 @@ update failed.
 In auto-update mode an interactive run pulls and reinstalls first, then
 exits without running the command.  `--no-update` (before or after the
 subcommand) or `LTVM_NO_UPDATE=1` skips the check for that run, so the
-command runs now on the ltvm already installed.
+command runs now on the ltvm already installed.  When the checkout has
+local changes it does not update: it says so once for each new version
+and runs the command.
 
 ## Telemetry notice
 

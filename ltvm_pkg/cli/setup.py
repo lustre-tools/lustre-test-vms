@@ -544,8 +544,9 @@ def _current_version(refresh: bool = False) -> str:
     return _compute_version(refresh=refresh)
 
 
-def _bake_build_info(repo: Path) -> None:
+def _bake_build_info(repo: Path) -> bool:
     """Write *repo*'s HEAD into _build_info.py after a pull or install.
+    Returns whether it is there.
 
     The new version then takes effect immediately, even if the
     post-commit hook isn't installed.
@@ -576,17 +577,17 @@ def _bake_build_info(repo: Path) -> None:
     except (subprocess.SubprocessError, OSError):
         # Non-fatal: version reporting will fall back to the runtime
         # git rev-parse path.
-        pass
+        return False
+    return bool(new_hash)
 
 
 def cmd_update(args: argparse.Namespace) -> int:
     """Pull the latest ltvm from the upstream git remote.
 
-    Refuses to act on a dirty working tree unless --force is given.
-    Uses --ff-only so we never silently create a merge commit on the
-    user's checkout.  Reports the old and new version on success.
+    update_check.update does it, as for the update prompt.
     """
     import ltvm_pkg.cli as _cli
+    from ltvm_pkg import host_setup_version, update_check
 
     use_json = args.json
     # git pull writes into the checkout (.git/FETCH_HEAD, refs, ...).
@@ -599,127 +600,35 @@ def cmd_update(args: argparse.Namespace) -> int:
         return err
     repo = _cli._ltvm_repo_root()
 
-    if not (repo / ".git").exists():
-        return _error(
-            f"{repo} is not a git checkout -- cannot update",
-            use_json,
-            hint="Reinstall ltvm by cloning "
-            "https://github.com/lustre-tools/lustre-test-vms",
-        )
-
-    old_version = _cli._current_version()
-
-    # --check: just report whether an update is available
-    if getattr(args, "check", False):
-        try:
-            _cli._git(repo, "fetch", "--quiet")
-        except subprocess.CalledProcessError as e:
-            return _error(
-                f"git fetch failed: {e.stderr.strip() or e}", use_json
-            )
-        try:
-            behind = _cli._git(
-                repo, "rev-list", "--count", "HEAD..@{u}"
-            ).stdout.strip()
-        except subprocess.CalledProcessError as e:
-            return _error(
-                f"git rev-list failed: {e.stderr.strip() or e}",
-                use_json,
-                hint="Is the current branch tracking an upstream?",
-            )
-        n = int(behind or "0")
-        result = {
-            "version": old_version,
-            "behind": n,
-            "update_available": n > 0,
-        }
-        _output(result, use_json)
-        return EXIT_OK
-
-    # Refuse on dirty working tree unless forced
-    if not getattr(args, "force", False):
-        status = _cli._git(repo, "status", "--porcelain").stdout
-        if status.strip():
-            return _error(
-                "working tree has local changes -- refusing to update",
-                use_json,
-                hint="Commit or stash your changes, or pass --force",
-            )
-
     try:
-        _cli._git(repo, "fetch", "--quiet")
-    except subprocess.CalledProcessError as e:
-        return _error(f"git fetch failed: {e.stderr.strip() or e}", use_json)
-
-    # The version to go back to when install fails.
-    build_info = repo / "ltvm_pkg" / "_build_info.py"
-    if not build_info.exists():
-        _bake_build_info(repo)
-    baked = build_info.read_text() if build_info.exists() else None
-
-    try:
-        pull = _cli._git(repo, "pull", "--ff-only")
-    except subprocess.CalledProcessError as e:
-        return _error(
-            f"git pull --ff-only failed: {e.stderr.strip() or e}",
-            use_json,
-            hint="The local branch has diverged from upstream. "
-            "Resolve manually with git.",
+        if getattr(args, "check", False):
+            behind = update_check.commits_behind(repo)
+            result: dict[str, Any] = {
+                "version": _cli._current_version(),
+                "behind": behind,
+                "update_available": behind > 0,
+            }
+            _output(result, use_json)
+            return EXIT_OK
+        done = update_check.update(
+            repo,
+            force=getattr(args, "force", False),
+            install=not getattr(args, "no_install", False),
+            use_json=use_json,
         )
+    except update_check.UpdateError as e:
+        return _error(str(e), use_json, hint=e.hint)
 
-    _bake_build_info(repo)
-    new_version = _cli._current_version(refresh=True)
-
-    result = {
-        "old_version": old_version,
-        "new_version": new_version,
-        "changed": old_version != new_version,
-        "git": pull.stdout.strip(),
-    }
-    if not use_json:
-        if old_version == new_version:
-            print(f"Already up to date at {new_version}")
-        else:
-            print(f"Updated ltvm: {old_version} -> {new_version}")
-        if pull.stdout.strip():
-            print(pull.stdout.strip())
-
-    # New code can bring new install steps, which only `ltvm install`
-    # applies; the automatic update path has always run it.  Also run
-    # it with nothing pulled when this host's setup is behind the code,
-    # as after a plain `git pull`.  Never from a checkout other than the
-    # installed one: the launcher would then run this one.
-    from ltvm_pkg import host_setup_version, update_check
-
-    if getattr(args, "no_install", False):
-        result["install"] = "skipped"
-    elif update_check._is_second_copy():
-        result["install"] = "skipped"
-        sudo = "" if host_setup_version._is_macos() else "sudo "
-        print(
-            f"`ltvm install` not run: the installed ltvm is "
-            f"{host_setup_version.installed_script()} (to install this one: "
-            f"{sudo}{host_setup_version.this_script()} install)",
-            file=sys.stderr,
-        )
-    elif result["changed"] or host_setup_version.is_stale():
-        ok = False
-        try:
-            # Under --json, install's chatter goes to stderr.
-            ok = update_check.run_install(
-                repo, stdout=sys.stderr if use_json else None
-            )
-        finally:
-            # With the new version baked, the next update would find
-            # nothing changed and not run install again.
-            if not ok and baked is not None:
-                build_info.write_text(baked)
-        result["install"] = "ran" if ok else "failed"
-    else:
-        result["install"] = "not needed"
     if use_json:
+        result = {
+            "old_version": done.old,
+            "new_version": done.new,
+            "changed": done.old != done.new,
+            "git": done.git,
+            "install": done.install,
+        }
         print(json.dumps(result, indent=2))
-    if result["install"] == "failed":
+    if done.install == "failed":
         if not use_json:
             print(
                 f"ltvm was updated but `ltvm install` failed. "

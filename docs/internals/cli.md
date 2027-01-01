@@ -198,14 +198,23 @@ the top-level parser and in `common`, with `default=SUPPRESS`: a
 subparser's False default would otherwise overwrite the top-level True,
 so `ltvm --no-update list` and `ltvm list --no-update` both work.
 
-`ltvm update` reruns `ltvm install` after the pull, as the automatic
-path does, through one helper (`update_check.run_install`: a new
-process on the current interpreter; sudo on Linux unless already root;
-on macOS as the user, dropping from `SUDO_UID` under `sudo ltvm
-update`).  It skips install when nothing was pulled and the host setup
-is current, or when this checkout is not the installed one, which it
-names; `--no-install` skips it always, and a failed install fails the
-update.
+**`update_check.update` is the one function that pulls**: `ltvm update`,
+a yes at the prompt and auto mode all call it, and only what they print
+around it differs.  It refuses a checkout where files that git tracks
+were edited (`--force` overrides that; untracked files do not count,
+since git pull does not overwrite one), pulls with `--ff-only`, writes
+the new version into `ltvm_pkg/_build_info.py` and runs `ltvm install`
+through `update_check.run_install`: a new process on the current
+interpreter; sudo on Linux unless already root; on macOS as the user,
+dropping from `SUDO_UID` under `sudo ltvm update`.  It skips install when nothing was
+pulled and the host setup is current, or when this checkout is not the
+installed one, which it names; `--no-install` skips it always.  A failed
+install puts the old version back, so that the update is offered again,
+and fails the update.
+
+With such edits there is no prompt and no automatic update either.  One
+line on stderr says why, once for each new version
+(`told_local_changes` in the cached verdict), and the command goes on.
 
 ## Telemetry site ID
 
