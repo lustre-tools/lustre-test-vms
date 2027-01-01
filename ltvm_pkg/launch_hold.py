@@ -88,9 +88,10 @@ def _path(name: str) -> Path:
     return vm_state.SOCKETS / f".{name}.launch.lock"
 
 
-def held(name: str) -> bool:
-    """Whether a live process is starting VM *name*."""
-    return lockfiles.is_locked(_path(name))
+def held(name: str, *, unknown: bool = False) -> bool:
+    """Whether a live process is starting VM *name*.  *unknown* is the
+    answer when this user may not look."""
+    return lockfiles.is_locked(_path(name), unknown=unknown)
 
 
 def _try(path: Path) -> int | None:
@@ -161,6 +162,7 @@ _COUNTED = (
     "kernel_args",
     "page_reporting",
     "guest_reclaim",
+    "init_on_free",
 )
 
 
@@ -189,6 +191,8 @@ def of_counted(d: Any) -> VMInfo | None:
             kernel_args=str(d["kernel_args"] or ""),
             page_reporting=flag("page_reporting"),
             guest_reclaim=flag("guest_reclaim"),
+            # An ltvm from before the option does not write it.
+            init_on_free=flag("init_on_free") if "init_on_free" in d else None,
             no_ksm=bool(d["unmerged"]),
         )
     except (KeyError, TypeError, ValueError, OverflowError):

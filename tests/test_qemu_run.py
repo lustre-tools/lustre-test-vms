@@ -6,6 +6,7 @@ import fcntl
 import itertools
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -27,6 +28,7 @@ from ltvm_pkg import (
     launch_waits,
     mem_packing,
     mem_pool,
+    meminfo,
     qemu_run,
     qemu_scope,
     suite_schedule,
@@ -2419,20 +2421,16 @@ class TestMemoryBudgetCheck:
 
     def test_read_meminfo_parses_memtotal(self, tmp_path: Path) -> None:
         """_read_meminfo_mb returns kB-from-meminfo // 1024 for the named key."""
-        meminfo = tmp_path / "meminfo"
-        meminfo.write_text(
+        file = tmp_path / "meminfo"
+        file.write_text(
             "MemTotal:       16777216 kB\n"
             "MemFree:         1048576 kB\n"
             "MemAvailable:    4194304 kB\n"
         )
-        real_open = open
-
-        def fake_open(path, *a, **kw):
-            if path == "/proc/meminfo":
-                return real_open(meminfo)
-            return real_open(path, *a, **kw)
-
-        with patch("builtins.open", side_effect=fake_open):
+        with (
+            patch.object(meminfo, "MEMINFO", file),
+            patch("platform.system", return_value="Linux"),
+        ):
             assert host_memory._read_meminfo_mb("MemTotal") == 16384
             assert host_memory._read_meminfo_mb("MemAvailable") == 4096
             assert host_memory._read_meminfo_mb("Bogus") == 0
@@ -3019,6 +3017,51 @@ class TestKillQemu:
         mock_update.assert_not_called()
         assert [c.args[0][1] for c in sudo.mock_calls] == ["-15", "-9"]
 
+    def _kill_blocked(
+        self, tmp_vmdir: Path, exits_after: float
+    ) -> tuple[MagicMock, float]:
+        """kill_qemu of our own QEMU, which exits that long after SIGKILL."""
+        vm = _make_vm(tmp_vmdir)
+        vm.pid = 555
+        clock = [0.0]
+        killed: list[float] = []
+
+        def fake_kill(pid: int, sig: int) -> None:
+            if sig == signal.SIGKILL:
+                killed.append(clock[0])
+            if killed and clock[0] - killed[0] >= exits_after:
+                raise ProcessLookupError
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (
+            patch("ltvm_pkg.qemu_run.run"),
+            patch("ltvm_pkg.qemu_run.os.kill", side_effect=fake_kill),
+            patch("ltvm_pkg.qemu_run.time.sleep", side_effect=sleep),
+            patch("ltvm_pkg.qemu_run.is_running", return_value=True),
+            patch.object(VMInfo, "update_pid") as update,
+        ):
+            qemu_run.kill_qemu(vm)
+        return update, clock[0] - killed[0]
+
+    def test_waits_for_a_killed_qemu_blocked_on_disk(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """SIGKILL takes effect only when the I/O in progress ends."""
+        update, waited = self._kill_blocked(tmp_vmdir, 30)
+        update.assert_called_once_with(0)
+        assert 30 <= waited < 31
+
+    def test_killed_qemu_that_stays_is_not_called_another_users(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            self._kill_blocked(tmp_vmdir, 1e6)
+        err = capsys.readouterr().err
+        assert "has not exited" in err
+        assert "another user" not in err
+
 
 class TestPidfileFallback:
     """A live QEMU recorded as PID=0 is found through its pidfile."""
@@ -3033,6 +3076,34 @@ class TestPidfileFallback:
             assert qemu_run.is_running(vm)
         check.assert_called_once_with(51721, vm.name)
         assert vm.pid == 51721
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+    def test_a_hidden_process_may_be_running(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As with a /proc mounted hidepid, where this user can only tell
+        that there is a process."""
+        vm = VMInfo("a", "", pid=os.getpid())
+        recorded_as_stopped = VMInfo("b", "", pid=0)
+        vm_state.SOCKETS.mkdir(exist_ok=True)
+        recorded_as_stopped.pid_path.write_text(f"{os.getpid()}\n")
+        gone = VMInfo("c", "", pid=2**22 + 1)
+        for v in (vm, recorded_as_stopped, gone):
+            assert not qemu_run.may_be_running(v)
+        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        assert qemu_run.may_be_running(vm)
+        assert qemu_run.may_be_running(recorded_as_stopped)
+        assert not qemu_run.may_be_running(gone)
+
+    def test_a_hidden_pidfile_may_be_a_running_one(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """QEMU makes it 0600."""
+        vm = VMInfo("a", "", pid=0)
+        assert not qemu_run.may_be_running(vm)
+        vm_state.SOCKETS.mkdir(exist_ok=True)
+        vm.pid_path.touch(mode=0)
+        assert qemu_run.may_be_running(vm)
 
     def test_stale_pidfile_is_ignored(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)

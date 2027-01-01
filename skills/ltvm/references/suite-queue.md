@@ -69,6 +69,13 @@ shape and in all.  Pick a `--prefix` no VM uses: it refuses names that
 exist (VMs `PREFIX1`..., clusters `PREFIX-cl1`...), and never deploys
 to or destroys a VM or cluster another owner made.
 
+The queue retries no subtest.  One whose guest crashed, hung or was lost
+has failed, and its job goes on with the next on a new machine; what a
+second crash or hang of the job left is `not run`.  A hang is a subtest
+that runs far past its usual time (`--hang-minutes`, see "Hangs and
+crashes" in suite-run.md).  To see whether a
+failure repeats, run it again yourself.
+
 To read a failure, start with these, which answer in JSON, also while
 the queue runs:
 
@@ -119,7 +126,12 @@ A decrease allows active jobs to finish before reclaiming their machines.
 
 Stop a runner with `--stop DIR`, never `pkill -f` (its pattern also
 matches your own ssh command line): it ends as Ctrl-C does, the guests'
-runs go on, and `--resume DIR` picks them up.
+runs go on, and `--resume DIR` picks them up.  The queue keeps its own
+settings: `--resume` takes a new `--max-vms`, `--max-clusters`,
+`--resource-target`, `--disk-floor`, `--weight`, `--hang-minutes`,
+`--require`, `--placed-skips-fail`, `--full-results` and `--no-fork`,
+names on stderr any other option that it ignores, and refuses those that
+ask for another plan, and `--dry-run`.
 
 The queue makes a machine only while the filesystem holding the VM disks
 keeps `--disk-floor` (default 15G) free after the machines have grown,

@@ -86,6 +86,12 @@ memory savers (`docs/VM_EXIT_OVERHEAD.md`).
   one-way completion signal from the guest (virtio-serial or vsock)
   avoids it.  The same channel is what timewarp for clusters needs to
   take ltvm's control traffic off the cluster network.
+- **Any command under timewarp, not only suites.**  `ltvm vm exec` runs
+  on ordinary time, and an ssh connection open for the length of the
+  command would hold the clock anyway.  `timewarp/guest.py` already takes
+  any command, so an option could start it detached and poll: short polls
+  3 s apart did not slow a run (recovery-small 138, 22 s with and
+  without), an open one did (52 s).
 - **Plan timewarp jobs by their timewarp time.**  Chunks are cut by
   ordinary durations, so under timewarp recovery chunks finish in
   minutes while sanity chunks set the tail.  Keep a second timing
@@ -118,7 +124,7 @@ memory savers (`docs/VM_EXIT_OVERHEAD.md`).
 Start once the single VM version is solid in real use.  Every node
 moves together, since Lustre compares times across nodes for leases
 and recovery.  A jump needs every node idle and nothing on the wire.
-Expect shmrdma-sized effort.  Three designs, cheapest to try first:
+Expect shmrdma-sized effort.  Two designs, cheapest to try first:
 
 - **Nest the cluster in one outer VM.**  The nodes run as KVM guests
   inside one VM that runs the single VM timewarp.  The outer kernel
@@ -152,27 +158,6 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   persistent node-to-node ssh connections the image now keeps
   (ControlMaster) would block every jump.  Exempt them or close them
   between commands.
-- **Host-side timewarp through KVM, no guest module.**  Works for every
-  guest kernel and for clusters without nesting.  A QEMU patch and a
-  coordinator; weeks.  Wanted for a single VM too, to be rid of the
-  module, if it is about as fast.  Not started; it needs a KVM host to
-  measure on.  From reading Linux 6.8 and QEMU 11.2, nothing tried:
-  - A vCPU blocked in KVM has nothing pending, so the module's tracking
-    of IPIs, timers and runnable tasks goes away.  QEMU knows its disk
-    requests in flight and the frames on `user` and `stream` netdevs, but
-    not vhost-net's, so start with forks, which have no vhost-net.  The
-    fork network's hub sees every frame between nodes and is the place
-    for a cluster's coordinator.
-  - The guest keeps its own clock source and its vDSO: about 60 ns for
-    four time reads, against 332 to 373 on the module's.
-  - KVM does not tell QEMU that a vCPU halted.  QEMU would poll the
-    per-vCPU `blocking` stat, then take every vCPU out of KVM_RUN to read
-    its TSC deadline, move `KVM_VCPU_TSC_OFFSET` and write the deadline
-    again so that KVM rearms the timer.  Whether that is fast enough is
-    the open question.  Under HVF and TCG QEMU handles the halt itself.
-  - First step: a small program on /dev/kvm that times one such jump with
-    4 vCPUs, times the `jumps` in the `timewarp.json` of past runs.
-  - A guest supervisor stays, for the time services and the runaway guard.
 
 ### Host and guest cost
 
@@ -187,8 +172,6 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   Measure on the subset before building anything.
 - **Huge pages under guests.**  78% of guest memory is on 4 KB host
   pages.  Unknown gain; measure.
-- **Strip module DWARF for queue guests**, keeping the originals on
-  the host for crash analysis.  About 313 MiB less unpacked per deploy.
 - **Shared deployed layer per build** (low value).  Deploy once per
   staging hash into a template overlay that later VMs boot on: per
   extra VM 15 s, about 2 host CPU-s once deploys are uncompressed, 289
@@ -205,6 +188,12 @@ Expect shmrdma-sized effort.  Three designs, cheapest to try first:
   ZFS queue.
 - **Lend free slots to clusters.**  About 18 minutes per cluster
   worker.
+- **Do not remake a machine after the limit is lowered.**  When `--set`
+  lowers `--max-vms` and the machine that would stay ends its job first,
+  the scheduler offers it no job while the queue is still over the limit.
+  It is destroyed, then the surplus one too, and one is made again.
+  test_lowering_lets_jobs_finish_then_destroys_the_surplus fails when it
+  happens: once in some 280 runs, under load.
 - **Keep bisect's snapshot across rounds.**  Each round's queue
   destroys its machines, so every round pays one create, deploy and
   mount per machine.  Matters most for `bisect subtests`, where every

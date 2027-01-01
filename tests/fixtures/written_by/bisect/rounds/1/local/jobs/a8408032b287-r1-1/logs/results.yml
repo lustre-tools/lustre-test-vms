@@ -1,0 +1,9 @@
+Tests:
+-
+        name: sanity
+        submission: a8408032b287-r1-1.20270101-122045
+        SubTests:
+        -
+            name: test_setup
+            status: PASS
+            duration: 1

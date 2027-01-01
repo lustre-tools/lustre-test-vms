@@ -2,10 +2,10 @@
 # after: ltvm cluster create co2 rocky9 mgs+mds:co2-mds:1 oss:co2-oss:2 client:co2-c1 --failover co2-mds-fo=co2-mds --owner golden
 # after: ltvm cluster snapshot co2 t1
 > ltvm cluster restore co2 t1
-$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-mds.qcow2
-$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-oss.qcow2
-$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-c1.qcow2
-$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co2-mds-fo.qcow2
+$ @ROOT@/qemu/bin/qemu-img info -U --output=json @ROOT@/vms/overlays/co2-mds.qcow2
+$ @ROOT@/qemu/bin/qemu-img info -U --output=json @ROOT@/vms/overlays/co2-oss.qcow2
+$ @ROOT@/qemu/bin/qemu-img info -U --output=json @ROOT@/vms/overlays/co2-c1.qcow2
+$ @ROOT@/qemu/bin/qemu-img info -U --output=json @ROOT@/vms/overlays/co2-mds-fo.qcow2
 signal SIGTERM co2-mds
 signal SIGTERM co2-oss
 signal SIGTERM co2-c1

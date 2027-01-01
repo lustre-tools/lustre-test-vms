@@ -67,7 +67,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import host_memory, mac_host, resource_estimate
+from . import host_memory, mac_host, meminfo, resource_estimate
 from .host_setup import is_macos
 from .mem_packing import Packing
 
@@ -263,7 +263,6 @@ class Watch:
 
 # -- the host -------------------------------------------------------------
 
-MEMINFO = Path("/proc/meminfo")
 PSI = Path("/proc/pressure/memory")
 VMSTAT = Path("/proc/vmstat")
 
@@ -278,8 +277,8 @@ def _read(path: Path) -> str:
 def read_host(t: float) -> Reading | None:
     if is_macos():
         return _read_macos(t)
-    m = re.search(r"^MemAvailable:\s+(\d+) kB", _read(MEMINFO), re.M)
-    if not m:
+    available = meminfo.read("MemAvailable")
+    if available is None:
         return None
     psi = _read(PSI)
     some = re.search(r"^some avg10=([\d.]+)", psi, re.M)
@@ -291,7 +290,7 @@ def read_host(t: float) -> Reading | None:
     )
     return Reading(
         t,
-        int(m.group(1)) // 1024,
+        available >> 20,
         float(some.group(1)) if some else None,
         float(full.group(1)) if full else None,
         out,

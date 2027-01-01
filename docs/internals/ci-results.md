@@ -24,6 +24,9 @@ rely on; this page is about the code.  Tests share
 - **`log_cuts.py`**: finds each subtest in a console or a suite log from
   the test framework's marker lines, as byte ranges.  Nothing is copied,
   and a node without a marker gets an empty list and the reason.
+- **`run_end.py`**: where a run was when it broke off, from its logs and
+  results, for the queue and bisect
+  ([queue-runner.md](queue-runner.md)).
 - **`crash_text.py`**: finds a panic's cause in a console or a dmesg.
 - **`failure_capture.py`**: `--full-results`.  It keeps a failed
   subtest's debug logs, and for a hang or a crash each answering node's

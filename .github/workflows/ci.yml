@@ -62,6 +62,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: pytest
+        # It takes 2 to 5 minutes.  A hang has to end for its log, with the
+        # stacks faulthandler_timeout prints, to be readable.
+        timeout-minutes: 15
         run: uv run --locked pytest -q --no-cov -p no:cacheprovider -n auto
 
   # macOS runners are scarce, so only pull requests test there: the push

@@ -3,6 +3,7 @@ are not touched."""
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 from typing import Any
@@ -152,6 +153,35 @@ class TestRun:
         assert rig.chain.run()
         assert "--no-fork" in rig.did("cluster create")[0]
 
+    def test_a_full_disk_costs_the_report_alone(
+        self, tmp_path: Path, no_room: set[str]
+    ) -> None:
+        rig = Rig(tmp_path, "clean")
+        said: list[str] = []
+        rig.chain.say = said.append
+        no_room.add(su.STATE)
+        assert not rig.chain.run()
+        assert {s for _, s in rig.status()} == {su.PASSED}
+        path = tmp_path / su.STATE
+        assert said[-1] == f"cannot write {path}: No space left on device"
+        assert not list(tmp_path.glob(".*"))
+
+    def test_no_room_for_what_a_step_wrote_ends_the_chain(
+        self, tmp_path: Path
+    ) -> None:
+        rig = Rig(tmp_path, "clean")
+
+        def full(step: su.Step) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        rig.chain.check_files = full  # type: ignore[method-assign]
+        assert not rig.chain.run()
+        first, *rest = rig.chain.steps
+        assert "No space left on device" in first.reason
+        assert all(
+            s.reason == f"{first.name} failed: " + first.reason for s in rest
+        )
+
     def test_only_the_first_step_formats(self, tmp_path: Path) -> None:
         rig = Rig(tmp_path, "clean")
         assert rig.chain.run()
@@ -263,6 +293,15 @@ class TestRun:
         rig = Rig(tmp_path, "clean", suites=[("sanity", "")])
         rig.fail["suite run"] = 0
         rig.suite = {}
+        rig.chain.run()
+        assert [s for _, s in rig.status()] == ["failed", "not run", "not run"]
+
+    def test_so_does_one_whose_wait_was_cut_short(self, tmp_path: Path) -> None:
+        """It has a result, but goes on in the guest."""
+        rig = Rig(tmp_path, "clean", suites=[("sanity", "")])
+        rig.fail["suite run"] = 0
+        rig.suite["status"] = {"state": "timeout"}
+        rig.suite["cut_short"] = "sanity test 1 has run for 30m"
         rig.chain.run()
         assert [s for _, s in rig.status()] == ["failed", "not run", "not run"]
 
@@ -426,3 +465,19 @@ def test_a_shape_with_the_carried_settings_is_taken() -> None:
     spec = "cluster:mds=2,mdts=2,mgs=separate,failover=oss,mem=2048,nics=2"
     assert su.parse_shape(spec, True)["zfs"]
     assert su.parse_shape("cluster:servers=combined,clients=1", False)
+
+
+@pytest.mark.parametrize(
+    "said,why",
+    [
+        ('{"run": "r1"}\n{\n  "error": "no such suite"\n}\n', "no such suite"),
+        ("error: VM 'n1' not found\n", "VM 'n1' not found"),
+    ],
+)
+def test_the_error_of_a_command_with_and_without_json(
+    said: str, why: str, tmp_path: Path
+) -> None:
+    log = tmp_path / "n1.log"
+    log.write_text("of the command before\n" + said)
+    got = su.Chain._why(log, len("of the command before\n"))
+    assert got == f"error: {why} (see {log})"

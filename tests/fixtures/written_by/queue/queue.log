@@ -1,0 +1,11 @@
+12:46:35 tt-q1: creating
+12:46:35 tt-q1: deploying
+12:46:35 tt-q1: up after 0s
+12:46:35 tt-q1: start sanity.1of2 (est 1m00s, attempt 1)
+12:46:35 tt-q1: tt-q1 rebooted under sanity.1of2
+12:46:35 tt-q1: sanity.1of2 crash in 2 after 0s; going on with the 1 subtests left
+12:46:35 tt-q1: destroyed
+12:46:35 tt-q1: creating
+12:46:35 tt-q1: deploying
+12:46:35 tt-q1: up after 0s
+12:46:35 tt-q1: start sanity.2of2 (est 1m00s, attempt 1)

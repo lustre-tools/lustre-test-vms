@@ -49,6 +49,25 @@ suite logs DIR SUITE SUBTEST` for one subtest's logs, its console
 included.  `--full-results` on the run keeps more when it fails; see "To
 read a failure" in suite-queue.md.
 
+## Hangs and crashes
+
+`--wait` ends by itself when a subtest hangs (exit 6), a cluster node
+crashes (exit 1) or one stops answering for 10 minutes (exit 4), so do
+not poll beside it. It then saves every node's stacks, debug buffer and
+kernel log in `failure/` in the results, and leaves the run and the
+machines as they are, for a look. Restart the machine to use it again.
+
+A subtest is taken as hung after 10 times its usual time, at least 30
+minutes and at most an hour over the usual. That comes down to 5 minutes
+or 3 times the usual once a kernel reports a blocked task.
+`--hang-minutes M` sets the limit yourself, for a
+subtest you made slower or one you expect to hang: `--hang-minutes 2`.
+`0` turns it off. The suite's setup and cleanup keep their own limit.
+
+Failures and kernel reports are printed as they come. `ltvm suite status`
+shows how long the run and its subtest have taken and what has failed so
+far.
+
 ## Did what I asked for run?
 
 A `--only` run reports each requested subtest as passed, failed,
@@ -99,10 +118,13 @@ Leave it off for branch and batch runs, which keep the real timeouts.
 ## The network code on one VM
 
 To test the network code on a single VM, add `--real-nids` to `suite
-run` or `suite queue`: the VM talks to itself through socklnd (o2iblnd on
-a SoftRoCE VM) instead of `0@lo`, which bypasses the LND.  It works with
-`--timewarp`.  The deployed Lustre needs one LNet change; without it the
-run stops before the suite and says so.  See docs/REAL_NIDS.md.
+run` or `suite queue`, or to a deploy or a mount (`deploy-lustre --mount`,
+`llmount`, and their `cluster` forms): the VM talks to itself through
+socklnd (o2iblnd on a SoftRoCE VM) instead of `0@lo`, which bypasses the
+LND.  It works with `--timewarp`.  It stays on for later mounts and runs
+on that VM until `--no-real-nids`.  The deployed Lustre needs one LNet
+change; without it the mount or the run fails and says so.  See
+docs/REAL_NIDS.md.
 
 ## Where the time goes
 

@@ -47,11 +47,14 @@ Times are seconds since the epoch, durations are seconds.  A field ltvm
 does not know is null.  Fields that are only there when they apply are
 marked *if* below.
 
-A queue cuts one suite into many jobs and may retry one.  That does not
-show in `test_sets`: `sanity` is one set with all its subtests.  Each
-subtest's `run` leads to the attempt it ran in.  A subtest that a retry
-did over is listed once per attempt, and `final` is true for the one
-that counts; `counts` has only those.
+A queue cuts one suite into many jobs, and a job whose machine crashed
+goes on with its next subtest on another.  That does not show in
+`test_sets`: `sanity` is one set with all its subtests.  Each subtest's
+`run` leads to the attempt it ran in.  ltvm runs no subtest a second time
+because it failed, crashed or hung.  One does run again when ltvm itself
+took its machine (an eviction, for memory or disk); then it can be listed
+once per attempt, and `final` is true for the one that counts; `counts`
+has only those.
 
 `session.kind` is `queue` or `run`.  `session.lustre` has the `tree` it
 was built from and `builds`, each version and commit that nodes ran with
@@ -73,14 +76,15 @@ those nodes' roles: more than one when servers and clients differ.
 `counts` can also have `PENDING`, the planned subtests still to come.  A
 test set is `PASS`, `FAIL`, `SKIP` (the suite skipped itself), `RUNNING`
 or `UNFINISHED`.  Its `errors` are failures that are no subtest's: a
-machine that could not be made, results that could not be copied.
+machine that could not be made, results that could not be copied, a
+crash in no known subtest.
 
 A session is `PASS`, `FAIL` (with `fail_reasons`), `RUNNING`, or
 `UNFINISHED` when its runner stopped before the end; `ltvm suite queue
 --resume DIR` goes on with it.  `PASS` and `FAIL` are the exit status of
-the queue or of `suite run --wait`, 0 or not.  So a subtest that
-crashed once and passed when retried does not fail the session: look for
-`final: false`, which `ltvm suite results` lists as `superseded`.
+the queue or of `suite run --wait`, 0 or not.  A crash, a hang or a lost
+machine always fails the session.  What an eviction cut off has `final:
+false`, which `ltvm suite results` lists as `superseded`.
 
 ### A subtest
 
@@ -161,8 +165,10 @@ They are per run because a queue's machines need not be alike.
 
 `runs[].crashes` has, for each node that crashed, `kind` (`assertion`,
 `lbug`, `bug`, `oops`, `lockup`, `hung_task` or `panic`), the `line`
-itself, *if* known `function` and `at` (file and line), and the ids of
-its `kernel_log` and `vmcore`.
+itself, *if* known `function` and `at` (file and line), the `subtest`
+the node was in, and the ids of its `kernel_log` and `vmcore`.  That
+subtest need not be the one with status `CRASH`: it can pass after a
+server died, and the run then stops in a later one.
 
 `runs[].missing` has what could not be got, as `kind`, `node` and `why`.
 Read it before concluding that a log is absent because nothing

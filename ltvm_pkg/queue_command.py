@@ -16,15 +16,19 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from . import (
     disk_floor,
+    fork_idle,
+    interrupts,
     ltsh_placement,
     queue_base,
     queue_share,
     random_order,
+    sizes,
     suite_plan,
     suite_require,
     suite_results,
@@ -34,17 +38,25 @@ from . import (
 )
 from .qemu_run import die
 from .queue_base import (
-    LOG,
-    MAX_ATTEMPTS,
     STATE,
+    SUMMARY,
     _lock,
     _named_roles,
     control_values,
     job_shape,
     stop_child,
+    write_whole,
 )
-from .queue_control import cmd_queue_set, cmd_queue_status, cmd_queue_stop
-from .queue_job import read_state
+from .queue_control import (
+    LIMITS,
+    RESUMED,
+    cmd_queue_set,
+    cmd_queue_status,
+    cmd_queue_stop,
+    note_resumed,
+    options_given,
+)
+from .queue_job import dumps, read_state
 from .queue_ops import Ops
 from .queue_plan import (
     QueuePlan,
@@ -91,13 +103,12 @@ def prepare_resume(q: Queue) -> None:
         elif job.state == "running":
             vm = job.vm
             att = job.attempts[-1] if job.attempts else None
-            cap = int(job.max_attempts or MAX_ATTEMPTS)
-            if att and att.get("verdict") and cap < MAX_ATTEMPTS:
-                # The last runner judged this attempt and died before
-                # it settled the job.  Its one attempt stands.
-                ok = att["verdict"] in ("done", "skip")
-                job.state, job.vm = ("done" if ok else "failed"), None
-                q.log(f"{job.id}: its attempt ended {att['verdict']}")
+            # The last runner judged this attempt and died before it
+            # settled the job.
+            judged = att.get("verdict") if att else None
+            if judged and job.max_attempts == 1:
+                q.settle_judged(job)
+                q.log(f"{job.id}: its attempt ended {judged}")
                 continue
             alive = False
             if vm and att and q.ops.owned(vm, q.shape_of(vm)):
@@ -127,6 +138,10 @@ def prepare_resume(q: Queue) -> None:
                         f"{vm}: stopping adopted timewarp run {att['run_id']}"
                     )
                 keep.add(vm)
+                continue
+            if judged:
+                q.settle_judged(job)
+                q.log(f"{job.id}: its attempt ended {judged}")
                 continue
             if att:
                 job.attempts.pop()
@@ -159,11 +174,28 @@ def prepare_resume(q: Queue) -> None:
 
 
 class _Stopped(KeyboardInterrupt):
-    """SIGTERM to the runner (`--stop`): handled as a Ctrl-C is."""
+    """SIGTERM to the runner (`--stop`), or its terminal is gone: handled
+    as a Ctrl-C is.  Says which."""
 
 
-def _on_sigterm(signum: int, frame: Any) -> None:
-    raise _Stopped()
+def _on_stop(signum: int, frame: Any) -> None:
+    if signum == signal.SIGHUP:
+        interrupts.outlive_terminal()
+        raise _Stopped("the loss of its terminal")
+    raise _Stopped("`ltvm suite queue --stop`")
+
+
+@contextlib.contextmanager
+def stoppable() -> Iterator[None]:
+    """Raise _Stopped at a SIGTERM or a hangup."""
+    old = {signal.SIGTERM: signal.signal(signal.SIGTERM, _on_stop)}
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # nohup
+        old[signal.SIGHUP] = signal.signal(signal.SIGHUP, _on_stop)
+    try:
+        yield
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
 
 
 def _weight_arg(value: float | None) -> float:
@@ -183,6 +215,17 @@ def _disk_floor_arg(value: str) -> str:
     except disk_floor.SizeError as e:
         die(f"--disk-floor: {e}")
     return str(value)
+
+
+def _root_size_arg(value: str | None) -> str | None:
+    """Refuse what `ltvm create --root-size` would refuse, before there
+    is a queue whose creates all fail.  Empty is its default."""
+    if value and value.strip():
+        try:
+            sizes.disk(value, sizes.ROOT_MIN)
+        except sizes.SizeError as e:
+            die(f"--root-size: {e}")
+    return value
 
 
 def default_qdir() -> Path:
@@ -306,6 +349,7 @@ def _resolve_create_options(cfg: dict[str, Any]) -> None:
                 suite_shape.check_disk(kind, overrides.disk_size)
             except suite_shape.ShapeError as e:
                 die(str(e))
+        _root_size_arg(overrides.root_size)
         if not cfg.get("shapes"):
             cfg["shapes"] = {
                 suite_shape.SINGLE: suite_shape.single_default(cfg)
@@ -379,7 +423,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "mdt_disks": args.mdt_disks,
         "ost_disks": args.ost_disks,
         "disk_size": args.disk_size,
-        "root_size": args.root_size,
+        "root_size": _root_size_arg(args.root_size),
         "disk_cache": args.disk_cache,
         "no_ksm": args.no_ksm,
         "create_opts": list(args.create_opt or []),
@@ -398,7 +442,8 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "full_results": bool(getattr(args, "full_results", False)),
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
-        "real_nids": bool(getattr(args, "real_nids", False)),
+        # None follows the VM's setting, which a --deploy-opt can set.
+        "real_nids": getattr(args, "real_nids", None),
         "snapshots": bool(getattr(args, "snapshots", False)),
         "fork": not getattr(args, "no_fork", False),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),
@@ -415,7 +460,8 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         **random_order_config(args),
         "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
-        "create_wait": args.create_wait,
+        "hang_minutes": getattr(args, "hang_minutes", None),
+        "create_wait": 1800 if args.create_wait is None else args.create_wait,
         "max_clusters": max_clusters,
         "placed_skips_fail": bool(placed),
         "require": getattr(args, "require", None) or suite_require.DEFAULT_MODE,
@@ -577,6 +623,11 @@ def refuse_new_plan(args: argparse.Namespace) -> None:
             "--resume keeps the queue's own plan; give no "
             "--changed-since or --must-run with it"
         )
+    if getattr(args, "dry_run", False):
+        die(
+            "--resume runs the queue; give no --dry-run with it "
+            f"(--status {args.resume} shows what is left)"
+        )
 
 
 def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
@@ -590,6 +641,10 @@ def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
         cfg["full_results"] = True
     if getattr(args, "timewarp", False) and not cfg.get("timewarp"):
         die("--resume keeps the queue's own --timewarp setting")
+    nids = getattr(args, "real_nids", None)
+    # Not given is off: the queue made its VMs.
+    if nids is not None and nids != bool(cfg.get("real_nids")):
+        die("--resume keeps the queue's own --real-nids setting")
     budget = getattr(args, "timewarp_budget", None)
     if budget is not None and budget != cfg.get(
         "timewarp_budget", suite_run.TIMEWARP_BUDGET
@@ -614,26 +669,29 @@ def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
         cfg["weight"] = _weight_arg(args.weight)
     if getattr(args, "disk_floor", None) is not None:
         cfg["disk_floor"] = _disk_floor_arg(args.disk_floor)
+    if getattr(args, "hang_minutes", None) is not None:
+        cfg["hang_minutes"] = args.hang_minutes
 
 
 def resume_queue(args: argparse.Namespace) -> int:
     from . import queue_hosts
 
     refuse_new_plan(args)
-    if queue_hosts.is_spread(args.resume):
-        for flag, dest in _RESUME_CHANGES:
-            if getattr(args, dest, None) not in (None, False):
-                die(
-                    f"{flag}: this queue runs on several hosts; change "
-                    f"its limits with --set {args.resume}, and give "
-                    "--resume alone"
-                )
-        return queue_hosts.resume(args.resume, args.json)
     qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
     try:
         saved = read_state(qdir / STATE)
     except (OSError, ValueError) as e:
         die(f"cannot read {qdir / STATE}: {e}")
+    if queue_hosts.is_spread(args.resume):
+        for dest, (flag, _value) in options_given(args).items():
+            if dest in (*LIMITS, *RESUMED):
+                die(
+                    f"{flag}: this queue runs on several hosts; change "
+                    f"its limits with --set {args.resume}, and give "
+                    "--resume alone"
+                )
+        note_resumed(args, saved["config"])
+        return queue_hosts.resume(args.resume, args.json)
     _resolve_create_options(saved["config"])
     shapes = saved["config"].get("shapes") or {}
     for name in sorted({job_shape(j) for j in saved["jobs"]}):
@@ -643,6 +701,7 @@ def resume_queue(args: argparse.Namespace) -> int:
             except suite_shape.ShapeError as e:
                 die(f"cannot resume {qdir}: {e}")
     change_resumed(args, saved["config"])
+    note_resumed(args, saved["config"])
     # Written before the resource scheduler, or by the bisect of such an
     # ltvm on another host.  Its jobs, runs and caps mean the same here.
     old = "resource_target" not in saved["config"]
@@ -733,7 +792,10 @@ def start_queue(
             f"--prefix, or destroy it ({' '.join(taken)})"
         )
     held = _lock(qdir)
-    q.save()
+    try:
+        write_whole(qdir / STATE, dumps(q.state))
+    except OSError as e:
+        die(f"cannot write the queue in {qdir}: {e.strerror}")
     write_exclusions(qdir, plan.exclusions)
     if not args.json:
         plan.show()
@@ -769,11 +831,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         return cmd_queue_stop(args.stop, getattr(args, "stop_wait", 60))
     if getattr(args, "set_dir", None):
         return cmd_queue_set(args)
-    if getattr(args, "subtests_key", None) and not args.subtests_file:
-        args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
     if args.resume:
         return resume_queue(args)
 
+    if getattr(args, "subtests_key", None) and not args.subtests_file:
+        args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
     if not args.lustre_tree and not getattr(args, "image_lustre", False):
         die("--lustre-tree is required, or --image-lustre to run the image's")
     if getattr(args, "full", False) and getattr(args, "review", False):
@@ -832,24 +894,6 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     return start_queue(args, plan, found)
 
 
-# What --resume may change of a queue of this host.
-_RESUME_CHANGES = (
-    ("--max-vms", "max_vms"),
-    ("--max-clusters", "max_clusters"),
-    ("--resource-target", "resource_target"),
-    ("--disk-floor", "disk_floor"),
-    ("--weight", "weight"),
-    ("--no-fork", "no_fork"),
-    ("--require", "require"),
-    ("--placed-skips-fail", "placed_skips_fail"),
-    ("--snapshots", "snapshots"),
-    ("--full-results", "full_results"),
-    ("--timewarp", "timewarp"),
-    ("--timewarp-budget", "timewarp_budget"),
-    ("--timewarp-vcpus", "timewarp_vcpus"),
-)
-
-
 def write_exclusions(qdir: Path, rows: list[dict[str, Any]]) -> None:
     if rows:
         (qdir / "pre-run-results.json").write_text(
@@ -871,14 +915,32 @@ def machines_in_the_way(q: Queue) -> list[str]:
 
 
 def _run(q: Queue, held: Any) -> int:
-    old_term = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
-        return _run_held(q, held)
+        with stoppable():
+            return _run_held(q)
     finally:
-        signal.signal(signal.SIGTERM, old_term)
+        held.close()
 
 
-def _run_held(q: Queue, held: Any) -> int:
+def publish(
+    files: queue_base.RunnerFiles, saved: bool, summary: dict[str, Any]
+) -> bool:
+    """Write summary.json, by which another host knows that the queue has
+    ended.  Not unless its state is *saved*: what that host copies back
+    must have the end too.  False, and it says so, when the disk has no
+    room for both, which leaves the queue to --resume."""
+    if saved and files.write(SUMMARY, json.dumps(summary, indent=1)):
+        return True
+    print(
+        f"error: no room in {files.directory} for how the queue ended.  "
+        "Free some, and write it with: ltvm suite queue --resume "
+        f"{files.directory}",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _run_held(q: Queue) -> int:
     # It is there only when the queue has ended.
     (q.qdir / suite_results.FILE).unlink(missing_ok=True)
     q.disk = DiskWatch.for_queue(q)
@@ -898,7 +960,7 @@ def _run_held(q: Queue, held: Any) -> int:
             q.run()
     except KeyboardInterrupt as e:
         if isinstance(e, _Stopped):
-            q.log("stopped by `ltvm suite queue --stop`")
+            q.log(f"stopped by {e}")
         if q.watch is not None:
             q.watch.stop()
         q.disk.stop()
@@ -924,12 +986,7 @@ def _run_held(q: Queue, held: Any) -> int:
             f"Continue with: ltvm suite queue --resume {q.qdir}"
             + (f"\n  or give up: {'; '.join(give_up)}" if give_up else "")
         )
-        print(f"\n{msg}", file=sys.stderr)
-        try:
-            with open(q.qdir / LOG, "a") as f:
-                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-        except OSError:
-            pass
+        q.log(msg)
         return EXIT_ERROR
     finally:
         if q.registration is not None:
@@ -938,15 +995,16 @@ def _run_held(q: Queue, held: Any) -> int:
             q.watch.stop()
         q.disk.stop()
         q.forks.close()
-        held.close()
+        fork_idle.schedule(q.forks.cache)
     with q.lock:
         q.state["finished"] = queue_base.now()
-        q.save()
+        saved = q.save()
     summary = summarize(q.qdir, q.state)
-    (q.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
-    suite_results.write(q.qdir)
+    published = publish(q.files, saved, summary)
+    if published:
+        suite_results.write(q.qdir)
     if q.use_json:
         print(json.dumps(summary, indent=2))
     else:
         print_summary(summary)
-    return queue_exit(summary)
+    return queue_exit(summary) if published else EXIT_ERROR

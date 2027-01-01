@@ -28,7 +28,6 @@ from ltvm_pkg.image_store import (
     image_identity,
     install_image,
     overlay_backing_file,
-    referenced_images,
 )
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_package import _make_fake_output, needs_host_tools
@@ -412,26 +411,6 @@ class TestCheckBacking:
         _new_image(d, b"rebuilt")
         assert legacy.read_bytes() == b"legacy"
         assert check_backing(vm) is None
-
-
-class TestReferencedImages:
-    def test_overlays_and_info_both_count(
-        self, tmp_path: Path, vmdir: Path
-    ) -> None:
-        a = _new_image(tmp_path / "a", b"a")
-        b = _new_image(tmp_path / "b", b"b")
-        _qcow2(vmdir / "co1-a.qcow2", str(a))
-        _vm("co1-b", b)
-        refs, unknown = referenced_images()
-        assert {os.path.realpath(a), os.path.realpath(b)} <= refs
-        assert unknown == []
-
-    def test_unreadable_overlay_without_info_is_unknown(
-        self, tmp_path: Path, vmdir: Path
-    ) -> None:
-        (vmdir / "co1-z.qcow2").write_bytes(b"garbage")
-        _, unknown = referenced_images()
-        assert unknown == ["co1-z"]
 
 
 class TestPruneSuperseded:

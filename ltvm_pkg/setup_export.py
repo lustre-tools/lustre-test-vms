@@ -14,6 +14,7 @@ from . import (
     kernel_store,
     l3_bind,
     page_reporting,
+    real_nids,
     vcpu_pin,
 )
 from .cli.util import release_tag_file
@@ -48,6 +49,16 @@ def mounted(vm: VMInfo) -> bool:
             f"{vm.name}: could not determine mount state, use --mount or --no-mount"
         )
     return bool(result.stdout.strip() == "1")
+
+
+def has_real_nids(vm: VMInfo) -> bool:
+    """Whether a mount on *vm* has real NIDs; one that is down cannot say."""
+    if not is_running(vm):
+        return False
+    r = run_ssh(vm.ssh_host, real_nids.READ, timeout=10, retry_connect=False)
+    if r.returncode:
+        raise ValueError(f"{vm.name}: cannot read {real_nids.CONF}")
+    return real_nids.SAID in r.stdout.split()
 
 
 def settings(vm: VMInfo) -> Record:
@@ -92,6 +103,8 @@ def settings(vm: VMInfo) -> Record:
             result[key] = value
     if vm.shmrdma:
         result["shmrdma"] = True
+    if vm.init_on_free is not None:
+        result["init_on_free"] = vm.init_on_free
     return result
 
 
@@ -247,6 +260,11 @@ def describe(
             "clients disagree about mount state, use --mount or --no-mount"
         )
     fs["mounted"] = bool(True in seen_mounts if mount is None else mount)
+    # Only if on, as an older ltvm refuses what it does not know.
+    if fs["mounted"] and any(
+        has_real_nids(VMInfo.load(n.name)) for n in members
+    ):
+        fs["real_nids"] = True
     fs["configured"] = fs["mounted"] or any(
         b["lustre"]["kind"] != "image" for b in builds.values()
     )

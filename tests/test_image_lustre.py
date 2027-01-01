@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import (
+    lustre_mount,
     queue_base,
     queue_command,
     queue_ops,
@@ -173,6 +174,7 @@ class TestDeploy:
             ) as versions,
             patch.object(vm_cluster, "_configure_cluster") as conf,
             patch.object(vm_cluster.subprocess, "run") as run,
+            patch.object(lustre_mount, "mount") as mount,
         ):
             vm_cluster._deploy_image_lustre(_deploy_ns(mount=True))
         assert not run.called, "nothing is built"
@@ -181,7 +183,9 @@ class TestDeploy:
         }
         kw = conf.call_args.kwargs
         assert kw["fstype"] == "ldiskfs"
-        assert kw["mount"] is True
+        mount.assert_called_once_with(
+            cluster, lustre_mount.MountOptions(), "rhel"
+        )
         assert kw["lnet"] is lnet.return_value
         out = capsys.readouterr().out
         assert "images' Lustre (nothing built or installed)" in out

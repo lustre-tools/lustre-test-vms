@@ -1,11 +1,9 @@
-"""Deploy / llmount subcommands.
+"""``ltvm deploy-lustre``.
 
 cmd_deploy is the big one: auto-detects target from VM metadata,
 picks up a bundled snapshot from ``ltvm fetch`` when present, else
 runs ``ltvm build lustre`` into per-kernel staging, then calls
 ``deploy_to_vm`` to rsync modules and userland into the VM.
-
-cmd_llmount is a thin wrapper around vm_commands.cmd_llmount.
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -26,15 +25,17 @@ from ltvm_pkg.cli.shared_args import (
     Subparsers,
 )
 from ltvm_pkg.cli.util import (
-    EXIT_ERROR,
     EXIT_OK,
     _cli_attr,
     _error,
     _output,
+    _stdout_to_stderr,
 )
 from ltvm_pkg.completion import complete_targets, complete_vms
-from ltvm_pkg.deploy import FSTYPES
+from ltvm_pkg.deploy_options import DEPLOY_OPTIONS, VM_WHITEOUTS
+from ltvm_pkg.kernel_fit import staging_mismatch
 from ltvm_pkg.lustre_build import read_staging_meta
+from ltvm_pkg.vm_options import add_options
 
 if TYPE_CHECKING:
     from ltvm_pkg.vm_state import VMInfo
@@ -211,31 +212,13 @@ def _staging_matches_kernel_and_flags(
     if not isinstance(meta, dict):
         return False
 
-    build_tree = tc.kernel_output_dir(kernel=kernel) / "build-tree"
-    recorded_symvers = meta.get("module_symvers_sha256")
-    if not isinstance(recorded_symvers, str) or not recorded_symvers:
-        return False
-    current_symvers = _cli_attr("_hash_file")(build_tree / "Module.symvers")
-    if current_symvers != recorded_symvers:
-        if not quiet:
-            print("  Kernel ABI changed since staging was built")
-        return False
-
-    recorded_kconfig = meta.get("kernel_config_sha256")
-    current_kconfig = _cli_attr("_hash_file")(build_tree / ".config")
-    if current_kconfig and recorded_kconfig != current_kconfig:
-        if not quiet:
-            print("  Kernel config changed since staging was built")
-        return False
-    # the modules' BTF is split against it; "" when built without,
-    # which a build now able to mount it (the link is there) fixes
-    recorded_vmlinux = meta.get("kernel_vmlinux_id")
-    current_vmlinux = _cli_attr("vmlinux_id")(build_tree)
-    if recorded_vmlinux != current_vmlinux and (
-        recorded_vmlinux or _cli_attr("module_btf_possible")(build_tree)
+    # strict: a staging that records less than a build now would is
+    # rebuilt rather than guessed about.
+    if why := staging_mismatch(
+        meta, tc.kernel_output_dir(kernel=kernel), strict=True
     ):
         if not quiet:
-            print("  Kernel vmlinux changed since staging was built")
+            print(f"  {why}")
         return False
 
     # A staging tree built without ZFS carries the same
@@ -974,6 +957,13 @@ def _send_to_vm(
         if isinstance(zfs_staging, int):
             return zfs_staging
 
+        # Read while the guest unmounts: the locks held here keep all of it
+        # as it is.
+        from ltvm_pkg.setup_source import deployed_id
+
+        beside = held.enter_context(ThreadPoolExecutor(1))
+        stage_id = beside.submit(deployed_id, staging)
+
         try:
             _cli_attr("deploy_to_vm")(
                 vm,
@@ -999,9 +989,7 @@ def _send_to_vm(
         except RuntimeError as e:
             return _error(str(e), use_json)
 
-        from ltvm_pkg.setup_source import deployed_id
-
-        deployed_stage = deployed_id(staging)
+        deployed_stage = stage_id.result()
         deployed_zfs = deployed_id(zfs_staging) if zfs_staging else ""
         if vm.fork_ram:
             from ltvm_pkg.vm_fork import DEPLOY_STAMP, staging_id
@@ -1165,7 +1153,17 @@ def _record_deploy(
 
 
 def cmd_deploy(args: argparse.Namespace) -> int:
+    """Build and deploy Lustre to a VM, and mount it with --mount."""
+    from ltvm_pkg import lustre_mount
+    from ltvm_pkg.vm_state import VMNotFound, load_nodes
+
     use_json = args.json
+    try:
+        node = load_nodes(args.vm, "vm")
+    except VMNotFound as e:
+        return _error(str(e), use_json)
+    # A refused deploy must not leave a claim.
+    lustre_mount.before_deploy(node, args)
     vm = _claim_vm(args)
     if isinstance(vm, int):
         return vm
@@ -1199,42 +1197,26 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     rc = _prepare_staging(args, guest, source, opts, staging)
     if rc != EXIT_OK:
         return rc
-    shipped = _send_to_vm(args, guest, source, opts, staging)
-    if isinstance(shipped, int):
-        return shipped
-    kver = _record_deploy(args, guest, source, opts, shipped)
+    # A mount is on all of a cluster, if the VM is a node of one.
+    names = None if args.mount else [vm.name]
+    with lustre_mount.working_on(node, "deploy", names):
+        shipped = _send_to_vm(args, guest, source, opts, staging)
+        if isinstance(shipped, int):
+            return shipped
+        kver = _record_deploy(args, guest, source, opts, shipped)
 
-    if not use_json:
-        print(f"  Deployed Lustre to {args.vm}")
-        if not args.mount and _cli_attr("targets_unformatted")(vm):
-            print(
-                f"  Its targets are not formatted yet: `ltvm llmount "
-                f"{args.vm}` (or llmount.sh in the VM) formats and mounts "
-                f"them.  A suite run before that needs REFORMAT=yes "
-                f'(auster -r), or fails with "has not been formatted '
-                f'with mkfs.lustre".'
-            )
-
-    # Optionally mount Lustre
-    mounted = False
-    if args.mount:
-        # _cli_attr resolves at call time (so tests can patch), which
-        # means it is typed Any; the callee returns an exit code.
-        rc = int(
-            _cli_attr("lustre_mount_vm")(
-                args.vm,
-                guest.os_family,
-                quiet=use_json,
-                timeout=getattr(args, "mount_timeout", None),
-                zfs=opts.fstype == "zfs",
-                ost_count=opts.ost_count,
-            )
-        )
-        if rc != EXIT_OK:
-            return rc
-        mounted = True
         if not use_json:
-            print(f"  Lustre mounted on {args.vm}")
+            print(f"  Deployed Lustre to {args.vm}")
+            if not args.mount and _cli_attr("targets_unformatted")(vm):
+                print(
+                    f"  Its targets are not formatted yet: `ltvm llmount "
+                    f"{args.vm}` (or llmount.sh in the VM) formats and mounts "
+                    f"them.  A suite run before that needs REFORMAT=yes "
+                    f'(auster -r), or fails with "has not been formatted '
+                    f'with mkfs.lustre".'
+                )
+        with _stdout_to_stderr(use_json):
+            lustre_mount.after_deploy(node, args, guest.os_family)
 
     # The success envelope.  Every print of this command is
     # `if not use_json`-guarded and there was no final _output, so
@@ -1253,22 +1235,12 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 "os_family": guest.os_family,
                 "zfs": opts.want_zfs,
                 "ost_count": opts.ost_count,
-                "mounted": mounted,
+                "mounted": bool(args.mount),
             },
             use_json,
         )
 
     return EXIT_OK
-
-
-def cmd_llmount(args: argparse.Namespace) -> int:
-    from ltvm_pkg.vm_commands import cmd_llmount as _qllmount
-
-    try:
-        _qllmount(args)
-        return EXIT_OK
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
 
 
 # ------------------------------------------------------------------
@@ -1280,14 +1252,8 @@ def add_deploy_parser(sub: Subparsers, shared: ParentParsers) -> None:
     """Register ``ltvm deploy-lustre``."""
     sp = sub.add_parser(
         "deploy-lustre",
-        parents=[shared.common, shared.force_compat],
+        parents=[shared.common],
         help="Deploy Lustre to a VM",
-    )
-    sp.add_argument(
-        "--kernel",
-        default=None,
-        help="Kernel to deploy for; it must be the one the VM boots, which "
-        "is the default",
     )
     _dep_vm = sp.add_argument("vm", help="VM name")
     _dep_vm.completer = complete_vms  # type: ignore[attr-defined]
@@ -1302,141 +1268,12 @@ def add_deploy_parser(sub: Subparsers, shared: ParentParsers) -> None:
     _dep_target.completer = complete_targets  # type: ignore[attr-defined]
     sp.add_argument(
         "--lustre-tree",
+        "--build",
         default=None,
         help="Path to Lustre source tree "
         "(default: bundled fetch output, else cwd)",
     )
-    sp.add_argument(
-        "--build",
-        dest="lustre_tree",
-        default=None,
-        help="Alias for --lustre-tree (matches `cluster deploy`)",
-    )
-    sp.add_argument(
-        "--mount", action="store_true", help="Mount filesystem after deploy"
-    )
-    sp.add_argument(
-        "--mount-timeout",
-        dest="mount_timeout",
-        type=int,
-        default=None,
-        metavar="SECONDS",
-        help="Time limit for llmount.sh under --mount (default: 3 "
-        "minutes plus 1 per target, 3 per target on ZFS)",
-    )
-    sp.add_argument(
-        "--userspace-only",
-        action="store_true",
-        help="Deploy only userspace (tools, tests) -- skip kernel modules and depmod",
-    )
-    sp.add_argument(
-        "--ost-count",
-        dest="ost_count",
-        type=int,
-        default=None,
-        metavar="N",
-        help="Run N OSTs; those past the VM's OST disks are file-backed "
-        "in its root filesystem, sized to fit it.  Kept in cfg/local.sh "
-        "by later deploys; 0 goes back to one OST per disk.",
-    )
-    sp.add_argument(
-        "--ram-osts",
-        dest="ram_osts",
-        type=int,
-        default=0,
-        metavar="N",
-        help="Back N OSTs with brd ram devices instead of virtio disks, "
-        "for benchmarks that want the OST's backing store out of the "
-        "measurement.  Overrides the OSTDEV mapping from --ost-disks.",
-    )
-    sp.add_argument(
-        "--ram-ost-size",
-        dest="ram_ost_size",
-        type=int,
-        default=32,
-        metavar="GB",
-        help="Size of each ram device in GiB (default: 32).  brd allocates "
-        "on write, so this is a ceiling rather than a reservation -- but "
-        "the memory is real and is not reclaimed until the device is "
-        "removed.",
-    )
-    sp.add_argument(
-        "--ram-mdt",
-        dest="ram_mdt",
-        action="store_true",
-        help="Put the MDT on a ram device too (default: leave it alone)",
-    )
-    sp.add_argument(
-        "--zfs",
-        action="store_true",
-        default=False,
-        help="Build Lustre --with-zfs and install ZFS into the VM "
-        "alongside it.  Implies --fstype zfs unless --fstype says "
-        "otherwise.",
-    )
-    sp.add_argument(
-        "--zfs-version",
-        default=None,
-        metavar="VER",
-        help="OpenZFS release to use (default: the target's zfs.version "
-        "in targets.yaml).  Implies --zfs.",
-    )
-    sp.add_argument(
-        "--zfs-source",
-        dest="zfs_source",
-        default=None,
-        metavar="DIR",
-        help="Build OpenZFS from this source tree instead of a release, "
-        "and ship it.  Implies --zfs.",
-    )
-    sp.add_argument(
-        "--dkms",
-        action="store_true",
-        default=False,
-        help="Ship modules that dkms built from Lustre's and ZFS's DKMS "
-        "packages (RHEL family targets).  Implies --zfs.",
-    )
-    sp.add_argument(
-        "--zfs-arc-max",
-        dest="zfs_arc_max",
-        default=None,
-        metavar="SIZE",
-        help="Cap on the ZFS ARC for a ZFS deploy: auto (default: a "
-        "quarter of the VM's memory, at least 640M), off (ZFS's own "
-        "default, most of memory), a size (768M, 1G) or a share of "
-        "memory (30%%).  LTVM_ZFS_ARC_MAX sets it when this is not given.",
-    )
-    sp.add_argument(
-        "--configure",
-        help="Extra configure arguments for the build, as for `build "
-        "lustre` (e.g. --configure=--enable-crypto).  The build always "
-        "runs when this is given; it is incremental.",
-    )
-    sp.add_argument(
-        "--lnds",
-        default=None,
-        metavar="LIST",
-        help="Build the hardware LNDs too, as for `build lustre` "
-        "(kfi, efa, or all), and ship kfabric.ko with kkfilnd.  The "
-        "build always runs when this is given.",
-    )
-    sp.add_argument(
-        "--e2fsprogs",
-        default=None,
-        metavar="BUILD",
-        help="Install this e2fsprogs over the image's own: a directory of "
-        "RPMs, a Whamcloud release (1.47.4-wc2), a Jenkins build "
-        "(e2fsprogs-reviews/1612) or the URL of a page linking the RPMs",
-    )
-    sp.add_argument(
-        "--fstype",
-        choices=FSTYPES,
-        default=None,
-        help="Pin FSTYPE in the VM's cfg/local.sh, which is what "
-        "llmount.sh and auster read (default: keep what an earlier "
-        "deploy pinned).  FSTYPE in the environment still wins.  "
-        "With --userspace-only, zfs needs ZFS on the VM already.",
-    )
+    add_options(sp, DEPLOY_OPTIONS, whiteouts=VM_WHITEOUTS)
     _dep_tflag = sp.add_argument(
         "--target",
         dest=_TARGET_FLAG_DEST,
@@ -1445,48 +1282,3 @@ def add_deploy_parser(sub: Subparsers, shared: ParentParsers) -> None:
     )
     _dep_tflag.completer = complete_targets  # type: ignore[attr-defined]
     sp.set_defaults(func=cmd_deploy)
-
-
-def add_llmount_parsers(
-    sub: Subparsers, common: argparse.ArgumentParser
-) -> None:
-    """Register ``ltvm llmount`` and ``llumount``."""
-    sp = sub.add_parser(
-        "llmount",
-        parents=[common],
-        help="Mount (or unmount) Lustre inside a VM",
-    )
-    _llm_vm = sp.add_argument("vm", help="VM name")
-    _llm_vm.completer = complete_vms  # type: ignore[attr-defined]
-    sp.add_argument(
-        "--cleanup",
-        action="store_true",
-        default=False,
-        help="Unmount: run llmountcleanup.sh && lustre_rmmod "
-        "(same as `ltvm llumount`)",
-    )
-    sp.add_argument(
-        "--timeout",
-        type=int,
-        default=300,
-        help="Command timeout in seconds (default: 300)",
-    )
-    sp.set_defaults(func=cmd_llmount)
-
-    # -- llumount: unmount spelled the way Lustre spells it --
-    # (llmount.sh / llumount.sh).  Same handler as `llmount --cleanup`,
-    # which stays supported for existing scripts.
-    sp = sub.add_parser(
-        "llumount",
-        parents=[common],
-        help="Unmount Lustre inside a VM (same as llmount --cleanup)",
-    )
-    _llum_vm = sp.add_argument("vm", help="VM name")
-    _llum_vm.completer = complete_vms  # type: ignore[attr-defined]
-    sp.add_argument(
-        "--timeout",
-        type=int,
-        default=300,
-        help="Command timeout in seconds (default: 300)",
-    )
-    sp.set_defaults(func=cmd_llmount, cleanup=True)

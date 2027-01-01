@@ -3,23 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import interrupts
 from ltvm_pkg import release_build as rb
-from ltvm_pkg.cli import release as release_mod
 from ltvm_pkg.cli.fetch import _is_base_stem
 
 
@@ -828,7 +831,7 @@ class TestVerify:
         )
         symvers.write_text("0x2 sym vmlinux\n")
         assert self._verify(tc)[0].endswith(
-            "was built against another build of its kernel (Module.symvers or vmlinux)"
+            "was built against another build of its kernel (Module.symvers, .config or vmlinux)"
         )
 
     def test_payload_changed_since_verified(self, tmp_path: Path) -> None:
@@ -1109,6 +1112,8 @@ class TestCommand:
             "6.12-debian13-6.12.107",
         )
 
+        handlers = [signal.getsignal(s) for s in interrupts.SIGNALS]
+
         def fake_pre_record(todo: list[rb.Build], *a: Any) -> Any:
             _PREFLIGHT_SEEN[:] = todo
             return fake_pre(todo, *a)
@@ -1166,12 +1171,7 @@ class TestCommand:
         pre_targets = [b.target for b in rb_preflight_calls(summary)]
         assert "debian13" in pre_targets
         # the handlers and locks are put back
-        import signal as _signal
-
-        assert (
-            _signal.getsignal(_signal.SIGTERM)
-            is not release_mod._raise_interrupt
-        )
+        assert [signal.getsignal(s) for s in interrupts.SIGNALS] == handlers
         rb.lock_dir(tmp_path / "work", "x").close()
 
     def test_fresh_ignores_the_ledger(
@@ -1439,7 +1439,7 @@ def test_unwritable_lock_dir_is_an_error_not_a_crash(tmp_path: Path) -> None:
 def test_background_launch_gets_a_working_sigint(
     lustre_repo: Path, tmp_path: Path
 ) -> None:
-    import signal as sig
+    sig = signal
 
     from ltvm_pkg.cli.release import cmd_build_release
 
@@ -1459,10 +1459,154 @@ def test_background_launch_gets_a_working_sigint(
             ),
         ):
             cmd_build_release(t._args(lustre_repo, tmp_path, dry_run=False))
-        assert seen == [sig.default_int_handler]
+        assert len(seen) == 1
+        assert seen[0] not in (sig.SIG_IGN, sig.SIG_DFL)
         assert sig.getsignal(sig.SIGINT) is sig.SIG_IGN
     finally:
         sig.signal(sig.SIGINT, old)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("command", ["release", "check"])
+def test_a_second_signal_lets_the_builds_stop(
+    command: str,
+    sig: signal.Signals,
+    lustre_repo: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """systemd, CI and an impatient user send another one while the
+    running builds are being stopped.  One that cuts that short leaves
+    their containers running."""
+    from ltvm_pkg.cli.check import cmd_build_check
+    from ltvm_pkg.cli.release import cmd_build_release
+    from tests import test_build_check as check_tests
+
+    stopped: list[str] = []
+    over = threading.Event()
+
+    def run(self: rb.Runner, slot: int, argv: list[str], log: Path) -> int:
+        os.kill(os.getpid(), sig)
+        over.wait(20)
+        return 130
+
+    def stop(self: rb.Runner, grace: float = 0.0) -> None:
+        self.stopping.set()
+        try:
+            for again in interrupts.SIGNALS:
+                os.kill(os.getpid(), again)
+            time.sleep(0.01)
+            stopped.append(command)
+        finally:
+            over.set()
+
+    def release() -> int:
+        t = TestCommand()
+        with (
+            t._patches([]),
+            patch.object(rb, "disk_problems", return_value=[]),
+        ):
+            return cmd_build_release(
+                t._args(
+                    lustre_repo,
+                    tmp_path,
+                    dry_run=False,
+                    jobs=1,
+                    no_preflight=True,
+                )
+            )
+
+    def check() -> int:
+        here = tmp_path / "check"
+        check_tests._lustre_tree(here)
+        with (
+            patch(
+                "ltvm_pkg.build_check.resolve",
+                side_effect=check_tests._fake_resolve(set()),
+            ),
+            patch("ltvm_pkg.cli.build._preflight_podman", return_value=None),
+        ):
+            return cmd_build_check(check_tests._args(here, jobs=1))
+
+    # So that one the command does not handle fails this test, and does
+    # not end the run of the suite.
+    old = {
+        s: signal.signal(s, signal.default_int_handler)
+        for s in interrupts.SIGNALS
+    }
+    rc = None
+    try:
+        with (
+            patch.object(rb.Runner, "run", run),
+            patch.object(rb.Runner, "stop", stop),
+            contextlib.suppress(KeyboardInterrupt),
+        ):
+            rc = {"release": release, "check": check}[command]()
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+    assert stopped == [command]
+    assert rc == 130
+
+
+def test_a_signal_while_a_command_starts(tmp_path: Path) -> None:
+    """`build check --prepare` runs its commands on the main thread, where
+    the signal raises.  The one being started must not go on."""
+    started: list[Any] = []
+    popen = subprocess.Popen
+
+    def interrupted(*a: Any, **kw: Any) -> Any:
+        started.append(popen(*a, **kw))
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(0.01)
+        return started[0]
+
+    r = rb.Runner(["sleep"], None, [None], print)
+    with (
+        # a Mac starts caffeinate first
+        patch.object(rb, "stay_awake", return_value=None),
+        patch.object(rb.subprocess, "Popen", interrupted),
+        pytest.raises(KeyboardInterrupt),
+        rb.unattended(),
+    ):
+        r.run(0, ["30"], tmp_path / "log")
+    assert started[0].poll() is not None
+    assert not r._procs
+
+
+def test_no_command_starts_with_the_stop_signal_ignored() -> None:
+    """A thread can start one between the first signal and the moment
+    when the run is marked as stopping."""
+    show = "import signal; print(signal.getsignal(signal.SIGINT))"
+    with pytest.raises(KeyboardInterrupt), rb.unattended():
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(10)
+        finally:
+            os.kill(os.getpid(), signal.SIGINT)  # and it is not raised
+            out = subprocess.run(
+                [sys.executable, "-c", show], capture_output=True, text=True
+            ).stdout
+    assert "default_int_handler" in out
+
+
+def test_a_uid_without_a_name_has_a_work_dir(
+    lustre_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A CI container runs as a uid that no passwd file lists."""
+    from ltvm_pkg.cli.release import cmd_build_release
+
+    t = TestCommand()
+    with (
+        t._patches([]),
+        patch.object(rb, "disk_problems", return_value=[]),
+        patch("getpass.getuser", side_effect=OSError("no user")),
+    ):
+        args = t._args(lustre_repo, tmp_path, work_dir=None)
+        assert cmd_build_release(args) == 0
+    work = Path(json.loads(capsys.readouterr().out)["work_dir"])
+    assert work.name == f"uid{os.getuid()}"
+    assert work.parent.name == ".release-build"
 
 
 def test_new_ccache_space_is_counted(tmp_path: Path) -> None:
@@ -1519,10 +1663,60 @@ def test_cross_preflight_needs_artifact_space(tmp_path: Path) -> None:
     assert "about 14 GiB needed for artifacts" in problem
 
 
-def test_a_silent_build_is_stopped_as_stalled(tmp_path: Path) -> None:
+def _until(true: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 60
+    while not true():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _clock_by_polls(
+    monkeypatch: pytest.MonkeyPatch,
+    poll_seconds: float,
+    before_poll: Callable[[int], bool],
+) -> None:
+    """Give the runner a clock that moves only when it polls its build.
+
+    On a loaded machine a build can be silent for longer than it means
+    to.  *before_poll*(n) waits for what the build does before the runner
+    looks for the nth time, and returns False when the build is to end.
+    """
+    now = 0.0
+    polls = 0
+
+    class Popen(subprocess.Popen):  # type: ignore[type-arg]
+        def wait(self, timeout: float | None = None) -> int:
+            nonlocal now, polls
+            if timeout != poll_seconds:
+                return super().wait(timeout)
+            polls += 1
+            assert polls < 100, "the runner never stopped polling"
+            if not before_poll(polls):
+                return super().wait()
+            now += timeout
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    clock = MagicMock(wraps=time)
+    clock.monotonic = lambda: now
+    monkeypatch.setattr(rb, "time", clock)
+
+
+def test_a_silent_build_is_stopped_as_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pidfile = tmp_path / "child.pid"
     script = tmp_path / "quiet.sh"
-    script.write_text(f"echo started\nsleep 60 & echo $! > {pidfile}\nwait\n")
+    script.write_text(
+        f"echo started\nsleep 60 & echo $! > {pidfile}.new\n"
+        f"mv {pidfile}.new {pidfile}\nwait\n"
+    )
+
+    def running(n: int) -> bool:
+        _until(pidfile.exists)
+        return True
+
+    _clock_by_polls(monkeypatch, 0.1, running)
     runner = rb.Runner(
         ltvm=["bash", str(script)],
         arch="x86_64",
@@ -1542,18 +1736,35 @@ def test_a_silent_build_is_stopped_as_stalled(tmp_path: Path) -> None:
         time.sleep(0.05)
 
 
-def test_a_build_that_keeps_writing_is_not_stalled(tmp_path: Path) -> None:
+def test_a_build_that_keeps_writing_is_not_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A line in every 0.4 s, for well over the limit of 0.5 s."""
     script = tmp_path / "chatty.sh"
-    script.write_text("for i in 1 2 3 4 5 6; do echo $i; sleep 0.15; done\n")
+    script.write_text(
+        "for i in 1 2 3 4 5 6; do\n"
+        f"until [ -e {tmp_path}/say$i ]; do sleep 0.01; done\n"
+        "echo line $i; done\n"
+    )
+    log = tmp_path / "log"
+
+    def another_line(n: int) -> bool:
+        if n > 6:
+            return False
+        (tmp_path / f"say{n}").touch()
+        _until(lambda: f"line {n}\n" in log.read_text())
+        return True
+
+    _clock_by_polls(monkeypatch, 0.4, another_line)
     runner = rb.Runner(
         ltvm=["bash", str(script)],
         arch="x86_64",
         cpus=[None],
         say=lambda m: None,
         stall_seconds=0.5,
-        poll_seconds=0.1,
+        poll_seconds=0.4,
     )
-    assert runner.run(0, [], tmp_path / "log") == 0
+    assert runner.run(0, [], log) == 0
 
 
 def test_a_custom_tag_is_found_by_its_manifest() -> None:
@@ -1987,3 +2198,18 @@ def test_damage_since_an_older_build_is_forced(
             )
             cmd_build_release(t._args(lustre_repo, tmp_path, dry_run=False))
         assert ball.call_args.kwargs["force"] == forced
+
+
+@pytest.mark.parametrize("use_json", [False, True])
+def test_progress_follows_the_stream(
+    use_json: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hangup replaces the streams of a terminal that is gone."""
+    say = rb.sayer(use_json)
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    say("built")
+    assert (out.getvalue(), err.getvalue()) == (
+        ("", "built\n") if use_json else ("built\n", "")
+    )

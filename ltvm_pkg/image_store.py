@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import artifact_lock
+
 if TYPE_CHECKING:
     from .vm_state import VMInfo
 
@@ -126,6 +128,8 @@ def overlay_backing_file(overlay: Path) -> Path | None:
             raw = f.read(size)
     except OSError:
         return None
+    if len(raw) != size:
+        return None
     name = raw.decode("utf-8", "surrogateescape")
     if name.startswith("json:"):
         return None
@@ -133,65 +137,33 @@ def overlay_backing_file(overlay: Path) -> Path | None:
     return p if p.is_absolute() else overlay.parent / p
 
 
-def referenced_images() -> tuple[set[str], list[str]]:
-    """Real paths of every image an overlay on this host is backed by.
-
-    Also returns the names of overlays whose backing file could not be
-    determined -- neither the header nor the VM's .info names one --
-    so a caller deciding what is safe to delete can refuse to guess.
-    """
-    from . import vm_state
-
-    refs: set[str] = set()
-    unknown: list[str] = []
-    recorded: dict[str, str] = {}
-    for name in vm_state.VMInfo.all_names():
-        try:
-            image = vm_state.VMInfo.load(name).image
-        except (vm_state.VMNotFound, ValueError, OSError):
-            continue
-        if image:
-            recorded[name] = image
-            refs.add(os.path.realpath(image))
-    try:
-        overlays = sorted(vm_state.OVERLAYS.glob("*.qcow2"))
-    except OSError:
-        overlays = []
-    for overlay in overlays:
-        backing = overlay_backing_file(overlay)
-        if backing is not None:
-            refs.add(os.path.realpath(backing))
-        elif overlay.stem not in recorded and not _has_no_backing(overlay):
-            unknown.append(overlay.stem)
-    return refs, unknown
-
-
 def prune_superseded(image_dir: Path) -> int:
     """Remove *image_dir*'s image files that are neither current nor used.
 
-    Returns the bytes freed.  Removes nothing while any overlay's
-    backing file is unknown.
+    Returns the bytes freed.  One that a create may have picked stays for
+    the next build, or `ltvm clean`, to remove.
     """
+    from . import artifact_users
+
     current = current_image(image_dir)
     if current is None:
         return 0
-    refs, unknown = referenced_images()
-    if unknown:
-        return 0
     freed = 0
-    for f in image_files(image_dir):
-        if f == current or os.path.realpath(f) in refs:
-            continue
-        try:
-            size = f.stat().st_size
-            f.unlink()
-        except OSError:
-            continue
-        freed += size
+    with artifact_lock.picked(image_dir) as picked:
+        users = artifact_users.scan()
+        for f in image_files(image_dir):
+            if picked or f == current or users.keeps(f):
+                continue
+            try:
+                size = f.stat().st_size
+                f.unlink()
+            except OSError:
+                continue
+            freed += size
     return freed
 
 
-def _has_no_backing(overlay: Path) -> bool:
+def has_no_backing(overlay: Path) -> bool:
     """True for a readable qcow2 that names no backing file at all."""
     try:
         with open(overlay, "rb") as f:

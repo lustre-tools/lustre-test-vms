@@ -32,13 +32,15 @@ from . import (
     host_dump,
     log_cuts,
     queue_base,
+    queue_collect,
     queue_summary,
     run_console,
+    run_end,
     run_record,
     suite_require,
     suite_run,
 )
-from .queue_base import FRAMEWORK_STEPS, STATE, subname, suite_label
+from .queue_base import STATE, subname, suite_label
 from .queue_job import Job
 
 SCHEMA = "ltvm-results/1"
@@ -256,24 +258,6 @@ class _Run:
             {"kind": kind, **({"node": node} if node else {}), "why": why}
         )
 
-    def stopped_in(self) -> tuple[str, str] | None:
-        """(suite, subtest) the run was in when it ended, from where the
-        logs end: where a node panicked, else the last subtest to start
-        that did not end."""
-        for node, (at, _) in self.panics.items():
-            for cut in reversed(self.scan(self.console_logs[node]).cuts):
-                if cut.start <= at < cut.end:
-                    return cut.suite, cut.test
-        ends = [
-            c
-            for log in [*self.console_logs.values(), *self.suite_logs]
-            if (c := self.scan(log).last_open())
-        ]
-        if not ends:
-            return None
-        last = max(ends, key=lambda c: c.epoch or 0)
-        return last.suite, last.test
-
     # -- what the document says of the run
 
     def crashes(self) -> list[dict[str, Any]]:
@@ -352,6 +336,14 @@ class _Run:
         ):
             self._miss("results", None, "the run left none, or no copy of them")
         crashes = self.crashes()
+        for crash in crashes:
+            # Not always the CRASH one: a subtest can pass and the next
+            # one hang on the dead node.
+            for t in rows:
+                if t["run"] == self.id and crash["node"] in t.get(
+                    "crashed", ()
+                ):
+                    crash["subtest"] = t["name"]
         captured = self.dir and _load(self.dir / failure_capture.RECORD)
         if captured:
             self.missing += captured.get("missing") or []
@@ -535,8 +527,6 @@ def _subtests(
     label = suite_label(job)
     out: list[dict[str, Any]] = []
     last = dict(last)
-    # Subtests a run stopped in that its results do not have.
-    found: dict[str, dict[str, Any]] = {}
     for run in runs:
         mine = [r for r in history if r.attempt is run.att]
         for made in [r for r in mine if r.path is None]:
@@ -569,27 +559,7 @@ def _subtests(
                     iteration=seen[key] if times[key] > 1 else 0,
                 )
             )
-        if run.att["verdict"] in (None, "done", "skip") or any(
-            not r.row.get("status") for r in mine
-        ):
-            continue
-        stopped = run.stopped_in()
-        if stopped and all(r.name != stopped[1] for r in mine):
-            suite, short = stopped
-            if short in found:
-                found[short]["final"] = False
-            found[short] = _subtest(
-                run,
-                {"suite": label, "name": f"test_{short}"},
-                [suite],
-                final=short not in last,
-                label=label,
-            )
-            out.append(found[short])
-    for short in missing:
-        if short not in found:
-            out.append(_row(f"test_{short}", "NOT_RUN"))
-    return out
+    return out + [_row(f"test_{short}", "NOT_RUN") for short in missing]
 
 
 def _row(name: str, status: str, **more: Any) -> dict[str, Any]:
@@ -640,7 +610,7 @@ def _subtest(
         **({"iteration": iteration} if iteration else {}),
         **({"suite": row["suite"]} if row["suite"] != label else {}),
         **({"within": row["within"]} if row.get("within") else {}),
-        **({"framework": True} if subname(name) in FRAMEWORK_STEPS else {}),
+        **({"framework": True} if suite_require.is_framework(name) else {}),
         **({"crashed": crashed} if crashed else {}),
         "logs": logs,
     }
@@ -714,7 +684,9 @@ def _run_state(root: Path) -> dict[str, Any]:
     state = said.get("state") or ("done" if done else "died")
     rebooted = said.get("rebooted") or []
     suites = results["suites"]
-    verdict = {"running": None}.get(state, "crash" if rebooted else state)
+    # A node can crash as the run ends, which leaves the run done.
+    crashed = rebooted and state != "done"
+    verdict = {"running": None}.get(state, "crash" if crashed else state)
     if verdict == "done" and suites:
         if all(s["status"] == "SKIP" for s in suites):
             verdict = "skip"
@@ -741,7 +713,11 @@ def _run_state(root: Path) -> dict[str, Any]:
     env = rec.get("env") or {}
     job = Job(
         id=run_id,
-        suite=rec.get("suite") or (suites[0]["name"] if suites else "?"),
+        suite=rec.get("suite")
+        or next((s["name"] for s in suites), "")
+        or next(
+            (c.suite for x in run_end.logs(root, run_id) for c in x.cuts), "?"
+        ),
         env=[f"{k}={v}" for k, v in env.items() if not _OURS.match(k)],
         tests=requested["tests"] if requested else None,
         state="running" if verdict is None else "done",
@@ -755,6 +731,19 @@ def _run_state(root: Path) -> dict[str, Any]:
         "vms": [],
         "jobs": [job],
     }
+
+
+def _name_interrupted(root: Path, jobs: list[Job]) -> None:
+    """Say of each run that broke off which subtest it was in, where the
+    queue did not record it: an earlier ltvm's, and a suite run's."""
+    for job in jobs:
+        for att in job.attempts:
+            if att.get("interrupted") or (
+                att.get("verdict") in (None, "done", "skip")
+            ):
+                continue
+            if inside := queue_collect.what_ran(root, job, att).stopped_in:
+                att["interrupted"] = inside
 
 
 def _read(path: Path) -> str:
@@ -817,6 +806,7 @@ def document(root: Path) -> dict[str, Any]:
     queue = (root / STATE).is_file()
     state = _queue_state(root) if queue else _run_state(root)
     jobs: list[Job] = state["jobs"]
+    _name_interrupted(root, jobs)
     cfg = state.get("config") or {}
     summary = queue_summary.summarize(root, state)
     finished = state.get("finished")
@@ -852,7 +842,16 @@ def document(root: Path) -> dict[str, Any]:
                         "its results could not be collected",
                     }
                 )
+        into["errors"] += [
+            {
+                "run": str(att["run_id"]),
+                "error": f"ended with: {att['verdict']}, in no known subtest",
+            }
+            for att in queue_summary.in_no_subtest(job, history)
+        ]
         label = results[job.id]
+        if alive and job.state == "running" and not job.attempts:
+            label = "pending"  # its machine is being made
         labels[tag].add(label)
         if label in ("pending", "running"):
             pending[tag] += len([t for t in job.tests or [] if t not in last])
@@ -948,9 +947,9 @@ def write(root: Path) -> dict[str, Any] | None:
     there without it, and document() can be asked again."""
     try:
         doc = document(root)
-        tmp = root / f".{FILE}.tmp"
-        tmp.write_text(json.dumps(doc, separators=(",", ":")) + "\n")
-        os.replace(tmp, root / FILE)
+        queue_base.write_whole(
+            root / FILE, json.dumps(doc, separators=(",", ":")) + "\n"
+        )
     except Exception as e:  # noqa: BLE001 - it must not cost the results
         print(f"warning: no {FILE} in {root}: {e!r}", file=sys.stderr)
         return None

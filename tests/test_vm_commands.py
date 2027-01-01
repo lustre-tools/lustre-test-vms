@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -17,7 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import qmp, vm_cluster, vm_commands
-from ltvm_pkg.deploy import premount_cleanup_script
+from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_state import (
@@ -449,6 +448,11 @@ def tmp_vmdir(tmp_path: Path) -> Path:
         patch("ltvm_pkg.vm_commands.OVERLAYS", overlays),
     ):
         yield tmp_path
+
+
+def _run(handler: Any, args: argparse.Namespace) -> int:
+    """*handler* as the command line runs it."""
+    return run_handler(handler, args, bool(getattr(args, "json", False)))
 
 
 def _seed_vm_files(
@@ -891,7 +895,7 @@ class TestCmdList:
         args = argparse.Namespace(json=True)
         # a is "running" (pid 100 live), b is stopped (pid 0)
         with patch(
-            "ltvm_pkg.vm_commands.is_running",
+            "ltvm_pkg.node_state.is_running",
             side_effect=lambda vm: vm.pid > 0,
         ):
             vm_commands.cmd_list(args)
@@ -913,7 +917,7 @@ class TestCmdList:
         VMInfo(name="full", ip="10.0.0.1", pid=100, vcpus=2, mem=1024).save()
         VMInfo(name="fine", ip="10.0.0.2", pid=101, vcpus=2, mem=1024).save()
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.node_state.is_running", return_value=True),
             patch(
                 "ltvm_pkg.vm_commands.run_state",
                 side_effect=lambda vm: (
@@ -970,7 +974,7 @@ class TestCmdList:
             owner_id="patch-watcher:abc",
         ).save()
         (tmp_vmdir / "sockets" / "broken.cluster").write_text("{")
-        with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
+        with patch("ltvm_pkg.node_state.is_running", return_value=False):
             vm_commands.cmd_list(argparse.Namespace(json=True))
         captured = capsys.readouterr()
         out = json.loads(captured.out)
@@ -1219,355 +1223,6 @@ class TestConsoleLogFollow:
             vm_commands.time, "sleep", side_effect=KeyboardInterrupt
         ):
             vm_commands._follow_console_log(vm, 1)  # must not raise
-
-
-# ── cmd_llmount ──────────────────────────────────────────
-
-
-LIBDIR = "/usr/lib64/lustre"
-_MOUNT_CMD = (
-    f"( {premount_cleanup_script(LIBDIR)} ) >/dev/null 2>&1;"
-    f" cd {LIBDIR}/tests && LUSTRE={LIBDIR} bash llmount.sh"
-)
-_CLEANUP_CMD = f"cd {LIBDIR}/tests && LUSTRE={LIBDIR} bash llmountcleanup.sh && lustre_rmmod"
-
-
-class TestCmdLlmount:
-    """cmd_llmount runs the correct remote commands and forwards exit codes."""
-
-    @pytest.fixture(autouse=True)
-    def drops(self) -> Iterator[list[dict[str, str]]]:
-        got: list[dict[str, str]] = []
-        with patch(
-            "ltvm_pkg.deploy.drop_page_cache",
-            side_effect=lambda nodes, out=None: got.append(nodes),
-        ):
-            yield got
-
-    @pytest.mark.parametrize(
-        ("cleanup", "rc", "dropped"),
-        [(False, 0, True), (False, 1, False), (True, 0, False)],
-    )
-    def test_a_mount_that_worked_drops_the_page_cache(
-        self,
-        tmp_vmdir: Path,
-        drops: list[dict[str, str]],
-        cleanup: bool,
-        rc: int,
-        dropped: bool,
-    ) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        r = MagicMock(returncode=rc, stdout="", stderr="")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=cleanup)
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
-            pytest.raises(SystemExit),
-        ):
-            vm_commands.cmd_llmount(args)
-        assert [list(d) for d in drops] == ([["live"]] if dropped else [])
-
-    def test_missing_vm_dies(self, tmp_vmdir: Path) -> None:
-        args = argparse.Namespace(name="ghost", timeout=300, cleanup=False)
-        with pytest.raises(SystemExit) as exc:
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 2  # EXIT_NOT_FOUND
-
-    @pytest.mark.parametrize("cleanup", [False, True])
-    def test_json_is_all_of_stdout(
-        self,
-        tmp_vmdir: Path,
-        capfd: pytest.CaptureFixture[str],
-        monkeypatch: pytest.MonkeyPatch,
-        cleanup: bool,
-    ) -> None:
-        """--json was ignored: the script's output was all of stdout."""
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(vm="live", cleanup=cleanup, json=True)
-        # capfd's own sys.stdout does not go through fd 1.
-        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
-
-        def ssh(*a: Any, stream: Any, **kw: Any) -> MagicMock:
-            print("script output", file=stream)
-            return MagicMock(returncode=3)
-
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch("ltvm_pkg.vm_commands.run_ssh", ssh),
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 3
-        sys.stdout.flush()
-        out, err = capfd.readouterr()
-        action = "unmount" if cleanup else "mount"
-        assert json.loads(out) == {"vm": "live", "action": action, "rc": 3}
-        assert "script output" in err
-
-    def test_json_error_goes_to_stderr(
-        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        args = argparse.Namespace(vm="ghost", json=True)
-        with pytest.raises(SystemExit) as exc:
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 2
-        out, err = capsys.readouterr()
-        assert out == ""
-        assert json.loads(err) == {"error": "VM 'ghost' not found"}
-
-    def test_json_error_for_a_vm_another_session_claimed(
-        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(vm="live", json=True)
-        held = vm_commands.vm_claim.ClaimHeld("live is claimed")
-        with (
-            patch("ltvm_pkg.vm_claim.check", side_effect=held),
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 1
-        out, err = capsys.readouterr()
-        assert out == ""
-        assert json.loads(err) == {"error": "live is claimed"}
-
-    def test_json_error_for_a_failed_pi_check(
-        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        vm = vm_commands.VMInfo.load("live")
-        vm.ost_pi = "512"
-        args = argparse.Namespace(vm="live", json=True)
-        with (
-            patch.object(vm_commands.VMInfo, "load", return_value=vm),
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch(
-                "ltvm_pkg.vm_commands.run_ssh",
-                return_value=MagicMock(returncode=0),
-            ),
-            patch(
-                "ltvm_pkg.nvme_pi.verify_mount",
-                side_effect=RuntimeError("no PI"),
-            ),
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 1
-        out, err = capsys.readouterr()
-        assert out == ""
-        assert json.loads(err) == {"error": "no PI"}
-
-    def test_not_running_dies(self, tmp_vmdir: Path) -> None:
-        _seed_vm_files(tmp_vmdir, "stopped")
-        args = argparse.Namespace(name="stopped", timeout=300, cleanup=False)
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=False),
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 4  # EXIT_UNREACHABLE
-
-    def test_default_mount_command(self, tmp_vmdir: Path) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=False)
-        r = MagicMock()
-        r.returncode = 0
-        r.stdout = ""
-        r.stderr = ""
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as mock_ssh,
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 0
-        mock_ssh.assert_called_once()
-        cmd_sent = mock_ssh.call_args[0][1]
-        assert cmd_sent == _MOUNT_CMD
-
-    def test_mount_takes_a_mounted_lustre_down_first(
-        self, tmp_vmdir: Path
-    ) -> None:
-        """Regression: llmount on a mounted VM ran dmsetup remove_all
-        while the targets still held their dm-flakey maps, so the maps
-        survived and llmount.sh failed with "mkfs.lustre FATAL: Unable
-        to build fs /dev/vdb".  It must unmount, then clear the maps,
-        then format -- as deploy-lustre --mount does."""
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=False)
-        r = MagicMock(returncode=0, stdout="", stderr="")
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as mock_ssh,
-            pytest.raises(SystemExit),
-        ):
-            vm_commands.cmd_llmount(args)
-        cmd = mock_ssh.call_args[0][1]
-        order = [
-            "bash llmountcleanup.sh",
-            'umount -f "$m"',
-            "lustre_rmmod",
-            "dmsetup remove_all",
-            "bash llmount.sh",
-        ]
-        assert [cmd.index(step) for step in order] == sorted(
-            cmd.index(step) for step in order
-        )
-        # The cleanup's output is noise; a failure in it must not stop
-        # llmount.sh, whose own error is the one worth reading.
-        cleanup, _, mount = cmd.rpartition(";")
-        assert cleanup.endswith(">/dev/null 2>&1")
-        assert "llmount.sh" in mount
-
-    def test_configure_test_disks_called_with_vm_topology(
-        self, tmp_vmdir: Path
-    ) -> None:
-        _seed_vm_files(tmp_vmdir, "live", mdt=1, ost=3)
-        args = argparse.Namespace(name="live", timeout=300, cleanup=False)
-        r = MagicMock()
-        r.returncode = 0
-        r.stdout = ""
-        r.stderr = ""
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch(
-                "ltvm_pkg.vm_commands.configure_test_disks"
-            ) as mock_configure,
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
-            pytest.raises(SystemExit),
-        ):
-            vm_commands.cmd_llmount(args)
-        mock_configure.assert_called_once()
-        args_passed, kwargs_passed = mock_configure.call_args
-        assert args_passed[1] == 1  # mdt_disks
-        assert args_passed[2] == 3  # ost_disks
-
-    def test_own_lnet_written_for_a_shmrdma_vm(self, tmp_vmdir: Path) -> None:
-        vm = _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=False)
-        r = MagicMock(returncode=0, stdout="", stderr="")
-        for shm, called in (("", False), ("auto", True)):
-            vm.shmrdma = shm
-            vm.save()
-            with (
-                patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-                patch("ltvm_pkg.vm_commands.configure_test_disks"),
-                patch("ltvm_pkg.vm_commands.configure_single_lnet") as lnet,
-                patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
-                pytest.raises(SystemExit),
-            ):
-                vm_commands.cmd_llmount(args)
-            assert lnet.called is called
-
-    def test_configure_test_disks_skipped_on_cleanup(
-        self, tmp_vmdir: Path
-    ) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=True)
-        r = MagicMock()
-        r.returncode = 0
-        r.stdout = ""
-        r.stderr = ""
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch(
-                "ltvm_pkg.vm_commands.configure_test_disks"
-            ) as mock_configure,
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
-            pytest.raises(SystemExit),
-        ):
-            vm_commands.cmd_llmount(args)
-        mock_configure.assert_not_called()
-
-    def test_cleanup_command(self, tmp_vmdir: Path) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=True)
-        r = MagicMock()
-        r.returncode = 0
-        r.stdout = ""
-        r.stderr = ""
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as mock_ssh,
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 0
-        cmd_sent = mock_ssh.call_args[0][1]
-        assert cmd_sent == _CLEANUP_CMD
-
-    def test_nonzero_exit_forwarded(self, tmp_vmdir: Path) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=False)
-        r = MagicMock()
-        r.returncode = 1
-        r.stdout = "mkfs.lustre FATAL: Unable to build fs\n"
-        r.stderr = ""
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 1
-
-    def test_timeout_plumbed_through(self, tmp_vmdir: Path) -> None:
-        import subprocess as _sp
-
-        _seed_vm_files(tmp_vmdir, "slow")
-        args = argparse.Namespace(name="slow", timeout=42, cleanup=False)
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch(
-                "ltvm_pkg.vm_commands.run_ssh",
-                side_effect=_sp.TimeoutExpired(cmd="ssh", timeout=42),
-            ),
-            pytest.raises(SystemExit) as exc,
-        ):
-            vm_commands.cmd_llmount(args)
-        assert exc.value.code == 3  # EXIT_TIMEOUT
-
-    def test_timeout_passed_to_run_ssh(self, tmp_vmdir: Path) -> None:
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=99, cleanup=False)
-        r = MagicMock()
-        r.returncode = 0
-        r.stdout = ""
-        r.stderr = ""
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as mock_ssh,
-            pytest.raises(SystemExit),
-        ):
-            vm_commands.cmd_llmount(args)
-        _, call_kwargs = mock_ssh.call_args
-        assert call_kwargs.get("timeout") == 99
-
-    @pytest.mark.parametrize("cleanup", [False, True])
-    def test_output_is_streamed(self, tmp_vmdir: Path, cleanup: bool) -> None:
-        """llmount.sh's output flows as it runs, not in one block at the end."""
-        import sys
-
-        _seed_vm_files(tmp_vmdir, "live")
-        args = argparse.Namespace(name="live", timeout=300, cleanup=cleanup)
-        r = MagicMock()
-        r.returncode = 0
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.configure_test_disks"),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as mock_ssh,
-            pytest.raises(SystemExit),
-        ):
-            vm_commands.cmd_llmount(args)
-        assert mock_ssh.call_args.kwargs["stream"] is sys.stdout
 
 
 # ── _seed_kdump_boot ─────────────────────────────────────
@@ -1993,49 +1648,9 @@ class TestCmdCrashCollectOutdir:
                 mod_dir=None,
                 json=False,
             )
-            # cmd_crash_collect now returns an error code (EXIT_ERROR)
-            # instead of raising SystemExit, so the outer JSON-aware
-            # wrapper can emit {"error": ...} cleanly.
-            rc = vm_commands.cmd_crash_collect(args)
-            assert rc != 0
+            assert _run(vm_commands.cmd_crash_collect, args) != 0
 
         assert Path(explicit).exists()
-
-
-# ── _handler_error ───────────────────────────────────────
-
-
-class TestHandlerError:
-    """_handler_error emits JSON to stdout or text to stderr based on
-    args.json, and returns the caller-supplied exit code."""
-
-    def test_json_mode_stdout(self, capsys: pytest.CaptureFixture[str]) -> None:
-        args = argparse.Namespace(json=True)
-        rc = vm_commands._handler_error(args, "boom", code=7)
-        assert rc == 7
-        captured = capsys.readouterr()
-        # JSON on stdout, not stderr
-        assert json.loads(captured.out) == {"error": "boom"}
-        assert captured.err == ""
-
-    def test_text_mode_stderr(self, capsys: pytest.CaptureFixture[str]) -> None:
-        args = argparse.Namespace(json=False)
-        rc = vm_commands._handler_error(args, "bad thing")
-        # Default code is EXIT_ERROR (1)
-        assert rc == 1
-        captured = capsys.readouterr()
-        assert captured.out == ""
-        assert "error: bad thing" in captured.err
-
-    def test_missing_json_attr_treated_as_false(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """args without a json attr: default to text mode (CLI callers
-        always set it, but the handler must not crash if a caller forgets).
-        """
-        args = argparse.Namespace()
-        vm_commands._handler_error(args, "oops")
-        assert "error: oops" in capsys.readouterr().err
 
 
 # ── _os_family_for_vm ────────────────────────────────────
@@ -2088,129 +1703,6 @@ class TestOsFamilyForVm:
         ):
             assert vm_commands._os_family_for_vm(vm) == "rhel"
         assert "cannot resolve target" in capsys.readouterr().err
-
-
-# ── _with_vm_stopped ─────────────────────────────────────
-
-
-class TestWithVmStopped:
-    """Context manager that stops a running VM for the duration of a
-    block then restarts it.  No-op if the VM isn't running."""
-
-    @pytest.fixture(autouse=True)
-    def _no_sync(self) -> Any:
-        with patch("ltvm_pkg.vm_commands._sync_guests") as sync:
-            self.sync = sync
-            yield
-
-    def _vm(self) -> VMInfo:
-        return VMInfo(name="co1-wvs", ip="10.0.0.10")
-
-    def test_guest_is_synced_before_it_stops(self) -> None:
-        """A snapshot taken after a power cut missed the guest's
-        unflushed writes."""
-        vm = self._vm()
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch(
-                "ltvm_pkg.vm_commands.kill_qemu",
-                side_effect=lambda v: self.sync.assert_called_once_with([vm]),
-            ) as kill,
-            patch("ltvm_pkg.vm_commands.launch_qemu"),
-            patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
-            patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                pass
-        kill.assert_called_once()
-
-    def test_noop_when_not_running(self) -> None:
-        """If the VM is stopped, _with_vm_stopped does nothing."""
-        vm = self._vm()
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=False),
-            patch("ltvm_pkg.vm_commands.kill_qemu") as mock_kill,
-            patch("ltvm_pkg.vm_commands.launch_qemu") as mock_launch,
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                pass
-        mock_kill.assert_not_called()
-        mock_launch.assert_not_called()
-
-    def test_running_is_stopped_then_restarted(self) -> None:
-        """Running VM: stop before block, relaunch + provision + kdump
-        after block (always, even on exception)."""
-        vm = self._vm()
-        calls: list[str] = []
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch(
-                "ltvm_pkg.vm_commands.kill_qemu",
-                side_effect=lambda v: calls.append("kill"),
-            ),
-            patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
-                side_effect=lambda v: calls.append("launch"),
-            ),
-            patch(
-                "ltvm_pkg.vm_commands.provision_vm_ssh",
-                side_effect=lambda v, t, **kw: calls.append("prov"),
-            ),
-            patch(
-                "ltvm_pkg.vm_commands._seed_kdump_boot",
-                side_effect=lambda v: calls.append("seed"),
-            ),
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                calls.append("inside")
-        assert calls == ["kill", "inside", "launch", "prov", "seed"]
-
-    def test_restart_after_inner_exception(self) -> None:
-        """Even when the block raises, the VM is restarted."""
-        vm = self._vm()
-        relaunch_called = {"n": 0}
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.kill_qemu"),
-            patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
-                side_effect=lambda v: relaunch_called.__setitem__(
-                    "n", relaunch_called["n"] + 1
-                ),
-            ),
-            patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
-            patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
-            pytest.raises(ValueError, match="inner"),
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                raise ValueError("inner")
-        assert relaunch_called["n"] == 1
-
-    def test_get_error_printed_on_restart_SystemExit(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """If restart itself die()s (SystemExit), the inner error
-        returned by get_error() is printed before re-raising."""
-        vm = self._vm()
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.kill_qemu"),
-            patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
-                side_effect=SystemExit("relaunch died"),
-            ),
-            patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
-            patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
-            pytest.raises(SystemExit),
-        ):
-            with vm_commands._with_vm_stopped(
-                vm,
-                "for test",
-                get_error=lambda: "inner snapshot error",
-            ):
-                pass
-        err = capsys.readouterr().err
-        assert "inner snapshot error" in err
 
 
 # ── cmd_start ────────────────────────────────────────────
@@ -2342,7 +1834,7 @@ class TestCmdExec:
     def test_no_command_is_an_error(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        rc = vm_commands.cmd_exec(self._args("x-none", []))
+        rc = _run(vm_commands.cmd_exec, self._args("x-none", []))
         assert rc == 1
         assert "requires a command" in capsys.readouterr().err
 
@@ -2351,7 +1843,7 @@ class TestCmdExec:
     ) -> None:
         _seed_vm_files(tmp_vmdir, "x-stopped")
         with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
-            rc = vm_commands.cmd_exec(self._args("x-stopped", ["true"]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-stopped", ["true"]))
         assert rc == 4
         assert "not running" in capsys.readouterr().err
 
@@ -2364,7 +1856,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
         ):
-            rc = vm_commands.cmd_exec(self._args("x-ok", ["echo", "a b"]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-ok", ["echo", "a b"]))
         assert rc == 3
         assert ssh.call_args.args[1] == "echo 'a b'"
         assert ssh.call_args.kwargs["timeout"] == 7
@@ -2376,7 +1868,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
         ):
-            vm_commands.cmd_exec(self._args("x-one", ["lctl dl | wc -l"]))
+            _run(vm_commands.cmd_exec, self._args("x-one", ["lctl dl | wc -l"]))
         assert ssh.call_args.args[1] == "lctl dl | wc -l"
 
     def test_timeout(
@@ -2390,7 +1882,7 @@ class TestCmdExec:
                 side_effect=subprocess.TimeoutExpired("ssh", 7),
             ),
         ):
-            rc = vm_commands.cmd_exec(self._args("x-slow", ["sleep 99"]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-slow", ["sleep 99"]))
         assert rc == 3
         assert "timeout after 7s" in capsys.readouterr().err
 
@@ -2405,7 +1897,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
         ):
-            rc = vm_commands.cmd_exec(args)
+            rc = _run(vm_commands.cmd_exec, args)
         assert rc == 0
         assert ssh.call_args.kwargs["stream"] is None
         out = json.loads(capsys.readouterr().out)
@@ -2427,10 +1919,10 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
         ):
-            rc = vm_commands.cmd_exec(self._args("x-lbug", ["dd ..."]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-lbug", ["dd ..."]))
             args = self._args("x-lbug", ["dd ..."])
             args.json = True
-            vm_commands.cmd_exec(args)
+            _run(vm_commands.cmd_exec, args)
         assert rc == 255
         captured = capsys.readouterr()
         assert "ltvm vm crash-collect x-lbug" in captured.err
@@ -2449,7 +1941,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
         ):
-            vm_commands.cmd_exec(self._args("x-boot", ["true"]))
+            _run(vm_commands.cmd_exec, self._args("x-boot", ["true"]))
         assert "crash-collect" not in capsys.readouterr().err
 
 
@@ -2465,7 +1957,7 @@ class TestCmdNmi:
         _seed_vm_files(tmp_vmdir, "nmi-stopped")
         args = argparse.Namespace(name="nmi-stopped", json=False)
         with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc == 4  # EXIT_UNREACHABLE
         assert "not running" in capsys.readouterr().err
 
@@ -2480,7 +1972,7 @@ class TestCmdNmi:
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as mock_ssh,
             patch("ltvm_pkg.vm_commands._qmp_nmi") as mock_nmi,
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc == 0
         # The first run_ssh call must enable all three panic sysctls; the
         # second waits for the crash kernel, which a VM just started may
@@ -2506,7 +1998,7 @@ class TestCmdNmi:
             ),
             patch("ltvm_pkg.vm_commands._qmp_nmi") as mock_nmi,
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc != 0
         # Must not attempt NMI injection after sysctl failure.
         mock_nmi.assert_not_called()
@@ -2531,14 +2023,13 @@ class TestCmdNmi:
             ),
             patch("ltvm_pkg.vm_commands._qmp_nmi") as mock_nmi,
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc == 0
         mock_nmi.assert_called_once()
         assert "set at boot" in capsys.readouterr().err
 
     @needs_proc
     def test_booted_with_reads_the_qemu_cmdline(self) -> None:
-        import sys
 
         from ltvm_pkg.qemu_run import NMI_PANIC_ARGS
 
@@ -2580,7 +2071,7 @@ class TestCmdNmi:
                 side_effect=RuntimeError("qmp busted"),
             ),
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc != 0
         assert "failed to inject NMI" in capsys.readouterr().err
 
@@ -2724,7 +2215,7 @@ class TestCmdSnapshot:
         with (
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
             patch("ltvm_pkg.vm_commands.run", return_value=run_fail),
-            pytest.raises(SystemExit),
+            pytest.raises(RuntimeError, match="disk busy"),
         ):
             vm_commands.cmd_snapshot(args)
 
@@ -2735,6 +2226,7 @@ class TestCmdSnapshot:
         args = argparse.Namespace(name="snap-del", tag=None, delete="v1")
         run_ok = MagicMock(returncode=0, stdout="", stderr="")
         with (
+            patch("ltvm_pkg.mem_snapshot.overlay_tags", return_value={"v1"}),
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok) as mock_run,
         ):
@@ -2820,12 +2312,6 @@ class TestCmdSet:
 class TestCmdRestore:
     """cmd_restore verifies the tag exists before stopping the VM."""
 
-    _SNAP_LIST_V1 = (
-        "Snapshot list:\n"
-        "ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n"
-        "1         v1                0 B 2024-01-01 12:00:00   00:00:00.000          0\n"
-    )
-
     def test_no_tag_lists_snapshots(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -2838,14 +2324,22 @@ class TestCmdRestore:
         cmd = mock_run.call_args.args[0]
         assert "snapshot" in cmd and "-l" in cmd
         assert "snapshots for list-snap" in capsys.readouterr().out
+        run_ok.returncode = 1
+        with (
+            patch("ltvm_pkg.vm_commands.run", return_value=run_ok),
+            pytest.raises(SystemExit),
+        ):
+            vm_commands.cmd_restore(args)
+        assert "cannot list" in capsys.readouterr().err
 
     def test_missing_tag_dies_before_stop(self, tmp_vmdir: Path) -> None:
         """A bad tag dies BEFORE we stop the VM -- a stopped VM with a
         failed restore is worse than a running VM with an error."""
         _seed_vm_files(tmp_vmdir, "res-bad")
         args = argparse.Namespace(name="res-bad", tag="nope")
-        run_ok = MagicMock(returncode=0, stdout=self._SNAP_LIST_V1, stderr="")
+        run_ok = MagicMock(returncode=0, stdout="", stderr="")
         with (
+            patch("ltvm_pkg.mem_snapshot.overlay_tags", return_value={"v1"}),
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok),
             patch("ltvm_pkg.vm_commands.kill_qemu") as mock_kill,
@@ -2859,8 +2353,9 @@ class TestCmdRestore:
     ) -> None:
         _seed_vm_files(tmp_vmdir, "res-ok")
         args = argparse.Namespace(name="res-ok", tag="v1")
-        run_ok = MagicMock(returncode=0, stdout=self._SNAP_LIST_V1, stderr="")
+        run_ok = MagicMock(returncode=0, stdout="", stderr="")
         with (
+            patch("ltvm_pkg.mem_snapshot.overlay_tags", return_value={"v1"}),
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok) as mock_run,
         ):
@@ -2893,7 +2388,7 @@ class TestCmdListRendering:
         v.save()
         args = argparse.Namespace(json=False)
         with patch(
-            "ltvm_pkg.vm_commands.is_running",
+            "ltvm_pkg.node_state.is_running",
             side_effect=lambda vm: vm.pid > 0,
         ):
             vm_commands.cmd_list(args)
@@ -2923,7 +2418,7 @@ class TestCmdListMemory:
         VMInfo(name="mem-a", ip="10.0.0.6", pid=42, vcpus=2, mem=4096).save()
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
@@ -2938,7 +2433,7 @@ class TestCmdListMemory:
     ) -> None:
         VMInfo(name="mem-b", ip="10.0.0.7", pid=0, vcpus=2, mem=4096).save()
         with patch(
-            "ltvm_pkg.vm_commands.is_running", side_effect=lambda vm: False
+            "ltvm_pkg.node_state.is_running", side_effect=lambda vm: False
         ):
             vm_commands.cmd_list(argparse.Namespace(json=False))
         out = capsys.readouterr().out
@@ -2951,7 +2446,7 @@ class TestCmdListMemory:
         VMInfo(name="mem-c", ip="10.0.0.8", pid=42, vcpus=2, mem=4096).save()
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
@@ -2998,16 +2493,14 @@ class TestCmdListBudget:
         budget = MemoryBudget(27107, "cgroup memory.max", 2710, 1.0)
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
             patch(
                 "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
             ),
-            patch(
-                "ltvm_pkg.vm_commands._host_total_mem_mb", return_value=64000
-            ),
+            patch("ltvm_pkg.meminfo.total", return_value=64000 << 20),
         ):
             vm_commands.cmd_list(argparse.Namespace(json=True))
             data = json.loads(capsys.readouterr().out)
@@ -3032,7 +2525,7 @@ class TestCmdListBudget:
         budget = MemoryBudget(49152, "MemTotal", 8192, 1.0)
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
@@ -3071,7 +2564,7 @@ class TestCmdListBudget:
         budget = MemoryBudget(11264, "MemTotal", 1024, 2.0)
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),

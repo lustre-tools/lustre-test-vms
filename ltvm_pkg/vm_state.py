@@ -14,10 +14,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from . import whpx_state
-from .lockfiles import lock_file
+from .lockfiles import lock_file, remove_held
 from .nic_spec import NicSpec, NicSpecError, load_stored, parse_speed
 from .qemu_config import QEMU_PREFIX, qemu_bin_dir
 
@@ -635,6 +635,9 @@ EXIT_UNREACHABLE = 4
 # failed, but a requested subtest did not pass (or, with --require ran,
 # did not run).
 EXIT_UNMET = 5
+# suite run --wait: a subtest ran far past its usual time, so the wait
+# ended with the run still going.
+EXIT_HUNG = 6
 
 
 # ── VM data ──────────────────────────────────────────────
@@ -643,6 +646,12 @@ EXIT_UNMET = 5
 def remote_dir() -> Path:
     """Where the copies of other hosts' VM records live."""
     return SOCKETS / "remote"
+
+
+def has_record(name: str) -> bool:
+    """Whether VM *name* exists, here or on another host that this one
+    drives."""
+    return any((d / f"{name}.info").exists() for d in (SOCKETS, remote_dir()))
 
 
 @dataclass
@@ -739,6 +748,9 @@ class VMInfo:
     # --guest-reclaim / --no-guest-reclaim, the same way ([memory]
     # guest_reclaim).  See guest_reclaim.py.
     guest_reclaim: bool | None = None
+    # --init-on-free / --no-init-on-free, None for what guest reclaim
+    # makes of it.
+    init_on_free: bool | None = None
     # --kdump / --no-kdump: True or False as the VM asked, None for the
     # host's default ([crash] kdump in /etc/ltvm.conf).  See host_dump.py.
     kdump: bool | None = None
@@ -1025,6 +1037,7 @@ class VMInfo:
             f"NO_KSM={int(self.no_ksm)}\n"
             f"PAGE_REPORTING={'' if self.page_reporting is None else int(self.page_reporting)}\n"
             f"GUEST_RECLAIM={'' if self.guest_reclaim is None else int(self.guest_reclaim)}\n"
+            f"INIT_ON_FREE={'' if self.init_on_free is None else int(self.init_on_free)}\n"
             f"KDUMP={'' if self.kdump is None else int(self.kdump)}\n"
             f"SHMRDMA={self.shmrdma}\n"
             f"SHMRDMA_KMOD={'' if self.shmrdma_kmod is None else int(self.shmrdma_kmod)}\n"
@@ -1065,13 +1078,21 @@ class VMInfo:
         on the same VM (cluster deploy + a manual `ltvm start`).  Without this
         lock, both read the same text, both rename, the second write wins and
         the first update is silently lost.
+
+        `cluster create` locks the cluster's name with it, which has no
+        .info, and an update can come after the VM's destroy.  Nobody
+        would remove the file of either, so it goes with the lock.
         """
         try:
             SOCKETS.mkdir(parents=True, exist_ok=True)
         except PermissionError:
             pass  # lock_file escalates to create the file if it must
         with lock_file(self._lock_path, noninteractive=noninteractive):
-            yield
+            try:
+                yield
+            finally:
+                if not has_record(self.name):
+                    remove_held(self._lock_path)
 
     def _update_fields(
         self, fields: dict, *, noninteractive: bool = False
@@ -1160,8 +1181,18 @@ class VMInfo:
             path = remote_dir() / f"{name}.info"
         if not path.exists():
             raise VMNotFound(name)
+        try:
+            return VMInfo._parse(name, path.read_text())
+        except ValueError as e:
+            raise RecordError(
+                f"{e} (in the record of VM '{name}', {path}: it is "
+                f"damaged, or a newer ltvm wrote it)"
+            ) from e
+
+    @staticmethod
+    def _parse(name: str, text: str) -> VMInfo:
         vals = {}
-        for line in path.read_text().splitlines():
+        for line in text.splitlines():
             if "=" in line:
                 k, v = line.split("=", 1)
                 vals[k] = v
@@ -1250,6 +1281,11 @@ class VMInfo:
                 if vals.get("GUEST_RECLAIM")
                 else None
             ),
+            init_on_free=(
+                vals["INIT_ON_FREE"] == "1"
+                if vals.get("INIT_ON_FREE")
+                else None
+            ),
             kdump=vals["KDUMP"] == "1" if vals.get("KDUMP") else None,
             shmrdma=vals.get("SHMRDMA", ""),
             shmrdma_kmod=(
@@ -1303,6 +1339,26 @@ def _load_speed(raw: str) -> int | None:
     except NicSpecError:
         log.warning("ignoring unreadable ETH0_SPEED=%s", raw)
         return None
+
+
+class CommandError(RuntimeError):
+    """A command's error and exit code, which run_handler reports.
+
+    *json_line*: the stream, "stdout" or "stderr", on which --json prints
+    it as one line, for the commands that always did.
+    """
+
+    def __init__(
+        self, msg: str, code: int = EXIT_ERROR, json_line: str = ""
+    ) -> None:
+        super().__init__(msg)
+        self.exit_code = code
+        self.json_line = json_line
+
+
+class RecordError(RuntimeError, ValueError):
+    """A VM's or a cluster's record that does not load: damaged, or
+    written by an ltvm that knows more than this one."""
 
 
 class VMNotFound(Exception):
@@ -1435,6 +1491,11 @@ class ClusterInfo:
     # in a run.
     mdt_placement: str = ""
 
+    # Whether this is load_nodes()'s record of one VM, and how a command
+    # on it starts, for messages.  Not fields: the file has neither.
+    single: ClassVar[bool] = False
+    command: ClassVar[str] = "ltvm cluster"
+
     @property
     def path(self) -> Path:
         return SOCKETS / f"{self.name}.cluster"
@@ -1472,33 +1533,28 @@ class ClusterInfo:
             raise ClusterNotFound(name)
         try:
             data = json.loads(path.read_text())
-        except (json.JSONDecodeError, OSError) as e:
-            # Corrupt cluster state file -- surface a clean error instead
-            # of a raw JSONDecodeError traceback so the user can see what
-            # to do (delete or restore the file).
-            raise RuntimeError(
-                f"corrupt cluster state at {path}: {e}\n"
-                f"  remove the file and recreate the cluster with `ltvm cluster create`"
+            if not isinstance(data, dict) or "nodes" not in data:
+                raise ValueError("missing 'nodes'")
+            if not isinstance(data["nodes"], list):
+                raise ValueError("'nodes' is not a list")
+            return ClusterInfo(
+                name=data.get("name", name),
+                nodes=data["nodes"],
+                owner_id=data.get("owner_id"),
+                ip_family=data.get("ip_family", ""),
+                ost_count=int(data.get("ost_count", 0) or 0),
+                fstype=str(data.get("fstype", "") or ""),
+                fstypes=dict(data.get("fstypes") or {}),
+                mdt_placement=str(data.get("mdt_placement", "") or ""),
             )
-        if not isinstance(data, dict) or "nodes" not in data:
-            # Same contract as the JSON case above: a truncated or
-            # hand-edited .cluster file must produce an actionable
-            # error, not a bare KeyError from deep inside a listing.
-            raise RuntimeError(
-                f"corrupt cluster state at {path}: missing 'nodes'\n"
+        except (ValueError, TypeError, OSError) as e:
+            # A truncated, hand-edited or newer file: an error that says
+            # what to do, not a traceback from deep inside a listing.
+            raise RecordError(
+                f"corrupt cluster state at {path}: {e}\n"
                 f"  remove the file and recreate the cluster with "
                 f"`ltvm cluster create`"
-            )
-        return ClusterInfo(
-            name=data.get("name", name),
-            nodes=data["nodes"],
-            owner_id=data.get("owner_id"),
-            ip_family=data.get("ip_family", ""),
-            ost_count=int(data.get("ost_count", 0) or 0),
-            fstype=str(data.get("fstype", "") or ""),
-            fstypes=dict(data.get("fstypes") or {}),
-            mdt_placement=str(data.get("mdt_placement", "") or ""),
-        )
+            ) from e
 
     @staticmethod
     def all_names() -> list[str]:
@@ -1510,12 +1566,11 @@ class ClusterInfo:
         `cluster create` saves the record only after every node exists,
         so a create in progress is never orphaned.
         """
-        nodes = self.get_nodes()
-        return bool(nodes) and not any(
-            (d / f"{n.name}.info").exists()
-            for n in nodes
-            for d in (SOCKETS, remote_dir())
-        )
+        return bool(self.nodes) and len(self.missing()) == len(self.nodes)
+
+    def missing(self) -> list[str]:
+        """The nodes whose VMs are gone, those on other hosts included."""
+        return [n.name for n in self.get_nodes() if not has_record(n.name)]
 
     def get_nodes(self) -> list[ClusterNode]:
         """Parse the stored node dicts into ClusterNode objects.
@@ -1530,7 +1585,7 @@ class ClusterInfo:
         out: list[ClusterNode] = []
         for n in self.nodes:
             if not isinstance(n, dict):
-                raise RuntimeError(
+                raise RecordError(
                     f"corrupt cluster state for {self.name!r}: "
                     f"node entry is {type(n).__name__}, expected object"
                 )
@@ -1543,13 +1598,20 @@ class ClusterInfo:
                     ", ".join(extra),
                 )
             try:
-                out.append(
-                    ClusterNode(**{k: v for k, v in n.items() if k in known})
-                )
+                node = ClusterNode(**{k: v for k, v in n.items() if k in known})
+                for key, kind in (
+                    ("name", str),
+                    ("roles", list),
+                    ("mdt_disks", int),
+                    ("ost_disks", int),
+                ):
+                    if not isinstance(value := getattr(node, key), kind):
+                        raise TypeError(f"a node's {key!r} is {value!r}")
+                out.append(node)
             except TypeError as e:
-                raise RuntimeError(
+                raise RecordError(
                     f"corrupt cluster state for {self.name!r}: {e}"
-                )
+                ) from e
         return out
 
     def mgs_node(self) -> ClusterNode:
@@ -1591,21 +1653,43 @@ class ClusterInfo:
         return clients[0] if clients else self.mgs_node()
 
 
-def drop_orphan_clusters(members: set[str]) -> list[str]:
-    """Remove the records of clusters listing any of `members` whose
-    member VMs are all gone, and return their names.  A record that
-    cannot be read is left for `ltvm doctor` to report.
+class _OneNode(ClusterInfo):
+    """load_nodes()'s record of a single VM."""
+
+    single = True
+    command = "ltvm"
+
+    def save(self) -> None:
+        raise RuntimeError(f"{self.name} is a single VM, not a cluster")
+
+
+def load_nodes(name: str, kind: str = "") -> ClusterInfo:
+    """The record of *name*, a cluster or a single VM.
+
+    Code that works on a cluster's nodes then does the same for a VM: to
+    it, a VM is a cluster of one node that holds every role.  That record
+    is made here from the VM's own, and cannot be saved.  Use it for which
+    nodes there are, their roles and their disks.
+
+    It has none of the settings that `cluster deploy` records (the OST
+    count, the backends, the address family, the MDT placement): a VM
+    keeps those it has in its cfg/local.sh.
+
+    A cluster comes first where a VM has the same name.  *kind* ("vm" or
+    "cluster") is for a command that names one of the two.  Raises
+    VMNotFound or ClusterNotFound.
     """
-    dropped: list[str] = []
-    for cname in ClusterInfo.all_names():
+    if kind != "vm":
         try:
-            cluster = ClusterInfo.load(cname)
-            if not any(n.name in members for n in cluster.get_nodes()):
-                continue
-            if not cluster.orphaned():
-                continue
-        except (ClusterNotFound, RuntimeError, ValueError):
-            continue
-        cluster.path.unlink(missing_ok=True)
-        dropped.append(cname)
-    return dropped
+            return ClusterInfo.load(name)
+        except ClusterNotFound:
+            if kind:
+                raise
+    vm = VMInfo.load(name)
+    node = {
+        "name": vm.name,
+        "roles": ["mgs", "mds", "oss", "client"],
+        "mdt_disks": vm.mdt_disks,
+        "ost_disks": vm.ost_disks,
+    }
+    return _OneNode(name=vm.name, nodes=[node], owner_id=vm.owner_id)

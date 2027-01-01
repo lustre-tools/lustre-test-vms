@@ -486,55 +486,6 @@ class TestConfigureFstype:
         assert disk_idx < fst_idx
 
 
-class TestMountCleanup:
-    def _cleanup_script(self) -> str:
-        vm = _vm()
-        with (
-            patch.object(dp.VMInfo, "load", return_value=vm),
-            patch.object(dp, "run_ssh") as ssh,
-        ):
-            ssh.return_value = SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            )
-            dp.lustre_mount_vm("co7-zfs", "rhel")
-        return ssh.call_args_list[0][0][1]
-
-    def test_zpools_are_exported(self) -> None:
-        """An imported pool holds its vdev open, so the next format
-        fails with "apparently in use by the system"."""
-        script = self._cleanup_script()
-        assert "zpool export" in script
-        assert "zpool list" in script
-
-    def test_sweep_is_unconditional(self) -> None:
-        """Regression: gating this on fstype == "zfs" broke the
-        direction that matters most.  Switching a VM from ZFS back to
-        ldiskfs is exactly when the leftover pools are still imported
-        and exactly when a zfs-only guard would skip them -- mkfs.lustre
-        then fails on /dev/vdb.  It runs as unconditionally as the
-        dmsetup sweep beside it."""
-        script = self._cleanup_script()
-        assert "command -v zpool" in script
-        assert "dmsetup remove_all" in script
-        # No fstype branch left to get wrong.
-        import inspect
-
-        sig = inspect.signature(dp.lustre_mount_vm)
-        assert "fstype" not in sig.parameters
-
-    def test_zfs_module_is_dropped_after_lustre_rmmod(self) -> None:
-        """llmount.sh reloads zfs.ko, and this is what makes a
-        newly-deployed ZFS of a different version actually take
-        effect.  Order matters: osd_zfs sits on top of it."""
-        script = self._cleanup_script()
-        assert script.index("lustre_rmmod") < script.index("modprobe -r zfs")
-
-    def test_export_not_destroy(self) -> None:
-        """formatall reformats with --reformat anyway; destroying would
-        discard a pool someone deliberately left in place."""
-        assert "zpool destroy" not in self._cleanup_script()
-
-
 # ── cluster ──────────────────────────────────────────────
 
 
@@ -643,14 +594,15 @@ class TestPublish:
         other = _zfs_asset_name("rocky9", "x86_64", "5.14.0-611.el9", "2.2.7")
         assert n != other
 
-    def test_kernel_asset_excludes_zfs(self) -> None:
+    def test_kernel_asset_excludes_zfs(self, tmp_path: Path) -> None:
         """Without this every base fetcher pays for a ZFS they never
         asked for -- the same bug mofed-kmods hit."""
-        src = Path("ltvm_pkg/release_package.py").read_text()
-        kern_block = src[
-            src.index("# ---- kernel asset") : src.index("# ---- image asset")
-        ]
-        assert '"--exclude",\n            f"{kernel_rel}/zfs",' in kern_block
+        from ltvm_pkg.release_package import _kernel_members
+
+        (tmp_path / "zfs" / "2.4.0").mkdir(parents=True)
+        members = _kernel_members(tmp_path)
+        assert "vmlinuz" in members
+        assert "zfs" not in members
 
 
 # ── the CLI's --zfs / --fstype interaction ───────────────
@@ -957,6 +909,7 @@ class TestZfsArcCap:
             ("1GiB", 1024),
             ("768M", 768),
             ("768", 768),  # a bare number is MiB
+            ("1.5G", 1536),
             ("65536K", 64),
             ("25%", 512),
             (" 30% ", 614),
@@ -972,7 +925,7 @@ class TestZfsArcCap:
         assert dp.zfs_arc_max_bytes(2048, setting) is None
 
     @pytest.mark.parametrize(
-        "setting", ["lots", "1.5G", "0%", "100%", "32M", "2G", "4G", "-1G"]
+        "setting", ["lots", "1,5G", "0%", "100%", "32M", "2G", "4G", "-1G"]
     )
     def test_refuses_what_zfs_would_ignore(self, setting: str) -> None:
         with pytest.raises(ValueError):

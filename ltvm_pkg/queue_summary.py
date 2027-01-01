@@ -20,10 +20,9 @@ from . import (
     suite_shape,
 )
 from .queue_base import (
-    FRAMEWORK_STEPS,
     _fmt,
     job_shape,
-    retry_exclusions,
+    sibling_exclusions,
     subname,
     suite_label,
     wait_label,
@@ -67,7 +66,7 @@ def job_history(
     others = set(job.except_ or []) - set(job.tests or [])
     protected: set[str] = set()
     for att in job.attempts:
-        excluded = others | set(retry_exclusions(job, att.get("only")))
+        excluded = others | set(sibling_exclusions(job, att.get("only")))
         if att.get("dest") and (
             not att.get("timewarp_requested") or not att.get("collection_error")
         ):
@@ -110,7 +109,8 @@ def job_history(
                 "suite": suite_label(job),
                 "name": f"test_{stopped}",
                 "status": None,
-                "error": f"guest run {att['verdict']} after this subtest started",
+                "error": att.get("hung")
+                or f"guest run {att['verdict']} after this subtest started",
                 "job": job.id,
             }
             history.append(Result(att, stopped, row))
@@ -120,7 +120,7 @@ def job_history(
 
 def not_run(job: Job, results: dict[str, dict[str, Any]]) -> list[str]:
     """Planned subtests with no result at all: the suite stopped early,
-    or a retry began past them.  A finished run leaves every planned
+    or a later run began past them.  A finished run leaves every planned
     subtest a result, a skip included."""
     if job.state not in ("done", "failed") or job.tests is None:
         return []
@@ -222,6 +222,24 @@ def outer_results(
     return out
 
 
+def broke_off(att: dict[str, Any]) -> bool:
+    """Whether the attempt's run ended before its time: it crashed, hung,
+    died, or could not be started or copied.  An eviction is ltvm's own
+    doing."""
+    return att.get("verdict") not in (None, "done", "skip", "evicted")
+
+
+def in_no_subtest(job: Job, history: list[Result]) -> list[dict[str, Any]]:
+    """The attempts before the last that broke off in no known subtest,
+    so that no subtest's result says it."""
+    known = [r.attempt for r in history if not r.row.get("status")]
+    return [
+        a
+        for a in job.attempts[:-1]
+        if broke_off(a) and not any(a is k for k in known)
+    ]
+
+
 def job_label(
     job: Job,
     results: dict[str, dict[str, Any]],
@@ -235,9 +253,13 @@ def job_label(
     if any(a.get("uncollected_failure") for a in job.attempts):
         return "fail"
     if last in ("done", "skip"):
-        bad = missing or any(
-            not r.get("status") or r["status"] not in ("PASS", "SKIP")
-            for r in results.values()
+        bad = (
+            missing
+            or any(broke_off(a) for a in job.attempts)
+            or any(
+                not r.get("status") or r["status"] not in ("PASS", "SKIP")
+                for r in results.values()
+            )
         )
         if bad:
             return "fail"
@@ -417,7 +439,8 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         )
 
     for job in jobs:
-        res = results[job.id] = job_results(qdir, job)
+        history, res = job_history(qdir, job)
+        results[job.id] = res
         missing = not_run(job, res)
         label = job_label(job, res, missing)
         tag = job.tag or job.suite
@@ -429,10 +452,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             st = r.get("status")
             if job.outer and name == suite_label(job):
                 continue  # outer_results
-            if name.rpartition("/")[2] in FRAMEWORK_STEPS and st in (
-                "PASS",
-                "SKIP",
-            ):
+            if name.rpartition("/")[
+                2
+            ] in suite_require.FRAMEWORK_ROWS and st in ("PASS", "SKIP"):
                 continue
             if not st:
                 s["unfinished"] += 1
@@ -466,6 +488,16 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
                         "job": job.id,
                     }
                 )
+        failures += [
+            {
+                "suite": suite_label(job),
+                "name": f"run {att['run_id']}",
+                "status": att["verdict"],
+                "error": "in no known subtest",
+                "job": job.id,
+            }
+            for att in in_no_subtest(job, history)
+        ]
         if check_placed and job.placed and label == "skip":
             # The suite skipped itself before any subtest (too few
             # clients for it, say): every placed subtest went unrun.

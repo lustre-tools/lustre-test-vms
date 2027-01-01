@@ -429,69 +429,13 @@ def prune(
 # ------------------------------------------------------------------
 
 
-def _stat_field(path: Path, name: str) -> int:
-    try:
-        for line in path.read_text().splitlines():
-            key, _, value = line.partition(" ")
-            if key == name:
-                return int(value)
-    except (OSError, ValueError):
-        pass
-    return 0
-
-
-def _cgroup_headroom(
-    root: Path = Path("/sys/fs/cgroup"),
-    proc_cgroup: Path = Path("/proc/self/cgroup"),
-) -> int | None:
-    """What this process's cgroup (v2) may still use, the least over it
-    and its parents that have a memory limit: a CI job in a limited
-    cgroup sees the host's MemAvailable."""
-    try:
-        rel = next(
-            (
-                line[3:]
-                for line in proc_cgroup.read_text().splitlines()
-                if line.startswith("0::")
-            ),
-            "/",
-        )
-    except OSError:
-        rel = "/"
-    d = root / rel.strip().lstrip("/")
-    room: int | None = None
-    while True:
-        try:
-            limit = (d / "memory.max").read_text().strip()
-            if limit.isdigit():
-                used = int((d / "memory.current").read_text().strip())
-                # page cache the kernel would reclaim is not in use
-                used -= _stat_field(d / "memory.stat", "inactive_file")
-                left = max(0, int(limit) - used)
-                room = left if room is None else min(room, left)
-        except (OSError, ValueError):
-            pass
-        if d == root or root not in d.parents:
-            return room
-        d = d.parent
-
-
 def mem_available() -> int | None:
-    """MemAvailable from /proc/meminfo, less if the cgroup's memory
-    limit leaves less, or None where there is no figure."""
-    avail = None
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    avail = int(line.split()[1]) * 1024
-                    break
-    except (OSError, ValueError, IndexError):
-        pass
-    if avail is None:
-        return None
-    room = _cgroup_headroom()
-    return avail if room is None else min(avail, room)
+    """What builds may take, in bytes: a CI job in a cgroup with a limit
+    sees the host's MemAvailable.  None where there is no figure."""
+    from .host_memory import own_available_mb
+
+    mb = own_available_mb()
+    return None if mb is None else mb << 20
 
 
 def build_bytes(make_jobs: int) -> int:

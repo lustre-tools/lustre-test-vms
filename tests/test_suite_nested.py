@@ -529,7 +529,7 @@ class TestResults:
         assert [f["suite"] for f in s["failures"]] == ["sanity-compr"]
         assert s["result"] == "fail"
 
-    def test_a_retry_goes_on_from_the_inner_subtest(
+    def test_a_crash_goes_on_after_the_inner_subtest(
         self, tree: Path, tmp_path: Path
     ) -> None:
         crash = {
@@ -537,12 +537,17 @@ class TestResults:
             "results": [("1", "PASS", 3), ("2", "PASS", 3)],
             "unfinished": "3a",
         }
-        q, s = _run(tree, tmp_path, [[crash, _done("3a 3b 4 5 51f")]])
+        q, s = _run(tree, tmp_path, [[crash, _done("3b 4 5 51f")]])
         (job,) = q.state["jobs"]
-        assert job.attempts[1]["only"] == ["3a", "3b", "4", "5", "51f"]
-        assert s["failures"] == [] and s["result"] == "pass"
+        assert job.attempts[1]["only"] == ["3b", "4", "5", "51f"]
+        assert [
+            (f["suite"], f["name"], f["status"]) for f in s["failures"]
+        ] == [
+            ("sanity-compr/sanity", "test_3a", "unfinished"),
+            ("sanity-compr", "test_sanity", "FAIL"),
+        ]
         by = dict(zip(s["suite_tags"], s["suites"]))
-        assert by["sanity-compr.sanity"]["pass"] == 7
+        assert by["sanity-compr.sanity"]["pass"] == 6
 
     def test_an_outer_pass_with_nothing_inside_is_no_pass(
         self, tree: Path, tmp_path: Path

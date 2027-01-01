@@ -14,6 +14,7 @@ import pytest
 
 from ltvm_pkg import vm_claim, vm_commands
 from ltvm_pkg.cli.claim import cmd_claim, cmd_release
+from tests.settled import settled
 
 
 @pytest.fixture
@@ -265,6 +266,20 @@ class TestClaims:
         # The file stays: another user may not recreate it in a 1777 dir.
         assert (vm_claim.CLAIMS_DIR / "vm1").exists()
 
+    def test_clear_leaves_a_claim_made_since(self, session) -> None:
+        """Regression: `doctor --fix` dropped the claim of a session that
+        took the VM over after doctor had looked."""
+        stale, _ = vm_claim.claim("vm1", owner="gone", ttl=1e-9)
+        assert not stale.live()
+        mine, _ = vm_claim.claim("vm1", owner="mine", pid=os.getpid())
+        assert not vm_claim.clear(stale)
+        assert vm_claim.load("vm1") == mine
+        vm_claim.release("vm1", owner="mine")
+        assert not vm_claim.clear(stale)
+        stale, _ = vm_claim.claim("vm1", owner="gone", ttl=1e-9)
+        assert vm_claim.clear(stale)
+        assert vm_claim.load("vm1") is None
+
     def test_symlinked_claim_file_refused(
         self, session, tmp_path: Path
     ) -> None:
@@ -395,15 +410,15 @@ class TestCli:
 def test_doctor_check_creates_dir_and_clears_stale(session, dead_pid, capsys):
     vm_claim.CLAIMS_DIR.rmdir()
     # Missing under a VM_DIR we can write: the first claim makes it.
-    found, failed = vm_commands._check_claims(fix=False)
-    assert (found, failed) == (0, 0)
-    assert "not set up yet" in capsys.readouterr().out
-    found, failed = vm_commands._check_claims(fix=True)
+    issues, (note, *_), _ = settled(vm_commands._check_claims())
+    assert not issues and "not set up yet" in note
+    _, _, failed = settled(vm_commands._check_claims(), fix=True)
     assert failed == 0 and vm_claim.claims_dir_ok()
     session("a", dead_pid)
     vm_claim.claim("vm1")
-    assert vm_commands._check_claims(fix=True) == (0, 0)
-    assert "stale claim: vm1" in capsys.readouterr().out
+    issues, (note, *_), failed = settled(vm_commands._check_claims(), fix=True)
+    assert not issues and not failed
+    assert "stale claim: vm1" in note
     assert vm_claim.load("vm1") is None
 
 
@@ -412,8 +427,8 @@ def test_doctor_a_dir_only_root_can_fix_is_an_issue(
 ) -> None:
     vm_claim.CLAIMS_DIR.chmod(0o755)
     monkeypatch.setattr(vm_claim, "claims_dir_self_heals", lambda: False)
-    assert vm_commands._check_claims(fix=False) == (1, 0)
-    assert "VM claims unavailable" in capsys.readouterr().out
+    (issue,), _, _ = settled(vm_commands._check_claims())
+    assert "VM claims unavailable" in issue
 
 
 def test_doctor_an_own_dir_of_the_wrong_mode_is_not_an_issue(capsys) -> None:
@@ -421,9 +436,10 @@ def test_doctor_an_own_dir_of_the_wrong_mode_is_not_an_issue(capsys) -> None:
     owns it; the first claim chmods it, so doctor only says so."""
     vm_claim.CLAIMS_DIR.chmod(0o755)
     assert vm_claim.claims_dir_self_heals()
-    assert vm_commands._check_claims(fix=False) == (0, 0)
-    assert "not set up yet" in capsys.readouterr().out
-    assert vm_commands._check_claims(fix=True) == (0, 0)
+    issues, (note, *_), _ = settled(vm_commands._check_claims())
+    assert not issues and "not set up yet" in note
+    issues, _, failed = settled(vm_commands._check_claims(), fix=True)
+    assert not issues and not failed
     assert vm_claim.claims_dir_ok()
 
 

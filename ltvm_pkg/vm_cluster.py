@@ -14,54 +14,46 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from . import (
-    admission,
+    fast_copy,
     host_dump,
-    host_memory,
     interrupts,
+    node_state,
     numa_dist,
-    refusal_log,
     remote_host,
     shmrdma_req,
     vm_claim,
+    vm_net,
     whpx_create,
 )
-from . import guest_reclaim as _reclaim
 from .admission import room_for
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
     host_node_problem,
-    is_running,
-    run,
     shared_numa_problem,
 )
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
-    SSH_KEEPALIVE_OPTS,
     SSH_OPTS,
     nic_network_problem,
     run_ssh,
     ssh_wait_budget,
     ssh_wait_cap,
     sshpass_argv,
-    sshpass_ssh_argv,
 )
 from .vm_options import VMOptions
 from .vm_owner import resolve_owner_id
 from .vm_state import (
     CLUSTER_SSH_TIMEOUT,
     DEFAULT_TARGET,
-    EXIT_TIMEOUT,
-    EXIT_UNREACHABLE,
     MDT_PLACEMENTS,
     SHARED_DISK_CACHE,
     SOCKETS,
@@ -1039,24 +1031,13 @@ def _join_hosts_network(nodes: list[ClusterNode], prefix: int) -> None:
         if r.returncode != 0 or not r.stdout.strip().startswith("ssh-"):
             die(f"{node.name}: cannot read its root key")
         keys.add(r.stdout.strip().splitlines()[0])
-    block = "\n".join(sorted(keys)) + "\n"
-    script = (
-        "umask 077; f=/root/.ssh/authorized_keys; touch $f; "
-        'while read -r k; do grep -qxF "$k" $f || echo "$k" >> $f; done'
-    )
-    failed = []
-    for node in nodes:
-        r = subprocess.run(
-            sshpass_ssh_argv(node.ip, script, extra_opts=SSH_KEEPALIVE_OPTS),
-            input=block,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if r.returncode != 0:
-            failed.append(node.name)
+    failed = [
+        f"{node.name}: {problem}"
+        for node in nodes
+        if (problem := vm_net.add_root_keys(node.ip, sorted(keys)))
+    ]
     if failed:
-        die(f"root keys not shared with {', '.join(failed)}")
+        die("root keys not shared:\n  " + "\n  ".join(failed))
 
     # Each node reaches every other one by its cluster address, and a
     # node on InfiniBand every other one there.
@@ -1424,53 +1405,18 @@ def _print_cluster_plan(
         print(f"  backend: {backend}")
     print(f"  kernel:  {options.kernel or 'target default'}")
     print(f"  cpu/mem: {vm.vcpus} vcpus, {mem_desc}")
-    if vm.disk_size:
-        print(f"  disk:    {vm.disk_size} each")
-    if vm.root_size:
-        print(f"  root:    {vm.root_size} each")
-    if vm.disk_dir:
-        print(f"  disks:   in {vm.disk_dir}")
     cache = vm.disk_cache or f"{default_disk_cache()} (default)"
     if any(n.failover_for for n in node_specs):
         cache += f", {SHARED_DISK_CACHE} on the failover pairs' shared disks"
     print(f"  cache:   {cache}")
-    if vm.disk_prealloc:
-        print(f"  prealloc: {vm.disk_prealloc}")
-    if vm.disk_floor is not None:
-        print(f"  floor:   {vm.disk_floor} kept free")
-    if vm.nic:
-        print(f"  nics:    eth0 (mgmt) + {', '.join(vm.nic)}")
-    if vm.kernel_args:
-        print(f"  cmdline: + {vm.kernel_args}")
-    if vm.disable_nesting:
-        print("  nesting: disabled for every node")
-    if vm.nesting:
-        print("  nesting: on for every node (macOS)")
-    if vm.numa_nodes:
-        print(f"  numa:    {vm.numa_nodes} nodes")
-    if vm.numa_dist:
-        print(f"  dist:    {vm.numa_dist}")
-    if vm.host_node >= 0:
-        print(f"  host:    NUMA node {vm.host_node}")
-    if vm.shmrdma:
-        print(f"  shmrdma: {vm.shmrdma}")
     if vm.p2pmem:
         print(f"  p2pmem:  {vm.p2pmem} on client nodes")
-    if vm.eth0_speed is not None:
-        speed = f"{vm.eth0_speed} Mbps" if vm.eth0_speed else "no link speed"
-        print(f"  eth0:    {speed}")
-    if vm.no_ksm:
-        print("  ksm:     off (memory not merged, counted in full)")
-    # None is the host's default, which each node's create reads for itself.
-    for label, value in (
-        ("pin:", vm.pin),
-        ("l3 bind:", vm.l3_bind),
-        ("reports:", vm.page_reporting),
-        ("reclaim:", vm.guest_reclaim),
-        ("kdump:", vm.kdump),
+    for line in vm.plan(
+        *("target", "arch", "kernel", "variant", "backend", "vcpus", "mem"),
+        *("disk_cache", "p2pmem", "ost_pi"),
+        *("owner_id", "creation_id", "require_new"),
     ):
-        if value is not None:
-            print(f"  {label:<8} {'on' if value else 'off'}")
+        print(line)
     print(f"  owner:   {vm.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
@@ -1530,148 +1476,20 @@ def _require_cluster_disk(
     return False
 
 
-def _require_cluster_memory(
+def _node_memory(
     node_specs: list[ClusterNode],
     mem: int | None,
     node_targets: dict[str, str | None],
     os_target: str | None,
-    wait_seconds: int,
-    unmerged_ram: bool = False,
-    owner_id: str | None = None,
-    reclaim: bool = False,
-    backend: str = "",
-    p2pmem: str = "",
 ) -> dict[str, int]:
-    """Refuse a cluster whose nodes cannot all start, before any does.
-    Each node's memory (MiB); empty when it cannot be told here.
-
-    Each node's create checks only its own memory, so a cluster too big
-    for the budget built the first nodes, failed the next and rolled
-    them all back.  With --wait the running VMs may yet stop, so only
-    a cluster too big for an idle host is refused.
-    """
-    from .target_config import TargetConfig
-
-    if backend:
-        whpx_create.cluster_memory(
-            node_specs, mem, node_targets, os_target, p2pmem, wait_seconds
+    """Each node's memory (MiB); empty when a target's default cannot be
+    told here, which leaves each node's own create to check it."""
+    try:
+        return whpx_create.cluster_sizes(
+            node_specs, mem, node_targets, os_target
         )
+    except (ValueError, FileNotFoundError):
         return {}
-    budget = host_memory.guest_memory_budget()
-    if budget is None:
-        return {}
-    sizes: dict[str, int] = {}
-    for node in node_specs:
-        if mem is not None:
-            sizes[node.name] = mem
-            continue
-        target = node_targets.get(node.name) or os_target or DEFAULT_TARGET
-        try:
-            sizes[node.name] = TargetConfig(target).default_mem
-        except (ValueError, FileNotFoundError):
-            return {}
-    need = sum(
-        host_memory.charged_mb(m, unmerged_ram, budget.overcommit)
-        for m in sizes.values()
-    )
-    # Waiting can stop VMs, but not shrink the podman machine.
-    running = (
-        host_memory.podman_machine_memory()
-        if wait_seconds
-        else admission.running_vm_memory(overcommit=budget.overcommit)
-    )
-    used = sum(m for _, m in running)
-    limit = budget.limit_mb
-    describe = budget.describe()
-    fixed = budget.packing is not None and admission.macos_fixed(
-        budget.packing, owner_id
-    )
-    if fixed:
-        describe = f"{budget.source} {budget.total_mb} MiB less the reserve"
-        limit, counted = admission.fixed_count(budget)
-        need = sum(sizes.values())
-        if not wait_seconds:
-            running, used = counted, sum(m for _, m in counted)
-
-    def refuse(message: str) -> NoReturn:
-        refusal_log.note(
-            sizes, sum(sizes.values()), owner_id, "memory", message
-        )
-        die(message)
-
-    biggest = max(sizes.values(), default=0)
-    if biggest <= budget.budget_mb and used + need <= limit:
-        # Each node's create checks live memory for itself only, so
-        # without --wait the last nodes found no room and rolled the
-        # first back.
-        verdict = (
-            None
-            if wait_seconds
-            else admission.live_admits(
-                list(sizes.values()),
-                unmerged_ram,
-                kind="node",
-                owner=owner_id,
-                reclaim=reclaim,
-            )
-        )
-        if verdict is None:
-            return sizes
-        fits, total, headroom, live = verdict
-        if fits:
-            return sizes
-        refuse(
-            f"not enough free host memory for the cluster's "
-            f"{len(node_specs)} nodes now\n"
-            f"  requested:    {total} MiB\n"
-            f"  room:         {max(0, headroom)} MiB of "
-            f"{(live.compressible_mb if fixed else 0) or live.available_mb} "
-            "MiB available"
-            + (
-                f"\n  memory pressure: {live.describe_pressure()}"
-                if live.pressure
-                else ""
-            )
-            + "\n  running VMs and other programs hold this memory; close "
-            "programs, stop VMs, or --wait SECONDS"
-        )
-    lines = [
-        f"not enough memory for the cluster's {len(node_specs)} nodes",
-        f"  requested:    {need} MiB ({', '.join(f'{n} {m}' for n, m in sizes.items())})",
-        f"  host budget:  {limit} MiB ({describe}"
-        + (
-            f", overcommit {budget.overcommit:g}"
-            if budget.overcommit != 1.0 and not fixed
-            else ""
-        )
-        + ")",
-    ]
-    vms = [
-        (n, m) for n, m in running if not n.startswith(host_memory.PODMAN_LABEL)
-    ]
-    machines = [
-        (n, m) for n, m in running if n.startswith(host_memory.PODMAN_LABEL)
-    ]
-    for label, entries in (
-        ("running VM(s)", vms),
-        ("podman machine(s)", machines),
-    ):
-        if entries:
-            lines.append(
-                f"  already used: {sum(m for _, m in entries)} MiB across "
-                f"{len(entries)} {label}: "
-                + ", ".join(
-                    f"{n} {m}" for n, m in sorted(entries, key=lambda x: -x[1])
-                )
-            )
-    hints = ["pass a smaller --mem", "create fewer nodes"]
-    if vms:
-        hints.insert(0, "stop VMs")
-        hints.append("--wait SECONDS for running VMs to stop")
-    if machines:
-        hints.append("podman machine set --memory MiB (stop it first)")
-    lines.append("  " + ", ".join(hints[:-1]) + ", or " + hints[-1])
-    refuse("\n".join(lines))
 
 
 def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
@@ -1683,9 +1501,11 @@ def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
     return [group for group in groups.values() if len(group) > 1]
 
 
-def _drop_orphaned_record(name: str, record: Path, dry_run: bool) -> None:
-    """Remove the *record* of an earlier cluster *name* whose VMs are all
-    gone; die on that of any other."""
+def _forget_orphan(name: str, dry_run: bool) -> None:
+    """Forget an earlier cluster *name* whose VMs are all gone; die on
+    any other of the name."""
+    from .vm_commands import forget_cluster
+
     with contextlib.nullcontext() if dry_run else VMInfo(name, "")._info_lock():
         try:
             orphaned = ClusterInfo.load(name).orphaned()
@@ -1696,7 +1516,7 @@ def _drop_orphaned_record(name: str, record: Path, dry_run: bool) -> None:
         if orphaned is False:
             die(f"cluster '{name}' already exists")
         if orphaned and not dry_run:
-            record.unlink(missing_ok=True)
+            forget_cluster(name)
             print(f"removed stale cluster record {name}: all its VMs are gone")
 
 
@@ -2002,7 +1822,7 @@ def _shared_boots(
 ) -> list[list[str]]:
     """The groups of *nodes* that can each be forked from one boot; none
     when the host or an option rules that out."""
-    from . import host_dump, suite_fork, vm_fork
+    from . import suite_fork, vm_fork
 
     if not (
         not getattr(args, "no_fork", False)
@@ -2056,11 +1876,11 @@ def _admit_cluster(
     placement: _Placement,
     common: _CommonOptions,
 ) -> tuple[list[VMInfo], set[str]]:
-    """Die unless this host has the memory and disk for the cluster, or
-    gets them within --wait.
+    """Die unless this host has the disk for the cluster, or gets it
+    within --wait.
 
-    Returns the VMs that room_for() is to hold room for, and the names
-    of the nodes forked from a shared boot.
+    Returns the VMs that room_for() is to hold memory for, or refuse the
+    cluster, and the names of the nodes forked from a shared boot.
     """
     vm = common.vm
     wait_seconds: int = getattr(args, "wait", 0)
@@ -2074,20 +1894,18 @@ def _admit_cluster(
         no_ksm=vm.no_ksm or common.shared_ram,
         page_reporting=vm.page_reporting,
         guest_reclaim=vm.guest_reclaim,
+        init_on_free=vm.init_on_free,
         kdump=vm.kdump,
     )
-    node_mem = _require_cluster_memory(
-        [n for n in nodes if not placement.hosts.get(n.name)],
-        vm.mem,
-        options.own_targets,
-        options.target,
-        wait_seconds,
-        unmerged_ram=counted.no_ksm,
-        owner_id=common.owner_id,
-        reclaim=_reclaim.expected(counted),
-        backend=common.backend,
-        p2pmem=vm.p2pmem,
-    )
+    local = [n for n in nodes if not placement.hosts.get(n.name)]
+    sizes = (vm.mem, options.own_targets, options.target)
+    node_mem: dict[str, int] = {}
+    if common.backend:
+        # Its QEMUs are Windows processes: room_for() leaves them out, and
+        # Windows says what memory it has.
+        whpx_create.cluster_memory(local, *sizes, vm.p2pmem, wait_seconds)
+    else:
+        node_mem = _node_memory(local, *sizes)
 
     from . import disk_floor
 
@@ -2108,9 +1926,7 @@ def _admit_cluster(
         ),
         room=whpx_create.disk_room(
             common.backend,
-            lambda: whpx_create.cluster_sizes(
-                nodes, vm.mem, options.own_targets, options.target
-            ),
+            lambda: whpx_create.cluster_sizes(nodes, *sizes),
         ),
     )
     peers = {name for group in groups for name in group} if use_boot else set()
@@ -2288,13 +2104,14 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         _size_label,
         _validate_disk_options,
         _validate_vm_name,
+        forget_cluster,
     )
 
     _validate_vm_name(cluster_name)
     dry_run = getattr(args, "dry_run", False)
     record = ClusterInfo(cluster_name, []).path
     if record.exists():
-        _drop_orphaned_record(cluster_name, record, dry_run)
+        _forget_orphan(cluster_name, dry_run)
 
     spec_nodes, partners = _cluster_nodes(args)
     node_specs = spec_nodes + partners
@@ -2399,7 +2216,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     contextlib.suppress(FileNotFoundError),
                 ):
                     if os.path.samestat(recorded, record.stat()):
-                        record.unlink()
+                        forget_cluster(cluster_name)
             raise
 
     print(f"\n=== Cluster '{cluster_name}' created ===")
@@ -2579,13 +2396,7 @@ def _write_cluster_local_sh(
     from ltvm_pkg.deploy import step_timeout
 
     try:
-        r = subprocess.run(
-            sshpass_ssh_argv(node_ip, script, extra_opts=SSH_KEEPALIVE_OPTS),
-            input=local_sh,
-            capture_output=True,
-            text=True,
-            timeout=step_timeout(),
-        )
+        r = run_ssh(node_ip, script, step_timeout(), stdin=local_sh)
     except subprocess.TimeoutExpired as e:
         # Don't propagate out of the parallel executor; the caller checks
         # the returncode field and reports per-node failures.  Without
@@ -2634,16 +2445,11 @@ def _install_guest_helpers(
 
     for dest, src in GUEST_HELPERS.items():
         try:
-            r = subprocess.run(
-                sshpass_ssh_argv(
-                    node_ip,
-                    f"cat > {dest} && chmod 755 {dest}",
-                    extra_opts=SSH_KEEPALIVE_OPTS,
-                ),
-                input=src.read_text(),
-                capture_output=True,
-                text=True,
-                timeout=step_timeout(),
+            r = run_ssh(
+                node_ip,
+                f"cat > {dest} && chmod 755 {dest}",
+                step_timeout(),
+                stdin=src.read_text(),
             )
         except subprocess.TimeoutExpired as e:
             return node_name, 1, f"timed out after {e.timeout}s writing {dest}"
@@ -2773,15 +2579,7 @@ def _write_cluster_hosts(
     from ltvm_pkg.deploy import step_timeout
 
     try:
-        r = subprocess.run(
-            sshpass_ssh_argv(
-                node_ip, _GUEST_HOSTS_SCRIPT, extra_opts=SSH_KEEPALIVE_OPTS
-            ),
-            input=block,
-            capture_output=True,
-            text=True,
-            timeout=step_timeout(),
-        )
+        r = run_ssh(node_ip, _GUEST_HOSTS_SCRIPT, step_timeout(), stdin=block)
     except subprocess.TimeoutExpired as e:
         return node_name, 1, f"timed out after {e.timeout}s writing /etc/hosts"
     return node_name, r.returncode, (r.stdout + r.stderr).rstrip("\n")
@@ -3192,20 +2990,11 @@ def image_lustre_versions(
     return {name: msg for name, _, msg in results}
 
 
-@contextlib.contextmanager
-def _nodes_in_hand(names: list[str]) -> Iterator[None]:
-    """Hold the deploy lock of every node in *names*; die naming a busy
-    one."""
-    try:
-        with vm_claim.deploy_locks(names):
-            yield
-    except vm_claim.DeployInProgress as e:
-        die(str(e))
-
-
 def _deploy_image_lustre(args: argparse.Namespace) -> None:
     """`cluster deploy --image-lustre`: configure the cluster to run the
     Lustre its images were built with, building and installing nothing."""
+    from . import lustre_mount
+
     given = [
         opt
         for opt, dest in (
@@ -3233,6 +3022,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
             "ZFS; drop --zfs-arc-max"
         )
     cluster = ClusterInfo.load(args.name)
+    lustre_mount.before_deploy(cluster, args)
     nodes = cluster.get_nodes()
     names = [n.name for n in nodes]
     vm_claim.require_all(names, "deploy to")
@@ -3273,7 +3063,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
         cluster.mdt_placement = (
             "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
         )
-    with _nodes_in_hand(names):
+    with lustre_mount.working_on(cluster, "deploy"):
         _configure_cluster(
             cluster,
             nodes,
@@ -3286,9 +3076,8 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
             ost_count_arg=ost_count_arg,
             recorded_placement=recorded_placement,
             prune=True,
-            mount=args.mount,
-            mount_timeout=getattr(args, "mount_timeout", None),
         )
+        lustre_mount.after_deploy(cluster, args, os_family)
     print(
         f"\n=== Cluster '{cluster.name}' runs its images' Lustre "
         f"({', '.join(sorted(set(versions.values())))}) ==="
@@ -3754,6 +3543,8 @@ def _ship_lustre(
 ) -> dict[str, str]:
     """Send every node its group's staging, all at once, and return each
     node's setup_source."""
+    from .deploy import fits_kernel, unmount_clients
+
     setup_sources: dict[str, str] = {}
     zfs_by_node: dict[str, Path | None] = {}
     # Shared from here to the end of the streams: they may run beside
@@ -3766,6 +3557,18 @@ def _ship_lustre(
             )
             setup_sources.update(dict.fromkeys(group.nodes, record))
             zfs_by_node.update(dict.fromkeys(group.nodes, zfs_staging))
+
+        if not opts.userspace_only:
+            # A node whose kernel these modules do not fit refuses them
+            # below, with its Lustre, and so its client, left as it is.
+            # The other nodes are deployed, and force their clients off.
+            stagings = [
+                (n, d) for g in groups if (d := g.staging(src)) for n in g.nodes
+            ]
+            with ThreadPoolExecutor(max_workers=len(scope.nodes)) as pool:
+                fit = all(pool.map(lambda nd: fits_kernel(*nd), stagings))
+            if fit:
+                unmount_clients(n.name for n in scope.nodes)
 
         print(f"    Deploying to {len(scope.nodes)} nodes in parallel...")
 
@@ -3828,10 +3631,14 @@ def _record_deploys(
 
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+    from . import lustre_mount
+    from .deploy import step_timeout
+
     if getattr(args, "image_lustre", False):
         _deploy_image_lustre(args)
         return
     cluster = ClusterInfo.load(args.name)
+    lustre_mount.before_deploy(cluster, args)
     nodes = cluster.get_nodes()
     src = Path(args.lustre_source or ".").expanduser().resolve()
     _validate_lustre_source(src)
@@ -3874,7 +3681,16 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     # The deployed nodes stay locked until their cluster block and the
     # cluster record are written: a snapshot between the two would save
     # the new Lustre under the old record.
-    with _nodes_in_hand(scope.names):
+    # One connection to each node for all of it, up to the mount.
+    hosts = [VMInfo.load(name).ssh_host for name in scope.names]
+    # A mount is on every node, whichever were deployed to, and real NIDs
+    # are set on every node.
+    all_nodes = args.mount or getattr(args, "real_nids", None) is not None
+    names = None if all_nodes else scope.names
+    with (
+        lustre_mount.working_on(cluster, "deploy", names),
+        fast_copy.sessions(hosts, step_timeout()) as close_sessions,
+    ):
         setup_sources = _ship_lustre(
             args, scope, groups, node_families, src, opts
         )
@@ -3892,10 +3708,9 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             ost_count_arg=opts.ost_count_arg,
             recorded_placement=recorded_placement,
             prune=not opts.userspace_only,
-            server_only=scope.server_only,
-            mount=args.mount,
-            mount_timeout=getattr(args, "mount_timeout", None),
         )
+        close_sessions()
+        lustre_mount.after_deploy(cluster, args, os_family)
 
     print(f"\n=== Cluster '{cluster.name}' deployed ===")
 
@@ -3913,15 +3728,12 @@ def _configure_cluster(
     ost_count_arg: int | None,
     recorded_placement: str,
     prune: bool,
-    server_only: bool = False,
-    mount: bool = False,
-    mount_timeout: int | None = None,
     fstypes: dict[str, str] | None = None,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
     Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
     the Lustre directory links and every node's cluster block, then the
-    record and, with ``mount``, the mount."""
+    record."""
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
@@ -4042,357 +3854,11 @@ def _configure_cluster(
                 f"mdt_placement={mdt_placement_name(cluster)}: {e}"
             )
 
-    if mount:
-        print("=== Mounting Lustre filesystem ===")
-        timeout = mount_timeout
-        if timeout is None:
-            from ltvm_pkg.deploy import llmount_timeout
-
-            targets = sum(n.mdt_disks for n in cluster.mds_nodes()) + (
-                ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
-            )
-            timeout = llmount_timeout(
-                targets, zfs="zfs" in (fstype, *fstypes.values())
-            )
-        _run_llmount(
-            cluster,
-            os_family,
-            server_only=server_only,
-            timeout=timeout,
-            ost_count=ost_count,
-        )
-        print(
-            "=== Lustre servers mounted ==="
-            if server_only
-            else "=== Lustre mounted ==="
-        )
-
-
-def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
-    """Refuse to mount from a node whose cfg/local.sh does not describe
-    the cluster: llmount.sh would format a filesystem on that node alone
-    and report success."""
-    from .deploy import read_kept_blocks
-
-    node = cluster.local_node()
-    try:
-        blocks = read_kept_blocks(VMInfo.load(node.name).ssh_host, os_family)
-    except subprocess.TimeoutExpired:
-        return
-    except RuntimeError as e:
-        die(f"{node.name} is unreachable: {e}", EXIT_UNREACHABLE)
-    if CLUSTER_BLOCK_BEGIN not in blocks:
-        die(
-            f"{node.name}'s cfg/local.sh has no cluster configuration, so "
-            f"llmount.sh would format a single-node filesystem on it.  "
-            f"Write it first: ltvm cluster deploy {cluster.name} --build "
-            f"<lustre tree> --userspace-only, or --image-lustre to run the "
-            f"images' Lustre"
-        )
-
-
-# llmount.sh --server-only, or what that does for a llmount.sh without
-# the option (before 2.15.56, so every 2.15.x release), which hands its
-# arguments to init_test_env: that prints its usage and exits 0, having
-# mounted nothing.  setupall's server_only argument is older.
-_SERVER_ONLY_MOUNT = (
-    "if grep -q -e --server-only llmount.sh; then "
-    "exec bash llmount.sh --server-only; fi; "
-    'echo "ltvm: this llmount.sh has no --server-only; mounting the '
-    'servers through test-framework.sh"; '
-    '. "$LUSTRE/tests/test-framework.sh"; init_test_env; '
-    '[ -z "$NOFORMAT" ] && formatall; '
-    "setupall server_only"
-)
-
-# Lustre mounts on a node: its targets, and its clients (whose device is
-# the MGS NID and fsname, nid:/fsname).
-_COUNT_MOUNTS = (
-    'awk \'$3 == "lustre" || $3 == "lustre_tgt" '
-    '{ if (index($1, ":/")) c++; else t++ } '
-    "END { print t + 0, c + 0 }' /proc/mounts"
-)
-
-
-def expected_targets(cluster: ClusterInfo, ost_count: int = 0) -> int:
-    """How many targets llmount.sh mounts, as the cluster block counts
-    them: the MDTs, the OSTs, and an MGT that is not MDT0."""
-    mdts = sum(n.mdt_disks for n in cluster.mds_nodes())
-    osts = ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
-    return mdts + osts + int(cluster.mgs_node().own_mgt)
-
-
-def _check_mounted(
-    cluster: ClusterInfo,
-    node: ClusterNode,
-    *,
-    server_only: bool,
-    ost_count: int,
-) -> None:
-    """Die unless the cluster's targets, and unless ``server_only`` a
-    client on ``node``, are mounted.
-
-    llmount.sh's exit status is not enough: one that does not know an
-    option may print its usage and exit 0, or ignore it and mount
-    something else.
-    """
-    servers = {
-        n.name for n in cluster.get_nodes() if n.is_mgs or n.is_mds or n.is_oss
-    }
-    targets: dict[str, int] = {}
-    clients = 0
-    for name in sorted(servers | {node.name}):
-        try:
-            r = run(
-                sshpass_ssh_argv(VMInfo.load(name).ssh_host, _COUNT_MOUNTS),
-                capture_output=True,
-                timeout=60,
-            )
-            if r.returncode != 0:
-                die(
-                    f"cannot read the Lustre mounts on {name} "
-                    f"(rc={r.returncode}): "
-                    f"{(r.stderr or '').strip() or '(no stderr)'}"
-                )
-            t, c = (int(x) for x in r.stdout.split())
-        except (subprocess.TimeoutExpired, ValueError) as e:
-            die(f"cannot read the Lustre mounts on {name}: {e}")
-        if name in servers:
-            targets[name] = t
-        if name == node.name:
-            clients = c
-    want = expected_targets(cluster, ost_count)
-    found = sum(targets.values())
-    problems = []
-    if found < want:
-        per_node = ", ".join(f"{k} {v}" for k, v in sorted(targets.items()))
-        problems.append(f"{found} of {want} targets are mounted ({per_node})")
-    if not server_only and not clients:
-        problems.append(f"no client is mounted on {node.name}")
-    if problems:
-        die(
-            f"the mount exited 0, but {' and '.join(problems)}; the output "
-            f"above says why"
-        )
-
-
-class _NodeWatch:
-    """Ends a cluster-wide script when a node dies.
-
-    The scripts wait on a node that stopped answering for as long as they
-    are let, and ssh does not notice that its own guest rebooted.
-    """
-
-    def __init__(self, names: list[str]) -> None:
-        self.nodes: list[
-            tuple[VMInfo, host_dump.Console | remote_host.ConsoleWatch]
-        ] = []
-        for name in names:
-            vm = VMInfo.load(name)
-            if remote_host.host_of(vm):
-                self.nodes.append((vm, remote_host.ConsoleWatch(vm)))
-                continue
-            try:
-                size = vm.log_path.stat().st_size
-            except OSError:
-                size = 0
-            self.nodes.append((vm, host_dump.Console(vm.log_path, size)))
-
-    def check(self, script: str) -> None:
-        """Die if a node panicked since the watch began, or its QEMU
-        exited."""
-        for vm, console in self.nodes:
-            if console.saw(host_dump.PANIC_MARKER):
-                die(
-                    f"{vm.name} panicked during {script}\n"
-                    f"  `ltvm vm console-log {vm.name}` shows the panic and "
-                    f"`ltvm vm crash-collect {vm.name}` collects the vmcore"
-                )
-            if remote_host.host_of(vm):
-                gone = remote_host.node_gone(vm)
-            else:
-                gone = not is_running(vm)
-            if gone:
-                die(
-                    f"{vm.name}'s QEMU exited during {script}\n"
-                    f"  `ltvm vm console-log {vm.name}` shows its last output"
-                )
-
-    def run(
-        self, argv: list[str], script: str, timeout: int, *, quiet: bool = False
-    ) -> int:
-        """Run *argv* and return its status; raises TimeoutExpired."""
-        out = subprocess.DEVNULL if quiet else None
-        deadline = time.monotonic() + timeout
-        with subprocess.Popen(argv, stdout=out, stderr=out) as p:
-            try:
-                while True:
-                    left = deadline - time.monotonic()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        p.wait(timeout=max(0, min(1, left)))
-                    self.check(script)
-                    if p.returncode is not None:
-                        return p.returncode
-                    if left <= 0:
-                        raise subprocess.TimeoutExpired(argv, timeout)
-            except BaseException:
-                p.kill()
-                raise
-
-
-def _run_llmount(
-    cluster: ClusterInfo,
-    os_family: str,
-    *,
-    cleanup: bool = False,
-    server_only: bool = False,
-    timeout: int = 300,
-    ost_count: int | None = None,
-    no_format: bool = False,
-) -> None:
-    """Run llmount.sh, or with ``cleanup`` llmountcleanup.sh, for the cluster.
-
-    The cluster block in cfg/local.sh names every node, so the one run
-    brings the whole cluster up or down, remote module loads included.
-    It runs on the first client, the node that block treats as local: run
-    anywhere else, llmount.sh also mounts a client there that
-    llmountcleanup.sh never unmounts, and lustre_rmmod then fails on it.
-    A servers-only mount mounts no client, so it runs on the MGS node
-    with the servers' own scripts: the clients may hold another Lustre,
-    or none yet.  ``no_format`` mounts the targets as the disks hold them.
-    """
-    from .cluster_failover import require_no_moved_facets
-
-    require_no_moved_facets(cluster, "unmount" if cleanup else "mount")
-    node = cluster.local_node()
-    if server_only and not cleanup:
-        node = cluster.mgs_node()
-    node_vm = VMInfo.load(node.name)
-    lustre_dir = lustre_libdir(os_family)
-    script = "llmountcleanup.sh" if cleanup else "llmount.sh"
-    cmd = f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} bash {script}"
-    if cleanup:
-        cmd += " && lustre_rmmod"
-    elif server_only:
-        cmd = (
-            f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} bash -c "
-            f"{shlex.quote(_SERVER_ONLY_MOUNT)} llmount.sh"
-        )
-
-    if no_format:
-        # The variable, not llmount.sh --no-format, which 2.15 has not.
-        cmd = f"export NOFORMAT=true; {cmd}"
-
-    watch = _NodeWatch([n.name for n in cluster.get_nodes()])
-    if not cleanup:
-        # A mounted cluster first comes down as llumount takes it down,
-        # from the same node; then every node is swept for what that
-        # left, dm-flakey maps above all, which hold the disks and fail
-        # the format in llmount.sh.
-        from .deploy import premount_sweep_script
-
-        down = cluster.local_node()
-        print(f"Cleaning up previous Lustre state from {down.name}...")
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            watch.run(
-                sshpass_ssh_argv(
-                    VMInfo.load(down.name).ssh_host,
-                    f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} "
-                    "bash llmountcleanup.sh; true",
-                ),
-                "llmountcleanup.sh",
-                timeout,
-                quiet=True,
-            )
-        for n in cluster.get_nodes():
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                run(
-                    sshpass_ssh_argv(
-                        VMInfo.load(n.name).ssh_host, premount_sweep_script()
-                    ),
-                    capture_output=True,
-                    timeout=180,
-                )
-            watch.check(f"the sweep before {script}")
-
-    print(f"Running {script} from {node.name}...", flush=True)
-    try:
-        rc = watch.run(sshpass_ssh_argv(node_vm.ssh_host, cmd), script, timeout)
-    except subprocess.TimeoutExpired as e:
-        die(
-            f"{script} timed out after {e.timeout}s on {node.name}\n"
-            f"  check `ssh {node.name} dmesg` and "
-            f"`ltvm cluster exec {cluster.name} mds 'lctl dl'`; if it was "
-            f"still making progress, rerun with a longer limit: "
-            f"`ltvm cluster llmount {cluster.name} --timeout <seconds>`",
-            EXIT_TIMEOUT,
-        )
-    if rc != 0:
-        die(f"{script} failed (rc={rc})")
-    if not cleanup:
-        _check_mounted(
-            cluster,
-            node,
-            server_only=server_only,
-            ost_count=cluster.ost_count if ost_count is None else ost_count,
-        )
-        if any(VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()):
-            from . import nvme_pi
-
-            try:
-                print(
-                    nvme_pi.verify_mount(
-                        node_vm.ssh_host, lustre_dir, server_only=server_only
-                    )
-                )
-            except (RuntimeError, subprocess.TimeoutExpired) as e:
-                die(str(e))
-        from .deploy import drop_page_cache
-
-        # A servers-only mount leaves the clients to whatever they hold.
-        drop_page_cache(
-            {
-                n.name: VMInfo.load(n.name).ssh_host
-                for n in cluster.get_nodes()
-                if not server_only or n.is_mgs or n.is_mds or n.is_oss
-            }
-        )
-
-
-def cmd_cluster_llmount(args: argparse.Namespace) -> None:
-    cluster = ClusterInfo.load(args.name)
-    vm_claim.require_all(
-        [n.name for n in cluster.get_nodes()],
-        "unmount" if getattr(args, "cleanup", False) else "mount",
-    )
-    down = [n.name for n in cluster.get_nodes() if _node_state(n.name) != "up"]
-    if down:
-        die(
-            f"cluster '{cluster.name}' has nodes not running: "
-            f"{', '.join(down)}\n"
-            f"  start them with: ltvm cluster start {cluster.name}",
-            EXIT_UNREACHABLE,
-        )
-    from .vm_commands import _os_family_for_vm
-
-    mgs_vm = VMInfo.load(cluster.mgs_node().name)
-    os_family = _os_family_for_vm(mgs_vm, "libdir")
-    if not args.cleanup:
-        _require_cluster_block(cluster, os_family)
-    _run_llmount(
-        cluster,
-        os_family,
-        cleanup=args.cleanup,
-        server_only=args.server_only,
-        timeout=args.timeout,
-        no_format=getattr(args, "no_format", False),
-    )
-
 
 def cmd_cluster_destroy(args: argparse.Namespace) -> None:
     # Nodes go through the single-VM destroy, so a cluster node is torn
     # down exactly as `ltvm destroy <node>` would do it.
-    from .vm_commands import cmd_destroy
+    from .vm_commands import cmd_destroy, forget_if_gone
 
     for name in args.names:
         try:
@@ -4402,49 +3868,16 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
             # an error, so a cleanup script can run it unconditionally.
             print(f"destroy: cluster {name} not found")
             continue
-        vm_claim.require_all([n.name for n in cluster.get_nodes()], "destroy")
+        nodes = [n.name for n in cluster.get_nodes()]
+        vm_claim.require_all(nodes, "destroy")
         print(f"=== Destroying cluster '{cluster.name}' ===")
-        local, by_host = remote_host.remote_nodes(
-            [n.name for n in cluster.get_nodes()]
-        )
-        failed = remote_host.on_hosts("destroy", by_host)
-        if local:
-            cmd_destroy(
-                argparse.Namespace(names=local, drop_cluster_records=False)
-            )
-        if failed:
-            die(
-                f"cluster {cluster.name}: could not destroy "
-                f"{', '.join(failed)} on their hosts; the record stays"
-            )
-        cluster.path.unlink(missing_ok=True)
-        from . import mem_snapshot, power_api
-
-        mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cluster.name)
-        power_api.forget(cluster.name)
+        cmd_destroy(argparse.Namespace(names=nodes, drop_cluster_records=False))
+        forget_if_gone(name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 
-def _node_status(name: str) -> tuple[str, list[int]]:
-    """Power state and local NVMe sizes for one cluster member.
-
-    ValueError is VMInfo.load's deliberate failure on a truncated or
-    hand-edited .info; one casualty must not take out a whole listing.
-    """
-    try:
-        vm = VMInfo.load(name)
-    except VMNotFound:
-        return "missing", []
-    except ValueError:
-        return "corrupt", []
-    host = remote_host.host_of(vm)
-    if host:
-        return remote_host.state(name, host), vm.nvme_sizes
-    return ("up" if is_running(vm) else "down"), vm.nvme_sizes
-
-
 def _node_state(name: str) -> str:
-    return _node_status(name)[0]
+    return node_state.of_name(name).state
 
 
 def cmd_cluster_list(args: argparse.Namespace) -> None:
@@ -4462,6 +3895,7 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
             # "clusterA: <BROKEN: ...>" than to get nothing at all.
             clusters.append({"cluster": cname, "error": str(e)})
             continue
+        nodes = [(n, node_state.of_name(n.name)) for n in cluster.get_nodes()]
         clusters.append(
             {
                 "cluster": cname,
@@ -4470,9 +3904,10 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
                     {
                         "name": n.name,
                         "roles": list(n.roles),
-                        "state": _node_state(n.name),
+                        "state": now.state,
+                        "paused": now.paused,
                     }
-                    for n in cluster.get_nodes()
+                    for n, now in nodes
                 ],
             }
         )
@@ -4488,7 +3923,7 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
             print(f"{c['cluster']}: <BROKEN: {c['error']}>")
             continue
         summary = " ".join(
-            f"{n['name']}({'+'.join(n['roles'])},{n['state']})"
+            f"{n['name']}({'+'.join(n['roles'])},{n['paused'] or n['state']})"
             for n in c["nodes"]
         )
         print(f"{c['cluster']}: {summary} owner={c['owner_id'] or '-'}")
@@ -4514,7 +3949,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     else:
         lustre, recovered, history = wait_recovery(cluster, wait)
 
-    states = [_node_status(node.name) for node in nodes]
+    states = [node_state.of_name(node.name) for node in nodes]
+    nvme = [now.vm.nvme_sizes if now.vm else [] for now in states]
     facets: dict[str, list[str]] = {}
     for i, (node, _) in enumerate(cluster.mdt_hosts(), 1):
         facets.setdefault(node.name, []).append(f"mds{i}")
@@ -4531,7 +3967,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                         {
                             "name": node.name,
                             "ip": node.ip,
-                            "state": state,
+                            "state": now.state,
+                            "paused": now.paused,
                             "roles": list(node.roles),
                             "mdt_disks": node.mdt_disks,
                             "mdt_facets": facets.get(node.name, []),
@@ -4542,7 +3979,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "host": node.host or None,
                             "addr": node.addr or None,
                         }
-                        for node, (state, sizes) in zip(nodes, states)
+                        for node, now, sizes in zip(nodes, states, nvme)
                     ],
                     "lustre": lustre,
                     **(
@@ -4568,8 +4005,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     print(f"nodes:   {len(nodes)}")
     print()
 
-    for node, (state, sizes) in zip(nodes, states):
-        status = "running" if state == "up" else "stopped"
+    for node, now, sizes in zip(nodes, states, nvme):
         disks = ""
         if node.mdt_disks:
             disks += f" mdt={node.mdt_disks}"
@@ -4585,7 +4021,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
             disks += f" disks of {node.failover_for}"
         roles = "+".join(node.roles)
         print(
-            f"  {node.name:<20} {node.ip:<18} {status:<8} {roles:<12}{disks}",
+            f"  {node.name:<20} {node.ip:<18} {now!s:<8} {roles:<12}{disks}",
         )
     print_lustre_state(lustre)
     if recovered is False:
@@ -4638,6 +4074,8 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
     `command` is the argv.  It is not the argparse namespace: there the
     argv is `exec_command` and `command` is the subcommand name.
     """
+    from .vm_commands import exec_on, remote_command
+
     cluster = ClusterInfo.load(args.name)
     target = args.target
     nodes = cluster.get_nodes()
@@ -4655,87 +4093,31 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
         )
         raise AssertionError("unreachable")
 
-    # Two idioms the user might type:
-    #   ltvm cluster exec co2 oss 'lctl dl'     -> argv=['lctl dl']
-    #   ltvm cluster exec co2 oss lctl dl       -> argv=['lctl', 'dl']
-    #
-    # shlex.join unconditionally quotes each arg, so the first form
-    # becomes "'lctl dl'" -- a single shell token the remote bash
-    # reads as a command name containing a space ("lctl dl: command
-    # not found", rc=127).  When the argv is already one pre-joined
-    # shell string (the user did the quoting), pass it verbatim;
-    # otherwise safely quote each argv element so spaces / globs /
-    # quotes inside individual args survive transport.
-    if len(args.command) == 1:
-        command = args.command[0]
-    else:
-        command = shlex.join(args.command)
+    command = remote_command(args.command)
     use_json = bool(getattr(args, "json", False))
     multi = len(matches) > 1
     worst = 0
-    # Under --json the per-node output is collected and emitted as one
-    # document at the end rather than streamed: a caller parsing stdout
-    # cannot use a stream of remote command output interleaved with
-    # "--- node ---" separators.  The human path is unchanged, and
-    # still streams.
+    # One document at the end: the output of several nodes as it comes is
+    # of no use to a program.
     results: list[dict[str, Any]] = []
     vm_claim.require_all([n.name for n in matches], "run commands on")
     for node in matches:
-        vm = VMInfo.load(node.name)
         if multi and not use_json:
             print(f"--- {node.name} ---")
-        try:
-            r = run_ssh(vm.ssh_host, command, timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            if not multi and not use_json:
-                die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)
-            results.append(
-                {
-                    "node": node.name,
-                    "rc": EXIT_TIMEOUT,
-                    "timed_out": True,
-                    "stdout": "",
-                    "stderr": f"timeout after {args.timeout}s",
-                }
-            )
-            if not use_json:
-                print(
-                    f"{node.name}: timeout after {args.timeout}s",
-                    file=sys.stderr,
-                )
-            worst = EXIT_TIMEOUT
-            continue
-        results.append(
-            {
-                "node": node.name,
-                "rc": r.returncode,
-                "timed_out": False,
-                "stdout": r.stdout or "",
-                "stderr": r.stderr or "",
-            }
-        )
-        if not use_json:
-            if r.stdout:
-                print(r.stdout, end="")
-            if r.stderr:
-                print(r.stderr, end="", file=sys.stderr)
+        vm = VMInfo.load(node.name)
+        r, why = exec_on(vm, command, args.timeout, use_json=use_json)
+        if why and not use_json:
+            if not multi:
+                die(why, r["rc"])
+            print(f"{node.name}: {why}", file=sys.stderr)
+        results.append({"node": node.name, **r})
         # Exit non-zero if any node did; a role-wide command that
         # failed somewhere must not look like a clean run.
-        if r.returncode != 0 and worst == 0:
-            worst = r.returncode
+        if r["timed_out"] or worst == 0:
+            worst = r["rc"]
     if use_json:
-        print(
-            json.dumps(
-                {
-                    "cluster": args.name,
-                    "target": target,
-                    "command": command,
-                    "rc": worst,
-                    "nodes": results,
-                },
-                indent=2,
-            )
-        )
+        doc = {"cluster": args.name, "target": target, "command": command}
+        print(json.dumps({**doc, "rc": worst, "nodes": results}, indent=2))
     sys.exit(worst)
 
 

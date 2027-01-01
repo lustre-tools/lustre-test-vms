@@ -24,23 +24,27 @@ from unittest.mock import Mock
 import pytest
 
 from ltvm_pkg import (
+    build_budget,
     queue_base,
     queue_collect,
     queue_command,
     queue_ops,
     queue_plan,
     queue_summary,
+    real_nids,
     suite_fork,
     suite_plan,
     suite_queue,
     suite_run,
     suite_timings,
+    suite_watch,
     timewarp,
     vm_claim,
     vm_commands,
 )
 from ltvm_pkg.queue_job import Job, read_state
 from ltvm_pkg.vm_state import VMInfo
+from tests.conftest import mounted_src
 from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree, results_yml
@@ -64,13 +68,15 @@ def test_switches_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         assert not parser.parse_args(command).timewarp
         assert parser.parse_args([*command, "--timewarp"]).timewarp
-    assert timewarp.tickless_args("foo") == "foo nohz=on ibt=off"
-    assert timewarp.tickless_args("nohz=on") == "nohz=on ibt=off"
+    added = "nohz=on ibt=off no-kvmapf"
+    assert timewarp.tickless_args("foo") == f"foo {added}"
+    assert timewarp.tickless_args("nohz=on") == added
     with pytest.raises(ValueError, match="conflicts"):
         timewarp.tickless_args("nohz=off")
     with pytest.raises(ValueError, match="ibt=warn"):
         timewarp.tickless_args("ibt=warn")
-    assert timewarp.tickless_args("nohz=on ibt=off") == "nohz=on ibt=off"
+    assert timewarp.tickless_args("nohz=on ibt=off") == added
+    assert timewarp.tickless_args(added) == added
     for value in ("1", "-1", "0x10"):
         with pytest.raises(ValueError, match="ntp_tick_adj"):
             timewarp.tickless_args(f"ntp_tick_adj={value}")
@@ -231,8 +237,7 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def run(cmd: list[str], **kw: Any) -> Any:
         builds.append(cmd)
         assert f"{tree}:/kbuild:ro" in cmd
-        src = next(a for a in cmd if a.endswith(":/src"))
-        path = Path(src.removesuffix(":/src"))
+        path = mounted_src(cmd)
         assert (path / "Kbuild").is_file()
         module = (path / "ltvm_timewarp.c").read_text()
         assert (
@@ -243,9 +248,20 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (path / "ltvm_timewarp.ko").write_bytes(b"module")
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(subprocess, "run", run)
+    slots = []
+    real_slot = build_budget.slot
+
+    def slot(kind: str, **kw: Any) -> Any:
+        slots.append((kind, kw["want"], kw["wait"]))
+        return real_slot(kind, **kw)
+
+    monkeypatch.setattr(build_budget, "slot", slot)
+    monkeypatch.setattr(timewarp.module_build, "run_podman_with_cleanup", run)
     first = timewarp.build(vm)
     assert machine.success
+    # The VM waits for it, so it must not wait behind other builds.
+    assert slots == [("timewarp", 1, False)]
+    assert "--timeout 180 " in " ".join(builds[0])
     assert timewarp.build(vm) == first and len(builds) == 1
     (tree / "Module.symvers").write_text("changed")
     assert timewarp.build(vm) != first and len(builds) == 2
@@ -633,7 +649,7 @@ def test_summary_and_learning(tmp_path: Path) -> None:
     }
     (tmp_path / "timewarp.json").write_text(json.dumps(stats))
     assert suite_run.summarize(tmp_path)["timewarp"] == stats
-    assert suite_run.learn(tmp_path) == 0
+    assert suite_run.learn(tmp_path, {"kind": "single"}) == 0
 
 
 def test_mixed_queue_summary_and_learning(
@@ -1485,7 +1501,7 @@ def test_collect_same_destination(
         suite_run.collect(t, "failed", dest, True)
     assert suite_run.summarize(dest)["timewarp"] == stats
     assert len(suite_run._results_files(dest)) == 1
-    assert suite_run.learn(dest) == 0
+    assert suite_run.learn(dest, {"kind": "single"}) == 0
 
 
 def test_ordinary_collect_inside_writable_destination(
@@ -2289,23 +2305,65 @@ def test_timewarp_admission_precedes_guest_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
-    vm = SimpleNamespace(mdt_disks=1, ost_disks=2, disk_size=1024, ost_pi="")
+    vm = suite_run.VMInfo(
+        "vm", "10.0.0.9", mdt_disks=1, ost_disks=2, disk_size=1024
+    )
     monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
     monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rhel")
     monkeypatch.setattr(timewarp, "check_guest", lambda machine: None)
     monkeypatch.setattr(
         suite_run,
         "boot_ids",
-        lambda nodes, before="": (_ for _ in ()).throw(RuntimeError("busy")),
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("busy")),
     )
     changed = Mock(side_effect=AssertionError("configuration before admission"))
-    monkeypatch.setattr(suite_run, "_ssh", changed)
+
+    def ssh(node: str, command: str, **kw: Any) -> Any:
+        """Reading the setting changes nothing."""
+        if command != real_nids.READ:
+            changed()
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(suite_run, "_ssh", ssh)
     monkeypatch.setattr(suite_run, "_ensure_layout", changed)
     with pytest.raises(RuntimeError, match="busy"):
         suite_run.start.__wrapped__(
             target, "run", "sanity", suite_run.RunOptions(timewarp=True)
         )  # type: ignore[attr-defined]
     changed.assert_not_called()
+
+
+def test_timewarp_writes_a_vms_own_lnet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: with a fetched image's stock cfg/local.sh it mounted
+    over tcp, which the VM's LNet does not have."""
+    vm = suite_run.VMInfo(
+        "vm", "10.0.0.9", mdt_disks=1, ost_disks=2, shmrdma="auto"
+    )
+    monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+    monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rhel")
+    monkeypatch.setattr(timewarp, "check_guest", lambda machine: None)
+    monkeypatch.setattr(timewarp, "payload", lambda machine, script: script)
+    said = "o2ib0(eth0)\n--\n2: eth0    inet 10.0.0.9/24 scope global\n"
+    scripts = []
+
+    def ssh(node: str, command: str, **kw: Any) -> Any:
+        scripts.append(kw.get("stdin") or "")
+        out = said if "lnet.conf" in command else "boot\n"
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    monkeypatch.setattr(suite_run, "_ssh", ssh)
+    suite_run.start.__wrapped__(
+        suite_run.SuiteTarget("vm", "vm", "vm", ["vm"]),
+        "sanity-20260101-000000",
+        "sanity",
+        suite_run.RunOptions(timewarp=True),
+    )  # type: ignore[attr-defined]
+    assert not any(scripts[:-1])
+    lock = scripts[-1].index("flock")
+    disks = scripts[-1].index("MDSDEV1=/dev/vdb")
+    assert lock < disks < scripts[-1].index("MGSNID=10.0.0.9@o2ib\n")
 
 
 @guest_side
@@ -2622,7 +2680,7 @@ def test_ordinary_queue_rejects_timewarp_result_directory(
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
-def test_cleanup_failure_preserves_failed_row_after_retry(
+def test_cleanup_failure_ends_a_suite_run_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acknowledged: bool
 ) -> None:
     job = _job("sanity", ["1"], 5)
@@ -2631,8 +2689,7 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
     ops = FakeOps(
         {
             "sanity": [
-                {"verdict": "done", "rc": 125, "results": [("1", "FAIL", 1)]},
-                _pass(["1"]),
+                {"verdict": "done", "rc": 125, "results": [("1", "FAIL", 1)]}
             ]
         }
     )
@@ -2651,28 +2708,26 @@ def test_cleanup_failure_preserves_failed_row_after_retry(
         ).rebuild
     assert first["verdict"] == "cleanup-failed"
     assert first["counts"]["FAIL"] == 1
-    assert job.state == "pending" and job.only is None
-    assert q.attempts.launch("tt-q1", job) is None
-    assert q.attempts.follow("tt-q1", job).verdict == "done"
+    assert job.state == "failed"
     rows = queue_summary.job_results(tmp_path, job)
     assert rows["1"]["status"] == "FAIL"
     summary = queue_summary.summarize(tmp_path, q.state)
-    assert summary["jobs"][0]["result"] == "fail"
+    assert summary["jobs"][0]["result"] == "cleanup-failed"
     assert summary["suites"][0]["fail"] == 1
 
 
-def test_cleanup_failure_retries_only_missing_known_tests(
+def test_cleanup_failure_leaves_only_what_did_not_start(
     tmp_path: Path,
 ) -> None:
-    job = _job("sanity", ["1", "2", "3"], 5)
+    job = _job("sanity", ["1", "2", "3", "4"], 5)
     ops = FakeOps(
         {
             "sanity": [
                 {
                     "verdict": "done",
                     "rc": 125,
-                    "results": [("1", "FAIL", 1), ("3", "PASS", 1)],
-                    "unfinished": "2",
+                    "results": [("1", "FAIL", 1), ("2", "PASS", 1)],
+                    "unfinished": "3",
                 }
             ]
         }
@@ -2684,7 +2739,7 @@ def test_cleanup_failure_retries_only_missing_known_tests(
     assert q.collector.finish_attempt(
         "tt-q1", job, "cleanup-failed", status, None
     ).rebuild
-    assert job.only == ["2"]
+    assert job.only == ["4"] and job.attempts[0]["interrupted"] == "3"
 
 
 def test_terminal_verification_recovers_after_execution_deadline(
@@ -2779,7 +2834,7 @@ def test_ordinary_wait_checks_marker_at_copy_time(
     monkeypatch.setattr(suite_run, "_require_up", lambda *a: None)
     monkeypatch.setattr(suite_run, "start", lambda *a, **kw: None)
 
-    def query(t: suite_run.SuiteTarget, rid: str | None = None):
+    def query(t: suite_run.SuiteTarget, rid: str | None = None, **kw: Any):
         if rid is None:
             return []
         (dest / "timewarp-requested").write_text("other-timewarp\n")
@@ -2920,7 +2975,7 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
     ops = FakeOps({"a": [_pass(["1"])]})
     monkeypatch.setattr(suite_run, "stop_clock", Mock(return_value=False))
     q = _queue(tmp_path, jobs, ops, max_vms=1, timewarp=True)
-    q.attempts.lost_seconds = -1
+    monkeypatch.setattr(suite_watch, "LOST_SECONDS", -1)
     q.sleep = lambda _: None
     t0 = queue_base.now()
     q.state["vms"] = [

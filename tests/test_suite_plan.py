@@ -237,6 +237,22 @@ class TestSelection:
             sp.load_selection_file(f, "x" if "x" in body else None)
 
 
+@pytest.mark.parametrize(
+    "env, value",
+    [
+        (["sanity_pfl_ONLY=1", "SANITY_PFL_ONLY=2"], "1"),
+        (["SANITY_PFL_ONLY=2", "sanity_pfl_ONLY="], "2"),
+        (["SANITY_PFL_ONLY=2", "SANITY_PFL_ONLY=3"], "3"),
+        ([], ""),
+    ],
+)
+def test_a_suites_own_only_is_taken_out(env: list[str], value: str) -> None:
+    """test-framework.sh reads the one in lower case first."""
+    others = ["SLOW=yes", "SANITY_ONLY=4", "SANITY_PFL_EXCEPT=5"]
+    got = sp.take_suite_var(env + others, "sanity-pfl", "ONLY")
+    assert got == (others, value)
+
+
 class TestTimingStore:
     def _suites(
         self, rows: list[tuple[str, str, int]], when: str = "t1"
@@ -332,7 +348,7 @@ class TestTimingStore:
             results_yml("sanity", [("1", "PASS", 7)], "t")
         )
         (dest / "fstype").write_text("zfs\n")
-        assert suite_run.learn(dest) == 1
+        assert suite_run.learn(dest, {"kind": "single"}) == 1
         assert sp.TimingStore().durations("zfs", "sanity") == {"1": [7]}
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import getpass
 import io
 import json
@@ -13,63 +12,61 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Generator, Iterator
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from . import (
     admission,
     bridge_addresses,
     fork_net,
-    guest_reclaim,
+    host_checks,
     host_dump,
     host_memory,
     kernel_store,
+    lockfiles,
     mem_packing,
+    node_state,
     numa_dist,
     p2pmem,
-    page_reporting,
     power_api,
     remote_host,
     rootless,
     shmrdma,
     shmrdma_req,
+    sizes,
     vm_claim,
     vm_power,
     whpx,
     whpx_create,
     whpx_report,
 )
-from .admission import _clusters, room_for
-from .deploy import (
-    configure_single_lnet,
-    configure_test_disks,
-    premount_cleanup_script,
-    uses_own_lnet,
-)
+from .admission import _clusters, keep_room, room_for
+from .findings import ADVICE, Finding, advice, fact, guard, issue, settle
 from .host_setup import is_macos
 from .lustre_build import elf_build_id
 from .nic_guest import wait_for_layout as guest_nic_layout
-from .nic_spec import DEFAULT_SPEED, NicSpec, NicSpecError, parse_speed
+from .nic_spec import DEFAULT_SPEED, NicSpec, NicSpecError
 from .nic_spec import numa_problem as nic_numa_problem
 from .paths import format_bytes, load_meta_safe
 from .priv import SudoUnavailable, chmod_regular, sudo_prime, sudo_run
 from .qemu_run import (
     die,
     host_node_problem,
-    hvf_el2_supported,
     is_running,
     kill_qemu,
     newest_machine,
     numa_problem,
-    qemu_supports_hvf_vgic,
     run,
 )
 from .qmp import qmp_execute
+from .sizes import label as _size_label
 from .vm_launch import launch_qemu
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
@@ -93,7 +90,7 @@ from .vm_net import (
     unregister_ssh_name,
     wait_for_ssh,
 )
-from .vm_options import VMOptions
+from .vm_options import OPTIONS, SET_OPTIONS, Option, VMOptions
 from .vm_owner import resolve_owner_id
 from .vm_state import (
     DEFAULT_TARGET,
@@ -112,36 +109,15 @@ from .vm_state import (
     SOCKETS,
     SSH_TIMEOUT,
     SUBNET,
-    VM_DIR,
     ClusterInfo,
     ClusterNotFound,
+    CommandError,
     VMInfo,
     VMNotFound,
-    default_disk_cache,
-    drop_orphan_clusters,
-    lustre_libdir,
+    has_record,
     nic_ip6,
-    qemu_binary_for_arch,
     resolve_os_artifacts,
 )
-
-
-def _handler_error(
-    args: argparse.Namespace, msg: str, code: int = EXIT_ERROR
-) -> int:
-    """Emit a handler error honoring ``args.json``.
-
-    JSON mode: print ``{"error": msg}`` to stdout (so wrapper scripts
-    can parse stdout).  Text mode: print ``error: msg`` to stderr.
-    Returns ``code`` so the caller can ``return _handler_error(...)``
-    and let the outer wrapper propagate the exit code.
-    """
-    use_json = bool(getattr(args, "json", False))
-    if use_json:
-        print(json.dumps({"error": msg}))
-    else:
-        print(f"error: {msg}", file=sys.stderr)
-    return code
 
 
 def check_layout(vm: VMInfo) -> None:
@@ -151,59 +127,6 @@ def check_layout(vm: VMInfo) -> None:
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         # Creation's existing rollback removes only the failed new VM.
         die(str(exc))
-
-
-@contextmanager
-def _with_vm_stopped(
-    vm: VMInfo,
-    reason: str,
-    *,
-    register_before_wait: bool = False,
-    get_error: Any = None,
-) -> Iterator[None]:
-    """Stop ``vm`` (if running) for the duration of the block, then
-    restart it.
-
-    Used by snapshot / restore paths that need to mutate the qcow2 overlay:
-    qemu-img refuses to operate on an image open by another qemu process,
-    and mutating overlay metadata under a running guest risks corruption.
-
-    The restart always runs (via ``finally``) so a failure inside the
-    block still brings the VM back up.  If the restart itself raises
-    SystemExit (via die() in one of the restart steps), and ``get_error``
-    is a callable returning a non-empty error string, that inner error
-    is printed to stderr before the SystemExit propagates -- preserving
-    the "both errors visible" semantics the original snapshot and
-    snapshot-delete paths had.
-    """
-    was_running = is_running(vm)
-    if was_running:
-        print(f"stopping {vm.name} {reason}...")
-        _sync_guests([vm])
-        kill_qemu(vm)
-    try:
-        yield
-    finally:
-        if was_running:
-            print(f"restarting {vm.name}...")
-            try:
-                launch_qemu(vm)
-                if register_before_wait:
-                    provision_vm_ssh(vm, SSH_TIMEOUT, register_before_wait=True)
-                else:
-                    provision_vm_ssh(vm, SSH_TIMEOUT)
-                check_layout(vm)
-                _seed_kdump_boot(vm)
-                _check_nic_numa(vm)
-                _check_shmrdma_nics(vm)
-                _check_p2pmem(vm)
-                print(f"started {vm.name}")
-            except SystemExit as e:
-                if get_error is not None:
-                    inner = get_error()
-                    if inner:
-                        print(f"error: {inner}", file=sys.stderr)
-                raise e
 
 
 def _os_family_for_vm(vm: VMInfo, context: str = "") -> str:
@@ -688,66 +611,17 @@ def _ago(epoch: int) -> str:
     return f"{delta // 86400}d ago"
 
 
-_SIZE_SUFFIXES = {"M": 1 << 20, "G": 1 << 30}
-_MIN_DISK_BYTES = 64 * (1 << 20)  # 64 MiB
-_MIN_ROOT_BYTES = 1 << 30  # 1 GiB
-_MAX_DISK_BYTES = 100 * (1 << 30)  # 100 GiB
-
-
-def _size_label(nbytes: int) -> str:
-    """A size as the user would have typed it: 8G, 512M."""
-    if nbytes % (1 << 30) == 0:
-        return f"{nbytes // (1 << 30)}G"
-    return f"{nbytes // (1 << 20)}M"
-
-
 def _parse_size(
-    value: str | int | None,
-    *,
-    default: int,
-    flag: str,
-    minimum: int,
-    min_label: str,
+    value: str | int | None, *, default: int, flag: str, minimum: int
 ) -> int:
-    """Parse a disk size to bytes.
-
-    Accepts:
-      * None or "" -> default
-      * str like "500M", "10G" (suffix required, M or G)
-      * int bytes -- validated against the same floor/ceiling as the
-        string path.  A below-floor or above-ceiling int raises
-        SystemExit, matching the string behavior; no silent substitution
-        of the default (which previously surprised callers passing a
-        small-but-deliberate byte count).
-
-    Raises SystemExit on out-of-range or invalid input.
-    """
-    if value is None or value == "":
+    """The bytes of a disk size option; *default* when it is not given
+    or empty.  An int is bytes, and the limits hold for it too."""
+    if value is None or (isinstance(value, str) and not value.strip()):
         return default
-    if isinstance(value, int):
-        if value < minimum:
-            die(f"disk size {value} bytes is below the minimum of {min_label}")
-        if value > _MAX_DISK_BYTES:
-            die(f"disk size {value} bytes exceeds the maximum of 100G")
-        return value
-    s = value.strip().upper()
-    if not s:
-        return default
-    suffix = s[-1]
-    if suffix not in _SIZE_SUFFIXES:
-        die(f"Invalid {flag} '{value}': suffix must be M or G (e.g. 500M, 2G)")
     try:
-        n = int(s[:-1])
-    except ValueError:
-        die(f"Invalid {flag} '{value}': not a number before the suffix")
-    if n <= 0:
-        die(f"Invalid {flag} '{value}': size must be positive")
-    result = n * _SIZE_SUFFIXES[suffix]
-    if result < minimum:
-        die(f"{flag} '{value}' is below the minimum of {min_label}")
-    if result > _MAX_DISK_BYTES:
-        die(f"{flag} '{value}' exceeds the maximum of 100G")
-    return result
+        return sizes.disk(value, minimum)
+    except sizes.SizeError as e:
+        die(f"{flag}: {e}")
 
 
 def _parse_disk_size(value: str | int | None) -> int:
@@ -756,8 +630,7 @@ def _parse_disk_size(value: str | int | None) -> int:
         value,
         default=DISK_SIZE_BYTES,
         flag="--disk-size",
-        minimum=_MIN_DISK_BYTES,
-        min_label="64M",
+        minimum=sizes.DISK_MIN,
     )
 
 
@@ -766,8 +639,7 @@ def parse_nvme_size(value: str, flag: str = "--nvme") -> int:
         value,
         default=0,
         flag=flag,
-        minimum=_MIN_DISK_BYTES,
-        min_label="64M",
+        minimum=sizes.DISK_MIN,
     )
     if not size:
         die(f"{flag} requires a size with suffix M or G (e.g. 2G)")
@@ -791,8 +663,7 @@ def _parse_root_size(value: str | int | None) -> int:
         value,
         default=ROOT_SIZE_BYTES,
         flag="--root-size",
-        minimum=_MIN_ROOT_BYTES,
-        min_label="1G",
+        minimum=sizes.ROOT_MIN,
     )
 
 
@@ -905,32 +776,6 @@ def _validate_kernel_args(raw: str | None) -> str:
     return args
 
 
-# create flags fixed at create time: the overlay, data disks and QEMU
-# cmdline are all built from them.
-_RESOURCE_FLAGS = {
-    "vcpus": "--vcpus",
-    "mem": "--mem",
-    "mdt_disks": "--mdt-disks",
-    "ost_disks": "--ost-disks",
-    "disk_size": "--disk-size",
-    "nvme_sizes": "--nvme",
-    "ost_pi": "--ost-pi",
-    "root_size": "--root-size",
-    "kernel_args": "--kernel-args",
-    "disable_nesting": "--disable-nesting",
-    "nesting": "--nesting",
-    "numa_nodes": "--numa-nodes",
-    "no_ksm": "--no-ksm",
-    "numa_dist": "--numa-dist",
-    "disk_dir": "--disk-dir",
-    "disk_cache": "--disk-cache",
-    "disk_prealloc": "--disk-prealloc",
-    "shmrdma": "--shmrdma",
-    "host_node": "--host-node",
-    "p2pmem": "--p2pmem",
-}
-
-_NO_KSM_DESC = "off (memory not merged, counted in full)"
 _NESTING_MAC_ONLY = (
     "note: --nesting is for Macs; elsewhere a guest has nested "
     "virtualization when the host allows it"
@@ -940,117 +785,141 @@ _NO_KSM_MACOS = (
 )
 
 
-def _pin_label(pin: bool | None) -> str:
-    return "default" if pin is None else ("on" if pin else "off")
-
-
-# Flags whose typed spelling differs from the stored one only cosmetically.
-_FLAG_NORMALIZERS = {"disk_dir": os.path.normpath}
-
-# Size flags are typed as "500M" and stored as bytes, so they have to be
-# compared through the parser -- a straight string compare reported
-# `--disk-size 500M` as ignored on a VM that has exactly that.
-_SIZE_FLAG_PARSERS = {
-    "disk_size": _parse_disk_size,
-    "root_size": _parse_root_size,
-}
-
-
 def _explicit_flags(argv: list[str] | None = None) -> set[str]:
-    """Which --flags the user actually typed.
+    """The names of the options the user actually typed.
 
     argparse defaults are indistinguishable from a typed value in the
     namespace, and _handle_existing_vm needs the difference to tell
     "user asked for 8G" from "user said nothing and the default is
     4096".  Reading argv is contained and testable.
     """
-    argv = sys.argv if argv is None else argv
-    seen = set()
-    for dest, flag in _RESOURCE_FLAGS.items():
-        if any(a == flag or a.startswith(flag + "=") for a in argv):
-            seen.add(dest)
-    return seen
+    words = {a.split("=", 1)[0] for a in (sys.argv if argv is None else argv)}
+    return {
+        option.name
+        for option in OPTIONS
+        if words
+        & {*option.flags, *(f"--no-{f.lstrip('-')}" for f in option.flags)}
+    }
+
+
+def _asked_and_has(
+    option: Option, args: argparse.Namespace, vm: VMInfo
+) -> tuple[Any, Any]:
+    """What *args* ask of *option* and what *vm* has, spelled alike."""
+    name = option.name
+    asked: Any = getattr(args, name, None)
+    has: Any = getattr(vm, name, None)
+    if name in ("disk_size", "root_size"):
+        parse = _parse_disk_size if name == "disk_size" else _parse_root_size
+        return _size_label(parse(asked)), _size_label(has or 0)
+    if name == "nvme":
+        sizes = getattr(args, "nvme_sizes", [])
+        return nvme_summary(sizes), nvme_summary(vm.nvme_sizes)
+    if name == "nic":
+        try:
+            asked = [NicSpec.parse(spec) for spec in asked]
+        except NicSpecError:
+            pass  # only a create says what is wrong with it
+        return tuple(map(str, asked)), tuple(map(str, vm.nics))
+    if name == "p2pmem":
+        try:
+            return str(p2pmem.parse(asked)), has
+        except p2pmem.P2PMemError:
+            return asked, has
+    if name == "eth0_speed":
+        default = has is None and asked == DEFAULT_SPEED
+        return asked, asked if default else has
+    if name == "disk_dir":
+        return os.path.normpath(asked), has
+    if name == "image":
+        asked = os.path.realpath(asked)
+        return asked, vm.image and os.path.realpath(vm.image) or asked
+    if name == "target":
+        return asked, vm.os_id or asked
+    if name == "kernel":  # its directory's name, or the start of that
+        kernel = Path(vm.kernel).parent.name
+        known = kernel and not kernel.startswith(f"{asked}-")
+        return asked, kernel if known else asked
+    if name == "backend":
+        return asked, whpx_create.name_of(vm.backend)
+    if name == "timewarp":
+        from .timewarp import tickless_args
+
+        try:
+            return asked, tickless_args(vm.kernel_args) == vm.kernel_args
+        except ValueError:
+            return asked, False
+    return asked, has
 
 
 def _warn_ignored_resource_flags(
     vm: VMInfo, args: argparse.Namespace, argv: list[str] | None = None
 ) -> None:
-    """Warn when an idempotent create silently drops hardware flags.
+    """Warn when a create that found its VM drops what was asked for.
 
     `ltvm create co1-single --mem 8192 --ost-disks 6` against an
     existing stopped VM just restarted it with the stored 4096/3 and
     printed "started", with no hint that the flags did nothing.
     """
-    _warn_ignored_eth0_speed(vm, getattr(args, "eth0_speed", None))
-    ignored = []
-    for dest in sorted(_explicit_flags(argv)):
-        requested = getattr(args, dest, None)
-        if requested is None:
+    typed = _explicit_flags(argv)
+    if "numa_dist_file" in typed:  # create has read it
+        typed = typed - {"numa_dist_file"} | {"numa_dist"}
+    if getattr(args, "target", None):  # or given without a flag
+        typed.add("target")
+    ignored, settings, fixed = [], [], []
+    for option in OPTIONS:
+        if option.name not in typed or not (option.set_help or option.fixed):
             continue
-        current = getattr(vm, dest, None)
-        if current is None:
+        if getattr(args, option.name, None) is None:
             continue
-        parse = _SIZE_FLAG_PARSERS.get(dest)
-        if parse is not None:
-            if parse(requested) == current:
-                continue
-            ignored.append(
-                f"{_RESOURCE_FLAGS[dest]}: requested {requested}, "
-                f"VM has {_size_label(current)}"
-            )
-        elif dest == "nvme_sizes":
-            if requested != current:
-                ignored.append(
-                    f"--nvme: requested {nvme_summary(requested)}, "
-                    f"VM has {nvme_summary(current) or '(none)'}"
-                )
-        elif str(current) != str(_FLAG_NORMALIZERS.get(dest, str)(requested)):
-            ignored.append(
-                f"{_RESOURCE_FLAGS[dest]}: requested "
-                f"{requested if requested != '' else '(none)'}, "
-                f"VM has {current if current != '' else '(none)'}"
-            )
+        asked, has = _asked_and_has(option, args, vm)
+        if asked == has:
+            continue
+        flag = option.flags[-1]
+        ignored.append(
+            f"{flag}: VM has {option.title} {option.show(has)}"
+            if option.spelling == "switch"
+            else f"{flag}: requested {option.show(asked)}, "
+            f"VM has {option.show(has)}"
+        )
+        if option.set_help:
+            value = str(asked) if option.type is int else option.show(asked)
+            settings += [option.set_flag, value]
+        else:
+            fixed.append(flag)
     if not ignored:
         return
-    print(
-        f"warning: {vm.name} already exists; these flags were ignored:",
-        file=sys.stderr,
-    )
-    for line in ignored:
-        print(f"  {line}", file=sys.stderr)
-    print(
-        f"  these are fixed at create time -- "
-        f"`ltvm destroy {vm.name}` first to change them",
-        file=sys.stderr,
-    )
-
-
-def _warn_ignored_eth0_speed(vm: VMInfo, requested: int | None) -> None:
-    """Warn when create gives an existing VM another eth0 speed.
-
-    The speed is not fixed at create time, so the warning names
-    `vm set`.  An unset speed is DEFAULT_SPEED on both sides.
-    """
-    if requested is None:
-        return
-    current = DEFAULT_SPEED if vm.eth0_speed is None else vm.eth0_speed
-    if requested == current:
-        return
-    label = _speed_label(requested)
-    print(
-        f"warning: {vm.name} already exists; --eth0-speed was ignored: "
-        f"requested {label}, VM has {_speed_label(vm.eth0_speed)}\n"
-        f"  `ltvm vm set {vm.name} --eth0-speed {label}` changes it "
-        f"on a stopped VM",
-        file=sys.stderr,
-    )
+    lines = [f"warning: {vm.name} already exists; these flags were ignored:"]
+    lines += [f"  {line}" for line in ignored]
+    if settings:
+        lines.append(
+            f"  `ltvm vm set {vm.name} {shlex.join(settings)}` makes the "
+            f"change on a stopped VM"
+        )
+    root = [flag for flag in fixed if flag in ("--target", "--kernel")]
+    if root and vm.os_id and not (vm.backend or vm.fork_ram):
+        fixed = [flag for flag in fixed if flag not in root]
+        words = ["--target", getattr(args, "target", None) or vm.os_id]
+        if "--kernel" in root:
+            words += ["--kernel", args.kernel]
+        lines.append(
+            f"  `ltvm vm reimage {vm.name} {shlex.join(words)}` gives it a "
+            f"new root disk and keeps its data disks"
+        )
+    if fixed:
+        lines.append(
+            f"  {', '.join(fixed)}: fixed at create time; "
+            f"`ltvm destroy {vm.name}` first to change"
+        )
+    print("\n".join(lines), file=sys.stderr)
 
 
 def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
-    """If a VMInfo already exists for *name*, handle the idempotent
-    restart/no-op paths and return True.  Returns False when no
-    existing .info file is found (caller should proceed to create).
+    """If there is a VM *name*, start it as `ltvm start` does, unless it
+    runs, and return True.  A running one is left alone, whoever holds it.
     """
+    from .cli.util import _stdout_to_stderr
+
     info_path = SOCKETS / f"{name}.info"
     if not info_path.exists():
         return False
@@ -1060,45 +929,33 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
     if getattr(args, "ost_pi", None) and args.ost_pi != vm.ost_pi:
         die(f"{name} already exists with a different OST PI layout")
     _warn_ignored_resource_flags(vm, args)
-    if is_running(vm):
+    use_json = bool(args.json)
+    started: set[str] = set()
+    if _down(vm):
+        with _stdout_to_stderr(use_json):
+            started = _start([name], getattr(args, "wait", 0))
+    elif not use_json:
+        print(f"{name}: already running")
+    if started:
+        done, status = "started", "running"
+    else:
+        vm = VMInfo.load(name)  # another start may have just booted it
         wait_for_ssh(vm.ssh_host, SSH_TIMEOUT)
         check_layout(vm)
         if not vm.fork_ram:
             register_ssh_name(vm.name, vm.ip)
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "action": "none",
-                        "name": name,
-                        "status": "already running",
-                        "owner_id": vm.owner_id,
-                    }
-                )
-            )
-        else:
-            print(f"{name}: already running")
-        return True
-    launch_qemu(vm, wait_seconds=getattr(args, "wait", 0))
-    provision_vm_ssh(vm, SSH_TIMEOUT)
-    check_layout(vm)
-    _seed_kdump_boot(vm)
-    _check_nic_numa(vm)
-    _check_shmrdma_nics(vm)
-    _check_p2pmem(vm)
-    if args.json:
+        done, status = "none", "already running"
+    if use_json:
         print(
             json.dumps(
                 {
-                    "action": "started",
+                    "action": done,
                     "name": name,
-                    "status": "running",
+                    "status": status,
                     "owner_id": vm.owner_id,
                 }
             )
         )
-    else:
-        print(f"{name}: started")
     return True
 
 
@@ -1340,51 +1197,42 @@ def _print_create_plan(
     root_size: int,
 ) -> None:
     """Report what `create` would do, for --dry-run."""
-    size_mb = disk_size // (1024 * 1024)
-    root_mb = root_size // (1024 * 1024)
-    plan: dict[str, Any] = {
-        "action": "would-create",
-        "name": args.name,
-        "backend": whpx_create.name_of(whpx_create.backend_for(args)),
-        "already_exists": exists,
-        "target": os_target,
-        "variant": variant,
-        "arch": getattr(args, "arch", None) or os_arch_of(image),
-        "disable_nesting": getattr(args, "disable_nesting", False),
-        "nesting": getattr(args, "nesting", False),
-        "kernel": kernel,
-        "kernel_version": kver,
-        "image": image,
-        "vcpus": args.vcpus,
-        "mem_mb": args.mem,
-        "mdt_disks": args.mdt_disks,
-        "ost_disks": args.ost_disks,
-        "disk_size_mb": size_mb,
-        "root_size_mb": root_mb,
-        "ip": getattr(args, "ip", None),
-        "tap": tap,
-        "mac": mac,
-        "extra_nics": [str(n) for n in extra_nic_types],
-        "kernel_args": getattr(args, "kernel_args", ""),
-        "numa_nodes": getattr(args, "numa_nodes", 0) or 0,
-        "numa_dist": getattr(args, "numa_dist", "") or "",
-        "no_ksm": bool(getattr(args, "no_ksm", False)),
-        "pin": getattr(args, "pin", None),
-        "l3_bind": getattr(args, "l3_bind", None),
-        "page_reporting": getattr(args, "page_reporting", None),
-        "guest_reclaim": getattr(args, "guest_reclaim", None),
-        "kdump": getattr(args, "kdump", None),
-        "share_disks": bool(getattr(args, "share_disks", False)),
-        "disks_from": getattr(args, "disks_from", None) or "",
-        "disk_dir": getattr(args, "disk_dir", "") or "",
-        "disk_cache": getattr(args, "disk_cache", "") or "",
-        "disk_prealloc": getattr(args, "disk_prealloc", "") or "",
-        "nvme_sizes": getattr(args, "nvme_sizes", []),
-        "ost_pi": getattr(args, "ost_pi", None) or "",
-        "eth0_speed": getattr(args, "eth0_speed", None),
-        "owner_id": getattr(args, "owner_id", None),
-    }
+    given = VMOptions.from_args(args)
+    backend = whpx_create.name_of(whpx_create.backend_for(args))
+    arch = given.arch or os_arch_of(image)
+    nvme_sizes = getattr(args, "nvme_sizes", [])
     if args.json:
+        plan = {
+            option.name: getattr(given, option.name)
+            for option in OPTIONS
+            if option.passed
+        }
+        # As `create --json` has them, or about this create alone.
+        for name in ("mem", "disk_size", "root_size", "nic", "nvme"):
+            del plan[name]
+        for name in ("creation_id", "require_new"):
+            del plan[name]
+        plan |= {
+            "action": "would-create",
+            "name": args.name,
+            "already_exists": exists,
+            "backend": backend,
+            "target": os_target,
+            "variant": variant,
+            "arch": arch,
+            "kernel": kernel,
+            "kernel_version": kver,
+            "image": image,
+            "mem_mb": args.mem,
+            "disk_size_mb": disk_size >> 20,
+            "root_size_mb": root_size >> 20,
+            "ip": getattr(args, "ip", None),
+            "tap": tap,
+            "mac": mac,
+            "extra_nics": [str(n) for n in extra_nic_types],
+            "nvme_sizes": nvme_sizes,
+            "timewarp": bool(getattr(args, "timewarp", False)),
+        }
         print(json.dumps(plan))
         return
 
@@ -1394,72 +1242,47 @@ def _print_create_plan(
             f"(and start it if stopped) rather than build the below."
         )
     print(f"Would create VM: {args.name}")
-    if plan["backend"] == whpx.BACKEND:
+    if backend == whpx.BACKEND:
         print("  backend: whpx")
-    print(f"  target:  {os_target} (variant={variant})")
+    print(f"  target:  {os_target} (arch={arch} variant={variant})")
     print(f"  kernel:  {kver}")
     print(f"           {kernel}")
     print(f"  image:   {image}")
     print(f"  cpu/mem: {args.vcpus} vcpus, {args.mem} MB")
-    if plan["disable_nesting"]:
-        print("  nesting: disabled")
-    if plan["nesting"]:
-        print("  nesting: on (macOS)")
-    if getattr(args, "numa_nodes", 0):
-        print(f"  numa:    {args.numa_nodes} nodes")
-    if getattr(args, "numa_dist", ""):
-        print(f"  dist:    {args.numa_dist}")
-    if plan["no_ksm"]:
-        print(f"  ksm:     {_NO_KSM_DESC}")
-    if plan["pin"] is not None:
-        print(f"  pin:     {'on' if plan['pin'] else 'off'}")
-    if plan["l3_bind"] is not None:
-        print(f"  l3 bind: {'on' if plan['l3_bind'] else 'off'}")
-    if plan["page_reporting"] is not None:
-        print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
-    if plan["guest_reclaim"] is not None:
-        print(f"  reclaim: {guest_reclaim.label(plan['guest_reclaim'])}")
-    if plan["kdump"] is not None:
-        print(f"  kdump:   {host_dump.label(plan['kdump'])}")
-    if getattr(args, "disks_from", None):
-        print(f"  disks:   those of {args.disks_from}, shared")
+    if given.disks_from:
+        print(f"  disks:   those of {given.disks_from}, shared")
     else:
         print(
             f"  disks:   {args.mdt_disks} MDT + {args.ost_disks} OST "
-            f"@ {size_mb}M each"
-            + (", shared" if getattr(args, "share_disks", False) else "")
-            + _disk_option_desc(
-                getattr(args, "disk_dir", "") or "",
-                getattr(args, "disk_prealloc", "") or "",
-            )
+            f"@ {disk_size >> 20}M each"
+            + (", shared" if given.share_disks else "")
+            + _disk_option_desc(given.disk_dir, given.disk_prealloc)
         )
     planned = VMInfo(
         name=args.name,
         ip="",
         mdt_disks=args.mdt_disks,
         ost_disks=args.ost_disks,
-        share_disks=plan["share_disks"],
-        disks_from=plan["disks_from"],
-        disk_cache=plan["disk_cache"],
+        share_disks=given.share_disks,
+        disks_from=given.disks_from,
+        disk_cache=given.disk_cache,
     )
     print(f"  cache:   {_cache_desc(planned)}")
-    if plan["ost_pi"]:
-        print(f"  OST PI:  {plan['ost_pi']}")
-    if plan["nvme_sizes"]:
-        print(f"  nvme:    {nvme_summary(plan['nvme_sizes'])}")
+    if nvme_sizes:
+        print(f"  nvme:    {nvme_summary(nvme_sizes)}")
     print(f"  root:    {_size_label(root_size)}")
     # The IP is claimed under a lock by the step this stops short of, so
     # there is no honest way to name the one a real run would get.
     print(f"  ip:      {getattr(args, 'ip', None) or 'next free (auto)'}")
     print(f"  tap/mac: {tap} / {mac}")
-    if extra_nic_types:
-        print(
-            f"  nics:    eth0 (mgmt) + "
-            f"{', '.join(str(n) for n in extra_nic_types)}"
-        )
-    if getattr(args, "kernel_args", ""):
-        print(f"  cmdline: + {args.kernel_args}")
-    print(f"  owner:   {getattr(args, 'owner_id', None)}")
+    for line in given.plan(
+        *("target", "arch", "kernel", "variant", "backend", "vcpus", "mem"),
+        *("mdt_disks", "ost_disks", "disk_size", "root_size", "nvme"),
+        *("share_disks", "disks_from", "disk_dir", "disk_cache"),
+        *("disk_prealloc", "owner_id", "creation_id", "require_new"),
+    ):
+        print(line)
+    print(f"  owner:   {given.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
 
@@ -2082,7 +1905,20 @@ def _launch_and_wait(
         )
     else:
         launch_qemu(vm, wait_seconds=wait_seconds)
-    provision_vm_ssh(vm, SSH_TIMEOUT)
+    _finish_boot(vm)
+
+
+def _finish_boot(vm: VMInfo, *, register_first: bool = False) -> None:
+    """What follows every launch of *vm*'s QEMU: wait for its ssh, and
+    set up and check what the guest needs.
+
+    *register_first* puts its name in /etc/hosts before the wait, so that
+    one that times out leaves a VM the user can still ssh to.  A create
+    does not: it is undone when it fails.
+    """
+    # Repeating deploy_ssh_key costs little, and sets up a VM whose create
+    # was interrupted before it.
+    provision_vm_ssh(vm, SSH_TIMEOUT, register_before_wait=register_first)
     check_layout(vm)
     _seed_kdump_boot(vm)
     _check_nic_numa(vm)
@@ -2261,10 +2097,10 @@ def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
 
         target = getattr(args, "target", "") or DEFAULT_TARGET
         arch = arch_for(target, getattr(args, "arch", None))
-        artifacts = ARTIFACTS_DIR / target / arch
-        # Not for a mistyped target: it would leave a lock file.
-        if artifacts.is_dir():
-            held.enter_context(artifact_lock.using(artifacts))
+        picks = [ARTIFACTS_DIR / target / arch]
+        if getattr(args, "image", ""):
+            picks.append(Path(args.image))  # maybe of another target
+        held.enter_context(artifact_lock.picking(*picks))
     os_arts, image, kernel, kver, os_target, variant = _resolve_os_and_kernel(
         args, extra_nic_types
     )
@@ -2404,8 +2240,8 @@ def _require_manageable(vm: VMInfo, verb: str) -> None:
 
     On a shared host each user's VM files are theirs alone (the VM
     directories are sticky), so stopping or destroying someone else's VM
-    needs root.  Starting it cannot work even then: its QEMU would run
-    as this user, who cannot write the owner's disks.
+    needs root.  Starting it, or changing its root disk, cannot work even
+    then: qemu would run as this user, who cannot write the owner's disks.
 
     A VM another session has claimed is refused outright (vm_claim), and
     so is a cluster node on another host: this host has neither its QEMU
@@ -2426,8 +2262,8 @@ def _require_manageable(vm: VMInfo, verb: str) -> None:
         who = pwd.getpwuid(owner).pw_name
     except KeyError:
         who = str(owner)
-    if verb == "start":
-        die(f"{vm.name} belongs to {who}; start it as {who}")
+    if verb in ("start", "snapshot", "restore"):
+        die(f"{vm.name} belongs to {who}; {verb} it as {who}")
     try:
         sudo_prime(f"{vm.name} belongs to {who}; to {verb} it needs root")
     except SudoUnavailable:
@@ -2472,52 +2308,194 @@ def _in_hand(names: list[str], doing: str) -> Iterator[None]:
         die(str(e))
 
 
+def _down(vm: VMInfo) -> bool:
+    """Is there something for a start to do: no QEMU, or one that is
+    powered off?"""
+    return not is_running(vm) or vm_power.is_off(vm)
+
+
+def is_down(name: str) -> bool:
+    """Is there a VM *name*, which a start would boot?"""
+    try:
+        return _down(VMInfo.load(name))
+    except (VMNotFound, ValueError):
+        return False
+
+
 def cmd_start(args: argparse.Namespace) -> None:
+    wait = getattr(args, "wait", 0) or 0
+    together = getattr(args, "together", False)
+    remote_host.on_each_host(
+        "start",
+        args.names,
+        lambda names: _start(names, wait, together=together),
+        wait=wait,
+    )
+
+
+def _start(names: list[str], wait: int, *, together: bool = False) -> set[str]:
+    """Start those of the VMs *names* that do not run; the names of those
+    it started.  *together*: a cluster's nodes, which start together or
+    not at all."""
     vms = []
-    for name in args.names:
+    for name in names:
         _validate_vm_name_for_lookup(name)
         vm = VMInfo.load(name)
         _require_manageable(vm, "start")
         vms.append(vm)
     # One already running is left to run whatever holds it: a start
-    # finds nothing to do there.
-    down = [vm.name for vm in vms if not is_running(vm) or vm_power.is_off(vm)]
-    wait = getattr(args, "wait", 0)
-    # A cluster's nodes start together or not at all.
-    together = vms if getattr(args, "together", False) else []
-    with _in_hand(down, "start"), room_for(together, wait):
-        _start_vms(vms, wait)
+    # finds nothing to do there, even if it goes down meanwhile.
+    down = [vm.name for vm in vms if _down(vm)]
+    with _in_hand(down, "start"):
+        vms = [_recheck(vm, "start") if vm.name in down else vm for vm in vms]
+        ours = [vm for vm in vms if vm.name in down]
+        with room_for(ours if together else [], wait):
+            return _start_vms(vms, wait, leave=set(names) - set(down))
 
 
-def _start_vms(vms: list[VMInfo], wait: int) -> None:
-    for vm in vms:
-        name = vm.name
-        # Short-circuit when already running: launch_qemu also detects
-        # this and prints "already running" to stderr, but the
-        # subsequent provision/seed/"started" calls here would still
-        # run, producing a contradictory "already running ... started"
-        # log.  Gate the whole post-launch sequence on a real launch.
-        if not is_running(vm):
-            launch_qemu(vm, wait_seconds=wait)
-        elif vm_power.is_off(vm):
-            vm_power.on(vm)
+def _recheck(vm: VMInfo, verb: str) -> VMInfo:
+    """*vm*, now in hand, as whoever had it until now left it."""
+    vm = _refuse_destroyed(vm)
+    _require_manageable(vm, verb)
+    return vm
+
+
+def _start_vms(
+    vms: list[VMInfo],
+    wait: int,
+    kept: Collection[str] = (),
+    leave: Collection[str] = (),
+) -> set[str]:
+    """Start those of *vms* that do not run, but for *leave*; the names
+    of those it started.  The caller has them in hand, and holds the room
+    of the *kept* ones (keep_room).
+
+    They are launched one after another and boot at the same time.  When
+    a launch fails, the ones before it are still waited for.  The errors
+    of all are raised as one.
+
+    The one place where an existing VM's QEMU is launched, but for memory
+    snapshots (mem_snapshot), which load its RAM as well.
+    """
+    from .cli.util import died_as_error
+
+    started = set()
+    failed: list[BaseException] = []
+
+    def finish(vm: VMInfo) -> None:
+        try:
+            with died_as_error():
+                _finish_boot(vm, register_first=True)
+        except (Exception, SystemExit) as e:  # raised below
+            failed.append(e)
         else:
-            print(f"{name}: already running")
-            continue
-        # register_before_wait: populate /etc/hosts BEFORE waiting for
-        # SSH so a wait_for_ssh timeout doesn't leave a zombie VM
-        # running with no DNS entry. deploy_ssh_key is idempotent and
-        # cheap on re-start, but necessary for fresh VMs whose create
-        # was interrupted (so cmd_start recovers a half-set-up VM).
-        provision_vm_ssh(vm, SSH_TIMEOUT, register_before_wait=True)
-        check_layout(vm)
-        _seed_kdump_boot(vm)
-        _check_nic_numa(vm)
-        _check_shmrdma_nics(vm)
-        _check_p2pmem(vm)
-        print(f"started {name}")
+            started.add(vm.name)
+            print(f"started {vm.name}\n", end="", flush=True)
+
+    boots = []
+    with died_as_error():
+        for vm in vms:
+            # Not left to launch_qemu, which also sees that it runs: the
+            # rest would follow, and say that it was started.
+            if vm.name in leave or not _down(vm):
+                print(f"{vm.name}: already running")
+                continue
+            try:
+                with died_as_error():
+                    if is_running(vm):
+                        vm_power.on(vm)
+                    else:
+                        launch_qemu(vm, wait_seconds=wait, kept=vm.name in kept)
+            except (Exception, SystemExit) as e:  # raised below
+                failed.append(e)
+                break
+            # A daemon, or a Ctrl-C would wait until all have booted.
+            boot = threading.Thread(target=finish, args=(vm,), daemon=True)
+            boot.start()
+            boots.append(boot)
+        for boot in boots:
+            boot.join()
+    if len(failed) == 1:
+        raise failed[0]
+    if failed:
+        code = getattr(failed[0], "exit_code", EXIT_ERROR)
+        raise CommandError("\n".join(map(str, failed)), code)
     of = _clusters()
     power_api.refresh(sorted({of[vm.name] for vm in vms if vm.name in of}))
+    return started
+
+
+class _Unfit(CommandError):
+    """An error after which the VM must not boot: it is gone, or its
+    record does not match its root disk."""
+
+
+@contextmanager
+def _while_stopped(
+    vm: VMInfo, reason: str, done: str, *, boot: bool = False, wait: int = 0
+) -> Iterator[None]:
+    """Stop *vm* while the block changes its root disk, and start it again
+    after: a VM that ran even when the block fails, any other with *boot*,
+    if it succeeds.  *done* says in an error what the block did.
+
+    The caller has the VM in hand.  A VM that runs keeps its room on the
+    host while it is stopped, so a host that fills up meanwhile does not
+    leave it down.  One that is to boot gets its room before the block, and
+    so does a fork, which shares no RAM with its template after it.
+    """
+    from .cli.util import died_as_error
+
+    fork = bool(vm.fork_mb) and is_running(vm)
+    with (
+        keep_room([vm]) as kept,
+        room_for([vm] if boot or fork else [], wait, kind="", restart=fork),
+    ):
+        up = is_running(vm)
+        # An error does not boot one that is powered off.
+        ran = up and not vm_power.is_off(vm)
+        failed: BaseException | None = None
+        try:
+            with died_as_error():
+                if up:
+                    print(f"stopping {vm.name} {reason}...")
+                    _sync_guests([vm])
+                    kill_qemu(vm)
+                # It may have waited for room, or for the guest's sync.
+                _refuse_destroyed(vm)
+                yield
+        except BaseException as e:
+            failed = e
+        if (failed is None and (ran or boot)) or (
+            ran and not isinstance(failed, _Unfit) and not is_running(vm)
+        ):
+            print(f"{'restarting' if ran else 'starting'} {vm.name}...")
+            try:
+                with died_as_error():
+                    _refuse_destroyed(vm)
+                    _start_vms([vm], wait, kept)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                why = f"{vm.name} did not start{' again' if ran else ''}: {e}"
+                code = getattr(e, "exit_code", EXIT_ERROR)
+                if failed is None:
+                    raise CommandError(f"{done}, but {why}", code) from e
+                if isinstance(failed, Exception):
+                    why = f"{failed}; its root disk is unchanged, and {why}"
+                    raise CommandError(why, code) from e
+                print(f"error: {why}", file=sys.stderr)
+        if failed is not None:
+            raise failed
+
+
+def _refuse_destroyed(vm: VMInfo) -> VMInfo:
+    """*vm* as its record is now, or an error if it is gone: a destroy does
+    not wait for whoever has the VM in hand, and a new one may have its
+    name by now."""
+    with suppress(VMNotFound):
+        now = VMInfo.load(vm.name)
+        # Only a create by another program gives a creation ID.
+        if (now.creation_id, now.created) == (vm.creation_id, vm.created):
+            return now
+    raise _Unfit(f"{vm.name} was destroyed meanwhile")
 
 
 # Root's filesystem only (syncfs): a whole-system sync on a Lustre
@@ -2564,8 +2542,18 @@ def _sync_guests(vms: list[VMInfo]) -> None:
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
+    force = bool(getattr(args, "force", False))
+    remote_host.on_each_host(
+        "stop",
+        args.names,
+        lambda names: _stop(names, force),
+        *(["--force"] if force else []),
+    )
+
+
+def _stop(names: list[str], force: bool) -> None:
     vms: list[VMInfo] = []
-    for name in args.names:
+    for name in names:
         _validate_vm_name_for_lookup(name)
         try:
             vm = VMInfo.load(name)
@@ -2578,7 +2566,7 @@ def cmd_stop(args: argparse.Namespace) -> None:
         _require_signalable(vm, "stop")
         vms.append(vm)
     with _in_hand([vm.name for vm in vms], "stop"):
-        if not getattr(args, "force", False):
+        if not force:
             _sync_guests(vms)
         for vm in vms:
             kill_qemu(vm)
@@ -2689,14 +2677,31 @@ def _refuse_orphaned_partners(names: list[str]) -> None:
 
 
 def cmd_destroy(args: argparse.Namespace) -> None:
-    creation_id = getattr(args, "if_creation_id", None)
-    if creation_id:
+    if creation_id := getattr(args, "if_creation_id", None):
         if len(args.names) != 1:
             die("expected a single node for cluster rollback")
-        args.drop_cluster_records = False
-    else:
-        _refuse_orphaned_partners(args.names)
-    for name in args.names:
+        _destroy(args.names, str(creation_id))
+        return
+    try:
+        remote_host.on_each_host("destroy", args.names, _destroy)
+    finally:
+        # A cluster whose nodes were destroyed one by one would otherwise
+        # keep its record, and `cluster create` of the same name refuses.
+        if getattr(args, "drop_cluster_records", True):
+            drop_orphan_clusters(set(args.names))
+
+
+def _destroy(names: list[str], creation_id: str = "") -> None:
+    """Destroy the VMs *names* of this host; with *creation_id*, a node
+    only if that is still its own.
+
+    Takes no deploy lock, on purpose: whatever hangs while it has the VM
+    in hand, cleaning up must work.  So whoever holds the lock checks
+    that the VM is still there before it starts it or writes its record
+    (_refuse_destroyed)."""
+    if not creation_id:
+        _refuse_orphaned_partners(names)
+    for name in names:
         _validate_vm_name_for_lookup(name)
         existed = (SOCKETS / f"{name}.info").exists()
         passthrough_rebinds: dict[str, str] = {}
@@ -2705,9 +2710,9 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         try:
             vm = VMInfo.load(name)
             if creation_id:
-                if vm.creation_id != str(creation_id):
+                if vm.creation_id != creation_id:
                     return
-                _refuse_orphaned_partners(args.names)
+                _refuse_orphaned_partners(names)
             ip = vm.ip
             _require_manageable(vm, "destroy")
             _require_signalable(vm, "destroy")
@@ -2758,109 +2763,55 @@ def cmd_destroy(args: argparse.Namespace) -> None:
             print(f"destroyed {name}")
         else:
             print(f"destroy: {name} not found")
-    # A cluster whose nodes were destroyed one by one would otherwise
-    # keep its record, and `cluster create` of the same name refuses.
-    if getattr(args, "drop_cluster_records", True):
-        from . import mem_snapshot
 
-        for cname in drop_orphan_clusters(set(args.names)):
+
+def drop_orphan_clusters(members: set[str]) -> None:
+    """Forget the clusters that list any of *members*, if all their VMs
+    are gone.  A record that cannot be read is left for `ltvm doctor` to
+    report."""
+    for cname in ClusterInfo.all_names():
+        try:
+            cluster = ClusterInfo.load(cname)
+            names = {n.name for n in cluster.get_nodes()}
+        except (ClusterNotFound, RuntimeError, ValueError):
+            continue
+        if names & members and cluster.orphaned() and forget_if_gone(cname):
             print(f"removed cluster record {cname}: all its VMs are gone")
-            mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cname)
-            power_api.forget(cname)
 
 
-def cmd_llmount(args: argparse.Namespace) -> None:
-    from .cli.util import _stdout_to_stderr
+def forget_if_gone(name: str) -> bool:
+    """Forget cluster *name* if all its VMs are gone.  Looks again under
+    the lock that `cluster create` records a cluster under: there may be a
+    new one of the name by now."""
+    with VMInfo(name, "")._info_lock():
+        try:
+            cluster = ClusterInfo.load(name)
+        except ClusterNotFound:
+            return False
+        if len(cluster.missing()) != len(cluster.nodes):
+            return False
+        forget_cluster(name)
+    return True
 
-    # cli.py parser positional is 'vm'; older call sites used 'name'
-    name = getattr(args, "vm", None) or args.name
-    use_json = bool(getattr(args, "json", False))
-    with _stdout_to_stderr(use_json):
-        rc = _llmount(args, name, use_json)
-    if use_json:
-        action = "unmount" if getattr(args, "cleanup", False) else "mount"
-        print(json.dumps({"vm": name, "action": action, "rc": rc}))
-    sys.exit(rc)
 
+def forget_cluster(name: str) -> None:
+    """Remove all that this host keeps about cluster *name*, whose VMs are
+    gone: its record, its memory snapshots, and its power service's port.
+    The caller holds its lock (forget_if_gone).
 
-def _llmount(args: argparse.Namespace, name: str, use_json: bool) -> int:
-    from .cli.util import _claim_error, _emit_error
-
-    timeout = getattr(args, "timeout", 300)
-    cleanup = getattr(args, "cleanup", False)
+    Nothing else removes a .cluster file: a new cluster of the name would
+    be offered the snapshots of this one.  RuntimeError if the record stays.
+    """
+    from . import mem_snapshot
 
     try:
-        vm = VMInfo.load(name)
-    except VMNotFound:
-        sys.exit(
-            _emit_error(f"VM '{name}' not found", use_json, code=EXIT_NOT_FOUND)
-        )
-    err = _claim_error([name], "unmount" if cleanup else "mount", use_json)
-    if err is not None:
-        sys.exit(err)
-
-    if not remote_host.host_of(vm) and not is_running(vm):
-        sys.exit(
-            _emit_error(
-                f"VM '{name}' not running", use_json, code=EXIT_UNREACHABLE
-            )
-        )
-
-    # Debian targets put Lustre under /usr/lib, RHEL under /usr/lib64.
-    # Resolve from the VM's recorded os_id; fall back to rhel with a
-    # warning if the target config is missing/broken.
-    os_family = _os_family_for_vm(vm, "libdir")
-    libdir = lustre_libdir(os_family)
-
-    if cleanup:
-        command = (
-            f"cd {libdir}/tests && LUSTRE={libdir} bash llmountcleanup.sh"
-            " && lustre_rmmod"
-        )
-    else:
-        # Image-baked Lustre doesn't know the VM's virtio-disk topology,
-        # so point MDSDEV*/OSTDEV* at the real block devices before the
-        # test harness falls back to loopback files in /tmp.
-        try:
-            configure_test_disks(
-                vm.ssh_host,
-                vm.mdt_disks,
-                vm.ost_disks,
-                disk_size_bytes=vm.disk_size,
-                os_family=os_family,
-                pi_vm=vm if vm.ost_pi else None,
-            )
-            if uses_own_lnet(vm):
-                configure_single_lnet(vm.ssh_host, os_family=os_family)
-        except (RuntimeError, subprocess.TimeoutExpired) as e:
-            sys.exit(_emit_error(str(e), use_json))
-        # The cleanup deploy-lustre --mount runs: llmount.sh alone cannot
-        # reformat disks a mounted Lustre's dm-flakey maps still hold.
-        command = (
-            f"( {premount_cleanup_script(libdir)} ) >/dev/null 2>&1;"
-            f" cd {libdir}/tests && LUSTRE={libdir} bash llmount.sh"
-        )
-
-    try:
-        r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=sys.stdout)
-    except subprocess.TimeoutExpired:
-        sys.exit(
-            _emit_error(
-                f"timeout after {timeout}s", use_json, code=EXIT_TIMEOUT
-            )
-        )
-    if not cleanup and r.returncode == 0 and vm.ost_pi:
-        from . import nvme_pi
-
-        try:
-            print(nvme_pi.verify_mount(vm.ssh_host, libdir))
-        except (RuntimeError, subprocess.TimeoutExpired) as e:
-            sys.exit(_emit_error(str(e), use_json))
-    if not cleanup and r.returncode == 0:
-        from .deploy import drop_page_cache
-
-        drop_page_cache({name: vm.ssh_host})
-    return r.returncode
+        _remove(ClusterInfo(name, []).path)
+    except (RuntimeError, OSError) as e:
+        raise RuntimeError(
+            f"cannot remove the record of cluster {name}: {e}"
+        ) from e
+    mem_snapshot.remove_scope(mem_snapshot.CLUSTER, name)
+    power_api.forget(name)
 
 
 # ── info + observability ─────────────────────────────────
@@ -2881,28 +2832,6 @@ def _vm_rss_mb(vm: VMInfo) -> int | None:
     """_rss_mb for *vm*.  A whpx guest's pid is a stub; its memory is
     its Windows process's working set."""
     return whpx.working_set_mb(vm) if vm.backend else _rss_mb(vm.pid)
-
-
-def _host_total_mem_mb() -> int:
-    if is_macos():
-        try:
-            r = subprocess.run(
-                ["sysctl", "-n", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            return int(r.stdout.strip()) // (1024 * 1024)
-        except (OSError, subprocess.CalledProcessError, ValueError):
-            return 0
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
-    except OSError:
-        pass
-    return 0
 
 
 def _claim_field(c: dict[str, Any] | None) -> str:
@@ -2959,37 +2888,22 @@ def cmd_list(args: argparse.Namespace) -> None:
     claims = vm_claim.all_claims()
 
     for name in VMInfo.all_names():
-        try:
-            vm = VMInfo.load(name)
-        except VMNotFound:
-            # Race: .info file disappeared between all_names() and load().
-            # Skip this entry rather than crashing.
-            continue
-        except ValueError as exc:
-            # Corrupt int field.  VMInfo.load fails loud by design, but
-            # `ltvm list` is how a user *finds out* something is wrong;
-            # aborting the whole listing on one damaged file hides every
-            # healthy VM behind a traceback.  Report the casualty in
-            # place instead.  (Named `exc`, not `e`: the render loop
-            # below binds `e`, and Python deletes an except-name at
-            # block exit.)
+        now = node_state.of_name(name)
+        vm = now.vm
+        if now.state == "missing":
+            continue  # gone since all_names()
+        if vm is None:
             print(
-                f"warning: {name}: unreadable VM state ({exc})",
+                f"warning: {name}: unreadable VM state ({now.error})",
                 file=sys.stderr,
             )
             entries.append(
-                {"name": name, "status": "corrupt", "error": str(exc)}
+                {"name": name, "status": "corrupt", "error": now.error}
             )
             continue
-        status = "running" if is_running(vm) else "stopped"
-        # QEMU keeps the process when it pauses a guest (a full disk
-        # under it), so ask QEMU itself.
-        state = run_state(vm) if status == "running" else None
-        paused = state if state and state != "running" else None
-        if paused == vm_power.OFF:
-            paused = "off"
-        elif paused:
-            paused_vms.append((vm, paused))
+        status = "running" if now.state == "up" else "stopped"
+        if now.paused and now.paused != "off":
+            paused_vms.append((vm, now.paused))
 
         rss = _vm_rss_mb(vm) if status == "running" else None
         windows.add(vm, rss, running=status == "running")
@@ -3015,7 +2929,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "status": status,
                 # QEMU's run state when it has paused the guest
                 # ("io-error", "paused", ...); None when running or unknown
-                "paused": paused,
+                "paused": now.paused,
                 "pid": vm.pid,
                 "vcpus": vm.vcpus,
                 "backend": whpx_create.name_of(vm.backend),
@@ -3025,6 +2939,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "pin": vm.pin,
                 "page_reporting": vm.page_reporting,
                 "guest_reclaim": vm.guest_reclaim,
+                "init_on_free": vm.init_on_free,
                 "kdump": vm.kdump,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
@@ -3062,7 +2977,7 @@ def cmd_list(args: argparse.Namespace) -> None:
         e["cluster"] = member_of.get(e["name"])
 
     host_cpus = os.cpu_count() or 1
-    host_mem_mb = _host_total_mem_mb()
+    host_mem_mb = host_memory._read_meminfo_mb("MemTotal")
     mem_limit_mb = budget.limit_mb if budget else host_mem_mb
     podman_mb = sum(mb for _, mb in podman) if budget else 0
     mem_free_mb = mem_limit_mb - total_mem - podman_mb
@@ -3150,7 +3065,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 else f"{e['mem']}M"
             )
             cluster = f" cluster={e['cluster']}" if e["cluster"] else ""
-            shown = e.get("paused") or e["status"]
+            shown = e["paused"] or e["status"]
             if e.get("backend") == whpx.BACKEND:
                 cluster += " whpx"
             elif e.get("no_ksm"):
@@ -3443,71 +3358,65 @@ def paused_hint(vm: VMInfo, state: str) -> str:
     )
 
 
+def _die_on_stdout(msg: str, code: int = EXIT_ERROR) -> NoReturn:
+    """die(), for a command whose --json error is a line on stdout."""
+    raise CommandError(msg, code, json_line="stdout")
+
+
 def cmd_exec(args: argparse.Namespace) -> int:
     if not args.exec_command:
-        return _handler_error(args, "vm exec requires a command to run")
+        _die_on_stdout("vm exec requires a command to run")
     vm_claim.require(args.name, "run commands on")
-    vm = VMInfo.load(args.name)
+    use_json = bool(getattr(args, "json", False))
+    command = remote_command(args.exec_command)
+    r, why = exec_on(
+        VMInfo.load(args.name), command, args.timeout, use_json=use_json
+    )
+    if why and not (use_json and r["timed_out"]):
+        _die_on_stdout(why, r["rc"])
+    if use_json:
+        doc = {"name": args.name, "command": command, **r}
+        print(json.dumps(doc, indent=2))
+    return int(r["rc"])
+
+
+def remote_command(argv: list[str]) -> str:
+    """One argument is a command line the user already quoted; several
+    are an argv, which has to survive the remote shell's re-parse."""
+    return argv[0] if len(argv) == 1 else shlex.join(argv)
+
+
+def exec_on(
+    vm: VMInfo, command: str, timeout: int, *, use_json: bool
+) -> tuple[dict[str, Any], str]:
+    """Run *command* on *vm* for `vm exec` and `cluster exec`: what their
+    JSON says about it, and why ltvm gave up, or "".  Without *use_json*
+    the output goes to the terminal as it comes, with the hint."""
+
+    def gave_up(rc: int, why: str) -> tuple[dict[str, Any], str]:
+        timed_out = rc == EXIT_TIMEOUT
+        r = {"rc": rc, "timed_out": timed_out, "stdout": "", "stderr": why}
+        return r, why
 
     # A cluster node on another host has no QEMU here: ssh, which goes
     # through that host, finds out whether it is up.
     if not remote_host.host_of(vm) and not is_running(vm):
-        return _handler_error(
-            args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
-        )
-    # One argument is a command line the user already quoted; several
-    # are an argv, which has to survive the remote shell's re-parse.
-    if len(args.exec_command) == 1:
-        command = args.exec_command[0]
-    else:
-        command = shlex.join(args.exec_command)
-    use_json = bool(getattr(args, "json", False))
+        return gave_up(EXIT_UNREACHABLE, f"VM '{vm.name}' not running")
+    stream = None if use_json else sys.stdout
     try:
-        # Text mode streams, so a long command shows progress as it runs.
-        r = run_ssh(
-            vm.ssh_host,
-            command,
-            timeout=args.timeout,
-            stream=None if use_json else sys.stdout,
-        )
+        r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
     except subprocess.TimeoutExpired:
-        if use_json:
-            print(
-                json.dumps(
-                    {
-                        "name": args.name,
-                        "command": command,
-                        "rc": EXIT_TIMEOUT,
-                        "timed_out": True,
-                        "stdout": "",
-                        "stderr": f"timeout after {args.timeout}s",
-                    },
-                    indent=2,
-                )
-            )
-            return EXIT_TIMEOUT
-        return _handler_error(
-            args, f"timeout after {args.timeout}s", EXIT_TIMEOUT
-        )
-    hint = _connection_lost_hint(args.name, r.returncode, r.stderr)
-    if use_json:
-        print(
-            json.dumps(
-                {
-                    "name": args.name,
-                    "command": command,
-                    "rc": r.returncode,
-                    "timed_out": False,
-                    "stdout": r.stdout or "",
-                    "stderr": r.stderr or "",
-                    **({"hint": hint} if hint else {}),
-                },
-                indent=2,
-            )
-        )
-    elif hint:
+        return gave_up(EXIT_TIMEOUT, f"timeout after {timeout}s")
+    hint = _connection_lost_hint(vm.name, r.returncode, r.stderr)
+    if hint and not use_json:
         print(hint, file=sys.stderr)
-    return r.returncode
+    return {
+        "rc": r.returncode,
+        "timed_out": False,
+        "stdout": r.stdout or "",
+        "stderr": r.stderr or "",
+        **({"hint": hint} if hint else {}),
+    }, ""
 
 
 def _connection_lost_hint(
@@ -3549,9 +3458,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     vm_claim.require(args.name, "NMI")
     vm = VMInfo.load(args.name)
     if not is_running(vm):
-        return _handler_error(
-            args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
-        )
+        _die_on_stdout(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
     # QEMU's inject-nmi and the kernel.*_nmi panic sysctls are x86-only:
     # the aarch64 'virt' machine has no NMI device (QMP inject-nmi replies
     # "not currently supported"), and panic_on_unrecovered_nmi /
@@ -3567,7 +3474,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
             pass  # panic in flight -- ssh dying is the happy path
         else:
             if err := _sysrq_trigger_error(args.name, r):
-                return _handler_error(args, err)
+                _die_on_stdout(err)
         print(
             f"crash triggered on '{args.name}' via sysrq "
             f"({vm.arch} has no NMI; expect {_after_panic(vm)})"
@@ -3599,8 +3506,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
         # Without these knobs the injected NMI arrives as an ISA SERR
         # the guest logs and ignores: promising a panic here would leave
         # the user waiting for a vmcore that was never coming.
-        return _handler_error(
-            args,
+        _die_on_stdout(
             f"failed to set NMI panic sysctls on '{args.name}' ({err}), "
             f"and it was booted before ltvm set them at boot, so an NMI "
             f"would be ignored.  `ltvm stop {args.name} && ltvm start "
@@ -3619,9 +3525,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     try:
         _qmp_nmi(vm.socket_path)
     except Exception as e:
-        return _handler_error(
-            args, f"failed to inject NMI into '{args.name}': {e}"
-        )
+        _die_on_stdout(f"failed to inject NMI into '{args.name}': {e}")
     print(f"NMI injected into '{args.name}' (expect {_after_panic(vm)})")
     return EXIT_OK
 
@@ -3696,15 +3600,19 @@ HOST_DUMP_WAIT = 600
 
 
 def cmd_crash_collect(args: argparse.Namespace) -> int:
-    from .cli.util import _claim_error, _stdout_to_stderr
+    from .cli.util import _claim_error, _stdout_to_stderr, died_as_error
 
     use_json = bool(getattr(args, "json", False))
     err = _claim_error([args.name], "collect a crash from", use_json)
     if err is not None:
         return err
     result: dict[str, Any] = {}
-    with _stdout_to_stderr(use_json):
-        rc = _crash_collect(args, result)
+    try:
+        with _stdout_to_stderr(use_json), died_as_error():
+            rc = _crash_collect(args, result)
+    except CommandError as e:
+        e.json_line = "stderr"
+        raise
     if use_json and result:
         print(json.dumps({"vm": args.name, **result, "rc": rc}))
     return rc
@@ -3724,9 +3632,7 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
 
     if args.trigger:
         if not running:
-            return _handler_error(
-                args, f"VM '{args.name}' not running, can't trigger crash"
-            )
+            die(f"VM '{args.name}' not running, can't trigger crash")
         _wait_crash_kernel(vm)
         print(f"triggering crash on {args.name}...")
         # File times come from the kernel's coarse clock, which lags this.
@@ -3745,15 +3651,14 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
             pass  # panic in flight; proceed to wait-for-reboot
         else:
             if err := _sysrq_trigger_error(args.name, r):
-                return _handler_error(args, err)
+                die(err)
 
         if host:
             print("waiting for the host to dump it...", end="", flush=True)
             deadline = time.monotonic() + HOST_DUMP_WAIT
             while host_dump.latest(args.name, since=fired) is None:
                 if time.monotonic() > deadline:
-                    return _handler_error(
-                        args,
+                    die(
                         f"\nno dump of '{args.name}' after "
                         f"{HOST_DUMP_WAIT}s; see `ltvm vm console-log "
                         f"{args.name}`",
@@ -3782,8 +3687,7 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
             print(".", end="", flush=True)
             time.sleep(1)
         else:
-            return _handler_error(
-                args,
+            die(
                 f"\nVM '{args.name}' did not come back after {wait + 5}s; "
                 "once it does, collect the dump with `ltvm vm crash-collect "
                 f"{args.name}`, without --trigger",
@@ -3802,7 +3706,7 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
     # The watcher can finish writing the dump while SSH reconnects.
     host_dir = host_dump.latest(args.name)
     if not running and host_dir is None:
-        return _handler_error(args, f"VM '{args.name}' not running")
+        die(f"VM '{args.name}' not running")
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     local_dir = outdir / f"crash-{args.name}-{ts}"
@@ -3813,12 +3717,10 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
         try:
             host_dump.copy_dump(host_dir, local_dir)
         except OSError as e:
-            return _handler_error(args, f"failed to copy {host_dir}: {e}")
+            die(f"failed to copy {host_dir}: {e}")
         print(f"vmcore: {local_vmcore}")
     else:
-        rc = _fetch_guest_vmcore(args, vm, local_dir)
-        if rc is not None:
-            return rc
+        _fetch_guest_vmcore(args, vm, local_dir)
 
     result.update(
         dir=str(local_dir), vmcore=str(local_vmcore), vmlinux=None, match=None
@@ -3834,6 +3736,8 @@ def _collect_from_host(
 ) -> int:
     """Collect the dump of a cluster node on another host: that host's
     ltvm triggers, waits and collects, and the result comes here."""
+    from .cli.util import split_json_error
+
     host = vm.remote_host
     cmd = ["vm", "crash-collect", vm.name, "--json"]
     if args.trigger:
@@ -3845,29 +3749,19 @@ def _collect_from_host(
     try:
         r = remote_host.run_host_ltvm(host, cmd, timeout=limit)
     except subprocess.TimeoutExpired:
-        return _handler_error(
-            args, f"{host}: no answer in {limit}s", EXIT_TIMEOUT
-        )
-    # Under --json its error is an object, at the end of its progress.
-    progress, why = r.stderr, ""
-    at = progress.rfind('{"error"')
-    if at >= 0:
-        with contextlib.suppress(TypeError, ValueError):
-            why = str(json.loads(progress[at:])["error"]).strip()
-            progress = progress[:at]
+        die(f"{host}: no answer in {limit}s", EXIT_TIMEOUT)
+    progress, why = split_json_error(r.stderr)
     if progress.strip():
         print(progress.rstrip(), file=sys.stderr)
     try:
         there = json.loads(r.stdout.splitlines()[-1])["dir"]
     except (IndexError, KeyError, TypeError, ValueError):
         why = why or f"collected no dump of '{vm.name}' (rc={r.returncode})"
-        return _handler_error(args, f"{host}: {why}", r.returncode or 1)
+        die(f"{host}: {why}", r.returncode or 1)
     local_dir = outdir / Path(there).name
     copied = remote_host.fetch_dir(host, there, local_dir)
     if copied:
-        return _handler_error(
-            args, f"the dump is in {there} on {host}; not copied here: {copied}"
-        )
+        die(f"the dump is in {there} on {host}; not copied here: {copied}")
     print(f"vmcore: {local_dir / 'vmcore'}")
     result.update(
         dir=str(local_dir),
@@ -3880,9 +3774,9 @@ def _collect_from_host(
 
 def _fetch_guest_vmcore(
     args: argparse.Namespace, vm: VMInfo, local_dir: Path
-) -> int | None:
+) -> None:
     """Copy the newest vmcore kdump left in the guest's /var/crash into
-    *local_dir*; None when done, else the exit code."""
+    *local_dir*."""
     print("finding vmcore...")
     # Support both RHEL format (/var/crash/*/vmcore) and
     # Ubuntu kdump-tools format (/var/crash/<ts>/dump.<ts>)
@@ -3895,22 +3789,20 @@ def _fetch_guest_vmcore(
             timeout=10,
         )
     except subprocess.TimeoutExpired as e:
-        return _handler_error(
-            args,
+        die(
             f"timed out after {e.timeout}s probing /var/crash on '{args.name}'",
             EXIT_TIMEOUT,
         )
     if r.returncode != 0:
         # SSH failure (host unreachable, key mismatch, etc.) -- surface
         # the real error rather than the misleading "no vmcore found".
-        return _handler_error(
-            args,
+        die(
             f"failed to probe /var/crash on '{args.name}' "
             f"(rc={r.returncode}): {(r.stderr or r.stdout or '').strip()}",
         )
     vmcore_path = r.stdout.strip()
     if not vmcore_path:
-        return _handler_error(args, "no vmcore found in /var/crash/")
+        die("no vmcore found in /var/crash/")
 
     r = run_ssh(vm.ssh_host, f"ls -lh {shlex.quote(vmcore_path)}", timeout=5)
     print(f"found: {r.stdout.strip()}")
@@ -3930,21 +3822,19 @@ def _fetch_guest_vmcore(
         )
     except subprocess.TimeoutExpired as e:
         local_vmcore.unlink(missing_ok=True)
-        return _handler_error(
-            args,
+        die(
             f"timed out after {e.timeout}s copying vmcore from '{args.name}'",
             EXIT_TIMEOUT,
         )
     if r.returncode != 0:
         local_vmcore.unlink(missing_ok=True)
-        return _handler_error(args, "failed to copy vmcore")
+        die("failed to copy vmcore")
 
     # Make vmcore readable by non-root so triage tools (run as SUDO_USER)
     # can open it.
     local_vmcore.chmod(0o644)
 
     print(f"vmcore: {local_vmcore}")
-    return None
 
 
 def _triage_vmcore(
@@ -4120,54 +4010,46 @@ def _triage_vmcore(
 
 
 def cmd_snapshot(args: argparse.Namespace) -> None:
-    vm_claim.require(args.name, "snapshot")
-    vm = VMInfo.load(args.name)
-    if args.tag and not getattr(args, "delete", None):
-        _refuse_memory_tag(args.tag, "create")
-
-    # --delete: remove a named snapshot from the overlay.  Kept small
-    # on purpose: no VM restart dance since qemu-img snapshot -d works
-    # on a stopped-or-running overlay the same way snapshot -c does.
-    delete_tag = getattr(args, "delete", None)
-    if delete_tag:
-        _refuse_memory_tag(delete_tag, "delete")
-        delete_err: str | None = None
-        with _with_vm_stopped(
-            vm,
-            "to delete snapshot",
-            register_before_wait=True,
-            get_error=lambda: (
-                f"snapshot delete failed: {delete_err}" if delete_err else None
-            ),
-        ):
-            r = run(
-                [QEMU_IMG, "snapshot", "-d", delete_tag, str(vm.overlay_path)]
-            )
-            if r.returncode != 0:
-                delete_err = (r.stderr or "qemu-img failed").strip()
-            else:
-                print(f"snapshot '{delete_tag}' deleted from {vm.name}")
-        if delete_err:
-            die(f"snapshot delete failed: {delete_err}")
+    """Snapshot a VM's root disk, or delete such a snapshot."""
+    if delete := getattr(args, "delete", None):
+        _refuse_memory_tag(delete, "delete")
+        done = f"snapshot '{delete}' deleted from {args.name}"
+        _change_root_disk(
+            args.name, "snapshot", "-d", delete, "to delete snapshot", done
+        )
         return
-
+    if args.tag:
+        _refuse_memory_tag(args.tag, "create")
     tag = args.tag or f"snap-{time.strftime('%Y%m%d-%H%M%S')}"
+    done = f"snapshot '{tag}' created for {args.name}"
+    _change_root_disk(args.name, "snapshot", "-c", tag, "for snapshot", done)
 
-    snapshot_err: str | None = None
-    with _with_vm_stopped(
-        vm,
-        "for snapshot",
-        get_error=lambda: (
-            f"snapshot failed: {snapshot_err}" if snapshot_err else None
-        ),
-    ):
-        r = run([QEMU_IMG, "snapshot", "-c", tag, str(vm.overlay_path)])
-        if r.returncode != 0:
-            snapshot_err = r.stderr or "snapshot failed"
-        else:
-            print(f"snapshot '{tag}' created for {vm.name}")
-    if snapshot_err:
-        die(f"snapshot failed: {snapshot_err}")
+
+def _change_root_disk(
+    name: str, verb: str, flag: str, tag: str, reason: str, done: str
+) -> None:
+    """`qemu-img snapshot FLAG TAG` on a VM's root disk.  A VM that runs is
+    stopped for it, as only QEMU may write an overlay it has open."""
+    from .mem_snapshot import overlay_tags
+
+    vm = VMInfo.load(name)
+    _require_manageable(vm, verb)
+    with _in_hand([name], verb):
+        vm = _recheck(vm, verb)
+        _require_signalable(vm, f"vm {verb}")
+        overlay = str(vm.overlay_path)
+        if is_running(vm) and vm_power.is_off(vm):
+            # Starting it again would power it on.
+            die(f"cannot {verb}: {paused_hint(vm, vm_power.OFF)}")
+        # Nothing is stopped for a tag that is not there.
+        if flag != "-c" and tag not in overlay_tags(vm):
+            die(f"{verb} failed: snapshot '{tag}' not found")
+        with _while_stopped(vm, reason, done):
+            r = run([QEMU_IMG, "snapshot", flag, tag, overlay])
+            if r.returncode != 0:
+                why = (r.stderr or "").strip() or "qemu-img failed"
+                raise RuntimeError(f"{verb} failed: {why}")
+    print(done)
 
 
 def _refuse_memory_tag(tag: str, verb: str) -> None:
@@ -4188,43 +4070,17 @@ def _refuse_memory_tag(tag: str, verb: str) -> None:
         die(f"'{tag}' is a number, which qemu-img reads as a snapshot ID")
 
 
-def _parse_snapshot_tags(qemu_img_output: str) -> set[str]:
-    """Extract the TAG column from `qemu-img snapshot -l` output.
-
-    Header looks like:
-        Snapshot list:
-        ID    TAG    VM SIZE   DATE    VM CLOCK   ICOUNT
-        1     foo    0 B  ...
-
-    We skip the first two lines and pull the second whitespace-separated
-    field from each remaining row.  Returns an empty set if the format
-    isn't recognized.
-    """
-    tags: set[str] = set()
-    lines = qemu_img_output.splitlines()
-    in_table = False
-    for line in lines:
-        if not in_table:
-            # The header row contains "TAG" -- next lines are data rows
-            if "TAG" in line and "ID" in line:
-                in_table = True
-            continue
-        parts = line.split()
-        if len(parts) >= 2:
-            tags.add(parts[1])
-    return tags
-
-
 def cmd_restore(args: argparse.Namespace) -> None:
-    vm_claim.require(args.name, "restore")
     vm = VMInfo.load(args.name)
 
     if not args.tag:
         print(f"snapshots for {vm.name}:", flush=True)
-        run(
+        r = run(
             [QEMU_IMG, "snapshot", "-l", "-U", str(vm.overlay_path)],
             capture_output=False,
         )
+        if r.returncode != 0:
+            die(f"cannot list the snapshots of {vm.name}")
         from . import mem_snapshot
 
         snaps = mem_snapshot.list_snapshots(mem_snapshot.VM, vm.name)
@@ -4234,31 +4090,10 @@ def cmd_restore(args: argparse.Namespace) -> None:
         return
     _refuse_memory_tag(args.tag, "restore")
 
-    # Verify the tag exists before stopping the VM.  Parse the
-    # `qemu-img snapshot -l` table and check the TAG column exactly,
-    # not via substring -- a substring check would falsely accept any
-    # string that happens to appear in the table (an integer matching
-    # an ID column, a date fragment, the literal "Snapshot list" header).
-    check = run([QEMU_IMG, "snapshot", "-l", "-U", str(vm.overlay_path)])
-    tags = _parse_snapshot_tags(check.stdout or "")
-    if args.tag not in tags:
-        die(f"restore failed: snapshot '{args.tag}' not found")
-
-    restore_err: str | None = None
-    with _with_vm_stopped(
-        vm,
-        "before restore",
-        get_error=lambda: (
-            f"restore failed: {restore_err}" if restore_err else None
-        ),
-    ):
-        r = run(
-            [QEMU_IMG, "snapshot", "-a", args.tag, str(vm.overlay_path)],
-        )
-        if r.returncode != 0:
-            restore_err = r.stderr
-            die(f"restore failed: {r.stderr}")
-        print(f"restored {vm.name} to '{args.tag}'")
+    done = f"restored {vm.name} to '{args.tag}'"
+    _change_root_disk(
+        vm.name, "restore", "-a", args.tag, "before restore", done
+    )
 
 
 # ── reimage ──────────────────────────────────────────────
@@ -4283,6 +4118,23 @@ def refuse_spanning_node(name: str) -> None:
             )
 
 
+@contextmanager
+def _new_disk_recorded(vm: VMInfo, fresh: Path) -> Iterator[None]:
+    """Keep *vm* down if the block fails once *fresh* is its root disk: its
+    record may be of the old one."""
+    try:
+        yield
+    except BaseException as e:
+        if fresh.exists():
+            raise
+        raise _Unfit(
+            f"{vm.name} has a new root disk, but its record was not "
+            f"written: {str(e) or 'interrupted'}.  It is stopped; run the same "
+            f"`ltvm vm reimage` again before you start it",
+            130 if isinstance(e, KeyboardInterrupt) else EXIT_ERROR,
+        ) from e
+
+
 def cmd_reimage(args: argparse.Namespace) -> None:
     """Give a VM a new root disk, from another target's image or booting
     another kernel, and start it.
@@ -4295,17 +4147,17 @@ def cmd_reimage(args: argparse.Namespace) -> None:
     from .target_config import ARTIFACTS_DIR
 
     name = args.name
-    vm_claim.require(name, "reimage")
+    wait = getattr(args, "wait", 0)
     with _in_hand([name], "reimage"), ExitStack() as held:
         vm = VMInfo.load(name)
         refuse_spanning_node(name)
         _require_manageable(vm, "reimage")
-        _require_signalable(vm, "reimage")
+        _require_signalable(vm, "vm reimage")
         if vm.backend or vm.fork_ram:
             die(f"{name}: only an ordinary QEMU VM can be reimaged")
-        artifacts = ARTIFACTS_DIR / args.target / vm.arch
-        if artifacts.is_dir():
-            held.enter_context(artifact_lock.using(artifacts))
+        held.enter_context(
+            artifact_lock.picking(ARTIFACTS_DIR / args.target / vm.arch)
+        )
         # The create options it checks an image against, as the VM has them.
         args.arch, args.mem, args.variant = vm.arch, vm.mem, vm.variant
         args.shmrdma, args.host_node = vm.shmrdma, vm.host_node
@@ -4319,29 +4171,31 @@ def cmd_reimage(args: argparse.Namespace) -> None:
         fresh = overlay.with_name(f".{overlay.name}.new")
         as_user = _user_can_write(overlay.parent)
         make = _checked if as_user else _sudo_checked
+        done = f"{name}: {vm.os_id} {vm.kver} -> {target} {kver}"
+        why = "to change its root disk"
         try:
             _create_overlay(vm, image, fresh, make)
-            _sync_guests([vm])
-            kill_qemu(vm)
-            make(["mv", "-f", str(fresh), str(overlay)])
+            with (
+                _while_stopped(vm, why, done, boot=True, wait=wait),
+                _new_disk_recorded(vm, fresh),
+            ):
+                make(["mv", "-f", str(fresh), str(overlay)])
+                mem_snapshot.remove_scope(mem_snapshot.VM, name)
+                vm.image, vm.base_image = image, Path(image).name
+                vm.image_id = _image_id(image)
+                vm.kernel, vm.kver = kernel, kver
+                vm.kernel_id = _image_id(kernel)
+                vm.os_id, vm.variant = target, variant
+                vm.shmrdma_kmod = shmrdma.image_has_kmod(image)
+                vm.last_deploy, vm.build_path, vm.setup_source = 0, "", ""
+                if not as_user:
+                    _chown_disks_to_sudo_user(vm)
+                vm.save()
+                print(done)
         except BaseException:
             if fresh.exists():
                 make(["rm", "-f", str(fresh)])
             raise
-        mem_snapshot.remove_scope(mem_snapshot.VM, name)
-
-        was = f"{vm.os_id} {vm.kver}"
-        vm.image, vm.base_image = image, Path(image).name
-        vm.image_id, vm.kernel_id = _image_id(image), _image_id(kernel)
-        vm.kernel, vm.kver = kernel, kver
-        vm.os_id, vm.variant = target, variant
-        vm.shmrdma_kmod = shmrdma.image_has_kmod(image)
-        vm.last_deploy, vm.build_path, vm.setup_source = 0, "", ""
-        if not as_user:
-            _chown_disks_to_sudo_user(vm)
-        vm.save()
-        print(f"{name}: {was} -> {target} {kver}")
-        _start_vms([vm], getattr(args, "wait", 0))
 
 
 # ── set ──────────────────────────────────────────────────
@@ -4360,72 +4214,33 @@ def cmd_set(args: argparse.Namespace) -> None:
     if getattr(args, "live", False):
         whpx_create.set_live(args)
         return
-    numa = getattr(args, "numa_nodes", None)
-    dist_inline = getattr(args, "numa_dist", None)
-    dist_file = getattr(args, "numa_dist_file", None)
-    cache = getattr(args, "disk_cache", None)
-    shm = getattr(args, "shmrdma", None)
-    host_node = getattr(args, "host_node", None)
-    if host_node is not None:
-        host_node = max(host_node, -1)
-    p2p = getattr(args, "p2pmem", None)
-    ksm = getattr(args, "ksm", None)
-    pin = getattr(args, "pin", None)
-    l3 = getattr(args, "l3_bind", None)
-    reporting = getattr(args, "page_reporting", None)
-    reclaim = getattr(args, "guest_reclaim", None)
-    nesting = getattr(args, "nesting", None)
-    kdump = getattr(args, "kdump", None)
-    speed_arg = getattr(args, "eth0_speed", None)
+    given = {
+        option: value
+        for option in SET_OPTIONS
+        if (value := getattr(args, option.set_name, None)) is not None
+    }
     set_kernel = bool(getattr(args, "current_kernel", None))
-    if (
-        not set_kernel
-        and args.vcpus is None
-        and args.mem is None
-        and numa is None
-        and dist_inline is None
-        and dist_file is None
-        and cache is None
-        and shm is None
-        and host_node is None
-        and p2p is None
-        and ksm is None
-        and pin is None
-        and l3 is None
-        and reporting is None
-        and reclaim is None
-        and nesting is None
-        and kdump is None
-        and speed_arg is None
-    ):
-        die(
-            "nothing to set: give --vcpus, --mem, --numa-nodes, "
-            "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--p2pmem, --ksm, --pin, --l3-bind, --page-reporting, "
-            "--guest-reclaim, --nesting, --kdump, --eth0-speed and/or "
-            "--current-kernel"
-        )
-    if shm == "none":
-        shm = ""
-    if shm:
-        _check_shmrdma_socket(shm)
-    speed: int | None = None
-    if speed_arg is not None and speed_arg != "default":
+    if not given and not set_kernel:
+        flags = [option.set_flag for option in SET_OPTIONS]
+        die(f"nothing to set: give {', '.join(flags)} and/or --current-kernel")
+    wanted = {}
+    for option, value in given.items():
         try:
-            speed = parse_speed(speed_arg)
-        except NicSpecError as e:
-            die(f"--eth0-speed: {e}")
-    if cache == "default":
-        cache = ""
-    if cache and cache not in DISK_CACHE_MODES:
+            wanted[option.name] = option.from_set(value)
+        except argparse.ArgumentTypeError as e:
+            die(f"{option.set_flag}: {e}")
+    if wanted.get("shmrdma"):
+        _check_shmrdma_socket(wanted["shmrdma"])
+    if (cache := wanted.get("disk_cache")) and cache not in DISK_CACHE_MODES:
         die(
             f"--disk-cache {cache}: not one of "
             f"{', '.join(DISK_CACHE_MODES)} or default"
         )
-    if args.vcpus is not None and args.vcpus <= 0:
-        die(f"--vcpus must be > 0 (got {args.vcpus})")
-    if args.mem is not None and args.mem <= 0:
-        die(f"--mem must be > 0 (got {args.mem})")
+    for name in ("vcpus", "mem"):
+        if name in wanted and wanted[name] <= 0:
+            die(f"--{name} must be > 0 (got {wanted[name]})")
+    if "host_node" in wanted:
+        wanted["host_node"] = max(wanted["host_node"], -1)
 
     vm_claim.require(args.name, "change")
     with _in_hand([args.name], "set"):
@@ -4435,128 +4250,29 @@ def cmd_set(args: argparse.Namespace) -> None:
         if vm.backend:
             whpx_create.check_set(vm, args)
 
-        changes = []
-        if args.vcpus is not None and args.vcpus != vm.vcpus:
-            changes.append(f"vcpus {vm.vcpus} -> {args.vcpus}")
-            vm.vcpus = args.vcpus
-        if args.mem is not None and args.mem != vm.mem:
-            changes.append(f"mem {vm.mem}M -> {args.mem}M")
-            vm.mem = args.mem
-        if numa is not None and numa != vm.numa_nodes:
-            changes.append(f"numa nodes {vm.numa_nodes} -> {numa}")
-            vm.numa_nodes = numa
-        if shm is not None and shm != vm.shmrdma:
-            if shm:
-                _check_shmrdma_image(vm, shm)
-            changes.append(f"shmrdma {vm.shmrdma or 'none'} -> {shm or 'none'}")
-            vm.shmrdma = shm
-        if host_node is not None and host_node != vm.host_node:
-            problem = host_node_problem(host_node, backend=vm.backend)
-            if problem:
-                die(problem)
-            changes.append(f"host node {vm.host_node} -> {host_node}")
-            vm.host_node = host_node
-        if p2p is not None:
-            p2p = "" if p2p == "none" else p2p
-            if p2p:
-                why = p2pmem.problem(p2p, vm.shmrdma, vm.nics)
-                if why:
-                    die(why)
-                if shmrdma.image_has_p2pmem(vm.image) is False:
-                    die(_P2PMEM_NO_KMOD.format(image=vm.image))
-                p2p = str(p2pmem.parse(p2p))
-            if p2p != vm.p2pmem:
-                changes.append(
-                    f"p2pmem {vm.p2pmem or 'none'} -> {p2p or 'none'}"
-                )
-                vm.p2pmem = p2p
-        if pin is not None:
-            want = {"on": True, "off": False, "default": None}[pin]
-            if want != vm.pin:
-                changes.append(
-                    f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}"
-                )
-                vm.pin = want
-        if l3 is not None:
-            want = {"on": True, "off": False, "default": None}[l3]
-            if want != vm.l3_bind:
-                changes.append(
-                    f"l3 bind {_pin_label(vm.l3_bind)} -> {_pin_label(want)}"
-                )
-                vm.l3_bind = want
-        if reporting is not None:
-            want = {"on": True, "off": False, "default": None}[reporting]
-            if want != vm.page_reporting:
-                changes.append(
-                    f"page reporting {page_reporting.label(vm.page_reporting)}"
-                    f" -> {page_reporting.label(want)}"
-                )
-                vm.page_reporting = want
-        if reclaim is not None:
-            want = {"on": True, "off": False, "default": None}[reclaim]
-            if want != vm.guest_reclaim:
-                changes.append(
-                    f"guest reclaim {guest_reclaim.label(vm.guest_reclaim)}"
-                    f" -> {guest_reclaim.label(want)}"
-                )
-                vm.guest_reclaim = want
-        if nesting is not None and (nesting == "on") != vm.nesting:
-            changes.append(
-                f"nesting {'on' if vm.nesting else 'off'} -> {nesting}"
-            )
-            vm.nesting = nesting == "on"
-        if kdump is not None:
-            want = {"on": True, "off": False, "default": None}[kdump]
-            if want != vm.kdump:
-                changes.append(
-                    f"kdump {host_dump.label(vm.kdump)} -> {host_dump.label(want)}"
-                )
-                vm.kdump = want
-        if ksm is not None and (ksm == "off") != vm.no_ksm:
-            changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
-            vm.no_ksm = ksm == "off"
-            if vm.no_ksm and is_macos():
-                print(_NO_KSM_MACOS, file=sys.stderr)
-        if dist_inline == "default":
-            dist = ""
-        else:
+        dist_file = wanted.pop("numa_dist_file", None)
+        if dist_file is not None or wanted.get("numa_dist"):
             try:
-                dist = numa_dist.resolve(dist_inline, dist_file, vm.numa_nodes)
+                wanted["numa_dist"] = numa_dist.resolve(
+                    wanted.get("numa_dist"),
+                    dist_file,
+                    wanted.get("numa_nodes", vm.numa_nodes),
+                )
             except numa_dist.NumaDistError as e:
                 die(str(e))
-        if (dist_inline is not None or dist_file is not None) and (
-            dist != vm.numa_dist
-        ):
-            changes.append(
-                f"numa dist {vm.numa_dist or 'default'} -> {dist or 'default'}"
-            )
-            vm.numa_dist = dist
-        elif vm.numa_dist:
-            # A new node count must still fit the stored table.
-            why = numa_dist.problem(
-                numa_dist.parse_matrix(vm.numa_dist), vm.numa_nodes
-            )
-            if why:
-                die(
-                    f"{why}; {vm.name} keeps its --numa-dist table: give a new "
-                    f"one, or --numa-dist default"
+        changes = []
+        # In the table's order, by which --p2pmem finds the new --shmrdma.
+        for option in SET_OPTIONS:
+            name = option.name
+            if name not in wanted:
+                continue
+            value = _checked_setting(vm, name, wanted[name])
+            old = getattr(vm, name)
+            if value != old:
+                changes.append(
+                    f"{option.title} {option.show(old)} -> {option.show(value)}"
                 )
-        if cache is not None and cache != vm.disk_cache:
-            if cache not in ("", "none") and (vm.share_disks or vm.disks_from):
-                die(
-                    f"--disk-cache {cache}: {vm.name}'s disks are shared, and "
-                    f"shared disks are always cache=none"
-                )
-            changes.append(
-                f"disk cache {vm.disk_cache or 'default'} -> "
-                f"{cache or 'default (' + default_disk_cache() + ')'}"
-            )
-            vm.disk_cache = cache
-        if speed_arg is not None and speed != vm.eth0_speed:
-            changes.append(
-                f"eth0 speed {_speed_label(vm.eth0_speed)} -> {_speed_label(speed)}"
-            )
-            vm.eth0_speed = speed
+                setattr(vm, name, value)
         if set_kernel:
             if not vm.kernel:
                 die(f"{vm.name} records no kernel; recreate it")
@@ -4570,6 +4286,16 @@ def cmd_set(args: argparse.Namespace) -> None:
                 changes.append(f"kernel {vm.kernel} -> {cur}")
                 vm.kernel = str(cur)
                 vm.kernel_id = ident
+        if vm.numa_dist and "numa_dist" not in wanted:
+            # A new node count must still fit the stored table.
+            why = numa_dist.problem(
+                numa_dist.parse_matrix(vm.numa_dist), vm.numa_nodes
+            )
+            if why:
+                die(
+                    f"{why}; {vm.name} keeps its --numa-dist table: give a new "
+                    f"one, or --numa-dist default"
+                )
         problem = numa_problem(
             vm.vcpus,
             vm.mem,
@@ -4577,7 +4303,7 @@ def cmd_set(args: argparse.Namespace) -> None:
             vm.shared_ram and not vm.backend,
             vm.arch,
         ) or (nic_numa_problem(vm.nics, vm.numa_nodes))
-        if vm.backend and (shm is not None or numa is not None):
+        if vm.backend and wanted.keys() & {"shmrdma", "numa_nodes"}:
             problem = problem or whpx.shm_problem(
                 vm.shmrdma, vm.nics, vm.numa_nodes
             )
@@ -4591,67 +4317,43 @@ def cmd_set(args: argparse.Namespace) -> None:
         print(f"{vm.name}: {', '.join(changes)} (takes effect at next start)")
 
 
-def _speed_label(speed: int | None) -> str:
-    """A stored eth0 speed as `vm set` reports it."""
-    if speed is None:
-        return f"default ({DEFAULT_SPEED})"
-    return str(speed) if speed else "none"
+def _checked_setting(vm: VMInfo, name: str, value: Any) -> Any:
+    """*value* as the record of *vm* is to hold it, or an error that says
+    why this VM cannot have it."""
+    if value == getattr(vm, name):
+        return value
+    if name == "shmrdma" and value:
+        _check_shmrdma_image(vm, value)
+    elif name == "host_node":
+        if why := host_node_problem(value, backend=vm.backend):
+            die(why)
+    elif name == "p2pmem" and value:
+        if why := p2pmem.problem(value, vm.shmrdma, vm.nics):
+            die(why)
+        if shmrdma.image_has_p2pmem(vm.image) is False:
+            die(_P2PMEM_NO_KMOD.format(image=vm.image))
+        return str(p2pmem.parse(value))
+    elif name == "disk_cache":
+        if value not in ("", "none") and (vm.share_disks or vm.disks_from):
+            die(
+                f"--disk-cache {value}: {vm.name}'s disks are shared, and "
+                f"shared disks are always cache=none"
+            )
+    elif name == "no_ksm" and value and is_macos():
+        print(_NO_KSM_MACOS, file=sys.stderr)
+    return value
 
 
 # ── doctor ───────────────────────────────────────────────
+#
+# Each check yields Findings and prints nothing: findings.settle prints
+# them, runs their repairs and counts.  Whether the host is set up as
+# `ltvm install` leaves it is host_checks; the checks here are of what
+# VMs left behind and of what they are about to run out of.
 
 
-def _check_export_tools() -> list[str]:
-    """Return warning lines for missing `ltvm target export` deps.
-
-    Split out so tests can exercise the check directly without
-    mocking the rest of cmd_doctor.  `ltvm install` is the fixer for
-    anything listed here.
-
-    Nothing on macOS: export drives losetup and mount, so it cannot run
-    there whatever is installed, and `ltvm install` does not try to
-    provide these.  Counting them made doctor exit non-zero forever on
-    every Mac; cmd_doctor prints a note instead, the way it skips the
-    other Linux-only checks.  Nothing either on a host that is not x86,
-    which has no package for GRUB's i386-pc modules.
-    """
-    import shutil as _shutil
-
-    from ltvm_pkg import image_export
-
-    if is_macos() or not image_export.x86_grub_packaged():
-        return []
-
-    warnings: list[str] = []
-    for tool in ("parted", "qemu-img", "mkfs.vfat"):
-        if _shutil.which(QEMU_IMG if tool == "qemu-img" else tool) is None:
-            warnings.append(
-                f"missing host tool: {tool} (needed by `ltvm target export`)"
-            )
-    for pair in (
-        ("grub2-install", "grub-install"),
-        ("grub2-mkimage", "grub-mkimage"),
-    ):
-        if all(_shutil.which(t) is None for t in pair):
-            warnings.append(
-                f"missing host tool: {'/'.join(pair)} "
-                "(needed by `ltvm target export`)"
-            )
-    for kind, d, _, _ in image_export.grub_module_dirs():
-        if not d.is_dir():
-            warnings.append(
-                f"missing GRUB {kind} modules: {d} "
-                "(needed by `ltvm target export`)"
-            )
-    return warnings
-
-
-def _check_artifacts_disk_usage() -> tuple[list[str], str | None]:
+def _check_artifacts_disk_usage() -> Iterator[Finding]:
     """Disk-usage probe for the volume containing ``artifacts/``.
-
-    Returns (warnings, info_line).  ``warnings`` go into the doctor's
-    issue count; ``info_line`` is always printed regardless so the user
-    sees current capacity even when nothing is wrong.
 
     We stat the volume itself rather than walking artifacts/ -- a 200GB+
     artifact tree can hold millions of files (kernel module trees,
@@ -4666,29 +4368,35 @@ def _check_artifacts_disk_usage() -> tuple[list[str], str | None]:
         ARTIFACTS_DIR if ARTIFACTS_DIR.exists() else ARTIFACTS_DIR.parent
     )
     if not probe_path.exists():
-        return [], None
+        return
     try:
         usage = _sh.disk_usage(probe_path)
     except OSError:
-        return [], None
+        return
 
     free_pct = usage.free / max(usage.total, 1) * 100
-    info = (
+    LOW_FREE_BYTES = 20 * 1024**3  # 20 GiB
+    LOW_FREE_PCT = 10.0
+    if usage.free < LOW_FREE_BYTES or free_pct < LOW_FREE_PCT:
+        yield advice(
+            f"low free disk: {format_bytes(usage.free)} ({free_pct:.0f}% free)",
+            how="`ltvm clean` shows the artifacts that can go",
+        )
+    yield fact(
         f"disk: {format_bytes(usage.free)} free of "
         f"{format_bytes(usage.total)} ({free_pct:.0f}% free) on "
         f"the volume holding artifacts/"
     )
 
-    warnings: list[str] = []
-    LOW_FREE_BYTES = 20 * 1024**3  # 20 GiB
-    LOW_FREE_PCT = 10.0
-    if usage.free < LOW_FREE_BYTES or free_pct < LOW_FREE_PCT:
-        warnings.append(
-            f"low free disk: {format_bytes(usage.free)} "
-            f"({free_pct:.0f}% free) -- run `ltvm clean` to "
-            "preview prunable artifacts"
-        )
-    return warnings, info
+
+def _readable_vms() -> list[VMInfo]:
+    """The VMs as they are now, without those whose record does not load:
+    _check_vm_records reports them."""
+    vms = []
+    for name in sorted(VMInfo.all_names()):
+        with suppress(VMNotFound, ValueError, OSError):
+            vms.append(VMInfo.load(name))
+    return vms
 
 
 def _st_dev(path: Path) -> int | None:
@@ -4698,34 +4406,25 @@ def _st_dev(path: Path) -> int | None:
         return None
 
 
-def _check_vm_disk_usage() -> tuple[list[str], list[str]]:
+def _check_vm_disk_usage() -> Iterator[Finding]:
     """Free space where VM disks live, and VMs QEMU has paused.
 
     A VM's disks are sparse and grow as the guest writes, so the
     filesystem under them filling up does not fail create or start: QEMU
     pauses the guest on the write (io-error) and it simply stops
     answering.  The artifacts check does not cover it when VM_DIR is on
-    another filesystem, such as a small root.  Returns (warnings, info).
+    another filesystem, such as a small root.
     """
     import shutil as _sh
 
     from .target_config import ARTIFACTS_DIR
 
-    dirs = [OVERLAYS]
-    vms: list[VMInfo] = []
-    for name in VMInfo.all_names():
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
-        vms.append(vm)
-        dirs.append(vm.disk_dir_path)
+    vms = _readable_vms()
+    dirs = [OVERLAYS, *(vm.disk_dir_path for vm in vms)]
 
     artifacts_dev = _st_dev(
         ARTIFACTS_DIR if ARTIFACTS_DIR.exists() else ARTIFACTS_DIR.parent
     )
-    warnings: list[str] = []
-    info: list[str] = []
     seen: set[int] = set()
     LOW_FREE_BYTES = 5 * 1024**3
     for d in dirs:
@@ -4738,561 +4437,259 @@ def _check_vm_disk_usage() -> tuple[list[str], list[str]]:
         except OSError:
             continue
         free_pct = usage.free / max(usage.total, 1) * 100
-        if dev != artifacts_dev:
-            info.append(
-                f"disk: {format_bytes(usage.free)} free of "
-                f"{format_bytes(usage.total)} ({free_pct:.0f}% free) on "
-                f"the volume holding VM disks ({d})"
-            )
         if usage.free < LOW_FREE_BYTES:
-            warnings.append(
+            yield advice(
                 f"low free disk for VMs: {format_bytes(usage.free)} under "
                 f"{d} -- a guest whose disks there grow is paused when it "
                 "fills; move VM_DIR or --disk-dir to a bigger filesystem"
+            )
+        if dev != artifacts_dev:
+            yield fact(
+                f"disk: {format_bytes(usage.free)} free of "
+                f"{format_bytes(usage.total)} ({free_pct:.0f}% free) on "
+                f"the volume holding VM disks ({d})"
             )
     for vm in vms:
         if not is_running(vm):
             continue
         state = run_state(vm)
         if state and state != "running":
-            warnings.append(paused_hint(vm, state))
-    return warnings, info
+            yield issue(paused_hint(vm, state))
 
 
-def _doctor_unlink(*paths: Path) -> tuple[bool, str]:
-    """Remove orphan files, escalating to sudo when we don't own them.
+def _remove(*paths: Path) -> str:
+    """Remove a dead VM's files, with sudo those that are not ours.
 
     OVERLAYS and SOCKETS live inside root-owned VM_DIR, so a plain
     unlink() from an unprivileged `ltvm doctor --fix` raises
-    PermissionError -- which nothing here caught, so the traceback
-    aborted every remaining check (orphan disks, sockets, clusters,
-    TAPs, hosts entries, disk usage).  _destroy_vm_artifacts already
-    documents this hazard and falls back to `sudo rm -f`; doctor did
-    not.  Returns (ok, error).
+    PermissionError.
     """
-    retry: list[Path] = []
+    theirs: list[Path] = []
     for f in paths:
         try:
             f.unlink(missing_ok=True)
         except PermissionError:
-            retry.append(f)
-        except OSError as e:
-            return False, str(e)
-    if retry:
+            theirs.append(f)
+    if theirs:
         r = sudo_run(
-            ["rm", "-f", *(str(f) for f in retry)],
-            check=False,
-            quiet=True,
+            ["rm", "-f", *(str(f) for f in theirs)], check=False, quiet=True
         )
         if r.returncode != 0:
-            return False, (r.stderr or "").strip() or "sudo rm failed"
-    return True, ""
+            raise RuntimeError((r.stderr or "").strip() or "sudo rm failed")
+    return "removed"
 
 
-def _check_skill_links(
-    fix: bool,
-    repo_root: Path | None = None,
-    home: Path | None = None,
-) -> tuple[list[str], list[str], int]:
-    """Report the agent-skill links, and with *fix* make the missing ones.
+def _chmod(path: Path, mode: int) -> str:
+    """Give a file or directory of ltvm's its mode, with sudo when it is
+    root's.
 
-    `ltvm install` links them, so the hosts that need this check are the
-    ones installed before the skills existed, or from a different
-    checkout.  Returns (issue lines, repair notes, unfixable count).
-
-    The links belong to the installed ltvm, so from any other checkout
-    (a worktree) they are checked, and repaired, against that one.
+    Never through a symlink, which anyone in a shared group can plant.
+    ``sudo chmod`` follows one, so it is used only where nobody but root
+    can have put something else in the place of *path*.
     """
-    from ltvm_pkg import host_setup_version as hsv
-    from ltvm_pkg import skills
-
-    installed = hsv.installed_script()
-    root = repo_root or (
-        installed.parent
-        if installed is not None
-        else skills.default_repo_root()
-    )
-    status = skills.link_status(root, home=home)
-    issues: list[str] = []
-    notes: list[str] = []
-    failures = 0
-
-    for where, names in sorted(status["blocked"].items()):
-        issues.append(
-            f"skills shadowed by a real directory: {' '.join(names)} in {where}"
-        )
-        if fix:
-            # Whoever wrote that directory meant to; replacing it is
-            # not a repair.
-            notes.append("  NOT fixed: move it aside, then run `ltvm skills`")
-            failures += 1
-
-    if not status["missing"]:
-        return issues, notes, failures
-
-    for where, names in sorted(status["missing"].items()):
-        issues.append(f"skills not linked: {' '.join(names)} -> {where}")
-    if not fix:
-        return issues, notes, failures
-
     try:
-        skills.install_skills(root, home=home)
-    except OSError as e:
-        notes.append(f"  FAILED to link: {e}")
-        return issues, notes, failures + len(status["missing"])
-
-    still = skills.link_status(root, home=home)["missing"]
-    for where, names in sorted(still.items()):
-        notes.append(f"  FAILED to link: {' '.join(names)} -> {where}")
-    failures += len(still)
-    if not still:
-        notes.append("  fixed: linked")
-    return issues, notes, failures
-
-
-def _check_completion(fix: bool) -> tuple[list[str], list[str], int]:
-    """Report per-shell tab completion, and with *fix* (re)install it.
-
-    `ltvm install` does this, so the hosts that need the check are the
-    ones installed before a shell's support existed -- or before tab
-    completion did -- plus anyone who installed zsh afterwards.  Shells
-    the host does not have are not reported: a missing fish completion
-    on a host without fish is not a problem.
-
-    Returns (issue lines, repair notes, unfixable count).
-    """
-    from ltvm_pkg import shell_completion
-
-    issues: list[str] = []
-    notes: list[str] = []
-    failures = 0
-
-    advice = shell_completion.argcomplete_missing()
-    if advice:
-        # Nothing to fix per shell: without argcomplete there is no
-        # shellcode to write for any of them.  One issue, one command.
-        issues.append(f"tab completion needs argcomplete: {advice}")
-        return issues, notes, failures
-
-    broken = [
-        r
-        for r in shell_completion.status()
-        if r.status in ("missing", "stale", "failed")
-    ]
-    for r in broken:
-        if r.status == "failed":
-            issues.append(f"tab completion ({r.shell}) unreadable: {r.detail}")
+        if path.is_dir():
+            path.chmod(mode)
         else:
-            issues.append(f"tab completion {r.status} for {r.shell}: {r.path}")
-    if not broken or not fix:
-        return issues, notes, failures
-
-    for r in shell_completion.install(tuple(b.shell for b in broken)):
-        if r.status in ("installed", "unchanged"):
-            notes.append(f"  fixed: wrote {r.path}")
-        elif r.status == "failed":
-            notes.append(f"  FAILED to write {r.path}: {r.detail}")
-            failures += 1
-    if notes and failures == 0:
-        notes.append("  open a new shell to pick it up")
-    return issues, notes, failures
+            chmod_regular(path, mode)
+    except PermissionError:
+        parent = path.parent.stat()
+        others_write = parent.st_mode & 0o022 and not parent.st_mode & 0o1000
+        if path.lstat().st_uid != 0 or parent.st_uid != 0 or others_write:
+            raise
+        sudo_run(["chmod", f"{mode:o}", str(path)], quiet=True)
+    return f"chmod {mode:o}"
 
 
-def _group_id(name: str) -> int | None:
-    import grp
-
-    try:
-        return grp.getgrnam(name).gr_gid
-    except KeyError:
-        return None
-
-
-def _check_base_images_readable(fix: bool) -> tuple[int, int]:
-    """Base images every VM user can read.  Returns (issues, failures)."""
+def _check_base_images_readable(host: host_checks.Host) -> Iterator[Finding]:
+    """Base images every VM user can read, where they run unprivileged."""
     from .release_package import _base_images
     from .target_config import ARTIFACTS_DIR
 
-    issues = failures = 0
+    if not host.unprivileged.ok:
+        return
     for target_dir in sorted(ARTIFACTS_DIR.glob("*/*")):
         for img in _base_images(target_dir):
             try:
                 st = img.lstat()
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o044 == 0o044:
-                continue
-            print(f"base image not readable by other users: {img}")
-            issues += 1
-            if not fix:
-                continue
-            try:
-                chmod_regular(img, st.st_mode & 0o7777 | 0o044)
-                print("  fixed: chmod go+r")
-            except OSError as e:
-                print(f"  FAILED: {e}")
-                failures += 1
-    return issues, failures
+            if stat.S_ISREG(st.st_mode) and st.st_mode & 0o044 != 0o044:
+                mode = st.st_mode & 0o7777 | 0o044
+                yield issue(
+                    f"base image not readable by other users: {img}",
+                    repair=partial(_chmod, img, mode),
+                )
 
 
-def _check_unprivileged_vms(
-    shared_gid: int | None, fix: bool
-) -> tuple[int, int]:
-    """Say whether this user can run VMs without sudo.
-
-    Only a host installed for it (VM_DIR in the ltvm group) counts a
-    gap as an issue; on a classic install sudo is the expected path.
-    Returns (issues, failures).
-    """
-    rd = rootless.readiness()
-    if rd.ok:
-        via = f"bridge helper {rd.helper}" if rd.helper else "socket_vmnet"
-        print(f"unprivileged VMs: ready ({via})")
-        return _check_base_images_readable(fix)
-    try:
-        installed = (
-            shared_gid is not None and VM_DIR.stat().st_gid == shared_gid
-        )
-    except OSError:
-        installed = False
-    if not installed:
-        cmd = "ltvm install" if is_macos() else "sudo ltvm install"
-        print(f"unprivileged VMs: not set up -- `{cmd}` sets them up")
-        return 0, 0
-    for problem in rd.problems:
-        print(f"unprivileged VMs unavailable: {problem}")
-    return len(rd.problems), 0
-
-
-def _check_disk_dirs(fix: bool) -> tuple[int, int]:
+def _check_disk_dirs() -> Iterator[Finding]:
     """Data disks a VM names that are not there, and orphans in the
     --disk-dir directories VMs use.
 
     An orphan there is reported but never removed: the directory is the
     user's, and an older ltvm's destroy leaves a VM's disks in it.
-    Returns (issues, failures).
     """
-    issues = failures = 0
     dirs: set[Path] = set()
     names = set(VMInfo.all_names())
-    for name in sorted(names):
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
+    for vm in _readable_vms():
+        name = vm.name
         if vm.disk_dir:
             dirs.add(vm.disk_dir_path)
         disks = vm.disk_paths() + vm.nvme_paths()
         if vm.disk_dir and disks and not vm.disk_dir_path.is_dir():
-            print(f"missing disk dir: {name} ({vm.disk_dir}; not mounted?)")
-            issues += 1
+            yield issue(
+                f"missing disk dir: {name} ({vm.disk_dir}; not mounted?)"
+            )
             continue
         for disk in disks:
             if not disk.exists():
                 slot = disk.stem.removeprefix(f"{name}-")
-                print(f"missing data disk: {name} {slot} ({disk})")
-                issues += 1
+                yield issue(f"missing data disk: {name} {slot} ({disk})")
     for directory in sorted(dirs):
         for disk in _disk_dir_files(directory):
             if re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", disk.stem) in names:
                 continue
             size = disk.lstat().st_size // 1048576
-            print(f"orphan disk: {disk} ({size}M)")
-            issues += 1
-            if fix:
-                print(f"  NOT fixed: outside {OVERLAYS}; rm it by hand")
-                failures += 1
-    return issues, failures
+            yield advice(
+                f"orphan disk: {disk} ({size}M)",
+                how=f"rm it by hand: it is outside {OVERLAYS}",
+            )
 
 
-def _check_vm_kernels(fix: bool) -> tuple[int, int]:
+def _check_vm_kernels() -> Iterator[Finding]:
     """VMs whose recorded kernel is gone or was replaced (kernel_store):
     they boot a kernel their root image has no modules for, or not at
     all.  Never fixed: which way to go is the user's choice.
-    Returns (issues, failures).
     """
-    issues = failures = 0
-    for name in sorted(VMInfo.all_names()):
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
+    for vm in _readable_vms():
+        name = vm.name
         problem = kernel_store.kernel_problem(vm)
-        if problem is None:
-            continue
-        print(f"stale VM kernel: {name}: {problem}")
-        issues += 1
-        if fix:
-            print(
-                f"  NOT fixed: recreate {name}, or `ltvm vm set {name} "
-                f"--current-kernel` and copy the new modules into it"
+        if problem is not None:
+            yield issue(
+                f"stale VM kernel: {name}: {problem}",
+                how=(
+                    f"recreate {name}, or `ltvm vm set {name} "
+                    f"--current-kernel` and copy the new modules into it"
+                ),
             )
-            failures += 1
-    return issues, failures
 
 
-def _check_claims(fix: bool) -> tuple[int, int]:
+def _check_claims() -> Iterator[Finding]:
     """The claims directory, and claims whose session has gone.
 
     A stale claim is not an issue -- the next claim takes it over --
-    but --fix clears them.  Returns (issues, failures).
+    but --fix clears them.
     """
-    issues = failures = 0
-    if not vm_claim.claims_dir_ok() and vm_claim.claims_dir_self_heals():
-        # A pw-run container, or a fresh VM_DIR: the first claim does it.
-        print(
-            f"VM claims: {vm_claim.CLAIMS_DIR} not set up yet; the first "
-            f"claim makes it mode {vm_claim.CLAIMS_DIR_MODE:o}, no root "
-            "needed"
-        )
-        if fix:
-            try:
-                vm_claim.ensure_claims_dir(noninteractive=True)
-                print(f"  fixed: set up {vm_claim.CLAIMS_DIR}")
-            except (vm_claim.ClaimError, OSError) as e:
-                print(f"  could not set up: {e}")
-                failures += 1
-    elif not vm_claim.claims_dir_ok():
-        print(
-            f"VM claims unavailable: {vm_claim.CLAIMS_DIR} missing or not "
-            f"mode {vm_claim.CLAIMS_DIR_MODE:o}"
-        )
-        issues += 1
-        if fix:
-            try:
-                vm_claim.ensure_claims_dir()
-                print(f"  fixed: created {vm_claim.CLAIMS_DIR}")
-            except (vm_claim.ClaimError, RuntimeError, SudoUnavailable) as e:
-                print(f"  could not create: {e}")
-                failures += 1
+
+    def clear(c: vm_claim.Claim) -> str:
+        return "cleared" if vm_claim.clear(c) else "left: it is another now"
+
+    if not vm_claim.claims_dir_ok():
+        where, mode = vm_claim.CLAIMS_DIR, f"{vm_claim.CLAIMS_DIR_MODE:o}"
+
+        def make(noninteractive: bool) -> str:
+            vm_claim.ensure_claims_dir(noninteractive=noninteractive)
+            return f"set up {where}"
+
+        if vm_claim.claims_dir_self_heals():
+            # A pw-run container, or a fresh VM_DIR: the first claim does it.
+            yield advice(
+                f"VM claims: {where} not set up yet; the first claim makes "
+                f"it mode {mode}, no root needed",
+                repair=partial(make, True),
+            )
+        else:
+            yield issue(
+                f"VM claims unavailable: {where} missing or not mode {mode}",
+                repair=partial(make, False),
+            )
     for name, c in vm_claim.all_claims().items():
-        if c.live():
-            continue
-        print(f"stale claim: {name} ({c.describe()})")
-        if fix:
-            vm_claim.forget(name)
-            print("  fixed: cleared")
-    return issues, failures
+        if not c.live():
+            yield advice(
+                f"stale claim: {name} ({c.describe()})",
+                repair=partial(clear, c),
+            )
 
 
-def _check_ssh_client_config(fix: bool) -> tuple[int, int]:
-    """ssh must parse its client config, or no VM is reachable.
-
-    Returns (issues, failures).
-    """
+def _check_ssh_client_config() -> Iterator[Finding]:
+    """ssh must parse its client config, or no VM is reachable."""
     err = ssh_client_config_error(f"{SUBNET}.2")
-    if err is None:
-        return 0, 0
-    print(f"ssh client config broken: {err}")
-    if fix:
-        print("  NOT fixed: doctor leaves ssh's own setup alone")
-        return 1, 1
-    return 1, 0
-
-
-def _check_host_setup_version(fix: bool) -> tuple[int, int]:
-    """Report the host setup version; with ``fix``, rerun install if behind
-    and this is the installed ltvm.
-
-    Returns (issues found, repairs that failed).
-    """
-    from . import host_setup_version as hsv
-
-    rep = hsv.doctor_report()
-    print(
-        f"host setup version: {rep['recorded']} recorded in {rep['path']}, "
-        f"{rep['current']} in this ltvm"
-    )
-    if not rep["stale"]:
-        return 0, 0
-    if not hsv.is_installed_copy():
-        sudo = "" if is_macos() else "sudo "
-        print(
-            f"note: host setup is behind this checkout, but the installed "
-            f"ltvm is {hsv.installed_script() or 'none'}, so doctor leaves "
-            f"it (to install this one: {sudo}{hsv.this_script()} install)"
+    if err is not None:
+        yield issue(
+            f"ssh client config broken: {err}",
+            how="doctor leaves ssh's own setup alone",
         )
-        return 0, 0
-    print(f"host setup is behind this ltvm: run {hsv.install_command()}")
-    if not fix:
-        return 1, 0
-    from . import update_check
-
-    repo = Path(__file__).resolve().parent.parent
-    if update_check.run_install(repo) and not hsv.is_stale():
-        print("  fixed: ran ltvm install")
-        return 1, 0
-    print(f"  FAILED: run {hsv.install_command()}")
-    return 1, 1
 
 
 def _unreadable_vm_taps(name: str) -> set[str]:
     """The TAPs a VM whose .info will not load may own.
 
     Counted from the raw NICS= line, which needs no NIC type to be known.
+    Raises when it cannot be read: no TAP may then be taken for an orphan.
     """
     count = 0
     try:
         for line in (SOCKETS / f"{name}.info").read_text().splitlines():
             if line.startswith("NICS="):
                 count = len([s for s in line[5:].split("|") if s])
-    except OSError:
+    except FileNotFoundError:
         pass
     return taps_for_vm(name, count)
 
 
-def _check_macos_nesting_qemu(fix: bool) -> tuple[int, int]:
-    if not hvf_el2_supported():
-        return 0, 0
-    binary = qemu_binary_for_arch("aarch64")
-    if qemu_supports_hvf_vgic(binary):
-        return 0, 0
-
-    print(
-        f"nested virtualization needs QEMU 11.1 or newer at {binary}; "
-        "run `ltvm install --qemu` to install ltvm's macOS bundle from GitHub"
-    )
-    from .host_setup import install_qemu_macos_vhost, qemu_macos_users_own
-
-    own = qemu_macos_users_own()
-    if own is not None:
-        print(f"  {own} is not one ltvm installed, so doctor leaves it")
-        return 1, int(fix)
-    if not fix:
-        return 1, 0
-
-    try:
-        install_qemu_macos_vhost()
-        if not qemu_supports_hvf_vgic(qemu_binary_for_arch("aarch64")):
-            raise RuntimeError("selected QEMU is still missing or too old")
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
-        print(f"  FAILED to update macOS QEMU: {exc}")
-        return 1, 1
-    print("  fixed: installed QEMU with nesting support")
-    return 1, 0
-
-
-def _note_macos_suites() -> None:
-    """Say what `ltvm suite queue` can do on this Mac."""
+def _check_macos_suites() -> Iterator[Finding]:
+    """What `ltvm suite queue` can do on this Mac."""
     from . import suite_fork
 
     problem = suite_fork.host_problem()
     if problem:
-        print(f"note: suite queue boots every VM here, no forks: {problem}")
-    else:
-        print("note: suite queue forks its aarch64 VMs from templates here")
-
-
-def _check_macos_qemu_release(fix: bool) -> tuple[int, int]:
-    """Report a Mac whose aarch64 QEMU this ltvm has a newer one for."""
-    from . import host_setup
-
-    own = host_setup.qemu_macos_users_own()
-    if own is not None and "LTVM_QEMU_PREFIX" not in os.environ:
-        print(
-            f"note: {own} is not one ltvm installed, so doctor leaves it "
-            f"(`ltvm install --qemu` replaces it with ltvm's "
-            f"{host_setup.QEMU_MACOS_VERSION})"
+        yield fact(
+            f"note: suite queue boots every VM here, no forks: {problem}"
         )
-        return 0, 0
-    current = host_setup.qemu_macos_outdated()
-    if current is None:
-        return 0, 0
-    print(
-        f"QEMU for aarch64 guests is {current}; this ltvm installs "
-        f"{host_setup.QEMU_MACOS_VERSION}: run `ltvm install --qemu`"
-    )
-    if not fix:
-        return 1, 0
-    try:
-        host_setup.install_qemu_macos_vhost()
-        if host_setup.qemu_macos_outdated() is not None:
-            raise RuntimeError("the old one is still linked")
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
-        print(f"  FAILED to update macOS QEMU: {exc}")
-        return 1, 1
-    print(f"  fixed: installed ltvm's QEMU {host_setup.QEMU_MACOS_VERSION}")
-    return 1, 0
+    else:
+        yield fact(
+            "note: suite queue forks its aarch64 VMs from templates here"
+        )
 
 
-def _print_lines(
-    issues: list[str], notes: list[str], failures: int = 0
-) -> tuple[int, int]:
-    """Print what a check hands back as lines: each issue counts, no
-    note does.  Returns (issues, failures).
-    """
-    for line in [*issues, *notes]:
-        print(line)
-    return len(issues), failures
-
-
-def _remove_orphan(*paths: Path) -> int:
-    """Remove an orphan's files and say how it went.  Returns failures."""
-    ok, err = _doctor_unlink(*paths)
-    if ok:
-        print("  fixed: removed")
-        return 0
-    print(f"  FAILED to remove: {err}")
-    return 1
-
-
-def _check_vm_dir_modes(shared_gid: int | None, fix: bool) -> tuple[int, int]:
+def _check_vm_dir_modes() -> Iterator[Finding]:
     """Socket + overlay dir perms: non-root `ltvm list`/`deploy`/`llmount`
     need read access.  A classic install leaves them root:root 0755; a
     shared one root:ltvm 3775, which lets the group run VMs unprivileged.
-
-    Returns (issues, failures).
     """
-    issues = 0
+    shared_gid = host_checks.group_id(rootless.GROUP)
     for d in (SOCKETS, OVERLAYS):
-        if d.exists():
-            st = d.stat()
-            mode = st.st_mode & 0o777
-            if mode not in (0o755, 0o775):
-                want = (
-                    rootless.SHARED_DIR_MODE
-                    if st.st_gid == shared_gid
-                    else 0o755
-                )
-                print(f"tight perms: {d} is {oct(mode)} (want {oct(want)})")
-                issues += 1
-                if fix:
-                    try:
-                        d.chmod(want)
-                        print(f"  fixed: chmod {want:o}")
-                    except OSError as e:
-                        print(f"  could not chmod: {e}")
-    return issues, 0
+        if not d.exists():
+            continue
+        st = d.stat()
+        mode = st.st_mode & 0o777
+        if mode not in (0o755, 0o775):
+            shared = st.st_gid == shared_gid
+            want = rootless.SHARED_DIR_MODE if shared else 0o755
+            yield issue(
+                f"tight perms: {d} is {oct(mode)} (want {oct(want)})",
+                repair=partial(_chmod, d, want),
+            )
 
 
-def _check_info_modes(fix: bool) -> tuple[int, int]:
-    """.info files should be 0644 so non-root callers can read VM state.
-
-    Returns (issues, failures).
-    """
-    issues = 0
+def _check_info_modes() -> Iterator[Finding]:
+    """.info files should be 0644 so non-root callers can read VM state."""
     for info in sorted(SOCKETS.glob("*.info")):
         try:
             st = info.lstat()
         except OSError:
             continue
-        # Anyone in a shared group can plant a symlink here; a root
-        # doctor must never chmod through one.
-        if not stat.S_ISREG(st.st_mode):
-            continue
         mode = st.st_mode & 0o777
-        if mode != 0o644:
-            print(f"tight perms: {info.name} is {oct(mode)} (want 0o644)")
-            issues += 1
-            if fix:
-                try:
-                    chmod_regular(info, 0o644)
-                    print("  fixed: chmod 0644")
-                except OSError as e:
-                    print(f"  could not chmod: {e}")
-    return issues, 0
+        if stat.S_ISREG(st.st_mode) and mode != 0o644:
+            yield issue(
+                f"tight perms: {info.name} is {oct(mode)} (want 0o644)",
+                repair=partial(_chmod, info, 0o644),
+            )
 
 
-def _check_vm_records(fix: bool) -> tuple[int, list[VMInfo], list[str]]:
+def _check_vm_records() -> Generator[
+    Finding, None, tuple[list[VMInfo], list[str]]
+]:
     """Load every VM, and find those whose recorded QEMU is dead.
 
     A VM this ltvm cannot read -- a damaged .info, or one written by
@@ -5300,9 +4697,13 @@ def _check_vm_records(fix: bool) -> tuple[int, list[VMInfo], list[str]]:
     and left alone, as `ltvm list` does.  Doctor stopping at the first
     one checked nothing else on the host.
 
-    Returns (issues, the VMs that loaded, the names of the unreadable).
+    Returns (the VMs that loaded, the names of the unreadable).
     """
-    issues = 0
+
+    def reset(vm: VMInfo) -> str:
+        vm.update_pid(0)
+        return "reset PID to 0"
+
     unreadable: list[str] = []
     readable: list[VMInfo] = []
     for name in VMInfo.all_names():
@@ -5310,48 +4711,38 @@ def _check_vm_records(fix: bool) -> tuple[int, list[VMInfo], list[str]]:
             vm = VMInfo.load(name)
         except VMNotFound:
             continue
-        except ValueError as e:
-            print(f"unreadable VM state: {name} ({e}); not checked")
-            issues += 1
+        except (ValueError, OSError) as e:
+            yield issue(f"unreadable VM state: {name} ({e}); not checked")
             unreadable.append(name)
             continue
         readable.append(vm)
         if vm.pid > 0 and not is_running(vm):
-            print(f"stale PID: {name} (pid {vm.pid} dead)")
-            issues += 1
-            if fix:
-                vm.update_pid(0)
-                print("  fixed: reset PID to 0")
-    return issues, readable, unreadable
+            yield issue(
+                f"stale PID: {name} (pid {vm.pid} dead)",
+                repair=partial(reset, vm),
+            )
+    return readable, unreadable
 
 
-def _check_orphan_overlays(fix: bool) -> tuple[int, int]:
-    """Root overlays of no VM; the repair takes their data disks along.
-
-    Returns (issues, failures).
-    """
-    issues = failures = 0
+def _check_orphan_overlays() -> Iterator[Finding]:
+    """Root overlays of no VM; the repair takes their data disks along."""
     for overlay in sorted(OVERLAYS.glob("*.qcow2")):
         oname = overlay.stem
         if not (SOCKETS / f"{oname}.info").exists():
             size = overlay.stat().st_size // 1048576
-            print(f"orphan overlay: {oname} ({size}M)")
-            issues += 1
-            if fix:
-                failures += _remove_orphan(
-                    overlay, *_disk_dir_files(OVERLAYS, oname)
-                )
-    return issues, failures
+            yield advice(
+                f"orphan overlay: {oname} ({size}M)",
+                repair=partial(
+                    _remove, overlay, *_disk_dir_files(OVERLAYS, oname)
+                ),
+            )
 
 
-def _check_orphan_disks(fix: bool) -> tuple[int, int]:
+def _check_orphan_disks() -> Iterator[Finding]:
     """Orphan data disks (overlay was removed but disks weren't, e.g.
     crash between cmd_create's overlay create and disk truncate, or
     the overlay was unlinked manually).
-
-    Returns (issues, failures).
     """
-    issues = failures = 0
     for disk in _disk_dir_files(OVERLAYS):
         stem = re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", disk.stem)
         if not stem:
@@ -5361,96 +4752,101 @@ def _check_orphan_disks(fix: bool) -> tuple[int, int]:
         if (SOCKETS / f"{stem}.info").exists():
             continue
         size = disk.lstat().st_size // 1048576
-        print(f"orphan disk: {disk.name} ({size}M)")
-        issues += 1
-        if fix:
-            failures += _remove_orphan(disk)
-    return issues, failures
+        yield advice(
+            f"orphan disk: {disk.name} ({size}M)",
+            repair=partial(_remove, disk),
+        )
 
 
-def _check_orphan_socket_files(fix: bool) -> tuple[int, int]:
+def _check_orphan_socket_files() -> Iterator[Finding]:
     """Orphan socket-side files (.pid, .log, .qmp, .info.lock) whose
     matching .info file is gone.  These accumulate when cmd_destroy
-    races with a crash, or when the user removes a .info by hand.
-
-    Returns (issues, failures).
+    races with a crash, or when the user removes a .info by hand.  Older
+    ltvms kept the lock file of each cluster's name (VMInfo._info_lock).
     """
-    issues = failures = 0
+
+    def remove_lock(path: Path) -> str:
+        # Not under a process that locked it since.
+        with lockfiles.lock_file(path):
+            return _remove(path)
+
     for ext in ("pid", "log", "qmp"):
         for f in sorted(SOCKETS.glob(f"*.{ext}")):
             # <vm>.watch.qmp is the same VM's second monitor (host_dump).
             owner = f.stem.removesuffix(".watch") if ext == "qmp" else f.stem
             if not (SOCKETS / f"{owner}.info").exists():
-                print(f"orphan {ext}: {f.name}")
-                issues += 1
-                if fix:
-                    failures += _remove_orphan(f)
+                yield advice(
+                    f"orphan {ext}: {f.name}", repair=partial(_remove, f)
+                )
     for f in sorted(SOCKETS.glob(".*.info.lock")):
         # Strip leading "." and trailing ".info.lock"
         bare = f.name[1 : -len(".info.lock")]
-        if not (SOCKETS / f"{bare}.info").exists():
-            print(f"orphan info lock: {f.name}")
-            issues += 1
-            if fix:
-                failures += _remove_orphan(f)
-    return issues, failures
+        if not has_record(bare) and not lockfiles.is_locked(f):
+            yield advice(
+                f"orphan info lock: {f.name}", repair=partial(remove_lock, f)
+            )
 
 
-def _check_shmrdmad() -> tuple[int, int]:
+def _check_shmrdmad() -> Iterator[Finding]:
     """Running VMs whose shmrdmad is gone, or was replaced: their shmrdma
-    device and shmnet NICs are dead until each VM restarts.
-
-    Returns (issues, failures).
+    device and shmnet NICs are dead until each VM restarts.  And a
+    shmrdmad that an ltvm of other sources started, which keeps running
+    until it is stopped.
     """
     try:
-        shm: shmrdma.Daemon | None = shmrdma.daemon(create=False)
+        shm = shmrdma.daemon(create=False)
     except (KeyError, OSError, RuntimeError):
         # a uid with no passwd entry (a container) has no daemon dir
-        shm = None
-    orphans = shmrdma.orphaned_vms(shm) if shm is not None else []
-    if not orphans:
-        return 0, 0
-    print(
-        f"the shmrdmad {', '.join(orphans)} started against is gone: "
-        f"restart them (`ltvm stop`, `ltvm start`) to bring it back"
-    )
-    return 1, 0
+        return
+    orphans = shmrdma.orphaned_vms(shm)
+    if orphans:
+        yield issue(
+            f"the shmrdmad {', '.join(orphans)} started against is gone",
+            how="restart them (`ltvm stop`, `ltvm start`) to bring it back",
+        )
+    if shmrdma.outdated(shm):
+        users = shmrdma.attached_vms(shm)
+        yield issue(
+            f"shmrdmad (pid {shm.pid()}) was built from other sources than "
+            f"this ltvm's"
+            + (f"; in use by {', '.join(users)}" if users else ""),
+            repair=shmrdma.renew_daemon,
+        )
 
 
-def _check_clusters(fix: bool) -> tuple[int, int]:
+def _check_clusters() -> Iterator[Finding]:
     """Cluster files referencing dead nodes.  A user can `ltvm destroy
     node` individually after a `cluster create`, leaving the .cluster
     file pointing at VMs that no longer exist.
-
-    Returns (issues, failures).
     """
-    issues = failures = 0
+
+    def forget(name: str) -> str:
+        return "removed" if forget_if_gone(name) else "replaced"
+
     for cname in ClusterInfo.all_names():
         try:
             cluster = ClusterInfo.load(cname)
-        except (ClusterNotFound, RuntimeError) as e:
-            if not isinstance(e, ClusterNotFound):
-                print(f"corrupt cluster state: {cname}: {e}")
-                issues += 1
+            missing = cluster.missing()
+        except ClusterNotFound:
             continue
-        missing_nodes = [
-            n
-            for n in cluster.get_nodes()
-            if not (SOCKETS / f"{n.name}.info").exists()
-        ]
-        if missing_nodes and len(missing_nodes) == len(cluster.get_nodes()):
-            # Every node gone -- the cluster file is meaningless.
-            print(f"orphan cluster: {cname} (all nodes destroyed)")
-            issues += 1
-            if fix:
-                failures += _remove_orphan(cluster.path)
-        elif missing_nodes:
-            names = ", ".join(n.name for n in missing_nodes)
-            print(f"degraded cluster: {cname} (missing nodes: {names})")
-            issues += 1
-            # No --fix for partial degradation: the user may want to
-            # recreate the missing nodes manually.
-    return issues, failures
+        except (RuntimeError, ValueError, TypeError, OSError) as e:
+            yield issue(f"corrupt cluster state: {cname}: {e}")
+            continue
+        if cluster.orphaned():
+            yield advice(
+                f"orphan cluster: {cname} (all nodes destroyed)",
+                repair=partial(forget, cname),
+            )
+        elif missing:
+            # Not repaired: the user may want to recreate the nodes.
+            yield issue(
+                f"degraded cluster: {cname} (missing nodes: "
+                f"{', '.join(missing)})",
+                how=(
+                    f"recreate them, or `ltvm cluster destroy {cname}` if it "
+                    f"is no longer wanted"
+                ),
+            )
 
 
 def _stale_names(path: Path, in_use: dict[str, str]) -> Iterator[str]:
@@ -5476,60 +4872,35 @@ def _stale_names(path: Path, in_use: dict[str, str]) -> Iterator[str]:
                 yield name
 
 
-def _check_hosts_file(in_use: dict[str, str], fix: bool) -> tuple[int, int]:
-    """/etc/hosts entries of VMs that are gone.
+def _check_names(
+    what: str, path: Path, in_use: dict[str, str]
+) -> Iterator[Finding]:
+    """Entries in *path* of VMs that are gone."""
 
-    Returns (issues, failures).
-    """
-    issues = failures = 0
-    for hname in _stale_names(HOSTS_FILE, in_use):
-        print(f"stale hosts entry: {hname}")
-        issues += 1
-        if fix:
-            # Delegate to the same atomic write path used
-            # by `ltvm destroy` so concurrent doctor + create
-            # races don't lose entries.
-            unregister_ssh_name(hname)
-            if f"{MARKER}:{hname}" in HOSTS_FILE.read_text():
-                print("  FAILED: removing it needs root")
-                failures += 1
-            else:
-                print("  fixed: removed from /etc/hosts")
-    return issues, failures
+    def forget(name: str) -> str:
+        # The write path of `ltvm destroy`, so a create at the same time
+        # does not lose its entry.  It warns rather than fails.
+        unregister_ssh_name(name)
+        if name in _stale_names(path, in_use):
+            raise RuntimeError(f"still in {path}; removing it needs root")
+        return f"removed from {path}"
+
+    for name in _stale_names(path, in_use):
+        yield issue(f"stale {what}: {name}", repair=partial(forget, name))
 
 
-def _check_hosts_dir(fix: bool) -> tuple[int, int]:
-    """hosts.d entries of VMs that are gone.  Returns (issues, failures)."""
-    issues = failures = 0
-    for hname in rootless.hosts_entries():
-        if (SOCKETS / f"{hname}.info").exists():
-            continue
-        print(f"stale hosts.d entry: {hname}")
-        issues += 1
-        if fix:
-            try:
-                rootless.remove_hosts_entry(hname)
-                print(f"  fixed: removed from {rootless.HOSTS_DIR}")
-            except OSError as e:
-                print(f"  FAILED to remove: {e}")
-                failures += 1
-    return issues, failures
+def _check_hosts_dir() -> Iterator[Finding]:
+    """hosts.d entries of VMs that are gone."""
 
+    def forget(name: str) -> str:
+        rootless.remove_hosts_entry(name)
+        return f"removed from {rootless.HOSTS_DIR}"
 
-def _check_ssh_config(in_use: dict[str, str], fix: bool) -> tuple[int, int]:
-    """The user's ssh config entries of VMs that are gone.
-
-    Returns (issues, failures).
-    """
-    issues = 0
-    _, ssh_dir = _real_user_ssh_dir()
-    for sname in _stale_names(ssh_dir / "config", in_use):
-        print(f"stale ssh config: {sname}")
-        issues += 1
-        if fix:
-            unregister_ssh_name(sname)
-            print("  fixed: removed ssh config")
-    return issues, 0
+    for name in rootless.hosts_entries():
+        if not (SOCKETS / f"{name}.info").exists():
+            yield issue(
+                f"stale hosts.d entry: {name}", repair=partial(forget, name)
+            )
 
 
 def _live_taps(in_use: dict[str, str], unreadable: list[str]) -> set[str]:
@@ -5542,11 +4913,7 @@ def _live_taps(in_use: dict[str, str], unreadable: list[str]) -> set[str]:
     for name in unreadable:
         # Its QEMU may be running; never take its TAPs for orphans.
         live_taps |= _unreadable_vm_taps(name)
-    for name in VMInfo.all_names():
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
+    for vm in _readable_vms():
         if not is_running(vm):
             continue
         live_taps.add(vm.tap)
@@ -5556,250 +4923,125 @@ def _live_taps(in_use: dict[str, str], unreadable: list[str]) -> set[str]:
 
 
 def _check_taps(
-    in_use: dict[str, str], unreadable: list[str], fix: bool
-) -> tuple[int, int]:
-    """TAP devices of no running VM.  Returns (issues, failures).
+    in_use: dict[str, str], unreadable: list[str]
+) -> Iterator[Finding]:
+    """TAP devices of no running VM.
 
     *unreadable*: the VMs _check_vm_records could not load.
     """
+
+    def delete(tap: str) -> str:
+        r = sudo_run(["ip", "link", "del", tap], check=False, quiet=True)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or "").strip() or "unknown error")
+        return "removed"
+
     try:
         r = run(["ip", "-o", "link", "show", "type", "tun"])
     except FileNotFoundError:
         # A host `ltvm install` has not set up: the other checks go on.
-        print("note: no `ip` command (iproute2) here; TAPs not checked")
-        return 0, 0
+        yield fact("note: no `ip` command (iproute2) here; TAPs not checked")
+        return
     if r.returncode != 0:
-        return 0, 0
-    issues = failures = 0
+        return
     live_taps = _live_taps(in_use, unreadable)
     for line in r.stdout.splitlines():
         m = re.search(r":\s*(tap-\S+?)[@:]", line)
-        if not m:
-            continue
-        tap = m.group(1)
-        if tap in live_taps:
-            continue
-        print(f"orphan TAP: {tap}")
-        issues += 1
-        if fix:
-            # `ip link del` needs root, and doctor runs as the
-            # user: without sudo this failed with "Operation
-            # not permitted", capture_output swallowed the
-            # message, and doctor still printed "fixed" and
-            # counted the issue resolved.  Every other ip-link
-            # call in the tree uses sudo_run.
-            dr = sudo_run(
-                ["ip", "link", "del", tap],
-                check=False,
-                quiet=True,
-            )
-            if dr.returncode == 0:
-                print("  fixed: removed")
-            else:
-                err = (dr.stderr or "").strip()
-                print(f"  FAILED to remove: {err or 'unknown error'}")
-                failures += 1
-    return issues, failures
+        if m and m.group(1) not in live_taps:
+            tap = m.group(1)
+            yield issue(f"orphan TAP: {tap}", repair=partial(delete, tap))
 
 
-def _check_macos_qemu(fix: bool) -> tuple[int, int]:
-    """The Mac's QEMU for aarch64 guests.  Returns (issues, failures)."""
-    found, failed = _check_macos_nesting_qemu(fix)
-    if not found:
-        # Not both: the fix is the same.
-        found, failed = _check_macos_qemu_release(fix)
-    return found, failed
-
-
-def _note_export_host() -> None:
-    """Say when this Linux host cannot run `ltvm target export`."""
-    from ltvm_pkg import image_export
-
-    if not image_export.x86_grub_packaged():
-        print(f"note: {image_export.X86_GRUB_NOTE}; not checked")
-
-
-def _check_subids() -> tuple[int, int]:
-    """The user's ranges for rootless podman.  Returns (issues, failures)."""
-    from . import host_subids
-
-    return _print_lines(
-        host_subids.doctor_report(getpass.getuser(), os.getuid()), []
-    )
-
-
-def _check_cpufreq(fix: bool) -> tuple[int, int]:
-    """The host's cpufreq governor.  Returns (issues, failures)."""
-    from ltvm_pkg import host_cpufreq
-
-    return _print_lines(*host_cpufreq.doctor_report(fix))
-
-
-def _check_ksm(fix: bool) -> tuple[int, int]:
-    """The host's KSM settings.  Returns (issues, failures)."""
-    from ltvm_pkg import host_ksm
-
-    return _print_lines(*host_ksm.doctor_report(fix))
-
-
-def _check_map_count(fix: bool) -> tuple[int, int]:
-    """The host's vm.max_map_count.  Returns (issues, failures)."""
-    from ltvm_pkg import host_map_count
-
-    return _print_lines(*host_map_count.doctor_report(fix))
-
-
-def _check_podman_machine() -> tuple[int, int]:
-    """macOS: the podman machine's memory.  Returns (issues, failures)."""
-    from . import host_setup
-
-    return _print_lines(*host_setup.podman_machine_report())
-
-
-def _check_build_volumes() -> tuple[int, int]:
-    """macOS: what the build volumes inside the podman machine hold.
-
-    Returns (issues, failures).
-    """
-    from . import build_volumes
-
-    return _print_lines(*build_volumes.doctor_report())
-
-
-def _check_storage() -> tuple[int, int]:
-    """Hot and cold artifact storage ([storage] in /etc/ltvm.conf).
-
-    Returns (issues, failures).
-    """
-    from .storage import doctor_report
-
-    issues, notes = doctor_report()
-    for line in [*notes, *issues]:
-        print(line)
-    return len(issues), 0
-
-
-def _check_shmrdma_target(args: argparse.Namespace) -> tuple[int, int]:
-    """--shmrdma [TARGET]: what the shmrdma family needs (shmrdma_req).
-
-    Returns (issues, failures).
-    """
+def _check_shmrdma_target(args: argparse.Namespace) -> Iterator[Finding]:
+    """--shmrdma [TARGET]: what the shmrdma family needs (shmrdma_req)."""
     shm_target = getattr(args, "shmrdma", None)
     if not shm_target:
-        return 0, 0
-    target = shmrdma_req.resolve_target(
-        shm_target,
-        getattr(args, "kernel", None),
-        getattr(args, "lustre_tree", None),
-        getattr(args, "arch", None),
+        return
+    yield from shmrdma_req.doctor(
+        shmrdma_req.resolve_target(
+            shm_target,
+            getattr(args, "kernel", None),
+            getattr(args, "lustre_tree", None),
+            getattr(args, "arch", None),
+        )
     )
-    return shmrdma_req.doctor(target, args.fix)
 
 
-def _check_vhost_net(fix: bool) -> tuple[int, int]:
-    """vhost-net: the in-kernel datapath ltvm's virtio-net NICs use when
-    QEMU can open /dev/vhost-net.  Returns (issues, failures).
-    """
-    from . import vhost_net
+def _check_names_and_taps(unreadable: list[str]) -> Iterator[Finding]:
+    """What VMs that are gone left in the host's names and TAPs."""
 
-    vrep = vhost_net.doctor(fix, qemu_as_user=rootless.readiness().ok)
-    for line in vrep.lines:
-        print(line)
-    return vrep.issues, vrep.failures
+    def ssh_names() -> Iterator[Finding]:
+        _, ssh_dir = _real_user_ssh_dir()
+        yield from _check_names("ssh config", ssh_dir / "config", in_use)
+
+    # Running VMs of every VM directory: the host's names and TAPs are
+    # theirs too.
+    in_use = bridge_addresses.running_nics()
+    yield from guard(
+        str(HOSTS_FILE), _check_names, "hosts entry", HOSTS_FILE, in_use
+    )
+    yield from guard("hosts.d", _check_hosts_dir)
+    yield from guard("the ssh config", ssh_names)
+    if is_macos():
+        # No TAPs to scan: a Mac's VMs are on socket_vmnet, and it has
+        # no `ip`.
+        yield from guard("suite queue forks", _check_macos_suites)
+    else:
+        yield from guard("TAPs", _check_taps, in_use, unreadable)
 
 
-def _check_host_nics() -> tuple[int, int]:
-    """The host NICs VMs may use.  Returns (issues, failures)."""
-    from . import host_nics
-
-    return _print_lines(*host_nics.doctor_lines())
-
-
-def _run_checks(args: argparse.Namespace) -> Iterator[tuple[int, int]]:
-    """Run the checks in order, yielding each one's (issues, failures).
+def _run_checks(args: argparse.Namespace) -> Iterator[Finding]:
+    """Every check's findings, in order.
 
     A repair changes what the checks after it see.  So each reads the
     host when its turn comes, and what several of them need is read
     before the first one that does.
     """
-    fix = args.fix
-    shared_gid = _group_id(rootless.GROUP)
-    yield _check_vm_dir_modes(shared_gid, fix)
-    yield _check_info_modes(fix)
+    from . import build_volumes, host_nics, storage
+
+    host = host_checks.Host(SUBNET)
+    yield from guard("the VM directories", _check_vm_dir_modes)
+    yield from guard("the VM records' modes", _check_info_modes)
+    yield from guard("the host setup", host_checks.findings, host)
+    yield from guard("base images", _check_base_images_readable, host)
+    records = yield from guard("the VM records", _check_vm_records)
+    readable, unreadable = records or ([], VMInfo.all_names())
+    yield from guard("whpx", whpx_report.doctor, readable)
+    yield from guard("overlays", _check_orphan_overlays)
+    yield from guard("data disks", _check_orphan_disks)
+    yield from guard("disk dirs", _check_disk_dirs)
+    yield from guard("VM kernels", _check_vm_kernels)
+    yield from guard("the files of VMs", _check_orphan_socket_files)
+    yield from guard("shmrdmad", _check_shmrdmad)
+    yield from guard("clusters", _check_clusters)
+    yield from guard("names and TAPs", _check_names_and_taps, unreadable)
+    yield from guard("VM claims", _check_claims)
+    yield from guard("the ssh client", _check_ssh_client_config)
+    yield from guard("artifacts", _check_artifacts_disk_usage)
+    yield from guard("free disk space", _check_vm_disk_usage)
+    yield from guard("build volumes", build_volumes.doctor)
+    yield from guard("storage", storage.doctor)
+    yield from guard("shmrdma", _check_shmrdma_target, args)
     if not is_macos():
-        yield _check_unprivileged_vms(shared_gid, fix)
-    found, readable, unreadable = _check_vm_records(fix)
-    yield found, 0
-    yield whpx_report.doctor(readable), 0
-    yield _check_orphan_overlays(fix)
-    yield _check_orphan_disks(fix)
-    yield _check_disk_dirs(fix)
-    yield _check_vm_kernels(fix)
-    yield _check_orphan_socket_files(fix)
-    yield _check_shmrdmad()
-    yield _check_clusters(fix)
-
-    # Running VMs of every VM directory: the host's names and TAPs are
-    # theirs too.
-    in_use = bridge_addresses.running_nics()
-    yield _check_hosts_file(in_use, fix)
-    yield _check_hosts_dir(fix)
-    # Orphan TAP scan is Linux-only: macOS uses socket_vmnet (Unix
-    # sockets, not TAP devices), and `ip` isn't on the PATH there --
-    # without the gate this raised FileNotFoundError and aborted the
-    # rest of the doctor checks.
-    if not is_macos():
-        yield _check_taps(in_use, unreadable, fix)
-
-    if is_macos():
-        print("note: `ltvm target export` needs a Linux host; not checked")
-        yield _check_macos_qemu(fix)
-        _note_macos_suites()
-    else:
-        _note_export_host()
-    yield _print_lines(_check_export_tools(), [])
-    yield _check_claims(fix)
-    yield _check_ssh_client_config(fix)
-    yield _print_lines(*_check_skill_links(fix))
-    yield _print_lines(*_check_completion(fix))
-    if sys.platform.startswith("linux") and os.getuid() != 0:
-        yield _check_subids()
-    yield _check_cpufreq(fix)
-    yield _check_ksm(fix)
-    yield _check_map_count(fix)
-
-    # Disk-usage probe.  Always prints the info line so the user has a
-    # capacity reference; counts as an issue only when free space is
-    # under the threshold.  No --fix here: cleanup is opinionated, the
-    # remedy is `ltvm clean`.
-    disk_warnings, disk_info = _check_artifacts_disk_usage()
-    yield _print_lines(disk_warnings, [] if disk_info is None else [disk_info])
-    yield _print_lines(*_check_vm_disk_usage())
-    yield _check_podman_machine()
-    yield _check_build_volumes()
-    yield _check_storage()
-
-    yield _check_ssh_config(in_use, fix)
-    yield _check_shmrdma_target(args)
-    if not is_macos():
-        yield _check_vhost_net(fix)
-        yield _check_host_nics()
-    yield _check_host_setup_version(fix)
+        yield from guard("host NICs", host_nics.doctor)
 
 
-def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
+def _doctor_checks(args: argparse.Namespace) -> tuple[int, int, bool]:
     """Run every check, printing what each finds.
 
-    Returns (issues found, repairs that failed).
+    Returns (issues found, what could not be fixed, whether there was
+    advice that --fix acts on).
     """
-    issues = 0
-    # Counts repairs that were attempted and did not work, so --fix
-    # can't claim "found and fixed" for something still broken.
-    fix_failures = 0
-    for found, failed in _run_checks(args):
-        issues += found
-        fix_failures += failed
-    return issues, fix_failures
+    fixable = False
+
+    def watched() -> Iterator[Finding]:
+        nonlocal fixable
+        for f in _run_checks(args):
+            fixable |= f.level == ADVICE and f.repair is not None
+            yield f
+
+    issues, unfixed = settle(watched(), bool(args.fix))
+    return issues, unfixed, fixable
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -5809,7 +5051,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         # What a repair runs (install, a build) prints to fd 1.
         report = io.StringIO()
         with _stdout_to_stderr(True), redirect_stdout(report):
-            issues, fix_failures = _doctor_checks(args)
+            issues, fix_failures, _ = _doctor_checks(args)
         print(
             json.dumps(
                 {
@@ -5824,14 +5066,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         unfixed = fix_failures if args.fix else issues
         return EXIT_ERROR if unfixed else EXIT_OK
 
-    issues, fix_failures = _doctor_checks(args)
-    if issues == 0:
+    issues, fix_failures, fixable = _doctor_checks(args)
+    if not issues and not fix_failures:
         print("no issues found")
+        if fixable and not args.fix:
+            print("run with --fix to do what the notes say, where it can")
         return EXIT_OK
     print("---")
     if args.fix:
         if fix_failures:
-            print(f"{issues} issue(s) found, {fix_failures} could not be fixed")
+            print(
+                f"{issues or 'no'} issue(s) found; counting the notes, "
+                f"{fix_failures} could not be fixed"
+            )
             return EXIT_ERROR
         print(f"{issues} issue(s) found and fixed")
         return EXIT_OK

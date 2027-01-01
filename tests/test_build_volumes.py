@@ -16,7 +16,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import build_volumes
+from ltvm_pkg.findings import ADVICE
 from ltvm_pkg.lustre_build import build_lustre
+from tests.settled import settled
 
 
 def _cp(rc: int = 0, out: str = "") -> subprocess.CompletedProcess[str]:
@@ -401,7 +403,7 @@ class TestListing:
         monkeypatch.setattr(build_volumes, "_podman", podman)
         assert build_volumes.list_volumes() == []
         assert build_volumes.dead_kernel_volumes() == []
-        assert build_volumes.doctor_report() == ([], [])
+        assert list(build_volumes.doctor()) == []
         podman.assert_not_called()
 
 
@@ -514,7 +516,7 @@ class TestDoctor:
             )
 
         monkeypatch.setattr(build_volumes, "_podman", podman)
-        warnings, info = build_volumes.doctor_report()
+        warnings, info, _ = settled(build_volumes.doctor(), level=ADVICE)
         assert warnings == [] and "not checked" in info[0]
         assert all(a[0] == "machine" and "start" not in a for a in calls)
 
@@ -543,14 +545,15 @@ class TestDoctor:
             return _cp()
 
         monkeypatch.setattr(build_volumes, "_podman", podman)
-        warnings, info = build_volumes.doctor_report()
-        assert "2 kernel build-tree(s), 3.5 GB" in info[0]
-        assert "1 ccache, 140.0 MB" in info[0]
+        warnings, info, _ = settled(build_volumes.doctor(), level=ADVICE)
+        how, usage = info
+        assert "2 kernel build-tree(s), 3.5 GB" in usage
+        assert "1 ccache, 140.0 MB" in usage
         assert (
             len(warnings) == 1
             and "1 kernel build-tree volume(s)" in warnings[0]
         )
-        assert "1.7 GB" in warnings[0] and "ltvm clean --apply" in warnings[0]
+        assert "1.7 GB" in warnings[0] and "ltvm clean --apply" in how
 
 
 def test_the_copy_uses_macos_tar_not_whatever_is_on_path(

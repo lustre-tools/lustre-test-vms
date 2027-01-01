@@ -81,7 +81,8 @@ def test_where_the_mgt_is(spec: str, mgsdev: str | None, ost1: str) -> None:
     # MDT0 keeps its name wherever the MGT is.
     assert (got["MDSDEV1"], got["OSTDEV1"]) == ("/dev/vdb", ost1)
     targets = 2 + 4 + bool(mgsdev)
-    assert vm_cluster.expected_targets(cluster) == targets
+    counts = re.findall(r"COUNT:-(\d+)}", got["MDSCOUNT"] + got["OSTCOUNT"])
+    assert sum(map(int, counts)) + cluster.mgs_node().own_mgt == targets
     assert disk_floor.data_disks(ops.spec("s")) == targets
 
 

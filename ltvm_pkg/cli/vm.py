@@ -2,8 +2,8 @@
 observation commands.
 
 Each cmd_* here just forwards args to the underlying vm_commands
-function through ``_vm_call``, which normalizes SystemExit and
-VMNotFound into the CLI's (int exit code) protocol. Lifecycle commands
+function through ``run_handler``, which turns its failures into an exit
+code. Lifecycle commands
 prime sudo once and their implementation elevates only the individual
 host operations that require it.
 """
@@ -22,120 +22,77 @@ from ltvm_pkg.cli.shared_args import (
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
-    _claim_error,
-    _drop_to_vm_owner,
     _error,
-    _vm_privileges,
-    _vms_root_nic,
+    boot_privileges,
+    run_handler,
 )
 from ltvm_pkg.completion import (
     complete_snapshot_tags,
     complete_targets,
     complete_vms,
 )
-from ltvm_pkg.nic_spec import DEFAULT_SPEED
-from ltvm_pkg.vm_options import (
-    _wait_seconds,
-    add_options,
-    numa_dist_options,
-)
-from ltvm_pkg.vm_state import DISK_CACHE_MODES
-
-
-def _vm_call(fn: Any, ns: argparse.Namespace, use_json: bool) -> int:
-    """Call a vm_commands function, catching SystemExit and VMNotFound.
-
-    Honors the return code of the wrapped function so handlers like
-    cmd_doctor can signal "issues found" via a non-zero exit.
-    """
-    from ltvm_pkg.vm_state import VMNotFound
-
-    try:
-        rc = fn(ns)
-        return rc if isinstance(rc, int) else EXIT_OK
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
-    except VMNotFound as e:
-        return _error(str(e), use_json)
-    except FileNotFoundError as e:
-        return _error(str(e), use_json)
+from ltvm_pkg.vm_options import _wait_seconds, add_set_options
 
 
 def cmd_vm_start(args: argparse.Namespace) -> int:
     use_json = args.json
-    names = list(args.names)
-    err = _claim_error(list(args.names), "start", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm start needs root for tap setup",
-        use_json,
-        root_nic=_vms_root_nic(names),
-        drop=lambda: _drop_to_vm_owner(names),
-    )
+    err = boot_privileges(list(args.names), "start", use_json)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_start as _start
 
-    return _vm_call(_start, args, use_json)
+    return run_handler(_start, args, use_json)
 
 
 def cmd_vm_stop(args: argparse.Namespace) -> int:
     use_json = args.json
-    err = _claim_error(list(args.names), "stop", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm stop needs root for tap teardown",
-        use_json,
-        root_nic=_vms_root_nic(list(args.names)),
-    )
+    err = boot_privileges(list(args.names), "stop", use_json, boots=False)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_stop as _stop
 
-    return _vm_call(_stop, args, use_json)
+    return run_handler(_stop, args, use_json)
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_list as _list
 
-    return _vm_call(_list, args, use_json)
+    return run_handler(_list, args, use_json)
 
 
 def cmd_console_log(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_console_log as _log
 
-    return _vm_call(_log, args, use_json)
+    return run_handler(_log, args, use_json)
 
 
 def cmd_crash_collect(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_crash_collect as _crash_collect
 
-    return _vm_call(_crash_collect, args, use_json)
+    return run_handler(_crash_collect, args, use_json)
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_exec as _exec
 
-    return _vm_call(_exec, args, use_json)
+    return run_handler(_exec, args, use_json)
 
 
 def cmd_nmi(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_nmi as _nmi
 
-    return _vm_call(_nmi, args, use_json)
+    return run_handler(_nmi, args, use_json)
 
 
 def cmd_vm_power(args: argparse.Namespace) -> int:
     from ltvm_pkg.vm_power import cmd_power
 
-    return _vm_call(cmd_power, args, args.json)
+    return run_handler(cmd_power, args, args.json)
 
 
 def _create_problems(name: str, nics: list[str] | None) -> list[str]:
@@ -172,7 +129,7 @@ def cmd_vm_record(args: argparse.Namespace) -> int:
     nodes' records with this (remote_host.mirror_record).
     """
     from ltvm_pkg.vm_commands import _validate_vm_name
-    from ltvm_pkg.vm_state import SOCKETS
+    from ltvm_pkg.vm_state import SOCKETS, VMNotFound
 
     _validate_vm_name(args.name)
     path = SOCKETS / f"{args.name}.info"
@@ -184,9 +141,22 @@ def cmd_vm_record(args: argparse.Namespace) -> int:
     try:
         sys.stdout.write(path.read_text())
     except FileNotFoundError:
-        print(f"error: VM {args.name!r} not found", file=sys.stderr)
-        return 1
+        raise VMNotFound(args.name) from None
     return 0
+
+
+def _root_disk_privileges(name: str, verb: str, use_json: bool) -> int | None:
+    """boot_privileges() for a running VM, which is stopped and started
+    again around the change.  With one that is down nothing boots, so
+    nothing needs root; the handler checks its claim."""
+    from ltvm_pkg.qemu_run import is_running
+    from ltvm_pkg.vm_state import VMInfo, VMNotFound
+
+    try:
+        running = is_running(VMInfo.load(name))
+    except (VMNotFound, ValueError):
+        return None  # the handler reports it
+    return boot_privileges([name], verb, use_json) if running else None
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
@@ -195,9 +165,11 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         from ltvm_pkg.cli.snapshot import cmd_vm_snapshot_memory
 
         return cmd_vm_snapshot_memory(args)
+    if err := _root_disk_privileges(args.name, "snapshot", use_json):
+        return err
     from ltvm_pkg.vm_commands import cmd_snapshot as _snapshot
 
-    return _vm_call(_snapshot, args, use_json)
+    return run_handler(_snapshot, args, use_json)
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -206,35 +178,30 @@ def cmd_restore(args: argparse.Namespace) -> int:
         from ltvm_pkg.cli.snapshot import cmd_vm_restore_memory
 
         return cmd_vm_restore_memory(args)
+    if args.tag and (
+        err := _root_disk_privileges(args.name, "restore", use_json)
+    ):
+        return err
     from ltvm_pkg.vm_commands import cmd_restore as _restore
 
-    return _vm_call(_restore, args, use_json)
+    return run_handler(_restore, args, use_json)
 
 
 def cmd_vm_set(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_set as _set
 
-    return _vm_call(_set, args, use_json)
+    return run_handler(_set, args, use_json)
 
 
 def cmd_vm_reimage(args: argparse.Namespace) -> int:
     use_json = args.json
-    names = [args.name]
-    err = _claim_error(names, "reimage", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm vm reimage needs root for tap setup",
-        use_json,
-        root_nic=_vms_root_nic(names),
-        drop=lambda: _drop_to_vm_owner(names),
-    )
+    err = boot_privileges([args.name], "reimage", use_json)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_reimage as _reimage
 
-    return _vm_call(_reimage, args, use_json)
+    return run_handler(_reimage, args, use_json)
 
 
 def cmd_vm_link(args: argparse.Namespace) -> int:
@@ -827,119 +794,11 @@ def _add_set_parser(
     )
     _vsetp_name = vsetp.add_argument("name", help="VM name")
     _vsetp_name.completer = complete_vms  # type: ignore[attr-defined]
-    vsetp.add_argument("--vcpus", type=int, default=None, help="New vCPU count")
-    vsetp.add_argument(
-        "--mem", type=int, default=None, help="New memory size in MB"
-    )
+    add_set_options(vsetp)
     vsetp.add_argument(
         "--live",
         action="store_true",
         help="Use --mem as a balloon target for this running WHPX VM",
-    )
-    vsetp.add_argument(
-        "--numa-nodes",
-        dest="numa_nodes",
-        type=int,
-        default=None,
-        metavar="N",
-        help="New simulated NUMA node count (0 for none)",
-    )
-    add_options(vsetp, numa_dist_options("('default' for QEMU's)"))
-    vsetp.add_argument(
-        "--ksm",
-        dest="ksm",
-        choices=["on", "off"],
-        default=None,
-        help="Whether the host may merge the VM's memory (KSM): 'off' "
-        "is `ltvm create --no-ksm`",
-    )
-    vsetp.add_argument(
-        "--disk-cache",
-        dest="disk_cache",
-        choices=[*DISK_CACHE_MODES, "default"],
-        default=None,
-        help="New QEMU cache mode for the root overlay and data disks; "
-        "'default' is ltvm's (unsafe, or [storage] disk_cache in "
-        "/etc/ltvm.conf)",
-    )
-    vsetp.add_argument(
-        "--host-node",
-        dest="host_node",
-        type=int,
-        default=None,
-        metavar="N",
-        help="Bind to host NUMA node N (-1 for none)",
-    )
-    vsetp.add_argument(
-        "--guest-reclaim",
-        dest="guest_reclaim",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Guest memory reclaim ('default' for [memory] guest_reclaim "
-        "in /etc/ltvm.conf), as `ltvm create --guest-reclaim`",
-    )
-    vsetp.add_argument(
-        "--kdump",
-        dest="kdump",
-        choices=["on", "off", "default"],
-        default=None,
-        help="In-guest kdump ('default' for [crash] kdump in "
-        "/etc/ltvm.conf), as `ltvm create --kdump`",
-    )
-    vsetp.add_argument(
-        "--nesting",
-        dest="nesting",
-        choices=["on", "off"],
-        default=None,
-        help="Nested virtualization on a Mac, as `ltvm create --nesting`",
-    )
-    vsetp.add_argument(
-        "--page-reporting",
-        dest="page_reporting",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Free page reporting ('default' for [memory] page_reporting "
-        "in /etc/ltvm.conf), as `ltvm create --page-reporting`",
-    )
-    vsetp.add_argument(
-        "--pin",
-        dest="pin",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Pin each vCPU to a host core of its own ('default' for "
-        "[host] pin in /etc/ltvm.conf), as `ltvm create --pin`",
-    )
-    vsetp.add_argument(
-        "--l3-bind",
-        dest="l3_bind",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Bind QEMU to one L3 cache group ('default' for [host] "
-        "l3_bind in /etc/ltvm.conf), as `ltvm create --l3-bind`",
-    )
-    vsetp.add_argument(
-        "--shmrdma",
-        dest="shmrdma",
-        default=None,
-        metavar="auto|SOCKET|none",
-        help="Add a shmrdma device ('auto' for ltvm's daemon), or "
-        "'none' to drop it",
-    )
-    vsetp.add_argument(
-        "--p2pmem",
-        dest="p2pmem",
-        default=None,
-        metavar="SIZE[:near=NIC]|none",
-        help="Add or change P2PDMA memory, as `ltvm create --p2pmem`, or "
-        "'none' to drop it",
-    )
-    vsetp.add_argument(
-        "--eth0-speed",
-        dest="eth0_speed",
-        default=None,
-        metavar="MBPS",
-        help="New link speed for eth0 in Mbps; 0 or 'none' advertises "
-        f"none, 'default' is ltvm's ({DEFAULT_SPEED})",
     )
     vsetp.add_argument(
         "--current-kernel",

@@ -121,7 +121,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from . import host_dump, whpx_create
+from . import host_dump, sizes, whpx_create
 from .deploy import FSTYPES, ROLE_FSTYPES
 from .nvme_pi import layout_problem
 from .vm_state import (
@@ -517,7 +517,6 @@ SUITE_MEM: dict[str, int] = {
     "dne_sanity": 6144,
     "sanity-compr": 3072,
 }
-_SIZE_RE = re.compile(r"^[0-9]+[MG]$")
 
 
 class ShapeError(ValueError):
@@ -678,16 +677,13 @@ def cluster_default(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def check_disk(spec: str, disk: Any) -> None:
     """Refuse a disk size `ltvm create --disk-size` would refuse."""
-    from .vm_commands import _MAX_DISK_BYTES, _MIN_DISK_BYTES
-
-    if (
-        not _SIZE_RE.match(str(disk))
-        or not _MIN_DISK_BYTES <= _disk_bytes(str(disk)) <= _MAX_DISK_BYTES
-    ):
+    try:
+        sizes.disk(str(disk))
+    except sizes.SizeError:
         raise ShapeError(
             f"shape {spec!r}: disk wants a size from 64M to 100G with "
             f"suffix M or G, like 3G, not {disk}"
-        )
+        ) from None
 
 
 def _check_builds(spec: str, out: dict[str, Any]) -> None:
@@ -873,6 +869,7 @@ def fit(
     )
 
 
+# No decimals: fit_need puts the value into the name of a shape.
 _NEED_RE = re.compile(r"^(mem|mdts|osts|numa|disk)(>=|<=)([0-9]+[MG]?)$")
 
 
@@ -880,10 +877,10 @@ def _disk_bytes(size: str) -> int:
     """A disk size (500M, 3G) in bytes, '' for create's default."""
     if not size:
         return DISK_SIZE_BYTES
-    size = size.upper()
-    if not _SIZE_RE.match(size):
-        raise ShapeError(f"{size!r} is not a disk size like 500M or 3G")
-    return int(size[:-1]) * {"M": 1 << 20, "G": 1 << 30}[size[-1]]
+    try:
+        return sizes.whole_mib(size)
+    except sizes.SizeError as e:
+        raise ShapeError(str(e)) from None
 
 
 def _need_value(key: str, value: Any) -> int:
@@ -1104,6 +1101,21 @@ def tag(shape: dict[str, Any], cfg: dict[str, Any] | None = None) -> str:
 
 def store_key(fstype: str, shape_tag: str) -> str:
     return f"{fstype}@{shape_tag}" if shape_tag else fstype
+
+
+def timings_key(
+    shape: dict[str, Any], cfg: dict[str, Any], fstype: str = ""
+) -> str:
+    """Where the times of a run on *shape* are in the timing store: a
+    plan looks where the runs before it put theirs.  *cfg* is the
+    queue's, empty for a VM of the user's own.  *fstype* is what the run
+    itself reports, for a shape that does not say."""
+    if cfg.get("zfs"):
+        fstype = "zfs" if on_zfs(cfg, shape) else "ldiskfs"
+    elif shape.get("zfs") or shape.get("mdt_fs"):
+        # Its tag has the backends.
+        fstype = "ldiskfs"
+    return store_key(fstype or "ldiskfs", tag(shape, cfg))
 
 
 def node_specs(name: str, shape: dict[str, Any]) -> list[str]:

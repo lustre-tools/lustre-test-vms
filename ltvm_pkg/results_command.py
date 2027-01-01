@@ -47,7 +47,7 @@ def _brief(doc: dict[str, Any]) -> dict[str, Any]:
             for s in doc["test_sets"]
         ],
         "failures": [t for t in failures if t["final"]],
-        # Failures that a retry has done over.
+        # Failures of subtests that ran again, after an eviction.
         "superseded": [t for t in failures if not t["final"]],
         "crashes": [
             {"run": r["id"], **c} for r in doc["runs"] for c in r["crashes"]

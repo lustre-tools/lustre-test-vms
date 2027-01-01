@@ -385,10 +385,10 @@ watcher tpl-c2 0
 exit 0
 exit 0
 > freeze the template
-ssh root@127.0.0.1 umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
-ssh root@127.0.0.1 umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
-ssh root@127.0.0.1 umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
-ssh root@127.0.0.1 umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
+ssh root@127.0.0.1 udevadm settle --timeout=20 --exit-if-exists=/dev/virtio-ports/org.ltvm.fork; ls /dev/virtio-ports/org.ltvm.fork > /dev/null && umask 077 && cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
+ssh root@127.0.0.1 udevadm settle --timeout=20 --exit-if-exists=/dev/virtio-ports/org.ltvm.fork; ls /dev/virtio-ports/org.ltvm.fork > /dev/null && umask 077 && cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
+ssh root@127.0.0.1 udevadm settle --timeout=20 --exit-if-exists=/dev/virtio-ports/org.ltvm.fork; ls /dev/virtio-ports/org.ltvm.fork > /dev/null && umask 077 && cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
+ssh root@127.0.0.1 udevadm settle --timeout=20 --exit-if-exists=/dev/virtio-ports/org.ltvm.fork; ls /dev/virtio-ports/org.ltvm.fork > /dev/null && umask 077 && cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
 qmp tpl-mds1 stop
 qmp tpl-oss1 stop
 qmp tpl-c1 stop

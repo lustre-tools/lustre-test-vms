@@ -70,11 +70,10 @@ The queue's own `lustre_tree` is a path that does not exist: an ltvm
 that does not know shape trees fails its deploys rather than test the
 wrong commit.
 
-Jobs carry `max_attempts: 1` (`finish_attempt` honours it: no retry
-after a crash, a hang or a dead run, which would mix a second run into
-the first's outcome; `prepare_resume` keeps such a job's attempt once it
-has a verdict, rather than run it again), `keep_mounted` is off (each
-run formats) unless snapshots are on (below), and `--fresh-vm`, or
+Jobs carry `max_attempts: 1` (`finish_attempt` honours it: the job does
+not go on after a crash, a hang or a dead run, which would mix a second
+run into the first's outcome; `prepare_resume` keeps such a job's
+attempt once it has a verdict), `keep_mounted` is off (each run formats) unless snapshots are on (below), and `--fresh-vm`, or
 `--fail-rate`, marks them `fresh`: runs that share a boot are not the
 independent trials the confidence assumes.
 
@@ -150,10 +149,12 @@ in this attempt's results, however the run then ended: copied whole, and
 from an attempt that ran, not a launch that failed; or the guest crashed
 or hung past the job limit while one had started and had no status: a
 row with none, or, since results.yml gets a row only when a subtest
-ends, the last `== SUITE test NAME:` marker of the job's suite in the
-crashed guest's `crash-dmesg.txt`, `crashed_in`, when that subtest has
-not written all its iterations: a crash after it ended, in cleanup, is
-infrastructure), `pass` (every one has a result and passed,
+ends, the subtest that the queue names as the attempt's `interrupted`
+([queue-runner.md](queue-runner.md)), which `judge_attempt` works out with
+the same `run_end.look` when a host's older ltvm left it out; a crash in
+a subtest that does not decide, started later or added by SANITY_ONLY, or
+after it ended, in cleanup, is infrastructure), `pass` (every one has a
+result and passed,
 `--iterations` times each, and the suite wrote its status), `skip` (one
 skipped, or the suite skipped itself), `missing` (the run ended and one
 has no result: not at that commit; also a `setup-fail` whose setup
@@ -233,9 +234,13 @@ farm's (PR #131), copied unchanged.
 
 ## Hosts
 
-`--host NAME[:KEY=VAL,...]`, default `local`.  A remote host needs
-`ssh=`, `dir=` (absolute) and `ltvm=` (a checkout with bisect: the queue
-there runs it), and takes `port=`, `vms=` (its queue's `--max-vms`,
+`--host HOST[,KEY=VAL...]`, default `local`.  HOST is `[user@]host[:port]`
+as for `create --host`, or `NAME:ssh=USER@HOST` to name it
+(`bisect_hosts.parse_host`, which reads a queue's `--host` too, and
+`remote_host.ssh_to`, which every ssh to a host goes through, as the
+user behind a `sudo ltvm`).  A remote host needs `dir=` (absolute), and
+takes `ltvm=` (a checkout with bisect: the queue there runs it; default
+the `ltvm` on PATH), `port=`, `vms=` (its queue's `--max-vms`,
 default `--max-vms`), `clusters=` (both caps: `make_queue` writes the
 default `resource_target`, and the queue starts as many as its host has
 room for), `builds=`, `prefix=` (VM names, default `ltvmb`), `repo=`
@@ -279,4 +284,5 @@ and a `--shape` whose target is not `--target` too.  At the end the
 worktrees are removed (`--keep-worktrees` keeps them) and `report.json`
 written: result, confidence, per commit verdict, tally, build and runs
 (with each run's results directory), and per round its wall time,
-longest build and longest queue.
+longest build and longest queue.  With no room for the report or the
+state the worktrees stay, the command fails, and `resume` writes them.

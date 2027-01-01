@@ -35,7 +35,6 @@ from .nic_spec import NicSpec
 from .queue_job import Job
 from .vm_state import (
     DEFAULT_TARGET,
-    DISK_SIZE_BYTES,
     OSArtifacts,
     accel_for,
     qemu_binary_for_arch,
@@ -380,10 +379,8 @@ def group(spec: dict[str, Any], job: Job) -> str:
 
 def layout(spec: dict[str, Any]) -> vm_fork.Layout:
     """The disks a fork of a base template uses for *spec*."""
-    disk = spec.get("disk")
     return vm_fork.Layout(
-        *suite_shape.single_disks(spec),
-        disk_floor.parse_size(disk) if disk else DISK_SIZE_BYTES,
+        *suite_shape.single_disks(spec), disk_floor.disk_size(spec)
     )
 
 

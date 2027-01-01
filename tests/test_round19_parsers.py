@@ -7,9 +7,9 @@ Round 19 found two parsing bugs in the existing code:
   - _gh_api fetched only the first 30 releases (no pagination), so
     older releases vanished from `ltvm target fetch --list`.
 
-The fixes added _parse_snapshot_tags() and _gh_next_link(), both
-of which involve fragile text parsing.  Pin their behavior here so
-the next refactor can't quietly break either one.
+The fixes read the exact names (now overlay_tags()) and added
+_gh_next_link(), which involves fragile text parsing.  Pin their
+behavior here so the next refactor can't quietly break either one.
 """
 
 from __future__ import annotations
@@ -22,73 +22,39 @@ import pytest
 
 from ltvm_pkg import cli
 from ltvm_pkg.cli import _artifact_label, _gh_api, _gh_next_link
-from ltvm_pkg.vm_commands import _parse_snapshot_tags
+from ltvm_pkg.mem_snapshot import overlay_tags
+from ltvm_pkg.vm_state import VMInfo
 
-# ── _parse_snapshot_tags ─────────────────────────────────
+# ── overlay_tags ─────────────────────────────────────────
 
 
-class TestParseSnapshotTags:
-    """Pull tag names out of `qemu-img snapshot -l` output."""
+class TestOverlayTags:
+    """Snapshot names out of `qemu-img info --output=json`."""
 
-    def test_typical_output(self) -> None:
-        out = (
-            "Snapshot list:\n"
-            "ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n"
-            "1         before-test       0 B 2024-01-01 12:00:00   00:00:00.000          0\n"
-            "2         after-test        0 B 2024-01-01 12:30:00   00:00:01.234         42\n"
-        )
-        assert _parse_snapshot_tags(out) == {"before-test", "after-test"}
+    def _tags(self, out: dict, rc: int = 0, err: str = "") -> set[str]:
+        r = SimpleNamespace(returncode=rc, stdout=json.dumps(out), stderr=err)
+        with patch("ltvm_pkg.mem_snapshot.subprocess.run", return_value=r):
+            return overlay_tags(VMInfo(name="x1", ip=""))
 
-    def test_empty_output(self) -> None:
-        assert _parse_snapshot_tags("") == set()
+    def test_names_only(self) -> None:
+        """The bug round 19 caught: a substring match against the output
+        found a tag like '1', an ID, or '2024', part of a date."""
+        found = {"date-sec": 2024, "vm-state-size": 0}
+        out = {
+            "filename": "x1.qcow2",
+            "snapshots": [
+                {**found, "id": "1", "name": "before-test"},
+                {**found, "id": "2", "name": "with a space"},
+            ],
+        }
+        assert self._tags(out) == {"before-test", "with a space"}
 
     def test_no_snapshots(self) -> None:
-        """qemu-img output with the header row but no data rows."""
-        out = (
-            "Snapshot list:\n"
-            "ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n"
-        )
-        assert _parse_snapshot_tags(out) == set()
+        assert self._tags({"filename": "x1.qcow2"}) == set()
 
-    def test_single_tag(self) -> None:
-        out = (
-            "Snapshot list:\n"
-            "ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n"
-            "1         only-snapshot     0 B 2024-01-01 12:00:00   00:00:00.000          0\n"
-        )
-        assert _parse_snapshot_tags(out) == {"only-snapshot"}
-
-    def test_id_column_not_mistaken_for_tag(self) -> None:
-        """The bug round 19 caught: substring match against the full
-        output meant a tag like '1' (matching the ID column) falsely
-        existed.  Exact column extraction must distinguish ID from TAG.
-        """
-        out = (
-            "Snapshot list:\n"
-            "ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n"
-            "1         before-test       0 B 2024-01-01 12:00:00   00:00:00.000          0\n"
-        )
-        tags = _parse_snapshot_tags(out)
-        assert "1" not in tags
-        assert "before-test" in tags
-
-    def test_date_substring_not_mistaken_for_tag(self) -> None:
-        """A tag like '2024' (substring of the DATE column) must NOT
-        be reported as existing under the old substring check."""
-        out = (
-            "Snapshot list:\n"
-            "ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n"
-            "1         before-test       0 B 2024-01-01 12:00:00   00:00:00.000          0\n"
-        )
-        tags = _parse_snapshot_tags(out)
-        assert "2024" not in tags
-        assert "2024-01-01" not in tags
-
-    def test_garbage_input_returns_empty(self) -> None:
-        """Output without an ID/TAG header line returns empty -- the
-        caller will then `die` with 'snapshot not found', which is the
-        right answer when we can't read the table."""
-        assert _parse_snapshot_tags("complete garbage\nno header\n") == set()
+    def test_a_failure_is_no_empty_list(self) -> None:
+        with pytest.raises(RuntimeError, match="snapshots of x1: no such"):
+            self._tags({}, 1, "no such file")
 
 
 # ── _gh_next_link ────────────────────────────────────────

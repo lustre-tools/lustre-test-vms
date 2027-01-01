@@ -47,7 +47,9 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .findings import Finding, advice, fact
 from .host_setup import is_macos
+from .paths import under
 
 log = logging.getLogger(__name__)
 
@@ -366,8 +368,7 @@ def list_volumes() -> list[Volume] | None:
 def _under(tree: str | None, paths: Iterable[Path]) -> bool:
     if not tree:
         return False
-    t = Path(tree)
-    return any(t == p or p in t.parents for p in (q.resolve() for q in paths))
+    return any(under(tree, p.resolve()) for p in paths)
 
 
 def why_dead(v: Volume) -> str | None:
@@ -420,6 +421,7 @@ def kernel_volumes_under(paths: Iterable[Path]) -> list[Volume] | None:
     ]
 
 
+# What podman prints, in powers of 1000, and so not for sizes.parse.
 _UNITS = {
     "B": 1,
     "kB": 10**3,
@@ -471,21 +473,24 @@ def machine_running() -> bool:
     return any(isinstance(m, dict) and m.get("Running") for m in rows)
 
 
-def doctor_report() -> tuple[list[str], list[str]]:
-    """(warnings, info) about the build volumes, for `ltvm doctor`.
+def doctor() -> Iterator[Finding]:
+    """The build volumes, for `ltvm doctor`.
 
     Only on macOS, and only when the podman machine is already up:
     doctor must not start a VM to look inside it.
     """
     if not is_macos():
-        return [], []
+        return
     if not machine_running():
-        return [], ["build volumes: not checked (podman machine stopped)"]
+        yield fact("build volumes: not checked (podman machine stopped)")
+        return
     vols = list_volumes()
     if vols is None:
-        return [], ["build volumes: not checked (podman did not answer)"]
+        yield fact("build volumes: not checked (podman did not answer)")
+        return
     if not vols:
-        return [], ["build volumes: none yet"]
+        yield fact("build volumes: none yet")
+        return
     sizes = volume_sizes()
 
     def total(vs: list[Volume]) -> str:
@@ -494,18 +499,16 @@ def doctor_report() -> tuple[list[str], list[str]]:
 
     kernels = [v for v in vols if v.kind == "kernel"]
     caches = [v for v in vols if v.kind == "ccache"]
-    info = [
+    if dead := [(v, why) for v in kernels if (why := why_dead(v))]:
+        yield advice(
+            f"{len(dead)} kernel build-tree volume(s) with no kernel left, "
+            f"{total([v for v, _ in dead])}",
+            how="`ltvm clean --apply` removes them",
+        )
+    yield fact(
         f"build volumes: {len(kernels)} kernel build-tree(s), {total(kernels)}; "
         f"{len(caches)} ccache, {total(caches)} (capped at {CCACHE_MAXSIZE} each)"
-    ]
-    dead = [(v, why) for v in kernels if (why := why_dead(v))]
-    warnings = []
-    if dead:
-        warnings.append(
-            f"{len(dead)} kernel build-tree volume(s) with no kernel left, "
-            f"{total([v for v, _ in dead])} -- `ltvm clean --apply` removes them"
-        )
-    return warnings, info
+    )
 
 
 def _human(n: int) -> str:

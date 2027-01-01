@@ -12,6 +12,9 @@ from typing import Any
 
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
+# While this is not None a signal is noted in it: see deferred().
+_noted: list[int] | None = None
+
 
 class _Tolerant:
     """A stream whose reader may be gone, as after a hangup."""
@@ -32,19 +35,48 @@ class _Tolerant:
         return getattr(self._stream, name)
 
 
-def ignore() -> None:
-    """Ignore them all, for a cleanup inside handled(), which restores
-    them."""
+def outlive_terminal() -> None:
+    """Let what is still printed go nowhere instead of raise."""
+    sys.stdout = _Tolerant(sys.stdout)
+    sys.stderr = _Tolerant(sys.stderr)
+
+
+def ignore(*, children: bool = True) -> None:
+    """Ignore them all for a cleanup, and, with *children*, in what it
+    starts: a process inherits SIG_IGN, and no handler."""
     if threading.current_thread() is threading.main_thread():
         for s in SIGNALS:
-            signal.signal(s, signal.SIG_IGN)
+            signal.signal(
+                s, signal.SIG_IGN if children else lambda signum, frame: None
+            )
 
 
 @contextlib.contextmanager
-def handled() -> Iterator[None]:
+def deferred() -> Iterator[None]:
+    """Hold back the KeyboardInterrupt of handled() to the end of the
+    block: for a process that is started and then noted down."""
+    global _noted
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    _noted = []
+    try:
+        yield
+    finally:
+        noted, _noted = _noted, None
+        if noted:
+            signal.raise_signal(noted[0])
+
+
+@contextlib.contextmanager
+def handled(*, children: bool = True) -> Iterator[None]:
     """Raise KeyboardInterrupt at the first SIGINT, SIGTERM or SIGHUP and
-    ignore the ones after it, here and in the children started from
-    then on, so that the cleanup runs to its end."""
+    ignore the ones after it, so that the cleanup runs to its end.
+
+    The children started from then on ignore them too, such as the ssh
+    that destroys a half made VM.  *children* is False when another thread
+    may be about to start a build, which a SIGINT has to stop.
+    """
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -52,9 +84,11 @@ def handled() -> Iterator[None]:
     mine = [s for s in SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
 
     def first(signum: int, frame: Any) -> None:
-        ignore()
-        sys.stdout = _Tolerant(sys.stdout)
-        sys.stderr = _Tolerant(sys.stderr)
+        if _noted is not None:
+            _noted.append(signum)
+            return
+        ignore(children=children)
+        outlive_terminal()
         raise KeyboardInterrupt
 
     streams = sys.stdout, sys.stderr

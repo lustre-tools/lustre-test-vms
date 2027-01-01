@@ -216,6 +216,8 @@ Steps 1-4 can be combined:
 ltvm build all rocky9 --lustre-tree ~/lustre-release
 ```
 
+It takes the options of `ltvm build lustre` that say how Lustre is built
+(`--configure`, `--disable-server`, `--jobs`, `--zfs` and others).
 
 ## Advanced Flow: Multiple Kernels
 
@@ -410,9 +412,12 @@ debugging cleanup issues.
 `ltvm deploy-lustre` always:
 1. Unmounts Lustre and unloads modules
 2. Clears dm devices
-3. Streams the staging tree into the VM (tar over ssh)
+3. Sends the VM the files of the staging tree that it does not have
 4. Reconfigures disk mappings in cfg/local.sh
-5. Optionally runs llmount.sh to format and mount
+5. Optionally formats and mounts: `--mount` runs llmount.sh, the test
+   framework's setup, and `--quick-mount` does it directly, in half the
+   time and with Lustre's default settings (for your own commands, not
+   for running sanity.sh by hand)
 
 ### Staging Lives in the Lustre Tree
 

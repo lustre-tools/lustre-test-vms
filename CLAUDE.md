@@ -23,22 +23,22 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 
 | Files and commands | Read |
 |---|---|
-| `host_setup.py`, `host_setup_version.py`, `host_uninstall.py`, `host_subids.py`, `host_nics.py`, `vfio.py`, `vhost_net.py`, `host_firewall.py`, `host_cpufreq.py`, `host_ksm.py`, `host_map_count.py`, `vm_net.py`, `rootless.py`, `priv.py`, `skills.py`, `host-config/`; `ltvm install`, `uninstall`, `doctor --fix`; anything that elevates or writes under `/opt/qemu-vms` | [host-setup.md](docs/internals/host-setup.md) |
+| `host_setup.py`, `host_setup_version.py`, `host_uninstall.py`, `host_subids.py`, `host_nics.py`, `vfio.py`, `vhost_net.py`, `host_firewall.py`, `host_cpufreq.py`, `host_ksm.py`, `host_map_count.py`, `kernel_setting.py`, `host_checks.py`, `findings.py`, `vm_net.py`, `rootless.py`, `priv.py`, `skills.py`, `host-config/`; `ltvm install`, `uninstall`, `doctor --fix`; anything that elevates or writes under `/opt/qemu-vms` | [host-setup.md](docs/internals/host-setup.md) |
 | `ltvm`, `cli/` (a new command or option), `vm_options.py`, `completion.py`, `shell_completion.py`, `version_info.py`, `update_check.py`, `telemetry.py` | [cli.md](docs/internals/cli.md) |
 
 ### Artifacts and builds
 
 | Files and commands | Read |
 |---|---|
-| `target_config.py`, `meta_schema.py`, `image_store.py`, `kernel_store.py`, `artifact_lock.py`, `cli/fetch.py`; `build status`, `target fetch` | [artifacts.md](docs/internals/artifacts.md) |
-| `storage.py`, `podman_gc.py`, `podman_store.py`, `cli/clean.py`; `ltvm clean`, `target archive`, `restore`, `delete` | [storage-and-pruning.md](docs/internals/storage-and-pruning.md) |
+| `target_config.py`, `meta_schema.py`, `image_store.py`, `kernel_store.py`, `kernel_fit.py`, `module_dir.py`, `artifact_lock.py`, `cli/fetch.py`; `build status`, `target fetch` | [artifacts.md](docs/internals/artifacts.md) |
+| `storage.py`, `artifact_users.py`, `podman_gc.py`, `podman_store.py`, `cli/clean.py`; `ltvm clean`, `target archive`, `restore`, `delete` | [storage-and-pruning.md](docs/internals/storage-and-pruning.md) |
 | `targets/` (targets.yaml, Dockerfiles, package lists, setup scripts), `image_build.py`, `mofed_kmod_build.py`, `mofed-kmod-build-inner.sh`; adding a target, kernel or variant; the e2fsprogs tag | [targets-and-images.md](docs/internals/targets-and-images.md) |
 | `kernel_build.py`, `kernel-build-inner*.sh`, `upstream_kernel.py`, `lustre_compat.py`, `targets/common/kernel-*` | [kernel-builds.md](docs/internals/kernel-builds.md) |
-| `lustre_build.py`, `lustre_version.py`, `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`, `lnd_deps.py`, `build_budget.py`, `build_timeout.py`; anything that starts a build container | [lustre-build.md](docs/internals/lustre-build.md) |
+| `lustre_build.py`, `lustre_version.py`, `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`, `lnd_deps.py`, `build_budget.py`, `build_timeout.py`, `module_build.py`; anything that starts a build container | [lustre-build.md](docs/internals/lustre-build.md) |
 | `build_check.py`, `cli/check.py` | [build-check.md](docs/internals/build-check.md) |
 | `build_volumes.py`, `podman_idle.py`, `podman_run.py`, the podman machine in `host_setup.py` | [macos-podman.md](docs/internals/macos-podman.md) |
 | `zfs_build.py`, `zfs-build-inner.sh`, `dkms_build.py`, `dkms-build-inner.sh`; `--zfs*`, `--dkms` | [zfs.md](docs/internals/zfs.md) |
-| `deploy.py`, `cli/deploy.py`, `e2fsprogs.py` (`--e2fsprogs`) | [deploy.md](docs/internals/deploy.md) |
+| `deploy.py`, `lustre_mount.py`, `quick_mount.py`, `quick-mount.sh`, `deploy_options.py`, `cli/deploy.py`, `cli/mount.py`, `e2fsprogs.py` (`--e2fsprogs`) | [deploy.md](docs/internals/deploy.md) |
 | `image_export.py`, `local_install.py`, `cli/make.py` | [export-and-local-install.md](docs/internals/export-and-local-install.md) |
 | `release_package.py`, `release_tags.py`, `release_build.py`, `cli/release.py`; `target publish`, `promote`, `build release` | [release-format.md](docs/internals/release-format.md), [RELEASING.md](docs/RELEASING.md) |
 
@@ -46,10 +46,10 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 
 | Files and commands | Read |
 |---|---|
-| `vm_commands.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
-| `disk_floor.py`, `disk_reserve.py`, `disk_usage.py`, `disk_io.py`; `--disk-*`, `--root-size` | [vm-disks.md](docs/internals/vm-disks.md) |
+| `vm_commands.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `node_state.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
+| `disk_floor.py`, `disk_reserve.py`, `disk_usage.py`, `disk_io.py`, `sizes.py`; `--disk-*`, `--root-size` | [vm-disks.md](docs/internals/vm-disks.md) |
 | `vm_launch.py`, `qemu_run.py`, `qemu_scope.py`, `host_wait.py`, `lockfiles.py`, `launch_hold.py`, `launch_waits.py`, `bridge_addresses.py`, `vcpu_pin.py`, `l3_bind.py` | [vm-launch.md](docs/internals/vm-launch.md) |
-| `admission.py`, `host_memory.py`, `mem_pool.py`, `mem_packing.py`, `mac_host.py`, `resource_estimate.py`, `refusal_log.py`; `[memory]` in `/etc/ltvm.conf` | [memory-admission.md](docs/internals/memory-admission.md) |
+| `admission.py`, `host_memory.py`, `meminfo.py`, `mem_pool.py`, `mem_packing.py`, `mac_host.py`, `resource_estimate.py`, `refusal_log.py`; `[memory]` in `/etc/ltvm.conf` | [memory-admission.md](docs/internals/memory-admission.md) |
 | `page_reporting.py`, `guest_reclaim.py`; `--no-ksm`, the page cache drop | [guest-memory.md](docs/internals/guest-memory.md) |
 | `nic_*.py`, `numa_dist.py`; `--nic`, `--numa-*`, `--nesting` | [vm-devices.md](docs/internals/vm-devices.md) |
 | `vm_cluster.py`, `cluster_krb5.py`, `krb5-*.sh`, `cluster_lustre_state.py`, `cli/cluster.py`; a cluster's cfg/local.sh | [clusters.md](docs/internals/clusters.md) |
@@ -60,17 +60,13 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | Files and commands | Read |
 |---|---|
 | `suite_run.py`, `suite_require.py`, `run_record.py`, `random_order.py`, `wait_census.py`, `wait-census.sh`, `wait_report.py`, `suite_trim.py` | [suite-run.md](docs/internals/suite-run.md) |
-| `suite_results.py`, `results_command.py`, `log_cuts.py`, `run_console.py`, `failure_capture.py`, `crash_text.py`; `suite results`, `suite logs`, `--full-results` | [ci-results.md](docs/internals/ci-results.md), [CI_RESULTS.md](docs/CI_RESULTS.md) |
-<<<<<<< HEAD
+| `suite_results.py`, `results_command.py`, `log_cuts.py`, `run_end.py`, `run_console.py`, `failure_capture.py`, `crash_text.py`; `suite results`, `suite logs`, `--full-results` | [ci-results.md](docs/internals/ci-results.md), [CI_RESULTS.md](docs/CI_RESULTS.md) |
 | `suite_queue.py`, `queue_state.py`, `queue_job.py`, `queue_scheduler.py`, `queue_machines.py`, `queue_attempts.py`, `queue_collect.py`, `queue_ops.py`, `queue_command.py`, `queue_control.py`, `queue_watch.py` (disk), `queue_summary.py`, `queue_hosts.py`, `queue_base.py`, `suite_schedule.py` | [queue-runner.md](docs/internals/queue-runner.md), which lists the other queue files |
-=======
-| `suite_queue.py`, `queue_command.py`, `queue_control.py`, `queue_watch.py` (disk), `queue_summary.py`, `queue_hosts.py`, `queue_base.py`, `suite_schedule.py` | [queue-runner.md](docs/internals/queue-runner.md), which lists the other queue files |
->>>>>>> land-block
 | `queue_watch.py` (memory), `mem_watch.py`, `queue_share.py`, `host_capacity.py`; evictions, `suite queue --status` | [queue-host-sharing.md](docs/internals/queue-host-sharing.md) |
 | `suite_plan.py`, `queue_plan.py`, `suite_needs.py`, `suite_mdts.py`, `suite_nested.py`, `suite_slow.py`, `suite_inspect.py`, `suite_timings.py`, `ltsh_*.py`, `suite-data/` | [queue-planning.md](docs/internals/queue-planning.md) |
 | `suite_dial.py`, `suite_changes.py`; `--dial`, `--must-run`, `--changed-since` | [queue-dial.md](docs/internals/queue-dial.md) |
 | `suite_shape.py`; `--shape`, the VMs' default size | [queue-shapes.md](docs/internals/queue-shapes.md) |
-| `queue_forks.py`, `suite_fork.py`, `vm_fork.py`, `fork_net.py`, `fork_cache.py`, `shmrdma/daemon/forknet.c` | [queue-forks.md](docs/internals/queue-forks.md) |
+| `queue_forks.py`, `suite_fork.py`, `vm_fork.py`, `fork_net.py`, `fork_cache.py`, `fork_idle.py`, `shmrdma/daemon/forknet.c` | [queue-forks.md](docs/internals/queue-forks.md) |
 | `queue_mounts.py`, `mount_state.py`; mounts kept between jobs, `suite queue --snapshots` | [queue-mounts.md](docs/internals/queue-mounts.md) |
 | `suite_upgrade.py`, `upgrade-files.sh`; `suite queue --server-tree` | [interop-and-upgrade.md](docs/internals/interop-and-upgrade.md) |
 | `suite_flake.py`, `flake_stats.py`, `suite_capture.py` | [flake-farm.md](docs/internals/flake-farm.md), [FLAKE_FARM.md](docs/FLAKE_FARM.md) |
@@ -90,7 +86,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | `ltsh_*.py` | [LTSH_HEADERS.md](docs/LTSH_HEADERS.md) |
 | `scripts/`, `qemu_config.py`, any QEMU patch | [RELEASING.md](docs/RELEASING.md), [UPSTREAMING.md](docs/UPSTREAMING.md) |
 | `--ip-family`, `ipv6` shapes | [IPV6.md](docs/IPV6.md) |
-| `--real-nids` | [REAL_NIDS.md](docs/REAL_NIDS.md) |
+| `real_nids.py`; `--real-nids` | [REAL_NIDS.md](docs/REAL_NIDS.md) |
 | guest tick, clock, exits, L3 binding: the measurements | [VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) |
 | subtests a review still skips | [SKIPPED_TESTS.md](docs/SKIPPED_TESTS.md) |
 | `nvme_pi.py`; `--ost-pi` | [README.md](README.md), "NVMe OSTs with T10 protection information" |
@@ -120,6 +116,14 @@ goes with the modules it calls.  For one that is not listed: `grep -l
   set up never get it.  The step must be safe to rerun, and needs its
   inverse in `host_uninstall.py`.
   [host-setup.md](docs/internals/host-setup.md)
+- **A change to QEMU is a patch file in this repository**, prototypes
+  included, not a QEMU tree or fork kept somewhere else.  The Linux build
+  applies `scripts/qemu/*.patch` in the order of their numbers: take the
+  next one.  The macOS patches are in `shmrdma/macos/`, the Windows ones
+  in `ltvm_pkg/host-config/whpx/qemu/`.  Commit the patch with the ltvm
+  code that uses it, and list it in [UPSTREAMING.md](docs/UPSTREAMING.md).
+  Releasing one takes a new package revision:
+  [RELEASING.md](docs/RELEASING.md).
 - **No VM command may need sudo**, on this host or a remote one.  A new
   step that needs root goes into `ltvm install`.
 - **`tests/goldens/` pins QEMU's argv in order, the QMP commands, signals
@@ -127,6 +131,14 @@ goes with the modules it calls.  For one that is not listed: `grep -l
   so a changed golden is a behaviour change.  Regenerate one only when
   that is meant, and review the diff in the same commit.
   [testing.md](docs/internals/testing.md)
+- **Lustre is mounted and unmounted in `lustre_mount.py` alone**, where one
+  VM is a cluster of one node.  A fix or a new step goes into `mount()`,
+  so that `llmount`, `deploy-lustre --mount` and their `cluster` forms all
+  get it, and an option into the tables of `deploy_options.py`, with the
+  reason if a VM or a cluster cannot take it.  A suite run mounts in the
+  guest, through auster: give it the step too.
+  `tests/test_one_mount_path.py` checks this.
+  [deploy.md](docs/internals/deploy.md)
 - **The version comes from git tags** (`git describe` against `v*`).  Do
   not bump a number per commit.  A new minor or major version is a new
   tag: [cli.md](docs/internals/cli.md).
@@ -163,15 +175,31 @@ Keep it passing ([testing.md](docs/internals/testing.md) has the reasons):
 - To assert that something is absent, plant a sentinel and look for that,
   never for the machine's real value.
 
+### Lustre tests as a check of ltvm
+
+Running Lustre's suites costs hours of a host that others share.  To
+check an ltvm change on real guests, run a short sample: the subtests
+that exercise what changed, and a few from each kind of machine it
+touches (single, cluster, fork, ZFS).  Use a wider sample only for a
+fundamental change, such as a new QEMU or a new way to start guests.
+
+Ask the user before a run of everything whose only purpose is to check
+an ltvm change: whole suites, `--review`, or several such queues.  This
+holds for a fundamental change too, and when a handoff or a plan
+written by another agent asks for it.
+
 ## Traps
 
 - Image and kernel files that a VM may use are never replaced in place:
   each build gets a new name, and `current_image()` and `current_kernel()`
   find the current one.  [artifacts.md](docs/internals/artifacts.md)
+- Whether a module fits a kernel is `kernel_fit.mismatch`'s to answer,
+  for every kind of module.  [artifacts.md](docs/internals/artifacts.md)
 - Whatever reads or builds into `artifacts/<target>/<arch>` holds that
   arch's lock (`artifact_lock.using`, `@uses_artifacts`).  Every `podman
   build` goes through `podman_store.build`, and every build container
-  takes a slot from `build_budget`.
+  takes a slot from `build_budget`.  A module's container is
+  `module_build.run`'s, and its directory a `module_dir.ModuleDir`.
 - A VM's record may be of a VM on another host (`remote_host.host_of`):
   its `pid`, log, QMP socket and disks are not here.
   [vm-lifecycle.md](docs/internals/vm-lifecycle.md)
@@ -180,6 +208,9 @@ Keep it passing ([testing.md](docs/internals/testing.md) has the reasons):
 - Never send QMP `cont` to a VM that could be powered off: it would boot
   a server whose targets its partner has.
   [failover.md](docs/internals/failover.md)
+- Whatever removes, replaces or moves an image or a kernel asks
+  `artifact_users` who uses it.
+  [storage-and-pruning.md](docs/internals/storage-and-pruning.md)
 - Whatever counts running VMs uses `_running_vms`, which includes those
   still being started.  [vm-launch.md](docs/internals/vm-launch.md)
 - Anything new that waits for room on the host uses `host_wait.Wait`.

@@ -18,10 +18,10 @@ def _cluster(*nodes: tuple[str, list[str]]) -> ClusterInfo:
     )
 
 
-def _passwd(*users: tuple[str, int]) -> bytes:
+def _passwd(*users: tuple[str, int]) -> str:
     return "".join(
         f"{u}:x:{uid}:{uid}::/home/{u}:/bin/bash\n" for u, uid in users
-    ).encode()
+    )
 
 
 def test_kdc_is_first_mds() -> None:
@@ -55,12 +55,12 @@ def test_setup_configures_every_node_then_the_kdc(
 
     def fake_ssh(ip, command, *, stdin=None, timeout):
         calls.append((ip, command, stdin))
-        out = b""
-        if command.startswith("cat /root/krb5-keytabs/"):
-            out = b"KEYTAB"
+        out = ""
+        if command.startswith("base64 /root/krb5-keytabs/"):
+            out = "S0VZVEFC"
         elif command == "getent passwd 500 501":
             out = _passwd(("alice", 500), ("bob", 501))
-        return subprocess.CompletedProcess([], 0, out, b"")
+        return subprocess.CompletedProcess([], 0, out, "")
 
     monkeypatch.setattr(cluster_krb5, "_ssh", fake_ssh)
     cluster_krb5.setup(c, realm="EX.TEST")
@@ -71,23 +71,22 @@ def test_setup_configures_every_node_then_the_kdc(
     assert calls[0][1] == "getent passwd 500 501"
 
     node_runs = [
-        x for x in calls if x[2] == cluster_krb5.NODE_SCRIPT.read_bytes()
+        x for x in calls if x[2] == cluster_krb5.NODE_SCRIPT.read_text()
     ]
     assert [ip for ip, _, _ in node_runs] == list(ips.values())
     assert all(cmd == "bash -s -- EX.TEST co9-mds" for _, cmd, _ in node_runs)
 
-    kdc_runs = [
-        x for x in calls if x[2] == cluster_krb5.KDC_SCRIPT.read_bytes()
-    ]
+    kdc_runs = [x for x in calls if x[2] == cluster_krb5.KDC_SCRIPT.read_text()]
     assert len(kdc_runs) == 1
     ip, cmd, _ = kdc_runs[0]
     assert ip == "10.0.0.1"
     assert cmd == "bash -s -- EX.TEST 'alice bob' co9-mds co9-oss co9-c1"
 
     # each node's keytab comes from the KDC and goes to that node
-    installs = [x for x in calls if x[2] == b"KEYTAB"]
+    installs = [x for x in calls if x[2] == "S0VZVEFC"]
     assert [ip for ip, _, _ in installs] == list(ips.values())
     for (ip, cmd, _), name in zip(installs, ips):
+        assert cmd.startswith("base64 -d > /etc/krb5.keytab && ")
         assert f"lustre_root/{name}@EX.TEST" in cmd
         assert "su - alice" in cmd and "su - bob" in cmd
 
@@ -101,23 +100,23 @@ def test_setup_stops_on_a_failing_node(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_ssh(ip, command, *, stdin=None, timeout):
         if command.startswith("getent passwd"):
             out = _passwd(("sanityusr", 500), ("sanityusr1", 501))
-            return subprocess.CompletedProcess([], 0, out, b"")
+            return subprocess.CompletedProcess([], 0, out, "")
         rc = 1 if ip == "co9-c1" else 0
-        return subprocess.CompletedProcess([], rc, b"", b"reverse lookup")
+        return subprocess.CompletedProcess([], rc, "", "reverse lookup")
 
     monkeypatch.setattr(cluster_krb5, "_ssh", fake_ssh)
     with pytest.raises(SystemExit):
         cluster_krb5.setup(c)
 
 
-def _lookup_only(monkeypatch, answers: dict[str, bytes]) -> list[str]:
+def _lookup_only(monkeypatch, answers: dict[str, str]) -> list[str]:
     asked: list[str] = []
 
     def fake_ssh(ip, command, *, stdin=None, timeout):
         asked.append(command)
         assert command == "getent passwd 500 501", command
-        rc = 0 if answers[ip].count(b"\n") == 2 else 2
-        return subprocess.CompletedProcess([], rc, answers[ip], b"")
+        rc = 0 if answers[ip].count("\n") == 2 else 2
+        return subprocess.CompletedProcess([], rc, answers[ip], "")
 
     monkeypatch.setattr(cluster_krb5, "_ssh", fake_ssh)
     monkeypatch.setattr(
@@ -231,7 +230,7 @@ def test_an_unreachable_node_is_not_a_missing_uid(
         cluster_krb5,
         "_ssh",
         lambda *a, **kw: subprocess.CompletedProcess(
-            [], 255, b"", b"No route to host"
+            [], 255, "", "No route to host"
         ),
     )
     with pytest.raises(SystemExit):

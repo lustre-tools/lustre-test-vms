@@ -56,7 +56,6 @@ POLL_S = 5.0
 LOST_S = 1800.0
 START_GRACE_S = 60.0
 MAX_LAUNCHES = 3
-_NOT_FOR_QUEUES = ("builds", "repo", "seed")
 _MARK = "@ltvm-log@"
 
 
@@ -67,58 +66,11 @@ class RunnerDied(HostError):
 # -- which hosts ---------------------------------------------------------
 
 
-def parse_host(text: str) -> Host:
-    """``local``, ``[user@]host[:port]`` or bisect's
-    ``NAME:ssh=USER@HOST``, each with KEY=VALUE options after it."""
-    from .remote_host import check_host
-
-    head, *options = text.split(",")
-    if "=" in head or head == bisect_hosts.LOCAL:
-        spec = text
-        if head == bisect_hosts.LOCAL and options:
-            spec = f"{head}:{','.join(options)}"
-    else:
-        check_host(head)
-        dest, _, port = head.partition(":")
-        name = re.sub(r"[^A-Za-z0-9_-]+", "-", dest.rpartition("@")[2])
-        spec = ",".join(
-            [
-                f"{name.strip('-')}:ssh={dest}",
-                *([f"port={port}"] if port else []),
-                *options,
-            ]
-        )
-    given = {w.partition("=")[0] for w in spec.partition(":")[2].split(",")}
-    if bad := given & set(_NOT_FOR_QUEUES):
-        raise ValueError(f"--host {text!r}: {sorted(bad)[0]}= is for bisects")
-    # A queue's own defaults: ltvm on PATH, and the directory and limits
-    # the host's own ltvm gives (fill_in).
-    rest = spec.partition(":")[2]
-    for key, value in (("ltvm", "ltvm"), ("dir", "/")):
-        if "ssh=" in rest and key not in given:
-            spec += f",{key}={value}"
-    h = bisect_hosts.parse_host(spec, 0, "")
-    if "dir" not in given:
-        h.dir = None
-    if "clusters" not in given:
-        h.clusters = 0
-    return h
-
-
 def parse_hosts(texts: list[str]) -> list[Host]:
-    hosts = []
-    for text in texts:
-        try:
-            hosts.append(parse_host(text))
-        except ValueError as e:
-            die(str(e) if "--host" in str(e) else f"--host {text!r}: {e}")
-    names = [h.name for h in hosts]
-    if twice := {n for n in names if names.count(n) > 1}:
-        die(
-            f"--host: two hosts are named {sorted(twice)[0]}; name them "
-            "with NAME:ssh=USER@HOST"
-        )
-    return hosts
+    try:
+        return bisect_hosts.parse_hosts(texts, 0, "", queue=True)
+    except ValueError as e:
+        die(str(e))
 
 
 def host_config(h: Host, cfg: dict[str, Any]) -> dict[str, Any]:
@@ -520,7 +472,8 @@ class Spread:
     def __init__(self, qdir: Path, use_json: bool = False) -> None:
         self.qdir = qdir
         self.use_json = use_json
-        self.lock = threading.RLock()
+        self.files = queue_base.RunnerFiles(qdir, LOG, use_json)
+        self.lock = self.files.lock
         self.stopping = threading.Event()
         self.record: dict[str, Any] = {"hosts": {}}
         self.hosts: dict[str, Host] = {}
@@ -538,25 +491,12 @@ class Spread:
         }
         return self
 
-    def save(self) -> None:
+    def save(self) -> bool:
         with self.lock:
-            tmp = self.qdir / f".{HOSTS}.tmp"
-            tmp.write_text(json.dumps(self.record, indent=1))
-            os.replace(tmp, self.qdir / HOSTS)
+            return self.files.write(HOSTS, json.dumps(self.record, indent=1))
 
     def log(self, msg: str, stamp: bool = True) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {msg}" if stamp else msg
-        with self.lock:
-            print(
-                line,
-                file=sys.stderr if self.use_json else sys.stdout,
-                flush=True,
-            )
-            with (
-                contextlib.suppress(OSError),
-                open(self.qdir / LOG, "a") as f,
-            ):
-                f.write(line + "\n")
+        self.files.log(msg, stamp)
 
     def copy_of(self, name: str) -> Path:
         return self.qdir / "hosts" / name
@@ -596,7 +536,8 @@ class Spread:
             if h.remote:
                 each_tree(theirs, place)
             local.mkdir(parents=True, exist_ok=True)
-            (local / STATE).write_text(
+            queue_base.write_whole(
+                local / STATE,
                 dumps(
                     {
                         "version": 1,
@@ -606,7 +547,7 @@ class Spread:
                         "started": queue_base.now(),
                         "finished": None,
                     }
-                )
+                ),
             )
             self.hosts[h.name] = h
             self.record["hosts"][h.name] = {
@@ -619,7 +560,9 @@ class Spread:
                 "launches": 0,
                 "copied": False,
             }
-        self.save()
+        queue_base.write_whole(
+            self.qdir / HOSTS, json.dumps(self.record, indent=1)
+        )
 
     def send(self, name: str) -> None:
         """Copy a host its trees and its queue."""
@@ -643,7 +586,9 @@ class Spread:
         with self.lock:
             r["launches"] += 1
             r["launched"] = queue_base.now()
-            self.save()
+            if not self.save():
+                r["launches"] -= 1
+                raise HostError("its queue is not started without a record")
         try:
             bisect_hosts.start_queue(self.hosts[name], r["qdir"])
         except HostError as e:
@@ -748,13 +693,12 @@ class Spread:
 
     def run(self) -> int:
         """Follow every host's queue to its end; the queue's exit code."""
-        import signal
-
         held = queue_base._lock(self.qdir)
-        (self.qdir / suite_results.FILE).unlink(missing_ok=True)
-        old = signal.signal(signal.SIGTERM, queue_command._on_sigterm)
         try:
-            self._follow_all()
+            (self.qdir / suite_results.FILE).unlink(missing_ok=True)
+            with queue_command.stoppable():
+                self._follow_all()
+                return self._end()
         except KeyboardInterrupt:
             self.stopping.set()
             self.log(
@@ -764,8 +708,10 @@ class Spread:
             )
             return EXIT_ERROR
         finally:
-            signal.signal(signal.SIGTERM, old)
             held.close()
+
+    def _end(self) -> int:
+        """Put the hosts' results together; the queue's exit code."""
         state = self.merged()
         lost = {
             n: r["lost"]
@@ -774,17 +720,15 @@ class Spread:
         }
         if not lost:
             state["finished"] = queue_base.now()
-        tmp = self.qdir / f".{STATE}.tmp"
-        tmp.write_text(dumps(state))
-        os.replace(tmp, self.qdir / STATE)
+        saved = self.files.write(STATE, dumps(state))
         summary = queue_summary.summarize(self.qdir, state)
         summary["hosts"] = {
             n: {"jobs": r["jobs"], "queue_dir": r["qdir"]}
             | ({"lost": r["lost"]} if r.get("lost") else {})
             for n, r in self.record["hosts"].items()
         }
-        (self.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
-        if not lost:
+        published = queue_command.publish(self.files, saved, summary)
+        if published and not lost:
             suite_results.write(self.qdir)
         if self.use_json:
             print(json.dumps(summary, indent=2))
@@ -796,7 +740,9 @@ class Spread:
                 f"with: ltvm suite queue --resume {self.qdir}",
                 file=sys.stderr,
             )
-        return EXIT_ERROR if lost else queue_summary.queue_exit(summary)
+        if lost or not published:
+            return EXIT_ERROR
+        return queue_summary.queue_exit(summary)
 
     # -- one state of all of them
 
@@ -849,8 +795,11 @@ def start(
 ) -> int:
     """Run the planned queue *state*, in *qdir*, on its hosts."""
     spread = Spread(qdir, use_json)
-    (qdir / STATE).write_text(dumps(state))
-    spread.prepare(shares, found, state["config"])
+    try:
+        queue_base.write_whole(qdir / STATE, dumps(state))
+        spread.prepare(shares, found, state["config"])
+    except OSError as e:
+        die(f"cannot write the queue in {qdir}: {e.strerror}")
     spread.log(f"queue in {qdir}")
     return spread.run()
 

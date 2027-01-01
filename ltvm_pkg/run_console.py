@@ -38,7 +38,7 @@ CAP = 64 << 20
 # How much of the log before the mark is hashed.
 CHECK = 256
 NOTE = "ltvm: suite run "
-_NOTED = re.compile(NOTE.encode() + rb"(\S+)")
+NOTED = re.compile(NOTE.encode() + rb"(\S+)")
 
 _ERRORS = (OSError, ValueError, VMNotFound, subprocess.SubprocessError)
 
@@ -82,7 +82,7 @@ def _runs(f: IO[bytes]) -> list[tuple[int, str]]:
     at = 0
     f.seek(0)
     for line in f:
-        if m := _NOTED.search(line):
+        if m := NOTED.search(line):
             out.append((at, m[1].decode(errors="replace")))
         at += len(line)
     return out

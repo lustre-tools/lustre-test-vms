@@ -288,7 +288,9 @@ def _wait_run(
     monkeypatch.setattr(suite_run, "deployed_subtests", lambda t, suite: listed)
     monkeypatch.chdir(tmp_path)
     states = iter([[], [suite_run.RunStatus(RID, "done", rc=rc)]])
-    monkeypatch.setattr(suite_run, "query", lambda t, rid=None: next(states))
+    monkeypatch.setattr(
+        suite_run, "query", lambda t, rid=None, **kw: next(states)
+    )
 
     def fake_collect(
         t: Any,
@@ -300,7 +302,7 @@ def _wait_run(
         _place(dest, results)
 
     monkeypatch.setattr(suite_run, "collect", fake_collect)
-    monkeypatch.setattr(suite_run, "learn", lambda dest, **_: 0)
+    monkeypatch.setattr(suite_run, "learn", lambda *_, **__: 0)
     return guest
 
 
@@ -511,7 +513,7 @@ class TestCmdRun:
         monkeypatch.setattr(
             suite_run,
             "query",
-            lambda t, rid=None: [suite_run.RunStatus(RID, "done", rc=0)],
+            lambda t, rid=None, **kw: [suite_run.RunStatus(RID, "done", rc=0)],
         )
 
         def fake_collect(
@@ -525,7 +527,7 @@ class TestCmdRun:
             suite_require.save(dest, _req("24H 100"))
 
         monkeypatch.setattr(suite_run, "collect", fake_collect)
-        monkeypatch.setattr(suite_run, "learn", lambda dest, **_: 0)
+        monkeypatch.setattr(suite_run, "learn", lambda *_, **__: 0)
         args = argparse.Namespace(
             target="co1-single",
             run_id=RID,

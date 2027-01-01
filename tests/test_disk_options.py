@@ -18,9 +18,11 @@ import pytest
 
 from ltvm_pkg import qemu_run, vm_cluster, vm_commands, whpx_create
 from ltvm_pkg.cli import clean as _clean_mod
+from ltvm_pkg.findings import ADVICE
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
 from tests.ltvm_script import load_ltvm
+from tests.settled import settled
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -701,7 +703,7 @@ class TestDoctor:
         _, _, disks = vm_dirs
         _vm("d-a", ost=1)
         _vm("d-b", ost=1, disk_dir=str(disks))
-        assert vm_commands._check_disk_dirs(fix=True) == (0, 0)
+        assert list(vm_commands._check_disk_dirs()) == []
 
     def test_missing_disk_is_reported(
         self, vm_dirs: Any, capsys: pytest.CaptureFixture[str]
@@ -709,8 +711,8 @@ class TestDoctor:
         _, _, disks = vm_dirs
         vm = _vm("d-b", ost=2, disk_dir=str(disks))
         vm.disk_path(2).unlink()
-        assert vm_commands._check_disk_dirs(fix=False) == (1, 0)
-        assert "missing data disk: d-b disk2" in capsys.readouterr().out
+        (issue,), _, _ = settled(vm_commands._check_disk_dirs())
+        assert "missing data disk: d-b disk2" in issue
 
     def test_missing_dir_is_reported_once(
         self, vm_dirs: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -718,8 +720,8 @@ class TestDoctor:
         VMInfo(
             name="d-b", ip="", ost_disks=3, disk_dir=str(tmp_path / "gone")
         ).save()
-        assert vm_commands._check_disk_dirs(fix=False) == (1, 0)
-        assert "missing disk dir: d-b" in capsys.readouterr().out
+        (issue,), _, _ = settled(vm_commands._check_disk_dirs())
+        assert "missing disk dir: d-b" in issue
 
     def test_orphan_in_a_disk_dir_is_reported_not_removed(
         self, vm_dirs: Any, capsys: pytest.CaptureFixture[str]
@@ -729,8 +731,11 @@ class TestDoctor:
         orphan = disks / "d-gone-disk1.img"
         orphan.write_text("")
         (disks / "unrelated.img").write_text("")
-        assert vm_commands._check_disk_dirs(fix=True) == (1, 1)
-        assert f"orphan disk: {orphan}" in capsys.readouterr().out
+        found = vm_commands._check_disk_dirs()
+        (note,), said, unfixed = settled(found, fix=True, level=ADVICE)
+        assert unfixed == 0
+        assert f"orphan disk: {orphan}" in note
+        assert "rm it by hand" in said[0]
         assert orphan.exists()
 
 
@@ -960,9 +965,9 @@ class TestCluster:
         )
         vm_cluster.cmd_cluster_create(args)
         out = capsys.readouterr().out
-        assert f"disks:   in {disks}" in out
+        assert f"disk dir: {disks}" in out
         assert "cache:   none" in out
-        assert "prealloc: falloc" in out
+        assert "disk prealloc: falloc" in out
 
     def test_dry_run_names_the_default(
         self, vm_dirs: Any, capsys: pytest.CaptureFixture[str]

@@ -33,10 +33,8 @@ def _compute_version(refresh: bool = False) -> str:
             # Read the file rather than importing it.  ltvm_pkg
             # imports _build_info at startup to compute __version__,
             # so import_module() hands back the already-loaded module
-            # -- and cmd_update calls this right after rewriting
-            # _build_info.py with the post-pull version, so `ltvm update`
-            # reported "Already up to date at <old>" after a real
-            # fast-forward and --json reported changed=false.
+            # -- and install calls this right after rewriting
+            # _build_info.py with the version it records.
             # Re-importing is not enough either: pre- and post-update
             # files can have identical sizes, and a .pyc is revalidated
             # on (mtime, size) -- two writes within the same second keep

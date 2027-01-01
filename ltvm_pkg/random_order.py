@@ -26,7 +26,7 @@ subtest runs.  The user's Lustre tree is never changed.
 The order is a sort by sha256 of "SEED:SUITE:NAME" (key), so it does
 not depend on which other subtests run with it: the same seed puts any
 two subtests of a suite in the same order in a whole run, a narrower
-`--only`, a queue job or its retry.  ltvm computes the same order on
+`--only`, a queue job or its rest.  ltvm computes the same order on
 the host to plan, record and check it.  File subtests with
 fsck or a non-mounted boundary keep their place.  Explicit suite calls
 to ltsh_run_before replay each pending stretch as they happen.

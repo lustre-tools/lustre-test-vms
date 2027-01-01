@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import remote_host, vm_power, vm_state
+from ltvm_pkg import remote_host, vm_claim, vm_power, vm_state
+from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
 
@@ -212,9 +213,8 @@ class TestRemote:
 
 class TestCommand:
     def _run(self, action: str, *, use_json: bool = False) -> int:
-        return vm_power.cmd_power(
-            argparse.Namespace(name="co1-mds1", action=action, json=use_json)
-        )
+        args = argparse.Namespace(name="co1-mds1", action=action)
+        return run_handler(vm_power.cmd_power, args, use_json)
 
     def test_off_status_on(
         self,
@@ -247,15 +247,11 @@ class TestCommand:
         self,
         qemu: FakeQemu,
         vm_dir: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         _vm().save()
-
-        def held(name: str, what: str) -> None:
-            raise SystemExit(f"{what} {name}: claimed")
-
-        monkeypatch.setattr(vm_power.vm_claim, "require", held)
-        with pytest.raises(SystemExit, match="power off co1-mds1: claimed"):
-            self._run("off")
+        vm_claim.claim("co1-mds1", owner="claude:other")
+        assert self._run("off") == 1
+        assert "refusing to power off it" in capsys.readouterr().err
         assert qemu.commands == []
         assert self._run("status") == 0

@@ -21,8 +21,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import storage
+from ltvm_pkg import qemu_run, storage
 from ltvm_pkg.vm_state import VMInfo
+from tests.settled import settled
 
 
 def _site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> Path:
@@ -54,14 +55,13 @@ def tiers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict]:
     (idir / "current.ext4").symlink_to(img.name)
     os.utime(img, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
     monkeypatch.setattr("ltvm_pkg.target_config.ARTIFACTS_DIR", hot)
-    with patch.object(storage, "_vm_running", return_value=False):
-        yield {
-            "hot": hot,
-            "cold": cold,
-            "arch": arch,
-            "image": img,
-            "kernel": kdir / "vmlinuz",
-        }
+    yield {
+        "hot": hot,
+        "cold": cold,
+        "arch": arch,
+        "image": img,
+        "kernel": kdir / "vmlinuz",
+    }
 
 
 def _tree(root: Path) -> dict[str, tuple]:
@@ -577,7 +577,7 @@ class TestVMReferences:
     def test_a_running_vm_blocks_even_with_force(self, tiers: dict) -> None:
         self._vm("co1-live", tiers["image"], tiers["kernel"])
         with (
-            patch.object(storage, "_vm_running", return_value=True),
+            patch.object(qemu_run, "is_running", return_value=True),
             pytest.raises(storage.StorageError, match="running"),
         ):
             storage.move_target("rocky8", None, to_cold=True, force=True)
@@ -733,7 +733,7 @@ class TestDoctorReport:
     def test_reports_both_dirs(self, tiers: dict) -> None:
         tiers["cold"].chmod(0o2775)
         storage.move_target("rocky8", None, to_cold=True)
-        issues, notes = storage.doctor_report()
+        issues, notes, _ = settled(storage.doctor())
         assert issues == []
         hot = next(n for n in notes if n.startswith("storage hot:"))
         assert str(tiers["hot"]) in hot and "[storage] hot in" in hot
@@ -753,7 +753,7 @@ class TestDoctorReport:
         lost = tiers["hot"] / "lost+found"
         lost.mkdir(mode=0o000)
         try:
-            issues, notes = storage.doctor_report()
+            issues, notes, _ = settled(storage.doctor())
         finally:
             lost.chmod(0o755)
         assert issues == []
@@ -771,7 +771,7 @@ class TestDoctorReport:
             monkeypatch,
             f"[storage]\nhot = {hot}\ncold = {tmp_path / 'hdd'}\n",
         )
-        issues, _notes = storage.doctor_report()
+        issues, _notes, _ = settled(storage.doctor())
         assert any("mounted" in i for i in issues)
 
     def test_missing_configured_hot_and_bad_cold(
@@ -781,7 +781,7 @@ class TestDoctorReport:
         monkeypatch.setattr("ltvm_pkg.target_config.ARTIFACTS_DIR", hot)
         monkeypatch.delenv("LTVM_ARTIFACTS_DIR", raising=False)
         _site(tmp_path, monkeypatch, f"[storage]\nhot = {hot}\ncold = x\n")
-        issues, _notes = storage.doctor_report()
+        issues, _notes, _ = settled(storage.doctor())
         assert any("does not exist" in i and str(hot) in i for i in issues)
         assert any("not an absolute path" in i for i in issues)
 
@@ -792,7 +792,7 @@ class TestDoctorReport:
             "ltvm_pkg.target_config.ARTIFACTS_DIR", tmp_path / "artifacts"
         )
         monkeypatch.delenv("LTVM_ARTIFACTS_DIR", raising=False)
-        issues, notes = storage.doctor_report()
+        issues, notes, _ = settled(storage.doctor())
         assert issues == []
         assert any("not created yet" in n for n in notes)
         assert any("storage cold: not configured" in n for n in notes)

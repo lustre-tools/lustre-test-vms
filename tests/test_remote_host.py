@@ -13,11 +13,18 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import remote_host, vm_claim, vm_cluster, vm_commands
+from ltvm_pkg import (
+    remote_host,
+    rootless,
+    vm_claim,
+    vm_cluster,
+    vm_commands,
+)
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_net import sshpass_scp_argv, sshpass_ssh_argv
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo, remote_dir
+from tests.test_one_start import _ltvm
 
 
 class TestAddresses:
@@ -548,6 +555,7 @@ def far(monkeypatch: pytest.MonkeyPatch) -> Host:
     host = Host()
     monkeypatch.setattr(remote_host, "run_host_ltvm", host)
     monkeypatch.setattr(remote_host, "_LISTS", {})
+    monkeypatch.setattr(rootless, "ready", lambda: True)
     remote_host.mirror_record("h1", "s1")
     VMInfo(name="c1", ip="192.168.100.7").save()
     ClusterInfo(
@@ -617,40 +625,125 @@ class TestForward:
     def test_local_vms_are_not_forwarded(self, far: Host) -> None:
         args = _ns("vm", vm_action="nmi", name="c1")
         assert remote_host.forward(args, ["vm", "nmi", "c1"]) is None
-        args = _ns("stop", names=["c1"], force=False)
-        assert remote_host.forward(args, ["stop", "c1"]) is None
-        assert args.names == ["c1"] and far.calls == []
+        assert far.calls == []
 
-    def test_names_are_split_between_hosts(self, far: Host) -> None:
-        args = _ns("stop", names=["s1", "c1"], force=True)
-        assert remote_host.forward(args, []) is None
-        assert args.names == ["c1"]
-        assert far.ran("stop") == [["stop", "--force", "s1"]]
-
-    def test_failure_on_the_host_is_a_failure_here(
-        self, far: Host, capsys: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize("fails", [False, True])
+    @pytest.mark.parametrize("cluster", [False, True])
+    @pytest.mark.parametrize("action", ["start", "stop", "destroy"])
+    def test_each_vm_on_its_own_host(
+        self,
+        far: Host,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        action: str,
+        cluster: bool,
+        fails: bool,
     ) -> None:
+        """Three copies of this differed: in two of them the VMs here were
+        left alone when another host failed."""
+        here: list[str] = []
+        monkeypatch.setattr(
+            vm_commands, f"_{action}", lambda names, *a, **k: here.extend(names)
+        )
+        far.rc[action] = int(fails)
+        words = ["cluster", action, "c"] if cluster else [action, "s1", "c1"]
+        more = {"start": ["--wait", "7200"], "stop": ["--force"]}.get(
+            action, []
+        )
+        assert _ltvm(monkeypatch, [*words, *more, "--json"]) == int(fails)
+        assert here == ["c1"]
+        assert far.ran(action) == [[action, *more, "s1"]]
+        [timeout] = [c[2] for c in far.calls if c[1][0] == action]
+        assert timeout > (7200 if action == "start" else 0)
+        gone = action == "destroy" and not fails
+        assert VMInfo.remote_names() == ([] if gone else ["s1"])
+        err = capsys.readouterr().err
+        if fails:
+            why = f"{action} failed on their hosts for s1"
+            assert json.loads(err) == {"error": why}
+
+    def test_one_error_has_the_failures_of_every_host(
+        self,
+        far: Host,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def refuse(*_a: object) -> None:
+            vm_commands.die("c1 is stuck", 4)
+
+        monkeypatch.setattr(vm_commands, "_stop", refuse)
         far.rc["stop"] = 1
-        args = _ns("stop", names=["s1"], force=False)
-        assert remote_host.forward(args, []) == 1
-        assert "stop failed on their hosts for s1" in capsys.readouterr().err
+        assert _ltvm(monkeypatch, ["stop", "s1", "c1", "--json"]) == 4
+        said = json.loads(capsys.readouterr().err)["error"]
+        assert said == "stop failed on their hosts for s1; here: c1 is stuck"
 
-    def test_start_passes_wait_and_allows_for_it(self, far: Host) -> None:
-        args = _ns("start", names=["s1"], wait=7200)
-        assert remote_host.forward(args, []) == 0
-        [(_h, argv, timeout)] = [c for c in far.calls if c[1][0] == "start"]
-        assert argv == ["start", "--wait", "7200", "s1"]
-        assert timeout > 7200
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["stop", "s1"],
+            ["cluster", "stop", "c"],
+            ["vm", "snapshot", "s1", "t"],
+            ["vm", "snapshot", "s1", "--delete", "t"],
+            ["vm", "restore", "s1", "t"],
+            ["vm", "reimage", "s1", "--target", "rocky9"],
+            ["vm", "set", "s1", "--mem", "4096"],
+            ["vm", "power", "s1", "off"],
+        ],
+    )
+    def test_a_vm_that_is_mounted_from_here_is_left_alone(
+        self,
+        far: Host,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        argv: list[str],
+    ) -> None:
+        """A mount from here holds the VM's lock here, where its own host
+        does not look: a VM could be stopped while it was formatted."""
+        # It would refuse a node of cluster c, which spans two hosts.
+        monkeypatch.setattr(vm_commands, "refuse_spanning_node", lambda n: None)
+        seen = self._one(monkeypatch)
+        with vm_claim.deploy_lock("s1"):
+            assert _ltvm(monkeypatch, argv) == 1
+        assert "s1 is busy" in capsys.readouterr().err
+        assert far.ran("stop") == seen == []
 
-    def test_destroy_drops_the_node_not_the_cluster(self, far: Host) -> None:
-        assert remote_host.forward(_ns("destroy", names=["s1"]), []) == 0
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["vm", "snapshot", "s1", "--list"],
+            ["vm", "restore", "s1"],
+            ["vm", "power", "s1", "status"],
+            ["vm", "set", "s1", "--live", "--mem", "4096"],
+            ["vm", "console-log", "s1"],
+            ["vm", "nmi", "s1"],
+            ["destroy", "s1"],
+        ],
+    )
+    def test_these_take_no_lock(
+        self, far: Host, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+    ) -> None:
+        """Nor do they where the VM is on this host."""
+        seen = self._one(monkeypatch)
+        with vm_claim.deploy_lock("s1"):
+            assert _ltvm(monkeypatch, argv) == 0
+        assert len(seen) + len(far.ran("destroy")) == 1
+
+    def test_destroy_drops_the_node_not_the_cluster(
+        self, far: Host, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert _ltvm(monkeypatch, ["destroy", "s1"]) == 0
         assert VMInfo.remote_names() == []
         assert ClusterInfo.load("c").get_nodes()  # c1 is still there
 
-    def test_failed_destroy_keeps_the_record(self, far: Host) -> None:
-        far.rc["destroy"] = 1
-        assert remote_host.forward(_ns("destroy", names=["s1"]), []) == 1
-        assert VMInfo.remote_names() == ["s1"]
+    def test_the_last_nodes_end_their_cluster_wherever_they_are(
+        self, far: Host, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The VMs here were asked about only, so a cluster of other
+        hosts' VMs kept its record."""
+        ClusterInfo("d", [{"name": "s1", "roles": ["mgs"]}]).save()
+        monkeypatch.setattr(vm_commands, "_destroy", lambda names: None)
+        assert _ltvm(monkeypatch, ["destroy", "s1", "c1"]) == 0
+        assert ClusterInfo.all_names() == ["c"]
 
     def test_a_remote_node_keeps_its_cluster(self, far: Host) -> None:
         VMInfo.load("c1").info_path.unlink()
@@ -770,9 +863,14 @@ class TestPreflight:
 @pytest.mark.parametrize(
     "stderr,said",
     [
+        # On one line, as an older ltvm there prints it.
         (
             'waiting....{"error": "\\nVM \'n1\' did not come back"}\n',
             "error: h1: VM 'n1' did not come back",
+        ),
+        (
+            'collecting\n{\n  "error": "VM \'n1\' not found"\n}\n',
+            "error: h1: VM 'n1' not found",
         ),
         ("ssh: no route\n", "error: h1: collected no dump of 'n1' (rc=3)"),
         ('{"error" broken', "error: h1: collected no dump of 'n1' (rc=3)"),
@@ -787,10 +885,13 @@ def test_crash_collect_passes_on_the_hosts_error(
     vm = VMInfo(name="n1", ip="10.0.0.1~h1", remote_host="h1")
     args = argparse.Namespace(name="n1", trigger=True, wait=None, json=False)
     far = subprocess.CompletedProcess([], 3, "", stderr)
-    with patch.object(remote_host, "run_host_ltvm", return_value=far):
-        rc = vm_commands._collect_from_host(args, vm, tmp_path, {})
+    with (
+        patch.object(remote_host, "run_host_ltvm", return_value=far),
+        pytest.raises(SystemExit) as e,
+    ):
+        vm_commands._collect_from_host(args, vm, tmp_path, {})
     err = capsys.readouterr().err
-    assert rc == 3
+    assert e.value.code == 3
     assert err.splitlines()[-1] == said
     assert ('{"error"' in err) == ("broken" in stderr)
 
@@ -852,7 +953,7 @@ def test_console_watch_sees_only_what_is_new(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     logs = [b"boot panic one\nlogin:", b"boot panic one\nlogin:"]
-    monkeypatch.setattr(remote_host, "console_tail", lambda _vm: logs[-1])
+    monkeypatch.setattr(remote_host, "console_tail", lambda _vm, **kw: logs[-1])
     watch = remote_host.ConsoleWatch(object())
     watch.PERIOD = 0  # type: ignore[misc]
     watch.due = 0

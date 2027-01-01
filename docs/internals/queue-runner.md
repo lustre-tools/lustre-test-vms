@@ -70,8 +70,8 @@ timing store. The option defaults to off.
   (`finish_attempt`): the results are copied back (`collect_ordinary`,
   `collect_timewarp`) and judged (`judge`), the consoles and dumps are
   kept with them (`save_console`, `save_diagnostics`), and the job is
-  settled, retried from where it stopped (`remainder`), or queued again
-  whole after an eviction (`evict_attempt`).
+  settled, queued again for the subtests its run had not started
+  (`remainder`), or whole after an eviction (`evict_attempt`).
 - `Mounts` (`queue_mounts.py`) says when a job may run on the mount its
   machine has, and takes and restores the snapshots of `--snapshots`.
 - `Forks` (`queue_forks.py`) has the fork templates: which the pending
@@ -116,17 +116,57 @@ its `max_vms` and `max_clusters` stay as caps.
 
 ### Crashes, hangs and lost machines
 
-A crash (died with a new boot_id), a VM that does not answer for 10
+How a run ended is `suite_watch.Watch`'s to say
+([suite-run.md](suite-run.md#hangs-and-crashes-under---wait)); the
+queue adds the job's own limit.
+
+A crash (a new boot_id, or a panic on the console), a VM that does not answer for 10
 minutes, a run that dies, or one past its limit (`--job-timeout`,
-default 4x the estimate and at least an hour over it) saves the crash
-dmesg and the VM's dumps (the host's and the guest's /var/crash), and
-remakes the VM.  After a crash that reboots the guest, it
-retries from the interrupted subtest once.  After a hang, it retries
-once from the next subtest.  When the guest stops answering or the run
-dies, it requeues the suffix after the last subtest seen starting, even
-if an earlier attempt also died.  That subtest still counts as
-unfinished if the queue could not collect a result.  When no progress is
-known, it retries the same selection once.
+default 4x the estimate and at least an hour over it and over the
+DURATION in its environment) or with a subtest past its own
+(`--hang-minutes`, [suite-run.md](suite-run.md#hangs-and-crashes-under---wait))
+saves the crash dmesg and the VM's dumps (the host's and the guest's
+/var/crash), and remakes the VM.
+
+**The queue retries no subtest.**  The one the run stopped in has failed
+(`interrupted` in the attempt, a `CRASH`, `TIMEOUT` or `ABORT` in
+results.json), and the job goes on with those after it, which had not
+started.
+
+Two questions follow a run that broke off, and each has its own answer:
+
+- *What was the run doing?*  `run_end.look`, which bisect and the results
+  document ask too, reads
+  the run's own results, its consoles, suite logs and the kernel log of
+  the crash, and the looks at it: a guest that crashes loses the end of
+  what it wrote, and the host has its console.  All of these logs have
+  the client's time on each line, so the log with the latest is the one
+  that goes furthest, and the last step in it is the last thing that the
+  run did.  The run stopped in that subtest unless it ended or the
+  suite went on to its cleanup.  Only lines of the job's suite count,
+  and of a kernel log, which goes back to the boot, only what follows
+  the run's own `ltvm: suite run <id>`.  A subtest that passed fewer
+  times than ONLY_REPEAT asks is the one the run stopped in, when the run
+  selected its subtests and no ONLY_MINUTES could end the rounds.
+- *What is left to run?*  `left_to_run`: the planned subtests after the
+  furthest that `look` saw begin.
+
+- A job goes on after one crash or hang; the second fails it
+  (`MAX_ATTEMPTS`), and what it had not started is `not run`.  Runs that
+  died or were lost do not count, as long as each gets further.
+- A run that got to no subtest fails its job: a setup that failed, a
+  suite that did not start, a guest lost before the first one.  So does
+  one whose results could not be copied, since its subtests ran.
+- A job with such an attempt fails (`broke_off`), even when every other
+  subtest passed.  A crash in no known subtest, between two say, is a
+  failure of its own (`in_no_subtest`).
+- An attempt the queue cut off itself runs again whole: an eviction, or
+  a full host disk (ENOSPC).  So does one whose machine is gone when
+  `--resume` comes to it with no verdict recorded.  An error in the
+  worker's own code fails the job (`worker-error`).
+
+Making a machine is tried again (four times a shape), as no test has run
+by then.
 
 A suite that skips itself (lnet-selftest without `lst`) counts as done.
 
@@ -148,11 +188,17 @@ follows runs still going on its VMs that are up, or that do not answer
 (they may be rebooting from a crash), and destroys its other VMs the
 dead runner left), `queue.log`, job results in `suite collect`'s layout
 under `jobs/<job>/`, `jobs/<job>.retry/` or
-`jobs/.attempts/<job>/<attempt>/`, and `summary.json` with per suite
-pass/fail/skip, unfinished and planned subtests with no result (`not
-run`, which fail the queue), per job wall time, and VM-hours, vCPU-hours
+`jobs/.attempts/<job>/<attempt>/`, and at the end `summary.json` with per
+suite pass/fail/skip, unfinished and planned subtests with no result
+(`not run`, which fail the queue), per job wall time, and VM-hours, vCPU-hours
 and GB-hours from each VM's QEMU start (`last_boot`; create's wait for
 host memory is reported apart) to its destroy, with the busy share.
+
+The runner ends with the state, then `summary.json`, then `results.json`
+(`queue_command.publish`), and holds its lock until they are there.
+Another host's `bisect` or queue takes `summary.json` for the end, and
+copies the directory when it is there.  With no room for the state or the
+summary the command fails, and `--resume` writes them.
 
 Every attempt, whatever became of it, also has each node's serial
 console from its launch to its end, `console.<node>.log`, and
@@ -161,8 +207,7 @@ console from its launch to its end, `console.<node>.log`, and
 Under `[memory] packing = pooled` (the default) the queue also runs the
 memory watcher ([queue-host-sharing.md](queue-host-sharing.md)): it
 holds creates while the host is short and may pause or evict the queue's
-own machines, never anything else.  An evicted job reruns whole and its
-retry is untouched. It also shares the host with the other queues
+own machines, never anything else.  An evicted job reruns whole. It also shares the host with the other queues
 running there by `--weight` (Fair share between queues, in the same
 file), and `--status` reports its progress.
 
@@ -183,7 +228,7 @@ The run lives on client 1, so a server that crashes leaves it going: the
 queue asks for every node's boot_id on each look
 (`query(report_done=True)`, which also checks a run that has just ended)
 and a node that rebooted while the run went is a crash (saved, machine
-remade, rest retried); one found as the run ended keeps the results but
+remade, the job goes on); one found as the run ended keeps the results but
 the machine is still remade, and its times stay out of the store.
 
 Cluster creates run one at a time (`Machines.cluster_create`): two that
@@ -233,8 +278,16 @@ lasted a minute.
 sends SIGTERM, and waits up to a minute for the lock to go.  `_run`
 turns SIGTERM into the Ctrl-C path (`_Stopped`, a KeyboardInterrupt):
 the state is saved, runs in the guests and ltvm children go on, and
-`--resume DIR` follows them.  It replaces `pkill -f`, whose pattern
+`--resume DIR` follows them.  A SIGHUP, when the terminal goes, does the
+same, unless it is ignored (nohup).  It replaces `pkill -f`, whose pattern
 matched the caller's own ssh command line and killed it.
+
+No option given with `--set` or `--resume` is dropped in silence.
+`queue_control.LIMITS` are those that both may change, and `RESUMED` what
+`--resume` takes besides; `refuse_new_plan` and `change_resumed` refuse
+some.  All the others are named, a new option too, unless `--resume` finds
+that the queue has that value.  `options_given` finds what the command line has,
+for which an option's default must be a value that no one can give.
 
 ## Free disk: the floor
 
@@ -290,9 +343,14 @@ left to it.  Only the queue's own guests: other users' VMs are never
 asked or resumed.  The queue passes its `--disk-floor` on to `create`
 and `cluster create`.
 
-A full filesystem no longer kills a worker: `QueueState.save` keeps the state
-in memory and writes it on the next save, `QueueState.log` drops the file
-line with one notice, an ltvm child whose log cannot be opened runs
+A full filesystem no longer kills a worker: `queue_base.RunnerFiles`, which
+writes the log and the state for the queue, one over several hosts, the
+bisect and the flake farm, keeps the
+state in memory for the next save and drops the log's line, each with one
+notice, and goes on when its output is on that filesystem too (a bisect's
+runner.out).  What a later runner could not do without is not started: a
+new queue, farm or bisect without its first state, and a host's queue
+that the bisect or the follower has no record of.  An ltvm child whose log cannot be opened runs
 without it (a destroy is what frees the space), and ENOSPC in a worker
 puts its job back to pending without the attempt (not counted, as after
 an eviction) and destroys the machine, which is made again when the

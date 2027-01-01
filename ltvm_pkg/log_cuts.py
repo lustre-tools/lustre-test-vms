@@ -23,13 +23,16 @@ from pathlib import Path
 
 MARK = b"DEBUG MARKER: "
 _IN_LOG = re.compile(
-    rb"^(?:== |=== | ?SKIP: |-----=+ acceptance-small: )[^\n]*", re.M
+    rb"^(?:== |=== | ?SKIP: |-----=+ acceptance-small: |(?:PASS|FAIL|SKIP) )"
+    rb"[^\n]*",
+    re.M,
 )
-_TEST = re.compile(r"== (\S+) test (\S+?): ")
+_TEST = re.compile(r"== (\S+) test (\S+?):(?: |$)")
 _STEP = re.compile(r"=== (\S+): (start|finish) (setup|cleanup)\b")
 _COMPLETE = re.compile(r"== (\S+) test complete\b")
 _EXCLUDED = re.compile(r"SKIP: (\S+) test_(\S+) ")
 _TITLE = re.compile(r"-----=+ acceptance-small: ")
+_RESULT = re.compile(r"(PASS|FAIL|SKIP) (\S+) \(\d+s\)$")
 # From the second iteration of ONLY_REPEAT on.
 _REPEAT = re.compile(r"\(repeat (\d+)/")
 _EPOCH = re.compile(r"\((\d{9,})\)[ =]*$")
@@ -45,6 +48,8 @@ class Cut:
     # When it started, by the guest's clock.
     epoch: int | None = None
     open: bool = False
+    # How it ended, which only the suite's own log says.
+    status: str | None = None
 
 
 @dataclass
@@ -72,17 +77,16 @@ class Cuts:
         A suite whose script runs another's (parallel-scale-nfsv3) may
         print that one's name, so in a log of a single suite the
         subtest's name is enough."""
-        any_suite = suite not in self.suites and len(self.suites) == 1
         return [
             c
             for c in self._by_test.get(test, ())
-            if (any_suite or c.suite == suite)
-            and iteration in (None, c.iteration)
+            if self._is_of(c, suite) and iteration in (None, c.iteration)
         ]
 
-    def last_open(self) -> Cut | None:
-        """The subtest the log ends in."""
-        return next((c for c in reversed(self.cuts) if c.open), None)
+    def _is_of(self, cut: Cut, suite: str) -> bool:
+        return cut.suite == suite or (
+            suite not in self.suites and len(self.suites) == 1
+        )
 
 
 def _console_lines(data: bytes) -> Iterator[tuple[int, int]]:
@@ -156,6 +160,9 @@ def scan(data: bytes, *, console: bool) -> Cuts:
                 close(m[1], end)
         elif m := _COMPLETE.match(text):
             close(m[1], start)
+        elif m := _RESULT.match(text):
+            if going and going[-1].test == m[2]:
+                going[-1].status = m[1]
         elif _TITLE.match(text):
             close(None, start)
     return out

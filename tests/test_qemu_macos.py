@@ -165,7 +165,7 @@ def test_install_qemu_macos_always_adds_ours() -> None:
     ):
         hs.install_qemu_macos()
     brew.assert_not_called()
-    ours.assert_called_once_with(force=False)
+    ours.assert_called_once_with(force=False, asked=False)
 
 
 def test_install_goes_on_without_ours() -> None:
@@ -402,6 +402,39 @@ def test_a_qemu_ltvm_did_not_install_is_the_users(
         binary.write_text(FAKE_QEMU)
     assert hs.qemu_macos_users_own() == binary
     assert hs.qemu_macos_outdated() is None
+
+
+def test_only_install_qemu_replaces_the_users_own(
+    prefix: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: `doctor --fix --shmrdma`, and the full install that an
+    update runs, put ltvm's or Homebrew's in its place."""
+    from ltvm_pkg import shmrdma_req as sr
+
+    monkeypatch.setattr(hs, "is_macos", lambda: True)
+    monkeypatch.setattr(sr, "_native_arch", lambda: "aarch64")
+    monkeypatch.setattr(sr, "_qemu_help", lambda *a, **k: "")
+    brew = tmp_path / "brew"
+    (brew / "bin").mkdir(parents=True)
+    for tool in ("qemu-system-x86_64", "qemu-system-aarch64"):
+        (brew / "bin" / tool).write_text("#!/bin/sh\n")
+        (brew / "bin" / tool).chmod(0o755)
+    monkeypatch.setattr(hs, "_brew_qemu_prefix", lambda: brew)
+    run, fetched = _downloads(_tarball(tmp_path), monkeypatch)
+    monkeypatch.setattr(hs, "_run", run)
+    monkeypatch.setattr(hs, "_sudo_run", run)
+    theirs = tmp_path / "src" / "qemu-system-aarch64"
+    link = _link_aarch64(prefix, theirs)
+
+    fixes = {r.fix for r in sr.host_checks() if r.name.startswith("QEMU ")}
+    assert fixes == {None}
+    with pytest.raises(RuntimeError, match="not one ltvm installed"):
+        hs.install_qemu_macos_vhost()
+    hs.install_qemu_macos(force=True)
+    assert (prefix / "bin" / "qemu-system-x86_64").exists()
+    assert link.resolve() == theirs and not fetched
+    hs.install_qemu_macos(asked=True)
+    assert hs.qemu_macos_dir() in link.resolve().parents
 
 
 def test_ltvm_and_homebrew_qemu_are_not_the_users(

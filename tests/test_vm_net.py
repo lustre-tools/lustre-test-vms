@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import errno
 import os
+import shutil
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -331,6 +332,9 @@ class TestAllocIp:
         monkeypatch.setattr(
             bridge_addresses, "_booting_addresses", lambda: {vm.ip}
         )
+        monkeypatch.setattr(
+            bridge_addresses, "_answers", lambda *a, **kw: False
+        )
         with pytest.raises(bridge_addresses.AddressError, match=vm.ip):
             bridge_addresses.verify_start(vm)
         vm.fork_ram = "private"
@@ -431,9 +435,9 @@ class TestAllocIp:
         elif problem == "wrong group":
             real = os.fstat
 
-            def fstat(fd: int) -> object:
+            def fstat(fd: int) -> os.stat_result:
                 st = real(fd)
-                return SimpleNamespace(st_gid=st.st_gid + 1, st_mode=st.st_mode)
+                return os.stat_result((*st[:5], st.st_gid + 1, *st[6:]))
 
             monkeypatch.setattr(bridge_addresses.os, "fstat", fstat)
         with vm_net.alloc_ip("alice") as ips:
@@ -874,7 +878,7 @@ class TestRunSsh:
     def test_includes_sshpass_and_options(self) -> None:
         captured: list[str] = []
 
-        def fake_run(cmd, timeout=None):
+        def fake_run(cmd, timeout=None, **kw):
             captured.extend(cmd)
             r = MagicMock()
             r.returncode = 0
@@ -895,7 +899,7 @@ class TestRunSsh:
     def test_timeout_forwarded(self) -> None:
         seen = {}
 
-        def fake_run(cmd, timeout=None):
+        def fake_run(cmd, timeout=None, **kw):
             seen["timeout"] = timeout
             r = MagicMock()
             r.returncode = 0
@@ -937,12 +941,44 @@ class TestRunSsh:
         ):
             out.flush.side_effect = lambda: flushed.append("stdout")
             err.flush.side_effect = lambda: flushed.append("stderr")
-            run.side_effect = lambda *a, **k: flushed.append("run")
+            run.side_effect = lambda *a, **k: (
+                flushed.append("run") or (subprocess.CompletedProcess([], 0))
+            )
             vm_net.run_ssh("10.0.0.5", "llmount", stream=stream)
         assert flushed == ["stdout", "stderr", "run"]
         kwargs = run.call_args.kwargs
         assert kwargs["capture_output"] is False
         assert kwargs["stdout"] is stream
+
+    def test_a_streamed_command_is_retried_until_it_gets_in(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """Only a captured one was: ssh's message was not seen, and `vm
+        exec` took a refused connection for a guest that had crashed."""
+        sshd_up = tmp_path / "up"
+        ssh = (
+            f"[ -e {sshd_up} ] && {{ echo out; echo of the guest >&2; "
+            'echo "Connection closed" >"$1"; exit 255; }; '
+            f'touch {sshd_up}; echo "ssh: connect to host x: refused" >"$1"; '
+            "exit 255"
+        )
+
+        def argv(ip: str, command: str, *, extra_opts: list[str]) -> list[str]:
+            assert extra_opts[-2] == "-E"
+            return ["sh", "-c", ssh, "ssh", extra_opts[-1]]
+
+        monkeypatch.setattr(vm_net, "sshpass_ssh_argv", argv)
+        monkeypatch.setattr(vm_net.time, "sleep", lambda s: None)
+        with (tmp_path / "out").open("w") as f:
+            r = vm_net.run_ssh("10.0.0.5", "x", stream=f)
+        assert r.returncode == 255 and r.stderr == "Connection closed\n"
+        assert (tmp_path / "out").read_text() == "out\n"
+        err = capfd.readouterr().err
+        assert "refused; retrying in 2s" in err and "of the guest" in err
+        assert err.endswith("Connection closed\n")
 
     def test_retries_a_connection_that_never_got_in(self) -> None:
         """Regression: cluster deploy lost two of four nodes booted
@@ -968,6 +1004,73 @@ class TestRunSsh:
         assert r.returncode == 0
         assert run.call_count == 3
         assert sleeps == list(vm_net.SSH_CONNECT_RETRY_DELAYS[:2])
+
+    def test_stdin_is_sent_again_with_a_retry(self) -> None:
+        """Regression: the steps of a cluster deploy that send text had
+        their own ssh, which gave up at a slow sshd."""
+        slow = subprocess.CompletedProcess(
+            [], 255, "", "Connection timed out during banner exchange\n"
+        )
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with (
+            patch("ltvm_pkg.vm_net.run", side_effect=[slow, done]) as run,
+            patch.object(vm_net.time, "sleep"),
+        ):
+            r = vm_net.run_ssh("10.0.0.5", "cat > /f", stdin="text")
+        assert r is done
+        assert [c.kwargs["input"] for c in run.call_args_list] == ["text"] * 2
+
+    def test_stdin_goes_to_an_open_session(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        session = MagicMock()
+        session.lost.return_value = False
+        monkeypatch.setitem(vm_net.SESSIONS, "10.0.0.5", session)
+        r = vm_net.run_ssh("10.0.0.5", "cat > /f", 30, stdin="text")
+        assert r is session.run.return_value
+        session.run.assert_called_once_with("cat > /f", 30, stdin="text")
+
+    def test_output_that_is_not_utf8(self) -> None:
+        argv = ["sh", "-c", "printf 'a\\377b'"]
+        with patch.object(vm_net, "sshpass_ssh_argv", return_value=argv):
+            assert vm_net.run_ssh("10.0.0.5", "dmesg").stdout == "a\ufffdb"
+
+    @pytest.mark.skipif(not shutil.which("ssh"), reason="asks ssh itself")
+    @pytest.mark.host_tools("ssh")
+    def test_a_command_is_not_an_option_of_ssh(self) -> None:
+        """`cluster exec c oss --json 'lctl dl'` printed ssh's usage."""
+        argv = vm_net.sshpass_ssh_argv("10.0.0.5", "--json 'lctl dl'")
+        ssh = argv[argv.index("ssh") :]
+        r = subprocess.run(["ssh", "-G", *ssh[1:]], capture_output=True)
+        assert r.returncode == 0, r.stderr
+
+    def test_no_other_function_runs_ssh_and_waits(self) -> None:
+        """Seven did, each without some of: the limit on a login, the one
+        on a dead guest, and the retry."""
+        why = {
+            # the output goes straight to a file, and can be gigabytes
+            "suite_capture.py:_ssh_to_file",
+            # stops when a node crashes
+            "lustre_mount.py:run",
+        }
+        package = Path(vm_net.__file__).parent
+        found = set()
+        for f in package.rglob("*.py"):
+            for node in ast.walk(ast.parse(f.read_text())):
+                if not isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
+                    continue
+                calls = {
+                    getattr(c.func, "attr", getattr(c.func, "id", ""))
+                    for c in ast.walk(node)
+                    if isinstance(c, ast.Call)
+                }
+                if {"sshpass_ssh_argv", "run"} <= calls:
+                    found.add(f"{f.relative_to(package)}:{node.name}")
+        ours = {"vm_net.py:run_ssh", "vm_net.py:once"}
+        assert ours <= found
+        assert found - ours <= why
 
     def test_a_failure_after_login_is_not_retried(self) -> None:
         """255 from the remote side, or a dropped session, may come

@@ -17,15 +17,24 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import IO
 
-from . import artifact_lock, nvme_pi, staging_sources, vm_claim
+from . import (
+    artifact_lock,
+    fast_copy,
+    nvme_pi,
+    sizes,
+    staging_sources,
+    vm_claim,
+    vm_net,
+)
 from .paths import read_modinfo_field
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
     SSH_KEEPALIVE_OPTS,
+    SshFailed,
     SshTimeout,
     fork_source_ssh,
     run_ssh,
@@ -33,8 +42,6 @@ from .vm_net import (
     sshpass_ssh_argv,
 )
 from .vm_state import (
-    EXIT_ERROR,
-    EXIT_NOT_FOUND,
     VMInfo,
     VMNotFound,
     lustre_libdir,
@@ -71,17 +78,6 @@ def step_timeout() -> int:
 
 def timeout_hint() -> str:
     return f"raise {DEPLOY_TIMEOUT_ENV}=<seconds> on a slow host"
-
-
-def llmount_timeout(targets: int, *, zfs: bool = False) -> int:
-    """A time limit for llmount.sh that grows with what it formats.
-
-    Each target is formatted and mounted in turn, and on ZFS each is a
-    zpool create as well: 1 MDT and 4 OSTs took 10 minutes on a loaded
-    host.  The framework's own default is 1 MDT and 2 OSTs.
-    """
-    per_target = 180 if zfs else 60
-    return 180 + per_target * (targets or 3)
 
 
 _CHUNK = 1 << 20
@@ -260,6 +256,10 @@ def _stream_tree_once(
 # path per line.  In the guest, so it follows the disk through snapshots.
 DEPLOYED_FILES = "/var/lib/ltvm/deployed-files"
 
+# In the guest from a deploy's first change until its last (UNFINISHED in
+# guest_copy_agent.py).
+UNFINISHED_DEPLOY = "/etc/modprobe.d/ltvm-deploy-unfinished.conf"
+
 # Paths per ssh command: one argument of a guest's `sh -c` caps at 128 KB.
 _SCRIPT_CHUNK = 64 * 1024
 
@@ -336,6 +336,8 @@ def write_deployed_files(vm: VMInfo, files: set[str]) -> None:
 
 # Never a file a package owns, nor one that is another name for a file
 # this build ships (/sbin and /usr/sbin are one directory in the guest).
+# The echo comes first: it ends the script once its deploy has gone, whose
+# successor may just have installed the file.
 _REMOVE_FUNCTIONS = """\
 owned() { rpm -qf "$1" >/dev/null 2>&1 || dpkg -S "$1" >/dev/null 2>&1; }
 drop() {
@@ -343,7 +345,7 @@ f=$1; shift
 [ -L "$f" ] || [ -f "$f" ] || return 0
 for n in "$@"; do [ "$f" -ef "$n" ] && return 0; done
 owned "$f" && return 0
-rm -f -- "$f" && echo "removed $f"
+echo "removed $f" && rm -f -- "$f"
 }
 prune() { [ ! -d "$1" ] || owned "$1" || rmdir -- "$1" 2>/dev/null || :; }
 """
@@ -482,6 +484,7 @@ def deploy_to_vm(
             artifact_lock.using(zfs_staging or staging),
             fork_source_ssh(vm),
             vm_claim.deploy_lock(vm.name),
+            fast_copy.session(vm.ssh_host, step_timeout()),
         ):
             if not userspace_only:
                 _check_btf_base(vm, staging)
@@ -533,6 +536,15 @@ def _check_btf_base(vm: VMInfo, staging: Path) -> None:
         )
 
 
+def fits_kernel(node: str, staging: Path) -> bool:
+    """Whether a deploy of *staging* to *node* passes _check_btf_base."""
+    try:
+        _check_btf_base(VMInfo.load(node), staging)
+    except (RuntimeError, VMNotFound, OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def _deploy_to_vm(
     vm: VMInfo,
     staging: Path,
@@ -555,56 +567,37 @@ def _deploy_to_vm(
     if userspace_only and fstype == "zfs":
         require_zfs_modules(vm)
 
-    if not userspace_only:
-        unload_lustre(vm)
+    session = vm_net.open_session(vm.ssh_host)
+    if session is None and (lost := vm_net.SESSIONS.get(vm.ssh_host)):
+        print(
+            f"  warning: {lost.broken}; copying the whole build instead",
+            file=sys.stderr,
+        )
+    with ThreadPoolExecutor(1) as beside:
+        if session is not None:
+            # Hashed while the guest unmounts, which waits on nothing here.
+            beside.submit(
+                fast_copy.manifest,
+                staging,
+                modules=not userspace_only,
+                strip=not _keeps_debug_info(),
+            )
+        if not userspace_only:
+            unload_lustre(vm)
 
     blocks = read_kept_blocks(vm.ssh_host, os_family)
 
-    # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
-    # below only resolves that if both are already on disk.
+    stagings = [staging]
     if zfs_staging is not None and not userspace_only:
         if not zfs_staging.is_dir():
             raise RuntimeError(
                 f"ZFS staging directory not found: {zfs_staging}"
             )
-        _stream_tree(vm, zfs_staging, exclude_modules=False)
-
-    # Recorded before the stream as well as after, so a deploy that
-    # fails part way leaves nothing behind that no record names.
-    installs = staged_files(staging)
-    previous = read_deployed_files(vm) if installs else set()
-    if previous:
-        write_deployed_files(vm, previous | installs)
-
-    _stream_tree(vm, staging, exclude_modules=userspace_only)
-
-    if not userspace_only:
-        remove_unstaged_modules(vm, staging)
-        if os.environ.get(STRIP_MODULES):
-            strip_modules(vm, [s for s in (staging, zfs_staging) if s])
-    remove_unstaged_test_files(vm, staging)
-
-    if installs:
-        if previous:
-            kept = installs
-            if zfs_staging is not None:
-                kept = kept | staged_files(zfs_staging)
-            remove_stale_files(vm, previous - kept, kept)
-        write_deployed_files(vm, installs)
-
-    # depmod + ldconfig to pick up new modules and libraries.
-    post_deploy_cmd = "ldconfig" if userspace_only else "depmod -a && ldconfig"
-    r = run_ssh(vm.ssh_host, post_deploy_cmd, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"post-deploy ({post_deploy_cmd}) failed "
-            f"(rc={r.returncode}): {r.stderr}"
-        )
-
-    ensure_auster_wrapper(vm)
-
-    if not userspace_only:
-        verify_deployed_modules(vm, staging)
+        stagings.insert(0, zfs_staging)
+    if session is not None:
+        finish = _copy_changed(session, vm, stagings, userspace_only)
+    else:
+        _copy_all(vm, stagings, userspace_only)
 
     if zfs_staging is not None and not userspace_only:
         retire_stale_zfs(vm)
@@ -615,14 +608,7 @@ def _deploy_to_vm(
 
     # Configure test framework's local.sh with VM disk topology
     if vm.mdt_disks or vm.ost_disks:
-        configure_test_disks(
-            vm.ssh_host,
-            vm.mdt_disks,
-            vm.ost_disks,
-            vm.disk_size,
-            os_family=os_family,
-            pi_vm=vm if vm.ost_pi else None,
-        )
+        _configure_disks(vm, os_family)
 
     if ost_count is not None:
         configure_ost_count(
@@ -661,6 +647,115 @@ def _deploy_to_vm(
         configure_single_lnet(
             vm.ssh_host, os_family=os_family, required=lnet_required
         )
+    if session is not None:
+        session.ask({"op": "done", "installs": finish})
+
+
+def _keeps_debug_info() -> bool:
+    return os.environ.get(STRIP_MODULES, "") == "0"
+
+
+def _copy_changed(
+    session: fast_copy.GuestSession,
+    vm: VMInfo,
+    stagings: list[Path],
+    userspace_only: bool,
+) -> list[str]:
+    """Make what the VM has installed what *stagings* hold, the last of
+    which is Lustre's.  Returns the files to record once the deploy is
+    whole."""
+    staging = stagings[-1]
+    strip = not _keeps_debug_info()
+    trees = [
+        fast_copy.manifest(s, modules=not userspace_only, strip=strip)
+        for s in stagings
+    ]
+    installs = sorted(staged_files(staging))
+    kept = set().union(*(staged_files(s) for s in stagings))
+    kver = ""
+    if not userspace_only:
+        modroot = staging / "lib" / "modules"
+        kver = next((d.name for d in modroot.glob("*") if d.is_dir()), "")
+    plan = fast_copy.send(session, fast_copy.merged(trees), installs, kver)
+    removed = 0
+    if not userspace_only:
+        removed = remove_unstaged_modules(vm, staging)
+    remove_unstaged_test_files(vm, staging)
+    if gone := set(plan["gone"]) - kept:
+        remove_stale_files(vm, gone, kept)
+    ensure_auster_wrapper(vm)
+    done = session.ask(
+        {
+            "op": "finish",
+            "removed_modules": "modules removed" if removed else "",
+            "ldconfig": bool(gone),
+        }
+    )
+    if done["wrong"]:
+        names = ", ".join(n for n, _ in done["wrong"][:5])
+        print(
+            f"warning: {len(done['wrong'])} module(s) on {vm.name} are not "
+            f"the ones modprobe loads: {names}.  Another copy of them is in "
+            f"/lib/modules there.",
+            file=sys.stderr,
+        )
+    print(
+        f"  {vm.name}: sent {len(plan['sent'])} file(s), "
+        f"{plan['sent_bytes'] / 1e6:.1f} MB"
+        + (f"; depmod: {done['depmod']}" if done["depmod"] else ""),
+        file=sys.stderr,
+    )
+    return installs
+
+
+def _copy_all(vm: VMInfo, stagings: list[Path], userspace_only: bool) -> None:
+    """Stream every file, for a guest that cannot run the agent."""
+    staging = stagings[-1]
+    zfs_staging = stagings[0] if len(stagings) > 1 else None
+    # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
+    # below only resolves that if both are already on disk.
+    if zfs_staging is not None:
+        _stream_tree(vm, zfs_staging, exclude_modules=False)
+
+    # Recorded before the stream as well as after, so a deploy that
+    # fails part way leaves nothing behind that no record names.
+    installs = staged_files(staging)
+    previous = read_deployed_files(vm) if installs else set()
+    if previous:
+        write_deployed_files(vm, previous | installs)
+
+    _stream_tree(vm, staging, exclude_modules=userspace_only)
+
+    if not userspace_only:
+        remove_unstaged_modules(vm, staging)
+        if os.environ.get(STRIP_MODULES, "0") != "0":
+            strip_modules(vm, [s for s in (staging, zfs_staging) if s])
+    remove_unstaged_test_files(vm, staging)
+
+    if installs:
+        if previous:
+            kept = installs
+            if zfs_staging is not None:
+                kept = kept | staged_files(zfs_staging)
+            remove_stale_files(vm, previous - kept, kept)
+        write_deployed_files(vm, installs)
+
+    # depmod + ldconfig to pick up new modules and libraries.
+    post_deploy_cmd = "ldconfig"
+    if not userspace_only:
+        # Only a full deploy repairs the modules an unfinished one left.
+        post_deploy_cmd = f"depmod -a && ldconfig && rm -f {UNFINISHED_DEPLOY}"
+    r = run_ssh(vm.ssh_host, post_deploy_cmd, timeout=step_timeout())
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"post-deploy ({post_deploy_cmd}) failed "
+            f"(rc={r.returncode}): {r.stderr}"
+        )
+
+    ensure_auster_wrapper(vm)
+
+    if not userspace_only:
+        verify_deployed_modules(vm, staging)
 
 
 def require_zfs_modules(vm: VMInfo) -> None:
@@ -683,18 +778,73 @@ def require_zfs_modules(vm: VMInfo) -> None:
 _LUSTRE_MOUNTS = (
     'awk \'$3 == "lustre" || $3 == "lustre_tgt" {print $2}\' /proc/mounts'
 )
+# A client's device is NID:/FSNAME, a target's a local disk or dataset.
+_LUSTRE_CLIENTS = (
+    "awk '$3 == \"lustre\" && $1 ~ /:\\// {print $2}' /proc/mounts"
+)
+
+# Unmounts the node's clients without -f, when all their servers answer.
+# `umount -f` of a client waits 10 s for a reference that is never dropped
+# (ll_umount_begin(), LU-10824), where a plain one takes 40 ms.  But a
+# plain one waits for a server that is gone, and an import stays FULL for
+# a while after its server died, so each server is pinged too, though not
+# with `lctl ping`, which no signal ends while the peer is gone.  Unless
+# all answer, the clients are left to the forced unmount that follows.
+#
+# A server that answers a ping can still be stuck, or have evicted the
+# client.  Nothing could end an umount that waits for one: `active=0`
+# does nothing once the client has begun to disconnect
+# (client_disconnect_export() has marked the import inactive), and the
+# mount is gone from /proc/mounts, where `umount -f` would look for it.
+# Its lock cancels mostly fail at once instead of waiting, but writing
+# its dirty data waits for as long as the OST does.  So what needs the
+# servers is done while the client is mounted: its locks are given up,
+# which writes its dirty data.  If that takes over 5 s, the imports are
+# deactivated, which ends it, and the client is left to `umount -f`.
+# The imports are looked at again, as one may have dropped meanwhile.
+UNMOUNT_CLIENTS = (
+    "( up() { nids=$(lctl get_param -n 'mgc.*.import' 'mdc.*.import' "
+    "'osc.*.import' 2>/dev/null | awk '"
+    '$1 == "state:" { n++; if ($2 != "FULL" && $2 != "IDLE") bad = 1 } '
+    '$1 == "current_connection:" { gsub(/"/, "", $2); '
+    "if ($2 ~ /@/) nid[$2] } "
+    "END { for (i in nid) print i; exit !n || bad }') || return 1; "
+    'for n in $nids; do [ "$n" = 0@lo ] || '
+    'ping -c 1 -W 2 "${n%@*}" >/dev/null 2>&1 || return 1; done; }; '
+    # Whether process $1 ends within $2 tenths of a second.
+    'ends() { n=0; while kill -0 "$1" 2>/dev/null; do '
+    '[ "$n" -lt "$2" ] || return 1; sleep 0.1; n=$((n + 1)); done; }; '
+    "up || exit 0; "
+    "lctl set_param 'ldlm.namespaces.*-mdc-*.lru_size=clear' "
+    "'ldlm.namespaces.*-osc-*.lru_size=clear' >/dev/null 2>&1 & "
+    "ends $! 50 || { lctl set_param 'mdc.*.active=0' 'osc.*.active=0' "
+    ">/dev/null 2>&1 & ends $! 50; exit 0; }; "
+    "up || exit 0; "
+    f"for m in $({_LUSTRE_CLIENTS} | tac); do "
+    'umount "$m" >/dev/null 2>&1 & ends $! 300; done; true )'
+)
+
+# Unmounts by force what is left: the clients, then the targets, as
+# llmountcleanup.sh does.  The targets together: an MDT waits about a
+# second for each other target that is already gone.
+FORCE_UNMOUNT = (
+    f"for m in $({_LUSTRE_CLIENTS} | tac); do "
+    'umount -f "$m" 2>/dev/null; done; '
+    f"for m in $({_LUSTRE_MOUNTS} | tac); do "
+    'umount -f "$m" 2>/dev/null & done; wait'
+)
 
 # libcfs is under every Lustre and LNet module; ldiskfs is the one that
 # is not, and lustre_rmmod unloads it too.
 _UNLOAD_SCRIPT = (
     "[ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || exit 0; "
-    # Reverse mount order, so a client goes before the targets under it.
-    # Forced, as llmountcleanup.sh does: on a cluster the servers may be
-    # going down on another node at the same time.
-    f"mnts=$({_LUSTRE_MOUNTS} | tac); "
-    'for m in $mnts; do umount -f "$m"; done; '
+    f"all=$({_LUSTRE_MOUNTS} | tac); "
+    # Not on a cluster, where the servers may be going down on another
+    # node at the same time.  unmount_clients() has done it there.
+    f'if [ -n "$single" ]; then {UNMOUNT_CLIENTS}; fi; '
+    f"{FORCE_UNMOUNT}; "
     "lustre_rmmod >/dev/null 2>&1; "
-    'echo "unmounted" $mnts; '
+    'echo "unmounted" $all; '
     f'echo "mounted" $({_LUSTRE_MOUNTS}); '
     'echo "loaded" $(cd /sys/module && ls -d libcfs ldiskfs 2>/dev/null)'
 )
@@ -708,9 +858,14 @@ def unload_lustre(vm: VMInfo) -> None:
     its targets were mounted, by llmount.sh or by hand.  Raises when
     anything is still mounted or loaded afterwards.
     """
+    from .admission import _cluster_nodes
+
     restart = f"ltvm stop {vm.name} && ltvm start {vm.name}"
+    single = "" if vm.name in _cluster_nodes() else "1"
     try:
-        r = run_ssh(vm.ssh_host, _UNLOAD_SCRIPT, timeout=180)
+        r = run_ssh(
+            vm.ssh_host, f"single={single}; {_UNLOAD_SCRIPT}", timeout=180
+        )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
             f"unmounting Lustre on {vm.name} timed out after {e.timeout}s; "
@@ -744,6 +899,29 @@ def unload_lustre(vm: VMInfo) -> None:
     print(
         f"  Unloaded the running Lustre on {vm.name}{detail}", file=sys.stderr
     )
+
+
+def unmount_clients(nodes: Iterable[str]) -> None:
+    """Unmount the clients on a cluster's *nodes*, before a server stops.
+
+    The nodes come down at the same time, and a client whose servers are
+    going has to be forced (UNMOUNT_CLIENTS).  Best effort: whatever takes
+    the nodes down next unmounts what is left.
+    """
+
+    def one(node: str) -> None:
+        with contextlib.suppress(
+            subprocess.TimeoutExpired, OSError, VMNotFound
+        ):
+            run_ssh(VMInfo.load(node).ssh_host, UNMOUNT_CLIENTS, timeout=60)
+
+    threads = [
+        threading.Thread(target=one, args=(n,), daemon=True) for n in nodes
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
 
 
 def unstaged_modules_script(staging: Path, root: str = "") -> str:
@@ -783,7 +961,8 @@ def unstaged_modules_script(staging: Path, root: str = "") -> str:
     return "\n".join(parts) + "\n"
 
 
-# Set by a suite queue for its own machines' deploys.
+# "0" sends modules with their debug info.  "1", which a suite queue sets
+# for its own machines, also strips them in the guest after a tar copy.
 STRIP_MODULES = "LTVM_DEPLOY_STRIP_MODULES"
 
 
@@ -814,12 +993,13 @@ def strip_modules(vm: VMInfo, stagings: list[Path]) -> None:
         )
 
 
-def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:
+def remove_unstaged_modules(vm: VMInfo, staging: Path) -> int:
     """Remove modules the build did not produce from the directories it
-    installed into (see unstaged_modules_script), before depmod."""
+    installed into (see unstaged_modules_script), before depmod.  Returns
+    how many."""
     script = unstaged_modules_script(staging)
     if not script:
-        return
+        return 0
     r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         raise RuntimeError(
@@ -837,6 +1017,7 @@ def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:
             + ("" if len(removed) <= 8 else f" (+{len(removed) - 8} more)"),
             file=sys.stderr,
         )
+    return len(removed)
 
 
 def unstaged_test_files_script(staging: Path, root: str = "") -> str:
@@ -1013,14 +1194,6 @@ ZFS_ARC_SHARE = 4
 ZFS_ARC_FLOOR_MB = 640
 # ZFS ignores a zfs_arc_max under 64 MiB (MIN_ARC_MAX).
 _ZFS_ARC_MIN_MB = 64
-_ARC_SIZE_RE = re.compile(r"^([0-9]+)([KMGT]?)i?B?$", re.IGNORECASE)
-_ARC_UNITS = {
-    "": 1 << 20,
-    "K": 1 << 10,
-    "M": 1 << 20,
-    "G": 1 << 30,
-    "T": 1 << 40,
-}
 
 
 def parse_zfs_arc_max(value: str) -> str:
@@ -1042,11 +1215,13 @@ def parse_zfs_arc_max(value: str) -> str:
                 f"zfs_arc_max {value!r}: a percentage is 1% to 99%"
             )
         return f"{int(pct)}%"
-    if not _ARC_SIZE_RE.match(v):
+    try:
+        sizes.parse(v, bare="M", lone_b=True)
+    except sizes.SizeError:
         raise ValueError(
             f"zfs_arc_max {value!r}: give auto, off, a percentage (30%) "
             f"or a size (768M, 1G)"
-        )
+        ) from None
     return v.upper()
 
 
@@ -1069,9 +1244,7 @@ def zfs_arc_max_bytes(mem_mb: int, setting: str | None) -> int | None:
     if s.endswith("%"):
         n = mem * int(s[:-1]) // 100
     else:
-        m = _ARC_SIZE_RE.match(s)
-        assert m is not None
-        n = int(m.group(1)) * _ARC_UNITS[m.group(2).upper()]
+        n = sizes.parse(s, bare="M", lone_b=True)
     if n < _ZFS_ARC_MIN_MB << 20 or n >= mem:
         raise ValueError(
             f"zfs_arc_max {setting}: {n >> 20} MiB is outside what ZFS "
@@ -1189,12 +1362,14 @@ def configure_test_disks(
     os_family: str = "rhel",
     *,
     before: str = "",
+    then: str = "",
     pi_vm: VMInfo | None = None,
-) -> None:
+) -> str:
     """Write OSTCOUNT/OSTDEV*/MDSCOUNT/MDSDEV*/OSTSIZE into cfg/local.sh.
 
     Virtio disks are attached in order (MDT first, then OST),
-    starting at /dev/vdb (vda = rootfs).
+    starting at /dev/vdb (vda = rootfs).  *before* and *then* are shell
+    to run around it in the same ssh, whose output is returned.
     """
     testdir = f"{lustre_libdir(os_family)}/tests"
     if pi_vm is not None:
@@ -1203,15 +1378,18 @@ def configure_test_disks(
         mdt_disks, ost_disks, disk_size_bytes, os_family, pi_vm=pi_vm
     )
     try:
-        r = run_ssh(ip, before + script, timeout=step_timeout())
+        r = run_ssh(ip, f"{before}{script}\n{then}", timeout=step_timeout())
     except SshTimeout as e:
         # Name the disk configuration, not the guard prepended to it.
         raise SshTimeout(ip, script, e.timeout, e.output, e.stderr) from None
+    if r.returncode == 255:
+        raise SshFailed(ip, r)
     if r.returncode != 0:
         raise RuntimeError(
             f"Failed to configure test disks in {testdir}/cfg/local.sh: "
             f"{r.stderr.strip()}"
         )
+    return str(r.stdout)
 
 
 def test_disks_script(
@@ -1284,6 +1462,8 @@ ENV_SAVED = (
     "FSTYPE",
     "SHARED_DIRECTORY",
     "LOAD_MODULES_REMOTE",
+    "NETTYPE",
+    "MGSNID",
 )
 ENV_SAVE_BEGIN = "# --- ltvm: target counts from the environment"
 ENV_SAVE_END = "# --- END ltvm: target counts from the environment"
@@ -1630,6 +1810,50 @@ def configure_fstype(ip: str, fstype: str, os_family: str = "rhel") -> None:
 LNET_BEGIN = "# --- LNet"
 LNET_END = "# --- END LNet"
 _CLUSTER_MEMBER = "ltvm-cluster-member"
+_LNET_ASKED, _LNET_NOW = "ltvm-lnet", "ltvm-lnet-block"
+
+
+def configure_vm(
+    vm: VMInfo,
+    os_family: str,
+    *,
+    before: str = "",
+    then: str = "",
+    lnet_required: bool = True,
+) -> str:
+    """Make a single VM's cfg/local.sh describe its disks and its LNet,
+    whatever Lustre it has: a deploy writes both, and the stock file that
+    an image's own Lustre comes with names neither.
+
+    One ssh, unless the LNet block has to change.  *before* is shell to
+    run first in it and *then* once the disks are written, and what they
+    print is returned.  *lnet_required* is configure_single_lnet()'s.
+    """
+    own = uses_own_lnet(vm)
+    if own:
+        then = (
+            f"( {then or 'true'} )\necho {_LNET_ASKED}\n{lnet_probe(os_family)}"
+        )
+    out = _configure_disks(vm, os_family, before, then)
+    said, _, lnet = out.partition(f"{_LNET_ASKED}\n")
+    if own:
+        _write_lnet(vm.ssh_host, lnet_script(lnet, os_family, lnet_required))
+    return said
+
+
+def _configure_disks(
+    vm: VMInfo, os_family: str, before: str = "", then: str = ""
+) -> str:
+    return configure_test_disks(
+        vm.ssh_host,
+        vm.mdt_disks,
+        vm.ost_disks,
+        vm.disk_size,
+        os_family=os_family,
+        before=before,
+        then=then,
+        pi_vm=vm if vm.ost_pi else None,
+    )
 
 
 def uses_own_lnet(vm: VMInfo) -> bool:
@@ -1650,20 +1874,46 @@ def configure_single_lnet(
     cluster block.  Unless *required*, a net that cannot be worked out
     leaves the stock file with a warning rather than failing.
     """
-    from .vm_cluster import CLUSTER_BLOCK_BEGIN, LNET_PROBE, lnet_from_probe
+    r = run_ssh(ip, lnet_probe(os_family), timeout=step_timeout())
+    said = r.stdout if r.returncode == 0 else f"ssh: {r.stderr.strip()}"
+    _write_lnet(ip, lnet_script(said, os_family, required))
+
+
+def _write_lnet(ip: str, script: str) -> None:
+    if not script:
+        return
+    r = run_ssh(ip, script, timeout=step_timeout())
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"Failed to set NETTYPE and MGSNID in cfg/local.sh: "
+            f"{r.stderr.strip()}"
+        )
+
+
+def lnet_probe(os_family: str) -> str:
+    """Shell that prints what lnet_script() reads, and changes nothing."""
+    from .vm_cluster import CLUSTER_BLOCK_BEGIN, LNET_PROBE
 
     cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
-    probe = (
+    return (
         f"grep -q '^{CLUSTER_BLOCK_BEGIN}' {cfg} 2>/dev/null && "
-        f"{{ echo {_CLUSTER_MEMBER}; exit 0; }}; {LNET_PROBE}"
+        f"{{ echo {_CLUSTER_MEMBER}; exit 0; }}; {LNET_PROBE}; "
+        f"echo {_LNET_NOW}; "
+        f"sed -n '/^{LNET_BEGIN}/,/^{LNET_END}/p' {cfg} 2>/dev/null; true"
     )
-    r = run_ssh(ip, probe, timeout=step_timeout())
-    if r.returncode == 0 and r.stdout.startswith(_CLUSTER_MEMBER):
-        return
+
+
+def lnet_script(said: str, os_family: str, required: bool) -> str:
+    """Shell that writes the LNet block for what lnet_probe() printed, or
+    "" if it is there already or is not to be."""
+    from .vm_cluster import lnet_from_probe
+
+    if said.startswith(_CLUSTER_MEMBER):
+        return ""
+    cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
+    probed, _, now = said.partition(f"{_LNET_NOW}\n")
     try:
-        if r.returncode != 0:
-            raise ValueError(f"cannot read the LNet config: {r.stderr.strip()}")
-        lnet = lnet_from_probe(r.stdout)
+        lnet = lnet_from_probe(probed)
     except ValueError as e:
         if required:
             raise RuntimeError(f"cannot set NETTYPE in {cfg}: {e}") from None
@@ -1672,18 +1922,24 @@ def configure_single_lnet(
             f"shipped, which a mount may not reach",
             file=sys.stderr,
         )
-        return
-    script = (
-        f"sed -i '/^{LNET_BEGIN}/,/^{LNET_END}/d' {cfg} && "
-        f"printf '\\n{LNET_BEGIN} (generated by ltvm deploy) ---\\n"
-        f"NETTYPE={lnet.nettype}\\nMGSNID={lnet.mgsnid}\\n"
-        f"{LNET_END} ---\\n' >> {cfg}"
+        return ""
+    net, nid = lnet.nettype, lnet.mgsnid
+    # Another net that the environment names stands, as the stock lines
+    # before this block have it.
+    block = (
+        f"{LNET_BEGIN} (generated by ltvm deploy) ---\n"
+        f'if [ "${{_ltvm_env_NETTYPE:-{net}}}" = "{net}" ] && '
+        f'[ "${{_ltvm_env_MGSNID:-{nid}}}" = "{nid}" ]; then\n'
+        f"NETTYPE={net}\nMGSNID={nid}\nfi\n"
+        f"{LNET_END} ---\n"
     )
-    r = run_ssh(ip, script, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"Failed to set NETTYPE={lnet.nettype} in {cfg}: {r.stderr.strip()}"
-        )
+    if now == block:
+        return ""
+    return (
+        f"{{ {ensure_env_save(cfg)}; }} && "
+        f"sed -i '/^{LNET_BEGIN}/,/^{LNET_END}/d' {cfg} && "
+        f"printf '\\n%s' {shlex.quote(block)} >> {cfg}"
+    )
 
 
 def _kept_blocks() -> list[tuple[str, str]]:
@@ -1791,155 +2047,3 @@ def targets_unformatted(vm: VMInfo) -> bool:
         return False
     # blkid exits 2 when the device carries nothing it can identify.
     return r.returncode == 2
-
-
-def premount_sweep_script() -> str:
-    """Shell that frees a node's disks for llmount.sh to format.
-
-    llmount.sh stops whatever is mounted before it formats, but with
-    CLEANUP_DM_DEV=false, which init_test_env forces: the dm-flakey
-    maps the targets were mounted through survive and hold the disks,
-    and mkfs.lustre fails with "Unable to build fs /dev/vdb".  So the
-    maps go here, after every Lustre mount, since a mounted map cannot
-    be removed.  Every step tolerates having nothing to do.
-    """
-    return (
-        f"for m in $({_LUSTRE_MOUNTS} | tac); do "
-        'umount -f "$m" 2>/dev/null; done; '
-        # Export any imported zpool, as unconditionally as the dmsetup
-        # sweep and for the same reason: an imported pool holds its vdev
-        # open whichever backend is formatted next.  Export, not
-        # destroy: formatall reformats with --reformat anyway.
-        "if command -v zpool >/dev/null 2>&1; then "
-        "for p in $(zpool list -H -o name 2>/dev/null); do "
-        'zpool export -f "$p" 2>/dev/null; done; fi; '
-        "lustre_rmmod 2>/dev/null; "
-        # Must follow lustre_rmmod, which takes osd_zfs off the top of
-        # zfs.ko.  llmount.sh reloads it, which is what makes a
-        # newly-deployed ZFS of a different version take effect.
-        "modprobe -r zfs 2>/dev/null; "
-        "dmsetup remove_all 2>/dev/null; true"
-    )
-
-
-def premount_cleanup_script(libdir: str) -> str:
-    """Shell that takes a single VM's Lustre down before llmount.sh.
-
-    llmountcleanup.sh first, which stops the targets the way the test
-    framework set them up, then the sweep for anything it left.
-
-    llmountcleanup.sh only when there is something for it to stop: a
-    Lustre or LNet module loaded, or a Lustre mount.  Its test-framework
-    setup alone takes a second, nested on a 16-vCPU host, and
-    deploy-lustre --mount has always unloaded Lustre just before
-    (unload_lustre), as has a fresh VM.  The sweep runs either way, for the dm-flakey maps.
-    """
-    return (
-        "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || "
-        f'[ -n "$({_LUSTRE_MOUNTS})" ]; then '
-        f"(cd {libdir}/tests && LUSTRE={libdir} bash llmountcleanup.sh "
-        f"2>/dev/null); fi; {premount_sweep_script()}"
-    )
-
-
-# Run once the modules are loaded and Lustre is mounted: nothing reads
-# the deployed files again, and guest reclaim returns them to the host
-# only once they are dropped.  Root's filesystem alone is synced, since
-# a whole sync on a Lustre client can hang.
-DROP_PAGE_CACHE = "sync -f /; echo 1 > /proc/sys/vm/drop_caches"
-
-
-def drop_page_cache(nodes: dict[str, str], out: IO[str] | None = None) -> None:
-    """Drop the page cache of every node (name to ip), in parallel.
-
-    A node that fails gets a warning; the mount stands either way.
-    """
-    failed: dict[str, str] = {}
-
-    def one(name: str, ip: str) -> None:
-        try:
-            r = run_ssh(ip, DROP_PAGE_CACHE, timeout=60)
-        except (subprocess.TimeoutExpired, OSError) as e:
-            failed[name] = str(e)
-            return
-        if r.returncode != 0:
-            failed[name] = (r.stderr or "").strip() or f"rc={r.returncode}"
-
-    t0 = time.monotonic()
-    threads = [
-        threading.Thread(target=one, args=(n, ip), daemon=True)
-        for n, ip in nodes.items()
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    for name, why in failed.items():
-        print(
-            f"  warning: could not drop the page cache on {name}: {why}",
-            file=sys.stderr,
-        )
-    done = [n for n in nodes if n not in failed]
-    if done:
-        print(
-            f"  Dropped the page cache on {', '.join(done)} "
-            f"({time.monotonic() - t0:.1f}s)",
-            file=out or sys.stdout,
-        )
-
-
-def lustre_mount_vm(
-    name: str,
-    os_family: str,
-    *,
-    quiet: bool = False,
-    timeout: int | None = None,
-    zfs: bool = False,
-    ost_count: int | None = None,
-) -> int:
-    """Run llmount.sh inside a VM. Returns exit code.
-
-    ``quiet`` sends llmount's own stdout to stderr instead -- for
-    ``deploy-lustre --json``, whose stdout belongs to the JSON
-    document.  ``timeout`` defaults to llmount_timeout() for the VM's
-    targets.
-    """
-    try:
-        vm = VMInfo.load(name)
-    except VMNotFound as e:
-        print(f"error: {e}", file=sys.stderr)
-        return EXIT_NOT_FOUND
-    if timeout is None:
-        osts = vm.ost_disks if ost_count is None else ost_count
-        timeout = llmount_timeout(vm.mdt_disks + osts, zfs=zfs)
-    libdir = lustre_libdir(os_family)
-    out = sys.stderr if quiet else sys.stdout
-    try:
-        print(f"  Cleaning up previous Lustre state on {name}...", file=out)
-        run_ssh(vm.ssh_host, premount_cleanup_script(libdir), timeout=timeout)
-        print(f"  Running llmount.sh on {name} (up to {timeout}s)...", file=out)
-        # Streamed: llmount.sh takes minutes, and captured its progress
-        # would only appear once it was over.
-        r = run_ssh(
-            vm.ssh_host,
-            f"cd {libdir}/tests && LUSTRE={libdir} bash llmount.sh",
-            timeout=timeout,
-            stream=out,
-        )
-        if r.returncode == 0 and vm.ost_pi:
-            print(nvme_pi.verify_mount(vm.ssh_host, libdir), file=out)
-        if r.returncode == 0:
-            drop_page_cache({name: vm.ssh_host}, out)
-        return r.returncode
-    except subprocess.TimeoutExpired as e:
-        print(
-            f"error: Lustre mount failed: {e}\n"
-            f"  {name} may be left partly mounted.  Retry with a longer "
-            f"limit: ltvm llmount {name} --timeout <seconds> (or "
-            f"deploy-lustre --mount-timeout)",
-            file=sys.stderr,
-        )
-        return EXIT_ERROR
-    except Exception as e:
-        print(f"error: Lustre mount failed: {e}", file=sys.stderr)
-        return EXIT_ERROR

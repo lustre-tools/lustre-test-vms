@@ -886,10 +886,9 @@ class TestValidationGating:
             patch.object(
                 cli_mod, "validate_target", return_value=self._vr(status, "no")
             ),
-            pytest.raises(SystemExit) as exc,
         ):
-            _run_main([*argv, str(lustre_tree)], capsys)
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main([*argv, str(lustre_tree)], capsys)
+        assert rc == EXIT_ERROR
         out, err = capsys.readouterr()
         assert out == ""
         assert json.loads(err)["error"] == "no"
@@ -953,18 +952,17 @@ class TestValidationGating:
             patch.object(cli_mod, "_do_build_container") as dc,
             patch.object(cli_mod, "build_kernel") as bk,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "all",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "all",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not dc.called
         assert not bk.called
         assert "refuse" in capsys.readouterr().err
@@ -1052,19 +1050,18 @@ class TestValidationGating:
             ),
             patch.object(cli_mod, "_do_build_container") as dc,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "all",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                        "--force-compat",
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "all",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                    "--force-compat",
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not dc.called
 
     def test_build_kernel_refuse_aborts(
@@ -1085,18 +1082,17 @@ class TestValidationGating:
             ),
             patch.object(cli_mod, "build_kernel") as bk,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "kernel",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "kernel",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not bk.called
 
     def test_build_kernel_ok_proceeds(
@@ -1148,18 +1144,17 @@ class TestValidationGating:
             ),
             patch.object(cli_mod, "build_lustre") as bl,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "lustre",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "lustre",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not bl.called
 
     def test_build_lustre_refuse_force_compat_proceeds(
@@ -1760,25 +1755,24 @@ class TestKernelArgPropagation:
 class TestNoRootRequiredForReadCommands:
     """Read/observe/SSH commands must not call _require_root."""
 
-    def test_cmd_llmount_no_require_root(self, tmp_path: Path) -> None:
+    def test_cmd_llmount_no_require_root(self) -> None:
         from ltvm_pkg import cli as cli_mod
 
-        sockets_dir = tmp_path / "sockets"
-        sockets_dir.mkdir()
-
         with (
-            patch("ltvm_pkg.vm_state.SOCKETS", sockets_dir),
-            patch("ltvm_pkg.vm_commands.cmd_llmount") as mock_llmount,
+            patch.object(cli_mod, "_require_root") as root,
+            patch("ltvm_pkg.cli.mount._act", return_value=(0, 0)) as act,
         ):
             args = argparse.Namespace(
-                vm="co1-test",
+                name="co1-test",
+                kind="vm",
                 json=False,
                 timeout=300,
                 cleanup=False,
             )
-            cli_mod.cmd_llmount(args)
+            cli_mod.cmd_mount(args)
 
-        mock_llmount.assert_called_once()
+        act.assert_called_once()
+        root.assert_not_called()
 
     def test_cmd_deploy_no_require_root(self, tmp_path: Path) -> None:
         from ltvm_pkg import cli as cli_mod
@@ -2317,9 +2311,10 @@ class TestNoUpdate:
         else:
             monkeypatch.delenv("LTVM_NO_UPDATE", raising=False)
         p = ltvm.build_parser()
-        p._subparsers._group_actions[0].choices["list"].set_defaults(
-            func=lambda a: 0
-        )
+        for command in ("list", "update"):
+            p._subparsers._group_actions[0].choices[command].set_defaults(
+                func=lambda a: 0
+            )
         calls: list[dict[str, Any]] = []
         with (
             patch.object(ltvm, "build_parser", return_value=p),
@@ -2335,6 +2330,14 @@ class TestNoUpdate:
 
     def test_checked_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert self._checks(["list"], monkeypatch) == 1
+
+    def test_an_update_is_not_overtaken(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: auto mode pulled and installed before `ltvm update
+        --check` and --no-install were looked at."""
+        assert self._checks(["update", "--check"], monkeypatch) == 0
+        assert self._checks(["update", "--no-install"], monkeypatch) == 0
 
     def test_flag_skips_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert self._checks(["--no-update", "list"], monkeypatch) == 0

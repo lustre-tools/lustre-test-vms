@@ -78,7 +78,9 @@ into a guest whose file is missing or empty (images built before this).
 
 1. Add a `targets.yaml` entry (required keys above).
 2. Create `targets/<name>/` with `container.Dockerfile`,
-   `image.Dockerfile`, `packages-os.txt`.
+   `image.Dockerfile`, `packages-os.txt`.  A target that differs from
+   another in targets.yaml alone has symlinks to the other's two
+   Dockerfiles and nothing else (rocky10-16k).
 3. `package-map.txt` if non-RHEL.
 4. `ltvm build all <name> --lustre-tree <path>`.
 5. Add its container, kernel and image to `GOLDEN` in

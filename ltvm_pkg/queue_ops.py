@@ -46,8 +46,8 @@ from .queue_base import (
     kill_group,
     proc_start,
     random_seed,
-    retry_exclusions,
     run_order,
+    sibling_exclusions,
 )
 from .queue_job import Job
 from .suite_run import RunOptions, RunStatus, SuiteTarget, Unreachable
@@ -693,7 +693,7 @@ class Ops:
                     slow=not fresh
                     and bool(self.cfg.get("slow") or spec.get("slow")),
                     short_timeouts=bool(self.cfg.get("short_timeouts")),
-                    real_nids=bool(self.cfg.get("real_nids")),
+                    real_nids=self.cfg.get("real_nids"),
                     keep_mounted=True,
                     mount_only=True,
                     fresh_mount=fresh,
@@ -801,7 +801,7 @@ class Ops:
             suite_shape.env(spec) + list(job.env or [])
         )
         only = job.only
-        omitted = (job.except_ or []) + retry_exclusions(job, only)
+        omitted = (job.except_ or []) + sibling_exclusions(job, only)
         excl = " ".join(x for x in [sel.get("except_"), " ".join(omitted)] if x)
         seed = random_seed(self.cfg)
         order_rec = (
@@ -840,7 +840,7 @@ class Ops:
                     env=env,
                     slow=bool(self.cfg.get("slow") or spec.get("slow")),
                     short_timeouts=bool(self.cfg.get("short_timeouts")),
-                    real_nids=bool(self.cfg.get("real_nids")),
+                    real_nids=self.cfg.get("real_nids"),
                     timewarp=timewarp,
                     timewarp_budget=self.cfg.get("timewarp_budget")
                     if timewarp
@@ -911,6 +911,14 @@ class Ops:
         except (SystemExit, OSError, Unreachable, subprocess.SubprocessError):
             return False
         return True
+
+    def nodes_down(self, name: str) -> list[str]:
+        """The machine's nodes whose QEMU is known to have ended."""
+        try:
+            nodes = self._t(name).nodes
+        except (Unreachable, RuntimeError, ValueError):
+            return [name]
+        return suite_run.nodes_down(nodes, confirmed=True)
 
     def remove_run(self, vm: str, run_id: str) -> None:
         """Delete a run's directory in the guest; one that stays only

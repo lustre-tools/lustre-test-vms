@@ -5,6 +5,10 @@ create`` both build their parsers from it, so a new option reaches both,
 unless ``CLUSTER_WHITEOUTS`` says why a cluster does not take it.  Options
 only a cluster has are declared in ``cli/cluster.py``.
 
+Their dry runs, ``ltvm vm set`` and the warning of a ``create`` that finds
+the VM there use the table too.  A new option has ``set_help``, or
+``fixed``, or neither when it is about the create and not about the VM.
+
 ``VMOptions`` carries their values as one object: from the parsed
 arguments to the ``ltvm create`` of each of a cluster's nodes, and to the
 VM's record.  An option that goes there needs a field of its name in it, and
@@ -15,13 +19,17 @@ from __future__ import annotations
 
 import argparse
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, Literal
 
 from .completion import complete_directories, complete_vms
 from .nic_spec import DEFAULT_SPEED, NicSpecError, parse_speed
-from .vm_state import DISK_CACHE_MODES, DISK_PREALLOC_MODES
+from .vm_state import (
+    DISK_CACHE_MODES,
+    DISK_PREALLOC_MODES,
+    default_disk_cache,
+)
 
 
 def _wait_seconds(value: str) -> int:
@@ -88,12 +96,35 @@ class Option:
     # Whether the VM's record holds the value as given.  `create` looks up
     # or parses the rest first, and records what it made of them.
     recorded: bool = True
+    # What a plan, `vm set` and a warning call it, if not its name, and how
+    # its value reads there, if show() cannot tell.
+    label: str = ""
+    text: Callable[[Any], str] | None = None
+    # `ltvm vm set`'s help, if that changes it, and the word there for the
+    # default.  *fixed*: only a new VM can have another value.
+    set_help: str = ""
+    unset: str = ""
+    fixed: bool = False
 
     @property
     def name(self) -> str:
         """Its attribute in the parsed arguments."""
         long = next(f for f in self.flags if f.startswith("--"))
         return self.dest or long[2:].replace("-", "_")
+
+    @property
+    def title(self) -> str:
+        return self.label or self.name.replace("_", " ")
+
+    @property
+    def set_flag(self) -> str:
+        """Its flag in `vm set`, where --no-ksm is --ksm off."""
+        return self.flags[-1].replace("--no-", "--")
+
+    @property
+    def set_name(self) -> str:
+        """Its attribute in the arguments of `vm set`."""
+        return self.set_flag[2:].replace("-", "_")
 
     def add_to(
         self, parser: argparse._ActionsContainer, *, cluster: bool
@@ -121,6 +152,50 @@ class Option:
         )
         if self.completer:
             action.completer = self.completer  # type: ignore[attr-defined]
+
+    def add_to_set(self, parser: argparse._ActionsContainer) -> None:
+        """Declare it for `vm set`, where None is not given.  from_set()
+        reads what may be the word for the default."""
+        how: dict[str, Any] = {"metavar": self.metavar, "type": self.type}
+        if self.spelling in ("switch", "tristate"):
+            on_off = ["on", "off"]
+            if self.spelling == "tristate":
+                on_off.append("default")
+            how = {"choices": on_off}
+        elif self.unset:
+            how = (
+                {"choices": [*self.choices, self.unset]}
+                if self.choices
+                else {"metavar": f"{self.metavar}|{self.unset}"}
+            )
+        parser.add_argument(
+            self.set_flag, dest=self.set_name, help=self.set_help, **how
+        )
+
+    def from_set(self, value: Any) -> Any:
+        """The value that *value*, given to `vm set`, stands for."""
+        if self.spelling == "tristate":
+            return {"on": True, "off": False}.get(value)
+        if self.spelling == "switch":
+            return (value == "on") is (self.set_flag == self.flags[-1])
+        if self.unset and value == self.unset:
+            return _DEFAULTS[self.name]
+        return self.type(value) if self.type else value
+
+    def show(self, value: Any) -> str:
+        """*value* in words, as `vm set` takes it where it takes one."""
+        if self.text:
+            return self.text(value)
+        if self.spelling == "tristate" and value is None:
+            return "default"
+        if self.spelling in ("switch", "tristate"):
+            on = bool(value) is (self.set_flag == self.flags[-1])
+            return "on" if on else "off"
+        if value in (None, "", ()):
+            return self.unset or "(none)"
+        if self.spelling == "repeat":
+            return ", ".join(map(str, value))
+        return str(value)
 
     def words(self, value: Any) -> list[str]:
         """*value* as it is typed, with the last of the flags."""
@@ -155,36 +230,30 @@ def _backend_help(who: str) -> str:
     )
 
 
-def numa_dist_options(where: str, node_where: str = "") -> tuple[Option, ...]:
-    """--numa-dist and --numa-dist-file, one or the other."""
-
-    def text(where: str) -> str:
-        return (
-            f"NUMA distance table {where}, rows split by ';' and values "
-            "by ',', e.g. '10,15,17;15,10,15;17,15,10': N x N for "
-            "--numa-nodes N, 10 on the diagonal, 11-255 elsewhere, may "
-            "be asymmetric.  Default: QEMU's 10 local, 20 remote."
-        )
-
+def _numa_dist_help(where: str) -> str:
     return (
-        Option(
-            ("--numa-dist",),
-            spelling="joined",
-            metavar="MATRIX",
-            group="numa_dist",
-            help=text(where),
-            node_help=text(node_where),
-        ),
-        Option(
-            ("--numa-dist-file",),
-            metavar="FILE",
-            group="numa_dist",
-            # Read once, here: a node gets the table as --numa-dist.
-            passed=False,
-            help="Read the distance table from FILE, which holds the output "
-            "of `numactl -H` (or only its 'node distances:' block).",
-        ),
+        f"NUMA distance table {where}, rows split by ';' and values "
+        "by ',', e.g. '10,15,17;15,10,15;17,15,10': N x N for "
+        "--numa-nodes N, 10 on the diagonal, 11-255 elsewhere, may "
+        "be asymmetric.  Default: QEMU's 10 local, 20 remote."
     )
+
+
+_NUMA_DIST_FILE_HELP = (
+    "Read the distance table from FILE, which holds the output "
+    "of `numactl -H` (or only its 'node distances:' block)."
+)
+
+
+def speed_text(speed: int | None) -> str:
+    """An eth0 speed, as --eth0-speed gives it or a VM's record has it."""
+    if speed is None:
+        return f"default ({DEFAULT_SPEED})"
+    return str(speed) if speed else "none"
+
+
+def _on_off_help(what: str, default: str, flag: str) -> str:
+    return f"{what} ('default' for {default}), as `ltvm create {flag}`"
 
 
 OPTIONS: tuple[Option, ...] = (
@@ -195,6 +264,7 @@ OPTIONS: tuple[Option, ...] = (
         always=True,
         help="vCPU count (default: 2)",
         node_help="vCPUs per node (default: 2)",
+        set_help="New vCPU count",
     ),
     Option(
         ("--require-new",),
@@ -210,6 +280,8 @@ OPTIONS: tuple[Option, ...] = (
         "default_mem from targets.yaml, "
         "else 2048)",
         node_help="Memory per node in MB (default: the target's default_mem)",
+        text="{}M".format,
+        set_help="New memory size in MB",
     ),
     Option(
         ("--target",),
@@ -217,12 +289,14 @@ OPTIONS: tuple[Option, ...] = (
         declared="beside the positional target, which each command words "
         "its own way",
         help="OS target",
+        fixed=True,
     ),
     Option(
         ("--arch",),
         recorded=False,
         declared="a common option of every command",
         help="CPU architecture",
+        fixed=True,
     ),
     Option(
         ("--kernel",),
@@ -230,6 +304,7 @@ OPTIONS: tuple[Option, ...] = (
         help="Kernel version to boot (default: the target's)",
         node_help="Kernel every node boots (default: the target's); "
         "`cluster deploy` then builds Lustre for it",
+        fixed=True,
     ),
     Option(
         ("--variant",),
@@ -238,6 +313,7 @@ OPTIONS: tuple[Option, ...] = (
         help="Target variant to boot (default: base). E.g. 'mofed'.",
         node_help="Target variant every node boots (default: base). "
         "E.g. 'mofed'.",
+        fixed=True,
     ),
     Option(
         ("--disk-size",),
@@ -245,6 +321,7 @@ OPTIONS: tuple[Option, ...] = (
         help="Per-disk size for the MDT/OST disks, suffix M or G "
         "(e.g. 500M, 2G); default 500M, max 100G",
         node_help="Per-disk size with suffix M or G (e.g. 500M, 2G)",
+        fixed=True,
     ),
     Option(
         ("--root-size",),
@@ -253,6 +330,7 @@ OPTIONS: tuple[Option, ...] = (
         "max 100G.  The guest grows its root filesystem into it on "
         "boot.",
         node_help="Root (OS) disk size per node, suffix M or G (e.g. 16G)",
+        fixed=True,
     ),
     Option(
         ("--owner", "--owner-id"),
@@ -276,6 +354,7 @@ OPTIONS: tuple[Option, ...] = (
         default=1,
         always=True,
         help="Number of MDT disks (default: 1)",
+        fixed=True,
     ),
     Option(
         ("--ost-disks",),
@@ -283,6 +362,7 @@ OPTIONS: tuple[Option, ...] = (
         default=2,
         always=True,
         help="Number of OST disks (default: 2)",
+        fixed=True,
     ),
     Option(
         ("-N", "--nic"),
@@ -323,6 +403,8 @@ OPTIONS: tuple[Option, ...] = (
         "device not given to VMs that way makes QEMU run as root.",
         node_help="Extra NIC applied to every node; repeat for multiple. "
         "Same syntax as `ltvm create --nic`.",
+        label="extra nics",
+        fixed=True,
     ),
     Option(
         ("--ost-pi",),
@@ -331,6 +413,8 @@ OPTIONS: tuple[Option, ...] = (
         "bytes. Mixed alternates 4096 and 512, starting at 4096.",
         node_help="Put every OSS's ldiskfs OST disks on NVMe with T10 PI. "
         "Same intervals as create --ost-pi.",
+        label="OST PI",
+        fixed=True,
     ),
     Option(
         ("--nvme",),
@@ -339,6 +423,7 @@ OPTIONS: tuple[Option, ...] = (
         metavar="SIZE",
         help="Add a local NVMe drive, e.g. 2G or 512M (64M to 100G). "
         "Repeat for more drives.",
+        fixed=True,
     ),
     Option(
         ("--share-disks",),
@@ -346,6 +431,7 @@ OPTIONS: tuple[Option, ...] = (
         help="Let one failover partner (a VM made with --disks-from "
         "this one) open this VM's MDT/OST disks at the same time.  "
         "The disks bypass the host page cache (cache=none).",
+        fixed=True,
     ),
     Option(
         ("--disks-from",),
@@ -354,6 +440,7 @@ OPTIONS: tuple[Option, ...] = (
         help="Make a failover partner: attach the MDT/OST disks of VM, "
         "which needs --share-disks, in the same order (vdb, ...) "
         "instead of disks of its own",
+        fixed=True,
     ),
     Option(
         ("--disk-floor",),
@@ -373,6 +460,7 @@ OPTIONS: tuple[Option, ...] = (
         help="Create MDT/OST and NVMe disks in DIR (absolute, existing) "
         "instead of the overlays directory, e.g. on another filesystem.",
         node_note=_OWN_DISKS,
+        fixed=True,
     ),
     Option(
         ("--disk-cache",),
@@ -385,6 +473,11 @@ OPTIONS: tuple[Option, ...] = (
         "/etc/ltvm.conf's [storage] disk_cache; 'none' bypasses the host "
         "page cache.  Shared failover disks are always none.",
         node_note=_OWN_DISKS,
+        text=lambda mode: mode or f"default ({default_disk_cache()})",
+        unset="default",
+        set_help="New QEMU cache mode for the root overlay and data disks; "
+        "'default' is ltvm's (unsafe, or [storage] disk_cache in "
+        "/etc/ltvm.conf)",
     ),
     Option(
         ("--disk-prealloc",),
@@ -398,6 +491,7 @@ OPTIONS: tuple[Option, ...] = (
         "the filesystem will not), or --disk-prealloc=full to write them "
         "out.  The guest's discards then leave them allocated.",
         node_note=_OWN_DISKS,
+        fixed=True,
     ),
     Option(
         ("--kernel-args",),
@@ -408,12 +502,14 @@ OPTIONS: tuple[Option, ...] = (
         "Fixed at create time.",
         node_help="Extra kernel command-line arguments for every node, as "
         "`ltvm create --kernel-args`",
+        fixed=True,
     ),
     Option(
         ("--disable-nesting",),
         spelling="switch",
         group="nesting",
         help="No nested virtualization on WHPX. On a Mac, the default.",
+        fixed=True,
     ),
     Option(
         ("--nesting",),
@@ -423,6 +519,7 @@ OPTIONS: tuple[Option, ...] = (
         "to run VMs of its own. Off by default there, because it makes "
         "the guest much slower. M3 or later. `ltvm vm set --nesting` "
         "changes it.",
+        set_help="Nested virtualization on a Mac, as `ltvm create --nesting`",
     ),
     Option(
         ("--no-ksm",),
@@ -435,6 +532,9 @@ OPTIONS: tuple[Option, ...] = (
         "`ltvm vm set --ksm on|off` changes it on a stopped VM.",
         node_help="Keep every node's memory out of the host's page merging "
         "(KSM), as `ltvm create --no-ksm`",
+        label="ksm",
+        set_help="Whether the host may merge the VM's memory (KSM): 'off' "
+        "is `ltvm create --no-ksm`",
     ),
     Option(
         ("--backend",),
@@ -442,6 +542,7 @@ OPTIONS: tuple[Option, ...] = (
         choices=["native", "whpx"],
         help=_backend_help("VM runs"),
         node_help=_backend_help("nodes run"),
+        fixed=True,
     ),
     Option(
         ("--numa-nodes",),
@@ -454,8 +555,27 @@ OPTIONS: tuple[Option, ...] = (
         "changes it on a stopped VM.",
         node_help="Simulated NUMA nodes on every node, as "
         "`ltvm create --numa-nodes`",
+        set_help="New simulated NUMA node count (0 for none)",
     ),
-    *numa_dist_options("for --numa-nodes", "for every node"),
+    Option(
+        ("--numa-dist",),
+        spelling="joined",
+        metavar="MATRIX",
+        group="numa_dist",
+        unset="default",
+        help=_numa_dist_help("for --numa-nodes"),
+        node_help=_numa_dist_help("for every node"),
+        set_help=_numa_dist_help("('default' for QEMU's)"),
+    ),
+    Option(
+        ("--numa-dist-file",),
+        metavar="FILE",
+        group="numa_dist",
+        # Read once, here: a node gets the table as --numa-dist.
+        passed=False,
+        help=_NUMA_DIST_FILE_HELP,
+        set_help=_NUMA_DIST_FILE_HELP,
+    ),
     Option(
         ("--shmrdma",),
         spelling="joined",
@@ -470,6 +590,9 @@ OPTIONS: tuple[Option, ...] = (
         "SOCKET names one you run yourself instead.",
         node_help="A shmrdma device on every node, with LNet on o2ib over it, "
         "as `ltvm create --shmrdma`",
+        unset="none",
+        set_help="Add a shmrdma device ('auto' for ltvm's daemon), or "
+        "'none' to drop it",
     ),
     Option(
         ("--host-node",),
@@ -484,6 +607,8 @@ OPTIONS: tuple[Option, ...] = (
         "Windows host.  `ltvm vm set` changes it.",
         node_help="Bind every node to host NUMA node N, as "
         "`ltvm create --host-node`",
+        text=lambda node: str(node) if node >= 0 else "none",
+        set_help="Bind to host NUMA node N (-1 for none)",
     ),
     Option(
         ("--pin",),
@@ -502,6 +627,11 @@ OPTIONS: tuple[Option, ...] = (
         "/etc/ltvm.conf.  Linux and WHPX; `ltvm vm set --pin` changes it.",
         node_help="Pin every node's vCPUs to host cores of their own, as "
         "`ltvm create --pin`",
+        set_help=_on_off_help(
+            "Pin each vCPU to a host core of its own",
+            "[host] pin in /etc/ltvm.conf",
+            "--pin",
+        ),
     ),
     Option(
         ("--l3-bind",),
@@ -516,6 +646,11 @@ OPTIONS: tuple[Option, ...] = (
         "`ltvm vm set --l3-bind` changes it.",
         node_help="Bind each node's QEMU to one L3 cache group, as "
         "`ltvm create --l3-bind`",
+        set_help=_on_off_help(
+            "Bind QEMU to one L3 cache group",
+            "[host] l3_bind in /etc/ltvm.conf",
+            "--l3-bind",
+        ),
     ),
     Option(
         ("--page-reporting",),
@@ -528,6 +663,11 @@ OPTIONS: tuple[Option, ...] = (
         "set --page-reporting` changes it on a stopped VM.",
         node_help="Free page reporting on every node, as "
         "`ltvm create --page-reporting`",
+        set_help=_on_off_help(
+            "Free page reporting",
+            "[memory] page_reporting in /etc/ltvm.conf",
+            "--page-reporting",
+        ),
     ),
     Option(
         ("--guest-reclaim",),
@@ -541,6 +681,31 @@ OPTIONS: tuple[Option, ...] = (
         "vm set --guest-reclaim` changes it on a stopped VM.",
         node_help="Guest memory reclaim on every node, as "
         "`ltvm create --guest-reclaim`",
+        set_help=_on_off_help(
+            "Guest memory reclaim",
+            "[memory] guest_reclaim in /etc/ltvm.conf",
+            "--guest-reclaim",
+        ),
+    ),
+    Option(
+        ("--init-on-free",),
+        spelling="tristate",
+        help="Boot the guest kernel with init_on_free=1, which zeroes "
+        "each page as it is freed so that the host's KSM can take it "
+        "back.  By default a part of --guest-reclaim, where KSM runs.  "
+        "--no-init-on-free helps a VM that you expect to reboot over and "
+        "over: there a 4 GiB VM boots in about 4 s, not 11 to 13.  Do not "
+        "use it otherwise: "
+        "the VM then holds more of the host's memory for as long as it "
+        "runs.  `ltvm vm set --init-on-free` changes it on a stopped VM.",
+        node_help="init_on_free=1 on every node, as "
+        "`ltvm create --init-on-free`",
+        label="init_on_free",
+        set_help="Zero freed pages in the guest ('default' for what guest "
+        "reclaim makes of it).  off boots a 4 GiB VM in about 4 s, not 11 "
+        "to 13, on a host with KSM: for a VM that you expect to reboot "
+        "over and over, and not otherwise, as it holds more of the host's "
+        "memory",
     ),
     Option(
         ("--kdump",),
@@ -552,6 +717,9 @@ OPTIONS: tuple[Option, ...] = (
         "/etc/ltvm.conf; `ltvm vm set --kdump` changes it on a "
         "stopped VM.",
         node_help="In-guest kdump on every node, as `ltvm create --kdump`",
+        set_help=_on_off_help(
+            "In-guest kdump", "[crash] kdump in /etc/ltvm.conf", "--kdump"
+        ),
     ),
     Option(
         ("--p2pmem",),
@@ -567,6 +735,9 @@ OPTIONS: tuple[Option, ...] = (
         "leaves it on the root bus.",
         node_help="P2PDMA memory on every client node, as "
         "`ltvm create --p2pmem`",
+        unset="none",
+        set_help="Add or change P2PDMA memory, as `ltvm create --p2pmem`, or "
+        "'none' to drop it",
     ),
     Option(
         ("--eth0-speed",),
@@ -574,16 +745,23 @@ OPTIONS: tuple[Option, ...] = (
         metavar="MBPS",
         help=_eth0_speed_help(),
         node_help=_eth0_speed_help(" on every node"),
+        text=speed_text,
+        unset="default",
+        set_help="New link speed for eth0 in Mbps; 0 or 'none' advertises "
+        f"none, 'default' is ltvm's ({DEFAULT_SPEED})",
     ),
     # What a node's create is not given, or only by _create_one_node().
-    Option(("--ip",), passed=False, help="Static IP address"),
-    Option(("--image",), passed=False, help="Explicit base image path"),
+    Option(("--ip",), passed=False, help="Static IP address", fixed=True),
+    Option(
+        ("--image",), passed=False, help="Explicit base image path", fixed=True
+    ),
     Option(
         ("--timewarp",),
         spelling="switch",
         passed=False,
         help="Boot with tickless idle and kernel IBT disabled. "
         "Only suite run --timewarp enables jumps.",
+        fixed=True,
     ),
     Option(
         ("--host",),
@@ -643,16 +821,30 @@ def add_options(
     options: Sequence[Option] = OPTIONS,
     *,
     cluster: bool = False,
+    whiteouts: Mapping[str, str] | None = None,
 ) -> None:
     """Declare *options* on *parser*: for one VM, or with *cluster* those a
-    cluster takes, worded for its nodes."""
+    cluster takes, worded for its nodes.  *whiteouts* are the ones to leave
+    out, here CLUSTER_WHITEOUTS for a cluster and none for a VM."""
+    if whiteouts is None:
+        whiteouts = CLUSTER_WHITEOUTS if cluster else {}
     groups: dict[str, argparse._ActionsContainer] = {"": parser}
     for option in options:
-        if option.declared or (cluster and option.name in CLUSTER_WHITEOUTS):
+        if option.declared or option.name in whiteouts:
             continue
         if option.group not in groups:
             groups[option.group] = parser.add_mutually_exclusive_group()
         option.add_to(groups[option.group], cluster=cluster)
+
+
+SET_OPTIONS = tuple(option for option in OPTIONS if option.set_help)
+
+
+def add_set_options(parser: argparse.ArgumentParser) -> None:
+    """Declare on *parser* what `ltvm vm set` changes."""
+    dist = parser.add_mutually_exclusive_group()
+    for option in SET_OPTIONS:
+        option.add_to_set(dist if option.group == "numa_dist" else parser)
 
 
 @dataclass(frozen=True)
@@ -694,11 +886,12 @@ class VMOptions:
     numa_dist: str = ""
     shmrdma: str = ""
     host_node: int = -1
-    # None is the host's default, for these five.
+    # None is the host's default, for these six.
     pin: bool | None = None
     l3_bind: bool | None = None
     page_reporting: bool | None = None
     guest_reclaim: bool | None = None
+    init_on_free: bool | None = None
     kdump: bool | None = None
     p2pmem: str = ""
     eth0_speed: int | None = None
@@ -731,6 +924,17 @@ class VMOptions:
             if option.always or value not in (None, "", _DEFAULTS[option.name]):
                 words += option.words(value)
         return words
+
+    def plan(self, *told: str) -> list[str]:
+        """A dry run's lines for the options that are not at their default,
+        but for *told*, which it words itself."""
+        return [
+            f"  {option.title + ':':<8} {option.show(value)}"
+            for option in OPTIONS
+            if option.passed
+            and option.name not in told
+            and (value := getattr(self, option.name)) != _DEFAULTS[option.name]
+        ]
 
     def info_fields(self) -> dict[str, Any]:
         """The options a VMInfo holds as they were given, by its names."""

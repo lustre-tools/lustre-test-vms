@@ -1,10 +1,11 @@
 # VM disks: the free space floor, sizes, cache modes
 
 Read this before changing `disk_floor.py`, `disk_reserve.py`,
-`disk_usage.py`, `disk_io.py`, or `--disk-size`, `--root-size`, `--disk-dir`,
-`--disk-cache`, `--disk-prealloc` and `--disk-floor`.  How a suite queue
-uses the floor is in [queue-runner.md](queue-runner.md), and what a base
-image file must not do in [artifacts.md](artifacts.md).
+`disk_usage.py`, `disk_io.py`, `sizes.py`, or `--disk-size`,
+`--root-size`, `--disk-dir`, `--disk-cache`, `--disk-prealloc` and
+`--disk-floor`.  How a suite queue uses the floor is in
+[queue-runner.md](queue-runner.md), and what a base image file must not
+do in [artifacts.md](artifacts.md).
 
 ## The disk floor
 
@@ -35,12 +36,33 @@ once.
 
 ## Sizes
 
+**[ltvm_pkg/sizes.py](../../ltvm_pkg/sizes.py) reads every size a user
+writes**, for options and /etc/ltvm.conf alike: `16G`, `16GB`, `16 GiB`
+and `1.5g`, all in powers of 1024.  A new option calls it and adds no
+pattern of its own (`test_no_module_reads_sizes_by_itself` in
+`tests/test_sizes.py`).  What differs is passed in or checked by the
+caller:
+
+| Setting | A number without a unit | Limits |
+|---|---|---|
+| `--disk-size`, `--nvme`, a shape's `disk=` | refused | 64M to 100G (`sizes.disk`) |
+| `--root-size`, the queue's too | refused | 1G to 100G |
+| `--disk-floor`, `[storage] vm_free_floor`, `LTVM_FORK_CACHE_LIMIT` | GiB | none, 0 is off |
+| `--p2pmem` | MiB | a power of two, 2M to 64G |
+| `[memory] reserve`, `packing_soft`, `packing_hard`, `packing_kill`, `[build] reserve` | MiB | also `N%` of the host (`sizes.mib`) |
+| `--zfs-arc-max` | MiB | 64M to the guest's memory, also `N%` of it |
+
+These units cannot change: a site file written years ago has to keep its
+meaning.
+
 `--disk-size` sizes the MDT/OST scratch disks; `--root-size` sizes the
 VM's own OS disk (default 8G, floor 1G, and never smaller than the base
 image it overlays).  The guest's rc.local grows the root filesystem into
 whatever the overlay is, so the flag is the whole mechanism.  Both are
-fixed at create time -- `ltvm create` against an existing VM warns that
-a differing value was ignored.  `cluster create` takes `--root-size` too
+fixed at create time: `ltvm create` against an existing VM warns that
+a differing value was ignored, as for every option of the VM's, and
+names `ltvm destroy` here, and `ltvm vm set` or `ltvm vm reimage` where
+one of those changes it.  `cluster create` takes `--root-size` too
 and applies it to every node.
 
 ## Where the data disks live and how QEMU opens them
@@ -125,7 +147,7 @@ whether either side had the iothread or not.  NVMe disks cannot use one.
   Each such VM takes 2048 of the host's `fs.aio-max-nr` (65536 by
   default).  When they run out QEMU warns and uses worker threads.
 
-`inline-max` and libaio come with the QEMU package after 11.2.0-2.
+`inline-max` and libaio come with QEMU package 11.2.0-3 and later.
 `vm_state.qemu_mentions()` looks for each in the QEMU binary, once per
 binary, and a QEMU without one does not get its option.
 `tests/conftest.py` (`_plain_disk_io`) hides the host's own QEMU; the

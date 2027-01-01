@@ -23,7 +23,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import kernel_store, vm_launch
+from ltvm_pkg import artifact_users, kernel_store, vm_launch
+from ltvm_pkg.artifact_users import Use, Users
 from ltvm_pkg.kernel_store import (
     CURRENT,
     check_kernel,
@@ -37,6 +38,7 @@ from ltvm_pkg.kernel_store import (
     versioned_files,
 )
 from ltvm_pkg.vm_state import VMInfo
+from tests.settled import settled
 from tests.test_package import _make_fake_output, needs_host_tools
 
 
@@ -82,6 +84,13 @@ def _vm(name: str, kernel: Path, **kw: Any) -> VMInfo:
     return vm
 
 
+def _used(kernel: Path | str = "/gone", ident: str = "") -> Any:
+    """Make one VM the only user of artifacts: of *kernel*, or of the
+    kernel whose identity it recorded."""
+    use = Use("co1-u", False, "KERNEL", str(kernel), ident=ident)
+    return patch.object(artifact_users, "scan", return_value=Users([use]))
+
+
 class TestBuild:
     def test_build_lands_under_a_versioned_name(self, tmp_path: Path) -> None:
         k = _build(tmp_path / "k", b"one")
@@ -97,11 +106,7 @@ class TestBuild:
         first = _build(d, b"one")
         ino = first.stat().st_ino
         ident = kernel_identity(first)
-        with patch.object(
-            kernel_store,
-            "referenced_kernels",
-            return_value=({str(first)}, set()),
-        ):
+        with _used(first):
             second = _build(d, b"two, rebuilt")
         assert second != first
         assert first.read_bytes() == b"one"
@@ -113,9 +118,7 @@ class TestBuild:
     def test_rebuild_prunes_what_no_vm_uses(self, tmp_path: Path) -> None:
         d = tmp_path / "k"
         first = _build(d, b"one")
-        with patch.object(
-            kernel_store, "referenced_kernels", return_value=(set(), set())
-        ):
+        with _used():
             # Another size: both can be written in one clock tick, and a
             # kernel is known by its size and mtime.
             second = _build(d, b"second")
@@ -129,9 +132,7 @@ class TestBuild:
         ident = kernel_identity(d / CURRENT)
         # A legacy kernel has no versioned name, so it is its own current
         assert current_kernel(d) == d / CURRENT
-        with patch.object(
-            kernel_store, "referenced_kernels", return_value=(set(), {ident})
-        ):
+        with _used(ident=ident):
             new = _build(d, b"rebuilt")
         (old,) = [f for f in versioned_files(d) if f != new]
         assert old.read_bytes() == b"legacy"
@@ -211,11 +212,7 @@ class TestBuild:
             first = _build(d, b"one")
             assert not os.path.samefile(first, d / CURRENT)
             assert current_kernel(d) == first
-            with patch.object(
-                kernel_store,
-                "referenced_kernels",
-                return_value=({str(first)}, set()),
-            ):
+            with _used(first):
                 _build(d, b"two")
         assert first.read_bytes() == b"one"
 
@@ -259,8 +256,6 @@ class TestKernelBuild:
             patch.object(kernel_build, "_stage_config_inputs"),
             patch.object(kernel_build, "_ccache_volume", return_value="cc"),
             patch.object(kernel_build, "_finalize_kernel_build"),
-            patch.object(kernel_build.shutil, "copy2"),
-            patch.object(kernel_build.os, "chmod"),
             patch.object(
                 kernel_build, "_run_kernel_podman", side_effect=fake_podman
             ),
@@ -439,9 +434,7 @@ class TestCheckKernel:
         (d / CURRENT).write_bytes(b"legacy")
         ident = kernel_identity(d / CURRENT)
         vm = _vm("co1-d", d / CURRENT, kernel_id=ident)
-        with patch.object(
-            kernel_store, "referenced_kernels", return_value=(set(), {ident})
-        ):
+        with _used(ident=ident):
             _build(d, b"rebuilt")
         assert kernel_problem(vm) is None
         assert check_kernel(vm) is None
@@ -498,12 +491,13 @@ class TestDoctor:
         _vm("co1-ok", k, kernel_id=kernel_identity(k))
         _vm("co1-bad", k, kernel_id="0:0")
         _vm("co1-gone", tmp_path / "k" / "vmlinuz-gone", kernel_id="1:1")
-        assert vm_commands._check_vm_kernels(fix=False) == (2, 0)
-        out = capsys.readouterr().out
+        issues, _, _ = settled(vm_commands._check_vm_kernels())
+        assert len(issues) == 2
+        out = "\n".join(issues)
         assert "co1-bad: kernel changed since create" in out
         assert "co1-gone: kernel file gone" in out
         assert "co1-ok" not in out
-        assert vm_commands._check_vm_kernels(fix=True) == (2, 2)
+        assert settled(vm_commands._check_vm_kernels(), fix=True)[2] == 2
 
 
 class TestVmSetCurrentKernel:
@@ -515,9 +509,7 @@ class TestVmSetCurrentKernel:
         d = tmp_path / "k"
         old = _build(d, b"one")
         _vm("co1-s", old, kernel_id=kernel_identity(old))
-        with patch.object(
-            kernel_store, "referenced_kernels", return_value=({str(old)}, set())
-        ):
+        with _used(old):
             new = _build(d, b"two")
         args = argparse.Namespace(
             name="co1-s", vcpus=None, mem=None, current_kernel=True
@@ -557,7 +549,7 @@ class TestClean:
         from tests.test_clean_command import _run_prune
 
         d = self._setup(tmp_targets)
-        with patch.object(kernel_store, "in_use", return_value=True):
+        with patch.object(Users, "keeps", return_value=True):
             unused = _build(d, b"unused")
             by_path = _build(d, b"by path")
             by_id = _build(d, b"by id")
@@ -579,7 +571,7 @@ class TestClean:
         self, tmp_path: Path, vmdir: Path
     ) -> None:
         d = tmp_path / "k"
-        with patch.object(kernel_store, "in_use", return_value=True):
+        with patch.object(Users, "keeps", return_value=True):
             old = _build(d, b"old")
             _build(d, b"new")
         info = vmdir.parent / "sockets" / "co1-u.info"
@@ -606,6 +598,10 @@ class TestPublish:
         from ltvm_pkg import release_package
 
         out = _make_fake_output(tmp_path)
+        # the second is what kernel_build keeps for crash dumps on this host
+        kept = ("vmlinuz-20261216T144710-ec8138", "vmlinux-dead175d780c")
+        for name in kept:
+            (out / "kernels" / "5.14-rhel9.7" / name).write_bytes(b"x")
         cmds: list[list[str]] = []
 
         class Done(Exception):
@@ -631,9 +627,10 @@ class TestPublish:
                 include_lustre=False,
             )
         (kern,) = [c for c in cmds if any("kernel-" in a for a in c)]
-        assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz-*" in kern
-        # what kernel_build keeps for crash dumps on this host
-        assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinux-*" in kern
+        kdir = "rocky9/x86_64/kernels/5.14-rhel9.7"
+        assert f"{kdir}/vmlinuz" in kern
+        assert kdir not in kern
+        assert not {f"{kdir}/{name}" for name in kept} & set(kern)
 
 
 @needs_host_tools
@@ -644,7 +641,7 @@ class TestPublishFetchRoundTrip:
         out = _make_fake_output(tmp_path)
         kdir = out / "kernels" / "5.14-rhel9.7"
         (kdir / CURRENT).unlink()
-        with patch.object(kernel_store, "in_use", return_value=True):
+        with patch.object(Users, "keeps", return_value=True):
             _build(kdir, b"older kernel")
             _build(kdir, b"current kernel")
         with patch.object(rp, "export_build_container"):
@@ -686,14 +683,10 @@ class TestPublishFetchRoundTrip:
                 shutil.copy(kasset, dest)
 
         with (
-            patch.object(rp, "_download", side_effect=fake_download),
+            patch.object(rp.download, "to_file", side_effect=fake_download),
             patch.object(rp, "_ensure_podman"),
             patch.object(rp, "load_container_archive", return_value="abc"),
-            patch.object(
-                kernel_store,
-                "referenced_kernels",
-                return_value=({str(booted)}, set()),
-            ),
+            _used(booted),
         ):
             rp.fetch_target("rocky9", "https://ex/m.json", fetched)
 

@@ -139,9 +139,7 @@ class TestQueue:
             "s2b": "done",
         }
 
-    def test_a_server_crashed_and_the_retry_passed(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_server_crashed_and_the_rest_passed(self, tmp_path: Path) -> None:
         nodes = ["cl1-c1", "cl1-oss1"]
         a = Attempt(tmp_path / "jobs/sanity", "s1", nodes)
         a.test("1")
@@ -150,7 +148,6 @@ class TestQueue:
         a.print("cl1-c1", "Lustre: lustre-OST0000: Connection was lost")
         a.write()
         b = Attempt(tmp_path / "jobs/sanity.retry", "s2", nodes)
-        b.test("2")
         b.test("3")
         b.finish()
         b.write()
@@ -161,7 +158,13 @@ class TestQueue:
                     "sanity",
                     ["1", "2", "3"],
                     [
-                        attempt(a, tmp_path, "crash", rebooted=["cl1-oss1"]),
+                        attempt(
+                            a,
+                            tmp_path,
+                            "crash",
+                            rebooted=["cl1-oss1"],
+                            interrupted="2",
+                        ),
                         attempt(b, tmp_path, "done", 2),
                     ],
                 )
@@ -169,13 +172,11 @@ class TestQueue:
         )
         doc = suite_results.document(tmp_path)
         agrees(tmp_path)
-        assert doc["session"]["status"] == "PASS"
-        assert doc["session"]["counts"] == {"PASS": 3}
-        first, second = [
-            t for t in doc["test_sets"][0]["subtests"] if t["name"] == "test_2"
-        ]
-        assert (first["status"], first["final"]) == ("CRASH", False)
-        assert (second["status"], second["final"]) == ("PASS", True)
+        assert doc["session"]["status"] == "FAIL"
+        assert doc["session"]["counts"] == {"PASS": 2, "CRASH": 1}
+        assert doc["test_sets"][0]["errors"] == []
+        first = by_name(doc)["2"]
+        assert (first["status"], first["final"]) == ("CRASH", True)
         assert first["crashed"] == ["cl1-oss1"]
         server = text_of(tmp_path, log_of(first, "console", "cl1-oss1"))
         assert "ASSERTION( oh->ot_handle ) failed" in server
@@ -184,6 +185,7 @@ class TestQueue:
         assert client.splitlines()[-1].endswith("Connection was lost")
         crash = doc["runs"][0]["crashes"][0]
         assert crash["node"] == "cl1-oss1" and crash["kind"] == "assertion"
+        assert crash["subtest"] == "test_2"
         assert first["error"] == crash["line"]
         assert crash["function"] == "osd_trans_start"
         assert crash["at"] == "osd_handler.c:1889"
@@ -204,6 +206,29 @@ class TestQueue:
                 "roles": ["client", "oss"],
             }
         ]
+
+    def test_a_subtest_passes_with_a_dead_server_and_the_next_hangs(
+        self, tmp_path: Path
+    ) -> None:
+        nodes = ["cl1-c1", "cl1-oss1"]
+        a = Attempt(tmp_path / "jobs/sanity", "s1", nodes)
+        a.start_test("1")
+        a.crash("cl1-oss1")
+        a.mute.add("cl1-oss1")
+        a.end_row("PASS", 9, 0, "")
+        a.start_test("2")
+        a.write()
+        crashed = attempt(
+            a, tmp_path, "crash", rebooted=["cl1-oss1"], interrupted="2"
+        )
+        queue(tmp_path, [job("sanity", ["1", "2"], [crashed])])
+        doc = suite_results.document(tmp_path)
+        agrees(tmp_path)
+        first, second = by_name(doc)["1"], by_name(doc)["2"]
+        assert (first["status"], second["status"]) == ("PASS", "CRASH")
+        assert first["crashed"] == ["cl1-oss1"] and "crashed" not in second
+        crash = doc["runs"][0]["crashes"][0]
+        assert (crash["node"], crash["subtest"]) == ("cl1-oss1", "test_1")
 
     def test_results_lost_with_the_client(self, tmp_path: Path) -> None:
         """A client that crashes loses what it had not written: the
@@ -422,6 +447,8 @@ class TestQueue:
             job("a", ["1"], [attempt(a, tmp_path, "done")]),
             job("b", ["2", "3"], [going], state="running"),
             job("c", ["4"], [], state="pending"),
+            # taken by a worker that still makes its machine
+            job("d", ["5"], [], state="running"),
         ]
         queue(tmp_path, jobs, finished=None)
         monkeypatch.setattr(
@@ -431,7 +458,8 @@ class TestQueue:
         assert doc["session"]["status"] == "RUNNING"
         assert doc["session"]["ended"] is None
         assert doc["test_sets"][0]["status"] == "RUNNING"
-        assert doc["test_sets"][0]["counts"] == {"FAIL": 1, "PENDING": 3}
+        assert doc["test_sets"][0]["counts"] == {"FAIL": 1, "PENDING": 4}
+        assert doc["test_sets"][0]["errors"] == []
         assert [r["verdict"] for r in doc["runs"]] == ["done", None]
         assert doc["runs"][1]["missing"] == []
         monkeypatch.undo()
@@ -620,6 +648,36 @@ class TestRun:
         assert doc["runs"][0]["missing"] == [
             {"kind": "console", "why": "no console was saved with this run"}
         ]
+
+    def test_an_older_ltvms_run_that_lost_its_results(
+        self, tmp_path: Path
+    ) -> None:
+        a = Attempt(tmp_path, "sanity-1", ["co1-single"])
+        a.test("1")
+        a.start_test("2")
+        a.crash("co1-single")
+        a.write(results=False)
+        (tmp_path / "inputs.json").unlink()
+        suite_results.note_status(tmp_path, run_id="sanity-1", state="crash")
+        doc = suite_results.document(tmp_path)
+        assert doc["test_sets"][0]["name"] == "sanity"
+        assert by_name(doc)["2"]["status"] == "CRASH"
+
+    def test_a_crash_in_a_later_round(self, tmp_path: Path) -> None:
+        """Its results have the rounds that passed."""
+        a = Attempt(tmp_path, "sanity-1", ["co1-single"])
+        a.test("1")
+        a.start_test("1")
+        a.crash("co1-single")
+        a.write()
+        suite_results.note_status(
+            tmp_path, run_id="sanity-1", state="crash", rebooted=["co1-single"]
+        )
+        doc = suite_results.document(tmp_path)
+        assert [
+            (t["name"], t["status"], t["final"])
+            for t in doc["test_sets"][0]["subtests"]
+        ] == [("test_1", "PASS", False), ("test_1", "CRASH", True)]
 
     def test_not_a_results_directory(self, tmp_path: Path) -> None:
         with pytest.raises(suite_results.NoResults, match="neither"):

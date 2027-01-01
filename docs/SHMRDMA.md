@@ -126,9 +126,11 @@ ltvm vm link co1-d eth2 up
   devices do not reconnect, so a daemon restart breaks every attached
   guest's device until that VM restarts. `ltvm vm shmrdmad stop`
   refuses while running VMs use it (`--force` overrides), and a daemon
-  built from older sources keeps running until stopped; `status` says
-  so. `ltvm doctor` reports running VMs whose daemon is gone or was
-  replaced since they started.
+  built from other sources than ltvm's keeps running until stopped.
+  `status` and `ltvm doctor` say so, and `ltvm install` and `ltvm doctor
+  --fix` replace it when no running VM uses it. `ltvm doctor` also
+  reports running VMs whose daemon is gone or was replaced since they
+  started.
 - **A daemon of your own.** `--shmrdma SOCKET` and `--nic
   shmnet:SOCKET` connect to a daemon you run yourself
   (`shmrdmad -s RDMA_SOCKET -n NET_SOCKET`, with its link fault
@@ -347,11 +349,12 @@ QEMU, see [Windows (WHPX)](#windows-whpx).
 `ltvm doctor --shmrdma [TARGET] [--kernel K]` checks everything these
 features need and `--fix` sets up what it can.  `create` and `start`
 refuse a VM whose features lack one, naming what is missing and that
-command; they never build anything themselves.
+command; they never build anything themselves.  The optional ones are
+notes and do not change doctor's exit code.
 
 | requirement | needed by | fixed by `doctor --fix` |
 |---|---|---|
-| a C compiler (shmrdmad is built on the host) | shmrdma, shmnet | installs gcc |
+| a C compiler (shmrdmad is built on the host) | shmrdma, shmnet | installs gcc; no where `CC` names a program that is not there |
 | QEMU with vhost-user-fs-pci | shmrdma | Linux: no, `sudo ltvm install --qemu --force`; macOS: installs ltvm's QEMU |
 | QEMU with memory-backend-memfd (memory-backend-shm on macOS) | shmrdma, shmnet | as above |
 | QEMU with the vhost-user netdev | shmnet | as above |
@@ -359,7 +362,7 @@ command; they never build anything themselves.
 | taskset (Linux) | --host-node | installs util-linux |
 | QEMU with libnuma, or numactl (Linux; optional: pinned vCPUs place most memory anyway) | --host-node | installs numactl |
 | TARGET's image built with the guest module (an old one may not be) | shmrdma | `ltvm build image --force` |
-| TARGET's kernel built with SMC (optional: without it SMC falls back to TCP) | SMC | `ltvm build kernel` with `--lustre-tree`, then the image |
+| TARGET's kernel built with SMC (optional: without it SMC falls back to TCP) | SMC | `ltvm build kernel` with `--lustre-tree`, then the image; no where the kernel's config cannot be read |
 
 `ltvm install` installs gcc and numactl with its other prerequisites.
 The daemon's node list (`[shmrdma] nodes`), when set, is checked too.
@@ -374,7 +377,9 @@ lists the configure flags and the two QEMU patches).  `ltvm install` and
 pinned in `ltvm_pkg/host_setup.py` (`_QEMU_MACOS_SHA256`), unpack it
 under `/opt/qemu/macos-<version>` and point
 `/opt/qemu/bin/qemu-system-aarch64` at it; Homebrew's QEMU stays for
-x86_64 guests and `qemu-img`.  It carries the few Homebrew libraries
+x86_64 guests and `qemu-img`.  A QEMU that you put there yourself is
+replaced by `ltvm install --qemu` only, never by a full install, an
+update or `doctor --fix`.  ltvm's carries the few Homebrew libraries
 it loads, so it runs without them.  Guest RAM is POSIX shared memory
 (`memory-backend-shm`) instead of a memfd, and the daemon runs on
 kqueue and pipes (`shmrdma/daemon/plat_macos.h`).  `--host-node` does

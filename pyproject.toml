@@ -42,6 +42,8 @@ pycodestyle.max-line-length = 100
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Prints every thread's stack when a test takes this long, in seconds.
+faulthandler_timeout = 240
 # tests/e2e/ holds root-filesystem scripts, not pytest tests: they
 # write to / and are run by hand inside a throwaway machine.  The
 # pytest e2e suite is tests/test_e2e/, which skips itself when not
@@ -49,6 +51,7 @@ pythonpath = ["."]
 addopts = "--cov=ltvm_pkg --cov-report=term-missing --ignore=tests/e2e"
 markers = [
     "e2e: end-to-end tests that require a real VM environment (KVM, ltvm, built images)",
+    "host_tools(name, ...): runs the real one of these commands that conftest.py refuses",
     "requirements: shmrdma tests that run the real requirement gate",
 ]
 

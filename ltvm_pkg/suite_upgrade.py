@@ -52,11 +52,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import deploy, suite_shape
-from .cli.util import EXIT_ERROR, EXIT_OK
+from . import deploy, lustre_mount, suite_shape
+from .cli.util import EXIT_ERROR, EXIT_OK, split_json_error
 from .lustre_build import staging_path
 from .lustre_version import tree_version
-from .queue_base import stop_child
+from .queue_base import stop_child, write_whole
 from .queue_ops import NotOurs, Ops
 from .suite_run import Unreachable, _ssh
 from .vm_cluster import _cluster_staging_fresh
@@ -307,6 +307,9 @@ class Chain:
                 text = f.read().decode(errors="replace")
         except OSError:
             text = ""
+        text, error = split_json_error(text)
+        if error:
+            return f"error: {error} (see {log})"
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         errors = [ln for ln in lines if ln.lower().startswith("error:")]
         last = (errors or [ln for ln in lines if ln[0] != "("] or ["failed"])[
@@ -382,11 +385,14 @@ class Chain:
     def mount(self, *, no_format: bool) -> None:
         targets = self.shape["mdts"] * self.shape["mds"]
         targets += self.shape["osts"] * self.shape["oss"]
-        limit = deploy.llmount_timeout(targets, zfs=bool(self.shape["zfs"]))
+        # llmount works out the same limit from the guest.  It also takes
+        # down what is mounted, and sweeps each node.
+        limit = lustre_mount.llmount_timeout(
+            targets, zfs=bool(self.shape["zfs"])
+        )
         self.must(
-            ["cluster", "llmount", self.name, "--timeout", str(limit)]
+            ["cluster", "llmount", self.name]
             + (["--no-format"] if no_format else []),
-            # It also takes down what is mounted, and sweeps each node.
             2 * limit + 600,
         )
 
@@ -497,7 +503,8 @@ class Chain:
             elif not counts.get("PASS"):
                 row["status"] = FAILED
                 step.fail(f"{suite}: no subtest passed")
-        if state == "running":
+        # A wait cut short leaves the suite running.
+        if state == "running" or data.get("cut_short"):
             raise StepFailed(f"{suite} may still be running")
 
     def unmount(self) -> str:
@@ -578,14 +585,13 @@ class Chain:
             t0 = time.monotonic()
             try:
                 self.run_step(step)
-            except StepFailed as e:
+            except (StepFailed, OSError) as e:
                 step.fail(str(e))
                 stop = f"{step.name} failed: {e}"
             step.seconds = round(time.monotonic() - t0)
             self.say(f"  {step.status}" + (step.reason and f": {step.reason}"))
             self.save()
-        self.save()
-        return all(s.status == PASSED for s in self.steps)
+        return self.save() and all(s.status == PASSED for s in self.steps)
 
     def report(self) -> dict[str, Any]:
         return {
@@ -597,10 +603,15 @@ class Chain:
             "steps": [asdict(s) for s in self.steps],
         }
 
-    def save(self) -> None:
-        tmp = self.out / f".{STATE}"
-        tmp.write_text(json.dumps(self.report(), indent=1) + "\n")
-        tmp.replace(self.out / STATE)
+    def save(self) -> bool:
+        """A full disk does not end the chain: the report is printed too."""
+        path = self.out / STATE
+        try:
+            write_whole(path, json.dumps(self.report(), indent=1) + "\n")
+        except OSError as e:
+            self.say(f"cannot write {path}: {e.strerror}")
+            return False
+        return True
 
 
 def _versions(step: Step) -> str:

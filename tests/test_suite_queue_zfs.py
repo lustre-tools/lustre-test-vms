@@ -14,6 +14,7 @@ from ltvm_pkg import (
     queue_command,
     queue_ops,
     queue_plan,
+    sizes,
     suite_fork,
     suite_needs,
     suite_plan,
@@ -42,7 +43,10 @@ def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def _plan(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], *extra: str
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    *extra: str,
+    suite: str = "fixture",
 ) -> tuple[dict[str, Any], str]:
     tree = _tree(
         tmp_path,
@@ -51,7 +55,7 @@ def _plan(
             "fixture.d/test_2.ltsh": HEADER,
         },
     )
-    argv = ["suite", "queue", "fixture", "--lustre-tree", str(tree)]
+    argv = ["suite", "queue", suite, "--lustre-tree", str(tree)]
     args = ltvm.build_parser().parse_args(
         [*argv, "--dry-run", "--json", *extra]
     )
@@ -164,6 +168,23 @@ def test_a_header_run_time_reaches_the_plan(
     assert weights["1"] == suite_plan.DEFAULT_SUBTEST_SECONDS
 
 
+def test_an_ldiskfs_shape_of_a_zfs_queue_has_its_times(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They are under its own backend, not under the queue's."""
+    monkeypatch.setattr(queue_plan, "zfs_shape_problem", lambda *_: None)
+    key = "ldiskfs@cluster:zfs=-1"
+    (tmp_path / "timings.json").write_text(
+        json.dumps({"version": 2, "fstypes": {key: {"fixture": {"1": [500]}}}})
+    )
+    shape = ("--shape", "alt=cluster:mdt_fs=ldiskfs,ost_fs=ldiskfs")
+    plan, _ = _plan(tmp_path, capsys, "--zfs", *shape, suite="fixture@alt")
+    weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}
+    assert weights["1"] == 500
+
+
 @pytest.mark.parametrize(
     "need",
     [
@@ -185,3 +206,17 @@ def test_a_machine_nobody_has_is_not_built(
     cfg: dict[str, Any] = {"shapes": ss.shapes_from_args([], {})}
     with pytest.raises(ss.ShapeError, match="is over"):
         suite_needs.fit("a", "single", needs, cfg)
+
+
+def test_the_planner_has_creates_limit_on_a_disk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two planners had a 100 GiB of their own."""
+    monkeypatch.setattr(sizes, "DISK_MAX", 2 << 30)
+    suite_needs._check_ceilings({"disk": "2G"}, {"disk": "1G"})
+    with pytest.raises(ss.ShapeError, match="disk=3G is over 2G"):
+        suite_needs._check_ceilings({"disk": "3G"}, {"disk": "1G"})
+    package = Path(suite_needs.__file__).parent
+    assert [
+        f.name for f in package.rglob("*.py") if "100 << 30" in f.read_text()
+    ] == []

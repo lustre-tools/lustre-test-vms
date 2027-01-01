@@ -485,7 +485,7 @@ class TestQueue:
         ops.start("vm1", _job("sanity", ["1"], 60), "rid")
         assert got["random_seed"] is None and got["random_record"] is None
 
-    def test_crash_retries_from_the_crashed_subtest_in_run_order(
+    def test_a_crash_goes_on_after_the_crashed_subtest_in_run_order(
         self, tmp_path: Path
     ) -> None:
         tests = ["1", "2", "3", "4", "5", "6"]
@@ -500,7 +500,7 @@ class TestQueue:
                         "results": [(t, "PASS", 1) for t in done],
                         "unfinished": crashed,
                     },
-                    _pass(order[2:]),
+                    _pass(order[3:]),
                 ]
             }
         )
@@ -508,12 +508,13 @@ class TestQueue:
         q.run()
         job = jobs[0]
         assert job.state == "done"
-        assert job.attempts[1]["only"] == order[2:]
+        assert job.attempts[0]["interrupted"] == crashed
+        assert job.attempts[1]["only"] == order[3:]
         s = queue_summary.summarize(tmp_path, q.state)
-        assert s["suites"][0]["pass"] == 6
+        assert s["suites"][0]["pass"] == 5
         assert s["random_order"]["seed"] == SEED
 
-    def test_hang_retries_after_the_hung_subtest_in_run_order(
+    def test_a_hang_goes_on_after_the_hung_subtest_in_run_order(
         self, tmp_path: Path
     ) -> None:
         tests = ["1", "2", "3", "4", "5"]

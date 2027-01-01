@@ -46,9 +46,30 @@ ltvm cluster list
 sudo ltvm cluster destroy co2
 ```
 
+`ltvm list`, `cluster list` and `cluster status` get a node's state from
+`node_state`, and nowhere else.  In the JSON of the cluster commands
+`state` is "up", "down", "missing", "corrupt" or "unknown" (its host does
+not answer), and "up" means that it has a QEMU.  `paused` says why a guest
+that is up does not run, "off" or QEMU's run state, as in `ltvm list`; the
+text shows that instead.
+
 `cluster exec <role>` fans out across every node holding the role and
 exits non-zero if any node did; `cluster ssh <role>` opens a session on
-the first, since it execs a single interactive ssh.
+the first, since it execs a single interactive ssh.  `cluster exec` and
+`vm exec` run a command through `vm_commands.exec_on`: a VM that is down
+gives 4 at once, output appears as it comes, and a connection lost in the
+middle names the commands that show a crash.
+
+A cluster ends with `cluster destroy`, with the destroy of its last
+node, when a new one of the name replaces it, or in `ltvm doctor --fix`.
+All of these call `vm_commands.forget_cluster`, the only code that
+removes a `.cluster` file.  They do it under the lock that `cluster
+create` records a cluster under (`_info_lock` of its name), and look
+there again whether its VMs are gone (`forget_if_gone`), since there may
+be a new cluster of the name.  Anything else this host keeps under a
+cluster's name (now its memory snapshots and its power service's port)
+goes there, or the next cluster of the name finds it
+(`tests/test_forget_cluster.py`).
 
 ## Deploying to some of the nodes
 
@@ -61,7 +82,8 @@ used to mean only `llmount.sh --server-only` and required `--mount`,
 while still building the tree for every node's target, the client's
 included; with `--mount` it still mounts the servers only.
 `cluster deploy --node VM` (repeatable) does the same for any nodes.
-A deploy unloads Lustre on the nodes it touches, so
+A deploy unloads Lustre on the nodes it touches, their clients first
+([deploy.md](deploy.md)), so
 unmount first (`cluster llumount`).  No deploy formats anything without
 `--mount`; `cluster llmount --no-format` mounts what the disks hold
 (`NOFORMAT` in the environment, since 2.15's llmount.sh takes no
@@ -136,11 +158,9 @@ node's llmount.sh lacks the option, ltvm sources test-framework.sh and
 runs `formatall; setupall server_only` itself, which setupall has long
 supported.
 
-Every cluster mount is then checked (`_check_mounted`): the targets
-mounted across the server nodes must number `expected_targets()` and,
-unless servers-only, the node it ran on must have a client, or the
-command fails.  llmount.sh's exit status alone proves nothing: master's
-prints its usage and exits 0 on an option it does not know.
+The rest of a mount is the same for a single VM:
+[deploy.md](deploy.md), "Mounting: one path", which also says what
+`llmount` of a cluster's node does.
 
 ## MDT placement
 

@@ -5,18 +5,31 @@ is run here only against a scratch directory standing in for the guest."""
 from __future__ import annotations
 
 import argparse
+import itertools
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-from ltvm_pkg import suite_run, suite_trim
+from ltvm_pkg import (
+    deploy,
+    lustre_mount,
+    suite_flake,
+    suite_plan,
+    suite_run,
+    suite_trim,
+    vm_claim,
+    vm_net,
+)
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
@@ -24,6 +37,7 @@ from ltvm_pkg.vm_state import (
     VMNotFound,
 )
 from tests.host_marks import needs_gnu_sed
+from tests.ltvm_script import load_ltvm
 
 FIXTURE = Path(__file__).parent / "fixtures" / "suite" / "results.yml"
 RID = "sanity-20261008-120000"
@@ -352,6 +366,7 @@ class TestRunScript:
         monkeypatch.setattr(
             suite_run, "_ensure_layout", lambda t, *_a: layouts.append(t.name)
         )
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
         monkeypatch.setattr(suite_run, "run_script", launch)
         with pytest.raises(Launched):
             suite_run.start(
@@ -686,6 +701,11 @@ class TestRunScript:
         auster.chmod(0o755)
         d = root / RID
         d.mkdir(parents=True)
+        # Not this host's: run.sh asks it for the clients to unmount.
+        lctl = tmp_path / "bin" / "lctl"
+        lctl.parent.mkdir()
+        lctl.write_text("#!/bin/sh\n")
+        lctl.chmod(0o755)
         script = suite_run.run_script(
             RID,
             str(libdir),
@@ -693,7 +713,12 @@ class TestRunScript:
             suite_run.RunOptions(only="42a 39r", env=["SHARED_KEY=true"]),
         )
         (d / "run.sh").write_text(script)
-        subprocess.run(["bash", str(d / "run.sh")], check=True, timeout=30)
+        subprocess.run(
+            ["bash", str(d / "run.sh")],
+            check=True,
+            timeout=30,
+            env={**os.environ, "PATH": f"{lctl.parent}:{os.environ['PATH']}"},
+        )
 
         assert (tests / "cfg" / "local.sh").read_text() == (
             "OSTCOUNT=2\nCLEANUP_DM_DEV=false\n"
@@ -1063,6 +1088,7 @@ class TestClassify:
             "current": "== sanity test 42a: x ===",
             "boots": {},
             "clock_stopped": False,
+            "progress": {},
             "powered": set(),
             "crashed_off": set(),
         }
@@ -1121,11 +1147,15 @@ class TestClassify:
             (root / rid).mkdir(parents=True)
             (root / rid / "started").write_text("100\n")
         (root / "a-done" / "done").write_text("rc=0\n")
+        os.utime(root / "a-done" / "done", (400, 400))
         (root / "a-done" / "pid").write_text("1\n")
         run_sh = root / "b-running" / "run.sh"
         run_sh.write_text("sleep 60\n")
         (root / "b-running" / "out").write_text(
-            "== sanity test 1: one ==\n== sanity test 2: two ==\nnoise\n"
+            "== sanity test 1: one == 12:00:00 (150)\nPASS 1 (3s)\n"
+            "== sanity test 1a: a (b) == 12:00:03 (153)\nFAIL 1a (12s)\n"
+            "SKIP 1b (0s)\nPASS or not (4s)\n"
+            "== sanity test 2: two == 12:00:20 (170)\nnoise\n"
         )
         proc = subprocess.Popen(["bash", str(run_sh)])
         dead = subprocess.Popen(["true"])
@@ -1157,8 +1187,17 @@ class TestClassify:
             "b-running": "running",
             "c-died": "died",
         }
-        cur = next(x for x in runs if x["id"] == "b-running")["current"]
-        assert cur == "== sanity test 2: two =="
+        b = next(x for x in runs if x["id"] == "b-running")
+        assert b["current"] == "== sanity test 2: two == 12:00:20 (170)"
+        s = suite_run.classify(b, 200, {})
+        assert (s.took, s.test_took) == (100, 30)
+        assert (s.passed, s.skipped, s.failed) == (1, 1, ["1a (12s)"])
+        assert s.counts() == "1 passed, 1 failed, 1 skipped"
+        a = next(x for x in runs if x["id"] == "a-done")
+        s = suite_run.classify(a, 9000, {})
+        # What it took, however long ago it ended.
+        assert (s.took, s.age, s.test_took) == (300, 8900, None)
+        assert s.counts() == ""
         assert [x["id"] for x in suite_run.parse_probe(single.stdout)[2]] == [
             "c-died"
         ]
@@ -1255,8 +1294,8 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         dp,
         "configure_test_disks",
-        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", before="", pi_vm=None: (
-            disks.append((ip, mdt, ost, disk_size_bytes, os_family))
+        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", **kw: (
+            disks.append((ip, mdt, ost, disk_size_bytes, os_family)) or ""
         ),
     )
     t.disks = disks  # type: ignore[attr-defined]
@@ -1278,6 +1317,73 @@ def _run_args(**kw: Any) -> argparse.Namespace:
     )
     base.update(kw)
     return argparse.Namespace(**base)
+
+
+class TestAMachineThatWasThere:
+    """suite run, and suite flake --on, put a suite on a machine that
+    they did not make."""
+
+    @pytest.fixture(params=["run", "flake"])
+    def start(
+        self,
+        request: pytest.FixtureRequest,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> Callable[[], int]:
+        """The command, which ends with 77 where it would start."""
+
+        def started(*a: Any, **kw: Any) -> None:
+            sys.exit(77)
+
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+        monkeypatch.setattr(suite_run, "results_dest", started)
+        monkeypatch.setattr(suite_flake.Farm, "run", started)
+        argv = {
+            "run": ["run", "co1-single", "sanity"],
+            "flake": ["flake", "sanity", "56x", "--on", "co1-single"]
+            + ["--dir", str(tmp_path / "farm")],
+        }[request.param]
+        args = load_ltvm().build_parser().parse_args(["suite", *argv])
+
+        def run() -> int:
+            try:
+                return int(args.func(args))
+            except SystemExit as e:
+                return int(str(e.code))
+
+        return run
+
+    def test_free(self, start: Callable[[], int]) -> None:
+        assert start() == 77
+
+    def test_claimed_by_another_session(
+        self, start: Callable[[], int], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        vm_claim.claim("co1-single", owner="claude:other")
+        assert start() == 1
+        assert "claude:other" in capsys.readouterr().err
+
+    def test_down(
+        self,
+        start: Callable[[], int],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(suite_run, "is_running", lambda vm: False)
+        assert start() == suite_run.EXIT_UNREACHABLE
+        assert "not running" in capsys.readouterr().err
+
+    def test_a_suite_runs_there(
+        self,
+        start: Callable[[], int],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        going = suite_run.RunStatus("sanityn-1", "running")
+        monkeypatch.setattr(suite_run, "query", lambda t: [going])
+        assert start() == 1
+        assert "sanityn-1 is still running on" in capsys.readouterr().err
 
 
 class TestCmdRun:
@@ -1327,6 +1433,26 @@ class TestCmdRun:
             ("10.0.0.5", 2, 4, 3 << 30, "rhel")
         ]
 
+    def test_writes_a_vms_own_lnet_too(
+        self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: only a deploy and llmount did, so the suites of a
+        --shmrdma VM from a fetched image mounted an MGS NID that its
+        LNet has no route to."""
+        vm = suite_run.VMInfo.load("co1-single")
+        vm.shmrdma = "auto"
+        monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+        monkeypatch.setattr(
+            suite_run.vm_claim, "require_all", lambda vms, verb: None
+        )
+        config = Mock(return_value="")
+        monkeypatch.setattr(deploy, "configure_vm", config)
+        assert suite_run.cmd_suite_run(_run_args()) == 0
+        config.assert_called_once_with(
+            vm, "rhel", before=suite_run._CHECK_CLOCK, lnet_required=False
+        )
+
     @pytest.mark.parametrize(
         ("rc", "status", "said"),
         [
@@ -1335,7 +1461,7 @@ class TestCmdRun:
                 suite_run.EXIT_UNREACHABLE,
                 "co2-c1 is unreachable: No route",
             ),
-            (1, suite_run.EXIT_ERROR, "has no cluster block"),
+            (1, suite_run.EXIT_ERROR, "has no cluster configuration"),
         ],
     )
     def test_an_unreachable_node_is_not_one_without_a_cluster_block(
@@ -1433,6 +1559,67 @@ class TestCmdRun:
             )
             assert rpc.stdout.strip() == node
 
+    @pytest.mark.parametrize(
+        "kw, unmounts",
+        [
+            ({}, True),
+            ({"keep_mounted": True}, True),
+            ({"keep_mounted": True, "reuse": True}, False),
+            ({"fork_mount": "mounted.env"}, False),
+            ({"fresh_mount": True}, False),
+        ],
+    )
+    def test_cluster_clients_are_unmounted_before_the_run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        kw: dict[str, Any],
+        unmounts: bool,
+    ) -> None:
+        """On every other node, before run.sh stops a server, unless the
+        run takes over the mount or there is none.  run.sh unmounts its
+        own, and does not leave a program on it running."""
+        from ltvm_pkg import cluster_failover, vm_commands
+
+        nodes = ["co2-c1", "co2-c2", "co2-mds"]
+        did: list[Any] = []
+
+        def ssh(
+            node: str,
+            command: str,
+            *,
+            stdin: str | None = None,
+            timeout: int = 60,
+        ) -> subprocess.CompletedProcess:
+            if stdin is not None:
+                did.append("run.sh")
+            return subprocess.CompletedProcess([], 0, "boot-id\n", "")
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        monkeypatch.setattr(suite_run.ClusterInfo, "load", lambda _: object())
+        monkeypatch.setattr(
+            cluster_failover, "require_no_moved_facets", lambda *_: None
+        )
+        monkeypatch.setattr(
+            suite_run.VMInfo,
+            "load",
+            lambda name: SimpleNamespace(
+                name=name, ost_pi="", disk_prealloc="full"
+            ),
+        )
+        monkeypatch.setattr(
+            vm_commands, "_os_family_for_vm", lambda vm, _: "rhel"
+        )
+        monkeypatch.setattr(
+            "ltvm_pkg.deploy.unmount_clients", lambda n: did.append(list(n))
+        )
+        suite_run.start(
+            suite_run.SuiteTarget("co2", "cluster", nodes[0], nodes),
+            RID,
+            "sanity",
+            suite_run.RunOptions(**kw),
+        )
+        assert did == [["co2-c2", "co2-mds"], "run.sh"][not unmounts :]
+
     def test_refuses_a_cluster_never_deployed(
         self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1444,7 +1631,7 @@ class TestCmdRun:
 
         def no_block(node, command, *, stdin=None, timeout=60):  # type: ignore[no-untyped-def]
             calls.append(command)
-            rc = 1 if command.startswith("grep -qF") else 0
+            rc = 1 if command.endswith(lustre_mount.HAS_BLOCK) else 0
             return subprocess.CompletedProcess([], rc, "", "")
 
         monkeypatch.setattr(suite_run, "_ssh", no_block)
@@ -1453,6 +1640,7 @@ class TestCmdRun:
         )
         with pytest.raises(SystemExit):
             suite_run.cmd_suite_run(_run_args(target="co2"))
+        assert any(c.endswith(lustre_mount.HAS_BLOCK) for c in calls)
         assert not any("keyctl" in c for c in calls)
 
     def test_refuses_while_another_run_is_going(
@@ -1543,7 +1731,7 @@ class TestCmdRun:
             ]
         )
         monkeypatch.setattr(
-            suite_run, "query", lambda t, rid=None: next(states)
+            suite_run, "query", lambda t, rid=None, **kw: next(states)
         )
         monkeypatch.setattr(suite_run.time, "sleep", lambda s: None)
 
@@ -1590,7 +1778,7 @@ class TestCmdRun:
         )
         states = iter([[], [suite_run.RunStatus(RID, "done", rc=0)]])
         monkeypatch.setattr(
-            suite_run, "query", lambda t, rid=None: next(states)
+            suite_run, "query", lambda t, rid=None, **kw: next(states)
         )
         dests: list[Path] = []
         monkeypatch.setattr(
@@ -1714,7 +1902,170 @@ class TestResultsPlace:
         assert suite_run.results_dest("/r", "co2", RID) == Path("/r")
 
 
+class TestCutShort:
+    """`suite run --wait` when the run hangs or a node goes away."""
+
+    NODES = ["co2-c1", "co2-mds", "co2-oss"]
+
+    @pytest.fixture(autouse=True)
+    def _guest(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.t = suite_run.SuiteTarget(
+            "co2", "cluster", self.NODES[0], self.NODES
+        )
+        self.dest = tmp_path / "results"
+        self.captured: list[dict[str, Any]] = []
+        self.panicked: set[str] = set()
+        self.now = 0.0
+
+        def collect(t: Any, rid: str, dest: Path, *a: Any, **kw: Any) -> None:
+            assert kw["final"] is False
+            logs = dest / "logs" / "x"
+            logs.mkdir(parents=True)
+            shutil.copy(FIXTURE, logs / "results.yml")
+
+        def pause(t: Any, rid: str, seconds: int) -> None:
+            self.now += seconds
+
+        monkeypatch.setattr(
+            suite_run.suite_watch, "usual_seconds", lambda suite, test: None
+        )
+        monkeypatch.setattr(suite_run, "collect", collect)
+        monkeypatch.setattr(suite_run.run_record, "write", lambda *a: None)
+        monkeypatch.setattr(suite_run.run_console, "save", lambda *a: {})
+        monkeypatch.setattr(
+            "ltvm_pkg.failure_capture.capture",
+            lambda t, rid, dest, **kw: self.captured.append(kw),
+        )
+        monkeypatch.setattr(suite_run, "_pause", pause)
+        monkeypatch.setattr(
+            suite_run,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: self.now,
+                time=lambda: 1000 + self.now,
+                strftime=lambda f: "12:00:00",
+            ),
+        )
+        self.monkeypatch = monkeypatch
+
+    def _wait(
+        self, json: bool = False, unreachable: Any = list, **status: Any
+    ) -> int:
+        if isinstance(unreachable, list):
+            nodes = unreachable
+            unreachable = lambda: nodes  # noqa: E731
+
+        def query(t: Any, rid: str, **kw: Any) -> list[suite_run.RunStatus]:
+            return [
+                suite_run.RunStatus(
+                    RID,
+                    "running",
+                    current="== sanity test 1: x ==",
+                    unreachable=unreachable(),
+                    **status,
+                )
+            ]
+
+        self.monkeypatch.setattr(suite_run, "query", query)
+        watch = suite_run.suite_watch.Watch(
+            [], "sanity", minutes=5, clock=lambda: self.now
+        )
+        watch.panicked = self.panicked
+        return suite_run._wait_and_collect(
+            self.t, RID, None, json, self.dest, watch=watch
+        )
+
+    def test_a_hang_saves_the_nodes_and_ends_the_wait(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import json
+
+        assert self._wait(failed=["0a (3s)"]) == suite_run.EXIT_HUNG
+        assert 300 < self.now <= 300 + suite_run.POLL_SECONDS
+        assert self.captured == [{"stuck": True, "rebooted": []}]
+        out, err = capsys.readouterr()
+        assert "12:00:00 FAIL 0a (3s)" in out
+        assert "sanity test 1 has run for 5m" in err
+        assert "`ltvm cluster stop co2`" in err
+        assert "2 pass, 1 fail, 2 skip" in out
+        session = json.loads((self.dest / "results.json").read_text())[
+            "session"
+        ]
+        assert session["fail_reasons"] == ["sanity test 1 has run for 5m"]
+
+    def test_a_server_that_crashed_ends_the_wait_at_once(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The run is on a client, which goes on."""
+        assert self._wait(rebooted=["co2-oss"]) == suite_run.EXIT_ERROR
+        assert self.now == 0
+        assert self.captured == [{"stuck": True, "rebooted": ["co2-oss"]}]
+        err = capsys.readouterr().err
+        assert "co2-oss crashed under the run" in err
+        assert "crash-collect co2-oss" in err
+
+    def test_a_server_that_stays_silent(self) -> None:
+        self.monkeypatch.setattr(suite_run.suite_watch, "LOST_SECONDS", 120)
+        rc = self._wait(unreachable=["co2-mds"])
+        assert rc == suite_run.EXIT_UNREACHABLE
+        assert 120 < self.now < 300
+
+    def test_a_server_that_panics_and_stays_down_crashed(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.panicked = {"co2-oss"}
+        rc = self._wait(unreachable=["co2-oss"])
+        assert (rc, self.now) == (suite_run.EXIT_ERROR, 0)
+        assert "co2-oss crashed under the run" in capsys.readouterr().err
+
+    def test_a_node_the_run_powered_off_is_not_silent(self) -> None:
+        self.monkeypatch.setattr(suite_run.suite_watch, "LOST_SECONDS", 120)
+        rc = self._wait(unreachable=["co2-mds"], powered=["co2-mds"])
+        assert rc == suite_run.EXIT_HUNG
+
+    def test_servers_down_in_turn_are_not_silent(self) -> None:
+        self.monkeypatch.setattr(suite_run.suite_watch, "LOST_SECONDS", 60)
+        down = itertools.cycle(["co2-mds", "co2-oss"])
+        rc = self._wait(unreachable=lambda: [next(down)])
+        assert rc == suite_run.EXIT_HUNG
+
+    def test_json(self, capsys: pytest.CaptureFixture[str]) -> None:
+        import json
+
+        assert self._wait(json=True) == suite_run.EXIT_HUNG
+        data = json.loads(capsys.readouterr().out)
+        assert data["cut_short"] == "sanity test 1 has run for 5m"
+        assert data["status"]["state"] == "timeout"
+
+
 class TestCmdStatus:
+    def test_says_how_a_run_is_going(
+        self,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        failed = "".join(f"{i} (1s)," for i in range(12))
+        guest = FakeGuest(
+            "node\t4000\t9000\n"
+            f"progress\tsanity-a\t1500\t1600\t7\t2\t{failed}\n"
+            "run\tsanity-a\t1\t0\t1000\t\n"
+            "progress\tsanity-b\t3900\t\t3\t0\t\n"
+            "run\tsanity-b\t\t1\t3400\t== sanity test 5: x ==\n"
+        )
+        monkeypatch.setattr(suite_run, "_ssh", guest)
+        suite_run.cmd_suite_status(
+            argparse.Namespace(target="co1-single", run_id=None, json=False)
+        )
+        a, fails, b, current = capsys.readouterr().out.splitlines()
+        assert a.split() == (
+            "sanity-a done rc=1 10m 7 passed, 12 failed, 2 skipped".split()
+        )
+        assert fails.startswith("  failed: 0 (1s), 1 (1s), ")
+        assert fails.endswith("9 (1s) and 2 more")
+        assert b.split() == "sanity-b running 10m 3 passed".split()
+        assert current == "  == sanity test 5: x == (for 100s)"
+
     def test_lists_runs(
         self,
         vm_target: suite_run.SuiteTarget,
@@ -1871,6 +2222,64 @@ class TestCmdCollect:
         assert f"results in {dests[0]}" in out
 
 
+@pytest.mark.parametrize("command", ["run --wait", "collect"])
+@pytest.mark.parametrize(
+    ("kind", "nodes", "options", "key"),
+    [
+        ("vm", "co1-single", {}, "ldiskfs"),
+        ("cluster", "co9-c1 co9-oss1", {}, None),
+        # A cluster's run, collected by the name of its node.
+        ("vm", "co9-c1 co9-oss1", {}, None),
+        # As the queue files a shape with slow=1.
+        ("vm", "co1-single", {"slow": True}, "ldiskfs@single:slow=1"),
+        ("vm", "co1-single", {"env": ["SLOW=yes"]}, "ldiskfs@single:slow=1"),
+    ],
+)
+def test_times_go_where_a_queues_plan_looks_for_them(
+    vm_target: suite_run.SuiteTarget,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    command: str,
+    kind: str,
+    nodes: str,
+    options: dict[str, Any],
+    key: str | None,
+) -> None:
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+    monkeypatch.chdir(tmp_path)
+    vm_target.kind = kind
+    monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+    done = suite_run.RunStatus(RID, "done", rc=0)
+    monkeypatch.setattr(suite_run, "query", lambda t, rid=None, **kw: [done])
+
+    def collect(t: Any, rid: str, dest: Path, *a: Any, **kw: Any) -> None:
+        (dest / "logs").mkdir(parents=True)
+        shutil.copy(FIXTURE, dest / "logs" / "results.yml")
+        boots = "".join(f"{n}=b0\n" for n in nodes.split())
+        (dest / "boots").write_text(boots)
+        (dest / "run.sh").write_text(
+            suite_run.run_script(
+                rid, "/lib", "sanity", suite_run.RunOptions(**options)
+            )
+        )
+
+    monkeypatch.setattr(suite_run, "collect", collect)
+    if command == "collect":
+        suite_run.cmd_suite_collect(
+            argparse.Namespace(
+                target="co1-single", run_id=RID, results_dir=None, json=False
+            )
+        )
+    else:
+        monkeypatch.setattr(suite_run, "require_free", lambda *a: None)
+        monkeypatch.setattr(suite_run, "start", lambda *a, **kw: None)
+        suite_run.cmd_suite_run(_run_args(wait=True))
+    got = suite_plan.TimingStore().load()["fstypes"]
+    assert list(got) == ([key] if key else [])
+    if key:
+        assert got[key]["sanity"]["39r"] == [12]
+
+
 def test_cli_maps_a_missing_target_to_not_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1940,6 +2349,25 @@ class TestWaitFor:
             ["bash", "-c", cmd], capture_output=True, text=True, check=True
         )
         assert r.stdout == marker
+
+    @pytest.mark.skipif(
+        sys.platform == "darwin", reason="guest wait uses GNU tail"
+    )
+    def test_wait_script_keeps_the_time_and_the_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Which put what is seen in order, and say when a subtest is no
+        longer the one to blame."""
+        monkeypatch.setattr(suite_run, "run_dir", lambda _: str(tmp_path))
+        long = f"== sanity test 51f: {'x' * 120} ==== 12:00:01 (1798000001)\n"
+        end = "=== sanity: start cleanup 12:00:02 (1798000002) ===\n"
+        (tmp_path / "out").write_text(f"{long}PASS 51f (1s)\n{end}")
+        (tmp_path / "pid").write_text("2147483647\n")
+        cmd = suite_run.wait_command(RID, 5, progress=True)
+        r = subprocess.run(
+            ["bash", "-c", cmd], capture_output=True, text=True, check=True
+        )
+        assert r.stdout == long + end
 
     def test_run_sh_records_the_fstype(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
@@ -2027,3 +2455,28 @@ class TestMdtSkipNote:
         self._setup(monkeypatch, 1, "67\n")
         t = suite_run.SuiteTarget("c", "cluster", "c-c1", ["c-mds", "c-c1"])
         assert suite_run.mdt_skip_note(t, "replay-single", []) is None
+
+
+def test_a_suites_ssh_keeps_its_own_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its own process group, so that Ctrl-C at a queue does not kill it,
+    and no second try: a node that does not answer may have crashed."""
+    vm = SimpleNamespace(ssh_host="10.0.0.5")
+    monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+    refused = "ssh: connect to host 10.0.0.5 port 22: Connection refused\n"
+    runs: list[tuple[list[str], dict[str, Any]]] = []
+
+    def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        runs.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, 255, "", refused)
+
+    monkeypatch.setattr(vm_net, "run", run)
+    assert suite_run._ssh("n1", "cat", stdin="x", timeout=7).returncode == 255
+    ((cmd, kw),) = runs
+    assert kw["start_new_session"] is True
+    assert (kw["input"], kw["timeout"]) == ("x", 7)
+    # ssh takes the first value of an option.
+    first = {o.split("=")[0]: o for o in reversed(cmd) if "=" in o}
+    assert first["ConnectTimeout"] == "ConnectTimeout=10"
+    assert first["ServerAliveInterval"] == "ServerAliveInterval=15"

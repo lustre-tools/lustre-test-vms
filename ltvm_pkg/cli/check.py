@@ -11,18 +11,15 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import getpass
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
-import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 from ltvm_pkg import build_budget
 from ltvm_pkg import build_check as bc
@@ -47,23 +44,12 @@ TREE_BYTES = 2 * bc.GIB
 _MODULES = re.compile(r"^--- Compile complete: (\d+) kernel modules", re.M)
 
 
-def _raise_interrupt(signum: int, frame: Any) -> None:
-    # Once: a second SIGTERM must not cut short stopping the builds.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    raise KeyboardInterrupt
-
-
 def _work_dir(args: argparse.Namespace) -> Path:
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     if args.work_dir:
         return Path(args.work_dir).resolve()
-    try:
-        user = getpass.getuser()
-    except (KeyError, OSError):
-        # a CI container's arbitrary uid has no passwd entry
-        user = f"uid{os.getuid()}"
-    return (ARTIFACTS_DIR / ".build-check" / user).resolve()
+    return rb.user_dir(ARTIFACTS_DIR / ".build-check").resolve()
 
 
 def _configure_args(args: argparse.Namespace) -> list[str]:
@@ -110,11 +96,8 @@ def cmd_build_check(args: argparse.Namespace) -> int:
     from ltvm_pkg.release_package import load_saved_container
 
     use_json = args.json
-    out = sys.stderr if use_json else sys.stdout
 
-    def say(msg: str) -> None:
-        print(msg, file=out, flush=True)
-
+    say = rb.sayer(use_json)
     for name, low in (("jobs", 1), ("make_jobs", 1), ("max_errors", 0)):
         value = getattr(args, name)
         if value is not None and value < low:
@@ -363,75 +346,61 @@ def cmd_build_check(args: argparse.Namespace) -> int:
                     res.tree = copy
 
         first: dict[tuple[str, str | None, str], bc.Plan] = {}
-        old_term = signal.getsignal(signal.SIGTERM)
-        old_int = signal.getsignal(signal.SIGINT)
-        awake = None
-        try:
-            signal.signal(signal.SIGTERM, _raise_interrupt)
-            # Launched in the background, SIGINT can arrive ignored, and the
-            # builds would inherit that and skip their cleanup when stopped.
-            if old_int is signal.SIG_IGN:
-                signal.signal(signal.SIGINT, signal.default_int_handler)
-            awake = rb.stay_awake()
-            # Everything --prepare builds is built first, one at a time: a
-            # kernel build takes every CPU, outside what the slots allow.
-            for p in list(runnable):
-                if not p.missing():
-                    continue
-                # Apart from the build's log, whose errors are the result.
-                log = log_dir / f"{names[p]}.prepare.log"
-                t0 = time.monotonic()
-                try:
-                    why = prepare(p, log)
-                except KeyboardInterrupt:
-                    # runner.run stopped the child on its way out
-                    runner.stopping.set()
-                    why = "interrupted"
-                if why is None:
-                    continue
-                runnable.remove(p)
-                if runner.stopping.is_set():
-                    results[p] = bc.Result(p, bc.INTERRUPTED, log=log)
-                    break
-                try:
-                    text = log.read_text(errors="replace")
-                except OSError:
-                    text = ""
-                results[p] = bc.Result(
-                    p,
-                    bc.FAIL,
-                    time.monotonic() - t0,
-                    log=log,
-                    message=why,
-                    errors=bc.extract_errors(text, args.max_errors),
-                )
-            # --prepare can resolve two specs to one build (a short and a
-            # full kernel name); build it once.
-            for p in runnable:
-                first.setdefault((p.spec.target, p.kernel, p.arch), p)
-            once = list(first.values())
-            if once and not runner.stopping.is_set():
-                results.update(
-                    rb.run_parallel(
-                        once,
-                        slots.jobs,
-                        build,
-                        runner,
-                        one_per_target=False,
-                        failed=lambda p, why: bc.Result(
-                            p, bc.FAIL, message=why
-                        ),
+        with rb.unattended():
+            try:
+                # Everything --prepare builds is built first, one at a time: a
+                # kernel build takes every CPU, outside what the slots allow.
+                for p in list(runnable):
+                    if not p.missing():
+                        continue
+                    # Apart from the build's log, whose errors are the result.
+                    log = log_dir / f"{names[p]}.prepare.log"
+                    t0 = time.monotonic()
+                    try:
+                        why = prepare(p, log)
+                    except KeyboardInterrupt:
+                        # runner.run stopped the child on its way out
+                        runner.stopping.set()
+                        why = "interrupted"
+                    if why is None:
+                        continue
+                    runnable.remove(p)
+                    if runner.stopping.is_set():
+                        results[p] = bc.Result(p, bc.INTERRUPTED, log=log)
+                        break
+                    try:
+                        text = log.read_text(errors="replace")
+                    except OSError:
+                        text = ""
+                    results[p] = bc.Result(
+                        p,
+                        bc.FAIL,
+                        time.monotonic() - t0,
+                        log=log,
+                        message=why,
+                        errors=bc.extract_errors(text, args.max_errors),
                     )
-                )
-        except KeyboardInterrupt:
-            # outside prepare() and run_parallel(), which handle their own
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            runner.stop()
-        finally:
-            signal.signal(signal.SIGTERM, old_term)
-            signal.signal(signal.SIGINT, old_int)
-            if awake is not None:
-                awake.terminate()
+                # --prepare can resolve two specs to one build (a short and a
+                # full kernel name); build it once.
+                for p in runnable:
+                    first.setdefault((p.spec.target, p.kernel, p.arch), p)
+                once = list(first.values())
+                if once and not runner.stopping.is_set():
+                    results.update(
+                        rb.run_parallel(
+                            once,
+                            slots.jobs,
+                            build,
+                            runner,
+                            one_per_target=False,
+                            failed=lambda p, why: bc.Result(
+                                p, bc.FAIL, message=why
+                            ),
+                        )
+                    )
+            except KeyboardInterrupt:
+                # outside prepare() and run_parallel(), which handle their own
+                runner.stop()
         for p in runnable:
             q = first.get((p.spec.target, p.kernel, p.arch))
             if p not in results and q is not None and q in results:

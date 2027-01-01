@@ -12,7 +12,8 @@ Precedence, highest first:
 
 - ``LTVM_BUILD_TIMEOUT=<seconds>`` -- one user or one command;
 - ``[build] timeout = <seconds>`` in /etc/ltvm.conf -- the host;
-- the build's own default (``LUSTRE``, ``ZFS``, ``MOFED_KMODS``).
+- the build's own default (``LUSTRE``, ``ZFS``, ``MOFED_KMODS``,
+  ``MODULE``, ``TIMEWARP``, ``IMAGE_TOOLS``).
 
 ``0`` means no limit.  The kernel and image builds have none; they
 legitimately run for an hour or more.
@@ -33,6 +34,17 @@ ENV = "LTVM_BUILD_TIMEOUT"
 LUSTRE = 3600
 ZFS = 1800
 MOFED_KMODS = 1800
+# One module, in seconds (kfabric, shmrdma.ko); a cross build of
+# shmrdma.ko may first have to build the kernel's host programs.
+MODULE = 1800
+# The test tools and e2fsprogs of an image for the other architecture, whose
+# sources it fetches.
+IMAGE_TOOLS = 3600
+# One file, while the VM it is for waits with its locks held.
+TIMEWARP = 180
+
+# What podman gets to make a container and to remove it.
+_PODMAN_SECONDS = 120
 
 # Say what is wrong with a setting once per process, not once per build.
 _warned: set[str] = set()
@@ -85,6 +97,15 @@ def seconds(default: int) -> int:
 def podman_args(limit: int) -> list[str]:
     """``podman run`` arguments that apply *limit* (none for 0)."""
     return ["--timeout", str(limit)] if limit > 0 else []
+
+
+def host_seconds(cmd: list[str]) -> float | None:
+    """How long the podman that runs *cmd* may take, or None for ever.
+    podman counts its limit from the container's start, and can itself
+    hang before that or after."""
+    if "--timeout" not in cmd:
+        return None
+    return int(cmd[cmd.index("--timeout") + 1]) + _PODMAN_SECONDS
 
 
 def explain(limit: int, elapsed: float) -> str:

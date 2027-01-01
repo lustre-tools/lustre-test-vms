@@ -4,10 +4,10 @@ results / logs / timings / waits."""
 from __future__ import annotations
 
 import argparse
-from typing import Any
 
+from ltvm_pkg import real_nids
 from ltvm_pkg.cli.shared_args import Subparsers
-from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_NOT_FOUND, _emit_error, _error
+from ltvm_pkg.cli.util import EXIT_ERROR, run_handler
 from ltvm_pkg.completion import (
     complete_directories,
     complete_log_kinds,
@@ -20,24 +20,11 @@ from ltvm_pkg.completion import (
 
 
 def _call(name: str, args: argparse.Namespace) -> int:
-    """Run a suite_run handler, mapping its failures to exit codes.
-
-    Fetched by name at call time so tests can patch
-    ``ltvm_pkg.suite_run.cmd_suite_*``.
-    """
+    """Run a suite_run handler, fetched by name at call time so tests
+    can patch ``ltvm_pkg.suite_run.cmd_suite_*``."""
     from ltvm_pkg import suite_run
-    from ltvm_pkg.suite_run import TargetNotFound
-    from ltvm_pkg.vm_state import VMNotFound
 
-    fn: Any = getattr(suite_run, name)
-    try:
-        return int(fn(args))
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
-    except TargetNotFound as e:
-        return _emit_error(str(e), args.json, code=EXIT_NOT_FOUND)
-    except (VMNotFound, RuntimeError) as e:
-        return _error(str(e), args.json)
+    return run_handler(getattr(suite_run, name), args, args.json)
 
 
 def cmd_suite_run(args: argparse.Namespace) -> int:
@@ -165,6 +152,13 @@ def _budget_seconds(value: str) -> int:
     return seconds
 
 
+def _hang_minutes(text: str) -> float:
+    minutes = float(text)
+    if not 0 <= minutes < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 (off) or more")
+    return minutes
+
+
 def _random_seed(text: str) -> int:
     from ltvm_pkg.random_order import parse_seed
 
@@ -249,15 +243,7 @@ def _add_run_parser(
         help="Patch-level timeouts: ldlm_enqueue_min=20 on every node and "
         "RECOVERY_TIMEOUT=5; the recovery suites run 20-35%% faster",
     )
-    srp.add_argument(
-        "--real-nids",
-        dest="real_nids",
-        action="store_true",
-        help="Send each node's traffic to itself through its LND (socklnd, "
-        "o2iblnd) instead of 0@lo, so a single VM tests the network code; "
-        "works with --timewarp. Fails if the deployed Lustre still uses "
-        "0@lo (docs/REAL_NIDS.md)",
-    )
+    real_nids.OPTION.add_to(srp, cluster=False)
     srp.add_argument(
         "--random-order",
         dest="random_order",
@@ -294,6 +280,19 @@ def _add_run_parser(
         metavar="SECONDS",
         help="With --wait, stop waiting after SECONDS (the suite keeps "
         "running)",
+    )
+    srp.add_argument(
+        "--hang-minutes",
+        dest="hang_minutes",
+        type=_hang_minutes,
+        default=None,
+        metavar="M",
+        help="With --wait, a subtest that runs for M minutes is a hang: "
+        "every node's stacks and logs are saved and the wait ends, exit "
+        "6, with the run left as it is.  Default: 10 times what the "
+        "subtest usually takes, at least 30 minutes and at most an hour "
+        "over the usual; from 5 minutes when a node's kernel reports a "
+        "blocked task.  0: off",
     )
     srp.add_argument(
         "--require",
@@ -541,7 +540,8 @@ def _add_queue_parser(
             "for the purpose: each worker makes a machine of the shape the "
             "longest pending job wants, runs the jobs of that shape, and "
             "destroys it when none is left.  A machine that crashes or "
-            "hangs is remade and its job's remaining subtests are requeued."
+            "hangs is remade, and its job goes on with the subtests that had "
+            "not started.  No subtest is retried."
         ),
     )
     sqp.add_argument(
@@ -887,13 +887,7 @@ def _add_queue_parser(
         help="Patch-level timeouts for every job (see `suite run "
         "--short-timeouts`); --resume keeps it",
     )
-    sqp.add_argument(
-        "--real-nids",
-        dest="real_nids",
-        action="store_true",
-        help="Run every job with each node's own NIDs instead of 0@lo (see "
-        "`suite run --real-nids`); --resume keeps it",
-    )
+    real_nids.OPTION.add_to(sqp, cluster=False)
     sqp.add_argument(
         "--random-order",
         dest="random_order",
@@ -956,13 +950,22 @@ def _add_queue_parser(
         default=None,
         metavar="MINUTES",
         help="Limit on one job (default 4x its estimate, at least an hour "
-        "over it)",
+        "over it); a subtest has one of its own, --hang-minutes",
+    )
+    sqp.add_argument(
+        "--hang-minutes",
+        dest="hang_minutes",
+        type=_hang_minutes,
+        default=None,
+        metavar="M",
+        help="Limit on one subtest, past which it is a hang (default: from "
+        "what it usually takes, as `suite run --hang-minutes`; 0: off)",
     )
     sqp.add_argument(
         "--create-wait",
         dest="create_wait",
         type=int,
-        default=1800,
+        default=None,
         metavar="SECONDS",
         help="How long create waits for host memory (default 1800)",
     )
@@ -1122,7 +1125,16 @@ def _add_queue_parser(
         "recorded in DIR's lock, so no pkill is needed",
     )
     _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
-    sqp.set_defaults(func=cmd_suite_queue)
+    sqp.set_defaults(
+        func=cmd_suite_queue,
+        # For --resume and --set, which name the options that they ignore.
+        # So each default is one that no one can give.
+        option_defaults={
+            a.dest: (a.option_strings[0], a.default)
+            for a in sqp._actions
+            if a.option_strings and a.default is not argparse.SUPPRESS
+        },
+    )
 
 
 def _add_flake_parser(
@@ -1229,11 +1241,12 @@ def _add_flake_parser(
     sfp.add_argument(
         "--hang-minutes",
         dest="hang_minutes",
-        type=float,
-        default=30,
+        type=_hang_minutes,
+        default=None,
         metavar="M",
-        help="A batch in which no iteration ends for M minutes is a hang: "
-        "a reproduction, frozen like a failure (default 30; 0: off)",
+        help="An iteration that runs for M minutes is a hang: a "
+        "reproduction, frozen like a failure (default: from what the "
+        "subtest usually takes, as `suite run --hang-minutes`; 0: off)",
     )
     sfp.add_argument(
         "--dump",
@@ -1272,12 +1285,7 @@ def _add_flake_parser(
         action="store_true",
         help="As for suite run",
     )
-    sfp.add_argument(
-        "--real-nids",
-        dest="real_nids",
-        action="store_true",
-        help="As for suite run",
-    )
+    real_nids.OPTION.add_to(sfp, cluster=False)
     sfp.add_argument(
         "--max-remakes",
         dest="max_remakes",

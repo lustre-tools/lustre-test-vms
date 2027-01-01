@@ -8,8 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_setup, host_subids
+from ltvm_pkg import host_checks, host_setup, host_subids
 from ltvm_pkg.host_subids import missing as real_missing
+from tests.settled import settled
 
 
 @pytest.fixture
@@ -126,7 +127,17 @@ class TestEnsure:
 def test_doctor_reports_a_user_without_a_range(
     files: tuple[Path, Path],
 ) -> None:
-    lines = host_subids.doctor_report("carol", 1002)
-    assert lines and "no subuid or subgid range" in lines[0]
-    assert "sudo ltvm install" in lines[0]
-    assert host_subids.doctor_report("alice", 1000) == []
+    def doctor(user: str, uid: int) -> tuple[list[str], list[str], int]:
+        check = host_checks.CHECKS["subids"]
+        with (
+            patch.object(host_checks, "is_macos", return_value=False),
+            patch.object(host_checks.sys, "platform", "linux"),
+            patch("getpass.getuser", return_value=user),
+            patch("os.getuid", return_value=uid),
+        ):
+            return settled(check.say(check.look("192.168.100")))
+
+    (issue,), (how,), _ = doctor("carol", 1002)
+    assert "no subuid or subgid range" in issue
+    assert "sudo ltvm install" in how
+    assert doctor("alice", 1000)[0] == []

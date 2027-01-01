@@ -53,7 +53,9 @@ podman machine and is not checked.
 Finished builds go in a ledger in the work directory
 (`<artifacts>/.release-build/<user>`, with the Lustre clones).  Rerunning the
 same command with the same ltvm and Lustre commit skips them, so after
-a failure, fix the cause and run it again.  The ledger knows only those
+a failure, fix the cause and run it again.  Ctrl-C, SIGTERM or closing
+the terminal stops the running builds and their containers; `nohup`
+keeps the run going without the terminal.  The ledger knows only those
 two commits: an ltvm checkout with uncommitted changes skips nothing.
 
 After anything else changes, `--fresh` runs every build with
@@ -253,7 +255,7 @@ Publish refuses:
   Lustre, beside a separate Lustre asset, does not depend on it); the kernel's status and its per-input digests (it
   cannot recompute a kernel's Lustre patch inputs without the tree);
   `ltvm build release`'s check that the Lustre was built against this
-  kernel's Module.symvers; and the MOFED kmods' and the ZFS's own
+  kernel's Module.symvers, .config and vmlinux; and the MOFED kmods' and the ZFS's own
   staleness, which see a kernel rebuilt from other inputs or for
   another build generation, and an incomplete ZFS.  Each refusal names
   what to rebuild.  With `--lustre-tree`, the Lustre checked is that
@@ -263,6 +265,10 @@ Publish refuses:
   record this build generation (one recording none is current for
   builds, not for a release), and a ZFS that is the one targets.yaml
   declares, which the key covers;
+- a Lustre built with `--configure`, `--enable-server`,
+  `--disable-server`, `--lnds` or `--dkms`, when that is not what its
+  target says: whoever fetches a release expects the target's own.  A
+  staging from before these were recorded is not judged;
 - with `--no-lustre`, which ships no Lustre asset and so no ZFS, an
   image with Lustre baked into it: rebuild the image without Lustre,
   or publish with Lustre.  The image's MOFED kmods are still checked;
@@ -413,14 +419,28 @@ the tip fetches.  Whether it is at the tip is asked again just before
 each prune, as the branch may have moved on while an upload or a
 promote ran.
 
+## Building the QEMU Packages
+
+The "QEMU packages" workflow (`.github/workflows/qemu-packages.yml`)
+builds all of them, for every distro and host architecture and for
+macOS, each on a native runner. Start it from the Actions tab on the
+branch that bumps the version. It publishes nothing: the archives are the
+run's artifacts, with the sources of the LGPL libraries in the macOS
+one beside it. The two sections below say what becomes of them, and how to build
+one by hand.
+
+```bash
+gh run download <run-id> --dir ./qemu-release
+```
+
 ## Rebuilding Linux QEMU Packages
 
 Linux setup uses the QEMU release and distro images listed in
 `ltvm_pkg/qemu_config.py`. Rocky builds supply the packages for the other
 EL distributions with the same major version. Each archive contains both
 guest emulators, `qemu-img`, the bridge helper and the firmware. The
-architecture in the filename is the **host** architecture. Build both
-host architectures, using native builders where available.
+architecture in the filename is the **host** architecture. A release
+needs both.
 
 ```bash
 for distro in el8 el9 el10 ubuntu2204 ubuntu2404 ubuntu2604 debian12 debian13; do
@@ -446,16 +466,15 @@ the package. Rebuilding an archive changes its digest, so never replace
 one under a published version. The `.sha256` companions are still
 needed by older ltvm versions, which check against them.
 
-Bump the package revision (the `-2` in `11.2.0-2`) for changes to the
+Bump the package revision (the `-3` in `11.2.0-3`) for changes to the
 Linux patches or build options. The build applies every
 `scripts/qemu/*.patch` in the order of their numbers. The private RAM
 page reporting patch is Linux specific and is enabled only for forked
 suite workers. The `-netdev stream` patch is in the macOS build too, so a
 change to it means a new revision of both packages. ltvm looks for its
 `vnet-hdr` option in the installed QEMU and forks clusters without
-offloads where it is missing. From the revision after `-2` the packages
-need libaio, which `ltvm install` installs with them: bump
-`HOST_SETUP_VERSION` together with the version.
+offloads where it is missing. Bump `HOST_SETUP_VERSION` together with
+the version, or installed hosts are not told to run `ltvm install`.
 
 ## Rebuilding the macOS QEMU Package
 
@@ -483,5 +502,6 @@ the Homebrew packages the build needs.
    - the QEMU source tarball and the patches the build applied, which
      are in the archive's `share/doc/ltvm-qemu/`;
    - the source of each LGPL library in the archive (glib, gettext),
-     with Homebrew's patch and formula for it.  The notes of release
-     `qemu-macos-11.1.3-1` show how.
+     with Homebrew's patch and formula for it, as
+     `shmrdma/macos/lgpl-sources.py` fetches them.  The notes of release
+     `qemu-macos-11.2.0-2` show how.

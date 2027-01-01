@@ -14,16 +14,20 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_memory, qemu_run, shmrdma
+from ltvm_pkg import host_memory, module_dir, qemu_run, shmrdma
+from ltvm_pkg.module_dir import shared_dir, user_dir
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
-from tests.conftest import users_own
+from tests.conftest import Owners, mounted_src, users_own
+from tests.ltvm_script import load_ltvm
+from tests.settled import settled
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -725,6 +729,96 @@ def test_daemon_starts_when_scope_refused(
             shmrdma.stop_daemon()
 
 
+@pytest.mark.skipif(
+    not (shutil.which("cc") or shutil.which("gcc")),
+    reason="needs a C compiler",
+)
+def test_renew_outdated_daemon(
+    tmp_vmdir: Path,  # noqa: F811
+    daemon_cache: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(daemon_cache))
+    with patch("ltvm_pkg.qemu_scope._guest_scope", return_value=[]):
+        d = shmrdma.ensure_daemon()
+        try:
+            assert not shmrdma.outdated(d)
+            pid = d.pid()
+            # As if other sources: the pid file is "pid digest binary".
+            old = d.pid_path.read_text().split(" ", 2)
+            d.pid_path.write_text(" ".join([old[0], "0" * 16, old[2]]))
+            assert shmrdma.outdated(d)
+
+            with patch(
+                "ltvm_pkg.shmrdma.build_daemon", side_effect=RuntimeError("cc")
+            ):
+                with pytest.raises(RuntimeError, match="cc"):
+                    shmrdma.renew_daemon()
+            assert d.pid() == pid
+
+            with patch("ltvm_pkg.shmrdma.attached_vms", return_value=["co1-a"]):
+                with pytest.raises(RuntimeError, match="in use by co1-a"):
+                    shmrdma.renew_daemon()
+            assert d.pid() == pid
+
+            done = shmrdma.renew_daemon()
+            assert d.pid() not in (0, pid)
+            assert done == (
+                f"stopped shmrdmad (pid {pid}), started pid {d.pid()}"
+            )
+            assert not shmrdma.outdated(d)
+        finally:
+            shmrdma.stop_daemon()
+    assert not shmrdma.outdated(d)  # none runs
+
+
+def test_renew_as_root_only_stops(tmp_vmdir: Path) -> None:  # noqa: F811
+    d = shmrdma.Daemon("tester", os.geteuid() + 1, tmp_vmdir)
+    with (
+        patch("ltvm_pkg.shmrdma.daemon", return_value=d),
+        patch("ltvm_pkg.shmrdma.stop_daemon", return_value="stopped"),
+        patch("ltvm_pkg.shmrdma.build_daemon") as build,
+        patch("ltvm_pkg.shmrdma.ensure_daemon") as ensure,
+    ):
+        assert shmrdma.renew_daemon().startswith("stopped; the next VM")
+    build.assert_not_called()
+    ensure.assert_not_called()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_install_renews_an_outdated_daemon(
+    tmp_vmdir: Path,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    fails: bool,
+) -> None:
+    """A daemon that cannot be replaced does not fail the install."""
+    from ltvm_pkg.cli import setup
+
+    def install(*argv: str) -> int:
+        args = load_ltvm().build_parser().parse_args(["install", *argv])
+        return setup.cmd_setup(args)
+
+    renew = MagicMock(
+        side_effect=RuntimeError("in use by co1-a") if fails else ["renewed"]
+    )
+    with (
+        patch("ltvm_pkg.host_setup.run_setup"),
+        patch("ltvm_pkg.cli.setup._link_skills"),
+        patch("ltvm_pkg.shmrdma.renew_daemon", renew),
+        patch("ltvm_pkg.shmrdma.outdated", return_value=False) as outdated,
+    ):
+        assert install() == 0
+        renew.assert_not_called()
+        outdated.return_value = True
+        assert install("--qemu") == 0
+        renew.assert_not_called()
+        assert install() == 0
+    renew.assert_called_once()
+    assert ("renewed" in capsys.readouterr().out) != fails
+    assert ("not replaced: in use by co1-a" in caplog.text) == fails
+
+
 def test_stop_refuses_with_vms(tmp_vmdir: Path) -> None:  # noqa: F811
     d = shmrdma.Daemon("tester", os.geteuid(), tmp_vmdir)
     with (
@@ -1343,6 +1437,17 @@ def test_cc_with_arguments(tmp_path: Path, monkeypatch) -> None:
         caps.return_value.__getitem__.return_value = True
         r = {r.name: r for r in sr.host_checks()}["C compiler for shmrdmad"]
     assert not r.ok and "no-such-cc-ltvm is not on PATH" in r.detail
+    # Regression: --fix installed gcc, which CC does not name.
+    assert r.fix is None and "CC" in r.how
+    monkeypatch.delenv("CC")
+    with (
+        patch("ltvm_pkg.shmrdma.daemon_needs_compiler", return_value=True),
+        patch("ltvm_pkg.shmrdma_req._qemu_caps") as caps,
+        patch("ltvm_pkg.shmrdma.shutil.which", return_value=None),
+    ):
+        caps.return_value.__getitem__.return_value = True
+        r = {r.name: r for r in sr.host_checks()}["C compiler for shmrdmad"]
+        assert r.fix is not None and r.recheck is not None and not r.recheck()
 
 
 def test_uid_without_passwd_entry(monkeypatch) -> None:
@@ -2112,6 +2217,29 @@ class TestRequirements:
         smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
         assert not smc.ok and not smc.hard
 
+    @pytest.mark.parametrize("tree", ["", "/a/lustre/tree"])
+    @pytest.mark.parametrize("config", [None, "# CONFIG_SMC is not set\n"])
+    def test_smc_is_built_in_where_it_is_known_to_be_missing(
+        self, tmp_path: Path, config: str | None, tree: str
+    ) -> None:
+        """Regression: --fix tried a rebuild for a kernel whose config was
+        not there, failed for want of a tree, and doctor exited 1."""
+        from ltvm_pkg import shmrdma_req as sr
+
+        _image_dir(tmp_path, {"shmrdma_kmod": True})
+        if config:
+            (tmp_path / "build-tree").mkdir()
+            (tmp_path / "build-tree" / ".config").write_text(config)
+        t = sr.Target(
+            "rocky10",
+            image=tmp_path / NEW_IMG,
+            kernel_dir=tmp_path,
+            lustre_tree=tree or None,
+        )
+        smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
+        assert not smc.ok and not smc.hard and "ltvm build kernel" in smc.how
+        assert (smc.fix is not None) is bool(config and tree)
+
     def test_old_driver_refuses_only_limited_nics(self, tmp_path: Path) -> None:
         from ltvm_pkg import shmrdma_req as sr
 
@@ -2533,12 +2661,25 @@ class TestRequirements:
             patch("ltvm_pkg.shmrdma_req.host_checks", return_value=reqs),
             patch("ltvm_pkg.shmrdma_req.target_checks", return_value=[]),
         ):
-            assert sr.doctor(t, fix=False) == (2, 0)
-            assert fixed == []
-            assert sr.doctor(t, fix=True) == (2, 1)
+            issues, _, unfixed = settled(sr.doctor(t))
+            assert (len(issues), unfixed, fixed) == (2, 0, [])
+            issues, _, unfixed = settled(sr.doctor(t), fix=True)
+            assert (len(issues), unfixed) == (2, 1)
         assert fixed == ["cc"]
-        out = capsys.readouterr().out
-        assert "cannot fix automatically" in out
+
+    def test_doctor_looks_again_after_a_repair(self) -> None:
+        from ltvm_pkg import shmrdma_req as sr
+
+        req = replace(
+            self._req("cc", {sr.SHMRDMA}, False, fix=lambda: None),
+            recheck=lambda: False,
+        )
+        with (
+            patch("ltvm_pkg.shmrdma_req.host_checks", return_value=[req]),
+            patch("ltvm_pkg.shmrdma_req.target_checks", return_value=[]),
+        ):
+            found = sr.doctor(sr.Target("rocky10"))
+            assert settled(found, fix=True)[2] == 1
 
     def test_launch_refuses(self, tmp_vmdir: Path) -> None:  # noqa: F811
         vm = _make_vm(tmp_vmdir)
@@ -2688,7 +2829,7 @@ def test_cluster_create_refuses_before_any_node(
             ),
         ),
         patch.object(vm_cluster, "_create_one_node") as create,
-        patch.object(vm_cluster, "_require_cluster_memory") as memory,
+        patch.object(vm_cluster, "_node_memory") as memory,
     ):
         rc = ns.func(ns)
     assert rc != 0
@@ -2898,33 +3039,78 @@ class TestKmodCache:
     @pytest.fixture
     def podman(self) -> Iterator[MagicMock]:
         def run(cmd, **kw):
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"ko")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run) as r:
+        with patch(
+            "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+        ) as r:
             yield r
 
     def test_owner_builds_into_the_kernel_dir(self, tc, podman) -> None:
         ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.kmod_dir(tc) / "shmrdma.ko"
+        assert ko == shared_dir(tc, None, "shmrdma") / "shmrdma.ko"
         assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
         assert podman.call_count == 1
 
     def test_others_build_their_own(self, tc, podman) -> None:
-        with patch("ltvm_pkg.zfs_build._shared_is_ours", return_value=False):
+        with patch("ltvm_pkg.module_dir.may_build", return_value=False):
             ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.user_kmod_dir(tc) / "shmrdma.ko"
-        assert not shmrdma.kmod_dir(tc).exists()
+        assert ko == user_dir(tc, None, "shmrdma") / "shmrdma.ko"
+        assert not shared_dir(tc, None, "shmrdma").exists()
+
+    def test_one_built_with_sudo_is_the_kernel_owners(
+        self, tc, podman, owners: Owners
+    ) -> None:
+        kdir = tc.kernel_output_dir.return_value
+        owners.give_tree(kdir, Owners.USER)
+        ko = shmrdma.build_kmod(tc, None, "6.12.0")
+        owners.me = Owners.USER
+        assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
+        assert podman.call_count == 1
+        # with the lock, which the owner's next build opens
+        assert owners.of_tree(kdir) == {Owners.USER}
+
+    def test_one_an_older_ltvm_left_to_root_is_not_built_again(
+        self, tc, podman, owners: Owners
+    ) -> None:
+        ko = shmrdma.build_kmod(tc, None, "6.12.0")
+        kdir = tc.kernel_output_dir.return_value
+        owners.give_tree(kdir, Owners.USER)
+        owners.give_tree(ko.parent, 0)
+        owners.chown(kdir / ".shmrdma.lock", 0)
+        assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
+        assert podman.call_count == 1
+        assert owners.of_tree(kdir) == {Owners.USER}
+
+    def test_an_interrupted_rebuild_is_not_taken_for_the_old_module(
+        self, tc, podman
+    ) -> None:
+        """The module of the new kernel beside the record of the old one
+        would fit again when the old kernel comes back."""
+        shmrdma.build_kmod(tc, None, "6.12.0")
+        meta = tc.kernel_output_dir.return_value / "meta.json"
+        meta.write_text('{"input_hash": "k2"}')
+        with (
+            patch.object(
+                module_dir, "write_meta", side_effect=KeyboardInterrupt
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            shmrdma.build_kmod(tc, None, "6.12.0")
+        meta.write_text('{"input_hash": "k"}')
+        shmrdma.build_kmod(tc, None, "6.12.0")
+        assert podman.call_count == 3
 
     def test_untrusted_shared_module_ignored(self, tc, podman) -> None:
         shmrdma.build_kmod(tc, None, "6.12.0")
         with (
-            patch("ltvm_pkg.zfs_build._untrusted", return_value="planted"),
-            patch("ltvm_pkg.zfs_build._shared_is_ours", return_value=False),
+            patch("ltvm_pkg.module_dir.untrusted", return_value="planted"),
+            patch("ltvm_pkg.module_dir.may_build", return_value=False),
         ):
             ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.user_kmod_dir(tc) / "shmrdma.ko"
+        assert ko == user_dir(tc, None, "shmrdma") / "shmrdma.ko"
         assert podman.call_count == 2
 
     def test_concurrent_builds_build_once(self, tc) -> None:
@@ -2936,12 +3122,14 @@ class TestKmodCache:
         def run(cmd, **kw):
             started.set()
             release.wait(10)
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"ko" * 1000)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         got: list[Path | None] = []
-        with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run) as r:
+        with patch(
+            "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+        ) as r:
             threads = [
                 threading.Thread(
                     target=lambda: got.append(
@@ -2958,12 +3146,12 @@ class TestKmodCache:
             for t in threads:
                 t.join(10)
         assert r.call_count == 1
-        ko = shmrdma.kmod_dir(tc) / "shmrdma.ko"
+        ko = shared_dir(tc, None, "shmrdma") / "shmrdma.ko"
         assert got == [ko, ko]
         assert ko.read_bytes() == b"ko" * 1000
 
     def test_rebuild_keeps_the_old_module_until_replaced(self, tc) -> None:
-        out = shmrdma.kmod_dir(tc)
+        out = shared_dir(tc, None, "shmrdma")
         out.mkdir()
         (out / "shmrdma.ko").write_bytes(b"old")
         (out / "meta.json").write_text('{"input_hash": "stale"}')
@@ -2971,12 +3159,14 @@ class TestKmodCache:
 
         def run(cmd, **kw):
             seen.append((out / "shmrdma.ko").read_bytes())
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"new")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with open(out / "shmrdma.ko", "rb") as reader:
-            with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run):
+            with patch(
+                "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+            ):
                 ko = shmrdma.build_kmod(tc, None, "6.12.0")
             assert reader.read() == b"old"
         assert seen == [b"old"]
@@ -2988,7 +3178,7 @@ class TestKmodCache:
         cmd = podman.call_args.args[0]
         tree = tc.kernel_output_dir.return_value / "build-tree"
         assert f"{tree}:/kbuild:ro" in cmd
-        assert cmd[-1] == "make -C /kbuild M=/src/kmod modules"
+        assert cmd[-1].startswith("make -C /kbuild M=/src/kmod modules && ")
         assert "/hosttools" not in " ".join(cmd)
 
     def test_cross_build_cross_compiles(
@@ -3003,7 +3193,7 @@ class TestKmodCache:
         tc.arch = "x86_64" if _host_arch() != "x86_64" else "aarch64"
         x = cross_info(tc.arch, _host_arch())
         ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.kmod_dir(tc) / "shmrdma.ko"
+        assert ko == shared_dir(tc, None, "shmrdma") / "shmrdma.ko"
         cmd = podman.call_args.args[0]
         tree = tc.kernel_output_dir.return_value / "build-tree"
         assert f"{tree}:/kbuild:O" in cmd
@@ -3013,10 +3203,10 @@ class TestKmodCache:
         assert "bash /ltvm-common/cross-host-tools.sh /kbuild /hosttools/" in (
             script
         )
-        assert script.endswith(
+        assert (
             f"make -C /kbuild M=/src/kmod ARCH={x.kbuild_arch} "
-            f"CROSS_COMPILE={x.triple}- modules"
-        )
+            f"CROSS_COMPILE={x.triple}- modules && "
+        ) in script
         # the cache is Lustre's, keyed the same way
         from ltvm_pkg.lustre_build import cross_host_tools_dir
 
@@ -3027,15 +3217,19 @@ class TestKmodCache:
         assert f"{tools.parent}:/hosttools" in cmd
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root writes anywhere")
-    def test_unwritable_kernel_dir_warns(self, tc, podman) -> None:
+    def test_unwritable_kernel_dir_builds_the_users_own(
+        self, tc, podman
+    ) -> None:
         kdir = tc.kernel_output_dir.return_value
         kdir.chmod(0o555)
         try:
-            with patch("ltvm_pkg.zfs_build._shared_is_ours", return_value=True):
-                assert shmrdma.build_kmod(tc, None, "6.12.0") is None
+            with patch("ltvm_pkg.module_dir.may_build", return_value=True):
+                ko = shmrdma.build_kmod(tc, None, "6.12.0")
         finally:
             kdir.chmod(0o755)
-        podman.assert_not_called()
+        assert ko == user_dir(tc, None, "shmrdma") / "shmrdma.ko"
+        # not tried in the one that cannot keep it
+        podman.assert_called_once()
 
 
 def test_vm_set_checks_the_vms_kernel_dir(tmp_path: Path) -> None:

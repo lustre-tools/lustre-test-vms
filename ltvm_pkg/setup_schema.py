@@ -101,6 +101,7 @@ DEFAULTS = obj(
                 "no_ksm",
                 "page_reporting",
                 "guest_reclaim",
+                "init_on_free",
                 "kdump",
                 "pin",
                 "l3_bind",
@@ -137,6 +138,7 @@ FILESYSTEM = obj(
         "ost_count": NUMBER,
         "mdt_placement": choices(*MDT_PLACEMENTS),
         "ip_family": choices("ipv4", "ipv6"),
+        "real_nids": BOOL,
     },
     "initial configured mounted backend",
 )

@@ -9,8 +9,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import host_checks
 from tests.host_marks import x86_host  # noqa: F401
 from tests.ltvm_script import load_ltvm
+
+
+def _missing_export_tools() -> list[str]:
+    missing: list[str] = host_checks._look_export_tools("")["missing"]
+    return missing
 
 
 @pytest.fixture(autouse=True)
@@ -263,17 +269,15 @@ class TestArm64Host:
         pkg_install.assert_not_called()
 
     def test_doctor_does_not_count_them(self) -> None:
-        from ltvm_pkg import vm_commands
-
         with (
-            patch.object(vm_commands, "is_macos", return_value=False),
+            patch.object(host_checks, "is_macos", return_value=False),
             # dpkg is there; every export tool is missing.
             patch(
                 "shutil.which",
                 side_effect=lambda n: "/usr/bin/dpkg" if n == "dpkg" else None,
             ),
         ):
-            assert vm_commands._check_export_tools() == []
+            assert _missing_export_tools() == []
 
     def test_el_host_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import ltvm_pkg.image_export as ie
@@ -518,25 +522,21 @@ class TestDoctorFlagsMissingExportTools:
 
     @pytest.fixture(autouse=True)
     def _linux_host(self) -> Iterator[None]:
-        with patch("ltvm_pkg.vm_commands.is_macos", return_value=False):
+        with patch("ltvm_pkg.host_checks.is_macos", return_value=False):
             yield
 
     def test_flags_missing_parted(self) -> None:
         import shutil as _shutil
 
-        from ltvm_pkg.vm_commands import _check_export_tools
-
         def which(name: str) -> str | None:
             return None if name == "parted" else f"/u/bin/{name}"
 
         with patch.object(_shutil, "which", side_effect=which):
-            warnings = _check_export_tools()
-        assert any("parted" in w and "target export" in w for w in warnings)
+            warnings = _missing_export_tools()
+        assert any("parted" in w for w in warnings)
 
     def test_flags_missing_grub(self) -> None:
         import shutil as _shutil
-
-        from ltvm_pkg.vm_commands import _check_export_tools
 
         def which(name: str) -> str | None:
             if name in ("grub-install", "grub2-install"):
@@ -544,27 +544,25 @@ class TestDoctorFlagsMissingExportTools:
             return f"/u/bin/{name}"
 
         with patch.object(_shutil, "which", side_effect=which):
-            warnings = _check_export_tools()
+            warnings = _missing_export_tools()
         assert any("grub" in w for w in warnings)
 
     def test_silent_when_all_present(self, tmp_path: Path) -> None:
         import shutil as _shutil
 
         import ltvm_pkg.image_export as ie
-        from ltvm_pkg.vm_commands import _check_export_tools
 
         with (
             patch.object(_shutil, "which", return_value="/u/bin/x"),
             patch.object(ie, "GRUB_EFI_DIR", tmp_path),
         ):
-            warnings = _check_export_tools()
+            warnings = _missing_export_tools()
         assert warnings == []
 
     def test_flags_missing_mkimage(self, tmp_path: Path) -> None:
         import shutil as _shutil
 
         import ltvm_pkg.image_export as ie
-        from ltvm_pkg.vm_commands import _check_export_tools
 
         def which(name: str) -> str | None:
             if name in ("grub-mkimage", "grub2-mkimage"):
@@ -575,23 +573,19 @@ class TestDoctorFlagsMissingExportTools:
             patch.object(_shutil, "which", side_effect=which),
             patch.object(ie, "GRUB_EFI_DIR", tmp_path),
         ):
-            warnings = _check_export_tools()
-        assert warnings == [
-            "missing host tool: grub2-mkimage/grub-mkimage "
-            "(needed by `ltvm target export`)"
-        ]
+            warnings = _missing_export_tools()
+        assert warnings == ["missing host tool: grub2-mkimage/grub-mkimage"]
 
     def test_flags_missing_efi_modules(self, tmp_path: Path) -> None:
         import shutil as _shutil
 
         import ltvm_pkg.image_export as ie
-        from ltvm_pkg.vm_commands import _check_export_tools
 
         with (
             patch.object(_shutil, "which", return_value="/u/bin/x"),
             patch.object(ie, "GRUB_EFI_DIR", tmp_path / "nope"),
         ):
-            warnings = _check_export_tools()
+            warnings = _missing_export_tools()
         assert len(warnings) == 1
         assert "UEFI modules" in warnings[0]
 

@@ -632,8 +632,8 @@ class TestStagingFitsVmlinux:
     ) -> None:
         import json
 
+        from ltvm_pkg.kernel_fit import staging_mismatch
         from ltvm_pkg.lustre_build import _hash_file, vmlinux_id
-        from ltvm_pkg.release_build import lustre_fits_kernel
 
         kdir = tmp_path / "k"
         (kdir / "build-tree").mkdir(parents=True)
@@ -648,10 +648,10 @@ class TestStagingFitsVmlinux:
             "kernel_vmlinux_id": vmlinux_id(kdir / "build-tree"),
         }
         (staged / ".ltvm-staging-meta.json").write_text(json.dumps(meta))
-        assert lustre_fits_kernel(kdir, staged)
+        assert staging_mismatch(staged, kdir) is None
         meta["kernel_vmlinux_id"] = "1:2"
         (staged / ".ltvm-staging-meta.json").write_text(json.dumps(meta))
-        assert not lustre_fits_kernel(kdir, staged)
+        assert staging_mismatch(staged, kdir)
         meta["kernel_vmlinux_id"] = ""
         (staged / ".ltvm-staging-meta.json").write_text(json.dumps(meta))
-        assert lustre_fits_kernel(kdir, staged)
+        assert staging_mismatch(staged, kdir) is None

@@ -11,10 +11,10 @@ from ltvm_pkg.cli.shared_args import Subparsers, _mem_floor_arg, _mem_wait_arg
 from ltvm_pkg.cli.util import (
     EXIT_OK,
     _claim_error,
-    _error,
     _output,
     _vm_privileges,
     _vms_root_nic,
+    run_handler,
 )
 from ltvm_pkg.completion import complete_clusters, complete_mem_snapshot_tags
 
@@ -50,8 +50,12 @@ def _cluster_vms(name: str) -> tuple[Any, list[Any]]:
 
 def _list(kind: str, name: str, use_json: bool) -> int:
     from ltvm_pkg import mem_snapshot
+    from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
     snaps = mem_snapshot.list_snapshots(kind, name)
+    if not snaps:
+        # An empty list says it has none, not that there is no such VM.
+        (ClusterInfo if kind == mem_snapshot.CLUSTER else VMInfo).load(name)
     _output(
         snaps if use_json else mem_snapshot.format_list(name, snaps), use_json
     )
@@ -137,27 +141,13 @@ def _restore(
     return EXIT_OK
 
 
-def _guard(fn: Any, use_json: bool) -> int:
-    from ltvm_pkg.mem_snapshot import SnapshotError
-    from ltvm_pkg.vm_state import ClusterNotFound, VMNotFound
-
-    try:
-        return int(fn())
-    except SnapshotError as e:
-        return _error(str(e), use_json)
-    except (ClusterNotFound, VMNotFound, RuntimeError) as e:
-        return _error(str(e), use_json)
-    except SystemExit as e:
-        return int(e.code) if isinstance(e.code, int) else 1
-
-
 def cmd_cluster_snapshot(args: argparse.Namespace) -> int:
     """Save a running cluster whole, list its snapshots, or delete one."""
     from ltvm_pkg.mem_snapshot import CLUSTER
 
     use_json = args.json
 
-    def go() -> int:
+    def go(_args: argparse.Namespace) -> int:
         if args.list:
             return _list(CLUSTER, args.name, use_json)
         if args.delete:
@@ -172,7 +162,7 @@ def cmd_cluster_snapshot(args: argparse.Namespace) -> int:
         err = _claim_error(names, "snapshot", use_json)
         return err or _create(CLUSTER, args.name, args.tag, vms, cluster, args)
 
-    return _guard(go, use_json)
+    return run_handler(go, args, use_json)
 
 
 def cmd_cluster_restore(args: argparse.Namespace) -> int:
@@ -181,14 +171,14 @@ def cmd_cluster_restore(args: argparse.Namespace) -> int:
 
     use_json = args.json
 
-    def go() -> int:
+    def go(_args: argparse.Namespace) -> int:
         if not args.tag:
             return _list(CLUSTER, args.name, use_json)
         cluster, vms = _cluster_vms(args.name)
         err = _claim_error([vm.name for vm in vms], "restore", use_json)
         return err or _restore(CLUSTER, args.name, args.tag, vms, cluster, args)
 
-    return _guard(go, use_json)
+    return run_handler(go, args, use_json)
 
 
 def cmd_vm_snapshot_memory(args: argparse.Namespace) -> int:
@@ -198,7 +188,7 @@ def cmd_vm_snapshot_memory(args: argparse.Namespace) -> int:
 
     use_json = args.json
 
-    def go() -> int:
+    def go(_args: argparse.Namespace) -> int:
         if getattr(args, "list", False):
             return _list(VM, args.name, use_json)
         if args.delete:
@@ -208,7 +198,7 @@ def cmd_vm_snapshot_memory(args: argparse.Namespace) -> int:
         err = _claim_error([vm.name], "snapshot", use_json)
         return err or _create(VM, vm.name, args.tag, [vm], None, args)
 
-    return _guard(go, use_json)
+    return run_handler(go, args, use_json)
 
 
 def cmd_vm_restore_memory(args: argparse.Namespace) -> int:
@@ -218,14 +208,14 @@ def cmd_vm_restore_memory(args: argparse.Namespace) -> int:
 
     use_json = args.json
 
-    def go() -> int:
+    def go(_args: argparse.Namespace) -> int:
         if not args.tag:
             return _list(VM, args.name, use_json)
         vm = VMInfo.load(args.name)
         err = _claim_error([vm.name], "restore", use_json)
         return err or _restore(VM, vm.name, args.tag, [vm], None, args)
 
-    return _guard(go, use_json)
+    return run_handler(go, args, use_json)
 
 
 # ------------------------------------------------------------------

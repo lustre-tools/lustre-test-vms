@@ -1,7 +1,7 @@
 # The suite queue: forking workers from templates
 
 Read this before changing `queue_forks.py`, `suite_fork.py`,
-`vm_fork.py`, `fork_net.py`, `fork_cache.py`, or `--no-fork`.  A `ltvm create` or `cluster create`
+`vm_fork.py`, `fork_net.py`, `fork_cache.py`, `fork_idle.py`, or `--no-fork`.  A `ltvm create` or `cluster create`
 that shares a boot goes through the same code.
 
 ## When a queue forks
@@ -19,6 +19,23 @@ behavior. An explicit `--no-fork` on resume turns off forking for
 pending jobs. Timewarp jobs fork as well: the template is mounted in
 ordinary time and each worker loads its own clock module. The create
 options in the template key keep timewarp and ordinary templates apart.
+
+## What removes a template
+
+- A queue removes stale ones as it plans its forks, and the least
+  recently used idle ones when the cache is over its limit or a machine
+  needs the disk.
+- That stops with the last queue, which left 64 GB on one host and 29 GB
+  on it two days later.  So each queue starts a waiter as it ends
+  (`python -m ltvm_pkg.fork_idle CACHE`, detached).  It removes a
+  template `LTVM_FORK_CACHE_IDLE` minutes (15) after its last fork and
+  exits when none are left.  One waiter serves all of a user's queues.
+- Not as soon as the queue ends: the next queue on the same build would
+  make them again, at about 100 s each (the median of 63).
+- A template that a queue holds or a VM runs from stays; the waiter looks
+  again every 2 minutes.  A queue whose next job of a shape comes more
+  than 15 minutes after the last one can have to build that template
+  again.
 
 ## Hosts and macOS
 

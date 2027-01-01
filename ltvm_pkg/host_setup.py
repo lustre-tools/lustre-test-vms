@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import build_budget
+from . import build_budget, host_setup_version
 from .qemu_config import (
     DEFAULT_QEMU_PREFIX,
     LINUX_BUILD_IMAGES,
@@ -422,6 +422,23 @@ log.propagate = False
 
 VM_DIR = Path(os.environ.get("LTVM_VM_DIR", "/opt/qemu-vms"))
 DEFAULT_SUBNET = "192.168.100"
+
+# What install writes outside VM_DIR and QEMU_PREFIX, with the names below
+# and those of the modules for one step each.  host_uninstall.py reads
+# them from here, and tests/test_uninstall.py fails for one it leaves.
+DK_FILTER = Path("/usr/local/bin/dk-filter")
+SUDOERS_FRAGMENT = Path("/etc/sudoers.d/ltvm")
+QEMU_PROFILE = Path("/etc/profile.d/qemu-vms.sh")
+SYSCTL_CONF = Path("/etc/sysctl.d/99-qemu-vms.conf")
+BR_NETFILTER_CONF = Path("/etc/modules-load.d/br_netfilter.conf")
+BRIDGE_UNIT = "qemu-bridge.service"
+BRIDGE_UNIT_PATH = Path("/etc/systemd/system") / BRIDGE_UNIT
+ROOT_SSH_CONFIG = Path("/root/.ssh/config")
+IMAGE_TOOLS_DIR = Path("/usr/local/bin")
+IMAGE_TOOLS = ("mke2fs", "e2fsck", "tune2fs", "resize2fs")
+# The plists in host-config/ name the files in them.
+DNSMASQ_LOG_DIR = Path("/var/log/ltvm-dnsmasq")
+SOCKET_VMNET_LOG_DIR = Path("/var/log/socket_vmnet")
 
 DEFAULT_VMNET_GATEWAY = os.environ.get("LTVM_VMNET_GATEWAY", "192.168.105.1")
 SOCKET_VMNET_PLIST_LABEL = "io.github.lima-vm.socket_vmnet"
@@ -819,10 +836,34 @@ def check_kvm(require: bool = True) -> bool:
 # ------------------------------------------------------------------
 
 
+def version_output(binary: str) -> str:
+    """What ``binary --version`` prints.  RuntimeError when it fails: a
+    tool whose libraries were upgraded is there and does not run."""
+    try:
+        r = _run_quiet([binary, "--version"], check=False)
+    except OSError as e:
+        raise RuntimeError(f"{binary} does not run: {e}") from e
+    if r.returncode != 0:
+        why = (r.stderr or r.stdout or "").strip() or f"rc={r.returncode}"
+        raise RuntimeError(f"{binary} does not run: {why}")
+    return r.stdout
+
+
+def qemu_version(said: str) -> str:
+    """The version in what QEMU's --version prints."""
+    m = re.search(r"version (\d+\.\d+\.\d+)", said)
+    if m is None:
+        return "unknown"
+    base = m.group(1)
+    revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", said)
+    return f"{base}-{revision.group(1)}" if revision else base
+
+
 def _qemu_installed_version(
     arch: str = "x86_64", *, binary: str | None = None
 ) -> str | None:
-    """Return installed QEMU version string, or None."""
+    """Return installed QEMU version string, or None, also for one that
+    does not run."""
     qemu = (
         Path(binary)
         if binary is not None
@@ -831,22 +872,15 @@ def _qemu_installed_version(
     if not qemu.exists():
         return None
     try:
-        r = _run_quiet([str(qemu), "--version"], check=False)
-        m = re.search(r"version (\d+\.\d+\.\d+)", r.stdout)
-        if m is None:
-            return "unknown"
-        base = m.group(1)
-        revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", r.stdout)
-        return f"{base}-{revision.group(1)}" if revision else base
-    except OSError:
+        return qemu_version(version_output(str(qemu)))
+    except RuntimeError:
         return None
 
 
 def _install_qemu_path_profile() -> None:
     if QEMU_PREFIX != DEFAULT_QEMU_PREFIX:
         return
-    profile = Path("/etc/profile.d/qemu-vms.sh")
-    profile.write_text(
+    QEMU_PROFILE.write_text(
         f'# Added by ltvm setup\nexport PATH="{QEMU_PREFIX}/{LINUX_CURRENT}/bin:$PATH"\n'
     )
 
@@ -1197,15 +1231,23 @@ def _socket_vmnet_daemon_loaded() -> bool:
 
 
 def socket_vmnet_reachable() -> bool:
-    """Return True if the socket_vmnet socket exists and is a UNIX socket."""
-    import stat as _stat
+    """Whether socket_vmnet listens on its socket.  The file alone says
+    nothing: it stays when the daemon is gone."""
+    import socket
 
-    sock = socket_vmnet_socket_path()
-    try:
-        mode = sock.stat().st_mode
-        return _stat.S_ISSOCK(mode)
-    except (OSError, TypeError):
-        return False
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(2)
+        try:
+            s.connect(str(socket_vmnet_socket_path()))
+            return True
+        except PermissionError:
+            # It may still serve VMs that run as root.
+            return (
+                _socket_vmnet_daemon_loaded()
+                or not SOCKET_VMNET_PLIST_PATH.exists()
+            )
+        except OSError:
+            return False
 
 
 def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
@@ -1231,7 +1273,7 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
 
     if needs_write:
         _sudo_prime(f"Installing {SOCKET_VMNET_PLIST_PATH} requires root")
-        _sudo_run(["mkdir", "-p", "/var/log/socket_vmnet"])
+        _sudo_run(["mkdir", "-p", str(SOCKET_VMNET_LOG_DIR)])
         # The socket_vmnet brew package doesn't create its var/run dir,
         # but the daemon binds its Unix socket there -- without this
         # mkdir the plist boots, fails ENOENT on bind(), and respawns
@@ -1342,7 +1384,7 @@ def install_dnsmasq_macos(force: bool = False) -> None:
     )
     if cur_plist != desired_plist or force:
         _sudo_prime(f"Installing {DNSMASQ_PLIST_PATH} requires root")
-        _sudo_run(["mkdir", "-p", "/var/log/ltvm-dnsmasq"])
+        _sudo_run(["mkdir", "-p", str(DNSMASQ_LOG_DIR)])
         _sudo_install_text(
             desired_plist, DNSMASQ_PLIST_PATH, "0644", *_ROOT_WHEEL
         )
@@ -1616,19 +1658,6 @@ def small_podman_machine() -> SmallMachine | None:
     if memory is None or memory >= build_budget.KERNEL_BUILD_MB:
         return None
     return SmallMachine(name, memory, podman_machine_target_mib())
-
-
-def podman_machine_report() -> tuple[list[str], list[str]]:
-    """(issues, notes) about the podman machine's memory, for doctor."""
-    small = small_podman_machine()
-    if small is None:
-        return [], []
-    text = f"{small.problem()}\n" + "\n".join(
-        f"  {line}" for line in small.advice().splitlines()
-    )
-    if small.memory < small.target:
-        return [text], []
-    return [], [f"note: {text}"]
 
 
 def _podman_machine_memory(name: str) -> int | None:
@@ -2108,7 +2137,7 @@ def podman_idle_lock() -> Iterator[bool]:
 # and the tarball's sha256 with it: it is unpacked as root, so its sum
 # is pinned here rather than read from the release it came with.
 _QEMU_MACOS_SHA256 = (
-    "69b2d50d90465f7dbb4b26cdde5c8c3594b6c17de0d8ce7d12649b9d376ae64f"
+    "6865ebb82ee79ddb6ab6d4a36e35807587b4ba555c86463a39a93f5057f3a70d"
 )
 _QEMU_MACOS_TAG = f"qemu-macos-{QEMU_MACOS_VERSION}"
 _QEMU_MACOS_ASSET = f"qemu-{QEMU_MACOS_VERSION}-macos-arm64.tar.gz"
@@ -2177,6 +2206,9 @@ def qemu_macos_outdated() -> str | None:
     return str(binary.resolve()) if _is_homebrew_qemu(binary) else None
 
 
+NOT_LTVMS_QEMU = "is not one ltvm installed (`ltvm install --qemu` replaces it)"
+
+
 def qemu_macos_users_own() -> Path | None:
     """The aarch64 QEMU in QEMU_PREFIX on an Apple Silicon Mac, when it
     is neither ltvm's nor Homebrew's: one the user put there."""
@@ -2208,8 +2240,11 @@ def _qemu_macos_problem(binary: Path) -> str | None:
     )
 
 
-def install_qemu_macos_vhost(force: bool = False) -> None:
+def install_qemu_macos_vhost(force: bool = False, asked: bool = False) -> None:
     """Install ltvm's macOS QEMU and make it QEMU_PREFIX's aarch64 QEMU.
+
+    One that the user put there is replaced only if they *asked* for
+    QEMU to be installed: never by a repair or an update.
 
     The tarball is self-contained (its Homebrew dylibs are bundled under
     lib/) and unpacks into qemu_macos_dir(); bin/qemu-system-aarch64
@@ -2223,6 +2258,9 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
             "Homebrew's (no --shmrdma or --nic shmnet on this Mac)"
         )
         return
+    own = qemu_macos_users_own()
+    if own and not asked:
+        raise RuntimeError(f"left as it is: {own} {NOT_LTVMS_QEMU}")
     dest = qemu_macos_dir()
     target = dest / "bin" / "qemu-system-aarch64"
     works = target.is_file() and _qemu_macos_problem(target) is None
@@ -2303,16 +2341,20 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
     )
 
 
-def install_qemu_macos(force: bool = False) -> None:
+def install_qemu_macos(force: bool = False, asked: bool = False) -> None:
     """Install QEMU on macOS: Homebrew's, and ltvm's own aarch64 QEMU
     on Apple Silicon (install_qemu_macos_vhost)."""
+    own = None if asked else qemu_macos_users_own()
     existing = _qemu_installed_version()
     if existing and not force:
         log.info("QEMU %s already installed", existing)
     else:
-        _install_brew_qemu_macos()
+        _install_brew_qemu_macos(keep=own)
+    if own:
+        log.info("left as it is: %s %s", own, NOT_LTVMS_QEMU)
+        return
     try:
-        install_qemu_macos_vhost(force=force)
+        install_qemu_macos_vhost(force=force, asked=asked)
     except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
         log.warning(
             "ltvm's QEMU for macOS was not installed, so --shmrdma and "
@@ -2322,8 +2364,9 @@ def install_qemu_macos(force: bool = False) -> None:
         )
 
 
-def _install_brew_qemu_macos() -> None:
-    """Link Homebrew's QEMU (installing it if needed) into QEMU_PREFIX."""
+def _install_brew_qemu_macos(keep: Path | None = None) -> None:
+    """Link Homebrew's QEMU (installing it if needed) into QEMU_PREFIX,
+    but for *keep*, which is the user's."""
     brew_prefix = _brew_qemu_prefix()
 
     if not brew_prefix:
@@ -2349,7 +2392,7 @@ def _install_brew_qemu_macos() -> None:
         link = QEMU_PREFIX / "bin" / tool
         # ltvm's own QEMU stays until install_qemu_macos_vhost has its
         # replacement, whose download may fail.
-        if src.exists() and not _qemu_macos_release(link):
+        if link != keep and src.exists() and not _qemu_macos_release(link):
             _sudo_run(["rm", "-f", str(link)], quiet=True)
             _sudo_run(["ln", "-s", str(src), str(link)], quiet=True)
 
@@ -2420,23 +2463,22 @@ def install_image_tools_macos(force: bool = False) -> None:
         r = _run_quiet([brew, "--prefix", "e2fsprogs"], check=True)
         e2fs_prefix = Path(r.stdout.strip())
 
-    bin_dir = Path("/usr/local/bin")
     primed_dir = False
     # Tools image_build invokes by bare name -- needs to be findable
     # via shutil.which / PATH.  e2fsck, tune2fs, resize2fs are used in
     # the post-mke2fs check + reshrink + feature re-enable steps.
-    for tool in ("mke2fs", "e2fsck", "tune2fs", "resize2fs"):
+    for tool in IMAGE_TOOLS:
         src = e2fs_prefix / "sbin" / tool
         if not src.exists():
             continue
-        link = bin_dir / tool
+        link = IMAGE_TOOLS_DIR / tool
         need_link = (
             force or not link.is_symlink() or link.resolve() != src.resolve()
         )
         if not need_link:
             continue
         if not primed_dir:
-            _sudo_run(["mkdir", "-p", str(bin_dir)], quiet=True)
+            _sudo_run(["mkdir", "-p", str(IMAGE_TOOLS_DIR)], quiet=True)
             primed_dir = True
         _sudo_run(["rm", "-f", str(link)], quiet=True)
         _sudo_run(["ln", "-s", str(src), str(link)], quiet=True)
@@ -2554,7 +2596,10 @@ def _subnet_in_use(subnet: str) -> tuple[str, str] | None:
 
     fcbr0 does not count: that is our own bridge from an earlier install.
     """
-    r = _run_quiet(["ip", "-4", "-o", "addr", "show"], check=False)
+    try:
+        r = _run_quiet(["ip", "-4", "-o", "addr", "show"], check=False)
+    except FileNotFoundError:
+        return None
     if r.returncode != 0:
         return None
     for line in r.stdout.splitlines():
@@ -3047,12 +3092,10 @@ def setup_network(
         br_netfilter_ok = False
 
     if br_netfilter_ok:
-        Path("/etc/modules-load.d").mkdir(parents=True, exist_ok=True)
-        Path("/etc/modules-load.d/br_netfilter.conf").write_text(
-            "br_netfilter\n"
-        )
+        BR_NETFILTER_CONF.parent.mkdir(parents=True, exist_ok=True)
+        BR_NETFILTER_CONF.write_text("br_netfilter\n")
 
-    sysctl_src = HOST_CONFIG_DIR / "99-qemu-vms.conf"
+    sysctl_src = HOST_CONFIG_DIR / SYSCTL_CONF.name
     sysctl_text = sysctl_src.read_text()
     if not br_netfilter_ok and not Path("/proc/sys/net/bridge").exists():
         log.warning(
@@ -3063,14 +3106,13 @@ def setup_network(
             for line in sysctl_text.splitlines()
             if "bridge-nf-call" not in line
         )
-    sysctl_dst = Path("/etc/sysctl.d/99-qemu-vms.conf")
-    sysctl_dst.write_text(sysctl_text)
-    _run(["sysctl", "-p", str(sysctl_dst)])
+    SYSCTL_CONF.write_text(sysctl_text)
+    _run(["sysctl", "-p", str(SYSCTL_CONF)])
 
     # Generate bridge service with correct subnet
-    svc_tmpl = (HOST_CONFIG_DIR / "qemu-bridge.service").read_text()
+    svc_tmpl = (HOST_CONFIG_DIR / BRIDGE_UNIT).read_text()
     svc_text = svc_tmpl.replace("192.168.100", subnet)
-    Path("/etc/systemd/system/qemu-bridge.service").write_text(svc_text)
+    BRIDGE_UNIT_PATH.write_text(svc_text)
 
     dnsmasq = shutil.which("dnsmasq")
     assert dnsmasq is not None  # checked above
@@ -3294,9 +3336,8 @@ def install_scripts(host: HostInfo) -> None:
     # dk-filter
     dk = PKG_DIR / "dk-filter"
     if dk.exists():
-        dst = Path("/usr/local/bin/dk-filter")
-        shutil.copy2(str(dk), str(dst))
-        dst.chmod(0o755)
+        shutil.copy2(str(dk), str(DK_FILTER))
+        DK_FILTER.chmod(0o755)
 
     # pdsh + sshpass for multi-node clusters
     if host.pkg_mgr == "dnf":
@@ -3358,9 +3399,8 @@ def setup_ssh(subnet: str = DEFAULT_SUBNET) -> None:
     """Configure host SSH for fast VM access."""
     log.info("Configuring SSH for fast VM access")
 
-    ssh_dir = Path("/root/.ssh")
-    ssh_dir.mkdir(mode=0o700, exist_ok=True)
-    config = ssh_dir / "config"
+    config = ROOT_SSH_CONFIG
+    config.parent.mkdir(mode=0o700, exist_ok=True)
 
     if config.exists():
         text = config.read_text()
@@ -3389,377 +3429,6 @@ Host {subnet}.*
     config.chmod(0o600)
 
     log.info("SSH config updated for %s.*", subnet)
-
-
-# ------------------------------------------------------------------
-# Verify
-# ------------------------------------------------------------------
-
-
-def verify(subnet: str = DEFAULT_SUBNET) -> dict[str, Any]:
-    """Check existing setup.  Returns dict of results."""
-    results: dict[str, Any] = {}
-    macos = is_macos()
-
-    # QEMU (x86_64)
-    ver = _qemu_installed_version("x86_64")
-    results["qemu"] = {
-        "installed": ver is not None,
-        "version": ver,
-        "path": str(QEMU_PREFIX),
-    }
-    # QEMU (aarch64)
-    ver_arm = _qemu_installed_version("aarch64")
-    results["qemu_aarch64"] = {
-        "installed": ver_arm is not None,
-        "version": ver_arm,
-    }
-
-    if macos:
-        # macOS uses Hypervisor.framework; no /dev/kvm
-        results["kvm"] = {
-            "available": True,
-            "note": "Hypervisor.framework (macOS)",
-        }
-        results["bridge"] = {
-            "up": True,
-            "address": None,
-            "note": "not required on macOS",
-        }
-        results["dnsmasq"] = {"running": True, "note": "not required on macOS"}
-        results["firewall"] = {"active": None, "trusted": True}
-        results["nat"] = {
-            "masquerade": True,
-            "subnet": subnet,
-            "note": "not required on macOS",
-        }
-        results["ssh"] = {"configured": True, "note": "not required on macOS"}
-        bin_path = socket_vmnet_path()
-        results["socket_vmnet"] = {
-            "installed": bin_path is not None,
-            "path": str(bin_path) if bin_path else None,
-            "plist": (
-                str(SOCKET_VMNET_PLIST_PATH)
-                if SOCKET_VMNET_PLIST_PATH.exists()
-                else None
-            ),
-            "loaded": _socket_vmnet_daemon_loaded(),
-            "reachable": socket_vmnet_reachable(),
-            "socket": str(socket_vmnet_socket_path()),
-        }
-    else:
-        # KVM
-        results["kvm"] = {"available": Path("/dev/kvm").exists()}
-
-        # Bridge
-        r = _run_quiet(["ip", "-4", "addr", "show", "fcbr0"], check=False)
-        bridge_up = r.returncode == 0
-        addr = None
-        if bridge_up:
-            m = re.search(r"inet (\S+)", r.stdout)
-            addr = m.group(1) if m else None
-        results["bridge"] = {
-            "up": bridge_up,
-            "address": addr,
-        }
-
-        results["dnsmasq"] = _verify_dnsmasq()
-        from ltvm_pkg import host_firewall
-
-        results["firewall"] = host_firewall.status()
-
-        # NAT.  None == "could not read the nat table as this user",
-        # which counts as OK below for the same reason the SSH config
-        # does: this command changes nothing, and a permission wall is
-        # not a finding about the host.
-        results["nat"] = {
-            "masquerade": _nat_masquerade_present(subnet),
-            "subnet": subnet,
-        }
-
-        # SSH config.  /root is 0700 on most distros, so a non-root
-        # `ltvm install --verify` cannot read this -- and Path.exists()
-        # does NOT swallow EACCES (only ENOENT/ENOTDIR/EBADF/ELOOP), so
-        # an unguarded probe raised PermissionError straight out of
-        # verify() and cmd_setup's blanket `except Exception` turned the
-        # whole read-only report into "error: [Errno 13] ...", telling
-        # the user nothing about QEMU, the bridge, dnsmasq or podman.
-        # "Cannot tell" is reported as such and counts as OK below,
-        # because this command makes no changes and a permission wall
-        # is not a finding about the host's setup.
-        results["ssh"] = _verify_ssh_config()
-
-    # Scripts
-    results["ltvm"] = {
-        "installed": shutil.which("ltvm") is not None,
-        "path": shutil.which("ltvm"),
-    }
-
-    # podman
-    pv = None
-    if shutil.which("podman"):
-        r = _run_quiet(["podman", "--version"], check=False)
-        m = re.search(r"(\d+\.\d+\.\d+)", r.stdout or "")
-        pv = m.group(1) if m else "unknown"
-    results["podman"] = {
-        "installed": pv is not None,
-        "version": pv,
-    }
-
-    # zstd (used by release_package publish/fetch)
-    zv = None
-    zstd_path = shutil.which("zstd")
-    if zstd_path:
-        r = _run_quiet(["zstd", "--version"], check=False)
-        m = re.search(r"v?(\d+\.\d+\.\d+)", r.stdout or "")
-        zv = m.group(1) if m else "unknown"
-    results["zstd"] = {
-        "installed": zstd_path is not None,
-        "version": zv,
-    }
-
-    # Tab completion, per shell.  Reported because `install` sets it up
-    # and this is the "did my install take?" command -- but deliberately
-    # not in `all_ok` below.  A completion file that went stale across a
-    # version bump is normal and self-heals on the next install, and
-    # failing the exit code of `install --verify` over it would cry
-    # wolf.  `ltvm doctor` is the check that exits non-zero and fixes it.
-    from ltvm_pkg import shell_completion
-
-    results["completion"] = {
-        r.shell: {"status": r.status, "path": str(r.path)}
-        for r in shell_completion.status()
-    }
-
-    from ltvm_pkg import rootless
-
-    rd = rootless.readiness()
-    # Informational: sudo remains a working path without it.
-    results["unprivileged_vms"] = {
-        "ready": rd.ok,
-        "helper": str(rd.helper) if rd.helper else None,
-        "problems": rd.problems,
-    }
-
-    # Overall
-    # Only the host's own arch is required; the other is cross-arch.
-    native_qemu = "qemu" if _host_qemu_arch() == "x86_64" else "qemu_aarch64"
-    checks = [
-        results[native_qemu]["installed"],
-        results["kvm"]["available"],
-        results["bridge"]["up"],
-        results["dnsmasq"]["running"],
-        # None == "could not read the nat table as this user".
-        results["nat"]["masquerade"] is not False,
-        # None == "could not read ufw's rules as this user".
-        results["firewall"]["trusted"] is not False,
-        results["ltvm"]["installed"],
-        results["podman"]["installed"],
-        results["zstd"]["installed"],
-        # None == "could not read /root/.ssh/config as this user".
-        results["ssh"]["configured"] is not False,
-    ]
-    if macos:
-        checks.append(results["socket_vmnet"]["installed"])
-    results["all_ok"] = all(checks)
-
-    return results
-
-
-def _verify_dnsmasq() -> dict[str, Any]:
-    if _systemctl_ok("is-active", "--quiet", LTVM_DNSMASQ_UNIT):
-        return {"running": True, "service": LTVM_DNSMASQ_UNIT}
-    if LEGACY_DNSMASQ_CONF.exists():
-        return {
-            "running": _systemctl_ok("is-active", "--quiet", "dnsmasq"),
-            "service": "dnsmasq.service",
-            "legacy": True,
-        }
-    return {"running": False, "service": LTVM_DNSMASQ_UNIT}
-
-
-def _verify_ssh_config() -> dict[str, Any]:
-    """Is ltvm's block in /root/.ssh/config?  ``None`` if unreadable.
-
-    Separated out so the EACCES case is explicit: see the call site in
-    ``verify``.
-    """
-    ssh_config = Path("/root/.ssh/config")
-    try:
-        if not ssh_config.exists():
-            return {"configured": False}
-        return {"configured": SSH_BLOCK_MARKER in ssh_config.read_text()}
-    except PermissionError:
-        return {
-            "configured": None,
-            "reason": (
-                f"cannot read {ssh_config} as this user "
-                f"(run under sudo to check it)"
-            ),
-        }
-
-
-def print_verify(results: dict[str, Any]) -> None:
-    """Print verify results in human-readable form."""
-
-    def ok(msg: str) -> None:
-        print(f"  {msg}")
-
-    def fail(msg: str) -> None:
-        print(f"  WARNING: {msg}")
-
-    native = _host_qemu_arch()
-    for arch, key in (("x86_64", "qemu"), ("aarch64", "qemu_aarch64")):
-        q = results.get(key, {})
-        if q.get("installed"):
-            where = f" at {q['path']}" if q.get("path") else ""
-            ok(f"QEMU {arch}: {q['version']}{where}")
-        elif arch == native:
-            fail(f"QEMU {arch}: not installed")
-        else:
-            ok(f"QEMU {arch}: not installed (optional, for cross-arch targets)")
-
-    kvm = results["kvm"]
-    if kvm.get("note"):
-        ok(f"KVM: {kvm['note']}")
-    elif kvm["available"]:
-        ok("KVM: available")
-    else:
-        fail("KVM: /dev/kvm not found")
-
-    b = results["bridge"]
-    if b.get("note"):
-        ok(f"Bridge: {b['note']}")
-    elif b["up"]:
-        ok(f"Bridge: fcbr0 at {b['address']}")
-    else:
-        fail("Bridge: fcbr0 not found")
-
-    dns = results["dnsmasq"]
-    if dns.get("note"):
-        ok(f"dnsmasq: {dns['note']}")
-    elif dns.get("legacy"):
-        state = "running" if dns["running"] else "NOT running"
-        msg = (
-            f"dnsmasq: the host's dnsmasq.service serves fcbr0 ({state}), "
-            f"as an older ltvm set it up -- sudo ltvm install --network "
-            f"moves it to {LTVM_DNSMASQ_UNIT}"
-        )
-        (ok if dns["running"] else fail)(msg)
-    elif dns["running"]:
-        ok(f"dnsmasq: {dns.get('service', LTVM_DNSMASQ_UNIT)} running")
-    else:
-        fail(f"dnsmasq: {dns.get('service', LTVM_DNSMASQ_UNIT)} not running")
-
-    fw = results.get("firewall") or {}
-    if fw.get("active"):
-        if fw["trusted"] is None:
-            ok(f"Firewall: {fw['active']} (cannot read its rules as this user)")
-        elif fw["trusted"]:
-            ok(f"Firewall: {fw['active']} trusts fcbr0")
-        else:
-            fail(
-                f"Firewall: {fw['active']} does not trust fcbr0 -- guests "
-                f"cannot reach the host's DNS or DHCP, and may not be "
-                f"routed (sudo ltvm install --network)"
-            )
-
-    nat = results.get("nat") or {}
-    if nat:
-        net = f"{nat.get('subnet', DEFAULT_SUBNET)}.0/24"
-        if nat.get("note"):
-            ok(f"NAT: {nat['note']}")
-        elif nat.get("masquerade") is None:
-            ok("NAT: cannot read the nat table as this user (needs root)")
-        elif nat["masquerade"]:
-            ok(f"NAT: MASQUERADE for {net}")
-        else:
-            fail(f"NAT: no MASQUERADE for {net} -- VMs cannot reach off-host")
-
-    s = results["ltvm"]
-    if s["installed"]:
-        ok(f"ltvm: {s['path']}")
-    else:
-        fail("ltvm: not in PATH")
-
-    p = results["podman"]
-    if p["installed"]:
-        ok(f"podman: {p['version']}")
-    else:
-        fail("podman: not installed (needed by ltvm)")
-
-    z = results.get("zstd", {})
-    if z.get("installed"):
-        ok(f"zstd: {z['version']}")
-    else:
-        fail("zstd: not installed (needed by ltvm target publish/fetch)")
-
-    comp = results.get("completion") or {}
-    if not comp:
-        ok("tab completion: no supported shell found")
-    else:
-        broken = {s: c for s, c in comp.items() if c["status"] != "current"}
-        if not broken:
-            ok(f"tab completion: {', '.join(sorted(comp))}")
-        else:
-            for shell in sorted(broken):
-                fail(
-                    f"tab completion ({shell}): {broken[shell]['status']} "
-                    f"-- `ltvm doctor --fix` installs it"
-                )
-
-    ssh = results["ssh"]
-    if ssh.get("note"):
-        ok(f"SSH config: {ssh['note']}")
-    elif ssh["configured"] is None:
-        ok(f"SSH config: {ssh.get('reason', 'could not check')}")
-    elif ssh["configured"]:
-        ok("SSH config: configured")
-    else:
-        fail("SSH config: not configured")
-
-    uv = results.get("unprivileged_vms")
-    if uv is not None:
-        if uv["ready"]:
-            via = (
-                f"bridge helper {uv['helper']}"
-                if uv["helper"]
-                else "socket_vmnet"
-            )
-            ok(f"unprivileged VMs: ready ({via})")
-        else:
-            ok("unprivileged VMs: unavailable -- " + "; ".join(uv["problems"]))
-
-    sv = results.get("socket_vmnet")
-    if sv is not None:
-        if not sv["installed"]:
-            fail(
-                "socket_vmnet: not installed "
-                "(run `ltvm install` or `brew install socket_vmnet`)"
-            )
-        elif sv["reachable"]:
-            ok(f"socket_vmnet: reachable at {sv['socket']}")
-        elif sv["loaded"]:
-            fail(
-                f"socket_vmnet: launchd job loaded but socket "
-                f"{sv['socket']} not yet open"
-            )
-        elif sv["plist"]:
-            fail(
-                f"socket_vmnet: plist at {sv['plist']} not loaded "
-                f"(sudo launchctl bootstrap system {sv['plist']})"
-            )
-        else:
-            fail(
-                "socket_vmnet: installed but launchd plist missing "
-                "(run `ltvm install`)"
-            )
-
-    print()
-    if results["all_ok"]:
-        print("All checks passed.")
-    else:
-        print("Some checks failed -- re-run setup for missing components.")
 
 
 # ------------------------------------------------------------------
@@ -3955,23 +3624,14 @@ def _check_stale_ltvm_launcher(link: Path) -> None:
     the old wrapper still points at a binary that's gone, so any `ltvm`
     invocation fails with a cryptic /bin/sh exec error before Python runs.
     """
-    try:
-        if not link.exists() or link.is_symlink():
-            return
-        text = link.read_text()
-    except OSError:
-        return
-    m = re.search(r"^exec '([^']+)'", text, flags=re.MULTILINE)
-    if not m:
-        return
-    pinned = m.group(1)
-    if Path(pinned).exists():
+    found = host_setup_version.read_launcher(link)
+    if found is None or Path(found.python).exists():
         return
     log.warning(
         "stale ltvm launcher at %s points to missing Python %s; "
         "re-run `./ltvm install` to repin it.",
         link,
-        pinned,
+        found.python,
     )
 
 
@@ -3997,7 +3657,7 @@ def _run_setup_macos(
     log.info("Host: macOS %s (%s)", platform.mac_ver()[0], platform.machine())
 
     ltvm_script = REPO_ROOT / "ltvm"
-    link = Path("/usr/local/bin/ltvm")
+    link = host_setup_version.LAUNCHER
     _check_stale_ltvm_launcher(link)
     need_launcher = ltvm_script.exists() and _ltvm_launcher_needs_write(
         link, ltvm_script
@@ -4008,7 +3668,7 @@ def _run_setup_macos(
         )
 
     if "qemu" in active:
-        install_qemu_macos(force=force)
+        install_qemu_macos(force=force, asked=not all_steps)
         install_image_tools_macos(force=force)
         from ltvm_pkg import vm_claim
 
@@ -4194,7 +3854,7 @@ def run_setup(
     # Always install the ltvm launcher in PATH
     ltvm_script = REPO_ROOT / "ltvm"
     if ltvm_script.exists():
-        link = Path("/usr/local/bin/ltvm")
+        link = host_setup_version.LAUNCHER
         _check_stale_ltvm_launcher(link)
         _install_ltvm_launcher(link, ltvm_script)
 
@@ -4203,58 +3863,16 @@ def run_setup(
         # not found".  Also preserve the session-scoped VM owner through
         # `sudo ltvm cluster create` on hosts where VMs still need root.
         # Drop in a sudoers fragment for both settings.
-        sudoers_d = Path("/etc/sudoers.d")
-        if sudoers_d.is_dir():
-            _install_sudoers_fragment(sudoers_d / "ltvm")
+        if SUDOERS_FRAGMENT.parent.is_dir():
+            _install_sudoers_fragment(SUDOERS_FRAGMENT)
 
     _install_completion()
 
-    from ltvm_pkg import host_cpufreq, site_config
+    from ltvm_pkg import kernel_setting
+    from ltvm_pkg.host_checks import KERNEL_SETTINGS
 
-    if host_cpufreq.wanted() and (why := host_cpufreq.left_alone()):
-        log.info("cpufreq governor: left as is (%s)", why)
-    elif host_cpufreq.wanted():
-        ok, done = host_cpufreq.apply()
-        if ok:
-            log.info(
-                "cpufreq governor: %s ([host] cpufreq = leave in %s opts out)",
-                done,
-                site_config.path(),
-            )
-        else:
-            log.warning("cpufreq governor: %s", done)
-
-    from ltvm_pkg import host_ksm
-
-    if host_ksm.wanted() and (why := host_ksm.left_alone()):
-        log.info("KSM: left as is (%s)", why)
-    elif host_ksm.wanted():
-        ok, done = host_ksm.apply()
-        if ok:
-            log.info(
-                "KSM: %s ([host] ksm = leave in %s opts out)",
-                done,
-                site_config.path(),
-            )
-        else:
-            log.warning("KSM: %s", done)
-    elif host_ksm.running() is not None and host_ksm.ksmtuned_active():
-        note = host_ksm.ksmtuned_note()
-        if note:
-            log.info("%s", note)
-    if host_ksm.running() is not None and not host_ksm.ksmtuned_installed():
-        log.info("KSM: %s", host_ksm.KSMTUNED_HINT)
-
-    from ltvm_pkg import host_map_count
-
-    if host_map_count.problem() and (why := host_map_count.left_alone()):
-        log.info("vm.max_map_count: left as is (%s)", why)
-    elif host_map_count.problem():
-        ok, done = host_map_count.apply()
-        if ok:
-            log.info("%s", done)
-        else:
-            log.warning("vm.max_map_count: %s", done)
+    for setting in KERNEL_SETTINGS.values():
+        kernel_setting.install(setting)
 
     if all_steps:
         _record_host_setup()

@@ -13,7 +13,8 @@ starts, follows and collects its jobs through the same functions
 test suite detached in the guest and reads it back.  The value is the
 recipe in the generated `run.sh`, each line of which a burndown run got
 wrong without: `CLEANUP_DM_DEV=false` in cfg/local.sh,
-`llmountcleanup.sh` first, `auster -k -v -r -H`, launched under `setsid
+`llmountcleanup.sh` first (after the clients, [deploy.md](deploy.md)),
+`auster -k -v -r -H`, launched under `setsid
 nohup keyctl session -`.  The module docstring says why each one.
 
 A run lives in `/root/ltvm-suite/<run-id>/` on the VM, or on a cluster's
@@ -46,6 +47,49 @@ options: auster's `run_suites()` unsets ONLY, EXCEPT, START_AT and
 STOP_AT before each suite, so `run` takes them out of `--env` and passes
 them as options (`suite_run.split_selection()`).
 
+## Hangs and crashes under `--wait`
+
+`suite_watch.Watch`
+([ltvm_pkg/suite_watch.py](../../ltvm_pkg/suite_watch.py)) decides how a
+run ends, for `run --wait`, the queue, the mounts of the queue's
+snapshots and the flake farm.  Each tells it what every look found
+(`see`, or `unanswered` when the run's node did not answer) and gets an
+`End` once the run is over or will come to nothing.  Two things differ,
+as arguments: the queue and the farm have it ask for a node whose QEMU
+has ended, which is lost at once (`gone`), and the farm waits for a
+crashed node to be back, so that the host has written its dump
+(`dumped`).  `tests/test_run_verdict.py` has each event under each
+command.
+
+Nothing in the guest ends a subtest that hangs.  The Watch's limit on a subtest is 10 times what it usually takes (the
+longest median in the timing store, or CI's mean), at least 30 minutes
+and at most an hour over the usual.  Once a node's kernel reports a
+blocked task or an LBUG in that subtest, it is 3 times the usual, at
+least 5 minutes.  A report does not end the wait by itself, because some
+subtests block tasks on purpose; it is printed as it comes.  The reports
+are read from the consoles on the host.  `--hang-minutes` replaces the
+limit, 0 turns it off, and DURATION in the run's environment
+(smoke_DURATION for lnet-selftest) raises it, as it does a queue job's.
+Without DURATION the recovery-*-scale suites get a day.  A subtest that
+repeats (ONLY_REPEAT) has the limit for each round.  `bisect` turns it
+off, as `--job-timeout` is its limit.  The suite's setup and cleanup keep
+their own limit when `--hang-minutes` is shorter.
+
+`run --wait` also ends when a cluster's node crashed (it booted again, or
+its console has a panic that ltvm-power did not make), or did not answer
+for 10 minutes, while the run went on on its client.  A node that
+crashes as the run ends leaves it its own end: a warning and `rebooted`
+in results.json name the node.  Each of these
+(`_cut_short`) collects the run, saves every node's stacks and logs as
+`--full-results` does, whether it was given or not, and leaves the run
+and the machines as they are.  A hang exits 6 (`EXIT_HUNG`), a crash 1, a
+silent node 4.  In the results document a hang is a `timeout`.
+
+The probe also counts the subtests that passed, failed and were skipped,
+from the PASS, FAIL and SKIP lines in `out`.  `run --wait` prints each
+failure as it comes, and `status` the counts and how long the run and its
+subtest have taken.
+
 ## Where results go
 
 Collected results go to `./ltvm-suite/<target>/<run-id>/` under the
@@ -66,12 +110,22 @@ window), so it notices the end at once.
 ## The timing store
 
 Every collect also feeds the **timing store** (`suite_run.learn`,
-`suite_plan.TimingStore`): the last 5 durations per fstype, suite and
-subtest, in `$XDG_STATE_HOME/ltvm/suite-timings.json`
+`suite_plan.TimingStore`): the last 5 durations per fstype, shape, suite
+and subtest, in `$XDG_STATE_HOME/ltvm/suite-timings.json`
 (`LTVM_SUITE_TIMINGS` moves it), written read-merge-replace under a
 flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
 a results.yml already read is not counted twice.  `ltvm suite timings
 [SUITE] [--import DIR]` shows it and adds old results to it.
+
+`suite_shape.timings_key` makes the key, for a queue's plan, for what its
+runs add and for `suite run`.  The queue knows the shape it gave a
+machine.  `suite run` and `suite collect` (`run_shape`) file a VM's times
+under the plain single VM, those of a run with SLOW=yes under
+`single:slow=1`, and add none of a cluster's, whose shape they do not
+know, also when the run is collected by its node's name.  Until
+2027-01-01 they filed all of these under the plain single VM.  Such a store
+corrects itself: a plan takes the median of the 5, so 3 more runs on a
+VM settle a subtest.
 
 ## Requested subtests and `--require`
 
@@ -131,8 +185,8 @@ pins it.
 
 Inputs it cannot resolve (bash `$RANDOM`) are listed as `unknown`.  A
 field it cannot read goes under `errors`; a record never fails a run.
-The queue logs how a retry's inputs differ from its first attempt's
-(`run_record.diff`); `suite run` has no retry to compare.
+The queue logs how a later attempt's inputs differ from the first one's
+(`run_record.diff`); `suite run` has only one.
 
 ## Short timeouts: `--short-timeouts`
 
@@ -153,17 +207,21 @@ the same passes.  Its runs stay out of the timing store (run.sh carries
 
 ## Real NIDs: `--real-nids`
 
-`--real-nids` on `suite run`, `suite queue`, `suite flake` and `bisect`
-makes a node reach itself through its LND instead of `0@lo`, so a single
-VM tests socklnd or o2iblnd.  `start` writes `options lnet
-local_nid_dist_zero=0` to `/etc/modprobe.d/ltvm-real-nids.conf` on every
-node (a run without the option removes it).  The parameter alone still
+`--real-nids` makes a node reach itself through its LND instead of
+`0@lo`, so a single VM tests socklnd or o2iblnd.  `start` writes `options
+lnet local_nid_dist_zero=0` to `/etc/modprobe.d/ltvm-real-nids.conf` on
+every node, or removes it for `--no-real-nids`.  A run with neither
+follows what the nodes have (`_follow_nids`), since a mount or a deploy
+may have set it, and says so when it is on.  It is read before anything
+on the nodes changes, and a node that does not answer stops the run.  The
+parameter alone still
 leaves imports on `0@lo` on a node that is its own MGS, so the Lustre
 needs the LNetDist() change that ranks `0@lo` last with it (LU-21736).
 `REAL_NIDS_HOOK`, sourced in the run's auster copy after
-`setup_if_needed`, reads `current_connection` of every import into
-`real-nids` in the run dir and exits 1 when one is `0@lo` or it read
-none, so a run never tests `0@lo` by mistake.  Its runs stay out of the
+`setup_if_needed`, runs the check of a mount (`mount_check.script`) on
+every node, keeps the answers in `real-nids` in the run dir, and exits 1
+when a node has a problem, such as an import on `0@lo`, or has not
+answered, so a run never tests `0@lo` by mistake.  Its runs stay out of the
 timing store (run.sh carries `# ltvm real nids`), and it is in a fork
 template's key.  Timewarp ignores TCP connections to any of the guest's
 own addresses (`external_peer` in the module, `own_addresses` in
@@ -227,7 +285,7 @@ script (parallel-scale-nfsv3) keeps file order.
 
 Because the order is a sort by key, two subtests keep their relative
 order in any selection with the same seed: a narrower `--only`, a queue
-job, a retry.
+job, what is left of one.
 
 ltvm computes the same order (`random_order.order`) on the host.  With
 no seed it picks one (`new_seed`, below 10^9), prints it on stderr with
@@ -252,8 +310,8 @@ job's subtests in file order first, so `tests`, `only` and the plan's
 spans stay in file order, and `order` in the job is its run order.
 Every job's run gets the seed (a job run whole too), and the worker's
 progress and `remainder` read the attempt's subtests in run order
-(`run_order`): a crash retries from the interrupted subtest and the
-rest of the run order, a hang or loss from the one after.  Kept mounts
+(`run_order`): after a crash, a hang or a loss the job goes on with the
+one after the interrupted subtest in that order.  Kept mounts
 and snapshots are unchanged: the mount-state check still decides
 whether a mount is reused.  Mandatory subtests are judged by name, so
 `--require` checks them whatever the order.  Each attempt's check is in

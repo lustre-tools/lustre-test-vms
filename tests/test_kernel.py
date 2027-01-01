@@ -18,7 +18,6 @@ from ltvm_pkg.kernel_build import (
     _build_config_fragment,
     _build_config_overlay,
     _ensure_container_image,
-    _kernel_outputs_complete,
     _list_lustre_kernel_targets,
     _lustre_target_family,
     _run_kernel_podman,
@@ -40,6 +39,7 @@ from tests.conftest import (
     _make_kernel_outputs,
     _write_targets_yaml,
 )
+from tests.fake_curl import fake_curl
 from tests.host_marks import needs_gnu_sed
 
 _ROCKY9_SRPM_URL = (
@@ -209,20 +209,16 @@ class TestResolveLustreFiles:
 
 
 class TestDownloadSrpm:
-    def test_cached_file_returned_without_subprocess(
+    def test_cached_file_returned_without_a_download(
         self, tmp_path: Path
     ) -> None:
         srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-        cache_dir.mkdir(parents=True)
-        cached = cache_dir / srpm
+        cached = tmp_path / srpm
         cached.write_bytes(b"\xed\xab\xee\xdb rpm payload")
-
-        with patch("ltvm_pkg.kernel_build.subprocess.run") as mock_run:
-            result = download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
+        with fake_curl(b"new") as cmds:
+            result = download_srpm(srpm, tmp_path, _ROCKY9_SRPM_URL)
         assert result == cached
-        mock_run.assert_not_called()
+        assert cmds == []
 
     def test_zero_length_cache_is_rediscarded_and_refetched(
         self, tmp_path: Path
@@ -235,151 +231,38 @@ class TestDownloadSrpm:
         "No linux source tarball in SRPM".
         """
         srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-        cache_dir.mkdir(parents=True)
-        cached = cache_dir / srpm
+        cached = tmp_path / srpm
         cached.touch()
-        assert cached.stat().st_size == 0
-
-        def fake_run(cmd, **kw):
-            # Simulate curl writing the payload to its -o target (the
-            # real code downloads to a tempfile and renames).
-            out = Path(cmd[cmd.index("-o") + 1])
-            out.write_bytes(b"\xed\xab\xee\xdb rpm payload")
-
-            class R:
-                returncode = 0
-                stdout = ""
-                stderr = ""
-
-            return R()
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run", side_effect=fake_run
-        ) as mock_run:
-            result = download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
-        assert mock_run.called, "zero-length cache must trigger a re-fetch"
+        with fake_curl(b"\xed\xab\xee\xdb rpm payload"):
+            result = download_srpm(srpm, tmp_path, _ROCKY9_SRPM_URL)
         assert result == cached
         assert cached.stat().st_size > 0
 
-    @staticmethod
-    def _curl_mock(content: bytes = b"fake srpm") -> MagicMock:
-        """A subprocess.run mock that creates the curl -o output file.
-
-        download_srpm now writes to a .partial tempfile and renames
-        on success, so plain mock_run.return_value won't suffice --
-        we need the side_effect to actually create the partial file
-        so the rename works.
-        """
-
-        def side_effect(cmd, *args, **kwargs):
-            if cmd and cmd[0] == "curl" and "-o" in cmd:
-                out_idx = cmd.index("-o") + 1
-                Path(cmd[out_idx]).write_bytes(content)
-            r = MagicMock()
-            r.returncode = 0
-            return r
-
-        mock = MagicMock(side_effect=side_effect)
-        return mock
-
     def test_missing_file_calls_curl(self, tmp_path: Path) -> None:
         srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=self._curl_mock(),
-        ) as mock_run:
+        cache_dir = tmp_path / "cache" / "nested"
+        with fake_curl(b"fake srpm") as cmds:
             result = download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
         assert result == cache_dir / srpm
-        mock_run.assert_called_once()
-        cmd = mock_run.call_args[0][0]
-        assert cmd[0] == "curl"
+        (cmd,) = cmds
+        assert cmd[-1] == f"{_ROCKY9_SRPM_URL}/{srpm}"
         # curl writes to a .partial tmpfile that gets renamed to the
         # final cached path on success.
-        out_idx = cmd.index("-o") + 1
-        assert cmd[out_idx].endswith(".partial")
-
-    def test_cache_dir_created(self, tmp_path: Path) -> None:
-        srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache" / "nested"
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=self._curl_mock(),
-        ):
-            download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
-        assert cache_dir.exists()
-
-    def test_curl_includes_url(self, tmp_path: Path) -> None:
-        srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=self._curl_mock(),
-        ) as mock_run:
-            download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
-        cmd = mock_run.call_args[0][0]
-        expected_url = f"{_ROCKY9_SRPM_URL}/{srpm}"
-        assert expected_url in cmd
+        assert cmd[cmd.index("-o") + 1].endswith(".partial")
 
     def test_404_falls_back_to_vault(self, tmp_path: Path) -> None:
-        import subprocess as _sp
-
         srpm = "kernel-5.14.0-503.40.1.el9_5.src.rpm"
-        cache_dir = tmp_path / "cache"
-        calls: list[str] = []
-
-        def side_effect(cmd, *args, **kwargs):
-            out_idx = cmd.index("-o") + 1
-            url = cmd[-1]
-            calls.append(url)
-            if "/pub/rocky/9/" in url:
-                raise _sp.CalledProcessError(22, cmd)
-            Path(cmd[out_idx]).write_bytes(b"fake srpm")
-            r = MagicMock()
-            r.returncode = 0
-            return r
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=MagicMock(side_effect=side_effect),
-        ):
-            download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
+        _, vault, *_ = [
+            f"{_ROCKY9_SRPM_URL}/{srpm}",
+            *_srpm_fallback_urls(_ROCKY9_SRPM_URL, srpm),
+        ]
+        assert "/vault/rocky/9.5/" in vault
+        with fake_curl({vault: b"fake srpm"}) as cmds:
+            download_srpm(srpm, tmp_path, _ROCKY9_SRPM_URL)
+        calls = [cmd[-1] for cmd in cmds]
         assert len(calls) == 2
         assert "/pub/rocky/9/" in calls[0]
-        assert "/vault/rocky/9.5/" in calls[1]
-        assert calls[1].endswith(srpm)
-
-
-class TestDownloadMode:
-    """The cache is shared: another user's build must read the source."""
-
-    @pytest.mark.parametrize("source", ["srpm", "suse", "upstream"])
-    def test_cached_source_is_world_readable(
-        self, tmp_path: Path, source: str
-    ) -> None:
-        from ltvm_pkg.kernel_build import _download
-        from ltvm_pkg.upstream_kernel import UpstreamRelease, download_tarball
-
-        with patch("subprocess.run", new=TestDownloadSrpm._curl_mock()):
-            if source == "srpm":
-                got = download_srpm("k.src.rpm", tmp_path, _ROCKY9_SRPM_URL)
-            elif source == "suse":
-                got = _download("https://x/k.tar.gz", tmp_path / "k.tar.gz")
-            else:
-                got = download_tarball(
-                    UpstreamRelease("7.2.3", "https://x/linux-7.2.3.tar.xz"),
-                    tmp_path,
-                )
-        assert got.stat().st_mode & 0o777 == 0o644
+        assert calls[1] == vault
 
 
 class TestSrpmFallbackUrls:
@@ -1058,89 +941,35 @@ class TestApplySrpmOverride:
             apply_srpm_override(self._TI, "nohyphen", "6.12-rhel10.0")
 
 
-class TestKernelOutputsComplete:
-    """Artifact presence check used by the cleanup-EOF tolerance path."""
-
-    def _make_complete(self, base: Path) -> None:
-        (base / "vmlinux").write_bytes(b"\x7fELF")
-        (base / "vmlinuz").write_bytes(b"MZ")
-        bt = base / "build-tree"
-        bt.mkdir()
-        (bt / ".config").write_text("CONFIG_FOO=y\n")
-        mod = base / "modules" / "lib" / "modules" / "6.1.0"
-        mod.mkdir(parents=True)
-        (mod / "kernel.ko").write_bytes(b"x")
-
-    def test_complete(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        assert _kernel_outputs_complete(tmp_path)
-
-    def test_missing_vmlinux(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        (tmp_path / "vmlinux").unlink()
-        assert not _kernel_outputs_complete(tmp_path)
-
-    def test_missing_build_tree_config(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        (tmp_path / "build-tree" / ".config").unlink()
-        assert not _kernel_outputs_complete(tmp_path)
-
-    def test_no_modules(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        import shutil as _sh
-
-        _sh.rmtree(tmp_path / "modules")
-        (tmp_path / "modules").mkdir()
-        assert not _kernel_outputs_complete(tmp_path)
-
-
 class TestRunKernelPodman:
-    """Wrapper that tolerates cleanup EOF when outputs are on disk."""
+    """A podman that fails after the build (macOS) is told from one that
+    fails in it."""
 
-    def _populate_outputs(self, base: Path) -> None:
-        (base / "vmlinux").write_bytes(b"\x7fELF")
-        (base / "vmlinuz").write_bytes(b"MZ")
-        bt = base / "build-tree"
-        bt.mkdir()
-        (bt / ".config").write_text("CONFIG_FOO=y\n")
-        mod = base / "modules" / "lib" / "modules" / "6.1.0"
-        mod.mkdir(parents=True)
-        (mod / "kernel.ko").write_bytes(b"x")
+    def _run(self, out: Path, reached: bool, eof: bool) -> None:
+        def podman(cmd: list[str], **kw: object) -> MagicMock:
+            assert cmd[-1] == "x.sh && touch /ltvm-built/yes"
+            (mount,) = [a for a in cmd if a.endswith(":/ltvm-built:Z")]
+            if reached:
+                (Path(mount.split(":")[0]) / "yes").touch()
+            return MagicMock(returncode=126, cleanup_eof=eof)
 
-    def test_cleanup_eof_with_outputs_is_success(self, tmp_path: Path) -> None:
-        self._populate_outputs(tmp_path)
-        fake = MagicMock()
-        fake.returncode = 126
-        fake.cleanup_eof = True
-        with patch(
-            "ltvm_pkg.kernel_build.run_podman_with_cleanup", return_value=fake
-        ):
-            _run_kernel_podman(["podman", "run", "foo"], tmp_path)
+        with patch("ltvm_pkg.kernel_build.run_podman_with_cleanup", podman):
+            _run_kernel_podman(["podman", "run", "foo", "-c", "x.sh"], out)
 
-    def test_cleanup_eof_without_outputs_raises(self, tmp_path: Path) -> None:
-        import subprocess as _subprocess
+    def test_cleanup_eof_after_the_build_is_success(
+        self, tmp_path: Path
+    ) -> None:
+        self._run(tmp_path, reached=True, eof=True)
 
-        fake = MagicMock()
-        fake.returncode = 126
-        fake.cleanup_eof = True
-        with patch(
-            "ltvm_pkg.kernel_build.run_podman_with_cleanup", return_value=fake
-        ):
-            with pytest.raises(_subprocess.CalledProcessError):
-                _run_kernel_podman(["podman", "run", "foo"], tmp_path)
-
-    def test_nonzero_without_eof_raises(self, tmp_path: Path) -> None:
-        import subprocess as _subprocess
-
-        self._populate_outputs(tmp_path)
-        fake = MagicMock()
-        fake.returncode = 2
-        fake.cleanup_eof = False
-        with patch(
-            "ltvm_pkg.kernel_build.run_podman_with_cleanup", return_value=fake
-        ):
-            with pytest.raises(_subprocess.CalledProcessError):
-                _run_kernel_podman(["podman", "run", "foo"], tmp_path)
+    @pytest.mark.parametrize("reached,eof", [(False, True), (True, False)])
+    def test_another_failure_raises(
+        self, tmp_path: Path, reached: bool, eof: bool
+    ) -> None:
+        """Whatever files are there: the build before left some too."""
+        for name in ("vmlinux", "vmlinuz"):
+            (tmp_path / name).write_bytes(b"x")
+        with pytest.raises(subprocess.CalledProcessError):
+            self._run(tmp_path, reached, eof)
 
     def test_success_returns(self, tmp_path: Path) -> None:
         fake = MagicMock()

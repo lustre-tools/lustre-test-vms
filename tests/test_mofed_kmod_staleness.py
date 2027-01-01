@@ -21,13 +21,18 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg import artifact_lock, cross_compile, module_build, module_dir
 from ltvm_pkg import build_budget as bb
 from ltvm_pkg import mofed_kmod_build as mk
+from tests.conftest import Owners, finish_script
+from tests.host_marks import x86_host  # noqa: F401
 from tests.test_build_commands import _add_mofed_variant, _make_tc
+
+pytestmark = pytest.mark.usefixtures("x86_host")
 
 
 def _mofed_tc(tmp_targets: Path):
@@ -48,6 +53,17 @@ def test_missing_kernel_hint_uses_pinned_kernel(tmp_targets: Path) -> None:
     ) in str(err.value)
 
 
+def _kmod_dir(tc, kernel: str | None = None) -> Path:
+    """Where the kernel's owner builds them."""
+    return module_dir.shared_dir(
+        tc, kernel, "mofed-kmods", mk._mofed_version(tc)
+    )
+
+
+def _stale(tc) -> bool:
+    return mk.find_mofed_kmods(tc) is None
+
+
 def _seed_kernel(tc, kernel: str | None, input_hash: str) -> Path:
     out = tc.kernel_output_dir(kernel)
     (out / "build-tree" / "include" / "config").mkdir(
@@ -61,7 +77,7 @@ def _seed_kernel(tc, kernel: str | None, input_hash: str) -> Path:
 
 
 def _seed_kmods(tc, kernel: str | None, input_hash: str) -> Path:
-    out = mk.mofed_kmod_dir(tc, kernel)
+    out = _kmod_dir(tc, kernel)
     out.mkdir(parents=True, exist_ok=True)
     (out / "kmod-mlnx-ofa.rpm").write_bytes(b"rpm")
     (out / "meta.json").write_text(json.dumps({"input_hash": input_hash}))
@@ -76,7 +92,7 @@ class TestMofedKmodStaleness:
             "5.14.0-611.47.1.el9_7_lustre", mk._mofed_version(tc), "kernelhash1"
         )
         _seed_kmods(tc, None, h)
-        assert mk.is_stale(tc) is False
+        assert _stale(tc) is False
 
     def test_stale_when_kernel_input_hash_changes(
         self, tmp_targets: Path
@@ -88,12 +104,12 @@ class TestMofedKmodStaleness:
             "5.14.0-611.47.1.el9_7_lustre", mk._mofed_version(tc), "kernelhash1"
         )
         _seed_kmods(tc, None, h)
-        assert mk.is_stale(tc) is False
+        assert _stale(tc) is False
 
         # Kernel rebuilt from an edited patch series: the release
         # string is identical, only the recorded input hash moved.
         _seed_kernel(tc, None, "kernelhash2")
-        assert mk.is_stale(tc) is True
+        assert _stale(tc) is True
 
     def test_stale_when_rpms_missing_despite_matching_hash(
         self, tmp_targets: Path
@@ -107,7 +123,7 @@ class TestMofedKmodStaleness:
         out = _seed_kmods(tc, None, h)
         for rpm in out.glob("*.rpm"):
             rpm.unlink()
-        assert mk.is_stale(tc) is True
+        assert _stale(tc) is True
 
     def test_input_hash_varies_with_kernel_hash(self) -> None:
         a = mk._input_hash("kver", "24.10", "hashA")
@@ -120,7 +136,9 @@ def _build(tc, podman: Callable[[list[str]], Any], **kw) -> Path:
         patch.object(
             mk.subprocess, "run", return_value=SimpleNamespace(returncode=0)
         ),
-        patch.object(mk, "run_podman_with_cleanup", side_effect=podman),
+        patch.object(
+            module_build, "run_podman_with_cleanup", side_effect=podman
+        ),
     ):
         return mk.build_mofed_kmods(tc, **kw)
 
@@ -134,7 +152,7 @@ def test_interrupted_rebuild_is_stale(tmp_targets: Path) -> None:
         "5.14.0-611.47.1.el9_7_lustre", mk._mofed_version(tc), "kernelhash1"
     )
     out = _seed_kmods(tc, None, h)
-    assert mk.is_stale(tc) is False
+    assert _stale(tc) is False
 
     def interrupted(cmd: list[str]) -> None:
         (out / "kmod-first-of-two.rpm").write_bytes(b"rpm")
@@ -143,7 +161,7 @@ def test_interrupted_rebuild_is_stale(tmp_targets: Path) -> None:
     with pytest.raises(KeyboardInterrupt):
         _build(tc, interrupted, force=True)
     assert [p.name for p in out.glob("*.rpm")] == ["kmod-first-of-two.rpm"]
-    assert mk.is_stale(tc) is True
+    assert _stale(tc) is True
 
 
 def test_socket_drop_mid_copy_fails(tmp_targets: Path) -> None:
@@ -152,51 +170,30 @@ def test_socket_drop_mid_copy_fails(tmp_targets: Path) -> None:
     _seed_kernel(tc, None, "kernelhash1")
 
     def dropped(cmd: list[str]) -> SimpleNamespace:
-        (mk.mofed_kmod_dir(tc) / "kmod-first-of-two.rpm").write_bytes(b"rpm")
+        (_kmod_dir(tc) / "kmod-first-of-two.rpm").write_bytes(b"rpm")
         return SimpleNamespace(returncode=126, cleanup_eof=True)
 
     with pytest.raises(RuntimeError, match="rc=126"):
         _build(tc, dropped)
-    assert mk.is_stale(tc) is True
+    assert _stale(tc) is True
 
 
 def test_socket_drop_after_the_build_is_kept(tmp_targets: Path) -> None:
     tc = _mofed_tc(tmp_targets)
     _seed_kernel(tc, None, "kernelhash1")
-    cmds: list[list[str]] = []
 
     def dropped(cmd: list[str]) -> SimpleNamespace:
-        cmds.append(cmd)
-        out = mk.mofed_kmod_dir(tc)
-        (out / "kmod-a.rpm").write_bytes(b"rpm")
-        (out / ".ltvm-built").touch()
+        (_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
+        finish_script(cmd)
         return SimpleNamespace(returncode=126, cleanup_eof=True)
 
     _build(tc, dropped)
-    assert mk.is_stale(tc) is False
-    assert cmds[0][-1].endswith(
-        "bash /mofed-kmod-build-inner.sh && touch /mofed-kmods-out/.ltvm-built"
-    )
-
-
-def test_old_marker_does_not_vouch_for_a_new_build(tmp_targets: Path) -> None:
-    tc = _mofed_tc(tmp_targets)
-    out = mk.mofed_kmod_dir(tc)
-    _seed_kernel(tc, None, "kernelhash1")
-    out.mkdir(parents=True)
-    (out / ".ltvm-built").touch()
-
-    def dropped(cmd: list[str]) -> SimpleNamespace:
-        (out / "kmod-first-of-two.rpm").write_bytes(b"rpm")
-        return SimpleNamespace(returncode=126, cleanup_eof=True)
-
-    with pytest.raises(RuntimeError, match="rc=126"):
-        _build(tc, dropped)
+    assert _stale(tc) is False
 
 
 def _one_rpm(tc) -> Callable[[list[str]], Any]:
     def podman(cmd: list[str]) -> SimpleNamespace:
-        (mk.mofed_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
+        (_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
         return SimpleNamespace(returncode=0)
 
     return podman
@@ -217,7 +214,7 @@ class TestMofedBuildBudget:
         def podman(cmd: list[str]) -> SimpleNamespace:
             held.extend(bb.live_slots(bb.slots_dir(bb.settings())))
             cmds.append(cmd)
-            (mk.mofed_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
+            (_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
             return SimpleNamespace(returncode=0)
 
         _build(tc, podman)
@@ -249,7 +246,7 @@ class TestMofedBuildBudget:
         tc = _mofed_tc(tmp_targets)
         _seed_kernel(tc, None, "kernelhash1")
         out = _build(tc, _one_rpm(tc))
-        assert mk.is_stale(tc) is False
+        assert _stale(tc) is False
 
         @contextlib.contextmanager
         def waiting(*a: Any, **kw: Any) -> Iterator[None]:
@@ -260,7 +257,7 @@ class TestMofedBuildBudget:
         with pytest.raises(KeyboardInterrupt):
             _build(tc, _one_rpm(tc), force=True)
         assert [p.name for p in out.glob("*.rpm")] == ["kmod-a.rpm"]
-        assert mk.is_stale(tc) is False
+        assert _stale(tc) is False
 
 
 class TestMofedBuildLock:
@@ -293,7 +290,7 @@ class TestMofedBuildLock:
             first_in.set()
             if len(most) == 1:
                 second_waits.wait(5)
-            (mk.mofed_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
+            (_kmod_dir(tc) / "kmod-a.rpm").write_bytes(b"rpm")
             running.pop()
             return SimpleNamespace(returncode=0)
 
@@ -304,7 +301,7 @@ class TestMofedBuildLock:
                 second_waits.set()
             flock(fd, op)
 
-        monkeypatch.setattr(mk, "run_podman_with_cleanup", podman)
+        monkeypatch.setattr(module_build, "run_podman_with_cleanup", podman)
         errors: list[BaseException] = []
 
         def build() -> None:
@@ -317,17 +314,16 @@ class TestMofedBuildLock:
         b = threading.Thread(target=build)
         a.start()
         assert first_in.wait(10)
-        # build_budget takes its own locks, so watch only mk's.
+        # build_budget takes its own locks, so watch only these.
         monkeypatch.setattr(
-            mk,
+            artifact_lock,
             "fcntl",
             SimpleNamespace(
                 flock=watched,
                 LOCK_EX=fcntl.LOCK_EX,
                 LOCK_NB=fcntl.LOCK_NB,
-                LOCK_UN=fcntl.LOCK_UN,
+                LOCK_SH=fcntl.LOCK_SH,
             ),
-            raising=False,
         )
         b.start()
         a.join(30)
@@ -337,16 +333,16 @@ class TestMofedBuildLock:
         # Without --force the second takes what the first built.
         assert len(most) == (2 if force else 1)
         assert "waiting for another build" in capsys.readouterr().err
-        assert mk.is_stale(tc) is False
+        assert _stale(tc) is False
 
     def test_lock_file_of_another_user(self, tmp_targets: Path) -> None:
         """A build under sudo leaves the lock file root's."""
         tc = _mofed_tc(tmp_targets)
         _seed_kernel(tc, None, "kernelhash1")
         out = _build(tc, _one_rpm(tc))
-        (out / mk.LOCK_NAME).chmod(0o444)
+        (out.parent / f".{out.name}.lock").chmod(0o444)
         _build(tc, _one_rpm(tc), force=True)
-        assert mk.is_stale(tc) is False
+        assert _stale(tc) is False
 
     @pytest.mark.skipif(os.getuid() == 0, reason="root ignores modes")
     def test_parent_directory_of_another_user(self, tmp_targets: Path) -> None:
@@ -354,20 +350,29 @@ class TestMofedBuildLock:
         only the version directory in it the user's."""
         tc = _mofed_tc(tmp_targets)
         _seed_kernel(tc, None, "kernelhash1")
-        out = mk.mofed_kmod_dir(tc)
-        out.mkdir(parents=True)
+        out = _kmod_dir(tc)
+        out.parent.mkdir(parents=True)
         out.parent.chmod(0o555)
+
+        def podman(cmd: list[str]) -> SimpleNamespace:
+            [d] = [a for a in cmd if a.endswith(":/mofed-kmods-out")]
+            (Path(d.split(":")[0]) / "kmod-a.rpm").write_bytes(b"rpm")
+            return SimpleNamespace(returncode=0)
+
         try:
-            _build(tc, _one_rpm(tc))
+            built = _build(tc, podman)
         finally:
             out.parent.chmod(0o755)
-        assert mk.is_stale(tc) is False
+        assert built == mk.find_mofed_kmods(tc)
+        assert built == module_dir.user_dir(
+            tc, None, "mofed-kmods", mk._mofed_version(tc)
+        )
 
     def test_builds_where_no_lock_can_be_taken(
         self,
         tmp_targets: Path,
         monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Such as NFS without a lock manager."""
 
@@ -375,60 +380,73 @@ class TestMofedBuildLock:
             raise OSError(errno.ENOLCK, "No locks available")
 
         monkeypatch.setattr(
-            mk,
+            artifact_lock,
             "fcntl",
             SimpleNamespace(
-                flock=no_locks, LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB
+                flock=no_locks,
+                LOCK_EX=fcntl.LOCK_EX,
+                LOCK_NB=fcntl.LOCK_NB,
+                LOCK_SH=fcntl.LOCK_SH,
             ),
         )
         tc = _mofed_tc(tmp_targets)
         _seed_kernel(tc, None, "kernelhash1")
         _build(tc, _one_rpm(tc))
-        assert mk.is_stale(tc) is False
-        assert "No locks available" in caplog.text
+        assert _stale(tc) is False
+        assert "No locks available" in capsys.readouterr().err
 
-    @pytest.mark.parametrize("owner", [0, 1234])
-    def test_sudo_build_gives_roots_parent_to_the_user(
-        self, tmp_targets: Path, monkeypatch: pytest.MonkeyPatch, owner: int
+
+class TestMofedBuiltWithSudo:
+    def test_is_the_kernel_owners(
+        self, tmp_targets: Path, owners: Owners
     ) -> None:
-        import getpass
-
         tc = _mofed_tc(tmp_targets)
-        _seed_kernel(tc, None, "kernelhash1")
-        monkeypatch.setenv("SUDO_USER", getpass.getuser())
-        monkeypatch.setattr(mk.os, "getuid", lambda: 0)
-        parent = mk.mofed_kmod_dir(tc).parent
-        stat = os.stat
-
-        def fake_stat(p: Any, *a: Any, **kw: Any) -> Any:
-            if p == parent:
-                return SimpleNamespace(st_uid=owner)
-            return stat(p, *a, **kw)
-
-        cmds: list[list[str]] = []
-
-        def run(cmd: list[str], **kw: Any) -> SimpleNamespace:
-            cmds.append(cmd)
-            return SimpleNamespace(returncode=0, stdout="{}")
-
-        monkeypatch.setattr(mk.subprocess, "run", run)
-        monkeypatch.setattr(mk, "run_podman_with_cleanup", _one_rpm(tc))
-        parent.mkdir(parents=True)
-        monkeypatch.setattr(mk.os, "stat", fake_stat)
-        out = mk.build_mofed_kmods(tc)
-        chowns = [c for c in cmds if c[0] == "chown"]
-        assert [c[-1] for c in chowns if "-R" in c] == [str(out)]
-        assert [c[-1] for c in chowns if "-R" not in c] == (
-            [str(parent)] if owner == 0 else []
-        )
-        assert (out / mk.LOCK_NAME).exists()
-
-    def test_up_to_date_build_takes_no_lock(self, tmp_targets: Path) -> None:
-        """Fetched artifacts may be read only for this user."""
-        tc = _mofed_tc(tmp_targets)
-        _seed_kernel(tc, None, "kernelhash1")
+        kdir = _seed_kernel(tc, None, "kernelhash1")
+        owners.give_tree(kdir, Owners.USER)
         out = _build(tc, _one_rpm(tc))
-        lock = out / mk.LOCK_NAME
-        lock.unlink(missing_ok=True)
-        _build(tc, _one_rpm(tc))
-        assert not lock.exists()
+        assert out == _kmod_dir(tc)
+        assert owners.of_tree(kdir) == {Owners.USER}
+
+    @pytest.mark.parametrize("kernel_owner", [Owners.USER, 0])
+    def test_one_from_an_older_ltvm_stays_in_use(
+        self, tmp_targets: Path, owners: Owners, kernel_owner: int
+    ) -> None:
+        """It gave the version's directory to the user, whoever had the
+        kernel, and then wrote meta.json as root."""
+        tc = _mofed_tc(tmp_targets)
+        kdir = _seed_kernel(tc, None, "kernelhash1")
+        out = _seed_kmods(
+            tc,
+            None,
+            mk._input_hash(
+                "5.14.0-611.47.1.el9_7_lustre",
+                mk._mofed_version(tc),
+                "kernelhash1",
+            ),
+        )
+        for name in (".ltvm-built", ".ltvm-lock"):
+            (out / name).touch()
+        owners.give_tree(kdir, kernel_owner)
+        owners.chown(out.parent, 0)
+        owners.give_tree(out, Owners.USER)
+        owners.chown(out / "meta.json", 0)
+        for me in (Owners.USER, Owners.OTHER, 0):
+            owners.me = me
+            assert mk.find_mofed_kmods(tc) == out
+            podman = MagicMock()
+            assert _build(tc, podman) == out
+            podman.assert_not_called()
+
+
+def test_not_for_another_arch(tmp_targets: Path) -> None:
+    """Its rpmbuild would take the host's compiler to another arch's
+    kernel, and fail in the container."""
+    tc = _mofed_tc(tmp_targets)
+    _seed_kernel(tc, None, "kernelhash1")
+    podman = MagicMock()
+    with (
+        patch.object(cross_compile.platform, "machine", lambda: "aarch64"),
+        pytest.raises(RuntimeError, match="MOFED's kmods for x86_64 on a"),
+    ):
+        _build(tc, podman)
+    podman.assert_not_called()

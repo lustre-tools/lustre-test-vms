@@ -7,10 +7,8 @@ report and the exit status.
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -187,19 +185,12 @@ def _cross_preflight_dirs(targets: list[str], arch: str) -> list[Path]:
     return out
 
 
-def _raise_interrupt(signum: int, frame: Any) -> None:
-    raise KeyboardInterrupt
-
-
 def cmd_build_release(args: argparse.Namespace) -> int:
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     use_json = args.json
-    out = sys.stderr if use_json else sys.stdout
 
-    def say(msg: str) -> None:
-        print(msg, file=out, flush=True)
-
+    say = rb.sayer(use_json)
     arch = args.arch or host_arch()
     tree, err = _cli_attr("_resolve_lustre_tree")(args.lustre_tree)
     if err:
@@ -254,32 +245,10 @@ def cmd_build_release(args: argparse.Namespace) -> int:
     work = (
         Path(args.work_dir).resolve()
         if args.work_dir
-        # per user: git refuses a clone another user owns
-        else ARTIFACTS_DIR / ".release-build" / getpass.getuser()
+        else rb.user_dir(ARTIFACTS_DIR / ".release-build")
     )
-    locks: list[Any] = []
-    awake = None
-    old_term = None
-    old_int = signal.getsignal(signal.SIGINT)
-    if not args.dry_run:
-        # The finished builds are decided under the locks: another run
-        # could replace what they verify before these were taken.
-        old_term = signal.signal(signal.SIGTERM, _raise_interrupt)
-        # Launched in the background, SIGINT can arrive ignored, and the
-        # builds would inherit that and skip their cleanup when stopped.
-        if old_int is signal.SIG_IGN:
-            signal.signal(signal.SIGINT, signal.default_int_handler)
-        try:
-            for path, why in rb.lock_paths(ARTIFACTS_DIR, work):
-                locks.append(rb.lock_dir(path, why))
-        except rb.ReleaseBuildError as e:
-            signal.signal(signal.SIGTERM, old_term)
-            signal.signal(signal.SIGINT, old_int)
-            for f in locks:
-                f.close()
-            return _error(str(e), use_json)
-        awake = rb.stay_awake()
-    try:
+
+    def run() -> int:
         return _plan_and_run(
             args,
             arch,
@@ -292,14 +261,22 @@ def cmd_build_release(args: argparse.Namespace) -> int:
             use_json,
             say,
         )
-    finally:
-        if old_term is not None:
-            signal.signal(signal.SIGTERM, old_term)
-            signal.signal(signal.SIGINT, old_int)
-        for f in locks:
-            f.close()
-        if awake is not None:
-            awake.terminate()
+
+    if args.dry_run:
+        return run()
+    locks: list[Any] = []
+    with rb.unattended():
+        # The finished builds are decided under the locks: another run
+        # could replace what they verify before these were taken.
+        try:
+            for path, why in rb.lock_paths(ARTIFACTS_DIR, work):
+                locks.append(rb.lock_dir(path, why))
+            return run()
+        except rb.ReleaseBuildError as e:
+            return _error(str(e), use_json)
+        finally:
+            for f in locks:
+                f.close()
 
 
 def _plan_and_run(

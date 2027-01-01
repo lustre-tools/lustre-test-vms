@@ -448,6 +448,28 @@ class TestPackageTarget:
             assert _sha256(asset_path) == entry["sha256"]
             assert asset_path.stat().st_size == entry["size"]
 
+    def test_what_a_kernel_needs_is_what_it_carries(
+        self,
+        tmp_path: Path,
+        no_zstd_preflight: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        out = _make_fake_output(tmp_path)
+        kdir = out / "kernels" / "5.14-rhel9.7"
+        needs = (*release_package._KERNEL_FILES, "new")
+        monkeypatch.setattr(release_package, "_KERNEL_FILES", needs)
+        monkeypatch.setattr(
+            release_package,
+            "export_build_container",
+            lambda *a, **k: out / "container" / "image.tar",
+        )
+        with pytest.raises(ValueError, match="kernel new"):
+            package_target(
+                "rocky9", out, kernel=kdir.name, dest_dir=tmp_path / "release"
+            )
+        (kdir / "new").write_text("")
+        assert set(release_package._kernel_members(kdir)) >= set(needs)
+
     def test_missing_container_raises(
         self, tmp_path: Path, no_zstd_preflight: None
     ) -> None:
@@ -715,3 +737,123 @@ class TestZfsAsset:
         ).stdout
         assert "vmlinuz" in listing
         assert "/zfs/" not in listing
+
+
+@needs_host_tools
+class TestKernelAsset:
+    """Everybody who fetches a kernel downloads this asset, and the
+    directory it comes from fills up with what is built for that kernel."""
+
+    KVER = "5.14.0-611.test"
+
+    def _listing(self, asset: Path) -> set[str]:
+        """The names directly in the kernel's directory."""
+        out = subprocess.run(
+            ["tar", "--use-compress-program=zstd -d", "-tf", str(asset)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        prefix = "rocky9/x86_64/kernels/5.14-rhel9.7/"
+        assert all(line.startswith(prefix) for line in out.splitlines())
+        names = {
+            line.removeprefix(prefix).split("/")[0] for line in out.splitlines()
+        }
+        return names - {""}
+
+    def test_carries_the_kernel_and_nothing_built_for_it(
+        self, tmp_path: Path
+    ) -> None:
+        out = _make_fake_output(tmp_path)
+        kdir = out / "kernels" / "5.14-rhel9.7"
+        kernel = {p.name for p in kdir.iterdir()}
+        for name in ("config-overlay-missed", f"initramfs-{self.KVER}.img"):
+            (kdir / name).write_text("x")
+            kernel.add(name)
+        for name in (
+            "lustre-artifacts",
+            "zfs",
+            "mofed-kmods",
+            "lnds",
+            "shmrdma",
+            "something-new",
+        ):
+            (kdir / name).mkdir()
+            (kdir / name / "a.ko").write_text("x")
+        for name in (
+            ".shmrdma.lock",
+            "vmlinuz-20261216T144710-ec8138",
+            "vmlinux-dead175d780c8c6118342e15a4bd14cb6187c1d0",
+            "initramfs-5.14.0-other.img",
+            "something-new.lock",
+        ):
+            (kdir / name).write_text("x")
+        assets = _package(out, tmp_path / "release")
+        assert self._listing(assets["kernel"]) == kernel
+
+    def test_a_kernel_without_the_optional_files(self, tmp_path: Path) -> None:
+        out = _make_fake_output(tmp_path)
+        assets = _package(out, tmp_path / "release")
+        assert self._listing(assets["kernel"]) == {
+            "meta.json",
+            "vmlinux",
+            "vmlinuz",
+            "build-tree",
+            "modules",
+        }
+
+    def test_links_to_what_is_not_listed(self, tmp_path: Path) -> None:
+        """As in a kernel laid out from a distribution's packages."""
+        out = _make_fake_output(tmp_path)
+        kdir = out / "kernels" / "5.14-rhel9.7"
+        (kdir / "vmlinuz").rename(kdir / "boot-image")
+        (kdir / "vmlinuz").symlink_to("boot-image")
+        initrd = f"initramfs-{self.KVER}.img"
+        (kdir / "initrd-here").write_text("initrd")
+        (kdir / initrd).symlink_to("initrd-here")
+        (kdir / "build-tree").rename(tmp_path / "kernel-devel")
+        (kdir / "build-tree").symlink_to(tmp_path / "kernel-devel")
+        (kdir / "build-tree" / "link").symlink_to("Makefile")
+        asset = _package(out, tmp_path / "release")["kernel"]
+        unpacked = tmp_path / "unpacked"
+        unpacked.mkdir()
+        subprocess.run(
+            ["tar", "--use-compress-program=zstd -d", "-xf", str(asset)],
+            cwd=unpacked,
+            check=True,
+        )
+        got = unpacked / kdir.relative_to(tmp_path / "artifacts")
+        for name in ("vmlinuz", initrd, "build-tree/Makefile"):
+            assert (got / name).read_bytes() == (kdir / name).read_bytes()
+            assert not (got / name).is_symlink()
+        assert os.readlink(got / "build-tree" / "link") == "Makefile"
+        assert [p.name for p in asset.parent.iterdir() if p.is_dir()] == []
+
+    def test_it_installs_as_a_fetch_installs_it(self, tmp_path: Path) -> None:
+        """The asset holds no entry for the kernel's directory itself."""
+        from ltvm_pkg.release_package import _install_unpacked
+
+        out = _make_fake_output(tmp_path)
+        kdir = out / "kernels" / "5.14-rhel9.7"
+        assets = _package(out, tmp_path / "release")
+        unpacked = tmp_path / "unpacked"
+        unpacked.mkdir()
+        subprocess.run(
+            [
+                "tar",
+                "--use-compress-program=zstd -d",
+                "-xf",
+                str(assets["kernel"]),
+                "-C",
+                str(unpacked),
+            ],
+            check=True,
+        )
+        base = tmp_path / "fetched"
+        base.mkdir()
+        _install_unpacked(unpacked, base)
+        got = base / kdir.relative_to(tmp_path / "artifacts")
+        assert {p.name for p in got.iterdir()} == {
+            p.name for p in kdir.iterdir()
+        }
+        assert (got / "build-tree" / "Makefile").is_file()

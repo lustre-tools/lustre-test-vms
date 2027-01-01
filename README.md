@@ -41,6 +41,14 @@ ltvm build lustre rocky9 --lustre-tree ~/lustre-release   # incremental, fast
 ltvm deploy-lustre co1-single --lustre-tree ~/lustre-release --mount
 ```
 
+`--quick-mount` in place of `--mount` takes about half the time. It
+formats and mounts without the test framework's `llmount.sh`, so Lustre
+has its default settings: use it to run your own commands or a reproducer
+after each edit, and `--mount` to run `sanity.sh` by hand. `ltvm llmount
+--quick-mount` does the same without a deploy, and both work on a cluster
+too. The differences are listed in
+[skills/ltvm/references/quick-mount.md](skills/ltvm/references/quick-mount.md).
+
 ## Sharing a setup
 
 `ltvm export co2` prints JSON that another developer can paste into
@@ -362,7 +370,8 @@ Top-level:
 ```
 ltvm install                    One-time host setup (sudo)
 ltvm uninstall                  Undo install (no sudo; asks first)
-ltvm update                     git fast-forward ltvm itself
+ltvm update                     git fast-forward ltvm itself; refused
+                                when its checkout has local changes
                                 (any command: --no-update, or
                                 LTVM_NO_UPDATE=1, skips the self-update
                                 check, auto mode included)
@@ -406,7 +415,8 @@ ltvm clean                      Prune superseded artifacts, dead podman
                                 images and unused suite queue templates,
                                 list idle VMs (dry-run by default)
 ltvm completion                 Print/install shell tab completion
-ltvm doctor                     Host health check (--fix on request)
+ltvm doctor                     Host health check (--fix on request);
+                                exits 1 when something does not work
 ltvm skills                     Link the agent skill into ~/.claude/skills
 ltvm telemetry  <action> ...    Anonymous check-in: status/show/on/off/send
 ```
@@ -456,9 +466,10 @@ build all rocky9 finished in 41m 51s
 `LTVM_NO_BELL=1` silences the bell; `LTVM_NOTIFY_COMMAND` (e.g.
 `notify-send ltvm`) is run with the summary as its last argument.
 
-The Lustre, ZFS and MOFED-kmod builds run in a container that podman
+Lustre and the modules built beside it run in a container that podman
 stops at a time limit, so a wedged configure fails rather than hanging:
-an hour for Lustre, 30 minutes for ZFS and MOFED kmods.  A build
+an hour for Lustre, 30 minutes for ZFS, MOFED kmods, kfabric and
+shmrdma.ko, 3 minutes for the `--timewarp` module.  A build
 stopped there says so.  A slow or busy host -- such as a Mac whose
 podman machine several builds share -- can raise it for one command, or
 for every user on the host; `0` means no limit, and the variable wins
@@ -514,6 +525,12 @@ asset in flight, and one bar for the whole set with its rate and ETA.
 ```
 
 Off a TTY (CI, a pipe, a log file) it prints one line per asset instead.
+
+`clean`, `delete` and `fetch --replace` refuse while a VM uses an image
+or a kernel they would remove, and name the VMs: a VM's root disk holds
+only what differs from its image, so it is lost with the image.
+`--force` (for `fetch`, `--break-vms`) goes ahead under stopped VMs,
+which then cannot be started again, and never under a running one.
 
 `cluster` sub-actions (each takes `--help`):
 
@@ -770,7 +787,7 @@ nothing. Needs no root, so it never prompts for a password.
 ```
 $ ltvm create co1-single rocky9 --dry-run --ost-disks 3
 Would create VM: co1-single
-  target:  rocky9 (variant=base)
+  target:  rocky9 (arch=x86_64 variant=base)
   kernel:  5.14.0-611.13.1.el9_7_lustre
   cpu/mem: 2 vcpus, 2048 MB
   disks:   1 MDT + 3 OST @ 500M each
@@ -911,7 +928,7 @@ pressure must also be below critical.  `--wait` waits for these conditions too.
 The reserve is what the host keeps for itself: on a Mac a browser and
 the agents' apps run beside the VMs, and guests admitted into that memory send it into swap, where everything slows and
 a podman machine start can time out.  An admin can change it for every
-user on the host, in MiB, with an `M` or `G` suffix, or as a percentage
+user on the host, in MiB, as a size such as `6G`, or as a percentage
 of RAM:
 
 ```ini
@@ -1011,12 +1028,19 @@ with KSM on, a 2 GiB guest running the review suites held 27% of its
 `--mem` with them against 47% without (a cluster node 22% against 28%),
 and the tests took the same time. `--no-guest-reclaim` leaves them out
 for one VM (`create`, `cluster create`), `[memory] guest_reclaim = off`
-for the host, and `--kernel-args` can override either argument
-(`init_on_free=0`):
+for the host, and `--kernel-args` can override either argument:
 
 ```bash
 ltvm vm set co1-single --guest-reclaim off    # on, off or default
 ```
+
+`init_on_free=1` also has the kernel zero all of the guest's memory as it
+boots: a 4 GiB rocky9 guest is up in 11 to 13 s with it and in 4 s without.
+`--no-init-on-free` (`create`, `cluster create`; `ltvm vm set NAME
+--init-on-free off`) leaves out that argument alone. It helps with a VM
+that you expect to reboot over and over. Do not use it otherwise: the
+guest then holds more of the host's memory for as long as it runs (35% of
+its `--mem` against 27% in the runs above).
 
 #### Packing modes
 
@@ -1112,9 +1136,9 @@ most 8 GiB), not pooled admission's 4 GiB, so a 100 GB host keeps its
 - Under the kill line (a quarter of the reserve), or after a pause of
   `packing_pause` seconds (60) that did not help, it destroys that
   guest and runs the job again from the start. That is an eviction: it
-  is not a failure and does not use up the job's retry, and a job
-  evicted `packing_evictions` times (2) is not evicted again. The
-  summary counts evictions and the test time they threw away.
+  is not a failure, and a job evicted `packing_evictions` times (2) is
+  not evicted again. The summary counts evictions and the test time they
+  threw away.
 
 Only the queue's own guests and build containers are paused or
 evicted. A developer's VM, another session's VM or build, and a queue
@@ -1237,6 +1261,9 @@ host kernel and CPU with the same `/etc/ltvm.conf` settings for guests.
 A template is not used after its Lustre tree was edited: a new one is
 made, which builds the tree first. A fork-enabled queue prunes templates
 that no longer match once no workers use them.
+A template that no queue has used for 15 minutes is removed, also when no
+other queue runs. Set `LTVM_FORK_CACHE_IDLE` to another number of minutes,
+to 0 to keep none once a queue has ended, or to `never`.
 The cache limit defaults to a quarter of its filesystem size, up to
 128 GiB. Set `LTVM_FORK_CACHE_LIMIT` to a size such as `64G` to change
 the limit. The queue evicts the least recently used idle templates to
@@ -1293,11 +1320,10 @@ If a queue cannot save a known crash dump, it keeps the machine and
 reports the copy error. Save the dump before destroying the machine.
 The flake runner and upgrade chains also check for host dumps at teardown.
 
-A queue strips the debug info from the modules it deploys to its own
-machines, forked or not. Tests that reload Lustre would otherwise keep
-about 300 MB of module files in each guest's page cache. The staging and
-the build tree keep theirs, which is what crash analysis reads.
-`ltvm deploy-lustre` by itself does not strip.
+Every deploy sends the modules without their debug info, about 300 MB
+that tests which reload Lustre would otherwise keep in each guest's page
+cache. The staging and the build tree keep theirs, which is what crash
+analysis reads. `LTVM_DEPLOY_STRIP_MODULES=0` sends it.
 
 ### Chasing a flaky subtest: suite flake
 
@@ -1327,7 +1353,7 @@ ltvm bisect commits --lustre-tree ~/lustre-release --good v2_17_50 \
 ltvm bisect commits ... --fail-rate 0.5   # a flaky test: more runs a commit
 ltvm bisect commits ... --script check.sh # run a script on the mount instead
 ltvm bisect commits ... --host local:vms=2 \
-    --host big:ssh=me@big,dir=/scratch/bisect,ltvm=/scratch/ltvm/ltvm,vms=8
+    --host me@big,dir=/scratch/bisect,ltvm=/scratch/ltvm/ltvm,vms=8
                                           # at most 8 VMs, as big has room
 ltvm bisect status DIR                    # verdicts so far, the report
 ltvm bisect stop DIR; ltvm bisect resume DIR
@@ -1615,7 +1641,7 @@ ltvm completion                      # print the code for $SHELL
 ltvm completion --shell zsh          # ...or for a named shell
 sudo ltvm completion --install       # (re)install system-wide
 sudo ltvm completion --uninstall     # remove it
-ltvm doctor                          # reports missing/stale; --fix installs
+ltvm doctor                          # notes missing/stale; --fix installs
 ```
 
 To keep it in your own dotfiles rather than system-wide, add

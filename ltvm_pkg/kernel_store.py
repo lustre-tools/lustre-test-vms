@@ -38,10 +38,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import artifact_lock, artifact_users
 from .image_store import image_identity
 from .paths import load_meta_safe
 
 if TYPE_CHECKING:
+    from .artifact_users import Users
     from .vm_state import VMInfo
 
 CURRENT = "vmlinuz"
@@ -224,69 +226,14 @@ def replacing(kdir: Path) -> Iterator[None]:
     prune_superseded(kdir)
 
 
-def referenced_kernels() -> tuple[set[str], set[str]]:
-    """Real paths of every kernel a VM on this host records, and the
-    identities (``KERNEL_ID``) they recorded.
-
-    A file whose identity a VM recorded is in use even when the path it
-    names now holds another kernel: :func:`check_kernel` boots it.
-    """
-    from . import vm_state
-
-    paths: set[str] = set()
-    ids: set[str] = set()
-    for name in vm_state.VMInfo.all_names():
-        try:
-            vm = vm_state.VMInfo.load(name)
-            kernel, kernel_id = vm.kernel, vm.kernel_id
-        except vm_state.VMNotFound:
-            continue
-        except (ValueError, OSError):
-            # One this ltvm cannot load (a NIC type it does not know)
-            # still boots its kernel: read the two keys raw.
-            kernel, kernel_id = _raw_kernel_keys(
-                vm_state.SOCKETS / f"{name}.info"
-            )
-        if kernel:
-            paths.add(os.path.realpath(kernel))
-        if kernel_id:
-            ids.add(kernel_id)
-    return paths, ids
-
-
-def _raw_kernel_keys(info: Path) -> tuple[str, str]:
-    vals = {"KERNEL": "", "KERNEL_ID": ""}
-    try:
-        for line in info.read_text().splitlines():
-            key, _, value = line.partition("=")
-            if key in vals:
-                vals[key] = value
-    except OSError:
-        pass
-    return vals["KERNEL"], vals["KERNEL_ID"]
-
-
-def in_use(f: Path, refs: tuple[set[str], set[str]] | None = None) -> bool:
-    paths, ids = refs if refs is not None else referenced_kernels()
-    if os.path.realpath(f) in paths:
-        return True
-    try:
-        return kernel_identity(f) in ids
-    except OSError:
-        return False
-
-
-def superseded(
-    kdir: Path, refs: tuple[set[str], set[str]] | None = None
-) -> list[Path]:
+def superseded(kdir: Path, users: Users | None = None) -> list[Path]:
     """Versioned files in *kdir* that are not current and no VM uses."""
     vmlinuz = kdir / CURRENT
     try:
         cur = os.stat(vmlinuz) if vmlinuz.is_file() else None
     except OSError:
         cur = None
-    if refs is None:
-        refs = referenced_kernels()
+    users = users or artifact_users.scan()
     out = []
     for f in versioned_files(kdir):
         try:
@@ -294,7 +241,7 @@ def superseded(
                 continue
         except OSError:
             continue
-        if in_use(f, refs):
+        if users.keeps(f):
             continue
         out.append(f)
     return out
@@ -302,15 +249,16 @@ def superseded(
 
 def prune_superseded(kdir: Path) -> int:
     """Remove *kdir*'s versioned kernels that are neither current nor
-    used by a VM.  Returns the bytes freed."""
+    used by a VM, nor picked by a create.  Returns the bytes freed."""
     freed = 0
-    for f in superseded(kdir):
-        try:
-            size = f.stat().st_size
-            f.unlink()
-        except OSError:
-            continue
-        freed += size
+    with artifact_lock.picked(kdir) as picked:
+        for f in [] if picked else superseded(kdir):
+            try:
+                size = f.stat().st_size
+                f.unlink()
+            except OSError:
+                continue
+            freed += size
     return freed
 
 

@@ -38,6 +38,7 @@ from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.cli import build as cli_build
 from ltvm_pkg.cli import deploy as cli_deploy
 from ltvm_pkg.cli import fetch as cli_fetch
+from ltvm_pkg.cli.shared_args import shared_parents
 from tests.test_fetch_install import (
     K7,
     KDIR,
@@ -108,8 +109,9 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     real = artifact_lock._holders
 
     def holders(st: os.stat_result) -> list[str]:
+        who = real(st)
         said.append(threading.current_thread().name)
-        return real(st)
+        return who
 
     monkeypatch.setattr(artifact_lock, "_holders", holders)
 
@@ -252,6 +254,7 @@ def test_what_uses_the_artifacts_waits_for_an_install(
     releases: Releases,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    waits: Callable[..., None],
     user: str,
 ) -> None:
     assert releases.fetch(K7) == EXIT_OK
@@ -264,7 +267,8 @@ def test_what_uses_the_artifacts_waits_for_an_install(
         started.append(
             _thread(lambda: USERS[user](root, step, monkeypatch)),
         )
-        early.append(step.running.wait(MOMENT))
+        waits(started[0])
+        early.append(step.running.is_set())
 
     monkeypatch.setattr(rp, "share_base_images", installed)
     assert releases.fetch(K7, build="b2", replace=True, force=True) == EXIT_OK
@@ -318,6 +322,13 @@ def _between_steps(
     return step, finish, seen
 
 
+# The options of every command that builds Lustre, none given.
+LUSTRE_OPTIONS = {
+    **vars(shared_parents().lustre.parse_args([])),
+    **vars(shared_parents().zfs.parse_args([])),
+}
+
+
 def _build_args(**kw: Any) -> argparse.Namespace:
     return argparse.Namespace(
         json=True,
@@ -329,6 +340,7 @@ def _build_args(**kw: Any) -> argparse.Namespace:
         force=False,
         force_compat=False,
         yes=True,
+        **LUSTRE_OPTIONS,
         **kw,
     )
 
@@ -373,7 +385,7 @@ def test_build_lustre_keeps_a_fetch_out_between_zfs_and_lustre(
     (root / "kernels" / KDIR[K7] / "build-tree").mkdir()
     step, finish, seen = _between_steps(root, releases)
     monkeypatch.setattr(
-        cli_build, "_resolve_zfs", lambda *a: step() or (None, None, None)
+        cli_build, "_resolve_zfs", lambda *a, **k: step() or (None, None, None)
     )
     monkeypatch.setattr(cli_mod, "build_lustre", lambda *a, **k: step() or {})
     assert cli_build.cmd_build_lustre(_build_args()) == EXIT_OK
@@ -436,6 +448,9 @@ def test_a_bundled_deploy_reads_its_meta_under_the_lock(
         kver=K7,
         ost_pi=False,
         fork_ram="",
+        owner_id="",
+        mdt_disks=1,
+        ost_disks=2,
         update_deploy=lambda *a: None,
     )
     monkeypatch.setattr("ltvm_pkg.vm_state.VMInfo.load", lambda n: vm)
@@ -472,7 +487,7 @@ def test_a_fetch_takes_no_lock_while_it_holds_the_artifacts(
     """What keeps this lock out of every cycle (artifact_lock)."""
     real_flock, real_close = fcntl.flock, os.close
     holding: list[int] = []
-    inside: list[str] = []
+    inside: list[tuple[str, bool]] = []
     taken = 0
 
     def flock(fd: Any, op: int) -> None:
@@ -480,7 +495,7 @@ def test_a_fetch_takes_no_lock_while_it_holds_the_artifacts(
         n = fd if isinstance(fd, int) else fd.fileno()
         path = os.readlink(f"/proc/self/fd/{n}")
         if holding and op != fcntl.LOCK_UN:
-            inside.append(path)
+            inside.append((path, bool(op & fcntl.LOCK_NB)))
         real_flock(fd, op)
         if "/.use-" in path:
             holding.append(n)
@@ -506,7 +521,8 @@ def test_a_fetch_takes_no_lock_while_it_holds_the_artifacts(
     assert host_setup._usage_fd is not None
     assert releases.fetch(K7, build="b2", replace=True, force=True) == EXIT_OK
     assert taken == 2
-    assert inside == []
+    # Only whether a create has picked something (picked), without a wait.
+    assert set(inside) == {(str(root), True)}
 
 
 @pytest.mark.skipif(
@@ -856,7 +872,10 @@ def test_make_install_keeps_a_fetch_out_until_it_has_installed(
     monkeypatch.setattr(make, "write_manifest", lambda *a: None)
     monkeypatch.setattr(make, "install_staging_into_root", step)
     monkeypatch.setattr(make, "run_depmod_ldconfig", lambda k: None)
-    assert make._do_install(argparse.Namespace(), True) == EXIT_OK
+    args = argparse.Namespace(
+        rebuild=False, force_compat=False, **LUSTRE_OPTIONS
+    )
+    assert make._do_install(args, True) == EXIT_OK
     finish()
     assert seen == ["vmlinuz b1"] * 4
 
@@ -935,6 +954,9 @@ def test_a_deploy_picks_its_zfs_under_the_lock(
         kver=K7,
         ost_pi=False,
         fork_ram="",
+        owner_id="",
+        mdt_disks=1,
+        ost_disks=2,
         update_deploy=lambda *a: None,
     )
     monkeypatch.setattr("ltvm_pkg.vm_state.VMInfo.load", lambda n: vm)
@@ -1050,6 +1072,93 @@ def test_create_keeps_its_kernel_until_the_vm_records_it(
     monkeypatch.setattr(vm_commands, "_launch_and_wait", lambda *a: finish())
     vm_commands.cmd_create(_create_args(name="co1-single", arch="x86_64"))
     assert seen == ["vmlinuz b1", "vmlinuz b1"]
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_a_create_holds_the_artifacts_of_its_image_too(
+    root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, link: bool
+) -> None:
+    """--image can name one of another target."""
+    from ltvm_pkg import artifact_lock, vm_commands
+
+    other = root.parent.with_name("rocky10") / "x86_64"
+    image = other / "images" / "k" / "base.ext4"
+    image.parent.mkdir(parents=True)
+    image.touch()
+    if link:
+        (tmp_path / "mine.ext4").symlink_to(image)
+        image = tmp_path / "mine.ext4"
+    root.mkdir(parents=True, exist_ok=True)
+    arts = SimpleNamespace(arch="x86_64")
+    monkeypatch.setattr(
+        vm_commands,
+        "_resolve_os_and_kernel",
+        lambda *a: (arts, str(image), "/k", K7, "rocky9", "base"),
+    )
+    monkeypatch.setattr(vm_commands, "_check_root_size_fits", lambda *a: None)
+    seen = []
+
+    def wait_for_disk(*a: object) -> float:
+        for d in (root, other):
+            with artifact_lock.picked(d) as picked:
+                seen.append(picked)
+            seen.extend(_thread_result(lambda d=d: _is_used(d)))
+        raise Done
+
+    monkeypatch.setattr(vm_commands, "_wait_for_disk", wait_for_disk)
+    args = _create_args(name="co1-single", arch="x86_64", image=str(image))
+    with pytest.raises(Done):
+        vm_commands.cmd_create(args)
+    assert seen == [True] * 4
+    assert not _is_used(root) and not _is_used(other)
+
+
+def test_an_export_keeps_the_image_it_reads(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ltvm_pkg import artifact_lock
+
+    root.mkdir(parents=True, exist_ok=True)
+    step = Step()
+    export = _thread(lambda: _export(root, step, monkeypatch))
+    assert step.running.wait(10)
+    with artifact_lock.picked(root) as picked:
+        assert picked
+    step.finish.set()
+    export.join(10)
+
+
+def _is_used(path: Path) -> bool:
+    from ltvm_pkg import artifact_lock
+
+    with artifact_lock.unused(path) as busy:
+        return bool(busy)
+
+
+def _thread_result(fn: Callable[[], bool]) -> list[bool]:
+    out: list[bool] = []
+    _thread(lambda: out.append(fn())).join(10)
+    return out
+
+
+def test_a_create_waits_while_a_build_removes_what_it_supersedes(
+    root: Path,
+) -> None:
+    from ltvm_pkg import artifact_lock
+
+    root.mkdir(parents=True, exist_ok=True)
+    got = threading.Event()
+
+    def create() -> None:
+        with artifact_lock.picking(root):
+            got.set()
+
+    with artifact_lock.picked(root) as picked:
+        assert picked is False
+        t = _thread(create)
+        assert not got.wait(MOMENT)
+    assert got.wait(10)
+    t.join(10)
 
 
 def test_create_for_a_target_that_is_not_there_leaves_no_lock_file(

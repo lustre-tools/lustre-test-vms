@@ -182,7 +182,7 @@ class TestSnapshotStarts:
         assert [w for w, _ in ops.calls].count("create") == 1
 
     def test_a_crash_restores_rather_than_remakes(self, tmp_path: Path) -> None:
-        jobs = [_job("sanity", ["1", "2"], 600)]
+        jobs = [_job("sanity", ["1", "2", "3"], 600)]
         ops = SnapOps(
             {
                 "sanity": [
@@ -191,7 +191,7 @@ class TestSnapshotStarts:
                         "results": [("1", "PASS", 3)],
                         "unfinished": "2",
                     },
-                    _pass(["2"]),
+                    _pass(["3"]),
                 ]
             }
         )

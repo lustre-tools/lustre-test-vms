@@ -91,6 +91,13 @@ test guest holds on a KSM host by about 40% (a 2 GiB VM held 27% of
 set <name> --guest-reclaim off`) or `[memory] guest_reclaim = off`, for
 timing work that must not pay for zeroing freed pages.
 
+`--no-init-on-free` (`ltvm vm set <name> --init-on-free off`, on a stopped
+VM) leaves out the zeroing alone. On a host with KSM a 4 GiB VM then boots
+in about 4 s instead of 11 to 13, so it helps when you expect to reboot it
+over and over. Do not use it otherwise: the VM holds more of the host's
+memory for as long as it runs. Without KSM, or with `--no-ksm`, the VM
+boots without the zeroing anyway.
+
 ## NUMA nodes
 
 `--numa-nodes N` gives the guest N simulated NUMA nodes, for testing

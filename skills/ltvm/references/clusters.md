@@ -48,6 +48,10 @@ one it finds.
 
 ## Is it healthy? Recovery state
 
+`cluster status` and `cluster list` show a node whose power is cut as
+`off` and one QEMU has paused by the reason (`io-error`: a full disk).
+In `--json` both are `"state": "up"`, with the reason under `paused`.
+
 `cluster status` also shows the Lustre targets of each server, with
 their recovery state.  For each client, it lists the imports that are
 not FULL or IDLE.  `--json` gives the same data under `lustre`.  To wait
@@ -134,8 +138,7 @@ the servers' own scripts; a 2.15.x llmount.sh lacks `--server-only`,
 and ltvm does what it does instead.  A node that is both a server and a
 client counts as a server.  `--node VM` (repeatable) deploys to the nodes
 you name.  To run whole suites on two versions, use a queue
-(queue-shapes.md, "Interop").  A mount that leaves a target, or the
-client, unmounted fails even when llmount.sh exits 0.
+(queue-shapes.md, "Interop").
 
 ## Page sizes larger than 4 KiB
 

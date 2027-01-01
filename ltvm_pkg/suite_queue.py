@@ -21,16 +21,15 @@ is work for them and destroys each as soon as there is none:
 - a worker with no job left of its machine's shape, or whose room a
   longer job is to have, destroys it at once and ends;
 - a VM that crashes, stops answering or hangs past the job's limit is
-  destroyed and made again.  The queue requeues the remaining subtests
-  of a dead run after the last subtest seen starting.  Without progress,
-  it retries the same selection once.
+  destroyed and made again for the subtests its run had not started.  No
+  subtest runs a second time by itself: the one it stopped in failed.
 
 Everything goes in the queue directory: queue.json (the state, rewritten
 on every change, which --resume reads), queue.log, vms/<name>.log
 (create, deploy and destroy output, a cluster's under its name),
 jobs/<job>/ (what `suite collect` makes, with the run's inputs.json;
-retries may use jobs/.attempts/, and the log says how a retry's inputs
-differ from the first attempt's) and summary.json.
+later attempts may use jobs/.attempts/, and the log says how their inputs
+differ from the first one's) and summary.json.
 """
 
 from __future__ import annotations
@@ -238,14 +237,16 @@ class Queue(QueueState):
                 )
                 return
             except Exception as e:  # noqa: BLE001 -- the worker must clean up
-                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                full = isinstance(e, OSError) and e.errno == errno.ENOSPC
+                name = getattr(e, "filename", None)
+                if full:
                     # The host's disk, not the job or the machine: the
                     # job goes back whole, uncounted, as after an
                     # eviction, and the machine is remade once the disk
                     # watch sees room.
                     self.log(
                         f"{vm}: no space left on device"
-                        + (f" ({e.filename})" if e.filename else "")
+                        + (f" ({name})" if name else "")
                         + (
                             f"; {job.id} back to pending, not counted"
                             if job is not None
@@ -257,7 +258,7 @@ class Queue(QueueState):
                     self.log(f"{vm}: worker error: {e!r}")
                     self.scheduler.count_error(shape)
                 if job is not None:
-                    self.drop_attempt(job)
+                    self.drop_attempt(job, None if full else "worker-error")
                     job = None
                 # The machine's state is unknown: make a fresh one.
                 if up or self.live_record(vm) is not None:

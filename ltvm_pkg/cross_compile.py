@@ -82,6 +82,19 @@ def normalize_arch(arch: str) -> str:
     return _ARCH_ALIASES.get(arch, arch)
 
 
+def native_build_only(what: str, arch: str) -> str | None:
+    """Why *what*, which has no cross build, cannot be built here for
+    *arch*, or None when it can."""
+    host = normalize_arch(platform.machine())
+    arch = normalize_arch(arch)
+    if arch == host:
+        return None
+    return (
+        f"cannot build {what} for {arch} on a {host} host: unlike the kernel "
+        f"and Lustre it is not cross-compiled.  Build it on a {arch} host"
+    )
+
+
 def supported_arches() -> list[str]:
     """Canonical architecture names ltvm can build for.
 

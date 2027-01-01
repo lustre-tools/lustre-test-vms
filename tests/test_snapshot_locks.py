@@ -19,7 +19,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import mem_snapshot, vm_claim, vm_cluster, vm_commands
+from ltvm_pkg import (
+    fast_copy,
+    lustre_mount,
+    mem_snapshot,
+    vm_claim,
+    vm_cluster,
+    vm_commands,
+    vm_net,
+)
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
 
@@ -47,8 +55,8 @@ def _vm(name: str = "co5-a") -> VMInfo:
 
 
 def _snapshotting(vm: VMInfo) -> Any:
-    """The locks a restore of *vm* holds."""
-    return mem_snapshot._locked([vm], "restore")
+    """The lock that a restore of *vm* in another process holds."""
+    return vm_claim.deploy_lock(vm.name, doing="restore")
 
 
 class TestStart:
@@ -161,6 +169,36 @@ class TestSet:
         vm_claim.require_no_deploy([vm.name])
 
 
+class TestWhoHoldsIt:
+    def test_a_memory_snapshot_holds_every_node(self, vm_dirs: Any) -> None:
+        names = ["co5-a", "co5-b"]
+        with mem_snapshot._locked([_vm(n) for n in names], "restore"):
+            for name in names:
+                with pytest.raises(vm_claim.DeployInProgress, match=name):
+                    vm_claim.require_no_deploy([name])
+        vm_claim.require_no_deploy(names)
+
+    @pytest.mark.parametrize("doing", vm_claim._DOINGS)
+    def test_the_refusal_names_what_runs(self, doing: str) -> None:
+        with (
+            vm_claim.deploy_lock("co5-a", doing=doing),
+            pytest.raises(vm_claim.DeployInProgress) as e,
+            vm_claim.deploy_lock("co5-a", doing="start"),
+        ):
+            pass
+        a = "an" if doing == "unmount" else "a"
+        assert f"co5-a is busy: {a} {doing} of it is running" in str(e.value)
+
+    def test_a_word_it_does_not_know_is_a_bug(self) -> None:
+        """A reimage was missing from the list, so the refusal called it
+        a deploy."""
+        with (
+            pytest.raises(ValueError, match="'mend' is not in"),
+            vm_commands._in_hand(["co5-a"], "mend"),
+        ):
+            pass
+
+
 class TestClusterDeploy:
     """The nodes stay locked until the cluster record is written."""
 
@@ -208,7 +246,9 @@ class TestClusterDeploy:
         ):
             vm_cluster.cmd_cluster_deploy(
                 argparse.Namespace(
-                    name="co5", lustre_source=str(tmp_path), mount=False, **kw
+                    name="co5",
+                    lustre_source=str(tmp_path),
+                    **{"mount": False, **kw},
                 )
             )
 
@@ -224,6 +264,37 @@ class TestClusterDeploy:
         self._deploy(tmp_path, MagicMock(side_effect=configure))
         assert held == ["co5-mds", "co5-c1"]
         vm_claim.require_no_deploy(["co5-mds", "co5-c1"])
+
+    def test_connections_close_before_the_mount(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One left open would hold a timewarp node's clock."""
+        monkeypatch.delenv("LTVM_DEPLOY_COPY")
+        closed: list[str] = []
+
+        class Session:
+            broken = ""
+
+            def __init__(self, host: str, timeout: int) -> None:
+                self.host = host
+
+            def lost(self) -> str:
+                return ""
+
+            def close(self) -> None:
+                closed.append(self.host)
+
+        monkeypatch.setattr(fast_copy, "GuestSession", Session)
+
+        def configure(*a: Any, **k: Any) -> None:
+            assert vm_net.SESSIONS and not closed
+
+        def mount(*a: Any) -> None:
+            assert closed and not vm_net.SESSIONS
+
+        with patch.object(lustre_mount, "mount", side_effect=mount) as called:
+            self._deploy(tmp_path, MagicMock(side_effect=configure), mount=True)
+        called.assert_called_once()
 
     def test_server_only_holds_only_its_nodes(self, tmp_path: Path) -> None:
         """--server-only and --client-only still run side by side."""

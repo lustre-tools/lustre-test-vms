@@ -1,0 +1,2 @@
+[  0.0] Lustre: DEBUG MARKER: == sanity test 27a: x ==== 12:00:00 (1798000000)
+[  9.0] Kernel panic - not syncing: LBUG

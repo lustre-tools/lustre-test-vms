@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import qemu_run, whpx, whpx_qmp
+from .findings import Finding, advice, fact, issue
 from .vm_state import VMInfo
 
 if TYPE_CHECKING:
@@ -72,18 +74,17 @@ class Totals:
         print(line + " | no page sharing")
 
 
-def doctor(vms: list[VMInfo]) -> int:
+def doctor(vms: list[VMInfo]) -> Iterator[Finding]:
     """A host that has whpx VMs, or makes them by default, can run them."""
     users = [vm.name for vm in vms if vm.backend]
-    issues = _orphans({vm.name for vm in vms})
+    yield from _orphans({vm.name for vm in vms})
     if not users and not whpx.site_default():
-        return issues
+        return
     problem = whpx.host_problem()
     if problem:
         who = f" ({', '.join(users[:3])})" if users else ""
-        print(f"whpx backend{who}: {problem}")
-        issues += 1
-    print(
+        yield issue(f"whpx backend{who}: {problem}")
+    yield fact(
         "note: WSL users who share the Windows interop account can control "
         "each other's WHPX processes and Windows disks. Windows account "
         "permissions are the isolation boundary."
@@ -92,64 +93,55 @@ def doctor(vms: list[VMInfo]) -> int:
     bundle_problem = None
     if not problem:
         if relay_problem := whpx.relay_build_problem():
-            print(f"whpx backend: {relay_problem}")
-            issues += 1
+            yield issue(f"whpx backend: {relay_problem}")
         if selected != whpx.bundled_qemu_dir() or selected.exists():
             bundle_problem = whpx.qemu_bundle_problem(selected)
         if bundle_problem:
-            print(f"whpx backend: {bundle_problem}")
-            issues += 1
+            yield issue(f"whpx backend: {bundle_problem}")
         elif selected != whpx.bundled_qemu_dir():
             if tls_problem := whpx.qemu_tls_problem():
-                print(f"whpx backend: {tls_problem}")
-                issues += 1
+                yield issue(f"whpx backend: {tls_problem}")
     for vm in vms:
         if not vm.backend:
             continue
         if not problem and not bundle_problem:
             if launch_problem := whpx.vm_problem(vm):
-                print(f"whpx backend ({vm.name}): {launch_problem}")
-                issues += 1
+                yield issue(f"whpx backend ({vm.name}): {launch_problem}")
         if not qemu_run.is_running(vm):
             continue
         if not vm.backend_state.qmp_tls:
-            print(
-                f"warning: {whpx.old_network(f'Old WHPX launch record for {vm.name}')}"
-            )
-            issues += 1
+            old = whpx.old_network(f"Old WHPX launch record for {vm.name}")
+            yield issue(f"warning: {old}")
             continue
         try:
             missing = whpx_qmp.missing_credentials(
                 vm.socket_path, vm.backend_state.qmp_tls
             )
         except (OSError, ValueError) as exc:
-            print(f"warning: {vm.name} has invalid QMP credentials: {exc}")
-            issues += 1
+            yield issue(
+                f"warning: {vm.name} has invalid QMP credentials: {exc}"
+            )
         else:
             if missing:
-                print(
-                    f"warning: {vm.name} has missing or unreadable QMP credentials "
-                    f"({', '.join(missing)}). Stop and restart it to repair QMP."
+                yield issue(
+                    f"warning: {vm.name} has missing or unreadable QMP "
+                    f"credentials ({', '.join(missing)}). Stop and restart it "
+                    f"to repair QMP."
                 )
-                issues += 1
-    return issues
 
 
-def _orphans(names: set[str]) -> int:
+def _orphans(names: set[str]) -> Iterator[Finding]:
     """Disks in the whpx store that belong to no VM."""
     from .vm_commands import _DISK_IMAGE_SUFFIX
 
     try:
         files = sorted(whpx.overlays().iterdir())
     except OSError:
-        return 0
-    issues = 0
+        return
     for f in files:
         owner = re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", f.stem)
         if f.suffix in (".qcow2", ".img") and owner not in names:
-            print(f"orphan whpx disk: {f} (no VM '{owner}'; remove it)")
-            issues += 1
-    return issues
+            yield advice(f"orphan whpx disk: {f} (no VM '{owner}'; remove it)")
 
 
 def prune(

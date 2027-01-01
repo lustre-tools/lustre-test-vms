@@ -425,29 +425,6 @@ def generation_mismatch(meta: dict[str, Any] | None) -> str | None:
     return f"build generation {got} (now {build_generation()})"
 
 
-# What a kernel's meta.json says about the build that made it, beyond
-# its input_hash, which modules built against it (MOFED kmods, ZFS)
-# record as theirs: a BUILD_GENERATION change rebuilds the kernel with
-# its input_hash unchanged, and the modules must follow it.
-_KERNEL_ABI_FIELDS = {
-    "build_generation": "kernel_build_generation",
-    "module_symvers_sha256": "kernel_module_symvers_sha256",
-}
-
-
-def kernel_abi_marks(kernel_meta: dict[str, Any] | None) -> dict[str, Any]:
-    """The marks a module built against ``kernel_meta``'s kernel records:
-    its build generation and, when the kernel records one, its
-    Module.symvers digest."""
-    if not isinstance(kernel_meta, dict):
-        return {}
-    return {
-        mark: kernel_meta[field]
-        for field, mark in _KERNEL_ABI_FIELDS.items()
-        if kernel_meta.get(field) is not None
-    }
-
-
 def kernel_input_hash(tc: TargetConfig, kernel: str | None) -> str:
     """The kernel artifact's recorded input_hash, or "" if unbuilt."""
     meta = load_meta_safe(tc.meta_path("kernel", kernel))
@@ -455,35 +432,6 @@ def kernel_input_hash(tc: TargetConfig, kernel: str | None) -> str:
         return ""
     h = meta.get("input_hash")
     return h if isinstance(h, str) else ""
-
-
-def kernel_marks(tc: TargetConfig, kernel: str | None) -> dict[str, Any]:
-    """What modules record of the kernel they are built against."""
-    return kernel_abi_marks(load_meta_safe(tc.meta_path("kernel", kernel)))
-
-
-def kernel_abi_mismatch(
-    module_meta: dict[str, Any] | None, kernel_meta: dict[str, Any] | None
-) -> str | None:
-    """Why a module built against a kernel no longer fits it: a mark the
-    kernel records that the module does not record alike, missing
-    included, since a kernel rebuilt for a new build generation keeps
-    its input_hash.  A kernel recording no marks (built before they
-    were) is fitted by any module, so an existing kernel and its
-    modules stay current together."""
-    if not isinstance(module_meta, dict):
-        return None
-    now = kernel_abi_marks(kernel_meta)
-    for mark, value in now.items():
-        got = module_meta.get(mark)
-        if got is None:
-            return (
-                f"records no {mark} (built before it was recorded); the "
-                f"kernel's is {value}"
-            )
-        if got != value:
-            return f"built against a kernel with {mark} {got}, now {value}"
-    return None
 
 
 def build_container_tag(

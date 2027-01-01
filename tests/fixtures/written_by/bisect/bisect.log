@@ -1,0 +1,10 @@
+12:20:45 bisect in @ROOT@/bisect: 2 commits between 57e4b9dd7f5c (good) and a8408032b287 (bad), 3 a round, on local
+12:20:45 round 1: 2 commits between 57e4b9dd7f5c and a8408032b287; testing 3 (3 runs): local: 57e4b9dd7f5c 291a3b62a835 a8408032b287
+12:20:45 local: building 57e4b9dd7f5c in @ROOT@/wt/wt-bisect-bisect-50b3c6-1
+12:20:45 local: building 291a3b62a835 in @ROOT@/wt/wt-bisect-bisect-50b3c6-2
+12:20:45 local: 57e4b9dd7f5c built in 2s
+12:20:45 local: 291a3b62a835 built in 2s
+12:20:45 local: building a8408032b287 in @ROOT@/wt/wt-bisect-bisect-50b3c6-3
+12:20:45 local: a8408032b287 built in 2s
+12:20:45 local: queue of 3 runs on up to 2 VMs in @ROOT@/bisect/rounds/1/local
+12:20:45 local: queue ended after 0s

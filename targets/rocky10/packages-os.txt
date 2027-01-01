@@ -13,3 +13,8 @@ kdump-utils
 
 # `service`, which parallel-scale-cifs runs
 initscripts-service
+
+# `openssl md5`, which pjdfstest's namegen runs for every file name
+# (tests/misc.sh); without it chmod_02 loops forever.  EL8 and EL9 pull
+# it in through other packages, EL10 does not.
+openssl

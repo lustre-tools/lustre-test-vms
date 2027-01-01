@@ -52,8 +52,8 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from . import site_config
-from .priv import atomic_write
+from . import meminfo, site_config
+from .kernel_setting import write, write_boot_file
 
 KSM_DIR = Path("/sys/kernel/mm/ksm")
 TMPFILES = Path("/etc/tmpfiles.d/ltvm-ksm.conf")
@@ -75,6 +75,9 @@ SLOW_SCAN_S = 300
 # the advisor's own default ceiling.
 MIN_PAGES_TO_SCAN = 1000
 MAX_PAGES_TO_SCAN = 30000
+NAME = "KSM"
+OPT_OUT = "ksm"
+OFFER = "turns it on at a scan rate that keeps up, now and at boot"
 OVERCOMMIT_HINT = "1.2-1.25"
 KSMTUNED_HINT = (
     "installing ksmtuned (apt/dnf install ksmtuned; systemctl enable "
@@ -84,7 +87,8 @@ KSMTUNED_HINT = (
 
 def _read(path: Path) -> str | None:
     try:
-        return path.read_text().strip()
+        # The kernel cuts a process name within a character.
+        return path.read_text(errors="replace").strip()
     except OSError:
         return None
 
@@ -143,13 +147,7 @@ def advisor_on() -> bool:
 
 def host_pages() -> int:
     """The host's memory in pages: what guests could fill."""
-    try:
-        for line in (PROC / "meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024 // _page_size()
-    except (OSError, ValueError, IndexError):
-        pass
-    return 0
+    return (meminfo.read("MemTotal") or 0) // _page_size()
 
 
 def guest_pages(qemus: Iterable[int] | None = None) -> int:
@@ -331,7 +329,7 @@ def ksmtuned_active() -> bool:
 
 def left_alone() -> str | None:
     """Why /etc/ltvm.conf keeps ltvm from changing KSM, or None."""
-    return site_config.leave_reason("ksm")
+    return site_config.leave_reason(OPT_OUT)
 
 
 def _settings(values: dict[str, str]) -> str:
@@ -360,45 +358,19 @@ def wanted() -> bool:
     return bool(live_gaps(want) or boot_gaps(want))
 
 
-def _write(values: dict[str, str]) -> bool:
-    if os.geteuid() == 0:
-        try:
-            for name, value in values.items():
-                (KSM_DIR / name).write_text(f"{value}\n")
-        except OSError:
-            return False
-        return True
-    for name, value in values.items():
-        r = subprocess.run(
-            ["sudo", "tee", str(KSM_DIR / name)],
-            input=f"{value}\n",
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if r.returncode != 0:
-            return False
-    return True
-
-
-def apply() -> tuple[bool, str]:
-    """Set KSM up now and at boot.  Returns (ok, what was done)."""
+def apply() -> str:
     want = desired()
-    gaps = live_gaps(want)
-    if gaps and not _write(gaps):
-        return False, f"could not set {_settings(gaps)} in {KSM_DIR}"
+    # One by one, so that run stays off if a setting before it failed.
+    for name, value in live_gaps(want).items():
+        write(value, [KSM_DIR / name])
     ours, conflicts = boot_plan(want)
     have = _tmpfiles_settings(TMPFILES)
     if any(not _equivalent(n, v, have.get(n)) for n, v in ours.items()):
-        try:
-            atomic_write(TMPFILES, tmpfiles_text(ours))
-        except (OSError, RuntimeError) as e:
-            return False, f"could not write {TMPFILES}: {e}"
+        write_boot_file(TMPFILES, tmpfiles_text(ours))
     done = f"set {_settings(want)}, now and at boot"
     if conflicts:
         done += f"; but {'; '.join(conflicts)}"
-    return True, done
+    return done
 
 
 def _duration(secs: float) -> str:
@@ -440,16 +412,27 @@ def _scan_basis() -> tuple[int, str]:
     return guests, f"{what} {gib:.1f} GiB"
 
 
-def problems() -> list[str]:
-    """What keeps KSM from keeping up, on a host where it is on."""
+def look() -> tuple[list[str], list[str]]:
+    """KSM is off, or what keeps it from keeping up; and what else there
+    is to say.  Both are of one walk through the guests."""
+    state = running()
+    if state is None:
+        return [], []
+    if ksmtuned_active():
+        note = ksmtuned_note()
+        return [], [note] if note else []
+    if not state:
+        found = [
+            "KSM is off: guests booted from one image cannot share their "
+            "identical pages"
+        ]
+        return found, _ksmtuned_hint()
     found = []
     pages, basis = _scan_basis()
     secs, how = scan_estimate(pages)
+    scan = f"a full scan of {basis} takes about {_duration(secs)}"
     if secs > SLOW_SCAN_S:
-        found.append(
-            f"KSM is too slow to keep up: at {how}, a full scan of "
-            f"{basis} takes about {_duration(secs)}"
-        )
+        found.append(f"KSM is too slow to keep up: at {how}, {scan}")
     if _read(KSM_DIR / "use_zero_pages") == "0":
         found.append(
             "KSM leaves guests' zero pages unmerged (use_zero_pages=0)"
@@ -460,51 +443,13 @@ def problems() -> list[str]:
             f"KSM's settings are not kept at boot: no tmpfiles.d line sets "
             f"{_settings(gaps)}"
         )
-    return found
+    if found:
+        return found, _ksmtuned_hint()
+    return [], [f"KSM: on, sharing {saved_mb()} MiB of guest memory; {scan}"]
 
 
-def _tuned_note() -> list[str]:
-    if ksmtuned_installed():
-        return []
-    return [f"note: KSM: {KSMTUNED_HINT}"]
-
-
-def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
-    """(issue lines, note lines, failed repairs) for ``ltvm doctor``."""
-    state = running()
-    if state is None:
-        return [], [], 0
-    if ksmtuned_active():
-        note = ksmtuned_note()
-        return [], [note] if note else [], 0
-    if state:
-        found = problems()
-        if not found:
-            pages, basis = _scan_basis()
-            secs, _ = scan_estimate(pages)
-            return (
-                [],
-                [
-                    f"KSM: on, sharing {saved_mb()} MiB of guest memory; a full "
-                    f"scan of {basis} takes about {_duration(secs)}"
-                ],
-                0,
-            )
-        hint = "corrects it"
-    else:
-        found = [
-            "KSM is off: guests booted from one image cannot share their "
-            "identical pages"
-        ]
-        hint = "turns it on"
-    if why := left_alone():
-        return [], [f"note: {line}; left as is ({why})" for line in found], 0
-    if not fix:
-        return [f"{line}; --fix {hint}" for line in found], _tuned_note(), 0
-    ok, done = apply()
-    if ok:
-        return found, [f"  fixed: {done}", *_tuned_note()], 0
-    return found, [f"  NOT fixed: {done}"], 1
+def _ksmtuned_hint() -> list[str]:
+    return [] if ksmtuned_installed() else [f"note: KSM: {KSMTUNED_HINT}"]
 
 
 def shortfall_hint(overcommit: float) -> list[str]:

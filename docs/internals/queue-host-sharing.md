@@ -47,7 +47,7 @@ does not count a paused guest as unreachable.
 
 An eviction is the `evicted` verdict: `evict_attempt` requeues the
 attempt's whole subtest list (nothing is collected from the killed
-machine), `job.evictions` counts it, `tries()` leaves it out of
+machine), `job.evictions` counts it, it does not count toward
 MAX_ATTEMPTS, and at `packing_evictions` (2) the job is `no_evict`.
 Attempt dirs are `jobs/<job>`, `.retry`, then `.<n>`.  A setup that
 fails within a build kill the watcher made is not counted against the

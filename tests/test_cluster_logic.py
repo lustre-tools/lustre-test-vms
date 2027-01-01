@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import deploy, vm_cluster
+from ltvm_pkg import deploy, node_state, vm_cluster
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
 from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_options import VMOptions
@@ -777,22 +777,14 @@ class TestClusterBlockKeepsTheStockLocalSh:
 
     def _write(self, cfg: Path, local_sh: str) -> None:
         """Run the script _write_cluster_local_sh sends, against ``cfg``."""
-        sent: dict[str, str] = {}
-
-        def argv(ip: str, script: str, **kw: object) -> list[str]:
-            sent["script"] = script
-            return ["true"]
-
-        with (
-            patch.object(vm_cluster, "sshpass_ssh_argv", side_effect=argv),
-            patch.object(vm_cluster.subprocess, "run") as run,
-        ):
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(vm_cluster, "run_ssh", return_value=done) as ssh:
             vm_cluster._write_cluster_local_sh(
                 "co2-oss", "10.0.0.11", local_sh, []
             )
+        assert ssh.call_args.kwargs["stdin"] == local_sh
         script = (
-            sent["script"]
+            ssh.call_args.args[1]
             .replace("/usr/lib64/lustre/tests/cfg/local.sh", str(cfg))
             .replace("/usr/lib64/lustre/tests/cfg", str(cfg.parent))
         )
@@ -977,19 +969,11 @@ class TestGuestHostsBlock:
 
     def _write(self, hosts: Path, block: str) -> None:
         """Run the script _write_cluster_hosts sends, against ``hosts``."""
-        sent: dict[str, str] = {}
-
-        def argv(ip: str, script: str, **kw: object) -> list[str]:
-            sent["script"] = script
-            return ["true"]
-
-        with (
-            patch.object(vm_cluster, "sshpass_ssh_argv", side_effect=argv),
-            patch.object(vm_cluster.subprocess, "run") as run,
-        ):
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(vm_cluster, "run_ssh", return_value=done) as ssh:
             vm_cluster._write_cluster_hosts("co2-mds", "10.0.0.10", block)
-        script = sent["script"].replace("/etc/hosts", str(hosts))
+        assert ssh.call_args.kwargs["stdin"] == block
+        script = ssh.call_args.args[1].replace("/etc/hosts", str(hosts))
         subprocess.run(
             ["bash", "-c", script], input=block, text=True, check=True
         )
@@ -1035,6 +1019,11 @@ class TestGuestHostsBlock:
         assert hosts.read_text() == stock + block
 
 
+def _node(state: str, nvme_sizes: list[int]) -> node_state.NodeState:
+    vm = VMInfo("n", "192.0.2.1", nvme_sizes=nvme_sizes)
+    return node_state.NodeState(state, vm=vm)
+
+
 class TestClusterJsonOutput:
     """`--json` was accepted on every `cluster` subcommand and read by
     none of them, so a machine consumer got a human table and exit 0.
@@ -1064,7 +1053,7 @@ class TestClusterJsonOutput:
         )
         monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
         monkeypatch.setattr(
-            vm_cluster, "_node_status", lambda n: ("up", [8 << 30])
+            node_state, "of_name", lambda n: _node("up", [8 << 30])
         )
 
         vm_cluster.cmd_cluster_status(self._args())
@@ -1088,7 +1077,7 @@ class TestClusterJsonOutput:
         c = _cluster(("testc-mds", ["mgs", "mds"], 1, 0, "192.168.100.11"))
         monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
         monkeypatch.setattr(
-            vm_cluster, "_node_status", lambda n: ("down", [8 << 30])
+            node_state, "of_name", lambda n: _node("down", [8 << 30])
         )
 
         vm_cluster.cmd_cluster_status(self._args(json=False))
@@ -1111,7 +1100,7 @@ class TestClusterJsonOutput:
             ("testc-mds2", ["mds"], 2, 0, "192.168.100.12"),
         )
         monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
-        monkeypatch.setattr(vm_cluster, "_node_status", lambda n: ("up", []))
+        monkeypatch.setattr(node_state, "of_name", lambda n: _node("up", []))
 
         vm_cluster.cmd_cluster_status(self._args(json=False))
         out = capsys.readouterr().out
@@ -1137,7 +1126,7 @@ class TestClusterJsonOutput:
             ClusterInfo, "all_names", staticmethod(lambda: ["testc"])
         )
         monkeypatch.setattr(ClusterInfo, "load", staticmethod(lambda n: c))
-        monkeypatch.setattr(vm_cluster, "_node_state", lambda n: "up")
+        monkeypatch.setattr(node_state, "of_name", lambda n: _node("up", []))
 
         vm_cluster.cmd_cluster_list(self._args())
         doc = json.loads(capsys.readouterr().out)
@@ -1472,6 +1461,11 @@ class TestNodeVariants:
             patch.object(
                 vm_cluster, "_distribute_cluster_hosts", return_value=[]
             ),
+            patch.object(
+                vm_cluster,
+                "room_for",
+                return_value=contextlib.nullcontext(),
+            ),
         ):
             vm_cluster.cmd_cluster_create(args)
         assert got == {"g-mds1": "base", "g-c1": "selinux", "g-c2": "selinux"}
@@ -1582,7 +1576,7 @@ def test_cluster_boot_selection_and_cleanup(monkeypatch, mode):
     )
     monkeypatch.setattr(
         vm_cluster,
-        "_require_cluster_memory",
+        "_node_memory",
         lambda nodes, *a, **kw: {n.name: 1536 for n in nodes},
     )
     monkeypatch.setattr(

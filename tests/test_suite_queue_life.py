@@ -22,6 +22,7 @@ from ltvm_pkg import (
     queue_command,
     queue_summary,
     queue_watch,
+    suite_results,
     suite_run,
     vm_claim,
 )
@@ -308,27 +309,28 @@ class TestFullResults:
 class TestCrash:
     """A node that rebooted under its run."""
 
-    def test_retried_from_the_subtest_it_stopped_in(
+    def test_goes_on_after_the_subtest_it_stopped_in(
         self, tmp_path: Path, clock: Clock
     ) -> None:
-        q, job, ops = _story(tmp_path, clock, [CRASH, _pass(["2", "3"])])
+        q, job, ops = _story(tmp_path, clock, [CRASH, _pass(["3"])])
         q.run()
         assert verdicts(job) == ["crash", "done"]
         first, second = job.attempts
         assert first["rebooted"] == ["tt-q1"]
         assert first["rc"] is None and first["counts"] == {"PASS": 1}
-        assert second["only"] == ["2", "3"]
+        assert first["interrupted"] == "2" and second["only"] == ["3"]
         assert [a["dest"] for a in job.attempts] == [
             "jobs/sanity",
             "jobs/sanity.retry",
         ]
-        # Two subtests of 10 s and a mount of its own.
-        assert job.est == 20 + sp.MOUNT_JOB_SECONDS
+        # One subtest of 10 s and a mount of its own.
+        assert job.est == 10 + sp.MOUNT_JOB_SECONDS
         assert job.setup == sp.MOUNT_JOB_SECONDS
         assert log(tmp_path)[3:8] == [
             "tt-q1: start sanity (est 1m00s, attempt 1)",
-            "tt-q1: tt-q1 rebooted under sanity",
-            "tt-q1: sanity crash after 30s; requeued (2 subtests left)",
+            "tt-q1: tt-q1 crashed under sanity",
+            "tt-q1: sanity crash in 2 after 30s; going on with the 1 "
+            "subtests left",
             "tt-q1: destroyed",
             "tt-q1: creating",
         ]
@@ -340,27 +342,101 @@ class TestCrash:
         ]
         assert q.state["vms"][0]["crash_dest"] == "jobs/sanity"
         assert on_disk(tmp_path) == job.as_dict()
-        assert result(q)["result"] == "pass"
+        # The rest passed, and the crash is still a failure.
+        assert result(q)["result"] == "fail"
 
     def test_the_second_crash_is_the_last(
         self, tmp_path: Path, clock: Clock
     ) -> None:
-        again = {**CRASH, "results": [], "unfinished": "2"}
-        q, job, ops = _story(tmp_path, clock, [CRASH, again, _pass(["2"])])
+        again = {**CRASH, "results": [], "unfinished": "3"}
+        q, job, ops = _story(
+            tmp_path,
+            clock,
+            [CRASH, again, _pass(["4"])],
+            tests=["1", "2", "3", "4"],
+        )
         q.run()
-        # The first attempt had three subtests, the second two: both
-        # count, as both crashed.
         assert verdicts(job) == ["crash", "crash"]
         assert job.state == "failed" and job.vm is None
-        assert job.only == ["2", "3"]
+        assert job.only == ["3", "4"]
         assert log(tmp_path)[-2:] == [
-            "tt-q1: sanity crash after 30s; failed",
+            "tt-q1: sanity crash in 3 after 30s; failed",
             "tt-q1: destroyed",
         ]
         assert result(q)["result"] == "crash"
+        assert len(ops.scripts["sanity"]) == 1
+
+    @pytest.mark.parametrize(
+        "log_name", ["console.tt-q1.log", "sanity.suite_log.tt-q1.log"]
+    )
+    def test_the_subtest_it_stopped_in_is_in_the_logs(
+        self, tmp_path: Path, clock: Clock, log_name: str
+    ) -> None:
+        """The crashed guest had not written its last results, and no
+        look saw where it was."""
+        q, job, ops = _story(
+            tmp_path,
+            clock,
+            [{**CRASH, "unfinished": None}, _pass(["3"])],
+        )
+
+        def save(vm: str, dest: Path, *a: Any) -> None:
+            if job.attempts[-1]["n"] == 1:
+                mark = "[  61.0] Lustre: DEBUG MARKER: "
+                prefix = mark if log_name.startswith("console") else ""
+                (dest / log_name).write_text(
+                    f"{prefix}== sanity test 1: a ==== 12:00:00 (1)\n"
+                    f"{prefix}== sanity test 2: b ==== 12:00:03 (4)\n"
+                )
+
+        ops.save_console = save  # type: ignore[method-assign]
+        q.run()
+        assert verdicts(job) == ["crash", "done"]
+        assert job.attempts[0]["interrupted"] == "2"
+        assert job.attempts[1]["only"] == ["3"]
+        assert result(q)["result"] == "fail"
+
+    def test_a_crash_in_no_known_subtest_is_still_a_failure(
+        self, tmp_path: Path, clock: Clock
+    ) -> None:
+        """Between two subtests, say.  Every one has passed by the end,
+        so only the run says it."""
+        q, job, ops = _story(
+            tmp_path,
+            clock,
+            [{**CRASH, "unfinished": None}, _pass(["2", "3"])],
+        )
+        q.run()
+        assert verdicts(job) == ["crash", "done"]
+        assert "interrupted" not in job.attempts[0]
+        assert job.attempts[1]["only"] == ["2", "3"]
+        assert result(q)["result"] == "fail"
+        summary = queue_summary.summarize(tmp_path, q.state)
+        assert [(f["status"], f["error"]) for f in summary["failures"]] == [
+            ("crash", "in no known subtest")
+        ]
+        (sanity,) = suite_results.document(tmp_path)["test_sets"]
+        assert sanity["status"] == "FAIL"
+        assert "crash" in sanity["errors"][0]["error"]
+
+    @pytest.mark.parametrize("how", ["crash", "hang", "lost", "died"])
+    def test_a_run_that_got_to_no_subtest_ends_the_job(
+        self, tmp_path: Path, clock: Clock, how: str
+    ) -> None:
+        q, job, ops = _story(
+            tmp_path,
+            clock,
+            [{"verdict": how}, _pass(["1", "2", "3"])],
+            job_timeout=30,
+        )
+        q.run()
+        verdict = "timeout" if how == "hang" else how
+        assert verdicts(job) == [verdict] and job.state == "failed"
+        assert ops.commands("start") == ["start"]
+        assert result(q)["result"] == verdict
 
     @pytest.mark.parametrize("how", ["crash", "died", "timeout"])
-    def test_a_job_of_one_attempt_is_not_retried(
+    def test_a_job_of_one_attempt_does_not_go_on(
         self, tmp_path: Path, clock: Clock, how: str
     ) -> None:
         script = {
@@ -371,16 +447,16 @@ class TestCrash:
         q, job, ops = _story(
             tmp_path,
             clock,
-            [script, _pass(["2", "3"])],
+            [script, _pass(["3"])],
             job={"max_attempts": 1},
             job_timeout=5,
         )
         q.run()
         assert verdicts(job) == [how]
         assert job.state == "failed"
-        # What the attempt left undone is not what a retry would run.
         assert job.only == ["1", "2", "3"]
-        assert "interrupted" not in job.attempts[0]
+        # What ltvm bisect judges it by.
+        assert job.attempts[0]["interrupted"] == "2"
         assert len(ops.scripts["sanity"]) == 1
         assert ops.commands("create", "destroy") == ["create", "destroy"]
 
@@ -393,13 +469,13 @@ class TestCrash:
             "results": [("1", "PASS", 3)],
             "looks": [running("1"), running("2", rebooted=["tt-q1-oss1"])],
         }
-        q, job, ops = _story(tmp_path, clock, [first, _pass(["2", "3"])])
+        q, job, ops = _story(tmp_path, clock, [first, _pass(["3"])])
         q.run()
         assert verdicts(job) == ["crash", "done"]
         assert job.attempts[0]["rebooted"] == ["tt-q1-oss1"]
         # Subtest 2 was the last seen, and no result says otherwise.
-        assert job.attempts[1]["only"] == ["2", "3"]
-        assert "tt-q1: tt-q1-oss1 rebooted under sanity" in log(tmp_path)
+        assert job.attempts[1]["only"] == ["3"]
+        assert "tt-q1: tt-q1-oss1 crashed under sanity" in log(tmp_path)
 
     def test_a_reboot_found_as_the_run_ended_keeps_its_results(
         self, tmp_path: Path, clock: Clock
@@ -412,7 +488,7 @@ class TestCrash:
         q.run()
         assert verdicts(job) == ["done"] and job.state == "done"
         assert log(tmp_path)[4:8] == [
-            "tt-q1: tt-q1-oss1 rebooted under sanity",
+            "tt-q1: tt-q1-oss1 crashed under sanity",
             "tt-q1: sanity done in 30s: 3 pass, 0 fail, 0 skip; a node "
             "rebooted, so the machine is remade",
             "tt-q1: destroyed",
@@ -450,7 +526,7 @@ class TestCrash:
 class TestHang:
     """A run still going when its job's time is up."""
 
-    def test_retried_after_the_subtest_it_hung_in(
+    def test_goes_on_after_the_subtest_it_hung_in(
         self, tmp_path: Path, clock: Clock
     ) -> None:
         q, job, ops = _story(
@@ -470,11 +546,31 @@ class TestHang:
             "save_console",
         ]
         assert (
-            "tt-q1: sanity timeout after 10m01s; requeued (1 subtests left)"
-            in log(tmp_path)
+            "tt-q1: sanity timeout in 2 after 10m01s; going on with the 1 "
+            "subtests left" in log(tmp_path)
         )
         # The hung subtest has no result, which is a failure.
         assert result(q)["result"] == "fail"
+
+    @pytest.mark.parametrize(
+        ("env", "verdict"),
+        [
+            (["DURATION=7200"], "done"),
+            (["smoke_DURATION=7200"], "done"),
+            (["DURATION=60", "smoke_DURATION=7200"], "done"),
+            (["X=7200"], "timeout"),
+        ],
+    )
+    def test_a_run_asked_to_go_on_for_a_while(
+        self, tmp_path: Path, clock: Clock, env: list[str], verdict: str
+    ) -> None:
+        """Two hours, in a job with an estimate of a minute."""
+        looks = [running("1") for _ in range(60)]
+        script = {**_pass(["1", "2", "3"]), "looks": looks}
+        q, job, ops = _story(tmp_path, clock, [script, _pass(["2", "3"])])
+        job.env = env
+        q.run()
+        assert verdicts(job)[0] == verdict
 
     def test_the_furthest_subtest_seen_counts(
         self, tmp_path: Path, clock: Clock
@@ -610,8 +706,8 @@ class TestNoAnswer:
         assert "tt-q1: lost (tt-q1: no answer)" in lines
         # A look every 130 s from the first silent one, at 240 s.
         assert (
-            "tt-q1: sanity lost after 14m50s; requeued (1 subtests left)"
-            in lines
+            "tt-q1: sanity lost in 2 after 14m50s; going on with the 1 "
+            "subtests left" in lines
         )
 
     def test_what_the_wait_printed_before_it_broke_counts(
@@ -671,15 +767,13 @@ class TestEvicted:
         self, tmp_path: Path, clock: Clock, found: dict[str, Any]
     ) -> None:
         script: dict[str, Any] = {"verdict": "hang", "evict": True}
-        q, job, ops = _story(
-            tmp_path, clock, [script, CRASH, _pass(["2", "3"])]
-        )
+        q, job, ops = _story(tmp_path, clock, [script, CRASH, _pass(["3"])])
         script["looks"] = [
             running("1"),
             {**found, "then": self._evict(q, clock)},
         ]
         q.run()
-        # The eviction is not the crash's one retry.
+        # The eviction does not count as a crash.
         assert verdicts(job) == ["evicted", "crash", "done"]
         first = job.attempts[0]
         assert first["counts"] == {} and first["lost_s"] == 4 * MINUTE
@@ -719,7 +813,7 @@ class TestCopy:
     ) -> None:
         """Whatever came is kept: it is all there is of the crash."""
         first = {**CRASH, "collect_fails": True, "partial": True}
-        q, job, ops = _story(tmp_path, clock, [first, _pass(["2", "3"])])
+        q, job, ops = _story(tmp_path, clock, [first, _pass(["3"])])
         q.run()
         assert verdicts(job) == ["crash", "done"]
         att = job.attempts[0]
@@ -730,8 +824,8 @@ class TestCopy:
     def test_a_pass_that_could_not_be_copied(
         self, tmp_path: Path, clock: Clock
     ) -> None:
-        """Half a copy is not the run's result, so it goes and the job
-        runs again whole."""
+        """Half a copy is not the run's result, so it goes, and the job
+        has none: its subtests ran, so they do not run again."""
         first = {
             **_pass(["1"]),
             "collect_fails": True,
@@ -739,20 +833,21 @@ class TestCopy:
         }
         q, job, ops = _story(tmp_path, clock, [first, _pass(["1", "2", "3"])])
         q.run()
-        assert verdicts(job) == ["collection-failed", "done"]
+        assert verdicts(job) == ["collection-failed"]
+        assert job.state == "failed" and len(ops.scripts["sanity"]) == 1
         att = job.attempts[0]
         assert att["counts"] == {} and att["collected"] is False
         # Only what was saved for diagnosis since.
         assert not (tmp_path / att["dest"]).exists()
-        assert job.attempts[1]["only"] == ["1", "2", "3"]
 
     @pytest.mark.parametrize(
-        "ran, tests, verdict, left",
+        "ran, tests, ended",
         [
-            (["1", "2", "3"], True, "done", None),
-            (["1"], True, "died", ["2", "3"]),
-            # A suite run whole: its own row has no status.
-            (["1"], False, "died", None),
+            (["1", "2", "3"], True, [("done", None)]),
+            (["1"], True, [("died", None), ("done", ["2", "3"])]),
+            # A suite run whole: its own row has no status, and nobody
+            # knows what is left of it.
+            (["1"], False, [("died", None)]),
         ],
     )
     def test_auster_killed(
@@ -761,8 +856,7 @@ class TestCopy:
         clock: Clock,
         ran: list[str],
         tests: bool,
-        verdict: str,
-        left: list[str] | None,
+        ended: list[tuple[str, list[str] | None]],
     ) -> None:
         """rc 137: all of its subtests may have had their results."""
         q, job, ops = _story(
@@ -772,43 +866,39 @@ class TestCopy:
             job={} if tests else {"tests": None, "only": None},
         )
         q.run()
-        assert verdicts(job)[0] == verdict
+        assert [(a["verdict"], a["only"]) for a in job.attempts][1:] == ended[
+            1:
+        ]
+        assert verdicts(job) == [verdict for verdict, _ in ended]
         assert job.attempts[0]["rc"] == 137
-        if verdict == "died":
-            assert job.attempts[1]["only"] == left
 
     @pytest.mark.parametrize("timewarp", [False, True])
     def test_a_run_that_did_not_start(
         self, tmp_path: Path, clock: Clock, timewarp: bool
     ) -> None:
-        """Nothing to copy, and the machine is remade."""
+        """Nothing to copy.  A start whose answer was lost may have
+        begun the suite, so it is not tried again."""
         q, job, ops = _story(
             tmp_path, clock, [_pass(["1", "2", "3"])], timewarp=timewarp
         )
-        start, tries = ops.start, []
+        tries = []
 
         def refused(*a: Any, **kw: Any) -> None:
             tries.append(a)
-            if len(tries) == 1:
-                raise RuntimeError("no such suite")
-            start(*a, **kw)
+            raise RuntimeError("no such suite")
 
         ops.start = refused  # type: ignore[method-assign]
         q.run()
-        assert verdicts(job) == ["launch-failed", "done"]
+        assert verdicts(job) == ["launch-failed"] and len(tries) == 1
+        assert job.state == "failed"
         first = job.attempts[0]
         assert "collected" not in first or first["collected"] is False
         assert "collection_error" not in first
-        assert job.attempts[1]["only"] == ["1", "2", "3"]
         assert "tt-q1: sanity did not start: no such suite" in log(tmp_path)
-        assert (
-            ops.commands("create", "save_console")
-            == [
-                "create",
-                "save_console",
-            ]
-            * 2
-        )
+        assert ops.commands("create", "save_console") == [
+            "create",
+            "save_console",
+        ]
 
     def test_targets_that_could_not_be_reformatted(
         self, tmp_path: Path, clock: Clock
@@ -973,12 +1063,13 @@ class TestResume:
         self, tmp_path: Path, clock: Clock, cap: int | None
     ) -> None:
         """The runner died between writing the verdict and deciding on
-        the job.  A job with its retry left is judged again; one of a
-        single attempt keeps that one's verdict."""
+        the job.  The machine is still there, so a job that may go on is
+        judged again; one of a single attempt keeps that one's
+        verdict."""
         q, job, ops = _story(
             tmp_path,
             clock,
-            [CRASH, _pass(["2", "3"])],
+            [CRASH, _pass(["3"])],
             job={"max_attempts": cap} if cap else {},
         )
         die_once_saved(q, lambda j: bool(verdicts(j)[-1:] == ["crash"]))
@@ -994,8 +1085,23 @@ class TestResume:
             assert ops.commands("start") == ["start"]
         else:
             assert verdicts(job) == ["crash", "done"]
-            assert job.attempts[1]["only"] == ["2", "3"]
+            assert job.attempts[1]["only"] == ["3"]
             assert job.state == "done"
+
+    def test_an_attempt_judged_and_its_guest_gone_since(
+        self, tmp_path: Path, clock: Clock
+    ) -> None:
+        q, job, ops = _story(tmp_path, clock, [CRASH, _pass(["1", "2", "3"])])
+        die_once_saved(q, lambda j: bool(verdicts(j)[-1:] == ["crash"]))
+        with pytest.raises(Killed):
+            _work(q)
+        ops.vms.clear()
+        new = _reopen(q, clock)
+        new.run()
+        job = new.jobs()[0]
+        assert verdicts(job) == ["crash"] and job.state == "failed"
+        assert ops.commands("start") == ["start"]
+        assert "sanity: its attempt ended crash" in log(tmp_path)
 
     def test_the_run_ended_and_the_guest_is_gone_since(
         self, tmp_path: Path, clock: Clock
@@ -1254,13 +1360,14 @@ class TestClockStop:
             tmp_path, clock, [script, _pass(["2", "3"])], timewarp=True
         )
         q.run()
-        first = job.attempts[0]
+        (first,) = job.attempts
         assert first["verdict"] == "died"
         assert first["clock_stop_requested"] is True
         # Once per restore.
         assert stops.asked == 2
-        # The last timeline showed no subtest, so all run again.
-        assert job.attempts[1]["only"] == ["1", "2", "3"]
+        # The last timeline showed no subtest, so where it was is not
+        # known.
+        assert "interrupted" not in first and job.state == "failed"
 
     @pytest.mark.parametrize("stopped", [False, True])
     def test_the_look_before_the_copy_finds_it_dead(
@@ -1441,8 +1548,8 @@ class TestClockStop:
         # First seen at 20 s.
         assert 80 < att["ended"] - att["started"] <= 100
         assert att["cleanup_unconfirmed"] is True
-        # Nor is the subtest it was seen in, so all run again.
-        assert job.only == ["1", "2", "3"]
+        # Nor is what it ran.
+        assert "interrupted" not in att and job.state == "failed"
 
     def test_the_guest_is_deployed_to_as_the_run_ends(
         self, tmp_path: Path, clock: Clock, stops: Stops

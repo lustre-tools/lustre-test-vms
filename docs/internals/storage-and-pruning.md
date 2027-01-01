@@ -51,10 +51,11 @@ nothing more.
 The same scan offers this user's suite queue templates
 (`overlays/.fork-cache-<uid>/`, `fork_cache.Cache.unused`)
 that no queue has used for `--template-days` (7), and what
-a killed template build left.  A queue drops stale templates
-and holds the cache to its limit, but only while it runs, so
-the last queue's stayed for good: 64 GB on Sookie on
-2026-12-29.  Each use touches the template's directory, and
+a killed template build left.  That is for what a reboot or
+`LTVM_FORK_CACHE_IDLE=never` leaves: the last queue's own go
+15 minutes after their last use
+([queue-forks.md](queue-forks.md), "What removes a template").
+Each use touches the template's directory, and
 removing one takes its lock and looks again.  One a VM on
 this host was forked from always stays.
 
@@ -95,13 +96,52 @@ piles up between cleans:
   commands take no lock.
 - **Superseded image files.**  After a build makes a new
   `base-*.ext4` current, the dir's other image files that no
-  overlay is backed by go (`image_store.prune_superseded`;
-  nothing while any overlay's backing file is unknown).
+  VM uses go (`image_store.prune_superseded`), and after a kernel
+  build or fetch its superseded `vmlinuz-*`
+  (`kernel_store.prune_superseded`).
 
 Kernels are left to `ltvm clean`: an older minor is a choice.
 Every build warns when the artifacts or podman filesystem has
 under 30 GiB free (`cli.build._warn_low_disk`), since a build
 that runs out fails late with nothing naming the cause.
+
+## What uses an image or a kernel
+
+[ltvm_pkg/artifact_users.py](../../ltvm_pkg/artifact_users.py) is the
+only code that looks for the users of an artifact, and every command
+that removes, replaces or moves one asks it: `ltvm clean`, `target
+clean`, `delete`, `fetch --replace`, `archive` and `restore`, and the
+pruning a build does.  Each once had its own check or none, and `target
+clean` took the image from under stopped VMs, whose disks were then
+lost.  A new command that removes artifacts calls
+`removal_refusal`, or `scan().keeps(path)` to pass over what is in use;
+add it to `REMOVE` in tests/test_artifact_users.py.
+
+What counts is in the module's docstring: the records of everyone's VMs,
+VMs being started, overlays without a record, and suite queue templates.
+Three answers:
+
+- **Running**: never, whatever the options.  A template counts as
+  running while a queue holds it, and so does a VM whose process, pidfile
+  or launch lock this user may not look at.
+- **Stopped**: only when told to, since the VM cannot be started again:
+  `--force` for `target clean` and `delete`.  `target fetch` has
+  `--break-vms` for it, because its `--force` means "fetch the same
+  release again" and its own error messages tell people to pass that.
+  `ltvm clean` passes over them, `--force` or not, and so does a build.
+- **Cannot tell**, because a record, an overlay or the directory of
+  either cannot be read: never, as its VM may be running.  `ltvm clean` then keeps every image and
+  kernel.
+
+A `create` holds the artifacts' lock until its VM is recorded, so
+`target clean`, `delete` and `fetch` look once before they start and
+again when they hold that lock exclusive.  `--all-arches` takes each
+arch under its own lock, and the target's directory only when it is then
+empty.
+
+A link in the artifacts is removed and never followed, whoever made it,
+apart from the one that `target archive` makes (below).  VMs that name
+the place it leads to do not hold it.
 
 ## Hot and cold storage
 
@@ -125,7 +165,8 @@ arch archived needs no special case.  Code that walks the tree follows
 the link (`is_dir()`, `glob`), so `ltvm clean`, status, target list and
 doctor see archived targets; what does not follow it was fixed where it mattered:
 `target clean`/`delete` remove the cold tree and the link
-(`storage.archived_links`, links into cold only), and `target fetch`
+(`storage.archived_links`: only a link from an arch dir to the same place
+under cold), and `target fetch`
 refuses an archived target because tar replaces a symlink to a
 directory with a real one.  `build status` and `target list` report it
 as `storage: cold` plus `cold_path` -- per target in status, on every row
@@ -139,11 +180,10 @@ destination (sparse via SEEK_DATA/SEEK_HOLE, modes and ns mtimes kept,
 since `IMAGE_ID` is `size:mtime_ns`), `_verify_copy`, then rename and
 link, and remove the source last.  A failure before the switch removes
 the partial copy.  `move_target` checks everything before moving
-anything: VM references (`vm_references`: each `.info`'s IMAGE and
-KERNEL and each overlay's backing file, orphan overlays included),
-deletability of the source (`survey`: writable dirs, no foreign entries
-in sticky dirs), free space plus 1 GiB.  Running VMs always refuse;
-stopped ones refuse without `--force`.  `create` records the image via
+anything: what uses the tree (`artifact_users`, above), deletability of
+the source (`survey`: writable dirs, no foreign entries in sticky dirs),
+free space plus 1 GiB.  Running VMs always refuse; stopped ones refuse
+without `--force`.  `create` records the image via
 `current_image`, which keeps the hot spelling, so references normally go
 through the symlink and survive both directions; only a cold spelling
 (`create --image` resolves symlinks) needs repointing on restore, which

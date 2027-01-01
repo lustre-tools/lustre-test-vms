@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import argparse
 import errno
+import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -27,9 +29,10 @@ from ltvm_pkg import (
     queue_ops,
     queue_watch,
     suite_schedule,
+    vm_state,
 )
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg.queue_job import Job
+from ltvm_pkg.queue_job import Job, read_state
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 G = qd.GIB
@@ -82,6 +85,25 @@ def _starts(ops: FakeOps) -> list[tuple[str, str]]:
 
 def _write_control(qdir: Path, **values: Any) -> None:
     (qdir / queue_base.CONTROL).write_text(json.dumps(values))
+
+
+def _taken(q: sq.Queue, **values: Any) -> None:
+    """Wait until the running queue has taken the limits of the control
+    file.
+
+    Only its dispatcher may take them, between two looks at the pending
+    jobs.  From another thread the new limit could come between its
+    measuring the room, under the old one, and its choosing a job for
+    that room: it then made a machine over the limit.
+    """
+    deadline = time.monotonic() + 60
+    while (
+        any(q.cfg[key] != value for key, value in values.items())
+        or q.scheduler.resource_dirty
+    ):
+        assert time.monotonic() < deadline
+        q.changed.set()
+        time.sleep(0.01)
 
 
 def _log(qdir: Path) -> str:
@@ -226,7 +248,7 @@ class TestSet:
         def raise_limit(n: int, vm: str) -> None:
             if n == 1:
                 _write_control(tmp_path, max_vms=3)
-                q.scheduler.apply_control()
+                _taken(q, max_vms=3)
 
         ops.on_start = raise_limit
         q.run()
@@ -270,6 +292,8 @@ class TestSet:
     def test_lowering_lets_jobs_finish_then_destroys_the_surplus(
         self, tmp_path: Path
     ) -> None:
+        """The machine that stays goes on with the next job while the
+        other is being destroyed."""
         jobs = [_job(f"s{i}", ["1"], 600 - i) for i in range(4)]
         ops = HookOps({j.id: [_pass(["1"])] for j in jobs})
         q = _queue(tmp_path, jobs, ops, max_vms=2)
@@ -278,9 +302,23 @@ class TestSet:
         def lower(n: int, vm: str) -> None:
             if n == 2:
                 _write_control(tmp_path, max_vms=1)
-                q.scheduler.apply_control()
+                _taken(q, max_vms=1)
 
         ops.on_start = lower
+        destroy = ops.destroy
+
+        def slow_destroy(vm: str, shape: str = "single") -> bool:
+            with ops.cond:
+                went_on = ops.cond.wait_for(
+                    lambda: (
+                        ops.n_started > 2
+                        or any(w == "destroy" for w, _ in ops.calls)
+                    ),
+                    10,
+                )
+            return destroy(vm, shape) and went_on
+
+        ops.destroy = slow_destroy  # type: ignore[method-assign]
         q.run()
         assert all(j.state == "done" for j in jobs)
         starts = _starts(ops)
@@ -294,6 +332,26 @@ class TestSet:
         ]
         assert ops.vms == set()
         assert "than the limit of 1 now; destroying it" in _log(tmp_path)
+
+    def test_a_limit_changed_while_measuring_is_measured_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The room just measured is for the old limit."""
+        q = _queue(tmp_path, [_job("a", ["1"], 60)], HookOps({}), max_vms=2)
+        host = suite_schedule.host
+
+        def measure(*args: Any) -> suite_schedule.Host:
+            _write_control(tmp_path, max_vms=1)
+            q.scheduler.apply_control()
+            return host(*args)
+
+        monkeypatch.setattr(suite_schedule, "host", measure)
+        q.scheduler.refresh_resources()
+        assert q.scheduler.resource_dirty
+        q.scheduler.refresh_resources()
+        assert not q.scheduler.resource_dirty
+        assert q.scheduler.capacity is not None
+        assert q.scheduler.capacity.caps == queue_base.machine_caps(q.cfg)
 
     def test_a_slot_waiting_to_make_its_machine_gives_up(
         self, tmp_path: Path
@@ -391,6 +449,29 @@ class TestSetCommand:
             queue_control.cmd_queue_set(_set_args(tmp_path, max_vms=0))
         with pytest.raises(SystemExit):
             queue_control.cmd_queue_set(_set_args(tmp_path / "nope", max_vms=2))
+
+    def test_no_room(
+        self,
+        tmp_path: Path,
+        no_room: set[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _saved(tmp_path)
+        before = (tmp_path / queue_base.STATE).read_text()
+        no_room.update((queue_base.STATE, queue_base.CONTROL))
+        args = _set_args(tmp_path, max_vms=8)
+        with pytest.raises(SystemExit):
+            queue_control.cmd_queue_set(args)
+        assert "error: cannot update" in capsys.readouterr().err
+        held = queue_base._lock(tmp_path)
+        try:
+            with pytest.raises(SystemExit):
+                queue_control.cmd_queue_set(args)
+        finally:
+            held.close()
+        assert "error: cannot write" in capsys.readouterr().err
+        assert (tmp_path / queue_base.STATE).read_text() == before
+        assert not list(tmp_path.glob(".*.tmp"))
 
     def test_status_shows_limits_and_what_is_asked(
         self, tmp_path: Path
@@ -598,7 +679,7 @@ class TestNoSpace:
         q.state["marker"] = 1
         q.save()
         assert _unsaved(q)
-        assert not (tmp_path / f".{queue_base.STATE}.tmp").exists()
+        assert not list(tmp_path.glob(".*.tmp"))
         full[0] = False
         q.save()
         assert not _unsaved(q)
@@ -628,6 +709,57 @@ class TestNoSpace:
         assert "one" in out.out and "two" in out.out
         assert out.err.count("cannot write") == 1
 
+    def test_the_output_is_on_the_full_disk_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A bisect sends it to runner.out in the queue's directory."""
+
+        class Full(io.StringIO):
+            error = errno.ENOSPC
+
+            def flush(self) -> None:
+                raise OSError(self.error, os.strerror(self.error))
+
+        def no_room(fd: int) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        out = Full()
+        monkeypatch.setattr(sys, "stdout", out)
+        monkeypatch.setattr(sys, "stderr", out)
+        q = _queue(tmp_path, [], HookOps({}))
+        q.log("one")
+        assert _log(tmp_path).endswith(" one\n")
+        monkeypatch.setattr(os, "fsync", no_room)
+        assert q.save() is False
+        assert "cannot write" in _log(tmp_path)
+        (tmp_path / queue_base.LOG).unlink()
+        (tmp_path / queue_base.LOG).mkdir()
+        q.log("two")
+        assert "two" in out.getvalue()
+        Full.error = errno.EIO
+        with pytest.raises(OSError, match="Input/output"):
+            q.log("three")
+
+    def test_two_commands_write_one_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first has written its text, and not yet put it in place,
+        when the second does all of its own."""
+        real = os.fsync
+        other = queue_base.RunnerFiles(tmp_path)
+
+        def fsync(fd: int) -> None:
+            real(fd)
+            monkeypatch.setattr(os, "fsync", real)
+            th = threading.Thread(target=other.write, args=("s", "second"))
+            th.start()
+            th.join(10)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+        assert queue_base.RunnerFiles(tmp_path).write("s", "first")
+        assert (tmp_path / "s").read_text() == "first"
+        assert not list(tmp_path.glob(".*.tmp"))
+
 
 # -- stopping the runner -------------------------------------------------
 
@@ -640,6 +772,79 @@ f = queue_base._lock(Path(sys.argv[1]))
 print("locked", flush=True)
 time.sleep(60)
 """
+
+
+class TestEnd:
+    """What tells another host that the queue has ended, summary.json,
+    comes after the state that it copies back."""
+
+    def _run(self, qdir: Path, q: Any) -> int:
+        return queue_command._run(q, queue_base._lock(qdir))
+
+    def _state(self, qdir: Path) -> dict[str, Any]:
+        state: dict[str, Any] = json.loads((qdir / "queue.json").read_text())
+        return state
+
+    def test_the_runner_is_there_until_all_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        q = _queue(
+            tmp_path,
+            [_job("sanity", ["1"], 60)],
+            HookOps({"sanity": [_pass(["1"])]}),
+        )
+        seen: list[Any] = []
+        replace = os.replace
+
+        def note(src: Any, dst: Any) -> None:
+            replace(src, dst)
+            if self._state(tmp_path)["finished"]:
+                alive = queue_base.runner_alive(tmp_path)
+                seen.append((Path(dst).name, alive))
+
+        monkeypatch.setattr(os, "replace", note)
+        assert self._run(tmp_path, q) == vm_state.EXIT_OK
+        assert seen == [
+            ("queue.json", True),
+            ("summary.json", True),
+            ("results.json", True),
+        ]
+        assert not queue_base.runner_alive(tmp_path)
+
+    @pytest.mark.parametrize("full_at", ["queue.json", "summary.json"])
+    def test_no_room_leaves_it_to_resume(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        full_at: str,
+    ) -> None:
+        q = _queue(
+            tmp_path,
+            [_job("sanity", ["1"], 60)],
+            HookOps({"sanity": [_pass(["1"])]}),
+        )
+        write = q.files.write
+
+        def no_room(name: str, text: str) -> bool:
+            if name == full_at and q.state["finished"]:
+                return False
+            return write(name, text)
+
+        monkeypatch.setattr(q.files, "write", no_room)
+        assert self._run(tmp_path, q) == vm_state.EXIT_ERROR
+        assert f"--resume {tmp_path}" in capsys.readouterr().err
+        assert not (tmp_path / "summary.json").exists()
+        assert not (tmp_path / "results.json").exists()
+
+        again = sq.Queue(
+            tmp_path, read_state(tmp_path / "queue.json"), HookOps({})
+        )
+        queue_command.prepare_resume(again)
+        assert self._run(tmp_path, again) == vm_state.EXIT_OK
+        assert self._state(tmp_path)["finished"]
+        summary = json.loads((tmp_path / "summary.json").read_text())
+        assert [j["result"] for j in summary["jobs"]] == ["pass"]
 
 
 class TestStop:
@@ -694,9 +899,24 @@ class TestStop:
         finally:
             held.close()
 
-    def test_sigterm_is_a_ctrl_c(self) -> None:
-        with pytest.raises(KeyboardInterrupt):
-            queue_command._on_sigterm(15, None)
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+    def test_sigterm_and_a_hangup_are_a_ctrl_c(
+        self, sig: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("stdout", "stderr"):
+            monkeypatch.setattr(sys, name, getattr(sys, name))
+
+        old = signal.signal(sig, signal.default_int_handler)
+        try:
+            with (
+                pytest.raises(queue_command._Stopped),
+                queue_command.stoppable(),
+            ):
+                os.kill(os.getpid(), sig)
+                time.sleep(10)
+            assert signal.getsignal(sig) is signal.default_int_handler
+        finally:
+            signal.signal(sig, old)
 
 
 # -- ltvm create's floor ----------------------------------------------------

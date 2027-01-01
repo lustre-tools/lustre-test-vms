@@ -128,9 +128,9 @@ Restore:
 
 Each node's deploy lock is held throughout, and the restored deploy
 records are written before it is released, so a deploy cannot write
-into a node while it is saved or put back.  `ltvm start`, `stop` and
-`set` (and `cluster start` and `stop`, which run them) take the same
-lock, so one run by hand on a node while it is saved or restored is
+into a node while it is saved or put back.  `ltvm start`, `stop`,
+`set` and `vm reimage` (and `cluster start` and `stop`) take the same
+lock, as do snapshots of the root disk alone, so one run by hand on a node while it is saved or restored is
 refused, naming what holds it, rather than racing it.  `cluster deploy`
 holds its nodes' locks from their deploys until the cluster record is
 written, so a snapshot never saves the new Lustre under the previous
@@ -420,8 +420,8 @@ the run's inputs.json says how it began: `snapshot` (the first job, on
 the mount just saved), `restore` (with `restore_s` and the restore's
 own timings), `mounted` (a kept mount, as without the flag), or
 `format`, with `mount_failed`, `snapshot_failed` or `restore_failed`
-when a fallback put it there.  `run_record.diff` reports a retry that
-started another way.  The summary's `snapshots` counts the starts, the
+when a fallback put it there.  `run_record.diff` reports a later
+attempt that started another way.  The summary's `snapshots` counts the starts, the
 snapshots taken and their mount and save times, the restores and their
 mean time, and the machines that ran without one.
 

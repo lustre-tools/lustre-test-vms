@@ -807,7 +807,7 @@ def plan(
     selections: Mapping[str, Selection | list[Selection]] | None = None,
     store: TimingStore | None = None,
     ci: Callable[[str], dict[str, float]] | None = ci_means,
-    shape_tags: Mapping[str, str] | None = None,
+    shape_keys: Mapping[str, str] | None = None,
     dial: Dial | None = None,
     subtest_shape: Callable[[SuiteSpec, str], tuple[str, str] | None]
     | None = None,
@@ -837,9 +837,10 @@ def plan(
     (a file's entry, a split between shapes) and its ONLY, EXCEPT,
     START_AT or STOP_AT; a suite left with nothing gets no job.
 
-    Timings come from the store under the spec's shape (*shape_tags*
-    maps a shape to suite_shape.tag; '' or missing is the plain single
-    VM's, which a cluster shape falls back to after CI's).  A job also gets "except":
+    Timings come from the store under the spec's shape (*shape_keys*
+    maps a shape to its suite_shape.timings_key; one that is missing has
+    the plain single VM's, *fstype*, which the others fall back to after
+    CI's).  A job also gets "except":
     subtests of a group whose bare number it runs (185 with 185a) but
     which the selection left out, since --only 185 would run them.
 
@@ -873,7 +874,7 @@ def plan(
         selections or {},
         store or TimingStore(),
         ci,
-        shape_tags or {},
+        shape_keys or {},
     )
     if omit is not None:
         for r in resolved:
@@ -977,18 +978,7 @@ def plan(
                 else 1.0
             )
             w = {t: round(secs[t] * multiplier, 1) for t in piece}
-            bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
-            extra = (
-                [
-                    t
-                    for t in listed or []
-                    if t != basetest(t)
-                    and basetest(t) in bare
-                    and t not in piece
-                ]
-                if only
-                else []
-            )
+            extra = siblings(listed or [], only or [])
             jobs.append(
                 _job(
                     job_spec,
@@ -1031,7 +1021,7 @@ def narrow(
     sels = [*sels, *spec.extra]
     only = _words(vars_["ONLY"]) if "ONLY" in vars_ else None
     if listed is not None:
-        env, suite_only = _take_suite_only(env, spec.suite)
+        env, suite_only = take_suite_var(env, spec.suite, "ONLY")
         if suite_only:
             picked = select(listed, only or [], spec.suite)
             only = picked + framework_only(listed, suite_only)
@@ -1073,7 +1063,7 @@ def _resolve_specs(
     selections: Mapping[str, Selection | list[Selection]],
     store: TimingStore,
     ci: Callable[[str], dict[str, float]] | None,
-    shape_tags: Mapping[str, str],
+    shape_keys: Mapping[str, str],
 ) -> list[_Resolved]:
     """plan's first pass: each spec's subtests and their estimates."""
     tags = [s.tag for s in specs]
@@ -1091,7 +1081,7 @@ def _resolve_specs(
         given = selections.get(spec.label, [])
         sels = [given] if isinstance(given, Selection) else list(given)
         shape = spec.shape or "single"
-        stag = shape_tags.get(shape, "")
+        key = shape_keys.get(shape, fstype)
         env, tests, limited = narrow(spec, listed, sels)
         if tests == []:
             continue
@@ -1103,8 +1093,8 @@ def _resolve_specs(
                 **store.durations(key, spec.label),
             }
 
-        local = known(f"{fstype}@{stag}" if stag else fstype)
-        single = known(fstype) if stag else {}
+        local = known(key)
+        single = known(fstype) if key != fstype else {}
         # Asked once per suite, by its first spec.
         if ci and spec.suite not in ci_cache:
             ci_cache[spec.suite] = ci(spec.suite)
@@ -1554,18 +1544,28 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
     }
 
 
-def _take_suite_only(env: list[str], suite: str) -> tuple[list[str], str]:
-    name = suite.replace("-", "_") + "_ONLY"
-    keys = {name, name.upper()}
+def siblings(tests: list[str], only: list[str]) -> list[str]:
+    """Those of *tests* that ONLY=*only* would run besides: a bare number
+    runs its lettered subtests too.  They go in EXCEPT."""
+    ran = framework_only(tests, " ".join(only))
+    return [t for t in ran if t not in only]
+
+
+def take_suite_var(
+    env: list[str], suite: str, kind: str
+) -> tuple[list[str], str]:
+    """*env* without <suite>_ONLY or <suite>_EXCEPT (*kind*), and its value
+    there.  The framework honours it in either case."""
+    name = suite.replace("-", "_") + "_" + kind
+    values = {name: "", name.upper(): ""}
     rest = []
-    values = {}
     for item in env:
         k, _, v = item.partition("=")
-        if k in keys:
+        if k in values:
             values[k] = v
         else:
             rest.append(item)
-    return rest, values.get(name, "") or values.get(name.upper(), "")
+    return rest, values[name] or values[name.upper()]
 
 
 def framework_only(tests: list[str], value: str) -> list[str]:

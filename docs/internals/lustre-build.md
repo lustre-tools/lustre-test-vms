@@ -2,8 +2,8 @@
 
 Read this before changing `lustre_build.py`, `lustre_version.py`,
 `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`,
-`lnd_deps.py`, `build_budget.py` or `build_timeout.py`, or anything that
-starts a build container.  Streaming the result into a VM is in
+`lnd_deps.py`, `build_budget.py`, `build_timeout.py` or
+`module_build.py`, or anything that starts a build container.  Streaming the result into a VM is in
 [deploy.md](deploy.md), `ltvm build check` in
 [build-check.md](build-check.md), and what differs on a Mac in
 [macos-podman.md](macos-podman.md).
@@ -18,6 +18,13 @@ Builds inside the target's build container against the
 target's kernel build tree.  Output goes to the Lustre
 tree's `.ltvm-staging/<target>/<arch>/<kernel>[/<variant>]/`.
 
+`build all`, `target build`, `make-install` and `make-reinstall` build
+Lustre with the same two functions in `cli/build.py`: `_gate_lustre`,
+before anything is built, and `_build_lustre_as_asked`.  Their options
+are the `lustre` and `zfs` parsers in `cli/shared_args.py`.  A new
+option goes there.  `tests/test_lustre_build_options.py` lists the few
+options that only some of them have, with the reason.
+
 ## Cross builds
 
 A cross build (`--arch aarch64` on x86_64, or the reverse) keeps two
@@ -29,6 +36,9 @@ things between runs, both under `~/.cache/ltvm/`:
   `.ltvm-ready`; a rebuilt container gets a new one and the old one is
   removed.  Filling it took most of a cross build's setup; it used to
   happen on every build, inside a container that was then discarded.
+  An image for the other arch has one too, `...-tools`, with fewer
+  packages (`image_build._prebuild_tools_native`): with Lustre's own
+  e2fsprogs in reach, the image's would be configured otherwise.
 - `cross-host-tools/<target>-<arch>-<kernel>-<input hash>-<host arch>/`:
   host programs for a kernel tree built on the other arch.  A release
   kernel published from an arm64 host carries arm64 fixdep, modpost,
@@ -69,8 +79,8 @@ lustre`/`all`, deploy-lustre, cluster deploy and make-install.
 
 ## The hardware LNDs: `--lnds`
 
-`--lnds kfi,efa` (on `build lustre` and `deploy-lustre`; `all` for
-both) builds the two hardware LNDs whose code lives outside the kernel,
+`--lnds kfi,efa` (on every command that builds Lustre, except
+`cluster deploy`; `all` for both) builds the two hardware LNDs whose code lives outside the kernel,
 for compile-checking: `ltvm_pkg/lnd_deps.py`.  `kfi` builds only the
 core `kfabric.ko` of HPE's shs-kfabric (pinned `KFABRIC_COMMIT`,
 fetched by commit id) in the build container, cached per kernel under
@@ -94,17 +104,20 @@ emulates one.  Cross-arch builds refuse `kfi`.
 
 The container runs under `podman run --timeout`, as the ZFS and
 MOFED-kmod builds do ([ltvm_pkg/build_timeout.py](../../ltvm_pkg/build_timeout.py)):
-3600s for Lustre, 1800s for the other two.  `LTVM_BUILD_TIMEOUT`,
-then `[build] timeout` in `/etc/ltvm.conf`, override all three, and
-`0` drops the flag.  podman reports a stop only as rc=255, so a build
+3600s for Lustre, 1800s for the other two.  The small modules that other
+commands build on their way have one too, or a wedged build would keep its
+slot: 1800s for kfabric and shmrdma.ko, 180s for ltvm_timewarp.ko.
+`LTVM_BUILD_TIMEOUT`, then `[build] timeout` in `/etc/ltvm.conf`,
+override all of them, and `0` drops the flag.  podman reports a stop only as rc=255, so a build
 that failed after running for the limit names it and both settings
-instead of dumping config.log.  It was 600s for Lustre, which a first
+instead of dumping config.log.  (A podman that is still there two minutes
+later is killed by ltvm.)  It was 600s for Lustre, which a first
 build overran on a macOS podman machine shared by several builds.
 
 ## Host build budget
 
-Every Lustre, ZFS, MOFED and kernel build container takes a slot before
-it starts, shared by every ltvm process and every user on the host.  A
+Every Lustre, ZFS, MOFED, kernel and module build container takes a slot
+before it starts, shared by every ltvm process and every user on the host.  A
 build used to size itself from the whole host (one job per CPU, capped
 by MemAvailable at 512 MB a job), so fifty builds started together each
 took the same large -j and nothing bounded their memory; one -j128 build
@@ -135,6 +148,14 @@ otherwise one that cannot get `min_jobs` waits in line, printing who
 holds what every ten minutes. What the first in line wants is left for
 it.
 
+A small rebuild (below) skips `SETTLE_SECONDS`, which was a fifth of its
+time, and takes at most half of `max_jobs`, so that a build started with
+it still finds room.
+
+Whether podman can limit memory is read from this process's
+`cgroup.controllers`, the file podman itself reads.  `podman info` is
+asked only where that does not say yes: it takes 0.5 to 1 s.
+
 `--jobs` and `LTVM_KERNEL_JOBS` are granted as given and wait until they
 fit. `container_command` puts JOBS and OMP_NUM_THREADS (coreutils nproc
 follows it, which keeps Lustre configure's `TEST_JOBS` probes inside the
@@ -148,9 +169,35 @@ kernel usually kills one cc1 and make then exits 2.
 up to twice that limit, as far as MemAvailable (on macOS the podman
 machine's memory) less the reserve and the other builds' charges has it.
 
+Every module that is built outside the kernel's tree, and Lustre's DKMS
+packages, are built by `module_build.run`, which has the slot, the time
+limit and the cleanup after a Ctrl-C, takes the kernel through a volume on
+macOS, and returns why a build failed.  It also tells a build that
+finished from one that was cut short when podman on macOS loses its
+connection.  Build another module through it.  The make of kfabric,
+shmrdma.ko and ltvm_timewarp.ko has no -j, so they ask for one job.  ltvm_timewarp.ko does not wait
+(`slot(wait=False)`): a VM is up for it and its deploy lock is held, and
+the line can be many minutes long.  Its slot is granted over the budget
+when there is no room, and counted by the builds that come after it.
+`tests/test_module_build.py` lists every function that puts together a
+`podman run`; one that takes no slot gives its reason there.
+
+A suite queue builds ltvm_timewarp.ko in a worker thread, and Python
+handles signals in the main thread only.  There `run_podman_with_cleanup`
+removes the container as the process exits, which is how the queue
+answers a Ctrl-C or a SIGTERM.
+
+In the main thread it removes the container on a Ctrl-C, a SIGTERM and a
+hangup (not one that nohup has ignored), also when the signal comes while
+podman is still making the container: it waits up to 5 s for the id.
+podman itself can hang, so ltvm stops a container two minutes after its
+time limit as well.  A command that stops builds must not set these
+signals to SIG_IGN: a build that one of its threads starts at that moment
+would inherit it (`interrupts.handled(children=False)`).
+
 Not covered: a holder killed with SIGKILL frees its slot while its
-container runs on, and a local user can hold `.admit` or plant slots to
-stall others' builds.
+container runs on (until the time limit), and a local user can hold
+`.admit` or plant slots to stall others' builds.
 
 ## Files installed without compiling
 
@@ -209,6 +256,71 @@ other than the build about to run.  So switching targets
 in one source tree distcleans on each switch, and staying
 on one target never does.  autogen + configure re-run on
 a narrower condition still (`_needs_reconfigure`).
+
+### What a rebuild installs
+
+`make install` copies some 1,000 files and 400 MB, which took longer
+than all of make in a build with nothing to compile.
+`ltvm_pkg/lustre-install-inner.sh` does the install, in the build
+container.
+
+**`changed`** copies only the modules whose content changed.  It is
+tried when the staging holds this same build's last install
+(`_staging_is_last_install`: the same kernel, config, exports, vmlinux
+and configure flags, by the staging's meta) and configure did not run.
+It lists the files in the tree whose change time is later than
+`.ltvm-installed`, a marker in the staging, and does a full install
+unless it knows every one of them:
+
+- a module that is staged is copied, if it differs
+- a file in the staged-sources manifest (a script, a man page, a header)
+  is left to the host, which runs `staging_sources.refresh` afterwards
+- sources and compiler output are not installed, so they are skipped
+- the mount plugins (`lustre/utils/*.so`) are compared with the staged
+  ones: every make relinks them, because their rules name a `.la` that
+  they never create
+- anything else (a program, a library, a new header, a Makefile) means a
+  full install, and so does an installed source that is gone
+
+So a file nobody thought of costs time and is not missed.
+
+It relies on two things about Lustre's `make install`, and checks both on
+the tree itself, so that a change in Lustre turns the shortcut off
+rather than shipping a wrong module.  After each full install the script
+compares every staged module with the one built, and leaves the marker
+only if all are plain copies with mode 0644 and no two have one name (an
+external o2ib and the in-kernel one both make a `ko2iblnd.ko`).  Before
+each shortcut it looks for staged files of the kinds it skips, and
+refuses if there is one that is no copy of a source.
+`LTVM_INSTALL_CHANGED=0` turns the shortcut off.
+
+**`all`** is `make install` into an emptied staging.  Automake visits
+the subdirectories one by one, so the script runs `lustre/tests`,
+`Documentation` and the top directory beside the others.  `lib`,
+`lnet/utils` and `lustre/utils` stay in order, because liblustreapi is
+relinked against what the first two install.  If that fails, it empties
+the staging again and runs plain `make install`.
+
+**2.17.0 and before** have another layout (`lustre` and `lnet`
+themselves in `SUBDIRS`, not `lustre/tests`).  They get plain `make
+install` every time and never the marker, so neither the shortcut nor a
+small rebuild applies to them.
+
+Change times, not modification times: a file copied in with its old
+mtime counts.  The marker is written in the container, on the clock that
+stamps what make writes.  It goes away before the first copy, and when a
+source was saved during the build, since that build's output is then
+dated back.
+
+### Small rebuilds
+
+When the staging holds this build's last install, and only a few `.c`
+files, test scripts or man pages were edited since
+(`_little_to_compile`), the build skips the slot's
+settling wait and runs ccache in depend mode.  An edited file misses the
+cache, and depend mode then does not run the preprocessor first to look
+for the same code under another path or version.  Other builds keep that
+lookup, which is what makes a fresh tree's build cheap.
 
 ## The configure cache
 

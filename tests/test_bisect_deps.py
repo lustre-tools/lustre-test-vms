@@ -13,6 +13,7 @@ import pytest
 
 from ltvm_pkg import bisect as bi
 from ltvm_pkg import bisect_deps as bd
+from ltvm_pkg import suite_plan
 from ltvm_pkg.bisect_ddmin import case_key
 from tests.test_bisect import Fake, _args
 
@@ -212,8 +213,8 @@ class TestRun:
 
     def test_bare_number_siblings_are_excepted(self) -> None:
         order = ["185", "185a", "186", "857"]
-        assert bd.siblings_ran(order, ["185", "857"]) == ["185a"]
-        assert bd.siblings_ran(order, ["185a", "857"]) == []
+        assert suite_plan.siblings(order, ["185", "857"]) == ["185a"]
+        assert suite_plan.siblings(order, ["185a", "857"]) == []
 
     def test_selection_env_is_refused(self) -> None:
         assert bd.selection_env("sanity", ["SANITY_ONLY=51f"])

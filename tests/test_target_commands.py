@@ -679,10 +679,9 @@ class TestCmdTargetsColdStorage:
     def _archive(self) -> None:
         from ltvm_pkg import storage
 
-        with patch.object(storage, "_vm_running", return_value=False):
-            storage.move_target(
-                "rocky9", "x86_64", to_cold=True, say=lambda _: None
-            )
+        storage.move_target(
+            "rocky9", "x86_64", to_cold=True, say=lambda _: None
+        )
 
     def test_hot_by_default(
         self,

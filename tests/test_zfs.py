@@ -13,6 +13,7 @@ properties worth pinning down are:
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -23,17 +24,28 @@ import shlex
 import stat
 import subprocess
 import tarfile
-import urllib.error
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
+from ltvm_pkg import kernel_fit, module_build, module_dir
 from ltvm_pkg import zfs_build as zb
-from tests.conftest import _make_config, _write_targets_yaml, users_own
+from ltvm_pkg.artifact_lock import build_lock
+from ltvm_pkg.lockfiles import is_locked
+from ltvm_pkg.lustre_build import read_staging_meta
+from tests.conftest import (
+    Owners,
+    _make_config,
+    _write_targets_yaml,
+    finish_script,
+    users_own,
+)
+from tests.fake_curl import fake_curl
 from tests.host_marks import x86_host  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("x86_host")
@@ -304,9 +316,9 @@ class TestFetch:
         cache = tmp_path / "cache"
         cache.mkdir()
         (cache / "zfs-2.4.0.tar.gz").write_bytes(_tarball_bytes("zfs-2.4.0"))
-        with patch.object(zb.urllib.request, "urlopen") as uo:
+        with fake_curl(b"new") as cmds:
             got = zb.fetch_tarball("2.4.0", cache)
-        uo.assert_not_called()
+        assert cmds == []
         assert got.read_bytes() == _tarball_bytes("zfs-2.4.0")
 
     def test_empty_cached_tarball_is_not_reused(self, tmp_path: Path) -> None:
@@ -315,26 +327,21 @@ class TestFetch:
         cache.mkdir()
         (cache / "zfs-2.4.0.tar.gz").write_bytes(b"")
         payload = _tarball_bytes("zfs-2.4.0")
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(payload)
+        with fake_curl(payload):
             got = zb.fetch_tarball("2.4.0", cache)
         assert got.read_bytes() == payload
 
     def test_download_writes_cache(self, tmp_path: Path) -> None:
         cache = tmp_path / "cache"
         payload = _tarball_bytes("zfs-2.4.0")
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(payload)
+        with fake_curl(payload):
             got = zb.fetch_tarball("2.4.0", cache)
         assert got == cache / "zfs-2.4.0.tar.gz"
         assert got.read_bytes() == payload
 
     def test_404_names_the_version(self, tmp_path: Path) -> None:
         cache = tmp_path / "cache"
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.side_effect = urllib.error.HTTPError(
-                "u", 404, "Not Found", {}, None
-            )
+        with fake_curl({}):
             with pytest.raises(zb.ZfsBuildError, match="9.9.9"):
                 zb.fetch_tarball("9.9.9", cache)
 
@@ -343,8 +350,7 @@ class TestFetch:
     ) -> None:
         """Otherwise the next run reuses a truncated tarball forever."""
         cache = tmp_path / "cache"
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.side_effect = urllib.error.URLError("boom")
+        with fake_curl({}):
             with pytest.raises(zb.ZfsBuildError):
                 zb.fetch_tarball("2.4.0", cache)
         assert list(cache.iterdir()) == []
@@ -563,7 +569,7 @@ class TestBuildPreconditions:
         with (
             patch.object(zb.subprocess, "run") as run,
             patch.object(zb, "fetch_tarball", return_value=tb),
-            patch.object(zb, "run_podman_with_cleanup") as podman,
+            patch.object(module_build, "run_podman_with_cleanup") as podman,
         ):
             run.return_value = SimpleNamespace(returncode=0)
             podman.return_value = SimpleNamespace(returncode=1)
@@ -577,7 +583,7 @@ class TestBuildPreconditions:
         _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
         with (
             patch.object(zb.subprocess, "run") as run,
-            patch.object(zb, "run_podman_with_cleanup") as podman,
+            patch.object(module_build, "run_podman_with_cleanup") as podman,
         ):
             run.return_value = SimpleNamespace(returncode=0)
             out = zb.build_zfs(tc, version="2.4.0")
@@ -718,7 +724,9 @@ class TestPodmanInvocation:
             patch.object(zb.subprocess, "run") as run,
             patch.object(zb, "fetch_tarball", return_value=tb),
             patch.object(
-                zb, "run_podman_with_cleanup", side_effect=_fake_podman
+                module_build,
+                "run_podman_with_cleanup",
+                side_effect=_fake_podman,
             ) as podman,
         ):
             run.return_value = SimpleNamespace(returncode=0)
@@ -771,7 +779,9 @@ def _build(tc, tmp: Path, *, podman=_fake_podman_into_mounts, **kw):
     with (
         patch.object(zb.subprocess, "run") as run,
         patch.object(zb, "fetch_tarball", return_value=tb),
-        patch.object(zb, "run_podman_with_cleanup", side_effect=podman) as pm,
+        patch.object(
+            module_build, "run_podman_with_cleanup", side_effect=podman
+        ) as pm,
     ):
         run.return_value = SimpleNamespace(returncode=0)
         out = zb.build_zfs(tc, version="2.4.0", **kw)
@@ -787,8 +797,7 @@ class TestCleanupEof:
         def podman(cmd, **kw):
             _fake_podman_into_mounts(cmd)
             if finished:
-                src = next(a for a in cmd if a.endswith(":/zfs-src"))
-                (Path(src.split(":")[0]) / ".ltvm-built").touch()
+                finish_script(cmd)
             return SimpleNamespace(returncode=126, cleanup_eof=True)
 
         return podman
@@ -796,11 +805,8 @@ class TestCleanupEof:
     def test_finished_build_is_kept(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
         _seed_kernel(tc)
-        _out, pm = _build(tc, tmp_targets, podman=self._eof(True))
+        _build(tc, tmp_targets, podman=self._eof(True))
         assert zb.is_stale(tc, None, "2.4.0") is False
-        assert pm.call_args.args[0][-1].endswith(
-            "bash /zfs-build-inner.sh && touch /zfs-src/.ltvm-built"
-        )
 
     def test_unfinished_install_still_fails(self, tmp_targets: Path) -> None:
         """zfs.ko is in staging, but the script never got to its end."""
@@ -888,8 +894,8 @@ class TestOnlyTheOwnerBuildsShared:
         shared = zb.zfs_dir(tc, None, "2.4.0")
         users_own(kdir)
         # "/" stands in for a directory someone else owns.
-        assert not zb._shared_is_ours(shared, Path("/"))
-        assert zb._shared_is_ours(shared, kdir)
+        assert not module_dir.may_build(shared, Path("/"))
+        assert module_dir.may_build(shared, kdir)
 
     def test_owner_permission_error_falls_back(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
@@ -955,7 +961,7 @@ class TestSharedTreeStaysReadOnly:
         kdir.chmod(0o775)
         (kdir / "zfs" / "2.4.0").mkdir(parents=True)
         (kdir / "zfs" / "2.4.0").chmod(0o775)
-        zb._no_more_writable_than(kdir / "zfs", kdir)
+        module_dir.make_trusted(kdir / "zfs" / "2.4.0", kdir)
         assert (kdir / "zfs" / "2.4.0").stat().st_mode & 0o777 == 0o775
 
 
@@ -976,7 +982,7 @@ class TestSharedBuildIsOnlyUsedWhenTrusted:
         _seed_kernel(tc)
         shared = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
         users_own(shared)
-        assert "not owned" in (zb._untrusted(shared, Path("/")) or "")
+        assert "not owned" in (module_dir.untrusted(shared, Path("/")) or "")
 
     def test_trusted_shared_wins_over_user(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
@@ -986,6 +992,158 @@ class TestSharedBuildIsOnlyUsedWhenTrusted:
         assert zb.fresh_zfs_dir(tc, None, "2.4.0") == zb.zfs_dir(
             tc, None, "2.4.0"
         )
+
+
+class TestBuiltWithSudo:
+    """module_dir.untrusted wants one owner for the kernel and all of its ZFS, and
+    what root builds is root's."""
+
+    @pytest.mark.parametrize("kernel_owner", [Owners.USER, 0])
+    def test_is_used(
+        self, tmp_targets: Path, owners: Owners, kernel_owner: int
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        owners.give_tree(kdir, kernel_owner)
+        out, _ = _build(tc, tmp_targets)
+        assert out == zb.zfs_dir(tc, None, "2.4.0")
+        owners.me = Owners.USER
+        assert zb.fresh_zfs_dir(tc, None, "2.4.0") == out
+        # The lock as well, or the owner's next build goes elsewhere.
+        assert owners.of_tree(kdir / "zfs") == {kernel_owner}
+
+    def test_a_failed_build_is_handed_over_too(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        owners.give_tree(kdir, Owners.USER)
+        with pytest.raises(zb.ZfsBuildError):
+            _build(
+                tc,
+                tmp_targets,
+                podman=lambda cmd, **kw: SimpleNamespace(returncode=2),
+            )
+        assert owners.of_tree(kdir / "zfs") == {Owners.USER}
+
+    def test_one_an_older_ltvm_built_is_used_by_the_next(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        """It gave the version's directory to the user, before it wrote
+        meta.json, and nothing above it."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        owners.give_tree(kdir, Owners.USER)
+        owners.chown(kdir / "zfs", 0)
+        owners.chown(out / "meta.json", 0)
+        assert "not owned" in (module_dir.untrusted(out, kdir) or "")
+        built, podman = _build(tc, tmp_targets)
+        assert built == out
+        podman.assert_not_called()
+        assert module_dir.untrusted(out, kdir) is None
+
+    def test_one_that_was_given_away_from_roots_kernel(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        """An older ltvm gave the user the ZFS of a kernel that is
+        root's.  A build in that directory must not be refused too."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        (out / "left-over").touch()
+        owners.give_tree(out, Owners.USER)
+        built, podman = _build(tc, tmp_targets)
+        podman.assert_called_once()
+        assert built == out
+        assert module_dir.untrusted(out, kdir) is None
+
+    def test_another_users_file_is_not_made_trusted(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        owners.give_tree(kdir, Owners.USER)
+        [ko] = out.rglob("zfs.ko")
+        owners.chown(ko, Owners.OTHER)
+        module_dir.make_trusted(out, kdir)
+        assert str(ko) in (module_dir.untrusted(out, kdir) or "")
+
+    def test_a_link_to_a_file_of_roots_gives_nothing_away(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        """Neither the owner nor the mode: it may be another store's."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        kdir.chmod(0o755)
+        out = kdir / "zfs" / "2.4.0"
+        out.mkdir(parents=True)
+        owners.give_tree(kdir, Owners.USER)
+        owners.chown(out.parent, 0)
+        secret = tmp_targets / "roots"
+        secret.touch()
+        secret.chmod(0o664)
+        for name in (out / "planted", out.parent / ".2.4.0.lock"):
+            os.link(secret, name)
+        module_dir.make_trusted(out, kdir)
+        with build_lock(out):
+            pass
+        st = secret.stat()
+        assert (st.st_uid, st.st_mode & 0o777) == (0, 0o664)
+        assert out.parent.stat().st_uid == Owners.USER
+        assert str(out / "planted") in (module_dir.untrusted(out, kdir) or "")
+
+    def test_another_version_is_left_to_its_own_build(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        kdir.chmod(0o755)
+        owners.give_tree(kdir, Owners.USER)
+        other = kdir / "zfs" / "2.3.0" / "src"
+        other.mkdir(parents=True)
+        other.chmod(0o775)
+        out, _ = _build(tc, tmp_targets)
+        assert owners.of_tree(out) == {Owners.USER}
+        st = other.stat()
+        assert (st.st_uid, st.st_mode & 0o777) == (0, 0o775)
+
+    def test_it_is_handed_over_inside_the_lock(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        owners.give_tree(kdir, Owners.USER)
+        owners.chown(out / "meta.json", 0)
+        make, held = module_dir.make_trusted, []
+
+        def make_trusted(*a: Any, **kw: Any) -> None:
+            held.append(is_locked(out.parent / ".2.4.0.lock", fcntl.LOCK_EX))
+            make(*a, **kw)
+
+        with patch.object(module_dir, "make_trusted", make_trusted):
+            _build(tc, tmp_targets)
+            _build(tc, tmp_targets, force=True)
+        assert held == [True, True]
+
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_root_does_not_build_where_another_user_rules(
+        self, tmp_targets: Path, owners: Owners, linked: bool
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        owners.give_tree(kdir, Owners.USER)
+        if linked:
+            (tmp_targets / "elsewhere").mkdir()
+            (kdir / "zfs").symlink_to(tmp_targets / "elsewhere")
+        else:
+            (kdir / "zfs").mkdir()
+            owners.chown(kdir / "zfs", Owners.OTHER)
+        out, _ = _build(tc, tmp_targets)
+        assert out == zb.user_zfs_dir(tc, None, "2.4.0")
+        assert not list((kdir / "zfs").iterdir())
 
 
 class TestBuildLock:
@@ -998,7 +1156,7 @@ class TestBuildLock:
         _seed_kernel(tc)
         shared = zb.zfs_dir(tc, None, "2.4.0")
         result: dict = {}
-        with zb._build_lock(shared):
+        with build_lock(shared):
             t = threading.Thread(
                 target=lambda: result.update(
                     zip(("out", "pm"), _build(tc, tmp_targets))
@@ -1071,6 +1229,56 @@ class TestFindZfsStaging:
         with pytest.raises(zb.ZfsBuildError, match="writable"):
             zb.find_zfs_staging(tc, None, "2.4.0", recorded=str(shared))
 
+    @pytest.mark.parametrize("changed", ["input_hash", "build_generation"])
+    def test_one_for_another_build_of_the_kernel_is_an_error(
+        self, tmp_targets: Path, changed: str
+    ) -> None:
+        """As after a fetch of a kernel without its ZFS.  Like a fetched
+        one, this has no sources."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        kernel = {"input_hash": "k", "build_generation": "g"}
+        (kdir / "meta.json").write_text(json.dumps(kernel))
+        shared = _seed_complete(zb.zfs_dir(tc, None, "2.4.0"))
+        meta = {"zfs_version": "2.4.0", **kernel_fit.marks(kdir)}
+        (shared.parent / "meta.json").write_text(json.dumps(meta))
+        for recorded in (None, str(shared.parent)):
+            assert shared == zb.find_zfs_staging(
+                tc, None, "2.4.0", recorded=recorded
+            )
+        kernel[changed] = "other"
+        (kdir / "meta.json").write_text(json.dumps(kernel))
+        for recorded in (None, str(shared.parent)):
+            with pytest.raises(zb.ZfsBuildError, match="since it was built"):
+                zb.find_zfs_staging(tc, None, "2.4.0", recorded=recorded)
+
+    @pytest.mark.parametrize("variant", ["base", "mofed-24"])
+    def test_a_release_names_no_directory_of_its_publisher(
+        self, tmp_targets: Path, variant: str
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        shared = _seed_complete(zb.zfs_dir(tc, None, "2.4.0"))
+        snap = kdir / "lustre-artifacts"
+        if variant != "base":
+            snap /= variant
+        snap.mkdir(parents=True)
+        (snap / ".ltvm-staging-meta.json").write_text(
+            json.dumps({"zfs_version": "2.4.0", "zfs_dir": "/there/zfs/2.4.0"})
+        )
+
+        def find() -> Path:
+            meta = read_staging_meta(snap)
+            assert meta
+            return zb.find_zfs_staging(
+                tc, None, meta["zfs_version"], recorded=meta.get("zfs_dir")
+            )
+
+        with pytest.raises(zb.ZfsBuildError, match="/there"):
+            find()  # a build in a tree here
+        (snap / ".ltvm-snapshot.json").write_text("{}")
+        assert find() == shared
+
     def test_a_non_string_record_is_ignored(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
         _seed_kernel(tc)
@@ -1112,16 +1320,14 @@ class TestTarballChecksum:
         cache.mkdir()
         (cache / "zfs-2.4.0.tar.gz").write_bytes(b"not the release")
         payload = _tarball_bytes("zfs-2.4.0")
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(payload)
+        with fake_curl(payload):
             got = zb.fetch_tarball("2.4.0", cache)
         assert got.read_bytes() == payload
         assert "sha256" in capsys.readouterr().err
 
     def test_a_bad_download_is_refused(self, tmp_path: Path) -> None:
         cache = tmp_path / "cache"
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(b"evil")
+        with fake_curl(b"evil"):
             with pytest.raises(zb.ZfsBuildError, match="sha256"):
                 zb.fetch_tarball("2.4.0", cache)
         assert list(cache.iterdir()) == []
@@ -1149,9 +1355,8 @@ class TestTarballCacheFallback:
         try:
             with (
                 patch.object(zb, "tarball_cache_dir", return_value=shared),
-                patch.object(zb.urllib.request, "urlopen") as uo,
+                fake_curl(payload),
             ):
-                uo.return_value.__enter__.return_value = BytesIO(payload)
                 got = zb.fetch_tarball("2.4.0")
         finally:
             shared.chmod(0o755)
@@ -1166,12 +1371,12 @@ class TestTarballCacheFallback:
         try:
             with (
                 patch.object(zb, "tarball_cache_dir", return_value=shared),
-                patch.object(zb.urllib.request, "urlopen") as uo,
+                fake_curl(b"new") as cmds,
             ):
                 got = zb.fetch_tarball("2.4.0")
         finally:
             shared.chmod(0o755)
-        uo.assert_not_called()
+        assert cmds == []
         assert got == shared / "zfs-2.4.0.tar.gz"
 
 
@@ -1249,7 +1454,7 @@ class TestZfsSource:
             patch.object(zb.subprocess, "run", side_effect=run),
             patch.object(zb, "fetch_tarball") as fetch,
             patch.object(
-                zb,
+                module_build,
                 "run_podman_with_cleanup",
                 side_effect=_fake_podman_into_mounts,
             ) as pm,
@@ -1261,16 +1466,14 @@ class TestZfsSource:
         assert (src / "module" / "arc.c").read_text().startswith("void")
         assert not (src / ".git").exists()
         cmd = pm.call_args.args[0]
-        assert cmd[-2:] == [
-            "-c",
-            "cd /zfs-src && ./autogen.sh && bash /zfs-build-inner.sh"
-            " && touch /zfs-src/.ltvm-built",
-        ]
+        assert cmd[-2] == "-c"
+        assert cmd[-1].startswith(
+            "cd /zfs-src && ./autogen.sh && bash /zfs-build-inner.sh && "
+        )
         meta = json.loads((out / "meta.json").read_text())
         assert meta["zfs_version"] == label
         assert meta["zfs_source"] == str(tree.resolve())
         # What deploy checks before shipping it.
-        assert zb._incomplete(out, label) is None
         assert zb.find_zfs_staging(tc, None, label, recorded=str(out)) == (
             out / "staging"
         )
@@ -1293,7 +1496,7 @@ class TestZfsSource:
         with (
             patch.object(zb.subprocess, "run", side_effect=run),
             patch.object(
-                zb,
+                module_build,
                 "run_podman_with_cleanup",
                 side_effect=_fake_podman_into_mounts,
             ) as pm,

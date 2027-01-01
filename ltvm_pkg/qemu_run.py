@@ -157,6 +157,23 @@ def is_running(vm: VMInfo) -> bool:
     return False
 
 
+def may_be_running(vm: VMInfo) -> bool:
+    """is_running(), for who removes what a VM runs on: a process that
+    this user may not look at counts.  /proc can be mounted so that the
+    processes of others are hidden (hidepid)."""
+    if is_running(vm):
+        return True
+    pid = vm.pid if vm.pid > 0 else _pidfile_pid(vm)
+    if pid <= 0:
+        # QEMU makes its pidfile 0600.
+        return vm.pid_path.exists() and not os.access(vm.pid_path, os.R_OK)
+    return (
+        not is_macos()  # where ps shows them all
+        and _pid_alive(pid)
+        and not os.access(f"/proc/{pid}/comm", os.R_OK)
+    )
+
+
 # shmrdmad maps at most this many guest RAM regions (VU_MAX_REGIONS).
 # Shared RAM is one memfd per NUMA node.  On x86 the 32-bit PCI hole
 # and the VGA hole at 0xa0000 each split a node, for two more regions.
@@ -1846,6 +1863,9 @@ def evict_qemu(vm: VMInfo) -> bool:
     )
 
 
+KILL_WAIT_S = 60
+
+
 def kill_qemu(vm: VMInfo) -> None:
     """Kill the QEMU process and tear down the TAP device.
 
@@ -1871,12 +1891,21 @@ def kill_qemu(vm: VMInfo) -> None:
             # Still alive after 5s, force kill.  Re-check is_running
             # so we don't SIGKILL a PID that QEMU released to another
             # process during the 5-second wait.
-            if evict_qemu(vm):
-                for _ in range(20):
-                    if not _pid_alive(vm.pid):
-                        break
-                    time.sleep(0.1)
+            # A killed QEMU exits only once its threads leave the disk
+            # I/O they wait in, which takes long on a disk that is behind.
+            killed = evict_qemu(vm)
+            for _ in range(10 * KILL_WAIT_S if killed else 0):
+                if not _pid_alive(vm.pid):
+                    break
+                time.sleep(0.1)
             if _pid_alive(vm.pid) and is_running(vm):
+                if killed:
+                    die(
+                        f"{vm.name}: QEMU pid {vm.pid} was killed "
+                        f"{KILL_WAIT_S}s ago and has not exited; it "
+                        f"probably waits for the host's disk. Try again "
+                        f"once it is gone."
+                    )
                 die(
                     f"{vm.name}: QEMU pid {vm.pid} is still running and "
                     f"could not be signalled; it belongs to another "

@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg.cli import EXIT_OK
+from ltvm_pkg.vm_state import VMInfo
 
 
 def _make_kernel_dir(
@@ -424,7 +425,6 @@ class TestUserZfs:
 from ltvm_pkg.cli import clean as _clean_mod  # noqa: E402
 
 _REAL_IDLE_VMS = _clean_mod._idle_vms
-_REAL_VM_KERNEL_DIRS = _clean_mod._vm_kernel_dirs
 
 
 class TestVmKernels:
@@ -437,48 +437,15 @@ class TestVmKernels:
         capsys: pytest.CaptureFixture[str],
         force: bool,
     ) -> None:
-        import os
 
         arch_dir = tmp_targets / "artifacts" / "rocky9" / "x86_64"
         old = _make_kernel_dir(arch_dir, "5.14-rhel9.7-5.14.0-503.40.1.el9_7")
         _make_kernel_dir(arch_dir, "5.14-rhel9.7-5.14.0-611.49.1.el9_7")
-        with patch(
-            "ltvm_pkg.cli.clean._vm_kernel_dirs",
-            return_value={os.path.realpath(old)},
-        ):
-            rc = _run_prune(
-                tmp_targets, target="rocky9", apply=True, force=force
-            )
+        VMInfo(name="co1-k", ip="", kernel=str(old / "vmlinuz")).save()
+        rc = _run_prune(tmp_targets, target="rocky9", apply=True, force=force)
         assert rc == EXIT_OK
         assert old.exists()
         assert "Nothing to prune" in capsys.readouterr().out
-
-    def test_vm_kernel_dirs_reads_each_vm(self, tmp_path: Path) -> None:
-        from types import SimpleNamespace
-
-        from ltvm_pkg import vm_state
-
-        k = tmp_path / "kernels" / "k1"
-        k.mkdir(parents=True)
-        vms = {
-            "co1-a": SimpleNamespace(kernel=str(k / "vmlinuz")),
-            "co1-b": SimpleNamespace(kernel=""),
-        }
-
-        def load(name: str) -> SimpleNamespace:
-            if name == "co1-bad":
-                raise ValueError("corrupt")
-            return vms[name]
-
-        with (
-            patch.object(
-                vm_state.VMInfo,
-                "all_names",
-                return_value=["co1-a", "co1-b", "co1-bad"],
-            ),
-            patch.object(vm_state.VMInfo, "load", side_effect=load),
-        ):
-            assert _REAL_VM_KERNEL_DIRS() == {str(k.resolve())}
 
 
 class TestPodmanImages:
@@ -808,6 +775,32 @@ class TestBuildVolumes:
         assert "its kernel is removed in this run" in out
         assert "ccache, capped at 5G" in out
         assert "and 1 podman volume." in out
+
+    def test_a_kernel_that_stays_keeps_its_volume(
+        self,
+        tmp_targets: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A VM started to use it since the volumes were listed."""
+        from ltvm_pkg import artifact_users
+        from ltvm_pkg.cli import clean
+
+        s = self._setup(tmp_targets, monkeypatch)
+        real = clean._volume_report
+
+        def report(*args: Any) -> Any:
+            volumes = real(*args)
+            monkeypatch.setattr(
+                artifact_users.Users, "keeps", lambda self, p: p == s["old"]
+            )
+            return volumes
+
+        monkeypatch.setattr(clean, "_volume_report", report)
+        assert _run_prune(tmp_targets, apply=True) != EXIT_OK
+        assert s["old"].exists()
+        assert s["removed"] == ["v-r10-gone"]
+        assert "a VM has started to use it" in capsys.readouterr().out
 
     def test_full_scan_dry_run_lists_dead_ones_and_removes_nothing(
         self,

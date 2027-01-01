@@ -111,14 +111,14 @@ def _evict() -> dict[str, Any]:
 
 
 class TestEviction:
-    def test_requeued_whole_and_not_the_retry(self, tmp_path: Path) -> None:
+    def test_requeued_whole(self, tmp_path: Path) -> None:
         jobs = [_job("sanity", ["1", "2", "3"], 60)]
         crash = {
             "verdict": "crash",
             "results": [("1", "PASS", 3)],
             "unfinished": "2",
         }
-        ops = WatchOps({"sanity": [_evict(), crash, _pass(["2", "3"])]})
+        ops = WatchOps({"sanity": [_evict(), crash, _pass(["3"])]})
         q = _watched(tmp_path, jobs, ops, max_vms=1)
         q.run()
         job = jobs[0]
@@ -128,10 +128,10 @@ class TestEviction:
             "crash",
             "done",
         ]
-        # The eviction requeued every subtest; the crash, as before,
-        # from the one it stopped in, and it still had its retry.
+        # The eviction requeued every subtest, the crash those after the
+        # one it stopped in.
         assert job.attempts[1]["only"] == ["1", "2", "3"]
-        assert job.attempts[2]["only"] == ["2", "3"]
+        assert job.attempts[2]["only"] == ["3"]
         assert [a.get("dest") for a in job.attempts] == [
             "jobs/sanity",
             "jobs/sanity.retry",
@@ -144,9 +144,10 @@ class TestEviction:
         assert ("save_crash", "tt-q1") in ops.calls
         assert q.watch is not None and not q.watch.evicting
         s = queue_summary.summarize(tmp_path, q.state)
-        assert s["jobs"][0]["result"] == "pass"
+        assert s["jobs"][0]["result"] == "fail"
         assert s["jobs"][0]["evictions"] == 1
-        assert s["suites"][0]["pass"] == 3
+        assert s["suites"][0]["pass"] == 2
+        assert s["suites"][0]["unfinished"] == 1
         mw = s["memory_watch"]
         assert mw["evictions"] == 1 and mw["actions"] == {"vm_kill": 1}
         assert s["jobs"][0]["attempts"][0]["lost_s"] >= 0

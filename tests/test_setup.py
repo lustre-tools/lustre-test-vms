@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import platform
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg.host_checks import print_verify, verify
 from ltvm_pkg.host_setup import (
     SSH_BLOCK_MARKER,
     HostInfo,
@@ -23,9 +25,7 @@ from ltvm_pkg.host_setup import (
     _translate_pkgs,
     check_kvm,
     check_prerequisites,
-    print_verify,
     setup_ssh,
-    verify,
 )
 from tests.host_marks import x86_host  # noqa: F401
 
@@ -103,13 +103,10 @@ class TestSetupSsh:
         self, tmp_path: Path, subnet: str = "192.168.100"
     ) -> Path:
         """Run setup_ssh() with /root/.ssh redirected to tmp_path."""
-        ssh_dir = tmp_path / ".ssh"
-        with patch(
-            "ltvm_pkg.host_setup.Path",
-            side_effect=lambda p: ssh_dir if p == "/root/.ssh" else Path(p),
-        ):
+        config = tmp_path / ".ssh" / "config"
+        with patch("ltvm_pkg.host_setup.ROOT_SSH_CONFIG", config):
             setup_ssh(subnet)
-        return ssh_dir / "config"
+        return config
 
     def test_creates_ssh_config(self, tmp_path: Path) -> None:
         config = self._call_setup_ssh(tmp_path)
@@ -545,61 +542,53 @@ def _mock_completed(returncode: int = 0, stdout: str = "") -> MagicMock:
     return r
 
 
-class TestVerify:
-    def _patch_all_ok(self) -> dict:
-        """Return a dict of patch kwargs representing a fully healthy host."""
-        return {
-            "ltvm_pkg.host_setup._qemu_installed_version": "9.2.2",
-            # /dev/kvm exists
-            # bridge ip cmd succeeds with an inet address
-            # dnsmasq is active
-            # scripts are in PATH
-            # podman is present
-            # SSH config exists and has SSH_BLOCK_MARKER
-        }
+_HEALTHY = {
+    "ip": "5: fcbr0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n"
+    "    inet 192.168.100.1/24 scope global fcbr0\n",
+    "podman": "podman version 4.9.0\n",
+    "qemu-system-x86_64": "QEMU emulator version 9.2.2\n",
+    "qemu-system-aarch64": "QEMU emulator version 9.2.2\n",
+    "iptables": "-P POSTROUTING ACCEPT\n"
+    "-A POSTROUTING -s 192.168.100.0/24 -o eth0 -j MASQUERADE\n",
+}
 
+
+def _healthy(cmd: list, **kw: object) -> MagicMock:
+    """What the tools of a host that is set up print."""
+    return _mock_completed(0, _HEALTHY.get(Path(cmd[0]).name, ""))
+
+
+@pytest.fixture
+def linux_checks(
+    real_host_checks: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The checks that ask the tools these tests replace, on Linux."""
+    real_host_checks(
+        "qemu", "kvm", "bridge", "dnsmasq", "nat", "ssh", "ltvm", "podman"
+    )
+    monkeypatch.setattr("ltvm_pkg.host_checks.is_macos", lambda: False)
+    monkeypatch.setattr("ltvm_pkg.host_checks.accel_for", lambda arch: "kvm")
+    # "qemu" is the check of x86_64's, which another host need not have.
+    monkeypatch.setattr("ltvm_pkg.host_setup._host_qemu_arch", lambda: "x86_64")
+    config = tmp_path / "root-ssh-config"
+    config.write_text(f"{SSH_BLOCK_MARKER}\n")
+    monkeypatch.setattr("ltvm_pkg.host_setup.ROOT_SSH_CONFIG", config)
+
+
+@pytest.mark.usefixtures("linux_checks")
+class TestVerify:
     def test_all_ok(self) -> None:
         """all_ok=True when every component is healthy."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
-
-        def _run_quiet_side(cmd: list, **kw: object) -> MagicMock:
-            # ip addr show fcbr0
-            if "fcbr0" in cmd:
-                return _mock_completed(0, "inet 192.168.100.1/24")
-            # systemctl is-active dnsmasq
-            if "dnsmasq" in cmd:
-                return _mock_completed(0)
-            # podman --version
-            if "podman" in cmd:
-                return _mock_completed(0, "podman version 4.9.0")
-            # iptables -t nat -S POSTROUTING
-            if "iptables" in cmd:
-                return _mock_completed(
-                    0,
-                    "-P POSTROUTING ACCEPT\n"
-                    "-A POSTROUTING -s 192.168.100.0/24 -o eth0 "
-                    "-j MASQUERADE\n",
-                )
-            return _mock_completed(0)
-
         with (
             patch(
-                "ltvm_pkg.host_setup._qemu_installed_version",
-                return_value="9.2.2",
-            ),
-            patch(
-                "ltvm_pkg.host_setup.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(exists=MagicMock(return_value=True))
+                "ltvm_pkg.host_checks.Path",
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value=True)
                 ),
             ),
-            patch(
-                "ltvm_pkg.host_setup._run_quiet", side_effect=_run_quiet_side
-            ),
+            patch("ltvm_pkg.host_setup._run_quiet", side_effect=_healthy),
             patch(
                 "shutil.which",
                 side_effect=lambda cmd: f"/usr/bin/{cmd}",
@@ -625,34 +614,14 @@ class TestVerify:
 
     def test_qemu_missing(self) -> None:
         """all_ok=False and qemu.installed=False when QEMU absent."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
-
-        def _run_quiet_side(cmd: list, **kw: object) -> MagicMock:
-            if "fcbr0" in cmd:
-                return _mock_completed(0, "inet 192.168.100.1/24")
-            if "dnsmasq" in cmd:
-                return _mock_completed(0)
-            if "podman" in cmd:
-                return _mock_completed(0, "podman version 4.9.0")
-            return _mock_completed(0)
-
         with (
             patch(
-                "ltvm_pkg.host_setup._qemu_installed_version", return_value=None
-            ),
-            patch(
-                "ltvm_pkg.host_setup.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(exists=MagicMock(return_value=True))
+                "ltvm_pkg.host_checks.Path",
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value="qemu-system" not in p)
                 ),
             ),
-            patch(
-                "ltvm_pkg.host_setup._run_quiet", side_effect=_run_quiet_side
-            ),
+            patch("ltvm_pkg.host_setup._run_quiet", side_effect=_healthy),
             patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}"),
         ):
             result = verify()
@@ -660,44 +629,20 @@ class TestVerify:
         assert result["qemu"]["installed"] is False
         assert result["all_ok"] is False
 
-    @pytest.mark.skipif(
-        platform.system() == "Darwin",
-        reason="verify() KVM check is Linux-only",
-    )
     def test_kvm_missing(self) -> None:
         """all_ok=False when /dev/kvm is absent."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
 
         def _path_side(p: str) -> MagicMock:
             m = MagicMock()
-            if p == "/root/.ssh/config":
-                return ssh_mock
             if p == "/dev/kvm":
                 m.exists.return_value = False
                 return m
             m.exists.return_value = True
             return m
 
-        def _run_quiet_side(cmd: list, **kw: object) -> MagicMock:
-            if "fcbr0" in cmd:
-                return _mock_completed(0, "inet 192.168.100.1/24")
-            if "dnsmasq" in cmd:
-                return _mock_completed(0)
-            if "podman" in cmd:
-                return _mock_completed(0, "podman version 4.9.0")
-            return _mock_completed(0)
-
         with (
-            patch(
-                "ltvm_pkg.host_setup._qemu_installed_version",
-                return_value="9.2.2",
-            ),
-            patch("ltvm_pkg.host_setup.Path", side_effect=_path_side),
-            patch(
-                "ltvm_pkg.host_setup._run_quiet", side_effect=_run_quiet_side
-            ),
+            patch("ltvm_pkg.host_checks.Path", side_effect=_path_side),
+            patch("ltvm_pkg.host_setup._run_quiet", side_effect=_healthy),
             patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}"),
         ):
             result = verify()
@@ -707,23 +652,15 @@ class TestVerify:
 
     def test_result_structure(self) -> None:
         """Result dict contains all expected keys."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = False
-        ssh_mock.read_text.return_value = ""
 
         def _run_quiet_side(cmd: list, **kw: object) -> MagicMock:
             return _mock_completed(1)
 
         with (
             patch(
-                "ltvm_pkg.host_setup._qemu_installed_version", return_value=None
-            ),
-            patch(
-                "ltvm_pkg.host_setup.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(exists=MagicMock(return_value=False))
+                "ltvm_pkg.host_checks.Path",
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value=False)
                 ),
             ),
             patch(
@@ -1626,43 +1563,21 @@ class TestNatMasqueradePresent:
             assert _nat_masquerade_present("192.168.100") is None
 
 
+@pytest.mark.usefixtures("linux_checks")
 class TestVerifyReportsNat:
-    @pytest.mark.skipif(
-        platform.system() == "Darwin", reason="NAT is Linux-only"
-    )
     def test_missing_nat_fails_the_overall_check(self) -> None:
         """A host with a bridge, dnsmasq and no NAT used to report
         "All checks passed" while no VM could reach anything off-host."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
-
-        def _run_quiet_side(cmd: list, **kw: object) -> MagicMock:
-            if "fcbr0" in cmd:
-                return _mock_completed(0, "inet 192.168.100.1/24")
-            if "podman" in cmd:
-                return _mock_completed(0, "podman version 4.9.0")
-            # The nat table is readable and holds no MASQUERADE.
-            if "iptables" in cmd:
-                return _mock_completed(0, "-P POSTROUTING ACCEPT\n")
-            return _mock_completed(0)
-
         with (
+            # The nat table is readable and holds no MASQUERADE.
+            patch.dict(_HEALTHY, {"iptables": "-P POSTROUTING ACCEPT\n"}),
             patch(
-                "ltvm_pkg.host_setup._qemu_installed_version",
-                return_value="9.2.2",
-            ),
-            patch(
-                "ltvm_pkg.host_setup.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(exists=MagicMock(return_value=True))
+                "ltvm_pkg.host_checks.Path",
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value=True)
                 ),
             ),
-            patch(
-                "ltvm_pkg.host_setup._run_quiet", side_effect=_run_quiet_side
-            ),
+            patch("ltvm_pkg.host_setup._run_quiet", side_effect=_healthy),
             patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}"),
         ):
             result = verify()
@@ -1901,8 +1816,6 @@ class TestPackagedLinuxQemu:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
-
         monkeypatch.setattr(platform, "machine", lambda: "aarch64")
         r = _all_ok_result()
         r["qemu"]["installed"] = False

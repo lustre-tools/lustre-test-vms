@@ -64,23 +64,21 @@ class TestAttemptCap:
     def _crash(self) -> dict:
         return {"verdict": "crash", "results": [], "unfinished": "1"}
 
-    def test_a_capped_job_is_not_retried_after_a_crash(
-        self, tmp_path: Path
-    ) -> None:
-        job = _job("sanity", ["1"], 60)
+    def test_a_capped_job_ends_with_a_crash(self, tmp_path: Path) -> None:
+        job = _job("sanity", ["1", "2"], 60)
         job.max_attempts = 1
         ops = FakeOps({"sanity": [self._crash()]})
         _queue(tmp_path, [job], ops, max_vms=1).run()
         assert job.state == "failed"
         assert [a["verdict"] for a in job.attempts] == ["crash"]
 
-    def test_an_uncapped_job_is(self, tmp_path: Path) -> None:
-        job = _job("sanity", ["1"], 60)
+    def test_an_uncapped_job_goes_on(self, tmp_path: Path) -> None:
+        job = _job("sanity", ["1", "2"], 60)
         ops = FakeOps(
             {
                 "sanity": [
                     self._crash(),
-                    {"verdict": "done", "results": [("1", "PASS", 3)]},
+                    {"verdict": "done", "results": [("2", "PASS", 3)]},
                 ]
             }
         )

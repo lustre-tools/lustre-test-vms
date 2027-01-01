@@ -26,7 +26,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers, _add_target_arg
+from ltvm_pkg.cli.shared_args import (
+    ParentParsers,
+    Subparsers,
+    _add_target_arg,
+    add_force_removal_arg,
+)
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -909,13 +914,15 @@ def _fetch_lock(target: str, arch: str) -> Iterator[None]:
     all.  Only fetch takes it, for the whole download; what builds or
     deploys meanwhile is held off by artifact_lock, for the install only.
     """
+    from ltvm_pkg.artifact_lock import lock_path
     from ltvm_pkg.lustre_build import _open_staging_lock
     from ltvm_pkg.release_package import remove_stale_staging
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     # Not under the target: a fetch may find no release for it, and
     # delete removes it.
-    fd = _open_staging_lock(ARTIFACTS_DIR / f".fetch-{target}-{arch}.lock")
+    lock = lock_path(ARTIFACTS_DIR / target / arch, "fetch")
+    fd = _open_staging_lock(lock) if lock else None
     if fd is None:
         # Not this user's tree to write: the fetch itself will say so.
         yield
@@ -1282,6 +1289,23 @@ def _fetch(args: argparse.Namespace) -> int:
     # reports the resolved URL.  A duplicate block used to sit here and
     # was dead code -- mypy flagged it as unreachable.)
 
+    def in_use() -> str | None:
+        """Why what --replace removes must stay.  --force does not answer
+        it: that one asks for the same release again."""
+        from ltvm_pkg.artifact_users import removal_refusal
+
+        if not replace:
+            return None
+        return removal_refusal(
+            *_replace_scope(target, arch, fetch_kver, variant),
+            force=bool(getattr(args, "break_vms", False)),
+            flag="--break-vms",
+        )
+
+    refusal = in_use()
+    if refusal:
+        return _error(refusal, use_json)
+
     # What is on disk is not this release whole: whatever completes it
     # later, this tag must not vouch for it.
     if missing or not replace:
@@ -1290,6 +1314,11 @@ def _fetch(args: argparse.Namespace) -> int:
     import shutil as _shutil
 
     aside: list[Path] = []
+
+    def check() -> None:
+        """Raise if a VM has come to use what clear() would remove."""
+        if refusal := in_use():
+            raise RuntimeError(refusal)
 
     def clear() -> None:
         """Remove what --replace replaces: called by fetch_target once
@@ -1344,6 +1373,7 @@ def _fetch(args: argparse.Namespace) -> int:
             ARTIFACTS_DIR,
             arch=arch,
             variant=variant,
+            check=check,
             clear=clear,
         )
         # Record the release tag so repeat fetches are instant
@@ -1718,6 +1748,23 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
     return out
 
 
+def _own_lustre_options(tc: Any, meta: dict[str, Any]) -> list[str]:
+    """The options a staged Lustre was built with that its target does not
+    ask for.  A release holds what the target says, for everyone who
+    fetches it.  What an older ltvm did not record is not judged."""
+    from ltvm_pkg.target_config import LustreMode
+
+    own = []
+    configure = meta.get("setup_configure")
+    if configure is not None and configure != list(tc.configure_args):
+        own.append("--configure")
+    server = meta.get("enable_server")
+    if server is not None and server != (tc.lustre_mode != LustreMode.CLIENT):
+        own.append("--enable-server" if server else "--disable-server")
+    own += [f"--{o}" for o in ("lnds", "dkms") if meta.get(o)]
+    return own
+
+
 def _publish_input_mismatches(
     tc: Any,
     kernel: str,
@@ -1749,8 +1796,9 @@ def _publish_input_mismatches(
         mofed_kmods_hash,
     )
     from ltvm_pkg.kernel_build import kernel_status
+    from ltvm_pkg.kernel_fit import staging_mismatch
+    from ltvm_pkg.lustre_build import read_staging_meta
     from ltvm_pkg.paths import load_meta_safe
-    from ltvm_pkg.release_build import lustre_fits_kernel
     from ltvm_pkg.release_package import BUILD_GENERATION, _snapshot_zfs_version
     from ltvm_pkg.target_config import DEFAULT_VARIANT
 
@@ -1900,30 +1948,35 @@ def _publish_input_mismatches(
     elif (lustre / ".ltvm-staging-meta.json").exists() or (
         lustre / ".ltvm-snapshot.json"
     ).exists():
+        staged = read_staging_meta(lustre)
         try:
-            lustre_input = _lustre_staging_hash_input(lustre)
+            lustre_input = _lustre_staging_hash_input(lustre, staged)
         except FileNotFoundError as e:
             if baked:
                 image_inputs_known = False
             problems.append(f"Lustre: {e}")
-        if kmeta is not None and not lustre_fits_kernel(kdir, lustre):
+        if kmeta is not None and staging_mismatch(staged or {}, kdir):
             problems.append(
                 f"Lustre: built against another build of this kernel (its "
-                f"Module.symvers or vmlinux differs); rebuild with `ltvm build all "
+                f"Module.symvers, .config or vmlinux differs); rebuild with `ltvm build all "
                 f"{tc.name} --kernel {kernel}{v_flag} --lustre-tree <tree>`"
+            )
+        if own := _own_lustre_options(tc, staged or {}):
+            problems.append(
+                f"Lustre: built with {', '.join(own)}, and a release holds "
+                f"the Lustre its target asks for; {rebuild} without"
             )
         zfs_version = _snapshot_zfs_version(lustre)
 
     mofed_input = b""
     if imeta is not None and imeta.get("mofed_kmods"):
-        from ltvm_pkg.mofed_kmod_build import is_stale as mofed_is_stale
-        from ltvm_pkg.mofed_kmod_build import mofed_kmod_dir
+        from ltvm_pkg.mofed_kmod_build import find_mofed_kmods
 
         try:
-            mdir: Path | None = mofed_kmod_dir(tc, kernel)
+            mdir = find_mofed_kmods(tc, kernel)
         except Exception:  # noqa: BLE001
             mdir = None
-        if mdir is None or mofed_is_stale(tc, kernel):
+        if mdir is None:
             image_inputs_known = False
             problems.append(
                 f"MOFED kmods: not current against this kernel; rebuild with "
@@ -2807,74 +2860,13 @@ def cmd_delete(args: argparse.Namespace) -> int:
     """
     import ltvm_pkg.cli as _cli
 
+    if not getattr(args, "remote", False):
+        from ltvm_pkg.cli.build import remove_artifacts
+
+        return remove_artifacts(args, ask=True)
+
     use_json = args.json
-    remote = bool(getattr(args, "remote", False))
     yes = bool(getattr(args, "yes", False))
-
-    if not remote:
-        from ltvm_pkg.cli.build import (
-            cmd_clean as _cmd_clean,
-        )
-        from ltvm_pkg.paths import dir_size_bytes, format_bytes
-        from ltvm_pkg.target_config import ARTIFACTS_DIR
-
-        target = args.target
-        all_arches = bool(getattr(args, "all_arches", False))
-        arch_flag = resolve_arch(args, target)
-        tc, err = _load_target(target, use_json, arch=arch_flag)
-        if err is not None:
-            return err
-        assert tc is not None
-        if all_arches and getattr(args, "arch", None):
-            return _error(
-                "--arch and --all-arches are mutually exclusive", use_json
-            )
-        preview_paths = (
-            [ARTIFACTS_DIR / target]
-            if all_arches
-            else [ARTIFACTS_DIR / target / tc.arch]
-        )
-        existing = [(p, dir_size_bytes(p)) for p in preview_paths if p.exists()]
-        if not existing:
-            # Nothing to confirm, so hand straight to _cmd_clean: it
-            # reports an absent path in BOTH modes (a `wiped` entry with
-            # removed=false under --json, "nothing to clean at <p>"
-            # otherwise).  This branch used to print plain text
-            # unconditionally -- the one path in cmd_delete that did --
-            # so `target delete --json` emitted a bare sentence on
-            # stdout and exit 0 where every other path emits an
-            # envelope.
-            return _cmd_clean(args)
-        if not use_json:
-            from ltvm_pkg.cli.util import _print_target_header
-
-            _print_target_header(
-                tc,
-                kernel=getattr(args, "kernel", None),
-                variant=getattr(args, "variant", None) or "base",
-                action="Deleting",
-            )
-            for p, sz in existing:
-                print(f"  {p} ({format_bytes(sz)})")
-            total = sum(sz for _, sz in existing)
-            print(f"  total: {format_bytes(total)}")
-        if not yes:
-            if use_json:
-                return _error(
-                    "--yes required to delete in --json mode",
-                    use_json,
-                    hint=f"Would delete: "
-                    f"{', '.join(str(p) for p, _ in existing)}",
-                )
-            try:
-                reply = input("Proceed? [y/N]: ").strip().lower()
-            except EOFError:
-                reply = ""
-            if reply not in ("y", "yes"):
-                print("aborted")
-                return EXIT_ERROR
-        return _cmd_clean(args)
-
     target = args.target
     if not target:
         return _error("target required for --remote delete", use_json)
@@ -3045,6 +3037,7 @@ def add_delete_parser(
         default=False,
         help="(--remote) Also delete the git tag",
     )
+    add_force_removal_arg(tdp)
     tdp.add_argument(
         "-y",
         "--yes",
@@ -3101,6 +3094,14 @@ def add_fetch_parser(
         action="store_true",
         help="With --replace, re-fetch even when the local tag "
         "already matches the remote release.",
+    )
+    tfp.add_argument(
+        "--break-vms",
+        dest="break_vms",
+        action="store_true",
+        help="With --replace, go ahead even though stopped VMs use the "
+        "image or kernel it removes: those VMs can never be started "
+        "again.  Never under a running VM.",
     )
     _tfp_variant = tfp.add_argument(
         "--variant",

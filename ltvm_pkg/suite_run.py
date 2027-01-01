@@ -31,6 +31,7 @@ what it ran and with which build, scripts and inputs.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import functools
 import glob
@@ -51,27 +52,33 @@ from typing import Any
 from . import (
     ltsh_header,
     ltsh_preflight,
+    mount_check,
     mount_state,
     power_api,
     random_order,
+    real_nids,
     run_console,
     run_record,
     suite_require,
     suite_trim,
+    suite_watch,
     vm_claim,
     wait_census,
 )
+from .lustre_mount import take_down_script
+from .mount_check import DROP_PAGE_CACHE
 from .qemu_run import die, is_running
 from .suite_nested import only_var
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
+    run_ssh,
     ssh_endpoint,
     ssh_never_connected,
     sshpass_argv,
-    sshpass_ssh_argv,
 )
 from .vm_state import (
     EXIT_ERROR,
+    EXIT_HUNG,
     EXIT_NOT_FOUND,
     EXIT_OK,
     EXIT_TIMEOUT,
@@ -81,19 +88,18 @@ from .vm_state import (
     ClusterNotFound,
     VMInfo,
     VMNotFound,
+    load_nodes,
     lustre_libdir,
 )
 
 SUITE_ROOT = "/root/ltvm-suite"
-CURRENT_TEST = re.compile(r"^== (\S+) test (\S+?):")
 # A suite or run id becomes a path component and a shell word in the
 # guest, so it is held to characters that need no quoting there.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+# In the run.sh of a run with --slow, or with SLOW=yes in its environment.
+_SLOW = re.compile(r"/auster -k -v -s |\bSLOW=yes\b")
 POLL_SECONDS = 30
-# How long --wait keeps polling a node that does not answer.  A crash,
-# dumped and rebooted, is back well inside it; a hung node never is.
-LOST_SECONDS = 600
 _SSH_EXTRA = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]
 
 
@@ -104,7 +110,7 @@ class Unreachable(RuntimeError):
 
 
 class TargetNotFound(RuntimeError):
-    pass
+    exit_code = EXIT_NOT_FOUND
 
 
 @dataclass
@@ -147,17 +153,21 @@ def _ssh(
 ) -> subprocess.CompletedProcess[str]:
     ip = VMInfo.load(node).ssh_host
     try:
-        return subprocess.run(
-            sshpass_ssh_argv(ip, command, extra_opts=_SSH_EXTRA),
-            input=stdin,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+        r: subprocess.CompletedProcess[str] = run_ssh(
+            ip,
+            command,
+            timeout,
+            stdin=stdin,
+            # A node that does not answer may have crashed, and whoever
+            # waits for it asks again.
+            retry_connect=False,
+            extra_opts=_SSH_EXTRA,
             # Out of the caller's process group: a queue runner's Ctrl-C
             # must not kill its workers' ssh.  A Ctrl-C in the waiting
             # thread still kills the child, as subprocess.run does.
             start_new_session=True,
         )
+        return r
     except subprocess.TimeoutExpired as e:
         stdout = (e.stdout or b"").decode(errors="replace")
         raise Unreachable(
@@ -224,7 +234,8 @@ SHORT_TIMEOUTS_CONF = "/etc/modprobe.d/ltvm-short-timeouts.conf"
 SHORT_TIMEOUTS_OPTIONS = "options ptlrpc ldlm_enqueue_min=20"
 SHORT_TIMEOUTS_ENV = "RECOVERY_TIMEOUT=5"
 SHORT_TIMEOUTS_MARK = "# ltvm short timeouts"
-SHORT_TIMEOUTS_RC = 3
+# As real_nids.write_command(), which boot_ids() runs beside it.
+SHORT_TIMEOUTS_RC = real_nids.CANNOT_WRITE
 
 # Guest seconds a timewarp run may skip between test-framework progress
 # lines before the clock returns to ordinary time.
@@ -250,42 +261,36 @@ def short_timeouts_env(env: Sequence[str] | None) -> list[str]:
     return env
 
 
-# --real-nids: a node reaches its own NIDs through their LND (socklnd,
-# o2iblnd) instead of 0@lo, so one VM's Lustre traffic runs the network
-# code.  The LNet option is set as the short timeouts are.  A Lustre
-# without LU-21736, which makes LNetDist() rank 0@lo last, still picks it
-# where the MGS shares the node, so every run checks its imports.
-REAL_NIDS_CONF = "/etc/modprobe.d/ltvm-real-nids.conf"
-REAL_NIDS_OPTIONS = "options lnet local_nid_dist_zero=0"
+# In the run.sh of a run with real NIDs on.
 REAL_NIDS_MARK = "# ltvm real nids"
 # Sourced by the run's copy of auster after setup_if_needed.  $1 is the
-# file to keep each node's connections in.
-REAL_NIDS_HOOK = r"""do_nodes $(comma_list $(all_nodes)) \
-	"lctl get_param -n '*.*.import' 2>/dev/null |
-		grep -o 'current_connection:.*' | sort | uniq -c" > $1 2>&1 || true
-if grep -q '0@lo' $1 || ! grep -q 'current_connection:.*@' $1; then
-	echo "ltvm: --real-nids: this Lustre still connects over 0@lo:" >&2
+# file to keep what each node said of its connections in (mount_check),
+# and $2 is "kept" for a run that follows the VM's setting.  In base64, as
+# do_nodes takes no quotes, and with the node's name on each line, as it
+# strips the one that pdsh puts there.
+_ASK_NIDS = base64.b64encode(
+    f'{{\n{mount_check.script(True)}}} | sed "s/^/$HOSTNAME: /"'.encode()
+).decode()
+REAL_NIDS_HOOK = rf"""(
+	nodes=$(comma_list $(all_nodes))
+	do_nodes $nodes "echo {_ASK_NIDS} | base64 -d | bash" > $1 2>&1 || true
+	asked=$(tr -s ', ' '\n' <<< "$nodes" | grep -c .)
+	if grep -q '{mount_check.PROBLEM}' $1; then
+		echo "ltvm: --real-nids: this run would not test them:" >&2
+	elif (( $(grep -c '{mount_check.DONE}' $1) < asked )); then
+		echo "ltvm: --real-nids: not every node of $nodes answered:" >&2
+	else
+		exit 0
+	fi
 	cat $1 >&2
-	echo "ltvm: it needs LU-21736, which ranks 0@lo last when lnet's" \
-		"local_nid_dist_zero=0 (docs/REAL_NIDS.md)" >&2
+	[[ $2 != kept ]] || echo "ltvm: {real_nids.KEPT}" >&2
 	exit 1
-fi
+) || exit 1
 """
 
 
-def real_nids_command(real: bool) -> str:
-    """Shell that sets or clears the node's LNet option for the run; it
-    exits SHORT_TIMEOUTS_RC if it cannot."""
-    if not real:
-        return f"rm -f {REAL_NIDS_CONF}"
-    return (
-        f"echo {shlex.quote(REAL_NIDS_OPTIONS)} > {REAL_NIDS_CONF}"
-        f" || exit {SHORT_TIMEOUTS_RC}"
-    )
-
-
 def real_nids_run(dest: Path) -> bool:
-    """Whether the collected run in *dest* ran with --real-nids."""
+    """Whether the collected run in *dest* had real NIDs on."""
     try:
         return REAL_NIDS_MARK in (dest / "run.sh").read_text()
     except OSError:
@@ -406,17 +411,17 @@ DEBUG_SIZE_EXPORT = r"""n=$(awk -F, '{
 
 # Sourced by the run's copy of auster after setup_if_needed, before the
 # suite: the modules are loaded and Lustre mounted, so the deployed
-# files in the page cache are not read again (deploy.DROP_PAGE_CACHE).
+# files in the page cache are not read again (DROP_PAGE_CACHE).
 # Trim once per boot to reclaim root blocks freed before discard was enabled.
 # $1 is the file to write.  It never fails auster, which runs set -e.
-DROP_CACHE_HOOK = r"""(
+DROP_CACHE_HOOK = rf"""(
 	t0=$(date +%s%N)
 	do_nodes $(comma_list $(all_nodes)) \
 		"if [[ ! -e /run/ltvm-root-trimmed ]]; then
 			timeout 10 fstrim / >/dev/null 2>&1 || true
 			touch /run/ltvm-root-trimmed
 		fi
-		sync -f /; echo 1 > /proc/sys/vm/drop_caches"
+		{DROP_PAGE_CACHE}"
 	echo "rc=$? ms=$((($(date +%s%N) - t0) / 1000000))"
 ) > $1 2>&1 || true
 """
@@ -494,7 +499,8 @@ class RunOptions:
     env: Sequence[str] = ()
     slow: bool = False
     short_timeouts: bool = False
-    real_nids: bool = False
+    # None follows the nodes' setting, which start() looks up.
+    real_nids: bool | None = None
     # Log every node's waits (wait_census).
     census: bool = False
     # Skip idle guest time.  No budget means TIMEWARP_BUDGET.
@@ -583,7 +589,7 @@ def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
         f'"$timewarp_python" {d}/guest.py --reset --keep-active',
         layout,
         timeouts_command(options.short_timeouts),
-        real_nids_command(options.real_nids),
+        real_nids.write_command(bool(options.real_nids)),
         ")",
         f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
         f"echo rc=125 > {d}/done; exit 125; }}",
@@ -593,7 +599,7 @@ def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
 def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
     """The lines that take over the mount the suite is to run on, or
     unmount, so that auster makes a new one."""
-    cleanup = f"bash llmountcleanup.sh > {d}/cleanup.log 2>&1"
+    cleanup = f"{{ {take_down_script()}; }} > {d}/cleanup.log 2>&1"
     if options.fork_mount is not None:
         return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
@@ -614,7 +620,7 @@ def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
 
 
 def _auster_copy_lines(
-    d: str, options: RunOptions, check_pi: bool
+    d: str, options: RunOptions, check_pi: bool, kept_nids: bool
 ) -> list[str]:
     """The lines that write the run's copy of auster, which has hooks
     around its setup and in place of its cleanup, and the files the hooks
@@ -636,7 +642,8 @@ def _auster_copy_lines(
             REAL_NIDS_HOOK.rstrip("\n"),
             "LTVM_NIDS",
         ]
-        setup_hooks.append(f". {d}/real-nids.sh {d}/real-nids")
+        whose = "kept" if kept_nids else "given"
+        setup_hooks.append(f". {d}/real-nids.sh {d}/real-nids {whose}")
     cleanup_hook = ""
     if options.keep_mounted and not options.fresh_mount:
         # Sample the mount settings after setup and before cleanup so
@@ -713,6 +720,7 @@ def run_script(
     layout: str = "",
     check_pi: bool = False,
     trim_targets: bool = False,
+    kept_nids: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
@@ -720,6 +728,7 @@ def run_script(
     shell that writes its disks into cfg/local.sh, which a timewarp run
     does under its own lock.  *check_pi* checks the mount for NVMe PI.
     *trim_targets* trims the targets after the subtests that fill them.
+    *kept_nids*: real NIDs are on by an earlier command.
     """
     if options.mount_only and not options.keep_mounted:
         raise ValueError("mount_only needs keep_mounted")
@@ -754,7 +763,7 @@ def run_script(
         lines += ltsh_preflight.install(d, options.header_checks)
         assigns += ltsh_preflight.env(d)
     lines += _mount_lines(d, options, assigns)
-    lines += _auster_copy_lines(d, options, check_pi)
+    lines += _auster_copy_lines(d, options, check_pi, kept_nids)
     if (
         trim_targets
         and not options.mount_only
@@ -836,7 +845,9 @@ def probe_script(run_id: str | None, *, timewarp: bool = False) -> str:
     """Shell that reports the node's clock, uptime and boot_id, then one
     tab-separated line per run: id, rc (empty until done), whether
     run.sh is alive, start time, the last `== test` line, and the
-    nodes' boot_ids at the run's start."""
+    nodes' boot_ids at the run's start.  Then one with when that line
+    was printed, when the run ended, how many subtests passed and were
+    skipped, and those that failed, each with its duration."""
     ids = run_id if run_id else "*"
     exists = (
         "[[ -e $id/started || -e $id/run.sh || -e $id/pid || -e $id/done ]]"
@@ -868,8 +879,15 @@ for id in {ids}; do
 		2>/dev/null && alive=1
 	# run.sh may have written done and exited since rc was read
 	(( alive )) || rc=$(cat "$id/done" 2>/dev/null)
-	cur=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ' |
-		cut -c1-100)
+	line=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ')
+	cur=${{line:0:100}}
+	at=${{line##*(}}
+	printf 'progress\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "${{at%)}}" \\
+		"$(stat -c %Y "$id/done" 2>/dev/null)" \\
+		"$(grep -acE '^PASS [^ ]+ \\([0-9]+s\\)' "$id/out" 2>/dev/null)" \\
+		"$(grep -acE '^SKIP [^ ]+ \\([0-9]+s\\)' "$id/out" 2>/dev/null)" \\
+		"$(grep -aoE '^FAIL [^ ]+ \\([0-9]+s\\)' "$id/out" 2>/dev/null |
+			tail -200 | cut -d' ' -f2- | tr '\\n' ',')"
 	{stopped}printf '{fmt}' "$id" "${{rc#rc=}}" \\
 		"$alive" "$(cat "$id/started" 2>/dev/null)" "$cur" \\
 		"$(tr '\\n' ' ' < "$id/boots" 2>/dev/null)"{ack}
@@ -896,6 +914,7 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
     now = uptime = None
     runs: list[dict] = []
     power: list[tuple[int, str, str]] = []
+    progress: dict[str, dict[str, Any]] = {}
     for line in text.splitlines():
         f = line.split("\t")
         if f[0] == "node" and len(f) >= 3:
@@ -905,6 +924,14 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
             if when is not None:
                 how = f[3].strip() if len(f) > 3 else ""
                 power.append((when, f[2].strip(), how))
+        elif f[0] == "progress" and len(f) >= 7:
+            progress[f[1]] = {
+                "test_started": _int(f[2]),
+                "ended": _int(f[3]),
+                "passed": _int(f[4]) or 0,
+                "skipped": _int(f[5]) or 0,
+                "failed": [x.strip() for x in f[6].split(",") if x.strip()],
+            }
         elif f[0] == "run" and len(f) >= 6:
             runs.append(
                 {
@@ -928,6 +955,7 @@ def parse_probe(text: str) -> tuple[int | None, int | None, list[dict]]:
             for when, n, how in power
             if started is not None and when >= started
         ]
+        run["progress"] = progress.get(run["id"], {})
         run["powered"] = {n for n, _ in during}
         run["crashed_off"] = {n for n, how in during if how == "crash"}
     return now, uptime, runs
@@ -955,11 +983,32 @@ class RunStatus:
     # Nodes that a POWER_DOWN crashed, the host power service being out
     # of reach.
     crashed_off: list[str] = field(default_factory=list)
+    # How long the run has gone on, or went on until it was done, and
+    # the subtest it is in, by the guest's clock.
+    took: int | None = None
+    test_took: int | None = None
+    # When the guest printed `current`.
+    test_started: int | None = None
+    # Nodes the run itself powered off, for a hard failover.
+    powered: list[str] = field(default_factory=list)
+    passed: int = 0
+    skipped: int = 0
+    # Each as "56x (12s)".
+    failed: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         if self.state == "done":
             return f"done rc={self.rc if self.rc is not None else '?'}"
         return self.state
+
+    def counts(self) -> str:
+        """The subtests that ended, in words, or ""."""
+        n = (
+            (self.passed, "passed"),
+            (len(self.failed), "failed"),
+            (self.skipped, "skipped"),
+        )
+        return ", ".join(f"{k} {what}" for k, what in n if k)
 
     def warnings(self) -> list[str]:
         out = []
@@ -1020,6 +1069,11 @@ def classify(
         rebooted = [n for n, u in uptimes.items() if u is not None and u < age]
     powered = run.get("powered") or set()
     rebooted = [n for n in rebooted if n not in powered]
+    progress = run.get("progress") or {}
+    took = age if state == "running" else None
+    if state == "done" and started is not None and progress.get("ended"):
+        took = max(0, progress["ended"] - started)
+    test_started = progress.get("test_started")
     return RunStatus(
         run_id=run["id"],
         state=state,
@@ -1030,6 +1084,19 @@ def classify(
         unreachable=[n for n, u in uptimes.items() if u is None],
         clock_stopped=run.get("clock_stopped", False),
         crashed_off=sorted(run.get("crashed_off") or ()),
+        took=took,
+        test_took=(
+            max(0, now - test_started)
+            if state == "running"
+            and now is not None
+            and test_started is not None
+            else None
+        ),
+        test_started=test_started,
+        powered=sorted(powered),
+        passed=progress.get("passed", 0),
+        skipped=progress.get("skipped", 0),
+        failed=progress.get("failed", []),
     )
 
 
@@ -1049,8 +1116,9 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
     """Each node's boot_id, leaving out any that does not answer.
 
     *before* runs first on each node in the same ssh (timeouts_command,
-    real_nids_command);
-    RuntimeError if it exits SHORT_TIMEOUTS_RC there."""
+    real_nids.write_command), and then every node has to answer: raises
+    Unreachable or RuntimeError, naming one where it failed or may not
+    have run."""
     out = {}
     for n in nodes:
         try:
@@ -1060,14 +1128,17 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
                 timeout=30,
             )
         except Unreachable:
+            if before:
+                raise
             continue
         if r.returncode == SHORT_TIMEOUTS_RC:
             raise RuntimeError(
                 f"{n}: cannot write the run's options in /etc/modprobe.d: "
                 f"{(r.stderr or '').strip()}"
             )
-        if r.returncode == 125 and before:
-            raise RuntimeError(f"{n}: {(r.stderr or '').strip()}")
+        if r.returncode and before:
+            why = (r.stderr or "").strip() or f"rc={r.returncode}"
+            raise RuntimeError(f"{n}: {why}")
         b = (r.stdout or "").strip()
         if r.returncode == 0 and b:
             out[n] = b
@@ -1807,6 +1878,29 @@ def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
     die(f"VM '{t.name}' not running", EXIT_UNREACHABLE)
 
 
+def require_free(
+    t: SuiteTarget, suite: str, env: list[str], timewarp: bool = False
+) -> None:
+    """Exit unless *suite* may start on a machine that the caller did not
+    make: no other session's claim is on it, its nodes are up, and no
+    suite runs there (which a --timewarp run looks for itself)."""
+    vm_claim.require_all(t.nodes, "run a suite on")
+    _require_up(t, t.nodes)
+    if not timewarp:
+        try:
+            busy = [s for s in query(t) if s.state == "running"]
+        except Unreachable as e:
+            die(str(e), EXIT_UNREACHABLE)
+        if busy:
+            die(
+                f"{busy[0].run_id} is still running on {t.exec_node}; two "
+                "suites on one filesystem break each other\n"
+                f"  ltvm suite status {t.name} {busy[0].run_id}"
+            )
+    if note := mdt_skip_note(t, suite, env):
+        print(f"note: {note}", file=sys.stderr, flush=True)
+
+
 def _emit(data: dict[str, Any]) -> None:
     print(json.dumps(data, indent=2))
 
@@ -1842,45 +1936,48 @@ def _ensure_layout(
     Only deploy writes them, so a VM booted from a fetched image would
     otherwise format the framework's defaults -- one ~120 MB MDT, two
     OSTs, 100k inodes -- and fail the larger tests with ENOSPC.  A VM
-    gets its disk block here, as `ltvm llmount` does; a cluster's block
-    names every node's role, which only `cluster deploy` writes.
+    gets its disks and its LNet here, as `ltvm llmount` does; a cluster's
+    block names every node's role, which only `cluster deploy` writes.
     """
-    if t.kind == "vm":
-        from .deploy import configure_test_disks
+    from . import deploy, lustre_mount
 
-        try:
-            configure_test_disks(
-                exec_vm.ssh_host,
-                exec_vm.mdt_disks,
-                exec_vm.ost_disks,
-                disk_size_bytes=exec_vm.disk_size,
-                before=_CHECK_CLOCK,
-                os_family=os_family,
-                pi_vm=exec_vm if exec_vm.ost_pi else None,
+    if t.kind != "vm":
+        r = _ssh(
+            t.exec_node,
+            f"cd {libdir}/tests && {lustre_mount.HAS_BLOCK}",
+            timeout=30,
+        )
+        if r.returncode == 255:
+            die(
+                f"{t.exec_node} is unreachable: {r.stderr.strip()}",
+                EXIT_UNREACHABLE,
             )
-        except RuntimeError as e:
-            die(str(e))
+        if r.returncode:
+            lustre_mount.no_block(t.exec_node, t.name)
         return
-    from .vm_cluster import CLUSTER_BLOCK_BEGIN
+    try:
+        # The suite's own environment may set the net.
+        deploy.configure_vm(
+            exec_vm, os_family, before=_CHECK_CLOCK, lnet_required=False
+        )
+    except RuntimeError as e:
+        die(str(e))
 
-    cfg = f"{libdir}/tests/cfg/local.sh"
-    r = _ssh(
-        t.exec_node,
-        f"grep -qF {shlex.quote(CLUSTER_BLOCK_BEGIN)} {cfg}",
-        timeout=30,
-    )
-    if r.returncode == 255:
-        die(
-            f"{t.exec_node} is unreachable: {r.stderr.strip()}",
-            EXIT_UNREACHABLE,
-        )
-    if r.returncode != 0:
-        die(
-            f"{t.exec_node}'s {cfg} has no cluster block, so the suite "
-            "would format one node's defaults\n"
-            f"  ltvm cluster deploy {t.name} --build <tree>   (or "
-            "--image-lustre to run the images' Lustre)"
-        )
+
+def _follow_nids(t: SuiteTarget, options: RunOptions) -> RunOptions:
+    """*options* for a run that was not told about real NIDs, with what
+    the nodes have: on if any has them on, for the run to set on all."""
+    on = {}
+    for n in t.nodes:
+        r = _ssh(n, real_nids.READ, timeout=30)
+        if r.returncode:
+            why = (r.stderr or "").strip() or f"rc={r.returncode}"
+            raise RuntimeError(f"{n}: cannot read {real_nids.CONF}: {why}")
+        on[n] = real_nids.SAID in (r.stdout or "").split()
+    kept = real_nids.kept(on)
+    if kept:
+        print(f"note: {t.name}: {kept}", file=sys.stderr)
+    return replace(options, real_nids=bool(kept))
 
 
 _Start = Callable[[SuiteTarget, str, str, RunOptions], None]
@@ -1937,8 +2034,19 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
         check_guest(exec_vm)
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
+    follow = options.real_nids is None
+    if t.kind == "vm":
+        from .lustre_mount import warn_of_cluster
+
+        warn_of_cluster(
+            load_nodes(t.exec_node, "vm"), options.real_nids, mounts=False
+        )
+    if follow:
+        # First, as a run that is refused leaves the nodes as they were.
+        options = _follow_nids(t, options)
     boots = {}
     if options.timewarp:
+        # run.sh writes the setting, under the guest's clock lock.
         boots = boot_ids(
             t.nodes,
             before=active_run_check() + run_console.note_command(run_id),
@@ -1946,11 +2054,15 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     layout = ""
     # A fork inherits the layout its template mounted.
     if options.timewarp and options.fork_mount is None:
-        from .deploy import test_disks_script
+        from . import deploy
 
-        layout = test_disks_script(
+        layout = deploy.test_disks_script(
             exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
         )
+        if deploy.uses_own_lnet(exec_vm):
+            r = _ssh(t.exec_node, deploy.lnet_probe(os_family))
+            lnet = deploy.lnet_script(r.stdout, os_family, required=False)
+            layout += f"\n{lnet}"
     elif not options.timewarp and options.fork_mount is None:
         _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
@@ -1983,6 +2095,26 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
                     )
     if options.short_timeouts:
         options = replace(options, env=short_timeouts_env(options.env))
+    if options.census:
+        start_census(t, run_id, libdir)
+    if t.kind == "cluster" and not (
+        options.reuse or options.fork_mount is not None or options.fresh_mount
+    ):
+        # run.sh takes the mount down, but reaches only its own node's
+        # clients before the servers go.
+        from .deploy import unmount_clients
+
+        unmount_clients(n for n in t.nodes if n != t.exec_node)
+    if not options.timewarp:
+        boots = boot_ids(
+            t.nodes,
+            before=(_CHECK_CLOCK if t.kind == "cluster" else "")
+            + timeouts_command(options.short_timeouts)
+            + "\n"
+            + real_nids.write_command(bool(options.real_nids))
+            + "\n"
+            + run_console.note_command(run_id),
+        )
     script = run_script(
         run_id,
         libdir,
@@ -1991,21 +2123,10 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
         layout=layout,
         check_pi=check_pi,
         trim_targets=trim_targets,
+        kept_nids=follow and bool(options.real_nids),
     )
-    if options.census:
-        start_census(t, run_id, libdir)
     if options.timewarp:
         script = payload(exec_vm, script)
-    else:
-        boots = boot_ids(
-            t.nodes,
-            before=(_CHECK_CLOCK if t.kind == "cluster" else "")
-            + timeouts_command(options.short_timeouts)
-            + "\n"
-            + real_nids_command(options.real_nids)
-            + "\n"
-            + run_console.note_command(run_id),
-        )
     r = _ssh(
         t.exec_node,
         launch_command(run_id, boots, timewarp=options.timewarp),
@@ -2207,28 +2328,6 @@ def mdt_skip_note(t: SuiteTarget, suite: str, env: list[str]) -> str | None:
     )
 
 
-def progress_command(run_id: str) -> str:
-    """Shell printing the iterations a running batch has recorded and
-    how many of them failed, framework steps left out."""
-    d = run_dir(run_id)
-    pad = " " * 12
-    prog = (
-        f'/^{pad}name:/ {{ n = $2; sub(/^test_/, "", n) }}\n'
-        f"/^{pad}status:/ {{\n"
-        '\ts = $2; gsub(/\'/, "", s)\n'
-        '\tif (n == "setup" || n == "cleanup" || s == "SKIP") next\n'
-        "\ti++\n"
-        '\tif (s != "PASS") b++\n'
-        "}\n"
-        "END { print i + 0, b + 0 }"
-    )
-    return (
-        f"f=$(ls {d}/logs/*/*/results.yml 2>/dev/null | head -1); "
-        '[[ -n $f ]] || { echo "0 0"; exit 0; }; '
-        f'awk {shlex.quote(prog)} "$f"'
-    )
-
-
 def _live_run(run_id: str) -> str:
     script = shlex.quote(f"/{run_id}/run.sh")
     return (
@@ -2256,12 +2355,6 @@ def stop_run(t: SuiteTarget, run_id: str) -> bool:
     return _ssh(t.exec_node, kill_command(run_id), timeout=60).returncode == 0
 
 
-def iteration_counts(t: SuiteTarget, run_id: str) -> tuple[int, int]:
-    r = _ssh(t.exec_node, progress_command(run_id), timeout=30)
-    total, failed = (int(x) for x in r.stdout.split()[:2])
-    return total, failed
-
-
 def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
     """Shell that returns when the run ends, or after *seconds*.
 
@@ -2274,7 +2367,9 @@ def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
             f"pid=$(cat {d}/pid 2>/dev/null)\n"
             "[[ -n $pid ]] || exit 0\n"
             f'timeout {int(seconds)} tail --pid="$pid" -n +1 -f {d}/out | '
-            "awk '/^== [^ ]+ test [^ ]+:/ { print substr($0, 1, 100); fflush() }'"
+            # Whole lines: the time is at the end.
+            "awk '/^(== [^ ]+ test [^ ]+:|=== [^ ]+: start cleanup)/ "
+            "{ print; fflush() }'"
         )
     return "\n".join(
         [
@@ -2311,26 +2406,43 @@ def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
         time.sleep(seconds)
 
 
+def run_shape(t: SuiteTarget, dest: Path) -> dict[str, Any] | None:
+    """The shape (suite_shape) that the collected run in *dest* had, None
+    on a cluster, which may be given by the name of the node that the run
+    was on: nothing says what `ltvm cluster create` gave it."""
+
+    def text(name: str) -> str:
+        try:
+            return (dest / name).read_text()
+        except OSError:
+            return ""
+
+    if t.kind != "vm" or len(text("boots").split()) > 1:
+        return None
+    return {"kind": "single", "slow": int(bool(_SLOW.search(text("run.sh"))))}
+
+
 def learn(
     dest: Path,
-    fstype: str | None = None,
-    shape_tag: str = "",
+    shape: dict[str, Any] | None,
+    cfg: dict[str, Any] | None = None,
+    *,
     skip: set[str] | None = None,
     timewarp: bool | None = None,
 ) -> int:
     """Add the durations in a collected run to the timing store.
 
-    The run's fstype file (run.sh writes it) says ldiskfs or ZFS unless
-    the caller knows.  *shape_tag* (suite_shape.tag) files them under
-    the shape the run had, '' being the plain single VM.  Subtests in
-    *skip* (siblings the run excluded, recorded as 0 s skips) are left
-    out.  Returns the
-    subtests recorded; a store that cannot be written is warned about,
-    not fatal.
+    They go under the *shape* the run had, in a queue of *cfg*
+    (suite_shape.timings_key); with None, for a shape that is not known,
+    nothing is added.  Subtests in *skip*
+    (siblings the run excluded, recorded as 0 s skips) are left out.
+    Returns the subtests recorded; a store that cannot be written is
+    warned about, not fatal.
     """
     from .suite_plan import TimingStore
+    from .suite_shape import timings_key
 
-    if short_timeouts_run(dest) or real_nids_run(dest):
+    if shape is None or short_timeouts_run(dest) or real_nids_run(dest):
         return 0
     if timewarp is None:
         timewarp = (dest / "timewarp-requested").is_file()
@@ -2338,11 +2450,10 @@ def learn(
         # Keep the timing store on the default profile.
         return 0
     files = _results_files(dest)
-    if fstype is None:
-        try:
-            fstype = (dest / "fstype").read_text().strip() or None
-        except OSError:
-            fstype = None
+    try:
+        fstype = (dest / "fstype").read_text().strip()
+    except OSError:
+        fstype = ""
     suites = [s for path in files for s in read_results(path)]
     if skip:
         suites = [
@@ -2359,9 +2470,8 @@ def learn(
     if not suites:
         return 0
     try:
-        key = fstype or "ldiskfs"
         return TimingStore().record(
-            f"{key}@{shape_tag}" if shape_tag else key, suites
+            timings_key(shape, cfg or {}, fstype), suites
         )
     except (OSError, ValueError) as e:
         print(f"warning: timing store not updated: {e}", file=sys.stderr)
@@ -2399,6 +2509,9 @@ def _run_suite(args: argparse.Namespace) -> int:
             "--full-results only applies with --wait; without it, give "
             "it to `ltvm suite collect`"
         )
+    hang_minutes = getattr(args, "hang_minutes", None)
+    if hang_minutes is not None and not args.wait:
+        die("--hang-minutes only applies with --wait")
     # None is the default: "pass" for a run with an explicit selection.
     asked = getattr(args, "require", None)
     if asked not in (None, "none") and not args.wait:
@@ -2448,22 +2561,7 @@ def _run_suite(args: argparse.Namespace) -> int:
     census = getattr(args, "wait_census", False)
     if census and timewarp:
         die("--wait-census cannot be used with --timewarp")
-    vm_claim.require_all(t.nodes, "run a suite on")
-    _require_up(t, t.nodes)
-    if not timewarp:
-        try:
-            busy = [s for s in query(t) if s.state == "running"]
-        except Unreachable as e:
-            die(str(e), EXIT_UNREACHABLE)
-        if busy:
-            die(
-                f"{busy[0].run_id} is still running on {t.exec_node}; two "
-                "suites on one filesystem break each other\n"
-                f"  ltvm suite status {t.name} {busy[0].run_id}"
-            )
-
-    if note := mdt_skip_note(t, args.suite, env):
-        print(f"note: {note}", file=sys.stderr, flush=True)
+    require_free(t, args.suite, env, timewarp)
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
     if timewarp:
         run_id += TIMEWARP_RUN_SUFFIX
@@ -2548,7 +2646,7 @@ def _run_suite(args: argparse.Namespace) -> int:
                 reformat=not args.no_reformat,
                 slow=args.slow,
                 short_timeouts=getattr(args, "short_timeouts", False),
-                real_nids=getattr(args, "real_nids", False),
+                real_nids=getattr(args, "real_nids", None),
                 timewarp=timewarp,
                 timewarp_budget=budget,
                 random_seed=seed,
@@ -2610,6 +2708,13 @@ def _run_suite(args: argparse.Namespace) -> int:
             timewarp=timewarp,
             marks=marks,
             full=getattr(args, "full_results", False),
+            watch=suite_watch.Watch(
+                t.nodes,
+                args.suite,
+                env=args.env or (),
+                marks=marks,
+                minutes=hang_minutes,
+            ),
         )
     except KeyboardInterrupt:
         if timewarp:
@@ -2689,6 +2794,14 @@ def save_requested(
         )
 
 
+# The exit status for a run that the wait is given up on.
+_CUT_SHORT = {
+    "crash": EXIT_ERROR,
+    "timeout": EXIT_HUNG,
+    "lost": EXIT_UNREACHABLE,
+}
+
+
 def _wait_and_collect(
     t: SuiteTarget,
     run_id: str,
@@ -2702,71 +2815,74 @@ def _wait_and_collect(
     timewarp: bool = False,
     marks: dict[str, dict[str, Any]] | None = None,
     full: bool = False,
+    watch: suite_watch.Watch | None = None,
 ) -> int:
     start = time.monotonic()
-    lost_since: float | None = None
     shown = ""
     warned: set[str] = set()
+    watch = watch or suite_watch.Watch(t.nodes, "", marks=marks)
+
     while True:
         now = time.monotonic()
         try:
-            found = (
-                query(t, run_id, timewarp=True)
-                if timewarp
-                else query(t, run_id)
-            )
+            found = query(t, run_id, report_done=True, timewarp=timewarp)
         except Unreachable as e:
-            lost_since = lost_since or now
-            if now - lost_since > LOST_SECONDS:
+            if end := watch.unanswered(str(e)):
                 finish_results(
                     t,
-                    RunStatus(run_id, "lost"),
+                    RunStatus(run_id, end.verdict),
                     dest,
                     full,
                     marks,
                     ["the node stopped answering"],
                 )
                 print(
-                    f"error: {e}; gave up after {LOST_SECONDS}s.  The run "
-                    f"may still finish: ltvm suite status {t.name} {run_id}",
+                    f"error: {end.why}; gave up after "
+                    f"{suite_watch.LOST_SECONDS}s.  The run may still "
+                    f"finish: ltvm suite status {t.name} {run_id}",
                     file=sys.stderr,
                 )
                 return EXIT_UNREACHABLE
         else:
-            lost_since = None
             if not found:
                 die(f"{run_id} has gone from {t.exec_node}")
             status = found[0]
+            end = watch.see(status)
+            if end and end.nodes and end.verdict != "lost":
+                status = replace(status, rebooted=list(end.nodes))
             if not use_json:
+                at = time.strftime("%H:%M:%S")
+                for f in status.failed:
+                    if f not in warned:
+                        warned.add(f)
+                        print(f"{at} FAIL {f}", flush=True)
                 if status.current and status.current != shown:
                     shown = status.current
-                    print(f"{time.strftime('%H:%M:%S')} {shown}", flush=True)
-                for w in status.warnings():
+                    print(f"{at} {shown}", flush=True)
+                for w in status.warnings() + watch.new_reports:
                     if w not in warned:
                         warned.add(w)
                         print(f"warning: {w}", file=sys.stderr, flush=True)
-            if status.state != "running":
+            if end and status.state != "running":
                 break
+            if end:
+                # It goes on, on another node, but will come to nothing.
+                return _cut_short(
+                    t,
+                    replace(status, state=end.verdict),
+                    end.why,
+                    _CUT_SHORT[end.verdict],
+                    dest,
+                    use_json,
+                    debug_logs,
+                    requested=requested,
+                    timewarp=timewarp,
+                    marks=marks,
+                )
         if timeout is not None and now - start > timeout:
             if full:
                 # It goes on, but nobody may come back for its end.
-                try:
-                    collect(
-                        t,
-                        run_id,
-                        dest,
-                        debug_logs,
-                        timewarp=timewarp,
-                        final=False,
-                    )
-                    run_record.write(t, run_id, dest)
-                except (
-                    SystemExit,
-                    OSError,
-                    Unreachable,
-                    subprocess.SubprocessError,
-                ) as e:
-                    _warn(f"{run_id}'s results were not copied: {e}")
+                _collect_so_far(t, run_id, dest, debug_logs, timewarp)
                 finish_results(
                     t,
                     RunStatus(run_id, "timeout"),
@@ -2795,7 +2911,7 @@ def _wait_and_collect(
     if requested:
         suite_require.save(dest, requested)
     if not timewarp:
-        learn(dest, timewarp=False)
+        learn(dest, run_shape(t, dest), timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     unmet = (
         suite_require.unmet(summary["requested"], require) if require else []
@@ -2819,6 +2935,67 @@ def _wait_and_collect(
     if failed(status, summary):
         return EXIT_ERROR
     return EXIT_UNMET if unmet else EXIT_OK
+
+
+def _collect_so_far(
+    t: SuiteTarget, run_id: str, dest: Path, debug_logs: bool, timewarp: bool
+) -> tuple[int, int] | None:
+    """Collect a run that goes on; a warning says why when that fails."""
+    try:
+        skipped = collect(
+            t, run_id, dest, debug_logs, timewarp=timewarp, final=False
+        )
+        run_record.write(t, run_id, dest)
+        return skipped
+    except (
+        SystemExit,
+        OSError,
+        Unreachable,
+        subprocess.SubprocessError,
+    ) as e:
+        _warn(f"{run_id}'s results were not copied: {e}")
+        return None
+
+
+def _cut_short(
+    t: SuiteTarget,
+    status: RunStatus,
+    why: str,
+    code: int,
+    dest: Path,
+    use_json: bool,
+    debug_logs: bool,
+    *,
+    requested: dict[str, Any] | None,
+    timewarp: bool,
+    marks: dict[str, dict[str, Any]] | None,
+) -> int:
+    """End the wait for a run that goes on but will come to nothing: keep
+    what every node can still tell, --full-results or not, report, and
+    leave the run and its nodes as they are."""
+    print(
+        f"error: {status.run_id}: {why}; saving every node's stacks and logs",
+        file=sys.stderr,
+        flush=True,
+    )
+    skipped = _collect_so_far(t, status.run_id, dest, debug_logs, timewarp)
+    if requested:
+        suite_require.save(dest, requested)
+    finish_results(t, status, dest, True, marks, [why])
+    summary = summarize(dest, timewarp=timewarp)
+    if use_json:
+        data = _collect_json(t, status, summary, dest, skipped, timewarp)
+        _emit({**data, "cut_short": why})
+    else:
+        print_summary(status, summary, dest, skipped)
+    kind = "cluster " if t.kind == "cluster" else ""
+    print(
+        f"The run was left as it is, for a look at {t.name}: "
+        f"`ltvm suite status {t.name} {status.run_id}`.  To use it again, "
+        f"`ltvm {kind}stop {t.name}` and `ltvm {kind}start {t.name}`.",
+        file=sys.stderr,
+    )
+    return code
 
 
 def fail_reasons(
@@ -2945,11 +3122,21 @@ def cmd_suite_status(args: argparse.Namespace) -> int:
     if not found:
         print(f"no suite runs on {t.exec_node}")
     for s in found:
-        age = f"{s.age // 60}m" if s.age is not None else "?"
-        line = f"{s.run_id:<36} {s.label():<10} {age:>6}"
-        if s.state == "running" and s.current:
-            line += f"  {s.current}"
+        # How long it ran, where the guest says; since it started, else.
+        took = s.took if s.took is not None else s.age
+        ran = f"{took // 60}m" if took is not None else "?"
+        line = f"{s.run_id:<36} {s.label():<10} {ran:>6}"
+        if counts := s.counts():
+            line += f"  {counts}"
         print(line)
+        if s.state == "running" and s.current:
+            print(
+                f"  {s.current}"
+                + (f" (for {s.test_took}s)" if s.test_took is not None else "")
+            )
+        if s.failed:
+            more = f" and {len(s.failed) - 10} more" if s.failed[10:] else ""
+            print(f"  failed: {', '.join(s.failed[:10])}{more}")
         for w in s.warnings():
             print(f"  warning: {w}")
         if collected[s.run_id]:
@@ -3000,7 +3187,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
         if not timewarp:
-            learn(dest, timewarp=False)
+            learn(dest, run_shape(t, dest), timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     finish_results(
         t,

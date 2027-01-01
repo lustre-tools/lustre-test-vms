@@ -11,10 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from ltvm_pkg import real_nids, vm_state
 from ltvm_pkg import setup_export as export
 from ltvm_pkg import setup_import as imp
 from ltvm_pkg import setup_source as src
-from ltvm_pkg import vm_state
 from ltvm_pkg.cli import portable
 from ltvm_pkg.cli.util import release_tag_file
 from ltvm_pkg.setup_schema import Record, validate
@@ -58,6 +58,31 @@ def vm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> VMInfo:
 @pytest.fixture
 def doc(vm: VMInfo) -> Record:
     return export.describe(vm.name)
+
+
+def test_real_nids_come_along(
+    vm: VMInfo, doc: Record, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: the copy of a network reproducer mounted over 0@lo."""
+    # An older ltvm refuses a description with a field it does not know.
+    assert "real_nids" not in doc["filesystem"]
+    monkeypatch.setattr(export, "is_running", lambda vm: True)
+    said = subprocess.CompletedProcess([], 0, f"{real_nids.SAID}\n", "")
+    monkeypatch.setattr(export, "run_ssh", lambda *a, **kw: said)
+    doc = export.describe(vm.name)
+    validate(doc)
+    assert doc["filesystem"]["real_nids"] is True
+    mount = ["llmount", "co8-new", "--real-nids"]
+    assert imp.plan(doc, "co8-new").after == [mount]
+    doc["kind"] = "cluster"
+    assert imp.mount_command(doc, "co8-new") == ["cluster", *mount]
+    said.returncode = 255
+    with pytest.raises(ValueError, match="co7-original: cannot read"):
+        export.describe(vm.name)
+    # Nothing is mounted by the import, so nothing is asked.
+    assert (
+        "real_nids" not in export.describe(vm.name, mount=False)["filesystem"]
+    )
 
 
 def test_vm_round_trip(

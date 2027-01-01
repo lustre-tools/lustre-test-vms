@@ -40,7 +40,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import artifact_lock, kernel_store, podman_store
+from . import artifact_lock, download, kernel_store, podman_store
 from .artifact_lock import uses_artifacts
 from .meta_schema import require_kernel_meta
 from .paths import load_meta_safe
@@ -291,6 +291,56 @@ def _tar_zstd(
         *entries,
     ]
     subprocess.run(cmd, check=True, env=env)
+
+
+# What a kernel cannot be published without, beside its meta.json.
+_KERNEL_FILES = ("vmlinux", "vmlinuz", "build-tree", "modules")
+
+
+def _kernel_members(kernel_dir: Path) -> list[str]:
+    """The names in *kernel_dir* that the kernel asset carries: the kernel
+    itself, as its build or an import of a distribution's leaves it.
+
+    What goes in is listed, not what stays out, because the directory
+    also holds whatever is built for that kernel later: Lustre snapshots,
+    ZFS, MOFED, kfabric, shmrdma.ko, their locks, links to earlier
+    kernels.  Those have an asset of their own or are built by whoever
+    fetched the kernel.  While the exceptions were listed, each new kind
+    was published until somebody noticed it.
+    """
+    names = ["meta.json", *_KERNEL_FILES]
+    if (kernel_dir / "config-overlay-missed").exists():
+        names.append("config-overlay-missed")
+    if initrd := kernel_store.initramfs_for(kernel_dir / "vmlinuz"):
+        names.append(initrd.name)
+    return names
+
+
+def _pack_kernel(kernel_dir: Path, tar_base: Path, out: Path) -> None:
+    """Make *out*, the asset of the kernel in *kernel_dir*.
+
+    In a kernel put there by hand ``vmlinuz`` can be a link, to a file
+    that is not on the list: what it leads to goes in under its name.
+    Links inside the build tree stay links.
+    """
+    rel = kernel_dir.relative_to(tar_base)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        entries, linked = [], ["-C", tmp]
+        for name in _kernel_members(kernel_dir):
+            path = kernel_dir / name
+            if not path.is_symlink():
+                entries.append(str(rel / name))
+                continue
+            copy = Path(tmp) / rel / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                shutil.copytree(path, copy, symlinks=True)
+            else:
+                shutil.copy2(path, copy)
+            linked.append(str(rel / name))
+        if len(linked) > 2:
+            entries += linked
+        _tar_zstd(tar_base, entries, out)
 
 
 def _declared_variant_names(target_name: str, arch: str) -> list[str]:
@@ -724,7 +774,7 @@ def loaded_image_ref(output: str) -> str | None:
 
 def _load_timeout(archive: Path) -> float:
     """Seconds to load *archive* in: ten minutes, and 5 MB/s."""
-    return 600 + _size_on_disk(archive) / 5_000_000
+    return 600 + download.size_on_disk(archive) / 5_000_000
 
 
 _TAG_TIMEOUT = 120.0
@@ -994,7 +1044,8 @@ def snapshot_lustre(
     For non-base variants, the snapshot nests under a ``<variant>/``
     subdir so base-variant and MOFED-variant Lustre can coexist.
     """
-    from .lustre_build import staging_path
+    from .kernel_fit import staging_mismatch
+    from .lustre_build import read_staging_meta, staging_path
 
     lustre_tree = Path(lustre_tree).resolve()
     output_dir = Path(output_dir)
@@ -1021,7 +1072,10 @@ def snapshot_lustre(
             f"`ltvm build lustre` may have failed"
         )
 
-    # Verify the staging modules match the target kernel via vermagic.
+    # The release in the modules' own vermagic, beside the staging's record
+    # of its kernel below: it needs no record, which a staging from an old
+    # ltvm may lack, and it is read from a module rather than about it.
+    # It cannot tell two builds of one release apart.
     # This must not be conditional on the meta being readable: guarding
     # the whole check with `if meta is not None` meant a kernel dir with
     # a missing or corrupt meta.json (interrupted build, hand-copied
@@ -1055,6 +1109,15 @@ def snapshot_lustre(
             f"kernel is {expected_kver}\n"
             f"  Rebuild: ltvm build lustre <target> --force"
         )
+    staged_meta = read_staging_meta(staging_src) or {}
+    if staged_meta.get("module_symvers_sha256") and (
+        why := staging_mismatch(staged_meta, kernel_dir)
+    ):
+        raise ValueError(
+            f"The Lustre staging at {staging_src} was built against another "
+            f"build of this kernel ({why})\n"
+            f"  Rebuild: ltvm build lustre <target> --force"
+        )
 
     dest_parent = kernel_dir / "lustre-artifacts"
     dest = dest_parent if variant == DEFAULT_VARIANT else dest_parent / variant
@@ -1079,16 +1142,10 @@ def snapshot_lustre(
 
     lustre_commit = _lustre_commit(lustre_tree)
 
-    # Which ZFS this Lustre was built against, if any.  build_lustre
-    # records it in the staging meta, which the rsync above copied in;
-    # lifting it to the snapshot is what lets package_target decide
-    # whether to publish a ZFS asset without re-deriving it.
-    staged_meta = load_meta_safe(dest / ".ltvm-staging-meta.json")
-    zfs_version = (
-        staged_meta.get("zfs_version")
-        if isinstance(staged_meta, dict)
-        else None
-    )
+    # Which ZFS this Lustre was built against, if any, as build_lustre
+    # recorded it.  Lifting it to the snapshot is what lets package_target
+    # decide whether to publish a ZFS asset without re-deriving it.
+    zfs_version = staged_meta.get("zfs_version")
 
     snap_meta = {
         "source": str(lustre_tree),
@@ -1180,10 +1237,7 @@ def package_target(
     # Sanity: container/kernel/image must exist; lustre is optional.
     required = {
         "container": paths["container_dir"] / "image.tar",
-        "kernel_vmlinux": kernel_dir / "vmlinux",
-        "kernel_vmlinuz": kernel_dir / "vmlinuz",
-        "kernel_build_tree": kernel_dir / "build-tree",
-        "kernel_modules": kernel_dir / "modules",
+        **{f"kernel {name}": kernel_dir / name for name in _KERNEL_FILES},
         "image_dir": paths["image_dir"],
     }
     missing = [k for k, p in required.items() if not p.exists()]
@@ -1280,52 +1334,9 @@ def package_target(
     assets["container"] = cont_asset
 
     # ---- kernel asset (variant-independent; same bytes for all variants) ----
-    kernel_rel = kernel_dir.relative_to(tar_base)
     kern_asset = dest_dir / _kernel_asset_name(target_name, arch, kver)
-    # Exclude lustre-artifacts/ from the kernel asset; it gets its own.
-    # tar --exclude is applied after -C, so the path is relative to the
-    # content being added (``kernels/<kver>/lustre-artifacts``).
     print(f"  [kernel]    {kern_asset.name}")
-    _check_zstd()
-    tar, env = _tar_create()
-    subprocess.run(
-        [
-            *tar,
-            f"--use-compress-program=zstd -{ZSTD_LEVEL} -T{ZSTD_THREADS} --long={ZSTD_LONG}",
-            "--exclude",
-            f"{kernel_rel}/lustre-artifacts",
-            # MOFED kmods are variant content living under
-            # kernels/<kver>/mofed-kmods/.  The container, image and
-            # lustre assets all filter their variant subdirs to stay
-            # under GitHub's 2 GiB cap; this one did not, so publishing
-            # the *base* release after building the mofed-24 variant
-            # shipped the kmod RPMs to every base fetcher, which has no
-            # MOFED userspace to use them with.
-            "--exclude",
-            f"{kernel_rel}/mofed-kmods",
-            # ZFS is an opt-in per-build artifact living under
-            # kernels/<kver>/zfs/<version>/.  It is hundreds of MB of
-            # source tree plus a DESTDIR install, and a fetcher who
-            # never passes --zfs has no use for it -- so it is built
-            # locally on demand rather than published.
-            "--exclude",
-            f"{kernel_rel}/zfs",
-            # The versioned links to this and earlier kernels
-            # (kernel_store): the asset carries the current one as
-            # vmlinuz, as it always has, and fetch versions it.
-            "--exclude",
-            f"{kernel_rel}/vmlinuz-*",
-            "--exclude",
-            f"{kernel_rel}/vmlinux-*",
-            "-cf",
-            str(kern_asset),
-            "-C",
-            str(tar_base),
-            str(kernel_rel),
-        ],
-        check=True,
-        env=env,
-    )
+    _pack_kernel(kernel_dir, tar_base, kern_asset)
     assets["kernel"] = kern_asset
 
     # ---- image asset ----
@@ -1460,17 +1471,10 @@ def package_target(
 # ---------------------------------------------------------------------------
 
 
-# How often the download loop re-reads the growing file to repaint.
-_PROGRESS_POLL_SECONDS = 0.25
-
 # Rate and ETA are averaged over this much recent history rather than
 # the whole run: a fetch that starts on a warm CDN edge and then slows
 # down should say so, not quote the average it has been beating.
 _RATE_WINDOW_SECONDS = 8.0
-
-# Our cap on one asset, set above curl's own --max-time so curl gets to
-# report the timeout itself.
-_DOWNLOAD_TIMEOUT = 1850
 
 
 # Below these the field is dropped rather than squeezed into something
@@ -1659,99 +1663,6 @@ class FetchProgress:
         self._drawn = True
 
 
-def _download(
-    url: str,
-    dest: Path,
-    *,
-    quiet: bool = False,
-    progress: FetchProgress | None = None,
-) -> None:
-    """Fetch ``url`` to ``dest`` with curl; fail loudly on non-2xx.
-
-    With ``progress``, curl is silenced and the bar is driven from the
-    size of ``dest`` as it grows -- that is what lets one bar span a
-    whole set of assets, which curl cannot know about.
-
-    On KeyboardInterrupt (Ctrl+C) the partial ``dest`` file is removed
-    before re-raising so a subsequent retry doesn't see a truncated
-    file masquerading as a full download.
-    """
-    # -s silences curl's default throughput table (we print our own
-    # "Fetching..." lines above); -S keeps error messages visible.
-    # --progress-bar is the ###... bar for asset downloads.
-    if quiet or progress is not None:
-        flags = ["-fsSL"]
-    else:
-        flags = ["-fSL", "--progress-bar"]
-    flags += [
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "1800",
-        "--retry",
-        "3",
-        "--retry-delay",
-        "5",
-        "--retry-all-errors",
-    ]
-    cmd = ["curl", *flags, "-o", str(dest), url]
-    try:
-        proc = subprocess.Popen(cmd)
-    except FileNotFoundError:
-        raise RuntimeError("curl not found -- run `sudo ltvm install`")
-
-    deadline = time.monotonic() + _DOWNLOAD_TIMEOUT
-    try:
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                proc.kill()
-                proc.wait()
-                _unlink(dest)
-                raise subprocess.TimeoutExpired(cmd, _DOWNLOAD_TIMEOUT)
-            # Without a bar to feed there is nothing to wake up for, so
-            # wait out the whole remaining budget in one call.
-            slice_ = (
-                min(_PROGRESS_POLL_SECONDS, left)
-                if progress is not None
-                else left
-            )
-            try:
-                rc = proc.wait(timeout=slice_)
-            except subprocess.TimeoutExpired:
-                if progress is not None:
-                    progress.update(_size_on_disk(dest))
-                continue
-            break
-    except KeyboardInterrupt:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        _unlink(dest)
-        raise
-    if rc != 0:
-        _unlink(dest)
-        raise RuntimeError(f"Download failed (rc={rc}): {url}")
-    if progress is not None:
-        progress.update(_size_on_disk(dest))
-
-
-def _size_on_disk(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
-
-
-def _unlink(path: Path) -> None:
-    try:
-        path.unlink()
-    except OSError:
-        pass
-
-
 def _expect_sha256(
     path: Path, expected: str, expected_size: int | None = None
 ) -> None:
@@ -1797,6 +1708,7 @@ def fetch_target(
     output_base: str | Path,
     arch: str = "x86_64",
     variant: str = DEFAULT_VARIANT,
+    check: Callable[[], None] = lambda: None,
     clear: Callable[[], None] = lambda: None,
 ) -> Path:
     """Download and extract a split-asset release.
@@ -1807,6 +1719,8 @@ def fetch_target(
 
     ``clear`` removes what the release replaces.  It runs once every
     asset is unpacked, so a fetch that fails before then costs nothing.
+    ``check`` runs just before anything local changes, under the same
+    lock, and raises if it must not.
 
     The build container is ``podman load``-ed so ``ltvm build lustre``
     can find it.
@@ -1820,7 +1734,7 @@ def fetch_target(
     with tempfile.TemporaryDirectory(prefix="ltvm-fetch-") as td_str:
         td = Path(td_str)
         manifest_path = td / "manifest.json"
-        _download(manifest_url, manifest_path, quiet=True)
+        download.to_file(manifest_url, manifest_path, quiet=True)
         manifest = json.loads(manifest_path.read_text())
 
         m_schema = manifest.get("schema")
@@ -1867,7 +1781,7 @@ def fetch_target(
                 size = asset["size"]
                 tarball = td / name
                 progress.start_item(asset["kind"], name, size)
-                _download(url_prefix + name, tarball, progress=progress)
+                download.to_file(url_prefix + name, tarball, progress=progress)
                 progress.set_phase("verifying")
                 _expect_sha256(tarball, sha, expected_size=size)
                 progress.set_phase("extracting")
@@ -1903,6 +1817,7 @@ def fetch_target(
             # sees one asset of this release beside another's old one.
             # Podman first: it can fail while the old release is whole.
             with artifact_lock.replacing(arch_dir):
+                check()
                 if ref is None:
                     ref = load_container_archive(archive, tag)
                 else:

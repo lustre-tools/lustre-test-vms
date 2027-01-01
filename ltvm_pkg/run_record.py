@@ -727,7 +727,7 @@ def _inputs(rec: dict[str, Any]) -> dict[str, Any]:
 def diff(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
     """What differs between two records' inputs, one line each.  A key
     only one side has counts only for the T32 images and modules of a
-    test or node both ran, so a retry of fewer subtests is not a
+    test or node both ran, so a run of fewer subtests is not a
     difference by itself."""
     a, b = _inputs(old), _inputs(new)
     lines: list[str] = []

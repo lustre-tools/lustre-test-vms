@@ -26,6 +26,7 @@ from ltvm_pkg import (
     queue_plan,
     queue_summary,
     suite_timings,
+    suite_watch,
     vm_fork,
 )
 from ltvm_pkg import suite_plan as sp
@@ -226,6 +227,31 @@ class TestShapes:
         assert "'old'" in err and "not 3000" in err
         with pytest.raises(ss.ShapeError):
             ss._disk_bytes("3000")
+
+    def test_resuming_may_turn_the_hang_limit_off(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ran: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            queue_command, "_run", lambda q, held: ran.append(q.cfg) or 0
+        )
+        cfg = {**CFG, "shapes": ss.shapes_from_args([], CFG)}
+        job = _cjob("a", ["1"], 60, "single")
+        for given, want in ((None, 45.0), (0.0, 0.0)):
+            state = {"config": {**cfg, "hang_minutes": 45.0}, "jobs": [job]}
+            (tmp_path / queue_base.STATE).write_text(
+                dumps({**state, "vms": []})
+            )
+            queue_command.cmd_suite_queue(
+                _args(
+                    resume=str(tmp_path),
+                    suites=[],
+                    json=False,
+                    max_vms=None,
+                    hang_minutes=given,
+                )
+            )
+            assert ran.pop()["hang_minutes"] == want
 
     def test_a_disk_need_wants_a_suffix(self) -> None:
         assert ss.parse_need("disk>=5G") == [("disk", ">=", "5G")]
@@ -733,14 +759,14 @@ class TestMixedQueue:
         assert ops.vms == set()
         recs = {r["name"]: r for r in q.state["vms"]}
         assert recs["tt-q-cl1"]["nodes"] == 4 and recs["tt-q1"]["nodes"] == 1
-        # Timings go under each shape's key (FakeOps reports "sanity").
+        # Timings go under each shape's key.
         store = sp.TimingStore()
-        assert set(store.durations("ldiskfs@cluster", "sanity")) == {
-            "61d",
-            "66b",
-            "0",
+        on_cluster = store.load()["fstypes"]["ldiskfs@cluster"]
+        assert {s: set(t) for s, t in on_cluster.items()} == {
+            "rs+cluster": {"61d", "66b"},
+            "sn+cluster": {"0"},
         }
-        assert set(store.durations("ldiskfs", "sanity")) == {
+        assert set(store.durations("ldiskfs", "rs")) == {
             "0a",
             "0b",
             "1",
@@ -1173,7 +1199,7 @@ class TestTimingsPerShape:
             tree,
             36000,
             ci=lambda s: {"2": 40.0},
-            shape_tags={"cluster": "cluster"},
+            shape_keys={"cluster": "ldiskfs@cluster"},
         )
         assert jobs[0].weights == {"1": 50.0, "2": 20.0, "3": 5.0, "4": 10.0}
         assert jobs[0].sources == {
@@ -1193,7 +1219,7 @@ class TestTimingsPerShape:
         (d / "results.yml").write_text(
             results_yml("rs", [("1", "PASS", 7)], "x")
         )
-        assert sq.suite_run.learn(tmp_path / "run", "ldiskfs", "cluster") == 1
+        assert sq.suite_run.learn(tmp_path / "run", {"kind": "cluster"}) == 1
         assert sp.TimingStore().durations("ldiskfs@cluster", "rs") == {"1": [7]}
         assert sp.TimingStore().durations("ldiskfs", "rs") == {}
 
@@ -1481,15 +1507,35 @@ class TestReviewFixes2:
             "unfinished": "2",
         }
         jobs = [_cjob("rs+cluster", ["1", "2", "3"], 300)]
-        ops = FakeOps({"rs+cluster": [crash, _pass(["2", "3"])]})
+        ops = FakeOps({"rs+cluster": [crash, _pass(["3"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
         q.run()
         assert jobs[0].state == "done"
         assert [a["verdict"] for a in jobs[0].attempts] == ["crash", "done"]
         assert jobs[0].attempts[0]["rebooted"] == ["tt-q-cl1-oss1"]
-        assert jobs[0].attempts[1]["only"] == ["2", "3"]
+        assert jobs[0].attempts[1]["only"] == ["3"]
         assert ("save_crash", "tt-q-cl1") in ops.calls
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
+
+    def test_a_server_that_panics_and_stays_down_is_a_crash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its console says so; no status does."""
+        found = iter([{"tt-q-cl1-oss1"}])
+
+        def reports(watch: suite_watch.Watch) -> list[str]:
+            watch.panicked = next(found, set())
+            return []
+
+        monkeypatch.setattr(suite_watch.Watch, "reports", reports)
+        hang = {"verdict": "hang", "results": [("1", "PASS", 3)]}
+        jobs = [_cjob("rs+cluster", ["1", "2"], 300)]
+        ops = FakeOps({"rs+cluster": [hang, _pass(["2"])]})
+        q = _queue(tmp_path, jobs, ops, max_vms=1, max_clusters=1)
+        q.run()
+        assert [a["verdict"] for a in jobs[0].attempts] == ["crash", "done"]
+        assert jobs[0].attempts[0]["rebooted"] == ["tt-q-cl1-oss1"]
+        assert ("save_crash", "tt-q-cl1") in ops.calls
 
     def test_a_reboot_found_when_the_run_ends_remakes_the_cluster(
         self, tmp_path: Path
@@ -1504,8 +1550,8 @@ class TestReviewFixes2:
         assert ("save_crash", "tt-q-cl1") in ops.calls
         # Not reused for b, and its times kept out of the store.
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
-        assert sp.TimingStore().durations("ldiskfs@cluster", "sanity") == {
-            "1": [3]
+        assert sp.TimingStore().load()["fstypes"] == {
+            "ldiskfs@cluster": {"b+cluster": {"1": [3]}}
         }
 
     def test_a_timeout_saves_crash_dumps(self, tmp_path: Path) -> None:
@@ -1600,13 +1646,10 @@ class TestReviewFixes2:
             "results": [("setup", "PASS", 4), ("cleanup", "PASS", 1)],
         }
         jobs = [_job("sanity", ["1"], 60)]
-        ops = FakeOps({"sanity": [dict(steps), _pass(["1"])]})
+        ops = FakeOps({"sanity": [steps]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
         q.run()
-        assert [a["verdict"] for a in jobs[0].attempts] == [
-            "setup-fail",
-            "done",
-        ]
+        assert [a["verdict"] for a in jobs[0].attempts] == ["setup-fail"]
 
     def test_excluded_siblings_are_neither_counted_nor_timed(
         self, tmp_path: Path
@@ -1653,7 +1696,7 @@ class TestReviewFixes2:
             ),
         ]
         jobs = sp.plan(
-            specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
+            specs, tree, 3600, ci=ci, shape_keys={"cluster": "ldiskfs@cluster"}
         )
         assert asked == ["rs"]
         assert jobs[0].sources == {"local": 1}

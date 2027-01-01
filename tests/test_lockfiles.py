@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -319,6 +320,53 @@ class TestLocks:
         ):
             assert path.stat().st_mode & 0o777 == 0o666
         assert not lockfiles.is_locked(path)
+
+    def test_who_waited_for_a_removed_file_locks_the_new_one(
+        self, tmp_path: Path
+    ) -> None:
+        """Otherwise the next one makes a file of its own, and both are in
+        at once."""
+        path = tmp_path / "lock"
+        took = threading.Event()
+        let_go = threading.Event()
+
+        def wait() -> None:
+            with lockfiles.lock_file(path):
+                took.set()
+                let_go.wait(10)
+
+        with lockfiles.lock_file(path):
+            t = threading.Thread(target=wait)
+            t.start()
+            assert not took.wait(0.2)
+            lockfiles.remove_held(path)
+            assert not path.exists()
+        try:
+            assert took.wait(10)
+            assert lockfiles.is_locked(path)
+        finally:
+            let_go.set()
+            t.join(10)
+
+    def test_a_held_file_of_roots_goes_without_a_prompt_or_stays(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "lock"
+        for sudo in (
+            {"return_value": None},
+            {"side_effect": FileNotFoundError},
+        ):
+            with (
+                patch.object(Path, "unlink", side_effect=PermissionError),
+                patch.object(lockfiles, "sudo_run", **sudo) as run,
+            ):
+                lockfiles.remove_held(path)
+            run.assert_called_once_with(
+                ["rm", "-f", str(path)],
+                check=False,
+                quiet=True,
+                noninteractive=True,
+            )
 
     @pytest.mark.parametrize("dangling", [True, False])
     def test_a_planted_link_is_refused(

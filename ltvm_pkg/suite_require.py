@@ -53,15 +53,8 @@ def _words(value: str) -> list[str]:
 
 
 def suite_vars(env: list[str], suite: str, kind: str) -> str:
-    """The value of <suite>_ONLY or <suite>_EXCEPT (*kind*) in *env*,
-    which the framework honours in either case, as it does."""
-    name = suite.replace("-", "_") + "_" + kind
-    values: dict[str, str] = {}
-    for item in env:
-        k, _, v = item.partition("=")
-        if k in (name, name.upper()):
-            values[k] = v
-    return values.get(name, "") or values.get(name.upper(), "")
+    """The value of <suite>_ONLY or <suite>_EXCEPT (*kind*) in *env*."""
+    return suite_plan.take_suite_var(env, suite, kind)[1]
 
 
 def selection(

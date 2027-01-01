@@ -23,6 +23,8 @@ Lustre commit skips them.
 
 from __future__ import annotations
 
+import contextlib
+import getpass
 import json
 import os
 import re
@@ -33,13 +35,13 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
 
-from . import artifact_lock, target_config
+from . import artifact_lock, interrupts, target_config
 from .build_budget import RUN_CPUS_ENV
 from .vcpu_pin import parse_cpulist
 
@@ -314,6 +316,52 @@ def stay_awake(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+def user_dir(base: Path) -> Path:
+    """This user's directory in *base*: git refuses a clone that another
+    user owns."""
+    try:
+        name = getpass.getuser()
+    except (ImportError, KeyError, OSError):
+        # a CI container's arbitrary uid has no passwd entry
+        name = f"uid{os.getuid()}"
+    return base / name
+
+
+@contextlib.contextmanager
+def unattended() -> Iterator[None]:
+    """For a command that runs builds as children, for hours: a Mac stays
+    awake, and the first Ctrl-C, SIGTERM or hangup raises
+    KeyboardInterrupt.  The ones after it are ignored, or they would cut
+    short stopping the builds, whose containers then stay behind."""
+    sigint = signal.getsignal(signal.SIGINT)
+    # Launched in the background, SIGINT can arrive ignored, and the
+    # builds would inherit that and skip their cleanup when stopped.
+    if sigint is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    awake = None
+    try:
+        with interrupts.handled(children=False):
+            awake = stay_awake()
+            yield
+    finally:
+        if sigint is signal.SIG_IGN:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if awake is not None:
+            awake.terminate()
+
+
+def sayer(use_json: bool) -> Callable[[str], None]:
+    """Prints the progress of a command that runs :func:`unattended`, out
+    of the way of its JSON."""
+
+    def say(msg: str) -> None:
+        # looked up each time: after a hangup it is one that still takes
+        # what the cleanup says (interrupts.handled)
+        print(msg, file=sys.stderr if use_json else sys.stdout, flush=True)
+
+    return say
 
 
 def numa_nodes(
@@ -742,22 +790,6 @@ def build_payload(build: Build, arch: str, kdir_name: str) -> str:
     )
 
 
-def lustre_fits_kernel(kdir: Path, staged: Path) -> bool:
-    """Whether the Lustre staged (or snapshotted) in ``staged`` was built
-    against the kernel in ``kdir``: its recorded Module.symvers digest
-    is that kernel's."""
-    from .lustre_build import _hash_file, staging_fits_vmlinux
-    from .paths import load_meta_safe
-
-    staged_meta = load_meta_safe(staged / ".ltvm-staging-meta.json") or {}
-    symvers = _hash_file(kdir / "build-tree" / "Module.symvers")
-    return (
-        symvers is not None
-        and symvers == staged_meta.get("module_symvers_sha256")
-        and staging_fits_vmlinux(staged_meta, kdir / "build-tree")
-    )
-
-
 def verify(
     build: Build,
     arch: str,
@@ -770,6 +802,8 @@ def verify(
     with modules), an image current against both, and when ``payload``
     is given, the same files as when the build was verified."""
     from .image_build import _lustre_staging_hash_input
+    from .kernel_fit import staging_mismatch
+    from .lustre_build import read_staging_meta
     from .paths import load_meta_safe
     from .target_config import TargetConfig
 
@@ -791,13 +825,14 @@ def verify(
         )
     elif not any(snap_dir.rglob("*.ko")):
         problems.append(f"Lustre snapshot in {kdir} has no modules")
-    if got == head and not lustre_fits_kernel(kdir, snap_dir):
+    staged = read_staging_meta(snap_dir)
+    if got == head and staging_mismatch(staged or {}, kdir):
         problems.append(
             f"Lustre snapshot in {kdir} was built against another build of "
-            f"its kernel (Module.symvers or vmlinux)"
+            f"its kernel (Module.symvers, .config or vmlinux)"
         )
     try:
-        extra = _lustre_staging_hash_input(snap_dir)
+        extra = _lustre_staging_hash_input(snap_dir, staged)
     except FileNotFoundError:
         extra = None
     if not tc.outputs_complete("image", kernel=kdir_name):
@@ -942,31 +977,34 @@ class Runner:
         with open(log, "ab") as f:
             f.write(f"$ {' '.join(cmd)}\n".encode())
             f.flush()
-            # Checked, started and registered under the lock stop()
-            # takes, so no command starts after stop() has looked.  Its
-            # own session, so stop() reaches the podman and make
-            # processes under it too.
-            with self._plock:
-                if self.stopping.is_set():
-                    return 130
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=f,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    start_new_session=True,
-                )
-                self._procs.add(proc)
+            proc = None
             try:
+                # Checked, started and registered under the lock stop()
+                # takes, so no command starts after stop() has looked.
+                # Its own session, so stop() reaches the podman and make
+                # processes under it too.
+                with interrupts.deferred(), self._plock:
+                    if self.stopping.is_set():
+                        return 130
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=f,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        env=env,
+                        start_new_session=True,
+                    )
+                    self._procs.add(proc)
                 return self._wait(proc, log, f)
             finally:
                 # Whatever ended the wait, the build must not outlive it
                 # untracked.
-                if proc.poll() is None:
-                    _stop_group(proc)
-                with self._plock:
-                    self._procs.discard(proc)
+                if proc is not None:
+                    if proc.poll() is None:
+                        _stop_groups([proc])
+                        proc.wait()
+                    with self._plock:
+                        self._procs.discard(proc)
 
     def _wait(self, proc: subprocess.Popen[bytes], log: Path, f: Any) -> int:
         last_size, last_change = -1, time.monotonic()
@@ -1000,38 +1038,31 @@ class Runner:
                 f.flush()
             except OSError:
                 pass
-            _stop_group(proc)
+            _stop_groups([proc])
             return STALLED
 
     def stop(self, grace: float = STOP_GRACE_SECONDS) -> None:
-        """Interrupt every running command's process group, as Ctrl-C in
-        its terminal would, so ltvm's own cleanup runs; kill what is
-        left after ``grace`` seconds."""
+        """Start nothing more, and stop every running command."""
         with self._plock:
             self.stopping.set()
             procs = list(self._procs)
-        for p in procs:
-            _signal_group(p, signal.SIGINT)
-        deadline = time.monotonic() + grace
-        for p in procs:
-            try:
-                p.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                pass
-        for p in procs:
-            _signal_group(p, signal.SIGKILL)
+        _stop_groups(procs, grace)
 
 
-def _stop_group(proc: subprocess.Popen[bytes]) -> None:
-    """Interrupt a build's process group, kill what is left after the
-    grace period, and reap it."""
-    _signal_group(proc, signal.SIGINT)
-    try:
-        proc.wait(timeout=STOP_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
-    _signal_group(proc, signal.SIGKILL)
-    proc.wait()
+def _stop_groups(
+    procs: list[subprocess.Popen[bytes]], grace: float = STOP_GRACE_SECONDS
+) -> None:
+    """Interrupt each command's process group, as Ctrl-C in its terminal
+    would, so ltvm's own cleanup runs; kill what is left after ``grace``
+    seconds."""
+    for p in procs:
+        _signal_group(p, signal.SIGINT)
+    deadline = time.monotonic() + grace
+    for p in procs:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=max(0.0, deadline - time.monotonic()))
+    for p in procs:
+        _signal_group(p, signal.SIGKILL)
 
 
 def _signal_group(p: subprocess.Popen[bytes], sig: int) -> None:
@@ -1135,15 +1166,7 @@ def run_parallel(
             f"{_clock()} interrupted: stopping the running builds "
             f"(up to {STOP_GRACE_SECONDS} s)"
         )
-        # No build may start with SIGINT ignored: mark the runner stopped
-        # under its launch lock first, so none starts after this.
-        with runner._plock:
-            runner.stopping.set()
-        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            runner.stop()
-        finally:
-            signal.signal(signal.SIGINT, old)
+        runner.stop()
         with cond:
             cond.notify_all()
         for t, done in zip(threads, finished):

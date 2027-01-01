@@ -38,7 +38,6 @@ import contextlib
 import json
 import math
 import os
-import re
 import secrets
 import shlex
 import signal
@@ -53,6 +52,7 @@ from . import (
     bisect_hosts,
     queue_base,
     queue_command,
+    run_end,
     suite_plan,
     suite_run,
     suite_schedule,
@@ -171,33 +171,26 @@ def framework_state(blocks: list[dict[str, Any]]) -> tuple[str | None, str]:
     return setup, status
 
 
-# test-framework's `lctl mark` as each subtest starts, which reaches the
-# kernel log the queue saves from a crashed guest (crash-dmesg.txt).
-_MARKER = re.compile(r"DEBUG MARKER: == (\S+) test (\S+?): ")
-
-
-def crashed_in(dest: Path, suite: str | None = None) -> str | None:
-    """The subtest a crashed guest had started last, from its kernel
-    log's markers: results.yml has no row for a subtest until it ends,
-    and the copy of it can be shorter still.  None when the last marker
-    is another suite's."""
-    try:
-        text = (dest / "crash-dmesg.txt").read_text(errors="replace")
-    except OSError:
-        return None
-    marks = _MARKER.findall(text)
-    if not marks:
-        return None
-    name, test = marks[-1]
-    if suite is not None and name != suite:
-        return None
-    return str(test)
-
-
 # What test-framework writes as a subtest's status; anything else (none,
 # or a line cut short) means the subtest did not finish.
 STATUSES = ("PASS", "FAIL", "SKIP")
 VERDICTS = ("done", "crash", "timeout", "skip", "setup-fail")
+
+
+def _stopped_in(
+    dest: Path,
+    att: dict[str, Any],
+    suite: str | None,
+    rows: list[dict[str, Any]],
+    iterations: int,
+) -> str | None:
+    """The subtest that the run was in when it broke off."""
+    return run_end.look(
+        run_end.logs(dest, str(att.get("run_id") or "")),
+        suite,
+        [(r["name"], r.get("status")) for r in rows if not r.get("within")],
+        iterations,
+    ).stopped_in
 
 
 def judge_attempt(
@@ -245,29 +238,25 @@ def judge_attempt(
         out.update(outcome=INFRA, why=f"the run ended {verdict}")
         return out
     crashed = bool(att.get("rebooted")) or verdict in ("crash", "timeout")
+    how = "crashed" if verdict != "timeout" else "hung past the job limit"
     unfinished = [r for r in rows if r.get("status") not in STATUSES]
-    if unfinished and crashed:
-        how = "crashed" if verdict != "timeout" else "hung past the job limit"
-        out.update(outcome=FAIL, crash=True)
-        out["why"] = f"the guest {how} during {unfinished[0]['name']}"
-        return out
-    last = crashed_in(dest, suite) if crashed else None
-    done_rows = [
-        r for r in rows if r["name"] == last and r.get("status") in STATUSES
-    ]
-    if (
-        last
-        and any(matches(last, w, exact) for w in decisive)
-        and len(done_rows) < max(1, iterations)
-    ):
-        # Started and not finished: a crash after it ended (in the
-        # suite's cleanup, say) is not the subtest's.
-        out.update(outcome=FAIL, crash=True)
-        out["why"] = (
-            f"the guest {'crashed' if verdict != 'timeout' else 'hung'} "
-            f"during {last} (its kernel log's last subtest marker)"
+    if crashed:
+        # An earlier ltvm did not record it for a bisect's job.
+        inside = att.get("interrupted") or _stopped_in(
+            dest, att, suite, every, iterations
         )
-        return out
+        culprits = [inside] if inside else []
+        # One of a suite that runs inside that subtest may decide.
+        culprits += [
+            r["name"]
+            for r in unfinished
+            if suite_plan.subtest_name(r.get("within") or "") == inside
+        ]
+        for name in culprits:
+            if any(matches(name, w, exact) for w in decisive):
+                out.update(outcome=FAIL, crash=True)
+                out["why"] = f"the guest {how} during {name}"
+                return out
     if verdict == "skip":
         out.update(outcome=SKIP, why="the suite skipped itself")
         return out
@@ -468,7 +457,8 @@ class Bisect:
         self.bdir = bdir
         self.state = state
         self.use_json = use_json
-        self.lock = threading.RLock()
+        self.files = queue_base.RunnerFiles(bdir, LOG, use_json)
+        self.lock = self.files.lock
         self.hosts = [Host.from_dict(h) for h in state["hosts"]]
         self.gits = {
             h.name: Git(h, Path(state["repo"]), bdir) for h in self.hosts
@@ -489,22 +479,11 @@ class Bisect:
         return c
 
     def log(self, msg: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {msg}"
-        with self.lock:
-            print(
-                line,
-                file=sys.stderr if self.use_json else sys.stdout,
-                flush=True,
-            )
-            with contextlib.suppress(OSError):
-                with open(self.bdir / LOG, "a") as f:
-                    f.write(line + "\n")
+        self.files.log(msg)
 
-    def save(self) -> None:
+    def save(self) -> bool:
         with self.lock:
-            tmp = self.bdir / f".{STATE}.tmp"
-            tmp.write_text(json.dumps(self.state, indent=1))
-            os.replace(tmp, self.bdir / STATE)
+            return self.files.write(STATE, json.dumps(self.state, indent=1))
 
     # -- verdicts
 
@@ -539,6 +518,9 @@ class Bisect:
     # -- the rounds
 
     def run(self) -> int:
+        if not self.save():
+            self.log("nothing is started without a record of it")
+            return EXIT_ERROR
         while not self.stopping:
             rnd = self.current_round()
             if rnd is None:
@@ -1008,8 +990,11 @@ class Bisect:
             "snapshots": snap,
             "debug_logs": bool(c.get("debug_logs")),
             "short_timeouts": bool(c.get("short_timeouts")),
-            "real_nids": bool(c.get("real_nids")),
+            "real_nids": c.get("real_nids"),
             "job_timeout": c.get("job_timeout"),
+            # --job-timeout is its limit: a script is one subtest, however
+            # long it takes.
+            "hang_minutes": 0,
             "create_wait": 1800,
             "max_clusters": h.clusters if cluster else 0,
             "placed_skips_fail": False,
@@ -1040,7 +1025,10 @@ class Bisect:
         state, qdir = self.make_queue(h, rnd, built)
         local = self.local_qdir(h, rnd)
         local.mkdir(parents=True, exist_ok=True)
-        (local / queue_base.STATE).write_text(dumps(state))
+        try:
+            queue_base.write_whole(local / queue_base.STATE, dumps(state))
+        except OSError as e:
+            raise QueueLost(f"cannot write its queue: {e.strerror}") from e
         if h.remote:
             h.run(["mkdir", "-p", qdir], timeout=120, check=True)
             h.rsync_to(local / queue_base.STATE, f"{qdir}/{queue_base.STATE}")
@@ -1056,7 +1044,9 @@ class Bisect:
         # again over itself, nor started again before its grace ends.
         with self.lock:
             rnd["queues"][h.name] = q
-            self.save()
+            if not self.save():
+                del rnd["queues"][h.name]
+                raise QueueLost("its queue is not started without a record")
         self.launch(h, q)
         self.log(
             f"{h.name}: queue of {len(state['jobs'])} runs on up to "
@@ -1246,19 +1236,26 @@ class Bisect:
 
     def finish(self) -> int:
         report = self.report()
-        (self.bdir / REPORT).write_text(json.dumps(report, indent=1))
+        written = self.files.write(REPORT, json.dumps(report, indent=1))
         with self.lock:
             self.state["finished"] = now() if not self.stopping else None
             self.state["result"] = report["result"]
-            self.save()
+            written = self.save() and written
         if self.stopping:
             return EXIT_ERROR
-        if not self.cfg.get("keep_worktrees"):
+        if written and not self.cfg.get("keep_worktrees"):
             self.remove_worktrees()
         if self.use_json:
             print(json.dumps(report, indent=2))
         else:
             print("\n".join(self.report_text(report)))
+        if not written:
+            print(
+                f"error: no room in {self.bdir} for the result.  Free some, "
+                f"and write it with: ltvm bisect resume {self.bdir}",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
         st = report["result"]["status"]
         if st == "found":
             return EXIT_OK
@@ -1677,16 +1674,11 @@ def hosts_from_args(args: argparse.Namespace) -> list[Host]:
         die("--max-vms must be at least 1")
     prefix = args.prefix or DEFAULT_PREFIX
     try:
-        hosts = [
-            bisect_hosts.parse_host(h, args.max_vms, prefix)
-            for h in args.host or ["local"]
-        ]
+        return bisect_hosts.parse_hosts(
+            args.host or ["local"], args.max_vms, prefix
+        )
     except ValueError as e:
         die(str(e))
-    names = [h.name for h in hosts]
-    if len(set(names)) != len(names):
-        die("two --host have the same name")
-    return hosts
 
 
 def cmd_bisect_commits(args: argparse.Namespace) -> int:
@@ -1770,7 +1762,6 @@ def cmd_bisect_commits(args: argparse.Namespace) -> int:
     }
     held = queue_base._lock(bdir)
     b = Bisect(bdir, state, args.json)
-    b.save()
     b.log(
         f"bisect in {bdir}: {len(commits) - 2} commits between "
         f"{short(commits[0])} (good) and {short(commits[-1])} (bad), "

@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import build_check as bc
+from ltvm_pkg import host_memory, meminfo
 
 GIB = bc.GIB
 
@@ -862,7 +863,7 @@ class TestCompileOnly:
         cmd = got["cmd"]
         script = cmd[-1]
         assert 'make -j"$JOBS"' in script
-        assert "make install" not in script
+        assert "/ltvm-install.sh" not in " ".join(cmd)
         assert "/staging" not in script
         assert not any(a.endswith(":/staging") for a in cmd)
         assert not (tree / ".ltvm-staging").exists()
@@ -983,14 +984,6 @@ class TestRound3More:
         assert rc == 1 and calls == []
         assert "--disable-server to build check" in capsys.readouterr().err
 
-    def test_cgroup_limit_lowers_memory(self, tmp_path: Path) -> None:
-        (tmp_path / "memory.max").write_text(f"{4 * GIB}\n")
-        (tmp_path / "memory.current").write_text(f"{1 * GIB}\n")
-        assert bc._cgroup_headroom(tmp_path) == 3 * GIB
-        (tmp_path / "memory.max").write_text("max\n")
-        assert bc._cgroup_headroom(tmp_path) is None
-        assert bc._cgroup_headroom(tmp_path / "none") is None
-
 
 class TestPrune:
     def test_old_ended_runs_go_kept_and_running_stay(
@@ -1044,22 +1037,38 @@ class TestPrune:
 
 
 class TestRound4:
-    def test_cgroup_headroom_least_over_parents(self, tmp_path: Path) -> None:
+    def test_cgroup_headroom_least_over_parents(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         root = tmp_path / "cg"
         job = root / "ci" / "job"
         job.mkdir(parents=True)
-        (root / "ci" / "memory.max").write_text(f"{4 * GIB}\n")
-        (root / "ci" / "memory.current").write_text(f"{3 * GIB}\n")
+        (root / "ci" / "memory.max").write_text(f"{16 * GIB}\n")
+        (root / "ci" / "memory.current").write_text(f"{14 * GIB}\n")
+        (root / "ci" / "memory.stat").write_text("anon 1\n")
         (job / "memory.max").write_text("max\n")
         proc = tmp_path / "cgroup"
         proc.write_text("0::/ci/job\n")
-        assert bc._cgroup_headroom(root, proc) == 1 * GIB
-        (root / "ci" / "memory.stat").write_text(
-            f"anon 1\ninactive_file {1 * GIB}\n"
+        file = tmp_path / "meminfo"
+        file.write_text(
+            f"MemTotal: {64 << 20} kB\nMemAvailable: {40 << 20} kB\n"
         )
-        assert bc._cgroup_headroom(root, proc) == 2 * GIB
+        monkeypatch.setattr(meminfo, "MEMINFO", file)
+        monkeypatch.setattr("platform.system", lambda: "Linux")
+        monkeypatch.setattr(host_memory, "_CGROUP_ROOT", root)
+        monkeypatch.setattr(host_memory.qemu_scope, "_PROC_SELF_CGROUP", proc)
+        assert bc.mem_available() == 2 * GIB
+        # Regression: of the page cache only the inactive part counted as
+        # free, so once it was warm fewer builds ran than fit.
+        (root / "ci" / "memory.stat").write_text(
+            f"anon 1\ninactive_file {2 * GIB}\nactive_file {6 * GIB}\n"
+            f"slab_reclaimable {GIB}\n"
+        )
+        assert bc.mem_available() == 11 * GIB
         proc.write_text("0::/\n")
-        assert bc._cgroup_headroom(root, proc) is None
+        assert bc.mem_available() == 40 * GIB
+        file.unlink()
+        assert bc.mem_available() is None
 
     def test_short_kernel_prefers_a_complete_build(
         self, tmp_path: Path

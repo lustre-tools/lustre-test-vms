@@ -669,6 +669,9 @@ class Host:
             Path(target).write_bytes(b"")
             if "-b" in bare:
                 self.backing[target] = Path(bare[bare.index("-b") + 1])
+        elif verb == "info":
+            tags = self.snapshots.get(bare[-1], [])
+            return json.dumps({"snapshots": [{"name": t} for t in tags]})
         elif verb == "snapshot":
             image = bare[-1]
             tags = self.snapshots.setdefault(image, [])
@@ -1190,7 +1193,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     ):
         mp.setattr(vm_commands, name, _returns(None))
     mp.setattr(vm_cluster, "_distribute_cluster_hosts", _returns([]))
-    mp.setattr(vm_cluster, "_require_cluster_memory", _returns({}))
+    mp.setattr(vm_cluster, "_node_memory", _returns({}))
     mp.setattr(vm_cluster, "uuid", _Proxy(uuid, uuid4=lambda: uuid.UUID(int=1)))
     # Cluster nodes are created one after another, in this process.
     mp.setattr(vm_cluster, "ThreadPoolExecutor", SerialExecutor)

@@ -14,13 +14,14 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from . import build_budget, kernel_store, podman_store
+from . import build_budget, download, kernel_store, podman_store
 from .artifact_lock import uses_artifacts
 from .cross_compile import host_podman_platform
 from .lustre_build import elf_build_id
@@ -28,6 +29,7 @@ from .lustre_tree import kp_configs, kp_patches, kp_series, kp_targets
 from .paths import load_meta_safe
 from .podman_gc import Superseded
 from .podman_run import (
+    end_mark,
     mapped_group,
     reclaim_ownership,
     run_podman_with_cleanup,
@@ -148,66 +150,45 @@ INNER_SCRIPT_UPSTREAM = Path(__file__).parent / "kernel-build-inner-upstream.sh"
 INNER_SCRIPT_SUSE = Path(__file__).parent / "kernel-build-inner-suse.sh"
 
 
-def _kernel_outputs_complete(kernel_out: Path) -> bool:
-    """Return True when a kernel build's expected outputs are on disk.
-
-    Checked: vmlinux, vmlinuz, build-tree/.config, and at least one
-    .ko under modules/.
-    """
-    if not (kernel_out / "vmlinux").exists():
-        return False
-    if not (kernel_out / "vmlinuz").exists():
-        return False
-    if not (kernel_out / "build-tree" / ".config").exists():
-        return False
-    modules_dir = kernel_out / "modules"
-    return (
-        modules_dir.is_dir()
-        and next(modules_dir.rglob("*.ko"), None) is not None
-    )
-
-
 def _run_kernel_podman(
     container_cmd: list[str],
     kernel_out: Path,
     *,
-    jobs: int | None = None,
     what: str = "",
 ) -> None:
-    """Run a kernel-build podman container in a host build slot
-    (build_budget), tolerating cleanup EOF.
+    """Run a kernel-build podman container, whose script is the last word
+    of *container_cmd*, in a host build slot (build_budget).
 
-    When podman exits non-zero after the inner build succeeded (macOS
-    podman-machine socket drops during container removal), we treat
-    the build as a success if the expected kernel outputs are on disk.
-    Genuine failures still propagate as ``CalledProcessError``.
+    A podman that fails once the script is through (macOS podman-machine
+    socket drops during container removal) is no failure.  Genuine
+    failures propagate as ``CalledProcessError``.
     """
     # In a setgid tree shared with another group, rsync -a's chown of
     # what it creates fails unless /output has the user's own group.
     with (
         build_budget.slot(
-            "kernel", what=what or kernel_out.name, want=jobs
+            "kernel", what=what or kernel_out.name, want=_kernel_build_jobs()
         ) as slot,
         mapped_group(kernel_out),
+        end_mark() as end,
     ):
+        *cmd, script = container_cmd
+        cmd[2:2] = ["-v", f"{end.mount}:Z"]
         try:
-            r = slot.run(container_cmd, run_podman_with_cleanup)
+            r = slot.run([*cmd, end.after(script)], run_podman_with_cleanup)
         finally:
             # tar and rsync -a keep a source tarball's owners, which
             # land in build-tree/ as the user's subuids.
             reclaim_ownership(kernel_out)
-    if r.returncode == 0:
-        return
-    if getattr(r, "cleanup_eof", False) and _kernel_outputs_complete(
-        kernel_out
-    ):
-        log.warning(
-            "Kernel build finished but podman cleanup exited %d with an "
-            "EOF (macOS podman-machine socket drop).  Artifacts are on "
-            "disk; treating as success.",
-            r.returncode,
-        )
-        return
+        if r.returncode == 0:
+            return
+        if getattr(r, "cleanup_eof", False) and end.reached:
+            log.warning(
+                "Kernel build finished but podman cleanup exited %d with an "
+                "EOF (macOS podman-machine socket drop); treating as success.",
+                r.returncode,
+            )
+            return
     if r.returncode == build_budget.OOM_EXIT:
         log.error("Kernel build failed: %s", slot.out_of_memory())
     raise subprocess.CalledProcessError(r.returncode, container_cmd)
@@ -516,67 +497,9 @@ def download_srpm(srpm_name: str, cache_dir: str | Path, base_url: str) -> Path:
     base_url: per-target SRPM base URL from targets.yaml (srpm_url field).
     Returns Path to the downloaded file.
     """
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = cache_dir / srpm_name
-
-    if cached.exists() and cached.stat().st_size > 0:
-        log.info("Using cached SRPM: %s", cached)
-        return cached
-    if cached.exists():
-        # Zero-length: a download interrupted by a full disk or a
-        # killed process.  Reused forever, it failed opaquely inside
-        # the container at `rpm2cpio | cpio` (whose stderr is
-        # discarded) and surfaced as "No linux source tarball in
-        # SRPM".  upstream_kernel.download_tarball already guards this.
-        log.warning("Discarding zero-length cached SRPM: %s", cached)
-        cached.unlink()
-
-    urls = [f"{base_url}/{srpm_name}"] + _srpm_fallback_urls(
-        base_url, srpm_name
-    )
-
-    # Download to a per-pid temp file in the same directory and rename on
-    # success.  A previous interrupted curl could otherwise leave a
-    # truncated `cached` file that the next run silently re-uses,
-    # causing rpm2cpio to fail with an opaque error inside the
-    # container build.  Using a unique tempfile name (not f".{srpm_name}.partial")
-    # also keeps two concurrent build-kernel runs from clobbering each other's
-    # download.
-    import tempfile
-
-    fd, tmp_str = tempfile.mkstemp(
-        dir=str(cache_dir), prefix=f".{srpm_name}.", suffix=".partial"
-    )
-    os.close(fd)
-    tmp = Path(tmp_str)
-    try:
-        last_err: Exception | None = None
-        for url in urls:
-            log.info("Downloading SRPM: %s", url)
-            try:
-                subprocess.run(
-                    ["curl", "-fSL", "--progress-bar", "-o", str(tmp), url],
-                    check=True,
-                )
-                break
-            except subprocess.CalledProcessError as e:
-                last_err = e
-                log.info("  not found at %s", url)
-        else:
-            assert last_err is not None
-            raise last_err
-        # mkstemp gives 0600; the cache is shared between users
-        os.chmod(tmp, 0o644)
-        tmp.rename(cached)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-
-    return cached
+    urls = [f"{base_url}/{srpm_name}"]
+    urls += _srpm_fallback_urls(base_url, srpm_name)
+    return download.to_cache(urls, Path(cache_dir) / srpm_name)
 
 
 _ROCKY_PUB_RE = re.compile(r"^(https?://[^/]+)/pub/rocky/(\d+)/(.*)$")
@@ -1152,6 +1075,117 @@ def build_kernel(
     )
 
 
+@dataclass
+class _KernelSource:
+    """Where a family's kernel comes from: all in which a build of one
+    differs from the others (_build_from)."""
+
+    # Its name in targets.yaml, and that of its directory, which has the
+    # version that the name stands for now.
+    name: str
+    full_name: str
+    # Run in the build container, with env.
+    script: Path
+    env: dict[str, str]
+    # Downloads to a cache directory what the script reads: podman mounts
+    # without their options, and the config to start from, if any.
+    fetch: Callable[[Path], tuple[list[str], Path | None]]
+    # What to record in meta.json.
+    meta: dict[str, Any]
+    # What decides about a rebuild besides the target's own inputs.
+    extra_hash: bytes = b""
+    patches: list[Path] = field(default_factory=list)
+    # Runs on the kernel's directory once the container is through.
+    finish: Callable[[Path], None] = lambda kernel_out: None
+
+
+def _build_from(
+    target_config: TargetConfig,
+    source: _KernelSource,
+    force: bool,
+    kernel: str | None,
+) -> dict[str, object]:
+    """Build *source*'s kernel, unless the one on disk is current; its
+    meta, or its kernel_status under the name *kernel* asks for."""
+    if not force and not target_config.is_stale(
+        "kernel", kernel=source.name, extra_hash=source.extra_hash
+    ):
+        log.info("Kernel is up to date (use force=True to rebuild)")
+        return kernel_status(
+            target_config, kernel=kernel, extra_hash=source.extra_hash
+        )
+    build_budget.check_kernel_machine()
+    log.info("Kernel output directory: kernels/%s", source.full_name)
+
+    fetched, config = source.fetch(target_config.output_dir / "cache")
+
+    target_config.note_build_inputs(
+        "kernel", kernel=source.name, extra_hash=source.extra_hash
+    )
+    ib_opt_out = infiniband_opt_out(target_config)
+    image_tag = _ensure_kernel_builder(target_config)
+
+    kernel_out = target_config.output_dir / "kernels" / source.full_name
+    kernel_out.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="ltvm-kbuild-") as staging_str:
+        staging = Path(staging_str)
+        patches_dir = staging / "patches"
+        patches_dir.mkdir()
+        for p in source.patches:
+            shutil.copy2(p, patches_dir / p.name)
+        (staging / "series").write_text(
+            "".join(f"{p.name}\n" for p in source.patches)
+        )
+        # Empty without one: the SRPM script then takes the SRPM's own.
+        (staging / "kernel.config").write_bytes(
+            config.read_bytes() if config else b""
+        )
+        _stage_config_inputs(target_config, staging)
+        script = staging / source.script.name
+        shutil.copy2(source.script, script)
+        script.chmod(0o755)
+
+        mounts = [f"{staging}:/input/staging:ro,Z"]
+        mounts += [f"{m}:ro,Z" for m in fetched]
+        mounts += [
+            f"{kernel_out}:/output:Z",
+            f"{_ccache_volume(target_config)}:/ccache:Z",
+        ]
+        env = {**source.env, "TARGET_ARCH": target_config.arch}
+        container_cmd = ["podman", "run", "--rm"]
+        for mount in mounts:
+            container_cmd += ["-v", mount]
+        for name, value in env.items():
+            container_cmd += ["-e", f"{name}={value}"]
+        container_cmd += [image_tag, "-c", f"/input/staging/{script.name}"]
+
+        log.info("Starting the build of %s in a container", source.full_name)
+        # The inner script's cp would write through to the vmlinuz
+        # inode VMs boot; it gets a new file instead (kernel_store).
+        with (
+            keeping_outgoing_vmlinux(kernel_out),
+            kernel_store.replacing(kernel_out),
+        ):
+            _run_kernel_podman(container_cmd, kernel_out, what=source.full_name)
+    _move_usr_lib_modules(kernel_out)
+    source.finish(kernel_out)
+
+    # extra_hash MUST match what was used in the is_stale check above,
+    # otherwise the persisted hash and the next-run input_hash diverge
+    # and rebuild loops forever.
+    return _finalize_kernel_build(
+        target_config,
+        kernel_out,
+        source.full_name,
+        source.name,
+        patches_applied=len(source.patches),
+        ib_opt_out=ib_opt_out,
+        extra_meta=source.meta,
+        extra_hash=source.extra_hash,
+    )
+
+
 def _finalize_kernel_build(
     target_config: TargetConfig,
     kernel_out: Path,
@@ -1276,85 +1310,23 @@ def _build_kernel_upstream(
     # between, and nothing else in the hash would say so.
     extra_hash = f"upstream:{rel.version}".encode()
 
-    if not force and not target_config.is_stale(
-        "kernel", kernel=spec, extra_hash=extra_hash
-    ):
-        log.info("Kernel is up to date (use force=True to rebuild)")
-        return kernel_status(target_config, kernel=spec, extra_hash=extra_hash)
-    build_budget.check_kernel_machine()
+    def fetch(cache: Path) -> tuple[list[str], Path | None]:
+        tarball = uk.download_tarball(rel, cache)
+        return [f"{tarball}:/input/cache/{rel.tarball_name}"], None
 
-    # <spec>-<version>, matching the <short>-<full> convention the rest
-    # of ltvm resolves against, so `latest` and `6.18` keep separate
-    # directories even when they resolve to the same release.
-    full_name = f"{spec}-{rel.version}"
-    log.info("Kernel output directory: kernels/%s", full_name)
-
-    cache_dir = target_config.output_dir / "cache"
-    tarball = uk.download_tarball(rel, cache_dir)
-
-    target_config.note_build_inputs(
-        "kernel", kernel=spec, extra_hash=extra_hash
-    )
-    ib_opt_out = infiniband_opt_out(target_config)
-    image_tag = _ensure_kernel_builder(target_config)
-
-    kernel_out = target_config.output_dir / "kernels" / full_name
-    kernel_out.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix="ltvm-kbuild-") as staging_str:
-        staging = Path(staging_str)
-        _stage_config_inputs(target_config, staging)
-        shutil.copy2(
-            INNER_SCRIPT_UPSTREAM, staging / "kernel-build-inner-upstream.sh"
-        )
-        os.chmod(staging / "kernel-build-inner-upstream.sh", 0o755)
-
-        jobs = _kernel_build_jobs()
-        container_cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "-v",
-            f"{staging}:/input/staging:ro,Z",
-            "-v",
-            f"{tarball.parent}:/input/cache:ro,Z",
-            "-v",
-            f"{kernel_out}:/output:Z",
-            "-v",
-            f"{_ccache_volume(target_config)}:/ccache:Z",
-            "-e",
-            f"KERNEL_TARBALL={tarball.name}",
-            "-e",
-            f"KERNEL_VERSION={rel.version}",
-            "-e",
-            f"TARGET_ARCH={target_config.arch}",
-            image_tag,
-            "-c",
-            "/input/staging/kernel-build-inner-upstream.sh",
-        ]
-
-        log.info(
-            "Starting upstream kernel build in container (linux %s)...",
-            rel.version,
-        )
-        # The inner script's cp would write through to the vmlinuz
-        # inode VMs boot; it gets a new file instead (kernel_store).
-        with (
-            keeping_outgoing_vmlinux(kernel_out),
-            kernel_store.replacing(kernel_out),
-        ):
-            _run_kernel_podman(
-                container_cmd, kernel_out, jobs=jobs, what=full_name
-            )
-
-    return _finalize_kernel_build(
-        target_config,
-        kernel_out,
-        full_name,
-        spec,
-        patches_applied=0,
-        ib_opt_out=ib_opt_out,
-        extra_meta={
+    source = _KernelSource(
+        name=spec,
+        # <spec>-<version>, matching the <short>-<full> convention the
+        # rest of ltvm resolves against, so `latest` and `6.18` keep
+        # separate directories even when they resolve to the same release.
+        full_name=f"{spec}-{rel.version}",
+        script=INNER_SCRIPT_UPSTREAM,
+        env={
+            "KERNEL_TARBALL": rel.tarball_name,
+            "KERNEL_VERSION": rel.version,
+        },
+        fetch=fetch,
+        meta={
             "upstream_version": rel.version,
             "upstream_source": rel.source,
             "upstream_spec": spec,
@@ -1362,6 +1334,7 @@ def _build_kernel_upstream(
         },
         extra_hash=extra_hash,
     )
+    return _build_from(target_config, source, force, spec)
 
 
 def _build_kernel_deb(
@@ -1383,83 +1356,23 @@ def _build_kernel_deb(
     deb_source = target_config.kernel_deb_source
     assert deb_source is not None
 
-    # Staleness check
-    if not force and not target_config.is_stale("kernel", kernel=lustre_target):
-        log.info("Kernel is up to date (use force=True to rebuild)")
-        return kernel_status(target_config, kernel=kernel)
-    build_budget.check_kernel_machine()
+    def finish(kernel_out: Path) -> None:
+        abi = deb_abi(deb_source)
+        if abi is not None:
+            _mark_ubuntu_abi(kernel_out / "build-tree", abi)
 
-    # For deb targets, output dir is just the target name (no SRPM version)
-    full_name = lustre_target
-    log.info("Kernel output directory: kernels/%s", full_name)
-
-    target_config.note_build_inputs("kernel", kernel=lustre_target)
-    ib_opt_out = infiniband_opt_out(target_config)
-    # Ensure container image
-    image_tag = _ensure_kernel_builder(target_config)
-
-    # Prepare output directory
-    kernel_out = target_config.output_dir / "kernels" / full_name
-    kernel_out.mkdir(parents=True, exist_ok=True)
-
-    # Prepare staging area with config fragment (no patches/SRPM)
-    with tempfile.TemporaryDirectory(prefix="ltvm-kbuild-") as staging_str:
-        staging = Path(staging_str)
-
-        # Empty patches dir and series (no patches for stock kernel)
-        (staging / "patches").mkdir()
-        (staging / "series").write_text("")
-
-        _stage_config_inputs(target_config, staging)
-
-        shutil.copy2(INNER_SCRIPT_DEB, staging / "kernel-build-inner-deb.sh")
-        os.chmod(staging / "kernel-build-inner-deb.sh", 0o755)
-
-        # Run build in container
-        jobs = _kernel_build_jobs()
-        container_cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "-v",
-            f"{staging}:/input/staging:ro,Z",
-            "-v",
-            f"{kernel_out}:/output:Z",
-            "-v",
-            f"{_ccache_volume(target_config)}:/ccache:Z",
-            "-e",
-            f"KERNEL_DEB_SOURCE={deb_source}",
-            "-e",
-            f"TARGET_ARCH={target_config.arch}",
-            image_tag,
-            "-c",
-            "/input/staging/kernel-build-inner-deb.sh",
-        ]
-
-        log.info("Starting deb kernel build in container (%s)...", deb_source)
-        # The inner script's cp would write through to the vmlinuz
-        # inode VMs boot; it gets a new file instead (kernel_store).
-        with (
-            keeping_outgoing_vmlinux(kernel_out),
-            kernel_store.replacing(kernel_out),
-        ):
-            _run_kernel_podman(
-                container_cmd, kernel_out, jobs=jobs, what=full_name
-            )
-
-    abi = deb_abi(deb_source)
-    if abi is not None:
-        _mark_ubuntu_abi(kernel_out / "build-tree", abi)
-
-    return _finalize_kernel_build(
-        target_config,
-        kernel_out,
-        full_name,
-        lustre_target,
-        patches_applied=0,
-        ib_opt_out=ib_opt_out,
-        extra_meta={"deb_source": deb_source},
+    source = _KernelSource(
+        name=lustre_target,
+        # The container has the source, in a version that is not known
+        # here, so neither the directory nor the hash can name it.
+        full_name=lustre_target,
+        script=INNER_SCRIPT_DEB,
+        env={"KERNEL_DEB_SOURCE": deb_source},
+        fetch=lambda cache: ([], None),
+        meta={"deb_source": deb_source},
+        finish=finish,
     )
+    return _build_from(target_config, source, force, kernel)
 
 
 def deb_abi(deb_source: str) -> str | None:
@@ -1534,39 +1447,6 @@ def parse_suse_target(
 def suse_tag(version: str, release: str) -> str:
     """The tag SUSE/kernel and SUSE/kernel-source give a released kernel."""
     return f"rpm-{version}-{release}"
-
-
-def _download(url: str, cached: Path) -> Path:
-    """Fetch ``url`` to ``cached`` unless a non-empty copy is there.
-
-    Through a temp file renamed on success, as download_srpm does, so
-    an interrupted download never leaves a truncated file to reuse.
-    """
-    if cached.exists() and cached.stat().st_size > 0:
-        log.info("Using cached %s", cached)
-        return cached
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(
-        dir=str(cached.parent), prefix=f".{cached.name}.", suffix=".partial"
-    )
-    os.close(fd)
-    tmp = Path(tmp_str)
-    log.info("Downloading %s", url)
-    try:
-        subprocess.run(
-            ["curl", "-fSL", "--progress-bar", "-o", str(tmp), url],
-            check=True,
-        )
-        if tmp.stat().st_size == 0:
-            raise RuntimeError(f"downloaded an empty file from {url}")
-        # mkstemp gives 0600; the cache is shared between users
-        os.chmod(tmp, 0o644)
-        tmp.rename(cached)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(f"could not download {url}: {exc}") from exc
-    finally:
-        tmp.unlink(missing_ok=True)
-    return cached
 
 
 def suse_source_urls(base: str, tag: str, arch: str) -> tuple[str, str]:
@@ -1664,92 +1544,28 @@ def _build_kernel_suse(
     extra_hash = lustre_inputs_hash(lustre_tree, lustre_target, lustre_files)
     extra_hash += b"suse:" + tag.encode()
 
-    if not force and not target_config.is_stale(
-        "kernel", kernel=lustre_target, extra_hash=extra_hash
-    ):
-        log.info("Kernel is up to date (use force=True to rebuild)")
-        return kernel_status(
-            target_config, kernel=kernel, extra_hash=extra_hash
-        )
-    build_budget.check_kernel_machine()
-
-    full_name = f"{lustre_target}-{info['version']}-{info['release']}"
-    log.info("Kernel output directory: kernels/%s", full_name)
-
-    cache_dir = target_config.output_dir / "cache"
     tree_url, config_url = suse_source_urls(base, tag, target_config.arch)
-    tree = _download(tree_url, cache_dir / f"suse-kernel-{tag}.tar.gz")
-    config = _download(
-        config_url, cache_dir / f"suse-config-{tag}-{target_config.arch}"
-    )
 
-    target_config.note_build_inputs(
-        "kernel", kernel=lustre_target, extra_hash=extra_hash
-    )
-    ib_opt_out = infiniband_opt_out(target_config)
-    image_tag = _ensure_kernel_builder(target_config)
-
-    kernel_out = target_config.output_dir / "kernels" / full_name
-    kernel_out.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix="ltvm-kbuild-") as staging_str:
-        staging = Path(staging_str)
-        patches_dir = staging / "patches"
-        patches_dir.mkdir()
-        for p in lustre_patches:
-            shutil.copy2(p, patches_dir / p.name)
-        (staging / "series").write_text(
-            "".join(f"{p.name}\n" for p in lustre_patches)
+    def fetch(cache: Path) -> tuple[list[str], Path | None]:
+        tree = download.to_cache(
+            [tree_url], cache / f"suse-kernel-{tag}.tar.gz"
         )
-        shutil.copy2(config, staging / "kernel.config")
-        _stage_config_inputs(target_config, staging)
-        shutil.copy2(INNER_SCRIPT_SUSE, staging / "kernel-build-inner-suse.sh")
-        os.chmod(staging / "kernel-build-inner-suse.sh", 0o755)
+        config = download.to_cache(
+            [config_url], cache / f"suse-config-{tag}-{target_config.arch}"
+        )
+        return [f"{tree}:/input/kernel.tar.gz"], config
 
-        jobs = _kernel_build_jobs()
-        container_cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "-v",
-            f"{staging}:/input/staging:ro,Z",
-            "-v",
-            f"{tree}:/input/kernel.tar.gz:ro,Z",
-            "-v",
-            f"{kernel_out}:/output:Z",
-            "-v",
-            f"{_ccache_volume(target_config)}:/ccache:Z",
-            "-e",
-            f"KERNEL_RELEASE={info['release']}",
-            "-e",
-            f"TARGET_ARCH={target_config.arch}",
-            image_tag,
-            "-c",
-            "/input/staging/kernel-build-inner-suse.sh",
-        ]
-
-        log.info("Starting SUSE kernel build in container...")
-        # The inner script's cp would write through to the vmlinuz
-        # inode VMs boot; it gets a new file instead (kernel_store).
-        with (
-            keeping_outgoing_vmlinux(kernel_out),
-            kernel_store.replacing(kernel_out),
-        ):
-            _run_kernel_podman(
-                container_cmd, kernel_out, jobs=jobs, what=full_name
-            )
-    _move_usr_lib_modules(kernel_out)
-
-    return _finalize_kernel_build(
-        target_config,
-        kernel_out,
-        full_name,
-        lustre_target,
-        patches_applied=len(lustre_patches),
-        ib_opt_out=ib_opt_out,
-        extra_meta={"suse_tag": tag, "suse_source": tree_url},
+    source = _KernelSource(
+        name=lustre_target,
+        full_name=f"{lustre_target}-{info['version']}-{info['release']}",
+        script=INNER_SCRIPT_SUSE,
+        env={"KERNEL_RELEASE": info["release"]},
+        fetch=fetch,
+        meta={"suse_tag": tag, "suse_source": tree_url},
         extra_hash=extra_hash,
+        patches=lustre_patches,
     )
+    return _build_from(target_config, source, force, kernel)
 
 
 def _build_kernel_srpm(
@@ -1819,134 +1635,41 @@ def _build_kernel_srpm(
     if srpm_key:
         extra_hash += b"srpm:" + srpm_key.encode()
 
-    # Staleness check (now folds in the resolved Lustre inputs)
-    if not force and not target_config.is_stale(
-        "kernel", kernel=lustre_target, extra_hash=extra_hash
-    ):
-        log.info("Kernel is up to date (use force=True to rebuild)")
-        return kernel_status(
-            target_config, kernel=kernel, extra_hash=extra_hash
-        )
-    build_budget.check_kernel_machine()
-
-    # Compute the full output directory name: <lustre_target>-<lnxmaj>-<lnxrel>
-    # e.g. 5.14-rhel9.7-5.14.0-611.13.1.el9_7_lustre
-    full_name = (
-        f"{lustre_target}-{target_info['lnxmaj']}-{target_info['lnxrel']}"
-    )
-    log.info("Kernel output directory: kernels/%s", full_name)
-
-    # Download SRPM
-    srpm_url = target_config.srpm_url
-    if not srpm_url:
-        raise ValueError(
-            f"Target {target_config.name!r} has no srpm_url configured "
-            f"in targets.yaml -- cannot download kernel SRPM"
-        )
-    cache_dir = target_config.output_dir / "cache"
-    try:
-        srpm_path = download_srpm(target_info["srpm"], cache_dir, srpm_url)
-    except subprocess.CalledProcessError:
-        diag = diagnose_srpm_not_found(
-            target_info["srpm"],
-            srpm_url,
-            target_config.name,
-            lustre_target,
-            lustre_tree,
-        )
-        if diag is not None:
-            raise diag from None
-        raise
-
-    target_config.note_build_inputs(
-        "kernel", kernel=lustre_target, extra_hash=extra_hash
-    )
-    ib_opt_out = infiniband_opt_out(target_config)
-    # Ensure container image
-    image_tag = _ensure_kernel_builder(target_config)
-
-    # Prepare output directory (use full name)
-    kernel_out = target_config.output_dir / "kernels" / full_name
-    kernel_out.mkdir(parents=True, exist_ok=True)
-
-    # Prepare staging area with patches and config
-    with tempfile.TemporaryDirectory(prefix="ltvm-kbuild-") as staging_str:
-        staging = Path(staging_str)
-
-        # Copy patches
-        patches_dir = staging / "patches"
-        patches_dir.mkdir()
-        for p in lustre_patches:
-            shutil.copy2(p, patches_dir / p.name)
-
-        # Write series file (just filenames)
-        series_list = staging / "series"
-        series_list.write_text("\n".join(p.name for p in lustre_patches) + "\n")
-
-        # Copy kernel config (empty sentinel if extracting from SRPM)
-        if lustre_config is not None:
-            shutil.copy2(lustre_config, staging / "kernel.config")
-        else:
-            (staging / "kernel.config").write_text("")
-
-        _stage_config_inputs(target_config, staging)
-
-        shutil.copy2(INNER_SCRIPT, staging / "kernel-build-inner.sh")
-        os.chmod(staging / "kernel-build-inner.sh", 0o755)
-
-        # Run build in container
-        jobs = _kernel_build_jobs()
-        container_cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "-v",
-            f"{srpm_path}:/input/kernel.src.rpm:ro,Z",
-            "-v",
-            f"{staging}:/input/staging:ro,Z",
-            "-v",
-            f"{kernel_out}:/output:Z",
-            "-v",
-            f"{_ccache_volume(target_config)}:/ccache:Z",
-            "-e",
-            f"LNXMAJ={target_info['lnxmaj']}",
-            "-e",
-            f"LNXREL={target_info['lnxrel']}",
-            "-e",
-            f"TARGET_ARCH={target_config.arch}",
-            image_tag,
-            "-c",
-            "/input/staging/kernel-build-inner.sh",
-        ]
-
-        log.info("Starting kernel build in container...")
-        # The inner script's cp would write through to the vmlinuz
-        # inode VMs boot; it gets a new file instead (kernel_store).
-        with (
-            keeping_outgoing_vmlinux(kernel_out),
-            kernel_store.replacing(kernel_out),
-        ):
-            _run_kernel_podman(
-                container_cmd, kernel_out, jobs=jobs, what=full_name
+    def fetch(cache: Path) -> tuple[list[str], Path | None]:
+        srpm_url = target_config.srpm_url
+        if not srpm_url:
+            raise ValueError(
+                f"Target {target_config.name!r} has no srpm_url configured "
+                f"in targets.yaml -- cannot download kernel SRPM"
             )
+        try:
+            srpm = download_srpm(target_info["srpm"], cache, srpm_url)
+        except download.DownloadError:
+            diag = diagnose_srpm_not_found(
+                target_info["srpm"],
+                srpm_url,
+                target_config.name,
+                lustre_target,
+                lustre_tree,
+            )
+            if diag is not None:
+                raise diag from None
+            raise
+        return [f"{srpm}:/input/kernel.src.rpm"], lustre_config
 
-    # extra_hash MUST match what was used in the is_stale check above,
-    # otherwise the persisted hash and the next-run input_hash diverge
-    # and rebuild loops forever.
-    return _finalize_kernel_build(
-        target_config,
-        kernel_out,
-        full_name,
-        lustre_target,
-        patches_applied=len(lustre_patches),
-        ib_opt_out=ib_opt_out,
-        extra_meta={
-            "srpm": target_info["srpm"],
-            "lnxmaj": target_info["lnxmaj"],
-            "lnxrel": target_info["lnxrel"],
-        },
+    version = {k: target_info[k] for k in ("lnxmaj", "lnxrel")}
+    source = _KernelSource(
+        name=lustre_target,
+        # e.g. 5.14-rhel9.7-5.14.0-611.13.1.el9_7_lustre
+        full_name="-".join([lustre_target, *version.values()]),
+        script=INNER_SCRIPT,
+        env={"LNXMAJ": version["lnxmaj"], "LNXREL": version["lnxrel"]},
+        fetch=fetch,
+        meta={"srpm": target_info["srpm"], **version},
         extra_hash=extra_hash,
+        patches=lustre_patches,
     )
+    return _build_from(target_config, source, force, kernel)
 
 
 # ------------------------------------------------------------------

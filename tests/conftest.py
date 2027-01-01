@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import functools
 import os
 import shlex
 import shutil
@@ -11,7 +13,9 @@ import sys
 import tempfile
 import textwrap
 from collections.abc import Callable, Generator, Iterator
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 
@@ -46,6 +50,9 @@ os.environ.update(
 # SUDO_USER in its environment ltvm hands files and children to them.
 for _var in ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND"):
     os.environ.pop(_var, None)
+
+# Carried by all that the tests start, daemons too.
+os.environ["LTVM_TEST_RUN"] = str(os.getpid())
 
 # Past eight workers the suite gets no faster, only dearer: each one
 # loads every test file.
@@ -194,6 +201,111 @@ def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(disk_floor, "_statvfs", _plenty_free)
 
 
+# What changes the host a test runs on, or reaches a guest on it.  Four
+# tests whose patches named the module a function had just moved out of
+# ran the real `sudo ip link del tap0`, and a running VM lost its network.
+HOST_TOOLS = (
+    *("sudo", "ip", "bridge", "nft", "iptables", "tc", "ifconfig", "pfctl"),
+    *("sysctl", "modprobe", "rmmod", "losetup", "mount", "umount"),
+    *("systemctl", "launchctl", "dnsmasq", "podman"),
+    *("kill", "pkill", "killall", "ssh", "scp", "pdsh"),
+    *("ping", "arping"),
+)
+SYSTEM_BIN = {"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"}
+
+
+@pytest.fixture(scope="session")
+def _refused(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Ahead of the real HOST_TOOLS in PATH, one that says so in the file
+    returned and fails: for what a test's child processes run."""
+    root = tmp_path_factory.mktemp("no-host-tools")
+    said = root / "refused"
+    said.touch()
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    for tool in HOST_TOOLS:
+        file = bin_dir / tool
+        file.write_text(
+            f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(said))}\n'
+            f'echo "{tool}: not in a unit test" >&2\nexit 97\n'
+        )
+        file.chmod(0o755)
+    with patch.dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}"):
+        yield said
+
+
+def _of_this_run(pid: int) -> bool:
+    """Whether the tests started *pid*, or it is gone."""
+    mine = f"LTVM_TEST_RUN={os.environ['LTVM_TEST_RUN']}".encode()
+    try:
+        with contextlib.suppress(PermissionError):
+            if mine in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                return True
+        while pid > 1 and pid != os.getpid():
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rpartition(")")[2].split()[1])
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return pid == os.getpid()
+
+
+@pytest.fixture(autouse=True)
+def _leave_the_host_alone(
+    request: pytest.FixtureRequest, _refused: Path
+) -> Iterator[None]:
+    """Fail a test that runs one of HOST_TOOLS or signals a process that is
+    not the tests' own, even if the code under test handles the error.
+    ``@pytest.mark.host_tools("podman")`` lets a test use the real one."""
+    if {"e2e", "test_e2e"}.intersection(request.node.path.parts):
+        yield
+        return
+    tried: list[str] = []
+    marks = [*request.node.iter_markers("host_tools")]
+    refused = set(HOST_TOOLS).difference(*(mark.args for mark in marks))
+    path = os.environ["PATH"]
+    if marks:
+        path = path.replace(f"{_refused.parent / 'bin'}:", "")
+    popen_init = subprocess.Popen.__init__
+
+    def refuse(what: str) -> None:
+        tried.append(what)
+        raise AssertionError(f"a unit test reached the host: {what}")
+
+    def popen(self: Any, args: Any, *pos: Any, **kw: Any) -> None:
+        one = isinstance(args, (str, bytes, os.PathLike))
+        first = kw.get("executable") or (args if one else args[0])
+        name = os.fsdecode(first)
+        if Path(name).name in refused and not kw.get("shell"):
+            path = (kw.get("env") or os.environ).get("PATH")
+            found = Path(shutil.which(name, path=path) or name)
+            if str(found.parent) in SYSTEM_BIN | {str(_refused.parent / "bin")}:
+                refuse(name if one else shlex.join(map(os.fsdecode, args)))
+        popen_init(self, args, *pos, **kw)
+
+    def signals(name: str) -> Any:
+        real = getattr(os, name)
+
+        def send(pid: int, sig: int) -> None:
+            if sig and os.path.isdir("/proc/self") and not _of_this_run(pid):
+                refuse(f"os.{name}({pid}, {sig})")
+            real(pid, sig)
+
+        return patch.object(os, name, send)
+
+    before = _refused.stat().st_size
+    with (
+        patch.dict(os.environ, PATH=path),
+        patch.object(subprocess.Popen, "__init__", popen),
+        signals("kill"),
+        signals("killpg"),
+    ):
+        yield
+    with _refused.open() as f:
+        f.seek(before)
+        tried += f.read().splitlines()
+    assert not tried, f"this test reached the host: {tried}"
+
+
 @pytest.fixture(autouse=True)
 def _block_guest_launches(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
@@ -261,6 +373,12 @@ def _block_guest_launches(
 
 
 @pytest.fixture(autouse=True)
+def _no_copy_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deploy opens an ssh connection of its own (fast_copy.session)."""
+    monkeypatch.setenv("LTVM_DEPLOY_COPY", "tar")
+
+
+@pytest.fixture(autouse=True)
 def _no_power_service(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cluster deploy and a start run a service of their own on the
     bridge, and give the guests its address over ssh."""
@@ -300,6 +418,21 @@ def _real_artifacts_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
         return real_open(path, risk, shared)
 
     monkeypatch.setattr(artifact_lock, "open_lock", open_lock)
+
+
+@pytest.fixture
+def no_room(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """The names of the files that the disk has no room for."""
+    names: set[str] = set()
+    replace = os.replace
+
+    def full(src: Any, dst: Any) -> None:
+        if Path(dst).name in names:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", full)
+    return names
 
 
 @pytest.fixture(autouse=True)
@@ -370,6 +503,8 @@ def _isolate_user_state(
     monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
     monkeypatch.setenv("LTVM_TELEMETRY", "0")
+    # A queue's end starts a process that outlives the test.
+    monkeypatch.setenv("LTVM_FORK_CACHE_IDLE", "never")
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(root / "no-such-ltvm.conf"))
     # [host] clock = auto follows the host's clock, so no host has one.
     from ltvm_pkg import qemu_run
@@ -528,9 +663,9 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
             new=_returns(_scratch(_scratch_base, "refusals") / "log.jsonl"),
         ),
         patch("ltvm_pkg.bridge_addresses.enabled", return_value=False),
-        # `ltvm clean` reads every overlay's backing file
-        # (image_store.referenced_images); the host's VMs must not
-        # decide what a test may prune.
+        # What removes artifacts reads every overlay's backing file
+        # (artifact_users); the host's VMs must not decide what a test
+        # may prune.
         patch(
             "ltvm_pkg.vm_state.OVERLAYS", _scratch(_scratch_base, "overlays")
         ),
@@ -612,6 +747,67 @@ def _isolate_cpufreq(_scratch_base: Path) -> object:
         patch("ltvm_pkg.host_cpufreq.TMPFILES", tmp / "ltvm-cpufreq.conf"),
     ):
         yield
+
+
+# What a host that is set up has, for the checks that would ask the real
+# one: whether its bridge is up, what podman says its version is.
+_SET_UP: dict[str, dict[str, Any] | None] = {
+    "qemu": {"installed": True, "version": "11.2.0", "path": "/opt/qemu"},
+    "qemu_aarch64": {"installed": True, "version": "11.2.0"},
+    "macos_qemu": None,
+    "kvm": {"available": True},
+    "bridge": {"up": True, "address": "192.168.100.1/24"},
+    "dnsmasq": {"running": True},
+    "firewall": {"active": None, "trusted": True},
+    "nat": {"masquerade": True, "subnet": "192.168.100"},
+    "ssh": {"configured": True},
+    "socket_vmnet": None,
+    "ltvm": {"installed": True, "path": "/usr/local/bin/ltvm"},
+    "podman": {"installed": True, "version": "5.4.0"},
+    "zstd": {"installed": True, "version": "1.5.5"},
+    "completion": {},
+    "skills": {"blocked": {}, "missing": {}},
+    "export_tools": {"missing": [], "note": None},
+}
+
+
+@functools.cache
+def _checks_of_a_set_up_host() -> tuple[dict[str, Any], dict[str, Any]]:
+    from ltvm_pkg import host_checks
+
+    real = host_checks.CHECKS
+    return real, {
+        k: replace(c, look=_returns(_SET_UP[k])) if k in _SET_UP else c
+        for k, c in real.items()
+    }
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep doctor and install --verify off the real host's setup.
+
+    The checks that are not in _SET_UP read files that other fixtures
+    here put in a scratch directory.  `real_host_checks` is for a test
+    that says what the others see.
+    """
+    monkeypatch.setattr(
+        "ltvm_pkg.host_checks.CHECKS", _checks_of_a_set_up_host()[1]
+    )
+
+
+@pytest.fixture
+def real_host_checks(
+    _isolate_host_checks: None, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., None]:
+    """``real_host_checks("ssh", "nat")`` has these look for themselves,
+    and without a name all of them do."""
+    real, stubs = _checks_of_a_set_up_host()
+
+    def use(*keys: str) -> None:
+        picked = {k: real[k] for k in keys or real}
+        monkeypatch.setattr("ltvm_pkg.host_checks.CHECKS", stubs | picked)
+
+    return use
 
 
 @pytest.fixture(autouse=True)
@@ -921,6 +1117,29 @@ def _no_real_node_create() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _a_host_with_64_gib(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host's memory is the same everywhere.  CI's Mac has 7 GiB, so a
+    test that made two VMs without a word about memory failed there and
+    nowhere else.  A test about the memory itself gives its own."""
+    from ltvm_pkg import mac_host, meminfo
+
+    file = tmp_path_factory.getbasetemp() / "meminfo-64g"
+    if not file.exists():
+        file.write_text(
+            f"MemTotal: {64 << 20} kB\nMemAvailable: {48 << 20} kB\n"
+        )
+    monkeypatch.setattr(meminfo, "MEMINFO", file)
+    sysctl = mac_host.sysctl_int
+    monkeypatch.setattr(
+        mac_host,
+        "sysctl_int",
+        lambda name: 64 << 30 if name == "hw.memsize" else sysctl(name),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_guest_memory_budget() -> object:
     """Keep the host's RAM out of `list` and the cluster create preflight.
 
@@ -996,6 +1215,30 @@ def _neutralize_guest_helpers() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_unmount_clients() -> object:
+    """Keep cluster mounts, deploys and suites from an ssh to fake nodes.
+
+    tests/test_deploy.py covers it.
+    """
+    with patch("ltvm_pkg.deploy.unmount_clients", new=_returns()):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _fake_nodes_are_up() -> object:
+    """A fake VM has no QEMU, which every deploy and mount asks for, and
+    no guest for a deploy's last question to it.
+
+    tests/test_lustre_mount.py covers both.
+    """
+    with (
+        patch("ltvm_pkg.lustre_mount._require_up", new=_returns()),
+        patch("ltvm_pkg.lustre_mount._leave_unmounted", new=_returns()),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_shared_nfs() -> object:
     """Keep cluster deploy from setting up NFS on fake nodes."""
     with patch("ltvm_pkg.vm_cluster._setup_shared_nfs", new=_returns(False)):
@@ -1038,13 +1281,12 @@ def _neutralize_orphan_builds() -> object:
 def _neutralize_host_clean_state() -> object:
     """Keep the host's VMs, disk and image files out of clean and builds.
 
-    `ltvm clean` lists the host's idle VMs and protects their kernels,
-    builds warn on a nearly full disk, and an image build prunes the
-    image files no overlay on the host uses.  Each has its own tests.
+    `ltvm clean` lists the host's idle VMs, builds warn on a nearly full
+    disk, and an image build prunes the image files no overlay on the
+    host uses.  Each has its own tests.
     """
     with (
         patch("ltvm_pkg.cli.clean._idle_vms", new=_returns([])),
-        patch("ltvm_pkg.cli.clean._vm_kernel_dirs", new=_returns(set())),
         patch("ltvm_pkg.cli.build._warn_low_disk", new=_returns()),
         patch("ltvm_pkg.image_build.prune_superseded", new=_returns(0)),
     ):
@@ -1133,11 +1375,104 @@ def ordinary_user(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(os, "getuid", lambda: _ORDINARY_UID)
 
 
+def mounted_src(cmd: list[str]) -> Path:
+    """The sources that a ``podman run`` of module_build mounts."""
+    [src] = [a for a in cmd if a.endswith(":/src")]
+    return Path(src.removesuffix(":/src"))
+
+
+def finish_script(cmd: list[str]) -> None:
+    """Do the last thing that the script of a ``podman run`` of
+    module_build does, which says that it got there."""
+    assert cmd[-1].endswith(" && touch /ltvm-built/yes")
+    [d] = [a for a in cmd if a.endswith(":/ltvm-built")]
+    (Path(d.removesuffix(":/ltvm-built")) / "yes").touch()
+
+
 def users_own(path: Path) -> Path:
     """*path*, which the test made, as a user's: root gives it away."""
     if path.stat().st_uid == 0:
         os.chown(path, _ORDINARY_UID, -1)
     return path
+
+
+class Owners:
+    """Who owns which file, as root sees it and sets it, in a test that
+    may run as anyone.  A file is root's until it is given away."""
+
+    USER, OTHER = 4001, 4002
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._owner: dict[tuple[int, int], int] = {}
+        # Open, so that no later file gets the inode of one given away.
+        self._held: list[int] = []
+        self.me = 0
+        self._stat = os.stat
+        fstat, lstat = os.fstat, os.lstat
+
+        def owned(real: Any) -> Any:
+            def call(*args: Any, **kw: Any) -> Any:
+                st = real(*args, **kw)
+                uid = self._owner.get((st.st_dev, st.st_ino), 0)
+                fields = {n: getattr(st, n) for n in dir(st) if n[:3] == "st_"}
+                return SimpleNamespace(**{**fields, "st_uid": uid})
+
+            return call
+
+        for name, real in (
+            ("stat", self._stat),
+            ("lstat", lstat),
+            ("fstat", fstat),
+        ):
+            monkeypatch.setattr(os, name, owned(real))
+        monkeypatch.setattr(Path, "stat", lambda p, **kw: os.stat(p, **kw))
+        monkeypatch.setattr(Path, "lstat", lambda p: os.lstat(p))
+        monkeypatch.setattr(os, "chown", self.chown)
+        monkeypatch.setattr(os, "fchown", self.chown)
+        monkeypatch.setattr(os, "geteuid", lambda: self.me)
+        monkeypatch.setattr(os, "getuid", lambda: self.me)
+
+    def chown(
+        self,
+        path: Any,
+        uid: int,
+        gid: int = -1,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        if uid == -1:
+            return
+        if isinstance(path, int):
+            # not a dup(), which would keep a lock on it held
+            path = f"/proc/self/fd/{path}"
+        flags = os.O_PATH | (0 if follow_symlinks else os.O_NOFOLLOW)
+        fd = os.open(path, flags, dir_fd=dir_fd)
+        self._held.append(fd)
+        st = self._stat(fd)
+        self._owner[st.st_dev, st.st_ino] = uid
+
+    def give_tree(self, top: Path, uid: int) -> None:
+        for p in (top, *top.rglob("*")):
+            self.chown(p, uid, follow_symlinks=False)
+
+    def of_tree(self, top: Path) -> set[int]:
+        """Who owns something in the tree at *top*."""
+        return {p.lstat().st_uid for p in (top, *top.rglob("*"))}
+
+    def close(self) -> None:
+        for fd in self._held:
+            os.close(fd)
+
+
+@pytest.fixture
+def owners(monkeypatch: pytest.MonkeyPatch) -> Iterator[Owners]:
+    """ltvm run as root, for what a command does under sudo."""
+    if not hasattr(os, "O_PATH"):
+        pytest.skip("needs O_PATH; rootful podman is Linux's as well")
+    o = Owners(monkeypatch)
+    yield o
+    o.close()
 
 
 @contextlib.contextmanager

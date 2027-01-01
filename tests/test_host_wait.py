@@ -385,6 +385,13 @@ class TestReserved:
         vm = VMInfo(name="a", ip="", mem=5, vcpus=3)
         assert launch_hold.of_counted(launch_hold.counted(vm)) == vm
 
+    def test_init_on_free_and_a_record_from_before_it(self) -> None:
+        vm = VMInfo(name="a", ip="", init_on_free=False)
+        d = launch_hold.counted(vm)
+        assert launch_hold.of_counted(d) == vm
+        del d["init_on_free"]
+        assert launch_hold.of_counted(d) == VMInfo(name="a", ip="")
+
     @pytest.mark.parametrize("bad", [float("inf"), "x", [], None])
     def test_a_size_that_is_none(self, bad: object) -> None:
         d = launch_hold.counted(VMInfo(name="a", ip=""))
@@ -460,12 +467,13 @@ class TestMixed:
         monkeypatch: pytest.MonkeyPatch,
         unmerged_first: bool,
     ) -> None:
-        budget = host_memory.MemoryBudget(3000, "MemTotal", 1000, 2.0)
+        # 6000 MiB in all: the unmerged guest counts 4000, the other 2000.
+        budget = host_memory.MemoryBudget(4000, "MemTotal", 1000, 2.0)
         monkeypatch.setattr(host_memory, "memory_budget", lambda c=None: budget)
         monkeypatch.setattr(admission, "_live_shortfall", lambda *a, **k: None)
         vms = [
-            VMInfo(name="a", ip="", mem=1000, no_ksm=unmerged_first),
-            VMInfo(name="b", ip="", mem=1000, no_ksm=not unmerged_first),
+            VMInfo(name="a", ip="", mem=2000, no_ksm=unmerged_first),
+            VMInfo(name="b", ip="", mem=2000, no_ksm=not unmerged_first),
         ]
         assert admission._memory_shortfall(*vms) is None
         vms[1].mem += 1

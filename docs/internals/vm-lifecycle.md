@@ -1,8 +1,8 @@
 # VM commands: create, start, stop, set, claims, crash dumps
 
 Read this before changing `vm_commands.py`, `vm_state.py`,
-`vm_claim.py`, `vm_owner.py`, `remote_host.py`, `host_dump.py`,
-`interrupts.py`, or adding a VM command.  Disks are in
+`vm_claim.py`, `vm_owner.py`, `node_state.py`, `remote_host.py`,
+`host_dump.py`, `interrupts.py`, or adding a VM command.  Disks are in
 [vm-disks.md](vm-disks.md), what QEMU is started with in
 [vm-launch.md](vm-launch.md) and [vm-devices.md](vm-devices.md), and
 whether the host has room in [memory-admission.md](memory-admission.md).
@@ -72,13 +72,18 @@ writing the same files ("Cannot open: File exists") and two ldconfigs
 racing on `/etc/ld.so.cache~`, each run failing on the nodes the other
 finished first.
 
-Memory snapshot and restore, `start`, `stop` and `set` take the same
-lock (`doing=` names which, written after the pid, for the refusal), so
-none runs on a VM another has in hand.  A cluster deploy holds its
+Snapshot and restore (of memory or of the root disk), `start`, `stop`,
+`reimage`, `set`, `power` and a `create` that starts a VM that is there
+take the same lock (`doing=` names which, one of `_DOINGS`,
+written after the pid, for the refusal), so none runs on a VM another
+has in hand.  A cluster deploy holds its
 nodes' locks with `deploy_locks()` from their deploys until the cluster
 record is written; a `deploy_lock()` of one of those nodes inside it,
 from any thread of the process, passes.  Nothing waits on this lock, so
-no lock order can deadlock on it.  Tests:
+no lock order can deadlock on it.  `destroy` takes none, so that
+cleaning up always works: whoever holds the lock checks that the VM is
+still there before it starts it or writes its record
+(`_refuse_destroyed`).  Tests:
 `tests/test_snapshot_locks.py`. `tests/conftest.py` points `CLAIMS_DIR`
 at a tmpdir and drops the session variables, since the suite often runs
 under an agent.  Contract: docs/VM_OWNERSHIP.md#claims.
@@ -94,6 +99,14 @@ resumes all together.  The manifest's `.info` fields must match before
 anything is stopped.  Design, measurements and the refusals:
 [docs/CLUSTER_SNAPSHOTS.md](../CLUSTER_SNAPSHOTS.md).
 
+## Records from earlier versions
+
+A VM or cluster made by an earlier ltvm works after an update, with
+nothing to convert: a field the record lacks means what ltvm did before
+it had the field, and a command that only reads writes no record.
+`tests/test_old_records.py` holds to that with records of an earlier
+ltvm.  A new field needs a default that fits them.
+
 ## VMs on other hosts
 
 `create --host` and `cluster create --node-host` make them
@@ -101,7 +114,12 @@ anything is stopped.  Design, measurements and the refusals:
 is a copy, so nothing may act on such a VM through `pid`, `log_path`,
 the QMP socket or the overlay.  `remote_host.forward()` runs the command
 on the node's host before the handler here sees it; a new VM command
-goes in its tables, or reaches the guest over ssh, or refuses.  Ask
+goes in its tables, or reaches the guest over ssh, or refuses.  start,
+stop and destroy, and their cluster forms, take VMs of several hosts:
+`on_each_host()` does each host's there, and this host's also when
+another one fails, and reports all failures in one error.  A command
+that changes the VM there takes its deploy lock here as well, since a
+mount or a deploy from here holds only that one.  Ask
 `host_of(vm)`, and `node_up()` or `node_gone()` in place of
 `is_running()`.  A create there is *tied* to its ssh (it ends when its
 stdin closes), because sshd leaves a command running when its client
@@ -120,6 +138,40 @@ once and share the host), and `LTVM_SSH_TIMEOUT` overrides both.
 with the node's name, and gives each node a backstop of that cap plus
 the kdump seeding budget (`KDUMP_SEED_BUDGET`) plus headroom, so it
 never kills a node that is up and seeding kdump.
+
+## Starting a VM that is there
+
+`vm_commands._start_vms` is the only code that launches an existing VM's
+QEMU, but for a memory restore, which loads its RAM too.  Its callers
+hold the VM's lock:
+
+- `start`, and `create` of a name that is taken, through `_start`.  A VM
+  that runs is left alone, whoever has claimed it, also when it goes down
+  a moment later: its lock was not taken.  One that is powered off is
+  powered on.
+  Several are launched one after another and boot at the same time, each
+  waited for in a thread of its own.  A launch that fails ends the
+  launches, not the boots before it, and one error has all the failures.
+- A snapshot or restore of the root disk, and `reimage`, through
+  `_while_stopped`: it stops the VM for the change and starts it again,
+  also when the change fails, if it was running and powered on.  The VM's
+  room on the host stays reserved meanwhile (`admission.keep_room`), so a
+  host that fills up does not leave it down.  A fork needs more when it
+  boots again, all of its RAM, and is not stopped before it has that.
+  When the start fails too, one error names both failures and says
+  whether the disk was changed.
+
+The record is read again under the lock, and the owner, the claim and the
+VM's identity are checked again (`_recheck`).  `reimage` leaves the VM
+stopped when it has swapped the disk but could not write the record
+(`_Unfit`): the old record would boot the new disk with the old kernel.
+
+The command line asks `boot_privileges` (`cli/util.py`) first: for the
+claims, then for root, and under sudo it goes on as the VMs' owner.  A
+root disk command on a powered-off VM is refused, since its QEMU has the
+disk open and a restart would power it on.  `tests/test_one_start.py`
+runs each of these commands through the same cases; a new command that
+starts a VM goes in its table.
 
 ## Stopping
 
@@ -146,7 +198,8 @@ VM, gives it a new root disk from T's image, and starts it.  Its name,
 addresses, size, variant and data disks stay, so a Lustre server changes
 distro with its targets as they are.  Everything on the old root disk
 goes, its snapshots with it.  The new disk is made before the VM stops,
-so a target without an image leaves the VM as it was.  In a cluster,
+so a target without an image leaves the VM as it was, and so does a host
+without room for a VM that was down.  In a cluster,
 follow it with `cluster deploy --node <name>`, which writes the
 cluster's configuration back.
 

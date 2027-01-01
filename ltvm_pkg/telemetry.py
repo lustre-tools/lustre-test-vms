@@ -68,7 +68,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import site_config
+from . import meminfo, site_config
 
 log = logging.getLogger("ltvm.telemetry")
 
@@ -541,22 +541,8 @@ def _host_os() -> tuple[str | None, str | None]:
 
 
 def _ram_gb() -> int | None:
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) // (1024 * 1024)
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        out = subprocess.run(
-            ["sysctl", "-n", "hw.memsize"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        return int(out.stdout.strip()) // (1024**3)
-    except (subprocess.SubprocessError, OSError, ValueError):
-        return None
+    total = meminfo.total()
+    return None if total is None else total >> 30
 
 
 def _qemu_version() -> str | None:

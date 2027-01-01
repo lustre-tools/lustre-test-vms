@@ -21,6 +21,8 @@ from ltvm_pkg import cli as cli_mod
 from ltvm_pkg import release_package as rp
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK, cmd_fetch
 from ltvm_pkg.cli.util import read_release_tag
+from ltvm_pkg.image_store import current_image
+from ltvm_pkg.vm_state import VMInfo
 from tests.test_package import needs_host_tools
 
 pytestmark = needs_host_tools
@@ -38,7 +40,7 @@ class Releases:
     def __init__(self, tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.tmp = tmp
         self.files: dict[str, Path] = {}
-        monkeypatch.setattr(rp, "_download", self._download)
+        monkeypatch.setattr(rp.download, "to_file", self._download)
 
     def _download(self, url: str, dest: Path, **kw: Any) -> None:
         dest.write_bytes(self.files[url].read_bytes())
@@ -133,9 +135,6 @@ def root(tmp_targets: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(cli_mod, "_gh_api", lambda endpoint: {"assets": []})
     monkeypatch.setattr(rp, "_ensure_podman", lambda: None)
     monkeypatch.setattr(rp, "load_container_archive", lambda *a: "abc")
-    monkeypatch.setattr(
-        "ltvm_pkg.kernel_store.referenced_kernels", lambda: (set(), set())
-    )
     return tmp_targets / "artifacts" / "rocky9" / "x86_64"
 
 
@@ -455,6 +454,30 @@ def test_a_link_where_the_release_has_a_directory_is_replaced(
         assert (elsewhere / "meta.json").exists()
     lnet = root / "kernels" / KDIR[K7] / "modules/lib/lnet.ko"
     assert lnet.read_text() == "module b2"
+
+
+def test_a_vm_made_during_the_download_keeps_its_image(
+    root: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """And the container tag stays with the release that stays."""
+    assert releases.fetch(K7) == EXIT_OK
+    image = current_image(root / "images" / KDIR[K7])
+    real = rp._untar_zstd
+
+    def untar(tarball: Path, dest: Path) -> None:
+        real(tarball, dest)
+        VMInfo(name="co1-new", ip="", image=str(image)).save()
+
+    monkeypatch.setattr(rp, "_untar_zstd", untar)
+    loaded: list[Any] = []
+    monkeypatch.setattr(
+        rp, "load_container_archive", lambda *a: str(loaded.append(a))
+    )
+    again = {"replace": True, "force": True}
+    assert releases.fetch(K7, build="b2", **again) == EXIT_ERROR
+    assert image is not None and image.read_text() == "image b1"
+    assert (root / "container" / "image.tar").read_text() == "container b1"
+    assert not loaded
 
 
 def test_a_fetch_removes_what_a_killed_one_left(

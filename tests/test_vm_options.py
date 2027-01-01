@@ -94,6 +94,8 @@ CASES = [
     Case(["--no-page-reporting"], ["--no-page-reporting"], alone=True),
     Case(["--guest-reclaim"], ["--guest-reclaim"], alone=True),
     Case(["--no-guest-reclaim"], ["--no-guest-reclaim"]),
+    Case(["--init-on-free"], ["--init-on-free"], alone=True),
+    Case(["--no-init-on-free"], ["--no-init-on-free"]),
     Case(["--kdump"], ["--kdump"]),
     Case(["--no-kdump"], ["--no-kdump"], alone=True),
     Case(["--p2pmem", "64M"], ["--p2pmem", "64M"]),
@@ -133,15 +135,14 @@ def create(
     monkeypatch.setattr(vm_cluster, "_run_prefixed", child)
     monkeypatch.setattr(cli_cluster, "_cluster_privileges", refuse_nothing)
     # What this host has room for, and can do, is not the subject.
-    monkeypatch.setattr(
-        vm_cluster, "_require_cluster_memory", lambda *_a, **_kw: {}
-    )
+    monkeypatch.setattr(vm_cluster, "_node_memory", lambda *_a, **_kw: {})
     monkeypatch.setattr(vm_cluster, "host_node_problem", refuse_nothing)
     monkeypatch.setattr(vm_cluster, "shared_numa_problem", refuse_nothing)
     monkeypatch.setattr(vm_cluster.shmrdma_req, "refusal", refuse_nothing)
     for check in ("disk_problem", "platform_problem", "shared_create_problem"):
         monkeypatch.setattr(whpx, check, refuse_nothing)
     monkeypatch.setattr(whpx_create, "disk_room", lambda *_a: {})
+    monkeypatch.setattr(whpx_create, "cluster_memory", refuse_nothing)
     monkeypatch.setattr(remote_host, "mirror_record", refuse_nothing)
 
     def run(*words: str) -> dict[str, list[str]]:

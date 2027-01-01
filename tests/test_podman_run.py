@@ -20,14 +20,17 @@ import resource
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import podman_run
+from ltvm_pkg import build_timeout, interrupts, podman_run
 from ltvm_pkg.podman_run import (
     _stderr_matches_cleanup_eof,
     run_podman_with_cleanup,
@@ -55,7 +58,9 @@ class TestCidfileInjection:
         class FakeProc:
             pid = 12345
 
-            def wait(self) -> int:  # pragma: no cover - trivial
+            def wait(
+                self, timeout: float | None = None
+            ) -> int:  # pragma: no cover - trivial
                 return 0
 
             def poll(self) -> int | None:  # pragma: no cover
@@ -98,7 +103,7 @@ class TestCidfileInjection:
         class FakeProc:
             pid = 12345
 
-            def wait(self) -> int:
+            def wait(self, timeout: float | None = None) -> int:
                 return 0
 
             def poll(self) -> int | None:
@@ -121,7 +126,7 @@ class TestCidfileInjection:
         class FakeProc:
             pid = 12345
 
-            def wait(self) -> int:
+            def wait(self, timeout: float | None = None) -> int:
                 return 0
 
             def poll(self) -> int | None:
@@ -189,6 +194,19 @@ esac
 """
 
 
+def _fake_podman(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str = FAKE_PODMAN
+) -> Path:
+    """Put it on the PATH.  Returns its log."""
+    podman = tmp_path / "podman"
+    podman.write_text(script)
+    podman.chmod(0o755)
+    log = tmp_path / "log"
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    return log
+
+
 class TestContainerInterrupted:
     """A killed make leaves its targets half written, so the container
     is interrupted, and given time, before it is removed."""
@@ -196,12 +214,7 @@ class TestContainerInterrupted:
     def _calls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *args: str
     ) -> list[str]:
-        podman = tmp_path / "podman"
-        podman.write_text(FAKE_PODMAN)
-        podman.chmod(0o755)
-        log = tmp_path / "log"
-        monkeypatch.setenv("FAKE_LOG", str(log))
-        monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+        log = _fake_podman(tmp_path, monkeypatch)
 
         def interrupt_when_running() -> None:
             deadline = time.monotonic() + 10
@@ -233,6 +246,112 @@ class TestContainerInterrupted:
         run, remove = self._calls(tmp_path, monkeypatch, "--pid=host")
         assert "private" not in run
         assert remove == "rm -f --time 0 cid123"
+
+
+class TestStopped:
+    """Whatever ends a build, and whenever: nothing of it stays."""
+
+    @pytest.fixture(autouse=True)
+    def own_handlers(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        # One that the helper misses fails the test, not the run.
+        old = {
+            s: signal.signal(s, signal.default_int_handler)
+            for s in interrupts.SIGNALS
+        }
+        for name in ("stdout", "stderr"):
+            monkeypatch.setattr(sys, name, getattr(sys, name))
+        yield
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+    @pytest.mark.parametrize("sig", interrupts.SIGNALS)
+    def test_by_a_signal_while_podman_starts(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        sig: signal.Signals,
+    ) -> None:
+        """It comes before the process is known, and the container is made
+        only after that."""
+        log = _fake_podman(
+            tmp_path,
+            monkeypatch,
+            FAKE_PODMAN.replace(
+                "    echo cid123", "    sleep 0.8; echo cid123"
+            ),
+        )
+        popen = subprocess.Popen
+
+        def interrupted(cmd: list[str], **kw: Any) -> Any:
+            proc = popen(cmd, **kw)
+            if cmd[1] == "run":
+                os.kill(os.getpid(), sig)
+                time.sleep(0.01)
+            return proc
+
+        monkeypatch.setattr(podman_run.subprocess, "Popen", interrupted)
+        with pytest.raises((KeyboardInterrupt, SystemExit)) as e:
+            run_podman_with_cleanup(["podman", "run", "img"])
+        if sig != signal.SIGINT:
+            assert e.value.args == (128 + sig,)
+        assert log.read_text().splitlines()[-1] == "rm -f --time 0 cid123"
+
+    def test_a_container_made_while_podman_is_killed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log = _fake_podman(tmp_path, monkeypatch)
+        monkeypatch.setattr(podman_run, "_CREATE_SECONDS", 0)
+        cids: list[Path] = []
+        popen, killpg = subprocess.Popen, os.killpg
+
+        def run(cmd: list[str], **kw: Any) -> Any:
+            if cmd[1] != "run":
+                return popen(cmd, **kw)
+            cids.append(Path(cmd[cmd.index("--cidfile") + 1]))
+            proc = popen(["sleep", "30"], **kw)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.01)
+            return proc
+
+        def kill(pid: int, sig: int) -> None:
+            cids[0].write_text("late456")
+            killpg(pid, sig)
+
+        monkeypatch.setattr(podman_run.subprocess, "Popen", run)
+        monkeypatch.setattr(podman_run.os, "killpg", kill)
+        with pytest.raises(KeyboardInterrupt):
+            run_podman_with_cleanup(["podman", "run", "img"])
+        assert log.read_text().splitlines() == ["rm -f --time 0 late456"]
+
+    def test_when_podman_hangs_past_the_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log = _fake_podman(tmp_path, monkeypatch)
+        monkeypatch.setattr(build_timeout, "_PODMAN_SECONDS", 0)
+        cmd = ["podman", "run", *build_timeout.podman_args(1), "img"]
+        assert build_timeout.podman_args(0) == []
+        t0 = time.monotonic()
+        run_podman_with_cleanup(cmd)
+        assert time.monotonic() - t0 < 8
+        assert log.read_text().splitlines()[-1] == "rm -f --time 0 cid123"
+
+    def test_nohup_stays(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        log = _fake_podman(tmp_path, monkeypatch)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+        def hang_up() -> None:
+            while not log.exists():
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGHUP)
+            Path(f"{log}.gone").touch()
+
+        t = threading.Thread(target=hang_up)
+        t.start()
+        r = run_podman_with_cleanup(["podman", "run", "img"])
+        t.join()
+        assert r.returncode == 0
 
 
 class TestCleanupEofDetection:

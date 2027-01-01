@@ -393,7 +393,8 @@ def _deploy_busy(
             f"stop it), then deploy again"
         )
     return DeployInProgress(
-        f"{vm} is busy: a {theirs} of it is running{who}; let it finish "
+        f"{vm} is busy: {'an' if theirs[0] in 'aeiou' else 'a'} {theirs} "
+        f"of it is running{who}; let it finish "
         f"(or stop it), then {doing} it again"
     )
 
@@ -410,15 +411,19 @@ def _holder(fd: int) -> tuple[str, str]:
     return pid, doing if doing in _DOINGS else "deploy"
 
 
-# What may hold a VM's deploy lock, as the refusal names it.
+# What may hold a VM's deploy lock, as the refusal names it.  An ltvm
+# that does not know a word here calls it a deploy.
 _DOINGS = (
     "deploy",
     "snapshot",
     "restore",
     "start",
     "stop",
+    "reimage",
     "set",
     "power",
+    "mount",
+    "unmount",
 )
 
 # VMs whose deploy lock this process holds through deploy_locks(): a
@@ -445,11 +450,13 @@ def deploy_lock(
     file, so the refusal can name it.  Without a usable claims directory
     the deploy goes ahead unlocked, as before.
 
-    Snapshot, restore, start, stop and set take it too (*doing* names
-    which in the refusal), so none of them runs on a VM another has in
-    hand.  Inside this process's deploy_locks() for *vm* it is already
-    held and is not taken again.
+    What else takes it is in _DOINGS (*doing* names which, in the
+    refusal), so none of them runs on a VM another has in hand.  Inside
+    this process's deploy_locks() for *vm* it is already held and is not
+    taken again.
     """
+    if doing not in _DOINGS:
+        raise ValueError(f"{doing!r} is not in vm_claim._DOINGS")
     with _held_mutex:
         inside = vm in _held
     if inside:
@@ -697,6 +704,16 @@ def forget(vm: str) -> None:
         with _locked(vm, create=False) as fd:
             if fd is not None:
                 _write(fd, None)
+
+
+def clear(stale: Claim) -> bool:
+    """Clear a claim whose session has gone.  False if it is no longer
+    there: somebody may have claimed the VM since it was looked at."""
+    with _locked(stale.vm, create=False) as fd:
+        if fd is None or _read(fd, stale.vm) != stale:
+            return False
+        _write(fd, None)
+    return True
 
 
 def _held_message(c: Claim, verb: str) -> str:
