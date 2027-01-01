@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_setup, vm_net
+from ltvm_pkg import host_checks, host_setup, vm_net
 
 # What `ss -Hlntup` printed on a Rocky 9 host an older ltvm set up.
 SS_LEGACY = """\
@@ -289,9 +289,14 @@ class TestSelinuxLabel:
 
 
 class TestVerifyDnsmasq:
+    @pytest.fixture(autouse=True)
+    def _linux(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(host_checks, "is_macos", lambda: False)
+        monkeypatch.setattr(host_checks, "PROC_UDP", tmp_path / "udp")
+
     def test_reports_ltvm_dnsmasq(self, paths) -> None:
         with patch.object(host_setup, "_run_quiet", return_value=_done(0)):
-            v = host_setup._verify_dnsmasq()
+            v = host_checks._look_dnsmasq("192.168.200")
         assert v == {"running": True, "service": "ltvm-dnsmasq.service"}
 
     def test_old_layout_is_named(self, paths) -> None:
@@ -302,7 +307,7 @@ class TestVerifyDnsmasq:
             return _done(0 if cmd[-1] == "dnsmasq" else 3)
 
         with patch.object(host_setup, "_run_quiet", side_effect=side):
-            v = host_setup._verify_dnsmasq()
+            v = host_checks._look_dnsmasq("192.168.200")
         assert v["legacy"] and v["running"]
         assert v["service"] == "dnsmasq.service"
 
@@ -314,7 +319,20 @@ class TestVerifyDnsmasq:
             return _done(0 if cmd[-1] == "dnsmasq" else 3)
 
         with patch.object(host_setup, "_run_quiet", side_effect=side):
-            assert host_setup._verify_dnsmasq()["running"] is False
+            assert host_checks._look_dnsmasq("192.168.200")["running"] is False
+
+    def test_a_container_without_systemd_has_its_own(
+        self, paths, tmp_path: Path
+    ) -> None:
+        """Regression: doctor asks now, and a container whose setup
+        starts dnsmasq itself was fine before."""
+        mine = "   1: 01C8A8C0:0035 00000000:0000 07\n"  # 192.168.200.1:53
+        other = "   1: 0100007F:0035 00000000:0000 07\n"
+        for line, running in ((mine, True), (other, False)):
+            (tmp_path / "udp").write_text(f"  sl  local_address\n{line}")
+            with patch.object(host_setup, "_run_quiet", return_value=_done(3)):
+                seen = host_checks._look_dnsmasq("192.168.200")
+            assert seen["running"] is running
 
 
 class TestReloadDns:

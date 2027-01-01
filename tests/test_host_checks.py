@@ -191,7 +191,7 @@ def older(linux: None, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_a_host_an_older_ltvm_set_up_has_no_issue(
-    older: None,
+    older: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Its VMs run.  What newer installs add is advice, as scripts stop
     on doctor's exit code."""
@@ -199,6 +199,103 @@ def test_a_host_an_older_ltvm_set_up_has_no_issue(
     assert [f.lines for f in found if f.level == ISSUE] == []
     advised = {f.lines[0].split(":")[0] for f in found if f.level == ADVICE}
     assert {"slow", "off", "low", "vhost-net"} <= advised
+
+    results = host_checks.verify(NET)
+    assert results["all_ok"] is True
+    host_checks.print_verify(results)
+    assert "All checks passed." in capsys.readouterr().out
+
+
+# ── install --verify ─────────────────────────────────────
+
+# The keys of `install --verify --json` on Linux before doctor and it
+# had one list.
+KEYS: dict[str, set[str]] = {
+    "qemu": {"installed", "version", "path"},
+    "qemu_aarch64": {"installed", "version"},
+    "kvm": {"available"},
+    "bridge": {"up", "address"},
+    "dnsmasq": {"running", "service"},
+    "firewall": {"active", "trusted"},
+    "nat": {"masquerade", "subnet"},
+    "ssh": {"configured"},
+    "ltvm": {"installed", "path"},
+    "podman": {"installed", "version"},
+    "zstd": {"installed", "version"},
+    "completion": set(),
+    "unprivileged_vms": {"ready", "helper", "problems"},
+}
+
+
+def test_verify_keeps_its_keys(
+    linux: None,
+    real_host_checks: Callable[..., None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_host_checks(*KEYS)
+    no = type("R", (), {"returncode": 1, "stdout": "", "stderr": ""})
+    monkeypatch.setattr(host_setup, "_run_quiet", lambda *a, **k: no)
+    monkeypatch.setattr(
+        "ltvm_pkg.host_firewall.status",
+        lambda: {"active": None, "trusted": True},
+    )
+    monkeypatch.setattr(host_checks, "ROOT_SSH_CONFIG", str(tmp_path / "no"))
+    monkeypatch.setattr(host_checks, "PROC_UDP", tmp_path / "no")
+    results = host_checks.verify(NET)
+    assert isinstance(results["all_ok"], bool)
+    for key, parts in KEYS.items():
+        assert parts <= results[key].keys(), key
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_a_mac_passes_without_its_dnsmasq_job(
+    monkeypatch: pytest.MonkeyPatch,
+    real_host_checks: Callable[..., None],
+    capsys: pytest.CaptureFixture[str],
+    loaded: bool,
+) -> None:
+    """VMs run there without names, and verify has never asked."""
+    monkeypatch.setattr(host_checks, "is_macos", lambda: True)
+    monkeypatch.setattr(host_setup, "_host_qemu_arch", lambda: "aarch64")
+    monkeypatch.setattr(host_setup, "_dnsmasq_daemon_loaded", lambda: loaded)
+    real_host_checks("kvm", "bridge", "dnsmasq", "nat", "ssh")
+    results = host_checks.verify(NET)
+    for key in ("bridge", "dnsmasq", "nat", "ssh"):
+        assert results[key]["note"] == "not required on macOS"
+    assert results["dnsmasq"]["running"] is results["all_ok"] is True
+    host_checks.print_verify(results)
+    said = capsys.readouterr().out
+    assert ("VMs do not find each other by name" in said) is not loaded
+
+
+@pytest.mark.parametrize(
+    ("key", "data"),
+    [
+        ("nat", {"masquerade": False, "subnet": NET}),
+        ("ssh", {"configured": False}),
+        ("ltvm", {"installed": False, "path": None}),
+        ("zstd", {"installed": False, "version": None}),
+    ],
+)
+def test_verify_still_fails_for_what_is_advice_to_doctor(
+    linux: None, monkeypatch: pytest.MonkeyPatch, key: str, data: dict[str, Any]
+) -> None:
+    """It answers "is all of the install there", and doctor "do VMs
+    run"."""
+    checks = dict(host_checks.CHECKS)
+    checks[key] = replace(checks[key], look=lambda _subnet: data)
+    monkeypatch.setattr(host_checks, "CHECKS", checks)
+    assert _levels(key, data) == {ADVICE}
+    assert host_checks.verify(NET)["all_ok"] is False
+
+
+def test_a_check_that_fails_verify_is_one_that_always_did(
+    linux: None,
+) -> None:
+    required = {k for k, c in host_checks.CHECKS.items() if c.required}
+    always = set(KEYS) - {"completion", "unprivileged_vms"}
+    assert required == always | {"socket_vmnet"}
 
 
 def test_windows_runs_the_vms_where_there_is_no_kvm(

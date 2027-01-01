@@ -990,7 +990,7 @@ class TestVerifyReporting:
     def test_stale_is_surfaced_as_a_warning(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         r = _all_ok_result()
@@ -1005,7 +1005,7 @@ class TestVerifyReporting:
     def test_current_shells_are_listed_on_one_line(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         r = _all_ok_result()
@@ -1019,7 +1019,7 @@ class TestVerifyReporting:
     def test_no_supported_shell_is_not_a_warning(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         r = _all_ok_result()
@@ -1033,7 +1033,7 @@ class TestVerifyReporting:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """An older cached result, or a caller that built its own."""
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         print_verify(_all_ok_result())

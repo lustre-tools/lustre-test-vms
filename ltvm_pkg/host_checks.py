@@ -33,10 +33,14 @@ from . import (
 )
 from . import host_setup_version as hsv
 from .findings import (
+    ADVICE,
+    FACT,
+    ISSUE,
     Finding,
     advice,
     fact,
     issue,
+    settle,
 )
 from .host_setup import is_macos
 from .qemu_run import hvf_el2_supported, qemu_supports_hvf_vgic
@@ -277,10 +281,8 @@ def _dns_at(address: str) -> bool:
 
 def _look_dnsmasq(subnet: str) -> Data:
     if is_macos():
-        return {
-            "running": host_setup._dnsmasq_daemon_loaded(),
-            "service": host_setup.DNSMASQ_PLIST_LABEL,
-        }
+        loaded = host_setup._dnsmasq_daemon_loaded()
+        return {"running": True, "loaded": loaded, **NOT_ON_MACOS}
     active = partial(host_setup._systemctl_ok, "is-active", "--quiet")
     unit = host_setup.LTVM_DNSMASQ_UNIT
     if active(unit):
@@ -298,6 +300,18 @@ def _look_dnsmasq(subnet: str) -> Data:
 
 
 def _say_dnsmasq(data: Data) -> Iterator[Finding]:
+    """A Mac's VMs run without it, and only lack each other's names."""
+    if data.get("note"):
+        name = host_setup.DNSMASQ_PLIST_LABEL
+        if data.get("loaded", True):
+            yield fact(f"dnsmasq: {data['note']}")
+        else:
+            yield fact(
+                f"note: dnsmasq: {data['note']}, but {name} is not loaded, "
+                f"so VMs do not find each other by name; {_install()} "
+                f"loads it"
+            )
+        return
     unit = host_setup.LTVM_DNSMASQ_UNIT
     how = _install(" --network")
     service = data.get("service", unit)
@@ -773,3 +787,39 @@ def findings(subnet: str) -> Iterator[Finding]:
         data = check.look(subnet)
         if data is not None:
             yield from check.say(data)
+
+
+def verify(subnet: str = host_setup.DEFAULT_SUBNET) -> Data:
+    """What every check sees, and whether the required ones are all well:
+    `install --verify --json`."""
+    results: Data = {}
+    all_ok = True
+    for key, check in CHECKS.items():
+        data = check.look(subnet)
+        if data is None:
+            continue
+        results[key] = data
+        if check.required:
+            all_ok &= all(f.level == FACT for f in check.say(data))
+    results["all_ok"] = all_ok
+    return results
+
+
+def print_verify(results: Data) -> None:
+    """verify()'s results in words, whichever of them are there."""
+    settle(
+        (
+            f
+            for k, c in CHECKS.items()
+            if k in results
+            for f in c.say(results[k])
+        ),
+        fix=False,
+        say=lambda line: print(f"  {line}"),
+        marks=dict.fromkeys((ADVICE, ISSUE), "WARNING: "),
+    )
+    print()
+    if results["all_ok"]:
+        print("All checks passed.")
+    else:
+        print("Some checks failed -- re-run setup for missing components.")

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import platform
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ltvm_pkg.host_checks import print_verify, verify
 from ltvm_pkg.host_setup import (
     SSH_BLOCK_MARKER,
     HostInfo,
@@ -23,9 +25,7 @@ from ltvm_pkg.host_setup import (
     _translate_pkgs,
     check_kvm,
     check_prerequisites,
-    print_verify,
     setup_ssh,
-    verify,
 )
 from tests.host_marks import x86_host  # noqa: F401
 
@@ -545,6 +545,18 @@ def _mock_completed(returncode: int = 0, stdout: str = "") -> MagicMock:
     return r
 
 
+@pytest.fixture
+def linux_checks(
+    real_host_checks: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The checks that ask the tools these tests replace, on Linux."""
+    real_host_checks(
+        "qemu", "kvm", "bridge", "dnsmasq", "nat", "ssh", "ltvm", "podman"
+    )
+    monkeypatch.setattr("ltvm_pkg.host_checks.is_macos", lambda: False)
+
+
+@pytest.mark.usefixtures("linux_checks")
 class TestVerify:
     def _patch_all_ok(self) -> dict:
         """Return a dict of patch kwargs representing a fully healthy host."""
@@ -590,7 +602,7 @@ class TestVerify:
                 return_value="9.2.2",
             ),
             patch(
-                "ltvm_pkg.host_setup.Path",
+                "ltvm_pkg.host_checks.Path",
                 side_effect=lambda p: (
                     ssh_mock
                     if p == "/root/.ssh/config"
@@ -643,7 +655,7 @@ class TestVerify:
                 "ltvm_pkg.host_setup._qemu_installed_version", return_value=None
             ),
             patch(
-                "ltvm_pkg.host_setup.Path",
+                "ltvm_pkg.host_checks.Path",
                 side_effect=lambda p: (
                     ssh_mock
                     if p == "/root/.ssh/config"
@@ -660,10 +672,6 @@ class TestVerify:
         assert result["qemu"]["installed"] is False
         assert result["all_ok"] is False
 
-    @pytest.mark.skipif(
-        platform.system() == "Darwin",
-        reason="verify() KVM check is Linux-only",
-    )
     def test_kvm_missing(self) -> None:
         """all_ok=False when /dev/kvm is absent."""
         ssh_mock = MagicMock()
@@ -694,7 +702,7 @@ class TestVerify:
                 "ltvm_pkg.host_setup._qemu_installed_version",
                 return_value="9.2.2",
             ),
-            patch("ltvm_pkg.host_setup.Path", side_effect=_path_side),
+            patch("ltvm_pkg.host_checks.Path", side_effect=_path_side),
             patch(
                 "ltvm_pkg.host_setup._run_quiet", side_effect=_run_quiet_side
             ),
@@ -719,7 +727,7 @@ class TestVerify:
                 "ltvm_pkg.host_setup._qemu_installed_version", return_value=None
             ),
             patch(
-                "ltvm_pkg.host_setup.Path",
+                "ltvm_pkg.host_checks.Path",
                 side_effect=lambda p: (
                     ssh_mock
                     if p == "/root/.ssh/config"
@@ -1626,10 +1634,8 @@ class TestNatMasqueradePresent:
             assert _nat_masquerade_present("192.168.100") is None
 
 
+@pytest.mark.usefixtures("linux_checks")
 class TestVerifyReportsNat:
-    @pytest.mark.skipif(
-        platform.system() == "Darwin", reason="NAT is Linux-only"
-    )
     def test_missing_nat_fails_the_overall_check(self) -> None:
         """A host with a bridge, dnsmasq and no NAT used to report
         "All checks passed" while no VM could reach anything off-host."""
@@ -1653,7 +1659,7 @@ class TestVerifyReportsNat:
                 return_value="9.2.2",
             ),
             patch(
-                "ltvm_pkg.host_setup.Path",
+                "ltvm_pkg.host_checks.Path",
                 side_effect=lambda p: (
                     ssh_mock
                     if p == "/root/.ssh/config"
@@ -1901,8 +1907,6 @@ class TestPackagedLinuxQemu:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
-
         monkeypatch.setattr(platform, "machine", lambda: "aarch64")
         r = _all_ok_result()
         r["qemu"]["installed"] = False

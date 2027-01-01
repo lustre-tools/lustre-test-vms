@@ -1,7 +1,7 @@
 """Host-setup and self-update subcommands, plus the create / destroy
 / doctor thin wrappers (root-gated VM lifecycle entry points).
 
-``cmd_setup`` wraps ``host_setup.run_setup`` / ``host_setup.verify``.
+``cmd_setup`` wraps ``host_setup.run_setup`` / ``host_checks.verify``.
 ``cmd_update`` pulls the ltvm repo with --ff-only, refreshes
 ``_build_info.py`` so the next invocation reports the new git hash
 without a reload, and reruns ``ltvm install`` for any new host steps.
@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg import host_setup
+from ltvm_pkg import host_checks, host_setup
 from ltvm_pkg.cli.shared_args import (
     ParentParsers,
     Subparsers,
@@ -214,13 +214,13 @@ def cmd_setup(args: argparse.Namespace) -> int:
                 if host_setup.is_macos()
                 else host_setup.choose_subnet(args.subnet)
             )
-            results = host_setup.verify(subnet=subnet)
+            results = host_checks.verify(subnet=subnet)
         except Exception as e:
             return _error(str(e), use_json)
         if use_json:
             print(json.dumps(results, indent=2))
         else:
-            host_setup.print_verify(results)
+            host_checks.print_verify(results)
         return EXIT_OK if results["all_ok"] else EXIT_ERROR
 
     try:
