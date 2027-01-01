@@ -562,7 +562,7 @@ def restore(
 ) -> Path | None:
     from contextlib import redirect_stdout
 
-    from .setup_import import _names, _run
+    from .setup_import import _names, _run, mount_command
 
     if dry_run:
         materialize(z, doc, index, None)
@@ -604,5 +604,5 @@ def restore(
             _run(cmd)
         return root
     if fs["mounted"]:
-        _run(["cluster", "llmount", name] if cluster else ["llmount", name])
+        _run(mount_command(doc, name))
     return root

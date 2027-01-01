@@ -34,6 +34,8 @@ ltvm ran a suite with `--real-nids` may still have it on.
   node do not take the option.
 - `suite queue`, `suite flake` and `bisect` make their own VMs, where it is
   off. Give them the option each time; a queue's `--resume` keeps it.
+- `ltvm export` records it for a setup that is mounted, and `ltvm import`
+  then mounts the copy with them.
 
 ## What Lustre needs
 
