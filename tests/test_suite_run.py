@@ -2199,15 +2199,26 @@ class TestCmdCollect:
 
 @pytest.mark.parametrize("command", ["run --wait", "collect"])
 @pytest.mark.parametrize(
-    ("kind", "times"), [("vm", {"39r": [12], "42a": [30]}), ("cluster", {})]
+    ("kind", "nodes", "options", "key"),
+    [
+        ("vm", "co1-single", {}, "ldiskfs"),
+        ("cluster", "co9-c1 co9-oss1", {}, None),
+        # A cluster's run, collected by the name of its node.
+        ("vm", "co9-c1 co9-oss1", {}, None),
+        # As the queue files a shape with slow=1.
+        ("vm", "co1-single", {"slow": True}, "ldiskfs@single:slow=1"),
+        ("vm", "co1-single", {"env": ["SLOW=yes"]}, "ldiskfs@single:slow=1"),
+    ],
 )
-def test_a_clusters_times_are_not_a_single_vms(
+def test_times_go_where_a_queues_plan_looks_for_them(
     vm_target: suite_run.SuiteTarget,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     command: str,
     kind: str,
-    times: dict[str, list[int]],
+    nodes: str,
+    options: dict[str, Any],
+    key: str | None,
 ) -> None:
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
     monkeypatch.chdir(tmp_path)
@@ -2219,6 +2230,13 @@ def test_a_clusters_times_are_not_a_single_vms(
     def collect(t: Any, rid: str, dest: Path, *a: Any, **kw: Any) -> None:
         (dest / "logs").mkdir(parents=True)
         shutil.copy(FIXTURE, dest / "logs" / "results.yml")
+        boots = "".join(f"{n}=b0\n" for n in nodes.split())
+        (dest / "boots").write_text(boots)
+        (dest / "run.sh").write_text(
+            suite_run.run_script(
+                rid, "/lib", "sanity", suite_run.RunOptions(**options)
+            )
+        )
 
     monkeypatch.setattr(suite_run, "collect", collect)
     if command == "collect":
@@ -2231,8 +2249,10 @@ def test_a_clusters_times_are_not_a_single_vms(
         monkeypatch.setattr(suite_run, "require_free", lambda *a: None)
         monkeypatch.setattr(suite_run, "start", lambda *a, **kw: None)
         suite_run.cmd_suite_run(_run_args(wait=True))
-    got = suite_plan.TimingStore().durations("ldiskfs", "sanity")
-    assert {t: got[t] for t in got if t in ("39r", "42a")} == times
+    got = suite_plan.TimingStore().load()["fstypes"]
+    assert list(got) == ([key] if key else [])
+    if key:
+        assert got[key]["sanity"]["39r"] == [12]
 
 
 def test_cli_maps_a_missing_target_to_not_found(

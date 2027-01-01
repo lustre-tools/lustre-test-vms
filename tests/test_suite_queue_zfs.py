@@ -42,7 +42,10 @@ def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def _plan(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], *extra: str
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    *extra: str,
+    suite: str = "fixture",
 ) -> tuple[dict[str, Any], str]:
     tree = _tree(
         tmp_path,
@@ -51,7 +54,7 @@ def _plan(
             "fixture.d/test_2.ltsh": HEADER,
         },
     )
-    argv = ["suite", "queue", "fixture", "--lustre-tree", str(tree)]
+    argv = ["suite", "queue", suite, "--lustre-tree", str(tree)]
     args = ltvm.build_parser().parse_args(
         [*argv, "--dry-run", "--json", *extra]
     )
@@ -162,6 +165,23 @@ def test_a_header_run_time_reaches_the_plan(
     weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}
     assert weights["2"] == 77.0
     assert weights["1"] == suite_plan.DEFAULT_SUBTEST_SECONDS
+
+
+def test_an_ldiskfs_shape_of_a_zfs_queue_has_its_times(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They are under its own backend, not under the queue's."""
+    monkeypatch.setattr(queue_plan, "zfs_shape_problem", lambda *_: None)
+    key = "ldiskfs@cluster:zfs=-1"
+    (tmp_path / "timings.json").write_text(
+        json.dumps({"version": 2, "fstypes": {key: {"fixture": {"1": [500]}}}})
+    )
+    shape = ("--shape", "alt=cluster:mdt_fs=ldiskfs,ost_fs=ldiskfs")
+    plan, _ = _plan(tmp_path, capsys, "--zfs", *shape, suite="fixture@alt")
+    weights = {k: v for j in plan["jobs"] for k, v in j["weights"].items()}
+    assert weights["1"] == 500
 
 
 @pytest.mark.parametrize(

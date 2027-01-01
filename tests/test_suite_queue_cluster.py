@@ -1199,7 +1199,7 @@ class TestTimingsPerShape:
             tree,
             36000,
             ci=lambda s: {"2": 40.0},
-            shape_tags={"cluster": "cluster"},
+            shape_keys={"cluster": "ldiskfs@cluster"},
         )
         assert jobs[0].weights == {"1": 50.0, "2": 20.0, "3": 5.0, "4": 10.0}
         assert jobs[0].sources == {
@@ -1219,10 +1219,7 @@ class TestTimingsPerShape:
         (d / "results.yml").write_text(
             results_yml("rs", [("1", "PASS", 7)], "x")
         )
-        assert (
-            sq.suite_run.learn(tmp_path / "run", "ldiskfs", shape_tag="cluster")
-            == 1
-        )
+        assert sq.suite_run.learn(tmp_path / "run", {"kind": "cluster"}) == 1
         assert sp.TimingStore().durations("ldiskfs@cluster", "rs") == {"1": [7]}
         assert sp.TimingStore().durations("ldiskfs", "rs") == {}
 
@@ -1699,7 +1696,7 @@ class TestReviewFixes2:
             ),
         ]
         jobs = sp.plan(
-            specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
+            specs, tree, 3600, ci=ci, shape_keys={"cluster": "ldiskfs@cluster"}
         )
         assert asked == ["rs"]
         assert jobs[0].sources == {"local": 1}

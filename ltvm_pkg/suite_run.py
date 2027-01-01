@@ -93,6 +93,8 @@ CURRENT_TEST = re.compile(r"^== (\S+) test (\S+?):")
 # guest, so it is held to characters that need no quoting there.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+# In the run.sh of a run with --slow, or with SLOW=yes in its environment.
+_SLOW = re.compile(r"/auster -k -v -s |\bSLOW=yes\b")
 POLL_SECONDS = 30
 # How long --wait keeps polling a node that does not answer.  A crash,
 # dumped and rebooted, is back well inside it; a hung node never is.
@@ -118,12 +120,6 @@ class SuiteTarget:
     kind: str
     exec_node: str
     nodes: list[str]
-
-    @property
-    def shape_tag(self) -> str | None:
-        """The suite_shape.tag() of the machine for learn(), None for a
-        cluster: nothing says what shape `ltvm cluster create` gave it."""
-        return "" if self.kind == "vm" else None
 
 
 def resolve_target(
@@ -2414,28 +2410,43 @@ def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
         time.sleep(seconds)
 
 
+def run_shape(t: SuiteTarget, dest: Path) -> dict[str, Any] | None:
+    """The shape (suite_shape) that the collected run in *dest* had, None
+    on a cluster, which may be given by the name of the node that the run
+    was on: nothing says what `ltvm cluster create` gave it."""
+
+    def text(name: str) -> str:
+        try:
+            return (dest / name).read_text()
+        except OSError:
+            return ""
+
+    if t.kind != "vm" or len(text("boots").split()) > 1:
+        return None
+    return {"kind": "single", "slow": int(bool(_SLOW.search(text("run.sh"))))}
+
+
 def learn(
     dest: Path,
-    fstype: str | None = None,
+    shape: dict[str, Any] | None,
+    cfg: dict[str, Any] | None = None,
     *,
-    shape_tag: str | None,
     skip: set[str] | None = None,
     timewarp: bool | None = None,
 ) -> int:
     """Add the durations in a collected run to the timing store.
 
-    The run's fstype file (run.sh writes it) says ldiskfs or ZFS unless
-    the caller knows.  *shape_tag* (suite_shape.tag) files them under
-    the shape the run had, '' being the plain single VM; with None, for a
-    shape that is not known, nothing is added.  Subtests in *skip*
+    They go under the *shape* the run had, in a queue of *cfg*
+    (suite_shape.timings_key); with None, for a shape that is not known,
+    nothing is added.  Subtests in *skip*
     (siblings the run excluded, recorded as 0 s skips) are left out.
     Returns the subtests recorded; a store that cannot be written is
     warned about, not fatal.
     """
     from .suite_plan import TimingStore
-    from .suite_shape import store_key
+    from .suite_shape import timings_key
 
-    if shape_tag is None or short_timeouts_run(dest) or real_nids_run(dest):
+    if shape is None or short_timeouts_run(dest) or real_nids_run(dest):
         return 0
     if timewarp is None:
         timewarp = (dest / "timewarp-requested").is_file()
@@ -2443,11 +2454,10 @@ def learn(
         # Keep the timing store on the default profile.
         return 0
     files = _results_files(dest)
-    if fstype is None:
-        try:
-            fstype = (dest / "fstype").read_text().strip() or None
-        except OSError:
-            fstype = None
+    try:
+        fstype = (dest / "fstype").read_text().strip()
+    except OSError:
+        fstype = ""
     suites = [s for path in files for s in read_results(path)]
     if skip:
         suites = [
@@ -2465,7 +2475,7 @@ def learn(
         return 0
     try:
         return TimingStore().record(
-            store_key(fstype or "ldiskfs", shape_tag), suites
+            timings_key(shape, cfg or {}, fstype), suites
         )
     except (OSError, ValueError) as e:
         print(f"warning: timing store not updated: {e}", file=sys.stderr)
@@ -2917,7 +2927,7 @@ def _wait_and_collect(
     if requested:
         suite_require.save(dest, requested)
     if not timewarp:
-        learn(dest, shape_tag=t.shape_tag, timewarp=False)
+        learn(dest, run_shape(t, dest), timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     unmet = (
         suite_require.unmet(summary["requested"], require) if require else []
@@ -3193,7 +3203,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
         if not timewarp:
-            learn(dest, shape_tag=t.shape_tag, timewarp=False)
+            learn(dest, run_shape(t, dest), timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     finish_results(
         t,

@@ -2136,7 +2136,7 @@ class TestDial:
             tree,
             20 * 60,
             ci=None,
-            shape_tags={"single": "", "cluster": "cluster"},
+            shape_keys={"cluster": "ldiskfs@cluster"},
         )
         assert off["jobs"] == [j.as_dict() for j in direct]
         full = self._dry(ltvm, tree, capsys, "--dial", "100")

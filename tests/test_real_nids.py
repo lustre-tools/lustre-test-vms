@@ -137,7 +137,7 @@ def test_its_runs_are_not_learned_but_recorded(
         raise AssertionError("parsed a --real-nids run")
 
     monkeypatch.setattr(suite_run, "_results_files", boom)
-    assert suite_run.learn(tmp_path, shape_tag="") == 0
+    assert suite_run.learn(tmp_path, {"kind": "single"}) == 0
     # A record from before the option compares as a run without it.
     old: dict[str, Any] = {}
     assert not any(

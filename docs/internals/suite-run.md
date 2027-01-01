@@ -106,10 +106,13 @@ flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
 a results.yml already read is not counted twice.  `ltvm suite timings
 [SUITE] [--import DIR]` shows it and adds old results to it.
 
-The queue knows the shape it gave a machine.  `suite run` and `suite
-collect` file a VM's times under the plain single VM, and add none of a
-cluster's (`SuiteTarget.shape_tag`), whose shape they do not know.  Until
-2027-01-01 they filed a cluster's under the single VM too.  Such a store
+`suite_shape.timings_key` makes the key, for a queue's plan, for what its
+runs add and for `suite run`.  The queue knows the shape it gave a
+machine.  `suite run` and `suite collect` (`run_shape`) file a VM's times
+under the plain single VM, those of a run with SLOW=yes under
+`single:slow=1`, and add none of a cluster's, whose shape they do not
+know, also when the run is collected by its node's name.  Until
+2027-01-01 they filed all of these under the plain single VM.  Such a store
 corrects itself: a plan takes the median of the 5, so 3 more runs on a
 VM settle a subtest.
 

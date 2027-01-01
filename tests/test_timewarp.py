@@ -635,7 +635,7 @@ def test_summary_and_learning(tmp_path: Path) -> None:
     }
     (tmp_path / "timewarp.json").write_text(json.dumps(stats))
     assert suite_run.summarize(tmp_path)["timewarp"] == stats
-    assert suite_run.learn(tmp_path, shape_tag="") == 0
+    assert suite_run.learn(tmp_path, {"kind": "single"}) == 0
 
 
 def test_mixed_queue_summary_and_learning(
@@ -1487,7 +1487,7 @@ def test_collect_same_destination(
         suite_run.collect(t, "failed", dest, True)
     assert suite_run.summarize(dest)["timewarp"] == stats
     assert len(suite_run._results_files(dest)) == 1
-    assert suite_run.learn(dest, shape_tag="") == 0
+    assert suite_run.learn(dest, {"kind": "single"}) == 0
 
 
 def test_ordinary_collect_inside_writable_destination(

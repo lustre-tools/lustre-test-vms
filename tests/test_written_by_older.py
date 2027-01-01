@@ -21,6 +21,7 @@ from ltvm_pkg import (
     suite_plan,
     suite_results,
     suite_run,
+    suite_shape,
 )
 from ltvm_pkg import suite_flake as sf
 from ltvm_pkg.bisect_search import FAIL, PASS
@@ -28,7 +29,7 @@ from tests.ltvm_script import load_ltvm
 from tests.test_bisect import Fake
 from tests.test_suite_flake import FakeOps as FarmOps
 from tests.test_suite_flake import Guest, guest  # noqa: F401
-from tests.test_suite_plan import results_yml
+from tests.test_suite_plan import _script, _tree, results_yml
 from tests.test_suite_queue import FakeOps, _pass
 
 WRITTEN = Path(__file__).parent / "fixtures" / "written_by"
@@ -54,13 +55,65 @@ def test_the_timing_store_keeps_its_times(
     (tmp_path / "run" / "results.yml").write_text(
         results_yml("sanity", [("27a", "PASS", 22)], "later")
     )
-    assert suite_run.learn(tmp_path / "run", shape_tag="") == 1
+    assert suite_run.learn(tmp_path / "run", {"kind": "single"}) == 1
     store = suite_plan.TimingStore()
     assert store.durations("ldiskfs", "sanity") == {"1": [3], "27a": [20, 22]}
     assert store.durations("ldiskfs@cluster", "sanity") == {
         "1": [3],
         "27a": [40],
     }
+
+
+@pytest.mark.parametrize(
+    ("zfs", "spec", "key"),
+    [
+        (False, "single", "ldiskfs"),
+        (False, "single:mdts=4", "ldiskfs@single:mdts=4"),
+        (False, "single:zfs=1", "ldiskfs@single:zfs=1"),
+        (False, "cluster", "ldiskfs@cluster"),
+        (False, "cluster:ost_fs=zfs", "ldiskfs@cluster:ost_fs=zfs"),
+        (True, "single", "zfs"),
+        (True, "cluster:slow=1", "zfs@cluster:slow=1"),
+        (
+            True,
+            "cluster:mdt_fs=ldiskfs,ost_fs=ldiskfs",
+            "ldiskfs@cluster:zfs=-1",
+        ),
+    ],
+)
+def test_a_plan_reads_the_times_a_queue_wrote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zfs: bool,
+    spec: str,
+    key: str,
+) -> None:
+    """*key* is where an earlier ltvm's queue put those of a shape."""
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "t.json"))
+    cfg = {"zfs": zfs, "mdt_disks": 2, "ost_disks": 4}
+    shape = suite_shape.parse(spec, cfg)
+    tree = _tree(tmp_path, {"a.sh": _script(["1"])})
+    (tmp_path / "t.json").write_text(
+        json.dumps(
+            {"version": 2, "fstypes": {key: {"a": {"1": [77]}}}, "seen": []}
+        )
+    )
+    (job,) = suite_plan.plan(
+        [suite_plan.SuiteSpec("a", shape="x", kind=shape["kind"])],
+        tree,
+        3600,
+        ci=None,
+        fstype="zfs" if zfs else "ldiskfs",
+        shape_keys={"x": suite_shape.timings_key(shape, cfg)},
+    )
+    assert job.weights == {"1": 77.0}
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "results.yml").write_text(
+        results_yml("a", [("1", "PASS", 79)], "later")
+    )
+    assert suite_run.learn(tmp_path / "run", shape, cfg) == 1
+    store = suite_plan.TimingStore()
+    assert store.load()["fstypes"] == {key: {"a": {"1": [77, 79]}}}
 
 
 class TestQueue:

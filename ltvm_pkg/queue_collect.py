@@ -24,7 +24,6 @@ from . import (
     suite_plan,
     suite_require,
     suite_run,
-    suite_shape,
 )
 from .queue_base import (
     MAX_ATTEMPTS,
@@ -546,18 +545,10 @@ class Collector:
 
     def learn_times(self, job: Job, dest: Path, omitted: set[str]) -> None:
         """Keep the subtests' times for later plans, less *omitted*."""
-        spec = self.q.ops.spec(job_shape(job))
-        # The plan looks under the queue's backend; a shape with its
-        # own has it in its tag.
-        fstype = "ldiskfs" if spec.get("zfs") or spec.get("mdt_fs") else None
-        if self.q.cfg.get("zfs"):
-            fstype = (
-                "zfs" if suite_shape.on_zfs(self.q.cfg, spec) else "ldiskfs"
-            )
         suite_run.learn(
             dest,
-            fstype,
-            shape_tag=suite_shape.tag(spec, self.q.cfg),
+            self.q.ops.spec(job_shape(job)),
+            self.q.cfg,
             # The outer subtest took only this job's share of its time.
             skip=omitted | ({job.outer["subtest"]} if job.outer else set()),
             timewarp=False,

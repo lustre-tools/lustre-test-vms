@@ -1377,8 +1377,9 @@ class QueuePlanner:
             fstype="zfs" if cfg["zfs"] else "ldiskfs",
             selections=self.selections,
             ci=self.known_seconds,
-            shape_tags={
-                n: suite_shape.tag(v, cfg) for n, v in cfg["shapes"].items()
+            shape_keys={
+                n: suite_shape.timings_key(v, cfg)
+                for n, v in cfg["shapes"].items()
             },
             dial=self.dial,
             subtest_shape=self.place_subtest,

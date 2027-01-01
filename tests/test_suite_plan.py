@@ -332,7 +332,7 @@ class TestTimingStore:
             results_yml("sanity", [("1", "PASS", 7)], "t")
         )
         (dest / "fstype").write_text("zfs\n")
-        assert suite_run.learn(dest, shape_tag="") == 1
+        assert suite_run.learn(dest, {"kind": "single"}) == 1
         assert sp.TimingStore().durations("zfs", "sanity") == {"1": [7]}
 
 
