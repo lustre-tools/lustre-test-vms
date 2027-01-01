@@ -29,6 +29,8 @@ from ltvm_pkg.lustre_version import (
     version_warning,
 )
 
+pytestmark = pytest.mark.usefixtures("no_container_image")
+
 # The part of Lustre's LUSTRE-VERSION-GEN that picks the version,
 # unchanged from 2.12 through master.
 VERSION_GEN = """\

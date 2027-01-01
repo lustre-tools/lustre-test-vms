@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-# Each but the last two would change the host, or a guest on it.
+# Each that is not ok would change the host, or a guest on it.
 TESTS = """\
 import contextlib, os, subprocess, sys
 import pytest
@@ -26,6 +26,18 @@ def test_by_its_path():
 
 def test_in_a_child():
     subprocess.run([sys.executable, "-c", "import os; os.system('sudo -V')"])
+
+def test_sets_a_sysctl():
+    with contextlib.suppress(BaseException):
+        subprocess.run(["sysctl", "-n", "kernel.ostype=none"])
+
+def test_sets_a_sysctl_in_a_child():
+    subprocess.run(["sh", "-c", "sysctl -w kernel.ostype=none"])
+
+def test_ok_reads_a_sysctl():
+    for argv in (["sysctl"], ["sh", "-c", 'sysctl "$@"', "sh"]):
+        r = subprocess.run([*argv, "-n", "kernel.ostype"], capture_output=True)
+        assert r.stdout == b"Linux\\n"
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
 def test_signals_another_process():

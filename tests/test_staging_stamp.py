@@ -21,6 +21,8 @@ import pytest
 from ltvm_pkg import lustre_build as lb
 from ltvm_pkg.cli.deploy import staging_is_fresh
 
+pytestmark = pytest.mark.usefixtures("no_container_image")
+
 KVER = "5.14.0-fake"
 # conftest.py replaces the module's own.
 _remove_orphan_build = lb._remove_orphan_build
