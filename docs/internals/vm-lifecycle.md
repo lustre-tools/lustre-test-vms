@@ -117,7 +117,9 @@ on the node's host before the handler here sees it; a new VM command
 goes in its tables, or reaches the guest over ssh, or refuses.  start,
 stop and destroy, and their cluster forms, take VMs of several hosts:
 `on_each_host()` does each host's there, and this host's also when
-another one fails, and reports all failures in one error.  Ask
+another one fails, and reports all failures in one error.  A command
+that changes the VM there takes its deploy lock here as well, since a
+mount or a deploy from here holds only that one.  Ask
 `host_of(vm)`, and `node_up()` or `node_gone()` in place of
 `is_running()`.  A create there is *tied* to its ssh (it ends when its
 stdin closes), because sshd leaves a command running when its client

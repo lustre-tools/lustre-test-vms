@@ -677,6 +677,57 @@ class TestForward:
         said = json.loads(capsys.readouterr().err)["error"]
         assert said == "stop failed on their hosts for s1; here: c1 is stuck"
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["stop", "s1"],
+            ["cluster", "stop", "c"],
+            ["vm", "snapshot", "s1", "t"],
+            ["vm", "snapshot", "s1", "--delete", "t"],
+            ["vm", "restore", "s1", "t"],
+            ["vm", "reimage", "s1", "--target", "rocky9"],
+            ["vm", "set", "s1", "--mem", "4096"],
+            ["vm", "power", "s1", "off"],
+        ],
+    )
+    def test_a_vm_that_is_mounted_from_here_is_left_alone(
+        self,
+        far: Host,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        argv: list[str],
+    ) -> None:
+        """A mount from here holds the VM's lock here, where its own host
+        does not look: a VM could be stopped while it was formatted."""
+        # It would refuse a node of cluster c, which spans two hosts.
+        monkeypatch.setattr(vm_commands, "refuse_spanning_node", lambda n: None)
+        seen = self._one(monkeypatch)
+        with vm_claim.deploy_lock("s1"):
+            assert _ltvm(monkeypatch, argv) == 1
+        assert "s1 is busy" in capsys.readouterr().err
+        assert far.ran("stop") == seen == []
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["vm", "snapshot", "s1", "--list"],
+            ["vm", "restore", "s1"],
+            ["vm", "power", "s1", "status"],
+            ["vm", "set", "s1", "--live", "--mem", "4096"],
+            ["vm", "console-log", "s1"],
+            ["vm", "nmi", "s1"],
+            ["destroy", "s1"],
+        ],
+    )
+    def test_these_take_no_lock(
+        self, far: Host, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+    ) -> None:
+        """Nor do they where the VM is on this host."""
+        seen = self._one(monkeypatch)
+        with vm_claim.deploy_lock("s1"):
+            assert _ltvm(monkeypatch, argv) == 0
+        assert len(seen) + len(far.ran("destroy")) == 1
+
     def test_destroy_drops_the_node_not_the_cluster(
         self, far: Host, monkeypatch: pytest.MonkeyPatch
     ) -> None:

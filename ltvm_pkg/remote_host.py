@@ -528,10 +528,20 @@ def on_each_host(
     error names all that failed.  The caller has checked the claims.
     """
     from .cli.util import died_as_error
+    from .vm_commands import _in_hand
     from .vm_state import CommandError
 
     local, by_host = remote_nodes(names)
-    failed = on_hosts(action, by_host, *extra, wait=wait)
+    # A mount or deploy from here holds a VM's lock here, and its own
+    # host does not see that.  Nothing mounts one that a start finds
+    # down, and a destroy takes no lock (vm_commands._destroy).
+    away = [n for ns in by_host.values() for n in ns]
+    with (
+        _in_hand(away, action)
+        if away and action == "stop"
+        else contextlib.nullcontext()
+    ):
+        failed = on_hosts(action, by_host, *extra, wait=wait)
     if not failed:
         if local:
             here(local)
@@ -590,8 +600,19 @@ def forward(args: argparse.Namespace, argv: list[str]) -> int | None:
                 from .vm_commands import refuse_spanning_node
 
                 refuse_spanning_node(args.name)
-            return _on_its_host(host, args.name, args.vm_action, argv)
+            return _on_its_host(host, args, argv)
     return None
+
+
+def _changes(args: argparse.Namespace) -> bool:
+    """Does this `ltvm vm` command take the VM's lock where it runs?"""
+    if args.vm_action == "power":
+        return bool(getattr(args, "action", "") != "status")
+    if args.vm_action in ("snapshot", "restore"):  # else it lists them
+        return bool(getattr(args, "tag", "") or getattr(args, "delete", ""))
+    return args.vm_action in ("set", "reimage") and not getattr(
+        args, "live", False
+    )
 
 
 def _without_host(argv: list[str]) -> list[str]:
@@ -695,13 +716,17 @@ def _create_there(
             raise
 
 
-def _on_its_host(host: str, name: str, action: str, argv: list[str]) -> int:
+def _on_its_host(host: str, args: argparse.Namespace, argv: list[str]) -> int:
     from . import vm_claim
+    from .vm_commands import _in_hand
 
+    name, action = args.name, args.vm_action
     if action != "console-log":
         vm_claim.require(name, action)
     tty = sys.stdin.isatty() and sys.stdout.isatty()
-    rc = subprocess.run(host_ltvm_argv(host, argv, tty=tty)).returncode
+    # As in on_each_host().
+    with _in_hand([name] if _changes(args) else [], action):
+        rc = subprocess.run(host_ltvm_argv(host, argv, tty=tty)).returncode
     if rc == 255:
         print(f"error: cannot reach {host}, which runs {name}", file=sys.stderr)
         return 1
