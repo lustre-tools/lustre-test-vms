@@ -9,7 +9,9 @@ here through main(), as a user or another ltvm runs them.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -19,7 +21,9 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    admission,
     launch_hold,
+    mem_snapshot,
     qemu_run,
     rootless,
     vm_claim,
@@ -28,16 +32,10 @@ from ltvm_pkg import (
     vm_state,
 )
 from ltvm_pkg.cli.util import split_json_error
-from ltvm_pkg.vm_state import VMInfo
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.ltvm_script import load_ltvm
 
 PKG = Path(vm_commands.__file__).parent
-TABLE = (
-    "Snapshot list:\n"
-    "ID TAG VM_SIZE DATE VM_CLOCK ICOUNT\n"
-    "1  t1  0 B 2024-01-01 12:00:00 00:00:00.000 0\n"
-    "2  my tag  0 B 2024-01-01 12:00:00 00:00:00.000 0\n"
-)
 
 # The commands that boot VM x1, and what they do to a stopped one.
 DISK = {
@@ -59,6 +57,7 @@ class Guest:
         self.kept: list[bool] = []
         self.disk_fails = False
         self.start_fails = False
+        self.unreadable = False  # its root disk, for `qemu-img info`
         # Called while its root disk is changed.
         self.meanwhile: Any = None
 
@@ -77,9 +76,13 @@ class Guest:
         self.did.append("power on")
         self.state = "running"
 
+    def info(self, argv: list[str], *_a: Any) -> Any:
+        if self.unreadable:
+            return subprocess.CompletedProcess(argv, 1, "", "I/O error")
+        tags = {"snapshots": [{"name": "t1"}, {"name": "my tag"}]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(tags), "")
+
     def qemu_img(self, argv: list[str], **_kw: Any) -> Any:
-        if "-l" in argv:
-            return subprocess.CompletedProcess(argv, 0, TABLE, "")
         self.change("qemu-img")
         fails = self.disk_fails
         return subprocess.CompletedProcess(argv, int(fails), "", "disk busy")
@@ -87,6 +90,9 @@ class Guest:
     def make(self, argv: list[str]) -> None:
         if argv[0] == "mv":
             self.change("new disk")
+            os.replace(*argv[-2:])
+        if argv[0] == "rm":
+            os.unlink(argv[-1])
 
     def change(self, what: str) -> None:
         self.did.append(what)
@@ -112,7 +118,7 @@ def guest(monkeypatch: pytest.MonkeyPatch) -> Guest:
         ("_sync_guests", lambda vms: g.did.append("sync")),
         ("_require_signalable", lambda *a: None),
         ("_user_can_write", lambda path: True),
-        ("_create_overlay", lambda *a: None),
+        ("_create_overlay", lambda vm, image, path, make: path.touch()),
         ("_check_root_size_fits", lambda *a: None),
         ("wait_for_ssh", lambda *a, **kw: None),
         ("check_layout", lambda *a: None),
@@ -123,6 +129,7 @@ def guest(monkeypatch: pytest.MonkeyPatch) -> Guest:
         ),
     ):
         monkeypatch.setattr(vm_commands, name, fake)
+    monkeypatch.setattr(mem_snapshot, "_qemu_img", g.info)
     monkeypatch.setattr(vm_commands.power_api, "refresh", lambda names: None)
     monkeypatch.setattr(rootless, "ready", lambda: True)
     VMInfo(name="x1", ip="192.0.2.1", os_id="rocky8", created=1).save()
@@ -244,6 +251,24 @@ def test_a_vm_destroyed_meanwhile_stays_gone(
     assert not record.exists()
 
 
+def test_a_stopped_vm_destroyed_meanwhile_stays_gone(
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A reimage that waited for room wrote the record anew."""
+    record = VMInfo.load("x1").info_path
+
+    def destroyed(vms: list[VMInfo], wait: int, **_kw: Any) -> Any:
+        record.unlink()
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(vm_commands, "room_for", destroyed)
+    assert _ltvm(monkeypatch, REIMAGE["reimage"]) == 1
+    assert "x1 was destroyed meanwhile" in capsys.readouterr().err
+    assert guest.did == [] and not record.exists()
+
+
 @pytest.mark.parametrize("command", DISK)
 def test_a_new_vm_of_the_name_is_not_started(
     command: str, guest: Guest, monkeypatch: pytest.MonkeyPatch
@@ -268,27 +293,138 @@ def test_it_runs_again_when_the_change_fails(
     assert error.endswith("failed: disk busy")
 
 
+@pytest.mark.parametrize("flags", [[], ["--json"]])
 @pytest.mark.parametrize("command", DISK)
 def test_both_errors_are_seen_when_the_start_fails_too(
+    command: str,
+    flags: list[str],
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """One of them was lost, or was no JSON."""
+    guest.state, guest.disk_fails, guest.start_fails = "running", True, True
+    assert _ltvm(monkeypatch, [*DISK[command], *flags]) == 1
+    err = capsys.readouterr().err
+    said = json.loads(err)["error"] if flags else err.removeprefix("error: ")
+    verb = {"delete": "snapshot"}.get(command, command)
+    assert said.strip() == (
+        f"{verb} failed: disk busy; its root disk is unchanged, and x1 did "
+        "not start again: the host has no room"
+    )
+
+
+@pytest.mark.parametrize(
+    "command,done",
+    [
+        ("snapshot", "snapshot 't2' created for x1"),
+        ("delete", "snapshot 't1' deleted from x1"),
+        ("restore", "restored x1 to 't1'"),
+        ("reimage", "x1: rocky8  -> rocky9 6.1"),
+    ],
+)
+def test_a_failed_start_does_not_hide_that_the_disk_changed(
+    command: str,
+    done: str,
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    guest.state, guest.start_fails = "running", True
+    assert _ltvm(monkeypatch, ALL[command]) == 1
+    assert capsys.readouterr().err == (
+        f"error: {done}, but x1 did not start again: the host has no room\n"
+    )
+
+
+def test_it_runs_again_when_its_stop_was_not_recorded(
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """kill_qemu writes the record after QEMU has ended."""
+
+    def kill(vm: VMInfo) -> None:
+        guest.kill(vm)
+        raise RuntimeError("no space left")
+
+    guest.state = "running"
+    monkeypatch.setattr(vm_commands, "kill_qemu", kill)
+    assert _ltvm(monkeypatch, DISK["snapshot"]) == 1
+    assert guest.did == ["sync", "kill", "launch", "finish"]
+    assert capsys.readouterr().err == "error: no space left\n"
+
+
+@pytest.mark.parametrize(
+    "error,rc", [(OSError("disk full"), 1), (KeyboardInterrupt(), 130)]
+)
+def test_a_reimage_without_its_record_stays_stopped(
+    error: BaseException,
+    rc: int,
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The record would boot the new disk with the old kernel."""
+
+    def fail(self: VMInfo) -> None:
+        raise error
+
+    guest.state = "running"
+    monkeypatch.setattr(VMInfo, "save", fail)
+    got = None
+    with contextlib.suppress(type(error)):  # it would end the test run
+        got = _ltvm(monkeypatch, REIMAGE["reimage"])
+    assert got == rc and guest.did == ["sync", "kill", "new disk"]
+    err = capsys.readouterr().err
+    assert "x1 has a new root disk, but its record was not written" in err
+    assert "run the same `ltvm vm reimage` again" in err
+
+
+@pytest.mark.parametrize("state", ["", "running", vm_power.OFF])
+def test_a_reimage_that_fails_boots_only_a_vm_that_was_on(
+    state: str, guest: Guest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failover partner may have the disks of one that is off."""
+
+    def fail() -> None:
+        raise RuntimeError("mv failed")
+
+    guest.state, guest.meanwhile = state, fail
+    assert _ltvm(monkeypatch, REIMAGE["reimage"]) == 1
+    assert ("launch" in guest.did) == (state == "running")
+    assert VMInfo.load("x1").os_id == "rocky8"
+    assert not list(vm_state.OVERLAYS.glob(".*.new"))
+
+
+@pytest.mark.parametrize("tag", ["t9", "t1 yesterday", "my", " "])
+@pytest.mark.parametrize("command", ["delete", "restore"])
+def test_nothing_stops_for_a_tag_there_is_not(
+    command: str,
+    tag: str,
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    guest.state = "running"
+    argv = [w if w != "t1" else tag for w in DISK[command]]
+    assert _ltvm(monkeypatch, argv) == 1
+    assert guest.did == []
+    assert f"snapshot '{tag}' not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["delete", "restore"])
+def test_a_disk_that_cannot_be_read_is_not_a_missing_tag(
     command: str,
     guest: Guest,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    guest.state, guest.disk_fails, guest.start_fails = "running", True, True
+    guest.state, guest.unreadable = "running", True
     assert _ltvm(monkeypatch, DISK[command]) == 1
-    err = capsys.readouterr().err
-    assert "failed: disk busy" in err and "the host has no room" in err
-
-
-@pytest.mark.parametrize("command", ["delete", "restore"])
-def test_nothing_stops_for_a_tag_there_is_not(
-    command: str, guest: Guest, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    guest.state = "running"
-    argv = [w if w != "t1" else "t9" for w in DISK[command]]
-    assert _ltvm(monkeypatch, argv) == 1
     assert guest.did == []
+    err = capsys.readouterr().err
+    assert err == "error: cannot list the snapshots of x1: I/O error\n"
 
 
 @pytest.mark.parametrize("command", ["delete", "restore"])
@@ -327,6 +463,89 @@ def test_create_of_a_running_vm_succeeds_whoever_claimed_it(
         assert _ltvm(monkeypatch, ["create", "x1", "--json"]) == 0
     got = json.loads(capsys.readouterr().out)
     assert (got["action"], got["status"]) == ("none", "already running")
+
+
+def test_create_waits_for_a_vm_that_another_start_booted(
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """It said that it had started the VM, whose guest was not up yet."""
+    # capfd's own sys.stdout does not go through fd 1.
+    monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+    in_hand = vm_commands._in_hand
+
+    def booted(names: list[str], doing: str) -> Any:
+        guest.state = "running"
+        return in_hand(names, doing)
+
+    waited: list[str] = []
+    monkeypatch.setattr(vm_commands, "_in_hand", booted)
+    monkeypatch.setattr(
+        vm_commands, "wait_for_ssh", lambda ip, _s: waited.append(ip)
+    )
+    assert _ltvm(monkeypatch, ["create", "x1", "--json"]) == 0
+    sys.stdout.flush()
+    got = json.loads(capfd.readouterr().out)
+    assert (got["action"], got["status"]) == ("none", "already running")
+    assert guest.did == [] and waited == ["192.0.2.1"]
+
+
+def test_start_leaves_a_vm_it_did_not_lock(
+    guest: Guest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """x1 ran when `ltvm start x2 x1` looked, and was powered off while
+    x2 booted: that start powered it on again."""
+    guest.state = "running"
+    in_hand = vm_commands._in_hand
+
+    def powered_off(names: list[str], doing: str) -> Any:
+        assert names == []
+        guest.state = vm_power.OFF
+        return in_hand(names, doing)
+
+    monkeypatch.setattr(vm_commands, "_in_hand", powered_off)
+    assert _ltvm(monkeypatch, START["start"]) == 0
+    assert guest.did == []
+
+
+@pytest.mark.parametrize("command", ["start", *DISK])
+def test_a_vm_replaced_before_the_lock_is_left_alone(
+    command: str,
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Destroyed and created anew, by another session, since the checks."""
+    in_hand = vm_commands._in_hand
+
+    def replaced(names: list[str], doing: str) -> Any:
+        VMInfo(name="x1", ip="192.0.2.2", created=2).save()
+        return in_hand(names, doing)
+
+    monkeypatch.setattr(vm_commands, "_in_hand", replaced)
+    assert _ltvm(monkeypatch, ALL[command]) == 1
+    assert "x1 was destroyed meanwhile" in capsys.readouterr().err
+    assert guest.did == []
+
+
+@pytest.mark.parametrize("command", ["start", *DISK])
+def test_a_vm_claimed_before_the_lock_is_left_alone(
+    command: str,
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    in_hand = vm_commands._in_hand
+
+    def claimed(names: list[str], doing: str) -> Any:
+        vm_claim.claim("x1", owner="claude:other")
+        return in_hand(names, doing)
+
+    monkeypatch.setattr(vm_commands, "_in_hand", claimed)
+    assert _ltvm(monkeypatch, ALL[command]) == 1
+    assert "is claimed by owner claude:other" in capsys.readouterr().err
+    assert guest.did == []
 
 
 def test_it_starts_the_vm_as_the_lock_left_it(
@@ -371,13 +590,56 @@ def test_under_sudo_it_goes_on_as_the_vms_owner(
 def test_reimage_gets_room_before_it_changes_a_stopped_vm(
     guest: Guest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def full(vms: list[VMInfo], wait: int) -> Any:
+    def full(vms: list[VMInfo], wait: int, **_kw: Any) -> Any:
         assert [vm.name for vm in vms] == ["x1"]
         qemu_run.die("no room")
 
     monkeypatch.setattr(vm_commands, "room_for", full)
     assert _ltvm(monkeypatch, REIMAGE["reimage"]) == 1
     assert guest.did == [] and VMInfo.load("x1").os_id == "rocky8"
+
+
+def test_reimage_asks_for_room_for_what_the_vm_is(
+    guest: Guest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cluster's node counts for less than a VM alone."""
+    kinds: list[str] = []
+    monkeypatch.setattr(
+        admission, "_memory_shortfall", lambda vm, kind: kinds.append(kind)
+    )
+    assert _ltvm(monkeypatch, REIMAGE["reimage"]) == 0
+    ClusterInfo("co1", [{"name": "x1", "roles": ["client"]}]).save()
+    guest.state = ""
+    assert _ltvm(monkeypatch, REIMAGE["reimage"]) == 0
+    assert kinds == ["single", "node"]
+
+
+@pytest.mark.parametrize("command", DISK)
+def test_a_fork_is_stopped_once_it_has_room_to_boot(
+    command: str,
+    guest: Guest,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Booted again it shares none of its template's RAM, which the host
+    had not been asked for."""
+    vm = VMInfo.load("x1")
+    vm.mem, vm.fork_mb, vm.fork_ram = 4096, 1024, "/template/ram"
+    vm.save()
+    guest.state = "running"
+    asked: list[int] = []
+
+    def shortfall(vm: VMInfo, kind: str) -> Any:
+        asked.append(vm.fork_mb or vm.mem)
+        return admission._Shortfall("the host is full", False)
+
+    monkeypatch.setattr(admission, "_memory_shortfall", shortfall)
+    assert _ltvm(monkeypatch, DISK[command]) == 1
+    assert "the host is full" in capsys.readouterr().err
+    assert guest.did == [] and asked == [4096]
+    monkeypatch.setattr(admission, "_memory_shortfall", lambda vm, kind: None)
+    assert _ltvm(monkeypatch, DISK[command]) == 0
+    assert guest.kept == [True]
 
 
 def test_one_place_starts_an_existing_vm() -> None:

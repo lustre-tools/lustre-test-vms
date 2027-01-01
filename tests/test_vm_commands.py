@@ -2579,9 +2579,9 @@ class TestCmdSnapshot:
     ) -> None:
         _seed_vm_files(tmp_vmdir, "snap-del")
         args = argparse.Namespace(name="snap-del", tag=None, delete="v1")
-        table = TestCmdRestore._SNAP_LIST_V1
-        run_ok = MagicMock(returncode=0, stdout=table, stderr="")
+        run_ok = MagicMock(returncode=0, stdout="", stderr="")
         with (
+            patch("ltvm_pkg.mem_snapshot.overlay_tags", return_value={"v1"}),
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok) as mock_run,
         ):
@@ -2667,12 +2667,6 @@ class TestCmdSet:
 class TestCmdRestore:
     """cmd_restore verifies the tag exists before stopping the VM."""
 
-    _SNAP_LIST_V1 = (
-        "Snapshot list:\n"
-        "ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n"
-        "1         v1                0 B 2024-01-01 12:00:00   00:00:00.000          0\n"
-    )
-
     def test_no_tag_lists_snapshots(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -2685,14 +2679,22 @@ class TestCmdRestore:
         cmd = mock_run.call_args.args[0]
         assert "snapshot" in cmd and "-l" in cmd
         assert "snapshots for list-snap" in capsys.readouterr().out
+        run_ok.returncode = 1
+        with (
+            patch("ltvm_pkg.vm_commands.run", return_value=run_ok),
+            pytest.raises(SystemExit),
+        ):
+            vm_commands.cmd_restore(args)
+        assert "cannot list" in capsys.readouterr().err
 
     def test_missing_tag_dies_before_stop(self, tmp_vmdir: Path) -> None:
         """A bad tag dies BEFORE we stop the VM -- a stopped VM with a
         failed restore is worse than a running VM with an error."""
         _seed_vm_files(tmp_vmdir, "res-bad")
         args = argparse.Namespace(name="res-bad", tag="nope")
-        run_ok = MagicMock(returncode=0, stdout=self._SNAP_LIST_V1, stderr="")
+        run_ok = MagicMock(returncode=0, stdout="", stderr="")
         with (
+            patch("ltvm_pkg.mem_snapshot.overlay_tags", return_value={"v1"}),
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok),
             patch("ltvm_pkg.vm_commands.kill_qemu") as mock_kill,
@@ -2706,8 +2708,9 @@ class TestCmdRestore:
     ) -> None:
         _seed_vm_files(tmp_vmdir, "res-ok")
         args = argparse.Namespace(name="res-ok", tag="v1")
-        run_ok = MagicMock(returncode=0, stdout=self._SNAP_LIST_V1, stderr="")
+        run_ok = MagicMock(returncode=0, stdout="", stderr="")
         with (
+            patch("ltvm_pkg.mem_snapshot.overlay_tags", return_value={"v1"}),
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok) as mock_run,
         ):

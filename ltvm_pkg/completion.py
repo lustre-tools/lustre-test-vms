@@ -205,14 +205,11 @@ def complete_snapshot_tags(
     """Complete a snapshot tag for `vm restore` / `vm snapshot --delete`.
 
     Needs the VM name, which is the preceding positional -- so this
-    yields nothing until the user has typed one.  Reads the overlay with
-    ``qemu-img snapshot -l -U``: the -U is what makes this safe to run
-    against a *running* VM's disk, which tab completion must be.
+    yields nothing until the user has typed one.
     """
-    import subprocess
-
-    from .vm_commands import _parse_snapshot_tags
-    from .vm_state import QEMU_IMG, VMInfo
+    from .mem_snapshot import overlay_tags
+    from .mem_snapshot_qmp import root_snapshot_name
+    from .vm_state import VMInfo
 
     name = getattr(parsed_args, "name", None) if parsed_args else None
     if not name:
@@ -220,24 +217,13 @@ def complete_snapshot_tags(
     if getattr(parsed_args, "memory", False):
         tags: list[str] = complete_mem_snapshot_tags(prefix, parsed_args)
         return tags
-    overlay = VMInfo.load(name).overlay_path
-    if not overlay.exists():
+    vm = VMInfo.load(name)
+    if not vm.overlay_path.exists():
         return []
-    # Bounded: a completer that hangs hangs the user's terminal.
-    r = subprocess.run(
-        [QEMU_IMG, "snapshot", "-l", "-U", str(overlay)],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    from .mem_snapshot_qmp import root_snapshot_name
-
     hidden = root_snapshot_name("")
-    return sorted(
-        t
-        for t in _parse_snapshot_tags(r.stdout or "")
-        if not t.startswith(hidden)
-    )
+    # Bounded: a completer that hangs hangs the user's terminal.
+    found = overlay_tags(vm, timeout=5)
+    return sorted(t for t in found if not t.startswith(hidden))
 
 
 @_safe

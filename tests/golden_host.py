@@ -669,6 +669,9 @@ class Host:
             Path(target).write_bytes(b"")
             if "-b" in bare:
                 self.backing[target] = Path(bare[bare.index("-b") + 1])
+        elif verb == "info":
+            tags = self.snapshots.get(bare[-1], [])
+            return json.dumps({"snapshots": [{"name": t} for t in tags]})
         elif verb == "snapshot":
             image = bare[-1]
             tags = self.snapshots.setdefault(image, [])

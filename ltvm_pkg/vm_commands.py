@@ -991,18 +991,21 @@ def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
         die(f"{name} already exists with a different OST PI layout")
     _warn_ignored_resource_flags(vm, args)
     use_json = bool(args.json)
+    started: set[str] = set()
     if _down(vm):
         with _stdout_to_stderr(use_json):
-            _start([name], getattr(args, "wait", 0))
+            started = _start([name], getattr(args, "wait", 0))
+    elif not use_json:
+        print(f"{name}: already running")
+    if started:
         done, status = "started", "running"
     else:
+        vm = VMInfo.load(name)  # another start may have just booted it
         wait_for_ssh(vm.ssh_host, SSH_TIMEOUT)
         check_layout(vm)
         if not vm.fork_ram:
             register_ssh_name(vm.name, vm.ip)
         done, status = "none", "already running"
-        if not use_json:
-            print(f"{name}: already running")
     if use_json:
         print(
             json.dumps(
@@ -2425,9 +2428,10 @@ def cmd_start(args: argparse.Namespace) -> None:
     )
 
 
-def _start(names: list[str], wait: int, *, together: bool = False) -> None:
-    """Start those of the VMs *names* that do not run.  *together*: a
-    cluster's nodes, which start together or not at all."""
+def _start(names: list[str], wait: int, *, together: bool = False) -> set[str]:
+    """Start those of the VMs *names* that do not run; the names of those
+    it started.  *together*: a cluster's nodes, which start together or
+    not at all."""
     vms = []
     for name in names:
         _validate_vm_name_for_lookup(name)
@@ -2435,23 +2439,36 @@ def _start(names: list[str], wait: int, *, together: bool = False) -> None:
         _require_manageable(vm, "start")
         vms.append(vm)
     # One already running is left to run whatever holds it: a start
-    # finds nothing to do there.
-    with _in_hand([vm.name for vm in vms if _down(vm)], "start"):
-        # As whoever had them in hand until now left them.
-        vms = [VMInfo.load(name) for name in names]
-        with room_for(vms if together else [], wait):
-            _start_vms(vms, wait)
+    # finds nothing to do there, even if it goes down meanwhile.
+    down = [vm.name for vm in vms if _down(vm)]
+    with _in_hand(down, "start"):
+        vms = [_recheck(vm, "start") if vm.name in down else vm for vm in vms]
+        ours = [vm for vm in vms if vm.name in down]
+        with room_for(ours if together else [], wait):
+            return _start_vms(vms, wait, leave=set(names) - set(down))
+
+
+def _recheck(vm: VMInfo, verb: str) -> VMInfo:
+    """*vm*, now in hand, as whoever had it until now left it."""
+    vm = _refuse_destroyed(vm)
+    _require_manageable(vm, verb)
+    return vm
 
 
 def _start_vms(
-    vms: list[VMInfo], wait: int, kept: Collection[str] = ()
-) -> None:
-    """Start those of *vms* that do not run.  The caller has them in hand,
-    and holds the room of the *kept* ones (keep_room).
+    vms: list[VMInfo],
+    wait: int,
+    kept: Collection[str] = (),
+    leave: Collection[str] = (),
+) -> set[str]:
+    """Start those of *vms* that do not run, but for *leave*; the names
+    of those it started.  The caller has them in hand, and holds the room
+    of the *kept* ones (keep_room).
 
     The one place where an existing VM's QEMU is launched, but for memory
     snapshots (mem_snapshot), which load its RAM as well.
     """
+    started = set()
     for vm in vms:
         name = vm.name
         # Short-circuit when already running: launch_qemu also detects
@@ -2459,67 +2476,92 @@ def _start_vms(
         # subsequent provision/seed/"started" calls here would still
         # run, producing a contradictory "already running ... started"
         # log.  Gate the whole post-launch sequence on a real launch.
-        if not is_running(vm):
-            launch_qemu(vm, wait_seconds=wait, kept=name in kept)
-        elif vm_power.is_off(vm):
-            vm_power.on(vm)
-        else:
+        if name in leave or not _down(vm):
             print(f"{name}: already running")
             continue
+        if is_running(vm):
+            vm_power.on(vm)
+        else:
+            launch_qemu(vm, wait_seconds=wait, kept=name in kept)
         _finish_boot(vm, register_first=True)
         print(f"started {name}")
+        started.add(name)
     of = _clusters()
     power_api.refresh(sorted({of[vm.name] for vm in vms if vm.name in of}))
+    return started
+
+
+class _Unfit(CommandError):
+    """An error after which the VM must not boot: it is gone, or its
+    record does not match its root disk."""
 
 
 @contextmanager
 def _while_stopped(
-    vm: VMInfo, reason: str, *, boot: bool = False, wait: int = 0
+    vm: VMInfo, reason: str, done: str, *, boot: bool = False, wait: int = 0
 ) -> Iterator[None]:
-    """Stop *vm* for the block, and start it again after it: a VM that ran
-    even when the block fails, any other with *boot*, if it succeeds.
+    """Stop *vm* while the block changes its root disk, and start it again
+    after: a VM that ran even when the block fails, any other with *boot*,
+    if it succeeds.  *done* says in an error what the block did.
 
     The caller has the VM in hand.  A VM that runs keeps its room on the
     host while it is stopped, so a host that fills up meanwhile does not
-    leave it down; one that is to boot gets its room before the block.
+    leave it down.  One that is to boot gets its room before the block, and
+    so does a fork, which shares no RAM with its template after it.
     """
-    with keep_room([vm]) as kept, room_for([vm] if boot else [], wait):
-        ran = is_running(vm)
-        if ran:
-            print(f"stopping {vm.name} {reason}...")
-            _sync_guests([vm])
-            kill_qemu(vm)
-            _refuse_destroyed(vm)
+    from .cli.util import died_as_error
+
+    fork = bool(vm.fork_mb) and is_running(vm)
+    with (
+        keep_room([vm]) as kept,
+        room_for([vm] if boot or fork else [], wait, kind="", restart=fork),
+    ):
+        up = is_running(vm)
+        # An error does not boot one that is powered off.
+        ran = up and not vm_power.is_off(vm)
         failed: BaseException | None = None
         try:
-            yield
+            with died_as_error():
+                if up:
+                    print(f"stopping {vm.name} {reason}...")
+                    _sync_guests([vm])
+                    kill_qemu(vm)
+                # It may have waited for room, or for the guest's sync.
+                _refuse_destroyed(vm)
+                yield
         except BaseException as e:
             failed = e
-            raise
-        finally:
-            if ran or (boot and failed is None):
-                print(f"{'restarting' if ran else 'starting'} {vm.name}...")
-                try:
+        if (failed is None and (ran or boot)) or (
+            ran and not isinstance(failed, _Unfit) and not is_running(vm)
+        ):
+            print(f"{'restarting' if ran else 'starting'} {vm.name}...")
+            try:
+                with died_as_error():
                     _refuse_destroyed(vm)
                     _start_vms([vm], wait, kept)
-                except SystemExit:
-                    # Its exit hides the block's own error.
-                    if isinstance(failed, RuntimeError):
-                        print(f"error: {failed}", file=sys.stderr)
-                    raise
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                why = f"{vm.name} did not start{' again' if ran else ''}: {e}"
+                code = getattr(e, "exit_code", EXIT_ERROR)
+                if failed is None:
+                    raise CommandError(f"{done}, but {why}", code) from e
+                if isinstance(failed, Exception):
+                    why = f"{failed}; its root disk is unchanged, and {why}"
+                    raise CommandError(why, code) from e
+                print(f"error: {why}", file=sys.stderr)
+        if failed is not None:
+            raise failed
 
 
-def _refuse_destroyed(vm: VMInfo) -> None:
-    """Die if *vm* is gone.  A destroy does not wait for whoever has the VM
-    in hand, and a new one may have its name by now."""
-    try:
+def _refuse_destroyed(vm: VMInfo) -> VMInfo:
+    """*vm* as its record is now, or an error if it is gone: a destroy does
+    not wait for whoever has the VM in hand, and a new one may have its
+    name by now."""
+    with suppress(VMNotFound):
         now = VMInfo.load(vm.name)
         # Only a create by another program gives a creation ID.
         if (now.creation_id, now.created) == (vm.creation_id, vm.created):
-            return
-    except VMNotFound:
-        pass
-    die(f"{vm.name} was destroyed meanwhile")
+            return now
+    raise _Unfit(f"{vm.name} was destroyed meanwhile")
 
 
 # Root's filesystem only (syncfs): a whole-system sync on a Lustre
@@ -4157,43 +4199,43 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
     """Snapshot a VM's root disk, or delete such a snapshot."""
     if delete := getattr(args, "delete", None):
         _refuse_memory_tag(delete, "delete")
+        done = f"snapshot '{delete}' deleted from {args.name}"
         _change_root_disk(
-            args.name, "snapshot", "-d", delete, "to delete snapshot"
+            args.name, "snapshot", "-d", delete, "to delete snapshot", done
         )
-        print(f"snapshot '{delete}' deleted from {args.name}")
         return
     if args.tag:
         _refuse_memory_tag(args.tag, "create")
     tag = args.tag or f"snap-{time.strftime('%Y%m%d-%H%M%S')}"
-    _change_root_disk(args.name, "snapshot", "-c", tag, "for snapshot")
-    print(f"snapshot '{tag}' created for {args.name}")
+    done = f"snapshot '{tag}' created for {args.name}"
+    _change_root_disk(args.name, "snapshot", "-c", tag, "for snapshot", done)
 
 
 def _change_root_disk(
-    name: str, verb: str, flag: str, tag: str, reason: str
+    name: str, verb: str, flag: str, tag: str, reason: str, done: str
 ) -> None:
     """`qemu-img snapshot FLAG TAG` on a VM's root disk.  A VM that runs is
     stopped for it, as only QEMU may write an overlay it has open."""
-    _require_manageable(VMInfo.load(name), verb)
+    from .mem_snapshot import overlay_tags
+
+    vm = VMInfo.load(name)
+    _require_manageable(vm, verb)
     with _in_hand([name], verb):
-        vm = VMInfo.load(name)
+        vm = _recheck(vm, verb)
         _require_signalable(vm, f"vm {verb}")
         overlay = str(vm.overlay_path)
         if is_running(vm) and vm_power.is_off(vm):
             # Starting it again would power it on.
             die(f"cannot {verb}: {paused_hint(vm, vm_power.OFF)}")
-        if flag != "-c":
-            # Nothing is stopped for a tag that is not there.  The parser
-            # gives only the first word of one with spaces.
-            listed = run([QEMU_IMG, "snapshot", "-l", "-U", overlay])
-            tags = _parse_snapshot_tags(listed.stdout or "")
-            if tags.isdisjoint(tag.split()[:1]):
-                die(f"{verb} failed: snapshot '{tag}' not found")
-        with _while_stopped(vm, reason):
+        # Nothing is stopped for a tag that is not there.
+        if flag != "-c" and tag not in overlay_tags(vm):
+            die(f"{verb} failed: snapshot '{tag}' not found")
+        with _while_stopped(vm, reason, done):
             r = run([QEMU_IMG, "snapshot", flag, tag, overlay])
             if r.returncode != 0:
                 why = (r.stderr or "").strip() or "qemu-img failed"
                 raise RuntimeError(f"{verb} failed: {why}")
+    print(done)
 
 
 def _refuse_memory_tag(tag: str, verb: str) -> None:
@@ -4214,43 +4256,17 @@ def _refuse_memory_tag(tag: str, verb: str) -> None:
         die(f"'{tag}' is a number, which qemu-img reads as a snapshot ID")
 
 
-def _parse_snapshot_tags(qemu_img_output: str) -> set[str]:
-    """Extract the TAG column from `qemu-img snapshot -l` output.  A
-    substring of the table could be an ID, or part of a date.
-
-    Header looks like:
-        Snapshot list:
-        ID    TAG    VM SIZE   DATE    VM CLOCK   ICOUNT
-        1     foo    0 B  ...
-
-    We skip the first two lines and pull the second whitespace-separated
-    field from each remaining row.  Returns an empty set if the format
-    isn't recognized.
-    """
-    tags: set[str] = set()
-    lines = qemu_img_output.splitlines()
-    in_table = False
-    for line in lines:
-        if not in_table:
-            # The header row contains "TAG" -- next lines are data rows
-            if "TAG" in line and "ID" in line:
-                in_table = True
-            continue
-        parts = line.split()
-        if len(parts) >= 2:
-            tags.add(parts[1])
-    return tags
-
-
 def cmd_restore(args: argparse.Namespace) -> None:
     vm = VMInfo.load(args.name)
 
     if not args.tag:
         print(f"snapshots for {vm.name}:", flush=True)
-        run(
+        r = run(
             [QEMU_IMG, "snapshot", "-l", "-U", str(vm.overlay_path)],
             capture_output=False,
         )
+        if r.returncode != 0:
+            die(f"cannot list the snapshots of {vm.name}")
         from . import mem_snapshot
 
         snaps = mem_snapshot.list_snapshots(mem_snapshot.VM, vm.name)
@@ -4260,8 +4276,10 @@ def cmd_restore(args: argparse.Namespace) -> None:
         return
     _refuse_memory_tag(args.tag, "restore")
 
-    _change_root_disk(vm.name, "restore", "-a", args.tag, "before restore")
-    print(f"restored {vm.name} to '{args.tag}'")
+    done = f"restored {vm.name} to '{args.tag}'"
+    _change_root_disk(
+        vm.name, "restore", "-a", args.tag, "before restore", done
+    )
 
 
 # ── reimage ──────────────────────────────────────────────
@@ -4284,6 +4302,23 @@ def refuse_spanning_node(name: str) -> None:
                 f"would lose the node's link to the others; destroy and "
                 f"create the cluster instead"
             )
+
+
+@contextmanager
+def _new_disk_recorded(vm: VMInfo, fresh: Path) -> Iterator[None]:
+    """Keep *vm* down if the block fails once *fresh* is its root disk: its
+    record may be of the old one."""
+    try:
+        yield
+    except BaseException as e:
+        if fresh.exists():
+            raise
+        raise _Unfit(
+            f"{vm.name} has a new root disk, but its record was not "
+            f"written: {str(e) or 'interrupted'}.  It is stopped; run the same "
+            f"`ltvm vm reimage` again before you start it",
+            130 if isinstance(e, KeyboardInterrupt) else EXIT_ERROR,
+        ) from e
 
 
 def cmd_reimage(args: argparse.Namespace) -> None:
@@ -4322,11 +4357,13 @@ def cmd_reimage(args: argparse.Namespace) -> None:
         fresh = overlay.with_name(f".{overlay.name}.new")
         as_user = _user_can_write(overlay.parent)
         make = _checked if as_user else _sudo_checked
-        was = f"{vm.os_id} {vm.kver}"
+        done = f"{name}: {vm.os_id} {vm.kver} -> {target} {kver}"
+        why = "to change its root disk"
         try:
             _create_overlay(vm, image, fresh, make)
-            with _while_stopped(
-                vm, "to change its root disk", boot=True, wait=wait
+            with (
+                _while_stopped(vm, why, done, boot=True, wait=wait),
+                _new_disk_recorded(vm, fresh),
             ):
                 make(["mv", "-f", str(fresh), str(overlay)])
                 mem_snapshot.remove_scope(mem_snapshot.VM, name)
@@ -4340,7 +4377,7 @@ def cmd_reimage(args: argparse.Namespace) -> None:
                 if not as_user:
                     _chown_disks_to_sudo_user(vm)
                 vm.save()
-                print(f"{name}: {was} -> {target} {kver}")
+                print(done)
         except BaseException:
             if fresh.exists():
                 make(["rm", "-f", str(fresh)])

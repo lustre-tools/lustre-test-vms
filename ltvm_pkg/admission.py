@@ -1063,15 +1063,23 @@ def _cpu_loads(vms: Sequence[VMInfo]) -> dict[int, float]:
 
 
 @contextmanager
-def room_for(vms: Sequence[VMInfo], wait_seconds: int = 0) -> Iterator[None]:
-    """Reserve room for all of a cluster's nodes *vms* that do not run,
-    or none, waiting up to *wait_seconds* for it.  The nodes are then
-    started one at a time, by other ltvms too, without a check."""
+def room_for(
+    vms: Sequence[VMInfo],
+    wait_seconds: int = 0,
+    *,
+    kind: str = mem_pool.NODE,
+    restart: bool = False,
+) -> Iterator[None]:
+    """Reserve room for all of *vms* that do not run, or none, waiting up
+    to *wait_seconds* for it.  They are then started one at a time, by
+    other ltvms too, without a check.  They are a cluster's nodes, or with
+    *kind* "" what the first one is.  *restart*: also those that run, and
+    are to be stopped and started again."""
     # A fork's whole RAM: a cold start shares none of its template's.
     vms = [
         replace(vm, fork_mb=0)
         for vm in vms
-        if not vm.backend and not qemu_run.is_running(vm)
+        if not vm.backend and (restart or not qemu_run.is_running(vm))
     ]
     if not vms:
         yield
@@ -1081,7 +1089,7 @@ def room_for(vms: Sequence[VMInfo], wait_seconds: int = 0) -> Iterator[None]:
             vms,
             lambda loads: holds.enter_context(launch_hold.reserve(vms)),
             wait_seconds=wait_seconds,
-            kind=mem_pool.NODE,
+            kind=kind,
         )
         yield
 

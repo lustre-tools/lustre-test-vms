@@ -1042,11 +1042,8 @@ class TestCompletion:
 
         vm = _vm("co1-a")
         monkeypatch.setattr(VMInfo, "load", staticmethod(lambda n: vm))
-        out = (
-            "ID   TAG                    VM SIZE  DATE\n"
-            "1    clean                  0 B      2026-01-01\n"
-            "2    ltvm-mem.mounted.a1b2  0 B      2026-01-02\n"
-        )
+        tags = ["clean", "ltvm-mem.mounted.a1b2"]
+        out = json.dumps({"snapshots": [{"name": t} for t in tags]})
         monkeypatch.setattr(
             subprocess,
             "run",

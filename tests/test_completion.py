@@ -200,12 +200,7 @@ class TestClusterSpecsCompleter:
 
 
 class TestSnapshotTagCompleter:
-    _QEMU_OUT = (
-        "Snapshot list:\n"
-        "ID        TAG           VM SIZE    DATE\n"
-        "1         before-fix     0 B       2026-01-01\n"
-        "2         clean          0 B       2026-01-02\n"
-    )
+    _QEMU_OUT = '{"snapshots": [{"name": "clean"}, {"name": "before-fix"}]}'
 
     def test_tags_come_from_the_overlay(self, tmp_path: Path) -> None:
         overlay = tmp_path / "co1.qcow2"

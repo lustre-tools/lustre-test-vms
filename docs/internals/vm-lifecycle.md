@@ -141,13 +141,22 @@ QEMU, but for a memory restore, which loads its RAM too.  Its callers
 hold the VM's lock:
 
 - `start`, and `create` of a name that is taken, through `_start`.  A VM
-  that runs is left alone, whoever has claimed it; one that is powered
-  off is powered on.
+  that runs is left alone, whoever has claimed it, also when it goes down
+  a moment later: its lock was not taken.  One that is powered off is
+  powered on.
 - A snapshot or restore of the root disk, and `reimage`, through
   `_while_stopped`: it stops the VM for the change and starts it again,
-  also when the change fails.  The VM's room on the host stays reserved
-  meanwhile (`admission.keep_room`), so a host that fills up does not
-  leave it down.
+  also when the change fails, if it was running and powered on.  The VM's
+  room on the host stays reserved meanwhile (`admission.keep_room`), so a
+  host that fills up does not leave it down.  A fork needs more when it
+  boots again, all of its RAM, and is not stopped before it has that.
+  When the start fails too, one error names both failures and says
+  whether the disk was changed.
+
+The record is read again under the lock, and the owner, the claim and the
+VM's identity are checked again (`_recheck`).  `reimage` leaves the VM
+stopped when it has swapped the disk but could not write the record
+(`_Unfit`): the old record would boot the new disk with the old kernel.
 
 The command line asks `boot_privileges` (`cli/util.py`) first: for the
 claims, then for root, and under sudo it goes on as the VMs' owner.  A

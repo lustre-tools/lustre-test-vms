@@ -100,7 +100,7 @@ Two modules, split along the line between *what* to offer and
 - `ltvm_pkg/completion.py` -- the argcomplete completers.  Every one is
   wrapped in `_safe`, because an exception here lands as a traceback in
   the user's prompt.  They read live state (targets.yaml, VM and
-  cluster files, snapshot tags via `qemu-img snapshot -l -U`), so they
+  cluster files, snapshot tags via `qemu-img info -U`), so they
   stay right without a word list to maintain.
 - `ltvm_pkg/shell_completion.py` -- generating and installing the
   per-shell registration, via `argcomplete.shellcode()` in-process (not
