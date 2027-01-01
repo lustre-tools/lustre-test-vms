@@ -62,6 +62,12 @@ def ext4_whole(path: Path) -> bool:
     return size >= blocks * block_size
 
 
+def under(path: str | Path, root: str | Path) -> bool:
+    """Whether *path* is *root* or in it, as the two are spelled: resolve
+    them first to ask where they lead."""
+    return Path(os.path.abspath(path)).is_relative_to(os.path.abspath(root))
+
+
 def dir_size_bytes(path: Path) -> int:
     """Total size of all regular files under ``path`` (bytes)."""
     total = 0

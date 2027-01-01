@@ -776,6 +776,32 @@ class TestBuildVolumes:
         assert "ccache, capped at 5G" in out
         assert "and 1 podman volume." in out
 
+    def test_a_kernel_that_stays_keeps_its_volume(
+        self,
+        tmp_targets: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A VM started to use it since the volumes were listed."""
+        from ltvm_pkg import artifact_users
+        from ltvm_pkg.cli import clean
+
+        s = self._setup(tmp_targets, monkeypatch)
+        real = clean._volume_report
+
+        def report(*args: Any) -> Any:
+            volumes = real(*args)
+            monkeypatch.setattr(
+                artifact_users.Users, "keeps", lambda self, p: p == s["old"]
+            )
+            return volumes
+
+        monkeypatch.setattr(clean, "_volume_report", report)
+        assert _run_prune(tmp_targets, apply=True) != EXIT_OK
+        assert s["old"].exists()
+        assert s["removed"] == ["v-r10-gone"]
+        assert "a VM has started to use it" in capsys.readouterr().out
+
     def test_full_scan_dry_run_lists_dead_ones_and_removes_nothing(
         self,
         tmp_targets: Path,

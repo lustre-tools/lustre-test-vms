@@ -254,6 +254,18 @@ packed, export, a deploy that streams a bundled Lustre or a ZFS, and
 `create` from choosing the kernel until the VM's record names it.  A new
 command that does either must take it (`using`, or `@uses_artifacts`).
 Shared holders do not hold each other off, so it is no protection
-between two builds, nor between a build and `ltvm clean`.  A fetch can
-wait an hour for a kernel build; it names the holder and says so again
-every five minutes.
+between two builds.  A fetch can wait an hour for a kernel build; it
+names the holder and says so again every five minutes.
+
+The commands that move or remove artifacts hold it exclusive too, and
+hold off a fetch from its start, since that unpacks in the same
+directory.  `target clean` and `target delete` wait for what uses them,
+and refuse while a fetch runs.  `ltvm clean --apply`, `target archive`
+and `target restore` wait for nothing and say what is in the way
+(`unused`).
+
+`create`, `vm reimage` and `image export` pick an image and a kernel
+before any record names them, and `create --image` can pick one of
+another target.  They hold `picking`, on every target and arch they name
+a file of.  A build removes nothing that it supersedes meanwhile
+(`prune_superseded`); the next build or `ltvm clean` does.

@@ -2097,10 +2097,10 @@ def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
 
         target = getattr(args, "target", "") or DEFAULT_TARGET
         arch = arch_for(target, getattr(args, "arch", None))
-        artifacts = ARTIFACTS_DIR / target / arch
-        # Not for a mistyped target: it would leave a lock file.
-        if artifacts.is_dir():
-            held.enter_context(artifact_lock.using(artifacts))
+        picks = [ARTIFACTS_DIR / target / arch]
+        if getattr(args, "image", ""):
+            picks.append(Path(args.image))  # maybe of another target
+        held.enter_context(artifact_lock.picking(*picks))
     os_arts, image, kernel, kver, os_target, variant = _resolve_os_and_kernel(
         args, extra_nic_types
     )
@@ -4155,9 +4155,9 @@ def cmd_reimage(args: argparse.Namespace) -> None:
         _require_signalable(vm, "vm reimage")
         if vm.backend or vm.fork_ram:
             die(f"{name}: only an ordinary QEMU VM can be reimaged")
-        artifacts = ARTIFACTS_DIR / args.target / vm.arch
-        if artifacts.is_dir():
-            held.enter_context(artifact_lock.using(artifacts))
+        held.enter_context(
+            artifact_lock.picking(ARTIFACTS_DIR / args.target / vm.arch)
+        )
         # The create options it checks an image against, as the VM has them.
         args.arch, args.mem, args.variant = vm.arch, vm.mem, vm.variant
         args.shmrdma, args.host_node = vm.shmrdma, vm.host_node

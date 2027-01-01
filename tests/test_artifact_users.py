@@ -18,6 +18,7 @@ import pytest
 
 import ltvm_pkg.target_config as cfg
 from ltvm_pkg import (
+    artifact_lock,
     artifact_users,
     fork_cache,
     image_store,
@@ -689,3 +690,68 @@ def test_json_names_the_vms(
     host.vm()
     assert _run_main([*CLEAN, "--arch", "x86_64", "--json"]) == EXIT_ERROR
     assert "co1-user" in json.loads(capsys.readouterr().err)["error"]
+
+
+# -- what is in use, and no VM says so -----------------------------------
+
+PRUNE = ["clean", "rocky9", "--keep", "0", "--force", "--apply"]
+RESTORE = ["target", "restore", "rocky9"]
+
+
+def test_a_build_keeps_what_a_create_has_picked(host: Host) -> None:
+    def prune() -> None:
+        image_store.prune_superseded(host.image.parent)
+        kernel_store.prune_superseded(host.kernel.parent)
+
+    with artifact_lock.picking(host.arch):
+        prune()
+        assert host.whole()
+    prune()
+    assert not host.image.exists() and not host.kernel.exists()
+
+
+@pytest.mark.parametrize(
+    "lock,why,cmds",
+    [
+        (
+            "fetch",
+            "a fetch is running",
+            [
+                PRUNE,
+                ARCHIVE,
+                RESTORE,
+                [*CLEAN, "--arch", "x86_64"],
+                [*CLEAN, "--all-arches"],
+                [*DELETE, "--arch", "x86_64"],
+            ],
+        ),
+        # clean and delete wait for these
+        ("use", "in use by ", [PRUNE, ARCHIVE, RESTORE]),
+    ],
+)
+def test_nothing_goes_while_something_else_uses_it(
+    host: Host,
+    capsys: pytest.CaptureFixture[str],
+    lock: str,
+    why: str,
+    cmds: list[list[str]],
+) -> None:
+    """A fetch unpacks there long before it installs, and a build reads a
+    kernel that no VM has."""
+    path = artifact_lock.lock_path(host.arch, lock)
+    assert path is not None
+    for cmd in cmds:
+        if cmd is RESTORE:
+            assert _run_main(ARCHIVE) == EXIT_OK
+        before = host.arch.is_symlink()
+        capsys.readouterr()
+        with path.open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            assert _run_main(cmd) == EXIT_ERROR, cmd
+        out = capsys.readouterr()
+        assert why in out.out + out.err, cmd
+        assert host.whole() and host.arch.is_symlink() == before
+        if cmd is RESTORE:
+            assert _run_main(cmd) == EXIT_OK
+    assert _run_main(cmds[0]) == EXIT_OK
+    assert not host.image.exists() and not host.kernel.exists()

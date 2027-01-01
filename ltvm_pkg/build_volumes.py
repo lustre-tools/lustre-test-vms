@@ -49,6 +49,7 @@ from pathlib import Path
 
 from .findings import Finding, advice, fact
 from .host_setup import is_macos
+from .paths import under
 
 log = logging.getLogger(__name__)
 
@@ -367,8 +368,7 @@ def list_volumes() -> list[Volume] | None:
 def _under(tree: str | None, paths: Iterable[Path]) -> bool:
     if not tree:
         return False
-    t = Path(tree)
-    return any(t == p or p in t.parents for p in (q.resolve() for q in paths))
+    return any(under(tree, p.resolve()) for p in paths)
 
 
 def why_dead(v: Volume) -> str | None:

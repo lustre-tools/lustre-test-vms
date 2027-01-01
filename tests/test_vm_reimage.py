@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import vm_commands
+from ltvm_pkg import artifact_lock, target_config, vm_commands
 from ltvm_pkg.vm_state import VMInfo
 
 
@@ -94,6 +94,24 @@ class TestReimage:
         vm_commands.cmd_reimage(
             argparse.Namespace(name="co1-oss", target="rocky9", kernel=None)
         )
+
+    def test_what_it_picks_stays(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No record names the new image and kernel yet."""
+        root = tmp_path / "artifacts"
+        arch = root / "rocky9" / self.vm.arch
+        arch.mkdir(parents=True)
+        monkeypatch.setattr(target_config, "ARTIFACTS_DIR", root)
+        seen = []
+
+        def check(*a: object) -> None:
+            with artifact_lock.picked(arch) as picked:
+                seen.append(picked)
+
+        monkeypatch.setattr(vm_commands, "_check_root_size_fits", check)
+        self._reimage()
+        assert seen == [True]
 
     def test_only_the_root_disk_is_new(self) -> None:
         self._reimage()

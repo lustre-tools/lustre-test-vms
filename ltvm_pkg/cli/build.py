@@ -1337,7 +1337,7 @@ def _remove_artifact_dir(d: Path, force: bool) -> str | None:
     what it points at goes too, rather than orphan the cold copy or fail
     on the link.  Of any other link only the link goes.
     """
-    from ltvm_pkg.artifact_lock import replacing
+    from ltvm_pkg.artifact_lock import no_fetch, replacing
     from ltvm_pkg.artifact_users import removal_refusal
     from ltvm_pkg.podman_run import rmtree as podman_rmtree
     from ltvm_pkg.storage import archived_links
@@ -1345,9 +1345,13 @@ def _remove_artifact_dir(d: Path, force: bool) -> str | None:
     if not os.path.lexists(d):
         return None
     try:
-        # Waits for a create, which records its VM before it lets go, so
-        # the second look sees the VM.
-        with replacing(d) if d.is_dir() else contextlib.nullcontext():
+        with contextlib.ExitStack() as held:
+            if d.is_dir():
+                if busy := held.enter_context(no_fetch(d)):
+                    return f"{busy} of {d}: wait for it, or stop it, first"
+                # Waits for a create, which records its VM before it lets
+                # go, so the second look sees the VM.
+                held.enter_context(replacing(d))
             trees = [real for _, real in archived_links(d)]
             refusal = removal_refusal(d, *trees, force=force)
             if refusal:

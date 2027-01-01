@@ -914,13 +914,15 @@ def _fetch_lock(target: str, arch: str) -> Iterator[None]:
     all.  Only fetch takes it, for the whole download; what builds or
     deploys meanwhile is held off by artifact_lock, for the install only.
     """
+    from ltvm_pkg.artifact_lock import lock_path
     from ltvm_pkg.lustre_build import _open_staging_lock
     from ltvm_pkg.release_package import remove_stale_staging
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     # Not under the target: a fetch may find no release for it, and
     # delete removes it.
-    fd = _open_staging_lock(ARTIFACTS_DIR / f".fetch-{target}-{arch}.lock")
+    lock = lock_path(ARTIFACTS_DIR / target / arch, "fetch")
+    fd = _open_staging_lock(lock) if lock else None
     if fd is None:
         # Not this user's tree to write: the fetch itself will say so.
         yield
