@@ -122,11 +122,14 @@ while read -r node; do
 		ip route replace "10.78.0.$node" via "10.77.0.$node" dev eth1
 done
 """.lstrip()
+_PORT = "/dev/virtio-ports/org.ltvm.fork"
+
 _GUEST = (
     r"""
 #!/bin/bash
 set -euo pipefail
 exec 3<>/dev/virtio-ports/org.ltvm.fork
+trap 'printf "ERROR\n" >&3' ERR
 service=sshd.service
 if ! systemctl is-active --quiet "$service"; then
 	service=ssh.service
@@ -190,7 +193,6 @@ if [[ $name == abort ]]; then
 	printf 'RESUMED\n' >&3
 	exit
 fi
-trap 'printf "ERROR\n" >&3' ERR
 python3 - "$((host_ns - $(date +%s%N)))" "$ping_was" <<'PY' &
 @CLOCK@PY
 clock=$!
@@ -461,18 +463,27 @@ def _quiesce(vm: VMInfo) -> str:
     with _identity_socket(vm) as sock, sock.makefile("rb") as stream:
         r = suite_run._ssh(
             vm.name,
-            "umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && "
+            # sshd can be up before udev has made the port.
+            f"udevadm settle --timeout=20 --exit-if-exists={_PORT}; "
+            f"ls {_PORT} > /dev/null && "
+            "umask 077 && cat /proc/cmdline && cat > /run/ltvm-fork.sh && "
             "systemd-run --quiet --no-block --unit=ltvm-fork "
             f"/bin/bash /run/ltvm-fork.sh{args}",
             stdin=_GUEST,
         )
         if vm.cluster_fork and not r.returncode:
             sock.sendall(b"disconnect\n")
-        if r.returncode or stream.readline(128) != b"QUIESCED\n":
-            raise RuntimeError(
-                f"could not quiesce {vm.name}: {r.stderr.strip()}"
-            )
-        return r.stdout.strip()
+        why = r.stderr.strip()
+        if not r.returncode:
+            try:
+                said = stream.readline(128)
+            except TimeoutError:
+                why = f"it did not answer within {_TIMEOUT}s"
+            else:
+                if said == b"QUIESCED\n":
+                    return r.stdout.strip()
+                why = "a step failed in the guest"
+        raise RuntimeError(f"could not quiesce {vm.name}: {why}")
 
 
 def _identify(vm: VMInfo) -> None:
