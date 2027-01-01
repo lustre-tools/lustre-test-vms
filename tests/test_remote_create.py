@@ -333,6 +333,8 @@ class TestUnmade:
             monkeypatch.setattr(vm_cluster, name, lambda *_a, **_kw: {})
         monkeypatch.setattr(vm_cluster, "_create_one_node", create)
         monkeypatch.setattr(vm_cluster, "_destroy_created", destroy)
+        # An interrupt ends every create after it, in later tests too.
+        monkeypatch.setattr(vm_cluster, "_creates", vm_cluster._Creates())
         return gone
 
     @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
