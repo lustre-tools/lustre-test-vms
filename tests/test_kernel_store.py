@@ -256,8 +256,6 @@ class TestKernelBuild:
             patch.object(kernel_build, "_stage_config_inputs"),
             patch.object(kernel_build, "_ccache_volume", return_value="cc"),
             patch.object(kernel_build, "_finalize_kernel_build"),
-            patch.object(kernel_build.shutil, "copy2"),
-            patch.object(kernel_build.os, "chmod"),
             patch.object(
                 kernel_build, "_run_kernel_podman", side_effect=fake_podman
             ),
