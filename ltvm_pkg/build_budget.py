@@ -57,7 +57,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from . import host_wait, lockfiles, site_config
 
@@ -434,6 +434,7 @@ class Slot:
     # Charges this slot with (jobs, MB), or less memory when the host has
     # less free, and returns the MB charged.
     recharge: Callable[[int, int], int] | None = None
+    out: TextIO | None = None
 
     def command(self, cmd: list[str]) -> list[str]:
         """*cmd*, a ``podman run`` argv, with this slot's job count,
@@ -454,11 +455,12 @@ class Slot:
             if self.memory_limit
             else ""
         )
-        # `ltvm build kernel` and `build mofed-kmods` have no --jobs.
+        # The other builds have no --jobs.
         jobs = {
             "kernel": ", or set a smaller LTVM_KERNEL_JOBS",
-            "mofed": "",
-        }.get(self.kind, ", or give a smaller --jobs")
+            "lustre": ", or give a smaller --jobs",
+            "zfs": ", or give a smaller --jobs",
+        }.get(self.kind, "")
         return (
             f"the build ran out of {limit} at -j{self.jobs}; raise [build] "
             f"job_mb, or lower max_jobs_per_build, in "
@@ -493,6 +495,7 @@ class Slot:
             f"--- The {self.kind} build ran out of {what} at -j{self.jobs} "
             f"(exit {OOM_EXIT}); retrying once at -j{lower}"
             + (f" with {mem_mb} MB" if mem_mb != self.mem_mb else ""),
+            file=self.out,
             flush=True,
         )
         self.jobs, self.mem_mb = lower, mem_mb
@@ -608,10 +611,20 @@ def podman_limits_memory() -> bool:
 
 
 @contextlib.contextmanager
-def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
+def slot(
+    kind: str,
+    what: str = "",
+    want: int | None = None,
+    *,
+    wait: bool = True,
+    out: TextIO | None = None,
+) -> Iterator[Slot]:
     """Take a host build slot for one *kind* build ("lustre", "zfs",
     "mofed", "kernel") of *what*, waiting until the budget has room; free it on
-    exit.  *want* is an explicit -j, granted as given."""
+    exit.  *want* is an explicit -j, granted as given.  Without *wait* the
+    slot is granted at once, whether the budget has room or not, and other
+    builds count it as any other.  What it says goes to *out*, stdout by
+    default."""
     s = settings()
     base = BASE_MB.get(kind, BASE_MB["lustre"])
     directory = slots_dir(s)
@@ -644,7 +657,8 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
     try:
         with _admission(directory):
             held = lockfiles.Held(directory, "", asdict(me))
-        time.sleep(SETTLE_SECONDS)
+        if wait:
+            time.sleep(SETTLE_SECONDS)
         while True:
             with _admission(directory):
                 others = live_slots(directory, own=held.path)
@@ -658,6 +672,8 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
                     want=want,
                     first=_wanted(first),
                 )
+                if grant is None and not wait:
+                    grant = Grant(need, base + need * s.job_mb)
                 if grant is not None:
                     me = replace(
                         me,
@@ -684,7 +700,7 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
                     first=first,
                 ),
                 say_every=REPORT_SECONDS,
-                out=sys.stdout,
+                out=out or sys.stdout,
             )
         line.leave()
         limit = s.memory_limit and podman_limits_memory()
@@ -695,9 +711,12 @@ def slot(kind: str, what: str = "", want: int | None = None) -> Iterator[Slot]:
             + f" ({running} other build(s) running"
             + (f", waited {line.elapsed():.0f}s" if line.waited else "")
             + ")",
+            file=out,
             flush=True,
         )
-        yield Slot(kind, grant.jobs, grant.mem_mb, limit, recharge=recharge)
+        yield Slot(
+            kind, grant.jobs, grant.mem_mb, limit, recharge=recharge, out=out
+        )
     finally:
         line.leave()
         if held is not None:

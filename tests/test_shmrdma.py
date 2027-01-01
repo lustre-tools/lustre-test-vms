@@ -23,7 +23,7 @@ import pytest
 from ltvm_pkg import host_memory, qemu_run, shmrdma
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
-from tests.conftest import users_own
+from tests.conftest import mounted_src, users_own
 from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -2989,11 +2989,13 @@ class TestKmodCache:
     @pytest.fixture
     def podman(self) -> Iterator[MagicMock]:
         def run(cmd, **kw):
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"ko")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run) as r:
+        with patch(
+            "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+        ) as r:
             yield r
 
     def test_owner_builds_into_the_kernel_dir(self, tc, podman) -> None:
@@ -3027,12 +3029,14 @@ class TestKmodCache:
         def run(cmd, **kw):
             started.set()
             release.wait(10)
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"ko" * 1000)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         got: list[Path | None] = []
-        with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run) as r:
+        with patch(
+            "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+        ) as r:
             threads = [
                 threading.Thread(
                     target=lambda: got.append(
@@ -3062,12 +3066,14 @@ class TestKmodCache:
 
         def run(cmd, **kw):
             seen.append((out / "shmrdma.ko").read_bytes())
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"new")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with open(out / "shmrdma.ko", "rb") as reader:
-            with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run):
+            with patch(
+                "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+            ):
                 ko = shmrdma.build_kmod(tc, None, "6.12.0")
             assert reader.read() == b"old"
         assert seen == [b"old"]

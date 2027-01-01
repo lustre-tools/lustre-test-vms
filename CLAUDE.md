@@ -34,7 +34,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | `storage.py`, `artifact_users.py`, `podman_gc.py`, `podman_store.py`, `cli/clean.py`; `ltvm clean`, `target archive`, `restore`, `delete` | [storage-and-pruning.md](docs/internals/storage-and-pruning.md) |
 | `targets/` (targets.yaml, Dockerfiles, package lists, setup scripts), `image_build.py`, `mofed_kmod_build.py`, `mofed-kmod-build-inner.sh`; adding a target, kernel or variant; the e2fsprogs tag | [targets-and-images.md](docs/internals/targets-and-images.md) |
 | `kernel_build.py`, `kernel-build-inner*.sh`, `upstream_kernel.py`, `lustre_compat.py`, `targets/common/kernel-*` | [kernel-builds.md](docs/internals/kernel-builds.md) |
-| `lustre_build.py`, `lustre_version.py`, `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`, `lnd_deps.py`, `build_budget.py`, `build_timeout.py`; anything that starts a build container | [lustre-build.md](docs/internals/lustre-build.md) |
+| `lustre_build.py`, `lustre_version.py`, `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`, `lnd_deps.py`, `build_budget.py`, `build_timeout.py`, `module_build.py`; anything that starts a build container | [lustre-build.md](docs/internals/lustre-build.md) |
 | `build_check.py`, `cli/check.py` | [build-check.md](docs/internals/build-check.md) |
 | `build_volumes.py`, `podman_idle.py`, `podman_run.py`, the podman machine in `host_setup.py` | [macos-podman.md](docs/internals/macos-podman.md) |
 | `zfs_build.py`, `zfs-build-inner.sh`, `dkms_build.py`, `dkms-build-inner.sh`; `--zfs*`, `--dkms` | [zfs.md](docs/internals/zfs.md) |
@@ -190,7 +190,8 @@ written by another agent asks for it.
 - Whatever reads or builds into `artifacts/<target>/<arch>` holds that
   arch's lock (`artifact_lock.using`, `@uses_artifacts`).  Every `podman
   build` goes through `podman_store.build`, and every build container
-  takes a slot from `build_budget`.
+  takes a slot from `build_budget`; a small module's is
+  `module_build.run`.
 - A VM's record may be of a VM on another host (`remote_host.host_of`):
   its `pid`, log, QMP socket and disks are not here.
   [vm-lifecycle.md](docs/internals/vm-lifecycle.md)

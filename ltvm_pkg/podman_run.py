@@ -25,6 +25,7 @@ cleanly.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import logging
 import os
@@ -41,6 +42,8 @@ from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+from . import interrupts
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +141,11 @@ def run_podman_with_cleanup(
          process (for SIGTERM)
 
     Previous handlers are always restored on exit via ``finally``.
+
+    Only the main thread can have a signal handler.  Called from
+    another one (a suite queue's worker), the helper does steps 1 to 4
+    when the process exits with the child still running, which is how a
+    Ctrl-C or a SIGTERM of that process ends.
 
     ``cidfile`` note: podman refuses to start if ``--cidfile``
     points at an already-existing path, so we use
@@ -268,16 +276,7 @@ def run_podman_with_cleanup(
         except (OSError, subprocess.SubprocessError):
             pass
 
-    def _handler(signum: int, _frame: object) -> None:
-        # First signal wins; subsequent ones are swallowed here so a
-        # double Ctrl-C doesn't interrupt our cleanup.
-        if signal_received:
-            return
-        signal_received.append(signum)
-        log.warning(
-            "Received signal %s, tearing down container...",
-            signum,
-        )
+    def _tear_down() -> None:
         _interrupt_container()
         # `podman rm -f --time 0` is the only reliable cleanup:
         # conmon has typically daemonized into its own session by the
@@ -297,8 +296,29 @@ def run_podman_with_cleanup(
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
 
-    prev_int = signal.signal(signal.SIGINT, _handler)
-    prev_term = signal.signal(signal.SIGTERM, _handler)
+    def _handler(signum: int, _frame: object) -> None:
+        # First signal wins; subsequent ones are swallowed here so a
+        # double Ctrl-C doesn't interrupt our cleanup.
+        if signal_received:
+            return
+        signal_received.append(signum)
+        log.warning(
+            "Received signal %s, tearing down container...",
+            signum,
+        )
+        _tear_down()
+
+    def _at_exit() -> None:
+        # Another Ctrl-C must not cut it short: this is the last chance.
+        interrupts.ignore()
+        _tear_down()
+
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for s in (signal.SIGINT, signal.SIGTERM):
+            previous[s] = signal.signal(s, _handler)
+    else:
+        atexit.register(_at_exit)
     try:
         proc = subprocess.Popen(final_cmd, **popen_kwargs)
         proc_stderr = getattr(proc, "stderr", None)
@@ -320,8 +340,9 @@ def run_podman_with_cleanup(
         if tee_thread is not None:
             tee_thread.join(timeout=1.0)
     finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        atexit.unregister(_at_exit)
         if cidfile_path is not None:
             try:
                 cidfile_path.unlink()

@@ -14,7 +14,14 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from . import artifact_lock, kernel_fit, kernel_store, release_package
+from . import (
+    artifact_lock,
+    build_timeout,
+    kernel_fit,
+    kernel_store,
+    module_build,
+    release_package,
+)
 from .artifact_lock import build_lock
 from .host_setup import check_podman_machine_macos, is_macos
 from .target_config import TargetConfig
@@ -147,33 +154,24 @@ def build(vm: VMInfo) -> Path:
             with tempfile.TemporaryDirectory(dir=out) as tmp:
                 for name in FILES:
                     shutil.copyfile(SRC / name, Path(tmp) / name)
-                cmd = [
-                    "podman",
-                    "run",
-                    "--rm",
-                    "--security-opt",
-                    "label=disable",
-                    "-v",
-                    f"{tree}:/kbuild:ro",
-                    "-v",
-                    f"{tmp}:/src",
-                    "--entrypoint",
-                    "make",
-                    tag,
-                    "-C",
-                    "/kbuild",
-                    "M=/src",
-                    "modules",
-                ]
+                # It takes a slot and does not wait for one.  The caller
+                # holds the VM's deploy lock and has the guest ready to
+                # start the suite, and a place behind Lustre builds can
+                # take many minutes.  Going over the budget costs one
+                # compiler process for a few seconds.
                 with _podman_machine_autostop() as machine:
-                    result = subprocess.run(
-                        cmd, capture_output=True, text=True, timeout=180
+                    why = module_build.run(
+                        "timewarp",
+                        vm.kver,
+                        tag,
+                        "make -C /kbuild M=/src modules",
+                        [f"{tree}:/kbuild:ro", f"{tmp}:/src"],
+                        limit=build_timeout.TIMEWARP,
+                        wait=False,
                     )
-                    machine.success = result.returncode == 0
-                if result.returncode:
-                    raise RuntimeError(
-                        f"ltvm_timewarp build failed: {result.stdout}{result.stderr}"
-                    )
+                    machine.success = not why
+                if why:
+                    raise RuntimeError(f"ltvm_timewarp build failed: {why}")
                 (Path(tmp) / ko.name).replace(ko)
     return ko
 

@@ -24,6 +24,7 @@ from unittest.mock import Mock
 import pytest
 
 from ltvm_pkg import (
+    build_budget,
     queue_base,
     queue_collect,
     queue_command,
@@ -41,6 +42,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.queue_job import Job, read_state
 from ltvm_pkg.vm_state import VMInfo
+from tests.conftest import mounted_src
 from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
 from tests.test_suite_plan import _script, _tree, results_yml
@@ -233,8 +235,7 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def run(cmd: list[str], **kw: Any) -> Any:
         builds.append(cmd)
         assert f"{tree}:/kbuild:ro" in cmd
-        src = next(a for a in cmd if a.endswith(":/src"))
-        path = Path(src.removesuffix(":/src"))
+        path = mounted_src(cmd)
         assert (path / "Kbuild").is_file()
         module = (path / "ltvm_timewarp.c").read_text()
         assert (
@@ -245,9 +246,20 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (path / "ltvm_timewarp.ko").write_bytes(b"module")
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(subprocess, "run", run)
+    slots = []
+    real_slot = build_budget.slot
+
+    def slot(kind: str, **kw: Any) -> Any:
+        slots.append((kind, kw["want"], kw["wait"]))
+        return real_slot(kind, **kw)
+
+    monkeypatch.setattr(build_budget, "slot", slot)
+    monkeypatch.setattr(timewarp.module_build, "run_podman_with_cleanup", run)
     first = timewarp.build(vm)
     assert machine.success
+    # The VM waits for it, so it must not wait behind other builds.
+    assert slots == [("timewarp", 1, False)]
+    assert "--timeout 180 " in " ".join(builds[0])
     assert timewarp.build(vm) == first and len(builds) == 1
     (tree / "Module.symvers").write_text("changed")
     assert timewarp.build(vm) != first and len(builds) == 2

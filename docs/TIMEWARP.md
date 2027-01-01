@@ -102,7 +102,9 @@ cache under `$XDG_CACHE_HOME/ltvm/timewarp` (normally
 build: its release, configuration, Module.symvers and vmlinux. A rebuilt
 kernel gets a new module beside the old one. The guest needs neither
 headers nor a compiler. A missing tree, failed build or rejected
-module fails the run.
+module fails the run. The build takes a few seconds and does not wait for
+a build slot, since the VM is up and waits for it. It is stopped after
+180 seconds, or after `[build] timeout` when that is set.
 
 The guest needs kernel tracepoints and kprobes, plus a clocksource and
 per-CPU timer it can use. Under KVM these are kvm-clock and the local

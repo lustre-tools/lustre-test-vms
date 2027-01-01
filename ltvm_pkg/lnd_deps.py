@@ -48,7 +48,7 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import kernel_fit
+from . import kernel_fit, module_build
 from .artifact_lock import build_lock, uses_artifacts
 from .paths import load_meta_safe
 
@@ -302,27 +302,18 @@ def _build_kfabric(
         kernel_src = build_volumes.kernel_tree_mount(
             build_tree, tc.container_tag
         )
-        cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "--security-opt",
-            "label=disable",
-            "-v",
-            f"{kernel_src}:/kernel:ro",
-            "-v",
-            f"{src}:/src",
-            "--entrypoint",
-            "bash",
+        why = module_build.run(
+            "kfabric",
+            kver,
             tc.container_tag,
-            "-c",
             _KFABRIC_BUILD,
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+            [f"{kernel_src}:/kernel:ro", f"{src}:/src"],
+        )
         ko = src / "kfi" / "kfabric.ko"
-        if r.returncode != 0 or not ko.is_file():
-            tail = "\n".join((r.stdout + r.stderr).splitlines()[-20:])
-            raise LndDepError(f"kfabric did not build for {kver}:\n{tail}")
+        if why or not ko.is_file():
+            raise LndDepError(
+                f"kfabric did not build for {kver}:\n{why or 'no kfabric.ko'}"
+            )
         # meta.json goes last: until then the dir is not fresh
         (out / "meta.json").unlink(missing_ok=True)
         shutil.rmtree(out / "include", ignore_errors=True)

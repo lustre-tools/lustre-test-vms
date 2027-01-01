@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import kernel_fit, launch_hold, qemu_scope, vm_state
+from . import kernel_fit, launch_hold, module_build, qemu_scope, vm_state
 from .artifact_lock import build_lock
 from .lockfiles import flocked
 from .nic_spec import socket_path_problem, sun_path_problem
@@ -244,9 +244,10 @@ def _publish(path: Path, data: bytes) -> None:
 
 def _kmod_make(
     tc: TargetConfig, build_tree: Path
-) -> tuple[str, list[str], str]:
-    """How the module is built against *build_tree*: the tree's mount,
-    any other mounts, and the container command.
+) -> tuple[list[str], str, int | None]:
+    """How the module is built against *build_tree*: the mounts besides
+    its sources', the container command and the jobs it needs (None: a
+    share of the host).
 
     A cross target's build container runs on the host's arch, as for
     Lustre (lustre_build): the module is cross-compiled there, and a
@@ -261,9 +262,9 @@ def _kmod_make(
     x = cross_info(str(tc.arch), host)
     if not x.crossing:
         return (
-            f"{build_tree}:/kbuild:ro",
-            [],
+            [f"{build_tree}:/kbuild:ro"],
             "make -C /kbuild M=/src/kmod modules",
+            1,
         )
     from .lustre_build import cross_host_tools_dir, cross_host_tools_script
     from .target_config import TARGETS_DIR
@@ -278,15 +279,14 @@ def _kmod_make(
         f"ARCH={x.kbuild_arch} CROSS_COMPILE={x.triple}- modules"
     )
     return (
-        # an overlay: the host programs are rebuilt in it
-        f"{build_tree}:/kbuild:O",
         [
-            "-v",
+            # an overlay: the host programs are rebuilt in it
+            f"{build_tree}:/kbuild:O",
             f"{tools.parent}:/hosttools",
-            "-v",
             f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
         ],
         script,
+        None,
     )
 
 
@@ -295,39 +295,28 @@ def _build_kmod_into(
 ) -> Path | None:
     out.mkdir(parents=True, exist_ok=True)
     ko = out / "shmrdma.ko"
-    tree_mount, mounts, script = _kmod_make(tc, build_tree)
+    mounts, script, jobs = _kmod_make(tc, build_tree)
     with tempfile.TemporaryDirectory(prefix="shmrdma-kmod-") as tmp:
         src = Path(tmp)
         for rel in KMOD_FILES:
             (src / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(SRC_DIR / rel, src / rel)
-        cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "--security-opt",
-            "label=disable",
-            "-v",
-            tree_mount,
-            "-v",
-            f"{src}:/src",
-            *mounts,
-            "--entrypoint",
-            "bash",
-            tc.container_tag,
-            "-c",
-            script,
-        ]
         log.info("Building shmrdma.ko for %s ...", kver)
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        why = module_build.run(
+            "shmrdma",
+            kver,
+            tc.container_tag,
+            script,
+            [f"{src}:/src", *mounts],
+            jobs=jobs,
+        )
         built = src / "kmod" / "shmrdma.ko"
-        if r.returncode != 0 or not built.is_file():
-            tail = "\n".join((r.stdout + r.stderr).splitlines()[-15:])
+        if why or not built.is_file():
             log.warning(
                 "shmrdma.ko did not build for %s; the image will not "
                 "have it, and create --shmrdma will refuse it:\n%s",
                 kver,
-                tail,
+                why or "no shmrdma.ko",
             )
             return None
         _publish(ko, built.read_bytes())

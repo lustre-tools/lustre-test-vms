@@ -27,7 +27,7 @@ from ltvm_pkg import image_build, kernel_fit, shmrdma, timewarp
 from ltvm_pkg.lustre_build import _hash_file, staging_path
 from ltvm_pkg.release_package import snapshot_lustre
 from ltvm_pkg.vm_state import VMInfo
-from tests.conftest import _make_config, make_fake_ko
+from tests.conftest import _make_config, make_fake_ko, mounted_src
 from tests.test_gaps import fake_vmlinux
 
 KERNEL = "5.14-rhel9.7"
@@ -231,13 +231,14 @@ class TestTimewarp:
 
         def run(cmd: list[str], **kw: Any) -> Any:
             self.builds.append(cmd)
-            src = next(a for a in cmd if a.endswith(":/src"))
-            Path(src.removesuffix(":/src"), "ltvm_timewarp.ko").write_bytes(
+            (mounted_src(cmd) / "ltvm_timewarp.ko").write_bytes(
                 b"%d" % len(self.builds)
             )
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        monkeypatch.setattr(subprocess, "run", run)
+        monkeypatch.setattr(
+            timewarp.module_build, "run_podman_with_cleanup", run
+        )
         return VMInfo(
             "v", "", os_id="rocky9", kernel=str(kdir / "vmlinuz"), kver=KVER
         )

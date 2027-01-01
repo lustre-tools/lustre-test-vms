@@ -1150,6 +1150,12 @@ def ordinary_user(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(os, "getuid", lambda: _ORDINARY_UID)
 
 
+def mounted_src(cmd: list[str]) -> Path:
+    """The sources that a ``podman run`` of module_build mounts."""
+    [src] = [a for a in cmd if a.endswith(":/src")]
+    return Path(src.removesuffix(":/src"))
+
+
 def users_own(path: Path) -> Path:
     """*path*, which the test made, as a user's: root gives it away."""
     if path.stat().st_uid == 0:
