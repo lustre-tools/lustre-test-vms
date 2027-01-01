@@ -34,7 +34,14 @@ from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import admission, deploy, node_state, vm_cluster, vm_commands
+from ltvm_pkg import (
+    admission,
+    deploy,
+    lustre_mount,
+    node_state,
+    vm_cluster,
+    vm_commands,
+)
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import (
@@ -1351,7 +1358,7 @@ class TestCmdClusterLlmountBehavior:
                 "load",
                 side_effect=lambda n: VMInfo(n, self._IPS[n], os_id="rocky9"),
             ),
-            patch.object(vm_cluster, "run") as run,
+            patch.object(lustre_mount, "run") as run,
             patch(
                 "ltvm_pkg.deploy.read_kept_blocks",
                 return_value={vm_cluster.CLUSTER_BLOCK_BEGIN: "x"},
@@ -1362,10 +1369,10 @@ class TestCmdClusterLlmountBehavior:
             self.kept = kept
             self.drops: list[dict[str, str]] = []
             with (
-                patch.object(vm_cluster, "_check_mounted") as checked,
-                patch.object(vm_cluster, "is_running", return_value=True),
+                patch.object(lustre_mount, "_check_mounted") as checked,
+                patch.object(lustre_mount, "is_running", return_value=True),
                 patch.object(
-                    vm_cluster._NodeWatch,
+                    lustre_mount._NodeWatch,
                     "run",
                     lambda self, argv, *a, **kw: run(argv).returncode,
                 ),
@@ -1619,17 +1626,17 @@ class TestLlmountWatchesTheNodes:
             patch.object(
                 vm_cluster.VMInfo, "load", side_effect=lambda n: VMInfo(n, n)
             ),
-            patch.object(vm_cluster, "sshpass_ssh_argv", side_effect=argv),
+            patch.object(lustre_mount, "sshpass_ssh_argv", side_effect=argv),
             patch.object(
-                vm_cluster, "is_running", side_effect=lambda vm: self.running
+                lustre_mount, "is_running", side_effect=lambda vm: self.running
             ),
-            patch.object(vm_cluster, "_check_mounted"),
+            patch.object(lustre_mount, "_check_mounted"),
             patch("ltvm_pkg.deploy.drop_page_cache"),
         ):
             yield
 
     def _mount(self, timeout: int = 5) -> None:
-        vm_cluster._run_llmount(self.cluster, "rhel", timeout=timeout)
+        lustre_mount._run_llmount(self.cluster, "rhel", timeout=timeout)
 
     @pytest.mark.parametrize("script", ["llmount.sh", "llmountcleanup.sh"])
     def test_a_panic_ends_the_wait(
@@ -1658,7 +1665,7 @@ class TestLlmountWatchesTheNodes:
             return MagicMock(returncode=0)
 
         with (
-            patch.object(vm_cluster, "run", side_effect=sweep) as run,
+            patch.object(lustre_mount, "run", side_effect=sweep) as run,
             pytest.raises(SystemExit) as exc,
         ):
             self._mount()
@@ -1705,7 +1712,7 @@ class TestServerOnlyMountScript:
         (tests / "llmount.sh").write_text(llmount)
         (tests / "test-framework.sh").write_text(self._FRAMEWORK)
         r = subprocess.run(
-            ["bash", "-c", vm_cluster._SERVER_ONLY_MOUNT, "llmount.sh"],
+            ["bash", "-c", lustre_mount._SERVER_ONLY_MOUNT, "llmount.sh"],
             cwd=tests,
             env={"LUSTRE": str(tmp_path), "PATH": os.environ["PATH"]},
             capture_output=True,
@@ -1767,12 +1774,12 @@ class TestCheckMounted:
                 "load",
                 side_effect=lambda n: VMInfo(n, ips[n]),
             ),
-            patch.object(vm_cluster, "run", side_effect=fake_run),
+            patch.object(lustre_mount, "run", side_effect=fake_run),
         ):
             yield
 
     def _check(self, server_only: bool = False, ost_count: int = 0) -> None:
-        vm_cluster._check_mounted(
+        lustre_mount._check_mounted(
             self.cluster,
             self.cluster.local_node(),
             server_only=server_only,
@@ -1797,7 +1804,7 @@ class TestCheckMounted:
             [], 255, "", "ssh: connect to host 10.0.0.1 port 22: No route\n"
         )
         with (
-            patch.object(vm_cluster, "run", return_value=failed),
+            patch.object(lustre_mount, "run", return_value=failed),
             pytest.raises(SystemExit),
         ):
             self._check()
@@ -1818,8 +1825,8 @@ class TestCheckMounted:
         self._check(server_only=True)
 
     def test_expected_targets(self) -> None:
-        assert vm_cluster.expected_targets(self.cluster) == 3
-        assert vm_cluster.expected_targets(self.cluster, ost_count=5) == 6
+        assert lustre_mount.expected_targets(self.cluster) == 3
+        assert lustre_mount.expected_targets(self.cluster, ost_count=5) == 6
         apart = ClusterInfo(
             name="co2",
             nodes=[
@@ -1828,7 +1835,7 @@ class TestCheckMounted:
                 {"name": "co2-oss", "roles": ["oss"], "ost_disks": 3},
             ],
         )
-        assert vm_cluster.expected_targets(apart) == 6
+        assert lustre_mount.expected_targets(apart) == 6
 
 
 class TestCmdClusterDeployMountLimit:
@@ -1876,7 +1883,7 @@ class TestCmdClusterDeployMountLimit:
             patch.object(
                 vm_cluster, "_distribute_cluster_hosts", return_value=[]
             ),
-            patch.object(vm_cluster, "_run_llmount") as llmount,
+            patch.object(lustre_mount, "_run_llmount") as llmount,
         ):
             run.return_value = MagicMock(returncode=0)
             vm_cluster.cmd_cluster_deploy(

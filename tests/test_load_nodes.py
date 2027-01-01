@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from ltvm_pkg import vm_state
-from ltvm_pkg.vm_cluster import expected_targets
+from ltvm_pkg.lustre_mount import expected_targets
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,

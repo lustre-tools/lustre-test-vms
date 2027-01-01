@@ -77,7 +77,7 @@ on) and the move on `fail <facet>`.
   shows the state, for tests that watch recovery itself.
 - `failover-facets.sh drop` takes the pool name from `zpool_name`:
   an MDT pool is `lustre-mdt1`, not `lustre-<facet>`.
-- `require_no_moved_facets` gates `suite run` and `_run_llmount`.
+- `require_no_moved_facets` gates `suite run` and `lustre_mount._run_llmount`.
   Their `init_test_env` deletes `$TMP/*active`, and they then act on
   the primaries.  A record that names a partner with nothing mounted
   passes, because a deploy unloads Lustre on every node.

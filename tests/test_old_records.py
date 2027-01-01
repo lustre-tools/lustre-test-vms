@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from ltvm_pkg import cluster_failover, vm_cluster
+from ltvm_pkg import cluster_failover, lustre_mount
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.golden_host import LINUX, Host, make_host
 from tests.test_qmp_goldens import Facets
@@ -72,7 +72,7 @@ def _guest(argv: list[str]) -> _Answer | None:
     elif argv[-1].startswith("cat ") and "cfg/local.sh" in argv[-1]:
         kept = RECORDS / f"{vm.name[:4]}.local.sh"
         out = kept.read_text() if kept.exists() else ""
-    elif argv[-1] == vm_cluster._COUNT_MOUNTS:
+    elif argv[-1] == lustre_mount._COUNT_MOUNTS:
         out = f"{vm.mdt_disks + vm.ost_disks} 1\n"
     return _Answer(argv, 0, out, "")
 

@@ -15,6 +15,7 @@ import pytest
 from ltvm_pkg import (
     cluster_failover,
     disk_floor,
+    lustre_mount,
     queue_ops,
     queue_plan,
     suite_fork,
@@ -81,7 +82,7 @@ def test_where_the_mgt_is(spec: str, mgsdev: str | None, ost1: str) -> None:
     # MDT0 keeps its name wherever the MGT is.
     assert (got["MDSDEV1"], got["OSTDEV1"]) == ("/dev/vdb", ost1)
     targets = 2 + 4 + bool(mgsdev)
-    assert vm_cluster.expected_targets(cluster) == targets
+    assert lustre_mount.expected_targets(cluster) == targets
     assert disk_floor.data_disks(ops.spec("s")) == targets
 
 
