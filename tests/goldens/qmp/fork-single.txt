@@ -105,7 +105,7 @@ QEMU
 watcher tpl 0
 exit 0
 > freeze the template
-ssh root@127.0.0.1 umask 077; cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
+ssh root@127.0.0.1 udevadm settle --timeout=20 --exit-if-exists=/dev/virtio-ports/org.ltvm.fork; ls /dev/virtio-ports/org.ltvm.fork > /dev/null && umask 077 && cat /proc/cmdline && cat > /run/ltvm-fork.sh && systemd-run --quiet --no-block --unit=ltvm-fork /bin/bash /run/ltvm-fork.sh
 qmp tpl stop
 qmp tpl migrate-set-capabilities {"capabilities": [{"capability": "x-ignore-shared", "state": true}]}
 qmp tpl migrate-set-parameters {"max-bandwidth": 10737418240}
