@@ -109,8 +109,9 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     real = artifact_lock._holders
 
     def holders(st: os.stat_result) -> list[str]:
+        who = real(st)
         said.append(threading.current_thread().name)
-        return real(st)
+        return who
 
     monkeypatch.setattr(artifact_lock, "_holders", holders)
 
@@ -253,6 +254,7 @@ def test_what_uses_the_artifacts_waits_for_an_install(
     releases: Releases,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    waits: Callable[..., None],
     user: str,
 ) -> None:
     assert releases.fetch(K7) == EXIT_OK
@@ -265,7 +267,8 @@ def test_what_uses_the_artifacts_waits_for_an_install(
         started.append(
             _thread(lambda: USERS[user](root, step, monkeypatch)),
         )
-        early.append(step.running.wait(MOMENT))
+        waits(started[0])
+        early.append(step.running.is_set())
 
     monkeypatch.setattr(rp, "share_base_images", installed)
     assert releases.fetch(K7, build="b2", replace=True, force=True) == EXIT_OK
