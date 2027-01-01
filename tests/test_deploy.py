@@ -16,9 +16,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import deploy, vm_net
+from ltvm_pkg import deploy, lustre_mount, vm_net
+from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.nic_spec import NicSpec
-from ltvm_pkg.vm_state import VMInfo, VMNotFound
+from ltvm_pkg.vm_state import VMInfo, VMNotFound, load_nodes
 from tests.host_marks import needs_gnu_sed
 
 # conftest stubs it.
@@ -420,6 +421,7 @@ class TestDeployToVm:
                 2,
                 12345,
                 os_family="rhel",
+                before="",
                 pi_vm=None,
             )
 
@@ -666,19 +668,6 @@ class TestStepTimeout:
         assert "LTVM_DEPLOY_TIMEOUT" in capsys.readouterr().err
 
 
-class TestLlmountTimeout:
-    def test_grows_with_targets(self) -> None:
-        assert deploy.llmount_timeout(8) > deploy.llmount_timeout(3)
-
-    def test_zfs_gets_more(self) -> None:
-        """1 MDT + 4 OSTs on ZFS took about 10 minutes."""
-        assert deploy.llmount_timeout(5, zfs=True) >= 900
-        assert deploy.llmount_timeout(5, zfs=True) > deploy.llmount_timeout(5)
-
-    def test_no_disks_is_the_framework_default(self) -> None:
-        assert deploy.llmount_timeout(0) == deploy.llmount_timeout(3)
-
-
 class TestUnloadLustre:
     """deploy unloads whatever Lustre is running, however it was mounted."""
 
@@ -871,7 +860,7 @@ class TestUnmountClients:
     def test_runs_before_the_forced_unmount(self) -> None:
         script = deploy._UNLOAD_SCRIPT
         assert script.index(deploy.UNMOUNT_CLIENTS) < script.index("umount -f")
-        script = deploy.premount_cleanup_script("/usr/lib64/lustre")
+        script = lustre_mount.premount_cleanup_script("/usr/lib64/lustre")
         assert script.index(deploy.UNMOUNT_CLIENTS) < script.index(
             "llmountcleanup.sh"
         )
@@ -899,241 +888,6 @@ class TestUnmountClients:
 
 
 # ── lustre_mount_vm ──────────────────────────────────────
-
-
-class TestDropPageCache:
-    """drop_page_cache: every node at once; a failure is a warning."""
-
-    def test_drops_on_every_node_and_warns_for_a_failure(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        seen = []
-
-        def fake_ssh(ip, cmd, timeout=0):
-            seen.append((ip, cmd))
-            if ip == "10.0.0.2":
-                return _fail(stderr="Permission denied")
-            if ip == "10.0.0.3":
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            return _ok()
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
-            deploy.drop_page_cache(
-                {"n1": "10.0.0.1", "n2": "10.0.0.2", "n3": "10.0.0.3"}
-            )
-        assert sorted(seen) == [
-            (ip, deploy.DROP_PAGE_CACHE)
-            for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3")
-        ]
-        out, err = capsys.readouterr()
-        assert "Dropped the page cache on n1 (" in out
-        assert "n2: Permission denied" in err
-        assert "page cache on n3" in err
-
-
-class TestLustreMountVm:
-    """lustre_mount_vm cleans up state then runs llmount.sh."""
-
-    def test_vm_not_found_returns_not_found_exit(
-        self,
-        tmp_sockets: Path,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        from ltvm_pkg.vm_state import EXIT_NOT_FOUND
-
-        rc = deploy.lustre_mount_vm("ghost", os_family="rhel")
-        assert rc == EXIT_NOT_FOUND
-
-    def test_mount_success_returns_zero(self, tmp_sockets: Path) -> None:
-        """Happy path: cleanup + llmount.sh both return 0."""
-        vm = _make_vm(name="mount-ok", ip="10.0.0.5")
-        vm.save()
-        with patch("ltvm_pkg.deploy.run_ssh", return_value=_ok(stdout="")):
-            rc = deploy.lustre_mount_vm("mount-ok", os_family="rhel")
-        assert rc == 0
-
-    def test_mount_calls_cleanup_then_llmount(self, tmp_sockets: Path) -> None:
-        """lustre_mount_vm runs llmountcleanup first, then llmount."""
-        vm = _make_vm(name="mount-order", ip="10.0.0.6")
-        vm.save()
-        calls = []
-
-        def fake_ssh(ip, cmd, timeout=0, stream=None):
-            calls.append(cmd)
-            return _ok()
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
-            deploy.lustre_mount_vm("mount-order", os_family="rhel")
-        assert len(calls) == 3
-        assert "llmountcleanup.sh" in calls[0]
-        assert "dmsetup remove_all" in calls[0]
-        assert "llmount.sh" in calls[1]
-        assert "llmountcleanup.sh" not in calls[1]
-        assert calls[2] == deploy.DROP_PAGE_CACHE
-
-    def test_failed_mount_keeps_the_page_cache(self, tmp_sockets: Path) -> None:
-        vm = _make_vm(name="mount-fail", ip="10.0.0.7")
-        vm.save()
-        calls = []
-
-        def fake_ssh(ip, cmd, timeout=0, stream=None):
-            calls.append(cmd)
-            return _ok() if "llmount.sh" not in cmd else _fail()
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
-            rc = deploy.lustre_mount_vm("mount-fail", os_family="rhel")
-        assert rc != 0
-        assert deploy.DROP_PAGE_CACHE not in calls
-
-    @pytest.mark.parametrize(
-        ("loaded", "mounted", "runs"),
-        [
-            (False, False, False),
-            (True, False, True),
-            (False, True, True),
-        ],
-    )
-    def test_cleanup_runs_llmountcleanup_only_with_lustre_up(
-        self, tmp_path: Path, loaded: bool, mounted: bool, runs: bool
-    ) -> None:
-        """The script itself, in a shell: llmountcleanup.sh only when a
-        Lustre module is loaded or a Lustre mount exists; the sweep
-        always."""
-        libdir = tmp_path / "lib"
-        (libdir / "tests").mkdir(parents=True)
-        log = tmp_path / "log"
-        (libdir / "tests" / "llmountcleanup.sh").write_text(
-            f"echo llmountcleanup >> {log}\n"
-        )
-        sysmod = tmp_path / "sys_module"
-        sysmod.mkdir()
-        if loaded:
-            (sysmod / "libcfs").mkdir()
-        mounts = tmp_path / "mounts"
-        mounts.write_text(
-            "/dev/vdb /mnt/lustre-mds1 lustre_tgt rw 0 0\n" if mounted else ""
-        )
-        bindir = tmp_path / "bin"
-        bindir.mkdir()
-        # lctl too, or the script asks this host's for clients.
-        for tool in ("dmsetup", "lustre_rmmod", "modprobe", "lctl"):
-            (bindir / tool).write_text(f"#!/bin/sh\necho {tool} >> {log}\n")
-            (bindir / tool).chmod(0o755)
-        script = (
-            deploy.premount_cleanup_script(str(libdir))
-            .replace("/sys/module", str(sysmod))
-            .replace("/proc/mounts", str(mounts))
-        )
-        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
-        subprocess.run(["bash", "-c", script], env=env, check=True)
-        lines = log.read_text().split()
-        assert ("llmountcleanup" in lines) == runs
-        assert "dmsetup" in lines
-
-    @pytest.mark.parametrize("quiet", [False, True])
-    def test_llmount_output_is_streamed(
-        self, tmp_sockets: Path, quiet: bool
-    ) -> None:
-        """llmount.sh's output flows as it runs rather than all at once
-        at the end -- to stderr under quiet, where stdout is --json's."""
-        import sys
-
-        vm = _make_vm(name="mount-stream", ip="10.0.0.10")
-        vm.save()
-        with patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()) as ssh:
-            rc = deploy.lustre_mount_vm(
-                "mount-stream", os_family="rhel", quiet=quiet
-            )
-        assert rc == 0
-        cleanup, mount, drop = ssh.call_args_list
-        # The cleanup's output is noise; only llmount.sh streams.
-        assert "stream" not in cleanup.kwargs
-        assert "stream" not in drop.kwargs
-        assert mount.kwargs["stream"] is (sys.stderr if quiet else sys.stdout)
-
-    def test_llmount_limit_scales_with_targets(self, tmp_sockets: Path) -> None:
-        """A fixed 180s killed llmount.sh on ZFS with 4 MDTs and 4 OSTs."""
-        vm = _make_vm(
-            name="mount-zfs", ip="10.0.0.11", mdt_disks=4, ost_disks=4
-        )
-        vm.save()
-        with patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()) as ssh:
-            deploy.lustre_mount_vm("mount-zfs", os_family="rhel", zfs=True)
-        assert ssh.call_args_list[1].kwargs["timeout"] == (
-            deploy.llmount_timeout(8, zfs=True)
-        )
-        with patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()) as ssh:
-            deploy.lustre_mount_vm("mount-zfs", os_family="rhel", ost_count=10)
-        assert ssh.call_args_list[1].kwargs["timeout"] == (
-            deploy.llmount_timeout(14)
-        )
-        with patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()) as ssh:
-            deploy.lustre_mount_vm("mount-zfs", os_family="rhel", timeout=77)
-        assert ssh.call_args_list[1].kwargs["timeout"] == 77
-
-    def test_llmount_timeout_says_what_to_do(
-        self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        from ltvm_pkg.vm_net import SshTimeout
-
-        vm = _make_vm(name="mount-slow", ip="10.0.0.12")
-        vm.save()
-        results: list[Any] = [
-            _ok(),
-            SshTimeout(vm.ip, "cd /x && bash llmount.sh", 360),
-        ]
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=results):
-            rc = deploy.lustre_mount_vm("mount-slow", os_family="rhel")
-        assert rc != 0
-        err = capsys.readouterr().err
-        assert "timed out after 360s" in err
-        assert "partly mounted" in err
-        assert "--timeout" in err
-
-    def test_mount_uses_debian_libdir(self, tmp_sockets: Path) -> None:
-        """debian os_family passes /usr/lib/lustre into the mount commands."""
-        vm = _make_vm(name="mount-deb", ip="10.0.0.7")
-        vm.save()
-        calls = []
-
-        def fake_ssh(ip, cmd, timeout=0, stream=None):
-            calls.append(cmd)
-            return _ok()
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh):
-            deploy.lustre_mount_vm("mount-deb", os_family="debian")
-        calls.remove(deploy.DROP_PAGE_CACHE)
-        assert all("/usr/lib/lustre" in c for c in calls)
-        assert all("/usr/lib64/lustre" not in c for c in calls)
-
-    def test_mount_failure_returns_rc(
-        self,
-        tmp_sockets: Path,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """A failing llmount.sh surfaces its rc from lustre_mount_vm."""
-        vm = _make_vm(name="mount-fail", ip="10.0.0.8")
-        vm.save()
-        results = iter([_ok(), _fail(rc=5, stderr="mount broken")])
-        with patch(
-            "ltvm_pkg.deploy.run_ssh",
-            side_effect=lambda *a, **k: next(results),
-        ):
-            rc = deploy.lustre_mount_vm("mount-fail", os_family="rhel")
-        assert rc == 5
-
-    def test_mount_ssh_exception_returns_error(self, tmp_sockets: Path) -> None:
-        """A run_ssh exception becomes EXIT_ERROR (not a traceback)."""
-        from ltvm_pkg.vm_state import EXIT_ERROR
-
-        vm = _make_vm(name="mount-exc", ip="10.0.0.9")
-        vm.save()
-        with patch(
-            "ltvm_pkg.deploy.run_ssh",
-            side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=60),
-        ):
-            rc = deploy.lustre_mount_vm("mount-exc", os_family="rhel")
-        assert rc == EXIT_ERROR
 
 
 # --------------------------------------------------------------------------
@@ -2144,7 +1898,7 @@ class TestCmdDeployForceCompat:
 class TestCmdDeployMountAndKver:
     """--mount triggers lustre_mount_vm; staging meta drives kver recording."""
 
-    def test_mount_invokes_lustre_mount_vm(
+    def test_mount_mounts_the_vm(
         self, tmp_sockets: Path, tmp_path: Path
     ) -> None:
         from ltvm_pkg import cli as cli_mod
@@ -2174,21 +1928,39 @@ class TestCmdDeployMountAndKver:
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
             ),
-            patch("ltvm_pkg.cli.lustre_mount_vm", return_value=0) as mount_mock,
+            patch.object(lustre_mount, "mount") as mount_mock,
         ):
             rc = cli_mod.cmd_deploy(args)
 
         assert rc == 0
-        # quiet= is how --json keeps llmount's stdout out of the JSON
-        # document; this is the human path, so it is False.
         mount_mock.assert_called_once_with(
-            "co1-mount",
-            "rhel",
-            quiet=False,
-            timeout=None,
-            zfs=False,
-            ost_count=None,
+            load_nodes("co1-mount"), lustre_mount.MountOptions(), "rhel"
         )
+
+    def test_a_clusters_node_deploys_but_does_not_mount(
+        self,
+        tmp_sockets: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Before the build, which takes minutes."""
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg.vm_state import ClusterInfo
+
+        _make_vm(name="co1-mds", ip="10.0.0.25").save()
+        ClusterInfo("co1", [{"name": "co1-mds", "roles": ["mgs"]}]).save()
+        args = _deploy_args(vm="co1-mds", lustre_tree="/x", mount=True)
+        with (
+            patch("ltvm_pkg.cli.deploy._resolve_guest", return_value=9) as on,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli_mod.cmd_deploy(args)
+        assert exc.value.code == 1
+        assert "ltvm cluster llmount co1" in capsys.readouterr().err
+        on.assert_not_called()
+        args.mount = False
+        with patch("ltvm_pkg.cli.deploy._resolve_guest", return_value=9):
+            assert cli_mod.cmd_deploy(args) == 9
 
     def test_mount_timeout_reaches_llmount(
         self, tmp_sockets: Path, tmp_path: Path
@@ -2221,10 +1993,10 @@ class TestCmdDeployMountAndKver:
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
             ),
-            patch("ltvm_pkg.cli.lustre_mount_vm", return_value=0) as mount_mock,
+            patch.object(lustre_mount, "mount") as mount_mock,
         ):
             cli_mod.cmd_deploy(args)
-        assert mount_mock.call_args.kwargs["timeout"] == 1234
+        assert mount_mock.call_args.args[1].timeout == 1234
 
     def test_json_emits_an_envelope_on_success(
         self, tmp_sockets: Path, tmp_path: Path, capsys: pytest.CaptureFixture
@@ -2274,7 +2046,11 @@ class TestCmdDeployMountAndKver:
         assert payload["staging"] == str(staging)
 
     def test_json_mount_keeps_llmount_output_off_stdout(
-        self, tmp_sockets: Path, tmp_path: Path
+        self,
+        tmp_sockets: Path,
+        tmp_path: Path,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """llmount's own stdout was printed unconditionally, landing in
         the middle of the JSON document under --mount --json."""
@@ -2301,6 +2077,8 @@ class TestCmdDeployMountAndKver:
             mount=True,
             json=True,
         )
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
         with (
             patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
             patch("ltvm_pkg.cli.deploy_to_vm"),
@@ -2308,22 +2086,25 @@ class TestCmdDeployMountAndKver:
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
             ),
-            patch("ltvm_pkg.cli.lustre_mount_vm", return_value=0) as mount_mock,
+            patch.object(
+                lustre_mount,
+                "mount",
+                side_effect=lambda *a: os.system("echo llmount output"),
+            ),
         ):
             rc = cli_mod.cmd_deploy(args)
 
         assert rc == 0
-        mount_mock.assert_called_once_with(
-            "co1-jmount",
-            "rhel",
-            quiet=True,
-            timeout=None,
-            zfs=False,
-            ost_count=None,
-        )
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        assert json.loads(out)["mounted"] is True
+        assert "llmount output" in err
 
     def test_mount_failure_propagates(
-        self, tmp_sockets: Path, tmp_path: Path
+        self,
+        tmp_sockets: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         from ltvm_pkg import cli as cli_mod
         from ltvm_pkg.lustre_build import staging_path
@@ -2352,10 +2133,15 @@ class TestCmdDeployMountAndKver:
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
             ),
-            patch("ltvm_pkg.cli.lustre_mount_vm", return_value=7),
+            patch.object(
+                lustre_mount,
+                "mount",
+                side_effect=lustre_mount.ScriptFailed("llmount.sh", 7),
+            ),
         ):
-            rc = cli_mod.cmd_deploy(args)
-        assert rc == 7
+            rc = run_handler(cli_mod.cmd_deploy, args, False)
+        assert rc == 1
+        assert "llmount.sh failed (rc=7)" in capsys.readouterr().err
 
     def test_kver_from_staging_meta_recorded(
         self, tmp_sockets: Path, tmp_path: Path
@@ -2443,103 +2229,6 @@ class TestCmdDeployMountAndKver:
         ):
             rc = cli_mod.cmd_deploy(args)
         # Still successful: deploy itself worked, only the bookkeeping failed.
-        assert rc == 0
-
-
-# --------------------------------------------------------------------------
-# cmd_llmount: thin wrapper over vm_commands.cmd_llmount
-# --------------------------------------------------------------------------
-
-
-class TestCmdLlmount:
-    """cmd_llmount returns SystemExit codes from the underlying handler."""
-
-    def test_no_cleanup_passes_flag_through(self, tmp_sockets: Path) -> None:
-        import argparse as ap
-
-        from ltvm_pkg import cli as cli_mod
-
-        captured: dict = {}
-
-        def fake(args):
-            captured["cleanup"] = getattr(args, "cleanup", None)
-            captured["vm"] = args.vm
-            # mimic vm_commands.cmd_llmount calling sys.exit on success
-            raise SystemExit(0)
-
-        with patch("ltvm_pkg.vm_commands.cmd_llmount", side_effect=fake):
-            args = ap.Namespace(
-                vm="co1-mnt", json=False, timeout=300, cleanup=False
-            )
-            rc = cli_mod.cmd_llmount(args)
-
-        assert rc == 0
-        assert captured["cleanup"] is False
-        assert captured["vm"] == "co1-mnt"
-
-    def test_cleanup_flag_propagates(self, tmp_sockets: Path) -> None:
-        import argparse as ap
-
-        from ltvm_pkg import cli as cli_mod
-
-        captured: dict = {}
-
-        def fake(args):
-            captured["cleanup"] = getattr(args, "cleanup", None)
-            raise SystemExit(0)
-
-        with patch("ltvm_pkg.vm_commands.cmd_llmount", side_effect=fake):
-            args = ap.Namespace(
-                vm="co1-clean", json=False, timeout=300, cleanup=True
-            )
-            rc = cli_mod.cmd_llmount(args)
-        assert rc == 0
-        assert captured["cleanup"] is True
-
-    def test_systemexit_nonzero_propagates_rc(self, tmp_sockets: Path) -> None:
-        import argparse as ap
-
-        from ltvm_pkg import cli as cli_mod
-
-        with patch(
-            "ltvm_pkg.vm_commands.cmd_llmount",
-            side_effect=SystemExit(5),
-        ):
-            args = ap.Namespace(
-                vm="co1-fail", json=False, timeout=300, cleanup=False
-            )
-            rc = cli_mod.cmd_llmount(args)
-        assert rc == 5
-
-    def test_systemexit_none_code_maps_to_exit_error(
-        self, tmp_sockets: Path
-    ) -> None:
-        """A bare `sys.exit()` (no code) maps to EXIT_ERROR == 1."""
-        import argparse as ap
-
-        from ltvm_pkg import cli as cli_mod
-
-        with patch(
-            "ltvm_pkg.vm_commands.cmd_llmount",
-            side_effect=SystemExit(None),
-        ):
-            args = ap.Namespace(
-                vm="co1-bare", json=False, timeout=300, cleanup=False
-            )
-            rc = cli_mod.cmd_llmount(args)
-        assert rc == 1
-
-    def test_normal_return_yields_exit_ok(self, tmp_sockets: Path) -> None:
-        """If the underlying handler returns normally (no SystemExit), rc=0."""
-        import argparse as ap
-
-        from ltvm_pkg import cli as cli_mod
-
-        with patch("ltvm_pkg.vm_commands.cmd_llmount", return_value=None):
-            args = ap.Namespace(
-                vm="co1-ret", json=False, timeout=300, cleanup=False
-            )
-            rc = cli_mod.cmd_llmount(args)
         assert rc == 0
 
 

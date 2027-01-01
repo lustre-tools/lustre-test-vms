@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from ltvm_pkg import vm_state
-from ltvm_pkg.lustre_mount import expected_targets
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
@@ -34,13 +33,16 @@ def test_a_vm_is_a_node_with_every_role() -> None:
     assert node.is_mgs and node.is_mds and node.is_oss and node.is_client
     assert c.local_node() == c.mgs_node() == node
     assert c.owner_id == "me"
+    assert c.single and c.command == "ltvm"
     assert not c.failover_partners()
     assert not node.own_mgt
-    assert expected_targets(c) == 5
+    assert (node.mdt_disks, node.ost_disks) == (2, 3)
 
 
 def test_a_cluster_is_its_record() -> None:
-    assert load_nodes("c") == ClusterInfo.load("c")
+    c = load_nodes("c")
+    assert c == ClusterInfo.load("c")
+    assert not c.single and c.command == "ltvm cluster"
 
 
 def test_the_cluster_comes_first_unless_a_vm_is_asked_for() -> None:

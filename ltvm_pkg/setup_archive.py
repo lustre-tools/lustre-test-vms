@@ -464,16 +464,17 @@ def _deploy(
 ) -> None:
     from time import time
 
-    from . import vm_cluster
+    from . import lustre_mount, vm_cluster
     from .deploy import deploy_to_vm
     from .vm_commands import _os_family_for_vm
-    from .vm_state import ClusterInfo
+    from .vm_state import load_nodes
 
     fs = doc["filesystem"]
-    cluster = ClusterInfo.load(name) if doc["kind"] == "cluster" else None
+    made = load_nodes(name, doc["kind"])
+    cluster = None if made.single else made
     families = {}
     records: dict[str, str] = {}
-    with vm_cluster._nodes_in_hand(sorted(names.values())):
+    with lustre_mount.working_on(made, "deploy"):
         for node in nodes:
             vm = VMInfo.load(names[node["id"]])
             families[vm.name] = _os_family_for_vm(vm)

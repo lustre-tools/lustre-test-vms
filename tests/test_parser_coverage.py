@@ -478,7 +478,7 @@ class TestClusterActionsDispatch:
             patch("ltvm_pkg.vm_cluster.cmd_cluster_exec"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_list"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_ssh"),
-            patch("ltvm_pkg.vm_cluster.cmd_cluster_llmount"),
+            patch("ltvm_pkg.cli.mount._act", return_value=(0, 0)),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_krb5"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_failover"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_failback"),

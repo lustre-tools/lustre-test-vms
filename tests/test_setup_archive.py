@@ -16,6 +16,7 @@ import pytest
 
 from ltvm_pkg import (
     deploy,
+    lustre_mount,
     setup_export,
     setup_import,
     setup_source,
@@ -255,7 +256,7 @@ def test_staged_source(
     stream = Mock()
     monkeypatch.setattr(deploy, "deploy_to_vm", stream)
     monkeypatch.setattr(
-        vm_cluster, "_nodes_in_hand", lambda names: nullcontext()
+        lustre_mount, "working_on", lambda c, doing: nullcontext()
     )
     monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda vm: "rhel")
     archive._deploy(
@@ -356,7 +357,7 @@ def test_read_only_records(
     cluster.save()
     configure = Mock()
     monkeypatch.setattr(
-        vm_cluster, "_nodes_in_hand", lambda names: nullcontext()
+        lustre_mount, "working_on", lambda c, doing: nullcontext()
     )
     monkeypatch.setattr(vm_cluster, "_configure_cluster", configure)
     monkeypatch.setattr(vm_cluster, "probe_mgs_lnet", Mock())

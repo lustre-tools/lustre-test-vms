@@ -1,11 +1,9 @@
-"""Deploy / llmount subcommands.
+"""``ltvm deploy-lustre``.
 
 cmd_deploy is the big one: auto-detects target from VM metadata,
 picks up a bundled snapshot from ``ltvm fetch`` when present, else
 runs ``ltvm build lustre`` into per-kernel staging, then calls
 ``deploy_to_vm`` to rsync modules and userland into the VM.
-
-cmd_llmount is a thin wrapper around vm_commands.cmd_llmount.
 """
 
 from __future__ import annotations
@@ -31,7 +29,7 @@ from ltvm_pkg.cli.util import (
     _cli_attr,
     _error,
     _output,
-    run_handler,
+    _stdout_to_stderr,
 )
 from ltvm_pkg.completion import complete_targets, complete_vms
 from ltvm_pkg.deploy import FSTYPES
@@ -1154,10 +1152,18 @@ def _record_deploy(
 
 
 def cmd_deploy(args: argparse.Namespace) -> int:
+    """Build and deploy Lustre to a VM, and mount it with --mount."""
+    from ltvm_pkg import lustre_mount
+    from ltvm_pkg.vm_state import load_nodes
+
     use_json = args.json
     vm = _claim_vm(args)
     if isinstance(vm, int):
         return vm
+    node = load_nodes(vm.name, "vm")
+    if args.mount:
+        # mount() refuses it too, but the build comes first.
+        lustre_mount.require_whole(node, "mount")
     guest = _resolve_guest(args, vm)
     if isinstance(guest, int):
         return guest
@@ -1188,42 +1194,27 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     rc = _prepare_staging(args, guest, source, opts, staging)
     if rc != EXIT_OK:
         return rc
-    shipped = _send_to_vm(args, guest, source, opts, staging)
-    if isinstance(shipped, int):
-        return shipped
-    kver = _record_deploy(args, guest, source, opts, shipped)
+    with lustre_mount.working_on(node, "deploy"):
+        shipped = _send_to_vm(args, guest, source, opts, staging)
+        if isinstance(shipped, int):
+            return shipped
+        kver = _record_deploy(args, guest, source, opts, shipped)
 
-    if not use_json:
-        print(f"  Deployed Lustre to {args.vm}")
-        if not args.mount and _cli_attr("targets_unformatted")(vm):
-            print(
-                f"  Its targets are not formatted yet: `ltvm llmount "
-                f"{args.vm}` (or llmount.sh in the VM) formats and mounts "
-                f"them.  A suite run before that needs REFORMAT=yes "
-                f'(auster -r), or fails with "has not been formatted '
-                f'with mkfs.lustre".'
-            )
-
-    # Optionally mount Lustre
-    mounted = False
-    if args.mount:
-        # _cli_attr resolves at call time (so tests can patch), which
-        # means it is typed Any; the callee returns an exit code.
-        rc = int(
-            _cli_attr("lustre_mount_vm")(
-                args.vm,
-                guest.os_family,
-                quiet=use_json,
-                timeout=getattr(args, "mount_timeout", None),
-                zfs=opts.fstype == "zfs",
-                ost_count=opts.ost_count,
-            )
-        )
-        if rc != EXIT_OK:
-            return rc
-        mounted = True
         if not use_json:
-            print(f"  Lustre mounted on {args.vm}")
+            print(f"  Deployed Lustre to {args.vm}")
+            if not args.mount and _cli_attr("targets_unformatted")(vm):
+                print(
+                    f"  Its targets are not formatted yet: `ltvm llmount "
+                    f"{args.vm}` (or llmount.sh in the VM) formats and mounts "
+                    f"them.  A suite run before that needs REFORMAT=yes "
+                    f'(auster -r), or fails with "has not been formatted '
+                    f'with mkfs.lustre".'
+                )
+        if args.mount:
+            with _stdout_to_stderr(use_json):
+                lustre_mount.mount(
+                    node, lustre_mount.MountOptions.of(args), guest.os_family
+                )
 
     # The success envelope.  Every print of this command is
     # `if not use_json`-guarded and there was no final _output, so
@@ -1242,18 +1233,12 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                 "os_family": guest.os_family,
                 "zfs": opts.want_zfs,
                 "ost_count": opts.ost_count,
-                "mounted": mounted,
+                "mounted": bool(args.mount),
             },
             use_json,
         )
 
     return EXIT_OK
-
-
-def cmd_llmount(args: argparse.Namespace) -> int:
-    from ltvm_pkg.vm_commands import cmd_llmount as _qllmount
-
-    return run_handler(_qllmount, args, args.json)
 
 
 # ------------------------------------------------------------------
@@ -1430,48 +1415,3 @@ def add_deploy_parser(sub: Subparsers, shared: ParentParsers) -> None:
     )
     _dep_tflag.completer = complete_targets  # type: ignore[attr-defined]
     sp.set_defaults(func=cmd_deploy)
-
-
-def add_llmount_parsers(
-    sub: Subparsers, common: argparse.ArgumentParser
-) -> None:
-    """Register ``ltvm llmount`` and ``llumount``."""
-    sp = sub.add_parser(
-        "llmount",
-        parents=[common],
-        help="Mount (or unmount) Lustre inside a VM",
-    )
-    _llm_vm = sp.add_argument("vm", help="VM name")
-    _llm_vm.completer = complete_vms  # type: ignore[attr-defined]
-    sp.add_argument(
-        "--cleanup",
-        action="store_true",
-        default=False,
-        help="Unmount: run llmountcleanup.sh && lustre_rmmod "
-        "(same as `ltvm llumount`)",
-    )
-    sp.add_argument(
-        "--timeout",
-        type=int,
-        default=300,
-        help="Command timeout in seconds (default: 300)",
-    )
-    sp.set_defaults(func=cmd_llmount)
-
-    # -- llumount: unmount spelled the way Lustre spells it --
-    # (llmount.sh / llumount.sh).  Same handler as `llmount --cleanup`,
-    # which stays supported for existing scripts.
-    sp = sub.add_parser(
-        "llumount",
-        parents=[common],
-        help="Unmount Lustre inside a VM (same as llmount --cleanup)",
-    )
-    _llum_vm = sp.add_argument("vm", help="VM name")
-    _llum_vm.completer = complete_vms  # type: ignore[attr-defined]
-    sp.add_argument(
-        "--timeout",
-        type=int,
-        default=300,
-        help="Command timeout in seconds (default: 300)",
-    )
-    sp.set_defaults(func=cmd_llmount, cleanup=True)

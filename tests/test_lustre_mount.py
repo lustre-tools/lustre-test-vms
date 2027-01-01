@@ -1,0 +1,886 @@
+"""Mounts and unmounts, on one VM and on a cluster.
+
+Most of these run for both, as the code is one.  A test for one of them
+says what the other has not.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from ltvm_pkg import deploy, lustre_mount, vm_claim, vm_power
+from ltvm_pkg.vm_cluster import CLUSTER_BLOCK_BEGIN, generate_local_sh
+from ltvm_pkg.vm_state import (
+    EXIT_ERROR,
+    EXIT_NOT_FOUND,
+    EXIT_TIMEOUT,
+    EXIT_UNREACHABLE,
+    ClusterInfo,
+    VMInfo,
+    load_nodes,
+)
+from tests.fake_guests import Guests, command, install
+from tests.host_marks import needs_gnu_sed
+
+_REQUIRE_UP = lustre_mount._require_up
+_WATCH_RUN = lustre_mount._NodeWatch.run
+
+LIB = "/usr/lib64/lustre"
+RUN = f"cd {LIB}/tests && LUSTRE={LIB} bash "
+
+# How each is typed, the node its scripts run on, and the --json key.
+VM = (["llmount", "v"], ["llumount", "v"], "v", "vm")
+ONE = (
+    ["cluster", "llmount", "one"],
+    ["cluster", "llumount", "one"],
+    "one-a",
+    "cluster",
+)
+
+
+@pytest.fixture
+def guests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Guests:
+    return install(monkeypatch, tmp_path)
+
+
+@pytest.fixture(params=[VM, ONE], ids=["vm", "cluster"])
+def both(request: pytest.FixtureRequest, guests: Guests) -> Any:
+    return request.param
+
+
+def _swept(guests: Guests) -> set[str]:
+    return {n for n, cmd, _ in guests.sent if "dmsetup remove_all" in cmd}
+
+
+def _dropped(guests: Guests) -> set[str]:
+    drop = lustre_mount.DROP_PAGE_CACHE
+    return {n for n, cmd, _ in guests.sent if drop in cmd}
+
+
+# ── what runs, and in what order ─────────────────────────
+
+
+def test_the_mount_command(both: Any, guests: Guests) -> None:
+    mount, _, node, _ = both
+    assert command(*mount) == 0
+    assert guests.scripts() == [("llmount.sh", node)]
+    assert guests.last() == RUN + "llmount.sh"
+    assert "NOFORMAT" not in guests.last()
+
+
+def test_the_unmount_command(both: Any, guests: Guests) -> None:
+    mount, unmount, node, _ = both
+    for argv in (unmount, [*mount, "--cleanup"]):
+        guests.ran.clear()
+        assert command(*argv) == 0
+        assert guests.ran == [
+            (
+                "llmountcleanup.sh",
+                node,
+                f"{deploy.UNMOUNT_CLIENTS}; {RUN}llmountcleanup.sh && "
+                "lustre_rmmod",
+                300,
+            )
+        ]
+
+
+def test_a_mounted_lustre_comes_down_first(both: Any, guests: Guests) -> None:
+    """Regression: a second mount ran dmsetup remove_all while the targets
+    still held their dm-flakey maps, so the maps survived and llmount.sh
+    failed with "mkfs.lustre FATAL: Unable to build fs /dev/vdb"."""
+    mount, _, node, _ = both
+    guests.up = {node}
+    assert command(*mount) == 0
+    assert guests.scripts() == [
+        ("llmountcleanup.sh", node),
+        ("llmount.sh", node),
+    ]
+    cleanup = guests.ran[0][2]
+    order = [
+        deploy.UNMOUNT_CLIENTS,
+        "bash llmountcleanup.sh",
+        'umount -f "$m"',
+        "lustre_rmmod",
+        "dmsetup remove_all",
+    ]
+    at = [cleanup.index(step) for step in order]
+    assert at == sorted(at)
+
+
+def test_a_cluster_comes_down_from_the_first_client(guests: Guests) -> None:
+    """From any other node, llmount.sh mounts a client there that the
+    cleanup never removes.  Every client goes before any server."""
+    guests.up = {"co1-oss"}
+    first: list[tuple[set[str], int]] = []
+    with patch(
+        "ltvm_pkg.deploy.unmount_clients",
+        side_effect=lambda nodes: first.append((set(nodes), len(guests.ran))),
+    ):
+        assert command("cluster", "llmount", "co1") == 0
+        assert command("cluster", "llumount", "co1") == 0
+    assert guests.scripts() == [
+        ("llmountcleanup.sh", "co1-cli"),
+        ("llmount.sh", "co1-cli"),
+        ("llmountcleanup.sh", "co1-cli"),
+    ]
+    # The first client's own go at the start of the script it runs.
+    others = {"co1-mds", "co1-oss", "co1-cli2"}
+    assert first == [(others, 0), (others, 2)]
+    for _, _, cmd, _ in (guests.ran[0], guests.ran[2]):
+        assert cmd.startswith(deploy.UNMOUNT_CLIENTS)
+
+
+@pytest.mark.parametrize("up", [set(), {"co1-mds"}, {"co1-cli"}])
+def test_every_node_is_swept(guests: Guests, up: set[str]) -> None:
+    """A test framework run leaves dm-flakey maps on the disks, and
+    llmount.sh cannot format a disk one still holds.  An unmount leaves
+    them, as the next mount sweeps."""
+    guests.up = up
+    assert command("cluster", "llmount", "co1") == 0
+    assert _swept(guests) == {"co1-mds", "co1-oss", "co1-cli", "co1-cli2"}
+    guests.sent.clear()
+    assert command("cluster", "llumount", "co1") == 0
+    assert not _swept(guests)
+
+
+def test_the_cleanup_needs_something_to_clean(
+    both: Any, guests: Guests
+) -> None:
+    """llmountcleanup.sh's own setup takes a second; the sweep runs for
+    what a restarted node never took down."""
+    mount, _, node, _ = both
+    assert command(*mount) == 0
+    assert ("llmountcleanup.sh", node) not in guests.scripts()
+    assert _swept(guests) == {node}
+
+
+def test_a_cluster_without_a_client_mounts_from_its_mgs(
+    guests: Guests,
+) -> None:
+    ClusterInfo("co2", [{"name": "co1-mds", "roles": ["mgs", "mds"]}]).save()
+    guests.counts = "targets 1 0\nbackends ldiskfs"
+    assert command("cluster", "llmount", "co2", "--server-only") == 0
+    assert guests.scripts() == [("llmount.sh", "co1-mds")]
+
+
+def test_server_only(both: Any, guests: Guests) -> None:
+    mount, _, node, _ = both
+    guests.mounted[node] = "3 0"
+    assert command(*mount, "--server-only") == 0
+    assert "setupall server_only" in guests.last()
+    assert "bash llmount.sh --server-only" in guests.last()
+    assert "llmountcleanup" not in guests.last()
+
+
+def test_a_servers_only_mount_runs_on_the_mgs(guests: Guests) -> None:
+    """The clients of an interop cluster may hold another Lustre, or none.
+    The cluster still comes down from the node an unmount uses."""
+    guests.up = {"co1-mds"}
+    guests.mounted["co1-cli"] = "0 0"
+    assert command("cluster", "llmount", "co1", "--server-only") == 0
+    assert guests.scripts() == [
+        ("llmountcleanup.sh", "co1-cli"),
+        ("llmount.sh", "co1-mds"),
+    ]
+    assert _dropped(guests) == {"co1-mds", "co1-oss"}
+
+
+def test_no_format_mounts_what_the_disks_hold(
+    both: Any, guests: Guests
+) -> None:
+    assert command(*both[0], "--no-format") == 0
+    # In the environment: 2.15's llmount.sh ignores --no-format.
+    assert guests.last() == f"export NOFORMAT=true; {RUN}llmount.sh"
+
+
+@pytest.mark.parametrize("option", ["--server-only", "--no-format"])
+def test_an_unmount_takes_no_mount_option(
+    both: Any, guests: Guests, option: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert command(*both[0], "--cleanup", option) == EXIT_ERROR
+    assert option in capsys.readouterr().err
+    assert not guests.sent
+
+
+def test_debian_has_its_own_libdir(guests: Guests) -> None:
+    VMInfo("v", guests.ips["v"], os_id="debian13").save()
+    guests.up = {"v"}
+    assert command("llmount", "v") == 0
+    assert command("llumount", "v") == 0
+    libs = [cmd for _, cmd, _ in guests.sent if "/usr/lib" in cmd]
+    assert len(libs) >= 4
+    assert all("/usr/lib/lustre" in cmd for cmd in libs)
+    assert not any("/usr/lib64/lustre" in cmd for cmd in libs)
+
+
+# ── the VM's own configuration ───────────────────────────
+
+
+def test_a_vms_disks_are_written_before_a_mount(guests: Guests) -> None:
+    """A cluster's are in the block that only `cluster deploy` writes."""
+    with patch.object(deploy, "configure_test_disks") as write:
+        assert command("llmount", "v") == 0
+        assert command("llumount", "v") == 0
+        assert command("cluster", "llmount", "one") == 0
+    write.assert_called_once()
+    assert write.call_args.args[:3] == (guests.ips["v"], 1, 2)
+
+
+def test_own_lnet_is_written_for_a_shmrdma_vm(guests: Guests) -> None:
+    vm = VMInfo.load("v")
+    for shm, called in (("", False), ("auto", True)):
+        vm.shmrdma = shm
+        vm.save()
+        with (
+            patch.object(deploy, "configure_single_lnet") as lnet,
+            patch.object(deploy, "configure_test_disks"),
+        ):
+            assert command("llmount", "v") == 0
+        assert lnet.called is called
+
+
+# ── refusals ─────────────────────────────────────────────
+
+
+def test_a_cluster_without_its_block_is_refused(
+    guests: Guests, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression: with no cluster block in the first client's
+    cfg/local.sh, llmount.sh formatted a single-node filesystem on that
+    client and exited 0.  An unmount needs none."""
+    guests.block = False
+    assert command("cluster", "llmount", "co1") == EXIT_ERROR
+    assert "co1-cli's cfg/local.sh has no cluster" in capsys.readouterr().err
+    assert not guests.ran
+    assert not _swept(guests)
+    assert command("cluster", "llumount", "co1") == 0
+    assert guests.scripts() == [("llmountcleanup.sh", "co1-cli")]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["llmount", "co1-mds"],
+        ["llumount", "co1-mds"],
+        ["llmount", "co1-mds", "--cleanup"],
+    ],
+)
+def test_a_clusters_node_is_refused(
+    guests: Guests, argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its cfg/local.sh names the whole cluster, so llmount.sh on the MDS
+    would mount a client there too, which no cleanup takes down."""
+    assert command(*argv) == EXIT_ERROR
+    script = "llmount" if argv == ["llmount", "co1-mds"] else "llumount"
+    assert f"ltvm cluster {script} co1" in capsys.readouterr().err
+    assert not guests.sent
+
+
+def test_an_unknown_name(
+    guests: Guests, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv, error in (
+        (["llmount", "ghost"], "VM 'ghost' not found"),
+        (["cluster", "llmount", "ghost"], "cluster 'ghost' not found"),
+        # The name has to be of the kind the command is for.
+        (["llmount", "co1"], "VM 'co1' not found"),
+        (["cluster", "llumount", "v"], "cluster 'v' not found"),
+    ):
+        assert command(*argv, "--json") == EXIT_NOT_FOUND
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert json.loads(err) == {"error": error}
+
+
+def test_an_unreachable_node_is_reported_as_one(
+    both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """It was said to have no cluster configuration, with advice to
+    deploy again."""
+    refused = "ssh: connect to host 10.0.0.12 port 22: No route to host"
+    guests.instead = lambda name, cmd: (
+        subprocess.CompletedProcess([], 255, "", refused)
+        if "echo up" in cmd
+        else None
+    )
+    assert command(*both[0]) == EXIT_UNREACHABLE
+    err = capsys.readouterr().err
+    assert both[2] in err and refused in err
+    assert "no cluster configuration" not in err
+    assert not guests.ran
+
+
+def test_a_node_that_never_answers_is_an_error(
+    both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
+) -> None:
+    guests.instead = lambda name, cmd: subprocess.TimeoutExpired("ssh", 60)
+    assert command(*both[0]) != 0
+    assert "timed out" in capsys.readouterr().err
+    assert not guests.ran
+
+
+class TestTheNodesAreUp:
+    @pytest.fixture(autouse=True)
+    def _real(
+        self, guests: Guests, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[None]:
+        self.state = {"co1-cli": "up", "co1-cli2": "up", "co1-mds": "up"}
+        self.state |= {"co1-oss": "up", "one-a": "up", "v": "up"}
+        self.off: set[str] = set()
+        monkeypatch.setattr(lustre_mount, "_require_up", _REQUIRE_UP)
+        monkeypatch.setattr(lustre_mount, "_node_state", self.state.get)
+        monkeypatch.setattr(vm_power, "is_off", lambda vm: vm.name in self.off)
+        yield
+
+    @pytest.mark.parametrize("which", [0, 1], ids=["mount", "unmount"])
+    def test_a_stopped_node(
+        self,
+        both: Any,
+        guests: Guests,
+        which: int,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        self.state[both[2]] = "down"
+        assert command(*both[which]) == EXIT_UNREACHABLE
+        err = capsys.readouterr().err
+        assert f"not running: {both[2]}" in err
+        assert f"{' '.join(['ltvm', *both[0][:-2]])} start" in err
+        assert not guests.sent
+
+    def test_one_of_a_clusters_nodes(self, guests: Guests) -> None:
+        self.state["co1-cli"] = "down"
+        assert command("cluster", "llmount", "co1") == EXIT_UNREACHABLE
+        assert not guests.sent
+
+    def test_a_node_that_is_powered_off(
+        self, both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Its QEMU runs, so it was taken for up, and every ssh to it
+        waited."""
+        self.off = {both[2]}
+        assert command(*both[0]) == EXIT_UNREACHABLE
+        err = capsys.readouterr().err
+        assert f"`ltvm vm power {both[2]} on` boots it" in err
+        assert "failback" not in err
+        assert not guests.sent
+
+    def test_one_a_failover_partner_may_serve(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        nodes = [
+            {"name": "co1-mds", "roles": ["mgs", "mds"]},
+            {"name": "co1-oss", "roles": ["oss"]},
+            {"name": "co1-cli2", "roles": [], "failover_for": "co1-oss"},
+        ]
+        ClusterInfo("co1", nodes).save()
+        self.off = {"co1-oss"}
+        assert command("cluster", "llmount", "co1") == EXIT_UNREACHABLE
+        err = capsys.readouterr().err
+        assert "ltvm vm power co1-oss on" in err
+        assert "`ltvm cluster failback co1 co1-oss`" in err
+
+
+# ── claims and deploy locks ──────────────────────────────
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["mount", "unmount"])
+def test_a_claimed_node_is_refused(
+    both: Any, guests: Guests, which: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    held = vm_claim.ClaimHeld(f"{both[2]} is claimed")
+    with patch.object(vm_claim, "check", side_effect=held):
+        assert command(*both[which], "--json") == EXIT_ERROR
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert json.loads(err) == {"error": f"{both[2]} is claimed"}
+    assert not guests.sent
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["mount", "unmount"])
+def test_the_nodes_are_locked_meanwhile(
+    both: Any, guests: Guests, which: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A snapshot or a deploy that starts under a mount is refused, and
+    so is a mount under one of those."""
+    busy = []
+
+    def look(name: str, cmd: str) -> None:
+        fd = os.open(vm_claim.deploy_lock_path(both[2]), os.O_RDWR)
+        try:
+            busy.append(vm_claim._holder(fd)[1])
+        finally:
+            os.close(fd)
+
+    guests.instead = look
+    real = guests.watched
+
+    def script(*a: Any, **kw: Any) -> int:
+        look("", "")
+        return real(*a, **kw)
+
+    guests.watched = script  # type: ignore[method-assign]
+    assert command(*both[which]) == 0
+    assert set(busy) == {"unmount" if which else "mount"}
+    with vm_claim.deploy_locks([both[2]], doing="snapshot"):
+        # As another process, which does not hold it.
+        with patch.dict(vm_claim._held, clear=True):
+            guests.sent.clear()
+            assert command(*both[which]) == EXIT_ERROR
+    assert "a snapshot of it is running" in capsys.readouterr().err
+    assert not guests.sent
+
+
+# ── the time limit ───────────────────────────────────────
+
+
+class TestLimit:
+    def test_grows_with_targets(self) -> None:
+        limit = lustre_mount.llmount_timeout
+        assert limit(8) > limit(3)
+
+    def test_zfs_gets_more(self) -> None:
+        """1 MDT + 4 OSTs on ZFS took about 10 minutes."""
+        limit = lustre_mount.llmount_timeout
+        assert limit(5, zfs=True) >= 900
+        assert limit(5, zfs=True) > limit(5)
+
+    def test_no_disks_is_the_framework_default(self) -> None:
+        limit = lustre_mount.llmount_timeout
+        assert limit(0) == limit(3)
+
+    @pytest.mark.parametrize(
+        ("counts", "want"),
+        [
+            # A fixed 180s killed llmount.sh on ZFS with 4 MDTs and 4 OSTs.
+            (
+                "targets 4 4\nbackends zfs",
+                lustre_mount.llmount_timeout(8, zfs=True),
+            ),
+            # --ost-count's, whatever disks the VM has.
+            (
+                "targets 4 10\nbackends ldiskfs",
+                lustre_mount.llmount_timeout(14),
+            ),
+            # One role on ZFS, by --ost-fstype.
+            (
+                "targets 1 2\nbackends ldiskfs zfs",
+                lustre_mount.llmount_timeout(3, zfs=True),
+            ),
+        ],
+    )
+    def test_comes_from_what_the_guest_will_mount(
+        self, both: Any, guests: Guests, counts: str, want: int
+    ) -> None:
+        guests.counts = counts
+        guests.mounted[both[2]] = "99 1"
+        assert command(*both[0]) == 0
+        assert guests.limit() == want
+
+    def test_the_option_wins(self, both: Any, guests: Guests) -> None:
+        for argv in both[:2]:
+            assert command(*argv, "--timeout", "77") == 0
+            assert guests.limit() == 77
+
+
+# ── a script that fails, hangs, or loses its node ────────
+
+
+def test_a_failed_script(
+    both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
+) -> None:
+    guests.status["llmount.sh"] = 5
+    assert command(*both[0]) == EXIT_ERROR
+    assert "llmount.sh failed (rc=5)" in capsys.readouterr().err
+    # Nothing is checked, and the page cache stays for the next try.
+    assert guests.sent[-1][1] == guests.last()
+    assert not _dropped(guests)
+
+
+class TestTheNodesAreWatched:
+    """The scripts wait on a node that died, and ssh on a guest that
+    rebooted, so a panic used to show as a timeout."""
+
+    @pytest.fixture(autouse=True)
+    def _real(
+        self,
+        both: Any,
+        guests: Guests,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self.mount, self.unmount, self.node, self.key = both
+        self.guests = guests
+        guests.up = {self.node}
+        self.scripts = {"llmountcleanup.sh": "true", "llmount.sh": "true"}
+        self.running = True
+        self.opts: list[str] = []
+        self.log = tmp_path / f"{self.node}.log"
+        self.log.write_text("Kernel panic - not syncing: an earlier one\n")
+
+        def argv(host: str, cmd: str, extra_opts: list[str]) -> list[str]:
+            self.opts = extra_opts
+            for script, body in self.scripts.items():
+                if f"bash {script}" in cmd:
+                    return ["bash", "-c", body]
+            return ["true"]
+
+        monkeypatch.setattr(lustre_mount._NodeWatch, "run", _WATCH_RUN)
+        monkeypatch.setattr(lustre_mount, "sshpass_ssh_argv", argv)
+        monkeypatch.setattr(lustre_mount, "is_running", lambda vm: self.running)
+
+    def _panic(self) -> str:
+        return f"echo 'Kernel panic - not syncing: LBUG' >> {shlex.quote(str(self.log))}"
+
+    @pytest.mark.parametrize("script", ["llmount.sh", "llmountcleanup.sh"])
+    def test_a_panic_ends_the_wait(
+        self, script: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.scripts[script] = f"{self._panic()}; exec sleep 30"
+        assert command(*self.mount) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"{self.node} panicked during {script}" in err
+        assert f"crash-collect {self.node}" in err
+
+    def test_a_panic_in_an_unmount(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.scripts["llmountcleanup.sh"] = f"{self._panic()}; exec sleep 30"
+        assert command(*self.unmount) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"{self.node} panicked during llmountcleanup.sh" in err
+
+    def test_a_panic_in_the_sweep_is_reported_as_one(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: it was blamed on llmount.sh, or missed when the
+        reboot printed more than the watch keeps."""
+        self.guests.up = set()
+
+        def sweep(name: str, cmd: str) -> None:
+            if cmd == lustre_mount.premount_sweep_script():
+                subprocess.run(["bash", "-c", self._panic()], check=True)
+
+        self.guests.instead = sweep
+        self.scripts["llmount.sh"] = "echo never >&2"
+        assert command(*self.mount) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"{self.node} panicked during the cleanup before a mount" in err
+
+    def test_a_dead_qemu_ends_the_wait(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.running = False
+        self.scripts["llmount.sh"] = "exec sleep 30"
+        assert command(*self.mount) == EXIT_ERROR
+        assert f"{self.node}'s QEMU exited" in capsys.readouterr().err
+
+    def test_a_timeout_says_what_to_do(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.scripts["llmount.sh"] = "exec sleep 30"
+        assert command(*self.mount, "--timeout", "1") == EXIT_TIMEOUT
+        err = capsys.readouterr().err
+        assert "timed out after 1s" in err
+        assert "partly mounted" in err
+        assert f"ltvm {' '.join(self.mount)} --timeout" in err
+
+    def test_an_earlier_panic_is_not_this_mounts(self) -> None:
+        assert command(*self.mount) == 0
+        # ssh itself notices a guest that is gone.
+        assert "ServerAliveInterval=10" in self.opts
+
+    @pytest.mark.parametrize("rc", [0, 3])
+    @pytest.mark.parametrize("which", [0, 1], ids=["mount", "unmount"])
+    def test_json_is_all_of_stdout(
+        self,
+        rc: int,
+        which: int,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """--json was ignored: the script's output was all of stdout.  The
+        document has the script's status; ltvm's own is 1."""
+        for script in self.scripts:
+            self.scripts[script] = f"echo script output; exit {rc}"
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+        argv = (self.mount, self.unmount)[which]
+        assert command(*argv, "--json") == (EXIT_ERROR if rc else 0)
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        action = "unmount" if which else "mount"
+        assert json.loads(out) == {
+            self.key: argv[-1],
+            "action": action,
+            "rc": rc,
+        }
+        assert "script output" in err
+
+    def test_the_output_comes_as_it_runs(
+        self, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        """The cleanup's is noise, and is dropped."""
+        self.scripts = {k: f"echo {k} says" for k in self.scripts}
+        assert command(*self.mount) == 0
+        out = capfd.readouterr().out
+        assert "llmount.sh says" in out
+        assert "llmountcleanup.sh says" not in out
+
+
+# ── the check after a mount ──────────────────────────────
+
+
+class TestTheMountIsChecked:
+    """llmount.sh exiting 0 is not proof: v2_15_8's ignored --server-only,
+    and master's prints its usage and exits 0 on an option it lacks."""
+
+    def test_nothing_mounted(
+        self, both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        guests.mounted[both[2]] = "0 0"
+        assert command(*both[0]) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"0 of 3 targets are mounted ({both[2]} 0)" in err
+        assert f"no client is mounted on {both[2]}" in err
+
+    def test_a_missing_target(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        guests.mounted["co1-oss"] = "1 0"
+        assert command("cluster", "llmount", "co1") == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "2 of 3 targets" in err and "co1-oss 1" in err
+
+    def test_an_mgt_of_its_own_is_a_target(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        nodes = [
+            {"name": "co1-mds", "roles": ["mgs"]},
+            {"name": "co1-oss", "roles": ["mds", "oss"]},
+            {"name": "co1-cli", "roles": ["client"]},
+        ]
+        ClusterInfo("co1", nodes).save()
+        guests.counts = "targets 2 3\nbackends ldiskfs"
+        guests.mounted |= {"co1-mds": "0 0", "co1-oss": "5 0"}
+        assert command("cluster", "llmount", "co1") == EXIT_ERROR
+        assert "5 of 6 targets" in capsys.readouterr().err
+        guests.mounted["co1-mds"] = "1 0"
+        assert command("cluster", "llmount", "co1") == 0
+
+    def test_no_client(
+        self, both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        guests.mounted[both[2]] = "3 0"
+        assert command(*both[0]) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"no client is mounted on {both[2]}" in err
+        assert command(*both[0], "--server-only") == 0
+
+    def test_an_ssh_failure_is_reported_as_one(
+        self, both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: the empty output of a failed ssh was parsed, and
+        reported as "not enough values to unpack"."""
+        failed = subprocess.CompletedProcess(
+            [], 255, "", "ssh: connect to host 10.0.0.1 port 22: No route\n"
+        )
+        guests.instead = lambda name, cmd: (
+            failed if lustre_mount._COUNT_MOUNTS in cmd else None
+        )
+        assert command(*both[0]) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"on {both[2]}" in err
+        assert "rc=255" in err
+        assert "No route" in err
+        assert "unpack" not in err
+
+    def test_an_unmount_is_not_checked(self, both: Any, guests: Guests) -> None:
+        guests.mounted[both[2]] = "0 0"
+        assert command(*both[1]) == 0
+        assert not _dropped(guests)
+
+    def test_pi_disks_without_pi(
+        self,
+        both: Any,
+        guests: Guests,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        vm = VMInfo.load(both[2])
+        vm.ost_pi = "512"
+        vm.save()
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+        no_pi = RuntimeError("no PI")
+        with (
+            patch("ltvm_pkg.nvme_pi.verify_mount", side_effect=no_pi),
+            patch("ltvm_pkg.nvme_pi.require_devices"),
+        ):
+            assert command(*both[0], "--json") == EXIT_ERROR
+        sys.stdout.flush()
+        out, err = capfd.readouterr()
+        assert out == ""
+        said, _ = json.JSONDecoder().raw_decode(err[err.index("{") :])
+        assert said == {"error": "no PI"}
+
+
+def test_the_page_cache_is_dropped_on_every_node(
+    guests: Guests, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A node that fails is a warning."""
+    guests.instead = lambda name, cmd: (
+        subprocess.CompletedProcess([], 1, "2 0\n", "Permission denied\n")
+        if name == "co1-oss" and lustre_mount.DROP_PAGE_CACHE in cmd
+        else None
+    )
+    assert command("cluster", "llmount", "co1") == 0
+    assert _dropped(guests) == {"co1-mds", "co1-oss", "co1-cli", "co1-cli2"}
+    out, err = capsys.readouterr()
+    assert "Dropped the page cache on co1-mds, co1-cli, co1-cli2 (" in out
+    assert "page cache on co1-oss: Permission denied" in err
+
+
+# ── the guest's side of the look, run here ───────────────
+
+
+def _look(
+    tmp_path: Path, guests: Guests, name: str, config: str, mounts: str = ""
+) -> lustre_mount._Found:
+    """_look()'s own shell, over a stand-in /sys, /proc and local.sh."""
+    lib = tmp_path / "lib"
+    (lib / "tests/cfg").mkdir(parents=True, exist_ok=True)
+    (lib / "tests/cfg/local.sh").write_text(config)
+    (tmp_path / "mounts").write_text(mounts)
+    (tmp_path / "module").mkdir(exist_ok=True)
+
+    def run(name: str, cmd: str) -> subprocess.CompletedProcess[str]:
+        cmd = cmd.replace("/sys/module", str(tmp_path / "module"))
+        cmd = cmd.replace("/proc/mounts", str(tmp_path / "mounts"))
+        return subprocess.run(
+            ["bash", "-c", cmd], capture_output=True, text=True, check=True
+        )
+
+    guests.instead = run
+    c = load_nodes(name)
+    return lustre_mount._look(c, c.local_node(), str(lib))
+
+
+@pytest.mark.parametrize(
+    ("module", "mounts", "up"),
+    [
+        ("", "", False),
+        ("libcfs", "", True),
+        ("ldiskfs", "", True),
+        ("", "/dev/vdb /mnt/lustre-mds1 lustre_tgt rw 0 0\n", True),
+    ],
+)
+def test_whether_lustre_is_up(
+    guests: Guests, tmp_path: Path, module: str, mounts: str, up: bool
+) -> None:
+    (tmp_path / "module").mkdir()
+    if module:
+        (tmp_path / "module" / module).mkdir()
+    assert _look(tmp_path, guests, "v", "", mounts).up == ["v"] * up
+
+
+@needs_gnu_sed
+def test_the_targets_are_read_from_what_llmount_reads(
+    guests: Guests, tmp_path: Path
+) -> None:
+    stock = "MDSCOUNT=${MDSCOUNT:-1}\nOSTCOUNT=${OSTCOUNT:-2}\nFSTYPE=ldiskfs\n"
+    found = _look(tmp_path, guests, "v", stock)
+    assert (found.targets, found.zfs) == (3, False)
+    # As a deploy with --ost-count and --fstype leaves it.
+    block = f"{deploy.env_count('OSTCOUNT', 7)}\n{deploy.fstype_line('zfs')}\n"
+    found = _look(tmp_path, guests, "v", stock + block)
+    assert (found.targets, found.zfs) == (8, True)
+
+    c = load_nodes("co1")
+    sh = stock + generate_local_sh(c, fstypes={"ost": "zfs"})
+    found = _look(tmp_path, guests, "co1", sh)
+    assert (found.targets, found.zfs) == (3, True)
+    sh = stock + generate_local_sh(c, ost_count=6)
+    assert _look(tmp_path, guests, "co1", sh).targets == 7
+    with pytest.raises(SystemExit):
+        _look(tmp_path, guests, "co1", sh.replace(CLUSTER_BLOCK_BEGIN, "# "))
+
+
+class TestServerOnlyMountScript:
+    """What --server-only runs in the guest, run here against stand-in
+    scripts."""
+
+    _FRAMEWORK = (
+        "init_test_env() { echo init; }\n"
+        "formatall() { echo formatall; }\n"
+        'setupall() { echo "setupall $*"; }\n'
+    )
+
+    def _run(self, tmp_path: Path, llmount: str) -> str:
+        tests = tmp_path / "tests"
+        tests.mkdir()
+        (tests / "llmount.sh").write_text(llmount)
+        (tests / "test-framework.sh").write_text(self._FRAMEWORK)
+        r = subprocess.run(
+            ["bash", "-c", lustre_mount._SERVER_ONLY_MOUNT, "llmount.sh"],
+            cwd=tests,
+            env={"LUSTRE": str(tmp_path), "PATH": os.environ["PATH"]},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return r.stdout
+
+    def test_a_llmount_that_knows_the_option_gets_it(
+        self, tmp_path: Path
+    ) -> None:
+        out = self._run(
+            tmp_path,
+            '# --server-only) set -- "$@" -S;;\necho "llmount $*"\n',
+        )
+        assert out == "llmount --server-only\n"
+
+    def test_an_older_llmount_is_done_without_it(self, tmp_path: Path) -> None:
+        """v2_15_8's llmount.sh passes --server-only to init_test_env,
+        which prints its usage and exits 0 having mounted nothing."""
+        out = self._run(tmp_path, "echo 'never run'\n")
+        assert "never run" not in out
+        assert out.splitlines()[1:] == [
+            "init",
+            "formatall",
+            "setupall server_only",
+        ]
+
+
+class TestSweep:
+    """What frees the disks for a format, whichever backend is next."""
+
+    def test_zpools_are_exported(self) -> None:
+        """An imported pool holds its vdev open, so the next format fails
+        with "apparently in use by the system".  Whatever is formatted
+        next: going back to ldiskfs is when the pools are still there."""
+        script = lustre_mount.premount_sweep_script()
+        assert "zpool export" in script
+        assert "zpool list" in script
+        assert "command -v zpool" in script
+        assert "dmsetup remove_all" in script
+
+    def test_zfs_module_is_dropped_after_lustre_rmmod(self) -> None:
+        """llmount.sh reloads zfs.ko, and this is what makes a
+        newly-deployed ZFS of a different version actually take effect.
+        Order matters: osd_zfs sits on top of it."""
+        script = lustre_mount.premount_sweep_script()
+        assert script.index("lustre_rmmod") < script.index("modprobe -r zfs")
+
+    def test_export_not_destroy(self) -> None:
+        """formatall reformats with --reformat anyway; destroying would
+        discard a pool someone deliberately left in place."""
+        assert "zpool destroy" not in lustre_mount.premount_sweep_script()

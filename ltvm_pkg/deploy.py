@@ -20,7 +20,6 @@ import time
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import IO
 
 from . import (
     artifact_lock,
@@ -42,8 +41,6 @@ from .vm_net import (
     sshpass_ssh_argv,
 )
 from .vm_state import (
-    EXIT_ERROR,
-    EXIT_NOT_FOUND,
     VMInfo,
     VMNotFound,
     lustre_libdir,
@@ -80,17 +77,6 @@ def step_timeout() -> int:
 
 def timeout_hint() -> str:
     return f"raise {DEPLOY_TIMEOUT_ENV}=<seconds> on a slow host"
-
-
-def llmount_timeout(targets: int, *, zfs: bool = False) -> int:
-    """A time limit for llmount.sh that grows with what it formats.
-
-    Each target is formatted and mounted in turn, and on ZFS each is a
-    zpool create as well: 1 MDT and 4 OSTs took 10 minutes on a loaded
-    host.  The framework's own default is 1 MDT and 2 OSTs.
-    """
-    per_target = 180 if zfs else 60
-    return 180 + per_target * (targets or 3)
 
 
 _CHUNK = 1 << 20
@@ -621,14 +607,7 @@ def _deploy_to_vm(
 
     # Configure test framework's local.sh with VM disk topology
     if vm.mdt_disks or vm.ost_disks:
-        configure_test_disks(
-            vm.ssh_host,
-            vm.mdt_disks,
-            vm.ost_disks,
-            vm.disk_size,
-            os_family=os_family,
-            pi_vm=vm if vm.ost_pi else None,
-        )
+        _configure_disks(vm, os_family)
 
     if ost_count is not None:
         configure_ost_count(
@@ -1820,6 +1799,28 @@ LNET_END = "# --- END LNet"
 _CLUSTER_MEMBER = "ltvm-cluster-member"
 
 
+def configure_vm(vm: VMInfo, os_family: str, *, before: str = "") -> None:
+    """Make a single VM's cfg/local.sh describe its disks and its LNet,
+    whatever Lustre it has: a deploy writes both, and the stock file that
+    an image's own Lustre comes with names neither.  *before* is shell to
+    run first."""
+    _configure_disks(vm, os_family, before)
+    if uses_own_lnet(vm):
+        configure_single_lnet(vm.ssh_host, os_family=os_family)
+
+
+def _configure_disks(vm: VMInfo, os_family: str, before: str = "") -> None:
+    configure_test_disks(
+        vm.ssh_host,
+        vm.mdt_disks,
+        vm.ost_disks,
+        vm.disk_size,
+        os_family=os_family,
+        before=before,
+        pi_vm=vm if vm.ost_pi else None,
+    )
+
+
 def uses_own_lnet(vm: VMInfo) -> bool:
     """Whether *vm*'s LNet may be other than tcp on eth0, which is all the
     stock cfg/local.sh's NETTYPE and MGSNID can name."""
@@ -1979,156 +1980,3 @@ def targets_unformatted(vm: VMInfo) -> bool:
         return False
     # blkid exits 2 when the device carries nothing it can identify.
     return r.returncode == 2
-
-
-def premount_sweep_script() -> str:
-    """Shell that frees a node's disks for llmount.sh to format.
-
-    llmount.sh stops whatever is mounted before it formats, but with
-    CLEANUP_DM_DEV=false, which init_test_env forces: the dm-flakey
-    maps the targets were mounted through survive and hold the disks,
-    and mkfs.lustre fails with "Unable to build fs /dev/vdb".  So the
-    maps go here, after every Lustre mount, since a mounted map cannot
-    be removed.  Every step tolerates having nothing to do.
-    """
-    return (
-        f"for m in $({_LUSTRE_MOUNTS} | tac); do "
-        'umount -f "$m" 2>/dev/null; done; '
-        # Export any imported zpool, as unconditionally as the dmsetup
-        # sweep and for the same reason: an imported pool holds its vdev
-        # open whichever backend is formatted next.  Export, not
-        # destroy: formatall reformats with --reformat anyway.
-        "if command -v zpool >/dev/null 2>&1; then "
-        "for p in $(zpool list -H -o name 2>/dev/null); do "
-        'zpool export -f "$p" 2>/dev/null; done; fi; '
-        "lustre_rmmod 2>/dev/null; "
-        # Must follow lustre_rmmod, which takes osd_zfs off the top of
-        # zfs.ko.  llmount.sh reloads it, which is what makes a
-        # newly-deployed ZFS of a different version take effect.
-        "modprobe -r zfs 2>/dev/null; "
-        "dmsetup remove_all 2>/dev/null; true"
-    )
-
-
-def premount_cleanup_script(libdir: str) -> str:
-    """Shell that takes a single VM's Lustre down before llmount.sh.
-
-    llmountcleanup.sh first, which stops the targets the way the test
-    framework set them up, then the sweep for anything it left.
-
-    llmountcleanup.sh only when there is something for it to stop: a
-    Lustre or LNet module loaded, or a Lustre mount.  Its test-framework
-    setup alone takes a second, nested on a 16-vCPU host, and
-    deploy-lustre --mount has always unloaded Lustre just before
-    (unload_lustre), as has a fresh VM.  The sweep runs either way, for the dm-flakey maps.
-    """
-    return (
-        "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || "
-        f'[ -n "$({_LUSTRE_MOUNTS})" ]; then '
-        f"{UNMOUNT_CLIENTS}; "
-        f"(cd {libdir}/tests && LUSTRE={libdir} bash llmountcleanup.sh "
-        f"2>/dev/null); fi; {premount_sweep_script()}"
-    )
-
-
-# Run once the modules are loaded and Lustre is mounted: nothing reads
-# the deployed files again, and guest reclaim returns them to the host
-# only once they are dropped.  Root's filesystem alone is synced, since
-# a whole sync on a Lustre client can hang.
-DROP_PAGE_CACHE = "sync -f /; echo 1 > /proc/sys/vm/drop_caches"
-
-
-def drop_page_cache(nodes: dict[str, str], out: IO[str] | None = None) -> None:
-    """Drop the page cache of every node (name to ip), in parallel.
-
-    A node that fails gets a warning; the mount stands either way.
-    """
-    failed: dict[str, str] = {}
-
-    def one(name: str, ip: str) -> None:
-        try:
-            r = run_ssh(ip, DROP_PAGE_CACHE, timeout=60)
-        except (subprocess.TimeoutExpired, OSError) as e:
-            failed[name] = str(e)
-            return
-        if r.returncode != 0:
-            failed[name] = (r.stderr or "").strip() or f"rc={r.returncode}"
-
-    t0 = time.monotonic()
-    threads = [
-        threading.Thread(target=one, args=(n, ip), daemon=True)
-        for n, ip in nodes.items()
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    for name, why in failed.items():
-        print(
-            f"  warning: could not drop the page cache on {name}: {why}",
-            file=sys.stderr,
-        )
-    done = [n for n in nodes if n not in failed]
-    if done:
-        print(
-            f"  Dropped the page cache on {', '.join(done)} "
-            f"({time.monotonic() - t0:.1f}s)",
-            file=out or sys.stdout,
-        )
-
-
-def lustre_mount_vm(
-    name: str,
-    os_family: str,
-    *,
-    quiet: bool = False,
-    timeout: int | None = None,
-    zfs: bool = False,
-    ost_count: int | None = None,
-) -> int:
-    """Run llmount.sh inside a VM. Returns exit code.
-
-    ``quiet`` sends llmount's own stdout to stderr instead -- for
-    ``deploy-lustre --json``, whose stdout belongs to the JSON
-    document.  ``timeout`` defaults to llmount_timeout() for the VM's
-    targets.
-    """
-    try:
-        vm = VMInfo.load(name)
-    except VMNotFound as e:
-        print(f"error: {e}", file=sys.stderr)
-        return EXIT_NOT_FOUND
-    if timeout is None:
-        osts = vm.ost_disks if ost_count is None else ost_count
-        timeout = llmount_timeout(vm.mdt_disks + osts, zfs=zfs)
-    libdir = lustre_libdir(os_family)
-    out = sys.stderr if quiet else sys.stdout
-    try:
-        print(f"  Cleaning up previous Lustre state on {name}...", file=out)
-        run_ssh(vm.ssh_host, premount_cleanup_script(libdir), timeout=timeout)
-        print(f"  Running llmount.sh on {name} (up to {timeout}s)...", file=out)
-        # Streamed: llmount.sh takes minutes, and captured its progress
-        # would only appear once it was over.
-        r = run_ssh(
-            vm.ssh_host,
-            f"cd {libdir}/tests && LUSTRE={libdir} bash llmount.sh",
-            timeout=timeout,
-            stream=out,
-        )
-        if r.returncode == 0 and vm.ost_pi:
-            print(nvme_pi.verify_mount(vm.ssh_host, libdir), file=out)
-        if r.returncode == 0:
-            drop_page_cache({name: vm.ssh_host}, out)
-        return r.returncode
-    except subprocess.TimeoutExpired as e:
-        print(
-            f"error: Lustre mount failed: {e}\n"
-            f"  {name} may be left partly mounted.  Retry with a longer "
-            f"limit: ltvm llmount {name} --timeout <seconds> (or "
-            f"deploy-lustre --mount-timeout)",
-            file=sys.stderr,
-        )
-        return EXIT_ERROR
-    except Exception as e:
-        print(f"error: Lustre mount failed: {e}", file=sys.stderr)
-        return EXIT_ERROR

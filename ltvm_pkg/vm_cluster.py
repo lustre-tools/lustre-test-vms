@@ -54,7 +54,6 @@ from .vm_owner import resolve_owner_id
 from .vm_state import (
     CLUSTER_SSH_TIMEOUT,
     DEFAULT_TARGET,
-    EXIT_UNREACHABLE,
     MDT_PLACEMENTS,
     SHARED_DISK_CACHE,
     SOCKETS,
@@ -2991,20 +2990,11 @@ def image_lustre_versions(
     return {name: msg for name, _, msg in results}
 
 
-@contextlib.contextmanager
-def _nodes_in_hand(names: list[str]) -> Iterator[None]:
-    """Hold the deploy lock of every node in *names*; die naming a busy
-    one."""
-    try:
-        with vm_claim.deploy_locks(names):
-            yield
-    except vm_claim.DeployInProgress as e:
-        die(str(e))
-
-
 def _deploy_image_lustre(args: argparse.Namespace) -> None:
     """`cluster deploy --image-lustre`: configure the cluster to run the
     Lustre its images were built with, building and installing nothing."""
+    from . import lustre_mount
+
     given = [
         opt
         for opt, dest in (
@@ -3072,7 +3062,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
         cluster.mdt_placement = (
             "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
         )
-    with _nodes_in_hand(names):
+    with lustre_mount.working_on(cluster, "deploy"):
         _configure_cluster(
             cluster,
             nodes,
@@ -3085,9 +3075,11 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
             ost_count_arg=ost_count_arg,
             recorded_placement=recorded_placement,
             prune=True,
-            mount=args.mount,
-            mount_timeout=getattr(args, "mount_timeout", None),
         )
+        if args.mount:
+            lustre_mount.mount(
+                cluster, lustre_mount.MountOptions.of(args), os_family
+            )
     print(
         f"\n=== Cluster '{cluster.name}' runs its images' Lustre "
         f"({', '.join(sorted(set(versions.values())))}) ==="
@@ -3641,6 +3633,7 @@ def _record_deploys(
 
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+    from . import lustre_mount
     from .deploy import step_timeout
 
     if getattr(args, "image_lustre", False):
@@ -3691,8 +3684,10 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     # the new Lustre under the old record.
     # One connection to each node for all of it, up to the mount.
     hosts = [VMInfo.load(name).ssh_host for name in scope.names]
+    # A mount is on every node, whichever were deployed to.
+    names = None if args.mount else scope.names
     with (
-        _nodes_in_hand(scope.names),
+        lustre_mount.working_on(cluster, "deploy", names),
         fast_copy.sessions(hosts, step_timeout()) as close_sessions,
     ):
         setup_sources = _ship_lustre(
@@ -3712,11 +3707,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             ost_count_arg=opts.ost_count_arg,
             recorded_placement=recorded_placement,
             prune=not opts.userspace_only,
-            server_only=scope.server_only,
-            mount=args.mount,
-            mount_timeout=getattr(args, "mount_timeout", None),
-            before_mount=close_sessions,
         )
+        if args.mount:
+            close_sessions()
+            lustre_mount.mount(
+                cluster, lustre_mount.MountOptions.of(args), os_family
+            )
 
     print(f"\n=== Cluster '{cluster.name}' deployed ===")
 
@@ -3734,16 +3730,12 @@ def _configure_cluster(
     ost_count_arg: int | None,
     recorded_placement: str,
     prune: bool,
-    server_only: bool = False,
-    mount: bool = False,
-    mount_timeout: int | None = None,
     fstypes: dict[str, str] | None = None,
-    before_mount: Callable[[], None] = lambda: None,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
     Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
     the Lustre directory links and every node's cluster block, then the
-    record and, with ``mount``, the mount."""
+    record."""
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
@@ -3863,65 +3855,6 @@ def _configure_cluster(
                 f"ost_count={ost_count} fstype={fstype} "
                 f"mdt_placement={mdt_placement_name(cluster)}: {e}"
             )
-
-    if mount:
-        from .deploy import llmount_timeout
-        from .lustre_mount import _run_llmount
-
-        before_mount()
-        print("=== Mounting Lustre filesystem ===")
-        timeout = mount_timeout
-        if timeout is None:
-            targets = sum(n.mdt_disks for n in cluster.mds_nodes()) + (
-                ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
-            )
-            timeout = llmount_timeout(
-                targets, zfs="zfs" in (fstype, *fstypes.values())
-            )
-        _run_llmount(
-            cluster,
-            os_family,
-            server_only=server_only,
-            timeout=timeout,
-            ost_count=ost_count,
-        )
-        print(
-            "=== Lustre servers mounted ==="
-            if server_only
-            else "=== Lustre mounted ==="
-        )
-
-
-def cmd_cluster_llmount(args: argparse.Namespace) -> None:
-    from .lustre_mount import _require_cluster_block, _run_llmount
-
-    cluster = ClusterInfo.load(args.name)
-    vm_claim.require_all(
-        [n.name for n in cluster.get_nodes()],
-        "unmount" if getattr(args, "cleanup", False) else "mount",
-    )
-    down = [n.name for n in cluster.get_nodes() if _node_state(n.name) != "up"]
-    if down:
-        die(
-            f"cluster '{cluster.name}' has nodes not running: "
-            f"{', '.join(down)}\n"
-            f"  start them with: ltvm cluster start {cluster.name}",
-            EXIT_UNREACHABLE,
-        )
-    from .vm_commands import _os_family_for_vm
-
-    mgs_vm = VMInfo.load(cluster.mgs_node().name)
-    os_family = _os_family_for_vm(mgs_vm, "libdir")
-    if not args.cleanup:
-        _require_cluster_block(cluster, os_family)
-    _run_llmount(
-        cluster,
-        os_family,
-        cleanup=args.cleanup,
-        server_only=args.server_only,
-        timeout=args.timeout,
-        no_format=getattr(args, "no_format", False),
-    )
 
 
 def cmd_cluster_destroy(args: argparse.Namespace) -> None:

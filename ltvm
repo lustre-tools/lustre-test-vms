@@ -270,10 +270,10 @@ try:
         claim,
         clean,
         cluster,
-        cmd_llmount,  # noqa: F401 -- tests read it here
         deploy,
         host,
         make,
+        mount,
         setup,
         suite,
         targets,
@@ -572,7 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     clean.add_parsers(sub, common)
     deploy.add_deploy_parser(sub, shared)
     make.add_parsers(sub, shared)
-    deploy.add_llmount_parsers(sub, common)
+    mount.add_parsers(sub, common, "vm")
     cluster.add_parsers(sub, shared)
     suite.add_parsers(sub, common)
     bisect.add_parsers(sub, common)

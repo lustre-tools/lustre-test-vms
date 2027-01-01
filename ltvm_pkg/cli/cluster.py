@@ -16,10 +16,10 @@ list of valid flags in the hint.  The parser owns all of that now (see
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from typing import Any
 
+from ltvm_pkg.cli import mount
 from ltvm_pkg.cli.shared_args import (
     _EXTRA_POSITIONALS_DEST,
     ParentParsers,
@@ -29,11 +29,9 @@ from ltvm_pkg.cli.shared_args import (
 from ltvm_pkg.cli.snapshot import add_snapshot_parsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
-    EXIT_OK,
     _cli_attr,
     _error,
     _qemu_ns,
-    _stdout_to_stderr,
     run_handler,
 )
 from ltvm_pkg.completion import (
@@ -350,32 +348,6 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
     )
 
 
-def cmd_cluster_llmount(args: argparse.Namespace) -> int:
-    """Mount or unmount Lustre across a cluster."""
-    use_json = args.json
-    if args.cleanup and args.server_only:
-        return _error("--server-only has no effect with --cleanup", use_json)
-    no_format = getattr(args, "no_format", False)
-    if args.cleanup and no_format:
-        return _error("--no-format has no effect with --cleanup", use_json)
-    with _stdout_to_stderr(use_json):
-        rc = run_handler(
-            _handler("cmd_cluster_llmount"),
-            _qemu_ns(
-                name=args.name,
-                cleanup=args.cleanup,
-                server_only=args.server_only,
-                timeout=args.timeout,
-                no_format=no_format,
-            ),
-            use_json,
-        )
-    if use_json and rc == EXIT_OK:
-        action = "unmount" if args.cleanup else "mount"
-        print(json.dumps({"cluster": args.name, "action": action, "rc": rc}))
-    return rc
-
-
 def cmd_cluster_krb5(args: argparse.Namespace) -> int:
     """Set up Kerberos across a cluster, for sanity-krb5."""
     use_json = args.json
@@ -490,7 +462,7 @@ def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
     _add_destroy_parser(cluster_sub, shared.common)
     _add_start_stop_parsers(cluster_sub, shared.common)
     _add_deploy_parser(cluster_sub, shared.common)
-    _add_llmount_parsers(cluster_sub, shared.common)
+    mount.add_parsers(cluster_sub, shared.common, "cluster")
     _add_krb5_parser(cluster_sub, shared.common)
     _add_status_parser(cluster_sub, shared.common)
     add_snapshot_parsers(cluster_sub, shared.common)
@@ -897,62 +869,6 @@ def _add_deploy_parser(
         "later deploys; default round-robin.",
     )
     cdpl.set_defaults(func=cmd_cluster_deploy)
-
-
-def _add_llmount_parsers(
-    cluster_sub: Subparsers, common: argparse.ArgumentParser
-) -> None:
-    """Register ``ltvm cluster llmount`` and ``llumount``."""
-    cllm = cluster_sub.add_parser(
-        "llmount",
-        parents=[common],
-        help="Mount (or unmount) Lustre across a cluster",
-    )
-    _cllm_name = cllm.add_argument("name", help="Cluster name")
-    _cllm_name.completer = complete_clusters  # type: ignore[attr-defined]
-    cllm.add_argument(
-        "--cleanup",
-        action="store_true",
-        help="Unmount: run llmountcleanup.sh && lustre_rmmod "
-        "(same as `ltvm cluster llumount`)",
-    )
-    cllm.add_argument(
-        "--server-only",
-        dest="server_only",
-        action="store_true",
-        help="Mount the servers only, no clients",
-    )
-    cllm.add_argument(
-        "--no-format",
-        dest="no_format",
-        action="store_true",
-        help="Mount the file system the disks already hold, without "
-        "formatting them",
-    )
-    cllm.add_argument(
-        "--timeout",
-        type=int,
-        default=300,
-        help="Command timeout in seconds (default: 300)",
-    )
-    cllm.set_defaults(func=cmd_cluster_llmount)
-
-    cllum = cluster_sub.add_parser(
-        "llumount",
-        parents=[common],
-        help="Unmount Lustre across a cluster (same as llmount --cleanup)",
-    )
-    _cllum_name = cllum.add_argument("name", help="Cluster name")
-    _cllum_name.completer = complete_clusters  # type: ignore[attr-defined]
-    cllum.add_argument(
-        "--timeout",
-        type=int,
-        default=300,
-        help="Command timeout in seconds (default: 300)",
-    )
-    cllum.set_defaults(
-        func=cmd_cluster_llmount, cleanup=True, server_only=False
-    )
 
 
 def _add_krb5_parser(

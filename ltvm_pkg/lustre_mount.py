@@ -1,16 +1,34 @@
-"""Mounting and unmounting Lustre, on a cluster or a single VM."""
+"""Mounting and unmounting Lustre, on a cluster or a single VM.
+
+Every mount and unmount that ltvm does from the host is mount() and
+unmount() here: `llmount`, `llumount` and `deploy-lustre --mount`, and
+their `ltvm cluster` forms.  A single VM is a cluster of one node
+(vm_state.load_nodes), so a check or a step added here is there for
+both.  The few places that ask which of the two they have say why.
+
+A suite run mounts inside the guest instead, through auster (suite_run).
+"""
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import shlex
 import subprocess
+import sys
 import time
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import TypeVar
 
-from . import deploy, host_dump, nvme_pi, remote_host
-from .qemu_run import die, is_running, run
-from .vm_cluster import CLUSTER_BLOCK_BEGIN
-from .vm_net import sshpass_ssh_argv
+from . import admission, deploy, host_dump, nvme_pi, remote_host, vm_claim
+from .cli.util import died_as_error
+from .deploy import _LUSTRE_MOUNTS, ROLE_FSTYPES, UNMOUNT_CLIENTS
+from .qemu_run import die, is_running
+from .vm_cluster import CLUSTER_BLOCK_BEGIN, _node_state
+from .vm_commands import _in_hand, _os_family_for_vm
+from .vm_net import SSH_KEEPALIVE_OPTS, run_ssh, sshpass_ssh_argv
 from .vm_state import (
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
@@ -20,28 +38,39 @@ from .vm_state import (
     lustre_libdir,
 )
 
+T = TypeVar("T")
 
-def _require_cluster_block(cluster: ClusterInfo, os_family: str) -> None:
-    """Refuse to mount from a node whose cfg/local.sh does not describe
-    the cluster: llmount.sh would format a filesystem on that node alone
-    and report success."""
-    node = cluster.local_node()
-    try:
-        blocks = deploy.read_kept_blocks(
-            VMInfo.load(node.name).ssh_host, os_family
+# What an unmount may take unless the command says.
+UNMOUNT_TIMEOUT = 300
+
+
+@dataclass(frozen=True)
+class MountOptions:
+    """What a command asked of a mount, whichever command it is."""
+
+    # None: llmount_timeout() for the targets cfg/local.sh names.
+    timeout: int | None = None
+    server_only: bool = False
+    # Mount the targets as the disks hold them.
+    no_format: bool = False
+
+    @classmethod
+    def of(cls, args: argparse.Namespace) -> MountOptions:
+        """What a mount command, or a deploy with --mount, was given."""
+        timeout = getattr(args, "timeout", None)
+        return cls(
+            timeout=getattr(args, "mount_timeout", timeout),
+            server_only=bool(getattr(args, "server_only", False)),
+            no_format=bool(getattr(args, "no_format", False)),
         )
-    except subprocess.TimeoutExpired:
-        return
-    except RuntimeError as e:
-        die(f"{node.name} is unreachable: {e}", EXIT_UNREACHABLE)
-    if CLUSTER_BLOCK_BEGIN not in blocks:
-        die(
-            f"{node.name}'s cfg/local.sh has no cluster configuration, so "
-            f"llmount.sh would format a single-node filesystem on it.  "
-            f"Write it first: ltvm cluster deploy {cluster.name} --build "
-            f"<lustre tree> --userspace-only, or --image-lustre to run the "
-            f"images' Lustre"
-        )
+
+
+class ScriptFailed(RuntimeError):
+    """llmount.sh or llmountcleanup.sh exited with a status."""
+
+    def __init__(self, script: str, rc: int) -> None:
+        super().__init__(f"{script} failed (rc={rc})")
+        self.rc = rc
 
 
 # llmount.sh --server-only, or what that does for a llmount.sh without
@@ -66,68 +95,6 @@ _COUNT_MOUNTS = (
     '{ if (index($1, ":/")) c++; else t++ } '
     "END { print t + 0, c + 0 }' /proc/mounts"
 )
-
-
-def expected_targets(cluster: ClusterInfo, ost_count: int = 0) -> int:
-    """How many targets llmount.sh mounts, as the cluster block counts
-    them: the MDTs, the OSTs, and an MGT that is not MDT0."""
-    mdts = sum(n.mdt_disks for n in cluster.mds_nodes())
-    osts = ost_count or sum(n.ost_disks for n in cluster.oss_nodes())
-    return mdts + osts + int(cluster.mgs_node().own_mgt)
-
-
-def _check_mounted(
-    cluster: ClusterInfo,
-    node: ClusterNode,
-    *,
-    server_only: bool,
-    ost_count: int,
-) -> None:
-    """Die unless the cluster's targets, and unless ``server_only`` a
-    client on ``node``, are mounted.
-
-    llmount.sh's exit status is not enough: one that does not know an
-    option may print its usage and exit 0, or ignore it and mount
-    something else.
-    """
-    servers = {
-        n.name for n in cluster.get_nodes() if n.is_mgs or n.is_mds or n.is_oss
-    }
-    targets: dict[str, int] = {}
-    clients = 0
-    for name in sorted(servers | {node.name}):
-        try:
-            r = run(
-                sshpass_ssh_argv(VMInfo.load(name).ssh_host, _COUNT_MOUNTS),
-                capture_output=True,
-                timeout=60,
-            )
-            if r.returncode != 0:
-                die(
-                    f"cannot read the Lustre mounts on {name} "
-                    f"(rc={r.returncode}): "
-                    f"{(r.stderr or '').strip() or '(no stderr)'}"
-                )
-            t, c = (int(x) for x in r.stdout.split())
-        except (subprocess.TimeoutExpired, ValueError) as e:
-            die(f"cannot read the Lustre mounts on {name}: {e}")
-        if name in servers:
-            targets[name] = t
-        if name == node.name:
-            clients = c
-    want = expected_targets(cluster, ost_count)
-    found = sum(targets.values())
-    problems = []
-    if found < want:
-        per_node = ", ".join(f"{k} {v}" for k, v in sorted(targets.items()))
-        problems.append(f"{found} of {want} targets are mounted ({per_node})")
-    if not server_only and not clients:
-        problems.append(f"no client is mounted on {node.name}")
-    if problems:
-        die(
-            f"the mount exited 0, but {' and '.join(problems)}; the output "
-            f"above says why"
-        )
 
 
 class _NodeWatch:
@@ -173,9 +140,19 @@ class _NodeWatch:
                 )
 
     def run(
-        self, argv: list[str], script: str, timeout: int, *, quiet: bool = False
+        self,
+        node: str,
+        command: str,
+        script: str,
+        timeout: int,
+        *,
+        quiet: bool = False,
     ) -> int:
-        """Run *argv* and return its status; raises TimeoutExpired."""
+        """Run *command* on *node* and return its status; raises
+        TimeoutExpired."""
+        argv = sshpass_ssh_argv(
+            _ssh_host(node), command, extra_opts=SSH_KEEPALIVE_OPTS
+        )
         out = subprocess.DEVNULL if quiet else None
         deadline = time.monotonic() + timeout
         with subprocess.Popen(argv, stdout=out, stderr=out) as p:
@@ -194,117 +171,458 @@ class _NodeWatch:
                 raise
 
 
-def _run_llmount(
-    cluster: ClusterInfo,
-    os_family: str,
-    *,
-    cleanup: bool = False,
-    server_only: bool = False,
-    timeout: int = 300,
-    ost_count: int | None = None,
-    no_format: bool = False,
+def llmount_timeout(targets: int, *, zfs: bool = False) -> int:
+    """A time limit for llmount.sh that grows with what it formats.
+
+    Each target is formatted and mounted in turn, and on ZFS each is a
+    zpool create as well: 1 MDT and 4 OSTs took 10 minutes on a loaded
+    host.  The framework's own default is 1 MDT and 2 OSTs.
+    """
+    per_target = 180 if zfs else 60
+    return 180 + per_target * (targets or 3)
+
+
+def premount_sweep_script() -> str:
+    """Shell that frees a node's disks for llmount.sh to format.
+
+    A 2.15 llmount.sh stops whatever is mounted before it formats, but
+    with CLEANUP_DM_DEV=false, which init_test_env forces: the dm-flakey
+    maps the targets were mounted through survive and hold the disks,
+    and mkfs.lustre fails with "Unable to build fs /dev/vdb".  So the
+    maps go here, after every Lustre mount, since a mounted map cannot
+    be removed.  Every step tolerates having nothing to do.
+    """
+    return (
+        f"for m in $({_LUSTRE_MOUNTS} | tac); do "
+        'umount -f "$m" 2>/dev/null; done; '
+        # Export any imported zpool, as unconditionally as the dmsetup
+        # sweep and for the same reason: an imported pool holds its vdev
+        # open whichever backend is formatted next.  Export, not
+        # destroy: formatall reformats with --reformat anyway.
+        "if command -v zpool >/dev/null 2>&1; then "
+        "for p in $(zpool list -H -o name 2>/dev/null); do "
+        'zpool export -f "$p" 2>/dev/null; done; fi; '
+        "lustre_rmmod 2>/dev/null; "
+        # Must follow lustre_rmmod, which takes osd_zfs off the top of
+        # zfs.ko.  llmount.sh reloads it, which is what makes a
+        # newly-deployed ZFS of a different version take effect.
+        "modprobe -r zfs 2>/dev/null; "
+        "dmsetup remove_all 2>/dev/null; true"
+    )
+
+
+def premount_cleanup_script(libdir: str) -> str:
+    """Shell that takes Lustre down before llmount.sh, on the node that
+    llmount.sh treats as local.
+
+    llmountcleanup.sh first, which stops the targets the way the test
+    framework set them up, then the sweep for anything it left.
+    """
+    return (
+        f"{UNMOUNT_CLIENTS}; "
+        f"({_framework(libdir, 'llmountcleanup.sh')} 2>/dev/null); "
+        f"{premount_sweep_script()}"
+    )
+
+
+# Run once the modules are loaded and Lustre is mounted: nothing reads
+# the deployed files again, and guest reclaim returns them to the host
+# only once they are dropped.  Root's filesystem alone is synced, since
+# a whole sync on a Lustre client can hang.
+DROP_PAGE_CACHE = "sync -f /; echo 1 > /proc/sys/vm/drop_caches"
+
+
+def _framework(libdir: str, script: str) -> str:
+    """Shell that runs one of Lustre's test scripts."""
+    return f"cd {libdir}/tests && LUSTRE={libdir} bash {script}"
+
+
+def _ssh_host(node: str) -> str:
+    return VMInfo.load(node).ssh_host
+
+
+def _each(nodes: Iterable[str], what: Callable[[str], T]) -> dict[str, T]:
+    """*what* of every node, all at once.  A die() in it is raised here as
+    a CommandError."""
+    names = list(nodes)
+    if not names:
+        return {}
+
+    def one(name: str) -> T:
+        with died_as_error():
+            return what(name)
+
+    with died_as_error(), ThreadPoolExecutor(len(names)) as pool:
+        return dict(zip(names, pool.map(one, names)))
+
+
+@contextlib.contextmanager
+def working_on(
+    c: ClusterInfo, doing: str, names: list[str] | None = None
+) -> Iterator[None]:
+    """Goes around every change to the Lustre on *c*'s nodes, or on those
+    in *names*: a deploy, a mount, an unmount.
+
+    Refuses while another session has claimed one, one is not running, or
+    something else has one in hand (a deploy, a snapshot, a stop), and
+    keeps those off until it ends.  What has to start before such work
+    and stop after it goes here.  A build does not: it runs on the host,
+    for minutes, and needs nothing of the nodes.
+    """
+    names = names or [n.name for n in c.get_nodes()]
+    vm_claim.require_all(names, "deploy to" if doing == "deploy" else doing)
+    _require_up(c, names)
+    with _in_hand(names, doing):
+        yield
+
+
+def _require_up(c: ClusterInfo, names: list[str]) -> None:
+    from . import vm_power
+    from .vm_commands import paused_hint
+
+    down = [n for n in names if _node_state(n) != "up"]
+    if down:
+        die(
+            f"not running: {', '.join(down)}\n"
+            f"  start with: {c.command} start {c.name}",
+            EXIT_UNREACHABLE,
+        )
+    # A suite's hard failover may leave a node so, or `ltvm vm power`.
+    partners = c.failover_partners()
+    off = []
+    for vm in map(VMInfo.load, names):
+        if remote_host.host_of(vm) or not vm_power.is_off(vm):
+            continue
+        hint = paused_hint(vm, vm_power.OFF)
+        if vm.name in partners:
+            hint += (
+                f"; `{c.command} failback {c.name} {vm.name}` also takes "
+                f"its targets back from {partners[vm.name]}"
+            )
+        off.append(hint)
+    if off:
+        die("\n  ".join(off), EXIT_UNREACHABLE)
+
+
+def require_whole(c: ClusterInfo, doing: str) -> None:
+    """Refuse a VM that is a node of a cluster: its cfg/local.sh names the
+    other nodes, so the test framework would act on all of them, from a
+    node that may be the wrong one."""
+    if not c.single:
+        return
+    cluster = admission._clusters().get(c.name)
+    if cluster:
+        script = "llumount" if doing == "unmount" else "llmount"
+        die(
+            f"{c.name} is a node of cluster {cluster}, which mounts as a "
+            f"whole: ltvm cluster {script} {cluster}"
+        )
+
+
+@dataclass(frozen=True)
+class _Found:
+    """What _look() read before a mount."""
+
+    # The nodes that have Lustre loaded or mounted.
+    up: list[str]
+    # The MDTs and OSTs that llmount.sh will set up, and whether any is
+    # on ZFS, by the cfg/local.sh it reads.
+    targets: int
+    zfs: bool
+
+
+def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
+    """Ask every node what the mount needs to know, in one ssh each.
+
+    Dies on a cluster whose cfg/local.sh does not describe it: llmount.sh
+    would format a filesystem on that node alone and report success.
+    """
+    up = (
+        "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || "
+        f'[ -n "$({_LUSTRE_MOUNTS})" ]; then echo up; fi; '
+    )
+    fstypes = " ".join(f"${v}" for v in ("FSTYPE", *ROLE_FSTYPES.values()))
+    read = (
+        ". cfg/local.sh >/dev/null 2>&1; "
+        'echo "targets ${MDSCOUNT:-1} ${OSTCOUNT:-2}"; '
+        f'echo "backends {fstypes}"'
+    )
+    config = (
+        f"cd {libdir}/tests 2>/dev/null || exit 0; "
+        f"! grep -q '^{CLUSTER_BLOCK_BEGIN}' cfg/local.sh || echo cluster; "
+        f"LUSTRE={libdir} bash -c {shlex.quote(read)}; true"
+    )
+    readers = {c.local_node().name, runner.name}
+
+    def ask(name: str) -> dict[str, list[str]]:
+        try:
+            r = run_ssh(
+                _ssh_host(name),
+                up + (config if name in readers else "true"),
+                timeout=deploy.step_timeout(),
+            )
+        except subprocess.TimeoutExpired as e:
+            die(f"{name} does not answer: {e}", EXIT_UNREACHABLE)
+        if r.returncode != 0:
+            die(
+                f"{name} is unreachable (rc={r.returncode}): "
+                f"{(r.stderr or '').strip() or '(no stderr)'}",
+                EXIT_UNREACHABLE,
+            )
+        words = (line.split() for line in r.stdout.splitlines())
+        return {w[0]: w[1:] for w in words if w}
+
+    said = _each([n.name for n in c.get_nodes()], ask)
+    # A single VM has no such block.
+    for name in sorted(readers) if not c.single else []:
+        if "cluster" not in said[name]:
+            die(
+                f"{name}'s cfg/local.sh has no cluster configuration, so "
+                f"llmount.sh would format a single-node filesystem on it.  "
+                f"Write it first: ltvm cluster deploy {c.name} --build "
+                f"<lustre tree> --userspace-only, or --image-lustre to run "
+                f"the images' Lustre"
+            )
+    mine = said[runner.name]
+    return _Found(
+        up=[n for n, words in said.items() if "up" in words],
+        targets=sum(int(n) for n in mine.get("targets", []) if n.isdigit()),
+        zfs="zfs" in mine.get("backends", []),
+    )
+
+
+def _write_config(c: ClusterInfo, os_family: str) -> None:
+    """Make a single VM's cfg/local.sh name its disks and its LNet.
+
+    An image's own Lustre has the stock file, and the disks are known
+    from the VM's record.  A cluster's comes from `cluster deploy` alone,
+    with the settings that only that command is given.
+    """
+    if not c.single:
+        return
+    try:
+        deploy.configure_vm(VMInfo.load(c.name), os_family)
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        die(str(e))
+
+
+def _take_down(
+    c: ClusterInfo, libdir: str, watch: _NodeWatch, up: list[str], limit: int
 ) -> None:
-    """Run llmount.sh, or with ``cleanup`` llmountcleanup.sh, for the cluster.
+    """Take down what an earlier mount left, and free the disks.
+
+    As an unmount does it, from the same node, when any node has Lustre
+    up; its test-framework setup alone takes a second.  Then every node
+    is swept for what that left, or what a node that was restarted never
+    took down: dm-flakey maps above all.
+    """
+    local = c.local_node().name
+    others = [n.name for n in c.get_nodes() if n.name != local]
+    print(f"Cleaning up previous Lustre state on {c.name}...", flush=True)
+    if up:
+        deploy.unmount_clients(others)
+        script = premount_cleanup_script(libdir)
+        try:
+            watch.run(local, script, "llmountcleanup.sh", limit, quiet=True)
+        except subprocess.TimeoutExpired:
+            print(
+                f"  warning: llmountcleanup.sh has not ended in {limit}s "
+                f"on {local}",
+                file=sys.stderr,
+            )
+    else:
+        others.append(local)
+
+    def sweep(name: str) -> None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run_ssh(_ssh_host(name), premount_sweep_script(), timeout=180)
+
+    _each(others, sweep)
+    watch.check("the cleanup before a mount")
+
+
+def _llmount(
+    c: ClusterInfo, o: MountOptions, libdir: str
+) -> tuple[ClusterNode, str, str]:
+    """The step of mount() that formats and mounts: the node it runs on,
+    its name for messages, and its command.
 
     The cluster block in cfg/local.sh names every node, so the one run
-    brings the whole cluster up or down, remote module loads included.
-    It runs on the first client, the node that block treats as local: run
+    brings the whole cluster up, remote module loads included.  It runs
+    on the first client, the node that block treats as local: run
     anywhere else, llmount.sh also mounts a client there that
     llmountcleanup.sh never unmounts, and lustre_rmmod then fails on it.
     A servers-only mount mounts no client, so it runs on the MGS node
     with the servers' own scripts: the clients may hold another Lustre,
-    or none yet.  ``no_format`` mounts the targets as the disks hold them.
+    or none yet.
     """
-    from .cluster_failover import require_no_moved_facets
-
-    require_no_moved_facets(cluster, "unmount" if cleanup else "mount")
-    node = cluster.local_node()
-    if server_only and not cleanup:
-        node = cluster.mgs_node()
-    node_vm = VMInfo.load(node.name)
-    lustre_dir = lustre_libdir(os_family)
-    script = "llmountcleanup.sh" if cleanup else "llmount.sh"
-    cmd = f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} bash {script}"
-    if cleanup:
-        cmd += " && lustre_rmmod"
-    elif server_only:
-        cmd = (
-            f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} bash -c "
-            f"{shlex.quote(_SERVER_ONLY_MOUNT)} llmount.sh"
+    node = c.local_node()
+    command = _framework(libdir, "llmount.sh")
+    if o.server_only:
+        node = c.mgs_node()
+        command = _framework(
+            libdir, f"-c {shlex.quote(_SERVER_ONLY_MOUNT)} llmount.sh"
         )
-
-    if no_format:
+    if o.no_format:
         # The variable, not llmount.sh --no-format, which 2.15 has not.
-        cmd = f"export NOFORMAT=true; {cmd}"
+        command = f"export NOFORMAT=true; {command}"
+    return node, "llmount.sh", command
 
-    watch = _NodeWatch([n.name for n in cluster.get_nodes()])
-    # Both ways: llmount.sh starts by taking a mounted cluster down.
-    deploy.unmount_clients(n.name for n in cluster.get_nodes())
-    if not cleanup:
-        # A mounted cluster first comes down as llumount takes it down,
-        # from the same node; then every node is swept for what that
-        # left, dm-flakey maps above all, which hold the disks and fail
-        # the format in llmount.sh.
-        down = cluster.local_node()
-        print(f"Cleaning up previous Lustre state from {down.name}...")
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            watch.run(
-                sshpass_ssh_argv(
-                    VMInfo.load(down.name).ssh_host,
-                    f"cd {lustre_dir}/tests && LUSTRE={lustre_dir} "
-                    "bash llmountcleanup.sh; true",
-                ),
-                "llmountcleanup.sh",
-                timeout,
-                quiet=True,
-            )
-        for n in cluster.get_nodes():
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                run(
-                    sshpass_ssh_argv(
-                        VMInfo.load(n.name).ssh_host,
-                        deploy.premount_sweep_script(),
-                    ),
-                    capture_output=True,
-                    timeout=180,
-                )
-            watch.check(f"the sweep before {script}")
 
-    print(f"Running {script} from {node.name}...", flush=True)
+def _run(
+    c: ClusterInfo,
+    watch: _NodeWatch,
+    node: ClusterNode,
+    script: str,
+    command: str,
+    limit: int,
+) -> None:
+    """Run *script* for all of *c*, from *node*, or die saying why not."""
+    print(f"Running {script} from {node.name} (up to {limit}s)...", flush=True)
     try:
-        rc = watch.run(sshpass_ssh_argv(node_vm.ssh_host, cmd), script, timeout)
-    except subprocess.TimeoutExpired as e:
+        rc = watch.run(node.name, command, script, limit)
+    except subprocess.TimeoutExpired:
+        again = "llmount" if script == "llmount.sh" else "llumount"
         die(
-            f"{script} timed out after {e.timeout}s on {node.name}\n"
+            f"{script} timed out after {limit}s on {node.name}, and may "
+            f"have left Lustre partly mounted\n"
             f"  check `ssh {node.name} dmesg` and "
-            f"`ltvm cluster exec {cluster.name} mds 'lctl dl'`; if it was "
-            f"still making progress, rerun with a longer limit: "
-            f"`ltvm cluster llmount {cluster.name} --timeout <seconds>`",
+            f"`ssh {c.mds_nodes()[0].name} lctl dl`; if it was still making "
+            f"progress, rerun with a longer limit: "
+            f"`{c.command} {again} {c.name} --timeout <seconds>` (a deploy "
+            f"takes --mount-timeout)",
             EXIT_TIMEOUT,
         )
     if rc != 0:
-        die(f"{script} failed (rc={rc})")
-    if not cleanup:
-        _check_mounted(
-            cluster,
-            node,
-            server_only=server_only,
-            ost_count=cluster.ost_count if ost_count is None else ost_count,
+        raise ScriptFailed(script, rc)
+
+
+def _check(
+    c: ClusterInfo, o: MountOptions, runner: ClusterNode, targets: int
+) -> None:
+    """Die unless the targets, and unless servers-only a client on
+    *runner*, are mounted; and drop the nodes' page cache.
+
+    llmount.sh's exit status is not enough: one that does not know an
+    option may print its usage and exit 0, or ignore it and mount
+    something else.
+    """
+    # A servers-only mount leaves the clients to whatever they hold.
+    nodes = [n for n in c.get_nodes() if n.is_server or not o.server_only]
+    t0 = time.monotonic()
+
+    def ask(name: str) -> tuple[int, int, str]:
+        try:
+            r = run_ssh(
+                _ssh_host(name),
+                f"{_COUNT_MOUNTS}; {DROP_PAGE_CACHE}",
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired as e:
+            die(f"cannot read the Lustre mounts on {name}: {e}")
+        why = (r.stderr or "").strip() or f"rc={r.returncode}"
+        counts = r.stdout.split()
+        if len(counts) != 2:
+            die(
+                f"cannot read the Lustre mounts on {name} "
+                f"(rc={r.returncode}): {why}"
+            )
+        return int(counts[0]), int(counts[1]), why if r.returncode else ""
+
+    said = _each([n.name for n in nodes], ask)
+    # An MGT that is not MDT0 is a target too.
+    want = targets + int(c.mgs_node().own_mgt)
+    mounted = {n.name: said[n.name][0] for n in nodes if n.is_server}
+    problems = []
+    if sum(mounted.values()) < want:
+        per_node = ", ".join(f"{k} {v}" for k, v in sorted(mounted.items()))
+        problems.append(
+            f"{sum(mounted.values())} of {want} targets are mounted "
+            f"({per_node})"
         )
-        if any(VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()):
-            try:
-                print(
-                    nvme_pi.verify_mount(
-                        node_vm.ssh_host, lustre_dir, server_only=server_only
-                    )
-                )
-            except (RuntimeError, subprocess.TimeoutExpired) as e:
-                die(str(e))
-        # A servers-only mount leaves the clients to whatever they hold.
-        deploy.drop_page_cache(
-            {
-                n.name: VMInfo.load(n.name).ssh_host
-                for n in cluster.get_nodes()
-                if not server_only or n.is_mgs or n.is_mds or n.is_oss
-            }
+    if not o.server_only and not said[runner.name][1]:
+        problems.append(f"no client is mounted on {runner.name}")
+    if problems:
+        die(
+            f"the mount exited 0, but {' and '.join(problems)}; the output "
+            f"above says why"
         )
+    dropped = []
+    for name, (_, _, kept) in said.items():
+        if kept:
+            print(
+                f"  warning: could not drop the page cache on {name}: {kept}",
+                file=sys.stderr,
+            )
+        else:
+            dropped.append(name)
+    if dropped:
+        print(
+            f"  Dropped the page cache on {', '.join(dropped)} "
+            f"({time.monotonic() - t0:.1f}s)"
+        )
+
+
+def _check_pi(c: ClusterInfo, o: MountOptions, runner: str, lib: str) -> None:
+    """Die unless the OSTs on NVMe PI disks run with PI."""
+    if not any(VMInfo.load(oss.name).ost_pi for oss in c.oss_nodes()):
+        return
+    try:
+        print(
+            nvme_pi.verify_mount(
+                _ssh_host(runner), lib, server_only=o.server_only
+            )
+        )
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        die(str(e))
+
+
+def _family(c: ClusterInfo) -> str:
+    return _os_family_for_vm(VMInfo.load(c.mgs_node().name), "libdir")
+
+
+def mount(
+    c: ClusterInfo, o: MountOptions = MountOptions(), os_family: str = ""
+) -> None:
+    """Format and mount Lustre on *c*, taking down what is mounted first.
+
+    Dies with the reason; raises ScriptFailed when llmount.sh does.  To
+    be called inside working_on().  *os_family* is for a deploy, which
+    may know it better than the VM's record.
+    """
+    from .cluster_failover import require_no_moved_facets
+
+    require_whole(c, "mount")
+    require_no_moved_facets(c, "mount")
+    os_family = os_family or _family(c)
+    libdir = lustre_libdir(os_family)
+    _write_config(c, os_family)
+    runner, script, command = _llmount(c, o, libdir)
+    found = _look(c, runner, libdir)
+    limit = o.timeout
+    if limit is None:
+        limit = llmount_timeout(found.targets, zfs=found.zfs)
+    watch = _NodeWatch([n.name for n in c.get_nodes()])
+    _take_down(c, libdir, watch, found.up, limit)
+    _run(c, watch, runner, script, command, limit)
+    _check(c, o, runner, found.targets)
+    _check_pi(c, o, runner.name, libdir)
+    what = "Lustre servers" if o.server_only else "Lustre"
+    print(f"{what} mounted on {c.name}")
+
+
+def unmount(c: ClusterInfo, timeout: int | None = None) -> None:
+    """Unmount Lustre on *c* and unload its modules; as mount()."""
+    from .cluster_failover import require_no_moved_facets
+
+    require_whole(c, "unmount")
+    require_no_moved_facets(c, "unmount")
+    libdir = lustre_libdir(_family(c))
+    node = c.local_node()
+    watch = _NodeWatch([n.name for n in c.get_nodes()])
+    # The node's own clients go with the script.
+    deploy.unmount_clients(n.name for n in c.get_nodes() if n.name != node.name)
+    script = "llmountcleanup.sh"
+    command = f"{UNMOUNT_CLIENTS}; {_framework(libdir, script)} && lustre_rmmod"
+    limit = UNMOUNT_TIMEOUT if timeout is None else timeout
+    _run(c, watch, node, script, command, limit)

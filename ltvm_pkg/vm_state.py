@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from . import whpx_state
 from .lockfiles import lock_file, remove_held
@@ -1491,6 +1491,11 @@ class ClusterInfo:
     # in a run.
     mdt_placement: str = ""
 
+    # Whether this is load_nodes()'s record of one VM, and how a command
+    # on it starts, for messages.  Not fields: the file has neither.
+    single: ClassVar[bool] = False
+    command: ClassVar[str] = "ltvm cluster"
+
     @property
     def path(self) -> Path:
         return SOCKETS / f"{self.name}.cluster"
@@ -1650,6 +1655,9 @@ class ClusterInfo:
 
 class _OneNode(ClusterInfo):
     """load_nodes()'s record of a single VM."""
+
+    single = True
+    command = "ltvm"
 
     def save(self) -> None:
         raise RuntimeError(f"{self.name} is a single VM, not a cluster")

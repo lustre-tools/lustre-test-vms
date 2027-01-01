@@ -15,17 +15,55 @@ stops only after that long without progress
 ([ltvm_pkg/deploy.py](../../ltvm_pkg/deploy.py) `step_timeout`).  A fixed 120s
 on the whole copy failed every deploy of a 380 MB staging on a host at
 load 60; ssh's keepalives catch a dead guest in 30s, so the limits only
-bound a command that is still running.  llmount.sh under `--mount` gets
-`llmount_timeout()`, which grows with the target count and triples per
-target on ZFS; `--mount-timeout` overrides it.  ssh and scp get the
+bound a command that is still running.  A mount's limit is
+`lustre_mount.llmount_timeout()` of the targets that the guest's
+cfg/local.sh names.  ssh and scp get the
 guest password through `SSHPASS` (`sshpass -e`), never argv, so no
 exception or `ps` listing shows it.
+
+## Mounting: one path
+
+Every mount and unmount ltvm does from the host is `mount()` and
+`unmount()` in [ltvm_pkg/lustre_mount.py](../../ltvm_pkg/lustre_mount.py):
+`llmount`, `llumount`, `deploy-lustre --mount` and their `ltvm cluster`
+forms, with one handler for the first two (`cli/mount.py`).  A single VM
+is a cluster of one node there (`vm_state.load_nodes`).  Until this was
+one path, each fix reached one of three copies: the page cache drop, the
+time limit, the watch for a panic and the check of what is mounted each
+came to the others months later, or never.
+
+A mount goes like this:
+
+1. Write a single VM's disks and LNet into its cfg/local.sh
+   (`deploy.configure_vm`).  A cluster's block comes only from `cluster
+   deploy`.
+2. Ask every node, in one ssh each, whether Lustre is loaded or mounted,
+   and the node that runs llmount.sh what its cfg/local.sh will set up
+   (`_look`).  The time limit and the check in step 5 both come from
+   that, so no command has to pass an OST count or a backend along.
+3. Take down what is up, as an unmount does, then sweep every node
+   (`_take_down`).
+4. Run llmount.sh (`_llmount` has the command).
+5. Count what is mounted, and drop the page cache (`_check`).
+   llmount.sh's exit status alone proves nothing: master's prints its
+   usage and exits 0 on an option it does not know.
+
+While a script runs, `_NodeWatch` ends it when a node panics or its QEMU
+exits.
+
+`working_on()` goes around every deploy, mount and unmount.  It checks the
+claims and that the nodes are up, and holds their deploy locks, so a
+snapshot or another deploy cannot start in the middle.  Anything that has
+to begin before such work and end after it goes there.  The build is
+outside: it runs on the host and needs nothing of the nodes.
+
+A suite run mounts inside the guest, through auster, and not here.
 
 ## Unmounting the clients first
 
 `umount -f` of a Lustre client waits 10 s (LU-10824), and
 llmountcleanup.sh always forces.  So everything that takes Lustre down
-(a deploy, llmount, llumount, `suite run`) first runs
+(a deploy, a mount, an unmount, `suite run`) first runs
 `deploy.UNMOUNT_CLIENTS`, which unmounts a node's clients plainly if
 every import is connected and every server answers a ping, and otherwise
 leaves them to the forced unmount.  A server can answer pings and still
