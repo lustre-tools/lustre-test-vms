@@ -220,11 +220,12 @@ def _bisect_run_args(bp: argparse.ArgumentParser) -> None:
         "--host",
         action="append",
         default=None,
-        metavar="NAME[:KEY=VAL,...]",
+        metavar="HOST[,KEY=VAL...]",
         help="A host to run on (repeatable; default local).  local is "
-        "this one; another needs ssh=USER@HOST, dir=DIR and ltvm=PATH "
-        "(an ltvm with bisect), and takes port=, vms=, clusters=, "
-        "builds= (at once, default 2), prefix=, repo= and seed=URL",
+        "this one; another is [user@]host[:port], or NAME:ssh=USER@HOST "
+        "to name it, and needs dir=DIR.  It takes ltvm=PATH (an ltvm with "
+        "bisect, when not on PATH), port=, vms=, clusters=, builds= (at "
+        "once, default 2), prefix=, repo= and seed=URL",
     )
     bp.add_argument(
         "--max-vms",

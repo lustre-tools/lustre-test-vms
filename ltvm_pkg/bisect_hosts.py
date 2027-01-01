@@ -12,14 +12,14 @@ queue.json (one shape per commit, carrying the commit's tree) and starts
 it with `ltvm suite queue --resume`, detached, so a stopped bisect
 leaves the round going and `ltvm bisect resume` follows it.
 
-A host given as ``NAME:ssh=USER@HOST,port=N,dir=DIR,ltvm=PATH,...`` is
-reached by ssh.  Its git repository (``repo=``, default DIR/lustre.git,
-created bare) gets the commits it needs from a bundle made here, which
-holds only what it lacks; ``seed=URL`` fetches the bulk from a public
-URL first.  Its ltvm (``ltvm=``) must know per-shape trees: an older
-one deploys the queue's own tree, which a bisect queue points at a path
-that does not exist, so the deploy fails rather than test the wrong
-commit.
+A host given as ``[USER@]HOST[:PORT],dir=DIR,...``, or with a name of
+its own as ``NAME:ssh=USER@HOST,port=N,dir=DIR,...``, is reached by ssh.
+Its git repository (``repo=``, default DIR/lustre.git, created bare)
+gets the commits it needs from a bundle made here, which holds only what
+it lacks; ``seed=URL`` fetches the bulk from a public URL first. Its
+ltvm (``ltvm=``) must know per-shape trees: an older one deploys the
+queue's own tree, which a bisect queue points at a path that does not
+exist, so the deploy fails rather than test the wrong commit.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from . import remote_host
+
 LOCAL = "local"
 _KEYS = {
     "ssh",
@@ -50,9 +52,13 @@ _KEYS = {
     "repo",
     "seed",
 }
-SSH_OPTS = [
+_ONLY_BISECTS = {"builds", "repo", "seed"}
+# Not remote_host.SSH_HOST_OPTS, which a user waits for: a bisect or a
+# queue runs for hours unattended, and its hosts are loaded by their VMs,
+# so a slow login or two minutes without network must not end a step.
+_PATIENT = [
     "-o",
-    "BatchMode=yes",
+    "ConnectTimeout=120",
     "-o",
     "ServerAliveInterval=30",
     "-o",
@@ -93,10 +99,7 @@ class Host:
 
     def ssh_argv(self) -> list[str]:
         assert self.ssh is not None
-        argv = ["ssh", *SSH_OPTS]
-        if self.port:
-            argv += ["-p", str(self.port)]
-        return [*argv, self.ssh]
+        return remote_host.ssh_to(self.ssh, self.port, _PATIENT)
 
     def argv(self, cmd: list[str]) -> list[str]:
         """*cmd* as run on this host."""
@@ -213,38 +216,80 @@ class Host:
         return self.repo or f"{self.dir.rstrip('/')}/lustre.git"
 
 
-def parse_host(text: str, default_vms: int, default_prefix: str) -> Host:
-    """``NAME`` or ``NAME:key=value,...``; NAME ``local`` is this host."""
-    name, _, rest = text.partition(":")
-    if not name or not name.replace("-", "").replace("_", "").isalnum():
-        raise ValueError(
-            f"--host {text!r}: start with a name (letters, digits)"
-        )
+def parse_host(
+    text: str, default_vms: int, default_prefix: str, queue: bool = False
+) -> Host:
+    """The ``--host`` of a bisect, or of a *queue*: ``local``,
+    ``[USER@]HOST[:PORT]`` (what `ltvm create --host` takes) or
+    ``NAME:ssh=USER@HOST``, each with KEY=VALUE options after it.
+
+    A queue needs no ``dir=``, and leaves None or 0 what its host's own
+    ltvm gives (queue_hosts.fill_in).
+    """
+
+    def bad(why: object) -> ValueError:
+        return ValueError(f"--host {text!r}: {why}")
+
+    head, *options = text.split(",")
+    name, colon, first = head.partition(":")
     h = Host(name, vms=default_vms, prefix=default_prefix)
-    for item in [w for w in rest.split(",") if w]:
+    if queue:
+        h.clusters = 0
+    if name == LOCAL or "=" in first or (colon and not first):
+        options.insert(0, first)
+        if not name.replace("-", "").replace("_", "").isalnum():
+            raise bad("start with a name (letters, digits)")
+    else:
+        try:
+            remote_host.check_host(head)
+        except ValueError as e:
+            raise bad(e) from None
+        h.ssh, h.port = name, int(first) if first else None
+        name = re.sub(r"[^A-Za-z0-9_-]+", "-", name.rpartition("@")[2])
+        h.name = name.strip("-")
+    for item in filter(None, options):
         k, sep, v = item.partition("=")
         if not sep or k not in _KEYS:
-            raise ValueError(
-                f"--host {text!r}: {item!r} is not one of "
-                f"{', '.join(sorted(_KEYS))} (as KEY=VALUE)"
+            raise bad(
+                f"{item!r} is not one of {', '.join(sorted(_KEYS))} "
+                "(as KEY=VALUE)"
             )
+        if queue and k in _ONLY_BISECTS:
+            raise bad(f"{k}= is for bisects")
         if k in ("port", "vms", "clusters", "builds"):
             if not v.isdigit() or (k != "port" and int(v) < 1):
-                raise ValueError(f"--host {text!r}: {k} wants a number")
+                raise bad(f"{k} wants a number")
             setattr(h, k, int(v))
         else:
             setattr(h, k, v)
-    if name == LOCAL and h.ssh:
-        raise ValueError("--host local is this host; give another name for ssh")
-    if name != LOCAL and not h.ssh:
-        raise ValueError(
-            f"--host {name}: give ssh=USER@HOST (or name it local)"
-        )
-    if h.remote and not (h.dir and h.ltvm):
-        raise ValueError(f"--host {name}: a remote host needs dir= and ltvm=")
-    if h.remote and h.dir and not h.dir.startswith("/"):
-        raise ValueError(f"--host {name}: dir= must be absolute")
+    if h.name == LOCAL:
+        if h.ssh:
+            raise bad("local is this host; give another name for ssh")
+        return h
+    if not h.ssh:
+        raise bad("give ssh=USER@HOST (or name it local)")
+    h.ltvm = h.ltvm or "ltvm"
+    h.dir = h.dir or None
+    if not (h.dir or queue):
+        raise bad("a bisect needs a directory there, dir=DIR")
+    if h.dir and not h.dir.startswith("/"):
+        raise bad("dir= must be absolute")
     return h
+
+
+def parse_hosts(
+    texts: list[str], default_vms: int, default_prefix: str, queue: bool = False
+) -> list[Host]:
+    """Every ``--host`` given, each with a name of its own."""
+    hosts = [parse_host(t, default_vms, default_prefix, queue) for t in texts]
+    names = [h.name for h in hosts]
+    for name in names:
+        if names.count(name) > 1:
+            raise ValueError(
+                f"--host: two hosts are named {name}; name them with "
+                "NAME:ssh=USER@HOST"
+            )
+    return hosts
 
 
 # -- git ----------------------------------------------------------------

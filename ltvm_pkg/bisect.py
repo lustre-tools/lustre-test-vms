@@ -1669,16 +1669,11 @@ def hosts_from_args(args: argparse.Namespace) -> list[Host]:
         die("--max-vms must be at least 1")
     prefix = args.prefix or DEFAULT_PREFIX
     try:
-        hosts = [
-            bisect_hosts.parse_host(h, args.max_vms, prefix)
-            for h in args.host or ["local"]
-        ]
+        return bisect_hosts.parse_hosts(
+            args.host or ["local"], args.max_vms, prefix
+        )
     except ValueError as e:
         die(str(e))
-    names = [h.name for h in hosts]
-    if len(set(names)) != len(names):
-        die("two --host have the same name")
-    return hosts
 
 
 def cmd_bisect_commits(args: argparse.Namespace) -> int:

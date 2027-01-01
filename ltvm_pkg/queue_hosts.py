@@ -56,7 +56,6 @@ POLL_S = 5.0
 LOST_S = 1800.0
 START_GRACE_S = 60.0
 MAX_LAUNCHES = 3
-_NOT_FOR_QUEUES = ("builds", "repo", "seed")
 _MARK = "@ltvm-log@"
 
 
@@ -67,58 +66,11 @@ class RunnerDied(HostError):
 # -- which hosts ---------------------------------------------------------
 
 
-def parse_host(text: str) -> Host:
-    """``local``, ``[user@]host[:port]`` or bisect's
-    ``NAME:ssh=USER@HOST``, each with KEY=VALUE options after it."""
-    from .remote_host import check_host
-
-    head, *options = text.split(",")
-    if "=" in head or head == bisect_hosts.LOCAL:
-        spec = text
-        if head == bisect_hosts.LOCAL and options:
-            spec = f"{head}:{','.join(options)}"
-    else:
-        check_host(head)
-        dest, _, port = head.partition(":")
-        name = re.sub(r"[^A-Za-z0-9_-]+", "-", dest.rpartition("@")[2])
-        spec = ",".join(
-            [
-                f"{name.strip('-')}:ssh={dest}",
-                *([f"port={port}"] if port else []),
-                *options,
-            ]
-        )
-    given = {w.partition("=")[0] for w in spec.partition(":")[2].split(",")}
-    if bad := given & set(_NOT_FOR_QUEUES):
-        raise ValueError(f"--host {text!r}: {sorted(bad)[0]}= is for bisects")
-    # A queue's own defaults: ltvm on PATH, and the directory and limits
-    # the host's own ltvm gives (fill_in).
-    rest = spec.partition(":")[2]
-    for key, value in (("ltvm", "ltvm"), ("dir", "/")):
-        if "ssh=" in rest and key not in given:
-            spec += f",{key}={value}"
-    h = bisect_hosts.parse_host(spec, 0, "")
-    if "dir" not in given:
-        h.dir = None
-    if "clusters" not in given:
-        h.clusters = 0
-    return h
-
-
 def parse_hosts(texts: list[str]) -> list[Host]:
-    hosts = []
-    for text in texts:
-        try:
-            hosts.append(parse_host(text))
-        except ValueError as e:
-            die(str(e) if "--host" in str(e) else f"--host {text!r}: {e}")
-    names = [h.name for h in hosts]
-    if twice := {n for n in names if names.count(n) > 1}:
-        die(
-            f"--host: two hosts are named {sorted(twice)[0]}; name them "
-            "with NAME:ssh=USER@HOST"
-        )
-    return hosts
+    try:
+        return bisect_hosts.parse_hosts(texts, 0, "", queue=True)
+    except ValueError as e:
+        die(str(e))
 
 
 def host_config(h: Host, cfg: dict[str, Any]) -> dict[str, Any]:

@@ -1124,6 +1124,9 @@ class TestArgs:
         assert bh.parse_host("local", 2, "b").argv(["x"]) == ["x"]
         for bad in (
             "sk",
+            "local,ssh=x",
+            "me@local,dir=/d",
+            "-oProxyCommand=x,dir=/d",
             "local:ssh=x",
             "sk:ssh=x",
             "x:vms=0",

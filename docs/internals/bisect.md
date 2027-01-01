@@ -234,9 +234,13 @@ farm's (PR #131), copied unchanged.
 
 ## Hosts
 
-`--host NAME[:KEY=VAL,...]`, default `local`.  A remote host needs
-`ssh=`, `dir=` (absolute) and `ltvm=` (a checkout with bisect: the queue
-there runs it), and takes `port=`, `vms=` (its queue's `--max-vms`,
+`--host HOST[,KEY=VAL...]`, default `local`.  HOST is `[user@]host[:port]`
+as for `create --host`, or `NAME:ssh=USER@HOST` to name it
+(`bisect_hosts.parse_host`, which reads a queue's `--host` too, and
+`remote_host.ssh_to`, which every ssh to a host goes through, as the
+user behind a `sudo ltvm`).  A remote host needs `dir=` (absolute), and
+takes `ltvm=` (a checkout with bisect: the queue there runs it; default
+the `ltvm` on PATH), `port=`, `vms=` (its queue's `--max-vms`,
 default `--max-vms`), `clusters=` (both caps: `make_queue` writes the
 default `resource_target`, and the queue starts as many as its host has
 room for), `builds=`, `prefix=` (VM names, default `ltvmb`), `repo=`

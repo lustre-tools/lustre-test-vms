@@ -44,8 +44,6 @@ _HOST_RE = re.compile(
 
 SSH_HOST_OPTS = [
     "-o",
-    "BatchMode=yes",
-    "-o",
     "ConnectTimeout=10",
     "-o",
     "ServerAliveInterval=15",
@@ -74,11 +72,18 @@ def check_host(host: str) -> str:
 def ssh_argv(host: str, *opts: str) -> list[str]:
     """argv of ssh to *host*, up to and with the destination."""
     dest, _, port = check_host(host).partition(":")
+    return ssh_to(dest, port, [*SSH_HOST_OPTS, *opts])
+
+
+def ssh_to(dest: str, port: object, opts: list[str]) -> list[str]:
+    """argv of ssh to *dest* without a prompt, as the user's own key
+    allows, up to and with the destination."""
     return [
         *as_user(),
         "ssh",
-        *SSH_HOST_OPTS,
-        *(["-p", port] if port else []),
+        "-o",
+        "BatchMode=yes",
+        *(["-p", str(port)] if port else []),
         *opts,
         dest,
     ]
