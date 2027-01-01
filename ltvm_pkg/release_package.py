@@ -1044,7 +1044,7 @@ def snapshot_lustre(
     For non-base variants, the snapshot nests under a ``<variant>/``
     subdir so base-variant and MOFED-variant Lustre can coexist.
     """
-    from .kernel_fit import staging_mismatch
+    from .kernel_fit import snapshot_mismatch
     from .lustre_build import read_staging_meta, staging_path
 
     lustre_tree = Path(lustre_tree).resolve()
@@ -1110,9 +1110,7 @@ def snapshot_lustre(
             f"  Rebuild: ltvm build lustre <target> --force"
         )
     staged_meta = read_staging_meta(staging_src) or {}
-    if staged_meta.get("module_symvers_sha256") and (
-        why := staging_mismatch(staged_meta, kernel_dir)
-    ):
+    if why := snapshot_mismatch(staged_meta, kernel_dir):
         raise ValueError(
             f"The Lustre staging at {staging_src} was built against another "
             f"build of this kernel ({why})\n"

@@ -404,7 +404,6 @@ def test_nothing_else_compares_these_records() -> None:
             "kernel_fit.py",
             "lustre_build.py",  # writes it
             "image_build.py",  # an input of the image's hash
-            "release_package.py",  # whether there is a record
         },
     }
     found: dict[str, set[str]] = {name: set() for name in allowed}

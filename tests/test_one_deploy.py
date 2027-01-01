@@ -159,6 +159,11 @@ CASES: dict[str, tuple[int, Setup, list[str]]] = {
     "its userspace": (OK, _fetched_for_another_build, ["--userspace-only"]),
     "one with no record": (OK, _fetched_by_an_old_ltvm, []),
     "a kernel with no build tree": (OK, _fetched_without_a_build_tree, []),
+    "one for another build of the kernel": (
+        REFUSED,
+        _fetched_for_another_build,
+        [],
+    ),
     "a fetched Lustre, with ZFS": (REFUSED, _fetched, ["--zfs"]),
     "a fetched Lustre, for another kernel": (
         REFUSED,

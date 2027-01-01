@@ -50,7 +50,7 @@ from .deploy import (
     unmount_clients,
 )
 from .deploy_options import DEPLOY_OPTIONS, IMAGE_WHITEOUTS, given
-from .kernel_fit import staging_mismatch
+from .kernel_fit import snapshot_mismatch, staging_mismatch
 from .lustre_build import _stamp_suffix, read_staging_meta
 from .lustre_version import version_warning
 from .paths import load_meta_safe
@@ -719,19 +719,33 @@ def _ship(
     return shipments
 
 
-def _require_fit(b: _Build) -> None:
-    """Refuse a fetched Lustre that was built for another kernel.  A tree's
-    staging is rebuilt instead."""
+def _require_fit(b: _Build, meta: dict[str, Any]) -> None:
+    """Refuse a fetched Lustre, which *meta* describes, that was built for
+    another kernel or for another build of this one: its modules would not
+    load.  A tree's staging is rebuilt instead."""
     snap = load_meta_safe(b.staging / ".ltvm-snapshot.json")
     made_for = snap.get("kernel") if isinstance(snap, dict) else None
+    kdir = b.tc.kernel_output_dir(kernel=b.kernel)
+    vms = ", ".join(vm.name for vm in b.vms)
     if made_for and not f"{b.kernel}-".startswith(f"{made_for}-"):
-        raise CommandError(
-            f"The bundled Lustre at {b.source} was built for kernel "
-            f"{made_for}, but {', '.join(vm.name for vm in b.vms)} boots "
-            f"{b.kernel}",
-            hint="Pass --lustre-tree <Lustre source tree> to build for the "
-            "VM's kernel",
+        why = f"was built for kernel {made_for}, but {vms} boots {b.kernel}"
+    elif (
+        # A kernel without its build tree cannot tell.
+        (kdir / "build-tree" / "Module.symvers").is_file()
+        and (changed := snapshot_mismatch(meta, kdir))
+    ):
+        why = (
+            f"was built for another build of kernel {b.kernel}, which {vms} "
+            f"boots: {changed}"
         )
+    else:
+        return
+    raise CommandError(
+        f"The bundled Lustre at {b.source} {why}",
+        hint="Pass --lustre-tree <Lustre source tree> to build for the VM's "
+        f"kernel, or get both again: `ltvm target fetch {b.target} "
+        f"--replace`",
+    )
 
 
 def _shipment(
@@ -759,7 +773,7 @@ def _shipment(
     if a.userspace_only:
         return s
     if b.fetched:
-        _require_fit(b)
+        _require_fit(b, s.meta)
     if not version:
         if o.want_zfs:
             raise CommandError(
