@@ -118,7 +118,6 @@ from .vm_state import (
     VMInfo,
     VMNotFound,
     default_disk_cache,
-    drop_orphan_clusters,
     lustre_libdir,
     nic_ip6,
     qemu_binary_for_arch,
@@ -2746,12 +2745,38 @@ def cmd_destroy(args: argparse.Namespace) -> None:
     # A cluster whose nodes were destroyed one by one would otherwise
     # keep its record, and `cluster create` of the same name refuses.
     if getattr(args, "drop_cluster_records", True):
-        from . import mem_snapshot
+        drop_orphan_clusters(set(args.names))
 
-        for cname in drop_orphan_clusters(set(args.names)):
+
+def drop_orphan_clusters(members: set[str]) -> None:
+    """Forget the clusters that list any of *members*, if all their VMs
+    are gone.  A record that cannot be read is left for `ltvm doctor` to
+    report."""
+    for cname in ClusterInfo.all_names():
+        try:
+            cluster = ClusterInfo.load(cname)
+            names = {n.name for n in cluster.get_nodes()}
+        except (ClusterNotFound, RuntimeError, ValueError):
+            continue
+        if names & members and cluster.orphaned():
+            forget_cluster(cname)
             print(f"removed cluster record {cname}: all its VMs are gone")
-            mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cname)
-            power_api.forget(cname)
+
+
+def forget_cluster(name: str) -> None:
+    """Remove all that this host keeps about cluster *name*, whose VMs are
+    gone: its record, its memory snapshots, and its power service's port.
+
+    Nothing else removes a .cluster file: a new cluster of the name would
+    be offered the snapshots of this one.  RuntimeError if the record stays.
+    """
+    from . import mem_snapshot
+
+    ok, err = _doctor_unlink(ClusterInfo(name, []).path)
+    if not ok:
+        raise RuntimeError(f"cannot remove the record of cluster {name}: {err}")
+    mem_snapshot.remove_scope(mem_snapshot.CLUSTER, name)
+    power_api.forget(name)
 
 
 def cmd_llmount(args: argparse.Namespace) -> None:
@@ -5420,19 +5445,20 @@ def _check_clusters(fix: bool) -> tuple[int, int]:
                 print(f"corrupt cluster state: {cname}: {e}")
                 issues += 1
             continue
-        missing_nodes = [
-            n
-            for n in cluster.get_nodes()
-            if not (SOCKETS / f"{n.name}.info").exists()
-        ]
-        if missing_nodes and len(missing_nodes) == len(cluster.get_nodes()):
+        missing_nodes = cluster.missing()
+        if cluster.orphaned():
             # Every node gone -- the cluster file is meaningless.
             print(f"orphan cluster: {cname} (all nodes destroyed)")
             issues += 1
             if fix:
-                failures += _remove_orphan(cluster.path)
+                try:
+                    forget_cluster(cname)
+                    print("  fixed: removed")
+                except RuntimeError as e:
+                    print(f"  FAILED: {e}")
+                    failures += 1
         elif missing_nodes:
-            names = ", ".join(n.name for n in missing_nodes)
+            names = ", ".join(missing_nodes)
             print(f"degraded cluster: {cname} (missing nodes: {names})")
             issues += 1
             # No --fix for partial degradation: the user may want to

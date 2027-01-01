@@ -1537,12 +1537,17 @@ class ClusterInfo:
         `cluster create` saves the record only after every node exists,
         so a create in progress is never orphaned.
         """
-        nodes = self.get_nodes()
-        return bool(nodes) and not any(
-            (d / f"{n.name}.info").exists()
-            for n in nodes
-            for d in (SOCKETS, remote_dir())
-        )
+        return bool(self.nodes) and len(self.missing()) == len(self.nodes)
+
+    def missing(self) -> list[str]:
+        """The nodes whose VMs are gone, those on other hosts included."""
+        return [
+            n.name
+            for n in self.get_nodes()
+            if not any(
+                (d / f"{n.name}.info").exists() for d in (SOCKETS, remote_dir())
+            )
+        ]
 
     def get_nodes(self) -> list[ClusterNode]:
         """Parse the stored node dicts into ClusterNode objects.
@@ -1616,23 +1621,3 @@ class ClusterInfo:
         (llmount.sh, auster) start there."""
         clients = self.client_nodes()
         return clients[0] if clients else self.mgs_node()
-
-
-def drop_orphan_clusters(members: set[str]) -> list[str]:
-    """Remove the records of clusters listing any of `members` whose
-    member VMs are all gone, and return their names.  A record that
-    cannot be read is left for `ltvm doctor` to report.
-    """
-    dropped: list[str] = []
-    for cname in ClusterInfo.all_names():
-        try:
-            cluster = ClusterInfo.load(cname)
-            if not any(n.name in members for n in cluster.get_nodes()):
-                continue
-            if not cluster.orphaned():
-                continue
-        except (ClusterNotFound, RuntimeError, ValueError):
-            continue
-        cluster.path.unlink(missing_ok=True)
-        dropped.append(cname)
-    return dropped

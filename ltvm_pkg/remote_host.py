@@ -680,7 +680,6 @@ def _on_its_host(host: str, name: str, action: str, argv: list[str]) -> int:
 
 def _many_on_hosts(args: argparse.Namespace) -> int | None:
     from . import vm_claim
-    from .vm_state import drop_orphan_clusters
 
     local, by_host = remote_nodes(args.names)
     if not by_host:
@@ -704,11 +703,9 @@ def _many_on_hosts(args: argparse.Namespace) -> int | None:
         args.names = local
         return None
     if args.command == "destroy":
-        from . import power_api
+        from .vm_commands import drop_orphan_clusters
 
-        for cname in drop_orphan_clusters(set(args.names)):
-            print(f"removed cluster record {cname}: all its VMs are gone")
-            power_api.forget(cname)
+        drop_orphan_clusters(set(args.names))
     return 0
 
 

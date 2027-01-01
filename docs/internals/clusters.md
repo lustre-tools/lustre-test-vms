@@ -50,6 +50,14 @@ sudo ltvm cluster destroy co2
 exits non-zero if any node did; `cluster ssh <role>` opens a session on
 the first, since it execs a single interactive ssh.
 
+A cluster ends with `cluster destroy`, with the destroy of its last
+node, when a new one of the name replaces it, or in `ltvm doctor --fix`.
+All of these call `vm_commands.forget_cluster`, the only code that
+removes a `.cluster` file.  Anything else this host keeps under a
+cluster's name (now its memory snapshots and its power service's port)
+goes there, or the next cluster of the name finds it
+(`tests/test_forget_cluster.py`).
+
 ## Deploying to some of the nodes
 
 `cluster deploy --server-only` and `--client-only` build for and deploy

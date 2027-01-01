@@ -1554,9 +1554,11 @@ def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
     return [group for group in groups.values() if len(group) > 1]
 
 
-def _drop_orphaned_record(name: str, record: Path, dry_run: bool) -> None:
-    """Remove the *record* of an earlier cluster *name* whose VMs are all
-    gone; die on that of any other."""
+def _forget_orphan(name: str, dry_run: bool) -> None:
+    """Forget an earlier cluster *name* whose VMs are all gone; die on
+    any other of the name."""
+    from .vm_commands import forget_cluster
+
     with contextlib.nullcontext() if dry_run else VMInfo(name, "")._info_lock():
         try:
             orphaned = ClusterInfo.load(name).orphaned()
@@ -1567,7 +1569,7 @@ def _drop_orphaned_record(name: str, record: Path, dry_run: bool) -> None:
         if orphaned is False:
             die(f"cluster '{name}' already exists")
         if orphaned and not dry_run:
-            record.unlink(missing_ok=True)
+            forget_cluster(name)
             print(f"removed stale cluster record {name}: all its VMs are gone")
 
 
@@ -2155,13 +2157,14 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         _size_label,
         _validate_disk_options,
         _validate_vm_name,
+        forget_cluster,
     )
 
     _validate_vm_name(cluster_name)
     dry_run = getattr(args, "dry_run", False)
     record = ClusterInfo(cluster_name, []).path
     if record.exists():
-        _drop_orphaned_record(cluster_name, record, dry_run)
+        _forget_orphan(cluster_name, dry_run)
 
     spec_nodes, partners = _cluster_nodes(args)
     node_specs = spec_nodes + partners
@@ -2266,7 +2269,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                     contextlib.suppress(FileNotFoundError),
                 ):
                     if os.path.samestat(recorded, record.stat()):
-                        record.unlink()
+                        forget_cluster(cluster_name)
             raise
 
     print(f"\n=== Cluster '{cluster_name}' created ===")
@@ -4282,7 +4285,7 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> None:
 def cmd_cluster_destroy(args: argparse.Namespace) -> None:
     # Nodes go through the single-VM destroy, so a cluster node is torn
     # down exactly as `ltvm destroy <node>` would do it.
-    from .vm_commands import cmd_destroy
+    from .vm_commands import cmd_destroy, forget_cluster
 
     for name in args.names:
         try:
@@ -4307,11 +4310,7 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
                 f"cluster {cluster.name}: could not destroy "
                 f"{', '.join(failed)} on their hosts; the record stays"
             )
-        cluster.path.unlink(missing_ok=True)
-        from . import mem_snapshot, power_api
-
-        mem_snapshot.remove_scope(mem_snapshot.CLUSTER, cluster.name)
-        power_api.forget(cluster.name)
+        forget_cluster(name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 
