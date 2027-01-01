@@ -149,10 +149,11 @@ in this attempt's results, however the run then ended: copied whole, and
 from an attempt that ran, not a launch that failed; or the guest crashed
 or hung past the job limit while one had started and had no status: a
 row with none, or, since results.yml gets a row only when a subtest
-ends, the last `== SUITE test NAME:` marker of the job's suite in the
-crashed guest's `crash-dmesg.txt`, `crashed_in`, when that subtest has
-not written all its iterations: a crash after it ended, in cleanup, is
-infrastructure), `pass` (every one has a result and passed,
+ends, the subtest that the queue names as the attempt's `interrupted`
+([queue-runner.md](queue-runner.md)), which `judge_queue` works out with
+the queue's own `remainder` when a host's older ltvm left it out; a crash
+after it ended, in cleanup, is infrastructure), `pass` (every one has a
+result and passed,
 `--iterations` times each, and the suite wrote its status), `skip` (one
 skipped, or the suite skipped itself), `missing` (the run ended and one
 has no result: not at that commit; also a `setup-fail` whose setup

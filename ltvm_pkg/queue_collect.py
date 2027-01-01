@@ -104,6 +104,52 @@ def collected_done(dest: Path) -> tuple[bool, int | None]:
     return True, int(m[1]) if m else None
 
 
+def remainder(
+    qdir: Path,
+    cfg: dict[str, Any],
+    job: Job,
+    att: dict[str, Any],
+    rows: list[tuple[str, str | None]],
+    current: str | None,
+    verdict: str,
+) -> tuple[list[str], str | None]:
+    """The subtests that an attempt did not start, and the one its run
+    was in.  None are left of a run that got to no subtest, or that
+    ended by itself: it had its go at all of them."""
+    tests = run_order(cfg, job, att.get("only") or job.tests) or []
+    cut_off = verdict in CUT_OFF or (verdict == "cleanup-failed" and rows)
+    if not cut_off:
+        return [], None
+    recorded = dict(rows)
+    where = att.get("dest") or att.get("diagnostics")
+    begun = log_cuts.started_in(qdir / where, job.suite) if where else []
+    started = {*recorded, current, *begun}
+    last = max((i for i, t in enumerate(tests) if t in started), default=-1)
+    if last >= 0:
+        inside, rest = tests[last], tests[last + 1 :]
+    else:
+        # ltvm bisect gives its job ONLY's words, a bare number or a span,
+        # and not the subtests that they select.
+        omitted = {*(job.except_ or []), *sibling_exclusions(job, tests)}
+        seen = dict.fromkeys([*recorded, *begun, current])
+        named = suite_plan.framework_only(
+            [t for t in seen if t and t not in omitted], " ".join(tests)
+        )
+        if not named:
+            return [], None
+        inside, rest = named[-1], []
+    # Under ONLY_REPEAT a subtest that passes starts again, and each round
+    # has a row.  ONLY_MINUTES can end it earlier.
+    env = dict(e.partition("=")[::2] for e in job.env or [])
+    asked = "" if env.get("ONLY_MINUTES") else env.get("ONLY_REPEAT", "")
+    rounds = int(asked) if asked.isdigit() else 1
+    results = [status for name, status in rows if name == inside]
+    if results and results[-1]:
+        if results[-1] != "PASS" or len(results) >= rounds:
+            return rest, None
+    return rest, inside
+
+
 class Collector:
     """finish_attempt() is the way in; the rest are its steps."""
 
@@ -737,7 +783,9 @@ class Collector:
         started, or fail the job when there are none, or when too many of
         its runs crashed or hung.  What is seen to have started never
         runs again."""
-        rest, interrupted = self.remainder(job, att, rows, current, verdict)
+        rest, interrupted = remainder(
+            self.q.qdir, self.q.cfg, job, att, rows, current, verdict
+        )
         # A run that died or was lost is most likely the host's doing.  A
         # guest that crashes or hangs again and again has its Lustre to
         # blame, and each time costs a machine and a dump.
@@ -749,7 +797,7 @@ class Collector:
         single = job.max_attempts == 1
         go_on = bool(rest) and not single and crashes < MAX_ATTEMPTS
         with self.q.lock:
-            if interrupted and not single:
+            if interrupted:
                 att["interrupted"] = interrupted
             job.vm = None
             if go_on:
@@ -774,49 +822,6 @@ class Collector:
         if job.state == "failed":
             self.log_mandatory(vm, job)
         return Outcome(verdict, rebuild=True)
-
-    def remainder(
-        self,
-        job: Job,
-        att: dict[str, Any],
-        rows: list[tuple[str, str | None]],
-        current: str | None,
-        verdict: str,
-    ) -> tuple[list[str], str | None]:
-        """The subtests that did not start, and the one the run was in.
-        None are left of a run that got to no subtest, or that ended by
-        itself: it had its go at all of them."""
-        tests = run_order(self.q.cfg, job, att.get("only") or job.tests) or []
-        cut_off = verdict in CUT_OFF or (verdict == "cleanup-failed" and rows)
-        if not cut_off:
-            return [], None
-        recorded = dict(rows)
-        started = {*recorded, current, *self.seen_starting(job, att)}
-        last = max((i for i, t in enumerate(tests) if t in started), default=-1)
-        if last < 0:
-            return [], None
-        inside = None if recorded.get(tests[last]) else tests[last]
-        return tests[last + 1 :], inside
-
-    def seen_starting(self, job: Job, att: dict[str, Any]) -> set[str]:
-        """The job's subtests that the attempt's logs show starting.  A
-        guest that crashed can lose the end of what it wrote; the host
-        has its console."""
-        where = att.get("dest") or att.get("diagnostics")
-        if not where:
-            return set()
-        directory = self.q.qdir / where
-        seen: set[str] = set()
-        for pattern, read in (
-            ("console.*.log", log_cuts.of_console),
-            ("**/*.suite_log.*.log", log_cuts.of_suite_log),
-        ):
-            for path in directory.glob(pattern):
-                try:
-                    seen |= read(path).started(job.suite)
-                except OSError:
-                    continue
-        return seen
 
     def log_mandatory(self, vm: str, job: Job) -> None:
         """Log the outcome of each mandatory subtest *job* ran."""

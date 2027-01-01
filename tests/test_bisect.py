@@ -19,9 +19,17 @@ import pytest
 
 from ltvm_pkg import bisect as bi
 from ltvm_pkg import bisect_hosts as bh
-from ltvm_pkg import mem_snapshot, queue_base, suite_run, suite_schedule
+from ltvm_pkg import (
+    mem_snapshot,
+    queue_base,
+    run_console,
+    suite_run,
+    suite_schedule,
+)
 from ltvm_pkg.bisect_search import FAIL, INFRA, MISSING, PASS, SKIP
+from ltvm_pkg.queue_job import Job
 from tests.test_suite_plan import results_yml
+from tests.test_suite_queue import FakeOps, _queue
 
 # -- judging --------------------------------------------------------------
 
@@ -51,6 +59,99 @@ def _att(
         )
     (dest / "logs" / "results.yml").write_text(text)
     return {"verdict": verdict, "dest": f"jobs/{name}", **extra}
+
+
+def _crashed(
+    tmp: Path,
+    only: str,
+    began: list[str],
+    rows: list[tuple[str, str, int]],
+    kind: str = "single",
+    iterations: int = 1,
+) -> dict[str, Any]:
+    """A bisect's job through the queue itself, which judges it after a
+    crash: *only* is its ONLY, *began* the markers on the client's console
+    ("27a", or "sanityn 1" of another suite), *rows* the results that
+    reached the guest's disk."""
+    job = Job(
+        id="a1",
+        kind=kind,
+        shape=kind,
+        suite="sanity",
+        tests=[only],
+        only=[only],
+        est=60,
+        env=[f"ONLY_REPEAT={iterations}"] if iterations > 1 else [],
+        max_attempts=1,
+        bisect={"commit": "c0"},
+    )
+    ops = FakeOps({"a1": [{"verdict": "crash", "results": rows}]})
+
+    def save_console(vm: str, dest: Path, *a: Any) -> None:
+        # Where run_console puts them for a VM and for a cluster's nodes.
+        nodes = [vm] if kind == "single" else [f"{vm}-mds1", f"{vm}-c1"]
+        text = ""
+        for i, mark in enumerate(began):
+            suite, _, test = mark.rpartition(" ")
+            text += (
+                f"[  {i}.0] Lustre: DEBUG MARKER: == {suite or 'sanity'} "
+                f"test {test}: x ==== 12:00:0{i} (180000000{i})\n"
+            )
+        for node in nodes:
+            (dest / run_console.file_name(node)).write_text(text)
+
+    ops.save_console = save_console  # type: ignore[method-assign]
+    tmp.mkdir(exist_ok=True)
+    _queue(tmp, [job], ops, max_vms=1, max_clusters=1).run()
+    (judged,) = bi.judge_queue(tmp, [only], iterations=iterations)
+    return judged
+
+
+class TestACrashNoRowTellsOf:
+    """results.yml gets a subtest's row when it ends, and the copy of a
+    crashed guest's can be shorter still.  Seen on sanity 857."""
+
+    @pytest.mark.parametrize("kind", ["single", "cluster"])
+    @pytest.mark.parametrize("only", ["27a", "27", "20-30"])
+    def test_in_the_subtest_is_a_failure(
+        self, tmp_path: Path, kind: str, only: str
+    ) -> None:
+        r = _crashed(
+            tmp_path, only, ["26", "27a"], [("setup", "PASS", 1)], kind
+        )
+        assert r["outcome"] == FAIL and r["crash"]
+        assert r["why"] == "the guest crashed during 27a"
+
+    def test_in_another_says_nothing_of_it(self, tmp_path: Path) -> None:
+        r = _crashed(tmp_path, "27", ["27a", "28"], [("27a", "PASS", 1)])
+        assert r["outcome"] == INFRA
+
+    def test_after_the_subtest_ended(self, tmp_path: Path) -> None:
+        # 857 passed; the guest crashed later, in the suite's cleanup.
+        r = _crashed(tmp_path, "857", ["857"], [("857", "PASS", 1)])
+        assert r["outcome"] == INFRA
+
+    @pytest.mark.parametrize(
+        ("began", "status", "iterations", "outcome"),
+        [(3, "PASS", 5, FAIL), (2, "PASS", 5, FAIL)]
+        # Its last round was over, and a skip has no other.
+        + [(2, "PASS", 2, INFRA), (2, "SKIP", 5, INFRA)],
+    )
+    def test_in_a_later_round(
+        self,
+        tmp_path: Path,
+        began: int,
+        status: str,
+        iterations: int,
+        outcome: str,
+    ) -> None:
+        rows = [("1", "PASS", 1), ("1", status, 1)]
+        r = _crashed(tmp_path, "1", ["1"] * began, rows, iterations=iterations)
+        assert r["outcome"] == outcome
+
+    def test_in_another_suite(self, tmp_path: Path) -> None:
+        r = _crashed(tmp_path, "857", ["1", "sanityn 857"], [])
+        assert r["outcome"] == INFRA
 
 
 class TestJudge:
@@ -190,31 +291,6 @@ class TestJudge:
             == PASS
         )
 
-    def test_a_crash_before_the_row_is_written(self, tmp_path: Path) -> None:
-        # Seen on sanity 857 after 51f: the guest panicked in 857, and
-        # results.yml (copied cut short) has no row for it.
-        a = _att(
-            tmp_path,
-            "crash",
-            [("setup", "PASS", 1), ("51e", "PASS", 3)],
-            suite_status=None,
-            rebooted=["vm1"],
-            collected=True,
-        )
-        dest = tmp_path / "jobs" / "a1"
-        (dest / "crash-dmesg.txt").write_text(
-            "[186.2] Lustre: DEBUG MARKER: == sanity test 52b: immutable "
-            "flag test ==========\n"
-            "[189.3] Lustre: DEBUG MARKER: == sanity test 857: Setting and "
-            "getting MDT failure_domain ====\n"
-            "[189.6] LustreError: ASSERTION( info ) failed:\n"
-        )
-        r = bi.judge_attempt(tmp_path, a, ["857"])
-        assert r["outcome"] == FAIL and r.get("crash")
-        assert "857" in r["why"]
-        # The same crash judged on another subtest says nothing of it.
-        assert bi.judge_attempt(tmp_path, a, ["52b"])["outcome"] == INFRA
-
     def test_another_suite_is_not_evidence(self, tmp_path: Path) -> None:
         a = _att(tmp_path, "done", [("1", "FAIL", 1)])
         r = bi.judge_attempt(tmp_path, a, ["1"], suite="sanity-compr")
@@ -255,39 +331,6 @@ class TestJudge:
             )
         )
         assert bi.judge_attempt(tmp_path, a, ["1"])["outcome"] == INFRA
-
-    def test_a_crash_after_the_subtest_ended(self, tmp_path: Path) -> None:
-        # 857 passed; the guest crashed later, in the suite's cleanup.
-        a = _att(
-            tmp_path,
-            "crash",
-            [("51f", "PASS", 1), ("857", "PASS", 1)],
-            unfinished="cleanup",
-            suite_status=None,
-            rebooted=["vm1"],
-            collected=True,
-        )
-        (tmp_path / "jobs" / "a1" / "crash-dmesg.txt").write_text(
-            "Lustre: DEBUG MARKER: == sanity test 857: Setting ==\n"
-            "LustreError: ASSERTION( x ) failed:\n"
-        )
-        r = bi.judge_attempt(tmp_path, a, ["857"], suite="sanity")
-        assert r["outcome"] == INFRA
-
-    def test_a_crash_marker_of_another_suite(self, tmp_path: Path) -> None:
-        a = _att(
-            tmp_path,
-            "crash",
-            [("setup", "PASS", 1)],
-            suite_status=None,
-            rebooted=["vm1"],
-            collected=True,
-        )
-        (tmp_path / "jobs" / "a1" / "crash-dmesg.txt").write_text(
-            "Lustre: DEBUG MARKER: == sanityn test 857: other ==\n"
-        )
-        r = bi.judge_attempt(tmp_path, a, ["857"], suite="sanity")
-        assert r["outcome"] == INFRA
 
     def test_suite_name_drops_sh(self) -> None:
         assert bi.suite_name("sanity.sh") == "sanity"

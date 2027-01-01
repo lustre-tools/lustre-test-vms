@@ -1,0 +1,20 @@
+12:20:45 ltvmb1: creating (c57e4b9dd7f5c)
+12:20:45 ltvmb1: deploying
+12:20:45 ltvmb2: creating (c291a3b62a835)
+12:20:45 ltvmb1: up after 0s
+12:20:45 ltvmb1: start 57e4b9dd7f5c-r1-1 (est 10m00s, attempt 1)
+12:20:45 ltvmb2: deploying
+12:20:45 ltvmb2: up after 0s
+12:20:45 ltvmb2: start 291a3b62a835-r1-1 (est 10m00s, attempt 1)
+12:20:45 ltvmb2: ltvmb2 rebooted under 291a3b62a835-r1-1
+12:20:45 ltvmb1: 57e4b9dd7f5c-r1-1 done in 0s: 1 pass, 0 fail, 0 skip
+12:20:45 ltvmb2: 291a3b62a835-r1-1 crash after 0s; failed
+12:20:45 ltvmb2: destroyed
+12:20:45 ltvmb1: destroyed
+12:20:45 ltvmb1: creating (ca8408032b287)
+12:20:45 ltvmb1: deploying
+12:20:45 ltvmb1: up after 0s
+12:20:45 ltvmb1: start a8408032b287-r1-1 (est 10m00s, attempt 1)
+12:20:45 ltvmb1: ltvmb1 rebooted under a8408032b287-r1-1
+12:20:45 ltvmb1: a8408032b287-r1-1 crash after 0s; failed
+12:20:45 ltvmb1: destroyed

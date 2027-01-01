@@ -1,0 +1,463 @@
+{
+ "version": 1,
+ "config": {
+  "lustre_tree": "@ROOT@/bisect/rounds/1/local/each-shape-has-its-own-tree",
+  "target": "rocky9",
+  "kernel": null,
+  "vcpus": null,
+  "mem": null,
+  "mdt_disks": null,
+  "ost_disks": null,
+  "disk_size": null,
+  "root_size": null,
+  "disk_cache": null,
+  "no_ksm": false,
+  "create_opts": [],
+  "deploy_opts": [],
+  "zfs": false,
+  "resource_target": 85.0,
+  "max_vms": 2,
+  "chunk_minutes": 40.0,
+  "target_minutes": null,
+  "prefix": "ltvmb",
+  "slow": false,
+  "keep_mounted": false,
+  "snapshots": false,
+  "debug_logs": false,
+  "short_timeouts": false,
+  "real_nids": false,
+  "job_timeout": null,
+  "hang_minutes": 0,
+  "create_wait": 1800,
+  "max_clusters": 0,
+  "placed_skips_fail": false,
+  "weight": 1.0,
+  "disk_floor": null,
+  "cluster_create_opts": [],
+  "cluster_deploy_opts": [],
+  "shapes": {
+   "c57e4b9dd7f5c": {
+    "kind": "single",
+    "vcpus": 4,
+    "mem": 1792,
+    "mdts": 2,
+    "osts": 4,
+    "mgs": 0,
+    "fs2": 0,
+    "nics": 1,
+    "slow": 0,
+    "selinux": 0,
+    "target": "",
+    "variant": "",
+    "ost_pi": "",
+    "zfs": 0,
+    "numa": 1,
+    "cgroup1": 0,
+    "rdma": 0,
+    "disk": "",
+    "lustre_tree": "@ROOT@/wt/wt-bisect-bisect-50b3c6-1"
+   },
+   "c291a3b62a835": {
+    "kind": "single",
+    "vcpus": 4,
+    "mem": 1792,
+    "mdts": 2,
+    "osts": 4,
+    "mgs": 0,
+    "fs2": 0,
+    "nics": 1,
+    "slow": 0,
+    "selinux": 0,
+    "target": "",
+    "variant": "",
+    "ost_pi": "",
+    "zfs": 0,
+    "numa": 1,
+    "cgroup1": 0,
+    "rdma": 0,
+    "disk": "",
+    "lustre_tree": "@ROOT@/wt/wt-bisect-bisect-50b3c6-2"
+   },
+   "ca8408032b287": {
+    "kind": "single",
+    "vcpus": 4,
+    "mem": 1792,
+    "mdts": 2,
+    "osts": 4,
+    "mgs": 0,
+    "fs2": 0,
+    "nics": 1,
+    "slow": 0,
+    "selinux": 0,
+    "target": "",
+    "variant": "",
+    "ost_pi": "",
+    "zfs": 0,
+    "numa": 1,
+    "cgroup1": 0,
+    "rdma": 0,
+    "disk": "",
+    "lustre_tree": "@ROOT@/wt/wt-bisect-bisect-50b3c6-3"
+   }
+  },
+  "default_shape": "c57e4b9dd7f5c",
+  "owner": "suite-queue:@ROOT@/bisect/rounds/1/local"
+ },
+ "jobs": [
+  {
+   "id": "57e4b9dd7f5c-r1-1",
+   "tag": "sanity",
+   "kind": "single",
+   "shape": "c57e4b9dd7f5c",
+   "suite": "sanity",
+   "env": [],
+   "tests": [
+    "27"
+   ],
+   "only": [
+    "27"
+   ],
+   "except": [],
+   "weights": {},
+   "est": 600,
+   "sources": {},
+   "placed": false,
+   "state": "done",
+   "attempts": [
+    {
+     "n": 1,
+     "vm": "ltvmb1",
+     "shape": "c57e4b9dd7f5c",
+     "run_id": "57e4b9dd7f5c-r1-1.20270101-122045",
+     "only": [
+      "27"
+     ],
+     "started": 1798827645.4173996,
+     "ended": 1798827645.4373798,
+     "verdict": "done",
+     "dest": "jobs/57e4b9dd7f5c-r1-1",
+     "start": {
+      "from": "format"
+     },
+     "console": {},
+     "ending": true,
+     "resource_kind": "ordinary",
+     "resource_usage": {},
+     "collected": true,
+     "rc": 0,
+     "counts": {
+      "PASS": 1
+     }
+    }
+   ],
+   "max_attempts": 1,
+   "fresh": false,
+   "bisect": {
+    "commit": "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6",
+    "round": 1
+   },
+   "vm": null
+  },
+  {
+   "id": "291a3b62a835-r1-1",
+   "tag": "sanity",
+   "kind": "single",
+   "shape": "c291a3b62a835",
+   "suite": "sanity",
+   "env": [],
+   "tests": [
+    "27"
+   ],
+   "only": [
+    "27"
+   ],
+   "except": [],
+   "weights": {},
+   "est": 600,
+   "sources": {},
+   "placed": false,
+   "state": "failed",
+   "attempts": [
+    {
+     "n": 1,
+     "vm": "ltvmb2",
+     "shape": "c291a3b62a835",
+     "run_id": "291a3b62a835-r1-1.20270101-122045",
+     "only": [
+      "27"
+     ],
+     "started": 1798827645.4281344,
+     "ended": 1798827645.4386048,
+     "verdict": "crash",
+     "dest": "jobs/291a3b62a835-r1-1",
+     "start": {
+      "from": "format"
+     },
+     "console": {},
+     "rebooted": [
+      "ltvmb2"
+     ],
+     "ending": true,
+     "resource_kind": "ordinary",
+     "resource_usage": {},
+     "collected": true,
+     "rc": null,
+     "counts": {}
+    }
+   ],
+   "max_attempts": 1,
+   "fresh": false,
+   "bisect": {
+    "commit": "291a3b62a8354ed3b260512ae72a8629e231f811",
+    "round": 1
+   },
+   "vm": null
+  },
+  {
+   "id": "a8408032b287-r1-1",
+   "tag": "sanity",
+   "kind": "single",
+   "shape": "ca8408032b287",
+   "suite": "sanity",
+   "env": [],
+   "tests": [
+    "27"
+   ],
+   "only": [
+    "27"
+   ],
+   "except": [],
+   "weights": {},
+   "est": 600,
+   "sources": {},
+   "placed": false,
+   "state": "failed",
+   "attempts": [
+    {
+     "n": 1,
+     "vm": "ltvmb1",
+     "shape": "ca8408032b287",
+     "run_id": "a8408032b287-r1-1.20270101-122045",
+     "only": [
+      "27"
+     ],
+     "started": 1798827645.4573174,
+     "ended": 1798827645.462447,
+     "verdict": "crash",
+     "dest": "jobs/a8408032b287-r1-1",
+     "start": {
+      "from": "format"
+     },
+     "console": {},
+     "rebooted": [
+      "ltvmb1"
+     ],
+     "ending": true,
+     "resource_kind": "ordinary",
+     "resource_usage": {},
+     "collected": true,
+     "rc": null,
+     "counts": {}
+    }
+   ],
+   "max_attempts": 1,
+   "fresh": false,
+   "bisect": {
+    "commit": "a8408032b287c57c268d80428ebf91b744b83acd",
+    "round": 1
+   },
+   "vm": null
+  }
+ ],
+ "vms": [
+  {
+   "name": "ltvmb1",
+   "index": 1,
+   "shape": "c57e4b9dd7f5c",
+   "kind": "single",
+   "nodes": 1,
+   "created": 1798827645.4042206,
+   "booted": 1798827645.4141648,
+   "up": 1798827645.4154,
+   "destroyed": 1798827645.4437795,
+   "vcpus": 2,
+   "mem": 3072,
+   "result": "done",
+   "waiting": null,
+   "waits": {},
+   "resource_nodes": [
+    "ltvmb1"
+   ],
+   "resource_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ],
+    "memory": [
+     720,
+     240.0,
+     1792
+    ]
+   },
+   "disk_estimate": [
+    939524096,
+    1829349949
+   ],
+   "disk_capacity": [
+    8740929536,
+    3145728000
+   ],
+   "disk_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ]
+   },
+   "disk_admitted": true,
+   "mounted": null,
+   "ran": true,
+   "at_snapshot": false
+  },
+  {
+   "name": "ltvmb2",
+   "index": 2,
+   "shape": "c291a3b62a835",
+   "kind": "single",
+   "nodes": 1,
+   "created": 1798827645.4063382,
+   "booted": 1798827645.4258423,
+   "up": 1798827645.4270482,
+   "destroyed": 1798827645.4423835,
+   "vcpus": 2,
+   "mem": 3072,
+   "result": "done",
+   "waiting": null,
+   "waits": {},
+   "resource_nodes": [
+    "ltvmb2"
+   ],
+   "resource_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ],
+    "memory": [
+     720,
+     240.0,
+     1792
+    ]
+   },
+   "disk_estimate": [
+    939524096,
+    1829349949
+   ],
+   "disk_capacity": [
+    8740929536,
+    3145728000
+   ],
+   "disk_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ]
+   },
+   "disk_admitted": true,
+   "mounted": null,
+   "ran": true,
+   "at_snapshot": false,
+   "crash_dest": "jobs/291a3b62a835-r1-1"
+  },
+  {
+   "name": "ltvmb1",
+   "index": 1,
+   "shape": "ca8408032b287",
+   "kind": "single",
+   "nodes": 1,
+   "created": 1798827645.4470687,
+   "booted": 1798827645.4543426,
+   "up": 1798827645.4561725,
+   "destroyed": 1798827645.4657083,
+   "vcpus": 2,
+   "mem": 3072,
+   "result": "done",
+   "waiting": null,
+   "waits": {},
+   "resource_nodes": [
+    "ltvmb1"
+   ],
+   "resource_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ],
+    "memory": [
+     720,
+     240.0,
+     1792
+    ]
+   },
+   "disk_estimate": [
+    939524096,
+    1829349949
+   ],
+   "disk_capacity": [
+    8740929536,
+    3145728000
+   ],
+   "disk_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ]
+   },
+   "disk_admitted": true,
+   "mounted": null,
+   "ran": true,
+   "at_snapshot": false,
+   "crash_dest": "jobs/a8408032b287-r1-1"
+  }
+ ],
+ "started": 1798827645.396028,
+ "finished": null,
+ "bisect": {
+  "dir": "@ROOT@/bisect",
+  "round": 1
+ },
+ "short": null
+}

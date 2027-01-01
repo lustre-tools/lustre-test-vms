@@ -15,9 +15,10 @@ crashed in, or the last one before it stopped printing.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,9 +84,11 @@ class Cuts:
             suite not in self.suites and len(self.suites) == 1
         )
 
-    def started(self, suite: str) -> set[str]:
-        """The subtests of *suite* that start in the log."""
-        return {c.test for c in self.cuts if self._is_of(c, suite)}
+    def started(self, suite: str) -> list[str]:
+        """The subtests of *suite* that start in the log, in order."""
+        return list(
+            dict.fromkeys(c.test for c in self.cuts if self._is_of(c, suite))
+        )
 
     def last_open(self) -> Cut | None:
         """The subtest the log ends in."""
@@ -174,3 +177,24 @@ def of_console(path: Path) -> Cuts:
 
 def of_suite_log(path: Path) -> Cuts:
     return scan(path.read_bytes(), console=False)
+
+
+def started_in(directory: Path, suite: str) -> list[str]:
+    """What Cuts.started() finds in the logs of a run's results.  A guest
+    that crashed can lose the end of what it wrote; the host has its
+    console.  When no console shows a start (none was saved, or the
+    guest's loglevel keeps the markers from it) there is the kernel log
+    of the crash."""
+
+    def found(pattern: str, read: Callable[[Path], Cuts]) -> list[str]:
+        out: list[str] = []
+        for path in directory.glob(pattern):
+            with contextlib.suppress(OSError):
+                out += read(path).started(suite)
+        return out
+
+    out = (
+        found("console.*.log", of_console)
+        or found("**/crash-dmesg.txt", of_console)
+    ) + found("**/*.suite_log.*.log", of_suite_log)
+    return list(dict.fromkeys(out))

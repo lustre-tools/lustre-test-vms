@@ -38,7 +38,6 @@ import contextlib
 import json
 import math
 import os
-import re
 import secrets
 import shlex
 import signal
@@ -52,6 +51,7 @@ from typing import Any
 from . import (
     bisect_hosts,
     queue_base,
+    queue_collect,
     queue_command,
     suite_plan,
     suite_run,
@@ -171,29 +171,6 @@ def framework_state(blocks: list[dict[str, Any]]) -> tuple[str | None, str]:
     return setup, status
 
 
-# test-framework's `lctl mark` as each subtest starts, which reaches the
-# kernel log the queue saves from a crashed guest (crash-dmesg.txt).
-_MARKER = re.compile(r"DEBUG MARKER: == (\S+) test (\S+?): ")
-
-
-def crashed_in(dest: Path, suite: str | None = None) -> str | None:
-    """The subtest a crashed guest had started last, from its kernel
-    log's markers: results.yml has no row for a subtest until it ends,
-    and the copy of it can be shorter still.  None when the last marker
-    is another suite's."""
-    try:
-        text = (dest / "crash-dmesg.txt").read_text(errors="replace")
-    except OSError:
-        return None
-    marks = _MARKER.findall(text)
-    if not marks:
-        return None
-    name, test = marks[-1]
-    if suite is not None and name != suite:
-        return None
-    return str(test)
-
-
 # What test-framework writes as a subtest's status; anything else (none,
 # or a line cut short) means the subtest did not finish.
 STATUSES = ("PASS", "FAIL", "SKIP")
@@ -245,28 +222,17 @@ def judge_attempt(
         out.update(outcome=INFRA, why=f"the run ended {verdict}")
         return out
     crashed = bool(att.get("rebooted")) or verdict in ("crash", "timeout")
+    how = "crashed" if verdict != "timeout" else "hung past the job limit"
     unfinished = [r for r in rows if r.get("status") not in STATUSES]
     if unfinished and crashed:
-        how = "crashed" if verdict != "timeout" else "hung past the job limit"
         out.update(outcome=FAIL, crash=True)
         out["why"] = f"the guest {how} during {unfinished[0]['name']}"
         return out
-    last = crashed_in(dest, suite) if crashed else None
-    done_rows = [
-        r for r in rows if r["name"] == last and r.get("status") in STATUSES
-    ]
-    if (
-        last
-        and any(matches(last, w, exact) for w in decisive)
-        and len(done_rows) < max(1, iterations)
-    ):
-        # Started and not finished: a crash after it ended (in the
-        # suite's cleanup, say) is not the subtest's.
+    inside = str(att.get("interrupted") or "") if crashed else ""
+    if inside and any(matches(inside, w, exact) for w in decisive):
+        # results.yml has no row for a subtest until it ends.
         out.update(outcome=FAIL, crash=True)
-        out["why"] = (
-            f"the guest {'crashed' if verdict != 'timeout' else 'hung'} "
-            f"during {last} (its kernel log's last subtest marker)"
-        )
+        out["why"] = f"the guest {how} during {inside}"
         return out
     if verdict == "skip":
         out.update(outcome=SKIP, why="the suite skipped itself")
@@ -347,6 +313,22 @@ def judge_attempt(
     return out
 
 
+def _stopped_in(
+    qdir: Path, state: dict[str, Any], job: Job, att: dict[str, Any]
+) -> str | None:
+    """The subtest that the run was in when it broke off, as the queue
+    finds it, from what was copied back."""
+    rows = (
+        queue_collect.result_rows(qdir / att["dest"], nested=bool(job.outer))
+        if att.get("dest")
+        else []
+    )
+    _rest, inside = queue_collect.remainder(
+        qdir, state.get("config") or {}, job, att, rows, None, att["verdict"]
+    )
+    return inside
+
+
 def judge_queue(
     qdir: Path,
     decisive: list[str],
@@ -378,9 +360,14 @@ def judge_queue(
                 "dest": None,
             }
         else:
+            att = done[-1]
+            if "interrupted" not in att:
+                # The host's ltvm may be one that does not record it for
+                # a bisect's job.
+                att = {**att, "interrupted": _stopped_in(qdir, state, job, att)}
             rec = judge_attempt(
                 qdir,
-                done[-1],
+                att,
                 decisive,
                 setup_fail_is_bad,
                 iterations,

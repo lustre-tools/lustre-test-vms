@@ -455,7 +455,8 @@ class TestCrash:
         assert verdicts(job) == [how]
         assert job.state == "failed"
         assert job.only == ["1", "2", "3"]
-        assert "interrupted" not in job.attempts[0]
+        # What ltvm bisect judges it by.
+        assert job.attempts[0]["interrupted"] == "2"
         assert len(ops.scripts["sanity"]) == 1
         assert ops.commands("create", "destroy") == ["create", "destroy"]
 

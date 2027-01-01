@@ -126,10 +126,13 @@ remakes the VM.
 **The queue retries no subtest.**  The one the run stopped in has failed
 (`interrupted` in the attempt, a `CRASH`, `TIMEOUT` or `ABORT` in
 results.json), and the job goes on with those after it, which had not
-started.  How far a run got is the furthest subtest that its results,
-the looks at it, or its consoles and suite logs show starting
-(`seen_starting`): a guest that crashes loses the end of what it wrote,
-and the host has its console.
+started.  How far a run got (`remainder`) is the furthest subtest that
+its results, the looks at it, or its consoles and suite logs show
+starting (`log_cuts.started_in`): a guest that crashes loses the end of
+what it wrote, and the host has its console.  Where no console shows a
+subtest start, the kernel log of the crash is read instead.  A
+subtest that passed fewer times than ONLY_REPEAT asks is the one the run
+stopped in.
 
 - A job goes on after one crash or hang; the second fails it
   (`MAX_ATTEMPTS`), and what it had not started is `not run`.  Runs that
