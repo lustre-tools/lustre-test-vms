@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import deploy, lustre_mount, vm_claim, vm_power
+from ltvm_pkg import deploy, lustre_mount, real_nids, vm_claim, vm_power
 from ltvm_pkg.vm_cluster import CLUSTER_BLOCK_BEGIN, generate_local_sh
 from ltvm_pkg.vm_state import (
     EXIT_ERROR,
@@ -31,8 +31,10 @@ from ltvm_pkg.vm_state import (
 )
 from tests.fake_guests import Guests, command, install
 from tests.host_marks import needs_gnu_sed
+from tests.test_parser_coverage import ltvm
 
 _REQUIRE_UP = lustre_mount._require_up
+_LEAVE_UNMOUNTED = lustre_mount._leave_unmounted
 _WATCH_RUN = lustre_mount._NodeWatch.run
 
 LIB = "/usr/lib64/lustre"
@@ -67,7 +69,7 @@ def _dropped(guests: Guests) -> set[str]:
     return {n for n, cmd, _ in guests.sent if drop in cmd}
 
 
-# ── what runs, and in what order ─────────────────────────
+# === what runs, and in what order ===
 
 
 def test_the_mount_command(both: Any, guests: Guests) -> None:
@@ -223,7 +225,7 @@ def test_debian_has_its_own_libdir(guests: Guests) -> None:
     assert not any("/usr/lib64/lustre" in cmd for cmd in libs)
 
 
-# ── the VM's own configuration ───────────────────────────
+# === the VM's own configuration ===
 
 
 def test_a_vms_disks_are_written_before_a_mount(guests: Guests) -> None:
@@ -249,7 +251,7 @@ def test_own_lnet_is_written_for_a_shmrdma_vm(guests: Guests) -> None:
         assert lnet.called is called
 
 
-# ── refusals ─────────────────────────────────────────────
+# === refusals ===
 
 
 def test_a_cluster_without_its_block_is_refused(
@@ -390,7 +392,7 @@ class TestTheNodesAreUp:
         assert "`ltvm cluster failback co1 co1-oss`" in err
 
 
-# ── claims and deploy locks ──────────────────────────────
+# === claims and deploy locks ===
 
 
 @pytest.mark.parametrize("which", [0, 1], ids=["mount", "unmount"])
@@ -440,7 +442,7 @@ def test_the_nodes_are_locked_meanwhile(
     assert not guests.sent
 
 
-# ── the time limit ───────────────────────────────────────
+# === the time limit ===
 
 
 class TestLimit:
@@ -492,7 +494,7 @@ class TestLimit:
             assert guests.limit() == 77
 
 
-# ── a script that fails, hangs, or loses its node ────────
+# === a script that fails, hangs, or loses its node ===
 
 
 def test_a_failed_script(
@@ -567,7 +569,7 @@ class TestTheNodesAreWatched:
         self.guests.up = set()
 
         def sweep(name: str, cmd: str) -> None:
-            if cmd == lustre_mount.premount_sweep_script():
+            if cmd.startswith(lustre_mount.premount_sweep_script()):
                 subprocess.run(["bash", "-c", self._panic()], check=True)
 
         self.guests.instead = sweep
@@ -637,7 +639,7 @@ class TestTheNodesAreWatched:
         assert "llmountcleanup.sh says" not in out
 
 
-# ── the check after a mount ──────────────────────────────
+# === the check after a mount ===
 
 
 class TestTheMountIsChecked:
@@ -749,7 +751,196 @@ def test_the_page_cache_is_dropped_on_every_node(
     assert "page cache on co1-oss: Permission denied" in err
 
 
-# ── the guest's side of the look, run here ───────────────
+# === real NIDs ===
+
+
+class TestRealNids:
+    """A setting of the nodes: a mount turns it on or off on all of them,
+    or leaves it, and checks that Lustre uses it."""
+
+    ALL = {"co1-mds", "co1-oss", "co1-cli", "co1-cli2"}
+    MOUNT = ("cluster", "llmount", "co1")
+
+    @pytest.mark.parametrize("up", [False, True])
+    def test_on_until_turned_off(
+        self,
+        both: Any,
+        guests: Guests,
+        up: bool,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        mount, _, node, _ = both
+        guests.up = {node} if up else set()
+        assert command(*mount, "--real-nids") == 0
+        assert guests.loaded == guests.real_nids == {node}
+        assert "on until --no-real-nids" in capsys.readouterr().out
+        # The one line for somebody who has forgotten it, or never knew.
+        assert command(*mount) == 0
+        assert guests.loaded == {node}
+        assert real_nids.KEPT in capsys.readouterr().out
+        assert command(*mount, "--no-real-nids") == 0
+        assert guests.loaded == guests.real_nids == set()
+        assert "real NIDs are off" in capsys.readouterr().out
+        assert command(*mount) == 0
+        assert "real NIDs" not in capsys.readouterr().out
+        assert guests.loaded == set()
+
+    def test_every_node_of_a_cluster(self, guests: Guests) -> None:
+        for up in (set(), {"co1-cli"}):
+            guests.up = up
+            assert command(*self.MOUNT, "--real-nids") == 0
+            assert guests.loaded == self.ALL
+            assert command(*self.MOUNT, "--no-real-nids") == 0
+            assert not guests.real_nids
+
+    def test_some_nodes_alone_are_refused(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        guests.real_nids = {"co1-oss"}
+        assert command(*self.MOUNT) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "on on co1-oss but not on co1-cli, co1-cli2, co1-mds" in err
+        assert not guests.ran and not _swept(guests)
+        assert command(*self.MOUNT, "--real-nids") == 0
+        assert guests.loaded == self.ALL
+
+    @pytest.mark.parametrize(
+        ("was", "options", "says"),
+        [
+            (False, ["--real-nids"], "real NIDs are off, as before"),
+            (True, [], "--no-real-nids turns them off"),
+        ],
+    )
+    def test_a_lustre_that_does_not_use_them(
+        self,
+        both: Any,
+        guests: Guests,
+        was: bool,
+        options: list[str],
+        says: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Lustre comes down again and the setting is as it was."""
+        mount, _, node, _ = both
+        guests.lu_21736 = False
+        guests.real_nids = {node} if was else set()
+        assert command(*mount, *options) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"0@lo on {node}" in err
+        assert "LU-21736" in err and "73312" in err
+        assert "Lustre is unmounted again" in err
+        assert says in err
+        assert guests.scripts()[-1] == ("llmountcleanup.sh", node)
+        assert guests.real_nids == ({node} if was else set())
+        # Nobody is told of it without the setting.
+        assert command(*mount, "--no-real-nids") == 0
+
+    def test_one_import_on_lo_is_enough(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def answer(imports: str) -> Any:
+            out = f"3 1\ndist 0\n{imports}"
+            return lambda name, cmd: (
+                subprocess.CompletedProcess([], 0, out, "")
+                if lustre_mount._COUNT_MOUNTS in cmd
+                else None
+            )
+
+        real = ' 9 current_connection: "10.0.0.1@o2ib"\n'
+        guests.instead = answer(real)
+        assert command("llmount", "v", "--real-nids") == 0
+        guests.instead = answer(f'{real} 1 current_connection: "0@lo"\n')
+        assert command("llmount", "v") == EXIT_ERROR
+        assert "0@lo on v" in capsys.readouterr().err
+        # Nothing read back proves nothing.
+        guests.instead = answer("")
+        assert command("llmount", "v") == EXIT_ERROR
+        assert "no import is connected on v" in capsys.readouterr().err
+
+    def test_lnet_loaded_without_it(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An OST's node has no traffic to itself, so its imports would
+        not show it."""
+        guests.instead = lambda name, cmd: (
+            subprocess.CompletedProcess(
+                [], 0, f'{guests.mounted[name]}\ndist 1\n 1 "10.0.0.1@tcp"', ""
+            )
+            if lustre_mount._COUNT_MOUNTS in cmd and name == "co1-oss"
+            else None
+        )
+        assert command(*self.MOUNT, "--real-nids") == EXIT_ERROR
+        assert "LNet on co1-oss loaded without" in capsys.readouterr().err
+        assert not guests.real_nids
+
+    def test_a_mount_that_fails_puts_it_back(
+        self, both: Any, guests: Guests
+    ) -> None:
+        mount, _, node, _ = both
+        guests.status["llmount.sh"] = 5
+        assert command(*mount, "--real-nids") == EXIT_ERROR
+        assert not guests.real_nids
+        guests.real_nids = {node}
+        assert command(*mount, "--no-real-nids") == EXIT_ERROR
+        assert guests.real_nids == {node}
+        # It was not taken down: only what runs on 0@lo is.
+        assert guests.scripts()[-1] == ("llmount.sh", node)
+
+    def test_a_node_that_cannot_write_it(self, guests: Guests) -> None:
+        """LNet then loads without, which the check after the mount sees."""
+        guests._write = lambda name, cmd: None  # type: ignore[method-assign]
+        assert command("llmount", "v", "--real-nids") == EXIT_ERROR
+
+    @pytest.mark.parametrize("option", ["--real-nids", "--no-real-nids"])
+    def test_an_unmount_does_not_take_it(
+        self,
+        both: Any,
+        guests: Guests,
+        option: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        assert command(*both[0], "--cleanup", option) == EXIT_ERROR
+        assert f"{option} has no effect" in capsys.readouterr().err
+        assert not guests.sent
+
+    def _deployed(self, name: str, *words: str) -> None:
+        deploy = ["deploy-lustre"] if name == "v" else ["cluster", "deploy"]
+        args = ltvm.build_parser().parse_args([*deploy, name, *words])
+        lustre_mount.before_deploy(load_nodes(name), args)
+        with patch.object(
+            lustre_mount, "_leave_unmounted", new=_LEAVE_UNMOUNTED
+        ):
+            lustre_mount.after_deploy(load_nodes(name), args, "rhel")
+
+    @pytest.mark.parametrize("name", ["v", "co1"])
+    def test_a_deploy_without_a_mount(
+        self, guests: Guests, name: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Nothing would have checked --real-nids.  A setting that is on
+        is named, as a mount by hand in the guest uses it unchecked."""
+        with pytest.raises(SystemExit):
+            self._deployed(name, "--real-nids")
+        assert "--real-nids needs --mount" in capsys.readouterr().err
+        assert not guests.sent
+        self._deployed(name)
+        assert capsys.readouterr().out == ""
+        nodes = {"v"} if name == "v" else self.ALL
+        guests.real_nids = set(nodes)
+        self._deployed(name)
+        out = capsys.readouterr().out
+        assert f"{', '.join(sorted(nodes))}: {real_nids.KEPT}" in out
+        assert guests.real_nids == nodes
+        self._deployed(name, "--no-real-nids")
+        assert not guests.real_nids
+        assert not guests.ran
+
+    @pytest.mark.parametrize("name", ["v", "co1"])
+    def test_a_deploy_with_a_mount(self, guests: Guests, name: str) -> None:
+        self._deployed(name, "--mount", "--real-nids")
+        assert guests.loaded == ({"v"} if name == "v" else self.ALL)
+
+
+# === the guest's side of the look, run here ===
 
 
 def _look(

@@ -3022,6 +3022,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
             "ZFS; drop --zfs-arc-max"
         )
     cluster = ClusterInfo.load(args.name)
+    lustre_mount.before_deploy(cluster, args)
     nodes = cluster.get_nodes()
     names = [n.name for n in nodes]
     vm_claim.require_all(names, "deploy to")
@@ -3076,10 +3077,7 @@ def _deploy_image_lustre(args: argparse.Namespace) -> None:
             recorded_placement=recorded_placement,
             prune=True,
         )
-        if args.mount:
-            lustre_mount.mount(
-                cluster, lustre_mount.MountOptions.of(args), os_family
-            )
+        lustre_mount.after_deploy(cluster, args, os_family)
     print(
         f"\n=== Cluster '{cluster.name}' runs its images' Lustre "
         f"({', '.join(sorted(set(versions.values())))}) ==="
@@ -3640,6 +3638,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
         _deploy_image_lustre(args)
         return
     cluster = ClusterInfo.load(args.name)
+    lustre_mount.before_deploy(cluster, args)
     nodes = cluster.get_nodes()
     src = Path(args.lustre_source or ".").expanduser().resolve()
     _validate_lustre_source(src)
@@ -3708,11 +3707,8 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             recorded_placement=recorded_placement,
             prune=not opts.userspace_only,
         )
-        if args.mount:
-            close_sessions()
-            lustre_mount.mount(
-                cluster, lustre_mount.MountOptions.of(args), os_family
-            )
+        close_sessions()
+        lustre_mount.after_deploy(cluster, args, os_family)
 
     print(f"\n=== Cluster '{cluster.name}' deployed ===")
 

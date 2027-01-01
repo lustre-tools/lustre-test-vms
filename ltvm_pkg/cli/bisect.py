@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 
+from ltvm_pkg import real_nids
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_ERROR, run_handler
 from ltvm_pkg.completion import complete_directories, complete_targets
@@ -188,12 +189,7 @@ def _bisect_run_args(bp: argparse.ArgumentParser) -> None:
         action="store_true",
         help="suite queue's --short-timeouts",
     )
-    bp.add_argument(
-        "--real-nids",
-        dest="real_nids",
-        action="store_true",
-        help="suite queue's --real-nids",
-    )
+    real_nids.OPTION.add_to(bp, cluster=False)
     bp.add_argument(
         "--debug-logs",
         dest="debug_logs",

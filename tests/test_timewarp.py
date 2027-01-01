@@ -2311,7 +2311,7 @@ def test_timewarp_admission_precedes_guest_changes(
     monkeypatch.setattr(
         suite_run,
         "boot_ids",
-        lambda nodes, before="": (_ for _ in ()).throw(RuntimeError("busy")),
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("busy")),
     )
     changed = Mock(side_effect=AssertionError("configuration before admission"))
     monkeypatch.setattr(suite_run, "_ssh", changed)

@@ -43,8 +43,11 @@ A mount goes like this:
    that, so no command has to pass an OST count or a backend along.
 3. Take down what is up, as an unmount does, then sweep every node
    (`_take_down`).
+   If real NIDs are to go on or off, the same ssh writes that, while no
+   Lustre module is loaded (`_real_nids`).
 4. Run llmount.sh (`_llmount` has the command).
-5. Count what is mounted, and drop the page cache (`_check`).
+5. Count what is mounted, check that it uses real NIDs if they are on,
+   and drop the page cache (`_check`).
    llmount.sh's exit status alone proves nothing: master's prints its
    usage and exits 0 on an option it does not know.
 

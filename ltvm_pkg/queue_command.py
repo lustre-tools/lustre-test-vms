@@ -442,7 +442,8 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "debug_logs": args.debug_logs,
         "full_results": bool(getattr(args, "full_results", False)),
         "short_timeouts": bool(getattr(args, "short_timeouts", False)),
-        "real_nids": bool(getattr(args, "real_nids", False)),
+        # None follows the VM's setting, which a --deploy-opt can set.
+        "real_nids": getattr(args, "real_nids", None),
         "snapshots": bool(getattr(args, "snapshots", False)),
         "fork": not getattr(args, "no_fork", False),
         **({"timewarp": True} if getattr(args, "timewarp", False) else {}),

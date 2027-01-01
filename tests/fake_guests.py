@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import deploy, lustre_mount, vm_state
+from ltvm_pkg import deploy, lustre_mount, real_nids, vm_state
 from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_parser_coverage import ltvm
@@ -54,6 +54,11 @@ class Guests:
             for name, disks in DISKS.items()
         }
         self.status = {"llmount.sh": 0, "llmountcleanup.sh": 0}
+        # The nodes with real NIDs on, those that loaded LNet so, and
+        # whether the Lustre on them has LU-21736.
+        self.real_nids: set[str] = set()
+        self.loaded: set[str] = set()
+        self.lu_21736 = True
         # An answer to put in place of the usual one, or None for that.
         self.instead: Callable[[str, str], Any] = lambda name, command: None
         self.ips = {n: f"10.0.0.{i}" for i, n in enumerate(DISKS, 10)}
@@ -65,6 +70,7 @@ class Guests:
         name = self.names[ip]
         self.sent.append((name, command, timeout))
         r = self.instead(name, command)
+        self._write(name, command)
         if isinstance(r, BaseException):
             raise r
         if r is not None:
@@ -72,12 +78,27 @@ class Guests:
         out = ""
         if "echo up" in command:
             out = "up\n" if name in self.up else ""
+            if name in self.real_nids:
+                out += f"{real_nids.SAID}\n"
             if "cfg/local.sh" in command:
                 out += "cluster\n" if self.block and name != "v" else ""
                 out += self.counts + "\n"
         elif lustre_mount._COUNT_MOUNTS in command:
             out = self.mounted[name] + "\n"
+            if lustre_mount._REAL_NIDS in command:
+                real = name in self.loaded
+                nid = "10.0.0.1@tcp" if real and self.lu_21736 else "0@lo"
+                out += f"dist {int(not real)}\n"
+                out += f'      2 current_connection: "{nid}"\n'
+        elif command == real_nids.READ and name in self.real_nids:
+            out = f"{real_nids.SAID}\n"
         return subprocess.CompletedProcess([], 0, out, "")
+
+    def _write(self, name: str, command: str) -> None:
+        if real_nids.write_command(True) in command:
+            self.real_nids.add(name)
+        elif real_nids.write_command(False) in command:
+            self.real_nids.discard(name)
 
     def watched(
         self,
@@ -91,6 +112,9 @@ class Guests:
     ) -> int:
         self.sent.append((node, command, timeout))
         self.ran.append((script, node, command, timeout))
+        self._write(node, command)
+        if script == "llmount.sh":
+            self.loaded = set(self.real_nids)
         return self.status[script]
 
     def scripts(self) -> list[tuple[str, str]]:

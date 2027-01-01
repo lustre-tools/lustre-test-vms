@@ -118,10 +118,13 @@ Leave it off for branch and batch runs, which keep the real timeouts.
 ## The network code on one VM
 
 To test the network code on a single VM, add `--real-nids` to `suite
-run` or `suite queue`: the VM talks to itself through socklnd (o2iblnd on
-a SoftRoCE VM) instead of `0@lo`, which bypasses the LND.  It works with
-`--timewarp`.  The deployed Lustre needs one LNet change; without it the
-run stops before the suite and says so.  See docs/REAL_NIDS.md.
+run` or `suite queue`, or to a deploy or a mount (`deploy-lustre --mount`,
+`llmount`, and their `cluster` forms): the VM talks to itself through
+socklnd (o2iblnd on a SoftRoCE VM) instead of `0@lo`, which bypasses the
+LND.  It works with `--timewarp`.  It stays on for later mounts and runs
+on that VM until `--no-real-nids`.  The deployed Lustre needs one LNet
+change; without it the mount or the run fails and says so.  See
+docs/REAL_NIDS.md.
 
 ## Where the time goes
 

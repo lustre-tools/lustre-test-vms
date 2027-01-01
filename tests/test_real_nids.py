@@ -9,7 +9,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import queue_command, queue_ops, run_record, suite_run
+from ltvm_pkg import (
+    queue_command,
+    queue_ops,
+    real_nids,
+    run_record,
+    suite_run,
+)
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.queue_job import Job
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
@@ -31,11 +37,11 @@ def test_writes_and_removes_the_options_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conf = tmp_path / "ltvm-real-nids.conf"
-    monkeypatch.setattr(suite_run, "REAL_NIDS_CONF", str(conf))
-    on = subprocess.run(["bash", "-c", suite_run.real_nids_command(True)])
+    monkeypatch.setattr(real_nids, "CONF", str(conf))
+    on = subprocess.run(["bash", "-c", real_nids.write_command(True)])
     assert on.returncode == 0
     assert conf.read_text() == "options lnet local_nid_dist_zero=0\n"
-    off = subprocess.run(["bash", "-c", suite_run.real_nids_command(False)])
+    off = subprocess.run(["bash", "-c", real_nids.write_command(False)])
     assert off.returncode == 0 and not conf.exists()
 
 
@@ -56,17 +62,98 @@ def test_every_node_gets_or_loses_the_option(
         c for _, c, _ in guest.calls if c.endswith(f"cat {suite_run.BOOT_ID}")
     ]
     assert len(boot) == 2
-    assert all(suite_run.real_nids_command(asked) in c for c in boot)
+    assert all(real_nids.write_command(asked) in c for c in boot)
     stdin = guest.calls[-1][2]
     assert stdin is not None
     assert (suite_run.REAL_NIDS_MARK in stdin.splitlines()) is asked
 
 
+class _Nodes(FakeGuest):
+    """Guests of which *on* have real NIDs on."""
+
+    def __init__(self, *on: str) -> None:
+        super().__init__()
+        self.on = on
+
+    def __call__(
+        self, node: str, command: str, **kw: Any
+    ) -> subprocess.CompletedProcess:
+        r = super().__call__(node, command, **kw)
+        if command.endswith(f"cat {suite_run.BOOT_ID}"):
+            r.stdout = f"boot-{node}\n"
+            if real_nids.READ in command and node in self.on:
+                r.stdout = f"{real_nids.SAID}\n{r.stdout}"
+        return r
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_run_without_the_option_follows_the_nodes(
+    vm_target: suite_run.SuiteTarget,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    on: bool,
+) -> None:
+    """It used to turn a setting off that a mount had turned on.  The
+    run's record then says what the nodes did, not what was typed."""
+    vm_target.nodes = ["co1-single", "co1-oss"]
+    guest = _Nodes(*vm_target.nodes if on else ())
+    monkeypatch.setattr(suite_run, "_ssh", guest)
+    monkeypatch.setattr(
+        suite_run.vm_claim, "require_all", lambda vms, verb: None
+    )
+    assert suite_run.cmd_suite_run(_run_args()) == 0
+    for asked in (True, False):
+        write = real_nids.write_command(asked)
+        assert not any(write in c for _, c, _ in guest.calls)
+    _, launch, script = guest.calls[-1]
+    assert script is not None
+    assert "co1-oss=boot-co1-oss" in launch
+    assert (suite_run.REAL_NIDS_MARK in script.splitlines()) is on
+    assert ("/real-nids kept" in script) is on
+    assert (real_nids.KEPT in capsys.readouterr().err) is on
+
+
+def test_a_run_refuses_nodes_that_differ(
+    vm_target: suite_run.SuiteTarget,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vm_target.nodes = ["co1-single", "co1-oss"]
+    guest = _Nodes("co1-oss")
+    monkeypatch.setattr(suite_run, "_ssh", guest)
+    monkeypatch.setattr(
+        suite_run.vm_claim, "require_all", lambda vms, verb: None
+    )
+    with pytest.raises(SystemExit):
+        suite_run.cmd_suite_run(_run_args())
+    err = capsys.readouterr().err
+    assert "on on co1-oss but not on co1-single" in err
+    assert not any("keyctl" in c for _, c, _ in guest.calls)
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_the_error_of_a_kept_setting_says_where_it_is_from(
+    tmp_path: Path, kept: bool
+) -> None:
+    (tmp_path / "hook").write_text(suite_run.REAL_NIDS_HOOK)
+    fake = "comma_list() { :; }; all_nodes() { :; }; do_nodes() { echo 0@lo; }"
+    how = "kept" if kept else "given"
+    r = subprocess.run(
+        ["bash", "-ec", f"{fake}; . ./hook ./out {how}"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 1
+    assert "Gerrit 73312" in r.stderr
+    assert (real_nids.KEPT in r.stderr) is kept
+
+
 def test_timewarp_sets_it_in_the_run_script() -> None:
     script = _script(timewarp=True, real_nids=True)
-    assert suite_run.real_nids_command(True) in script.splitlines()
+    assert real_nids.write_command(True) in script.splitlines()
     script = _script(timewarp=True)
-    assert suite_run.real_nids_command(False) in script.splitlines()
+    assert real_nids.write_command(False) in script.splitlines()
 
 
 @pytest.mark.parametrize(
@@ -149,18 +236,28 @@ def test_its_runs_are_not_learned_but_recorded(
     )
 
 
+@pytest.mark.parametrize(
+    ("words", "asked"),
+    [
+        ([], None),
+        (["--real-nids"], True),
+        # As the queue.json of an older ltvm has it when it was not given.
+        (["--no-real-nids"], False),
+    ],
+)
 def test_queue_keeps_it_and_passes_it_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    words: list[str],
+    asked: bool | None,
 ) -> None:
     from tests.test_parser_coverage import ltvm
     from tests.test_suite_plan import _script as suite_script
     from tests.test_suite_plan import _tree
 
     tree = _tree(tmp_path, {"sanity.sh": suite_script(["1"])})
-    argv = ["suite", "queue", "sanity", "--lustre-tree", str(tree)]
-    parse = ltvm.build_parser().parse_args
-    assert queue_command.config_from_args(parse(argv))["real_nids"] is False
-    cfg = queue_command.config_from_args(parse([*argv, "--real-nids"]))
+    argv = ["suite", "queue", "sanity", "--lustre-tree", str(tree), *words]
+    cfg = queue_command.config_from_args(ltvm.build_parser().parse_args(argv))
     # --resume reads the config back from queue.json.
     cfg = json.loads(json.dumps(cfg))
     got: list[dict[str, Any]] = []
@@ -172,4 +269,4 @@ def test_queue_keeps_it_and_passes_it_on(
     ops = queue_ops.Ops(cfg, tmp_path)
     job = Job(id="1", suite="sanity", tests=None)
     ops.start("tt-q1", job, "sanity.1")
-    assert got[0]["real_nids"] is True
+    assert got[0]["real_nids"] is asked

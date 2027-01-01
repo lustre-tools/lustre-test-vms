@@ -22,7 +22,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import NoReturn, TypeVar
 
-from . import admission, deploy, host_dump, nvme_pi, remote_host, vm_claim
+from . import (
+    admission,
+    deploy,
+    host_dump,
+    nvme_pi,
+    real_nids,
+    remote_host,
+    vm_claim,
+)
 from .cli.util import died_as_error
 from .deploy import _LUSTRE_MOUNTS, ROLE_FSTYPES, UNMOUNT_CLIENTS
 from .qemu_run import die, is_running
@@ -53,6 +61,8 @@ class MountOptions:
     server_only: bool = False
     # Mount the targets as the disks hold them.
     no_format: bool = False
+    # None leaves the nodes' setting as it is.
+    real_nids: bool | None = None
 
     @classmethod
     def of(cls, args: argparse.Namespace) -> MountOptions:
@@ -62,6 +72,7 @@ class MountOptions:
             timeout=getattr(args, "mount_timeout", timeout),
             server_only=bool(getattr(args, "server_only", False)),
             no_format=bool(getattr(args, "no_format", False)),
+            real_nids=getattr(args, "real_nids", None),
         )
 
 
@@ -121,7 +132,8 @@ class _NodeWatch:
 
     def check(self, script: str) -> None:
         """Die if a node panicked since the watch began, or its QEMU
-        exited."""
+        exited.  For one thread only: a console's saw() uses up the
+        marker it finds."""
         for vm, console in self.nodes:
             if console.saw(host_dump.PANIC_MARKER):
                 die(
@@ -326,6 +338,18 @@ def require_whole(c: ClusterInfo, doing: str) -> None:
         )
 
 
+def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
+    """Refuse what the end of a deploy would, before its build, which
+    takes minutes."""
+    if args.mount:
+        require_whole(c, "mount")
+    elif getattr(args, "real_nids", None):
+        die(
+            "--real-nids needs --mount: only a mount shows whether this "
+            "Lustre uses them"
+        )
+
+
 # In the tests directory: does its cfg/local.sh describe a cluster?
 HAS_BLOCK = f"grep -q '^{CLUSTER_BLOCK_BEGIN}' cfg/local.sh"
 
@@ -346,6 +370,8 @@ class _Found:
 
     # The nodes that have Lustre loaded or mounted.
     up: list[str]
+    # Which nodes have real NIDs on.
+    real_nids: dict[str, bool]
     # The MDTs and OSTs that llmount.sh will set up, and whether any is
     # on ZFS, by the cfg/local.sh it reads.
     targets: int
@@ -361,6 +387,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
     up = (
         "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || "
         f'[ -n "$({_LUSTRE_MOUNTS})" ]; then echo up; fi; '
+        f"{real_nids.READ}; "
     )
     fstypes = " ".join(f"${v}" for v in ("FSTYPE", *ROLE_FSTYPES.values()))
     read = (
@@ -401,6 +428,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
     mine = said[runner.name]
     return _Found(
         up=[n for n, words in said.items() if "up" in words],
+        real_nids={n: real_nids.SAID in words for n, words in said.items()},
         targets=sum(int(n) for n in mine.get("targets", []) if n.isdigit()),
         zfs="zfs" in mine.get("backends", []),
     )
@@ -422,9 +450,15 @@ def _write_config(c: ClusterInfo, os_family: str) -> None:
 
 
 def _take_down(
-    c: ClusterInfo, libdir: str, watch: _NodeWatch, up: list[str], limit: int
+    c: ClusterInfo,
+    libdir: str,
+    watch: _NodeWatch,
+    up: list[str],
+    limit: int,
+    then: str,
 ) -> None:
-    """Take down what an earlier mount left, and free the disks.
+    """Take down what an earlier mount left, free the disks, and run
+    *then* on every node.
 
     As an unmount does it, from the same node, when any node has Lustre
     up; its test-framework setup alone takes a second.  Then every node
@@ -436,7 +470,7 @@ def _take_down(
     print(f"Cleaning up previous Lustre state on {c.name}...", flush=True)
     if up:
         deploy.unmount_clients(others)
-        script = premount_cleanup_script(libdir)
+        script = f"{premount_cleanup_script(libdir)}; {then}"
         try:
             watch.run(local, script, "llmountcleanup.sh", limit, quiet=True)
         except subprocess.TimeoutExpired:
@@ -450,7 +484,11 @@ def _take_down(
 
     def sweep(name: str) -> None:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            run_ssh(_ssh_host(name), premount_sweep_script(), timeout=180)
+            run_ssh(
+                _ssh_host(name),
+                f"{premount_sweep_script()}; {then}",
+                timeout=180,
+            )
 
     _each(others, sweep)
     watch.check("the cleanup before a mount")
@@ -512,11 +550,25 @@ def _run(
         raise ScriptFailed(script, rc)
 
 
+class _NotReal(RuntimeError):
+    """Real NIDs are on, and a node does not use them."""
+
+
+# What _check() asks a node besides its mounts when real NIDs are on.
+_LNET_DIST = "/sys/module/lnet/parameters/local_nid_dist_zero"
+_REAL_NIDS = f"echo dist $(cat {_LNET_DIST}); {real_nids.IMPORTS}; "
+
+
 def _check(
-    c: ClusterInfo, o: MountOptions, runner: ClusterNode, targets: int
+    c: ClusterInfo,
+    o: MountOptions,
+    runner: ClusterNode,
+    targets: int,
+    real: bool,
 ) -> None:
     """Die unless the targets, and unless servers-only a client on
-    *runner*, are mounted; and drop the nodes' page cache.
+    *runner*, are mounted; and drop the nodes' page cache.  With *real*,
+    raise _NotReal unless they use real NIDs.
 
     llmount.sh's exit status is not enough: one that does not know an
     option may print its usage and exit 0, or ignore it and mount
@@ -524,25 +576,24 @@ def _check(
     """
     # A servers-only mount leaves the clients to whatever they hold.
     nodes = [n for n in c.get_nodes() if n.is_server or not o.server_only]
+    asked = _REAL_NIDS if real else ""
+    command = f"{_COUNT_MOUNTS}; {asked}{DROP_PAGE_CACHE}"
     t0 = time.monotonic()
 
-    def ask(name: str) -> tuple[int, int, str]:
+    def ask(name: str) -> tuple[int, int, list[str], str]:
         try:
-            r = run_ssh(
-                _ssh_host(name),
-                f"{_COUNT_MOUNTS}; {DROP_PAGE_CACHE}",
-                timeout=60,
-            )
+            r = run_ssh(_ssh_host(name), command, timeout=60)
         except subprocess.TimeoutExpired as e:
             die(f"cannot read the Lustre mounts on {name}: {e}")
         why = (r.stderr or "").strip() or f"rc={r.returncode}"
-        counts = r.stdout.split()
-        if len(counts) != 2:
+        counts, *rest = r.stdout.splitlines() or [""]
+        if len(counts.split()) != 2:
             die(
                 f"cannot read the Lustre mounts on {name} "
                 f"(rc={r.returncode}): {why}"
             )
-        return int(counts[0]), int(counts[1]), why if r.returncode else ""
+        held, clients = map(int, counts.split())
+        return held, clients, rest, why if r.returncode else ""
 
     said = _each([n.name for n in nodes], ask)
     # An MGT that is not MDT0 is a target too.
@@ -562,8 +613,10 @@ def _check(
             f"the mount exited 0, but {' and '.join(problems)}; the output "
             f"above says why"
         )
+    if real:
+        _check_real_nids({name: rest for name, (_, _, rest, _) in said.items()})
     dropped = []
-    for name, (_, _, kept) in said.items():
+    for name, (_, _, _, kept) in said.items():
         if kept:
             print(
                 f"  warning: could not drop the page cache on {name}: {kept}",
@@ -576,6 +629,22 @@ def _check(
             f"  Dropped the page cache on {', '.join(dropped)} "
             f"({time.monotonic() - t0:.1f}s)"
         )
+
+
+def _check_real_nids(said: dict[str, list[str]]) -> None:
+    """Raise _NotReal unless each node, by what _REAL_NIDS printed on it,
+    loaded LNet with the setting and has every import on a real NID."""
+    for name, lines in sorted(said.items()):
+        if "dist 0" not in lines:
+            raise _NotReal(f"LNet on {name} loaded without {real_nids.CONF}")
+        imports = "\n".join(lines)
+        if not real_nids.connected(imports):
+            raise _NotReal(
+                f"this Lustre still connects over 0@lo on {name}: "
+                f"{real_nids.NEEDS}"
+                if "0@lo" in imports
+                else f"no import is connected on {name}"
+            )
 
 
 def _check_pi(c: ClusterInfo, o: MountOptions, runner: str, lib: str) -> None:
@@ -618,12 +687,94 @@ def mount(
     if limit is None:
         limit = llmount_timeout(found.targets, zfs=found.zfs)
     watch = _NodeWatch([n.name for n in c.get_nodes()])
-    _take_down(c, libdir, watch, found.up, limit)
-    _run(c, watch, runner, script, command, limit)
-    _check(c, o, runner, found.targets)
-    _check_pi(c, o, runner.name, libdir)
+    with _real_nids(c, o, found.real_nids) as (real, write):
+        _take_down(c, libdir, watch, found.up, limit, write)
+        _run(c, watch, runner, script, command, limit)
+        _check(c, o, runner, found.targets, real)
+        _check_pi(c, o, runner.name, libdir)
     what = "Lustre servers" if o.server_only else "Lustre"
     print(f"{what} mounted on {c.name}")
+
+
+@contextlib.contextmanager
+def _real_nids(
+    c: ClusterInfo, o: MountOptions, was: dict[str, bool]
+) -> Iterator[tuple[bool, str]]:
+    """Goes around a mount that turns real NIDs on or off, or leaves them
+    as they were.  Gives whether they are on, and the shell that sets each
+    node's while no Lustre module is loaded.
+
+    A mount that fails puts the nodes' settings back.  One that fails
+    because this Lustre does not use real NIDs is taken down first, since
+    what is mounted then is what the option is there to avoid.
+    """
+    real = o.real_nids
+    if real is None:
+        try:
+            real = real_nids.on_everywhere(was)
+        except ValueError as e:
+            die(str(e))
+        if real:
+            print(f"{c.name}: {real_nids.KEPT}")
+    changed = [name for name, on in was.items() if on != real]
+
+    def put_back(name: str) -> None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            command = real_nids.write_command(was[name])
+            run_ssh(_ssh_host(name), command, timeout=60)
+
+    try:
+        yield real, real_nids.write_command(real) if changed else "true"
+    except _NotReal as e:
+        try:
+            unmount(c)
+            now = "Lustre is unmounted again"
+        except (RuntimeError, SystemExit):
+            now = "unmounting Lustre again failed"
+        _each(changed, put_back)
+        die(
+            f"{e}\n  {now}; "
+            + ("real NIDs are off, as before" if changed else real_nids.KEPT)
+        )
+    except BaseException:
+        _each(changed, put_back)
+        raise
+    if changed:
+        print(
+            f"{c.name}: real NIDs are {'on until --no-real-nids' if real else 'off'}"
+        )
+
+
+def after_deploy(
+    c: ClusterInfo, args: argparse.Namespace, os_family: str
+) -> None:
+    """End a deploy: mount if it was asked to."""
+    o = MountOptions.of(args)
+    if args.mount:
+        mount(c, o, os_family)
+    else:
+        _leave_unmounted(c, o)
+
+
+def _leave_unmounted(c: ClusterInfo, o: MountOptions) -> None:
+    """Turn real NIDs off if asked to, or else say so if they are on."""
+    command = real_nids.READ
+    if o.real_nids is not None:
+        command = real_nids.write_command(o.real_nids)
+
+    def ask(name: str) -> bool:
+        try:
+            r = run_ssh(_ssh_host(name), command, timeout=60)
+        except subprocess.TimeoutExpired as e:
+            die(f"cannot set or read real NIDs on {name}: {e}")
+        return real_nids.SAID in r.stdout
+
+    said = _each([n.name for n in c.get_nodes()], ask)
+    if on := sorted(name for name, is_on in said.items() if is_on):
+        print(
+            f"  {', '.join(on)}: {real_nids.KEPT}.  Only a mount by ltvm "
+            f"checks that this Lustre uses them."
+        )
 
 
 def unmount(c: ClusterInfo, timeout: int | None = None) -> None:

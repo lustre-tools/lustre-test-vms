@@ -1162,9 +1162,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     if isinstance(vm, int):
         return vm
     node = load_nodes(vm.name, "vm")
-    if args.mount:
-        # mount() refuses it too, but the build comes first.
-        lustre_mount.require_whole(node, "mount")
+    lustre_mount.before_deploy(node, args)
     guest = _resolve_guest(args, vm)
     if isinstance(guest, int):
         return guest
@@ -1211,11 +1209,8 @@ def cmd_deploy(args: argparse.Namespace) -> int:
                     f'(auster -r), or fails with "has not been formatted '
                     f'with mkfs.lustre".'
                 )
-        if args.mount:
-            with _stdout_to_stderr(use_json):
-                lustre_mount.mount(
-                    node, lustre_mount.MountOptions.of(args), guest.os_family
-                )
+        with _stdout_to_stderr(use_json):
+            lustre_mount.after_deploy(node, args, guest.os_family)
 
     # The success envelope.  Every print of this command is
     # `if not use_json`-guarded and there was no final _output, so

@@ -54,6 +54,7 @@ from . import (
     mount_state,
     power_api,
     random_order,
+    real_nids,
     run_console,
     run_record,
     suite_require,
@@ -229,7 +230,8 @@ SHORT_TIMEOUTS_CONF = "/etc/modprobe.d/ltvm-short-timeouts.conf"
 SHORT_TIMEOUTS_OPTIONS = "options ptlrpc ldlm_enqueue_min=20"
 SHORT_TIMEOUTS_ENV = "RECOVERY_TIMEOUT=5"
 SHORT_TIMEOUTS_MARK = "# ltvm short timeouts"
-SHORT_TIMEOUTS_RC = 3
+# As real_nids.write_command(), which boot_ids() runs beside it.
+SHORT_TIMEOUTS_RC = real_nids.CANNOT_WRITE
 
 # Guest seconds a timewarp run may skip between test-framework progress
 # lines before the clock returns to ordinary time.
@@ -255,42 +257,25 @@ def short_timeouts_env(env: Sequence[str] | None) -> list[str]:
     return env
 
 
-# --real-nids: a node reaches its own NIDs through their LND (socklnd,
-# o2iblnd) instead of 0@lo, so one VM's Lustre traffic runs the network
-# code.  The LNet option is set as the short timeouts are.  A Lustre
-# without LU-21736, which makes LNetDist() rank 0@lo last, still picks it
-# where the MGS shares the node, so every run checks its imports.
-REAL_NIDS_CONF = "/etc/modprobe.d/ltvm-real-nids.conf"
-REAL_NIDS_OPTIONS = "options lnet local_nid_dist_zero=0"
+# In the run.sh of a run with real NIDs on.
 REAL_NIDS_MARK = "# ltvm real nids"
 # Sourced by the run's copy of auster after setup_if_needed.  $1 is the
-# file to keep each node's connections in.
-REAL_NIDS_HOOK = r"""do_nodes $(comma_list $(all_nodes)) \
-	"lctl get_param -n '*.*.import' 2>/dev/null |
-		grep -o 'current_connection:.*' | sort | uniq -c" > $1 2>&1 || true
+# file to keep each node's connections in, and $2 is "kept" for a run that
+# follows the VM's setting.
+REAL_NIDS_HOOK = rf"""do_nodes $(comma_list $(all_nodes)) \
+	"{real_nids.IMPORTS}" > $1 2>&1 || true
 if grep -q '0@lo' $1 || ! grep -q 'current_connection:.*@' $1; then
 	echo "ltvm: --real-nids: this Lustre still connects over 0@lo:" >&2
 	cat $1 >&2
-	echo "ltvm: it needs LU-21736, which ranks 0@lo last when lnet's" \
-		"local_nid_dist_zero=0 (docs/REAL_NIDS.md)" >&2
+	echo "ltvm: {real_nids.NEEDS}" >&2
+	[[ $2 != kept ]] || echo "ltvm: {real_nids.KEPT}" >&2
 	exit 1
 fi
 """
 
 
-def real_nids_command(real: bool) -> str:
-    """Shell that sets or clears the node's LNet option for the run; it
-    exits SHORT_TIMEOUTS_RC if it cannot."""
-    if not real:
-        return f"rm -f {REAL_NIDS_CONF}"
-    return (
-        f"echo {shlex.quote(REAL_NIDS_OPTIONS)} > {REAL_NIDS_CONF}"
-        f" || exit {SHORT_TIMEOUTS_RC}"
-    )
-
-
 def real_nids_run(dest: Path) -> bool:
-    """Whether the collected run in *dest* ran with --real-nids."""
+    """Whether the collected run in *dest* had real NIDs on."""
     try:
         return REAL_NIDS_MARK in (dest / "run.sh").read_text()
     except OSError:
@@ -499,7 +484,8 @@ class RunOptions:
     env: Sequence[str] = ()
     slow: bool = False
     short_timeouts: bool = False
-    real_nids: bool = False
+    # None follows the nodes' setting, which start() looks up.
+    real_nids: bool | None = None
     # Log every node's waits (wait_census).
     census: bool = False
     # Skip idle guest time.  No budget means TIMEWARP_BUDGET.
@@ -588,7 +574,7 @@ def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
         f'"$timewarp_python" {d}/guest.py --reset --keep-active',
         layout,
         timeouts_command(options.short_timeouts),
-        real_nids_command(options.real_nids),
+        real_nids.write_command(bool(options.real_nids)),
         ")",
         f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
         f"echo rc=125 > {d}/done; exit 125; }}",
@@ -619,7 +605,7 @@ def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
 
 
 def _auster_copy_lines(
-    d: str, options: RunOptions, check_pi: bool
+    d: str, options: RunOptions, check_pi: bool, kept_nids: bool
 ) -> list[str]:
     """The lines that write the run's copy of auster, which has hooks
     around its setup and in place of its cleanup, and the files the hooks
@@ -641,7 +627,8 @@ def _auster_copy_lines(
             REAL_NIDS_HOOK.rstrip("\n"),
             "LTVM_NIDS",
         ]
-        setup_hooks.append(f". {d}/real-nids.sh {d}/real-nids")
+        whose = "kept" if kept_nids else "given"
+        setup_hooks.append(f". {d}/real-nids.sh {d}/real-nids {whose}")
     cleanup_hook = ""
     if options.keep_mounted and not options.fresh_mount:
         # Sample the mount settings after setup and before cleanup so
@@ -718,6 +705,7 @@ def run_script(
     layout: str = "",
     check_pi: bool = False,
     trim_targets: bool = False,
+    kept_nids: bool = False,
 ) -> str:
     """The run.sh a suite run executes in the guest.
 
@@ -725,6 +713,7 @@ def run_script(
     shell that writes its disks into cfg/local.sh, which a timewarp run
     does under its own lock.  *check_pi* checks the mount for NVMe PI.
     *trim_targets* trims the targets after the subtests that fill them.
+    *kept_nids*: real NIDs are on by an earlier command.
     """
     if options.mount_only and not options.keep_mounted:
         raise ValueError("mount_only needs keep_mounted")
@@ -759,7 +748,7 @@ def run_script(
         lines += ltsh_preflight.install(d, options.header_checks)
         assigns += ltsh_preflight.env(d)
     lines += _mount_lines(d, options, assigns)
-    lines += _auster_copy_lines(d, options, check_pi)
+    lines += _auster_copy_lines(d, options, check_pi, kept_nids)
     if (
         trim_targets
         and not options.mount_only
@@ -1108,11 +1097,13 @@ def _uptime_and_boot(node: str) -> tuple[int | None, str | None]:
     return up, (lines[1] if len(lines) > 1 else None)
 
 
-def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
+def boot_ids(
+    nodes: list[str], before: str = "", said: dict[str, str] | None = None
+) -> dict[str, str]:
     """Each node's boot_id, leaving out any that does not answer.
 
     *before* runs first on each node in the same ssh (timeouts_command,
-    real_nids_command);
+    real_nids.write_command), and what it prints goes in *said*;
     RuntimeError if it exits SHORT_TIMEOUTS_RC there."""
     out = {}
     for n in nodes:
@@ -1131,9 +1122,11 @@ def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
             )
         if r.returncode == 125 and before:
             raise RuntimeError(f"{n}: {(r.stderr or '').strip()}")
-        b = (r.stdout or "").strip()
+        text, _, b = (r.stdout or "").strip().rpartition("\n")
         if r.returncode == 0 and b:
             out[n] = b
+            if said is not None:
+                said[n] = text
     return out
 
 
@@ -1956,6 +1949,21 @@ def _ensure_layout(
         die(str(e))
 
 
+def _nodes_nids(
+    t: SuiteTarget, options: RunOptions, said: dict[str, str]
+) -> RunOptions:
+    """*options* for a run that was not told about real NIDs, with what
+    the nodes have, as real_nids.READ printed it on each."""
+    on = {n: real_nids.SAID in text.split() for n, text in said.items()}
+    try:
+        real = real_nids.on_everywhere(on)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from None
+    if real:
+        print(f"note: {t.name}: {real_nids.KEPT}", file=sys.stderr)
+    return replace(options, real_nids=real)
+
+
 _Start = Callable[[SuiteTarget, str, str, RunOptions], None]
 
 
@@ -2011,10 +2019,15 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
     boots = {}
+    follow = options.real_nids is None
+    said: dict[str, str] = {}
     if options.timewarp:
+        # run.sh writes the setting, under the guest's clock lock.
         boots = boot_ids(
             t.nodes,
-            before=active_run_check() + run_console.note_command(run_id),
+            before=f"{active_run_check()}{real_nids.READ}\n"
+            + run_console.note_command(run_id),
+            said=said,
         )
     layout = ""
     # A fork inherits the layout its template mounted.
@@ -2056,15 +2069,6 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
                     )
     if options.short_timeouts:
         options = replace(options, env=short_timeouts_env(options.env))
-    script = run_script(
-        run_id,
-        libdir,
-        suite,
-        options,
-        layout=layout,
-        check_pi=check_pi,
-        trim_targets=trim_targets,
-    )
     if options.census:
         start_census(t, run_id, libdir)
     if t.kind == "cluster" and not (
@@ -2075,18 +2079,32 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
         from .deploy import unmount_clients
 
         unmount_clients(t.nodes)
-    if options.timewarp:
-        script = payload(exec_vm, script)
-    else:
+    if not options.timewarp:
+        nids = real_nids.READ
+        if options.real_nids is not None:
+            nids = real_nids.write_command(options.real_nids)
         boots = boot_ids(
             t.nodes,
             before=(_CHECK_CLOCK if t.kind == "cluster" else "")
             + timeouts_command(options.short_timeouts)
-            + "\n"
-            + real_nids_command(options.real_nids)
-            + "\n"
+            + f"\n{nids}\n"
             + run_console.note_command(run_id),
+            said=said,
         )
+    if follow:
+        options = _nodes_nids(t, options, said)
+    script = run_script(
+        run_id,
+        libdir,
+        suite,
+        options,
+        layout=layout,
+        check_pi=check_pi,
+        trim_targets=trim_targets,
+        kept_nids=follow and bool(options.real_nids),
+    )
+    if options.timewarp:
+        script = payload(exec_vm, script)
     r = _ssh(
         t.exec_node,
         launch_command(run_id, boots, timewarp=options.timewarp),
@@ -2606,7 +2624,7 @@ def _run_suite(args: argparse.Namespace) -> int:
                 reformat=not args.no_reformat,
                 slow=args.slow,
                 short_timeouts=getattr(args, "short_timeouts", False),
-                real_nids=getattr(args, "real_nids", False),
+                real_nids=getattr(args, "real_nids", None),
                 timewarp=timewarp,
                 timewarp_budget=budget,
                 random_seed=seed,

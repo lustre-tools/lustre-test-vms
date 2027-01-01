@@ -28,10 +28,10 @@ def cmd_mount(args: argparse.Namespace) -> int:
     use_json = args.json
     action = "unmount" if args.cleanup else "mount"
     for option in MOUNT_OPTIONS if args.cleanup else ():
-        if getattr(args, option.name, None):
-            return _error(
-                f"{option.flags[0]} has no effect with --cleanup", use_json
-            )
+        value = getattr(args, option.name, None)
+        if value or (value is False and option.spelling == "tristate"):
+            (typed,) = option.words(value)
+            return _error(f"{typed} has no effect with --cleanup", use_json)
     try:
         with _stdout_to_stderr(use_json):
             _act(args, action)
