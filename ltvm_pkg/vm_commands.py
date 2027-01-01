@@ -3461,63 +3461,56 @@ def cmd_exec(args: argparse.Namespace) -> int:
     if not args.exec_command:
         _die_on_stdout("vm exec requires a command to run")
     vm_claim.require(args.name, "run commands on")
-    vm = VMInfo.load(args.name)
+    use_json = bool(getattr(args, "json", False))
+    command = remote_command(args.exec_command)
+    r, why = exec_on(
+        VMInfo.load(args.name), command, args.timeout, use_json=use_json
+    )
+    if why and not (use_json and r["timed_out"]):
+        _die_on_stdout(why, r["rc"])
+    if use_json:
+        doc = {"name": args.name, "command": command, **r}
+        print(json.dumps(doc, indent=2))
+    return int(r["rc"])
+
+
+def remote_command(argv: list[str]) -> str:
+    """One argument is a command line the user already quoted; several
+    are an argv, which has to survive the remote shell's re-parse."""
+    return argv[0] if len(argv) == 1 else shlex.join(argv)
+
+
+def exec_on(
+    vm: VMInfo, command: str, timeout: int, *, use_json: bool
+) -> tuple[dict[str, Any], str]:
+    """Run *command* on *vm* for `vm exec` and `cluster exec`: what their
+    JSON says about it, and why ltvm gave up, or "".  Without *use_json*
+    the output goes to the terminal as it comes, with the hint."""
+
+    def gave_up(rc: int, why: str) -> tuple[dict[str, Any], str]:
+        timed_out = rc == EXIT_TIMEOUT
+        r = {"rc": rc, "timed_out": timed_out, "stdout": "", "stderr": why}
+        return r, why
 
     # A cluster node on another host has no QEMU here: ssh, which goes
     # through that host, finds out whether it is up.
     if not remote_host.host_of(vm) and not is_running(vm):
-        _die_on_stdout(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
-    # One argument is a command line the user already quoted; several
-    # are an argv, which has to survive the remote shell's re-parse.
-    if len(args.exec_command) == 1:
-        command = args.exec_command[0]
-    else:
-        command = shlex.join(args.exec_command)
-    use_json = bool(getattr(args, "json", False))
+        return gave_up(EXIT_UNREACHABLE, f"VM '{vm.name}' not running")
+    stream = None if use_json else sys.stdout
     try:
-        # Text mode streams, so a long command shows progress as it runs.
-        r = run_ssh(
-            vm.ssh_host,
-            command,
-            timeout=args.timeout,
-            stream=None if use_json else sys.stdout,
-        )
+        r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
     except subprocess.TimeoutExpired:
-        if use_json:
-            print(
-                json.dumps(
-                    {
-                        "name": args.name,
-                        "command": command,
-                        "rc": EXIT_TIMEOUT,
-                        "timed_out": True,
-                        "stdout": "",
-                        "stderr": f"timeout after {args.timeout}s",
-                    },
-                    indent=2,
-                )
-            )
-            return EXIT_TIMEOUT
-        die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)
-    hint = _connection_lost_hint(args.name, r.returncode, r.stderr)
-    if use_json:
-        print(
-            json.dumps(
-                {
-                    "name": args.name,
-                    "command": command,
-                    "rc": r.returncode,
-                    "timed_out": False,
-                    "stdout": r.stdout or "",
-                    "stderr": r.stderr or "",
-                    **({"hint": hint} if hint else {}),
-                },
-                indent=2,
-            )
-        )
-    elif hint:
+        return gave_up(EXIT_TIMEOUT, f"timeout after {timeout}s")
+    hint = _connection_lost_hint(vm.name, r.returncode, r.stderr)
+    if hint and not use_json:
         print(hint, file=sys.stderr)
-    return r.returncode
+    return {
+        "rc": r.returncode,
+        "timed_out": False,
+        "stdout": r.stdout or "",
+        "stderr": r.stderr or "",
+        **({"hint": hint} if hint else {}),
+    }, ""
 
 
 def _connection_lost_hint(

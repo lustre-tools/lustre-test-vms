@@ -4486,6 +4486,8 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
     `command` is the argv.  It is not the argparse namespace: there the
     argv is `exec_command` and `command` is the subcommand name.
     """
+    from .vm_commands import exec_on, remote_command
+
     cluster = ClusterInfo.load(args.name)
     target = args.target
     nodes = cluster.get_nodes()
@@ -4503,87 +4505,31 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
         )
         raise AssertionError("unreachable")
 
-    # Two idioms the user might type:
-    #   ltvm cluster exec co2 oss 'lctl dl'     -> argv=['lctl dl']
-    #   ltvm cluster exec co2 oss lctl dl       -> argv=['lctl', 'dl']
-    #
-    # shlex.join unconditionally quotes each arg, so the first form
-    # becomes "'lctl dl'" -- a single shell token the remote bash
-    # reads as a command name containing a space ("lctl dl: command
-    # not found", rc=127).  When the argv is already one pre-joined
-    # shell string (the user did the quoting), pass it verbatim;
-    # otherwise safely quote each argv element so spaces / globs /
-    # quotes inside individual args survive transport.
-    if len(args.command) == 1:
-        command = args.command[0]
-    else:
-        command = shlex.join(args.command)
+    command = remote_command(args.command)
     use_json = bool(getattr(args, "json", False))
     multi = len(matches) > 1
     worst = 0
-    # Under --json the per-node output is collected and emitted as one
-    # document at the end rather than streamed: a caller parsing stdout
-    # cannot use a stream of remote command output interleaved with
-    # "--- node ---" separators.  The human path is unchanged, and
-    # still streams.
+    # One document at the end: the output of several nodes as it comes is
+    # of no use to a program.
     results: list[dict[str, Any]] = []
     vm_claim.require_all([n.name for n in matches], "run commands on")
     for node in matches:
-        vm = VMInfo.load(node.name)
         if multi and not use_json:
             print(f"--- {node.name} ---")
-        try:
-            r = run_ssh(vm.ssh_host, command, timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            if not multi and not use_json:
-                die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)
-            results.append(
-                {
-                    "node": node.name,
-                    "rc": EXIT_TIMEOUT,
-                    "timed_out": True,
-                    "stdout": "",
-                    "stderr": f"timeout after {args.timeout}s",
-                }
-            )
-            if not use_json:
-                print(
-                    f"{node.name}: timeout after {args.timeout}s",
-                    file=sys.stderr,
-                )
-            worst = EXIT_TIMEOUT
-            continue
-        results.append(
-            {
-                "node": node.name,
-                "rc": r.returncode,
-                "timed_out": False,
-                "stdout": r.stdout or "",
-                "stderr": r.stderr or "",
-            }
-        )
-        if not use_json:
-            if r.stdout:
-                print(r.stdout, end="")
-            if r.stderr:
-                print(r.stderr, end="", file=sys.stderr)
+        vm = VMInfo.load(node.name)
+        r, why = exec_on(vm, command, args.timeout, use_json=use_json)
+        if why and not use_json:
+            if not multi:
+                die(why, r["rc"])
+            print(f"{node.name}: {why}", file=sys.stderr)
+        results.append({"node": node.name, **r})
         # Exit non-zero if any node did; a role-wide command that
         # failed somewhere must not look like a clean run.
-        if r.returncode != 0 and worst == 0:
-            worst = r.returncode
+        if r["timed_out"] or worst == 0:
+            worst = r["rc"]
     if use_json:
-        print(
-            json.dumps(
-                {
-                    "cluster": args.name,
-                    "target": target,
-                    "command": command,
-                    "rc": worst,
-                    "nodes": results,
-                },
-                indent=2,
-            )
-        )
+        doc = {"cluster": args.name, "target": target, "command": command}
+        print(json.dumps({**doc, "rc": worst, "nodes": results}, indent=2))
     sys.exit(worst)
 
 

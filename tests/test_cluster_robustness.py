@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_cluster
+from ltvm_pkg import vm_cluster, vm_commands
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 
 
@@ -83,6 +84,10 @@ class TestClusterInfoResilience:
 
 
 class TestClusterExecFansOutAcrossRole:
+    @pytest.fixture(autouse=True)
+    def _up(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(vm_commands, "is_running", lambda vm: True)
+
     def _cluster(self) -> MagicMock:
         ci = MagicMock()
         ci.get_nodes.return_value = [
@@ -97,7 +102,7 @@ class TestClusterExecFansOutAcrossRole:
         which reads as "the whole role is healthy"."""
         seen: list[str] = []
 
-        def fake_run_ssh(ip, cmd, timeout=None):
+        def fake_run_ssh(ip, cmd, timeout=None, stream=None):
             seen.append(ip)
             return MagicMock(returncode=0, stdout="ok\n", stderr="")
 
@@ -113,7 +118,7 @@ class TestClusterExecFansOutAcrossRole:
                 "load",
                 side_effect=lambda n: VMInfo(n, f"ip-{n}"),
             ),
-            patch.object(vm_cluster, "run_ssh", side_effect=fake_run_ssh),
+            patch.object(vm_commands, "run_ssh", side_effect=fake_run_ssh),
             pytest.raises(SystemExit) as exc,
         ):
             vm_cluster.cmd_cluster_exec(args)
@@ -122,7 +127,7 @@ class TestClusterExecFansOutAcrossRole:
         assert seen == ["ip-co2-oss1", "ip-co2-oss2"]
 
     def test_failure_on_any_node_is_reported(self) -> None:
-        def fake_run_ssh(ip, cmd, timeout=None):
+        def fake_run_ssh(ip, cmd, timeout=None, stream=None):
             rc = 1 if ip.endswith("oss2") else 0
             return MagicMock(returncode=rc, stdout="", stderr="")
 
@@ -138,16 +143,56 @@ class TestClusterExecFansOutAcrossRole:
                 "load",
                 side_effect=lambda n: VMInfo(n, f"ip-{n}"),
             ),
-            patch.object(vm_cluster, "run_ssh", side_effect=fake_run_ssh),
+            patch.object(vm_commands, "run_ssh", side_effect=fake_run_ssh),
             pytest.raises(SystemExit) as exc,
         ):
             vm_cluster.cmd_cluster_exec(args)
         assert exc.value.code == 1
 
+    @pytest.mark.parametrize("use_json", [False, True])
+    def test_a_node_that_is_down_does_not_stop_the_others(
+        self,
+        use_json: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """It took ssh 17 s to give up on it, with ssh's own exit 255."""
+        args = argparse.Namespace(
+            name="co2", target="oss", command=["x"], timeout=30, json=use_json
+        )
+        monkeypatch.setattr(
+            vm_cluster.ClusterInfo, "load", lambda n: self._cluster()
+        )
+        monkeypatch.setattr(
+            vm_cluster.VMInfo, "load", lambda n: VMInfo(n, f"ip-{n}")
+        )
+        monkeypatch.setattr(
+            vm_commands, "is_running", lambda vm: vm.name == "co2-oss2"
+        )
+        lost = MagicMock(returncode=255, stdout="", stderr="closed\n")
+        ssh = MagicMock(return_value=lost)
+        monkeypatch.setattr(vm_commands, "run_ssh", ssh)
+        with pytest.raises(SystemExit) as exc:
+            vm_cluster.cmd_cluster_exec(args)
+        assert exc.value.code == 4
+        assert [c.args[0] for c in ssh.call_args_list] == ["ip-co2-oss2"]
+        out, err = capsys.readouterr()
+        # And a node that panics is named, as `vm exec` does.
+        hint = "ltvm vm crash-collect co2-oss2"
+        if use_json:
+            doc = json.loads(out)
+            assert [n["rc"] for n in doc["nodes"]] == [4, 255]
+            assert "not running" in doc["nodes"][0]["stderr"]
+            assert hint in doc["nodes"][1]["hint"]
+        else:
+            assert "co2-oss1: VM 'co2-oss1' not running" in err
+            assert hint in err
+            assert ssh.call_args.kwargs["stream"] is vm_commands.sys.stdout
+
     def test_exact_node_name_selects_only_that_node(self) -> None:
         seen: list[str] = []
 
-        def fake_run_ssh(ip, cmd, timeout=None):
+        def fake_run_ssh(ip, cmd, timeout=None, stream=None):
             seen.append(ip)
             return MagicMock(returncode=0, stdout="", stderr="")
 
@@ -163,7 +208,7 @@ class TestClusterExecFansOutAcrossRole:
                 "load",
                 side_effect=lambda n: VMInfo(n, f"ip-{n}"),
             ),
-            patch.object(vm_cluster, "run_ssh", side_effect=fake_run_ssh),
+            patch.object(vm_commands, "run_ssh", side_effect=fake_run_ssh),
             pytest.raises(SystemExit),
         ):
             vm_cluster.cmd_cluster_exec(args)

@@ -55,7 +55,10 @@ text shows that instead.
 
 `cluster exec <role>` fans out across every node holding the role and
 exits non-zero if any node did; `cluster ssh <role>` opens a session on
-the first, since it execs a single interactive ssh.
+the first, since it execs a single interactive ssh.  `cluster exec` and
+`vm exec` run a command through `vm_commands.exec_on`: a VM that is down
+gives 4 at once, output appears as it comes, and a connection lost in the
+middle names the commands that show a crash.
 
 A cluster ends with `cluster destroy`, with the destroy of its last
 node, when a new one of the name replaces it, or in `ltvm doctor --fix`.
