@@ -205,6 +205,7 @@ class TestResume:
             (["--timewarp-budget", "9"], "queue's own --timewarp-budget"),
             (["--timewarp-vcpus", "9"], "queue's own --timewarp-vcpus"),
             (["--dry-run"], "give no --dry-run with it"),
+            (["--real-nids"], "queue's own --real-nids"),
         ],
     )
     def test_refuses_another_plan(
@@ -346,6 +347,24 @@ class TestResume:
         # The queue has that one already.
         assert silent == ["--fork"]
 
+    def test_real_nids_are_the_queues_own(
+        self,
+        tmp_path: Path,
+        ran: list[sq.Queue],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Regression: --no-real-nids was accepted and had no effect."""
+        off = ("--no-real-nids", "--real-nids")
+        for saved, same, other in ((True, *off[::-1]), (None, *off)):
+            (tmp_path / str(saved)).mkdir()
+            qdir = str(_saved(tmp_path / str(saved), real_nids=saved))
+            capsys.readouterr()
+            said = _refused(capsys, _parse("--resume", qdir, other))
+            assert "keeps the queue's own --real-nids setting" in said
+            args = _parse("--resume", qdir, same)
+            assert queue_command.cmd_suite_queue(args) == 7
+            assert ran[-1].cfg["real_nids"] is saved
+
     def test_no_queue_there(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -378,6 +397,9 @@ class TestResume:
         args = _parse("--resume", where, "--slow", "--mem", "4096")
         assert queue_command.cmd_suite_queue(args) == (where, False)
         assert capsys.readouterr().err.endswith("ignoring --slow\n")
+        for option in ("--real-nids", "--no-real-nids"):
+            said = _refused(capsys, _parse("--resume", where, option))
+            assert "--real-nids: this queue runs on several" in said
         assert ran == []
 
 

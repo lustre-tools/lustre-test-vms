@@ -641,6 +641,10 @@ def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
         cfg["full_results"] = True
     if getattr(args, "timewarp", False) and not cfg.get("timewarp"):
         die("--resume keeps the queue's own --timewarp setting")
+    nids = getattr(args, "real_nids", None)
+    # Not given is off: the queue made its VMs.
+    if nids is not None and nids != bool(cfg.get("real_nids")):
+        die("--resume keeps the queue's own --real-nids setting")
     budget = getattr(args, "timewarp_budget", None)
     if budget is not None and budget != cfg.get(
         "timewarp_budget", suite_run.TIMEWARP_BUDGET
