@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import errno
 import os
 import subprocess
@@ -873,7 +874,7 @@ class TestRunSsh:
     def test_includes_sshpass_and_options(self) -> None:
         captured: list[str] = []
 
-        def fake_run(cmd, timeout=None):
+        def fake_run(cmd, timeout=None, **kw):
             captured.extend(cmd)
             r = MagicMock()
             r.returncode = 0
@@ -894,7 +895,7 @@ class TestRunSsh:
     def test_timeout_forwarded(self) -> None:
         seen = {}
 
-        def fake_run(cmd, timeout=None):
+        def fake_run(cmd, timeout=None, **kw):
             seen["timeout"] = timeout
             r = MagicMock()
             r.returncode = 0
@@ -967,6 +968,64 @@ class TestRunSsh:
         assert r.returncode == 0
         assert run.call_count == 3
         assert sleeps == list(vm_net.SSH_CONNECT_RETRY_DELAYS[:2])
+
+    def test_stdin_is_sent_again_with_a_retry(self) -> None:
+        """Regression: the steps of a cluster deploy that send text had
+        their own ssh, which gave up at a slow sshd."""
+        slow = subprocess.CompletedProcess(
+            [], 255, "", "Connection timed out during banner exchange\n"
+        )
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with (
+            patch("ltvm_pkg.vm_net.run", side_effect=[slow, done]) as run,
+            patch.object(vm_net.time, "sleep"),
+        ):
+            r = vm_net.run_ssh("10.0.0.5", "cat > /f", stdin="text")
+        assert r is done
+        assert [c.kwargs["input"] for c in run.call_args_list] == ["text"] * 2
+
+    def test_stdin_goes_to_an_open_session(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        session = MagicMock()
+        session.lost.return_value = False
+        monkeypatch.setitem(vm_net.SESSIONS, "10.0.0.5", session)
+        r = vm_net.run_ssh("10.0.0.5", "cat > /f", 30, stdin="text")
+        assert r is session.run.return_value
+        session.run.assert_called_once_with("cat > /f", 30, stdin="text")
+
+    def test_output_that_is_not_utf8(self) -> None:
+        argv = ["sh", "-c", "printf 'a\\377b'"]
+        with patch.object(vm_net, "sshpass_ssh_argv", return_value=argv):
+            assert vm_net.run_ssh("10.0.0.5", "dmesg").stdout == "a\ufffdb"
+
+    def test_no_other_function_runs_ssh_and_waits(self) -> None:
+        """Seven did, each without some of: the limit on a login, the one
+        on a dead guest, and the retry."""
+        why = {
+            # the output goes straight to a file, and can be gigabytes
+            "suite_capture.py:_ssh_to_file",
+            # watch.run stops when a node crashes
+            "vm_cluster.py:_run_llmount",
+            "vm_cluster.py:_check_mounted",
+        }
+        package = Path(vm_net.__file__).parent
+        found = set()
+        for f in package.rglob("*.py"):
+            for node in ast.walk(ast.parse(f.read_text())):
+                if not isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
+                    continue
+                calls = {
+                    getattr(c.func, "attr", getattr(c.func, "id", ""))
+                    for c in ast.walk(node)
+                    if isinstance(c, ast.Call)
+                }
+                if {"sshpass_ssh_argv", "run"} <= calls:
+                    found.add(f"{f.relative_to(package)}:{node.name}")
+        assert "vm_net.py:run_ssh" in found
+        assert found - {"vm_net.py:run_ssh"} <= why
 
     def test_a_failure_after_login_is_not_retried(self) -> None:
         """255 from the remote side, or a dropped session, may come

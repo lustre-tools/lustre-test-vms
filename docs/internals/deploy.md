@@ -93,6 +93,9 @@ for the files it lacks.
   on it returns 255, as ssh does, and later ones log in again.  An open
   connection also holds the timewarp clock, so a `cluster deploy` closes
   its connections before it mounts.
+  `run_ssh` is the one function that waits for a command on a guest: it
+  takes the command's input too, bounds the login and a dead guest, and
+  tries again when sshd was not up yet.
 
 `LTVM_DEPLOY_COPY=tar` goes back to streaming the whole staging with
 tar, which is also what a guest without python3 gets, and, with a warning,

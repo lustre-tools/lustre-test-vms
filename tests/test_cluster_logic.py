@@ -777,22 +777,14 @@ class TestClusterBlockKeepsTheStockLocalSh:
 
     def _write(self, cfg: Path, local_sh: str) -> None:
         """Run the script _write_cluster_local_sh sends, against ``cfg``."""
-        sent: dict[str, str] = {}
-
-        def argv(ip: str, script: str, **kw: object) -> list[str]:
-            sent["script"] = script
-            return ["true"]
-
-        with (
-            patch.object(vm_cluster, "sshpass_ssh_argv", side_effect=argv),
-            patch.object(vm_cluster.subprocess, "run") as run,
-        ):
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(vm_cluster, "run_ssh", return_value=done) as ssh:
             vm_cluster._write_cluster_local_sh(
                 "co2-oss", "10.0.0.11", local_sh, []
             )
+        assert ssh.call_args.kwargs["stdin"] == local_sh
         script = (
-            sent["script"]
+            ssh.call_args.args[1]
             .replace("/usr/lib64/lustre/tests/cfg/local.sh", str(cfg))
             .replace("/usr/lib64/lustre/tests/cfg", str(cfg.parent))
         )
@@ -977,19 +969,11 @@ class TestGuestHostsBlock:
 
     def _write(self, hosts: Path, block: str) -> None:
         """Run the script _write_cluster_hosts sends, against ``hosts``."""
-        sent: dict[str, str] = {}
-
-        def argv(ip: str, script: str, **kw: object) -> list[str]:
-            sent["script"] = script
-            return ["true"]
-
-        with (
-            patch.object(vm_cluster, "sshpass_ssh_argv", side_effect=argv),
-            patch.object(vm_cluster.subprocess, "run") as run,
-        ):
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(vm_cluster, "run_ssh", return_value=done) as ssh:
             vm_cluster._write_cluster_hosts("co2-mds", "10.0.0.10", block)
-        script = sent["script"].replace("/etc/hosts", str(hosts))
+        assert ssh.call_args.kwargs["stdin"] == block
+        script = ssh.call_args.args[1].replace("/etc/hosts", str(hosts))
         subprocess.run(
             ["bash", "-c", script], input=block, text=True, check=True
         )

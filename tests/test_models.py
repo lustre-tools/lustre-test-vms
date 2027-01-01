@@ -999,6 +999,38 @@ class TestAddKeyCommand:
             "ssh-ed25519 AAAA me@host",
         ]
 
+    def test_several_keys_after_a_line_without_newline(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression: sharing root's keys in a cluster had a script of its
+        own, which joined the first one to such a line and broke both."""
+        (tmp_path / ".ssh").mkdir()
+        keys = tmp_path / ".ssh" / "authorized_keys"
+        keys.write_text("ssh-rsa AAAA user")
+        sent = ["ssh-ed25519 BBBB root", "ssh-ed25519 CCCC root"]
+
+        def guest(
+            ip: str, command: str, *, stdin: str
+        ) -> subprocess.CompletedProcess[str]:
+            env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
+            return subprocess.run(
+                ["sh", "-c", command],
+                input=stdin,
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+
+        with patch.object(vm_net, "run_ssh", guest):
+            assert vm_net.add_root_keys("10.0.0.5", sent) == ""
+            assert vm_net.add_root_keys("10.0.0.5", sent) == ""
+            assert keys.read_text().splitlines() == ["ssh-rsa AAAA user", *sent]
+            keys.unlink()
+            keys.mkdir()  # a write that fails, with an empty line after it
+            why = vm_net.add_root_keys("10.0.0.5", [*sent, ""])
+            assert "failed on 10.0.0.5" in why
+
 
 class TestResolveOsArtifactsPerKernel:
     """resolve_os_artifacts picks the per-kernel image matching --kernel."""

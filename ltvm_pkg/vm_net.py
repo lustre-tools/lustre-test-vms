@@ -10,11 +10,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, Any
 
 from . import bridge_addresses, rootless, vm_state
 from .lockfiles import lock_file
@@ -907,16 +907,34 @@ def _unregister_ssh_name_locked(name: str, own_ip: str | None = None) -> None:
             _chown_to_real_user(backup)
 
 
-# Shell that adds the key on stdin to root's authorized_keys unless the
-# file has it already: create, start and snapshot restore all call
-# deploy_ssh_key on a guest that may keep the file.
+# Shell that adds the keys on stdin, one on each line, to root's
+# authorized_keys unless the file has them already: create, start and
+# snapshot restore all call deploy_ssh_key on a guest that may keep the
+# file.
 ADD_KEY_COMMAND = (
-    "mkdir -p ~/.ssh && chmod 700 ~/.ssh && k=$(cat) && "
+    "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
     "f=~/.ssh/authorized_keys && touch $f && "
-    '{ grep -qxF -- "$k" $f || { '
-    'if [ -n "$(tail -c1 $f)" ]; then echo >> $f; fi; '
-    "printf '%s\\n' \"$k\" >> $f; }; } && chmod 600 $f"
+    'if [ -n "$(tail -c1 $f)" ]; then echo >> $f; fi && '
+    'while IFS= read -r k; do [ -z "$k" ] || grep -qxF -- "$k" $f || '
+    "printf '%s\\n' \"$k\" >> $f || exit 1; done && chmod 600 $f"
 )
+
+
+def add_root_keys(ip: str, keys: Iterable[str]) -> str:
+    """Let *keys* log in as root on a VM: why it failed, or ""."""
+    # Over stdin, so that no character in a key's comment can break the
+    # shell quoting.
+    text = "".join(f"{key}\n" for key in keys)
+    try:
+        r = run_ssh(ip, ADD_KEY_COMMAND, stdin=text)
+    except subprocess.TimeoutExpired:
+        return f"timed out for {ip}"
+    # A full disk or a read-only remount fails the write, and would leave
+    # a VM that looks provisioned and has no key.
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip()
+        return f"failed on {ip} (rc={r.returncode}): {err}"
+    return ""
 
 
 def deploy_ssh_key(ip: str) -> None:
@@ -928,32 +946,9 @@ def deploy_ssh_key(ip: str) -> None:
         break
     if not pubkey:
         return
-    # Pipe the key in via stdin so weird key-file content (newlines in
-    # comment field, embedded quotes, etc.) can't break shell quoting.
-    key_data = pubkey.read_text().rstrip("\n") + "\n"
-    ssh_cmd = sshpass_ssh_argv(
-        ip,
-        ADD_KEY_COMMAND,
-        extra_opts=["-o", "ConnectTimeout=5"],
-    )
-    try:
-        r = subprocess.run(
-            ssh_cmd,
-            input=key_data,
-            capture_output=True,
-            text=True,
-            # sshd already answered; this is one login, which an
-            # emulated (TCG) guest on a busy host can take well past 10s.
-            timeout=60,
-        )
-    except subprocess.TimeoutExpired:
-        die(f"SSH key deployment timed out for {ip}")
-    # Check the rc instead of silently swallowing errors -- previously
-    # an authorized_keys write failure (full disk, RO remount, perms)
-    # left the VM looking provisioned but with no key.
-    if r.returncode != 0:
-        err = (r.stderr or r.stdout or "").strip()
-        die(f"SSH key deployment failed on {ip} (rc={r.returncode}): {err}")
+    problem = add_root_keys(ip, pubkey.read_text().splitlines())
+    if problem:
+        die(f"SSH key deployment {problem}")
 
 
 # ssh's messages for a connection that never reached the login, so the
@@ -992,12 +987,16 @@ def ssh_never_connected(returncode: int, stderr: str | None) -> bool:
 def run_ssh(
     ip: str,
     command: str,
-    timeout: int = 120,
+    timeout: float = 120,
     *,
+    stdin: str | None = None,
     stream: IO[str] | None = None,
     retry_connect: bool = True,
+    extra_opts: Sequence[str] = (),
+    start_new_session: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run a command on a VM via SSH with timeout.
+    """Run a command on a VM via SSH with timeout, and *stdin* as its
+    standard input.
 
     Output is captured unless *stream* is given: the remote stdout then
     goes to *stream* and its stderr to ours as it is written, and the
@@ -1008,17 +1007,31 @@ def run_ssh(
     A captured run whose connection never got in is retried, with
     SSH_CONNECT_RETRY_DELAYS between the tries, unless *retry_connect*
     is False: a probe that must give up on a dead node at once.
+
+    *extra_opts* win over the limits here on a login and on a dead guest:
+    ssh takes the first of each option.
     """
     if stream is None and (session := open_session(ip)) is not None:
-        return session.run(command, timeout)
+        return session.run(command, timeout, stdin=stdin)
     ssh_cmd = sshpass_ssh_argv(
         ip,
         command,
-        extra_opts=["-o", "ConnectTimeout=5", *SSH_KEEPALIVE_OPTS],
+        extra_opts=[
+            *extra_opts,
+            "-o",
+            "ConnectTimeout=5",
+            *SSH_KEEPALIVE_OPTS,
+        ],
     )
+    # Any bytes the guest prints must do, as they do in an open session.
+    how: dict[str, Any] = {"timeout": timeout, "errors": "replace"}
+    if stdin is not None:
+        how["input"] = stdin
+    if start_new_session:
+        how["start_new_session"] = True
     try:
         if stream is None:
-            r = run(ssh_cmd, timeout=timeout)
+            r = run(ssh_cmd, **how)
             for delay in SSH_CONNECT_RETRY_DELAYS if retry_connect else ():
                 if not ssh_never_connected(r.returncode, r.stderr):
                     break
@@ -1027,14 +1040,12 @@ def run_ssh(
                     file=sys.stderr,
                 )
                 time.sleep(delay)
-                r = run(ssh_cmd, timeout=timeout)
+                r = run(ssh_cmd, **how)
             return r
         # Our own buffered output has to land before the child's.
         sys.stdout.flush()
         sys.stderr.flush()
-        return run(
-            ssh_cmd, timeout=timeout, capture_output=False, stdout=stream
-        )
+        return run(ssh_cmd, **how, capture_output=False, stdout=stream)
     except subprocess.TimeoutExpired as e:
         raise SshTimeout(ip, command, e.timeout, e.output, e.stderr) from None
 

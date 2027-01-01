@@ -27,7 +27,7 @@ from typing import Any
 
 from . import vm_claim, vm_power, whpx_failover
 from .qemu_run import _signal_qemu, die, is_running
-from .vm_net import run_ssh, sshpass_ssh_argv
+from .vm_net import run_ssh
 from .vm_state import ClusterInfo, VMInfo, lustre_libdir
 
 FACETS_SCRIPT = Path(__file__).parent / "failover-facets.sh"
@@ -134,12 +134,11 @@ class _Pair:
             "> /dev/null 2>&1 < /dev/null & }"
         )
         try:
-            r = subprocess.run(
-                sshpass_ssh_argv(self.client.ssh_host, start),
-                input=FACETS_SCRIPT.read_text(),
-                capture_output=True,
-                text=True,
+            r = run_ssh(
+                self.client.ssh_host,
+                start,
                 timeout=60,
+                stdin=FACETS_SCRIPT.read_text(),
             )
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(

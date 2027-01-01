@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import vm_claim
 from .qemu_run import die
-from .vm_net import sshpass_ssh_argv
+from .vm_net import run_ssh
 from .vm_state import ClusterInfo, ClusterNode, VMInfo
 
 NODE_SCRIPT = Path(__file__).parent / "krb5-node.sh"
@@ -36,15 +36,10 @@ RUNAS_UIDS = (500, 501)
 
 
 def _ssh(
-    ip: str, command: str, *, stdin: str | bytes | None = None, timeout: int
+    ip: str, command: str, *, stdin: str | None = None, timeout: int
 ) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(
-            sshpass_ssh_argv(ip, command),
-            input=stdin,
-            capture_output=True,
-            timeout=timeout,
-        )
+        return run_ssh(ip, command, timeout, stdin=stdin)
     except subprocess.TimeoutExpired:
         die(f"{ip}: a krb5 setup step did not finish within {timeout} s")
 
@@ -53,9 +48,9 @@ def _run_script(
     node: ClusterNode, ip: str, script: Path, args: list[str], timeout: int
 ) -> None:
     cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
-    r = _ssh(ip, cmd, stdin=script.read_bytes(), timeout=timeout)
+    r = _ssh(ip, cmd, stdin=script.read_text(), timeout=timeout)
     if r.returncode != 0:
-        out = (r.stdout + r.stderr).decode(errors="replace").strip()
+        out = (r.stdout + r.stderr).strip()
         die(f"{script.name} failed on {node.name} (rc={r.returncode}):\n{out}")
 
 
@@ -97,10 +92,10 @@ def uid_owners(
     r = _ssh(ip, "getent passwd " + " ".join(map(str, uids)), timeout=timeout)
     # getent exits 2 when it found only some of the uids.
     if r.returncode not in (0, 2):
-        out = (r.stdout + r.stderr).decode(errors="replace").strip()
+        out = (r.stdout + r.stderr).strip()
         die(f"{node.name}: cannot look up users (rc={r.returncode}):\n{out}")
     owners: dict[int, str] = {}
-    for line in r.stdout.decode(errors="replace").splitlines():
+    for line in r.stdout.splitlines():
         f = line.split(":")
         if len(f) > 2 and f[2].isdigit():
             owners[int(f[2])] = f[0]
@@ -168,12 +163,14 @@ def setup(
 
     for n in nodes:
         r = _ssh(
-            ips[kdc.name], f"cat /root/krb5-keytabs/{n.name}.keytab", timeout=60
+            ips[kdc.name],
+            f"base64 /root/krb5-keytabs/{n.name}.keytab",
+            timeout=60,
         )
         if r.returncode != 0 or not r.stdout:
             die(f"cannot read {n.name}'s keytab from {kdc.name}")
         smoke = (
-            "cat > /etc/krb5.keytab && chmod 600 /etc/krb5.keytab && "
+            "base64 -d > /etc/krb5.keytab && chmod 600 /etc/krb5.keytab && "
             f"kinit -k -t /etc/krb5.keytab lustre_root/{n.name}@{realm} && "
             "kdestroy"
         )
@@ -185,7 +182,7 @@ def setup(
             smoke += f" && su - {shlex.quote(u)} -c {shlex.quote(login)}"
         r = _ssh(ips[n.name], smoke, stdin=r.stdout, timeout=120)
         if r.returncode != 0:
-            out = (r.stdout + r.stderr).decode(errors="replace").strip()
+            out = (r.stdout + r.stderr).strip()
             die(f"{n.name}: keytab or kinit check failed:\n{out}")
         print(f"{n.name}: keytab installed, kinit OK", flush=True)
 

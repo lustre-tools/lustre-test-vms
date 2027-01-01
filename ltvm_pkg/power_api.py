@@ -416,19 +416,14 @@ def ensure(cluster: str) -> Endpoint:
 
 def _give(vm: VMInfo, endpoint: Endpoint) -> None:
     """Write CONF on *vm*, over stdin so that no argv holds the token."""
-    from .vm_net import SSH_KEEPALIVE_OPTS, sshpass_ssh_argv
+    from .vm_net import run_ssh
 
     try:
-        r = subprocess.run(
-            sshpass_ssh_argv(
-                vm.ssh_host,
-                f"umask 077 && cat > {CONF}",
-                extra_opts=SSH_KEEPALIVE_OPTS,
-            ),
-            input=endpoint.conf(),
-            capture_output=True,
-            text=True,
+        r = run_ssh(
+            vm.ssh_host,
+            f"umask 077 && cat > {CONF}",
             timeout=60,
+            stdin=endpoint.conf(),
         )
     except subprocess.TimeoutExpired:
         raise PowerApiError(f"{vm.name}: no answer over ssh") from None
