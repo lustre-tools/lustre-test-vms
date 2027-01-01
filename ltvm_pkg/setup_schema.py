@@ -101,6 +101,7 @@ DEFAULTS = obj(
                 "no_ksm",
                 "page_reporting",
                 "guest_reclaim",
+                "init_on_free",
                 "kdump",
                 "pin",
                 "l3_bind",

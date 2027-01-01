@@ -335,6 +335,7 @@ _SET_ARGS = (
     "l3_bind",
     "page_reporting",
     "guest_reclaim",
+    "init_on_free",
     "kdump",
     "eth0_speed",
 )

@@ -1469,6 +1469,7 @@ def _print_cluster_plan(
         ("l3 bind:", vm.l3_bind),
         ("reports:", vm.page_reporting),
         ("reclaim:", vm.guest_reclaim),
+        ("zeroing:", vm.init_on_free),
         ("kdump:", vm.kdump),
     ):
         if value is not None:
@@ -2076,6 +2077,7 @@ def _admit_cluster(
         no_ksm=vm.no_ksm or common.shared_ram,
         page_reporting=vm.page_reporting,
         guest_reclaim=vm.guest_reclaim,
+        init_on_free=vm.init_on_free,
         kdump=vm.kdump,
     )
     node_mem = _require_cluster_memory(

@@ -385,6 +385,13 @@ class TestReserved:
         vm = VMInfo(name="a", ip="", mem=5, vcpus=3)
         assert launch_hold.of_counted(launch_hold.counted(vm)) == vm
 
+    def test_init_on_free_and_a_record_from_before_it(self) -> None:
+        vm = VMInfo(name="a", ip="", init_on_free=False)
+        d = launch_hold.counted(vm)
+        assert launch_hold.of_counted(d) == vm
+        del d["init_on_free"]
+        assert launch_hold.of_counted(d) == VMInfo(name="a", ip="")
+
     @pytest.mark.parametrize("bad", [float("inf"), "x", [], None])
     def test_a_size_that_is_none(self, bad: object) -> None:
         d = launch_hold.counted(VMInfo(name="a", ip=""))

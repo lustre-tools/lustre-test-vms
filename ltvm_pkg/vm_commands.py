@@ -1374,6 +1374,7 @@ def _print_create_plan(
         "l3_bind": getattr(args, "l3_bind", None),
         "page_reporting": getattr(args, "page_reporting", None),
         "guest_reclaim": getattr(args, "guest_reclaim", None),
+        "init_on_free": getattr(args, "init_on_free", None),
         "kdump": getattr(args, "kdump", None),
         "share_disks": bool(getattr(args, "share_disks", False)),
         "disks_from": getattr(args, "disks_from", None) or "",
@@ -1420,6 +1421,8 @@ def _print_create_plan(
         print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
     if plan["guest_reclaim"] is not None:
         print(f"  reclaim: {guest_reclaim.label(plan['guest_reclaim'])}")
+    if plan["init_on_free"] is not None:
+        print(f"  zeroing: {guest_reclaim.label(plan['init_on_free'])}")
     if plan["kdump"] is not None:
         print(f"  kdump:   {host_dump.label(plan['kdump'])}")
     if getattr(args, "disks_from", None):
@@ -3027,6 +3030,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "pin": vm.pin,
                 "page_reporting": vm.page_reporting,
                 "guest_reclaim": vm.guest_reclaim,
+                "init_on_free": vm.init_on_free,
                 "kdump": vm.kdump,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
@@ -4376,6 +4380,7 @@ def cmd_set(args: argparse.Namespace) -> None:
     l3 = getattr(args, "l3_bind", None)
     reporting = getattr(args, "page_reporting", None)
     reclaim = getattr(args, "guest_reclaim", None)
+    zeroing = getattr(args, "init_on_free", None)
     nesting = getattr(args, "nesting", None)
     kdump = getattr(args, "kdump", None)
     speed_arg = getattr(args, "eth0_speed", None)
@@ -4396,6 +4401,7 @@ def cmd_set(args: argparse.Namespace) -> None:
         and l3 is None
         and reporting is None
         and reclaim is None
+        and zeroing is None
         and nesting is None
         and kdump is None
         and speed_arg is None
@@ -4404,8 +4410,8 @@ def cmd_set(args: argparse.Namespace) -> None:
             "nothing to set: give --vcpus, --mem, --numa-nodes, "
             "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
             "--p2pmem, --ksm, --pin, --l3-bind, --page-reporting, "
-            "--guest-reclaim, --nesting, --kdump, --eth0-speed and/or "
-            "--current-kernel"
+            "--guest-reclaim, --init-on-free, --nesting, --kdump, "
+            "--eth0-speed and/or --current-kernel"
         )
     if shm == "none":
         shm = ""
@@ -4502,6 +4508,14 @@ def cmd_set(args: argparse.Namespace) -> None:
                     f" -> {guest_reclaim.label(want)}"
                 )
                 vm.guest_reclaim = want
+        if zeroing is not None:
+            want = {"on": True, "off": False, "default": None}[zeroing]
+            if want != vm.init_on_free:
+                changes.append(
+                    f"init_on_free {guest_reclaim.label(vm.init_on_free)}"
+                    f" -> {guest_reclaim.label(want)}"
+                )
+                vm.init_on_free = want
         if nesting is not None and (nesting == "on") != vm.nesting:
             changes.append(
                 f"nesting {'on' if vm.nesting else 'off'} -> {nesting}"

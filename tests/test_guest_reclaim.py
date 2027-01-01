@@ -163,6 +163,13 @@ class TestInfo:
             vm.save()
             assert VMInfo.load(vm.name).guest_reclaim is value
 
+    def test_init_on_free_round_trip(self, tmp_vmdir: Path) -> None:  # noqa: F811
+        vm = _make_vm(tmp_vmdir)
+        for value in (True, False, None):
+            vm.init_on_free = value
+            vm.save()
+            assert VMInfo.load(vm.name).init_on_free is value
+
     def test_old_info_follows_the_host(self, tmp_vmdir: Path) -> None:  # noqa: F811
         vm = _make_vm(tmp_vmdir)
         vm.guest_reclaim = False
@@ -234,6 +241,27 @@ class TestKernelArgs:
         args = self._args(vm)
         assert guest_reclaim.INIT_ON_FREE not in args
         assert guest_reclaim.REPORTING_ORDER in args
+
+    @pytest.mark.parametrize("reclaim", [None, False])
+    @pytest.mark.parametrize("no_ksm", [False, True])
+    @pytest.mark.parametrize("asked", [False, True])
+    def test_init_on_free_as_asked(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        asked: bool,
+        no_ksm: bool,
+        reclaim: bool | None,
+    ) -> None:
+        """The option decides, whatever KSM and guest reclaim say, and
+        leaves the reporting order to guest reclaim."""
+        vm = _make_vm(tmp_vmdir)
+        _modinfo(vm, ORDER_ENTRY)
+        vm.init_on_free = asked
+        vm.no_ksm = no_ksm
+        vm.guest_reclaim = reclaim
+        args = self._args(vm)
+        assert (guest_reclaim.INIT_ON_FREE in args) is asked
+        assert (guest_reclaim.REPORTING_ORDER in args) is (reclaim is None)
 
     @pytest.mark.parametrize(
         ("running", "ksmtuned", "zeroed"),
@@ -344,6 +372,21 @@ class TestVmSet:
     def test_default(self, tmp_vmdir: Path) -> None:  # noqa: F811
         assert self._set(tmp_vmdir, "default", False).guest_reclaim is None
 
+    def test_init_on_free(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        vm = _make_vm(tmp_vmdir)
+        vm.save()
+        ns = argparse.Namespace(
+            name=vm.name, vcpus=None, mem=None, init_on_free="off"
+        )
+        with patch.object(vm_commands, "is_running", return_value=False):
+            vm_commands.cmd_set(ns)
+        assert VMInfo.load(vm.name).init_on_free is False
+        assert "init_on_free default -> off" in capsys.readouterr().out
+
     def test_same_is_no_change(
         self,
         tmp_vmdir: Path,  # noqa: F811
@@ -372,7 +415,12 @@ class TestCluster:
 
     @pytest.mark.parametrize(
         ("flags", "want"),
-        [([], True), (["--no-guest-reclaim"], False), (["--no-ksm"], False)],
+        [
+            ([], True),
+            (["--no-guest-reclaim"], False),
+            (["--no-ksm"], False),
+            (["--no-init-on-free"], False),
+        ],
     )
     def test_memory_check_knows_it(
         self, parser: argparse.ArgumentParser, flags: list[str], want: bool
