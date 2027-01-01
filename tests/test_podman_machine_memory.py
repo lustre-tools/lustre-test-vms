@@ -206,6 +206,8 @@ def test_doctor_counts_it(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(vm_commands, "sudo_run", MagicMock())
+    no_taps = SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(vm_commands, "run", lambda *a, **kw: no_taps)
     args = SimpleNamespace(fix=False, shmrdma=None, json=False)
     before, *_ = vm_commands._doctor_checks(args)
     small = host_setup.SmallMachine("pm", 4096, NEED)

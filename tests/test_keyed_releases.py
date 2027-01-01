@@ -2338,6 +2338,7 @@ def test_fetch_tags_the_container_it_loads(tmp_path: Path) -> None:
 @pytest.mark.skipif(
     __import__("shutil").which("podman") is None, reason="no podman"
 )
+@pytest.mark.host_tools("podman")
 def test_archives_saved_by_id_and_by_tag_load_under_the_tag(
     tmp_path: Path,
 ) -> None:
