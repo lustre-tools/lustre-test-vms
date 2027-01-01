@@ -10,6 +10,9 @@ ltvm target fetch rocky9        # pre-built artifacts: much faster than building
 ltvm build status               # what is stale
 ```
 
+Doctor exits 1 when something does not work or a dead VM left something
+behind.  Its `note:` lines are advice: a host with only those runs VMs.
+
 ## macOS and Windows
 
 On macOS it is `./ltvm install` with no `sudo`: it refuses to run as

@@ -1618,19 +1618,6 @@ def small_podman_machine() -> SmallMachine | None:
     return SmallMachine(name, memory, podman_machine_target_mib())
 
 
-def podman_machine_report() -> tuple[list[str], list[str]]:
-    """(issues, notes) about the podman machine's memory, for doctor."""
-    small = small_podman_machine()
-    if small is None:
-        return [], []
-    text = f"{small.problem()}\n" + "\n".join(
-        f"  {line}" for line in small.advice().splitlines()
-    )
-    if small.memory < small.target:
-        return [text], []
-    return [], [f"note: {text}"]
-
-
 def _podman_machine_memory(name: str) -> int | None:
     try:
         r = subprocess.run(
@@ -4209,52 +4196,11 @@ def run_setup(
 
     _install_completion()
 
-    from ltvm_pkg import host_cpufreq, site_config
+    from ltvm_pkg import kernel_setting
+    from ltvm_pkg.host_checks import KERNEL_SETTINGS
 
-    if host_cpufreq.wanted() and (why := host_cpufreq.left_alone()):
-        log.info("cpufreq governor: left as is (%s)", why)
-    elif host_cpufreq.wanted():
-        ok, done = host_cpufreq.apply()
-        if ok:
-            log.info(
-                "cpufreq governor: %s ([host] cpufreq = leave in %s opts out)",
-                done,
-                site_config.path(),
-            )
-        else:
-            log.warning("cpufreq governor: %s", done)
-
-    from ltvm_pkg import host_ksm
-
-    if host_ksm.wanted() and (why := host_ksm.left_alone()):
-        log.info("KSM: left as is (%s)", why)
-    elif host_ksm.wanted():
-        ok, done = host_ksm.apply()
-        if ok:
-            log.info(
-                "KSM: %s ([host] ksm = leave in %s opts out)",
-                done,
-                site_config.path(),
-            )
-        else:
-            log.warning("KSM: %s", done)
-    elif host_ksm.running() is not None and host_ksm.ksmtuned_active():
-        note = host_ksm.ksmtuned_note()
-        if note:
-            log.info("%s", note)
-    if host_ksm.running() is not None and not host_ksm.ksmtuned_installed():
-        log.info("KSM: %s", host_ksm.KSMTUNED_HINT)
-
-    from ltvm_pkg import host_map_count
-
-    if host_map_count.problem() and (why := host_map_count.left_alone()):
-        log.info("vm.max_map_count: left as is (%s)", why)
-    elif host_map_count.problem():
-        ok, done = host_map_count.apply()
-        if ok:
-            log.info("%s", done)
-        else:
-            log.warning("vm.max_map_count: %s", done)
+    for setting in KERNEL_SETTINGS:
+        kernel_setting.install(setting)
 
     if all_steps:
         _record_host_setup()

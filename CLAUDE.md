@@ -23,7 +23,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 
 | Files and commands | Read |
 |---|---|
-| `host_setup.py`, `host_setup_version.py`, `host_uninstall.py`, `host_subids.py`, `host_nics.py`, `vfio.py`, `vhost_net.py`, `host_firewall.py`, `host_cpufreq.py`, `host_ksm.py`, `host_map_count.py`, `vm_net.py`, `rootless.py`, `priv.py`, `skills.py`, `host-config/`; `ltvm install`, `uninstall`, `doctor --fix`; anything that elevates or writes under `/opt/qemu-vms` | [host-setup.md](docs/internals/host-setup.md) |
+| `host_setup.py`, `host_setup_version.py`, `host_uninstall.py`, `host_subids.py`, `host_nics.py`, `vfio.py`, `vhost_net.py`, `host_firewall.py`, `host_cpufreq.py`, `host_ksm.py`, `host_map_count.py`, `kernel_setting.py`, `host_checks.py`, `findings.py`, `vm_net.py`, `rootless.py`, `priv.py`, `skills.py`, `host-config/`; `ltvm install`, `uninstall`, `doctor --fix`; anything that elevates or writes under `/opt/qemu-vms` | [host-setup.md](docs/internals/host-setup.md) |
 | `ltvm`, `cli/` (a new command or option), `vm_options.py`, `completion.py`, `shell_completion.py`, `version_info.py`, `update_check.py`, `telemetry.py` | [cli.md](docs/internals/cli.md) |
 
 ### Artifacts and builds

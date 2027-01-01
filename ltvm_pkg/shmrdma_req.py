@@ -15,11 +15,13 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from . import shmrdma, vm_state
+from .findings import Finding, advice, fact, issue
 
 SHMRDMA = "shmrdma"  # --shmrdma
 SHMNET = "shmnet"  # --nic shmnet
@@ -755,35 +757,24 @@ def _current_has_kmod(t: Target) -> bool:
     return cur is not None and shmrdma.image_has_kmod(cur)
 
 
-def doctor(t: Target, fix: bool) -> tuple[int, int]:
-    """Report every requirement; with *fix*, repair what can be.
-
-    Returns (issues, fixes that failed).
-    """
-    issues = failures = 0
-    print(f"shmrdma, shmnet, --host-node and SMC ({t.name}):")
+def doctor(t: Target) -> Iterator[Finding]:
+    """Every requirement.  An optional one that is missing is advice."""
+    yield fact(f"shmrdma, shmnet, --host-node and SMC ({t.name}):")
     for r in host_checks(t.arch) + target_checks(t):
-        feats = ", ".join(sorted(r.features))
+        what = f"{r.name} ({', '.join(sorted(r.features))}): {r.detail}"
         if r.ok:
-            print(f"  ok       {r.name} ({feats}): {r.detail}")
+            yield fact(f"  ok       {what}")
             continue
-        # An optional item is reported and fixed, but not an issue.
-        issues += r.hard
-        label = "missing " if r.hard else "optional"
-        print(f"  {label} {r.name} ({feats}): {r.detail}")
-        if not fix:
-            print(f"           fix: {r.how}")
-            continue
-        if r.fix is None:
-            print(f"           cannot fix automatically: {r.how}")
-            failures += r.hard
-            continue
-        try:
-            r.fix()
-            if r.recheck is not None and not r.recheck():
-                raise RuntimeError(f"still missing after: {r.how}")
-            print(f"           fixed: {r.how}")
-        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
-            print(f"           could not fix: {e}")
-            failures += r.hard
-    return issues, failures
+        repair = None if r.fix is None else partial(_repair, r)
+        if r.hard:
+            yield issue(f"  missing  {what}", how=r.how, repair=repair)
+        else:
+            yield advice(f"optional {what}", how=r.how, repair=repair)
+
+
+def _repair(r: Req) -> str:
+    assert r.fix is not None
+    r.fix()
+    if r.recheck is not None and not r.recheck():
+        raise RuntimeError(f"still missing after: {r.how}")
+    return r.how

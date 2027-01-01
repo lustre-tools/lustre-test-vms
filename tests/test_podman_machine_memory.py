@@ -13,8 +13,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from ltvm_pkg import build_budget, host_setup, kernel_build, vm_commands
+from ltvm_pkg import (
+    build_budget,
+    host_checks,
+    host_setup,
+    kernel_build,
+    vm_commands,
+)
 from ltvm_pkg.cli import build as cli_build
+from tests.settled import settled
 
 # conftest stubs it for every test.
 real_small_machine = host_setup.small_podman_machine
@@ -163,9 +170,15 @@ def test_install_does_not_shrink_or_stop_on_a_small_mac(mac: Mac) -> None:
     assert "target fetch" in mac.warned
 
 
+def _doctor() -> tuple[list[str], list[str], int]:
+    check = host_checks.CHECKS["podman_machine"]
+    data = check.look("192.168.100")
+    return settled([] if data is None else check.say(data))
+
+
 def test_doctor_names_the_commands(mac: Mac) -> None:
     mac.machines = {"pm": 4096}
-    ((issue,), notes) = host_setup.podman_machine_report()
+    (issue,), notes, _ = _doctor()
     assert "'pm' has 4096 MiB" in issue
     assert "podman machine stop pm\n" in issue
     assert f"podman machine set --memory {NEED} pm" in issue
@@ -176,7 +189,7 @@ def test_doctor_names_the_commands(mac: Mac) -> None:
 def test_doctor_only_notes_what_a_small_mac_cannot_have(mac: Mac) -> None:
     mac.memory = 8192
     mac.machines = {"pm": 4096}
-    issues, (note,) = host_setup.podman_machine_report()
+    issues, (note,), _ = _doctor()
     assert issues == []
     assert "8192 MiB, so ltvm gives the machine 4096 MiB at most" in note
     assert "machine set" not in note
@@ -185,7 +198,7 @@ def test_doctor_only_notes_what_a_small_mac_cannot_have(mac: Mac) -> None:
 @pytest.mark.parametrize("machines", [{}, {"pm": NEED}])
 def test_doctor_is_quiet_otherwise(mac: Mac, machines: dict[str, int]) -> None:
     mac.machines = machines
-    assert host_setup.podman_machine_report() == ([], [])
+    assert _doctor() == ([], [], 0)
 
 
 def test_doctor_counts_it(
@@ -208,7 +221,7 @@ def test_nothing_is_asked_on_linux(
     monkeypatch.setattr(host_setup, "is_macos", lambda: False)
     mac.machines = {"pm": 1024}
     build_budget.check_kernel_machine()
-    assert host_setup.podman_machine_report() == ([], [])
+    assert _doctor() == ([], [], 0)
     assert mac.ran == []
 
 

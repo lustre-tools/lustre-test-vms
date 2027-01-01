@@ -9,7 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import qemu_run, vhost_net
+from ltvm_pkg.findings import ADVICE
 from ltvm_pkg.nic_spec import NicSpec
+from tests.settled import settled
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -173,15 +175,20 @@ def test_blocked_rules() -> None:
     assert vhost_net.blocked("") == []
 
 
+def _doctor(fix: bool, qemu_as_user: bool) -> tuple[list[str], list[str], int]:
+    """(what is wrong, the other lines, what could not be fixed)."""
+    return settled(vhost_net.say(vhost_net.look(qemu_as_user)), fix, ADVICE)
+
+
 class TestDoctor:
     def test_blocked_is_reported_not_fixed(self, no_site_config: Path) -> None:
         with (
             patch("ltvm_pkg.vhost_net.blocked", return_value=["vhost_net"]),
             patch("ltvm_pkg.vhost_net.ensure") as ensure,
         ):
-            rep = vhost_net.doctor(fix=True, qemu_as_user=True)
+            rep = _doctor(fix=True, qemu_as_user=True)
         ensure.assert_not_called()
-        assert rep.issues == 0 and "blocked" in rep.lines[0]
+        assert rep[0] == [] and "blocked" in rep[1][0]
 
     def test_fix_loads_and_persists(self, no_site_config: Path) -> None:
         with (
@@ -191,9 +198,9 @@ class TestDoctor:
             patch("ltvm_pkg.vhost_net.DEVICE", Path("/nonexistent")),
             patch("ltvm_pkg.vhost_net.ensure") as ensure,
         ):
-            rep = vhost_net.doctor(fix=True, qemu_as_user=True)
+            rep = _doctor(fix=True, qemu_as_user=True)
         ensure.assert_called_once()
-        assert rep.issues == 1 and rep.failures == 0
+        assert len(rep[0]) == 1 and rep[2] == 0
 
     def test_ensure(self) -> None:
         with (
@@ -231,10 +238,10 @@ class TestDoctor:
             patch("ltvm_pkg.vhost_net.os.access", return_value=False),
         ):
             # the group's device, but this login is not in the group yet
-            rep = vhost_net.doctor(fix=False, qemu_as_user=True)
-            assert rep.issues == 1 and "log in again" in rep.lines[0]
+            rep = _doctor(fix=False, qemu_as_user=True)
+            assert len(rep[0]) == 1 and "log in again" in rep[0][0]
             # a root QEMU does not care
-            assert vhost_net.doctor(fix=False, qemu_as_user=False).issues == 0
+            assert _doctor(fix=False, qemu_as_user=False)[0] == []
 
 
 def test_install_sets_it_up(monkeypatch) -> None:
@@ -323,7 +330,7 @@ class TestAccess:
             patch("ltvm_pkg.vhost_net.persistent", return_value=True),
             patch("ltvm_pkg.vhost_net.ensure_access") as fix,
         ):
-            rep = vhost_net.doctor(fix=True, qemu_as_user=True)
+            rep = _doctor(fix=True, qemu_as_user=True)
         fix.assert_called_once()
-        assert rep.issues == 1 and rep.failures == 0
-        assert "fixed" in rep.lines[1]
+        assert len(rep[0]) == 1 and rep[2] == 0
+        assert rep[1][0].startswith("  fixed: ")

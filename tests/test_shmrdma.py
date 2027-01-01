@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,7 @@ from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
 from tests.conftest import users_own
 from tests.ltvm_script import load_ltvm
+from tests.settled import settled
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
     _LaunchHarness,
@@ -2624,12 +2626,25 @@ class TestRequirements:
             patch("ltvm_pkg.shmrdma_req.host_checks", return_value=reqs),
             patch("ltvm_pkg.shmrdma_req.target_checks", return_value=[]),
         ):
-            assert sr.doctor(t, fix=False) == (2, 0)
-            assert fixed == []
-            assert sr.doctor(t, fix=True) == (2, 1)
+            issues, _, unfixed = settled(sr.doctor(t))
+            assert (len(issues), unfixed, fixed) == (2, 0, [])
+            issues, _, unfixed = settled(sr.doctor(t), fix=True)
+            assert (len(issues), unfixed) == (2, 1)
         assert fixed == ["cc"]
-        out = capsys.readouterr().out
-        assert "cannot fix automatically" in out
+
+    def test_doctor_looks_again_after_a_repair(self) -> None:
+        from ltvm_pkg import shmrdma_req as sr
+
+        req = replace(
+            self._req("cc", {sr.SHMRDMA}, False, fix=lambda: None),
+            recheck=lambda: False,
+        )
+        with (
+            patch("ltvm_pkg.shmrdma_req.host_checks", return_value=[req]),
+            patch("ltvm_pkg.shmrdma_req.target_checks", return_value=[]),
+        ):
+            found = sr.doctor(sr.Target("rocky10"))
+            assert settled(found, fix=True)[2] == 1
 
     def test_launch_refuses(self, tmp_vmdir: Path) -> None:  # noqa: F811
         vm = _make_vm(tmp_vmdir)

@@ -21,6 +21,7 @@ from ltvm_pkg import (
     vm_state,
 )
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests.settled import settled
 
 PKG = Path(vm_commands.__file__).parent
 
@@ -61,7 +62,7 @@ def _created_again() -> None:
 
 def _doctor() -> None:
     _gone()
-    assert vm_commands._check_clusters(fix=True) == (1, 0)
+    assert settled(vm_commands._check_clusters(), fix=True)[2] == 0
 
 
 @pytest.mark.parametrize(
@@ -103,7 +104,7 @@ def test_nothing_of_it_is_left(
     assert not cluster.path.exists()
     assert not snapshot.parent.exists()
     assert not port.path.exists()
-    assert vm_commands._check_orphan_socket_files(fix=False) == (0, 0)
+    assert list(vm_commands._check_orphan_socket_files()) == []
 
 
 @pytest.mark.parametrize("end", [_cluster_destroy, _doctor, _last_node])
@@ -138,7 +139,7 @@ def test_a_new_cluster_of_the_name_stays(
 def test_nothing_else_removes_a_record() -> None:
     removes = re.compile(
         r"(record|cluster\.path|cluster_file)\.unlink"
-        r"|unlink\([^)]*cluster|_remove_orphan\(cluster",
+        r"|(unlink|_remove)\([^)]*cluster",
         re.IGNORECASE,
     )
     found = [
@@ -147,6 +148,4 @@ def test_nothing_else_removes_a_record() -> None:
         for line in path.read_text().splitlines()
         if removes.search(line)
     ]
-    assert found == [
-        "vm_commands.py: ok, err = _doctor_unlink(ClusterInfo(name, []).path)"
-    ]
+    assert found == ["vm_commands.py: _remove(ClusterInfo(name, []).path)"]

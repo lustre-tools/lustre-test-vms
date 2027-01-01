@@ -28,11 +28,10 @@ host's: there it is a note, not an issue.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
-from .priv import atomic_write
+from .kernel_setting import write, write_boot_file
 
 SYSCTL = Path("/proc/sys/vm/max_map_count")
 CONF = Path("/etc/sysctl.d/00-ltvm-map-count.conf")
@@ -52,6 +51,9 @@ PER_MIB = 32
 # which every disk adds 128 per vCPU: 13,568 for a 4 vCPU guest with 13
 # disks.
 QEMU_OWN = 16384
+NAME = "vm.max_map_count"
+OPT_OUT = None
+OFFER = f"raises it to {WANT}, now and at boot"
 CONF_TEXT = (
     "# ltvm: a forked guest's QEMU can need 32 mappings per MiB of RAM,\n"
     "# and aborts when it can have no more.\n"
@@ -135,58 +137,33 @@ def left_alone() -> str | None:
     return f"{SYSCTL} is read-only, as in a container: set it on the host"
 
 
-def _set() -> bool:
-    data = f"{WANT}\n"
-    if os.geteuid() == 0:
-        try:
-            SYSCTL.write_text(data)
-        except OSError:
-            return False
-        return True
-    r = subprocess.run(
-        ["sudo", "tee", str(SYSCTL)],
-        input=data,
-        text=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return r.returncode == 0
+def wanted() -> bool:
+    return problem() is not None
 
 
-def apply() -> tuple[bool, str]:
-    """Raise the limit now and at boot.  Returns (ok, what was done)."""
-    if (current() or 0) < WANT and not _set():
-        return False, f"could not write {WANT} to {SYSCTL}"
+def problems() -> list[str]:
+    line = problem()
+    return [] if line is None else [line]
+
+
+def notes() -> list[str]:
+    return []
+
+
+def apply() -> str:
+    if (current() or 0) < WANT:
+        write({SYSCTL: str(WANT)})
     done = f"vm.max_map_count={WANT}"
     if other := _set_elsewhere():
         value, where = other
         if value < WANT:
-            return True, (
+            return (
                 f"{done} until the next boot, when {where} sets {value}: "
                 f"raise it there"
             )
-        return True, f"{done}, and {value} at boot ({where})"
-    try:
-        atomic_write(CONF, CONF_TEXT)
-    except (OSError, RuntimeError) as e:
-        return False, f"could not write {CONF}: {e}"
-    return True, f"{done}, and at boot ({CONF})"
-
-
-def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
-    """(issue lines, note lines, failed repairs) for ``ltvm doctor``."""
-    line = problem()
-    if line is None:
-        return [], [], 0
-    if why := left_alone():
-        return [], [f"note: {line}; left as is ({why})"], 0
-    if not fix:
-        return [f"{line}; --fix sets {WANT}"], [], 0
-    ok, done = apply()
-    if ok:
-        return [line], [f"  fixed: {done}"], 0
-    return [line], [f"  NOT fixed: {done}"], 1
+        return f"{done}, and {value} at boot ({where})"
+    write_boot_file(CONF, CONF_TEXT)
+    return f"{done}, and at boot ({CONF})"
 
 
 def warn_fork(mem_mb: int) -> None:

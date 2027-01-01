@@ -5,8 +5,9 @@ Read this before changing what `ltvm install`, `uninstall` or `doctor
 ownership: `host_setup.py`, `host_setup_version.py`,
 `host_uninstall.py`, `rootless.py`, `priv.py`, `host_nics.py`,
 `vfio.py`, `vhost_net.py`, `host_subids.py`, `host_firewall.py`,
-`host_cpufreq.py`, `host_ksm.py`, `skills.py`, and the bridge, DNS and
-`hosts.d/` parts of `vm_net.py`.
+`host_cpufreq.py`, `host_ksm.py`, `host_map_count.py`,
+`kernel_setting.py`, `host_checks.py`, `findings.py`, `skills.py`, and
+the bridge, DNS and `hosts.d/` parts of `vm_net.py`.
 
 ## Install steps and HOST_SETUP_VERSION
 
@@ -25,8 +26,13 @@ Run: sudo /usr/local/bin/ltvm install" (the full path, since sudo's own
 may lack that directory until install has run) on stderr, with or
 without a TTY, at most once a day per user (`last_host_setup_notice_iso`
 in the update check's state file).  This is what reaches a host updated
-by a plain `git pull`.  `ltvm doctor` reports both versions and counts a
-stale host as an issue; `--fix` runs install.
+by a plain `git pull`.  `ltvm doctor` reports both versions and advises
+install on a stale host; `--fix` runs it.  What such a host lacks that
+its VMs cannot run without is an issue of its own.
+
+**A new install step also gets an entry in `host_checks.CHECKS`**, or a
+reason for having none in `tests/test_host_checks.py`, which fails until
+it has one or the other.
 
 Install steps must stay safe to rerun, since update and doctor now run
 them unasked.  ltvm-dnsmasq, for one, is restarted only when its config
@@ -183,6 +189,46 @@ Verified 2026-10-09 on stock Rocky 9.8 (SELinux enforcing) and Ubuntu
 24.04 cloud images: fresh install, migration from the old layout, a
 host dnsmasq in real use (and libvirt's), firewalld and ufw, each
 across a reboot.
+
+## What doctor finds, and the list of host checks
+
+A check of `ltvm doctor` yields `Finding`s
+([ltvm_pkg/findings.py](../../ltvm_pkg/findings.py)) and prints nothing.
+`findings.settle` is the one loop that prints them, runs their repairs
+and counts.  A repair returns what it did or raises, and looks again
+where what it calls does not report a failure.  There are three levels:
+
+| Level | Means | Doctor |
+|---|---|---|
+| issue | a VM or a build does not work, or something of a VM that is gone was left behind | exits 1 |
+| advice | VMs run, but something is missing, older than this ltvm or filling up | prints `note: ...`, exits 0 |
+| fact | nothing is wrong, or ltvm cannot tell as this user | prints it |
+
+Scripts stop on doctor's exit code (`lreview validate` runs nothing
+unless it is 0), so a host that an older ltvm set up, and whose VMs run,
+must have no issue.  With `--fix` the exit code is 1 when an issue has
+no repair or any repair failed, advice included.
+
+What `ltvm install` sets up is in one list, `CHECKS` in
+[ltvm_pkg/host_checks.py](../../ltvm_pkg/host_checks.py).  Doctor goes
+through it and then through the VMs' files, names and TAPs
+(`vm_commands._run_checks`), and `install --verify` is the list alone.
+Each check has a `look`, which returns plain data, and a `say`, which
+turns that into findings.  The data is the check's part of `install
+--verify --json`, so a key that is there stays.  `required` marks the
+checks that `--verify` fails for, where advice fails too: it answers
+"is all of the install there" and doctor "do VMs run".
+
+`tests/conftest.py` gives every test a host whose checks are all well.
+The `real_host_checks` fixture has the ones a test names look for
+themselves.
+
+**Kernel values.** The cpufreq governor, KSM and `vm.max_map_count` are
+each set now and at boot.  Their modules say what value, whether the host
+has it and what keeps ltvm from changing it;
+[ltvm_pkg/kernel_setting.py](../../ltvm_pkg/kernel_setting.py) does the
+rest for install and doctor, and only it writes to `/proc` and `/sys`
+through sudo.  A fourth goes into `host_checks.KERNEL_SETTINGS`.
 
 ## Host cpufreq governor
 

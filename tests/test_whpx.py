@@ -53,6 +53,7 @@ from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
 from ltvm_pkg.whpx_state import State
 from tests.conftest import _returns
+from tests.settled import settled
 
 
 @pytest.fixture
@@ -676,8 +677,8 @@ class TestHostProblem:
         )
         with pytest.raises(whpx.WhpxError, match=message):
             whpx_launch.prepare(_vm())
-        assert whpx_report.doctor([]) == 1
-        assert message in capsys.readouterr().out
+        (issue,), _, _ = settled(whpx_report.doctor([]))
+        assert message in issue
 
 
 def _bundle(
@@ -2520,8 +2521,9 @@ class TestDoctor:
 
         monkeypatch.setattr(whpx.shutil, "which", _returns("/usr/bin/cc"))
         monkeypatch.setattr(whpx.subprocess, "run", run)
-        assert whpx_report.doctor([vm]) == 3
-        out = capsys.readouterr().out
+        issues, _, _ = settled(whpx_report.doctor([vm]))
+        assert len(issues) == 3
+        out = "\n".join(issues)
         assert "OpenSSL development headers and libcrypto" in out
         assert "needs GnuTLS" in out
         assert "missing or unreadable QMP credentials" in out
@@ -2535,10 +2537,8 @@ class TestDoctor:
         for name in ("co1-single.qcow2", "co1-single-disk1.img"):
             (store / "overlays" / name).write_text("")
         (store / "overlays" / "co9-gone-disk2.img").write_text("")
-        assert whpx_report._orphans({vm.name}) == 1
-        out = capsys.readouterr().out
-        assert "co9-gone-disk2.img (no VM 'co9-gone'" in out
-        assert "co1-single" not in out
+        (orphan,), _, _ = settled(whpx_report._orphans({vm.name}))
+        assert "co9-gone-disk2.img (no VM 'co9-gone'" in orphan
 
 
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="requires OpenSSL")

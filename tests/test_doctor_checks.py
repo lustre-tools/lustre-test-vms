@@ -12,9 +12,10 @@ import argparse
 import json
 import os
 import stat
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -23,11 +24,8 @@ import pytest
 from ltvm_pkg import (
     bridge_addresses,
     build_volumes,
-    host_cpufreq,
-    host_ksm,
-    host_map_count,
+    host_checks,
     host_nics,
-    host_setup,
     host_subids,
     image_export,
     rootless,
@@ -37,8 +35,10 @@ from ltvm_pkg import (
     vhost_net,
     vm_claim,
     vm_commands,
+    vm_state,
     whpx_report,
 )
+from ltvm_pkg.findings import NO_REPAIR, advice, fact, issue
 from ltvm_pkg.vm_state import MARKER, VMInfo, VMNotFound
 from tests.test_vm_doctor import doctor_env, tmp_vmdir  # noqa: F401
 
@@ -83,6 +83,11 @@ class Host:
         return issues, failures, said
 
 
+def _on_a_mac(swap: pytest.MonkeyPatch, mac: bool) -> None:
+    swap.setattr(vm_commands, "is_macos", lambda: mac)
+    swap.setattr(host_checks, "is_macos", lambda: mac)
+
+
 @pytest.fixture
 def swap(
     doctor_env: dict,  # noqa: F811
@@ -106,9 +111,8 @@ def host(
     artifacts = tmp_vmdir / "artifacts"
     artifacts.mkdir()
     swap.setattr(target_config, "ARTIFACTS_DIR", artifacts)
-    swap.setattr(vm_commands, "is_macos", lambda: False)
-    swap.setattr(image_export, "x86_grub_packaged", lambda: True)
-    swap.setattr(host_nics, "doctor_lines", lambda: ([], []))
+    _on_a_mac(swap, False)
+    swap.setattr(host_nics, "doctor", lambda: [])
     h = Host(
         tmp_vmdir,
         doctor_env["hosts"],
@@ -134,7 +138,7 @@ def stuck(swap: pytest.MonkeyPatch) -> None:
     swap.setattr(vm_commands, "sudo_run", lambda *a, **k: no)
 
 
-REFUSED = "  FAILED to remove: sudo: a password is required"
+REFUSED = "  NOT fixed: sudo: a password is required"
 
 
 def _mode(path: Path) -> int:
@@ -165,7 +169,7 @@ def test_tight_vm_dir_of_the_ltvm_group_gets_the_shared_mode(
     host: Host, swap: pytest.MonkeyPatch
 ) -> None:
     gid = host.sockets.stat().st_gid
-    swap.setattr(vm_commands, "_group_id", lambda name: gid)
+    swap.setattr(host_checks, "group_id", lambda name: gid)
     swap.setattr(rootless, "readiness", rootless.Readiness)
     host.sockets.chmod(0o711)
     _, _, said = host.doctor(fix=True)
@@ -176,7 +180,8 @@ def test_tight_vm_dir_of_the_ltvm_group_gets_the_shared_mode(
 
 
 def test_modes_that_cannot_be_changed(host: Host) -> None:
-    """Said, but not counted as fixes that failed."""
+    """Regression: said, but not counted as fixes that failed, so doctor
+    exited 0."""
     host.vm("a")
     host.sockets.chmod(0o711)
     (host.sockets / "a.info").chmod(0o600)
@@ -187,14 +192,65 @@ def test_modes_that_cannot_be_changed(host: Host) -> None:
     ):
         assert host.doctor(fix=True) == (
             2,
-            0,
+            2,
             [
                 f"tight perms: {host.sockets} is 0o711 (want 0o755)",
-                "  could not chmod: read-only",
+                "  NOT fixed: read-only",
                 "tight perms: a.info is 0o600 (want 0o644)",
-                "  could not chmod: read-only",
+                "  NOT fixed: read-only",
             ],
         )
+
+
+@pytest.mark.parametrize(
+    ("owner", "parent", "mode", "through_sudo"),
+    [
+        (0, 0, 0o755, True),
+        (0, 0, 0o1777, True),
+        (0, 0, 0o777, False),
+        (0, 1001, 0o755, False),
+        (1001, 0, 0o755, False),
+    ],
+)
+def test_sudo_chmod_only_where_no_one_can_swap_the_file(
+    host: Host,
+    swap: pytest.MonkeyPatch,
+    owner: int,
+    parent: int,
+    mode: int,
+    through_sudo: bool,
+) -> None:
+    """`sudo chmod` follows a symlink.  Regression: a file that could not
+    be changed was said, and not counted as a fix that failed."""
+    host.vm("a")
+    info = host.sockets / "a.info"
+    info.chmod(0o600)
+    lstat, stat_ = Path.lstat, Path.stat
+
+    def like(st: os.stat_result, uid: int, bits: int) -> SimpleNamespace:
+        kind = stat.S_IFMT(st.st_mode)
+        return SimpleNamespace(st_mode=kind | bits, st_uid=uid, st_gid=uid)
+
+    def its_lstat(path: Path) -> Any:
+        st = lstat(path)
+        return like(st, owner, 0o600) if path == info else st
+
+    def its_stat(path: Path, **kw: Any) -> Any:
+        st = stat_(path, **kw)
+        return like(st, parent, mode) if path == host.sockets else st
+
+    swap.setattr(Path, "lstat", its_lstat)
+    swap.setattr(Path, "stat", its_stat)
+    with (
+        patch.object(vm_commands, "_check_vm_dir_modes", lambda: []),
+        patch.object(
+            vm_commands, "chmod_regular", side_effect=PermissionError("no")
+        ),
+        patch.object(vm_commands, "sudo_run") as sudo,
+    ):
+        issues, failures, _ = host.doctor(fix=True)
+    assert (issues, failures) == (1, int(not through_sudo))
+    assert sudo.called is through_sudo
 
 
 def test_tight_info_file(host: Host) -> None:
@@ -204,7 +260,7 @@ def test_tight_info_file(host: Host) -> None:
     info.chmod(0o600)
     tight = "tight perms: b.info is 0o600 (want 0o644)"
     assert host.doctor() == (1, 0, [tight])
-    assert host.doctor(fix=True) == (1, 0, [tight, "  fixed: chmod 0644"])
+    assert host.doctor(fix=True) == (1, 0, [tight, "  fixed: chmod 644"])
     assert _mode(info) == 0o644
     assert host.doctor() == CLEAN
 
@@ -238,11 +294,15 @@ def test_unreadable_base_image(host: Host, swap: pytest.MonkeyPatch) -> None:
     tight = f"base image not readable by other users: {img}"
     assert host.doctor() == (1, 0, [ready, tight])
     with patch.object(vm_commands, "chmod_regular", side_effect=OSError("no")):
-        assert host.doctor(fix=True) == (1, 1, [ready, tight, "  FAILED: no"])
+        assert host.doctor(fix=True) == (
+            1,
+            1,
+            [ready, tight, "  NOT fixed: no"],
+        )
     assert host.doctor(fix=True) == (
         1,
         0,
-        [ready, tight, "  fixed: chmod go+r"],
+        [ready, tight, "  fixed: chmod 644"],
     )
     assert _mode(img) == 0o644
     assert host.doctor() == (0, 0, [ready])
@@ -251,18 +311,24 @@ def test_unreadable_base_image(host: Host, swap: pytest.MonkeyPatch) -> None:
 def test_no_vm_dir_reads_as_a_classic_host(
     host: Host, swap: pytest.MonkeyPatch
 ) -> None:
-    swap.setattr(vm_commands, "_group_id", lambda name: 4242)
-    swap.setattr(vm_commands, "VM_DIR", host.root / "gone")
+    swap.setattr(host_checks, "group_id", lambda name: 4242)
+    swap.setattr(vm_state, "VM_DIR", host.root / "gone")
     assert host.doctor() == CLEAN
 
 
-def test_a_mac_is_not_asked_about_the_bridge_helper(
+def test_a_mac_an_older_ltvm_set_up_still_passes(
     host: Host, swap: pytest.MonkeyPatch
 ) -> None:
-    swap.setattr(vm_commands, "is_macos", lambda: True)
+    """Its VMs run with sudo, and doctor did not ask there before."""
+    _on_a_mac(swap, True)
+    gid = vm_state.VM_DIR.stat().st_gid
+    swap.setattr(host_checks, "group_id", lambda name: gid)
+    lacking = rootless.Readiness(problems=["no socket for the group"])
+    swap.setattr(rootless, "readiness", lambda: lacking)
     issues, _, said = host.doctor()
     assert issues == 0
-    assert not any("unprivileged" in line for line in said)
+    note = "note: unprivileged VMs unavailable: no socket for the group"
+    assert note in said
 
 
 # ── VM records ───────────────────────────────────────────
@@ -275,11 +341,12 @@ def test_vm_records_are_checked_in_the_order_of_their_names(
     (host.sockets / "b.info").write_text("NAME=b\nIP=10.0.0.2\nPID=x\n")
     host.vm("c", pid=99999)
     issues, failures, said = host.doctor(fix=True)
-    assert (issues, failures) == (3, 0)
+    assert (issues, failures) == (3, 1)
     assert [line.split(" (")[0] for line in said] == [
         "stale PID: a",
         "  fixed: reset PID to 0",
         "unreadable VM state: b",
+        "  NOT fixed: doctor has no repair for this",
         "stale PID: c",
         "  fixed: reset PID to 0",
     ]
@@ -295,9 +362,10 @@ def test_a_vm_destroyed_meanwhile_is_no_issue(host: Host) -> None:
 def test_whpx_is_asked_about_the_readable_vms(host: Host) -> None:
     host.vm("a")
     (host.sockets / "b.info").write_text("NAME=b\nIP=10.0.0.2\nPID=x\n")
-    with patch.object(whpx_report, "doctor", return_value=2) as doctor:
-        issues, failures, _ = host.doctor(fix=True)
-    assert (issues, failures) == (3, 0)
+    found = [issue("one"), issue("two")]
+    with patch.object(whpx_report, "doctor", return_value=found) as doctor:
+        issues, _, _ = host.doctor()
+    assert issues == 3
     assert [vm.name for vm in doctor.call_args.args[0]] == ["a"]
 
 
@@ -395,7 +463,7 @@ def test_an_orphan_on_a_broken_disk_does_not_ask_sudo(host: Host) -> None:
         assert host.doctor(fix=True) == (
             1,
             1,
-            ["orphan pid: gone.pid", "  FAILED to remove: I/O error"],
+            ["orphan pid: gone.pid", "  NOT fixed: I/O error"],
         )
     sudo.assert_not_called()
 
@@ -406,11 +474,12 @@ def test_stale_vm_kernel_is_never_fixed(host: Host) -> None:
     stale = (
         f"stale VM kernel: a: kernel file gone: {host.root / 'vmlinuz-gone'}"
     )
-    assert host.doctor() == (1, 0, [stale])
-    issues, failures, said = host.doctor(fix=True)
-    assert (issues, failures) == (1, 1)
-    assert said[0] == stale
-    assert said[1].startswith("  NOT fixed: recreate a, or `ltvm vm set a ")
+    how = (
+        "recreate a, or `ltvm vm set a --current-kernel` and copy the new "
+        "modules into it"
+    )
+    assert host.doctor() == (1, 0, [stale, f"  fix: {how}"])
+    assert host.doctor(fix=True) == (1, 1, [stale, f"  NOT fixed: {how}"])
 
 
 # ── clusters ─────────────────────────────────────────────
@@ -440,7 +509,7 @@ def test_orphan_cluster_that_cannot_be_removed(host: Host) -> None:
     path = _cluster(host, "co1", "co1-mds")
     orphan = "orphan cluster: co1 (all nodes destroyed)"
     why = "cannot remove the record of cluster co1"
-    refused = f"  FAILED: {why}: sudo: a password is required"
+    refused = f"  NOT fixed: {why}: sudo: a password is required"
     assert host.doctor(fix=True) == (1, 1, [orphan, refused])
     assert path.exists()
 
@@ -459,9 +528,13 @@ def test_nodes_on_other_hosts_are_not_gone(host: Host) -> None:
 def test_degraded_cluster_is_reported_and_left(host: Host) -> None:
     host.vm("co1-mds")
     path = _cluster(host, "co1", "co1-mds", "co1-oss", "co1-c1")
-    said = ["degraded cluster: co1 (missing nodes: co1-oss, co1-c1)"]
-    assert host.doctor() == (1, 0, said)
-    assert host.doctor(fix=True) == (1, 0, said)
+    said = "degraded cluster: co1 (missing nodes: co1-oss, co1-c1)"
+    how = (
+        "recreate them, or `ltvm cluster destroy co1` if it is no longer wanted"
+    )
+    assert host.doctor() == (1, 0, [said, f"  fix: {how}"])
+    # Regression: --fix counted no failure, and exited 0.
+    assert host.doctor(fix=True) == (1, 1, [said, f"  NOT fixed: {how}"])
     assert path.exists()
 
 
@@ -471,7 +544,7 @@ def test_corrupt_cluster_does_not_stop_the_others(host: Host) -> None:
     (host.sockets / "co1.cluster").write_text("{")
     _cluster(host, "co2", "co2-mds")
     issues, failures, said = host.doctor(fix=True)
-    assert (issues, failures) == (2, 0)
+    assert (issues, failures) == (2, 1)
     assert said[0].startswith("corrupt cluster state: co1: ")
     assert "orphan cluster: co2 (all nodes destroyed)" in said
 
@@ -503,7 +576,7 @@ def test_stale_hosts_entry(host: Host) -> None:
         assert host.doctor(fix=True) == (
             1,
             0,
-            [stale, "  fixed: removed from /etc/hosts"],
+            [stale, f"  fixed: removed from {host.hosts}"],
         )
     assert host.doctor() == CLEAN
 
@@ -514,7 +587,10 @@ def test_stale_hosts_entry_that_needs_root(host: Host) -> None:
         assert host.doctor(fix=True) == (
             1,
             1,
-            ["stale hosts entry: gone", "  FAILED: removing it needs root"],
+            [
+                "stale hosts entry: gone",
+                f"  NOT fixed: still in {host.hosts}; removing it needs root",
+            ],
         )
 
 
@@ -535,7 +611,7 @@ def test_stale_hosts_d_entry(host: Host, swap: pytest.MonkeyPatch) -> None:
         assert host.doctor(fix=True) == (
             1,
             1,
-            [stale, "  FAILED to remove: not yours"],
+            [stale, "  NOT fixed: not yours"],
         )
     with patch.object(rootless, "remove_hosts_entry", entries.remove):
         assert host.doctor(fix=True) == (
@@ -552,12 +628,19 @@ def test_stale_ssh_config(host: Host) -> None:
     stale = "stale ssh config: gone"
     assert host.doctor() == (1, 0, [stale])
     with patch.object(vm_commands, "unregister_ssh_name") as unregister:
-        assert host.doctor(fix=True) == (
-            1,
-            0,
-            [stale, "  fixed: removed ssh config"],
+        # Regression: this one said fixed without looking again.
+        needs_root = (
+            f"  NOT fixed: still in {host.ssh_config}; removing it needs root"
         )
+        assert host.doctor(fix=True) == (1, 1, [stale, needs_root])
     unregister.assert_called_once_with("gone")
+
+    def unregister_it(name: str) -> None:
+        host.ssh_config.write_text(_entries("kept"))
+
+    with patch.object(vm_commands, "unregister_ssh_name", unregister_it):
+        fixed = f"  fixed: removed from {host.ssh_config}"
+        assert host.doctor(fix=True) == (1, 0, [stale, fixed])
     host.ssh_config.unlink()
     assert host.doctor() == CLEAN
 
@@ -574,8 +657,8 @@ def _ip_link(*taps: str) -> MagicMock:
     ("rc", "stderr", "said"),
     [
         (0, "", "  fixed: removed"),
-        (1, "not permitted\n", "  FAILED to remove: not permitted"),
-        (1, None, "  FAILED to remove: unknown error"),
+        (1, "not permitted\n", "  NOT fixed: not permitted"),
+        (1, None, "  NOT fixed: unknown error"),
     ],
 )
 def test_orphan_tap(host: Host, rc: int, stderr: str | None, said: str) -> None:
@@ -617,18 +700,23 @@ def test_no_taps_are_orphans_when_ip_fails(host: Host) -> None:
     assert host.doctor() == CLEAN
 
 
-def test_the_checks_after_the_taps_run_without_ip(host: Host) -> None:
+def test_the_checks_after_the_taps_run_without_ip(
+    host: Host, swap: pytest.MonkeyPatch
+) -> None:
     """Regression: doctor died there on a host without iproute2."""
     host.run.side_effect = FileNotFoundError("ip")
-    host.ssh_config.write_text(_entries("gone"))
     note = "note: no `ip` command (iproute2) here; TAPs not checked"
-    assert host.doctor() == (1, 0, [note, "stale ssh config: gone"])
+    swap.setattr(vm_claim, "claims_dir_ok", lambda: False)
+    swap.setattr(vm_claim, "claims_dir_self_heals", lambda: False)
+    issues, _, (line, claims) = host.doctor()
+    assert (issues, line) == (1, note)
+    assert claims.startswith("VM claims unavailable")
 
 
 def test_a_mac_has_no_taps_to_list(
     host: Host, swap: pytest.MonkeyPatch
 ) -> None:
-    swap.setattr(vm_commands, "is_macos", lambda: True)
+    _on_a_mac(swap, True)
     host.run.side_effect = FileNotFoundError("ip")
     assert host.doctor()[0] == 0
 
@@ -638,13 +726,19 @@ def test_a_mac_has_no_taps_to_list(
 
 def test_missing_export_tools(host: Host) -> None:
     missing = ["missing host tool: parted", "missing host tool: mkfs.vfat"]
-    with patch.object(vm_commands, "_check_export_tools", lambda: missing):
-        assert host.doctor(fix=True) == (2, 0, missing)
+    data = {"missing": missing, "note": None}
+    with _sees("export_tools", data):
+        said = [f"note: {m} (needed by `ltvm target export`)" for m in missing]
+        how = "  fix: `sudo ltvm install`"
+        assert host.doctor(fix=True) == (0, 0, [*said, how])
 
 
 def test_a_host_without_grubs_x86_modules_is_told_so(
-    host: Host, swap: pytest.MonkeyPatch
+    host: Host,
+    swap: pytest.MonkeyPatch,
+    real_host_checks: Callable[..., None],
 ) -> None:
+    real_host_checks("export_tools")
     swap.setattr(image_export, "x86_grub_packaged", lambda: False)
     note = f"note: {image_export.X86_GRUB_NOTE}; not checked"
     assert host.doctor() == (0, 0, [note])
@@ -668,12 +762,12 @@ def test_claims_dir_only_root_can_make(
         assert host.doctor(fix=True) == (
             1,
             1,
-            [line, "  could not create: no sudo"],
+            [line, "  NOT fixed: no sudo"],
         )
     assert host.doctor(fix=True) == (
         1,
         0,
-        [line, f"  fixed: created {vm_claim.CLAIMS_DIR}"],
+        [line, f"  fixed: set up {vm_claim.CLAIMS_DIR}"],
     )
     assert host.doctor() == CLEAN
 
@@ -686,7 +780,7 @@ def test_own_claims_dir_that_cannot_be_set_up(host: Host) -> None:
     ):
         issues, failures, said = host.doctor(fix=True)
     assert (issues, failures) == (0, 1)
-    assert said[1:] == ["  could not set up: read-only"]
+    assert said[1:] == ["  NOT fixed: read-only"]
 
 
 def test_stale_claim(host: Host, swap: pytest.MonkeyPatch) -> None:
@@ -694,107 +788,105 @@ def test_stale_claim(host: Host, swap: pytest.MonkeyPatch) -> None:
         n: vm_claim.Claim(vm=n, owner=f"session-{n}", user="u", expires=when)
         for n, when in (("old", 1.0), ("new", None))
     }
-    swap.setattr(vm_claim, "all_claims", lambda: claims)
+    swap.setattr(vm_claim, "all_claims", lambda: dict(claims))
     _, _, said = host.doctor()
-    assert said == [f"stale claim: old ({claims['old'].describe()})"]
+    assert said == [f"note: stale claim: old ({claims['old'].describe()})"]
     with patch.object(vm_claim, "forget") as forget:
-        assert host.doctor(fix=True) == (0, 0, [*said, "  fixed: cleared"])
+        # Regression: forget() says nothing when it fails, and this said
+        # that it was cleared.
+        left = [*said, "  NOT fixed: the claim is still there"]
+        assert host.doctor(fix=True) == (0, 1, left)
     forget.assert_called_once_with("old")
+    with patch.object(vm_claim, "forget", claims.pop):
+        assert host.doctor(fix=True) == (0, 0, [*said, "  fixed: cleared"])
 
 
-# ── agent skills, tab completion ─────────────────────────
+# ── what is about the host's setup ───────────────────────
 
 
-def test_skills_that_cannot_be_linked(tmp_path: Path) -> None:
+def _sees(key: str, data: Any) -> Any:
+    """One of the host's checks sees *data*."""
+    checks = host_checks.CHECKS
+    check = replace(checks[key], look=lambda _subnet: data)
+    return patch.object(host_checks, "CHECKS", checks | {key: check})
+
+
+def test_skills_that_cannot_be_linked(host: Host) -> None:
     from ltvm_pkg import skills
 
     status = {"blocked": {}, "missing": {"/h/.claude": ["ltvm"]}}
+    want = "note: skills not linked: ltvm -> /h/.claude"
     with (
+        _sees("skills", {"root": "/repo", "home": None, **status}),
         patch.object(skills, "link_status", return_value=status),
         patch.object(skills, "install_skills") as install,
     ):
-        want = ["skills not linked: ltvm -> /h/.claude"]
-        assert vm_commands._check_skill_links(True, tmp_path) == (
-            want,
-            ["  FAILED to link: ltvm -> /h/.claude"],
-            1,
-        )
+        assert host.doctor() == (0, 0, [want, "  fix: `ltvm skills`"])
+        failed = "  NOT fixed: could not link ltvm -> /h/.claude"
+        assert host.doctor(fix=True) == (0, 1, [want, failed])
         install.side_effect = OSError("read-only")
-        assert vm_commands._check_skill_links(True, tmp_path) == (
-            want,
-            ["  FAILED to link: read-only"],
-            1,
-        )
+        failed = "  NOT fixed: read-only"
+        assert host.doctor(fix=True) == (0, 1, [want, failed])
 
 
-def test_completion_without_argcomplete_or_unreadable() -> None:
+def test_completion_without_argcomplete_or_unreadable(host: Host) -> None:
     from ltvm_pkg import shell_completion
 
-    unreadable = MagicMock(shell="fish", status="failed", detail="denied")
+    missing = patch.object(
+        shell_completion, "argcomplete_missing", return_value="pip it"
+    )
+    there = patch.object(
+        shell_completion, "argcomplete_missing", return_value=None
+    )
+    fish = {"status": "failed", "path": "/f", "detail": "denied"}
+    with _sees("completion", {"fish": fish}):
+        with missing:
+            said = ["note: tab completion needs argcomplete: pip it"]
+            assert host.doctor(fix=True) == (0, 0, said)
+        with there:
+            issues, failures, (line, how) = host.doctor()
+    assert (issues, failures) == (0, 0)
+    assert line == "note: tab completion (fish): failed: /f (denied)"
+    assert "--fix" in how
+
+
+@pytest.mark.parametrize("problem", ["not loaded", None])
+def test_vhost_net(host: Host, problem: str | None) -> None:
+    data = {
+        "note": None,
+        "problems": ["not loaded"] if problem else [],
+        "access": None,
+        "closed_to_user": False,
+    }
+    no = RuntimeError("no such module")
     with (
-        patch.object(
-            shell_completion, "argcomplete_missing", return_value="pip it"
-        ),
-        patch.object(shell_completion, "status") as status,
+        _sees("vhost_net", data),
+        patch.object(vhost_net, "ensure", side_effect=no),
     ):
-        assert vm_commands._check_completion(True) == (
-            ["tab completion needs argcomplete: pip it"],
-            [],
-            0,
-        )
-        status.assert_not_called()
-    with (
-        patch.object(
-            shell_completion, "argcomplete_missing", return_value=None
-        ),
-        patch.object(shell_completion, "status", return_value=[unreadable]),
-    ):
-        assert vm_commands._check_completion(False) == (
-            ["tab completion (fish) unreadable: denied"],
-            [],
-            0,
-        )
+        issues, failures, said = host.doctor(fix=True)
+    assert issues == 0
+    if problem:
+        assert said == [
+            "note: vhost-net: not loaded",
+            "  NOT fixed: no such module",
+        ]
+    else:
+        assert said == ["vhost-net: ok"]
+    assert failures == int(bool(problem))
 
 
-# ── checks that hand back their lines ────────────────────
-
-
-@pytest.mark.parametrize(
-    ("where", "what"),
-    [
-        (vm_commands, "_check_skill_links"),
-        (vm_commands, "_check_completion"),
-        (host_cpufreq, "doctor_report"),
-        (host_ksm, "doctor_report"),
-        (host_map_count, "doctor_report"),
-    ],
-)
-@pytest.mark.parametrize("fix", [False, True])
-def test_issues_are_counted_and_notes_are_not(
-    host: Host, where: Any, what: str, fix: bool
+@pytest.mark.parametrize("as_user", [False, True])
+def test_vhost_net_is_the_users_where_vms_run_as_the_user(
+    swap: pytest.MonkeyPatch, as_user: bool
 ) -> None:
-    found = (["one", "two"], ["  a note"], int(fix))
-    with patch.object(where, what, return_value=found) as check:
-        assert host.doctor(fix) == (2, int(fix), ["one", "two", "  a note"])
-    check.assert_called_once_with(fix)
-
-
-@pytest.mark.parametrize(
-    ("where", "what", "notes_first"),
-    [
-        (host_setup, "podman_machine_report", False),
-        (build_volumes, "doctor_report", False),
-        (storage, "doctor_report", True),
-        (host_nics, "doctor_lines", False),
-    ],
-)
-def test_the_same_of_checks_that_fix_nothing(
-    host: Host, where: Any, what: str, notes_first: bool
-) -> None:
-    issues, notes = ["one", "two"], ["a note"]
-    want = [*notes, *issues] if notes_first else [*issues, *notes]
-    with patch.object(where, what, return_value=(issues, notes)):
-        assert host.doctor(fix=True) == (2, 0, want)
+    swap.setattr(host_checks, "is_macos", lambda: False)
+    problems = [] if as_user else ["no bridge helper"]
+    swap.setattr(
+        rootless, "readiness", lambda: rootless.Readiness(problems=problems)
+    )
+    with patch.object(vhost_net, "look", return_value={}) as look:
+        host_checks.CHECKS["vhost_net"].look("192.168.100")
+    look.assert_called_once_with(qemu_as_user=as_user)
 
 
 def test_user_without_subordinate_ids(
@@ -804,13 +896,35 @@ def test_user_without_subordinate_ids(
     swap.setattr("getpass.getuser", lambda: "alice")
     swap.setattr(os, "getuid", lambda: 1000)
     with patch.object(
-        host_subids, "doctor_report", return_value=["no range"]
-    ) as report:
-        assert host.doctor(fix=True) == (1, 0, ["no range"])
-        report.assert_called_once_with("alice", 1000)
+        host_subids, "missing", return_value=["subuid"]
+    ) as missing:
+        issues, failures, (line, how) = host.doctor(fix=True)
+        assert (issues, failures) == (1, 1)
+        assert line.startswith("rootless podman: alice has no subuid range")
+        assert how == "  NOT fixed: `sudo ltvm install`"
+        missing.assert_called_once_with("alice", 1000)
         # Rootful podman needs no range.
         swap.setattr(os, "getuid", lambda: 0)
         assert host.doctor() == CLEAN
+
+
+# ── the other files' checks ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "where",
+    [build_volumes, host_nics, storage, whpx_report],
+)
+@pytest.mark.parametrize("fix", [False, True])
+def test_issues_are_counted_and_the_rest_is_not(
+    host: Host, where: Any, fix: bool
+) -> None:
+    found = [fact("a fact"), issue("one", "two"), advice("an advice")]
+    lines = ["a fact", "one", "two", "note: an advice"]
+    if fix:
+        lines.insert(3, f"  NOT fixed: {NO_REPAIR}")
+    with patch.object(where, "doctor", return_value=found):
+        assert host.doctor(fix) == (2, 2 * fix, lines)
 
 
 def test_disk_usage_that_cannot_be_read(
@@ -818,52 +932,34 @@ def test_disk_usage_that_cannot_be_read(
 ) -> None:
     with patch("shutil.disk_usage", side_effect=OSError("stale handle")):
         assert host.doctor()[0] == 0
-        assert vm_commands._check_artifacts_disk_usage() == ([], None)
-        assert vm_commands._check_vm_disk_usage() == ([], [])
+        assert list(vm_commands._check_artifacts_disk_usage()) == []
+        assert list(vm_commands._check_vm_disk_usage()) == []
     swap.setattr(target_config, "ARTIFACTS_DIR", host.root / "no" / "such")
-    assert vm_commands._check_artifacts_disk_usage() == ([], None)
+    assert list(vm_commands._check_artifacts_disk_usage()) == []
 
 
-def test_disk_usage_of_the_vms(host: Host) -> None:
-    usage = (["one is full"], ["another is not"])
-    with patch.object(vm_commands, "_check_vm_disk_usage", lambda: usage):
-        assert host.doctor(fix=True) == (1, 0, [*usage[0], *usage[1]])
-
-
-# ── --shmrdma, vhost-net ─────────────────────────────────
+# ── --shmrdma ────────────────────────────────────────────
 
 
 def test_shmrdma_is_checked_only_when_asked(host: Host) -> None:
     with (
         patch.object(shmrdma_req, "resolve_target") as resolve,
-        patch.object(shmrdma_req, "doctor", return_value=(3, 2)) as doctor,
+        patch.object(
+            shmrdma_req, "doctor", return_value=[issue("one", "two")]
+        ) as doctor,
     ):
         assert host.doctor() == CLEAN
         assert host.doctor(shmrdma=None) == CLEAN
         doctor.assert_not_called()
-        assert host.doctor(
-            fix=True,
+        issues, _, said = host.doctor(
             shmrdma="rocky9",
             kernel="5.14",
             lustre_tree="/tree",
             arch="aarch64",
-        ) == (3, 2, [])
+        )
+        assert (issues, said) == (2, ["one", "two"])
         resolve.assert_called_once_with("rocky9", "5.14", "/tree", "aarch64")
-        doctor.assert_called_once_with(resolve.return_value, True)
-
-
-@pytest.mark.parametrize("as_user", [False, True])
-def test_vhost_net(host: Host, swap: pytest.MonkeyPatch, as_user: bool) -> None:
-    problems = [] if as_user else ["no bridge helper"]
-    swap.setattr(
-        rootless, "readiness", lambda: rootless.Readiness(problems=problems)
-    )
-    rep = vhost_net.Report(issues=1, failures=1, lines=["bad", "  not fixed"])
-    with patch.object(vhost_net, "doctor", return_value=rep) as doctor:
-        issues, failures, said = host.doctor(fix=True)
-    assert (issues, failures) == (1, 1)
-    assert said[-2:] == ["bad", "  not fixed"]
-    doctor.assert_called_once_with(True, qemu_as_user=as_user)
+        doctor.assert_called_once_with(resolve.return_value)
 
 
 # ── the whole of it ──────────────────────────────────────
@@ -891,42 +987,43 @@ def broken(host: Host, swap: pytest.MonkeyPatch) -> Host:
     def says(where: Any, what: str, value: Any) -> None:
         swap.setattr(where, what, lambda *a, **kw: value)
 
-    says(vm_commands, "_group_id", gid)
-    says(whpx_report, "doctor", 1)
+    says(host_checks, "group_id", gid)
+    # The list of host checks has an order test of its own.
+    checks = {
+        k: c
+        for k, c in host_checks.CHECKS.items()
+        if k in ("host_setup", "unprivileged_vms")
+    }
+    swap.setattr(host_checks, "CHECKS", checks)
     says(vm_commands.shmrdma, "orphaned_vms", ["co1-a"])
     says(bridge_addresses, "running_nics", {})
     says(rootless, "hosts_entries", ["gone"])
-    says(vm_commands, "_check_export_tools", ["export tools"])
     says(vm_claim, "claims_dir_self_heals", False)
     says(vm_commands, "ssh_client_config_error", "bad")
-    says(vm_commands, "_check_skill_links", (["skills"], [], 0))
-    says(vm_commands, "_check_completion", (["completion"], [], 0))
-    says(host_subids, "doctor_report", ["subids"])
-    says(host_cpufreq, "doctor_report", (["cpufreq"], [], 0))
-    says(host_ksm, "doctor_report", (["ksm"], [], 0))
-    says(host_map_count, "doctor_report", (["map count"], [], 0))
-    says(vm_commands, "_check_artifacts_disk_usage", (["disk"], None))
-    says(vm_commands, "_check_vm_disk_usage", (["VM disk"], []))
-    says(host_setup, "podman_machine_report", (["podman machine"], []))
-    says(build_volumes, "doctor_report", (["volumes"], []))
-    says(storage, "doctor_report", (["storage"], []))
+    says(vm_commands, "_check_artifacts_disk_usage", [issue("disk")])
+    says(vm_commands, "_check_vm_disk_usage", [issue("VM disk")])
     says(shmrdma_req, "resolve_target", None)
-    says(shmrdma_req, "doctor", (1, 0))
-    says(vhost_net, "doctor", vhost_net.Report(1, 0, ["vhost-net"]))
-    says(host_nics, "doctor_lines", (["nics"], []))
-    swap.setattr("sys.platform", "linux")
-    swap.setattr(os, "getuid", lambda: 1000)
+    for module, name in (
+        (whpx_report, "whpx"),
+        (build_volumes, "volumes"),
+        (storage, "storage"),
+        (shmrdma_req, "shmrdma"),
+        (host_nics, "nics"),
+    ):
+        says(module, "doctor", [issue(name)])
     return host
 
 
 def test_checks_run_in_their_order(broken: Host) -> None:
     """A repair changes what a later check sees, so the order matters."""
     issues, failures, said = broken.doctor(shmrdma="rocky9")
-    assert [line.split(":")[0].split(" (")[0] for line in said] == [
+    found = [line for line in said if not line.startswith("  fix: ")]
+    assert [line.split(":")[0].split(" (")[0] for line in found] == [
         "tight perms",
         "tight perms",
         "unprivileged VMs unavailable",
         "stale PID",
+        "whpx",
         "orphan overlay",
         "orphan disk",
         "missing disk dir",
@@ -937,27 +1034,18 @@ def test_checks_run_in_their_order(broken: Host) -> None:
         "orphan cluster",
         "stale hosts entry",
         "stale hosts.d entry",
+        "stale ssh config",
         "orphan TAP",
-        "export tools",
         "VM claims unavailable",
         "ssh client config broken",
-        "skills",
-        "completion",
-        "subids",
-        "cpufreq",
-        "ksm",
-        "map count",
         "disk",
         "VM disk",
-        "podman machine",
         "volumes",
         "storage",
-        "stale ssh config",
-        "vhost-net",
+        "shmrdma",
         "nics",
     ]
-    # whpx and --shmrdma print nothing here.
-    assert (issues, failures) == (len(said) + 2, 0)
+    assert (issues, failures) == (len(found), 0)
 
 
 def test_a_fix_is_seen_by_the_checks_after_it(broken: Host) -> None:

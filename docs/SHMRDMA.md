@@ -349,7 +349,8 @@ QEMU, see [Windows (WHPX)](#windows-whpx).
 `ltvm doctor --shmrdma [TARGET] [--kernel K]` checks everything these
 features need and `--fix` sets up what it can.  `create` and `start`
 refuse a VM whose features lack one, naming what is missing and that
-command; they never build anything themselves.
+command; they never build anything themselves.  The optional ones are
+notes and do not change doctor's exit code.
 
 | requirement | needed by | fixed by `doctor --fix` |
 |---|---|---|

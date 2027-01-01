@@ -113,11 +113,9 @@ stale files and writes them with `--fix`.  Writes go through
 `priv.atomic_write`, so only the write elevates -- the command itself
 does not need root.
 
-`ltvm install --verify` reports it too (`host_setup.verify`), but
-deliberately *not* as part of `all_ok`: a file gone stale across a
-version bump is normal and self-heals on the next install, so failing
-that command's exit code over it would cry wolf.  `ltvm doctor` is the
-one that exits non-zero and fixes it.
+`ltvm install --verify` reports it too, and neither command's exit code
+changes for it (`host_checks`, where it is advice): a file gone stale
+across a version bump is normal and self-heals on the next install.
 
 Wiring lives in `ltvm`: `_COMPLETERS_BY_OPTION` is attached across the
 whole subparser tree by `_attach_completers(p)` at the end of

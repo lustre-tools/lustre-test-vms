@@ -14,21 +14,24 @@ can't accidentally drop a case or mis-cite which --fix action was run.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import platform
 import sys
 from collections import namedtuple
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_setup, update_check, vm_commands
+from ltvm_pkg import host_checks, host_setup, update_check, vm_commands
 from ltvm_pkg.cli import setup
+from ltvm_pkg.findings import ADVICE, ISSUE
 from ltvm_pkg.vm_state import MARKER, VMInfo
 from tests.host_marks import x86_host  # noqa: F401
+from tests.settled import settled
 
 
 @pytest.fixture
@@ -39,7 +42,6 @@ def tmp_vmdir(tmp_path: Path) -> Iterator[Path]:
     overlays.mkdir()
     with (
         patch("ltvm_pkg.vm_state.VM_DIR", tmp_path),
-        patch("ltvm_pkg.vm_commands.VM_DIR", tmp_path),
         patch("ltvm_pkg.vm_state.SOCKETS", sockets),
         patch("ltvm_pkg.vm_state.OVERLAYS", overlays),
         patch("ltvm_pkg.vm_commands.SOCKETS", sockets),
@@ -76,21 +78,9 @@ def doctor_env(
             return_value=("root", fake_ssh_dir),
         ),
         patch("ltvm_pkg.vm_commands.run", return_value=ip_out) as mock_run,
-        patch("ltvm_pkg.vm_commands._check_export_tools", return_value=[]),
-        patch(
-            "ltvm_pkg.vm_commands._check_skill_links",
-            return_value=([], [], 0),
-        ),
-        # Completion is installed under a tmpdir for the suite (see
-        # conftest), so it always reads as missing here; these tests are
-        # about orphaned VM state, and _check_completion has its own.
-        patch(
-            "ltvm_pkg.vm_commands._check_completion",
-            return_value=([], [], 0),
-        ),
         # It starts the host's QEMU, on a Mac.
         patch("ltvm_pkg.suite_fork.host_problem", return_value=None),
-        patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=False),
+        patch("ltvm_pkg.host_checks.hvf_el2_supported", return_value=False),
         # The host's own QEMU, on a Mac.
         patch("ltvm_pkg.host_setup.qemu_macos_outdated", return_value=None),
         patch("ltvm_pkg.host_setup.qemu_macos_users_own", return_value=None),
@@ -105,6 +95,20 @@ def doctor_env(
                 "ssh_dir": fake_ssh_dir,
                 "run": mock_run,
             }
+
+
+@contextlib.contextmanager
+def _a_mac() -> Iterator[None]:
+    with (
+        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        patch("ltvm_pkg.host_checks.is_macos", return_value=True),
+    ):
+        yield
+
+
+@pytest.fixture
+def macos_qemu(real_host_checks: Callable[..., None]) -> None:
+    real_host_checks("macos_qemu")
 
 
 def _make_args(fix: bool = False) -> argparse.Namespace:
@@ -304,17 +308,18 @@ def test_doctor_qemu_unsupported_host(
 )
 def test_doctor_checks_and_repairs_selected_qemu_for_nesting(
     doctor_env: dict,
+    macos_qemu: None,
     capsys: pytest.CaptureFixture[str],
     fix: bool,
     supported_after_fix: bool,
 ) -> None:
     binary = "/custom/qemu/bin/qemu-system-aarch64"
     with (
-        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
-        patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=True),
-        patch("ltvm_pkg.vm_commands.qemu_binary_for_arch", return_value=binary),
+        _a_mac(),
+        patch("ltvm_pkg.host_checks.hvf_el2_supported", return_value=True),
+        patch("ltvm_pkg.host_checks.qemu_binary_for_arch", return_value=binary),
         patch(
-            "ltvm_pkg.vm_commands.qemu_supports_hvf_vgic",
+            "ltvm_pkg.host_checks.qemu_supports_hvf_vgic",
             side_effect=[False, supported_after_fix],
         ) as check,
         patch("ltvm_pkg.host_setup.install_qemu_macos_vhost") as install,
@@ -345,7 +350,7 @@ def test_doctor_says_whether_a_mac_can_fork(
     said: str,
 ) -> None:
     with (
-        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        _a_mac(),
         patch("ltvm_pkg.suite_fork.host_problem", return_value=problem),
     ):
         assert vm_commands.cmd_doctor(_make_args(fix=False)) == 0
@@ -362,6 +367,7 @@ def test_doctor_says_whether_a_mac_can_fork(
 )
 def test_doctor_reports_and_updates_an_outdated_macos_qemu(
     doctor_env: dict,
+    macos_qemu: None,
     capsys: pytest.CaptureFixture[str],
     fix: bool,
     after_fix: str | None,
@@ -370,7 +376,7 @@ def test_doctor_reports_and_updates_an_outdated_macos_qemu(
     """Regression: doctor asked only for 11.1 or newer, so a Mac on an
     older build of ltvm's QEMU, without ivshmem, had "no issues"."""
     with (
-        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+        _a_mac(),
         patch(
             "ltvm_pkg.host_setup.qemu_macos_outdated",
             side_effect=["ltvm's 0.0.0-1", after_fix],
@@ -387,16 +393,19 @@ def test_doctor_reports_and_updates_an_outdated_macos_qemu(
 
 @pytest.mark.parametrize("nesting", [False, True])
 def test_doctor_fix_leaves_the_users_own_macos_qemu(
-    doctor_env: dict, capsys: pytest.CaptureFixture[str], nesting: bool
+    doctor_env: dict,
+    macos_qemu: None,
+    capsys: pytest.CaptureFixture[str],
+    nesting: bool,
 ) -> None:
     """Regression: --fix replaced a QEMU the user built into ltvm's
     prefix.  Too old for nested KVM is an issue; not ltvm's is not."""
     own = Path("/opt/qemu/bin/qemu-system-aarch64")
     with (
-        patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
-        patch("ltvm_pkg.vm_commands.hvf_el2_supported", return_value=nesting),
+        _a_mac(),
+        patch("ltvm_pkg.host_checks.hvf_el2_supported", return_value=nesting),
         patch(
-            "ltvm_pkg.vm_commands.qemu_supports_hvf_vgic", return_value=False
+            "ltvm_pkg.host_checks.qemu_supports_hvf_vgic", return_value=False
         ),
         patch("ltvm_pkg.host_setup.qemu_macos_users_own", return_value=own),
         patch("ltvm_pkg.host_setup.install_qemu_macos_vhost") as install,
@@ -751,10 +760,6 @@ class TestDoctorOrphanTaps:
                 return_value=("root", ssh_dir),
             ),
             patch("ltvm_pkg.vm_commands.run", return_value=ip_out) as mock_run,
-            patch(
-                "ltvm_pkg.vm_commands._check_export_tools",
-                return_value=[],
-            ),
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
         ):
             rc = vm_commands.cmd_doctor(_make_args(fix=False))
@@ -797,17 +802,21 @@ class TestDoctorOrphanTaps:
 # ── missing export tools ──────────────────────────────────
 
 
+def _missing_export_tools() -> list[str]:
+    missing: list[str] = host_checks._look_export_tools("")["missing"]
+    return missing
+
+
 @pytest.mark.usefixtures("x86_host")
 class TestCheckExportTools:
-    """Direct test of the _check_export_tools helper so its decisions
-    are pinned independently of the surrounding doctor plumbing."""
+    """What the check finds, apart from the rest of doctor."""
 
     @pytest.fixture(autouse=True)
     def _linux_host(self, tmp_path: Path) -> Iterator[None]:
         """A Linux host whose GRUB modules are present, so each test
         sees only the tool it takes away -- on any build host."""
         with (
-            patch("ltvm_pkg.vm_commands.is_macos", return_value=False),
+            patch("ltvm_pkg.host_checks.is_macos", return_value=False),
             patch("ltvm_pkg.image_export.GRUB_EFI_DIR", tmp_path),
             patch("ltvm_pkg.image_export.GRUB_PC_DIR", tmp_path),
         ):
@@ -819,42 +828,39 @@ class TestCheckExportTools:
             patch("ltvm_pkg.image_export.GRUB_PC_DIR", tmp_path / "nope"),
             patch("shutil.which", return_value="/usr/bin/x"),
         ):
-            warnings = vm_commands._check_export_tools()
-        assert warnings == [
-            f"missing GRUB BIOS modules: {tmp_path / 'nope'} "
-            "(needed by `ltvm target export`)"
-        ]
+            warnings = _missing_export_tools()
+        assert warnings == [f"missing GRUB BIOS modules: {tmp_path / 'nope'}"]
 
     def test_nothing_is_an_issue_on_macos(self) -> None:
         """Export needs losetup and mount, so on a Mac it cannot run
         at all; its tools missing must not keep doctor failing."""
         with (
-            patch("ltvm_pkg.vm_commands.is_macos", return_value=True),
+            patch("ltvm_pkg.host_checks.is_macos", return_value=True),
             patch("shutil.which", return_value=None),
         ):
-            assert vm_commands._check_export_tools() == []
+            assert _missing_export_tools() == []
 
     def test_all_present_no_warnings(self) -> None:
         with patch(
             "shutil.which",
             side_effect=lambda tool: f"/usr/bin/{tool}",
         ):
-            assert vm_commands._check_export_tools() == []
+            assert _missing_export_tools() == []
 
     def test_parted_missing(self) -> None:
         def which(t: str) -> str | None:
             return None if t == "parted" else f"/usr/bin/{t}"
 
         with patch("shutil.which", side_effect=which):
-            warnings = vm_commands._check_export_tools()
+            warnings = _missing_export_tools()
         assert any("parted" in w for w in warnings)
 
     def test_qemu_img_missing(self) -> None:
         def which(t: str) -> str | None:
-            return None if t == vm_commands.QEMU_IMG else f"/usr/bin/{t}"
+            return None if t == host_checks.QEMU_IMG else f"/usr/bin/{t}"
 
         with patch("shutil.which", side_effect=which):
-            warnings = vm_commands._check_export_tools()
+            warnings = _missing_export_tools()
         assert any("qemu-img" in w for w in warnings)
 
     def test_either_grub_flavour_accepted(self) -> None:
@@ -868,7 +874,7 @@ class TestCheckExportTools:
             return f"/usr/bin/{t}"
 
         with patch("shutil.which", side_effect=which):
-            warnings = vm_commands._check_export_tools()
+            warnings = _missing_export_tools()
         assert not any("grub" in w for w in warnings)
 
     def test_neither_grub_flavour_warns(self) -> None:
@@ -878,7 +884,7 @@ class TestCheckExportTools:
             return f"/usr/bin/{t}"
 
         with patch("shutil.which", side_effect=which):
-            warnings = vm_commands._check_export_tools()
+            warnings = _missing_export_tools()
         assert any("grub" in w for w in warnings)
 
 
@@ -937,8 +943,8 @@ class TestDoctorInteractivePrompt:
 
 
 class TestDoctorDiskUsage:
-    """Doctor reports artifacts/-volume disk capacity always, and flags
-    a low-free condition as an issue."""
+    """Doctor reports artifacts/-volume disk capacity always, and says
+    when little is free."""
 
     def test_info_line_always_printed(
         self,
@@ -978,8 +984,8 @@ class TestDoctorDiskUsage:
         out = capsys.readouterr().out
         assert "low free disk" in out
         assert "ltvm clean" in out
-        # Counts as an issue -> non-zero exit (no --fix path here).
-        assert rc != 0
+        # It fills up; nothing is broken yet, and scripts stop on rc.
+        assert rc == 0
 
     def test_helper_returns_warnings_and_info(self) -> None:
         """Direct unit test of _check_artifacts_disk_usage so the
@@ -996,9 +1002,11 @@ class TestDoctorDiskUsage:
             total=1000 * 1024**3, used=920 * 1024**3, free=80 * 1024**3
         )
         with patch("shutil.disk_usage", return_value=skewed):
-            warnings, info = _check_artifacts_disk_usage()
-        assert info is not None and "free" in info
-        assert warnings and "low free disk" in warnings[0]
+            (low,), said, _ = settled(
+                _check_artifacts_disk_usage(), level=ADVICE
+            )
+        assert "low free disk" in low
+        assert "free of" in said[-1]
 
 
 class TestDoctorVmDisks:
@@ -1027,14 +1035,13 @@ class TestDoctorVmDisks:
             patch.object(vm_commands, "is_running", return_value=True),
             patch.object(vm_commands, "run_state", return_value="io-error"),
         ):
-            warnings, info = vm_commands._check_vm_disk_usage()
-        assert any("the volume holding VM disks" in line for line in info)
-        assert any(
-            w.startswith("low free disk for VMs: 486.0 MB") for w in warnings
+            low, info, paused = vm_commands._check_vm_disk_usage()
+        assert low.level == ADVICE and low.lines[0].startswith(
+            "low free disk for VMs: 486.0 MB"
         )
-        assert any(
-            "tw1: QEMU paused it on a disk write error" in w for w in warnings
-        )
+        assert "the volume holding VM disks" in info.lines[0]
+        assert paused.level == ISSUE
+        assert "tw1: QEMU paused it on a disk write error" in paused.lines[0]
 
     def test_same_volume_as_artifacts_is_not_repeated(
         self, tmp_vmdir: Path
@@ -1050,8 +1057,7 @@ class TestDoctorVmDisks:
                 return_value=Usage(500 * 1024**3, 100 * 1024**3, 400 * 1024**3),
             ),
         ):
-            warnings, info = vm_commands._check_vm_disk_usage()
-        assert warnings == [] and info == []
+            assert list(vm_commands._check_vm_disk_usage()) == []
 
 
 # ── hot and cold storage ──────────────────────────────────
@@ -1116,12 +1122,19 @@ class TestDoctorStorage:
 # ── agent skills ──────────────────────────────────────────
 
 
+def _skills(
+    fix: bool, root: Path | None, home: Path
+) -> tuple[list[str], list[str], int]:
+    data = host_checks._look_skills("", root, home)
+    return settled(host_checks._say_skills(data), fix, ADVICE)
+
+
 class TestDoctorSkillLinks:
     """`ltvm install` links the skills; doctor says when they are not.
 
-    The check is stubbed out in `doctor_env` so the rest of the suite
-    does not depend on whether the developer running it has ever run
-    `ltvm skills`, so it is exercised directly here.
+    conftest stubs the check out, so that no test depends on whether the
+    developer running it has ever run `ltvm skills`; here it is called
+    directly.
     """
 
     @pytest.fixture
@@ -1135,19 +1148,15 @@ class TestDoctorSkillLinks:
         self, checkout: Path, tmp_path: Path
     ) -> None:
         home = tmp_path / "home"
-        issues, notes, failures = vm_commands._check_skill_links(
-            False, repo_root=checkout, home=home
-        )
-        assert any("skills not linked" in i for i in issues)
+        missing, (how,), failures = _skills(False, checkout, home)
+        assert any("skills not linked" in line for line in missing)
         assert failures == 0
-        assert not notes
+        assert "ltvm skills" in how
 
     def test_fix_links_them(self, checkout: Path, tmp_path: Path) -> None:
         home = tmp_path / "home"
-        issues, notes, failures = vm_commands._check_skill_links(
-            True, repo_root=checkout, home=home
-        )
-        assert issues  # it was an issue before it was fixed
+        missing, notes, failures = _skills(True, checkout, home)
+        assert missing  # said before it is fixed
         assert "  fixed: linked" in notes
         assert failures == 0
         assert (home / ".claude" / "skills" / "ltvm").is_symlink()
@@ -1162,7 +1171,7 @@ class TestDoctorSkillLinks:
         with patch.object(
             hsv, "installed_script", return_value=checkout / "ltvm"
         ):
-            vm_commands._check_skill_links(True, home=home)
+            _skills(True, None, home)
         link = home / ".claude" / "skills" / "ltvm"
         assert link.resolve() == (checkout / "skills" / "ltvm").resolve()
 
@@ -1170,13 +1179,8 @@ class TestDoctorSkillLinks:
         self, checkout: Path, tmp_path: Path
     ) -> None:
         home = tmp_path / "home"
-        vm_commands._check_skill_links(True, repo_root=checkout, home=home)
-        issues, notes, failures = vm_commands._check_skill_links(
-            False, repo_root=checkout, home=home
-        )
-        assert issues == []
-        assert notes == []
-        assert failures == 0
+        _skills(True, checkout, home)
+        assert _skills(False, checkout, home) == ([], [], 0)
 
     def test_a_hand_written_skill_is_reported_but_never_replaced(
         self, checkout: Path, tmp_path: Path
@@ -1186,12 +1190,10 @@ class TestDoctorSkillLinks:
         mine.mkdir(parents=True)
         (mine / "SKILL.md").write_text("mine\n")
 
-        issues, notes, failures = vm_commands._check_skill_links(
-            True, repo_root=checkout, home=home
-        )
+        said, (how,), _ = _skills(True, checkout, home)
 
-        assert any("shadowed by a real directory" in i for i in issues)
-        assert failures == 1  # --fix must not claim to have fixed it
+        assert any("shadowed by a real directory" in line for line in said)
+        assert "move it aside" in how  # and no "fixed:"
         assert (mine / "SKILL.md").read_text() == "mine\n"
 
 
@@ -1398,7 +1400,7 @@ class TestDoctorShmrdmad:
         assert rc != 0
         out = capsys.readouterr().out
         assert "than this ltvm's; in use by co1-a" in out
-        assert "  not fixed: shmrdmad is in use by co1-a" in out
+        assert "  NOT fixed: shmrdmad is in use by co1-a" in out
         assert "1 could not be fixed" in out
 
 
