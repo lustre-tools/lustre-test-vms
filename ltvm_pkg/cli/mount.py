@@ -65,6 +65,7 @@ def _act(args: argparse.Namespace, action: str) -> None:
         if args.cleanup:
             lustre_mount.unmount(nodes, args.timeout)
         else:
+            lustre_mount.warn_of_cluster(nodes)
             lustre_mount.mount(nodes, lustre_mount.MountOptions.of(args))
 
 

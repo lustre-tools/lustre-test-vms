@@ -323,25 +323,26 @@ def _require_up(c: ClusterInfo, names: list[str]) -> None:
         die("\n  ".join(off), EXIT_UNREACHABLE)
 
 
-def require_whole(c: ClusterInfo) -> None:
-    """Refuse to mount on a VM that is a node of a cluster: its
-    cfg/local.sh names the other nodes, so the test framework would mount
-    on all of them, from a node that may be the wrong one."""
-    if not c.single:
-        return
-    cluster = admission._clusters().get(c.name)
+def warn_of_cluster(c: ClusterInfo) -> None:
+    """Say so if a VM to mount on is a node of a cluster.
+
+    Its cfg/local.sh names the other nodes, so llmount.sh mounts on all of
+    them.  Run on a server, it mounts a client there too.
+    """
+    cluster = admission._clusters().get(c.name) if c.single else None
     if cluster:
-        die(
-            f"{c.name} is a node of cluster {cluster}, which mounts as a "
-            f"whole: ltvm cluster llmount {cluster}"
+        print(
+            f"warning: {c.name} is a node of cluster {cluster}; to mount the "
+            f"cluster use `ltvm cluster llmount {cluster}`",
+            file=sys.stderr,
         )
 
 
 def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
-    """Refuse what the end of a deploy would, before its build, which
-    takes minutes."""
+    """What the end of a deploy has to say or refuse, before its build,
+    which takes minutes."""
     if args.mount:
-        require_whole(c)
+        warn_of_cluster(c)
     elif getattr(args, "real_nids", None):
         die(
             "--real-nids needs --mount: only a mount shows whether this "
@@ -375,6 +376,8 @@ class _Found:
     # on ZFS, by the cfg/local.sh it reads.
     targets: int
     zfs: bool
+    # Whether that file describes a cluster.
+    cluster: bool
 
 
 def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
@@ -430,6 +433,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
         real_nids={n: real_nids.SAID in words for n, words in said.items()},
         targets=sum(int(n) for n in mine.get("targets", []) if n.isdigit()),
         zfs="zfs" in mine.get("backends", []),
+        cluster="cluster" in mine,
     )
 
 
@@ -675,7 +679,6 @@ def mount(
     """
     from .cluster_failover import require_no_moved_facets
 
-    require_whole(c)
     require_no_moved_facets(c, "mount")
     os_family = os_family or _family(c)
     libdir = lustre_libdir(os_family)
@@ -685,11 +688,13 @@ def mount(
     limit = o.timeout
     if limit is None:
         limit = llmount_timeout(found.targets, zfs=found.zfs)
+    # A VM that is a cluster's node: most of its targets are on others.
+    elsewhere = c.single and found.cluster
     watch = _NodeWatch([n.name for n in c.get_nodes()])
     with _real_nids(c, o, found.real_nids) as (real, write):
         _take_down(c, libdir, watch, found.up, limit, write)
         _run(c, watch, runner, script, command, limit)
-        _check(c, o, runner, found.targets, real)
+        _check(c, o, runner, 0 if elsewhere else found.targets, real)
         _check_pi(c, o, runner.name, libdir)
     what = "Lustre servers" if o.server_only else "Lustre"
     print(f"{what} mounted on {c.name}")

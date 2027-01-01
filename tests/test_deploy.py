@@ -1937,30 +1937,24 @@ class TestCmdDeployMountAndKver:
             load_nodes("co1-mount"), lustre_mount.MountOptions(), "rhel"
         )
 
-    def test_a_clusters_node_deploys_but_does_not_mount(
+    def test_a_mount_of_a_clusters_node_warns(
         self,
         tmp_sockets: Path,
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Before the build, which takes minutes."""
+        """Before the build, which takes minutes, and goes on."""
         from ltvm_pkg import cli as cli_mod
         from ltvm_pkg.vm_state import ClusterInfo
 
         _make_vm(name="co1-mds", ip="10.0.0.25").save()
         ClusterInfo("co1", [{"name": "co1-mds", "roles": ["mgs"]}]).save()
         args = _deploy_args(vm="co1-mds", lustre_tree="/x", mount=True)
-        with (
-            patch("ltvm_pkg.cli.deploy._resolve_guest", return_value=9) as on,
-            pytest.raises(SystemExit) as exc,
-        ):
-            cli_mod.cmd_deploy(args)
-        assert exc.value.code == 1
-        assert "ltvm cluster llmount co1" in capsys.readouterr().err
-        on.assert_not_called()
-        args.mount = False
-        with patch("ltvm_pkg.cli.deploy._resolve_guest", return_value=9):
-            assert cli_mod.cmd_deploy(args) == 9
+        for args.mount in (True, False):
+            with patch("ltvm_pkg.cli.deploy._resolve_guest", return_value=9):
+                assert cli_mod.cmd_deploy(args) == 9
+            said = "ltvm cluster llmount co1" in capsys.readouterr().err
+            assert said is args.mount
 
     def test_mount_timeout_reaches_llmount(
         self, tmp_sockets: Path, tmp_path: Path

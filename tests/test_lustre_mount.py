@@ -269,14 +269,39 @@ def test_a_cluster_without_its_block_is_refused(
     assert guests.scripts() == [("llmountcleanup.sh", "co1-cli")]
 
 
-def test_a_clusters_node_is_refused(
+@pytest.mark.parametrize("node", ["co1-mds", "co1-oss", "co1-cli"])
+def test_a_clusters_node_mounts_with_a_warning(
+    guests: Guests, node: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its cfg/local.sh names the whole cluster, so llmount.sh mounts that
+    from any node.  The targets then are not all on this one, or none."""
+    guests.mounted[node] = "0 1"
+    assert command("llmount", node) == 0
+    err = capsys.readouterr().err
+    assert err == (
+        f"warning: {node} is a node of cluster co1; to mount the cluster use "
+        f"`ltvm cluster llmount co1`\n"
+    )
+    assert guests.scripts() == [("llmount.sh", node)]
+    # As before, nothing is asked of the other nodes.
+    assert {name for name, _, _ in guests.sent} == {node}
+    guests.mounted[node] = "1 0"
+    assert command("llmount", node) == EXIT_ERROR
+    assert "no client is mounted" in capsys.readouterr().err
+
+
+def test_a_node_that_has_not_the_clusters_block(
     guests: Guests, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Its cfg/local.sh names the whole cluster, so llmount.sh on the MDS
-    would mount a client there too."""
+    """A node deployed to on its own before its cluster was: llmount.sh
+    makes a filesystem on it alone, and all its targets are there."""
+    guests.block = False
     assert command("llmount", "co1-mds") == EXIT_ERROR
-    assert "ltvm cluster llmount co1" in capsys.readouterr().err
-    assert not guests.sent
+    err = capsys.readouterr().err
+    assert "warning: co1-mds is a node of cluster co1" in err
+    assert "1 of 3 targets are mounted" in err
+    guests.mounted["co1-mds"] = "3 1"
+    assert command("llmount", "co1-mds") == 0
 
 
 @pytest.mark.parametrize(

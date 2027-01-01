@@ -159,9 +159,8 @@ runs `formatall; setupall server_only` itself, which setupall has long
 supported.
 
 The rest of a mount is the same for a single VM:
-[deploy.md](deploy.md), "Mounting: one path".  A node of a cluster is not
-mounted on its own (`lustre_mount.require_whole`), since its cfg/local.sh
-names the other nodes too.
+[deploy.md](deploy.md), "Mounting: one path", which also says what
+`llmount` of a cluster's node does.
 
 ## MDT placement
 

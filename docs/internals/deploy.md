@@ -60,11 +60,12 @@ snapshot or another deploy cannot start in the middle.  Anything that has
 to begin before such work and end after it goes there.  The build is
 outside: it runs on the host and needs nothing of the nodes.
 
-A VM that is a node of a cluster is not mounted alone: its cfg/local.sh
-names every node, and llmount.sh run on a server also mounts a client
-there, which llmountcleanup.sh run on the first client leaves.  So
-`require_whole` refuses it and names the cluster's command.  `llumount` of
-a node takes the whole cluster down.
+`llmount` of a VM that is a node of a cluster mounts the whole cluster, as
+its cfg/local.sh names every node.  It warns and names the cluster's
+command (`warn_of_cluster`), which is the better one: llmount.sh run on a
+server also mounts a client there, and only the named node is asked,
+locked and checked.  Its targets are on other nodes, so they are not
+counted.  `llumount` of a node takes the whole cluster down.
 
 A suite run mounts inside the guest, through auster, and not here.  It
 shares the shell of the steps: `configure_vm`, `take_down_script`,

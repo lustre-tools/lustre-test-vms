@@ -39,9 +39,10 @@ A mount, by a deploy or by `llmount`, fails when a target or the client
 is missing afterwards, and stops at once when a node panics; the message
 names the command that collects the vmcore. `llmount --no-format` mounts
 what the disks already hold, and `--server-only` mounts no client; both
-work for a VM and a cluster. A VM that is a cluster's node is mounted
-with `ltvm cluster llmount <cluster>` only. While a deploy, a mount or a
-snapshot of a VM runs, another one is refused.
+work for a VM and a cluster. For a cluster use `ltvm cluster llmount
+<cluster>`: `llmount` of one of its nodes mounts it too, with a warning,
+but checks less, and from a server it also mounts a client there. While a
+deploy, a mount or a snapshot of a VM runs, another one is refused.
 
 Do not use host `make` or `fullbuild` to produce something for a VM. The
 host kernel is not the VM kernel; `ltvm build lustre <target>
