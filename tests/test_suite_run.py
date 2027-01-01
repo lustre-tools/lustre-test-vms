@@ -1574,8 +1574,9 @@ class TestCmdRun:
         kw: dict[str, Any],
         unmounts: bool,
     ) -> None:
-        """On every node, before run.sh stops a server, unless the run
-        takes over the mount or there is none."""
+        """On every other node, before run.sh stops a server, unless the
+        run takes over the mount or there is none.  run.sh unmounts its
+        own, and does not leave a program on it running."""
         from ltvm_pkg import cluster_failover, vm_commands
 
         nodes = ["co2-c1", "co2-c2", "co2-mds"]
@@ -1588,7 +1589,7 @@ class TestCmdRun:
             stdin: str | None = None,
             timeout: int = 60,
         ) -> subprocess.CompletedProcess:
-            if stdin is not None and "llmountcleanup.sh" in stdin:
+            if stdin is not None:
                 did.append("run.sh")
             return subprocess.CompletedProcess([], 0, "boot-id\n", "")
 
@@ -1616,9 +1617,7 @@ class TestCmdRun:
             "sanity",
             suite_run.RunOptions(**kw),
         )
-        assert (nodes in did) is unmounts
-        if unmounts:
-            assert did == [nodes, "run.sh"]
+        assert did == [["co2-c2", "co2-mds"], "run.sh"][not unmounts :]
 
     def test_refuses_a_cluster_never_deployed(
         self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch

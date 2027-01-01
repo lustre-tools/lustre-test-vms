@@ -2082,7 +2082,7 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
         # clients before the servers go.
         from .deploy import unmount_clients
 
-        unmount_clients(t.nodes)
+        unmount_clients(n for n in t.nodes if n != t.exec_node)
     if not options.timewarp:
         nids = real_nids.READ
         if options.real_nids is not None:
