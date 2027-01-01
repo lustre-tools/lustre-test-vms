@@ -140,8 +140,13 @@ release` pins, all its slots' CPUs together, which it passes in
 that is set, else the usable CPUs) and the jobs free; and memory, where
 MemAvailable less `reserve` (10% of MemTotal, 1 to 4 GiB; MiB, NM, NG or
 N%) less the charges of the running builds must hold `base + jobs *
-job_mb` (`job_mb` 512; base 1 GiB, 6 GiB for a kernel, whose pahole
-alone passed 5 GiB). Running builds count at their whole charge although
+job_mb` (base 1 GiB; `job_mb` 512, for a kernel 256).  A kernel is
+charged 8 GiB at least, for linking `vmlinux` and writing its BTF, where
+one pahole has passed 5 GiB; the compiles do not run beside that, so it
+is not added to them.  RHEL 9.9 at -j28 peaked at 2.8 GB compiling and
+2.1 GB linking.  While both were added up, at 512 MB a job, a kernel
+alone on a 24 GB host got 10 or 11 of 28 jobs, and three at once on
+Sookie 40 of 112. Running builds count at their whole charge although
 part of it is already out of MemAvailable, which errs towards fewer
 builds, never more.  A build alone always runs, at -j1 at worst;
 otherwise one that cannot get `min_jobs` waits in line, printing who

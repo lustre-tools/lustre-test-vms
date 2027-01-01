@@ -292,7 +292,7 @@ def run_podman_with_cleanup(
             # SIGKILLs PID 1 itself, so there is no graceful shutdown
             # to wait on.
             subprocess.run(
-                ["podman", "rm", "-f", "--time", "0", cid],
+                ["podman", "rm", "-f", "--volumes", "--time", "0", cid],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

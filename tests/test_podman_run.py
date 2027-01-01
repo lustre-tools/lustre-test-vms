@@ -238,14 +238,14 @@ class TestContainerInterrupted:
         assert "--pid private" in run
         assert interrupt.startswith("exec cid123 ")
         assert "kill -s INT -- -1" in interrupt
-        assert remove == "rm -f --time 0 cid123"
+        assert remove == "rm -f --volumes --time 0 cid123"
 
     def test_never_signals_a_shared_pid_namespace(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         run, remove = self._calls(tmp_path, monkeypatch, "--pid=host")
         assert "private" not in run
-        assert remove == "rm -f --time 0 cid123"
+        assert remove == "rm -f --volumes --time 0 cid123"
 
 
 class TestStopped:
@@ -294,7 +294,10 @@ class TestStopped:
             run_podman_with_cleanup(["podman", "run", "img"])
         if sig != signal.SIGINT:
             assert e.value.args == (128 + sig,)
-        assert log.read_text().splitlines()[-1] == "rm -f --time 0 cid123"
+        assert (
+            log.read_text().splitlines()[-1]
+            == "rm -f --volumes --time 0 cid123"
+        )
 
     def test_a_container_made_while_podman_is_killed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -321,7 +324,9 @@ class TestStopped:
         monkeypatch.setattr(podman_run.os, "killpg", kill)
         with pytest.raises(KeyboardInterrupt):
             run_podman_with_cleanup(["podman", "run", "img"])
-        assert log.read_text().splitlines() == ["rm -f --time 0 late456"]
+        assert log.read_text().splitlines() == [
+            "rm -f --volumes --time 0 late456"
+        ]
 
     def test_when_podman_hangs_past_the_limit(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -333,7 +338,10 @@ class TestStopped:
         t0 = time.monotonic()
         run_podman_with_cleanup(cmd)
         assert time.monotonic() - t0 < 8
-        assert log.read_text().splitlines()[-1] == "rm -f --time 0 cid123"
+        assert (
+            log.read_text().splitlines()[-1]
+            == "rm -f --volumes --time 0 cid123"
+        )
 
     def test_nohup_stays(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

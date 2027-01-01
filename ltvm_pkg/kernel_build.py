@@ -144,6 +144,12 @@ def _kernel_build_jobs() -> int | None:
     return None
 
 
+# Where every inner script unpacks the source and builds.  An anonymous
+# volume is a plain directory of the host's, gone with the container.  In
+# the container's own layer each file access can go through fuse-overlayfs,
+# one process that 28 make jobs kept waiting (Ubuntu hosts).
+BUILD_VOLUME = ("-v", "/build")
+
 INNER_SCRIPT = Path(__file__).parent / "kernel-build-inner.sh"
 INNER_SCRIPT_DEB = Path(__file__).parent / "kernel-build-inner-deb.sh"
 INNER_SCRIPT_UPSTREAM = Path(__file__).parent / "kernel-build-inner-upstream.sh"
@@ -163,6 +169,7 @@ def _run_kernel_podman(
     socket drops during container removal) is no failure.  Genuine
     failures propagate as ``CalledProcessError``.
     """
+    container_cmd = [*container_cmd[:2], *BUILD_VOLUME, *container_cmd[2:]]
     # In a setgid tree shared with another group, rsync -a's chown of
     # what it creates fails unless /output has the user's own group.
     with (

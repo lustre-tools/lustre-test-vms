@@ -15,7 +15,8 @@ be taken is ignored.  Admission happens under a second lock in the same
 directory, so two builds cannot both count the same free room.
 
 A build is granted a number of make jobs and a memory charge of
-``base + jobs * job_mb``:
+``base + jobs * job_mb``, or for a kernel what linking vmlinux and its
+BTF take if that is more, since no compiles run beside those:
 
 - jobs: its fair share of ``max_jobs`` (default: the CPUs this process
   may use, or under `ltvm build release` those of all its slots) among
@@ -67,18 +68,22 @@ ADMIT_LOCK = ".admit"
 # each build in it sees only its own slot's.
 RUN_CPUS_ENV = "LTVM_BUILD_RUN_CPUS"
 
-# What one make job may peak at; a Lustre, ZFS or kernel compile job
-# takes a few hundred MB.
+# What one make job may peak at; a Lustre or ZFS compile job takes a few
+# hundred MB.  A kernel's are smaller: 28 of them peaked at 2.2 GB
+# together on RHEL 9.9.
 JOB_MB = 512
+KIND_JOB_MB = {"kernel": 256}
+# What a build needs beside its jobs: make, configure, the final links.
+BASE_MB = 1024
+# pahole writing a kernel's BTF, by itself: 1.4 GB on RHEL 9.9, and 5.1 GB
+# has been seen.
 PAHOLE_MB = 6144
-# What a build needs beside its jobs: make, configure, the final links,
-# and for a kernel the vmlinux link and its BTF.
-BASE_MB = {"lustre": 1024, "zfs": 1024, "kernel": PAHOLE_MB}
+# The least a kernel build is charged, for the vmlinux link and its BTF;
+# also the memory `ltvm install` gives the macOS podman machine.
+KERNEL_BUILD_MB = PAHOLE_MB + 2048
+LINK_MB = {"kernel": KERNEL_BUILD_MB}
 # The smallest share a build starts with while other builds run.
 MIN_JOBS = 4
-# A kernel build's charge at MIN_JOBS, which is also what macOS uses: the
-# memory `ltvm install` gives the podman machine.
-KERNEL_BUILD_MB = BASE_MB["kernel"] + MIN_JOBS * JOB_MB
 # Kept free for the rest of the host: 10% of MemTotal, 1 to 4 GiB.
 RESERVE_PERCENT = 10
 RESERVE_FLOOR_MB = 1024
@@ -190,8 +195,9 @@ def _positive(parser: configparser.ConfigParser, key: str) -> int | None:
     return None
 
 
-def settings() -> Settings:
-    """The budget, from /etc/ltvm.conf's ``[build]`` and the host.
+def settings(kind: str = "") -> Settings:
+    """The budget, from /etc/ltvm.conf's ``[build]`` and the host, for a
+    build of *kind*.
 
     A malformed setting warns once and takes its default.
     """
@@ -211,7 +217,7 @@ def settings() -> Settings:
         _positive(parser, "max_jobs_per_build") or configured or usable,
     )
     min_jobs = min(per_build, _positive(parser, "min_jobs") or MIN_JOBS)
-    job_mb = _positive(parser, "job_mb") or JOB_MB
+    job_mb = _positive(parser, "job_mb") or KIND_JOB_MB.get(kind, JOB_MB)
 
     total = _meminfo().get("MemTotal")
     reserve = None
@@ -249,10 +255,16 @@ def settings() -> Settings:
     )
 
 
+def charge(s: Settings, jobs: int, base_mb: int, link_mb: int = 0) -> int:
+    """The memory a build of *jobs* is charged, in MiB."""
+    return max(link_mb, base_mb + jobs * s.job_mb)
+
+
 def plan(
     s: Settings,
     *,
     base_mb: int,
+    link_mb: int = 0,
     avail_mb: int | None,
     others: list[Holder],
     want: int | None = None,
@@ -274,10 +286,12 @@ def plan(
         room = avail_mb - s.reserve_mb - sum(h.mem_mb for h in running)
         room -= held.mem_mb
         mem_jobs = (room - base_mb) // s.job_mb
+        if room < link_mb and not alone:
+            mem_jobs = 0
 
     if want is not None:
         if alone or want <= min(cpu_free, mem_jobs):
-            return Grant(want, base_mb + want * s.job_mb)
+            return Grant(want, charge(s, want, base_mb, link_mb))
         return None
 
     share = max(s.min_jobs, s.max_jobs // (len(others) + 1))
@@ -287,13 +301,14 @@ def plan(
         jobs = max(1, jobs)
     elif jobs < s.min_jobs:
         return None
-    return Grant(jobs, base_mb + jobs * s.job_mb)
+    return Grant(jobs, charge(s, jobs, base_mb, link_mb))
 
 
 def why_waiting(
     s: Settings,
     *,
     base_mb: int,
+    link_mb: int = 0,
     avail_mb: int | None,
     others: list[Holder],
     want: int | None,
@@ -315,7 +330,8 @@ def why_waiting(
             f"{s.reserve_mb} MB kept in reserve)"
         )
     parts.append(
-        f"; this build needs {need} job(s) and {base_mb + need * s.job_mb} MB"
+        f"; this build needs {need} job(s) and "
+        f"{charge(s, need, base_mb, link_mb)} MB"
     )
     if waiting:
         parts.append(f"; {waiting} other build(s) also wait")
@@ -624,11 +640,11 @@ def slot(
     default.  A *small* build, one with a few files to compile, skips the
     settling wait, and takes at most half the jobs so that one started with
     it still has room."""
-    s = settings()
+    s = settings(kind)
     if small:
         half = max(s.min_jobs, s.max_jobs // 2)
         s = replace(s, max_jobs_per_build=min(s.max_jobs_per_build, half))
-    base = BASE_MB.get(kind, BASE_MB["lustre"])
+    link = LINK_MB.get(kind, 0)
     directory = slots_dir(s)
     me = Holder(
         jobs=0,
@@ -645,6 +661,7 @@ def slot(
         "build", f"{kind} build {what}".rstrip(), math.inf, POLL_SECONDS
     )
     need = want or s.min_jobs
+    need_mb = charge(s, need, BASE_MB, link)
 
     def recharge(jobs: int, mem_mb: int) -> int:
         nonlocal me
@@ -668,14 +685,15 @@ def slot(
                 first = line.first(lambda w: w.get("slots") == str(directory))
                 grant = plan(
                     s,
-                    base_mb=base,
+                    base_mb=BASE_MB,
+                    link_mb=link,
                     avail_mb=avail,
                     others=others,
                     want=want,
                     first=_wanted(first),
                 )
                 if grant is None and not wait:
-                    grant = Grant(need, base + need * s.job_mb)
+                    grant = Grant(need, need_mb)
                 if grant is not None:
                     me = replace(
                         me,
@@ -691,11 +709,12 @@ def slot(
                 {
                     "slots": str(directory),
                     "jobs": need,
-                    "mem_mb": base + need * s.job_mb,
+                    "mem_mb": need_mb,
                 },
                 say=why_waiting(
                     s,
-                    base_mb=base,
+                    base_mb=BASE_MB,
+                    link_mb=link,
                     avail_mb=avail,
                     others=others,
                     want=want,

@@ -505,7 +505,7 @@ class TestOomRetry:
         """One pahole reached 5.1 GB; the limit at -j4 was 5120 MB."""
         with self._limited_slot(monkeypatch, tmp_path, {}) as s:
             assert s.mem_mb >= 5120 + 2048
-        assert bb.BASE_MB["kernel"] > 5120
+        assert bb.LINK_MB["kernel"] >= 5120 + 2048
 
     @pytest.mark.parametrize(
         ("avail", "limit"), [(64 * 1024, 16384), (12 * 1024, 11264)]
@@ -733,3 +733,51 @@ class TestMemoryController:
         self.self_cgroup.write_text("0::/user.slice/me\n")
         assert _podman_limits_memory() is False
         assert self.asked == 1
+
+
+class TestKernelCharge:
+    """Linking vmlinux and its BTF takes up to 6 GB, but no compiles run
+    beside it, so a build is charged for the larger of the two."""
+
+    @pytest.fixture(autouse=True)
+    def _conf(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        conf = tmp_path / "ltvm.conf"
+        monkeypatch.setattr(bb.site_config, "path", lambda: conf)
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 28)
+        monkeypatch.setattr(bb, "_meminfo", lambda: {"MemTotal": 24030})
+        self.conf = conf
+
+    def _plan(self, avail_mb: int, others: list[Holder]) -> Grant | None:
+        return bb.plan(
+            bb.settings("kernel"),
+            base_mb=bb.BASE_MB,
+            link_mb=bb.LINK_MB["kernel"],
+            avail_mb=avail_mb,
+            others=others,
+        )
+
+    def test_the_link_does_not_cost_compile_jobs(self) -> None:
+        # was -j10 on a 28 thread host with 14 GB free
+        assert self._plan(14 * 1024, []) == Grant(28, 8192)
+
+    def test_many_jobs_cost_more_than_the_link(self) -> None:
+        s = bb.settings("kernel")
+        assert bb.charge(s, 28, 1024, 8192) == 8192
+        assert bb.charge(s, 64, 1024, 8192) == 1024 + 64 * 256
+
+    def test_waits_for_the_link_to_fit_beside_others(self) -> None:
+        # 2403 MB of reserve and 8192 of the other build's
+        assert self._plan(2403 + 2 * 8192 - 1, [_running(4, 8192)]) is None
+        assert self._plan(2403 + 2 * 8192, [_running(4, 8192)]) == (
+            Grant(14, 8192)
+        )
+
+    def test_alone_it_runs_without_room_for_the_link(self) -> None:
+        g = self._plan(2403 + 1024 + 6 * 256, [])
+        assert g == Grant(6, 8192)
+
+    def test_a_configured_job_mb_is_every_kinds(self) -> None:
+        assert bb.settings("kernel").job_mb == 256
+        assert bb.settings("lustre").job_mb == 512
+        self.conf.write_text("[build]\njob_mb = 700\n")
+        assert bb.settings("kernel").job_mb == 700

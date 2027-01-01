@@ -202,7 +202,7 @@ class TestRun:
         with pytest.raises(ends_with):
             _run(UNTIL_REMOVED)
         t.join()
-        assert "rm -f --time 0 cid123" in podman.read_text()
+        assert "rm -f --volumes --time 0 cid123" in podman.read_text()
 
 
 def _wait_for(path: Path) -> None:
@@ -238,7 +238,7 @@ def test_a_workers_container_goes_with_the_process(
         timeout=60,
     )
     assert r.returncode == 3
-    assert "rm -f --time 0 cid123" in podman.read_text()
+    assert "rm -f --volumes --time 0 cid123" in podman.read_text()
 
 
 def test_a_finished_worker_leaves_nothing_for_the_exit(

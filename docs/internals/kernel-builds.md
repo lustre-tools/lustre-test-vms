@@ -71,6 +71,18 @@ check, the staging directory, the container, and the outputs.  The
 Debian family's version is not known before the build, so a newer
 linux-source in the container does not make its kernel stale.
 
+## Where the build runs
+
+The inner scripts unpack and build in `/build`, which
+`_run_kernel_podman` makes an anonymous volume: a plain directory in
+podman's storage, removed with the container (`podman rm --volumes` when
+ltvm is interrupted).  It must not be in the container's own layer.
+Rootless podman on Ubuntu (Sookie) mounts that with fuse-overlayfs, one
+process that serves every open and stat of the build, so -j28 kept 8
+CPUs busy and compiled 218 files a minute; on a volume it kept 26 busy
+and compiled about 550.  `podman info` shows `Native Overlay Diff:
+false` on such a host.
+
 ## Ownership of the build's files
 
 The container's tar and `rsync -a` run as container root and keep a
