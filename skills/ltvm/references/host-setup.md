@@ -10,8 +10,10 @@ ltvm target fetch rocky9        # pre-built artifacts: much faster than building
 ltvm build status               # what is stale
 ```
 
-Doctor exits 1 when something does not work or a dead VM left something
-behind.  Its `note:` lines are advice: a host with only those runs VMs.
+Doctor exits 1 when something does not work, or a VM that is gone still
+has a name or TAP here.  Its `note:` lines are advice: a host with only
+those runs VMs.  `ltvm doctor --fix` also does what they say where it can,
+such as removing the files of VMs that are gone.
 
 ## macOS and Windows
 

@@ -200,8 +200,8 @@ where what it calls does not report a failure.  There are three levels:
 
 | Level | Means | Doctor |
 |---|---|---|
-| issue | a VM or a build does not work, or something of a VM that is gone was left behind | exits 1 |
-| advice | VMs run, but something is missing, older than this ltvm or filling up | prints `note: ...`, exits 0 |
+| issue | a VM or a build does not work, or the name or TAP of a VM that is gone is still there: its address may be another VM's now | exits 1 |
+| advice | VMs run, but something is missing, older than this ltvm or filling up, or a VM or cluster that is gone left files | prints `note: ...`, exits 0 |
 | fact | nothing is wrong, or ltvm cannot tell as this user | prints it |
 
 Scripts stop on doctor's exit code (`lreview validate` runs nothing

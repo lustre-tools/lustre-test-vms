@@ -8,10 +8,12 @@ Three levels:
 
 * a *fact*: nothing is wrong, or ltvm cannot tell as this user;
 * *advice*: VMs run, but something they or ltvm could have is missing,
-  older than this ltvm or filling up.  Doctor says it and ``--fix`` does
-  it where it can, and the exit code does not change;
-* an *issue*: a VM or a build does not work, or something of a VM that
-  is gone was left behind.  Doctor exits 1.
+  older than this ltvm or filling up, or a VM or cluster that is gone
+  left files.  Doctor says it and ``--fix`` does it where it can, and the
+  exit code does not change;
+* an *issue*: a VM or a build does not work, or the name or TAP of a VM
+  that is gone is still there: its address may be another VM's now.
+  Doctor exits 1.
 
 A host that an older ltvm set up and that still works has advice, not
 issues: scripts stop on doctor's exit code.

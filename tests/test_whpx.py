@@ -49,6 +49,7 @@ from ltvm_pkg import (
     whpx_snapshot,
     whpx_state,
 )
+from ltvm_pkg.findings import ADVICE
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo
 from ltvm_pkg.whpx_state import State
@@ -2537,7 +2538,7 @@ class TestDoctor:
         for name in ("co1-single.qcow2", "co1-single-disk1.img"):
             (store / "overlays" / name).write_text("")
         (store / "overlays" / "co9-gone-disk2.img").write_text("")
-        (orphan,), _, _ = settled(whpx_report._orphans({vm.name}))
+        (orphan,), _, _ = settled(whpx_report._orphans({vm.name}), level=ADVICE)
         assert "co9-gone-disk2.img (no VM 'co9-gone'" in orphan
 
 

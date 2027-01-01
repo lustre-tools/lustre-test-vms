@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import whpx_state
-from .lockfiles import lock_file
+from .lockfiles import lock_file, remove_held
 from .nic_spec import NicSpec, NicSpecError, load_stored, parse_speed
 from .qemu_config import QEMU_PREFIX, qemu_bin_dir
 
@@ -648,6 +648,12 @@ def remote_dir() -> Path:
     return SOCKETS / "remote"
 
 
+def has_record(name: str) -> bool:
+    """Whether VM *name* exists, here or on another host that this one
+    drives."""
+    return any((d / f"{name}.info").exists() for d in (SOCKETS, remote_dir()))
+
+
 @dataclass
 class VMInfo:
     name: str
@@ -1072,13 +1078,21 @@ class VMInfo:
         on the same VM (cluster deploy + a manual `ltvm start`).  Without this
         lock, both read the same text, both rename, the second write wins and
         the first update is silently lost.
+
+        `cluster create` locks the cluster's name with it, which has no
+        .info, and an update can come after the VM's destroy.  Nobody
+        would remove the file of either, so it goes with the lock.
         """
         try:
             SOCKETS.mkdir(parents=True, exist_ok=True)
         except PermissionError:
             pass  # lock_file escalates to create the file if it must
         with lock_file(self._lock_path, noninteractive=noninteractive):
-            yield
+            try:
+                yield
+            finally:
+                if not has_record(self.name):
+                    remove_held(self._lock_path)
 
     def _update_fields(
         self, fields: dict, *, noninteractive: bool = False
@@ -1551,13 +1565,7 @@ class ClusterInfo:
 
     def missing(self) -> list[str]:
         """The nodes whose VMs are gone, those on other hosts included."""
-        return [
-            n.name
-            for n in self.get_nodes()
-            if not any(
-                (d / f"{n.name}.info").exists() for d in (SOCKETS, remote_dir())
-            )
-        ]
+        return [n.name for n in self.get_nodes() if not has_record(n.name)]
 
     def get_nodes(self) -> list[ClusterNode]:
         """Parse the stored node dicts into ClusterNode objects.

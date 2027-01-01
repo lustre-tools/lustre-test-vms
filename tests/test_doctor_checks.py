@@ -9,6 +9,7 @@ the checks with helpers of their own.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import stat
@@ -28,6 +29,7 @@ from ltvm_pkg import (
     host_nics,
     host_subids,
     image_export,
+    lockfiles,
     rootless,
     shmrdma_req,
     storage,
@@ -380,10 +382,10 @@ def test_orphan_overlay_and_its_disks(host: Host) -> None:
         (host.overlays / name).write_bytes(b"")
     (host.overlays / "gone.qcow2").write_bytes(MB)
     (host.overlays / "gone-disk1.img").write_bytes(b"")
-    orphan = "orphan overlay: gone (1M)"
+    orphan = "note: orphan overlay: gone (1M)"
     # The overlay accounts for its disk while it is there.
-    assert host.doctor() == (1, 0, [orphan])
-    assert host.doctor(fix=True) == (1, 0, [orphan, "  fixed: removed"])
+    assert host.doctor() == (0, 0, [orphan])
+    assert host.doctor(fix=True) == (0, 0, [orphan, "  fixed: removed"])
     assert sorted(f.name for f in host.overlays.iterdir()) == [
         "kept-disk1.img",
         "kept.qcow2",
@@ -395,9 +397,9 @@ def test_orphan_disk(host: Host) -> None:
     (host.overlays / "no-overlay-yet-disk1.img").write_bytes(b"")
     disk = host.overlays / "gone-nvme0.img"
     disk.write_bytes(MB)
-    orphan = "orphan disk: gone-nvme0.img (1M)"
-    assert host.doctor() == (1, 0, [orphan])
-    assert host.doctor(fix=True) == (1, 0, [orphan, "  fixed: removed"])
+    orphan = "note: orphan disk: gone-nvme0.img (1M)"
+    assert host.doctor() == (0, 0, [orphan])
+    assert host.doctor(fix=True) == (0, 0, [orphan, "  fixed: removed"])
     assert not disk.exists()
     assert host.doctor() == CLEAN
 
@@ -417,10 +419,34 @@ def test_orphan_socket_file(host: Host, name: str, said: str) -> None:
     (host.sockets / name.replace("gone", "kept")).write_text("")
     f = host.sockets / name
     f.write_text("")
-    assert host.doctor() == (1, 0, [said])
-    assert host.doctor(fix=True) == (1, 0, [said, "  fixed: removed"])
+    note = f"note: {said}"
+    assert host.doctor() == (0, 0, [note])
+    assert host.doctor(fix=True) == (0, 0, [note, "  fixed: removed"])
     assert not f.exists()
     assert host.doctor() == CLEAN
+
+
+def test_a_lock_in_use_is_no_orphan(host: Host) -> None:
+    """Regression: --fix removed it under a `cluster create`."""
+    lock = host.sockets / ".co1.info.lock"
+    with lockfiles.lock_file(lock):
+        assert host.doctor(fix=True) == CLEAN
+        assert lock.exists()
+
+
+def test_a_lock_that_is_taken_meanwhile_is_waited_for(host: Host) -> None:
+    lock = host.sockets / ".co1.info.lock"
+    lock.write_text("")
+    (found,) = vm_commands._check_orphan_socket_files()
+    assert found.repair is not None
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        with lockfiles.lock_file(lock):
+            repair = pool.submit(found.repair)
+            with pytest.raises(concurrent.futures.TimeoutError):
+                repair.result(timeout=0.1)
+            assert lock.exists()
+        assert repair.result(timeout=10) == "removed"
+    assert not lock.exists()
 
 
 @pytest.mark.usefixtures("stuck")
@@ -438,7 +464,7 @@ def test_orphans_that_cannot_be_removed(
 ) -> None:
     f = host.root / name
     f.write_bytes(b"")
-    assert host.doctor(fix=True) == (1, 1, [said, REFUSED])
+    assert host.doctor(fix=True) == (0, 1, [f"note: {said}", REFUSED])
     assert f.exists()
 
 
@@ -450,7 +476,7 @@ def test_an_orphan_that_belongs_to_root_goes_through_sudo(host: Host) -> None:
         patch.object(Path, "unlink", side_effect=PermissionError),
         patch.object(vm_commands, "sudo_run", return_value=ok) as sudo,
     ):
-        assert host.doctor(fix=True)[:2] == (1, 0)
+        assert host.doctor(fix=True)[:2] == (0, 0)
     sudo.assert_called_once_with(["rm", "-f", str(f)], check=False, quiet=True)
 
 
@@ -461,9 +487,9 @@ def test_an_orphan_on_a_broken_disk_does_not_ask_sudo(host: Host) -> None:
         patch.object(vm_commands, "sudo_run") as sudo,
     ):
         assert host.doctor(fix=True) == (
+            0,
             1,
-            1,
-            ["orphan pid: gone.pid", "  NOT fixed: I/O error"],
+            ["note: orphan pid: gone.pid", "  NOT fixed: I/O error"],
         )
     sudo.assert_not_called()
 
@@ -497,20 +523,39 @@ def _cluster(host: Host, name: str, *nodes: str) -> Path:
 
 def test_orphan_cluster(host: Host) -> None:
     path = _cluster(host, "co1", "co1-mds", "co1-oss")
-    orphan = "orphan cluster: co1 (all nodes destroyed)"
-    assert host.doctor() == (1, 0, [orphan])
-    assert host.doctor(fix=True) == (1, 0, [orphan, "  fixed: removed"])
+    orphan = "note: orphan cluster: co1 (all nodes destroyed)"
+    assert host.doctor() == (0, 0, [orphan])
+    assert host.doctor(fix=True) == (0, 0, [orphan, "  fixed: removed"])
     assert not path.exists()
     assert host.doctor() == CLEAN
+
+
+@pytest.mark.parametrize("here", [(), ("co1-mds",)])
+def test_a_cluster_on_other_hosts_is_whole(
+    host: Host, here: tuple[str, ...]
+) -> None:
+    """Regression: doctor looked for its VMs on this host only, and --fix
+    removed the record of a cluster that was running."""
+    remote = host.sockets / "remote"
+    remote.mkdir()
+    for name in ("co1-mds", "co1-oss"):
+        if name in here:
+            host.vm(name)
+        else:
+            (remote / f"{name}.info").write_text("")
+        (host.sockets / f".{name}.info.lock").write_text("")
+    path = _cluster(host, "co1", "co1-mds", "co1-oss")
+    assert host.doctor(fix=True) == CLEAN
+    assert path.exists()
 
 
 @pytest.mark.usefixtures("stuck")
 def test_orphan_cluster_that_cannot_be_removed(host: Host) -> None:
     path = _cluster(host, "co1", "co1-mds")
-    orphan = "orphan cluster: co1 (all nodes destroyed)"
+    orphan = "note: orphan cluster: co1 (all nodes destroyed)"
     why = "cannot remove the record of cluster co1"
     refused = f"  NOT fixed: {why}: sudo: a password is required"
-    assert host.doctor(fix=True) == (1, 1, [orphan, refused])
+    assert host.doctor(fix=True) == (0, 1, [orphan, refused])
     assert path.exists()
 
 
@@ -544,9 +589,9 @@ def test_corrupt_cluster_does_not_stop_the_others(host: Host) -> None:
     (host.sockets / "co1.cluster").write_text("{")
     _cluster(host, "co2", "co2-mds")
     issues, failures, said = host.doctor(fix=True)
-    assert (issues, failures) == (2, 1)
+    assert (issues, failures) == (1, 1)
     assert said[0].startswith("corrupt cluster state: co1: ")
-    assert "orphan cluster: co2 (all nodes destroyed)" in said
+    assert "note: orphan cluster: co2 (all nodes destroyed)" in said
 
 
 def test_a_cluster_destroyed_meanwhile_is_no_issue(host: Host) -> None:
@@ -1017,7 +1062,8 @@ def broken(host: Host, swap: pytest.MonkeyPatch) -> Host:
 def test_checks_run_in_their_order(broken: Host) -> None:
     """A repair changes what a later check sees, so the order matters."""
     issues, failures, said = broken.doctor(shmrdma="rocky9")
-    found = [line for line in said if not line.startswith("  fix: ")]
+    lines = [line for line in said if not line.startswith("  fix: ")]
+    found = [line.removeprefix("note: ") for line in lines]
     assert [line.split(":")[0].split(" (")[0] for line in found] == [
         "tight perms",
         "tight perms",
@@ -1045,7 +1091,9 @@ def test_checks_run_in_their_order(broken: Host) -> None:
         "shmrdma",
         "nics",
     ]
-    assert (issues, failures) == (len(found), 0)
+    notes = [line for line in lines if line.startswith("note: ")]
+    assert (issues, failures) == (len(found) - len(notes), 0)
+    assert len(notes) == 5  # the files of VMs and clusters that are gone
 
 
 def test_a_fix_is_seen_by_the_checks_after_it(broken: Host) -> None:
@@ -1060,7 +1108,7 @@ def test_a_fix_is_seen_by_the_checks_after_it(broken: Host) -> None:
         patch.object(rootless, "remove_hosts_entry"),
     ):
         _, _, said = broken.doctor(fix=True)
-    assert "orphan disk: gone-disk1.img (0M)" not in said
+    assert "note: orphan disk: gone-disk1.img (0M)" not in said
     assert (broken.sockets / ".co1-a.info.lock").exists()
     assert sorted(f.name for f in broken.overlays.iterdir()) == []
     assert _mode(broken.sockets) == rootless.SHARED_DIR_MODE
@@ -1071,19 +1119,23 @@ def test_a_failed_fix_does_not_stop_the_checks_after_it(host: Host) -> None:
     (host.overlays / "gone.qcow2").write_bytes(b"")
     (host.sockets / "gone.pid").write_text("")
     assert host.doctor(fix=True) == (
+        0,
         2,
-        2,
-        ["orphan overlay: gone (0M)", REFUSED, "orphan pid: gone.pid", REFUSED],
+        [
+            "note: orphan overlay: gone (0M)",
+            REFUSED,
+            "note: orphan pid: gone.pid",
+            REFUSED,
+        ],
     )
 
 
 def test_fix_from_the_prompt_can_be_declined_with_eof(
     host: Host, swap: pytest.MonkeyPatch
 ) -> None:
-    f = host.sockets / "gone.pid"
-    f.write_text("")
+    host.vm("a", pid=99999)
     swap.setattr("ltvm_pkg.update_check._is_interactive", lambda: True)
     with patch("builtins.input", side_effect=EOFError):
         rc = vm_commands.cmd_doctor(argparse.Namespace(fix=False, json=False))
     assert rc == 1
-    assert f.exists()
+    assert VMInfo.load("a").pid == 99999

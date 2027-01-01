@@ -30,6 +30,7 @@ from . import (
     host_dump,
     host_memory,
     kernel_store,
+    lockfiles,
     mem_packing,
     numa_dist,
     p2pmem,
@@ -54,7 +55,7 @@ from .deploy import (
     premount_cleanup_script,
     uses_own_lnet,
 )
-from .findings import Finding, advice, fact, issue, settle
+from .findings import ADVICE, Finding, advice, fact, issue, settle
 from .host_setup import is_macos
 from .lustre_build import elf_build_id
 from .nic_guest import wait_for_layout as guest_nic_layout
@@ -121,6 +122,7 @@ from .vm_state import (
     VMInfo,
     VMNotFound,
     default_disk_cache,
+    has_record,
     lustre_libdir,
     nic_ip6,
     resolve_os_artifacts,
@@ -2800,11 +2802,8 @@ def forget_cluster(name: str) -> None:
     """
     from . import mem_snapshot
 
-    vm = VMInfo(name, "")
     try:
         _remove(ClusterInfo(name, []).path)
-        if not vm.info_path.exists():  # else the lock is also that VM's
-            _remove(vm._lock_path)
     except (RuntimeError, OSError) as e:
         raise RuntimeError(
             f"cannot remove the record of cluster {name}: {e}"
@@ -4806,7 +4805,7 @@ def _check_disk_dirs() -> Iterator[Finding]:
             if re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", disk.stem) in names:
                 continue
             size = disk.lstat().st_size // 1048576
-            yield issue(
+            yield advice(
                 f"orphan disk: {disk} ({size}M)",
                 how=f"rm it by hand: it is outside {OVERLAYS}",
             )
@@ -4993,7 +4992,7 @@ def _check_orphan_overlays() -> Iterator[Finding]:
         oname = overlay.stem
         if not (SOCKETS / f"{oname}.info").exists():
             size = overlay.stat().st_size // 1048576
-            yield issue(
+            yield advice(
                 f"orphan overlay: {oname} ({size}M)",
                 repair=partial(
                     _remove, overlay, *_disk_dir_files(OVERLAYS, oname)
@@ -5015,7 +5014,7 @@ def _check_orphan_disks() -> Iterator[Finding]:
         if (SOCKETS / f"{stem}.info").exists():
             continue
         size = disk.lstat().st_size // 1048576
-        yield issue(
+        yield advice(
             f"orphan disk: {disk.name} ({size}M)",
             repair=partial(_remove, disk),
         )
@@ -5024,22 +5023,29 @@ def _check_orphan_disks() -> Iterator[Finding]:
 def _check_orphan_socket_files() -> Iterator[Finding]:
     """Orphan socket-side files (.pid, .log, .qmp, .info.lock) whose
     matching .info file is gone.  These accumulate when cmd_destroy
-    races with a crash, or when the user removes a .info by hand.
+    races with a crash, or when the user removes a .info by hand.  Older
+    ltvms kept the lock file of each cluster's name (VMInfo._info_lock).
     """
+
+    def remove_lock(path: Path) -> str:
+        # Not under a process that locked it since.
+        with lockfiles.lock_file(path):
+            return _remove(path)
+
     for ext in ("pid", "log", "qmp"):
         for f in sorted(SOCKETS.glob(f"*.{ext}")):
             # <vm>.watch.qmp is the same VM's second monitor (host_dump).
             owner = f.stem.removesuffix(".watch") if ext == "qmp" else f.stem
             if not (SOCKETS / f"{owner}.info").exists():
-                yield issue(
+                yield advice(
                     f"orphan {ext}: {f.name}", repair=partial(_remove, f)
                 )
     for f in sorted(SOCKETS.glob(".*.info.lock")):
         # Strip leading "." and trailing ".info.lock"
         bare = f.name[1 : -len(".info.lock")]
-        if not (SOCKETS / f"{bare}.info").exists():
-            yield issue(
-                f"orphan info lock: {f.name}", repair=partial(_remove, f)
+        if not has_record(bare) and not lockfiles.is_locked(f):
+            yield advice(
+                f"orphan info lock: {f.name}", repair=partial(remove_lock, f)
             )
 
 
@@ -5088,8 +5094,7 @@ def _check_clusters() -> Iterator[Finding]:
             yield issue(f"corrupt cluster state: {cname}: {e}")
             continue
         if cluster.orphaned():
-            # Every node gone -- the cluster file is meaningless.
-            yield issue(
+            yield advice(
                 f"orphan cluster: {cname} (all nodes destroyed)",
                 repair=partial(forget, cname),
             )
@@ -5274,12 +5279,22 @@ def _run_checks(args: argparse.Namespace) -> Iterator[Finding]:
         yield from host_nics.doctor()
 
 
-def _doctor_checks(args: argparse.Namespace) -> tuple[int, int]:
+def _doctor_checks(args: argparse.Namespace) -> tuple[int, int, bool]:
     """Run every check, printing what each finds.
 
-    Returns (issues found, what could not be fixed).
+    Returns (issues found, what could not be fixed, whether there was
+    advice that --fix acts on).
     """
-    return settle(_run_checks(args), bool(args.fix))
+    fixable = False
+
+    def watched() -> Iterator[Finding]:
+        nonlocal fixable
+        for f in _run_checks(args):
+            fixable |= f.level == ADVICE and f.repair is not None
+            yield f
+
+    issues, unfixed = settle(watched(), bool(args.fix))
+    return issues, unfixed, fixable
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -5289,7 +5304,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         # What a repair runs (install, a build) prints to fd 1.
         report = io.StringIO()
         with _stdout_to_stderr(True), redirect_stdout(report):
-            issues, fix_failures = _doctor_checks(args)
+            issues, fix_failures, _ = _doctor_checks(args)
         print(
             json.dumps(
                 {
@@ -5304,9 +5319,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         unfixed = fix_failures if args.fix else issues
         return EXIT_ERROR if unfixed else EXIT_OK
 
-    issues, fix_failures = _doctor_checks(args)
+    issues, fix_failures, fixable = _doctor_checks(args)
     if not issues and not fix_failures:
         print("no issues found")
+        if fixable and not args.fix:
+            print("run with --fix to do what the notes say, where it can")
         return EXIT_OK
     print("---")
     if args.fix:

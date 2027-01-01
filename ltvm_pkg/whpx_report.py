@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import qemu_run, whpx, whpx_qmp
-from .findings import Finding, fact, issue
+from .findings import Finding, advice, fact, issue
 from .vm_state import VMInfo
 
 if TYPE_CHECKING:
@@ -141,7 +141,7 @@ def _orphans(names: set[str]) -> Iterator[Finding]:
     for f in files:
         owner = re.sub(rf"{_DISK_IMAGE_SUFFIX}$", "", f.stem)
         if f.suffix in (".qcow2", ".img") and owner not in names:
-            yield issue(f"orphan whpx disk: {f} (no VM '{owner}'; remove it)")
+            yield advice(f"orphan whpx disk: {f} (no VM '{owner}'; remove it)")
 
 
 def prune(

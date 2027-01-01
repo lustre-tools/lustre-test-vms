@@ -18,6 +18,7 @@ import pytest
 
 from ltvm_pkg import qemu_run, vm_cluster, vm_commands, whpx_create
 from ltvm_pkg.cli import clean as _clean_mod
+from ltvm_pkg.findings import ADVICE
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
 from tests.ltvm_script import load_ltvm
@@ -731,9 +732,10 @@ class TestDoctor:
         orphan.write_text("")
         (disks / "unrelated.img").write_text("")
         found = vm_commands._check_disk_dirs()
-        (issue,), _, unfixed = settled(found, fix=True)
-        assert unfixed == 1
-        assert f"orphan disk: {orphan}" in issue
+        (note,), said, unfixed = settled(found, fix=True, level=ADVICE)
+        assert unfixed == 0
+        assert f"orphan disk: {orphan}" in note
+        assert "rm it by hand" in said[0]
         assert orphan.exists()
 
 

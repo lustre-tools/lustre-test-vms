@@ -441,14 +441,14 @@ class TestDoctorClean:
         fix: bool,
     ) -> None:
         """--json printed the same plain text as without it."""
-        (tmp_vmdir / "sockets" / "gone.pid").write_text("1\n")
+        VMInfo(name="ghost", ip="10.0.0.1", pid=99999).save()
         args = _make_args(fix=fix)
         args.json = True
         rc = vm_commands.cmd_doctor(args)
         got = json.loads(capsys.readouterr().out)
         assert rc == (0 if fix else 1)
         assert (got["issues"], got["fix"], got["fix_failures"]) == (1, fix, 0)
-        assert "orphan pid: gone.pid" in got["report"]
+        assert "stale PID: ghost (pid 99999 dead)" in got["report"]
 
 
 # ── stale PID ─────────────────────────────────────────────
@@ -496,8 +496,8 @@ class TestDoctorOrphanOverlay:
         overlay.write_bytes(b"\x00" * 1024)
         rc = vm_commands.cmd_doctor(_make_args(fix=False))
         out = capsys.readouterr().out
-        assert "orphan overlay: orphan" in out
-        assert rc != 0
+        assert "note: orphan overlay: orphan" in out
+        assert rc == 0
         assert overlay.exists()  # no --fix -> still there
 
     def test_fix_removes_orphan_overlay_and_disks(
@@ -524,8 +524,8 @@ class TestDoctorOrphanDisk:
         disk = tmp_vmdir / "overlays" / "lone-disk1.img"
         disk.write_bytes(b"\x00")
         rc = vm_commands.cmd_doctor(_make_args(fix=False))
-        assert "orphan disk: lone-disk1.img" in capsys.readouterr().out
-        assert rc != 0
+        assert "note: orphan disk: lone-disk1.img" in capsys.readouterr().out
+        assert rc == 0
         assert disk.exists()
 
     def test_fix_removes_orphan_disk(
@@ -555,8 +555,8 @@ class TestDoctorOrphanSocketFiles:
         f.write_text("")
         rc = vm_commands.cmd_doctor(_make_args(fix=False))
         out = capsys.readouterr().out
-        assert f"orphan {ext}: deadvm.{ext}" in out
-        assert rc != 0
+        assert f"note: orphan {ext}: deadvm.{ext}" in out
+        assert rc == 0
 
     def test_watch_socket_of_a_live_vm_is_not_an_orphan(
         self,
@@ -592,8 +592,8 @@ class TestDoctorOrphanSocketFiles:
         f.write_text("")
         rc = vm_commands.cmd_doctor(_make_args(fix=False))
         out = capsys.readouterr().out
-        assert "orphan info lock" in out
-        assert rc != 0
+        assert "note: orphan info lock" in out
+        assert rc == 0
 
     def test_fix_removes_all(self, tmp_vmdir: Path, doctor_env: dict) -> None:
         files = [
@@ -901,8 +901,8 @@ class TestDoctorInteractivePrompt:
         doctor_env: dict,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        # Seed an orphan overlay so issues > 0.
-        (tmp_vmdir / "overlays" / "pending.qcow2").write_bytes(b"\x00")
+        # Seed a stale PID so issues > 0.
+        VMInfo(name="pending", ip="10.0.0.1", pid=99999).save()
         with (
             patch("sys.stdin.isatty", return_value=False),
             patch("sys.stdout.isatty", return_value=False),
@@ -912,8 +912,28 @@ class TestDoctorInteractivePrompt:
         assert "run with --fix" in out
         assert rc != 0
 
+    @pytest.mark.parametrize("fix", [False, True])
+    def test_notes_name_the_option_and_ask_nothing(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+        fix: bool,
+    ) -> None:
+        (tmp_vmdir / "overlays" / "left.qcow2").write_bytes(b"\x00")
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch("builtins.input", side_effect=AssertionError),
+        ):
+            rc = vm_commands.cmd_doctor(_make_args(fix=fix))
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "no issues found" in out
+        assert ("run with --fix" in out) is not fix
+
     def test_tty_yes_runs_fix(self, tmp_vmdir: Path, doctor_env: dict) -> None:
-        (tmp_vmdir / "overlays" / "promptfix.qcow2").write_bytes(b"\x00")
+        VMInfo(name="promptfix", ip="10.0.0.1", pid=99999).save()
         with (
             patch("sys.stdin.isatty", return_value=True),
             patch("sys.stdout.isatty", return_value=True),
@@ -922,12 +942,12 @@ class TestDoctorInteractivePrompt:
             rc = vm_commands.cmd_doctor(_make_args(fix=False))
         # After recursion with args.fix=True, rc is 0 (fixed)
         assert rc == 0
-        assert not (tmp_vmdir / "overlays" / "promptfix.qcow2").exists()
+        assert VMInfo.load("promptfix").pid == 0
 
     def test_tty_no_returns_error(
         self, tmp_vmdir: Path, doctor_env: dict
     ) -> None:
-        (tmp_vmdir / "overlays" / "promptkeep.qcow2").write_bytes(b"\x00")
+        VMInfo(name="promptkeep", ip="10.0.0.1", pid=99999).save()
         with (
             patch("sys.stdin.isatty", return_value=True),
             patch("sys.stdout.isatty", return_value=True),
@@ -935,8 +955,8 @@ class TestDoctorInteractivePrompt:
         ):
             rc = vm_commands.cmd_doctor(_make_args(fix=False))
         assert rc != 0
-        # User said no -> file stays
-        assert (tmp_vmdir / "overlays" / "promptkeep.qcow2").exists()
+        # User said no -> nothing is repaired
+        assert VMInfo.load("promptkeep").pid == 99999
 
 
 # ── disk usage ────────────────────────────────────────────

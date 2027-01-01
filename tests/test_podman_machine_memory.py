@@ -206,11 +206,11 @@ def test_doctor_counts_it(
 ) -> None:
     monkeypatch.setattr(vm_commands, "sudo_run", MagicMock())
     args = SimpleNamespace(fix=False, shmrdma=None, json=False)
-    before, _ = vm_commands._doctor_checks(args)
+    before, *_ = vm_commands._doctor_checks(args)
     small = host_setup.SmallMachine("pm", 4096, NEED)
     monkeypatch.setattr(host_setup, "small_podman_machine", lambda: small)
     capsys.readouterr()
-    after, _ = vm_commands._doctor_checks(args)
+    after, *_ = vm_commands._doctor_checks(args)
     assert after == before + 1
     assert "podman machine 'pm' has 4096 MiB" in capsys.readouterr().out
 
