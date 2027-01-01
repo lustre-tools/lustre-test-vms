@@ -88,6 +88,7 @@ from .vm_state import (
     ClusterNotFound,
     VMInfo,
     VMNotFound,
+    load_nodes,
     lustre_libdir,
 )
 
@@ -1111,14 +1112,13 @@ def _uptime_and_boot(node: str) -> tuple[int | None, str | None]:
     return up, (lines[1] if len(lines) > 1 else None)
 
 
-def boot_ids(
-    nodes: list[str], before: str = "", said: dict[str, str] | None = None
-) -> dict[str, str]:
+def boot_ids(nodes: list[str], before: str = "") -> dict[str, str]:
     """Each node's boot_id, leaving out any that does not answer.
 
     *before* runs first on each node in the same ssh (timeouts_command,
-    real_nids.write_command), and what it prints goes in *said*;
-    RuntimeError if it exits SHORT_TIMEOUTS_RC there."""
+    real_nids.write_command), and then every node has to answer: raises
+    Unreachable or RuntimeError, naming one where it failed or may not
+    have run."""
     out = {}
     for n in nodes:
         try:
@@ -1128,19 +1128,20 @@ def boot_ids(
                 timeout=30,
             )
         except Unreachable:
+            if before:
+                raise
             continue
         if r.returncode == SHORT_TIMEOUTS_RC:
             raise RuntimeError(
                 f"{n}: cannot write the run's options in /etc/modprobe.d: "
                 f"{(r.stderr or '').strip()}"
             )
-        if r.returncode == 125 and before:
-            raise RuntimeError(f"{n}: {(r.stderr or '').strip()}")
-        text, _, b = (r.stdout or "").strip().rpartition("\n")
+        if r.returncode and before:
+            why = (r.stderr or "").strip() or f"rc={r.returncode}"
+            raise RuntimeError(f"{n}: {why}")
+        b = (r.stdout or "").strip()
         if r.returncode == 0 and b:
             out[n] = b
-            if said is not None:
-                said[n] = text
     return out
 
 
@@ -1963,18 +1964,19 @@ def _ensure_layout(
         die(str(e))
 
 
-def _nodes_nids(
-    t: SuiteTarget, options: RunOptions, said: dict[str, str]
-) -> RunOptions:
+def _follow_nids(t: SuiteTarget, options: RunOptions) -> RunOptions:
     """*options* for a run that was not told about real NIDs, with what
-    the nodes have, as real_nids.READ printed it on each.  If only some
-    have them on, turns them on for the others."""
-    on = {n: real_nids.SAID in text.split() for n, text in said.items()}
+    the nodes have: on if any has them on, for the run to set on all."""
+    on = {}
+    for n in t.nodes:
+        r = _ssh(n, real_nids.READ, timeout=30)
+        if r.returncode:
+            why = (r.stderr or "").strip() or f"rc={r.returncode}"
+            raise RuntimeError(f"{n}: cannot read {real_nids.CONF}: {why}")
+        on[n] = real_nids.SAID in (r.stdout or "").split()
     kept = real_nids.kept(on)
     if kept:
         print(f"note: {t.name}: {kept}", file=sys.stderr)
-        lacking = [n for n, is_on in on.items() if not is_on]
-        boot_ids(lacking, before=real_nids.write_command(True))
     return replace(options, real_nids=bool(kept))
 
 
@@ -2032,16 +2034,22 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
         check_guest(exec_vm)
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
-    boots = {}
     follow = options.real_nids is None
-    said: dict[str, str] = {}
+    if t.kind == "vm":
+        from .lustre_mount import warn_of_cluster
+
+        warn_of_cluster(
+            load_nodes(t.exec_node, "vm"), options.real_nids, mounts=False
+        )
+    if follow:
+        # First, as a run that is refused leaves the nodes as they were.
+        options = _follow_nids(t, options)
+    boots = {}
     if options.timewarp:
         # run.sh writes the setting, under the guest's clock lock.
         boots = boot_ids(
             t.nodes,
-            before=f"{active_run_check()}{real_nids.READ}\n"
-            + run_console.note_command(run_id),
-            said=said,
+            before=active_run_check() + run_console.note_command(run_id),
         )
     layout = ""
     # A fork inherits the layout its template mounted.
@@ -2098,19 +2106,15 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
 
         unmount_clients(n for n in t.nodes if n != t.exec_node)
     if not options.timewarp:
-        nids = real_nids.READ
-        if options.real_nids is not None:
-            nids = real_nids.write_command(options.real_nids)
         boots = boot_ids(
             t.nodes,
             before=(_CHECK_CLOCK if t.kind == "cluster" else "")
             + timeouts_command(options.short_timeouts)
-            + f"\n{nids}\n"
+            + "\n"
+            + real_nids.write_command(bool(options.real_nids))
+            + "\n"
             + run_console.note_command(run_id),
-            said=said,
         )
-    if follow:
-        options = _nodes_nids(t, options, said)
     script = run_script(
         run_id,
         libdir,

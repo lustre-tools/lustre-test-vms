@@ -366,6 +366,7 @@ class TestRunScript:
         monkeypatch.setattr(
             suite_run, "_ensure_layout", lambda t, *_a: layouts.append(t.name)
         )
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
         monkeypatch.setattr(suite_run, "run_script", launch)
         with pytest.raises(Launched):
             suite_run.start(

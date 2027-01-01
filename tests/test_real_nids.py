@@ -18,6 +18,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.queue_job import Job
+from ltvm_pkg.vm_state import ClusterInfo
 from tests.test_mount_check import LO, node
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
@@ -75,67 +76,125 @@ class _Nodes(FakeGuest):
     def __init__(self, *on: str) -> None:
         super().__init__()
         self.on = on
+        # What to answer a command on a node with, by a part of it.
+        self.fails: dict[tuple[str, str], Any] = {}
 
     def __call__(
         self, node: str, command: str, **kw: Any
     ) -> subprocess.CompletedProcess:
         r = super().__call__(node, command, **kw)
+        for (name, part), (rc, err) in self.fails.items():
+            if name == node and part in command:
+                return subprocess.CompletedProcess([], rc, "", err)
         if command.endswith(f"cat {suite_run.BOOT_ID}"):
             r.stdout = f"boot-{node}\n"
-            if real_nids.READ in command and node in self.on:
-                r.stdout = f"{real_nids.SAID}\n{r.stdout}"
+        elif command == real_nids.READ:
+            r.stdout = f"{real_nids.SAID}\n" if node in self.on else ""
         return r
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_a_run_without_the_option_follows_the_nodes(
+@pytest.fixture
+def three(
     vm_target: suite_run.SuiteTarget,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
+) -> _Nodes:
+    """The guests of a run on three nodes."""
+    vm_target.nodes = ["co1-single", "co1-oss", "co1-cli"]
+    guest = _Nodes()
+    monkeypatch.setattr(suite_run, "_ssh", guest)
+    monkeypatch.setattr(
+        suite_run.vm_claim, "require_all", lambda vms, verb: None
+    )
+    return guest
+
+
+@pytest.mark.parametrize(
+    ("on", "lacking"),
+    [
+        ([], ""),
+        (["co1-single", "co1-oss", "co1-cli"], ""),
+        # One that was made again has lost it.
+        (["co1-oss"], "co1-cli, co1-single"),
+    ],
+)
+def test_a_run_without_the_option_follows_the_nodes(
+    three: _Nodes,
     capsys: pytest.CaptureFixture[str],
-    on: bool,
+    on: list[str],
+    lacking: str,
 ) -> None:
     """It used to turn a setting off that a mount had turned on.  The
     run's record then says what the nodes did, not what was typed."""
-    vm_target.nodes = ["co1-single", "co1-oss"]
-    guest = _Nodes(*vm_target.nodes if on else ())
-    monkeypatch.setattr(suite_run, "_ssh", guest)
-    monkeypatch.setattr(
-        suite_run.vm_claim, "require_all", lambda vms, verb: None
-    )
+    three.on = tuple(on)
     assert suite_run.cmd_suite_run(_run_args()) == 0
-    for asked in (True, False):
-        write = real_nids.write_command(asked)
-        assert not any(write in c for _, c, _ in guest.calls)
-    _, launch, script = guest.calls[-1]
+    write = real_nids.write_command(bool(on))
+    assert [n for n, c, _ in three.calls if write in c] == [
+        "co1-single",
+        "co1-oss",
+        "co1-cli",
+    ]
+    _, launch, script = three.calls[-1]
     assert script is not None
     assert "co1-oss=boot-co1-oss" in launch
-    assert (suite_run.REAL_NIDS_MARK in script.splitlines()) is on
-    assert ("/real-nids kept" in script) is on
-    assert (real_nids.KEPT in capsys.readouterr().err) is on
-
-
-def test_a_run_turns_it_on_where_a_node_lacks_it(
-    vm_target: suite_run.SuiteTarget,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A node that was made again has lost it."""
-    vm_target.nodes = ["co1-single", "co1-oss", "co1-cli"]
-    guest = _Nodes("co1-oss")
-    monkeypatch.setattr(suite_run, "_ssh", guest)
-    monkeypatch.setattr(
-        suite_run.vm_claim, "require_all", lambda vms, verb: None
-    )
-    assert suite_run.cmd_suite_run(_run_args()) == 0
-    write = real_nids.write_command(True)
-    wrote = [i for i, (_, c, _) in enumerate(guest.calls) if write in c]
-    assert [guest.calls[i][0] for i in wrote] == ["co1-single", "co1-cli"]
-    # Before the run starts, whose cleanup loads the modules again.
-    assert max(wrote) < len(guest.calls) - 1
-    script = guest.calls[-1][2]
-    assert script is not None and "/real-nids kept" in script
+    assert (suite_run.REAL_NIDS_MARK in script.splitlines()) is bool(on)
+    assert ("/real-nids kept" in script) is bool(on)
     err = capsys.readouterr().err
-    assert "co1-cli, co1-single did not have them on and now will" in err
+    assert (real_nids.KEPT in err) is bool(on)
+    assert (f"{lacking} did not have them on" in err) is bool(lacking)
+
+
+def test_a_node_that_does_not_say_is_not_one_without(
+    three: _Nodes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression: one missed answer, and the run tested 0@lo and looked
+    like any other.  Nothing is changed by then, clients and all."""
+    three.fails = {("co1-oss", real_nids.READ): (255, "ssh: no route")}
+    with pytest.raises(SystemExit):
+        suite_run.cmd_suite_run(_run_args())
+    assert "co1-oss: cannot read" in capsys.readouterr().err
+    sent = {c for _, c, _ in three.calls if "printf 'node" not in c}
+    assert sent == {real_nids.READ}
+
+
+@pytest.mark.parametrize("asked", [True, False])
+@pytest.mark.parametrize("rc", [255, real_nids.CANNOT_WRITE])
+def test_a_node_that_cannot_change_it_stops_the_run(
+    three: _Nodes, capsys: pytest.CaptureFixture[str], asked: bool, rc: int
+) -> None:
+    write = real_nids.write_command(asked)
+    three.fails = {("co1-oss", write): (rc, "Read-only file system")}
+    with pytest.raises(SystemExit):
+        suite_run.cmd_suite_run(_run_args(real_nids=asked))
+    err = capsys.readouterr().err
+    assert "co1-oss: " in err and "Read-only file system" in err
+    assert not any(stdin for _, _, stdin in three.calls)
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_failed_change_shows_whatever_follows(
+    tmp_path: Path, on: bool
+) -> None:
+    # Neither `>` nor `rm -f` can do it to a directory.
+    change = real_nids.write_command(on).replace(real_nids.CONF, str(tmp_path))
+    r = subprocess.run(["bash", "-c", f"{change}; true"], capture_output=True)
+    assert r.returncode == real_nids.CANNOT_WRITE
+
+
+@pytest.mark.parametrize("asked", [True, False])
+def test_one_node_of_a_cluster_does_not_take_it(
+    three: _Nodes, capsys: pytest.CaptureFixture[str], asked: bool
+) -> None:
+    """The others would not have it, or would keep it."""
+    nodes = [
+        {"name": "co1-single", "roles": ["mgs", "mds", "oss"]},
+        {"name": "co1-cli", "roles": ["client"]},
+    ]
+    ClusterInfo("co1", nodes).save()
+    with pytest.raises(SystemExit):
+        suite_run.cmd_suite_run(_run_args(real_nids=asked))
+    assert "give it with co1" in capsys.readouterr().err
+    assert not any("lustre" in c or "modprobe" in c for _, c, _ in three.calls)
+    assert suite_run.cmd_suite_run(_run_args()) == 0
 
 
 @pytest.mark.parametrize("kept", [True, False])

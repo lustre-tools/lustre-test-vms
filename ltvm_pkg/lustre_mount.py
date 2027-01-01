@@ -746,19 +746,23 @@ def _real_nids(
     changed = [name for name, on in was.items() if on != real]
 
     def put_back(name: str) -> None:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            command = real_nids.write_command(was[name])
-            run_ssh(_ssh_host(name), command, timeout=60)
+        if why := _ask_nids(name, real_nids.write_command(was[name]))[1]:
+            print(
+                f"  warning: real NIDs are not "
+                f"{'on' if was[name] else 'off'} again on {name}: {why}",
+                file=sys.stderr,
+            )
 
+    restore = changed
     try:
         yield real, real_nids.write_command(real) if changed else "true"
+        restore = []
     except _NotReal as e:
         try:
             unmount(c)
             now = "Lustre is unmounted again"
         except (RuntimeError, SystemExit):
             now = "unmounting Lustre again failed"
-        _each(changed, put_back)
         die(
             f"{e}\n  {now}; "
             + (
@@ -767,9 +771,8 @@ def _real_nids(
                 else real_nids.KEPT
             )
         )
-    except BaseException:
-        _each(changed, put_back)
-        raise
+    finally:
+        _each(restore, put_back)
     if changed and asked:
         print(
             f"{c.name}: real NIDs are {'on until --no-real-nids' if real else 'off'}"
@@ -787,18 +790,27 @@ def after_deploy(
         _leave_unmounted(c, o)
 
 
+def _ask_nids(name: str, command: str) -> tuple[str, str]:
+    """What one of real_nids' commands prints on a node, and why it
+    failed, or ""."""
+    try:
+        r = run_ssh(_ssh_host(name), command, timeout=60)
+    except subprocess.TimeoutExpired as e:
+        return "", str(e)
+    why = (r.stderr or "").strip() or f"rc={r.returncode}"
+    return r.stdout, why if r.returncode else ""
+
+
 def _leave_unmounted(c: ClusterInfo, o: MountOptions) -> None:
     """Turn real NIDs off if asked to, or else say so if they are on."""
-    command = real_nids.READ
-    if o.real_nids is not None:
-        command = real_nids.write_command(o.real_nids)
+    asked = o.real_nids is not None
+    command = real_nids.write_command(False) if asked else real_nids.READ
 
     def ask(name: str) -> bool:
-        try:
-            r = run_ssh(_ssh_host(name), command, timeout=60)
-        except subprocess.TimeoutExpired as e:
-            die(f"cannot set or read real NIDs on {name}: {e}")
-        return real_nids.SAID in r.stdout
+        out, why = _ask_nids(name, command)
+        if why and asked:
+            die(f"cannot turn real NIDs off on {name}: {why}")
+        return real_nids.SAID in out
 
     said = _each([n.name for n in c.get_nodes()], ask)
     if on := sorted(name for name, is_on in said.items() if is_on):

@@ -51,9 +51,8 @@ KEPT = (
 def write_command(on: bool) -> str:
     """Shell that turns a node's setting on or off.  It is in effect once
     the modules load again."""
-    if not on:
-        return f"rm -f {CONF}"
-    return f"echo {shlex.quote(LNET_OPTIONS)} > {CONF} || exit {CANNOT_WRITE}"
+    change = f"echo {shlex.quote(LNET_OPTIONS)} >" if on else "rm -f"
+    return f"{change} {CONF} || exit {CANNOT_WRITE}"
 
 
 def kept(said: dict[str, bool]) -> str:

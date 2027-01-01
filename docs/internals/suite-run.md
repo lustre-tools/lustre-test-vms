@@ -211,8 +211,10 @@ the same passes.  Its runs stay out of the timing store (run.sh carries
 `0@lo`, so a single VM tests socklnd or o2iblnd.  `start` writes `options
 lnet local_nid_dist_zero=0` to `/etc/modprobe.d/ltvm-real-nids.conf` on
 every node, or removes it for `--no-real-nids`.  A run with neither
-follows what the nodes have (`_nodes_nids`), since a mount or a deploy may
-have set it, and says so when it is on.  The parameter alone still
+follows what the nodes have (`_follow_nids`), since a mount or a deploy
+may have set it, and says so when it is on.  It is read before anything
+on the nodes changes, and a node that does not answer stops the run.  The
+parameter alone still
 leaves imports on `0@lo` on a node that is its own MGS, so the Lustre
 needs the LNetDist() change that ranks `0@lo` last with it (LU-21736).
 `REAL_NIDS_HOOK`, sourced in the run's auster copy after

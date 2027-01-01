@@ -90,12 +90,12 @@ the check after llmount.sh.
 
 A suite run:
 
-- `start` writes the file on every node if the run was told
-  `--real-nids` or `--no-real-nids`, and otherwise reads it.
-  llmountcleanup's module reload applies it.
-- After auster's setup, the run reads `current_connection` of every
-  import on every node into `real-nids` in the run directory. The run
-  fails there if one is `0@lo`.
+- `start` writes the file on every node, on or off. A run that was told
+  neither `--real-nids` nor `--no-real-nids` reads it from every node
+  first. llmountcleanup's module reload applies it.
+- After auster's setup, the run does the same check on every node and
+  keeps the answers in `real-nids` in the run directory. It fails there
+  if a node has a problem or does not answer.
 - `inputs.json` records `real_nids`, whether the option or the VM's
   setting turned it on. Such runs stay out of the timing store, which
   keeps the durations of ordinary runs.

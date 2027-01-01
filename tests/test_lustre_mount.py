@@ -40,6 +40,7 @@ from ltvm_pkg.vm_state import (
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
     ClusterInfo,
+    CommandError,
     VMInfo,
     load_nodes,
 )
@@ -1121,10 +1122,75 @@ class TestRealNids:
         # It was not taken down: only what runs on 0@lo is.
         assert guests.scripts()[-1] == ("llmount.sh", node)
 
-    def test_a_node_that_cannot_write_it(self, guests: Guests) -> None:
-        """LNet then loads without, which the check after the mount sees."""
-        guests._write = lambda name, cmd: None  # type: ignore[method-assign]
+    @pytest.mark.parametrize("on", [True, False])
+    @pytest.mark.parametrize("node", ["co1-cli", "co1-oss"])
+    @pytest.mark.parametrize("up", [set(), {"co1-cli"}])
+    def test_a_node_that_cannot_change_it(
+        self,
+        guests: Guests,
+        on: bool,
+        node: str,
+        up: set[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Regression: nobody looked, so --no-real-nids said "off" and
+        mounted with them on."""
+        before = set() if on else set(self.ALL)
+        guests.up, guests.read_only = up, {node}
+        guests.real_nids = set(before)
+        option = "--real-nids" if on else "--no-real-nids"
+        assert command(*self.MOUNT, option) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"cannot change {real_nids.CONF} on {node}" in err
+        assert ("llmount.sh", "co1-cli") not in guests.scripts()
+        assert guests.real_nids == before
+
+    def test_a_setting_that_cannot_be_put_back(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def answer(name: str, cmd: str) -> None:
+            if guests.ran and guests.ran[-1][0] == "llmount.sh":
+                guests.read_only = {"v"}
+
+        guests.instead = answer
+        guests.status["llmount.sh"] = 5
         assert command("llmount", "v", "--real-nids") == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "real NIDs are not off again on v: Read-only" in err
+
+    def test_an_interrupt_puts_it_back_too(
+        self, guests: Guests, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: one in the unmount that follows a failed check left
+        it on, for the next plain mount to fail on."""
+        guests.lu_21736 = False
+        run = lustre_mount._NodeWatch.run
+
+        def interrupted(watch: Any, node: str, cmd: str, script: str) -> int:
+            if guests.ran and script == "llmountcleanup.sh":
+                raise KeyboardInterrupt
+            return run(watch, node, cmd, script)
+
+        monkeypatch.setattr(lustre_mount._NodeWatch, "run", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            command("llmount", "v", "--real-nids")
+        assert guests.ran and not guests.real_nids
+
+    def test_a_failover_partner_that_waits(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Every node is asked, and one that has nothing mounted may still
+        say that it has no problem."""
+        guests.mounted |= {"co1-mds": "3 0", "co1-oss": "0 0"}
+        assert command(*self.MOUNT, "--real-nids") == 0
+        said = f"mounts 0 0\n{mount_check.PROBLEM} bad\n{mount_check.DONE}\n"
+        guests.instead = lambda name, cmd: (
+            subprocess.CompletedProcess([], 0, said, "")
+            if mount_check.DONE in cmd and name == "co1-oss"
+            else None
+        )
+        assert command(*self.MOUNT) == EXIT_ERROR
+        assert "co1-oss: bad" in capsys.readouterr().err
 
     @pytest.mark.parametrize("option", ["--real-nids", "--no-real-nids"])
     def test_an_unmount_does_not_take_it(
@@ -1159,12 +1225,26 @@ class TestRealNids:
         assert not guests.sent
         self._deployed(name)
         assert capsys.readouterr().out == ""
+        # The reminder is no reason to fail a deploy that went well.
+        slow = subprocess.TimeoutExpired("ssh", 60)
+        guests.instead = lambda node, cmd: (
+            slow if real_nids.READ in cmd else None
+        )
+        self._deployed(name)
+        assert capsys.readouterr().out == ""
+        guests.instead = lambda node, cmd: None
         nodes = {"v"} if name == "v" else self.ALL
         guests.real_nids = set(nodes)
         self._deployed(name)
         out = capsys.readouterr().out
         assert f"{', '.join(sorted(nodes))}: {real_nids.KEPT}" in out
         assert guests.real_nids == nodes
+        guests.read_only = {"v", "co1-oss"}
+        node = "v" if name == "v" else "co1-oss"
+        why = f"cannot turn real NIDs off on {node}: Read-only"
+        with pytest.raises(CommandError, match=why):
+            self._deployed(name, "--no-real-nids")
+        guests.read_only = set()
         self._deployed(name, "--no-real-nids")
         assert not guests.real_nids
         assert not guests.ran
