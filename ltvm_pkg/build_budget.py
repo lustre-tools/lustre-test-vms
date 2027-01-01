@@ -568,14 +568,35 @@ def check_kernel_machine() -> None:
 
 
 _limits: list[bool] = []
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+SELF_CGROUP = Path("/proc/self/cgroup")
+
+
+def _own_cgroup_controllers() -> list[str]:
+    """The cgroup v2 controllers of this process, from the file podman
+    itself reads; empty where podman must be asked (cgroup v1, macOS, a
+    podman on another machine)."""
+    if os.environ.get("CONTAINER_HOST"):
+        return []
+    try:
+        [own] = SELF_CGROUP.read_text().splitlines()
+        if not own.startswith("0::/"):
+            return []
+        rel = "" if os.geteuid() == 0 else own[len("0::/") :]
+        return (CGROUP_ROOT / rel / "cgroup.controllers").read_text().split()
+    except (OSError, ValueError):
+        return []
 
 
 def podman_limits_memory() -> bool:
     """Whether podman here can put a memory limit on a container: its
     cgroups must be v2 with the memory controller (rootless podman on
-    cgroup v1 cannot).  Asked once per process."""
+    cgroup v1 cannot).  Asked once per process, and of podman only when
+    the cgroup does not say yes: ``podman info`` takes 0.5 to 1 s."""
     if not _limits:
-        ok = "memory" in (_podman_host().get("cgroupControllers") or [])
+        ok = "memory" in _own_cgroup_controllers() or "memory" in (
+            _podman_host().get("cgroupControllers") or []
+        )
         if not ok:
             _warn(
                 "build containers run without a memory limit: podman here "
@@ -593,14 +614,20 @@ def slot(
     *,
     wait: bool = True,
     out: TextIO | None = None,
+    small: bool = False,
 ) -> Iterator[Slot]:
     """Take a host build slot for one *kind* build ("lustre", "zfs",
     "mofed", "kernel") of *what*, waiting until the budget has room; free it on
     exit.  *want* is an explicit -j, granted as given.  Without *wait* the
     slot is granted at once, whether the budget has room or not, and other
     builds count it as any other.  What it says goes to *out*, stdout by
-    default."""
+    default.  A *small* build, one with a few files to compile, skips the
+    settling wait, and takes at most half the jobs so that one started with
+    it still has room."""
     s = settings()
+    if small:
+        half = max(s.min_jobs, s.max_jobs // 2)
+        s = replace(s, max_jobs_per_build=min(s.max_jobs_per_build, half))
     base = BASE_MB.get(kind, BASE_MB["lustre"])
     directory = slots_dir(s)
     me = Holder(
@@ -632,7 +659,7 @@ def slot(
     try:
         with _admission(directory):
             held = lockfiles.Held(directory, "", asdict(me))
-        if wait:
+        if wait and not small:
             time.sleep(SETTLE_SECONDS)
         while True:
             with _admission(directory):
