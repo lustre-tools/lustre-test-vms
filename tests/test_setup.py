@@ -571,6 +571,8 @@ def linux_checks(
     )
     monkeypatch.setattr("ltvm_pkg.host_checks.is_macos", lambda: False)
     monkeypatch.setattr("ltvm_pkg.host_checks.accel_for", lambda arch: "kvm")
+    # "qemu" is the check of x86_64's, which another host need not have.
+    monkeypatch.setattr("ltvm_pkg.host_setup._host_qemu_arch", lambda: "x86_64")
 
 
 @pytest.mark.usefixtures("linux_checks")

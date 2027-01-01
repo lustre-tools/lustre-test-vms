@@ -137,7 +137,8 @@ def stuck(swap: pytest.MonkeyPatch) -> None:
 
     no = MagicMock(returncode=1, stderr="sudo: a password is required\n")
     swap.setattr(Path, "unlink", unlink)
-    swap.setattr(vm_commands, "sudo_run", lambda *a, **k: no)
+    for module in (vm_commands, lockfiles):
+        swap.setattr(module, "sudo_run", lambda *a, **k: no)
 
 
 REFUSED = "  NOT fixed: sudo: a password is required"
