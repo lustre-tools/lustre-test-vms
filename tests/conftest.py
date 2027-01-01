@@ -51,6 +51,9 @@ os.environ.update(
 for _var in ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND"):
     os.environ.pop(_var, None)
 
+# Carried by all that the tests start, daemons too.
+os.environ["LTVM_TEST_RUN"] = str(os.getpid())
+
 # Past eight workers the suite gets no faster, only dearer: each one
 # loads every test file.
 _MAX_AUTO_WORKERS = 8
@@ -196,6 +199,111 @@ def _plenty_of_disk(monkeypatch: pytest.MonkeyPatch) -> None:
     from ltvm_pkg import disk_floor
 
     monkeypatch.setattr(disk_floor, "_statvfs", _plenty_free)
+
+
+# What changes the host a test runs on, or reaches a guest on it.  Four
+# tests whose patches named the module a function had just moved out of
+# ran the real `sudo ip link del tap0`, and a running VM lost its network.
+HOST_TOOLS = (
+    *("sudo", "ip", "bridge", "nft", "iptables", "tc", "ifconfig", "pfctl"),
+    *("sysctl", "modprobe", "rmmod", "losetup", "mount", "umount"),
+    *("systemctl", "launchctl", "dnsmasq", "podman"),
+    *("kill", "pkill", "killall", "ssh", "scp", "pdsh"),
+    *("ping", "arping"),
+)
+SYSTEM_BIN = {"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"}
+
+
+@pytest.fixture(scope="session")
+def _refused(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Ahead of the real HOST_TOOLS in PATH, one that says so in the file
+    returned and fails: for what a test's child processes run."""
+    root = tmp_path_factory.mktemp("no-host-tools")
+    said = root / "refused"
+    said.touch()
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    for tool in HOST_TOOLS:
+        file = bin_dir / tool
+        file.write_text(
+            f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(said))}\n'
+            f'echo "{tool}: not in a unit test" >&2\nexit 97\n'
+        )
+        file.chmod(0o755)
+    with patch.dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}"):
+        yield said
+
+
+def _of_this_run(pid: int) -> bool:
+    """Whether the tests started *pid*, or it is gone."""
+    mine = f"LTVM_TEST_RUN={os.environ['LTVM_TEST_RUN']}".encode()
+    try:
+        with contextlib.suppress(PermissionError):
+            if mine in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                return True
+        while pid > 1 and pid != os.getpid():
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rpartition(")")[2].split()[1])
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return pid == os.getpid()
+
+
+@pytest.fixture(autouse=True)
+def _leave_the_host_alone(
+    request: pytest.FixtureRequest, _refused: Path
+) -> Iterator[None]:
+    """Fail a test that runs one of HOST_TOOLS or signals a process that is
+    not the tests' own, even if the code under test handles the error.
+    ``@pytest.mark.host_tools("podman")`` lets a test use the real one."""
+    if {"e2e", "test_e2e"}.intersection(request.node.path.parts):
+        yield
+        return
+    tried: list[str] = []
+    marks = [*request.node.iter_markers("host_tools")]
+    refused = set(HOST_TOOLS).difference(*(mark.args for mark in marks))
+    path = os.environ["PATH"]
+    if marks:
+        path = path.replace(f"{_refused.parent / 'bin'}:", "")
+    popen_init = subprocess.Popen.__init__
+
+    def refuse(what: str) -> None:
+        tried.append(what)
+        raise AssertionError(f"a unit test reached the host: {what}")
+
+    def popen(self: Any, args: Any, *pos: Any, **kw: Any) -> None:
+        one = isinstance(args, (str, bytes, os.PathLike))
+        first = kw.get("executable") or (args if one else args[0])
+        name = os.fsdecode(first)
+        if Path(name).name in refused and not kw.get("shell"):
+            path = (kw.get("env") or os.environ).get("PATH")
+            found = Path(shutil.which(name, path=path) or name)
+            if str(found.parent) in SYSTEM_BIN | {str(_refused.parent / "bin")}:
+                refuse(name if one else shlex.join(map(os.fsdecode, args)))
+        popen_init(self, args, *pos, **kw)
+
+    def signals(name: str) -> Any:
+        real = getattr(os, name)
+
+        def send(pid: int, sig: int) -> None:
+            if sig and os.path.isdir("/proc/self") and not _of_this_run(pid):
+                refuse(f"os.{name}({pid}, {sig})")
+            real(pid, sig)
+
+        return patch.object(os, name, send)
+
+    before = _refused.stat().st_size
+    with (
+        patch.dict(os.environ, PATH=path),
+        patch.object(subprocess.Popen, "__init__", popen),
+        signals("kill"),
+        signals("killpg"),
+    ):
+        yield
+    with _refused.open() as f:
+        f.seek(before)
+        tried += f.read().splitlines()
+    assert not tried, f"this test reached the host: {tried}"
 
 
 @pytest.fixture(autouse=True)
@@ -1271,6 +1379,14 @@ def mounted_src(cmd: list[str]) -> Path:
     """The sources that a ``podman run`` of module_build mounts."""
     [src] = [a for a in cmd if a.endswith(":/src")]
     return Path(src.removesuffix(":/src"))
+
+
+def finish_script(cmd: list[str]) -> None:
+    """Do the last thing that the script of a ``podman run`` of
+    module_build does, which says that it got there."""
+    assert cmd[-1].endswith(" && touch /ltvm-built/yes")
+    [d] = [a for a in cmd if a.endswith(":/ltvm-built")]
+    (Path(d.removesuffix(":/ltvm-built")) / "yes").touch()
 
 
 def users_own(path: Path) -> Path:

@@ -914,13 +914,15 @@ def _fetch_lock(target: str, arch: str) -> Iterator[None]:
     all.  Only fetch takes it, for the whole download; what builds or
     deploys meanwhile is held off by artifact_lock, for the install only.
     """
+    from ltvm_pkg.artifact_lock import lock_path
     from ltvm_pkg.lustre_build import _open_staging_lock
     from ltvm_pkg.release_package import remove_stale_staging
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     # Not under the target: a fetch may find no release for it, and
     # delete removes it.
-    fd = _open_staging_lock(ARTIFACTS_DIR / f".fetch-{target}-{arch}.lock")
+    lock = lock_path(ARTIFACTS_DIR / target / arch, "fetch")
+    fd = _open_staging_lock(lock) if lock else None
     if fd is None:
         # Not this user's tree to write: the fetch itself will say so.
         yield
@@ -1746,6 +1748,23 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
     return out
 
 
+def _own_lustre_options(tc: Any, meta: dict[str, Any]) -> list[str]:
+    """The options a staged Lustre was built with that its target does not
+    ask for.  A release holds what the target says, for everyone who
+    fetches it.  What an older ltvm did not record is not judged."""
+    from ltvm_pkg.target_config import LustreMode
+
+    own = []
+    configure = meta.get("setup_configure")
+    if configure is not None and configure != list(tc.configure_args):
+        own.append("--configure")
+    server = meta.get("enable_server")
+    if server is not None and server != (tc.lustre_mode != LustreMode.CLIENT):
+        own.append("--enable-server" if server else "--disable-server")
+    own += [f"--{o}" for o in ("lnds", "dkms") if meta.get(o)]
+    return own
+
+
 def _publish_input_mismatches(
     tc: Any,
     kernel: str,
@@ -1778,6 +1797,7 @@ def _publish_input_mismatches(
     )
     from ltvm_pkg.kernel_build import kernel_status
     from ltvm_pkg.kernel_fit import staging_mismatch
+    from ltvm_pkg.lustre_build import read_staging_meta
     from ltvm_pkg.paths import load_meta_safe
     from ltvm_pkg.release_package import BUILD_GENERATION, _snapshot_zfs_version
     from ltvm_pkg.target_config import DEFAULT_VARIANT
@@ -1928,30 +1948,35 @@ def _publish_input_mismatches(
     elif (lustre / ".ltvm-staging-meta.json").exists() or (
         lustre / ".ltvm-snapshot.json"
     ).exists():
+        staged = read_staging_meta(lustre)
         try:
-            lustre_input = _lustre_staging_hash_input(lustre)
+            lustre_input = _lustre_staging_hash_input(lustre, staged)
         except FileNotFoundError as e:
             if baked:
                 image_inputs_known = False
             problems.append(f"Lustre: {e}")
-        if kmeta is not None and staging_mismatch(lustre, kdir):
+        if kmeta is not None and staging_mismatch(staged or {}, kdir):
             problems.append(
                 f"Lustre: built against another build of this kernel (its "
                 f"Module.symvers, .config or vmlinux differs); rebuild with `ltvm build all "
                 f"{tc.name} --kernel {kernel}{v_flag} --lustre-tree <tree>`"
             )
+        if own := _own_lustre_options(tc, staged or {}):
+            problems.append(
+                f"Lustre: built with {', '.join(own)}, and a release holds "
+                f"the Lustre its target asks for; {rebuild} without"
+            )
         zfs_version = _snapshot_zfs_version(lustre)
 
     mofed_input = b""
     if imeta is not None and imeta.get("mofed_kmods"):
-        from ltvm_pkg.mofed_kmod_build import is_stale as mofed_is_stale
-        from ltvm_pkg.mofed_kmod_build import mofed_kmod_dir
+        from ltvm_pkg.mofed_kmod_build import find_mofed_kmods
 
         try:
-            mdir: Path | None = mofed_kmod_dir(tc, kernel)
+            mdir = find_mofed_kmods(tc, kernel)
         except Exception:  # noqa: BLE001
             mdir = None
-        if mdir is None or mofed_is_stale(tc, kernel):
+        if mdir is None:
             image_inputs_known = False
             problems.append(
                 f"MOFED kmods: not current against this kernel; rebuild with "

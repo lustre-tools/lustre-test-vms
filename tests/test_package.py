@@ -448,6 +448,28 @@ class TestPackageTarget:
             assert _sha256(asset_path) == entry["sha256"]
             assert asset_path.stat().st_size == entry["size"]
 
+    def test_what_a_kernel_needs_is_what_it_carries(
+        self,
+        tmp_path: Path,
+        no_zstd_preflight: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        out = _make_fake_output(tmp_path)
+        kdir = out / "kernels" / "5.14-rhel9.7"
+        needs = (*release_package._KERNEL_FILES, "new")
+        monkeypatch.setattr(release_package, "_KERNEL_FILES", needs)
+        monkeypatch.setattr(
+            release_package,
+            "export_build_container",
+            lambda *a, **k: out / "container" / "image.tar",
+        )
+        with pytest.raises(ValueError, match="kernel new"):
+            package_target(
+                "rocky9", out, kernel=kdir.name, dest_dir=tmp_path / "release"
+            )
+        (kdir / "new").write_text("")
+        assert set(release_package._kernel_members(kdir)) >= set(needs)
+
     def test_missing_container_raises(
         self, tmp_path: Path, no_zstd_preflight: None
     ) -> None:

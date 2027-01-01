@@ -21,6 +21,7 @@ from ltvm_pkg import (
     vm_commands,
 )
 from ltvm_pkg.cli import build as cli_build
+from tests.ltvm_script import load_ltvm
 from tests.settled import settled
 
 # conftest stubs it for every test.
@@ -205,6 +206,8 @@ def test_doctor_counts_it(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(vm_commands, "sudo_run", MagicMock())
+    no_taps = SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(vm_commands, "run", lambda *a, **kw: no_taps)
     args = SimpleNamespace(fix=False, shmrdma=None, json=False)
     before, *_ = vm_commands._doctor_checks(args)
     small = host_setup.SmallMachine("pm", 4096, NEED)
@@ -288,10 +291,11 @@ def test_build_all_checks_before_the_container(
     )
     tc = MagicMock()
     tc.outputs_complete.return_value = have
-    args = SimpleNamespace(
-        lustre_tree=None, kernel=None, force=False, force_compat=False,
-        target="rocky9", json=True,
-    )  # fmt: skip
+    args = (
+        load_ltvm()
+        .build_parser()
+        .parse_args(["build", "all", "rocky9", "--json"])
+    )
     with cli_build.ExitStack() as held:
         assert cli_build._cmd_build_all_body(args, tc, True, held) != 0
     assert container.called is have

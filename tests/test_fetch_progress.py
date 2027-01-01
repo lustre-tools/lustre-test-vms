@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 
 import ltvm_pkg.release_package as rp
+from ltvm_pkg import download
 from ltvm_pkg.release_package import FetchProgress
 
 MB = 1024 * 1024
@@ -311,7 +312,7 @@ class TestRate:
 
 
 class TestDownloadDrivesTheBar:
-    """_download feeds the bar from the file as curl writes it."""
+    """to_file feeds the bar from the file as curl writes it."""
 
     def _fake_curl(self, tmp_path: Path, chunks: int = 4) -> Path:
         """A curl stand-in that writes its -o file in visible steps."""
@@ -336,7 +337,7 @@ class TestDownloadDrivesTheBar:
         monkeypatch.setenv(
             "PATH", f"{self._fake_curl(tmp_path)}:{os.environ['PATH']}"
         )
-        monkeypatch.setattr(rp, "_PROGRESS_POLL_SECONDS", 0.02)
+        monkeypatch.setattr(download, "_PROGRESS_POLL_SECONDS", 0.02)
         seen: list[int] = []
 
         class Recorder:
@@ -344,7 +345,7 @@ class TestDownloadDrivesTheBar:
                 seen.append(n)
 
         dest = tmp_path / "asset.tar.zst"
-        rp._download("http://example/asset", dest, progress=Recorder())
+        download.to_file("http://example/asset", dest, progress=Recorder())
 
         assert dest.stat().st_size == 4 * 1024
         assert seen, "the bar was never fed"
@@ -369,10 +370,10 @@ class TestDownloadDrivesTheBar:
 
         dest = tmp_path / "asset.tar.zst"
         dest.write_bytes(b"x")
-        with patch.object(rp.subprocess, "Popen", fake_popen):
-            rp._download("http://example/asset", dest, progress=None)
+        with patch.object(download.subprocess, "Popen", fake_popen):
+            download.to_file("http://example/asset", dest, progress=None)
             assert "--progress-bar" in captured["cmd"]
-            rp._download(
+            download.to_file(
                 "http://example/asset", dest, progress=FetchProgress(1, 1)
             )
             assert "--progress-bar" not in captured["cmd"]
@@ -410,10 +411,10 @@ class TestDownloadFailurePaths:
         dest.write_bytes(b"half a download")
         proc = self._Hang(on_first_wait=KeyboardInterrupt())
         with (
-            patch.object(rp.subprocess, "Popen", return_value=proc),
+            patch.object(download.subprocess, "Popen", return_value=proc),
             pytest.raises(KeyboardInterrupt),
         ):
-            rp._download("http://example/asset", dest)
+            download.to_file("http://example/asset", dest)
         assert not dest.exists()
         assert proc.terminated
 
@@ -424,11 +425,11 @@ class TestDownloadFailurePaths:
         dest.write_bytes(b"half a download")
         proc = self._Hang()
         with (
-            patch.object(rp.subprocess, "Popen", return_value=proc),
-            patch.object(rp, "_DOWNLOAD_TIMEOUT", 0),
+            patch.object(download.subprocess, "Popen", return_value=proc),
+            patch.object(download, "_DOWNLOAD_TIMEOUT", 0),
             pytest.raises(subprocess.TimeoutExpired),
         ):
-            rp._download("http://example/asset", dest)
+            download.to_file("http://example/asset", dest)
         assert not dest.exists()
         assert proc.killed
 
@@ -441,17 +442,17 @@ class TestDownloadFailurePaths:
                 return 22
 
         with (
-            patch.object(rp.subprocess, "Popen", return_value=Failed()),
+            patch.object(download.subprocess, "Popen", return_value=Failed()),
             pytest.raises(RuntimeError, match="Download failed"),
         ):
-            rp._download("http://example/asset", dest)
+            download.to_file("http://example/asset", dest)
         assert not dest.exists()
 
     def test_missing_curl_still_says_so(self, tmp_path: Path) -> None:
         with (
             patch.object(
-                rp.subprocess, "Popen", side_effect=FileNotFoundError()
+                download.subprocess, "Popen", side_effect=FileNotFoundError()
             ),
             pytest.raises(RuntimeError, match="curl not found"),
         ):
-            rp._download("http://example/asset", tmp_path / "x")
+            download.to_file("http://example/asset", tmp_path / "x")

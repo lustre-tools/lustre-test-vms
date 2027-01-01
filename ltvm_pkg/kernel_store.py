@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import artifact_users
+from . import artifact_lock, artifact_users
 from .image_store import image_identity
 from .paths import load_meta_safe
 
@@ -249,15 +249,16 @@ def superseded(kdir: Path, users: Users | None = None) -> list[Path]:
 
 def prune_superseded(kdir: Path) -> int:
     """Remove *kdir*'s versioned kernels that are neither current nor
-    used by a VM.  Returns the bytes freed."""
+    used by a VM, nor picked by a create.  Returns the bytes freed."""
     freed = 0
-    for f in superseded(kdir):
-        try:
-            size = f.stat().st_size
-            f.unlink()
-        except OSError:
-            continue
-        freed += size
+    with artifact_lock.picked(kdir) as picked:
+        for f in [] if picked else superseded(kdir):
+            try:
+                size = f.stat().st_size
+                f.unlink()
+            except OSError:
+                continue
+            freed += size
     return freed
 
 

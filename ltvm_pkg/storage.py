@@ -49,8 +49,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import site_config
+from . import artifact_lock, site_config
 from .findings import Finding, fact, issue
+from .paths import under
 
 if TYPE_CHECKING:
     from .artifact_users import Use, Users
@@ -151,12 +152,6 @@ def cold_root() -> Path:
             f"exist or is not a directory -- is its filesystem mounted?"
         )
     return path
-
-
-def _under(path: str | Path, root: str | Path) -> bool:
-    p = os.path.normpath(os.path.abspath(path))
-    r = os.path.normpath(os.path.abspath(root))
-    return p == r or p.startswith(r.rstrip("/") + "/")
 
 
 # ------------------------------------------------------------------
@@ -270,7 +265,7 @@ def podman_share_args(cmd: list[str]) -> list[str]:
         if len(parts) > 2 and "ro" in parts[2].split(","):
             continue
         src = os.path.realpath(parts[0])
-        if any(_under(src, os.path.realpath(r)) for r in roots):
+        if any(under(src, os.path.realpath(r)) for r in roots):
             return ["--umask", "0002", "-e", "CCACHE_UMASK=002"]
     return []
 
@@ -328,7 +323,7 @@ def archived_links(path: Path) -> list[tuple[Path, Path]]:
             and os.path.realpath(link) == real
             and there.is_dir()
             and not there.is_symlink()
-            and _under(real, os.path.realpath(cold))
+            and under(real, os.path.realpath(cold))
         ):
             out.append((link, Path(real)))
     return out
@@ -792,9 +787,9 @@ def _match_refs(moves: list[Move], users: Users, *, to_cold: bool) -> None:
     for m in moves:
         m.refs = users.under(m.hot, m.cold)
         for ref in m.refs:
-            if to_cold or ref.template or _under(ref.path, m.hot):
+            if to_cold or ref.template or under(ref.path, m.hot):
                 continue
-            if _under(ref.path, m.cold):
+            if under(ref.path, m.cold):
                 rel = os.path.relpath(os.path.normpath(ref.path), m.cold)
             else:
                 rel = os.path.relpath(ref.real, os.path.realpath(m.src))
@@ -898,71 +893,79 @@ def move_target(
     from . import artifact_users
 
     moves = _plan(target, arch, to_cold=to_cold)
-    users = artifact_users.scan()
-    _match_refs(moves, users, to_cold=to_cold)
-    refusal = _refusal(moves, users, force=force, to_cold=to_cold)
-    if refusal:
-        raise StorageError(refusal)
-
-    total = 0
-    for m in moves:
-        sv = survey(m.src)
-        if sv.problems:
-            raise StorageError(
-                f"cannot move {m.src}:\n  " + "\n  ".join(sv.problems)
-            )
-        m.bytes = sv.bytes
-        total += sv.bytes
-    for m in moves:
-        for d in (m.src.parent, _existing(m.dest.parent)):
-            if not os.access(d, os.W_OK | os.X_OK):
-                raise StorageError(f"{d} is not writable by you")
-    probe = _existing(moves[0].dest.parent)
-    if not _same_fs(moves[0].src, probe):
-        _check_space(Survey(bytes=total), probe)
-
-    share = sharing(cold_root() if to_cold else hot_root()) is not None
-    verb = "archiving" if to_cold else "restoring"
-    with _target_lock(target):
+    with contextlib.ExitStack() as held:
         for m in moves:
-            say(
-                f"{verb} {m.target}/{m.arch} ({_fmt_bytes(m.bytes)}): "
-                f"{m.src} -> {m.dest}"
-            )
-            try:
-                m.warning = relocate(
-                    m.src, m.dest, link_back=to_cold, share=share
+            if busy := held.enter_context(artifact_lock.unused(m.hot)):
+                raise StorageError(f"{m.target}/{m.arch}: {busy}")
+        users = artifact_users.scan()
+        _match_refs(moves, users, to_cold=to_cold)
+        refusal = _refusal(moves, users, force=force, to_cold=to_cold)
+        if refusal:
+            raise StorageError(refusal)
+
+        total = 0
+        for m in moves:
+            sv = survey(m.src)
+            if sv.problems:
+                raise StorageError(
+                    f"cannot move {m.src}:\n  " + "\n  ".join(sv.problems)
                 )
-            except StorageError as e:
-                done = [f"{d.target}/{d.arch}" for d in moves[: moves.index(m)]]
-                if done:
-                    raise StorageError(
-                        f"{e}\n({', '.join(done)} moved; {m.target}/{m.arch} "
-                        f"and the rest did not)"
-                    ) from e
-                raise
-            if to_cold:
-                say(f"  {m.hot} now links to {m.cold}")
-            else:
-                with contextlib.suppress(OSError):
-                    m.cold.parent.rmdir()  # only if empty
-            moved_vms = {ref.vm for ref, _ in m.repoint}
-            kept = sorted({r.vm for r in m.refs} - moved_vms)
-            if kept:
-                say(f"  unchanged paths, still valid for: {', '.join(kept)}")
-            for ref, new in m.repoint:
+            m.bytes = sv.bytes
+            total += sv.bytes
+        for m in moves:
+            for d in (m.src.parent, _existing(m.dest.parent)):
+                if not os.access(d, os.W_OK | os.X_OK):
+                    raise StorageError(f"{d} is not writable by you")
+        probe = _existing(moves[0].dest.parent)
+        if not _same_fs(moves[0].src, probe):
+            _check_space(Survey(bytes=total), probe)
+
+        share = sharing(cold_root() if to_cold else hot_root()) is not None
+        verb = "archiving" if to_cold else "restoring"
+        with _target_lock(target):
+            for m in moves:
+                say(
+                    f"{verb} {m.target}/{m.arch} ({_fmt_bytes(m.bytes)}): "
+                    f"{m.src} -> {m.dest}"
+                )
                 try:
-                    _repoint(ref, new)
-                    say(f"  repointed {ref.vm}'s {ref.what}: {new}")
-                except Exception as e:  # noqa: BLE001
-                    msg = (
-                        f"could not repoint {ref.vm}'s {ref.what} from "
-                        f"{ref.path} to {new}: {e}"
+                    m.warning = relocate(
+                        m.src, m.dest, link_back=to_cold, share=share
                     )
-                    m.warning = f"{m.warning}; {msg}" if m.warning else msg
-            if m.warning:
-                say(f"  warning: {m.warning}")
-    return moves
+                except StorageError as e:
+                    done = [
+                        f"{d.target}/{d.arch}" for d in moves[: moves.index(m)]
+                    ]
+                    if done:
+                        raise StorageError(
+                            f"{e}\n({', '.join(done)} moved; {m.target}/{m.arch} "
+                            f"and the rest did not)"
+                        ) from e
+                    raise
+                if to_cold:
+                    say(f"  {m.hot} now links to {m.cold}")
+                else:
+                    with contextlib.suppress(OSError):
+                        m.cold.parent.rmdir()  # only if empty
+                moved_vms = {ref.vm for ref, _ in m.repoint}
+                kept = sorted({r.vm for r in m.refs} - moved_vms)
+                if kept:
+                    say(
+                        f"  unchanged paths, still valid for: {', '.join(kept)}"
+                    )
+                for ref, new in m.repoint:
+                    try:
+                        _repoint(ref, new)
+                        say(f"  repointed {ref.vm}'s {ref.what}: {new}")
+                    except Exception as e:  # noqa: BLE001
+                        msg = (
+                            f"could not repoint {ref.vm}'s {ref.what} from "
+                            f"{ref.path} to {new}: {e}"
+                        )
+                        m.warning = f"{m.warning}; {msg}" if m.warning else msg
+                if m.warning:
+                    say(f"  warning: {m.warning}")
+        return moves
 
 
 # ------------------------------------------------------------------

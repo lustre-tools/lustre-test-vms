@@ -8,12 +8,12 @@ import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import ltvm_pkg.target_config as cfg
-from ltvm_pkg import kernel_build, upstream_kernel
+from ltvm_pkg import download, kernel_build, upstream_kernel
 from ltvm_pkg.target_config import TargetConfig
 from tests.conftest import _ROCKY9_YAML, _write_targets_yaml
 from tests.test_gaps import fake_vmlinux
@@ -91,8 +91,10 @@ def builder(
             side_effect=lambda info, *a: info,
         ),
         patch.object(kernel_build, "download_srpm", return_value=src),
-        patch.object(kernel_build, "_download", return_value=src),
-        patch.object(kernel_build, "_ensure_kernel_builder"),
+        patch.object(download, "to_cache", return_value=src),
+        patch.object(
+            kernel_build, "_ensure_kernel_builder", return_value="builder"
+        ),
         patch.object(kernel_build, "_ccache_volume", return_value="cc"),
         patch.object(kernel_build, "_run_kernel_podman") as podman,
     ):
@@ -164,7 +166,7 @@ class TestOutgoingVmlinux:
         assert (kdir / "vmlinux").exists()
         assert (kdir / "vmlinux").read_bytes() == good
         assert list(kdir.glob("vmlinux-*")) == []
-        assert kernel_build._kernel_outputs_complete(kdir)
+        assert builder.tc.outputs_complete("kernel", kernel=kdir.name)
 
     def test_retry_after_a_failed_rebuild_keeps_the_good_vmlinux(
         self, builder: Builder
@@ -193,6 +195,100 @@ class TestOutgoingVmlinux:
         assert [f.name for f in kdir.glob("vmlinux-*")] == [
             f"vmlinux-{'02' * 20}"
         ]
+
+
+PATCHES = ["patch1.patch", "patch2.patch"]
+
+
+@pytest.mark.parametrize(
+    "builder,patches,config",
+    [
+        ("srpm", PATCHES, "# kernel config\nCONFIG_X86=y\n"),
+        ("suse", PATCHES, "source"),
+        ("deb", [], ""),
+        ("upstream", [], ""),
+    ],
+    indirect=["builder"],
+)
+def test_the_script_gets_the_patches_and_the_config(
+    builder: Builder, patches: list[str], config: str
+) -> None:
+    staged: dict[str, Any] = {}
+
+    def podman(cmd: list[str], out: Path, **kw: object) -> None:
+        (mount,) = [a for a in cmd if a.endswith(":/input/staging:ro,Z")]
+        staging = Path(mount.split(":")[0])
+        staged["series"] = (staging / "series").read_text().split()
+        staged["files"] = sorted(
+            p.name for p in (staging / "patches").iterdir()
+        )
+        staged["config"] = (staging / "kernel.config").read_text()
+        builder.podman(cmd, out)
+
+    run: Any = kernel_build._run_kernel_podman
+    run.side_effect = podman
+    kdir = builder.build()
+    assert staged == {"series": patches, "files": patches, "config": config}
+    meta = json.loads((kdir / "meta.json").read_text())
+    assert meta["patches_applied"] == len(patches)
+
+
+@pytest.mark.parametrize("builder", ["deb"], indirect=True)
+def test_a_pinned_ubuntu_kernel_is_marked_as_ubuntus(
+    builder: Builder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lustre builds the ldiskfs series of another kernel without it."""
+    monkeypatch.setattr(
+        TargetConfig, "kernel_deb_source", "linux-source-7.0.0=7.0.0-14.14"
+    )
+
+    def podman(cmd: list[str], out: Path, **kw: object) -> None:
+        builder.podman(cmd, out)
+        tree = out / "build-tree"
+        (tree / "kernel-version").write_text("7.0.0-14-lustre\n")
+        (tree / "include" / "generated").mkdir()
+        (tree / "include" / "generated" / "utsrelease.h").write_text("")
+
+    run: Any = kernel_build._run_kernel_podman
+    run.side_effect = podman
+    uts = builder.build() / "build-tree/include/generated/utsrelease.h"
+    assert uts.read_text() == "#define UTS_UBUNTU_RELEASE_ABI 14\n"
+
+
+@pytest.mark.parametrize("builder", ["srpm"], indirect=True)
+def test_an_srpm_that_is_gone_is_named(
+    builder: Builder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed = MagicMock(side_effect=download.DownloadError("rc=22"))
+    monkeypatch.setattr(kernel_build, "download_srpm", failed)
+    monkeypatch.setattr(kernel_build, "_url_returns_404", lambda url: True)
+    monkeypatch.setattr(
+        kernel_build, "_probe_latest_rocky_srpm", lambda url, name: None
+    )
+    with pytest.raises(kernel_build.SrpmNotFoundError, match="503.26.1"):
+        builder.build()
+
+
+def test_modules_under_usr_are_put_where_they_are_read(
+    builder: Builder,
+) -> None:
+    """Where a container with a merged /usr and its kmod's pkg-config
+    installs them, whatever the distribution."""
+    kernel_out: list[Path] = []
+    podman: Any = kernel_build._run_kernel_podman
+
+    def install(cmd: list[str], out: Path, **kw: object) -> None:
+        builder.podman(cmd, out)
+        kernel_out.append(out)
+        usr = out / "modules" / "usr" / "lib" / "modules" / "5.14"
+        usr.mkdir(parents=True)
+        (usr / "x.ko").write_bytes(b"ko")
+
+    podman.side_effect = install
+    kdir = builder.build()
+    assert kernel_out == [kdir]
+    assert (kdir / "modules" / "lib" / "modules" / "5.14" / "x.ko").exists()
+    assert not (kdir / "modules" / "usr").exists()
 
 
 class TestInputsEditedDuringTheBuild:

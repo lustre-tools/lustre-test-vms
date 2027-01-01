@@ -102,15 +102,27 @@ class TestMismatch:
         assert kernel_fit.mismatch(record, kdir)
 
     def test_generation(self, kdir: Path) -> None:
-        record = kernel_fit.marks(kdir)
+        record = kernel_fit.generation(kdir)
         assert record == {"kernel_build_generation": "g1"}
         assert kernel_fit.mismatch(record, kdir) is None
         kernel_built(kdir, generation="g2")
         assert kernel_fit.mismatch(record, kdir)
 
+    def test_inputs(self, kdir: Path) -> None:
+        """Another config is no new generation."""
+        record = kernel_fit.marks(kdir)
+        assert record.items() > kernel_fit.generation(kdir).items()
+        assert kernel_fit.mismatch(record, kdir) is None
+        meta = json.loads((kdir / "meta.json").read_text())
+        meta["input_hash"] = "other"
+        (kdir / "meta.json").write_text(json.dumps(meta))
+        assert kernel_fit.mismatch(record, kdir)
+        old = kernel_fit.generation(kdir)
+        assert kernel_fit.mismatch(old, kdir) is None
+
     def test_an_unmarked_kernel_fits_any_module(self, kdir: Path) -> None:
         kernel_built(kdir, generation=None)
-        assert kernel_fit.marks(kdir) == {}
+        assert kernel_fit.generation(kdir) == {}
         for record in ({}, {"kernel_build_generation": "g1"}):
             assert kernel_fit.mismatch(record, kdir) is None
 
@@ -132,6 +144,13 @@ class TestMismatch:
         meta.write_text(json.dumps(kernel_fit.contents(kdir)))
         assert kernel_fit.staging_mismatch(staging, kdir) is None
 
+    def test_a_staging_by_its_record(self, kdir: Path) -> None:
+        record = kernel_fit.contents(kdir)
+        assert kernel_fit.staging_mismatch(record, kdir) is None
+        assert kernel_fit.staging_mismatch({}, kdir)
+        kernel_built(kdir, symvers="0x2 a\n")
+        assert kernel_fit.staging_mismatch(record, kdir)
+
 
 class TestShmrdma:
     @pytest.fixture
@@ -148,10 +167,10 @@ class TestShmrdma:
     def builds(self) -> Iterator[list]:
         made: list[Path] = []
 
-        def build(tc, tree, kver, record, out) -> Path:
+        def build(tc, tree, kver, out) -> dict:
             made.append(out)
-            self._lay_down(out, record)
-            return out / "shmrdma.ko"
+            (out / "shmrdma.ko").write_bytes(b"ko")
+            return {"kernel": kver}
 
         with patch.object(shmrdma, "_build_kmod_into", side_effect=build):
             yield made
@@ -256,6 +275,20 @@ class TestTimewarp:
         assert timewarp.build(vm) == first
         assert len(self.builds) == 2
 
+    def test_the_name_says_what_it_always_has(self, vm: VMInfo) -> None:
+        """Anything else in it would leave every module that is there
+        unused."""
+        record = {
+            "kernel": KVER,
+            "kernel_build_generation": "g1",
+            **kernel_fit.contents(Path(vm.kernel).parent),
+        }
+        digest = hashlib.sha256()
+        for f in timewarp.FILES:
+            digest.update((timewarp.SRC / f).read_bytes())
+        digest.update(json.dumps(record, sort_keys=True).encode())
+        assert timewarp.build(vm).parent.name == digest.hexdigest()
+
     def test_one_from_an_older_ltvm_is_built_once_more(
         self, vm: VMInfo
     ) -> None:
@@ -356,6 +389,7 @@ def test_nothing_else_compares_these_records() -> None:
     its comment names; "does it fit?" is kernel_fit's."""
     allowed = {
         "kernel_build_generation": {"kernel_fit.py"},
+        "kernel_input_hash": {"kernel_fit.py"},
         "kernel_config_sha256": {
             "kernel_fit.py",
             "lustre_build.py",  # writes it

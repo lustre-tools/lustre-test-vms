@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import artifact_lock
+
 if TYPE_CHECKING:
     from .vm_state import VMInfo
 
@@ -138,24 +140,26 @@ def overlay_backing_file(overlay: Path) -> Path | None:
 def prune_superseded(image_dir: Path) -> int:
     """Remove *image_dir*'s image files that are neither current nor used.
 
-    Returns the bytes freed.
+    Returns the bytes freed.  One that a create may have picked stays for
+    the next build, or `ltvm clean`, to remove.
     """
     from . import artifact_users
 
     current = current_image(image_dir)
     if current is None:
         return 0
-    users = artifact_users.scan()
     freed = 0
-    for f in image_files(image_dir):
-        if f == current or users.keeps(f):
-            continue
-        try:
-            size = f.stat().st_size
-            f.unlink()
-        except OSError:
-            continue
-        freed += size
+    with artifact_lock.picked(image_dir) as picked:
+        users = artifact_users.scan()
+        for f in image_files(image_dir):
+            if picked or f == current or users.keeps(f):
+                continue
+            try:
+                size = f.stat().st_size
+                f.unlink()
+            except OSError:
+                continue
+            freed += size
     return freed
 
 

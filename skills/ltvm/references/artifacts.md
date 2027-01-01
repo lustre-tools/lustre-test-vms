@@ -24,7 +24,8 @@ while a VM uses what they would remove, and name the VMs. Destroy the
 ones nobody needs, then run the command again. Overriding it
 (`--force`, or `--break-vms` for fetch) leaves the stopped VMs
 unusable, so do that only for your own VMs; nothing overrides a running
-VM.
+VM. `target clean` and `target delete` also refuse while a fetch of that
+target runs.
 
 ## Which kernel an image and a VM go with
 
@@ -50,8 +51,9 @@ dead ltvm podman images, your suite queue templates unused for a week)
 and lists VMs idle for two weeks, and `ltvm clean --apply` removes all
 but the VMs. `--template-days 0` takes every template no VM uses; the
 next queue builds what it needs again. It leaves podman images alone
-while another ltvm builds, loads or removes some, and says so: run it
-again after.
+while another ltvm builds, loads or removes some, and the kernels and
+images of a target that a build, a deploy, a create or a fetch is using.
+It says so and exits with 1: run it again after.
 
 ## Sharing what was built
 
@@ -95,7 +97,8 @@ ltvm target archive rocky8 [--arch x86_64]   # leaves a symlink; paths keep work
 ltvm target restore rocky8
 ```
 
-Both refuse while a VM uses the target and name the VMs. A running VM
+Both refuse while a build, a deploy, a create or a fetch uses the target,
+and while a VM does, and name them. A running VM
 always blocks: stop it, or leave the target where it is. `--force`
 moves under stopped VMs, which keep working (a restore repoints any that
 named the cold path); ask before using it on VMs that are not yours.

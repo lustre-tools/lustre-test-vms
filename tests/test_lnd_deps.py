@@ -10,13 +10,15 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import lnd_deps
+from ltvm_pkg import lnd_deps, module_dir
 from ltvm_pkg import lustre_build as lb
 from tests.conftest import Owners, _make_config
+from tests.fake_curl import fake_curl
 from tests.ltvm_script import load_ltvm
 from tests.test_zfs import _KVER, _seed_kernel
 from tests.test_zfs_wiring import _capture_container_build, _configure_line
@@ -106,50 +108,20 @@ class TestEfaHeader:
         monkeypatch.setattr(
             lnd_deps, "EFA_HEADER_SHA256", hashlib.sha256(data).hexdigest()
         )
-        with patch("urllib.request.urlopen") as get:
+        with fake_curl(b"new") as cmds:
             assert lnd_deps.ensure_efa() == d
-        get.assert_not_called()
+        assert cmds == []
 
     def test_wrong_digest_is_refused(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
-        class Resp:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def read(self):
-                return b"not the header"
-
-        with patch("urllib.request.urlopen", return_value=Resp()):
+        with fake_curl(b"not the header"):
             with pytest.raises(lnd_deps.LndDepError, match="sha256"):
                 lnd_deps.ensure_efa()
         assert not (lnd_deps.efa_dir() / "efa_verbs.h").exists()
 
 
-class TestKfabricFresh:
-    def _tree(self, d: Path, want: str) -> None:
-        (d / "include").mkdir(parents=True)
-        (d / "include" / "kfi_endpoint.h").write_text("")
-        (d / "Module.symvers").write_text("")
-        (d / "kfabric.ko").write_bytes(b"")
-        (d / "meta.json").write_text(json.dumps({"input_hash": want}))
-
-    def test_fresh(self, tmp_path: Path) -> None:
-        self._tree(tmp_path, "h")
-        assert lnd_deps._kfabric_fresh(tmp_path, "h", tmp_path)
-
-    def test_other_inputs_are_stale(self, tmp_path: Path) -> None:
-        self._tree(tmp_path, "h")
-        assert not lnd_deps._kfabric_fresh(tmp_path, "other", tmp_path)
-
-    def test_missing_module_is_stale(self, tmp_path: Path) -> None:
-        self._tree(tmp_path, "h")
-        (tmp_path / "kfabric.ko").unlink()
-        assert not lnd_deps._kfabric_fresh(tmp_path, "h", tmp_path)
-
+class TestKfabricInputs:
     def test_input_hash_covers_kernel_and_pin(self) -> None:
         a = lnd_deps._kfabric_input_hash("5.14", "k1")
         assert a != lnd_deps._kfabric_input_hash("5.14", "k2")
@@ -168,13 +140,16 @@ class TestEnsureKfabric:
         self.kdir = _seed_kernel(self.tc)
         (self.kdir / "build-tree" / "Module.symvers").write_text("")
         self.kdir.chmod(0o755)
-        self.shared = lnd_deps.kfabric_dir(self.tc, None)
-        self.user = lnd_deps.user_kfabric_dir(self.tc, None)
+        self.shared = module_dir.shared_dir(
+            self.tc, None, *lnd_deps.KFABRIC_PATH
+        )
+        self.user = module_dir.user_dir(self.tc, None, *lnd_deps.KFABRIC_PATH)
         self.built: list[Path] = []
 
-        def build(tc, tree, kver, want, marks, out) -> None:
+        def build(tc, tree, kver, out) -> dict[str, Any]:
             self.built.append(out)
-            self._lay_down(out, want, **marks)
+            self._lay_down(out)
+            return {"kernel": kver}
 
         monkeypatch.setattr(lnd_deps, "_build_kfabric", build)
 
@@ -213,6 +188,16 @@ class TestEnsureKfabric:
         assert self._ensure() == self.shared
         assert self.built == [self.shared]
 
+    @pytest.mark.parametrize("other", ["inputs", "module"])
+    def test_one_for_other_inputs_or_without_its_module_is_not(
+        self, other: str
+    ) -> None:
+        self._lay_down(self.shared, "other" if other == "inputs" else None)
+        if other == "module":
+            (self.shared / "kfabric.ko").unlink()
+        assert self._ensure() == self.shared
+        assert self.built == [self.shared]
+
     def test_another_user_builds_a_private_one(self, monkeypatch) -> None:
         self._other_user(monkeypatch)
         assert self._ensure() == self.user
@@ -242,9 +227,10 @@ class TestEnsureKfabric:
     def test_a_build_is_left_as_closed_as_the_kernel(self, monkeypatch) -> None:
         build = lnd_deps._build_kfabric
 
-        def build_open(*args) -> None:
-            build(*args)
+        def build_open(*args) -> dict[str, Any]:
+            record = build(*args)
             (args[-1] / "kfabric.ko").chmod(0o666)
+            return record
 
         monkeypatch.setattr(lnd_deps, "_build_kfabric", build_open)
         ko = self._ensure() / "kfabric.ko"
@@ -256,9 +242,10 @@ class TestEnsureKfabric:
         """lnds/ takes a shared store's default ACL, as any new one."""
         build = lnd_deps._build_kfabric
 
-        def group_writable(*args) -> None:
-            build(*args)
+        def group_writable(*args) -> dict[str, Any]:
+            record = build(*args)
             args[-1].parent.chmod(0o775)
+            return record
 
         monkeypatch.setattr(lnd_deps, "_build_kfabric", group_writable)
         assert self._ensure() == self._ensure() == self.shared
@@ -312,7 +299,7 @@ class TestEnsureKfabric:
             (out / "kfabric.ko").chmod(mode)
             yield
 
-        monkeypatch.setattr(lnd_deps, "build_lock", lock)
+        monkeypatch.setattr(module_dir, "build_lock", lock)
         assert self._ensure() == self.shared
         assert self.built == ([] if mode == 0o644 else [self.shared])
 

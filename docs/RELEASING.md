@@ -265,6 +265,10 @@ Publish refuses:
   record this build generation (one recording none is current for
   builds, not for a release), and a ZFS that is the one targets.yaml
   declares, which the key covers;
+- a Lustre built with `--configure`, `--enable-server`,
+  `--disable-server`, `--lnds` or `--dkms`, when that is not what its
+  target says: whoever fetches a release expects the target's own.  A
+  staging from before these were recorded is not judged;
 - with `--no-lustre`, which ships no Lustre asset and so no ZFS, an
   image with Lustre baked into it: rebuild the image without Lustre,
   or publish with Lustre.  The image's MOFED kmods are still checked;

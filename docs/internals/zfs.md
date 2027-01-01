@@ -150,51 +150,40 @@ kernel's release string **and** the kernel artifact's
 kernel.release changing.  A kernel rebuilt by another build generation
 keeps its `input_hash`; `kernel_fit.mismatch` sees that
 ([artifacts.md](artifacts.md), "Whether a module fits its kernel").
+Deploy refuses a ZFS that it rejects, such as one left behind by a fetch
+of another build of the kernel.
 
 The ZFS a VM receives is never chosen by the command line:
 `build lustre` records the version and the artifact directory
 (`zfs_dir`) in the staging meta and deploy ships exactly that
 one, since osd_zfs.ko is linked against one specific ZFS build.
+A fetched Lustre snapshot records the directory on the host that
+published it, which `read_staging_meta` leaves out, so deploy takes the
+ZFS that the release put beside the kernel.
 
 ### Shared artifacts on a multi-user host
 
-Only the kernel artifact's owner (or root) builds ZFS into it, and only
-over a `zfs/` it owns: ownership decides, not access(), because a
-default ACL can make `zfs/` group-writable and a group member building
-there would own what every other user loads.  Anyone else builds into
-`$XDG_CACHE_HOME/ltvm/zfs/<target>/<arch>/<kver>/<version>/` (default
-`~/.cache/ltvm/...`), same layout, and downloads the tarball to
-`~/.cache/ltvm/cache/zfs/` when the shared cache is not writable.  Root
-does too when `zfs/` is a link or some third user's.
+Where a ZFS is built, and when a shared one is used, is `ModuleDir`'s to
+decide ([artifacts.md](artifacts.md), "Modules built for a kernel").  The
+kernel artifact's owner builds into `zfs/<version>/` there.  Anyone else
+builds into `~/.cache/ltvm/zfs/<target>/<arch>/<kver>/<version>/`, and
+downloads the tarball to `~/.cache/ltvm/cache/zfs/` when the shared cache
+is not writable.  So the owner saves every user the build (1-5 minutes)
+and its ~900 MB (700 MB `src/`, 180 MB `staging/`) by building it once as
+the account that owns the artifacts: `ltvm build zfs <target> --kernel
+<k>`.
 
-After every owner's build, failed ones included, `zfs/` and the build
-lose the group/other write bits the kernel dir lacks.  After root's, what
-root made of it goes to the kernel dir's owner, `zfs/`, the lock and
-`meta.json` included, or the build would be refused under the next rule.
-`_make_trusted` does both, for kfabric and shmrdma.ko as well, and only
-under the build's lock: another version in `zfs/` may be building.  A
-file of any other owner, or with a second hard link, is left as it is,
-so a build with one in it is replaced.  A build that an older ltvm left
-to root is handed over the same way, without compiling it again.
-
-A shared build is used only when it has `meta.json`, belongs
-to the kernel dir's owner, and nothing in it is writable beyond
-what the kernel dir allows; otherwise it is ignored with a
-warning and the user's own is built.  A fresh trusted shared
-build wins over the user's, so the owner saves every user the
-build (1-5 minutes) and its ~900 MB (700 MB `src/`, 180 MB
-`staging/`) by prebuilding: `ltvm build zfs <target> --kernel
-<k>` as the account that owns the artifacts.  Builds into one
-dir are serialized by a `.<version>.lock` beside it.
+A shared ZFS that others could write is used by its owner again once its
+modes are closed.  The other kinds are built anew then.
 
 Deploy ships the ZFS dir the Lustre staging recorded, and fails
 naming it when that dir has no complete build (no `meta.json`,
 another version, no zfs.ko) rather than substitute another.
 
-Per-user builds are never pruned with their kernel: `ltvm
-clean --user-zfs` previews those whose kernel is gone from
-artifacts (~900 MB each) and `--apply` removes them.  It only
-touches the user's own cache.
+Per-user builds, ZFS and the other kinds, are never pruned with
+their kernel: `ltvm clean --user-zfs` previews those whose kernel
+is gone from artifacts (~900 MB for a ZFS) and `--apply` removes
+them.  It only touches the user's own cache.
 
 Both rhel and debian build containers work; the inner
 script picks dnf or apt for its extra build deps and takes

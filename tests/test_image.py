@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import ltvm_pkg.image_build as ib
+from ltvm_pkg.lustre_build import read_staging_meta
 from ltvm_pkg.target_config import TARGETS_DIR, TargetConfig
 from tests.host_marks import x86_host  # noqa: F401
 
@@ -578,88 +579,117 @@ class TestPrebuildToolsNative:
     `podman run -c`, so its failure handling is the only thing standing
     between a partial cross build and a green image."""
 
-    def _calls(
-        self, tmp_path: Path, have: str | None = None, e2fsprogs: bool = True
-    ) -> list[list[str]]:
-        """The podman commands a prebuild runs, its existing native
-        container being of arch *have* (the host's by default)."""
-        import platform
-
+    def _command(self, tmp_path: Path, e2fsprogs: bool = True) -> list[str]:
+        """The podman run of a prebuild for aarch64."""
         import ltvm_pkg.image_build as image
-        from ltvm_pkg.cross_compile import normalize_arch, podman_platform_for
 
-        if have is None:
-            have = podman_platform_for(normalize_arch(platform.machine()))
-            have = have.split("/")[1]
-        tc = MagicMock()
+        tc = MagicMock(arch="aarch64")
         tc.name = "rocky9-64k"
-        tc.arch = "aarch64"
-        tc.container_image = "rockylinux:9"
-        tc.kernel_deb_source = None
-        tc.variant_name = "base"
-        calls: list[list[str]] = []
+        seen: list[list[str]] = []
 
-        def fake_run(cmd: list[str], **kw: object) -> MagicMock:
-            calls.append(cmd)
-            return MagicMock(returncode=0, stdout=have + "\n")
+        def podman(cmd: list[str], **kw: object) -> MagicMock:
+            seen.append(cmd)
+            return MagicMock(returncode=0)
 
-        # The script's podman run goes through the cleanup wrapper.
         with (
-            patch.object(image.subprocess, "run", side_effect=fake_run),
-            patch.object(
-                image, "run_podman_with_cleanup", side_effect=fake_run
+            patch("platform.machine", return_value="x86_64"),
+            patch(
+                "ltvm_pkg.kernel_build._ensure_kernel_builder",
+                return_value="ltvm-build-rocky9-64k-aarch64",
             ),
+            patch(
+                "ltvm_pkg.release_package.container_image_id",
+                return_value="sha256:" + "a" * 64,
+            ),
+            patch("ltvm_pkg.module_build.run_podman_with_cleanup", podman),
+            patch.dict("os.environ", {"XDG_CACHE_HOME": str(tmp_path)}),
         ):
             image._prebuild_tools_native(
                 tc, tmp_path / "out", e2fsprogs=e2fsprogs
             )
-        return calls
+        (cmd,) = seen
+        return cmd
 
     def _script(self, tmp_path: Path, e2fsprogs: bool = True) -> str:
-        calls = self._calls(tmp_path, e2fsprogs=e2fsprogs)
-        # The podman run that carries the script is the one with -c.
-        for cmd in calls:
-            if "-c" in cmd:
-                return cmd[cmd.index("-c") + 1]
-        raise AssertionError(f"no `-c` invocation among {calls}")
+        return self._command(tmp_path, e2fsprogs)[-1]
 
-    def test_native_container_of_the_host_arch_is_reused(
+    def test_it_runs_in_the_container_that_the_kernel_is_built_in(
         self, tmp_path: Path
     ) -> None:
-        calls = self._calls(tmp_path)
-        assert not [c for c in calls if c[:2] == ["podman", "build"]]
+        cmd = self._command(tmp_path)
+        assert cmd[cmd.index("-c") - 1] == "ltvm-build-rocky9-64k-aarch64"
 
-    def test_native_container_of_another_arch_is_rebuilt(
-        self, tmp_path: Path
+    def test_a_kept_sysroot_is_its_own(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A target-arch image build re-tags the base image as that
-        arch; a container built from it ran emulated and cross-compiled
-        nothing (cc took "aarch64" as a file)."""
-        import platform
+        """Lustre's holds an e2fsprogs that the image's would be
+        configured with."""
+        from ltvm_pkg import lustre_build
 
-        from ltvm_pkg.cross_compile import normalize_arch, podman_platform_for
+        # a Mac keeps none
+        monkeypatch.setattr(ib, "_is_macos_build_host", lambda: False)
+        cmd = self._command(tmp_path)
+        (mount,) = [a for a in cmd if a.endswith(":/sysroot-aarch64")]
+        kept = Path(mount.partition(":")[0])
+        assert kept.is_dir()
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+        for image_id, stays in (("a", True), ("b", False)):
+            with patch(
+                "ltvm_pkg.release_package.container_image_id",
+                return_value="sha256:" + image_id * 64,
+            ):
+                lustres = lustre_build.cross_sysroot_dir(
+                    "ltvm-build-rocky9-64k-aarch64", "x86_64"
+                )
+            assert lustres != kept
+            assert kept.exists() is stays
 
-        host = podman_platform_for(normalize_arch(platform.machine()))
-        other = "arm64" if host != "linux/arm64" else "amd64"
-        (build,) = [
-            c
-            for c in self._calls(tmp_path, other)
-            if c[:2] == ["podman", "build"]
-        ]
-        assert build[build.index("--platform") + 1] == host
-
-    def test_zypper_installs_its_own_cross_toolchain(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("manager", ["dnf", "zypper"])
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_the_tools_are_built_only_with_a_whole_sysroot(
+        self, tmp_path: Path, manager: str, fails: bool
     ) -> None:
-        """The native container is reused when it exists, so it may
-        predate the cross gcc its Dockerfile now installs."""
+        sysroot = tmp_path / "sysroot"
         script = self._script(tmp_path)
-        z = script[script.index("elif command -v zypper") :]
-        assert z.index("cross-aarch64-gcc7") < z.index(
-            "bash /input/build-tools.sh"
-        )
-        assert "/usr/bin/aarch64-linux-gnu-${t##*/aarch64-suse-linux-}" in z
-        assert "ports/aarch64/distribution/leap/$VER/repo/oss/" in z
+        for path, here in (
+            ("/sysroot-aarch64", sysroot),
+            ("/output", tmp_path / "out"),
+            ("/tmp/zypp-", tmp_path / "zypp-"),
+            ("/usr/lib64/gcc/", tmp_path / "gcc"),
+            (". /etc/os-release", "VERSION_ID=15.6"),
+            ("/ltvm-built", tmp_path),
+        ):
+            script = script.replace(path, str(here))
+        repos = sysroot / "etc" / "zypp" / "repos.d"
+        # The package manager fails when it is to fill the sysroot.
+        stubs = f"""
+command() {{ [ "$2" = {manager} ]; }}
+rpm() {{ echo 9; }}
+flock() {{ :; }}
+{manager}() {{
+  case "$*" in
+  *addrepo*) [ ! -e {repos}/${{!#}} ] || return 4
+    mkdir -p {repos}; touch {repos}/${{!#}} ;;
+  *root*install*) echo "$*" >> {tmp_path}/installed
+    {"return 1" if fails else ":"} ;; esac
+}}
+ln() {{ :; }}
+bash() {{ echo "$1 $SYSROOT" >> {tmp_path}/built; }}
+"""
+        for _ in range(2):
+            r = subprocess.run(["bash", "-c", stubs + script])
+            assert (r.returncode != 0) is fails
+        installs = (tmp_path / "installed").read_text().splitlines()
+        assert all("libuuid-devel" in i for i in installs)
+        if fails:
+            assert len(installs) == 2
+            assert not (tmp_path / "built").exists()
+        else:
+            assert len(installs) == 1
+            assert (tmp_path / "built").read_text().splitlines() == [
+                f"/input/build-tools.sh {sysroot}",
+                f"/input/build-e2fsprogs.sh {sysroot}",
+            ] * 2
 
     def test_script_aborts_on_a_failed_builder_script(
         self, tmp_path: Path
@@ -684,16 +714,6 @@ class TestPrebuildToolsNative:
         self._script(tmp_path)
         assert not stale.exists()
         assert (tmp_path / "out").is_dir()
-
-    def test_script_sets_pipefail_for_the_dnf_pipeline(
-        self, tmp_path: Path
-    ) -> None:
-        """The cross-sysroot install is piped into `tail -3`, which
-        exits 0 whatever dnf did -- and configure cannot succeed
-        without that sysroot."""
-        script = self._script(tmp_path)
-        assert "set -o pipefail\n" in script
-        assert "| tail -3" in script
 
     def test_e2fsprogs_is_built_unless_the_image_installs_packages(
         self, tmp_path: Path
@@ -981,7 +1001,7 @@ class TestBuildImageWithLustre:
         staging = staging_path(
             lt, "rocky9", arch="x86_64", kernel="5.14-rhel9.7"
         )
-        extra = _lustre_staging_hash_input(staging)
+        extra = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         h1 = tc.input_hash("image", kernel="5.14-rhel9.7", extra=extra)
         assert h0 != h1
 
@@ -995,11 +1015,11 @@ class TestBuildImageWithLustre:
         (staging / ".ltvm-staging-meta.json").write_text(
             '{"module_symvers_sha256": "aaaa", "lustre_modules_sha256": "zzzz"}'
         )
-        h0 = _lustre_staging_hash_input(staging)
+        h0 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         (staging / ".ltvm-staging-meta.json").write_text(
             '{"module_symvers_sha256": "bbbb", "lustre_modules_sha256": "zzzz"}'
         )
-        h1 = _lustre_staging_hash_input(staging)
+        h1 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         assert h0 != h1
 
     def test_staging_hash_changes_when_lustre_modules_change(
@@ -1020,12 +1040,12 @@ class TestBuildImageWithLustre:
             '{"module_symvers_sha256": "same",'
             ' "lustre_modules_sha256": "before"}'
         )
-        h0 = _lustre_staging_hash_input(staging)
+        h0 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         (staging / ".ltvm-staging-meta.json").write_text(
             '{"module_symvers_sha256": "same",'
             ' "lustre_modules_sha256": "after"}'
         )
-        h1 = _lustre_staging_hash_input(staging)
+        h1 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         assert h0 != h1
 
     def test_staging_meta_without_lustre_digest_is_refused(
@@ -1044,7 +1064,7 @@ class TestBuildImageWithLustre:
             '{"module_symvers_sha256": "aaaa"}'
         )
         with pytest.raises(FileNotFoundError, match="build lustre"):
-            _lustre_staging_hash_input(staging)
+            _lustre_staging_hash_input(staging, read_staging_meta(staging))
 
 
 class TestGetPackageManifest:
@@ -1653,7 +1673,7 @@ class TestMofedKmodsRebuiltDuringTheImageBuild:
         return given, meta
 
     def test_waits_for_the_other_build(self, tmp_targets: Path) -> None:
-        import ltvm_pkg.mofed_kmod_build as mk
+        from ltvm_pkg.artifact_lock import build_lock
 
         threads: list[threading.Thread] = []
 
@@ -1661,7 +1681,7 @@ class TestMofedKmodsRebuiltDuringTheImageBuild:
             wiped = threading.Event()
 
             def rebuild() -> None:
-                with mk.kmod_dir_lock(out):
+                with build_lock(out):
                     meta = (out / "meta.json").read_text()
                     (out / "meta.json").unlink()
                     (out / "kmod-mlnx-ofa.rpm").unlink()

@@ -12,10 +12,10 @@ Two kinds of record are in use:
 
 * Lustre records the kernel's contents (:func:`contents`): digests of
   Module.symvers and .config, and which vmlinux it has.
-* The others record its build generation (:func:`marks`), which changes
-  when ltvm builds a kernel differently from the same inputs.  Those
-  inputs, and the kernel's release, are in the module's own input_hash,
-  which each builder compares itself: it covers the module's sources too.
+* The others record which inputs it was built from and its build
+  generation (:func:`marks`), which changes when ltvm builds a kernel
+  differently from the same inputs.  Each builder also compares the
+  module's own input_hash, which covers the module's sources too.
 
 A record from an ltvm that recorded less is judged by what it has.
 """
@@ -36,13 +36,19 @@ from .lustre_build import (
 from .paths import load_meta_safe
 
 
+def generation(kdir: Path) -> dict[str, Any]:
+    """The build generation of the kernel in *kdir*, if it has one."""
+    got = _kernel_meta(kdir).get("build_generation")
+    return {} if got is None else {"kernel_build_generation": got}
+
+
 def marks(kdir: Path) -> dict[str, Any]:
-    """What a module built against the kernel in *kdir* records of it,
-    beside its input_hash."""
-    generation = _kernel_meta(kdir).get("build_generation")
-    if generation is None:
-        return {}
-    return {"kernel_build_generation": generation}
+    """What a module built against the kernel in *kdir* records of it."""
+    inputs = _kernel_meta(kdir).get("input_hash")
+    return {
+        **({"kernel_input_hash": inputs} if inputs else {}),
+        **generation(kdir),
+    }
 
 
 def contents(kdir: Path) -> dict[str, str]:
@@ -96,6 +102,9 @@ def mismatch(
         return None
 
     kernel = _kernel_meta(kdir)
+    inputs = (record.get("kernel_input_hash"), kernel.get("input_hash"))
+    if all(inputs) and inputs[0] != inputs[1]:
+        return f"Kernel was built from other inputs {since}"
     want = kernel.get("build_generation")
     got = record.get("kernel_build_generation")
     # A kernel without the mark was built before there was one.  Any
@@ -110,11 +119,16 @@ def mismatch(
 
 
 def staging_mismatch(
-    staging: Path, kdir: Path, *, strict: bool = False
+    staging: Path | Mapping[str, Any], kdir: Path, *, strict: bool = False
 ) -> str | None:
-    """:func:`mismatch` for the Lustre staged, or snapshotted, in
-    *staging*.  One that does not record its kernel does not fit."""
-    meta = read_staging_meta(staging) or {}
+    """:func:`mismatch` for a staged, or snapshotted, Lustre: its
+    directory, or its record for a caller that has read that.  One that
+    does not record its kernel does not fit."""
+    meta = (
+        read_staging_meta(staging) or {}
+        if isinstance(staging, Path)
+        else staging
+    )
     if not meta.get("module_symvers_sha256"):
         return "Staging does not say which kernel it was built against"
     return mismatch(meta, kdir, what="staging", strict=strict)

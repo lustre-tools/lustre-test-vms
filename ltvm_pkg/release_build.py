@@ -352,6 +352,18 @@ def unattended() -> Iterator[None]:
             awake.terminate()
 
 
+def sayer(use_json: bool) -> Callable[[str], None]:
+    """Prints the progress of a command that runs :func:`unattended`, out
+    of the way of its JSON."""
+
+    def say(msg: str) -> None:
+        # looked up each time: after a hangup it is one that still takes
+        # what the cleanup says (interrupts.handled)
+        print(msg, file=sys.stderr if use_json else sys.stdout, flush=True)
+
+    return say
+
+
 def numa_nodes(
     sysfs: Path = Path("/sys/devices/system/node"),
 ) -> list[list[int]]:
@@ -791,6 +803,7 @@ def verify(
     is given, the same files as when the build was verified."""
     from .image_build import _lustre_staging_hash_input
     from .kernel_fit import staging_mismatch
+    from .lustre_build import read_staging_meta
     from .paths import load_meta_safe
     from .target_config import TargetConfig
 
@@ -812,13 +825,14 @@ def verify(
         )
     elif not any(snap_dir.rglob("*.ko")):
         problems.append(f"Lustre snapshot in {kdir} has no modules")
-    if got == head and staging_mismatch(snap_dir, kdir):
+    staged = read_staging_meta(snap_dir)
+    if got == head and staging_mismatch(staged or {}, kdir):
         problems.append(
             f"Lustre snapshot in {kdir} was built against another build of "
             f"its kernel (Module.symvers, .config or vmlinux)"
         )
     try:
-        extra = _lustre_staging_hash_input(snap_dir)
+        extra = _lustre_staging_hash_input(snap_dir, staged)
     except FileNotFoundError:
         extra = None
     if not tc.outputs_complete("image", kernel=kdir_name):

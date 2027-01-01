@@ -42,7 +42,7 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import build_timeout, interrupts
 
@@ -91,6 +91,32 @@ _INTERRUPT_ALL = f"kill -s INT -- -1; sleep {_STOP_SECONDS}"
 # Kernel kbuild's worst observed fd usage is ~4k; 64k is a generous
 # ceiling that stays under the rootless RLIMIT_NOFILE hard cap.
 _NOFILE_WANT = 65536
+
+
+class EndMark(NamedTuple):
+    """A file that a container's script leaves at its end.  With it a
+    podman that failed afterwards (cleanup_eof) is told from one that lost
+    the container in the middle; what a build leaves does not tell, as the
+    files of the build before can still be there."""
+
+    dir: Path
+
+    @property
+    def mount(self) -> str:
+        return f"{self.dir}:/ltvm-built"
+
+    def after(self, script: str) -> str:
+        return f"{script} && touch /ltvm-built/yes"
+
+    @property
+    def reached(self) -> bool:
+        return (self.dir / "yes").exists()
+
+
+@contextlib.contextmanager
+def end_mark() -> Iterator[EndMark]:
+    with tempfile.TemporaryDirectory(prefix="ltvm-built-") as path:
+        yield EndMark(Path(path))
 
 
 def _nofile_limit() -> str:

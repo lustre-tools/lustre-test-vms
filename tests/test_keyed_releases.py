@@ -29,6 +29,7 @@ from ltvm_pkg import kernel_fit
 from ltvm_pkg import release_build as rb
 from ltvm_pkg import release_tags as rt
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
+from ltvm_pkg.lustre_build import read_staging_meta
 
 # Saved before the suite's autouse fixture replaces them.
 _DEFAULT_BRANCH_HEAD = rt.default_branch_head
@@ -866,7 +867,7 @@ def test_schema_mismatch_asks_for_a_newer_ltvm(tmp_path: Path) -> None:
             json.dumps({"schema": "ltvm-release/99", "ltvm_version": "0.9.1+x"})
         )
 
-    with patch.object(rp, "_download", side_effect=fake_download):
+    with patch.object(rp.download, "to_file", side_effect=fake_download):
         with pytest.raises(RuntimeError) as exc:
             rp.fetch_target("rocky9", "https://ex/m.json", tmp_path)
     msg = str(exc.value)
@@ -1203,7 +1204,7 @@ def _bake(
     (snap / ".ltvm-snapshot.json").write_text(
         json.dumps({"zfs_version": zfs} if zfs else {})
     )
-    extra = _lustre_staging_hash_input(snap) + (
+    extra = _lustre_staging_hash_input(snap, read_staging_meta(snap)) + (
         mofed_kmods_hash(mofed) if mofed else b""
     )
     fields: dict[str, Any] = {
@@ -1254,6 +1255,40 @@ def test_publish_check_names_what_differs(artifacts: Any) -> None:
     tc.meta_path("image", K).write_text(json.dumps(meta))
     problems = cli_mod._publish_input_mismatches(tc, K, "base")
     assert problems[2].startswith("image: not current against its inputs")
+
+
+@pytest.mark.parametrize(
+    "recorded,own",
+    [
+        ({}, None),
+        ({"setup_configure": ["@target"], "enable_server": True}, None),
+        ({"setup_configure": ["@target", "--enable-x"]}, "--configure"),
+        ({"enable_server": False}, "--disable-server"),
+        ({"lnds": {"kfi": "1"}, "dkms": {"lustre": "1"}}, "--lnds, --dkms"),
+    ],
+)
+def test_publish_check_refuses_a_lustre_built_with_other_options(
+    artifacts: Any, recorded: dict[str, Any], own: str | None
+) -> None:
+    """`build all` takes them too, and its Lustre is the one published."""
+    tc = artifacts
+    snap = _bake(tc)
+    if "setup_configure" in recorded:
+        recorded = {
+            **recorded,
+            "setup_configure": [
+                *tc.configure_args,
+                *recorded["setup_configure"][1:],
+            ],
+        }
+    path = snap / ".ltvm-staging-meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **recorded}))
+    problems = cli_mod._publish_input_mismatches(tc, K, "base")
+    if own is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1
+        assert problems[0].startswith(f"Lustre: built with {own}, and")
 
 
 @pytest.mark.parametrize("recorded", [None, 0])
@@ -2292,7 +2327,7 @@ def test_fetch_tags_the_container_it_loads(tmp_path: Path) -> None:
             dest.write_text(json.dumps(manifest))
 
         with (
-            patch.object(rp, "_download", side_effect=fake_download),
+            patch.object(rp.download, "to_file", side_effect=fake_download),
             patch.object(rp, "_ensure_podman"),
             patch.object(rp, "share_base_images"),
         ):
@@ -2303,6 +2338,7 @@ def test_fetch_tags_the_container_it_loads(tmp_path: Path) -> None:
 @pytest.mark.skipif(
     __import__("shutil").which("podman") is None, reason="no podman"
 )
+@pytest.mark.host_tools("podman")
 def test_archives_saved_by_id_and_by_tag_load_under_the_tag(
     tmp_path: Path,
 ) -> None:
@@ -3140,14 +3176,15 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
 ) -> None:
     import ltvm_pkg.target_config as cfg
     from ltvm_pkg import mofed_kmod_build as mk
+    from ltvm_pkg.module_dir import shared_dir
     from ltvm_pkg.release_package import BUILD_GENERATION
 
     with patch.object(cfg, "ARTIFACTS_DIR", tmp_path):
         tc = cfg.TargetConfig("rocky9", arch="x86_64", variant="mofed-24")
         _kernel_with_tree(tc, K95)
         marks = kernel_fit.marks(tc.kernel_output_dir(K95))
-        assert marks == {"kernel_build_generation": BUILD_GENERATION}
-        out = mk.mofed_kmod_dir(tc, K95)
+        assert marks["kernel_build_generation"] == BUILD_GENERATION
+        out = shared_dir(tc, K95, "mofed-kmods", mk._mofed_version(tc))
         out.mkdir(parents=True)
         (out / "x.rpm").write_bytes(b"r")
         expected = mk._input_hash(
@@ -3157,20 +3194,20 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
         )
         meta = {"input_hash": expected, **marks}
         (out / "meta.json").write_text(json.dumps(meta))
-        assert not mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) == out
         # The kernel rebuilt by a new generation: same input_hash.
         _set_kernel_generation(tc, K95, "2099-01-01-next")
-        assert mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) is None
         # A kernel without the mark is fitted by any kmods: a kernel and
         # kmods both from before it was recorded stay current.
         _set_kernel_generation(tc, K95, None)
-        assert not mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) == out
         (out / "meta.json").write_text(json.dumps({"input_hash": expected}))
-        assert not mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) == out
         # Unmarked kmods against a marked kernel are not: the kernel may
         # have been rebuilt for a generation, its input_hash unchanged.
         _set_kernel_generation(tc, K95, "2099-01-01-next")
-        assert mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) is None
 
 
 def test_zfs_follows_the_kernels_build_generation(tmp_path: Path) -> None:
@@ -3254,8 +3291,7 @@ def test_a_release_with_current_lustre_zfs_and_mofed_passes(
     mdir = _mofed_built(tmp_path)
     _bake(tc, zfs=zv, mofed=mdir)
     with (
-        patch("ltvm_pkg.mofed_kmod_build.mofed_kmod_dir", return_value=mdir),
-        patch("ltvm_pkg.mofed_kmod_build.is_stale", return_value=False),
+        patch("ltvm_pkg.mofed_kmod_build.find_mofed_kmods", return_value=mdir),
     ):
         assert cli_mod._publish_input_mismatches(tc, K, "base") == []
 
@@ -3282,7 +3318,7 @@ def test_publish_refuses_a_zfs_built_against_other_kernel_inputs(
     tc.write_meta(
         "image",
         kernel=K,
-        extra_hash=_lustre_staging_hash_input(snap),
+        extra_hash=_lustre_staging_hash_input(snap, read_staging_meta(snap)),
         with_lustre="/lustre",
     )
     problems = cli_mod._publish_input_mismatches(tc, K, "base")
@@ -3345,8 +3381,7 @@ def test_publish_refuses_stale_mofed_kmods(
     mdir = _mofed_built(tmp_path)
     _bake(artifacts, mofed=mdir)
     with (
-        patch("ltvm_pkg.mofed_kmod_build.mofed_kmod_dir", return_value=mdir),
-        patch("ltvm_pkg.mofed_kmod_build.is_stale", return_value=True),
+        patch("ltvm_pkg.mofed_kmod_build.find_mofed_kmods", return_value=None),
     ):
         problems = cli_mod._publish_input_mismatches(artifacts, K, "base")
     assert problems[0].startswith(
@@ -3412,8 +3447,7 @@ def test_no_lustre_takes_an_image_without_lustre_and_checks_no_zfs(
         mofed_kmods=["x.rpm"],
     )
     with (
-        patch("ltvm_pkg.mofed_kmod_build.mofed_kmod_dir", return_value=mdir),
-        patch("ltvm_pkg.mofed_kmod_build.is_stale", return_value=True),
+        patch("ltvm_pkg.mofed_kmod_build.find_mofed_kmods", return_value=None),
     ):
         problems = cli_mod._publish_input_mismatches(
             artifacts, K, "base", include_lustre=False

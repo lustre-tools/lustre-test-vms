@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import build_timeout
+from ltvm_pkg import build_timeout, module_build
+from tests.host_marks import x86_host  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -179,9 +180,11 @@ class TestZfsWiring:
                     lambda v: _sha(_tarball_bytes(f"zfs-{v}")),
                 ),
                 patch.object(
-                    zb, "run_podman_with_cleanup", side_effect=fake_podman
+                    module_build,
+                    "run_podman_with_cleanup",
+                    side_effect=fake_podman,
                 ),
-                patch.object(zb, "time", _clock(step)),
+                patch.object(module_build, "time", _clock(step)),
             ):
                 try:
                     zb.build_zfs(tc, version="2.4.0")
@@ -212,6 +215,7 @@ class TestZfsWiring:
         assert "stopped at its 60s limit" in str(err)
 
 
+@pytest.mark.usefixtures("x86_host")
 class TestMofedWiring:
     """The MOFED kmod container takes its limit from here too."""
 
@@ -219,7 +223,11 @@ class TestMofedWiring:
         self, tmp_targets: Path, returncode: int = 0, step: float = 0.0
     ) -> tuple[list[str], Exception | None]:
         from ltvm_pkg import mofed_kmod_build as mk
-        from tests.test_mofed_kmod_staleness import _mofed_tc, _seed_kernel
+        from tests.test_mofed_kmod_staleness import (
+            _kmod_dir,
+            _mofed_tc,
+            _seed_kernel,
+        )
 
         tc = _mofed_tc(tmp_targets)
         _seed_kernel(tc, None, "kernelhash1")
@@ -228,7 +236,7 @@ class TestMofedWiring:
         def fake_podman(cmd, **kw):
             cmds.append(list(cmd))
             if returncode == 0:
-                out = mk.mofed_kmod_dir(tc, None)
+                out = _kmod_dir(tc)
                 (out / "kmod-mlnx-ofa.rpm").write_bytes(b"rpm")
             return SimpleNamespace(returncode=returncode)
 
@@ -238,9 +246,11 @@ class TestMofedWiring:
                 mk.subprocess, "run", return_value=SimpleNamespace(returncode=0)
             ),
             patch.object(
-                mk, "run_podman_with_cleanup", side_effect=fake_podman
+                module_build,
+                "run_podman_with_cleanup",
+                side_effect=fake_podman,
             ),
-            patch.object(mk, "time", _clock(step)),
+            patch.object(module_build, "time", _clock(step)),
         ):
             try:
                 mk.build_mofed_kmods(tc, force=True)

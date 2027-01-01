@@ -18,6 +18,13 @@ Builds inside the target's build container against the
 target's kernel build tree.  Output goes to the Lustre
 tree's `.ltvm-staging/<target>/<arch>/<kernel>[/<variant>]/`.
 
+`build all`, `target build`, `make-install` and `make-reinstall` build
+Lustre with the same two functions in `cli/build.py`: `_gate_lustre`,
+before anything is built, and `_build_lustre_as_asked`.  Their options
+are the `lustre` and `zfs` parsers in `cli/shared_args.py`.  A new
+option goes there.  `tests/test_lustre_build_options.py` lists the few
+options that only some of them have, with the reason.
+
 ## Cross builds
 
 A cross build (`--arch aarch64` on x86_64, or the reverse) keeps two
@@ -29,6 +36,9 @@ things between runs, both under `~/.cache/ltvm/`:
   `.ltvm-ready`; a rebuilt container gets a new one and the old one is
   removed.  Filling it took most of a cross build's setup; it used to
   happen on every build, inside a container that was then discarded.
+  An image for the other arch has one too, `...-tools`, with fewer
+  packages (`image_build._prebuild_tools_native`): with Lustre's own
+  e2fsprogs in reach, the image's would be configured otherwise.
 - `cross-host-tools/<target>-<arch>-<kernel>-<input hash>-<host arch>/`:
   host programs for a kernel tree built on the other arch.  A release
   kernel published from an arm64 host carries arm64 fixdep, modpost,
@@ -69,8 +79,8 @@ lustre`/`all`, deploy-lustre, cluster deploy and make-install.
 
 ## The hardware LNDs: `--lnds`
 
-`--lnds kfi,efa` (on `build lustre` and `deploy-lustre`; `all` for
-both) builds the two hardware LNDs whose code lives outside the kernel,
+`--lnds kfi,efa` (on every command that builds Lustre, except
+`cluster deploy`; `all` for both) builds the two hardware LNDs whose code lives outside the kernel,
 for compile-checking: `ltvm_pkg/lnd_deps.py`.  `kfi` builds only the
 core `kfabric.ko` of HPE's shs-kfabric (pinned `KFABRIC_COMMIT`,
 fetched by commit id) in the build container, cached per kernel under
@@ -159,11 +169,13 @@ kernel usually kills one cc1 and make then exits 2.
 up to twice that limit, as far as MemAvailable (on macOS the podman
 machine's memory) less the reserve and the other builds' charges has it.
 
-kfabric, shmrdma.ko and ltvm_timewarp.ko are built by
-`module_build.run`, which has the slot, the time limit and the cleanup
-after a Ctrl-C, and returns why a build failed with the end of its
-output.  Build another module of this kind through it.  Their make has no
--j, so they ask for one job.  ltvm_timewarp.ko does not wait
+Every module that is built outside the kernel's tree, and Lustre's DKMS
+packages, are built by `module_build.run`, which has the slot, the time
+limit and the cleanup after a Ctrl-C, takes the kernel through a volume on
+macOS, and returns why a build failed.  It also tells a build that
+finished from one that was cut short when podman on macOS loses its
+connection.  Build another module through it.  The make of kfabric,
+shmrdma.ko and ltvm_timewarp.ko has no -j, so they ask for one job.  ltvm_timewarp.ko does not wait
 (`slot(wait=False)`): a VM is up for it and its deploy lock is held, and
 the line can be many minutes long.  Its slot is granted over the budget
 when there is no room, and counted by the builds that come after it.
@@ -184,9 +196,8 @@ signals to SIG_IGN: a build that one of its threads starts at that moment
 would inherit it (`interrupts.handled(children=False)`).
 
 Not covered: a holder killed with SIGKILL frees its slot while its
-container runs on (until the time limit), a local user can hold `.admit`
-or plant slots to stall others' builds, and the image build's own tools
-(`image_build._prebuild_tools_native`) are compiled without a slot.
+container runs on (until the time limit), and a local user can hold
+`.admit` or plant slots to stall others' builds.
 
 ## Files installed without compiling
 

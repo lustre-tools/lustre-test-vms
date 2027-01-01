@@ -216,6 +216,8 @@ Steps 1-4 can be combined:
 ltvm build all rocky9 --lustre-tree ~/lustre-release
 ```
 
+It takes the options of `ltvm build lustre` that say how Lustre is built
+(`--configure`, `--disable-server`, `--jobs`, `--zfs` and others).
 
 ## Advanced Flow: Multiple Kernels
 

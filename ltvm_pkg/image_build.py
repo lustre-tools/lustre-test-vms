@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import kernel_fit, podman_store, priv
-from .artifact_lock import uses_artifacts
+from .artifact_lock import build_lock, uses_artifacts
 from .image_store import current_image, install_image, prune_superseded
 from .paths import load_meta_safe
 from .podman_gc import Superseded, discard, final_image_tag
@@ -163,8 +164,8 @@ def _prebuild_tools_native(
     output_dir: Path,
     e2fsprogs: bool = True,
 ) -> None:
-    """Cross-compile IOR, iozone, pjdfstest, e2fsprogs using the
-    host-native build container + cross-compiler.
+    """Cross-compile IOR, iozone, pjdfstest, e2fsprogs in the target's
+    build container, which runs as the host's arch.
 
     This avoids compiling under QEMU user-mode emulation by running
     the cross-compiler natively. The output goes to *output_dir* and
@@ -172,167 +173,72 @@ def _prebuild_tools_native(
     False leaves it out, for an image that installs Whamcloud's
     packages instead.
     """
-    # We deliberately want the NATIVE (host-arch) build container, not
-    # the cross-compile one.  Build the tag from the *host* arch, not
-    # an "unsuffixed == native" assumption: an aarch64 host has its
-    # native container tagged ltvm-build-<name>-aarch64 (created by
-    # _ensure_container_image with default_arch=x86_64), and the
-    # unsuffixed tag does not exist there.
-    import platform as _platform
-
-    from .cross_compile import normalize_arch
-
-    arch = target_config.arch
-    host_arch = normalize_arch(_platform.machine())
-    if host_arch == "x86_64":
-        build_tag = f"ltvm-build-{target_config.name}"
-    else:
-        build_tag = f"ltvm-build-{target_config.name}-{host_arch}"
+    from . import build_timeout, module_build
+    from .cross_compile import cross_info
+    from .kernel_build import _ensure_kernel_builder
+    from .lustre_build import (
+        SYSROOT_READY,
+        RpmPackages,
+        cross_sysroot_dir,
+        rpm_sysroot,
+    )
 
     # The scripts clone into it (FlameGraph) and fail on a previous
     # build's leftovers.
     shutil.rmtree(output_dir, ignore_errors=True)
     output_dir.mkdir(parents=True)
 
-    # Ensure the native build container exists, for the host's arch
-    # (build it if missing).  A target-arch image build pulls the base
-    # image for that arch under the same tag, so a build without
-    # --platform can make this container from it, and run it emulated:
-    # it then compiles nothing for the target, as it is not crossing.
-    from .cross_compile import podman_platform_for
-
-    host_platform = podman_platform_for(host_arch)
-    r = subprocess.run(
-        [
-            "podman",
-            "image",
-            "inspect",
-            "--format",
-            "{{.Architecture}}",
-            build_tag,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    have = r.stdout.strip() if r.returncode == 0 else None
-    if have != host_platform.split("/")[1]:
-        if have:
-            log.info(
-                "Rebuilding %s: it is a %s image, not the host's",
-                build_tag,
-                have,
-            )
-        log.info("Building native container %s for cross-compile...", build_tag)
-        build_dockerfile = target_config.target_dir / "container.Dockerfile"
-        cmd = [
-            "podman",
-            "build",
-            "--platform",
-            host_platform,
-            "-t",
-            build_tag,
-            "--build-arg",
-            f"BASE_IMAGE={target_config.container_image}",
-        ]
-        # Match kernel_build._ensure_container_image's build args.
-        # Omitting KERNEL_DEB_SOURCE left ubuntu2404's Dockerfile on
-        # its hardcoded default (linux-source-6.8.0) rather than the
-        # value targets.yaml configures, so this fallback container
-        # built against a different kernel source than the real one.
-        if target_config.kernel_deb_source:
-            cmd += [
-                "--build-arg",
-                f"KERNEL_DEB_SOURCE={target_config.kernel_deb_source}",
-            ]
-        cmd += ["-f", str(build_dockerfile), str(TARGETS_DIR)]
-        podman_store.build(subprocess.run, cmd, check=True)
-
+    arch = target_config.arch
+    host = platform.machine()
+    image = _ensure_kernel_builder(target_config)
     log.info(
         "Pre-building tools natively for %s (cross-compile in %s)...",
         arch,
-        build_tag,
+        image,
     )
-
-    # On RHEL the cross gcc-<arch>-linux-gnu ships with no sysroot at
-    # all (no glibc, no headers), so build-e2fsprogs.sh's configure step
-    # would fail "C compiler cannot create executables".  Install a
-    # cross sysroot first via dnf --forcearch + --installroot, then
-    # point both scripts at it via SYSROOT.  glibc-devel is required
-    # for crt*.o / libc.so / headers; kernel-headers provides
-    # <linux/limits.h> (PATH_MAX); libuuid-devel is needed for
-    # e2fsprogs's lib/ext2fs/blkid.
-    # set -e / pipefail, because neither failure below is otherwise
-    # visible: `bash build-tools.sh` is not the last command, so its
-    # exit status was discarded entirely (only build-e2fsprogs.sh could
-    # fail the check=True), and the `dnf ... | tail -3` pipeline exits 0
-    # on a failed install.  build-tools.sh creates $PREFIX/bin early, so
-    # a failure partway through (drgn, FlameGraph, pjdfstest) left
-    # _prebuilt/usr/local/ present but partial -- the COPY then
-    # succeeded and the image shipped silently missing test tools, with
-    # the build reported green.  lustre_build's container script has
-    # had `set -e` all along.
+    sysroot = f"/sysroot-{arch}"
+    mounts = [f"{TARGETS_DIR / 'common'}:/input:ro", f"{output_dir}:/output"]
+    if not _is_macos_build_host():
+        kept = cross_sysroot_dir(image, host, "tools")
+        mounts.append(f"{kept}:{sysroot}")
+    # With a sysroot both scripts use it, by SYSROOT.  A Debian container
+    # has none: build-tools.sh adds the other arch's packages there.
+    # set -e, as `bash build-tools.sh` is not the last command, and
+    # pipefail, as a failed package install is piped into tail.  Tools
+    # that are missing would be copied into the image without a word.
     script = (
         "set -e\n"
         "set -o pipefail\n"
         f"export TARGET_ARCH={arch} DESTDIR=/output\n"
-        "if command -v dnf >/dev/null; then\n"
-        f"  RELEASE=$(rpm --eval %rhel) && SYSROOT=/sysroot-{arch} && "
-        f"dnf --forcearch={arch} --releasever=$RELEASE --installroot=$SYSROOT "
-        f"-y --setopt=tsflags=nodocs --setopt=install_weak_deps=False "
-        f"install glibc-devel kernel-headers libgcc libuuid-devel "
-        f"2>&1 | tail -3 && export SYSROOT\n"
-        # Leap: an aarch64 sysroot from the ports tree, plus the target
-        # libgcc and crt files its cross gcc7 lacks (see lustre_build).
-        "elif command -v zypper >/dev/null; then\n"
-        # The native container is reused when it exists, so it may
-        # predate the cross toolchain its Dockerfile now installs.
-        f"  zypper -n install --no-recommends cross-{arch}-gcc7 "
-        f"cross-{arch}-binutils >/dev/null && "
-        f"for t in /usr/bin/{arch}-suse-linux-*; do "
-        f'ln -sf "$t" "/usr/bin/{arch}-linux-gnu-${{t##*/{arch}-suse-linux-}}"; '
-        "done && "
-        f"SYSROOT=/sysroot-{arch} && "
-        f"printf '[main]\\narch = {arch}\\n' > /tmp/zypp-{arch}.conf && "
-        'VER=$(. /etc/os-release && echo "$VERSION_ID") && '
-        f'Z="env ZYPP_CONF=/tmp/zypp-{arch}.conf zypper --root $SYSROOT -n '
-        f'--gpg-auto-import-keys" && '
-        "$Z addrepo -f http://download.opensuse.org/"
-        + ("" if arch == "x86_64" else f"ports/{arch}/")
-        + "distribution/leap/$VER/repo/oss/ oss >/dev/null && "
-        "$Z addrepo -f http://download.opensuse.org/update/leap/$VER/sle/ "
-        "sle-update >/dev/null && "
-        "$Z install --no-recommends glibc-devel linux-glibc-devel "
-        "libuuid-devel gcc7 2>&1 | tail -3 && "
-        f"G=/usr/lib64/gcc/{arch}-suse-linux/7 && "
-        "for f in $SYSROOT$G/crt*.o $SYSROOT$G/libgcc*; do "
-        'ln -sf "$f" "$G/"; done && '
-        "for l in $SYSROOT/usr/lib64/lib*.so; do "
-        't=$(readlink "$l") || continue; case "$t" in '
-        '/*) ln -sf "$SYSROOT$t" "$l" ;; esac; done && export SYSROOT\n'
-        "fi\n"
-        "bash /input/build-tools.sh\n"
-        + ("bash /input/build-e2fsprogs.sh\n" if e2fsprogs else "")
+        # What a run that ran out of memory left.
+        "rm -rf /output/*\n"
+        + rpm_sysroot(
+            cross_info(arch, host),
+            sysroot,
+            # e2fsprogs's lib/ext2fs/blkid
+            RpmPackages(dnf="libuuid-devel", zypper="libuuid-devel"),
+            f"touch {sysroot}/{SYSROOT_READY} && exec 9>&- && "
+            f"export SYSROOT={sysroot} || "
+            "{ echo 'The cross sysroot could not be filled' >&2; exit 1; }; ",
+        )
+        + "fi\n"
+        "bash /input/build-tools.sh"
+        + ("\nbash /input/build-e2fsprogs.sh" if e2fsprogs else "")
     )
-
-    common_dir = TARGETS_DIR / "common"
-    cmd = [
-        "podman",
-        "run",
-        "--rm",
-        "-v",
-        # z, not Z: parallel prebuilds share this directory
-        f"{common_dir}:/input:ro,z",
-        "-v",
-        f"{output_dir}:/output:Z",
-        build_tag,
-        "-c",
+    ended = module_build.run(
+        "image-tools",
+        f"{target_config.name} {arch}",
+        image,
         script,
-    ]
-    # Not check=True: the wrapper lets a cleanup EOF through, and
-    # nothing here checks the tools came out whole.
-    r = run_podman_with_cleanup(cmd)
-    if r.returncode != 0:
-        raise subprocess.CalledProcessError(r.returncode, cmd)
+        mounts,
+        limit=build_timeout.IMAGE_TOOLS,
+        jobs=None,
+        show=True,
+    )
+    if ended.why:
+        raise RuntimeError(
+            f"cross-building the image's tools failed ({ended.why})"
+        )
     _drop_internal_blkid(output_dir)
     log.info("Pre-built tools at %s", output_dir)
 
@@ -471,9 +377,11 @@ def mofed_kmods_hash(kmods_dir: Path) -> bytes:
     return h.digest()
 
 
-def _lustre_staging_hash_input(staging: Path) -> bytes:
+def _lustre_staging_hash_input(
+    staging: Path, meta: dict[str, Any] | None
+) -> bytes:
     """Return bytes to fold into the image input hash when --with-lustre
-    is active.
+    is active, from *meta*, the record in *staging*.
 
     Folds two recorded digests: the kernel's Module.symvers (kernel ABI)
     and the staged Lustre modules themselves.  Both are needed --
@@ -485,9 +393,6 @@ def _lustre_staging_hash_input(staging: Path) -> bytes:
     fallback over the entire staging tree was multi-GB-expensive and
     has been removed.
     """
-    from .lustre_build import read_staging_meta
-
-    meta = read_staging_meta(staging)
     if not meta or not isinstance(meta.get("module_symvers_sha256"), str):
         raise FileNotFoundError(
             f"missing or invalid .ltvm-staging-meta.json under {staging}; "
@@ -1003,22 +908,11 @@ def build_image(
     if target_config.variant_name != DEFAULT_VARIANT and target_config.variant(
         target_config.variant_name
     ).params.get("mofed_version"):
-        from .mofed_kmod_build import (
-            build_mofed_kmods,
-        )
-        from .mofed_kmod_build import (
-            is_stale as _mofed_is_stale,
-        )
-        from .mofed_kmod_build import (
-            mofed_kmod_dir as _mofed_kmod_dir,
-        )
+        from .mofed_kmod_build import build_mofed_kmods, find_mofed_kmods
 
-        mofed_kmods_dir = _mofed_kmod_dir(target_config, kernel)
-        if (
-            force
-            or _mofed_is_stale(target_config, kernel)
-            or not any(mofed_kmods_dir.glob("*.rpm"))
-        ):
+        if not force:
+            mofed_kmods_dir = find_mofed_kmods(target_config, kernel)
+        if mofed_kmods_dir is None:
             log.info("MOFED kmods missing or stale -- building first...")
             mofed_kmods_dir = build_mofed_kmods(
                 target_config,
@@ -1030,6 +924,7 @@ def build_image(
     lustre_staging: Path | None = None
     lustre_hash_input: bytes = b""
     if with_lustre is not None:
+        from .lustre_build import read_staging_meta
         from .lustre_build import staging_path as _staging_path
 
         lustre_tree = Path(with_lustre).resolve()
@@ -1048,9 +943,10 @@ def build_image(
             )
         # before the next check, which says more about a staging without
         # a readable record
-        lustre_hash_input = _lustre_staging_hash_input(lustre_staging)
+        staged = read_staging_meta(lustre_staging)
+        lustre_hash_input = _lustre_staging_hash_input(lustre_staging, staged)
         if why := kernel_fit.staging_mismatch(
-            lustre_staging, target_config.kernel_output_dir(kernel=kernel)
+            staged or {}, target_config.kernel_output_dir(kernel=kernel)
         ):
             raise FileNotFoundError(
                 f"The Lustre staging at {lustre_staging} was built against "
@@ -1224,15 +1120,16 @@ def build_image(
             # versions, which Lustre's ko2iblnd was linked against in
             # the build container.
             if mofed_kmods_dir is not None:
-                from .mofed_kmod_build import is_stale as _kmods_stale
-                from .mofed_kmod_build import kmod_dir_lock
+                from .mofed_kmod_build import find_mofed_kmods
 
                 kmod_dest = inject_dir / "mofed-kmods"
                 kmod_dest.mkdir(exist_ok=True)
-                with kmod_dir_lock(mofed_kmods_dir):
+                with build_lock(mofed_kmods_dir):
                     # Another build may have failed since they were built
                     # or found fresh above.
-                    if _kmods_stale(target_config, kernel):
+                    if find_mofed_kmods(target_config, kernel) != (
+                        mofed_kmods_dir
+                    ):
                         raise RuntimeError(
                             f"the MOFED kmods in {mofed_kmods_dir} changed "
                             f"during the image build and are incomplete or "

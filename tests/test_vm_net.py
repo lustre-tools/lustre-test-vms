@@ -332,6 +332,9 @@ class TestAllocIp:
         monkeypatch.setattr(
             bridge_addresses, "_booting_addresses", lambda: {vm.ip}
         )
+        monkeypatch.setattr(
+            bridge_addresses, "_answers", lambda *a, **kw: False
+        )
         with pytest.raises(bridge_addresses.AddressError, match=vm.ip):
             bridge_addresses.verify_start(vm)
         vm.fork_ram = "private"
@@ -1033,6 +1036,7 @@ class TestRunSsh:
             assert vm_net.run_ssh("10.0.0.5", "dmesg").stdout == "a\ufffdb"
 
     @pytest.mark.skipif(not shutil.which("ssh"), reason="asks ssh itself")
+    @pytest.mark.host_tools("ssh")
     def test_a_command_is_not_an_option_of_ssh(self) -> None:
         """`cluster exec c oss --json 'lctl dl'` printed ssh's usage."""
         argv = vm_net.sshpass_ssh_argv("10.0.0.5", "--json 'lctl dl'")

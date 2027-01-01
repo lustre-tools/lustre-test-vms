@@ -163,8 +163,8 @@ alone.
 ## kfilnd and efalnd
 
 kfilnd and efalnd need code outside the kernel, so a default build
-skips them. `--lnds kfi,efa` (or `all`) on `build lustre` or
-`deploy-lustre` builds them too, for compile-checking a change to
+skips them. `--lnds kfi,efa` (or `all`) on `build lustre`, `build all`
+or `deploy-lustre` builds them too, for compile-checking a change to
 `lnet/klnds/kfilnd` or `lnet/klnds/efalnd`:
 
 ```bash

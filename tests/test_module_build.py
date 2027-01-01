@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import build_budget as bb
-from ltvm_pkg import build_timeout, module_build, podman_run
+from ltvm_pkg import build_timeout, build_volumes, module_build, podman_run
 
 PACKAGE = Path(module_build.__file__).parent
 
@@ -26,17 +26,10 @@ PACKAGE = Path(module_build.__file__).parent
 # takes its slot.
 SLOT_TAKEN_BY = {
     "module_build.run": "module_build.run",
-    "dkms_build.build": "dkms_build.build",
     "lustre_build._podman_argv": "lustre_build._run_build",
-    "mofed_kmod_build._locked_build": "mofed_kmod_build._locked_build",
-    "zfs_build._run_build": "zfs_build._run_build",
-    "kernel_build._build_kernel_upstream": "kernel_build._run_kernel_podman",
-    "kernel_build._build_kernel_deb": "kernel_build._run_kernel_podman",
-    "kernel_build._build_kernel_suse": "kernel_build._run_kernel_podman",
-    "kernel_build._build_kernel_srpm": "kernel_build._run_kernel_podman",
+    "kernel_build._build_from": "kernel_build._run_kernel_podman",
 }
 NO_SLOT = {
-    "image_build._prebuild_tools_native": "it compiles, and should have one",
     "image_build._selinux_labels": "reads the image",
     "image_build._export_to_ext4": "writes the image file",
     "image_build._get_package_manifest": "reads the image",
@@ -85,8 +78,10 @@ fi
 while [ $# -gt 0 ]; do
     [ "$1" = --cidfile ] && echo cid123 > "$2"
     [ "$1" = -c ] && script=$2
+    case $1 in *:/ltvm-built) built=${1%:/ltvm-built} ;; esac
     shift
 done
+script=${script//\\/ltvm-built/$built}
 # Last: the tests take it for a container that runs.
 echo "$args" >> "$FAKE_LOG"
 eval "$script"
@@ -113,7 +108,10 @@ def podman(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _run(script: str, **kw: Any) -> str:
-    return module_build.run("kfabric", "5.14", "img", script, ["/a:/src"], **kw)
+    """Why it failed."""
+    return module_build.run(
+        "kfabric", "5.14", "img", script, ["/a:/src"], **kw
+    ).why
 
 
 class TestRun:
@@ -130,9 +128,51 @@ class TestRun:
 
     def test_a_build_that_fails_says_why(self, podman: Path) -> None:
         why = _run("seq 100; echo 'a.c:1: error' >&2; exit 2")
-        assert why.splitlines()[-2:] == ["100", "a.c:1: error"]
-        assert len(why.splitlines()) == module_build._TAIL_LINES
-        assert _run("exit 2") == "exit status 2"
+        assert why.splitlines()[-3:] == ["100", "a.c:1: error", "rc=2"]
+        assert len(why.splitlines()) == module_build._TAIL_LINES + 1
+        assert _run("exit 2") == "rc=2"
+
+    def test_one_that_is_shown(self, podman: Path, capfd: Any) -> None:
+        """ZFS, MOFED and DKMS, which the user waits for."""
+        why = _run("echo compiling; echo 'a.c:1: error' >&2; false", show=True)
+        out, err = capfd.readouterr()
+        assert out.endswith("\ncompiling\n")
+        assert err == "a.c:1: error\n"
+        assert why == "rc=1"
+
+    @pytest.mark.parametrize("show", [True, False])
+    def test_a_lost_socket(self, podman: Path, show: bool) -> None:
+        """podman on macOS can exit 126 with an EOF after the build, and
+        in the middle of it."""
+        lost = "echo 'Error: wait for container cid123: EOF' >&2; exit 126"
+        assert _run(f"true && touch /ltvm-built/yes; {lost}", show=show) == ""
+        assert _run(f"true; {lost}", show=show).endswith("rc=126")
+        # with another error than that one
+        why = _run("touch /ltvm-built/yes; exit 126", show=show)
+        assert why == "rc=126"
+
+    def test_the_kernel_goes_through_a_volume(
+        self, podman: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On macOS, where a bind mount of the tree is slow."""
+        monkeypatch.setattr(
+            build_volumes, "kernel_tree_mount", lambda tree, tag: "volume"
+        )
+        assert _run("true", kernel=(Path("/tree"), "/kernel")) == ""
+        assert "-v volume:/kernel:ro" in podman.read_text()
+
+    def test_starting_comes_after_the_wait(self, podman: Path) -> None:
+        """MOFED then deletes its last good set."""
+        seen: list[bool] = []
+        t = threading.Thread(
+            target=lambda: _run("true", starting=lambda: seen.append(True))
+        )
+        with bb.slot("lustre", want=bb._usable_cpus()):
+            t.start()
+            time.sleep(0.3)
+            assert seen == [] and not podman.exists()
+        t.join(20)
+        assert seen == [True]
 
     def test_out_of_memory(self, podman: Path) -> None:
         why = _run(f"exit {bb.OOM_EXIT}")
