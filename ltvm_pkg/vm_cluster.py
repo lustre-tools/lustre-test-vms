@@ -26,6 +26,7 @@ from . import (
     fast_copy,
     host_dump,
     interrupts,
+    node_state,
     numa_dist,
     remote_host,
     shmrdma_req,
@@ -4287,26 +4288,8 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 
-def _node_status(name: str) -> tuple[str, list[int]]:
-    """Power state and local NVMe sizes for one cluster member.
-
-    ValueError is VMInfo.load's deliberate failure on a truncated or
-    hand-edited .info; one casualty must not take out a whole listing.
-    """
-    try:
-        vm = VMInfo.load(name)
-    except VMNotFound:
-        return "missing", []
-    except ValueError:
-        return "corrupt", []
-    host = remote_host.host_of(vm)
-    if host:
-        return remote_host.state(name, host), vm.nvme_sizes
-    return ("up" if is_running(vm) else "down"), vm.nvme_sizes
-
-
 def _node_state(name: str) -> str:
-    return _node_status(name)[0]
+    return node_state.of_name(name).state
 
 
 def cmd_cluster_list(args: argparse.Namespace) -> None:
@@ -4324,6 +4307,7 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
             # "clusterA: <BROKEN: ...>" than to get nothing at all.
             clusters.append({"cluster": cname, "error": str(e)})
             continue
+        nodes = [(n, node_state.of_name(n.name)) for n in cluster.get_nodes()]
         clusters.append(
             {
                 "cluster": cname,
@@ -4332,9 +4316,10 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
                     {
                         "name": n.name,
                         "roles": list(n.roles),
-                        "state": _node_state(n.name),
+                        "state": now.state,
+                        "paused": now.paused,
                     }
-                    for n in cluster.get_nodes()
+                    for n, now in nodes
                 ],
             }
         )
@@ -4350,7 +4335,7 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
             print(f"{c['cluster']}: <BROKEN: {c['error']}>")
             continue
         summary = " ".join(
-            f"{n['name']}({'+'.join(n['roles'])},{n['state']})"
+            f"{n['name']}({'+'.join(n['roles'])},{n['paused'] or n['state']})"
             for n in c["nodes"]
         )
         print(f"{c['cluster']}: {summary} owner={c['owner_id'] or '-'}")
@@ -4376,7 +4361,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     else:
         lustre, recovered, history = wait_recovery(cluster, wait)
 
-    states = [_node_status(node.name) for node in nodes]
+    states = [node_state.of_name(node.name) for node in nodes]
+    nvme = [now.vm.nvme_sizes if now.vm else [] for now in states]
     facets: dict[str, list[str]] = {}
     for i, (node, _) in enumerate(cluster.mdt_hosts(), 1):
         facets.setdefault(node.name, []).append(f"mds{i}")
@@ -4393,7 +4379,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                         {
                             "name": node.name,
                             "ip": node.ip,
-                            "state": state,
+                            "state": now.state,
+                            "paused": now.paused,
                             "roles": list(node.roles),
                             "mdt_disks": node.mdt_disks,
                             "mdt_facets": facets.get(node.name, []),
@@ -4404,7 +4391,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "host": node.host or None,
                             "addr": node.addr or None,
                         }
-                        for node, (state, sizes) in zip(nodes, states)
+                        for node, now, sizes in zip(nodes, states, nvme)
                     ],
                     "lustre": lustre,
                     **(
@@ -4430,8 +4417,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     print(f"nodes:   {len(nodes)}")
     print()
 
-    for node, (state, sizes) in zip(nodes, states):
-        status = "running" if state == "up" else "stopped"
+    for node, now, sizes in zip(nodes, states, nvme):
         disks = ""
         if node.mdt_disks:
             disks += f" mdt={node.mdt_disks}"
@@ -4447,7 +4433,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
             disks += f" disks of {node.failover_for}"
         roles = "+".join(node.roles)
         print(
-            f"  {node.name:<20} {node.ip:<18} {status:<8} {roles:<12}{disks}",
+            f"  {node.name:<20} {node.ip:<18} {now!s:<8} {roles:<12}{disks}",
         )
     print_lustre_state(lustre)
     if recovered is False:

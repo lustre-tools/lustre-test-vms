@@ -32,6 +32,7 @@ from . import (
     kernel_store,
     lockfiles,
     mem_packing,
+    node_state,
     numa_dist,
     p2pmem,
     page_reporting,
@@ -2981,37 +2982,22 @@ def cmd_list(args: argparse.Namespace) -> None:
     claims = vm_claim.all_claims()
 
     for name in VMInfo.all_names():
-        try:
-            vm = VMInfo.load(name)
-        except VMNotFound:
-            # Race: .info file disappeared between all_names() and load().
-            # Skip this entry rather than crashing.
-            continue
-        except ValueError as exc:
-            # Corrupt int field.  VMInfo.load fails loud by design, but
-            # `ltvm list` is how a user *finds out* something is wrong;
-            # aborting the whole listing on one damaged file hides every
-            # healthy VM behind a traceback.  Report the casualty in
-            # place instead.  (Named `exc`, not `e`: the render loop
-            # below binds `e`, and Python deletes an except-name at
-            # block exit.)
+        now = node_state.of_name(name)
+        vm = now.vm
+        if now.state == "missing":
+            continue  # gone since all_names()
+        if vm is None:
             print(
-                f"warning: {name}: unreadable VM state ({exc})",
+                f"warning: {name}: unreadable VM state ({now.error})",
                 file=sys.stderr,
             )
             entries.append(
-                {"name": name, "status": "corrupt", "error": str(exc)}
+                {"name": name, "status": "corrupt", "error": now.error}
             )
             continue
-        status = "running" if is_running(vm) else "stopped"
-        # QEMU keeps the process when it pauses a guest (a full disk
-        # under it), so ask QEMU itself.
-        state = run_state(vm) if status == "running" else None
-        paused = state if state and state != "running" else None
-        if paused == vm_power.OFF:
-            paused = "off"
-        elif paused:
-            paused_vms.append((vm, paused))
+        status = "running" if now.state == "up" else "stopped"
+        if now.paused and now.paused != "off":
+            paused_vms.append((vm, now.paused))
 
         rss = _vm_rss_mb(vm) if status == "running" else None
         windows.add(vm, rss, running=status == "running")
@@ -3037,7 +3023,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "status": status,
                 # QEMU's run state when it has paused the guest
                 # ("io-error", "paused", ...); None when running or unknown
-                "paused": paused,
+                "paused": now.paused,
                 "pid": vm.pid,
                 "vcpus": vm.vcpus,
                 "backend": whpx_create.name_of(vm.backend),
@@ -3173,7 +3159,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 else f"{e['mem']}M"
             )
             cluster = f" cluster={e['cluster']}" if e["cluster"] else ""
-            shown = e.get("paused") or e["status"]
+            shown = e["paused"] or e["status"]
             if e.get("backend") == whpx.BACKEND:
                 cluster += " whpx"
             elif e.get("no_ksm"):

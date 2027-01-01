@@ -1,8 +1,8 @@
 # VM commands: create, start, stop, set, claims, crash dumps
 
 Read this before changing `vm_commands.py`, `vm_state.py`,
-`vm_claim.py`, `vm_owner.py`, `remote_host.py`, `host_dump.py`,
-`interrupts.py`, or adding a VM command.  Disks are in
+`vm_claim.py`, `vm_owner.py`, `node_state.py`, `remote_host.py`,
+`host_dump.py`, `interrupts.py`, or adding a VM command.  Disks are in
 [vm-disks.md](vm-disks.md), what QEMU is started with in
 [vm-launch.md](vm-launch.md) and [vm-devices.md](vm-devices.md), and
 whether the host has room in [memory-admission.md](memory-admission.md).

@@ -48,6 +48,10 @@ one it finds.
 
 ## Is it healthy? Recovery state
 
+`cluster status` and `cluster list` show a node whose power is cut as
+`off` and one QEMU has paused by the reason (`io-error`: a full disk).
+In `--json` both are `"state": "up"`, with the reason under `paused`.
+
 `cluster status` also shows the Lustre targets of each server, with
 their recovery state.  For each client, it lists the imports that are
 not FULL or IDLE.  `--json` gives the same data under `lustre`.  To wait

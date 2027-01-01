@@ -800,21 +800,23 @@ def node_up(vm: object) -> bool:
     """Is this VM running: its QEMU here, or on its own host?"""
     host = host_of(vm)
     if host:
-        return state(getattr(vm, "name", ""), host) == "up"
+        return state(getattr(vm, "name", ""), host)[0] == "up"
     from .qemu_run import is_running
 
     return is_running(vm)  # type: ignore[arg-type]
 
 
-def state(name: str, host: str) -> str:
-    """Whether VM *name* on *host* is "up", "down", "missing" or "unknown"."""
+def state(name: str, host: str) -> tuple[str, str | None]:
+    """NodeState's state and paused of VM *name*, from the list of *host*."""
     vms = _host_vms(host)
     if vms is None:
-        return "unknown"
+        return "unknown", None
     for vm in vms:
         if vm.get("name") == name:
-            return "up" if vm.get("status") == "running" else "down"
-    return "missing"
+            status = str(vm.get("status"))
+            known = {"running": "up", "corrupt": "corrupt"}
+            return known.get(status, "down"), vm.get("paused")
+    return "missing", None
 
 
 def node_gone(vm: object) -> bool:
@@ -822,7 +824,7 @@ def node_gone(vm: object) -> bool:
     answer says nothing about it."""
     host = host_of(vm)
     if host:
-        return state(getattr(vm, "name", ""), host) in ("down", "missing")
+        return state(getattr(vm, "name", ""), host)[0] in ("down", "missing")
     return not node_up(vm)
 
 

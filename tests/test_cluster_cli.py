@@ -34,7 +34,7 @@ from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import admission, deploy, vm_cluster
+from ltvm_pkg import admission, deploy, node_state, vm_cluster
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import (
@@ -42,7 +42,6 @@ from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
-    VMNotFound,
 )
 
 # ── helpers ──────────────────────────────────────────────
@@ -1110,12 +1109,9 @@ class TestCmdClusterListBehavior:
     ) -> None:
         _save_cluster(name="co1")
 
-        # Force is_running -> False and VMInfo.load -> a stub.
-        with (
-            patch.object(vm_cluster, "is_running", return_value=False),
-            patch.object(vm_cluster, "VMInfo") as mock_vm,
+        with patch.object(
+            node_state, "of_name", return_value=node_state.NodeState("down")
         ):
-            mock_vm.load.return_value = MagicMock()
             vm_cluster.cmd_cluster_list(argparse.Namespace())
 
         out = capsys.readouterr().out
@@ -1127,12 +1123,9 @@ class TestCmdClusterListBehavior:
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _save_cluster(name="co1")
-        with patch.object(vm_cluster, "VMInfo") as mock_vm:
-            mock_vm.load.side_effect = VMNotFound("co1-mds")
-            vm_cluster.cmd_cluster_list(argparse.Namespace())
+        vm_cluster.cmd_cluster_list(argparse.Namespace())
         out = capsys.readouterr().out
-        # Both nodes show as "missing" since VMInfo.load always raises.
-        assert "missing" in out
+        assert "co1-mds(mgs+mds,missing) co1-oss(oss,missing)" in out
 
     def test_skips_disappeared_cluster(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
@@ -1202,11 +1195,9 @@ class TestCmdClusterStatusBehavior:
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _save_cluster(name="co1")
-        with (
-            patch.object(vm_cluster, "is_running", return_value=True),
-            patch.object(vm_cluster, "VMInfo") as mock_vm,
+        with patch.object(
+            node_state, "of_name", return_value=node_state.NodeState("up")
         ):
-            mock_vm.load.return_value = MagicMock()
             vm_cluster.cmd_cluster_status(argparse.Namespace(name="co1"))
 
         out = capsys.readouterr().out
@@ -1221,15 +1212,13 @@ class TestCmdClusterStatusBehavior:
         # OSS node disk count too
         assert "ost=3" in out
 
-    def test_status_shows_stopped_when_vm_missing(
+    def test_status_says_a_vm_is_missing(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _save_cluster(name="co1")
-        with patch.object(vm_cluster, "VMInfo") as mock_vm:
-            mock_vm.load.side_effect = VMNotFound("co1-mds")
-            vm_cluster.cmd_cluster_status(argparse.Namespace(name="co1"))
+        vm_cluster.cmd_cluster_status(argparse.Namespace(name="co1"))
         out = capsys.readouterr().out
-        assert "stopped" in out
+        assert out.count(" missing ") == 2 and "stopped" not in out
 
     def test_status_standalone_mgs_shows_mgs_disk(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
