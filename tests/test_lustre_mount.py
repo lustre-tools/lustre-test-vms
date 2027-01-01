@@ -18,7 +18,14 @@ from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import deploy, lustre_mount, real_nids, vm_claim, vm_power
+from ltvm_pkg import (
+    cluster_failover,
+    deploy,
+    lustre_mount,
+    real_nids,
+    vm_claim,
+    vm_power,
+)
 from ltvm_pkg.vm_cluster import CLUSTER_BLOCK_BEGIN, generate_local_sh
 from ltvm_pkg.vm_state import (
     EXIT_ERROR,
@@ -294,7 +301,7 @@ def test_a_clusters_node_mounts_with_a_warning(
 def test_real_nids_are_not_set_on_one_node_of_a_cluster(
     guests: Guests, option: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    wanted = f"ltvm cluster llmount co1 {option}"
+    wanted = f"`ltvm cluster llmount co1 {option}`"
     assert command("llmount", "co1-oss", option) == EXIT_ERROR
     assert wanted in capsys.readouterr().err
     for words in ([option], [option, "--mount"]):
@@ -407,6 +414,10 @@ class TestTheNodesAreUp:
         self.state["co1-cli"] = "down"
         assert command("cluster", "llmount", "co1") == EXIT_UNREACHABLE
         assert not guests.sent
+        # The scripts do without it, run on another node by its own name.
+        guests.mounted["co1-mds"] = "1 1"
+        assert command("llmount", "co1-mds") == 0
+        assert command("llumount", "co1-mds") == 0
 
     def test_a_node_that_is_powered_off(
         self, both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
@@ -483,6 +494,45 @@ def test_the_nodes_are_locked_meanwhile(
             guests.sent.clear()
             assert command(*both[which]) == EXIT_ERROR
     assert "a snapshot of it is running" in capsys.readouterr().err
+    assert not guests.sent
+
+
+@pytest.mark.parametrize("argv", [["llmount"], ["llumount"]])
+def test_a_clusters_node_takes_all_of_it(
+    guests: Guests, argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression: the scripts change every node that its cfg/local.sh
+    names, while only the one that was named was claimed and locked."""
+    argv = [*argv, "co1-mds"]
+    guests.mounted["co1-mds"] = "1 1"
+    nodes = {n.name for n in load_nodes("co1").get_nodes()}
+    held: list[set[str]] = []
+    real = guests.watched
+
+    def script(*a: Any, **kw: Any) -> int:
+        held.append(set(vm_claim._held))
+        return real(*a, **kw)
+
+    guests.watched = script  # type: ignore[method-assign]
+    assert command(*argv) == 0
+    assert held == [nodes]
+    capsys.readouterr()
+    guests.sent.clear()
+
+    def check(name: str, *a: Any, **kw: Any) -> None:
+        if name == "co1-oss":
+            raise vm_claim.ClaimHeld("co1-oss is claimed")
+
+    with patch.object(vm_claim, "check", side_effect=check):
+        assert command(*argv) == EXIT_ERROR
+    assert "co1-oss is claimed" in capsys.readouterr().err
+
+    def moved(c: ClusterInfo, doing: str) -> None:
+        raise RuntimeError(f"{c.name}'s targets moved")
+
+    with patch.object(cluster_failover, "require_no_moved_facets", moved):
+        assert command(*argv) == EXIT_ERROR
+    assert "co1's targets moved" in capsys.readouterr().err
     assert not guests.sent
 
 

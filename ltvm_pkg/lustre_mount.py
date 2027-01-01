@@ -47,6 +47,7 @@ from .vm_state import (
     EXIT_UNREACHABLE,
     ClusterInfo,
     ClusterNode,
+    ClusterNotFound,
     VMInfo,
     lustre_libdir,
 )
@@ -291,10 +292,14 @@ def working_on(
     keeps those off until it ends.  What has to start before such work
     and stop after it goes here.  A build does not: it runs on the host,
     for minutes, and needs nothing of the nodes.
+
+    On a node of a cluster it works on the whole cluster, though only the
+    node itself has to be running: the scripts do without another one.
     """
-    names = names or [n.name for n in c.get_nodes()]
+    own = names or [n.name for n in c.get_nodes()]
+    names = names or [n.name for n in whole(c).get_nodes()]
     vm_claim.require_all(names, "deploy to" if doing == "deploy" else doing)
-    _require_up(c, names)
+    _require_up(c, own)
     with _in_hand(names, doing):
         yield
 
@@ -327,26 +332,38 @@ def _require_up(c: ClusterInfo, names: list[str]) -> None:
         die("\n  ".join(off), EXIT_UNREACHABLE)
 
 
+def whole(c: ClusterInfo) -> ClusterInfo:
+    """The cluster that the VM *c* is a node of, or else *c*: what a mount
+    or an unmount on it changes, as its cfg/local.sh names all nodes."""
+    name = admission._clusters().get(c.name) if c.single else None
+    if name:
+        # Not there yet while it is being created.
+        with contextlib.suppress(ClusterNotFound):
+            return ClusterInfo.load(name)
+    return c
+
+
 def warn_of_cluster(
     c: ClusterInfo, real: bool | None, mounts: bool = True
 ) -> None:
-    """Say so if a VM to mount on is a node of a cluster.
-
-    Its cfg/local.sh names the other nodes, so llmount.sh mounts on all of
-    them.  Run on a server, it mounts a client there too.  Real NIDs are
-    one setting of the whole cluster, so *real*, the option, is refused.
+    """Say so if a VM to mount on is a node of a cluster: llmount.sh mounts
+    all of it, and run on a server it mounts a client there too.  Real
+    NIDs are one setting of every node, so *real*, the option, is refused.
     """
-    cluster = admission._clusters().get(c.name) if c.single else None
-    if cluster and real is not None:
+    cluster = whole(c)
+    if cluster is c:
+        return
+    if real is not None and len(cluster.get_nodes()) > 1:
         option = "--real-nids" if real else "--no-real-nids"
         die(
-            f"{c.name} is a node of cluster {cluster}, and {option} is for a "
-            f"whole cluster: ltvm cluster llmount {cluster} {option}"
+            f"{c.name} is a node of cluster {cluster.name}, and {option} is "
+            f"for all of its nodes: give it with {cluster.name}, as in "
+            f"`ltvm cluster llmount {cluster.name} {option}`"
         )
-    if cluster and mounts:
+    if mounts:
         print(
-            f"warning: {c.name} is a node of cluster {cluster}; to mount the "
-            f"cluster use `ltvm cluster llmount {cluster}`",
+            f"warning: {c.name} is a node of cluster {cluster.name}; to "
+            f"mount the cluster use `ltvm cluster llmount {cluster.name}`",
             file=sys.stderr,
         )
 
@@ -692,7 +709,7 @@ def mount(
     """
     from .cluster_failover import require_no_moved_facets
 
-    require_no_moved_facets(c, "mount")
+    require_no_moved_facets(whole(c), "mount")
     os_family = os_family or _family(c)
     libdir = lustre_libdir(os_family)
     _write_config(c, os_family)
@@ -804,7 +821,7 @@ def unmount(c: ClusterInfo, timeout: int | None = None) -> None:
     """
     from .cluster_failover import require_no_moved_facets
 
-    require_no_moved_facets(c, "unmount")
+    require_no_moved_facets(whole(c), "unmount")
     libdir = lustre_libdir(_family(c))
     node = c.local_node()
     watch = _NodeWatch([n.name for n in c.get_nodes()])

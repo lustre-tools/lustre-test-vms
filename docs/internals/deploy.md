@@ -63,9 +63,12 @@ outside: it runs on the host and needs nothing of the nodes.
 `llmount` of a VM that is a node of a cluster mounts the whole cluster, as
 its cfg/local.sh names every node.  It warns and names the cluster's
 command (`warn_of_cluster`), which is the better one: llmount.sh run on a
-server also mounts a client there, and only the named node is asked,
-locked and checked.  Its targets are on other nodes, so they are not
-counted.  `llumount` of a node takes the whole cluster down.
+server also mounts a client there, and only the named node is asked and
+checked.  Its targets are on other nodes, so they are not counted.
+`llumount` of a node takes the whole cluster down.  Both claim and lock
+every node (`whole`), though only the named one has to be running: the
+scripts do without another.  Real NIDs are one setting of all nodes, so
+one node does not take the option.
 
 A suite run mounts inside the guest, through auster, and not here.  It
 shares the shell of the steps: `configure_vm`, `take_down_script`,

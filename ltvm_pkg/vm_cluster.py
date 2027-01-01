@@ -3683,8 +3683,10 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     # the new Lustre under the old record.
     # One connection to each node for all of it, up to the mount.
     hosts = [VMInfo.load(name).ssh_host for name in scope.names]
-    # A mount is on every node, whichever were deployed to.
-    names = None if args.mount else scope.names
+    # A mount is on every node, whichever were deployed to, and real NIDs
+    # are set on every node.
+    all_nodes = args.mount or getattr(args, "real_nids", None) is not None
+    names = None if all_nodes else scope.names
     with (
         lustre_mount.working_on(cluster, "deploy", names),
         fast_copy.sessions(hosts, step_timeout()) as close_sessions,

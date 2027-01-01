@@ -369,6 +369,7 @@ def test_lustre_is_mounted_in_one_place() -> None:
 # For each of mount()'s steps, what suite_run.py does it with, or after a
 # "no: " why it does not.
 SUITE_RUN = {
+    "whole": "no: a suite on a cluster's node has always run",
     "require_no_moved_facets": "require_no_moved_facets",
     "_family": "_os_family_for_vm",
     "lustre_libdir": "lustre_libdir",

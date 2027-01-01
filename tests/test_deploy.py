@@ -1967,6 +1967,23 @@ class TestCmdDeployMountAndKver:
             said = "ltvm cluster llmount co1" in capsys.readouterr().err
             assert said is args.mount
 
+    def test_a_refused_deploy_leaves_no_claim(
+        self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from ltvm_pkg import cli as cli_mod
+        from ltvm_pkg import vm_claim
+
+        _make_vm(name="co1-single", ip="10.0.0.25").save()
+        args = _deploy_args(vm="co1-single", lustre_tree="/x", mount=False)
+        args.real_nids = True
+        with (
+            patch.object(vm_claim, "auto_claim") as claim,
+            pytest.raises(SystemExit),
+        ):
+            cli_mod.cmd_deploy(args)
+        assert "--real-nids needs --mount" in capsys.readouterr().err
+        claim.assert_not_called()
+
     def test_mount_timeout_reaches_llmount(
         self, tmp_sockets: Path, tmp_path: Path
     ) -> None:

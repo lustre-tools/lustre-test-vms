@@ -1155,14 +1155,18 @@ def _record_deploy(
 def cmd_deploy(args: argparse.Namespace) -> int:
     """Build and deploy Lustre to a VM, and mount it with --mount."""
     from ltvm_pkg import lustre_mount
-    from ltvm_pkg.vm_state import load_nodes
+    from ltvm_pkg.vm_state import VMNotFound, load_nodes
 
     use_json = args.json
+    try:
+        node = load_nodes(args.vm, "vm")
+    except VMNotFound as e:
+        return _error(str(e), use_json)
+    # A refused deploy must not leave a claim.
+    lustre_mount.before_deploy(node, args)
     vm = _claim_vm(args)
     if isinstance(vm, int):
         return vm
-    node = load_nodes(vm.name, "vm")
-    lustre_mount.before_deploy(node, args)
     guest = _resolve_guest(args, vm)
     if isinstance(guest, int):
         return guest
@@ -1193,7 +1197,9 @@ def cmd_deploy(args: argparse.Namespace) -> int:
     rc = _prepare_staging(args, guest, source, opts, staging)
     if rc != EXIT_OK:
         return rc
-    with lustre_mount.working_on(node, "deploy"):
+    # A mount is on all of a cluster, if the VM is a node of one.
+    names = None if args.mount else [vm.name]
+    with lustre_mount.working_on(node, "deploy", names):
         shipped = _send_to_vm(args, guest, source, opts, staging)
         if isinstance(shipped, int):
             return shipped
