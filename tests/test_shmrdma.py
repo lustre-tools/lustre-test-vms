@@ -2779,7 +2779,7 @@ def test_cluster_create_refuses_before_any_node(
             ),
         ),
         patch.object(vm_cluster, "_create_one_node") as create,
-        patch.object(vm_cluster, "_require_cluster_memory") as memory,
+        patch.object(vm_cluster, "_node_memory") as memory,
     ):
         rc = ns.func(ns)
     assert rc != 0

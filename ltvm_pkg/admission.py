@@ -637,7 +637,7 @@ def _live_shortfall(
     fixed = packing is not None and macos_fixed(packing, vm.owner_id, vm.name)
     mems = [v.mem if fixed else v.fork_mb or v.mem for v in (vm, *others)]
     unmerged = [v.unmerged_ram for v in (vm, *others)]
-    asked = sum(v.mem for v in (vm, *others))
+    asked = [v.mem for v in (vm, *others)]
     verdict = live_admits(
         mems,
         unmerged,
@@ -652,10 +652,10 @@ def _live_shortfall(
     fits, need, headroom, live = verdict
     if fits:
         return None
-    lines = [f"not enough free host memory to start VM '{vm.name}' now"]
+    lines = [f"not enough free host memory to start {_named(vm, others)} now"]
     if live.pressure:
         lines.append(f"  memory pressure: {live.describe_pressure()}")
-    lines.append(f"  requested:    {asked} MiB")
+    lines.append(_requested(vm, others, asked))
     if packing is not None and packing.pooled and not fixed:
         pool, _ = pooled_room(
             mems,
@@ -668,7 +668,7 @@ def _live_shortfall(
             reclaim=reclaim,
         )
         lines += pool.describe()
-    elif need != asked:
+    elif need != sum(asked):
         lines.append(
             f"  expected:     {need} MiB at its peak ([memory] packing = "
             "measured)"
@@ -737,13 +737,14 @@ def _fixed_shortfall(
     ):
         return None
     limit, counted = fixed_count(budget, vm.name)
-    need = sum(v.mem for v in (vm, *others))
+    mems = [v.mem for v in (vm, *others)]
+    need = sum(mems)
     used = sum(mb for _, mb in counted)
     if used + need <= limit:
         return None
     lines = [
-        f"not enough host memory to start VM '{vm.name}'",
-        f"  requested:    {need} MiB",
+        f"not enough host memory to start {_named(vm, others)}",
+        _requested(vm, others, mems),
         f"  already used: {used} MiB by VMs no suite queue may evict and "
         "the podman machine",
         f"  host budget:  {limit} MiB ({budget.source} {budget.total_mb} "
@@ -759,6 +760,20 @@ def _fixed_shortfall(
     ]
     podman = sum(mb for n, mb in counted if n.startswith(PODMAN_LABEL))
     return _Shortfall("\n".join(lines), podman + need <= limit)
+
+
+def _named(vm: VMInfo, others: Sequence[VMInfo]) -> str:
+    """The VMs that start together, as a message names them."""
+    return f"VM '{vm.name}'" + (f" and {len(others)} more" if others else "")
+
+
+def _requested(vm: VMInfo, others: Sequence[VMInfo], mems: list[int]) -> str:
+    """The memory they ask for, and each one's when there are several."""
+    line = f"  requested:    {sum(mems)} MiB"
+    if others:
+        each = zip((vm, *others), mems, strict=True)
+        line += f" ({', '.join(f'{v.name} {mb}' for v, mb in each)})"
+    return line
 
 
 def _memory_shortfall(
@@ -783,7 +798,7 @@ def _memory_shortfall(
     still fit the budget itself.
     """
     sizes = [v.fork_mb or v.mem for v in (vm, *others)]
-    needed_mb, largest_mb = sum(sizes), max(sizes)
+    largest_mb = max(sizes)
     budget = host_memory.memory_budget(qemu_scope._guest_cgroup(vm))
     if budget is None:
         # Can't read /proc/meminfo (non-Linux test host?); skip the
@@ -812,8 +827,8 @@ def _memory_shortfall(
     podman_mb = sum(machines)
     vm_count = len(running) - len(machines)
     lines = [
-        f"not enough host memory to start VM '{vm.name}'",
-        f"  requested:    {needed_mb} MiB",
+        f"not enough host memory to start {_named(vm, others)}",
+        _requested(vm, others, sizes),
         f"  already used: {committed_mb} MiB across {vm_count} running "
         f"VM(s)"
         + (f" and {len(machines)} podman machine(s)" if machines else ""),
@@ -854,7 +869,8 @@ def _memory_shortfall(
         lines.append("")
         lines.append(
             "no other VMs are running -- try a smaller --mem value, "
-            "or free host memory."
+            + ("fewer nodes, " if others else "")
+            + "or free host memory."
         )
     from . import host_ksm
 
@@ -899,7 +915,7 @@ def _cpu_shortfall(
     busy = psi is not None and psi > packing.cpu_psi
     if used + vcpus <= limit and not busy:
         return None
-    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    lines = [f"not enough host CPU to start {_named(vm, others)} now"]
     if busy:
         lines.append(
             f"  CPU pressure: PSI some avg10 {psi:g}% "
@@ -971,7 +987,7 @@ def _pooled_cpu_shortfall(
     pressed = psi is not None and psi > packing.cpu_psi
     if not over_busy and not pressed and used + vcpus <= limit:
         return None
-    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    lines = [f"not enough host CPU to start {_named(vm, others)} now"]
     if burned is not None:
         lines.append(
             f"  host busy:    {burned:.1f} of {cpus} CPUs, and the new "
@@ -1122,7 +1138,7 @@ def _admit(
     refusal = ""
     started = False
     begun = time.monotonic()
-    what = f"VM '{vm.name}'" + (f" and {len(others)} more" if others else "")
+    what = _named(vm, others)
     with host_wait.Wait("vm", what, wait_seconds, _MEMORY_POLL_SECONDS) as wait:
         try:
             while True:

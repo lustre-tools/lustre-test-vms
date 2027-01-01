@@ -20,23 +20,19 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from . import (
-    admission,
     fast_copy,
     host_dump,
-    host_memory,
     interrupts,
     numa_dist,
-    refusal_log,
     remote_host,
     shmrdma_req,
     vm_claim,
     vm_net,
     whpx_create,
 )
-from . import guest_reclaim as _reclaim
 from .admission import room_for
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
@@ -1533,148 +1529,20 @@ def _require_cluster_disk(
     return False
 
 
-def _require_cluster_memory(
+def _node_memory(
     node_specs: list[ClusterNode],
     mem: int | None,
     node_targets: dict[str, str | None],
     os_target: str | None,
-    wait_seconds: int,
-    unmerged_ram: bool = False,
-    owner_id: str | None = None,
-    reclaim: bool = False,
-    backend: str = "",
-    p2pmem: str = "",
 ) -> dict[str, int]:
-    """Refuse a cluster whose nodes cannot all start, before any does.
-    Each node's memory (MiB); empty when it cannot be told here.
-
-    Each node's create checks only its own memory, so a cluster too big
-    for the budget built the first nodes, failed the next and rolled
-    them all back.  With --wait the running VMs may yet stop, so only
-    a cluster too big for an idle host is refused.
-    """
-    from .target_config import TargetConfig
-
-    if backend:
-        whpx_create.cluster_memory(
-            node_specs, mem, node_targets, os_target, p2pmem, wait_seconds
+    """Each node's memory (MiB); empty when a target's default cannot be
+    told here, which leaves each node's own create to check it."""
+    try:
+        return whpx_create.cluster_sizes(
+            node_specs, mem, node_targets, os_target
         )
+    except (ValueError, FileNotFoundError):
         return {}
-    budget = host_memory.guest_memory_budget()
-    if budget is None:
-        return {}
-    sizes: dict[str, int] = {}
-    for node in node_specs:
-        if mem is not None:
-            sizes[node.name] = mem
-            continue
-        target = node_targets.get(node.name) or os_target or DEFAULT_TARGET
-        try:
-            sizes[node.name] = TargetConfig(target).default_mem
-        except (ValueError, FileNotFoundError):
-            return {}
-    need = sum(
-        host_memory.charged_mb(m, unmerged_ram, budget.overcommit)
-        for m in sizes.values()
-    )
-    # Waiting can stop VMs, but not shrink the podman machine.
-    running = (
-        host_memory.podman_machine_memory()
-        if wait_seconds
-        else admission.running_vm_memory(overcommit=budget.overcommit)
-    )
-    used = sum(m for _, m in running)
-    limit = budget.limit_mb
-    describe = budget.describe()
-    fixed = budget.packing is not None and admission.macos_fixed(
-        budget.packing, owner_id
-    )
-    if fixed:
-        describe = f"{budget.source} {budget.total_mb} MiB less the reserve"
-        limit, counted = admission.fixed_count(budget)
-        need = sum(sizes.values())
-        if not wait_seconds:
-            running, used = counted, sum(m for _, m in counted)
-
-    def refuse(message: str) -> NoReturn:
-        refusal_log.note(
-            sizes, sum(sizes.values()), owner_id, "memory", message
-        )
-        die(message)
-
-    biggest = max(sizes.values(), default=0)
-    if biggest <= budget.budget_mb and used + need <= limit:
-        # Each node's create checks live memory for itself only, so
-        # without --wait the last nodes found no room and rolled the
-        # first back.
-        verdict = (
-            None
-            if wait_seconds
-            else admission.live_admits(
-                list(sizes.values()),
-                unmerged_ram,
-                kind="node",
-                owner=owner_id,
-                reclaim=reclaim,
-            )
-        )
-        if verdict is None:
-            return sizes
-        fits, total, headroom, live = verdict
-        if fits:
-            return sizes
-        refuse(
-            f"not enough free host memory for the cluster's "
-            f"{len(node_specs)} nodes now\n"
-            f"  requested:    {total} MiB\n"
-            f"  room:         {max(0, headroom)} MiB of "
-            f"{(live.compressible_mb if fixed else 0) or live.available_mb} "
-            "MiB available"
-            + (
-                f"\n  memory pressure: {live.describe_pressure()}"
-                if live.pressure
-                else ""
-            )
-            + "\n  running VMs and other programs hold this memory; close "
-            "programs, stop VMs, or --wait SECONDS"
-        )
-    lines = [
-        f"not enough memory for the cluster's {len(node_specs)} nodes",
-        f"  requested:    {need} MiB ({', '.join(f'{n} {m}' for n, m in sizes.items())})",
-        f"  host budget:  {limit} MiB ({describe}"
-        + (
-            f", overcommit {budget.overcommit:g}"
-            if budget.overcommit != 1.0 and not fixed
-            else ""
-        )
-        + ")",
-    ]
-    vms = [
-        (n, m) for n, m in running if not n.startswith(host_memory.PODMAN_LABEL)
-    ]
-    machines = [
-        (n, m) for n, m in running if n.startswith(host_memory.PODMAN_LABEL)
-    ]
-    for label, entries in (
-        ("running VM(s)", vms),
-        ("podman machine(s)", machines),
-    ):
-        if entries:
-            lines.append(
-                f"  already used: {sum(m for _, m in entries)} MiB across "
-                f"{len(entries)} {label}: "
-                + ", ".join(
-                    f"{n} {m}" for n, m in sorted(entries, key=lambda x: -x[1])
-                )
-            )
-    hints = ["pass a smaller --mem", "create fewer nodes"]
-    if vms:
-        hints.insert(0, "stop VMs")
-        hints.append("--wait SECONDS for running VMs to stop")
-    if machines:
-        hints.append("podman machine set --memory MiB (stop it first)")
-    lines.append("  " + ", ".join(hints[:-1]) + ", or " + hints[-1])
-    refuse("\n".join(lines))
 
 
 def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
@@ -2059,11 +1927,11 @@ def _admit_cluster(
     placement: _Placement,
     common: _CommonOptions,
 ) -> tuple[list[VMInfo], set[str]]:
-    """Die unless this host has the memory and disk for the cluster, or
-    gets them within --wait.
+    """Die unless this host has the disk for the cluster, or gets it
+    within --wait.
 
-    Returns the VMs that room_for() is to hold room for, and the names
-    of the nodes forked from a shared boot.
+    Returns the VMs that room_for() is to hold memory for, or refuse the
+    cluster, and the names of the nodes forked from a shared boot.
     """
     vm = common.vm
     wait_seconds: int = getattr(args, "wait", 0)
@@ -2080,18 +1948,15 @@ def _admit_cluster(
         init_on_free=vm.init_on_free,
         kdump=vm.kdump,
     )
-    node_mem = _require_cluster_memory(
-        [n for n in nodes if not placement.hosts.get(n.name)],
-        vm.mem,
-        options.own_targets,
-        options.target,
-        wait_seconds,
-        unmerged_ram=counted.no_ksm,
-        owner_id=common.owner_id,
-        reclaim=_reclaim.expected(counted),
-        backend=common.backend,
-        p2pmem=vm.p2pmem,
-    )
+    local = [n for n in nodes if not placement.hosts.get(n.name)]
+    sizes = (vm.mem, options.own_targets, options.target)
+    node_mem: dict[str, int] = {}
+    if common.backend:
+        # Its QEMUs are Windows processes: room_for() leaves them out, and
+        # Windows says what memory it has.
+        whpx_create.cluster_memory(local, *sizes, vm.p2pmem, wait_seconds)
+    else:
+        node_mem = _node_memory(local, *sizes)
 
     from . import disk_floor
 
@@ -2112,9 +1977,7 @@ def _admit_cluster(
         ),
         room=whpx_create.disk_room(
             common.backend,
-            lambda: whpx_create.cluster_sizes(
-                nodes, vm.mem, options.own_targets, options.target
-            ),
+            lambda: whpx_create.cluster_sizes(nodes, *sizes),
         ),
     )
     peers = {name for group in groups for name in group} if use_boot else set()

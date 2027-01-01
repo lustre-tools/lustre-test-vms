@@ -1582,7 +1582,7 @@ def test_cluster_boot_selection_and_cleanup(monkeypatch, mode):
     )
     monkeypatch.setattr(
         vm_cluster,
-        "_require_cluster_memory",
+        "_node_memory",
         lambda nodes, *a, **kw: {n.name: 1536 for n in nodes},
     )
     monkeypatch.setattr(
