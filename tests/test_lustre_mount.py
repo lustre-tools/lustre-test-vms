@@ -13,6 +13,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,7 @@ from ltvm_pkg import (
     deploy,
     lustre_mount,
     real_nids,
+    remote_host,
     vm_claim,
     vm_power,
 )
@@ -706,6 +708,93 @@ class TestTheNodesAreWatched:
         assert "partly mounted" in err
         assert f"ltvm {' '.join(self.mount)} --timeout" in err
 
+    def test_a_cleanup_that_did_not_end_is_no_mount(
+        self, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: llmount.sh then formatted disks that the cleanup was
+        still at work on."""
+        self.scripts = {
+            "llmountcleanup.sh": "exec sleep 30",
+            "llmount.sh": "echo never >&2",
+        }
+        assert command(*self.mount, "--timeout", "1") == EXIT_TIMEOUT
+        err = capfd.readouterr().err
+        assert "llmountcleanup.sh timed out after 1s" in err
+        assert f"ltvm {' '.join(self.mount)} --timeout" in err
+
+        self.guests.up = set()
+        late = subprocess.TimeoutExpired("ssh", 1)
+        lost = subprocess.CompletedProcess([], 255, "", "connection lost")
+        for answer, status, says in (
+            (late, EXIT_TIMEOUT, "timed out"),
+            (lost, 1, f"failed on {self.node} (rc=255)"),
+        ):
+            self.guests.instead = lambda name, cmd, answer=answer: (
+                answer if "dmsetup" in cmd else None
+            )
+            assert command(*self.mount) == status
+            err = capfd.readouterr().err
+            assert f"the cleanup before a mount {says}" in err
+            assert "never" not in err
+
+    @pytest.fixture
+    def clock(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        """Time for the watch is the size of this file, in seconds."""
+        path = tmp_path / "clock"
+        path.write_text("")
+        now = SimpleNamespace(monotonic=lambda: float(path.stat().st_size))
+        monkeypatch.setattr(lustre_mount, "time", now)
+        return path
+
+    def test_the_cleanup_and_the_mount_share_the_limit(
+        self, clock: Path, capfd: pytest.CaptureFixture[str]
+    ) -> None:
+        takes_60s = f"printf %60s >> {clock}"
+        self.scripts = {
+            "llmountcleanup.sh": takes_60s,
+            "llmount.sh": f"echo began; {takes_60s}",
+        }
+        assert command(*self.mount, "--timeout", "100") == EXIT_TIMEOUT
+        out, err = capfd.readouterr()
+        assert "began" in out
+        assert "llmount.sh timed out after 100s" in err
+        assert command(*self.mount, "--timeout", "130") == 0
+
+    def test_a_script_that_ends_too_late_has_timed_out(
+        self, clock: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: the time left was from before the look at the
+        nodes, which may have to ask another host."""
+        watch = lustre_mount._NodeWatch([self.node], 100)
+
+        def slow(script: str) -> None:
+            clock.write_text("x" * 200)
+
+        monkeypatch.setattr(watch, "check", slow)
+        self.scripts["llmount.sh"] = (
+            f"until [ -s {clock} ]; do sleep 0.01; done"
+        )
+        with pytest.raises(subprocess.TimeoutExpired):
+            watch.run(self.node, "bash llmount.sh", "llmount.sh")
+
+    def test_another_host_is_not_waited_for_past_the_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        waits: list[float] = []
+
+        def ask(host: str, args: list[str], *, timeout: float) -> Any:
+            waits.append(timeout)
+            raise subprocess.TimeoutExpired("ssh", timeout)
+
+        monkeypatch.setattr(remote_host, "host_of", lambda vm: "h")
+        monkeypatch.setattr(remote_host, "run_host_ltvm", ask)
+        monkeypatch.setattr(remote_host, "_LISTS", {})
+        monkeypatch.setattr(remote_host.ConsoleWatch, "PERIOD", 0.0)
+        watch = lustre_mount._NodeWatch([self.node], 5)
+        waits.clear()
+        watch.check("llmount.sh")
+        assert len(waits) == 2 and max(waits) <= 5
+
     def test_an_earlier_panic_is_not_this_mounts(self) -> None:
         assert command(*self.mount) == 0
         # ssh itself notices a guest that is gone.
@@ -722,8 +811,8 @@ class TestTheNodesAreWatched:
     ) -> None:
         """--json was ignored: the script's output was all of stdout.  The
         document has the script's status; ltvm's own is 1."""
-        for script in self.scripts:
-            self.scripts[script] = f"echo script output; exit {rc}"
+        script = ("llmount.sh", "llmountcleanup.sh")[which]
+        self.scripts[script] = f"echo script output; exit {rc}"
         # capfd's own sys.stdout does not go through fd 1.
         monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
         argv = (self.mount, self.unmount)[which]

@@ -30,8 +30,9 @@ way.
 On a loaded host the deploy's limits are about progress, not totals: the
 copy stops only after 10 minutes without moving a byte, and each guest
 step (depmod, ldconfig, writing cfg/local.sh) may take 10 minutes;
-`LTVM_DEPLOY_TIMEOUT=<seconds>` changes both. llmount.sh gets 3 minutes
-plus 1 per target, 3 per target on ZFS. `--mount-timeout <seconds>`
+`LTVM_DEPLOY_TIMEOUT=<seconds>` changes both. A mount, with the cleanup
+of an earlier one, gets 3 minutes plus 1 per target, 3 per target on ZFS.
+`--mount-timeout <seconds>`
 overrides it on a deploy, and `--timeout <seconds>` on `ltvm llmount` and
 `ltvm cluster llmount`, which also retry a mount that ran out.
 

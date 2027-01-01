@@ -34,25 +34,25 @@ came to the others months later, or never.
 
 A mount goes like this:
 
-1. Write a single VM's disks and LNet into its cfg/local.sh
+1. Ask every node, in one ssh each, whether Lustre is loaded or mounted,
+   and the node that runs llmount.sh what its cfg/local.sh will set up
+   (`_look`).  The time limit and the check in step 4 both come from
+   that, so no command has to pass an OST count or a backend along.  The
+   same ssh first writes a single VM's disks and LNet into that file
    (`deploy.configure_vm`).  A cluster's block comes only from `cluster
    deploy`.
-2. Ask every node, in one ssh each, whether Lustre is loaded or mounted,
-   and the node that runs llmount.sh what its cfg/local.sh will set up
-   (`_look`).  The time limit and the check in step 5 both come from
-   that, so no command has to pass an OST count or a backend along.
-3. Take down what is up, as an unmount does, then sweep every node
+2. Take down what is up, as an unmount does, then sweep every node
    (`_take_down`).
    If real NIDs are to go on or off, the same ssh writes that, while no
    Lustre module is loaded (`_real_nids`).
-4. Run llmount.sh (`_llmount` has the command).
-5. Count what is mounted, check that it uses real NIDs if they are on,
+3. Run llmount.sh (`_llmount` has the command).
+4. Count what is mounted, check that it uses real NIDs if they are on,
    and drop the page cache (`_check`).
    llmount.sh's exit status alone proves nothing: master's prints its
    usage and exits 0 on an option it does not know.
 
-While a script runs, `_NodeWatch` ends it when a node panics or its QEMU
-exits.
+`_NodeWatch` ends the scripts of steps 2 and 3 when a node panics or its
+QEMU exits, and has the one time limit for both steps.
 
 `working_on()` goes around every deploy, mount and unmount.  It checks the
 claims and that the nodes are up, and holds their deploy locks, so a

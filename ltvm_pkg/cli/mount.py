@@ -109,8 +109,9 @@ def add_parsers(
             "--timeout",
             type=int,
             default=None,
-            help="Time limit for llmount.sh in seconds (default: 3 minutes "
-            "plus 1 per target, or 3 on ZFS; 300 for an unmount)"
+            help="Time limit in seconds for the cleanup and llmount.sh "
+            "together (default: 3 minutes plus 1 per target, or 3 on ZFS; "
+            "300 for an unmount)"
             if mounts
             else "Time limit in seconds (default: 300)",
         )

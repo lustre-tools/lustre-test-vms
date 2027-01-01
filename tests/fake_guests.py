@@ -106,10 +106,10 @@ class Guests:
         node: str,
         command: str,
         script: str,
-        timeout: int,
         *,
         quiet: bool = False,
     ) -> int:
+        timeout = watch.limit
         self.sent.append((node, command, timeout))
         self.ran.append((script, node, command, timeout))
         self._write(node, command)

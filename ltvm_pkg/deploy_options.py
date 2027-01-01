@@ -67,8 +67,9 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
         ("--mount-timeout",),
         type=int,
         metavar="SECONDS",
-        help="Time limit for llmount.sh under --mount (default: 3 "
-        "minutes plus 1 per target, 3 per target on ZFS)",
+        help="Time limit for --mount, the cleanup before llmount.sh "
+        "included (default: 3 minutes plus 1 per target, 3 per target on "
+        "ZFS)",
     ),
     real_nids.OPTION,
     Option(

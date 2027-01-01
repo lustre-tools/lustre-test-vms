@@ -120,13 +120,14 @@ _COUNT_MOUNTS = (
 
 
 class _NodeWatch:
-    """Ends a cluster-wide script when a node dies.
+    """Ends a cluster-wide script when a node dies, and all that a command
+    runs when *limit* seconds are over.
 
     The scripts wait on a node that stopped answering for as long as they
     are let, and ssh does not notice that its own guest rebooted.
     """
 
-    def __init__(self, names: list[str]) -> None:
+    def __init__(self, names: list[str], limit: int) -> None:
         self.nodes: list[
             tuple[VMInfo, host_dump.Console | remote_host.ConsoleWatch]
         ] = []
@@ -140,22 +141,32 @@ class _NodeWatch:
             except OSError:
                 size = 0
             self.nodes.append((vm, host_dump.Console(vm.log_path, size)))
+        self.limit = limit
+        self.deadline = time.monotonic() + limit
+
+    def left(self) -> float:
+        """The seconds until the limit, 0 once it is over."""
+        return max(0.0, self.deadline - time.monotonic())
 
     def check(self, script: str) -> None:
         """Die if a node panicked since the watch began, or its QEMU
         exited.  For one thread only: a console's saw() uses up the
         marker it finds."""
         for vm, console in self.nodes:
-            if console.saw(host_dump.PANIC_MARKER):
+            if isinstance(console, remote_host.ConsoleWatch):
+                # A host that does not answer must not hold up the limit.
+                wait = min(60, max(1, self.left()))
+                panicked = console.saw(host_dump.PANIC_MARKER, wait)
+                gone = remote_host.node_gone(vm, wait)
+            else:
+                panicked = console.saw(host_dump.PANIC_MARKER)
+                gone = not is_running(vm)
+            if panicked:
                 die(
                     f"{vm.name} panicked during {script}\n"
                     f"  `ltvm vm console-log {vm.name}` shows the panic and "
                     f"`ltvm vm crash-collect {vm.name}` collects the vmcore"
                 )
-            if remote_host.host_of(vm):
-                gone = remote_host.node_gone(vm)
-            else:
-                gone = not is_running(vm)
             if gone:
                 die(
                     f"{vm.name}'s QEMU exited during {script}\n"
@@ -163,39 +174,33 @@ class _NodeWatch:
                 )
 
     def run(
-        self,
-        node: str,
-        command: str,
-        script: str,
-        timeout: int,
-        *,
-        quiet: bool = False,
+        self, node: str, command: str, script: str, *, quiet: bool = False
     ) -> int:
         """Run *command* on *node* and return its status; raises
-        TimeoutExpired."""
+        TimeoutExpired unless it ends within the limit."""
         argv = sshpass_ssh_argv(
             _ssh_host(node), command, extra_opts=SSH_KEEPALIVE_OPTS
         )
         out = subprocess.DEVNULL if quiet else None
-        deadline = time.monotonic() + timeout
         with subprocess.Popen(argv, stdout=out, stderr=out) as p:
             try:
                 while True:
-                    left = deadline - time.monotonic()
                     with contextlib.suppress(subprocess.TimeoutExpired):
-                        p.wait(timeout=max(0, min(1, left)))
+                        p.wait(timeout=min(1, self.left()))
+                    # Before the check, which takes time of its own.
+                    late = not self.left()
                     self.check(script)
+                    if late:
+                        raise subprocess.TimeoutExpired(argv, self.limit)
                     if p.returncode is not None:
                         return p.returncode
-                    if left <= 0:
-                        raise subprocess.TimeoutExpired(argv, timeout)
             except BaseException:
                 p.kill()
                 raise
 
 
 def llmount_timeout(targets: int, *, zfs: bool = False) -> int:
-    """A time limit for llmount.sh that grows with what it formats.
+    """A time limit for a mount that grows with what llmount.sh formats.
 
     Each target is formatted and mounted in turn, and on ZFS each is a
     zpool create as well: 1 MDT and 4 OSTs took 10 minutes on a loaded
@@ -478,15 +483,11 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
 
 
 def _take_down(
-    c: ClusterInfo,
-    libdir: str,
-    watch: _NodeWatch,
-    up: list[str],
-    limit: int,
-    then: str,
+    c: ClusterInfo, libdir: str, watch: _NodeWatch, up: list[str], then: str
 ) -> None:
     """Take down what an earlier mount left, free the disks, and run
-    *then* on every node.
+    *then* on every node.  Dies if any of it does not end, as nothing may
+    be formatted while it goes on.
 
     As an unmount does it, from the same node, when any node has Lustre
     up; its test-framework setup alone takes a second.  Then every node
@@ -496,30 +497,42 @@ def _take_down(
     local = c.local_node().name
     others = [n.name for n in c.get_nodes() if n.name != local]
     print(f"Cleaning up previous Lustre state on {c.name}...", flush=True)
+    # Each node's status, or None if it ran out of time.  Nothing in the
+    # scripts fails but ssh and *then*.
+    ended: dict[str, int | None] = {}
     if up:
         deploy.unmount_clients(others)
         script = f"{premount_cleanup_script(libdir)}; {then}"
         try:
-            watch.run(local, script, "llmountcleanup.sh", limit, quiet=True)
-        except subprocess.TimeoutExpired:
-            print(
-                f"  warning: llmountcleanup.sh has not ended in {limit}s "
-                f"on {local}",
-                file=sys.stderr,
+            ended[local] = watch.run(
+                local, script, "llmountcleanup.sh", quiet=True
             )
+        except subprocess.TimeoutExpired:
+            _timed_out(c, watch, local, "llmountcleanup.sh", "llmount")
     else:
         others.append(local)
 
-    def sweep(name: str) -> None:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            run_ssh(
+    def sweep(name: str) -> int | None:
+        try:
+            r = run_ssh(
                 _ssh_host(name),
                 f"{premount_sweep_script()}; {then}",
-                timeout=180,
+                timeout=max(1, int(watch.left())),
             )
+        except subprocess.TimeoutExpired:
+            return None
+        return r.returncode
 
-    _each(others, sweep)
-    watch.check("the cleanup before a mount")
+    ended |= _each(others, sweep)
+    what = "the cleanup before a mount"
+    watch.check(what)
+    for name, rc in sorted(ended.items()):
+        if rc is None:
+            _timed_out(c, watch, name, what, "llmount")
+        if rc == real_nids.CANNOT_WRITE:
+            die(f"cannot change {real_nids.CONF} on {name}")
+        if rc:
+            die(f"{what} failed on {name} (rc={rc})")
 
 
 def _llmount(
@@ -556,26 +569,32 @@ def _run(
     node: ClusterNode,
     script: str,
     command: str,
-    limit: int,
 ) -> None:
     """Run *script* for all of *c*, from *node*, or die saying why not."""
-    print(f"Running {script} from {node.name} (up to {limit}s)...", flush=True)
+    left = f"up to {watch.left():.0f}s"
+    print(f"Running {script} from {node.name} ({left})...", flush=True)
     try:
-        rc = watch.run(node.name, command, script, limit)
+        rc = watch.run(node.name, command, script)
     except subprocess.TimeoutExpired:
         again = "llmount" if script == "llmount.sh" else "llumount"
-        die(
-            f"{script} timed out after {limit}s on {node.name}, and may "
-            f"have left Lustre partly mounted\n"
-            f"  check `ssh {node.name} dmesg` and "
-            f"`ssh {c.mds_nodes()[0].name} lctl dl`; if it was still making "
-            f"progress, rerun with a longer limit: "
-            f"`{c.command} {again} {c.name} --timeout <seconds>` (a deploy "
-            f"takes --mount-timeout)",
-            EXIT_TIMEOUT,
-        )
+        _timed_out(c, watch, node.name, script, again)
     if rc != 0:
         raise ScriptFailed(script, rc)
+
+
+def _timed_out(
+    c: ClusterInfo, watch: _NodeWatch, node: str, what: str, again: str
+) -> NoReturn:
+    die(
+        f"{what} timed out after {watch.limit}s on {node}, and may "
+        f"have left Lustre partly mounted\n"
+        f"  check `ssh {node} dmesg` and "
+        f"`ssh {c.mds_nodes()[0].name} lctl dl`; if it was still making "
+        f"progress, rerun with a longer limit: "
+        f"`{c.command} {again} {c.name} --timeout <seconds>` (a deploy "
+        f"takes --mount-timeout)",
+        EXIT_TIMEOUT,
+    )
 
 
 class _NotReal(RuntimeError):
@@ -714,10 +733,10 @@ def mount(
         limit = llmount_timeout(found.targets, zfs=found.zfs)
     # A VM that is a cluster's node: most of its targets are on others.
     elsewhere = c.single and found.cluster
-    watch = _NodeWatch([n.name for n in c.get_nodes()])
+    watch = _NodeWatch([n.name for n in c.get_nodes()], limit)
     with _real_nids(c, o, found.real_nids) as (real, write):
-        _take_down(c, libdir, watch, found.up, limit, write)
-        _run(c, watch, runner, script, command, limit)
+        _take_down(c, libdir, watch, found.up, write)
+        _run(c, watch, runner, script, command)
         _check(c, o, runner, 0 if elsewhere else found.targets, real)
         _check_pi(c, o, runner.name, libdir)
     what = "Lustre servers" if o.server_only else "Lustre"
@@ -818,9 +837,9 @@ def unmount(c: ClusterInfo, timeout: int | None = None) -> None:
     require_no_moved_facets(whole(c), "unmount")
     libdir = lustre_libdir(_family(c))
     node = c.local_node()
-    watch = _NodeWatch([n.name for n in c.get_nodes()])
+    limit = UNMOUNT_TIMEOUT if timeout is None else timeout
+    watch = _NodeWatch([n.name for n in c.get_nodes()], limit)
     # The node's own clients go with the script.
     deploy.unmount_clients(n.name for n in c.get_nodes() if n.name != node.name)
     command = f"{take_down_script(libdir)} && lustre_rmmod"
-    limit = UNMOUNT_TIMEOUT if timeout is None else timeout
-    _run(c, watch, node, "llmountcleanup.sh", command, limit)
+    _run(c, watch, node, "llmountcleanup.sh", command)
