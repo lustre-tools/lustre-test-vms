@@ -284,6 +284,7 @@ def test_a_check_that_cannot_look_does_not_stop_the_others(
         raise error
 
     real_host_checks(*unknown)
+    monkeypatch.setattr(host_checks.sys, "platform", "linux")
     monkeypatch.setattr(host_checks.os, "getuid", lambda: 1234)
     monkeypatch.setattr(host_checks.shutil, "which", lambda t: f"/bin/{t}")
     monkeypatch.setattr(
