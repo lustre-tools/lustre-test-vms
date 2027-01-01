@@ -9,12 +9,15 @@ tmp_path, and a bare ``subprocess.run`` from the module fails the test.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
@@ -25,18 +28,41 @@ from ltvm_pkg import (
     host_firewall,
     host_ksm,
     host_map_count,
+    host_nics,
     host_setup,
     host_setup_version,
     host_uninstall,
     rootless,
     shmrdma,
     vhost_net,
+    vm_net,
 )
 from ltvm_pkg.host_uninstall import Choices, Survey
 from tests.ltvm_script import load_ltvm
 
 # conftest stubs this for every test; the survey reads the real one.
 _HOSTS_ENTRIES = rootless.hosts_entries
+
+
+# The modules whose steps write files outside VM_DIR and QEMU_PREFIX.
+_INSTALL = (
+    host_setup,
+    host_setup_version,
+    host_cpufreq,
+    host_ksm,
+    host_map_count,
+    host_nics,
+    rootless,
+    vhost_net,
+)
+_SYSTEM = ("/etc/", "/usr/local/", "/Library/", "/var/", "/run/", "/root/")
+# (module, name, path) of each constant there, before a fixture moves it.
+_INSTALL_PATHS: list[tuple[ModuleType, str, Path]] = [
+    (module, name, path)
+    for module in _INSTALL
+    for name, path in vars(module).items()
+    if isinstance(path, Path) and str(path).startswith(_SYSTEM)
+]
 
 
 class FakeSudo:
@@ -113,68 +139,19 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSudo:
     m(host_uninstall, "_DEFAULT_VM_DIR", vm_dir)
     m(host_uninstall, "QEMU_PREFIX", qemu)
     m(host_uninstall, "_DEFAULT_QEMU_PREFIX", qemu)
-    for name, rel in (
-        ("LAUNCHER", "usr/local/bin/ltvm"),
-        ("DK_FILTER", "usr/local/bin/dk-filter"),
-        ("SUDOERS_FRAGMENT", "etc/sudoers.d/ltvm"),
-        ("QEMU_PROFILE", "etc/profile.d/qemu-vms.sh"),
-        ("SYSCTL_CONF", "etc/sysctl.d/99-qemu-vms.conf"),
-        ("BRIDGE_UNIT_PATH", "etc/systemd/system/qemu-bridge.service"),
-        ("ROOT_SSH_CONFIG", "root/.ssh/config"),
-        ("IMAGE_TOOLS_DIR", "usr/local/bin"),
-        ("HOSTS_FILE", "etc/hosts"),
-    ):
-        m(host_uninstall, name, root / rel)
+    # What install writes, where its modules say, but under root.
+    for module, name, path in _INSTALL_PATHS:
+        m(module, name, root / path.relative_to("/"))
+    nics = [root / path.relative_to("/") for path in host_nics.FILES]
+    m(host_nics, "FILES", tuple(nics))
+    m(vm_net, "HOSTS_FILE", root / "etc/hosts")
     m(
-        host_uninstall,
-        "MACOS_LOG_DIRS",
-        (root / "var/log/ltvm-dnsmasq", root / "var/log/socket_vmnet"),
-    )
-    for name, rel in (
-        ("DNSMASQ_PLIST_PATH", "Library/LaunchDaemons/dnsmasq.plist"),
-        ("SOCKET_VMNET_PLIST_PATH", "Library/LaunchDaemons/socket_vmnet.plist"),
-        ("DNSMASQ_CONF_PATH", "usr/local/etc/ltvm-dnsmasq.conf"),
-        ("DNSMASQ_PID_PATH", "var/run/ltvm-dnsmasq.pid"),
-        ("LTVM_DNSMASQ_UNIT_PATH", "etc/systemd/system/ltvm-dnsmasq.service"),
-        ("LTVM_DNSMASQ_CONF", "etc/ltvm/dnsmasq.conf"),
-        ("LTVM_DNSMASQ_PID", "run/ltvm-dnsmasq.pid"),
-        ("HOST_DNSMASQ_EXCEPT", "etc/dnsmasq.d/ltvm-fcbr0.conf"),
-        ("LEGACY_DNSMASQ_CONF", "etc/dnsmasq.d/qemu-vms.conf"),
-        ("_PODMAN_PROVIDER_CONF", "home/containers.conf.d/ltvm.conf"),
-    ):
-        m(host_setup, name, root / rel)
-    m(
-        rootless,
-        "DNSMASQ_RELOAD_PLIST",
-        root / "Library/LaunchDaemons/reload.plist",
-    )
-    m(
-        rootless,
-        "DNSMASQ_RELOAD_SCRIPT",
-        root / "Library/Application Support/ltvm/ltvm-dnsmasq-reload",
+        host_setup,
+        "_PODMAN_PROVIDER_CONF",
+        root / "home/containers.conf.d/ltvm.conf",
     )
     # Where install records its version; conftest points it elsewhere.
     monkeypatch.delenv("LTVM_HOST_SETUP_RECORD", raising=False)
-    for name in ("_LINUX_RECORD", "_MACOS_RECORD"):
-        m(host_setup_version, name, root / "var/lib/ltvm/host-setup.json")
-    m(host_cpufreq, "TMPFILES", root / "etc/tmpfiles.d/ltvm-cpufreq.conf")
-    m(host_ksm, "TMPFILES", root / "etc/tmpfiles.d/ltvm-ksm.conf")
-    m(
-        host_map_count,
-        "CONF",
-        root / "etc/sysctl.d/00-ltvm-map-count.conf",
-    )
-    m(
-        vhost_net,
-        "MODULES_LOAD",
-        root / "etc/modules-load.d/ltvm-vhost-net.conf",
-    )
-    m(
-        vhost_net,
-        "UDEV_RULE",
-        root / "etc/udev/rules.d/70-ltvm-vhost-net.rules",
-    )
-    m(rootless, "BRIDGE_ACL", root / "etc/qemu/bridge.conf")
     m(rootless, "HOSTS_DIR", vm_dir / "hosts.d")
     m(rootless, "hosts_entries", _HOSTS_ENTRIES)
 
@@ -352,7 +329,7 @@ def test_moved_vm_dir_that_is_unsafe_is_left(
 
 def test_launcher_removed_only_when_ltvm_wrote_it(host: FakeSudo) -> None:
     launcher = _touch(
-        host_uninstall.LAUNCHER,
+        host_setup_version.LAUNCHER,
         host_setup._render_ltvm_launcher("/usr/bin/python3", "/src/ltvm"),
     )
     assert host_uninstall._is_ltvm_launcher(launcher)
@@ -366,7 +343,7 @@ def test_launcher_symlink_from_older_install_is_ltvms(
     checkout = tmp_path / "checkout"
     (checkout / "ltvm_pkg").mkdir(parents=True)
     _touch(checkout / "ltvm")
-    link = host_uninstall.LAUNCHER
+    link = host_setup_version.LAUNCHER
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(checkout / "ltvm")
     assert host_uninstall._is_ltvm_launcher(link)
@@ -388,7 +365,7 @@ def test_survey_reads_without_sudo(host: FakeSudo) -> None:
     _touch(vm_dir / "subnet", "192.168.200\n")
     _touch(vm_dir / "sockets" / "co1-a.info")
     _touch(
-        host_uninstall.HOSTS_FILE,
+        vm_net.HOSTS_FILE,
         "127.0.0.1 localhost\n"
         "192.168.200.5\tco1-a # qemu-vm:co1-a\n"
         "192.168.200.6\tco1-gone # qemu-vm:co1-gone\n",
@@ -475,15 +452,15 @@ def _macos_host(host: FakeSudo) -> None:
         host_setup.SOCKET_VMNET_PLIST_PATH,
         host_setup.DNSMASQ_CONF_PATH,
         host_setup.DNSMASQ_PID_PATH,
-        host_uninstall.MACOS_LOG_DIRS[0] / "stderr",
+        host_setup.DNSMASQ_LOG_DIR / "stderr",
         host_uninstall.QEMU_PREFIX / "bin" / "qemu-img",
         host_uninstall.VM_DIR / "sockets" / ".keep",
     ):
         _touch(p)
-    tool = host_uninstall.IMAGE_TOOLS_DIR / "mke2fs"
+    tool = host_setup.IMAGE_TOOLS_DIR / "mke2fs"
     tool.parent.mkdir(parents=True, exist_ok=True)
     tool.symlink_to("/opt/homebrew/opt/e2fsprogs/sbin/mke2fs")
-    other = host_uninstall.IMAGE_TOOLS_DIR / "e2fsck"
+    other = host_setup.IMAGE_TOOLS_DIR / "e2fsck"
     other.symlink_to("/somewhere/else/e2fsck")
 
 
@@ -524,11 +501,11 @@ def test_macos_removes_what_install_made(
     # for them.
     assert not rootless.DNSMASQ_RELOAD_SCRIPT.parent.exists()
     assert not host_setup.DNSMASQ_CONF_PATH.exists()
-    assert not host_uninstall.MACOS_LOG_DIRS[0].exists()
+    assert not host_setup.DNSMASQ_LOG_DIR.exists()
     assert not host_uninstall.QEMU_PREFIX.exists()
     assert not host_uninstall.VM_DIR.exists()
-    assert not (host_uninstall.IMAGE_TOOLS_DIR / "mke2fs").is_symlink()
-    assert (host_uninstall.IMAGE_TOOLS_DIR / "e2fsck").is_symlink()
+    assert not (host_setup.IMAGE_TOOLS_DIR / "mke2fs").is_symlink()
+    assert (host_setup.IMAGE_TOOLS_DIR / "e2fsck").is_symlink()
     assert host.ran("dseditgroup", "-o", "delete", "ltvm")
     # The dnsmasq-reload job goes before the job it signals.
     outs = [c[2] for c in host.calls if c[:2] == ["launchctl", "bootout"]]
@@ -542,12 +519,12 @@ def test_linux_removes_what_install_made(
 ) -> None:
     for p in (
         host_setup.LTVM_DNSMASQ_UNIT_PATH,
-        host_uninstall.BRIDGE_UNIT_PATH,
+        host_setup.BRIDGE_UNIT_PATH,
         host_setup.LTVM_DNSMASQ_CONF,
-        host_uninstall.SYSCTL_CONF,
-        host_uninstall.QEMU_PROFILE,
-        host_uninstall.SUDOERS_FRAGMENT,
-        host_uninstall.DK_FILTER,
+        host_setup.SYSCTL_CONF,
+        host_setup.QEMU_PROFILE,
+        host_setup.SUDOERS_FRAGMENT,
+        host_setup.DK_FILTER,
         host_setup.HOST_DNSMASQ_EXCEPT,
         host_setup.LEGACY_DNSMASQ_CONF,
         host_setup_version.record_path(),
@@ -558,7 +535,7 @@ def test_linux_removes_what_install_made(
         f"Host x\n    User y\n\n{host_setup.SSH_BLOCK_MARKER}\n"
         "Host 192.168.100.*\n    User root\n"
     )
-    host.answer(("cat", str(host_uninstall.ROOT_SSH_CONFIG)), out=ssh_text)
+    host.answer(("cat", str(host_setup.ROOT_SSH_CONFIG)), out=ssh_text)
     host.answer(("ip", "link", "show", "fcbr0"), rc=1)
     # Each rule is there once: -C succeeds until its -D has run.
     present = {tuple(r) for r in host_uninstall._iptables_rules("192.168.100")}
@@ -595,12 +572,12 @@ def test_linux_removes_what_install_made(
     assert host.ran("systemctl", "disable", "--now", "ltvm-dnsmasq.service")
     assert host.ran("systemctl", "try-restart", "dnsmasq.service")
     assert not present, "an iptables rule was left"
-    assert not host_uninstall.SUDOERS_FRAGMENT.exists()
+    assert not host_setup.SUDOERS_FRAGMENT.exists()
     assert not host_setup.LEGACY_DNSMASQ_CONF.exists()
     assert not host_setup.LTVM_DNSMASQ_CONF.parent.exists()
     assert not host_setup_version.record_path().parent.exists()
     assert written[rootless.BRIDGE_ACL] == ("allow virbr0\n", 0o644)
-    assert written[host_uninstall.ROOT_SSH_CONFIG] == (
+    assert written[host_setup.ROOT_SSH_CONFIG] == (
         "Host x\n    User y\n\n",
         0o600,
     )
@@ -628,6 +605,68 @@ def test_linux_removes_what_acts_at_boot(host: FakeSudo) -> None:
     # What they set stays until a reboot, which the user is told.
     left = " ".join(host_uninstall.left_in_place(Survey(macos=False)))
     assert "KSM" in left and "governor" in left and "vhost_net" in left
+
+
+def test_nothing_install_writes_is_left(
+    host: FakeSudo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file a new install step names goes too, or is in one of these."""
+    stays = {
+        "BR_NETFILTER_CONF",  # left_in_place() says so
+        "HOST_DNSMASQ_DIR",  # the host's directory
+    }
+    edited = {"BRIDGE_ACL", "ROOT_SSH_CONFIG"}  # only ltvm's lines go
+    tools = host_setup.IMAGE_TOOLS_DIR
+    tools.mkdir(parents=True)
+    for tool in host_setup.IMAGE_TOOLS:
+        (tools / tool).symlink_to("/opt/homebrew/opt/e2fsprogs/sbin/" + tool)
+    made = []
+    for module, name, _path in _INSTALL_PATHS:
+        path = getattr(module, name)
+        if name in stays | edited or path == tools:
+            continue
+        made.append(path)
+        _touch(
+            path / "log" if name.endswith("_LOG_DIR") else path,
+            host_setup._render_ltvm_launcher("/py", "/src/ltvm")
+            if name == "LAUNCHER"
+            else "",
+        )
+    assert host_setup.DK_FILTER in made and host_ksm.TMPFILES in made
+    for macos in (False, True):
+        monkeypatch.setattr(host_setup_version, "_is_macos", lambda: macos)
+        s = host_uninstall.survey(macos=macos)
+        st = _statuses(host_uninstall.run(s, Choices()))
+        assert host_uninstall.FAILED not in st.values()
+    assert [path for path in made if path.exists()] == []
+    assert list(tools.iterdir()) == []
+
+
+def test_install_names_every_system_path_it_writes() -> None:
+    """Uninstall had its own copy of the paths that were literals in an
+    install step, so a step that moved its file would have left one."""
+    read_only = {
+        "/etc/os-release",
+        "/etc/ltvm.conf",  # the admin's, in a message
+        "/etc/modules-load.d",  # where vhost_net looks for another's
+        "/var/run/socket_vmnet",  # the daemon's socket
+        "/usr/local/sbin",  # for sudo's secure_path
+        "/usr/local/bin",
+    }
+    found = {
+        node.value
+        for module in _INSTALL
+        for fn in ast.walk(ast.parse(Path(str(module.__file__)).read_text()))
+        if isinstance(fn, ast.FunctionDef)
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.startswith(_SYSTEM)
+        and not re.search(r"\s", node.value)
+    }
+    assert found - read_only == set()
+    copies = Path(host_uninstall.__file__).read_text()
+    assert [p for _, _, p in _INSTALL_PATHS if f'Path("{p}")' in copies] == []
 
 
 def test_a_failed_step_does_not_stop_the_rest(

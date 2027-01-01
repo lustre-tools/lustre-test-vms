@@ -35,7 +35,6 @@ import grp
 import logging
 import os
 import pwd
-import re
 import shutil
 import subprocess
 import sys
@@ -60,19 +59,6 @@ from .qemu_config import DEFAULT_QEMU_PREFIX as _DEFAULT_QEMU_PREFIX
 
 log = logging.getLogger("ltvm")
 
-LAUNCHER = Path("/usr/local/bin/ltvm")
-DK_FILTER = Path("/usr/local/bin/dk-filter")
-SUDOERS_FRAGMENT = Path("/etc/sudoers.d/ltvm")
-QEMU_PROFILE = Path("/etc/profile.d/qemu-vms.sh")
-SYSCTL_CONF = Path("/etc/sysctl.d/99-qemu-vms.conf")
-BRIDGE_UNIT = "qemu-bridge.service"
-BRIDGE_UNIT_PATH = Path("/etc/systemd/system") / BRIDGE_UNIT
-ROOT_SSH_CONFIG = Path("/root/.ssh/config")
-IMAGE_TOOLS_DIR = Path("/usr/local/bin")
-IMAGE_TOOLS = ("mke2fs", "e2fsck", "tune2fs", "resize2fs")
-HOSTS_FILE = Path("/etc/hosts")
-MACOS_LOG_DIRS = (Path("/var/log/ltvm-dnsmasq"), Path("/var/log/socket_vmnet"))
-
 # The default locations; a path the user moved with LTVM_VM_DIR or
 # LTVM_QEMU_PREFIX is removed only when it passes _removable_tree().
 _DEFAULT_VM_DIR = Path("/opt/qemu-vms")
@@ -82,9 +68,6 @@ _PROTECTED_DIRS = (
     "/usr/local/sbin", "/opt/homebrew/bin", "/opt/local/bin", "/etc",
     "/var/lib", "/var/log", "/Applications", "/Library", "/System",
 )  # fmt: skip
-
-# What a launcher written by host_setup._render_ltvm_launcher looks like.
-_LAUNCHER_RE = re.compile(r"^exec '[^']+' '[^']+/ltvm' \"\$@\"$", re.MULTILINE)
 
 DONE = "done"
 ABSENT = "absent"
@@ -225,6 +208,7 @@ def _removable_tree(path: Path, default: Path) -> bool:
 
 def _hosts_names() -> list[str]:
     """VM names that /etc/hosts or hosts.d still publish."""
+    from .vm_net import HOSTS_FILE
     from .vm_state import MARKER
 
     names = set(rootless.hosts_entries())
@@ -299,8 +283,8 @@ def survey(macos: bool | None = None) -> Survey:
     # are written in terms of it, and it lives in VM_DIR.
     if not s.macos:
         s.subnet = _read_subnet() or host_setup.DEFAULT_SUBNET
-    if _is_ltvm_launcher(LAUNCHER):
-        s.launchers.append(LAUNCHER)
+    if _is_ltvm_launcher(host_setup_version.LAUNCHER):
+        s.launchers.append(host_setup_version.LAUNCHER)
     return s
 
 
@@ -347,10 +331,10 @@ def describe(s: Survey, c: Choices) -> list[str]:
             "script"
         )
         lines.append(f"  the QEMU links in {QEMU_PREFIX}")
-        lines.append(f"  the e2fsprogs links in {IMAGE_TOOLS_DIR}")
+        lines.append(f"  the e2fsprogs links in {host_setup.IMAGE_TOOLS_DIR}")
     else:
         lines.append(
-            f"  fcbr0 ({s.subnet}.0/24), {BRIDGE_UNIT}, "
+            f"  fcbr0 ({s.subnet}.0/24), {host_setup.BRIDGE_UNIT}, "
             f"{host_setup.LTVM_DNSMASQ_UNIT} and their iptables, ufw or "
             f"firewalld rules"
         )
@@ -361,7 +345,7 @@ def describe(s: Survey, c: Choices) -> list[str]:
         )
         if nics := host_nics.allowed()[0]:
             lines.append(f"  VMs' use of host devices: {' '.join(nics)}")
-        lines.append(f"  {QEMU_PREFIX}, {DK_FILTER}")
+        lines.append(f"  {QEMU_PREFIX}, {host_setup.DK_FILTER}")
     lines.append(f"  {VM_DIR} and the '{rootless.GROUP}' group")
     lines.append(
         "  tab completion, the agent skill links, ltvm's config and state, "
@@ -494,7 +478,7 @@ def left_in_place(s: Survey, c: Choices | None = None) -> list[str]:
     out = [
         "packages ltvm installed (qemu, dnsmasq, iptables, pdsh, sshpass, "
         "...): other software may use them",
-        "/etc/modules-load.d/br_netfilter.conf, and net.ipv4.ip_forward "
+        f"{host_setup.BR_NETFILTER_CONF}, and net.ipv4.ip_forward "
         "until the next reboot",
         "the CPU governor, the KSM settings, vm.max_map_count, the "
         "vhost_net module and the group of /dev/vhost-net as install set "
@@ -529,9 +513,14 @@ def _is_ltvm_launcher(path: Path) -> bool:
             return target.name == "ltvm" and (
                 not target.exists() or (target.parent / "ltvm_pkg").is_dir()
             )
-        return bool(_LAUNCHER_RE.search(path.read_text()))
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         return False
+    found = host_setup_version.read_launcher(path)
+    return (
+        found is not None
+        and found.script.endswith("/ltvm")
+        and found.arguments == ' "$@"'
+    )
 
 
 def _exists(path: Path) -> bool:
@@ -789,7 +778,7 @@ def _macos_files() -> str | None:
         DNSMASQ_RELOAD_SCRIPT,
     )
     removed += _rmdir_if_empty(DNSMASQ_RELOAD_SCRIPT.parent)
-    for d in MACOS_LOG_DIRS:
+    for d in (host_setup.DNSMASQ_LOG_DIR, host_setup.SOCKET_VMNET_LOG_DIR):
         if _rm_tree(d):
             removed.append(str(d))
     return " ".join(removed) or None
@@ -818,8 +807,8 @@ def _macos_socket_dir() -> str | None:
 
 def _macos_image_tools() -> str | None:
     links: list[Path] = []
-    for tool in IMAGE_TOOLS:
-        link = IMAGE_TOOLS_DIR / tool
+    for tool in host_setup.IMAGE_TOOLS:
+        link = host_setup.IMAGE_TOOLS_DIR / tool
         if link.is_symlink() and "e2fsprogs" in os.readlink(link):
             links.append(link)
     return " ".join(_rm(*links)) or None
@@ -850,12 +839,12 @@ def _iptables_rules(subnet: str) -> list[list[str]]:
 
 def _linux_services(s: Survey) -> str | None:
     done: list[str] = []
-    for unit in (host_setup.LTVM_DNSMASQ_UNIT, BRIDGE_UNIT):
+    for unit in (host_setup.LTVM_DNSMASQ_UNIT, host_setup.BRIDGE_UNIT):
         if host_setup._systemctl_ok("cat", unit):
             # Stopping qemu-bridge runs its ExecStop, which deletes fcbr0.
             _quiet(["systemctl", "disable", "--now", unit])
             done.append(unit)
-    if _rm(host_setup.LTVM_DNSMASQ_UNIT_PATH, BRIDGE_UNIT_PATH):
+    if _rm(host_setup.LTVM_DNSMASQ_UNIT_PATH, host_setup.BRIDGE_UNIT_PATH):
         _quiet(["systemctl", "daemon-reload"])
     if which("ip") and not _quiet(["ip", "link", "show", "fcbr0"]).returncode:
         _quiet(["ip", "link", "del", "fcbr0"])
@@ -908,10 +897,10 @@ def _linux_files() -> str | None:
     removed = _rm(
         host_setup.LTVM_DNSMASQ_CONF,
         host_setup.LTVM_DNSMASQ_PID,
-        SYSCTL_CONF,
-        QEMU_PROFILE,
-        SUDOERS_FRAGMENT,
-        DK_FILTER,
+        host_setup.SYSCTL_CONF,
+        host_setup.QEMU_PROFILE,
+        host_setup.SUDOERS_FRAGMENT,
+        host_setup.DK_FILTER,
         host_cpufreq.TMPFILES,
         host_ksm.TMPFILES,
         host_map_count.CONF,
@@ -944,19 +933,21 @@ def _linux_selinux() -> str | None:
 def _linux_root_ssh() -> str | None:
     if os.geteuid() == 0:
         try:
-            text = ROOT_SSH_CONFIG.read_text()
+            text = host_setup.ROOT_SSH_CONFIG.read_text()
         except OSError:
             return None
     else:
         # /root is not ours to stat, let alone read.
-        r = _quiet(["cat", str(ROOT_SSH_CONFIG)])
+        r = _quiet(["cat", str(host_setup.ROOT_SSH_CONFIG)])
         if r.returncode:
             return None
         text = r.stdout
     if host_setup.SSH_BLOCK_MARKER not in text:
         return None
-    atomic_write(ROOT_SSH_CONFIG, host_setup.strip_ssh_block(text), 0o600)
-    return str(ROOT_SSH_CONFIG)
+    atomic_write(
+        host_setup.ROOT_SSH_CONFIG, host_setup.strip_ssh_block(text), 0o600
+    )
+    return str(host_setup.ROOT_SSH_CONFIG)
 
 
 def _vm_dir() -> str | None:

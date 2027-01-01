@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import build_budget
+from . import build_budget, host_setup_version
 from .qemu_config import (
     DEFAULT_QEMU_PREFIX,
     LINUX_BUILD_IMAGES,
@@ -422,6 +422,23 @@ log.propagate = False
 
 VM_DIR = Path(os.environ.get("LTVM_VM_DIR", "/opt/qemu-vms"))
 DEFAULT_SUBNET = "192.168.100"
+
+# What install writes outside VM_DIR and QEMU_PREFIX, with the names below
+# and those of the modules for one step each.  host_uninstall.py reads
+# them from here, and tests/test_uninstall.py fails for one it leaves.
+DK_FILTER = Path("/usr/local/bin/dk-filter")
+SUDOERS_FRAGMENT = Path("/etc/sudoers.d/ltvm")
+QEMU_PROFILE = Path("/etc/profile.d/qemu-vms.sh")
+SYSCTL_CONF = Path("/etc/sysctl.d/99-qemu-vms.conf")
+BR_NETFILTER_CONF = Path("/etc/modules-load.d/br_netfilter.conf")
+BRIDGE_UNIT = "qemu-bridge.service"
+BRIDGE_UNIT_PATH = Path("/etc/systemd/system") / BRIDGE_UNIT
+ROOT_SSH_CONFIG = Path("/root/.ssh/config")
+IMAGE_TOOLS_DIR = Path("/usr/local/bin")
+IMAGE_TOOLS = ("mke2fs", "e2fsck", "tune2fs", "resize2fs")
+# The plists in host-config/ name the files in them.
+DNSMASQ_LOG_DIR = Path("/var/log/ltvm-dnsmasq")
+SOCKET_VMNET_LOG_DIR = Path("/var/log/socket_vmnet")
 
 DEFAULT_VMNET_GATEWAY = os.environ.get("LTVM_VMNET_GATEWAY", "192.168.105.1")
 SOCKET_VMNET_PLIST_LABEL = "io.github.lima-vm.socket_vmnet"
@@ -863,8 +880,7 @@ def _qemu_installed_version(
 def _install_qemu_path_profile() -> None:
     if QEMU_PREFIX != DEFAULT_QEMU_PREFIX:
         return
-    profile = Path("/etc/profile.d/qemu-vms.sh")
-    profile.write_text(
+    QEMU_PROFILE.write_text(
         f'# Added by ltvm setup\nexport PATH="{QEMU_PREFIX}/{LINUX_CURRENT}/bin:$PATH"\n'
     )
 
@@ -1257,7 +1273,7 @@ def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
 
     if needs_write:
         _sudo_prime(f"Installing {SOCKET_VMNET_PLIST_PATH} requires root")
-        _sudo_run(["mkdir", "-p", "/var/log/socket_vmnet"])
+        _sudo_run(["mkdir", "-p", str(SOCKET_VMNET_LOG_DIR)])
         # The socket_vmnet brew package doesn't create its var/run dir,
         # but the daemon binds its Unix socket there -- without this
         # mkdir the plist boots, fails ENOENT on bind(), and respawns
@@ -1368,7 +1384,7 @@ def install_dnsmasq_macos(force: bool = False) -> None:
     )
     if cur_plist != desired_plist or force:
         _sudo_prime(f"Installing {DNSMASQ_PLIST_PATH} requires root")
-        _sudo_run(["mkdir", "-p", "/var/log/ltvm-dnsmasq"])
+        _sudo_run(["mkdir", "-p", str(DNSMASQ_LOG_DIR)])
         _sudo_install_text(
             desired_plist, DNSMASQ_PLIST_PATH, "0644", *_ROOT_WHEEL
         )
@@ -2447,23 +2463,22 @@ def install_image_tools_macos(force: bool = False) -> None:
         r = _run_quiet([brew, "--prefix", "e2fsprogs"], check=True)
         e2fs_prefix = Path(r.stdout.strip())
 
-    bin_dir = Path("/usr/local/bin")
     primed_dir = False
     # Tools image_build invokes by bare name -- needs to be findable
     # via shutil.which / PATH.  e2fsck, tune2fs, resize2fs are used in
     # the post-mke2fs check + reshrink + feature re-enable steps.
-    for tool in ("mke2fs", "e2fsck", "tune2fs", "resize2fs"):
+    for tool in IMAGE_TOOLS:
         src = e2fs_prefix / "sbin" / tool
         if not src.exists():
             continue
-        link = bin_dir / tool
+        link = IMAGE_TOOLS_DIR / tool
         need_link = (
             force or not link.is_symlink() or link.resolve() != src.resolve()
         )
         if not need_link:
             continue
         if not primed_dir:
-            _sudo_run(["mkdir", "-p", str(bin_dir)], quiet=True)
+            _sudo_run(["mkdir", "-p", str(IMAGE_TOOLS_DIR)], quiet=True)
             primed_dir = True
         _sudo_run(["rm", "-f", str(link)], quiet=True)
         _sudo_run(["ln", "-s", str(src), str(link)], quiet=True)
@@ -3077,12 +3092,10 @@ def setup_network(
         br_netfilter_ok = False
 
     if br_netfilter_ok:
-        Path("/etc/modules-load.d").mkdir(parents=True, exist_ok=True)
-        Path("/etc/modules-load.d/br_netfilter.conf").write_text(
-            "br_netfilter\n"
-        )
+        BR_NETFILTER_CONF.parent.mkdir(parents=True, exist_ok=True)
+        BR_NETFILTER_CONF.write_text("br_netfilter\n")
 
-    sysctl_src = HOST_CONFIG_DIR / "99-qemu-vms.conf"
+    sysctl_src = HOST_CONFIG_DIR / SYSCTL_CONF.name
     sysctl_text = sysctl_src.read_text()
     if not br_netfilter_ok and not Path("/proc/sys/net/bridge").exists():
         log.warning(
@@ -3093,14 +3106,13 @@ def setup_network(
             for line in sysctl_text.splitlines()
             if "bridge-nf-call" not in line
         )
-    sysctl_dst = Path("/etc/sysctl.d/99-qemu-vms.conf")
-    sysctl_dst.write_text(sysctl_text)
-    _run(["sysctl", "-p", str(sysctl_dst)])
+    SYSCTL_CONF.write_text(sysctl_text)
+    _run(["sysctl", "-p", str(SYSCTL_CONF)])
 
     # Generate bridge service with correct subnet
-    svc_tmpl = (HOST_CONFIG_DIR / "qemu-bridge.service").read_text()
+    svc_tmpl = (HOST_CONFIG_DIR / BRIDGE_UNIT).read_text()
     svc_text = svc_tmpl.replace("192.168.100", subnet)
-    Path("/etc/systemd/system/qemu-bridge.service").write_text(svc_text)
+    BRIDGE_UNIT_PATH.write_text(svc_text)
 
     dnsmasq = shutil.which("dnsmasq")
     assert dnsmasq is not None  # checked above
@@ -3324,9 +3336,8 @@ def install_scripts(host: HostInfo) -> None:
     # dk-filter
     dk = PKG_DIR / "dk-filter"
     if dk.exists():
-        dst = Path("/usr/local/bin/dk-filter")
-        shutil.copy2(str(dk), str(dst))
-        dst.chmod(0o755)
+        shutil.copy2(str(dk), str(DK_FILTER))
+        DK_FILTER.chmod(0o755)
 
     # pdsh + sshpass for multi-node clusters
     if host.pkg_mgr == "dnf":
@@ -3388,9 +3399,8 @@ def setup_ssh(subnet: str = DEFAULT_SUBNET) -> None:
     """Configure host SSH for fast VM access."""
     log.info("Configuring SSH for fast VM access")
 
-    ssh_dir = Path("/root/.ssh")
-    ssh_dir.mkdir(mode=0o700, exist_ok=True)
-    config = ssh_dir / "config"
+    config = ROOT_SSH_CONFIG
+    config.parent.mkdir(mode=0o700, exist_ok=True)
 
     if config.exists():
         text = config.read_text()
@@ -3614,23 +3624,14 @@ def _check_stale_ltvm_launcher(link: Path) -> None:
     the old wrapper still points at a binary that's gone, so any `ltvm`
     invocation fails with a cryptic /bin/sh exec error before Python runs.
     """
-    try:
-        if not link.exists() or link.is_symlink():
-            return
-        text = link.read_text()
-    except OSError:
-        return
-    m = re.search(r"^exec '([^']+)'", text, flags=re.MULTILINE)
-    if not m:
-        return
-    pinned = m.group(1)
-    if Path(pinned).exists():
+    found = host_setup_version.read_launcher(link)
+    if found is None or Path(found.python).exists():
         return
     log.warning(
         "stale ltvm launcher at %s points to missing Python %s; "
         "re-run `./ltvm install` to repin it.",
         link,
-        pinned,
+        found.python,
     )
 
 
@@ -3656,7 +3657,7 @@ def _run_setup_macos(
     log.info("Host: macOS %s (%s)", platform.mac_ver()[0], platform.machine())
 
     ltvm_script = REPO_ROOT / "ltvm"
-    link = Path("/usr/local/bin/ltvm")
+    link = host_setup_version.LAUNCHER
     _check_stale_ltvm_launcher(link)
     need_launcher = ltvm_script.exists() and _ltvm_launcher_needs_write(
         link, ltvm_script
@@ -3853,7 +3854,7 @@ def run_setup(
     # Always install the ltvm launcher in PATH
     ltvm_script = REPO_ROOT / "ltvm"
     if ltvm_script.exists():
-        link = Path("/usr/local/bin/ltvm")
+        link = host_setup_version.LAUNCHER
         _check_stale_ltvm_launcher(link)
         _install_ltvm_launcher(link, ltvm_script)
 
@@ -3862,9 +3863,8 @@ def run_setup(
         # not found".  Also preserve the session-scoped VM owner through
         # `sudo ltvm cluster create` on hosts where VMs still need root.
         # Drop in a sudoers fragment for both settings.
-        sudoers_d = Path("/etc/sudoers.d")
-        if sudoers_d.is_dir():
-            _install_sudoers_fragment(sudoers_d / "ltvm")
+        if SUDOERS_FRAGMENT.parent.is_dir():
+            _install_sudoers_fragment(SUDOERS_FRAGMENT)
 
     _install_completion()
 

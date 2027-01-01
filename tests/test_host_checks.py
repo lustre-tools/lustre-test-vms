@@ -248,7 +248,7 @@ def test_verify_keeps_its_keys(
         "ltvm_pkg.host_firewall.status",
         lambda: {"active": None, "trusted": True},
     )
-    monkeypatch.setattr(host_checks, "ROOT_SSH_CONFIG", str(tmp_path / "no"))
+    monkeypatch.setattr(host_setup, "ROOT_SSH_CONFIG", tmp_path / "no")
     monkeypatch.setattr(host_checks, "PROC_UDP", tmp_path / "no")
     results = host_checks.verify(NET)
     assert isinstance(results["all_ok"], bool)

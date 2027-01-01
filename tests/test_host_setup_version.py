@@ -19,6 +19,7 @@ from ltvm_pkg import cli as ltvm_cli
 from ltvm_pkg import (
     host_checks,
     host_setup,
+    host_uninstall,
     update_check,
     version_info,
 )
@@ -605,6 +606,43 @@ class TestInstalledCopy:
         monkeypatch.setattr(hsv, "LAUNCHER", tmp_path / "missing")
         assert hsv.installed_script() is None
         assert not hsv.is_installed_copy()
+
+    @pytest.mark.parametrize(
+        ("line", "runs", "goes"),
+        [
+            ("exec '/py 3' '/a b/ltvm' \"$@\"", "/a b/ltvm", True),
+            ("exec '/py' '/src/ltvm' --x \"$@\"", "/src/ltvm", False),
+            ("exec '/py' '/src/other' \"$@\"", "/src/other", False),
+            ('exec /src/ltvm "$@"', None, False),
+            ("caf\udce9", None, False),
+        ],
+    )
+    def test_one_reader_of_the_launcher(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        line: str,
+        runs: str | None,
+        goes: bool,
+    ) -> None:
+        """Of one that a user changed, ltvm still says which checkout it
+        runs, and uninstall leaves it."""
+        link = tmp_path / "ltvm"
+        link.write_text(f"#!/bin/sh\n{line}\n", errors="surrogateescape")
+        monkeypatch.setattr(hsv, "LAUNCHER", link)
+        assert hsv.installed_script() == (Path(runs) if runs else None)
+        assert host_uninstall._is_ltvm_launcher(link) is goes
+        readers = [
+            f.name
+            for f in Path(hsv.__file__).parent.rglob("*.py")
+            if "^exec '" in f.read_text()
+        ]
+        assert readers == ["host_setup_version.py"]
+
+    def test_it_reads_what_install_writes(self, tmp_path: Path) -> None:
+        link = tmp_path / "ltvm"
+        link.write_text(host_setup._render_ltvm_launcher("/py", "/src/ltvm"))
+        assert hsv.read_launcher(link) == ("/py", "/src/ltvm", ' "$@"')
 
     def test_doctor_fix_leaves_other_checkout(
         self,

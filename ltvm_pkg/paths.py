@@ -216,7 +216,8 @@ def find_ltvm_root() -> Path:
     env = os.environ.get("LTVM_ROOT")
     if env:
         return Path(env)
-    ltvm_link = Path("/usr/local/bin/ltvm")
+    from .host_setup_version import LAUNCHER as ltvm_link
+
     if ltvm_link.is_symlink():
         # Only trust the symlink if it still points somewhere real.
         # is_symlink() is true for a dangling link and Path.resolve()
