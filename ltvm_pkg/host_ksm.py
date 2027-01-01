@@ -52,7 +52,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from . import site_config
+from . import meminfo, site_config
 from .kernel_setting import write, write_boot_file
 
 KSM_DIR = Path("/sys/kernel/mm/ksm")
@@ -147,13 +147,7 @@ def advisor_on() -> bool:
 
 def host_pages() -> int:
     """The host's memory in pages: what guests could fill."""
-    try:
-        for line in (PROC / "meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024 // _page_size()
-    except (OSError, ValueError, IndexError):
-        pass
-    return 0
+    return (meminfo.read("MemTotal") or 0) // _page_size()
 
 
 def guest_pages(qemus: Iterable[int] | None = None) -> int:

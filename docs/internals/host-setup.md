@@ -43,7 +43,11 @@ DNS alone.
 (`ltvm_pkg/host_uninstall.py`).  It keeps artifacts, crash dumps and the
 podman machine and images unless told otherwise (`--delete-*`), and
 `--dry-run` shows the plan without sudo.  A new install step needs its
-inverse there, next to the installer's own constants.
+inverse there.  Each path outside `/opt/qemu-vms` and `/opt/qemu` that a
+step writes is a constant of the step's module, which uninstall imports;
+`tests/test_uninstall.py` makes every one of them and looks for what
+uninstall leaves.  `host_setup_version.read_launcher` is the one reader
+of `/usr/local/bin/ltvm`.
 
 ## Root: the two layouts
 

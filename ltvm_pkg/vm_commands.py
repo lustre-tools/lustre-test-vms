@@ -2927,28 +2927,6 @@ def _vm_rss_mb(vm: VMInfo) -> int | None:
     return whpx.working_set_mb(vm) if vm.backend else _rss_mb(vm.pid)
 
 
-def _host_total_mem_mb() -> int:
-    if is_macos():
-        try:
-            r = subprocess.run(
-                ["sysctl", "-n", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            return int(r.stdout.strip()) // (1024 * 1024)
-        except (OSError, subprocess.CalledProcessError, ValueError):
-            return 0
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
-    except OSError:
-        pass
-    return 0
-
-
 def _claim_field(c: dict[str, Any] | None) -> str:
     """` claimed=<owner>` for `ltvm list`; stale claims are marked."""
     if not c:
@@ -3107,7 +3085,7 @@ def cmd_list(args: argparse.Namespace) -> None:
         e["cluster"] = member_of.get(e["name"])
 
     host_cpus = os.cpu_count() or 1
-    host_mem_mb = _host_total_mem_mb()
+    host_mem_mb = host_memory._read_meminfo_mb("MemTotal")
     mem_limit_mb = budget.limit_mb if budget else host_mem_mb
     podman_mb = sum(mb for _, mb in podman) if budget else 0
     mem_free_mb = mem_limit_mb - total_mem - podman_mb

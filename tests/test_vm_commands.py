@@ -2855,9 +2855,7 @@ class TestCmdListBudget:
             patch(
                 "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
             ),
-            patch(
-                "ltvm_pkg.vm_commands._host_total_mem_mb", return_value=64000
-            ),
+            patch("ltvm_pkg.meminfo.total", return_value=64000 << 20),
         ):
             vm_commands.cmd_list(argparse.Namespace(json=True))
             data = json.loads(capsys.readouterr().out)

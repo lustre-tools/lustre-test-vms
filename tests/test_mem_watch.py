@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ltvm_pkg import mem_packing, mem_watch
+from ltvm_pkg import mem_packing, mem_watch, meminfo
 from ltvm_pkg.mem_watch import BUILD, VM, Candidate, Reading
 
 P = mem_packing.Packing(0.5, 4.0, 5.0, mode="pooled", pause=60.0)
@@ -161,7 +161,7 @@ def test_read_host(tmp_path: Path, monkeypatch: object) -> None:
         "full avg10=0.25 avg60=0 avg300=0 total=1\n"
     )
     (tmp_path / "vmstat").write_text("pswpin 3\npswpout 10\nzswpout 5\n")
-    mp.setattr(mem_watch, "MEMINFO", tmp_path / "meminfo")
+    mp.setattr(meminfo, "MEMINFO", tmp_path / "meminfo")
     mp.setattr(mem_watch, "PSI", tmp_path / "psi")
     mp.setattr(mem_watch, "VMSTAT", tmp_path / "vmstat")
     try:

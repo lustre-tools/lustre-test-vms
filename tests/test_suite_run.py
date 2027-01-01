@@ -25,6 +25,7 @@ from ltvm_pkg import (
     suite_run,
     suite_trim,
     vm_claim,
+    vm_net,
 )
 from ltvm_pkg.vm_state import (
     ClusterInfo,
@@ -2430,3 +2431,28 @@ class TestMdtSkipNote:
         self._setup(monkeypatch, 1, "67\n")
         t = suite_run.SuiteTarget("c", "cluster", "c-c1", ["c-mds", "c-c1"])
         assert suite_run.mdt_skip_note(t, "replay-single", []) is None
+
+
+def test_a_suites_ssh_keeps_its_own_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its own process group, so that Ctrl-C at a queue does not kill it,
+    and no second try: a node that does not answer may have crashed."""
+    vm = SimpleNamespace(ssh_host="10.0.0.5")
+    monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+    refused = "ssh: connect to host 10.0.0.5 port 22: Connection refused\n"
+    runs: list[tuple[list[str], dict[str, Any]]] = []
+
+    def run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        runs.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, 255, "", refused)
+
+    monkeypatch.setattr(vm_net, "run", run)
+    assert suite_run._ssh("n1", "cat", stdin="x", timeout=7).returncode == 255
+    ((cmd, kw),) = runs
+    assert kw["start_new_session"] is True
+    assert (kw["input"], kw["timeout"]) == ("x", 7)
+    # ssh takes the first value of an option.
+    first = {o.split("=")[0]: o for o in reversed(cmd) if "=" in o}
+    assert first["ConnectTimeout"] == "ConnectTimeout=10"
+    assert first["ServerAliveInterval"] == "ServerAliveInterval=15"

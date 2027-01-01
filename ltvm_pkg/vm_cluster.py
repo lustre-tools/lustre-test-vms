@@ -44,7 +44,6 @@ from .qemu_run import (
 )
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
-    SSH_KEEPALIVE_OPTS,
     SSH_OPTS,
     nic_network_problem,
     run_ssh,
@@ -1037,24 +1036,13 @@ def _join_hosts_network(nodes: list[ClusterNode], prefix: int) -> None:
         if r.returncode != 0 or not r.stdout.strip().startswith("ssh-"):
             die(f"{node.name}: cannot read its root key")
         keys.add(r.stdout.strip().splitlines()[0])
-    block = "\n".join(sorted(keys)) + "\n"
-    script = (
-        "umask 077; f=/root/.ssh/authorized_keys; touch $f; "
-        'while read -r k; do grep -qxF "$k" $f || echo "$k" >> $f; done'
-    )
-    failed = []
-    for node in nodes:
-        r = subprocess.run(
-            sshpass_ssh_argv(node.ip, script, extra_opts=SSH_KEEPALIVE_OPTS),
-            input=block,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if r.returncode != 0:
-            failed.append(node.name)
+    failed = [
+        f"{node.name}: {problem}"
+        for node in nodes
+        if (problem := vm_net.add_root_keys(node.ip, sorted(keys)))
+    ]
     if failed:
-        die(f"root keys not shared with {', '.join(failed)}")
+        die("root keys not shared:\n  " + "\n  ".join(failed))
 
     # Each node reaches every other one by its cluster address, and a
     # node on InfiniBand every other one there.
@@ -2424,21 +2412,6 @@ def _backends(
     return fstype, {r: fs for r, fs in roles.items() if fs != fstype}
 
 
-def _ssh_with_input(
-    node_ip: str, script: str, text: str, timeout: int
-) -> subprocess.CompletedProcess:
-    """Run *script* on a node with *text* on its stdin."""
-    if (session := vm_net.open_session(node_ip)) is not None:
-        return session.run(script, timeout, stdin=text)
-    return subprocess.run(
-        sshpass_ssh_argv(node_ip, script, extra_opts=SSH_KEEPALIVE_OPTS),
-        input=text,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-
-
 def _write_cluster_local_sh(
     node_name: str,
     node_ip: str,
@@ -2464,7 +2437,7 @@ def _write_cluster_local_sh(
     from ltvm_pkg.deploy import step_timeout
 
     try:
-        r = _ssh_with_input(node_ip, script, local_sh, step_timeout())
+        r = run_ssh(node_ip, script, step_timeout(), stdin=local_sh)
     except subprocess.TimeoutExpired as e:
         # Don't propagate out of the parallel executor; the caller checks
         # the returncode field and reports per-node failures.  Without
@@ -2513,11 +2486,11 @@ def _install_guest_helpers(
 
     for dest, src in GUEST_HELPERS.items():
         try:
-            r = _ssh_with_input(
+            r = run_ssh(
                 node_ip,
                 f"cat > {dest} && chmod 755 {dest}",
-                src.read_text(),
                 step_timeout(),
+                stdin=src.read_text(),
             )
         except subprocess.TimeoutExpired as e:
             return node_name, 1, f"timed out after {e.timeout}s writing {dest}"
@@ -2647,7 +2620,7 @@ def _write_cluster_hosts(
     from ltvm_pkg.deploy import step_timeout
 
     try:
-        r = _ssh_with_input(node_ip, _GUEST_HOSTS_SCRIPT, block, step_timeout())
+        r = run_ssh(node_ip, _GUEST_HOSTS_SCRIPT, step_timeout(), stdin=block)
     except subprocess.TimeoutExpired as e:
         return node_name, 1, f"timed out after {e.timeout}s writing /etc/hosts"
     return node_name, r.returncode, (r.stdout + r.stderr).rstrip("\n")

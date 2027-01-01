@@ -58,7 +58,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import host_wait, lockfiles, site_config, sizes
+from . import host_wait, lockfiles, meminfo, site_config, sizes
 
 SLOTS_ENV = "LTVM_BUILD_SLOTS"
 DEFAULT_SLOTS = Path("/var/tmp/ltvm-build-slots")
@@ -155,16 +155,8 @@ class Grant:
 
 def _meminfo() -> dict[str, int]:
     """MemTotal and MemAvailable in MiB; empty where there is no /proc."""
-    out: dict[str, int] = {}
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                key, _, rest = line.partition(":")
-                if key in ("MemTotal", "MemAvailable"):
-                    out[key] = int(rest.split()[0]) // 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    return out
+    found = {k: meminfo.read(k) for k in ("MemTotal", "MemAvailable")}
+    return {k: v >> 20 for k, v in found.items() if v is not None}
 
 
 def _usable_cpus() -> int:

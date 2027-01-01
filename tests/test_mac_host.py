@@ -439,6 +439,7 @@ class TestShares:
         conf = tmp_path / "ltvm.conf"
         conf.write_text("[memory]\npacking_soft = 25%\n")
         monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
+        monkeypatch.setattr("platform.system", lambda: "Darwin")
         monkeypatch.setattr(mac_host, "sysctl_int", lambda name: 24 << 30)
         got = mem_packing.settings()
         assert got is not None and got.soft_mb == 6144

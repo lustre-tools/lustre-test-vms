@@ -23,6 +23,7 @@ from . import (
     mac_host,
     mem_packing,
     mem_pool,
+    meminfo,
     qemu_scope,
     site_config,
     sizes,
@@ -33,32 +34,10 @@ from .vm_state import VMInfo
 
 
 def _read_meminfo_mb(key: str) -> int:
-    """Return /proc/meminfo's <key> value in MiB, or 0 if unreadable.
-
-    On macOS only MemTotal is supported, resolved via
-    ``sysctl -n hw.memsize``.  Other keys return 0.
-    """
-    if is_macos():
-        if key != "MemTotal":
-            return 0
-        try:
-            r = subprocess.run(
-                ["sysctl", "-n", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            return int(r.stdout.strip()) // (1024 * 1024)
-        except (OSError, subprocess.CalledProcessError, ValueError):
-            return 0
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith(key + ":"):
-                    return int(line.split()[1]) // 1024
-    except OSError:
-        pass
-    return 0
+    """/proc/meminfo's *key* in MiB, or 0 if unreadable.  macOS has only
+    MemTotal."""
+    found = meminfo.total() if key == "MemTotal" else meminfo.read(key)
+    return (found or 0) >> 20
 
 
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -322,6 +301,16 @@ def guest_memory_budget() -> MemoryBudget | None:
     return memory_budget(
         qemu_scope._guest_cgroup(VMInfo(name="ltvm-budget", ip=""))
     )
+
+
+def own_available_mb() -> int | None:
+    """What this process and its children may still take: MemAvailable, or
+    less where its cgroup has a limit.  None where it is not known."""
+    available = _read_meminfo_mb("MemAvailable")
+    if not available:
+        return None
+    limits = _cgroup_limits(None, _read_meminfo_mb("MemTotal"))
+    return max(0, min([available, *(limit.room_mb for limit in limits)]))
 
 
 def charged_mb(mem: int, unmerged: bool, overcommit: float) -> int:

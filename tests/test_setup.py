@@ -103,13 +103,10 @@ class TestSetupSsh:
         self, tmp_path: Path, subnet: str = "192.168.100"
     ) -> Path:
         """Run setup_ssh() with /root/.ssh redirected to tmp_path."""
-        ssh_dir = tmp_path / ".ssh"
-        with patch(
-            "ltvm_pkg.host_setup.Path",
-            side_effect=lambda p: ssh_dir if p == "/root/.ssh" else Path(p),
-        ):
+        config = tmp_path / ".ssh" / "config"
+        with patch("ltvm_pkg.host_setup.ROOT_SSH_CONFIG", config):
             setup_ssh(subnet)
-        return ssh_dir / "config"
+        return config
 
     def test_creates_ssh_config(self, tmp_path: Path) -> None:
         config = self._call_setup_ssh(tmp_path)
@@ -563,7 +560,9 @@ def _healthy(cmd: list, **kw: object) -> MagicMock:
 
 @pytest.fixture
 def linux_checks(
-    real_host_checks: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    real_host_checks: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """The checks that ask the tools these tests replace, on Linux."""
     real_host_checks(
@@ -573,23 +572,20 @@ def linux_checks(
     monkeypatch.setattr("ltvm_pkg.host_checks.accel_for", lambda arch: "kvm")
     # "qemu" is the check of x86_64's, which another host need not have.
     monkeypatch.setattr("ltvm_pkg.host_setup._host_qemu_arch", lambda: "x86_64")
+    config = tmp_path / "root-ssh-config"
+    config.write_text(f"{SSH_BLOCK_MARKER}\n")
+    monkeypatch.setattr("ltvm_pkg.host_setup.ROOT_SSH_CONFIG", config)
 
 
 @pytest.mark.usefixtures("linux_checks")
 class TestVerify:
     def test_all_ok(self) -> None:
         """all_ok=True when every component is healthy."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
-
         with (
             patch(
                 "ltvm_pkg.host_checks.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(exists=MagicMock(return_value=True))
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value=True)
                 ),
             ),
             patch("ltvm_pkg.host_setup._run_quiet", side_effect=_healthy),
@@ -618,19 +614,11 @@ class TestVerify:
 
     def test_qemu_missing(self) -> None:
         """all_ok=False and qemu.installed=False when QEMU absent."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
-
         with (
             patch(
                 "ltvm_pkg.host_checks.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(
-                        exists=MagicMock(return_value="qemu-system" not in p)
-                    )
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value="qemu-system" not in p)
                 ),
             ),
             patch("ltvm_pkg.host_setup._run_quiet", side_effect=_healthy),
@@ -643,14 +631,9 @@ class TestVerify:
 
     def test_kvm_missing(self) -> None:
         """all_ok=False when /dev/kvm is absent."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
 
         def _path_side(p: str) -> MagicMock:
             m = MagicMock()
-            if p == "/root/.ssh/config":
-                return ssh_mock
             if p == "/dev/kvm":
                 m.exists.return_value = False
                 return m
@@ -669,9 +652,6 @@ class TestVerify:
 
     def test_result_structure(self) -> None:
         """Result dict contains all expected keys."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = False
-        ssh_mock.read_text.return_value = ""
 
         def _run_quiet_side(cmd: list, **kw: object) -> MagicMock:
             return _mock_completed(1)
@@ -679,10 +659,8 @@ class TestVerify:
         with (
             patch(
                 "ltvm_pkg.host_checks.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(exists=MagicMock(return_value=False))
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value=False)
                 ),
             ),
             patch(
@@ -1590,19 +1568,13 @@ class TestVerifyReportsNat:
     def test_missing_nat_fails_the_overall_check(self) -> None:
         """A host with a bridge, dnsmasq and no NAT used to report
         "All checks passed" while no VM could reach anything off-host."""
-        ssh_mock = MagicMock()
-        ssh_mock.exists.return_value = True
-        ssh_mock.read_text.return_value = f"{SSH_BLOCK_MARKER}\n"
-
         with (
             # The nat table is readable and holds no MASQUERADE.
             patch.dict(_HEALTHY, {"iptables": "-P POSTROUTING ACCEPT\n"}),
             patch(
                 "ltvm_pkg.host_checks.Path",
-                side_effect=lambda p: (
-                    ssh_mock
-                    if p == "/root/.ssh/config"
-                    else MagicMock(exists=MagicMock(return_value=True))
+                side_effect=lambda p: MagicMock(
+                    exists=MagicMock(return_value=True)
                 ),
             ),
             patch("ltvm_pkg.host_setup._run_quiet", side_effect=_healthy),

@@ -21,6 +21,7 @@ from ltvm_pkg import (
     mem_packing,
     mem_pool,
     mem_watch,
+    meminfo,
     qemu_run,
 )
 from ltvm_pkg.mem_pool import NODE, SINGLE, Guest, Tenant
@@ -63,7 +64,7 @@ class TestSettings:
     def test_lines_and_knobs(
         self, site: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(mem_packing, "_meminfo_mb", lambda key: 102400)
+        monkeypatch.setattr(meminfo, "total", lambda: 102400 << 20)
         site.write_text(
             "[memory]\npacking = pooled\npacking_k = 2.5\n"
             "packing_soft = 6G\npacking_hard = 2048\npacking_kill = 1%\n"

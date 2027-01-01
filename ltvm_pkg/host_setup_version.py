@@ -40,7 +40,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +54,7 @@ _MACOS_RECORD = Path("/Library/Application Support/ltvm/host-setup.json")
 
 # The launcher ``ltvm install`` writes: a wrapper that execs one checkout.
 LAUNCHER = Path("/usr/local/bin/ltvm")
-_LAUNCHER_EXEC = re.compile(r"^exec '[^']*' '([^']+)'", re.M)
+_LAUNCHER_EXEC = re.compile(r"^exec '([^']*)' '([^']+)'(.*)$", re.M)
 
 # Key in the per-user update-check state that throttles the notice.
 _STATE_KEY = "last_host_setup_notice_iso"
@@ -80,15 +80,34 @@ def install_command() -> str:
     return "ltvm install" if _is_macos() else f"sudo {LAUNCHER} install"
 
 
+class Launcher(NamedTuple):
+    python: str
+    script: str
+    arguments: str
+
+
+def read_launcher(path: Path) -> Launcher | None:
+    """What the wrapper *path* runs (host_setup._render_ltvm_launcher
+    writes it).  None for anything else, and for the symlink to a checkout
+    that older installs made."""
+    try:
+        if path.is_symlink():
+            return None
+        m = _LAUNCHER_EXEC.search(path.read_text())
+    except (OSError, UnicodeDecodeError):
+        return None
+    return Launcher(*m.groups()) if m else None
+
+
 def installed_script() -> Path | None:
     """The ltvm script the installed launcher runs, or None."""
     try:
         if LAUNCHER.is_symlink():
             return LAUNCHER.resolve()
-        m = _LAUNCHER_EXEC.search(LAUNCHER.read_text())
     except OSError:
         return None
-    return Path(m.group(1)).resolve() if m else None
+    found = read_launcher(LAUNCHER)
+    return Path(found.script).resolve() if found else None
 
 
 def this_script() -> Path:

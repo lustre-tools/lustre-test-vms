@@ -67,10 +67,10 @@ from .qemu_run import die, is_running
 from .suite_nested import only_var
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
+    run_ssh,
     ssh_endpoint,
     ssh_never_connected,
     sshpass_argv,
-    sshpass_ssh_argv,
 )
 from .vm_state import (
     EXIT_ERROR,
@@ -152,17 +152,21 @@ def _ssh(
 ) -> subprocess.CompletedProcess[str]:
     ip = VMInfo.load(node).ssh_host
     try:
-        return subprocess.run(
-            sshpass_ssh_argv(ip, command, extra_opts=_SSH_EXTRA),
-            input=stdin,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+        r: subprocess.CompletedProcess[str] = run_ssh(
+            ip,
+            command,
+            timeout,
+            stdin=stdin,
+            # A node that does not answer may have crashed, and whoever
+            # waits for it asks again.
+            retry_connect=False,
+            extra_opts=_SSH_EXTRA,
             # Out of the caller's process group: a queue runner's Ctrl-C
             # must not kill its workers' ssh.  A Ctrl-C in the waiting
             # thread still kills the child, as subprocess.run does.
             start_new_session=True,
         )
+        return r
     except subprocess.TimeoutExpired as e:
         stdout = (e.stdout or b"").decode(errors="replace")
         raise Unreachable(

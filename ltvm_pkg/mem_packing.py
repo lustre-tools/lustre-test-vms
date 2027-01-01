@@ -71,7 +71,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import host_ksm, mac_host, site_config, sizes
+from . import host_ksm, mac_host, meminfo, site_config, sizes
 from .host_setup import is_macos
 
 MODES = ("reserved", "measured", "pooled")
@@ -113,7 +113,6 @@ CPU_WINDOW_S = 2.0
 PSS_AGE_S = 10.0
 
 PSI_PATH = Path("/proc/pressure/memory")
-MEMINFO = Path("/proc/meminfo")
 CPU_PSI_PATH = Path("/proc/pressure/cpu")
 STAT = Path("/proc/stat")
 
@@ -280,22 +279,10 @@ def _size(parser: configparser.ConfigParser, key: str) -> int:
     if value is None:
         return 0
     try:
-        return sizes.mib(value, _meminfo_mb("MemTotal"))
+        return sizes.mib(value, (meminfo.total() or 0) >> 20)
     except sizes.SizeError as e:
         _warn(f"{key} {e}")
         return 0
-
-
-def _meminfo_mb(key: str) -> int:
-    if is_macos() and key == "MemTotal":
-        return mac_host.sysctl_int("hw.memsize") >> 20
-    try:
-        for line in MEMINFO.read_text().splitlines():
-            if line.startswith(key + ":"):
-                return int(line.split()[1]) // 1024
-    except (OSError, IndexError, ValueError):
-        pass
-    return 0
 
 
 def pss_mb(pid: int) -> int | None:

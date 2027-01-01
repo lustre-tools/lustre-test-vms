@@ -49,9 +49,13 @@ def _store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
 
 
+def _host(text: str) -> Host:
+    return queue_hosts.parse_hosts([text])[0]
+
+
 class TestParse:
     def test_an_ssh_destination_is_enough(self) -> None:
-        h = queue_hosts.parse_host("me@big.example.com:2222,vms=8,clusters=2")
+        h = _host("me@big.example.com:2222,vms=8,clusters=2")
         assert (h.name, h.ssh, h.port) == (
             "big-example-com",
             "me@big.example.com",
@@ -60,9 +64,9 @@ class TestParse:
         assert (h.vms, h.clusters, h.ltvm, h.dir) == (8, 2, "ltvm", None)
 
     def test_local_and_bisects_form(self) -> None:
-        assert not queue_hosts.parse_host("local").remote
-        assert queue_hosts.parse_host("local,vms=3").vms == 3
-        h = queue_hosts.parse_host("b:ssh=u@h,dir=/x,ltvm=/o/ltvm")
+        assert not _host("local").remote
+        assert _host("local,vms=3").vms == 3
+        h = _host("b:ssh=u@h,dir=/x,ltvm=/o/ltvm")
         assert (h.name, h.dir, h.ltvm, h.vms) == ("b", "/x", "/o/ltvm", 0)
 
     @pytest.mark.parametrize(
@@ -79,7 +83,7 @@ class TestParse:
 
     def test_a_hosts_limits_replace_the_queues(self) -> None:
         cfg = {"max_vms": 9, "prefix": "q", "header_exclusions": [1]}
-        h = queue_hosts.parse_host("h,vms=2")
+        h = _host("h,vms=2")
         assert queue_hosts.host_config(h, cfg) == {"max_vms": 2, "prefix": "q"}
 
 
@@ -178,7 +182,7 @@ class TestCheck:
                 [], 2, "ltvm: error: unrecognized arguments: --probe-host {}"
             ),
         )
-        h = queue_hosts.parse_host("h")
+        h = _host("h")
         with pytest.raises(HostError, match="too old"):
             queue_hosts.probe(h, {"shapes": {}}, [])
 
@@ -381,7 +385,7 @@ class World:
             every += js
             h = Host(name, vms=0, clusters=0, prefix="")
             if name != "local":
-                h = queue_hosts.parse_host(f"{name},dir={self.tmp}/{name}")
+                h = _host(f"{name},dir={self.tmp}/{name}")
             shares.append(Share(h, _share(name).room, js))
         state = {
             "version": 1,
@@ -526,6 +530,6 @@ def test_the_log_is_passed_on_once_and_in_whole_lines(
 
 
 def test_a_remote_command_is_quoted() -> None:
-    h = queue_hosts.parse_host("u@h:22")
+    h = _host("u@h:22")
     argv = h.argv(["ltvm", "--probe-host", '{"a": "b c"}'])
     assert shlex.split(argv[-1])[-1] == '{"a": "b c"}'

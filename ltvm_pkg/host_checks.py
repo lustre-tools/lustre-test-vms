@@ -59,7 +59,6 @@ KERNEL_SETTINGS: dict[str, kernel_setting.Setting] = {
     "ksm": host_ksm,
     "max_map_count": host_map_count,
 }
-ROOT_SSH_CONFIG = "/root/.ssh/config"
 PROC_UDP = Path("/proc/net/udp")
 
 
@@ -467,12 +466,12 @@ def _look_ssh(_host: Host) -> Data:
     if is_macos():
         return {"configured": True, **NOT_ON_MACOS}
     try:
-        text = Path(ROOT_SSH_CONFIG).read_text()
+        text = host_setup.ROOT_SSH_CONFIG.read_text()
     except PermissionError:
         return {
             "configured": None,
             "reason": (
-                f"cannot read {ROOT_SSH_CONFIG} as this user "
+                f"cannot read {host_setup.ROOT_SSH_CONFIG} as this user "
                 f"(run under sudo to check it)"
             ),
         }

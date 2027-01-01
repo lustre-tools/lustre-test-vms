@@ -28,6 +28,7 @@ from ltvm_pkg import (
     launch_waits,
     mem_packing,
     mem_pool,
+    meminfo,
     qemu_run,
     qemu_scope,
     suite_schedule,
@@ -2420,20 +2421,16 @@ class TestMemoryBudgetCheck:
 
     def test_read_meminfo_parses_memtotal(self, tmp_path: Path) -> None:
         """_read_meminfo_mb returns kB-from-meminfo // 1024 for the named key."""
-        meminfo = tmp_path / "meminfo"
-        meminfo.write_text(
+        file = tmp_path / "meminfo"
+        file.write_text(
             "MemTotal:       16777216 kB\n"
             "MemFree:         1048576 kB\n"
             "MemAvailable:    4194304 kB\n"
         )
-        real_open = open
-
-        def fake_open(path, *a, **kw):
-            if path == "/proc/meminfo":
-                return real_open(meminfo)
-            return real_open(path, *a, **kw)
-
-        with patch("builtins.open", side_effect=fake_open):
+        with (
+            patch.object(meminfo, "MEMINFO", file),
+            patch("platform.system", return_value="Linux"),
+        ):
             assert host_memory._read_meminfo_mb("MemTotal") == 16384
             assert host_memory._read_meminfo_mb("MemAvailable") == 4096
             assert host_memory._read_meminfo_mb("Bogus") == 0

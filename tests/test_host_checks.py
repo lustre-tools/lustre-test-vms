@@ -20,6 +20,7 @@ from ltvm_pkg import (
     host_setup,
     host_uninstall,
     kernel_setting,
+    meminfo,
     vhost_net,
 )
 from ltvm_pkg.findings import ADVICE, FACT, ISSUE, settle
@@ -247,7 +248,7 @@ def test_verify_keeps_its_keys(
         "ltvm_pkg.host_firewall.status",
         lambda: {"active": None, "trusted": True},
     )
-    monkeypatch.setattr(host_checks, "ROOT_SSH_CONFIG", str(tmp_path / "no"))
+    monkeypatch.setattr(host_setup, "ROOT_SSH_CONFIG", tmp_path / "no")
     monkeypatch.setattr(host_checks, "PROC_UDP", tmp_path / "no")
     results = host_checks.verify(NET)
     assert isinstance(results["all_ok"], bool)
@@ -575,6 +576,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     m(kernel_setting.os, "geteuid", lambda: 0)
     m(host_ksm, "KSM_DIR", tmp_path / "ksm")
     m(host_ksm, "PROC", tmp_path / "proc")
+    m(meminfo, "MEMINFO", tmp_path / "proc/meminfo")
     m(host_ksm, "TMPFILES", etc / "tmpfiles.d/ltvm-ksm.conf")
     m(host_ksm, "TMPFILES_DIRS", (etc / "tmpfiles.d",))
     m(host_ksm, "_page_size", lambda: 4096)

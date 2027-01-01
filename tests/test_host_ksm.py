@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_cpufreq, host_ksm, kernel_setting
+from ltvm_pkg import host_cpufreq, host_ksm, kernel_setting, meminfo
 from tests.settled import doctor_setting
 from tests.test_host_cpufreq import _install
 
@@ -40,6 +40,7 @@ def ksm(tmp_path: Path) -> Path:
         patch.object(host_ksm, "TMPFILES", etc / "ltvm-ksm.conf"),
         patch.object(host_ksm, "TMPFILES_DIRS", (etc, lib)),
         patch.object(host_ksm, "PROC", proc),
+        patch.object(meminfo, "MEMINFO", proc / "meminfo"),
     ):
         yield root
 
