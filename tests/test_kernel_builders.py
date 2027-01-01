@@ -8,12 +8,12 @@ import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 import ltvm_pkg.target_config as cfg
-from ltvm_pkg import kernel_build, upstream_kernel
+from ltvm_pkg import download, kernel_build, upstream_kernel
 from ltvm_pkg.target_config import TargetConfig
 from tests.conftest import _ROCKY9_YAML, _write_targets_yaml
 from tests.test_gaps import fake_vmlinux
@@ -91,7 +91,7 @@ def builder(
             side_effect=lambda info, *a: info,
         ),
         patch.object(kernel_build, "download_srpm", return_value=src),
-        patch.object(kernel_build, "_download", return_value=src),
+        patch.object(download, "to_cache", return_value=src),
         patch.object(
             kernel_build, "_ensure_kernel_builder", return_value="builder"
         ),
@@ -253,6 +253,20 @@ def test_a_pinned_ubuntu_kernel_is_marked_as_ubuntus(
     run.side_effect = podman
     uts = builder.build() / "build-tree/include/generated/utsrelease.h"
     assert uts.read_text() == "#define UTS_UBUNTU_RELEASE_ABI 14\n"
+
+
+@pytest.mark.parametrize("builder", ["srpm"], indirect=True)
+def test_an_srpm_that_is_gone_is_named(
+    builder: Builder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed = MagicMock(side_effect=download.DownloadError("rc=22"))
+    monkeypatch.setattr(kernel_build, "download_srpm", failed)
+    monkeypatch.setattr(kernel_build, "_url_returns_404", lambda url: True)
+    monkeypatch.setattr(
+        kernel_build, "_probe_latest_rocky_srpm", lambda url, name: None
+    )
+    with pytest.raises(kernel_build.SrpmNotFoundError, match="503.26.1"):
+        builder.build()
 
 
 def test_modules_under_usr_are_put_where_they_are_read(

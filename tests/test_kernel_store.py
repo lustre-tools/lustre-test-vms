@@ -685,7 +685,7 @@ class TestPublishFetchRoundTrip:
                 shutil.copy(kasset, dest)
 
         with (
-            patch.object(rp, "_download", side_effect=fake_download),
+            patch.object(rp.download, "to_file", side_effect=fake_download),
             patch.object(rp, "_ensure_podman"),
             patch.object(rp, "load_container_archive", return_value="abc"),
             _used(booted),

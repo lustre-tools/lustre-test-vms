@@ -866,7 +866,7 @@ def test_schema_mismatch_asks_for_a_newer_ltvm(tmp_path: Path) -> None:
             json.dumps({"schema": "ltvm-release/99", "ltvm_version": "0.9.1+x"})
         )
 
-    with patch.object(rp, "_download", side_effect=fake_download):
+    with patch.object(rp.download, "to_file", side_effect=fake_download):
         with pytest.raises(RuntimeError) as exc:
             rp.fetch_target("rocky9", "https://ex/m.json", tmp_path)
     msg = str(exc.value)
@@ -2326,7 +2326,7 @@ def test_fetch_tags_the_container_it_loads(tmp_path: Path) -> None:
             dest.write_text(json.dumps(manifest))
 
         with (
-            patch.object(rp, "_download", side_effect=fake_download),
+            patch.object(rp.download, "to_file", side_effect=fake_download),
             patch.object(rp, "_ensure_podman"),
             patch.object(rp, "share_base_images"),
         ):

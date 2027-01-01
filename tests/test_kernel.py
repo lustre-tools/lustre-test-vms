@@ -39,6 +39,7 @@ from tests.conftest import (
     _make_kernel_outputs,
     _write_targets_yaml,
 )
+from tests.fake_curl import fake_curl
 from tests.host_marks import needs_gnu_sed
 
 _ROCKY9_SRPM_URL = (
@@ -208,20 +209,16 @@ class TestResolveLustreFiles:
 
 
 class TestDownloadSrpm:
-    def test_cached_file_returned_without_subprocess(
+    def test_cached_file_returned_without_a_download(
         self, tmp_path: Path
     ) -> None:
         srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-        cache_dir.mkdir(parents=True)
-        cached = cache_dir / srpm
+        cached = tmp_path / srpm
         cached.write_bytes(b"\xed\xab\xee\xdb rpm payload")
-
-        with patch("ltvm_pkg.kernel_build.subprocess.run") as mock_run:
-            result = download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
+        with fake_curl(b"new") as cmds:
+            result = download_srpm(srpm, tmp_path, _ROCKY9_SRPM_URL)
         assert result == cached
-        mock_run.assert_not_called()
+        assert cmds == []
 
     def test_zero_length_cache_is_rediscarded_and_refetched(
         self, tmp_path: Path
@@ -234,151 +231,38 @@ class TestDownloadSrpm:
         "No linux source tarball in SRPM".
         """
         srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-        cache_dir.mkdir(parents=True)
-        cached = cache_dir / srpm
+        cached = tmp_path / srpm
         cached.touch()
-        assert cached.stat().st_size == 0
-
-        def fake_run(cmd, **kw):
-            # Simulate curl writing the payload to its -o target (the
-            # real code downloads to a tempfile and renames).
-            out = Path(cmd[cmd.index("-o") + 1])
-            out.write_bytes(b"\xed\xab\xee\xdb rpm payload")
-
-            class R:
-                returncode = 0
-                stdout = ""
-                stderr = ""
-
-            return R()
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run", side_effect=fake_run
-        ) as mock_run:
-            result = download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
-        assert mock_run.called, "zero-length cache must trigger a re-fetch"
+        with fake_curl(b"\xed\xab\xee\xdb rpm payload"):
+            result = download_srpm(srpm, tmp_path, _ROCKY9_SRPM_URL)
         assert result == cached
         assert cached.stat().st_size > 0
 
-    @staticmethod
-    def _curl_mock(content: bytes = b"fake srpm") -> MagicMock:
-        """A subprocess.run mock that creates the curl -o output file.
-
-        download_srpm now writes to a .partial tempfile and renames
-        on success, so plain mock_run.return_value won't suffice --
-        we need the side_effect to actually create the partial file
-        so the rename works.
-        """
-
-        def side_effect(cmd, *args, **kwargs):
-            if cmd and cmd[0] == "curl" and "-o" in cmd:
-                out_idx = cmd.index("-o") + 1
-                Path(cmd[out_idx]).write_bytes(content)
-            r = MagicMock()
-            r.returncode = 0
-            return r
-
-        mock = MagicMock(side_effect=side_effect)
-        return mock
-
     def test_missing_file_calls_curl(self, tmp_path: Path) -> None:
         srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=self._curl_mock(),
-        ) as mock_run:
+        cache_dir = tmp_path / "cache" / "nested"
+        with fake_curl(b"fake srpm") as cmds:
             result = download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
         assert result == cache_dir / srpm
-        mock_run.assert_called_once()
-        cmd = mock_run.call_args[0][0]
-        assert cmd[0] == "curl"
+        (cmd,) = cmds
+        assert cmd[-1] == f"{_ROCKY9_SRPM_URL}/{srpm}"
         # curl writes to a .partial tmpfile that gets renamed to the
         # final cached path on success.
-        out_idx = cmd.index("-o") + 1
-        assert cmd[out_idx].endswith(".partial")
-
-    def test_cache_dir_created(self, tmp_path: Path) -> None:
-        srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache" / "nested"
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=self._curl_mock(),
-        ):
-            download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
-        assert cache_dir.exists()
-
-    def test_curl_includes_url(self, tmp_path: Path) -> None:
-        srpm = "kernel-5.14.0-503.26.1.el9_7.src.rpm"
-        cache_dir = tmp_path / "cache"
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=self._curl_mock(),
-        ) as mock_run:
-            download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
-        cmd = mock_run.call_args[0][0]
-        expected_url = f"{_ROCKY9_SRPM_URL}/{srpm}"
-        assert expected_url in cmd
+        assert cmd[cmd.index("-o") + 1].endswith(".partial")
 
     def test_404_falls_back_to_vault(self, tmp_path: Path) -> None:
-        import subprocess as _sp
-
         srpm = "kernel-5.14.0-503.40.1.el9_5.src.rpm"
-        cache_dir = tmp_path / "cache"
-        calls: list[str] = []
-
-        def side_effect(cmd, *args, **kwargs):
-            out_idx = cmd.index("-o") + 1
-            url = cmd[-1]
-            calls.append(url)
-            if "/pub/rocky/9/" in url:
-                raise _sp.CalledProcessError(22, cmd)
-            Path(cmd[out_idx]).write_bytes(b"fake srpm")
-            r = MagicMock()
-            r.returncode = 0
-            return r
-
-        with patch(
-            "ltvm_pkg.kernel_build.subprocess.run",
-            new=MagicMock(side_effect=side_effect),
-        ):
-            download_srpm(srpm, cache_dir, _ROCKY9_SRPM_URL)
-
+        _, vault, *_ = [
+            f"{_ROCKY9_SRPM_URL}/{srpm}",
+            *_srpm_fallback_urls(_ROCKY9_SRPM_URL, srpm),
+        ]
+        assert "/vault/rocky/9.5/" in vault
+        with fake_curl({vault: b"fake srpm"}) as cmds:
+            download_srpm(srpm, tmp_path, _ROCKY9_SRPM_URL)
+        calls = [cmd[-1] for cmd in cmds]
         assert len(calls) == 2
         assert "/pub/rocky/9/" in calls[0]
-        assert "/vault/rocky/9.5/" in calls[1]
-        assert calls[1].endswith(srpm)
-
-
-class TestDownloadMode:
-    """The cache is shared: another user's build must read the source."""
-
-    @pytest.mark.parametrize("source", ["srpm", "suse", "upstream"])
-    def test_cached_source_is_world_readable(
-        self, tmp_path: Path, source: str
-    ) -> None:
-        from ltvm_pkg.kernel_build import _download
-        from ltvm_pkg.upstream_kernel import UpstreamRelease, download_tarball
-
-        with patch("subprocess.run", new=TestDownloadSrpm._curl_mock()):
-            if source == "srpm":
-                got = download_srpm("k.src.rpm", tmp_path, _ROCKY9_SRPM_URL)
-            elif source == "suse":
-                got = _download("https://x/k.tar.gz", tmp_path / "k.tar.gz")
-            else:
-                got = download_tarball(
-                    UpstreamRelease("7.2.3", "https://x/linux-7.2.3.tar.xz"),
-                    tmp_path,
-                )
-        assert got.stat().st_mode & 0o777 == 0o644
+        assert calls[1] == vault
 
 
 class TestSrpmFallbackUrls:

@@ -54,6 +54,14 @@ the whiteouts are all inputs to every kernel's hash.  SRPMs cache under
 `artifacts/<target>/<arch>/cache/` with a Rocky-vault fallback for older
 minors.
 
+Sources are downloaded by `download.to_cache`
+([ltvm_pkg/download.py](../../ltvm_pkg/download.py)), and so are ZFS's
+tarballs and efa_verbs.h; `target fetch` uses its `to_file`.  It has the
+limits (15 seconds to connect, 2 minutes without data, 30 minutes in
+all), the 3 retries, the checksum and the mode.  A 404 is not tried again
+where the file can be at another URL, as an SRPM can.
+`tests/test_download.py` lists what else may run curl or urlopen.
+
 Each family has a function in `kernel_build.py` (`_build_kernel_srpm`,
 `_deb`, `_suse`, `_upstream`) that says where its kernel comes from, as a
 `_KernelSource`: the version and so the directory, the inner script and

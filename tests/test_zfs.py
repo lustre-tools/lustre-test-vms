@@ -24,7 +24,6 @@ import shlex
 import stat
 import subprocess
 import tarfile
-import urllib.error
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,6 +44,7 @@ from tests.conftest import (
     finish_script,
     users_own,
 )
+from tests.fake_curl import fake_curl
 from tests.host_marks import x86_host  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("x86_host")
@@ -315,9 +315,9 @@ class TestFetch:
         cache = tmp_path / "cache"
         cache.mkdir()
         (cache / "zfs-2.4.0.tar.gz").write_bytes(_tarball_bytes("zfs-2.4.0"))
-        with patch.object(zb.urllib.request, "urlopen") as uo:
+        with fake_curl(b"new") as cmds:
             got = zb.fetch_tarball("2.4.0", cache)
-        uo.assert_not_called()
+        assert cmds == []
         assert got.read_bytes() == _tarball_bytes("zfs-2.4.0")
 
     def test_empty_cached_tarball_is_not_reused(self, tmp_path: Path) -> None:
@@ -326,26 +326,21 @@ class TestFetch:
         cache.mkdir()
         (cache / "zfs-2.4.0.tar.gz").write_bytes(b"")
         payload = _tarball_bytes("zfs-2.4.0")
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(payload)
+        with fake_curl(payload):
             got = zb.fetch_tarball("2.4.0", cache)
         assert got.read_bytes() == payload
 
     def test_download_writes_cache(self, tmp_path: Path) -> None:
         cache = tmp_path / "cache"
         payload = _tarball_bytes("zfs-2.4.0")
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(payload)
+        with fake_curl(payload):
             got = zb.fetch_tarball("2.4.0", cache)
         assert got == cache / "zfs-2.4.0.tar.gz"
         assert got.read_bytes() == payload
 
     def test_404_names_the_version(self, tmp_path: Path) -> None:
         cache = tmp_path / "cache"
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.side_effect = urllib.error.HTTPError(
-                "u", 404, "Not Found", {}, None
-            )
+        with fake_curl({}):
             with pytest.raises(zb.ZfsBuildError, match="9.9.9"):
                 zb.fetch_tarball("9.9.9", cache)
 
@@ -354,8 +349,7 @@ class TestFetch:
     ) -> None:
         """Otherwise the next run reuses a truncated tarball forever."""
         cache = tmp_path / "cache"
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.side_effect = urllib.error.URLError("boom")
+        with fake_curl({}):
             with pytest.raises(zb.ZfsBuildError):
                 zb.fetch_tarball("2.4.0", cache)
         assert list(cache.iterdir()) == []
@@ -1275,16 +1269,14 @@ class TestTarballChecksum:
         cache.mkdir()
         (cache / "zfs-2.4.0.tar.gz").write_bytes(b"not the release")
         payload = _tarball_bytes("zfs-2.4.0")
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(payload)
+        with fake_curl(payload):
             got = zb.fetch_tarball("2.4.0", cache)
         assert got.read_bytes() == payload
         assert "sha256" in capsys.readouterr().err
 
     def test_a_bad_download_is_refused(self, tmp_path: Path) -> None:
         cache = tmp_path / "cache"
-        with patch.object(zb.urllib.request, "urlopen") as uo:
-            uo.return_value.__enter__.return_value = BytesIO(b"evil")
+        with fake_curl(b"evil"):
             with pytest.raises(zb.ZfsBuildError, match="sha256"):
                 zb.fetch_tarball("2.4.0", cache)
         assert list(cache.iterdir()) == []
@@ -1312,9 +1304,8 @@ class TestTarballCacheFallback:
         try:
             with (
                 patch.object(zb, "tarball_cache_dir", return_value=shared),
-                patch.object(zb.urllib.request, "urlopen") as uo,
+                fake_curl(payload),
             ):
-                uo.return_value.__enter__.return_value = BytesIO(payload)
                 got = zb.fetch_tarball("2.4.0")
         finally:
             shared.chmod(0o755)
@@ -1329,12 +1320,12 @@ class TestTarballCacheFallback:
         try:
             with (
                 patch.object(zb, "tarball_cache_dir", return_value=shared),
-                patch.object(zb.urllib.request, "urlopen") as uo,
+                fake_curl(b"new") as cmds,
             ):
                 got = zb.fetch_tarball("2.4.0")
         finally:
             shared.chmod(0o755)
-        uo.assert_not_called()
+        assert cmds == []
         assert got == shared / "zfs-2.4.0.tar.gz"
 
 

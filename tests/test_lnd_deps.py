@@ -18,6 +18,7 @@ import pytest
 from ltvm_pkg import lnd_deps, module_dir
 from ltvm_pkg import lustre_build as lb
 from tests.conftest import Owners, _make_config
+from tests.fake_curl import fake_curl
 from tests.ltvm_script import load_ltvm
 from tests.test_zfs import _KVER, _seed_kernel
 from tests.test_zfs_wiring import _capture_container_build, _configure_line
@@ -107,24 +108,14 @@ class TestEfaHeader:
         monkeypatch.setattr(
             lnd_deps, "EFA_HEADER_SHA256", hashlib.sha256(data).hexdigest()
         )
-        with patch("urllib.request.urlopen") as get:
+        with fake_curl(b"new") as cmds:
             assert lnd_deps.ensure_efa() == d
-        get.assert_not_called()
+        assert cmds == []
 
     def test_wrong_digest_is_refused(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
-        class Resp:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def read(self):
-                return b"not the header"
-
-        with patch("urllib.request.urlopen", return_value=Resp()):
+        with fake_curl(b"not the header"):
             with pytest.raises(lnd_deps.LndDepError, match="sha256"):
                 lnd_deps.ensure_efa()
         assert not (lnd_deps.efa_dir() / "efa_verbs.h").exists()

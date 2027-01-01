@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from . import build_budget, kernel_store, podman_store
+from . import build_budget, download, kernel_store, podman_store
 from .artifact_lock import uses_artifacts
 from .cross_compile import host_podman_platform
 from .lustre_build import elf_build_id
@@ -497,67 +497,9 @@ def download_srpm(srpm_name: str, cache_dir: str | Path, base_url: str) -> Path:
     base_url: per-target SRPM base URL from targets.yaml (srpm_url field).
     Returns Path to the downloaded file.
     """
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = cache_dir / srpm_name
-
-    if cached.exists() and cached.stat().st_size > 0:
-        log.info("Using cached SRPM: %s", cached)
-        return cached
-    if cached.exists():
-        # Zero-length: a download interrupted by a full disk or a
-        # killed process.  Reused forever, it failed opaquely inside
-        # the container at `rpm2cpio | cpio` (whose stderr is
-        # discarded) and surfaced as "No linux source tarball in
-        # SRPM".  upstream_kernel.download_tarball already guards this.
-        log.warning("Discarding zero-length cached SRPM: %s", cached)
-        cached.unlink()
-
-    urls = [f"{base_url}/{srpm_name}"] + _srpm_fallback_urls(
-        base_url, srpm_name
-    )
-
-    # Download to a per-pid temp file in the same directory and rename on
-    # success.  A previous interrupted curl could otherwise leave a
-    # truncated `cached` file that the next run silently re-uses,
-    # causing rpm2cpio to fail with an opaque error inside the
-    # container build.  Using a unique tempfile name (not f".{srpm_name}.partial")
-    # also keeps two concurrent build-kernel runs from clobbering each other's
-    # download.
-    import tempfile
-
-    fd, tmp_str = tempfile.mkstemp(
-        dir=str(cache_dir), prefix=f".{srpm_name}.", suffix=".partial"
-    )
-    os.close(fd)
-    tmp = Path(tmp_str)
-    try:
-        last_err: Exception | None = None
-        for url in urls:
-            log.info("Downloading SRPM: %s", url)
-            try:
-                subprocess.run(
-                    ["curl", "-fSL", "--progress-bar", "-o", str(tmp), url],
-                    check=True,
-                )
-                break
-            except subprocess.CalledProcessError as e:
-                last_err = e
-                log.info("  not found at %s", url)
-        else:
-            assert last_err is not None
-            raise last_err
-        # mkstemp gives 0600; the cache is shared between users
-        os.chmod(tmp, 0o644)
-        tmp.rename(cached)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-
-    return cached
+    urls = [f"{base_url}/{srpm_name}"]
+    urls += _srpm_fallback_urls(base_url, srpm_name)
+    return download.to_cache(urls, Path(cache_dir) / srpm_name)
 
 
 _ROCKY_PUB_RE = re.compile(r"^(https?://[^/]+)/pub/rocky/(\d+)/(.*)$")
@@ -1507,39 +1449,6 @@ def suse_tag(version: str, release: str) -> str:
     return f"rpm-{version}-{release}"
 
 
-def _download(url: str, cached: Path) -> Path:
-    """Fetch ``url`` to ``cached`` unless a non-empty copy is there.
-
-    Through a temp file renamed on success, as download_srpm does, so
-    an interrupted download never leaves a truncated file to reuse.
-    """
-    if cached.exists() and cached.stat().st_size > 0:
-        log.info("Using cached %s", cached)
-        return cached
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(
-        dir=str(cached.parent), prefix=f".{cached.name}.", suffix=".partial"
-    )
-    os.close(fd)
-    tmp = Path(tmp_str)
-    log.info("Downloading %s", url)
-    try:
-        subprocess.run(
-            ["curl", "-fSL", "--progress-bar", "-o", str(tmp), url],
-            check=True,
-        )
-        if tmp.stat().st_size == 0:
-            raise RuntimeError(f"downloaded an empty file from {url}")
-        # mkstemp gives 0600; the cache is shared between users
-        os.chmod(tmp, 0o644)
-        tmp.rename(cached)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(f"could not download {url}: {exc}") from exc
-    finally:
-        tmp.unlink(missing_ok=True)
-    return cached
-
-
 def suse_source_urls(base: str, tag: str, arch: str) -> tuple[str, str]:
     """Where a SUSE kernel's source tree and config are published.
 
@@ -1638,9 +1547,11 @@ def _build_kernel_suse(
     tree_url, config_url = suse_source_urls(base, tag, target_config.arch)
 
     def fetch(cache: Path) -> tuple[list[str], Path | None]:
-        tree = _download(tree_url, cache / f"suse-kernel-{tag}.tar.gz")
-        config = _download(
-            config_url, cache / f"suse-config-{tag}-{target_config.arch}"
+        tree = download.to_cache(
+            [tree_url], cache / f"suse-kernel-{tag}.tar.gz"
+        )
+        config = download.to_cache(
+            [config_url], cache / f"suse-config-{tag}-{target_config.arch}"
         )
         return [f"{tree}:/input/kernel.tar.gz"], config
 
@@ -1733,7 +1644,7 @@ def _build_kernel_srpm(
             )
         try:
             srpm = download_srpm(target_info["srpm"], cache, srpm_url)
-        except subprocess.CalledProcessError:
+        except download.DownloadError:
             diag = diagnose_srpm_not_found(
                 target_info["srpm"],
                 srpm_url,

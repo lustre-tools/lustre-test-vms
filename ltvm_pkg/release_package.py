@@ -40,7 +40,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import artifact_lock, kernel_store, podman_store
+from . import artifact_lock, download, kernel_store, podman_store
 from .artifact_lock import uses_artifacts
 from .meta_schema import require_kernel_meta
 from .paths import load_meta_safe
@@ -770,7 +770,7 @@ def loaded_image_ref(output: str) -> str | None:
 
 def _load_timeout(archive: Path) -> float:
     """Seconds to load *archive* in: ten minutes, and 5 MB/s."""
-    return 600 + _size_on_disk(archive) / 5_000_000
+    return 600 + download.size_on_disk(archive) / 5_000_000
 
 
 _TAG_TIMEOUT = 120.0
@@ -1475,17 +1475,10 @@ def package_target(
 # ---------------------------------------------------------------------------
 
 
-# How often the download loop re-reads the growing file to repaint.
-_PROGRESS_POLL_SECONDS = 0.25
-
 # Rate and ETA are averaged over this much recent history rather than
 # the whole run: a fetch that starts on a warm CDN edge and then slows
 # down should say so, not quote the average it has been beating.
 _RATE_WINDOW_SECONDS = 8.0
-
-# Our cap on one asset, set above curl's own --max-time so curl gets to
-# report the timeout itself.
-_DOWNLOAD_TIMEOUT = 1850
 
 
 # Below these the field is dropped rather than squeezed into something
@@ -1674,99 +1667,6 @@ class FetchProgress:
         self._drawn = True
 
 
-def _download(
-    url: str,
-    dest: Path,
-    *,
-    quiet: bool = False,
-    progress: FetchProgress | None = None,
-) -> None:
-    """Fetch ``url`` to ``dest`` with curl; fail loudly on non-2xx.
-
-    With ``progress``, curl is silenced and the bar is driven from the
-    size of ``dest`` as it grows -- that is what lets one bar span a
-    whole set of assets, which curl cannot know about.
-
-    On KeyboardInterrupt (Ctrl+C) the partial ``dest`` file is removed
-    before re-raising so a subsequent retry doesn't see a truncated
-    file masquerading as a full download.
-    """
-    # -s silences curl's default throughput table (we print our own
-    # "Fetching..." lines above); -S keeps error messages visible.
-    # --progress-bar is the ###... bar for asset downloads.
-    if quiet or progress is not None:
-        flags = ["-fsSL"]
-    else:
-        flags = ["-fSL", "--progress-bar"]
-    flags += [
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "1800",
-        "--retry",
-        "3",
-        "--retry-delay",
-        "5",
-        "--retry-all-errors",
-    ]
-    cmd = ["curl", *flags, "-o", str(dest), url]
-    try:
-        proc = subprocess.Popen(cmd)
-    except FileNotFoundError:
-        raise RuntimeError("curl not found -- run `sudo ltvm install`")
-
-    deadline = time.monotonic() + _DOWNLOAD_TIMEOUT
-    try:
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                proc.kill()
-                proc.wait()
-                _unlink(dest)
-                raise subprocess.TimeoutExpired(cmd, _DOWNLOAD_TIMEOUT)
-            # Without a bar to feed there is nothing to wake up for, so
-            # wait out the whole remaining budget in one call.
-            slice_ = (
-                min(_PROGRESS_POLL_SECONDS, left)
-                if progress is not None
-                else left
-            )
-            try:
-                rc = proc.wait(timeout=slice_)
-            except subprocess.TimeoutExpired:
-                if progress is not None:
-                    progress.update(_size_on_disk(dest))
-                continue
-            break
-    except KeyboardInterrupt:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        _unlink(dest)
-        raise
-    if rc != 0:
-        _unlink(dest)
-        raise RuntimeError(f"Download failed (rc={rc}): {url}")
-    if progress is not None:
-        progress.update(_size_on_disk(dest))
-
-
-def _size_on_disk(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
-
-
-def _unlink(path: Path) -> None:
-    try:
-        path.unlink()
-    except OSError:
-        pass
-
-
 def _expect_sha256(
     path: Path, expected: str, expected_size: int | None = None
 ) -> None:
@@ -1838,7 +1738,7 @@ def fetch_target(
     with tempfile.TemporaryDirectory(prefix="ltvm-fetch-") as td_str:
         td = Path(td_str)
         manifest_path = td / "manifest.json"
-        _download(manifest_url, manifest_path, quiet=True)
+        download.to_file(manifest_url, manifest_path, quiet=True)
         manifest = json.loads(manifest_path.read_text())
 
         m_schema = manifest.get("schema")
@@ -1885,7 +1785,7 @@ def fetch_target(
                 size = asset["size"]
                 tarball = td / name
                 progress.start_item(asset["kind"], name, size)
-                _download(url_prefix + name, tarball, progress=progress)
+                download.to_file(url_prefix + name, tarball, progress=progress)
                 progress.set_phase("verifying")
                 _expect_sha256(tarball, sha, expected_size=size)
                 progress.set_phase("extracting")

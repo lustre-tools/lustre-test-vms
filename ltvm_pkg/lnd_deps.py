@@ -39,15 +39,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import shutil
 import subprocess
 import tempfile
-import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import module_build
+from . import download, module_build
 from .artifact_lock import uses_artifacts
 from .cross_compile import native_build_only
 from .module_dir import ModuleDir, unfinish
@@ -136,34 +134,14 @@ def efa_dir() -> Path:
     return user_cache_root() / "lnds" / f"efa-{EFA_COMMIT[:12]}"
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def ensure_efa() -> Path:
     """The directory holding the pinned efa_verbs.h, fetched if needed."""
-    d = efa_dir()
-    hdr = d / "efa_verbs.h"
-    if hdr.is_file() and _sha256(hdr) == EFA_HEADER_SHA256:
-        return d
-    d.mkdir(parents=True, exist_ok=True)
-    log.info("Fetching efa_verbs.h (amzn-drivers %s)", EFA_COMMIT[:12])
+    hdr = efa_dir() / "efa_verbs.h"
     try:
-        with urllib.request.urlopen(EFA_HEADER_URL, timeout=60) as r:
-            data = r.read()
-    except OSError as e:
-        raise LndDepError(f"cannot fetch {EFA_HEADER_URL}: {e}") from e
-    got = hashlib.sha256(data).hexdigest()
-    if got != EFA_HEADER_SHA256:
-        raise LndDepError(
-            f"{EFA_HEADER_URL} has sha256 {got}, expected {EFA_HEADER_SHA256}"
-        )
-    fd, tmp = tempfile.mkstemp(prefix=".efa_verbs.h.", dir=d)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, hdr)
-    return d
+        download.to_cache([EFA_HEADER_URL], hdr, EFA_HEADER_SHA256)
+    except (download.DownloadError, OSError) as e:
+        raise LndDepError(f"cannot fetch efa_verbs.h: {e}") from e
+    return hdr.parent
 
 
 # --- kfabric ----------------------------------------------------------

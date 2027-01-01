@@ -40,7 +40,7 @@ class Releases:
     def __init__(self, tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.tmp = tmp
         self.files: dict[str, Path] = {}
-        monkeypatch.setattr(rp, "_download", self._download)
+        monkeypatch.setattr(rp.download, "to_file", self._download)
 
     def _download(self, url: str, dest: Path, **kw: Any) -> None:
         dest.write_bytes(self.files[url].read_bytes())

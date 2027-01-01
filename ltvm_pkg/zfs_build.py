@@ -38,9 +38,9 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any
 
-from . import build_timeout, module_build, module_dir
+from . import build_timeout, download, module_build, module_dir
 from .artifact_lock import uses_artifacts
 from .cross_compile import native_build_only
 from .module_dir import ModuleDir, unfinish
@@ -395,21 +395,6 @@ def expected_sha256(version: str) -> str:
     raise ZfsBuildError(f"No sha256 for {want} in {url}")
 
 
-def _sha256_of(fp: BinaryIO) -> str:
-    h = hashlib.sha256()
-    for chunk in iter(lambda: fp.read(1 << 20), b""):
-        h.update(chunk)
-    return h.hexdigest()
-
-
-def _matches(tarball: Path, want: str) -> bool:
-    try:
-        with tarball.open("rb") as f:
-            return _sha256_of(f) == want
-    except OSError:
-        return False
-
-
 def _dir_writable(path: Path) -> bool:
     for p in (path, *path.parents):
         if p.exists():
@@ -432,55 +417,20 @@ def fetch_tarball(version: str, dest_dir: Path | None = None) -> Path:
     for c in caches:
         t = c / name
         if t.is_file():
-            if _matches(t, want):
+            if download.usable(t, want):
                 log.info("Using cached ZFS tarball %s", t)
                 return t
             _warn(f"ignoring {t}: its sha256 is not the release's")
     cache = next((c for c in caches if _dir_writable(c)), caches[-1])
-    cache.mkdir(parents=True, exist_ok=True)
-    tarball = cache / name
-
-    url = _RELEASE_URL.format(ver=version)
-    log.info("Downloading %s", url)
-    # Download to a temp name in the same directory and rename, so an
-    # interrupted transfer can never be picked up as a cached tarball
-    # by the next run.
-    fd, tmp_str = tempfile.mkstemp(dir=str(cache), prefix=f".zfs-{version}.")
-    tmp = Path(tmp_str)
-    os.close(fd)
     try:
-        with (
-            urllib.request.urlopen(url, timeout=120) as resp,
-            tmp.open("wb") as out,
-        ):
-            shutil.copyfileobj(resp, out)
-        if tmp.stat().st_size == 0:
-            raise ZfsBuildError(f"Downloaded an empty tarball from {url}")
-        if not _matches(tmp, want):
-            raise ZfsBuildError(
-                f"{url} does not match the release sha256 {want}"
-            )
-        # mkstemp gives 0600; the cache is shared, and the next user to
-        # build this version should reuse the download rather than be
-        # unable to read it.
-        os.chmod(tmp, 0o644)
-        tmp.replace(tarball)
-    except urllib.error.HTTPError as e:
-        tmp.unlink(missing_ok=True)
-        if e.code == 404:
-            raise ZfsBuildError(
-                f"No OpenZFS release {version!r} at {url} (HTTP 404).  "
-                f"Check the version against "
-                f"https://github.com/openzfs/zfs/releases"
-            ) from e
-        raise ZfsBuildError(f"Download of {url} failed: {e}") from e
-    except (urllib.error.URLError, OSError) as e:
-        tmp.unlink(missing_ok=True)
-        raise ZfsBuildError(f"Download of {url} failed: {e}") from e
-    except ZfsBuildError:
-        tmp.unlink(missing_ok=True)
-        raise
-    return tarball
+        return download.to_cache(
+            [_RELEASE_URL.format(ver=version)], cache / name, want
+        )
+    except (download.DownloadError, OSError) as e:
+        raise ZfsBuildError(
+            f"No tarball of ZFS {version}: {e}.  Its releases are at "
+            f"https://github.com/openzfs/zfs/releases"
+        ) from e
 
 
 # Python 3.12 has the tarfile data filter, and so do 3.10.12 and 3.11.4.
@@ -558,7 +508,7 @@ def _unpack(
     ):
         tmp = Path(td)
         if sha256 is not None:
-            if _sha256_of(raw) != sha256:
+            if download.sha256_of(raw) != sha256:
                 raise ZfsBuildError(
                     f"{tarball} does not match the release sha256 {sha256}"
                 )

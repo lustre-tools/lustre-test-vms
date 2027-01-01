@@ -33,12 +33,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import download
 
 log = logging.getLogger(__name__)
 
@@ -271,46 +271,10 @@ def describe(releases: list[dict]) -> list[tuple[str, str, bool]]:
 
 
 def download_tarball(rel: UpstreamRelease, cache_dir: str | Path) -> Path:
-    """Download ``rel``'s tarball into ``cache_dir``, or reuse a cached copy.
-
-    Mirrors download_srpm: fetch to a unique temp file in the same
-    directory and rename on success, so an interrupted download can
-    never leave a truncated tarball that the next run silently feeds to
-    tar inside the container.
-    """
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cached = cache_dir / rel.tarball_name
-    if cached.exists() and cached.stat().st_size > 0:
-        log.info("Using cached kernel tarball: %s", cached)
-        return cached
-
-    fd, tmp_str = tempfile.mkstemp(
-        dir=str(cache_dir), prefix=f".{rel.tarball_name}.", suffix=".partial"
-    )
-    os.close(fd)
-    tmp = Path(tmp_str)
-    log.info("Downloading kernel source: %s", rel.source)
+    """Download ``rel``'s tarball into ``cache_dir``, or reuse a cached copy."""
     try:
-        subprocess.run(
-            ["curl", "-fSL", "--progress-bar", "-o", str(tmp), rel.source],
-            check=True,
+        return download.to_cache(
+            [rel.source], Path(cache_dir) / rel.tarball_name
         )
-        if tmp.stat().st_size == 0:
-            raise UpstreamResolveError(
-                f"downloaded an empty tarball from {rel.source}"
-            )
-        # mkstemp gives 0600; the cache is shared between users
-        os.chmod(tmp, 0o644)
-        tmp.rename(cached)
-    except subprocess.CalledProcessError as exc:
-        raise UpstreamResolveError(
-            f"could not download {rel.source}: {exc}"
-        ) from exc
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-    return cached
+    except download.DownloadError as exc:
+        raise UpstreamResolveError(str(exc)) from exc
