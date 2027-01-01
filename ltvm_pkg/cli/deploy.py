@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -974,6 +975,13 @@ def _send_to_vm(
         if isinstance(zfs_staging, int):
             return zfs_staging
 
+        # Read while the guest unmounts: the locks held here keep all of it
+        # as it is.
+        from ltvm_pkg.setup_source import deployed_id
+
+        beside = held.enter_context(ThreadPoolExecutor(1))
+        stage_id = beside.submit(deployed_id, staging)
+
         try:
             _cli_attr("deploy_to_vm")(
                 vm,
@@ -999,9 +1007,7 @@ def _send_to_vm(
         except RuntimeError as e:
             return _error(str(e), use_json)
 
-        from ltvm_pkg.setup_source import deployed_id
-
-        deployed_stage = deployed_id(staging)
+        deployed_stage = stage_id.result()
         deployed_zfs = deployed_id(zfs_staging) if zfs_staging else ""
         if vm.fork_ram:
             from ltvm_pkg.vm_fork import DEPLOY_STAMP, staging_id

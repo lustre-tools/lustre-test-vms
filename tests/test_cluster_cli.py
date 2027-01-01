@@ -1902,6 +1902,25 @@ class TestCmdClusterDeployMountLimit:
         self.node_deploy = node_deploy
         return int(llmount.call_args.kwargs["timeout"])
 
+    def test_the_deploys_connections_are_closed_by_then(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        close = MagicMock()
+        monkeypatch.setattr(
+            vm_cluster.fast_copy,
+            "sessions",
+            lambda hosts, timeout: contextlib.nullcontext(close),
+        )
+        timeout = deploy.llmount_timeout
+
+        def mounting(*a: Any, **k: Any) -> int:
+            close.assert_called_once()
+            return timeout(*a, **k)
+
+        monkeypatch.setattr(deploy, "llmount_timeout", mounting)
+        self._deploy(tmp_path)
+        close.assert_called_once()
+
     def test_zfs_arc_max_reaches_every_node(self, tmp_path: Path) -> None:
         with patch.object(vm_cluster, "_staged_zfs", return_value=None):
             self._deploy(tmp_path, fstype="zfs", zfs_arc_max="768m")

@@ -9,13 +9,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import deploy
+from ltvm_pkg import deploy, vm_net
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import VMInfo, VMNotFound
 from tests.host_marks import needs_gnu_sed
@@ -327,7 +328,58 @@ class TestDeployToVm:
             patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_ssh),
         ):
             deploy.deploy_to_vm(_make_vm(), staging)
-        assert timeouts["depmod -a && ldconfig"] == 1500
+        assert timeouts[DEPMOD] == 1500
+
+    def test_the_record_comes_last(
+        self, staging: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Written any earlier, it would also lift modprobe's refusal
+        before the VM is whole."""
+        steps: list[str] = []
+
+        class Session:
+            def lost(self) -> str:
+                return ""
+
+            def run(self, script: str, *a: object, **k: object) -> object:
+                unload = script.endswith(deploy._UNLOAD_SCRIPT)
+                steps.append("unload" if unload else "run")
+                return subprocess.CompletedProcess(script, 0, "", "")
+
+            def ask(self, msg: dict, payload: Iterable = ()) -> dict:
+                steps.append(msg["op"])
+                list(payload)
+                if msg["op"] == "plan":
+                    return {"need": [], "gone": []}
+                return {"depmod": "", "wrong": []}
+
+        vm = _make_vm(mdt_disks=1, ost_disks=1)
+        monkeypatch.delenv("LTVM_DEPLOY_COPY")
+        monkeypatch.setitem(vm_net.SESSIONS, vm.ssh_host, Session())
+        deploy.deploy_to_vm(vm, staging)
+        asked = [s for s in steps if s != "run"]
+        assert asked == ["unload", "plan", "put", "commit", "finish", "done"]
+        assert steps[-1] == "done"
+
+    def test_a_connection_lost_before_the_copy(
+        self,
+        staging: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The old copy takes over, and says so."""
+        vm = _make_vm()
+        lost = MagicMock(broken="vm: the connection closed")
+        monkeypatch.setitem(vm_net.SESSIONS, vm.ssh_host, lost)
+        with (
+            patch.object(deploy, "unload_lustre"),
+            patch.object(deploy, "read_kept_blocks", return_value={}),
+            patch.object(deploy, "restore_kept_blocks"),
+            patch.object(deploy, "_copy_all") as copy_all,
+        ):
+            deploy.deploy_to_vm(vm, staging, lnet=False)
+        copy_all.assert_called_once()
+        assert "closed; copying the whole build" in capsys.readouterr().err
 
     def test_depmod_failure_raises(self, staging: Path) -> None:
         """A failed depmod after successful tar propagates with rc."""
@@ -410,7 +462,7 @@ class TestDeployToVm:
         assert ssh_cmds[0].endswith(deploy._UNLOAD_SCRIPT)
         assert ssh_cmds[2] == deploy.unstaged_modules_script(staging)
         assert ssh_cmds[3:] == [
-            "depmod -a && ldconfig",
+            DEPMOD,
             deploy.AUSTER_WRAPPER_SCRIPT,
         ]
 
@@ -1283,6 +1335,7 @@ def _mark_staging_fresh(
 # cmd_deploy's freshness check reads the kernel build-tree's
 # Module.symvers, so the stub's kernel_output_dir has to be a path
 # tests can actually write to -- "/fake/kernels/..." cannot be created.
+DEPMOD = f"depmod -a && ldconfig && rm -f {deploy.UNFINISHED_DEPLOY}"
 _STUB_KERNELS_ROOT = Path(tempfile.mkdtemp(prefix="ltvm-test-kernels-"))
 
 

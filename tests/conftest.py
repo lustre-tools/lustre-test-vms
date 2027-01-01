@@ -261,6 +261,12 @@ def _block_guest_launches(
 
 
 @pytest.fixture(autouse=True)
+def _no_copy_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deploy opens an ssh connection of its own (fast_copy.session)."""
+    monkeypatch.setenv("LTVM_DEPLOY_COPY", "tar")
+
+
+@pytest.fixture(autouse=True)
 def _no_power_service(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cluster deploy and a start run a service of their own on the
     bridge, and give the guests its address over ssh."""

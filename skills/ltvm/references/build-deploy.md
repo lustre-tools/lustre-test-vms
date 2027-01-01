@@ -17,6 +17,16 @@ does the same on every node, from the staging an earlier `cluster deploy`
 built. **The tree flag is never positional**: `--lustre-tree <path>` or
 `--build <path>`, on `deploy-lustre` and `cluster deploy` alike.
 
+A deploy sends a VM only the files it does not have already, so after an
+edit to one module the copy takes about a second. It compares what is on
+the VM's disk, so a file changed or removed by hand in the VM is put
+back. The modules in the VM have no debug info: give `lustre-crash`,
+`gdb` or `crash` the ones in the build tree, or deploy with
+`LTVM_DEPLOY_STRIP_MODULES=0` to have it in the VM. If `modprobe` says
+"the last ltvm deploy to this VM stopped part way", deploy again. If you
+suspect the copy itself, `LTVM_DEPLOY_COPY=tar` sends everything the old
+way.
+
 On a loaded host the deploy's limits are about progress, not totals: the
 copy stops only after 10 minutes without moving a byte, and each guest
 step (depmod, ldconfig, writing cfg/local.sh) may take 10 minutes;

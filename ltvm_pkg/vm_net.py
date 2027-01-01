@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
 from . import bridge_addresses, rootless, vm_state
 from .lockfiles import lock_file
@@ -66,6 +66,9 @@ SSH_OPTS = [
     "-o",
     "LogLevel=ERROR",
 ]
+
+if TYPE_CHECKING:
+    from . import fast_copy
 
 
 # Fails a dead guest's ssh in 30s, so a command's own timeout only has
@@ -966,6 +969,17 @@ _SSH_NOT_CONNECTED = (
 SSH_CONNECT_RETRY_DELAYS = (2, 5, 10)
 
 
+# Open connections that run_ssh uses in place of a login, by ssh_host
+# (fast_copy.session).
+SESSIONS: dict[str, fast_copy.GuestSession] = {}
+
+
+def open_session(host: str) -> fast_copy.GuestSession | None:
+    """The connection open to *host*, if it still works."""
+    session = SESSIONS.get(host)
+    return None if session is None or session.lost() else session
+
+
 def ssh_never_connected(returncode: int, stderr: str | None) -> bool:
     """True when ssh failed before the remote command could start."""
     return (
@@ -995,6 +1009,8 @@ def run_ssh(
     SSH_CONNECT_RETRY_DELAYS between the tries, unless *retry_connect*
     is False: a probe that must give up on a dead node at once.
     """
+    if stream is None and (session := open_session(ip)) is not None:
+        return session.run(command, timeout)
     ssh_cmd = sshpass_ssh_argv(
         ip,
         command,

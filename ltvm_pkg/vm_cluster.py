@@ -24,6 +24,7 @@ from typing import Any, NoReturn
 
 from . import (
     admission,
+    fast_copy,
     host_dump,
     host_memory,
     interrupts,
@@ -32,6 +33,7 @@ from . import (
     remote_host,
     shmrdma_req,
     vm_claim,
+    vm_net,
     whpx_create,
 )
 from . import guest_reclaim as _reclaim
@@ -2554,6 +2556,21 @@ def _backends(
     return fstype, {r: fs for r, fs in roles.items() if fs != fstype}
 
 
+def _ssh_with_input(
+    node_ip: str, script: str, text: str, timeout: int
+) -> subprocess.CompletedProcess:
+    """Run *script* on a node with *text* on its stdin."""
+    if (session := vm_net.open_session(node_ip)) is not None:
+        return session.run(script, timeout, stdin=text)
+    return subprocess.run(
+        sshpass_ssh_argv(node_ip, script, extra_opts=SSH_KEEPALIVE_OPTS),
+        input=text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
 def _write_cluster_local_sh(
     node_name: str,
     node_ip: str,
@@ -2579,13 +2596,7 @@ def _write_cluster_local_sh(
     from ltvm_pkg.deploy import step_timeout
 
     try:
-        r = subprocess.run(
-            sshpass_ssh_argv(node_ip, script, extra_opts=SSH_KEEPALIVE_OPTS),
-            input=local_sh,
-            capture_output=True,
-            text=True,
-            timeout=step_timeout(),
-        )
+        r = _ssh_with_input(node_ip, script, local_sh, step_timeout())
     except subprocess.TimeoutExpired as e:
         # Don't propagate out of the parallel executor; the caller checks
         # the returncode field and reports per-node failures.  Without
@@ -2634,16 +2645,11 @@ def _install_guest_helpers(
 
     for dest, src in GUEST_HELPERS.items():
         try:
-            r = subprocess.run(
-                sshpass_ssh_argv(
-                    node_ip,
-                    f"cat > {dest} && chmod 755 {dest}",
-                    extra_opts=SSH_KEEPALIVE_OPTS,
-                ),
-                input=src.read_text(),
-                capture_output=True,
-                text=True,
-                timeout=step_timeout(),
+            r = _ssh_with_input(
+                node_ip,
+                f"cat > {dest} && chmod 755 {dest}",
+                src.read_text(),
+                step_timeout(),
             )
         except subprocess.TimeoutExpired as e:
             return node_name, 1, f"timed out after {e.timeout}s writing {dest}"
@@ -2773,15 +2779,7 @@ def _write_cluster_hosts(
     from ltvm_pkg.deploy import step_timeout
 
     try:
-        r = subprocess.run(
-            sshpass_ssh_argv(
-                node_ip, _GUEST_HOSTS_SCRIPT, extra_opts=SSH_KEEPALIVE_OPTS
-            ),
-            input=block,
-            capture_output=True,
-            text=True,
-            timeout=step_timeout(),
-        )
+        r = _ssh_with_input(node_ip, _GUEST_HOSTS_SCRIPT, block, step_timeout())
     except subprocess.TimeoutExpired as e:
         return node_name, 1, f"timed out after {e.timeout}s writing /etc/hosts"
     return node_name, r.returncode, (r.stdout + r.stderr).rstrip("\n")
@@ -3842,6 +3840,8 @@ def _record_deploys(
 
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> None:
+    from .deploy import step_timeout
+
     if getattr(args, "image_lustre", False):
         _deploy_image_lustre(args)
         return
@@ -3888,7 +3888,12 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
     # The deployed nodes stay locked until their cluster block and the
     # cluster record are written: a snapshot between the two would save
     # the new Lustre under the old record.
-    with _nodes_in_hand(scope.names):
+    # One connection to each node for all of it, up to the mount.
+    hosts = [VMInfo.load(name).ssh_host for name in scope.names]
+    with (
+        _nodes_in_hand(scope.names),
+        fast_copy.sessions(hosts, step_timeout()) as close_sessions,
+    ):
         setup_sources = _ship_lustre(
             args, scope, groups, node_families, src, opts
         )
@@ -3909,6 +3914,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> None:
             server_only=scope.server_only,
             mount=args.mount,
             mount_timeout=getattr(args, "mount_timeout", None),
+            before_mount=close_sessions,
         )
 
     print(f"\n=== Cluster '{cluster.name}' deployed ===")
@@ -3931,6 +3937,7 @@ def _configure_cluster(
     mount: bool = False,
     mount_timeout: int | None = None,
     fstypes: dict[str, str] | None = None,
+    before_mount: Callable[[], None] = lambda: None,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
     Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
@@ -4057,6 +4064,7 @@ def _configure_cluster(
             )
 
     if mount:
+        before_mount()
         print("=== Mounting Lustre filesystem ===")
         timeout = mount_timeout
         if timeout is None:

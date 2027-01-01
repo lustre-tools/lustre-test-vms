@@ -18,10 +18,18 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO
 
-from . import artifact_lock, nvme_pi, staging_sources, vm_claim
+from . import (
+    artifact_lock,
+    fast_copy,
+    nvme_pi,
+    staging_sources,
+    vm_claim,
+    vm_net,
+)
 from .paths import read_modinfo_field
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
@@ -260,6 +268,10 @@ def _stream_tree_once(
 # path per line.  In the guest, so it follows the disk through snapshots.
 DEPLOYED_FILES = "/var/lib/ltvm/deployed-files"
 
+# In the guest from a deploy's first change until its last (UNFINISHED in
+# guest_copy_agent.py).
+UNFINISHED_DEPLOY = "/etc/modprobe.d/ltvm-deploy-unfinished.conf"
+
 # Paths per ssh command: one argument of a guest's `sh -c` caps at 128 KB.
 _SCRIPT_CHUNK = 64 * 1024
 
@@ -336,6 +348,8 @@ def write_deployed_files(vm: VMInfo, files: set[str]) -> None:
 
 # Never a file a package owns, nor one that is another name for a file
 # this build ships (/sbin and /usr/sbin are one directory in the guest).
+# The echo comes first: it ends the script once its deploy has gone, whose
+# successor may just have installed the file.
 _REMOVE_FUNCTIONS = """\
 owned() { rpm -qf "$1" >/dev/null 2>&1 || dpkg -S "$1" >/dev/null 2>&1; }
 drop() {
@@ -343,7 +357,7 @@ f=$1; shift
 [ -L "$f" ] || [ -f "$f" ] || return 0
 for n in "$@"; do [ "$f" -ef "$n" ] && return 0; done
 owned "$f" && return 0
-rm -f -- "$f" && echo "removed $f"
+echo "removed $f" && rm -f -- "$f"
 }
 prune() { [ ! -d "$1" ] || owned "$1" || rmdir -- "$1" 2>/dev/null || :; }
 """
@@ -482,6 +496,7 @@ def deploy_to_vm(
             artifact_lock.using(zfs_staging or staging),
             fork_source_ssh(vm),
             vm_claim.deploy_lock(vm.name),
+            fast_copy.session(vm.ssh_host, step_timeout()),
         ):
             if not userspace_only:
                 _check_btf_base(vm, staging)
@@ -564,56 +579,37 @@ def _deploy_to_vm(
     if userspace_only and fstype == "zfs":
         require_zfs_modules(vm)
 
-    if not userspace_only:
-        unload_lustre(vm)
+    session = vm_net.open_session(vm.ssh_host)
+    if session is None and (lost := vm_net.SESSIONS.get(vm.ssh_host)):
+        print(
+            f"  warning: {lost.broken}; copying the whole build instead",
+            file=sys.stderr,
+        )
+    with ThreadPoolExecutor(1) as beside:
+        if session is not None:
+            # Hashed while the guest unmounts, which waits on nothing here.
+            beside.submit(
+                fast_copy.manifest,
+                staging,
+                modules=not userspace_only,
+                strip=not _keeps_debug_info(),
+            )
+        if not userspace_only:
+            unload_lustre(vm)
 
     blocks = read_kept_blocks(vm.ssh_host, os_family)
 
-    # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
-    # below only resolves that if both are already on disk.
+    stagings = [staging]
     if zfs_staging is not None and not userspace_only:
         if not zfs_staging.is_dir():
             raise RuntimeError(
                 f"ZFS staging directory not found: {zfs_staging}"
             )
-        _stream_tree(vm, zfs_staging, exclude_modules=False)
-
-    # Recorded before the stream as well as after, so a deploy that
-    # fails part way leaves nothing behind that no record names.
-    installs = staged_files(staging)
-    previous = read_deployed_files(vm) if installs else set()
-    if previous:
-        write_deployed_files(vm, previous | installs)
-
-    _stream_tree(vm, staging, exclude_modules=userspace_only)
-
-    if not userspace_only:
-        remove_unstaged_modules(vm, staging)
-        if os.environ.get(STRIP_MODULES):
-            strip_modules(vm, [s for s in (staging, zfs_staging) if s])
-    remove_unstaged_test_files(vm, staging)
-
-    if installs:
-        if previous:
-            kept = installs
-            if zfs_staging is not None:
-                kept = kept | staged_files(zfs_staging)
-            remove_stale_files(vm, previous - kept, kept)
-        write_deployed_files(vm, installs)
-
-    # depmod + ldconfig to pick up new modules and libraries.
-    post_deploy_cmd = "ldconfig" if userspace_only else "depmod -a && ldconfig"
-    r = run_ssh(vm.ssh_host, post_deploy_cmd, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"post-deploy ({post_deploy_cmd}) failed "
-            f"(rc={r.returncode}): {r.stderr}"
-        )
-
-    ensure_auster_wrapper(vm)
-
-    if not userspace_only:
-        verify_deployed_modules(vm, staging)
+        stagings.insert(0, zfs_staging)
+    if session is not None:
+        finish = _copy_changed(session, vm, stagings, userspace_only)
+    else:
+        _copy_all(vm, stagings, userspace_only)
 
     if zfs_staging is not None and not userspace_only:
         retire_stale_zfs(vm)
@@ -670,6 +666,115 @@ def _deploy_to_vm(
         configure_single_lnet(
             vm.ssh_host, os_family=os_family, required=lnet_required
         )
+    if session is not None:
+        session.ask({"op": "done", "installs": finish})
+
+
+def _keeps_debug_info() -> bool:
+    return os.environ.get(STRIP_MODULES, "") == "0"
+
+
+def _copy_changed(
+    session: fast_copy.GuestSession,
+    vm: VMInfo,
+    stagings: list[Path],
+    userspace_only: bool,
+) -> list[str]:
+    """Make what the VM has installed what *stagings* hold, the last of
+    which is Lustre's.  Returns the files to record once the deploy is
+    whole."""
+    staging = stagings[-1]
+    strip = not _keeps_debug_info()
+    trees = [
+        fast_copy.manifest(s, modules=not userspace_only, strip=strip)
+        for s in stagings
+    ]
+    installs = sorted(staged_files(staging))
+    kept = set().union(*(staged_files(s) for s in stagings))
+    kver = ""
+    if not userspace_only:
+        modroot = staging / "lib" / "modules"
+        kver = next((d.name for d in modroot.glob("*") if d.is_dir()), "")
+    plan = fast_copy.send(session, fast_copy.merged(trees), installs, kver)
+    removed = 0
+    if not userspace_only:
+        removed = remove_unstaged_modules(vm, staging)
+    remove_unstaged_test_files(vm, staging)
+    if gone := set(plan["gone"]) - kept:
+        remove_stale_files(vm, gone, kept)
+    ensure_auster_wrapper(vm)
+    done = session.ask(
+        {
+            "op": "finish",
+            "removed_modules": "modules removed" if removed else "",
+            "ldconfig": bool(gone),
+        }
+    )
+    if done["wrong"]:
+        names = ", ".join(n for n, _ in done["wrong"][:5])
+        print(
+            f"warning: {len(done['wrong'])} module(s) on {vm.name} are not "
+            f"the ones modprobe loads: {names}.  Another copy of them is in "
+            f"/lib/modules there.",
+            file=sys.stderr,
+        )
+    print(
+        f"  {vm.name}: sent {len(plan['sent'])} file(s), "
+        f"{plan['sent_bytes'] / 1e6:.1f} MB"
+        + (f"; depmod: {done['depmod']}" if done["depmod"] else ""),
+        file=sys.stderr,
+    )
+    return installs
+
+
+def _copy_all(vm: VMInfo, stagings: list[Path], userspace_only: bool) -> None:
+    """Stream every file, for a guest that cannot run the agent."""
+    staging = stagings[-1]
+    zfs_staging = stagings[0] if len(stagings) > 1 else None
+    # ZFS first: osd_zfs.ko depends on zfs.ko, and the single depmod
+    # below only resolves that if both are already on disk.
+    if zfs_staging is not None:
+        _stream_tree(vm, zfs_staging, exclude_modules=False)
+
+    # Recorded before the stream as well as after, so a deploy that
+    # fails part way leaves nothing behind that no record names.
+    installs = staged_files(staging)
+    previous = read_deployed_files(vm) if installs else set()
+    if previous:
+        write_deployed_files(vm, previous | installs)
+
+    _stream_tree(vm, staging, exclude_modules=userspace_only)
+
+    if not userspace_only:
+        remove_unstaged_modules(vm, staging)
+        if os.environ.get(STRIP_MODULES, "0") != "0":
+            strip_modules(vm, [s for s in (staging, zfs_staging) if s])
+    remove_unstaged_test_files(vm, staging)
+
+    if installs:
+        if previous:
+            kept = installs
+            if zfs_staging is not None:
+                kept = kept | staged_files(zfs_staging)
+            remove_stale_files(vm, previous - kept, kept)
+        write_deployed_files(vm, installs)
+
+    # depmod + ldconfig to pick up new modules and libraries.
+    post_deploy_cmd = "ldconfig"
+    if not userspace_only:
+        # Only a full deploy repairs the modules an unfinished one left.
+        post_deploy_cmd = f"depmod -a && ldconfig && rm -f {UNFINISHED_DEPLOY}"
+    r = run_ssh(vm.ssh_host, post_deploy_cmd, timeout=step_timeout())
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"post-deploy ({post_deploy_cmd}) failed "
+            f"(rc={r.returncode}): {r.stderr}"
+        )
+
+    ensure_auster_wrapper(vm)
+
+    if not userspace_only:
+        verify_deployed_modules(vm, staging)
 
 
 def require_zfs_modules(vm: VMInfo) -> None:
@@ -865,7 +970,8 @@ def unstaged_modules_script(staging: Path, root: str = "") -> str:
     return "\n".join(parts) + "\n"
 
 
-# Set by a suite queue for its own machines' deploys.
+# "0" sends modules with their debug info.  "1", which a suite queue sets
+# for its own machines, also strips them in the guest after a tar copy.
 STRIP_MODULES = "LTVM_DEPLOY_STRIP_MODULES"
 
 
@@ -896,12 +1002,13 @@ def strip_modules(vm: VMInfo, stagings: list[Path]) -> None:
         )
 
 
-def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:
+def remove_unstaged_modules(vm: VMInfo, staging: Path) -> int:
     """Remove modules the build did not produce from the directories it
-    installed into (see unstaged_modules_script), before depmod."""
+    installed into (see unstaged_modules_script), before depmod.  Returns
+    how many."""
     script = unstaged_modules_script(staging)
     if not script:
-        return
+        return 0
     r = run_ssh(vm.ssh_host, script, timeout=step_timeout())
     if r.returncode != 0:
         raise RuntimeError(
@@ -919,6 +1026,7 @@ def remove_unstaged_modules(vm: VMInfo, staging: Path) -> None:
             + ("" if len(removed) <= 8 else f" (+{len(removed) - 8} more)"),
             file=sys.stderr,
         )
+    return len(removed)
 
 
 def unstaged_test_files_script(staging: Path, root: str = "") -> str:
