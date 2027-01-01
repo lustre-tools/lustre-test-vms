@@ -320,6 +320,8 @@ def _build_kmod_into(
                 why or "no shmrdma.ko",
             )
             return None
+        # Until all of them are new the directory is not fresh.
+        (out / "meta.json").unlink(missing_ok=True)
         _publish(ko, built.read_bytes())
         p2p = src / "kmod" / P2PMEM_KO
         if p2p.is_file():

@@ -3034,6 +3034,29 @@ class TestKmodCache:
         assert podman.call_count == 1
         assert owners.of_tree(kdir) == {Owners.USER}
 
+    def test_an_interrupted_rebuild_is_not_taken_for_the_old_module(
+        self, tc, podman, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The module of the new kernel beside the record of the old one
+        would fit again when the old kernel comes back."""
+        shmrdma.build_kmod(tc, None, "6.12.0")
+        meta = tc.kernel_output_dir.return_value / "meta.json"
+        publish = shmrdma._publish
+
+        def interrupted(path: Path, data: bytes) -> None:
+            if path.name == "meta.json":
+                raise KeyboardInterrupt
+            publish(path, data)
+
+        meta.write_text('{"input_hash": "k2"}')
+        monkeypatch.setattr(shmrdma, "_publish", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            shmrdma.build_kmod(tc, None, "6.12.0")
+        monkeypatch.setattr(shmrdma, "_publish", publish)
+        meta.write_text('{"input_hash": "k"}')
+        shmrdma.build_kmod(tc, None, "6.12.0")
+        assert podman.call_count == 3
+
     def test_untrusted_shared_module_ignored(self, tc, podman) -> None:
         shmrdma.build_kmod(tc, None, "6.12.0")
         with (

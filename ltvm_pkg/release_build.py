@@ -342,7 +342,7 @@ def unattended() -> Iterator[None]:
         signal.signal(signal.SIGINT, signal.default_int_handler)
     awake = None
     try:
-        with interrupts.handled():
+        with interrupts.handled(children=False):
             awake = stay_awake()
             yield
     finally:
@@ -963,31 +963,34 @@ class Runner:
         with open(log, "ab") as f:
             f.write(f"$ {' '.join(cmd)}\n".encode())
             f.flush()
-            # Checked, started and registered under the lock stop()
-            # takes, so no command starts after stop() has looked.  Its
-            # own session, so stop() reaches the podman and make
-            # processes under it too.
-            with self._plock:
-                if self.stopping.is_set():
-                    return 130
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=f,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    start_new_session=True,
-                )
-                self._procs.add(proc)
+            proc = None
             try:
+                # Checked, started and registered under the lock stop()
+                # takes, so no command starts after stop() has looked.
+                # Its own session, so stop() reaches the podman and make
+                # processes under it too.
+                with interrupts.deferred(), self._plock:
+                    if self.stopping.is_set():
+                        return 130
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=f,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        env=env,
+                        start_new_session=True,
+                    )
+                    self._procs.add(proc)
                 return self._wait(proc, log, f)
             finally:
                 # Whatever ended the wait, the build must not outlive it
                 # untracked.
-                if proc.poll() is None:
-                    _stop_group(proc)
-                with self._plock:
-                    self._procs.discard(proc)
+                if proc is not None:
+                    if proc.poll() is None:
+                        _stop_groups([proc])
+                        proc.wait()
+                    with self._plock:
+                        self._procs.discard(proc)
 
     def _wait(self, proc: subprocess.Popen[bytes], log: Path, f: Any) -> int:
         last_size, last_change = -1, time.monotonic()
@@ -1021,38 +1024,31 @@ class Runner:
                 f.flush()
             except OSError:
                 pass
-            _stop_group(proc)
+            _stop_groups([proc])
             return STALLED
 
     def stop(self, grace: float = STOP_GRACE_SECONDS) -> None:
-        """Interrupt every running command's process group, as Ctrl-C in
-        its terminal would, so ltvm's own cleanup runs; kill what is
-        left after ``grace`` seconds."""
+        """Start nothing more, and stop every running command."""
         with self._plock:
             self.stopping.set()
             procs = list(self._procs)
-        for p in procs:
-            _signal_group(p, signal.SIGINT)
-        deadline = time.monotonic() + grace
-        for p in procs:
-            try:
-                p.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                pass
-        for p in procs:
-            _signal_group(p, signal.SIGKILL)
+        _stop_groups(procs, grace)
 
 
-def _stop_group(proc: subprocess.Popen[bytes]) -> None:
-    """Interrupt a build's process group, kill what is left after the
-    grace period, and reap it."""
-    _signal_group(proc, signal.SIGINT)
-    try:
-        proc.wait(timeout=STOP_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
-    _signal_group(proc, signal.SIGKILL)
-    proc.wait()
+def _stop_groups(
+    procs: list[subprocess.Popen[bytes]], grace: float = STOP_GRACE_SECONDS
+) -> None:
+    """Interrupt each command's process group, as Ctrl-C in its terminal
+    would, so ltvm's own cleanup runs; kill what is left after ``grace``
+    seconds."""
+    for p in procs:
+        _signal_group(p, signal.SIGINT)
+    deadline = time.monotonic() + grace
+    for p in procs:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=max(0.0, deadline - time.monotonic()))
+    for p in procs:
+        _signal_group(p, signal.SIGKILL)
 
 
 def _signal_group(p: subprocess.Popen[bytes], sig: int) -> None:
@@ -1156,15 +1152,7 @@ def run_parallel(
             f"{_clock()} interrupted: stopping the running builds "
             f"(up to {STOP_GRACE_SECONDS} s)"
         )
-        # No build may start with SIGINT ignored: mark the runner stopped
-        # under its launch lock first, so none starts after this.
-        with runner._plock:
-            runner.stopping.set()
-        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            runner.stop()
-        finally:
-            signal.signal(signal.SIGINT, old)
+        runner.stop()
         with cond:
             cond.notify_all()
         for t, done in zip(threads, finished):

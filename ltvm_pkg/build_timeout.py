@@ -40,6 +40,9 @@ MODULE = 1800
 # One file, while the VM it is for waits with its locks held.
 TIMEWARP = 180
 
+# What podman gets to make a container and to remove it.
+_PODMAN_SECONDS = 120
+
 # Say what is wrong with a setting once per process, not once per build.
 _warned: set[str] = set()
 
@@ -91,6 +94,15 @@ def seconds(default: int) -> int:
 def podman_args(limit: int) -> list[str]:
     """``podman run`` arguments that apply *limit* (none for 0)."""
     return ["--timeout", str(limit)] if limit > 0 else []
+
+
+def host_seconds(cmd: list[str]) -> float | None:
+    """How long the podman that runs *cmd* may take, or None for ever.
+    podman counts its limit from the container's start, and can itself
+    hang before that or after."""
+    if "--timeout" not in cmd:
+        return None
+    return int(cmd[cmd.index("--timeout") + 1]) + _PODMAN_SECONDS
 
 
 def explain(limit: int, elapsed: float) -> str:

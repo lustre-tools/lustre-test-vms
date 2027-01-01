@@ -100,7 +100,8 @@ slot: 1800s for kfabric and shmrdma.ko, 180s for ltvm_timewarp.ko.
 `LTVM_BUILD_TIMEOUT`, then `[build] timeout` in `/etc/ltvm.conf`,
 override all of them, and `0` drops the flag.  podman reports a stop only as rc=255, so a build
 that failed after running for the limit names it and both settings
-instead of dumping config.log.  It was 600s for Lustre, which a first
+instead of dumping config.log.  (A podman that is still there two minutes
+later is killed by ltvm.)  It was 600s for Lustre, which a first
 build overran on a macOS podman machine shared by several builds.
 
 ## Host build budget
@@ -165,6 +166,14 @@ A suite queue builds ltvm_timewarp.ko in a worker thread, and Python
 handles signals in the main thread only.  There `run_podman_with_cleanup`
 removes the container as the process exits, which is how the queue
 answers a Ctrl-C or a SIGTERM.
+
+In the main thread it removes the container on a Ctrl-C, a SIGTERM and a
+hangup (not one that nohup has ignored), also when the signal comes while
+podman is still making the container: it waits up to 5 s for the id.
+podman itself can hang, so ltvm stops a container two minutes after its
+time limit as well.  A command that stops builds must not set these
+signals to SIG_IGN: a build that one of its threads starts at that moment
+would inherit it (`interrupts.handled(children=False)`).
 
 Not covered: a holder killed with SIGKILL frees its slot while its
 container runs on (until the time limit), a local user can hold `.admit`

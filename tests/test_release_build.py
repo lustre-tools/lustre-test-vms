@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1545,6 +1546,45 @@ def test_a_second_signal_lets_the_builds_stop(
             signal.signal(s, handler)
     assert stopped == [command]
     assert rc == 130
+
+
+def test_a_signal_while_a_command_starts(tmp_path: Path) -> None:
+    """`build check --prepare` runs its commands on the main thread, where
+    the signal raises.  The one being started must not go on."""
+    started: list[Any] = []
+    popen = subprocess.Popen
+
+    def interrupted(*a: Any, **kw: Any) -> Any:
+        started.append(popen(*a, **kw))
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(0.01)
+        return started[0]
+
+    r = rb.Runner(["sleep"], None, [None], print)
+    with (
+        patch.object(rb.subprocess, "Popen", interrupted),
+        pytest.raises(KeyboardInterrupt),
+        rb.unattended(),
+    ):
+        r.run(0, ["30"], tmp_path / "log")
+    assert started[0].poll() is not None
+    assert not r._procs
+
+
+def test_no_command_starts_with_the_stop_signal_ignored() -> None:
+    """A thread can start one between the first signal and the moment
+    when the run is marked as stopping."""
+    show = "import signal; print(signal.getsignal(signal.SIGINT))"
+    with pytest.raises(KeyboardInterrupt), rb.unattended():
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(10)
+        finally:
+            os.kill(os.getpid(), signal.SIGINT)  # and it is not raised
+            out = subprocess.run(
+                [sys.executable, "-c", show], capture_output=True, text=True
+            ).stdout
+    assert "default_int_handler" in out
 
 
 def test_a_uid_without_a_name_has_a_work_dir(

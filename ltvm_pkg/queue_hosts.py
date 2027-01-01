@@ -748,13 +748,11 @@ class Spread:
 
     def run(self) -> int:
         """Follow every host's queue to its end; the queue's exit code."""
-        import signal
-
         held = queue_base._lock(self.qdir)
         (self.qdir / suite_results.FILE).unlink(missing_ok=True)
-        old = signal.signal(signal.SIGTERM, queue_command._on_sigterm)
         try:
-            self._follow_all()
+            with queue_command.stoppable():
+                self._follow_all()
         except KeyboardInterrupt:
             self.stopping.set()
             self.log(
@@ -764,7 +762,6 @@ class Spread:
             )
             return EXIT_ERROR
         finally:
-            signal.signal(signal.SIGTERM, old)
             held.close()
         state = self.merged()
         lost = {
