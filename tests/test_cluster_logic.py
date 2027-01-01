@@ -1472,6 +1472,11 @@ class TestNodeVariants:
             patch.object(
                 vm_cluster, "_distribute_cluster_hosts", return_value=[]
             ),
+            patch.object(
+                vm_cluster,
+                "room_for",
+                return_value=contextlib.nullcontext(),
+            ),
         ):
             vm_cluster.cmd_cluster_create(args)
         assert got == {"g-mds1": "base", "g-c1": "selinux", "g-c2": "selinux"}
@@ -1582,7 +1587,7 @@ def test_cluster_boot_selection_and_cleanup(monkeypatch, mode):
     )
     monkeypatch.setattr(
         vm_cluster,
-        "_require_cluster_memory",
+        "_node_memory",
         lambda nodes, *a, **kw: {n.name: 1536 for n in nodes},
     )
     monkeypatch.setattr(

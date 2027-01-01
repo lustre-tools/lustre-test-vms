@@ -16,9 +16,8 @@ from ltvm_pkg import (
     mem_packing,
     mem_watch,
     refusal_log,
-    vm_cluster,
 )
-from ltvm_pkg.vm_state import ClusterNode, VMInfo
+from ltvm_pkg.vm_state import VMInfo
 
 
 def _entries() -> list[dict[str, Any]]:
@@ -108,16 +107,17 @@ def test_a_cluster_refused_before_its_nodes_are_made(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     budget = host_memory.MemoryBudget(8192, "host", 1024, 1.0)
-    monkeypatch.setattr(host_memory, "guest_memory_budget", lambda: budget)
+    monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
     monkeypatch.setattr(admission, "running_vm_memory", lambda **k: [])
-    nodes = [ClusterNode(name=n, roles=["client"]) for n in ("c1", "c2")]
+    nodes = [
+        VMInfo(name=n, ip="", mem=4096, owner_id="me") for n in ("c1", "c2")
+    ]
     with pytest.raises(SystemExit):
-        vm_cluster._require_cluster_memory(
-            nodes, 4096, {}, None, 0, owner_id="me"
-        )
+        with admission.room_for(nodes):
+            pytest.fail("let in")
     [e] = _entries()
     assert (e["vms"], e["mem_mb"], e["owner"]) == (["c1", "c2"], 8192, "me")
-    assert "for the cluster's 2 nodes" in e["message"]
+    assert "VM 'c1' and 1 more" in e["message"]
 
 
 def test_a_file_it_cannot_write_changes_nothing(

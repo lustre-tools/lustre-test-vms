@@ -1,0 +1,47 @@
+{
+  "name": "oldf",
+  "nodes": [
+    {
+      "name": "oldf-mds",
+      "roles": [
+        "mgs",
+        "mds"
+      ],
+      "mdt_disks": 1,
+      "ost_disks": 0,
+      "ip": "192.168.100.16"
+    },
+    {
+      "name": "oldf-o1",
+      "roles": [
+        "oss"
+      ],
+      "mdt_disks": 0,
+      "ost_disks": 2,
+      "ip": "192.168.100.17"
+    },
+    {
+      "name": "oldf-c1",
+      "roles": [
+        "client"
+      ],
+      "mdt_disks": 0,
+      "ost_disks": 0,
+      "ip": "192.168.100.15"
+    },
+    {
+      "name": "oldf-o2",
+      "roles": [
+        "failover"
+      ],
+      "mdt_disks": 0,
+      "ost_disks": 0,
+      "ip": "192.168.100.18",
+      "failover_for": "oldf-o1"
+    }
+  ],
+  "owner_id": "pid:4321",
+  "ip_family": "ipv4",
+  "ost_count": 2,
+  "fstype": "ldiskfs"
+}

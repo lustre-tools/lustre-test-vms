@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from . import deploy, suite_shape
-from .cli.util import EXIT_ERROR, EXIT_OK
+from .cli.util import EXIT_ERROR, EXIT_OK, split_json_error
 from .lustre_build import staging_path
 from .lustre_version import tree_version
 from .queue_base import stop_child
@@ -307,6 +307,9 @@ class Chain:
                 text = f.read().decode(errors="replace")
         except OSError:
             text = ""
+        text, error = split_json_error(text)
+        if error:
+            return f"error: {error} (see {log})"
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         errors = [ln for ln in lines if ln.lower().startswith("error:")]
         last = (errors or [ln for ln in lines if ln[0] != "("] or ["failed"])[

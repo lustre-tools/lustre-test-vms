@@ -3,9 +3,8 @@ deploy / llmount / status / failover / failback / exec / list / ssh over
 ``ltvm_pkg.vm_cluster``.
 
 One thin wrapper per action, each reaching the matching vm_cluster
-handler through a ``_call`` adapter that turns SystemExit into an int
-exit code and reports a missing or corrupt cluster as an error rather
-than a traceback.
+handler through ``run_handler``, which turns its failures into an exit
+code.
 
 These used to be one ``cmd_cluster`` that hand-parsed
 ``argparse.REMAINDER`` -- a while-loop per action matching flag names by
@@ -31,11 +30,12 @@ from ltvm_pkg.cli.snapshot import add_snapshot_parsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
+    _claim_error,
     _cli_attr,
     _error,
-    _json_errors,
     _qemu_ns,
     _stdout_to_stderr,
+    run_handler,
 )
 from ltvm_pkg.completion import (
     complete_cluster_members,
@@ -48,28 +48,7 @@ from ltvm_pkg.completion import (
 )
 from ltvm_pkg.deploy import FSTYPES
 from ltvm_pkg.vm_options import _wait_seconds, add_options
-from ltvm_pkg.vm_state import MDT_PLACEMENTS, ClusterNotFound
-
-
-def _call(fn: Any, ns: argparse.Namespace, use_json: bool) -> int:
-    """Run a vm_cluster handler, mapping its failures to exit codes.
-
-    Every action but `list` calls ClusterInfo.load(), which raises
-    ClusterNotFound for a mistyped name and RuntimeError for a corrupt
-    .cluster file.  Without this, `ltvm cluster status co99-nope`
-    answered a typo with a Python traceback.  Mirrors _vm_call's
-    VMNotFound handling in cli/vm.py.
-    """
-    # The handlers read args.json, which _qemu_ns does not carry over.
-    ns.json = use_json
-    try:
-        with _json_errors(use_json):
-            fn(ns)
-        return EXIT_OK
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
-    except (ClusterNotFound, RuntimeError) as e:
-        return _error(str(e), use_json)
+from ltvm_pkg.vm_state import MDT_PLACEMENTS
 
 
 def _handler(name: str) -> Any:
@@ -263,7 +242,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
             use_json,
         )
 
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_create"),
         # All that was parsed, so that no option can be left out here.
         _qemu_ns(
@@ -293,7 +272,7 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> int:
     err = _cluster_privileges(use_json, drop=False)
     if err is not None:
         return err
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_destroy"), _qemu_ns(names=args.names), use_json
     )
 
@@ -305,63 +284,52 @@ def _node_names(names: list[str]) -> list[str]:
     return [n.name for c in names for n in ClusterInfo.load(c).get_nodes()]
 
 
-def cmd_cluster_start(args: argparse.Namespace) -> int:
-    """Start every node of the named clusters, as `ltvm start` would."""
-    try:
-        nodes = _node_names(args.names)
-    except (ClusterNotFound, RuntimeError) as e:
-        return _error(str(e), args.json)
-    from ltvm_pkg import vm_claim
-
-    vm_claim.require_all(nodes, "start")
+def _start_or_stop(
+    args: argparse.Namespace, action: str, *extra: str, **options: Any
+) -> int:
+    """`ltvm start` or `ltvm stop` for every node of the named clusters,
+    each on its own host: there with *extra*, here with *options*."""
     from ltvm_pkg import remote_host
-    from ltvm_pkg.cli.vm import cmd_vm_start
+    from ltvm_pkg.cli import vm
 
+    nodes = _node_names(args.names)
+    err = _claim_error(nodes, action, args.json)
+    if err is not None:
+        return err
     nodes, by_host = remote_host.remote_nodes(nodes)
-    failed = remote_host.on_hosts("start", by_host, wait=args.wait or 0)
-    rc = (
-        cmd_vm_start(
-            _qemu_ns(names=nodes, wait=args.wait, json=args.json, together=True)
-        )
-        if nodes
-        else 0
+    failed = remote_host.on_hosts(
+        action, by_host, *extra, wait=options.get("wait") or 0
     )
+    run, done = {
+        "start": (vm.cmd_vm_start, "started"),
+        "stop": (vm.cmd_vm_stop, "stopped"),
+    }[action]
+    rc = run(_qemu_ns(names=nodes, json=args.json, **options)) if nodes else 0
     if failed:
         return _error(
-            f"not started on their hosts: {', '.join(failed)}", args.json
+            f"not {done} on their hosts: {', '.join(failed)}", args.json
         )
     return rc
+
+
+def cmd_cluster_start(args: argparse.Namespace) -> int:
+    """Start every node of the named clusters, as `ltvm start` would."""
+    return run_handler(
+        lambda a: _start_or_stop(a, "start", wait=a.wait, together=True),
+        args,
+        args.json,
+    )
 
 
 def cmd_cluster_stop(args: argparse.Namespace) -> int:
     """Stop every node of the named clusters, as `ltvm stop` would."""
-    try:
-        nodes = _node_names(args.names)
-    except (ClusterNotFound, RuntimeError) as e:
-        return _error(str(e), args.json)
-    from ltvm_pkg import vm_claim
-
-    vm_claim.require_all(nodes, "stop")
-    from ltvm_pkg import remote_host
-    from ltvm_pkg.cli.vm import cmd_vm_stop
-
-    nodes, by_host = remote_host.remote_nodes(nodes)
-    force = ("--force",) if getattr(args, "force", False) else ()
-    failed = remote_host.on_hosts("stop", by_host, *force)
-    rc = (
-        cmd_vm_stop(
-            _qemu_ns(
-                names=nodes, json=args.json, force=getattr(args, "force", False)
-            )
-        )
-        if nodes
-        else 0
+    force = bool(getattr(args, "force", False))
+    extra = ("--force",) if force else ()
+    return run_handler(
+        lambda a: _start_or_stop(a, "stop", *extra, force=force),
+        args,
+        args.json,
     )
-    if failed:
-        return _error(
-            f"not stopped on their hosts: {', '.join(failed)}", args.json
-        )
-    return rc
 
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> int:
@@ -373,7 +341,7 @@ def cmd_cluster_deploy(args: argparse.Namespace) -> int:
         return _error(
             "--server-only and --client-only exclude each other", use_json
         )
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_deploy"),
         _qemu_ns(
             name=args.name,
@@ -414,7 +382,7 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> int:
     if args.cleanup and no_format:
         return _error("--no-format has no effect with --cleanup", use_json)
     with _stdout_to_stderr(use_json):
-        rc = _call(
+        rc = run_handler(
             _handler("cmd_cluster_llmount"),
             _qemu_ns(
                 name=args.name,
@@ -434,7 +402,7 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> int:
 def cmd_cluster_krb5(args: argparse.Namespace) -> int:
     """Set up Kerberos across a cluster, for sanity-krb5."""
     use_json = args.json
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_krb5"),
         _qemu_ns(name=args.name, realm=args.realm, timeout=args.timeout),
         use_json,
@@ -444,7 +412,7 @@ def cmd_cluster_krb5(args: argparse.Namespace) -> int:
 def cmd_cluster_status(args: argparse.Namespace) -> int:
     """Show a cluster's nodes and their state."""
     use_json = args.json
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_status"),
         _qemu_ns(name=args.name, wait_recovery=args.wait_recovery),
         use_json,
@@ -454,7 +422,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> int:
 def cmd_cluster_failover(args: argparse.Namespace) -> int:
     """Move a server's targets to its failover partner."""
     use_json = args.json
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_failover"),
         _qemu_ns(
             name=args.name,
@@ -470,7 +438,7 @@ def cmd_cluster_failover(args: argparse.Namespace) -> int:
 def cmd_cluster_failback(args: argparse.Namespace) -> int:
     """Move a server's targets back from its failover partner."""
     use_json = args.json
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_failback"),
         _qemu_ns(name=args.name, node=args.node, timeout=args.timeout),
         use_json,
@@ -486,7 +454,7 @@ def cmd_cluster_exec(args: argparse.Namespace) -> int:
             use_json,
             hint="ltvm cluster exec <name> <role> '<cmd>'",
         )
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_exec"),
         _qemu_ns(
             name=args.name,
@@ -501,13 +469,13 @@ def cmd_cluster_exec(args: argparse.Namespace) -> int:
 
 def cmd_cluster_list(args: argparse.Namespace) -> int:
     """List all clusters."""
-    return _call(_handler("cmd_cluster_list"), _qemu_ns(), args.json)
+    return run_handler(_handler("cmd_cluster_list"), _qemu_ns(), args.json)
 
 
 def cmd_cluster_ssh(args: argparse.Namespace) -> int:
     """Open an interactive ssh session on one node of a cluster."""
     use_json = args.json
-    return _call(
+    return run_handler(
         _handler("cmd_cluster_ssh"),
         _qemu_ns(
             name=args.name,

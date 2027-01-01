@@ -637,7 +637,7 @@ def _live_shortfall(
     fixed = packing is not None and macos_fixed(packing, vm.owner_id, vm.name)
     mems = [v.mem if fixed else v.fork_mb or v.mem for v in (vm, *others)]
     unmerged = [v.unmerged_ram for v in (vm, *others)]
-    asked = sum(v.mem for v in (vm, *others))
+    asked = [v.mem for v in (vm, *others)]
     verdict = live_admits(
         mems,
         unmerged,
@@ -652,10 +652,10 @@ def _live_shortfall(
     fits, need, headroom, live = verdict
     if fits:
         return None
-    lines = [f"not enough free host memory to start VM '{vm.name}' now"]
+    lines = [f"not enough free host memory to start {_named(vm, others)} now"]
     if live.pressure:
         lines.append(f"  memory pressure: {live.describe_pressure()}")
-    lines.append(f"  requested:    {asked} MiB")
+    lines.append(_requested(vm, others, asked))
     if packing is not None and packing.pooled and not fixed:
         pool, _ = pooled_room(
             mems,
@@ -668,7 +668,7 @@ def _live_shortfall(
             reclaim=reclaim,
         )
         lines += pool.describe()
-    elif need != asked:
+    elif need != sum(asked):
         lines.append(
             f"  expected:     {need} MiB at its peak ([memory] packing = "
             "measured)"
@@ -684,9 +684,21 @@ def _live_shortfall(
         *(limit.describe() for limit in live.limits),
         f"  room:         {max(0, headroom)} MiB, less what running VMs {less}",
         "",
-        "running VMs and other programs hold this memory; close "
-        "programs, stop VMs, or --wait SECONDS",
     ]
+    budget = host_memory.memory_budget(qemu_scope._guest_cgroup(vm))
+    if budget is not None and (fixed or packing is None or not packing.pooled):
+        # With nothing else on the host.
+        most = budget.total_mb - host_memory._HOST_MEM_RESERVE_FLOOR_MB
+        if need > most:
+            lines.append(
+                f"this host never has more than {most} MiB for VMs; try a "
+                f"smaller --mem{' or fewer nodes' if others else ''}"
+            )
+            return _Shortfall("\n".join(lines), False)
+    lines.append(
+        "running VMs and other programs hold this memory; close "
+        "programs, stop VMs, or --wait SECONDS"
+    )
     # Other programs may let go of it, so waiting can help.
     return _Shortfall("\n".join(lines), True)
 
@@ -737,13 +749,14 @@ def _fixed_shortfall(
     ):
         return None
     limit, counted = fixed_count(budget, vm.name)
-    need = sum(v.mem for v in (vm, *others))
+    mems = [v.mem for v in (vm, *others)]
+    need = sum(mems)
     used = sum(mb for _, mb in counted)
     if used + need <= limit:
         return None
     lines = [
-        f"not enough host memory to start VM '{vm.name}'",
-        f"  requested:    {need} MiB",
+        f"not enough host memory to start {_named(vm, others)}",
+        _requested(vm, others, mems),
         f"  already used: {used} MiB by VMs no suite queue may evict and "
         "the podman machine",
         f"  host budget:  {limit} MiB ({budget.source} {budget.total_mb} "
@@ -759,6 +772,20 @@ def _fixed_shortfall(
     ]
     podman = sum(mb for n, mb in counted if n.startswith(PODMAN_LABEL))
     return _Shortfall("\n".join(lines), podman + need <= limit)
+
+
+def _named(vm: VMInfo, others: Sequence[VMInfo]) -> str:
+    """The VMs that start together, as a message names them."""
+    return f"VM '{vm.name}'" + (f" and {len(others)} more" if others else "")
+
+
+def _requested(vm: VMInfo, others: Sequence[VMInfo], mems: list[int]) -> str:
+    """The memory they ask for, and each one's when there are several."""
+    line = f"  requested:    {sum(mems)} MiB"
+    if others:
+        each = zip((vm, *others), mems, strict=True)
+        line += f" ({', '.join(f'{v.name} {mb}' for v, mb in each)})"
+    return line
 
 
 def _memory_shortfall(
@@ -779,10 +806,11 @@ def _memory_shortfall(
 
     A host that merges identical guest pages (KSM) holds far less than
     that.  ``[memory] overcommit`` in /etc/ltvm.conf lets the running
-    VMs together commit that multiple of the budget; a single VM must
+    VMs together commit that multiple of the budget; each single VM must
     still fit the budget itself.
     """
-    needed_mb = sum(v.fork_mb or v.mem for v in (vm, *others))
+    sizes = [v.fork_mb or v.mem for v in (vm, *others)]
+    largest_mb = max(sizes)
     budget = host_memory.memory_budget(qemu_scope._guest_cgroup(vm))
     if budget is None:
         # Can't read /proc/meminfo (non-Linux test host?); skip the
@@ -798,19 +826,21 @@ def _memory_shortfall(
         host_memory.charged_mb(v.fork_mb or v.mem, v.unmerged_ram, overcommit)
         for v in (vm, *others)
     )
-    if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
+    if largest_mb <= budget_mb and committed_mb + charged <= limit_mb:
         return _fixed_shortfall(vm, budget, others) or _live_shortfall(
             vm, *others, kind=kind
         )
 
-    shortfall_mb = max(committed_mb + charged - limit_mb, needed_mb - budget_mb)
+    shortfall_mb = max(
+        committed_mb + charged - limit_mb, largest_mb - budget_mb
+    )
     # Stopping VMs does not shrink the podman machine's count.
     machines = [m for n, m in running if n.startswith(PODMAN_LABEL)]
     podman_mb = sum(machines)
     vm_count = len(running) - len(machines)
     lines = [
-        f"not enough host memory to start VM '{vm.name}'",
-        f"  requested:    {needed_mb} MiB",
+        f"not enough host memory to start {_named(vm, others)}",
+        _requested(vm, others, sizes),
         f"  already used: {committed_mb} MiB across {vm_count} running "
         f"VM(s)"
         + (f" and {len(machines)} podman machine(s)" if machines else ""),
@@ -851,7 +881,8 @@ def _memory_shortfall(
         lines.append("")
         lines.append(
             "no other VMs are running -- try a smaller --mem value, "
-            "or free host memory."
+            + ("fewer nodes, " if others else "")
+            + "or free host memory."
         )
     from . import host_ksm
 
@@ -861,7 +892,7 @@ def _memory_shortfall(
         lines.extend(hint)
     return _Shortfall(
         "\n".join(lines),
-        needed_mb <= budget_mb and podman_mb + charged <= limit_mb,
+        largest_mb <= budget_mb and podman_mb + charged <= limit_mb,
     )
 
 
@@ -896,7 +927,7 @@ def _cpu_shortfall(
     busy = psi is not None and psi > packing.cpu_psi
     if used + vcpus <= limit and not busy:
         return None
-    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    lines = [f"not enough host CPU to start {_named(vm, others)} now"]
     if busy:
         lines.append(
             f"  CPU pressure: PSI some avg10 {psi:g}% "
@@ -968,7 +999,7 @@ def _pooled_cpu_shortfall(
     pressed = psi is not None and psi > packing.cpu_psi
     if not over_busy and not pressed and used + vcpus <= limit:
         return None
-    lines = [f"not enough host CPU to start VM '{vm.name}' now"]
+    lines = [f"not enough host CPU to start {_named(vm, others)} now"]
     if burned is not None:
         lines.append(
             f"  host busy:    {burned:.1f} of {cpus} CPUs, and the new "
@@ -1032,15 +1063,23 @@ def _cpu_loads(vms: Sequence[VMInfo]) -> dict[int, float]:
 
 
 @contextmanager
-def room_for(vms: Sequence[VMInfo], wait_seconds: int = 0) -> Iterator[None]:
-    """Reserve room for all of a cluster's nodes *vms* that do not run,
-    or none, waiting up to *wait_seconds* for it.  The nodes are then
-    started one at a time, by other ltvms too, without a check."""
+def room_for(
+    vms: Sequence[VMInfo],
+    wait_seconds: int = 0,
+    *,
+    kind: str = mem_pool.NODE,
+    restart: bool = False,
+) -> Iterator[None]:
+    """Reserve room for all of *vms* that do not run, or none, waiting up
+    to *wait_seconds* for it.  They are then started one at a time, by
+    other ltvms too, without a check.  They are a cluster's nodes, or with
+    *kind* "" what the first one is.  *restart*: also those that run, and
+    are to be stopped and started again."""
     # A fork's whole RAM: a cold start shares none of its template's.
     vms = [
         replace(vm, fork_mb=0)
         for vm in vms
-        if not vm.backend and not qemu_run.is_running(vm)
+        if not vm.backend and (restart or not qemu_run.is_running(vm))
     ]
     if not vms:
         yield
@@ -1050,7 +1089,7 @@ def room_for(vms: Sequence[VMInfo], wait_seconds: int = 0) -> Iterator[None]:
             vms,
             lambda loads: holds.enter_context(launch_hold.reserve(vms)),
             wait_seconds=wait_seconds,
-            kind=mem_pool.NODE,
+            kind=kind,
         )
         yield
 
@@ -1119,7 +1158,7 @@ def _admit(
     refusal = ""
     started = False
     begun = time.monotonic()
-    what = f"VM '{vm.name}'" + (f" and {len(others)} more" if others else "")
+    what = _named(vm, others)
     with host_wait.Wait("vm", what, wait_seconds, _MEMORY_POLL_SECONDS) as wait:
         try:
             while True:

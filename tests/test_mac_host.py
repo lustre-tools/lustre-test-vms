@@ -26,7 +26,6 @@ from ltvm_pkg import (
     page_reporting,
     resource_estimate,
     suite_shape,
-    vm_cluster,
     vm_fork,
 )
 from ltvm_pkg.mem_watch import HARD, OK, SOFT, Lines, Reading, Watch
@@ -506,19 +505,21 @@ class TestFixedGuests:
             mem_packing.Packing(0.5, 4, 5, mode="pooled"),
         )
         live = host_memory.LiveMemory(9000)
-        monkeypatch.setattr(host_memory, "guest_memory_budget", lambda: budget)
+        monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
         monkeypatch.setattr(
             admission, "live_admits", lambda *a, **k: (True, 0, 0, live)
         )
-        nodes = [
-            vm_cluster.parse_node_spec("mgs+mds:k-mds1:1"),
-            vm_cluster.parse_node_spec("client:k-c"),
-        ]
+        monkeypatch.setattr(admission, "_read_working_sets", lambda: None)
+        monkeypatch.setattr(admission, "_cpu_shortfall", lambda *a: None)
+        monkeypatch.setattr(mem_packing, "cpu_busy", lambda: 0.0)
 
         def ask(mem: int, owner: str | None) -> None:
-            vm_cluster._require_cluster_memory(
-                nodes, mem, {}, None, 0, owner_id=owner
-            )
+            nodes = [
+                VMInfo(name=n, ip="", mem=mem, owner_id=owner)
+                for n in ("k-mds1", "k-c")
+            ]
+            with admission.room_for(nodes):
+                pass
 
         ask(3072, None)
         ask(3073, "suite-queue:/q")
@@ -526,6 +527,7 @@ class TestFixedGuests:
             ask(3073, None)
         said = capsys.readouterr().err
         assert "18432 MiB (MemTotal 24576 MiB less the reserve)" in said
+        assert "VM 'k-mds1' and 1 more" in said
 
     def test_a_protected_fork_may_fill_its_memory(
         self, macos: None, monkeypatch: pytest.MonkeyPatch

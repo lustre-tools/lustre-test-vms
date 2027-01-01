@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -573,9 +574,15 @@ class TestCreateIdempotence:
         assert out["status"] == "already running"
 
     def test_json_started_when_stopped(
-        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        tmp_vmdir: Path,
+        capfd: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A stopped VM re-create returns action=started in JSON."""
+        """A stopped VM re-create returns action=started in JSON, and
+        nothing else on stdout."""
+        # capfd's own sys.stdout does not go through fd 1.
+        monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
         vm = VMInfo(name="co1-restart", ip="10.0.0.2", pid=0)
         vm.save()
         args = _create_args(name="co1-restart", json=True)
@@ -586,7 +593,8 @@ class TestCreateIdempotence:
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
         ):
             vm_commands.cmd_create(args)
-        out = json.loads(capsys.readouterr().out)
+        sys.stdout.flush()
+        out = json.loads(capfd.readouterr().out)
         assert out["action"] == "started"
 
 

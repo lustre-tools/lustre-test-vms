@@ -3,7 +3,7 @@
 # after: ltvm vm snapshot co1-vm t1 --memory
 # after: ltvm stop co1-vm
 > ltvm vm restore co1-vm t1 --memory
-$ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co1-vm.qcow2
+$ @ROOT@/qemu/bin/qemu-img info -U --output=json @ROOT@/vms/overlays/co1-vm.qcow2
 $ @ROOT@/qemu/bin/qemu-img snapshot -a ltvm-mem.t1.c0ffee @ROOT@/vms/overlays/co1-vm.qcow2
 $ cp --reflink=auto --sparse=never @ROOT@/snapshots/vm-co1-vm/t1/co1-vm-disk1.img @ROOT@/vms/overlays/.co1-vm-disk1.img.restore
 $ cp --reflink=auto --sparse=never @ROOT@/snapshots/vm-co1-vm/t1/co1-vm-disk2.img @ROOT@/vms/overlays/.co1-vm-disk2.img.restore

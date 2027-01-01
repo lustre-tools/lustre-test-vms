@@ -410,13 +410,15 @@ def _holder(fd: int) -> tuple[str, str]:
     return pid, doing if doing in _DOINGS else "deploy"
 
 
-# What may hold a VM's deploy lock, as the refusal names it.
+# What may hold a VM's deploy lock, as the refusal names it.  An ltvm
+# that does not know a word here calls it a deploy.
 _DOINGS = (
     "deploy",
     "snapshot",
     "restore",
     "start",
     "stop",
+    "reimage",
     "set",
     "power",
 )
@@ -445,11 +447,13 @@ def deploy_lock(
     file, so the refusal can name it.  Without a usable claims directory
     the deploy goes ahead unlocked, as before.
 
-    Snapshot, restore, start, stop and set take it too (*doing* names
-    which in the refusal), so none of them runs on a VM another has in
-    hand.  Inside this process's deploy_locks() for *vm* it is already
-    held and is not taken again.
+    What else takes it is in _DOINGS (*doing* names which, in the
+    refusal), so none of them runs on a VM another has in hand.  Inside
+    this process's deploy_locks() for *vm* it is already held and is not
+    taken again.
     """
+    if doing not in _DOINGS:
+        raise ValueError(f"{doing!r} is not in vm_claim._DOINGS")
     with _held_mutex:
         inside = vm in _held
     if inside:

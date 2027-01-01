@@ -439,7 +439,20 @@ def test_orphan_cluster(host: Host) -> None:
 def test_orphan_cluster_that_cannot_be_removed(host: Host) -> None:
     path = _cluster(host, "co1", "co1-mds")
     orphan = "orphan cluster: co1 (all nodes destroyed)"
-    assert host.doctor(fix=True) == (1, 1, [orphan, REFUSED])
+    why = "cannot remove the record of cluster co1"
+    refused = f"  FAILED: {why}: sudo: a password is required"
+    assert host.doctor(fix=True) == (1, 1, [orphan, refused])
+    assert path.exists()
+
+
+def test_nodes_on_other_hosts_are_not_gone(host: Host) -> None:
+    """A cluster with every node on other hosts was an orphan, and --fix
+    removed its record."""
+    path = _cluster(host, "co1", "co1-mds", "co1-oss")
+    for name in ("co1-mds", "co1-oss"):
+        host.vm(name, remote_host="h1")
+    assert VMInfo.remote_names() == ["co1-mds", "co1-oss"]
+    assert host.doctor(fix=True) == CLEAN
     assert path.exists()
 
 

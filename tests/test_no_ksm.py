@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -269,20 +270,23 @@ class TestCluster:
     def test_memory_check_counts_nodes_in_full(self) -> None:
         from ltvm_pkg.host_memory import MemoryBudget
 
-        nodes = [
-            vm_cluster.parse_node_spec("mgs+mds:k-mds1:1"),
-            vm_cluster.parse_node_spec("client:k-c"),
-        ]
+        def room(no_ksm: bool) -> Any:
+            return admission.room_for(
+                [
+                    VMInfo(name=n, ip="", mem=6144, no_ksm=no_ksm)
+                    for n in ("k-mds1", "k-c")
+                ]
+            )
+
         # 8 GiB budget, 16 GiB limit: two 6 GiB nodes fit merged, not in full.
         budget = MemoryBudget(9216, "MemTotal", 1024, 2.0)
         with (
-            patch(
-                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
-            ),
+            patch("ltvm_pkg.host_memory.memory_budget", return_value=budget),
             patch("ltvm_pkg.admission.running_vm_memory", return_value=[]),
+            patch("ltvm_pkg.admission.live_admits", return_value=None),
         ):
-            vm_cluster._require_cluster_memory(nodes, 6144, {}, None, 0)
+            with room(no_ksm=False):
+                pass
             with pytest.raises(SystemExit):
-                vm_cluster._require_cluster_memory(
-                    nodes, 6144, {}, None, 0, unmerged_ram=True
-                )
+                with room(no_ksm=True):
+                    pytest.fail("let in")

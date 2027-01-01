@@ -9,6 +9,7 @@ host.  None of it may change a VM or cluster that does not ask for it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -307,6 +308,11 @@ class TestFailoverPartners:
             ),
             patch.object(
                 vm_cluster, "_distribute_cluster_hosts", return_value=[]
+            ),
+            patch.object(
+                vm_cluster,
+                "room_for",
+                return_value=contextlib.nullcontext(),
             ),
         ):
             vm_cluster.cmd_cluster_create(args)

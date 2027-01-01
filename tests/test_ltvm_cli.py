@@ -886,10 +886,9 @@ class TestValidationGating:
             patch.object(
                 cli_mod, "validate_target", return_value=self._vr(status, "no")
             ),
-            pytest.raises(SystemExit) as exc,
         ):
-            _run_main([*argv, str(lustre_tree)], capsys)
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main([*argv, str(lustre_tree)], capsys)
+        assert rc == EXIT_ERROR
         out, err = capsys.readouterr()
         assert out == ""
         assert json.loads(err)["error"] == "no"
@@ -953,18 +952,17 @@ class TestValidationGating:
             patch.object(cli_mod, "_do_build_container") as dc,
             patch.object(cli_mod, "build_kernel") as bk,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "all",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "all",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not dc.called
         assert not bk.called
         assert "refuse" in capsys.readouterr().err
@@ -1052,19 +1050,18 @@ class TestValidationGating:
             ),
             patch.object(cli_mod, "_do_build_container") as dc,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "all",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                        "--force-compat",
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "all",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                    "--force-compat",
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not dc.called
 
     def test_build_kernel_refuse_aborts(
@@ -1085,18 +1082,17 @@ class TestValidationGating:
             ),
             patch.object(cli_mod, "build_kernel") as bk,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "kernel",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "kernel",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not bk.called
 
     def test_build_kernel_ok_proceeds(
@@ -1148,18 +1144,17 @@ class TestValidationGating:
             ),
             patch.object(cli_mod, "build_lustre") as bl,
         ):
-            with pytest.raises(SystemExit) as exc:
-                _run_main(
-                    [
-                        "build",
-                        "lustre",
-                        "rocky9",
-                        "--lustre-tree",
-                        str(lustre_tree),
-                    ],
-                    capsys,
-                )
-        assert exc.value.code == EXIT_ERROR
+            rc = _run_main(
+                [
+                    "build",
+                    "lustre",
+                    "rocky9",
+                    "--lustre-tree",
+                    str(lustre_tree),
+                ],
+                capsys,
+            )
+        assert rc == EXIT_ERROR
         assert not bl.called
 
     def test_build_lustre_refuse_force_compat_proceeds(

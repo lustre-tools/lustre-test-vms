@@ -31,6 +31,37 @@ create`, and likewise for `destroy`, `start`, `stop`, `list`,
 `claim`, `release`, `deploy-lustre`, `llmount`, `llumount` and `doctor`.  One parser
 registered under both groups, so there is nothing to keep in sync.
 
+## How a command reports an error
+
+`main()` runs every handler through `run_handler` in `cli/util.py`, the
+one place that turns a failure into an exit code and a message on
+stderr, JSON under `--json`.  A handler calls `die(msg, code)`, or lets
+through what the code under it raised: `VMNotFound`, `ClusterNotFound`,
+`RecordError` (a record that does not load), `FileNotFoundError` and
+other `RuntimeError`s.  An exception class may set `exit_code`.  So a
+handler needs no `try` of its own to report these, and must not print
+JSON errors itself.
+
+A handler that looks at the exit code of another one in the same process
+(`suite run` and its deploy, `bisect`) calls it through `run_handler`
+too.  One that reads what an ltvm on another host wrote to stderr uses
+`split_json_error`.
+
+Four commands print some of their JSON errors on one line, as they did
+before there was one reporter: `vm exec`, `vm nmi` and `vm power` on
+stdout, where scripts read them, and `vm crash-collect` on stderr, where
+an older ltvm on another host looks for them after the progress.  They
+raise `CommandError` with `json_line`; a new command does not.
+
+To add to an error that code below dies on, run that code in
+`died_as_error()`, which raises it as a `CommandError` and prints
+nothing.
+
+`tests/test_error_reports.py` walks the parser and runs every command
+that takes a VM or cluster name against a missing VM, a record that does
+not load, and a VM that another session claimed.  A command whose name
+argument has a new `dest`, or that needs more words, goes in its tables.
+
 ## The cluster subparsers, and a REMAINDER command
 
 Each `ltvm cluster` action is a real subparser, so `ltvm cluster
@@ -69,7 +100,7 @@ Two modules, split along the line between *what* to offer and
 - `ltvm_pkg/completion.py` -- the argcomplete completers.  Every one is
   wrapped in `_safe`, because an exception here lands as a traceback in
   the user's prompt.  They read live state (targets.yaml, VM and
-  cluster files, snapshot tags via `qemu-img snapshot -l -U`), so they
+  cluster files, snapshot tags via `qemu-img info -U`), so they
   stay right without a word list to maintain.
 - `ltvm_pkg/shell_completion.py` -- generating and installing the
   per-shell registration, via `argcomplete.shellcode()` in-process (not

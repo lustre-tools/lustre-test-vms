@@ -18,8 +18,10 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import (
+    admission,
     disk_floor,
     host_dump,
+    host_memory,
     remote_host,
     suite_fork,
     vm_cluster,
@@ -101,7 +103,20 @@ def children(
     monkeypatch.setattr(vm_cluster.subprocess, "run", fake.destroy)
     monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", _told([]))
     monkeypatch.setattr(vm_cluster, "_preflight_hosts", lambda *_a: None)
+    _host_memory(monkeypatch, 1 << 20)
     yield fake
+
+
+def _host_memory(
+    monkeypatch: pytest.MonkeyPatch, mb: int, overcommit: float = 1.0
+) -> None:
+    """A host with *mb* for its VMs and none running, whatever this one
+    has."""
+    budget = host_memory.MemoryBudget(mb, "MemTotal", 0, overcommit)
+    monkeypatch.setattr(host_memory, "memory_budget", lambda *_a: budget)
+    for name in ("_live_shortfall", "_cpu_shortfall"):
+        monkeypatch.setattr(admission, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(admission, "running_vm_memory", lambda **_kw: [])
 
 
 def _told(failed: list[str]) -> Callable[..., list[str]]:
@@ -255,7 +270,7 @@ def test_a_dry_run_shows_the_placement_and_writes_nothing(
     def fail(*_a: object, **_kw: object) -> None:
         raise AssertionError("a dry run went on")
 
-    for name in ("_preflight_hosts", "_require_cluster_memory"):
+    for name in ("_preflight_hosts", "_node_memory", "room_for"):
         monkeypatch.setattr(vm_cluster, name, fail)
     vm_cluster.cmd_cluster_create(
         _args(
@@ -274,6 +289,38 @@ def test_a_dry_run_shows_the_placement_and_writes_nothing(
         "  c1                   on h1; nics: -; cluster address 10.8.0.2\n"
     )
     assert _files() == ["overlays", "sockets"]
+
+
+@pytest.mark.parametrize(
+    ("overcommit", "mem", "fits"),
+    [
+        (1.0, 1500, True),
+        (1.0, 1501, False),
+        # More than the 3000 MiB budget, within twice it.
+        (2.0, 3000, True),
+        # Each node is over the budget.
+        (2.0, 3001, False),
+    ],
+)
+def test_memory_is_checked_once_and_before_the_first_node(
+    children: Children,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    overcommit: float,
+    mem: int,
+    fits: bool,
+) -> None:
+    _host_memory(monkeypatch, 3000, overcommit)
+    if fits:
+        vm_cluster.cmd_cluster_create(_args(mem=mem))
+        assert children.created == {"s1", "c1"}
+        return
+    with pytest.raises(SystemExit):
+        vm_cluster.cmd_cluster_create(_args(mem=mem, wait=600))
+    err = capsys.readouterr().err
+    assert "not enough host memory to start VM 's1' and 1 more" in err
+    assert f"(s1 {mem}, c1 {mem})" in err
+    assert not children.events and not _record().exists()
 
 
 # -- a node that does not come up ----------------------------------------
@@ -345,7 +392,7 @@ def forking(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(host_dump, "kdump_wanted", lambda _vm: False)
     monkeypatch.setattr(
         vm_cluster,
-        "_require_cluster_memory",
+        "_node_memory",
         lambda nodes, *_a, **_kw: {n.name: 2048 for n in nodes},
     )
     monkeypatch.setattr(

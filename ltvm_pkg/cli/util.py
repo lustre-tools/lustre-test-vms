@@ -91,7 +91,7 @@ def _stdout_to_stderr(on: bool) -> Iterator[None]:
 
 class _HeldError:
     """A stderr that holds back an "error: ..." print until the next
-    write, so that _json_errors can replace the one a handler exits on."""
+    write, so that died_as_error can take the one that die() exits on."""
 
     def __init__(self, err: Any) -> None:
         self._err = err
@@ -116,22 +116,80 @@ class _HeldError:
 
 
 @contextlib.contextmanager
-def _json_errors(on: bool) -> Iterator[None]:
-    """Print the error that a handler's die() exits on as JSON."""
-    if not on:
-        yield
-        return
+def died_as_error() -> Iterator[None]:
+    """Raise the error that a die() in the block exits on as a
+    CommandError, unprinted, for a caller that has more to say."""
+    from ltvm_pkg.vm_state import CommandError
+
     err: Any = _HeldError(sys.stderr)
     try:
         with contextlib.redirect_stderr(err):
             yield
-    except SystemExit:
+    except SystemExit as e:
         msg, err.held = err.held, ""
-        if msg:
-            _emit_error(msg.removeprefix("error: ").rstrip("\n"), True)
-        raise
+        if not msg:
+            raise
+        code = e.code if isinstance(e.code, int) else EXIT_ERROR
+        msg = msg.removeprefix("error: ").rstrip("\n")
+        raise CommandError(msg, code) from e
     finally:
         err.release()
+
+
+def run_handler(
+    fn: Callable[[argparse.Namespace], object],
+    args: argparse.Namespace,
+    use_json: bool,
+) -> int:
+    """Run a command's handler: its exit code.
+
+    The one place that turns a handler's failure into an exit code and a
+    message, which is JSON under --json.  A handler die()s, or lets
+    through what the code under it raised: a VM or cluster that is not
+    there, a record that does not load, a missing file, or a
+    RuntimeError.  An exception may name its own ``exit_code``.
+
+    ltvm's main() runs every command through this.  A handler that does
+    something with the code of another runs that one through it too.
+    """
+    from ltvm_pkg.vm_state import ClusterNotFound, VMNotFound
+
+    # A handler that got a namespace of its own (_qemu_ns) reads it there.
+    args.json = use_json
+    try:
+        with died_as_error() if use_json else contextlib.nullcontext():
+            rc = fn(args)
+    except SystemExit as e:
+        if isinstance(e.code, str):  # sys.exit("why")
+            return _emit_error(e.code, use_json)
+        return EXIT_ERROR if e.code is None else e.code
+    except (
+        VMNotFound,
+        ClusterNotFound,
+        FileNotFoundError,
+        RuntimeError,
+    ) as e:
+        code = int(getattr(e, "exit_code", EXIT_ERROR))
+        line = getattr(e, "json_line", "")
+        return _emit_error(str(e), use_json, code=code, json_line=line)
+    return rc if isinstance(rc, int) else EXIT_OK
+
+
+def split_json_error(text: str) -> tuple[str, str]:
+    """What another ltvm wrote to stderr under --json, as its progress
+    and the last error in it ("" for none).  The error is an object, on
+    one line or several, which may follow progress on the same line."""
+    found = (len(text), len(text), "")
+    at = text.find("{")
+    while at >= 0:
+        end = at + 1
+        with contextlib.suppress(ValueError):
+            got, end = json.JSONDecoder().raw_decode(text, at)
+            if "error" in got:
+                found = at, end, str(got["error"]).strip()
+        at = text.find("{", end)
+    at, end, error = found
+    return text[:at] + text[end:].removeprefix("\n"), error
 
 
 def _emit_error(
@@ -139,8 +197,15 @@ def _emit_error(
     use_json: bool,
     hint: str | None = None,
     code: int = EXIT_ERROR,
+    json_line: str = "",
 ) -> int:
     """Print an error message and return the given exit code.
+
+    JSON goes to stderr, over several lines.  *json_line* names the
+    stream to print it on as one line instead: on "stdout" for `vm exec`,
+    `vm nmi` and `vm power`, whose scripts read it there, and on "stderr"
+    for `vm crash-collect`, whose error an older ltvm on another host
+    looks for at the end of the progress.
 
     When called from inside an ``except`` block with LTVM_VERBOSE=1 (or
     --verbose flipped the root logger to DEBUG), append the in-flight
@@ -152,7 +217,10 @@ def _emit_error(
         err = {"error": msg}
         if hint:
             err["hint"] = hint
-        print(json.dumps(err, indent=2), file=sys.stderr)
+        if json_line:
+            print(json.dumps(err), file=getattr(sys, json_line))
+        else:
+            print(json.dumps(err, indent=2), file=sys.stderr)
     else:
         print(f"error: {msg}", file=sys.stderr)
         if hint:
@@ -557,6 +625,22 @@ def _vm_privileges(
     except priv.SudoUnavailable as e:
         return _error(str(e), use_json)
     return None
+
+
+def boot_privileges(names: list[str], verb: str, use_json: bool) -> int | None:
+    """What every command that boots existing VMs asks first, in this
+    order: that no other session claimed them, and root if their NICs or
+    this host need it.  Under sudo it goes on as the VMs' owner, or their
+    QEMUs would be root's.  Returns an exit code when one says no."""
+    err = _claim_error(names, verb, use_json)
+    if err is not None:
+        return err
+    return _vm_privileges(
+        f"to {verb} {', '.join(names)}, ltvm needs root for tap setup",
+        use_json,
+        root_nic=_vms_root_nic(names),
+        drop=lambda: _drop_to_vm_owner(names),
+    )
 
 
 def _drop_to_vm_owner(names: list[str]) -> None:

@@ -4,26 +4,18 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
 
 from ltvm_pkg.cli.shared_args import Subparsers
-from ltvm_pkg.cli.util import EXIT_ERROR, _error
+from ltvm_pkg.cli.util import EXIT_ERROR, run_handler
 from ltvm_pkg.completion import complete_directories, complete_targets
 
 
 def _call(name: str, args: argparse.Namespace) -> int:
-    """Run a bisect handler, mapping its failures to exit codes.  Fetched
-    by name at call time so tests can patch ``ltvm_pkg.bisect``."""
+    """Run a bisect handler, fetched by name at call time so tests can
+    patch ``ltvm_pkg.bisect``."""
     from ltvm_pkg import bisect
-    from ltvm_pkg.bisect_hosts import HostError
 
-    fn: Any = getattr(bisect, name)
-    try:
-        return int(fn(args))
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
-    except (HostError, RuntimeError) as e:
-        return _error(str(e), args.json)
+    return run_handler(getattr(bisect, name), args, args.json)
 
 
 def cmd_bisect_commits(args: argparse.Namespace) -> int:

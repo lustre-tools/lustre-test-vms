@@ -30,11 +30,11 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import deploy, vm_cluster
+from ltvm_pkg import admission, deploy, vm_cluster
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import (
@@ -3228,10 +3228,9 @@ class TestNodeCreateProgress:
 
 @pytest.mark.usefixtures("reserved_packing")
 class TestClusterMemoryPreflight:
-    """A cluster that cannot fit is refused before any node is made,
-    under the reserved count."""
-
-    _BUDGET = None
+    """A cluster that cannot fit is refused by room_for(), which
+    `cluster create` enters before any node is made (below), under the
+    reserved count."""
 
     def _check(
         self,
@@ -3249,22 +3248,48 @@ class TestClusterMemoryPreflight:
         ]
         budget = MemoryBudget(27107, "cgroup memory.max", 2710, 1.0)
         with (
+            patch("ltvm_pkg.host_memory.memory_budget", return_value=budget),
             patch(
-                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
-            ),
-            patch("ltvm_pkg.admission.running_vm_memory", return_value=running),
-            patch(
-                "ltvm_pkg.host_memory.podman_machine_memory",
-                return_value=podman or [],
+                "ltvm_pkg.admission.running_vm_memory",
+                side_effect=lambda **_k: running + (podman or []),
             ),
             patch("ltvm_pkg.admission.live_headroom", return_value=room),
         ):
-            vm_cluster._require_cluster_memory(
-                specs, mem, {s.name: None for s in specs}, "rocky10", wait
+            sizes = vm_cluster._node_memory(
+                specs, mem, {s.name: None for s in specs}, "rocky10"
             )
+            vms = [VMInfo(name=n, ip="", mem=m) for n, m in sizes.items()]
+            assert len(vms) == nodes
+            with admission.room_for(vms, wait):
+                pass
 
     def test_fits(self) -> None:
         self._check(4096, [])
+
+    def test_more_than_the_host_has_is_not_waited_for(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Overcommitted, 2 x 6144 MiB is within the budget of an 8 GiB
+        host, which never has that much free: it waited all of --wait."""
+        from ltvm_pkg.host_memory import LiveMemory, MemoryBudget
+
+        vms = [VMInfo(name=n, ip="", mem=6144) for n in ("x1", "x2")]
+        budget = MemoryBudget(8192, "MemTotal", 2048, 2.0)
+        with (
+            patch("ltvm_pkg.host_memory.memory_budget", return_value=budget),
+            patch(
+                "ltvm_pkg.host_memory.live_memory",
+                return_value=LiveMemory(8192),
+            ),
+            patch("ltvm_pkg.admission.running_vm_memory", return_value=[]),
+            patch("time.sleep", side_effect=AssertionError("it waited")),
+            pytest.raises(SystemExit),
+            admission.room_for(vms, 3600),
+        ):
+            pass
+        err = capsys.readouterr().err
+        assert "never has more than 7168 MiB for VMs" in err
+        assert "--wait" not in err
 
     def test_running_vms_leave_too_little(
         self, capsys: pytest.CaptureFixture[str]
@@ -3275,11 +3300,28 @@ class TestClusterMemoryPreflight:
             self._check(4096, [("co3-zil-test", 6144)])
         err = capsys.readouterr().err
         assert "20480 MiB" in err
+        assert "VM 'co9-n0' and 4 more" in err
+        assert "co9-n4 4096)" in err
         assert "24397 MiB (cgroup memory.max 27107 MiB" in err
-        assert "co3-zil-test 6144" in err
+        assert "co3-zil-test             6144 MiB" in err
 
-    def test_wait_counts_only_the_cluster(self) -> None:
-        self._check(4096, [("co3-zil-test", 6144)], wait=600)
+    def test_wait_lets_the_running_vms_stop(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(admission, "_MEMORY_POLL_SECONDS", 0.01)
+        with patch(
+            "ltvm_pkg.admission._memory_shortfall",
+            wraps=admission._memory_shortfall,
+        ) as asked:
+            running = [("co3-zil-test", 6144)]
+            asked.side_effect = lambda *a, **k: (
+                (running.clear() if asked.call_count == 3 else None) or DEFAULT
+            )
+            self._check(4096, running, wait=600)
+        assert asked.call_count == 3
+        assert "waiting up to 600s for room" in capsys.readouterr().err
 
     def test_wait_still_counts_the_podman_machine(
         self, capsys: pytest.CaptureFixture[str]
@@ -3291,16 +3333,17 @@ class TestClusterMemoryPreflight:
                 4096, [], wait=600, podman=[("podman machine pm", 8192)]
             )
         err = capsys.readouterr().err
-        assert "across 1 podman machine(s): podman machine pm 8192" in err
-        assert "running VM" not in err
+        assert "1 podman machine(s)" in err
+        assert "podman machine pm        8192 MiB" in err
+        assert "stop" not in err.replace("(stop it first)", "")
         assert "--wait" not in err
         assert "podman machine set --memory" in err
 
     def test_live_room_for_every_node_is_needed(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """Each node's create checks live memory for itself, so without
-        this the first nodes start and the last roll them back."""
+        """A node's create would check live memory for itself only: the
+        first nodes would start and the last roll them back."""
         from ltvm_pkg.host_memory import LiveMemory
 
         with pytest.raises(SystemExit):

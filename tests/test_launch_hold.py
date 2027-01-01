@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -142,8 +143,10 @@ def host(monkeypatch: pytest.MonkeyPatch) -> Host:
     return host
 
 
-def _budget(monkeypatch: pytest.MonkeyPatch, mb: int) -> None:
-    budget = host_memory.MemoryBudget(mb, "MemTotal", 0, 1.0)
+def _budget(
+    monkeypatch: pytest.MonkeyPatch, mb: int, overcommit: float = 1.0
+) -> None:
+    budget = host_memory.MemoryBudget(mb, "MemTotal", 0, overcommit)
     monkeypatch.setattr(host_memory, "memory_budget", lambda *a: budget)
 
 
@@ -252,6 +255,64 @@ class TestLaunchTogether:
 
         host.start = older
         assert _launch([_vm(tmp_vmdir, "a")]) == [0]
+
+
+class TestBudgetOfACluster:
+    """The running VMs together may commit the budget times the
+    overcommit, and no VM more than the budget: each VM is held to the
+    second, never the sum of a cluster's nodes."""
+
+    @pytest.mark.parametrize(
+        ("overcommit", "mems", "fits"),
+        [
+            (1.0, [61440], True),
+            (1.0, [61441], False),
+            (1.0, [16384] * 3, True),
+            (1.0, [16384] * 4, False),
+            (2.0, [61441], False),
+            # 81920 MiB, above the budget and under twice it.
+            (2.0, [16384] * 5, True),
+            (2.0, [16384] * 7, True),
+            (2.0, [16384] * 8, False),
+            (2.0, [4096, 4096, 61441], False),
+        ],
+    )
+    def test_each_vm_and_the_sum(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        host: Host,
+        monkeypatch: pytest.MonkeyPatch,
+        overcommit: float,
+        mems: list[int],
+        fits: bool,
+    ) -> None:
+        _budget(monkeypatch, 61440, overcommit)
+        vms = [
+            VMInfo(name=f"n{i}", ip="", mem=mem) for i, mem in enumerate(mems)
+        ]
+        names = {vm.name for vm in vms}
+        # The host is idle: what does not fit now never will, so a wait
+        # is refused at once too.
+        for wait in (0, 600):
+            with pytest.raises(SystemExit) if not fits else nullcontext():
+                with admission.room_for(vms, wait):
+                    assert {v.name for v in launch_hold.reserved()} == names
+
+    def test_it_waits_for_what_a_stopped_vm_would_free(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        host: Host,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _budget(monkeypatch, 61440, 2.0)
+        monkeypatch.setattr(
+            admission, "running_vm_memory", lambda **kw: [("old", 50000)]
+        )
+        vms = [VMInfo(name=f"n{i}", ip="", mem=16384) for i in range(5)]
+        short = admission._memory_shortfall(*vms)
+        assert short is not None and short.fits_when_idle
+        # 50000 + 81920 - 122880
+        assert "shortfall:    9040 MiB" in short.message
 
 
 class TestKeepRoom:

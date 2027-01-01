@@ -4,10 +4,9 @@ results / logs / timings / waits."""
 from __future__ import annotations
 
 import argparse
-from typing import Any
 
 from ltvm_pkg.cli.shared_args import Subparsers
-from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_NOT_FOUND, _emit_error, _error
+from ltvm_pkg.cli.util import EXIT_ERROR, run_handler
 from ltvm_pkg.completion import (
     complete_directories,
     complete_log_kinds,
@@ -20,24 +19,11 @@ from ltvm_pkg.completion import (
 
 
 def _call(name: str, args: argparse.Namespace) -> int:
-    """Run a suite_run handler, mapping its failures to exit codes.
-
-    Fetched by name at call time so tests can patch
-    ``ltvm_pkg.suite_run.cmd_suite_*``.
-    """
+    """Run a suite_run handler, fetched by name at call time so tests
+    can patch ``ltvm_pkg.suite_run.cmd_suite_*``."""
     from ltvm_pkg import suite_run
-    from ltvm_pkg.suite_run import TargetNotFound
-    from ltvm_pkg.vm_state import VMNotFound
 
-    fn: Any = getattr(suite_run, name)
-    try:
-        return int(fn(args))
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
-    except TargetNotFound as e:
-        return _emit_error(str(e), args.json, code=EXIT_NOT_FOUND)
-    except (VMNotFound, RuntimeError) as e:
-        return _error(str(e), args.json)
+    return run_handler(getattr(suite_run, name), args, args.json)
 
 
 def cmd_suite_run(args: argparse.Namespace) -> int:

@@ -910,7 +910,9 @@ class TestVmPrivileges:
             patch("ltvm_pkg.vm_commands.cmd_create"),
         ):
             cli_setup.cmd_create(
-                argparse.Namespace(json=False, dry_run=False, nic=[])
+                argparse.Namespace(
+                    name="co1-new", json=False, dry_run=False, nic=[]
+                )
             )
         drop.assert_called_once()
 

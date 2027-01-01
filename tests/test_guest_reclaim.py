@@ -436,14 +436,14 @@ class TestCluster:
             patch.object(cli_cluster, "_cluster_privileges", return_value=None),
             patch.object(guest_reclaim, "is_macos", return_value=False),
             patch.object(page_reporting, "is_macos", return_value=False),
+            patch.object(vm_cluster, "_require_cluster_disk"),
             patch.object(
-                vm_cluster,
-                "_require_cluster_memory",
-                side_effect=SystemExit(0),
+                vm_cluster, "room_for", side_effect=SystemExit(0)
             ) as check,
         ):
             args.func(args)
-        assert check.call_args.kwargs["reclaim"] is want
+            [vm] = check.call_args.args[0]
+            assert guest_reclaim.expected(vm) is want
 
 
 @pytest.mark.parametrize(

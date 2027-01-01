@@ -1167,8 +1167,18 @@ class VMInfo:
             path = remote_dir() / f"{name}.info"
         if not path.exists():
             raise VMNotFound(name)
+        try:
+            return VMInfo._parse(name, path.read_text())
+        except ValueError as e:
+            raise RecordError(
+                f"{e} (in the record of VM '{name}', {path}: it is "
+                f"damaged, or a newer ltvm wrote it)"
+            ) from e
+
+    @staticmethod
+    def _parse(name: str, text: str) -> VMInfo:
         vals = {}
-        for line in path.read_text().splitlines():
+        for line in text.splitlines():
             if "=" in line:
                 k, v = line.split("=", 1)
                 vals[k] = v
@@ -1315,6 +1325,26 @@ def _load_speed(raw: str) -> int | None:
     except NicSpecError:
         log.warning("ignoring unreadable ETH0_SPEED=%s", raw)
         return None
+
+
+class CommandError(RuntimeError):
+    """A command's error and exit code, which run_handler reports.
+
+    *json_line*: the stream, "stdout" or "stderr", on which --json prints
+    it as one line, for the commands that always did.
+    """
+
+    def __init__(
+        self, msg: str, code: int = EXIT_ERROR, json_line: str = ""
+    ) -> None:
+        super().__init__(msg)
+        self.exit_code = code
+        self.json_line = json_line
+
+
+class RecordError(RuntimeError, ValueError):
+    """A VM's or a cluster's record that does not load: damaged, or
+    written by an ltvm that knows more than this one."""
 
 
 class VMNotFound(Exception):
@@ -1484,33 +1514,28 @@ class ClusterInfo:
             raise ClusterNotFound(name)
         try:
             data = json.loads(path.read_text())
-        except (json.JSONDecodeError, OSError) as e:
-            # Corrupt cluster state file -- surface a clean error instead
-            # of a raw JSONDecodeError traceback so the user can see what
-            # to do (delete or restore the file).
-            raise RuntimeError(
-                f"corrupt cluster state at {path}: {e}\n"
-                f"  remove the file and recreate the cluster with `ltvm cluster create`"
+            if not isinstance(data, dict) or "nodes" not in data:
+                raise ValueError("missing 'nodes'")
+            if not isinstance(data["nodes"], list):
+                raise ValueError("'nodes' is not a list")
+            return ClusterInfo(
+                name=data.get("name", name),
+                nodes=data["nodes"],
+                owner_id=data.get("owner_id"),
+                ip_family=data.get("ip_family", ""),
+                ost_count=int(data.get("ost_count", 0) or 0),
+                fstype=str(data.get("fstype", "") or ""),
+                fstypes=dict(data.get("fstypes") or {}),
+                mdt_placement=str(data.get("mdt_placement", "") or ""),
             )
-        if not isinstance(data, dict) or "nodes" not in data:
-            # Same contract as the JSON case above: a truncated or
-            # hand-edited .cluster file must produce an actionable
-            # error, not a bare KeyError from deep inside a listing.
-            raise RuntimeError(
-                f"corrupt cluster state at {path}: missing 'nodes'\n"
+        except (ValueError, TypeError, OSError) as e:
+            # A truncated, hand-edited or newer file: an error that says
+            # what to do, not a traceback from deep inside a listing.
+            raise RecordError(
+                f"corrupt cluster state at {path}: {e}\n"
                 f"  remove the file and recreate the cluster with "
                 f"`ltvm cluster create`"
-            )
-        return ClusterInfo(
-            name=data.get("name", name),
-            nodes=data["nodes"],
-            owner_id=data.get("owner_id"),
-            ip_family=data.get("ip_family", ""),
-            ost_count=int(data.get("ost_count", 0) or 0),
-            fstype=str(data.get("fstype", "") or ""),
-            fstypes=dict(data.get("fstypes") or {}),
-            mdt_placement=str(data.get("mdt_placement", "") or ""),
-        )
+            ) from e
 
     @staticmethod
     def all_names() -> list[str]:
@@ -1522,12 +1547,17 @@ class ClusterInfo:
         `cluster create` saves the record only after every node exists,
         so a create in progress is never orphaned.
         """
-        nodes = self.get_nodes()
-        return bool(nodes) and not any(
-            (d / f"{n.name}.info").exists()
-            for n in nodes
-            for d in (SOCKETS, remote_dir())
-        )
+        return bool(self.nodes) and len(self.missing()) == len(self.nodes)
+
+    def missing(self) -> list[str]:
+        """The nodes whose VMs are gone, those on other hosts included."""
+        return [
+            n.name
+            for n in self.get_nodes()
+            if not any(
+                (d / f"{n.name}.info").exists() for d in (SOCKETS, remote_dir())
+            )
+        ]
 
     def get_nodes(self) -> list[ClusterNode]:
         """Parse the stored node dicts into ClusterNode objects.
@@ -1542,7 +1572,7 @@ class ClusterInfo:
         out: list[ClusterNode] = []
         for n in self.nodes:
             if not isinstance(n, dict):
-                raise RuntimeError(
+                raise RecordError(
                     f"corrupt cluster state for {self.name!r}: "
                     f"node entry is {type(n).__name__}, expected object"
                 )
@@ -1555,13 +1585,20 @@ class ClusterInfo:
                     ", ".join(extra),
                 )
             try:
-                out.append(
-                    ClusterNode(**{k: v for k, v in n.items() if k in known})
-                )
+                node = ClusterNode(**{k: v for k, v in n.items() if k in known})
+                for key, kind in (
+                    ("name", str),
+                    ("roles", list),
+                    ("mdt_disks", int),
+                    ("ost_disks", int),
+                ):
+                    if not isinstance(value := getattr(node, key), kind):
+                        raise TypeError(f"a node's {key!r} is {value!r}")
+                out.append(node)
             except TypeError as e:
-                raise RuntimeError(
+                raise RecordError(
                     f"corrupt cluster state for {self.name!r}: {e}"
-                )
+                ) from e
         return out
 
     def mgs_node(self) -> ClusterNode:
@@ -1601,23 +1638,3 @@ class ClusterInfo:
         (llmount.sh, auster) start there."""
         clients = self.client_nodes()
         return clients[0] if clients else self.mgs_node()
-
-
-def drop_orphan_clusters(members: set[str]) -> list[str]:
-    """Remove the records of clusters listing any of `members` whose
-    member VMs are all gone, and return their names.  A record that
-    cannot be read is left for `ltvm doctor` to report.
-    """
-    dropped: list[str] = []
-    for cname in ClusterInfo.all_names():
-        try:
-            cluster = ClusterInfo.load(cname)
-            if not any(n.name in members for n in cluster.get_nodes()):
-                continue
-            if not cluster.orphaned():
-                continue
-        except (ClusterNotFound, RuntimeError, ValueError):
-            continue
-        cluster.path.unlink(missing_ok=True)
-        dropped.append(cname)
-    return dropped

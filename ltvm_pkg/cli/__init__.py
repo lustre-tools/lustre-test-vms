@@ -200,7 +200,6 @@ from ltvm_pkg.cli.targets import (  # noqa: E402
 )
 from ltvm_pkg.cli.telemetry import cmd_telemetry  # noqa: E402
 from ltvm_pkg.cli.vm import (  # noqa: E402
-    _vm_call,
     cmd_console_log,
     cmd_crash_collect,
     cmd_exec,
@@ -275,7 +274,6 @@ __all__ = [
     "_resolve_lustre_tree",
     "_validation_result_to_dict",
     "_variant_suffix_in_tag",
-    "_vm_call",
     "argparse",
     "build_image",
     "build_image_base",

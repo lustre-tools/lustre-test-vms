@@ -29,14 +29,18 @@ configparser would take `%` for interpolation.  It is host-wide, not
 per-user, because the budget counts every user's guests.
 
 `[memory] overcommit` there multiplies the budget for the sum, never for
-one VM. It is 1.0 unless set, for hosts running KSM; a value below 1.0
-or not a number warns once per process and counts as 1.0.  In a
-container MemTotal is the host's, so the budget is the cgroup's
+one VM: of several that start together, the largest is held to the
+budget and the sum to the limit.  It is 1.0 unless set, for hosts running
+KSM; a value below 1.0 or not a number warns once per process and counts
+as 1.0.  In a container MemTotal is the host's, so the budget is the cgroup's
 `memory.max` when that is smaller (`host_memory.memory_budget`).
 
 `ltvm list` reports the same budget (`mem_available_mb`, `mem_free_mb`
-in `--json`), and `cluster create` checks all its nodes against it
-before it makes any (`_require_cluster_memory`).  Under pooled and
+in `--json`).  `cluster create` asks for all its nodes at once before it
+makes any (`admission.room_for`), by the same checks as one VM, and holds
+their room until the last one runs.  Nodes that need more than the host
+would have free with nothing running are refused at once, whatever
+`--wait` says.  Under pooled and
 measured packing `mem_available_mb` is the `-m` ceiling (the budget
 times `packing_cap`, or times `overcommit` when that is larger) and
 `mem_free_mb` is what the running VMs leave of it.  Neither is the room
@@ -67,9 +71,8 @@ whose size cannot be read counts whole) less 1 GiB must hold the new
 is in use is already out of the available figure.
 
 In a container the count uses the cgroup's `memory.max` but the live
-check the host's MemAvailable.  `cluster create` checks the sum of its
-nodes against the live room too, without `--wait`, and counts the podman
-machine with it. Linux PSI is not read.  Nothing acts after a launch: a
+check the host's MemAvailable.  A cluster's nodes are checked as a sum
+there too. Linux PSI is not read.  Nothing acts after a launch: a
 guest admitted with room can still be squeezed later.
 `tests/conftest.py` stubs both host readers.
 
@@ -126,7 +129,7 @@ does not list the VM among `protected` (the machines and nodes of
 evictable.
 
 `live_admits(..., owner=)` takes the new guests' owner
-(`_live_shortfall` passes `vm.owner_id`, `_require_cluster_memory` the
+(`_live_shortfall` passes `vm.owner_id`; a cluster's nodes carry the
 cluster's).
 
 ### What each guest counts at

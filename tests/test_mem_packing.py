@@ -15,7 +15,6 @@ from ltvm_pkg import (
     mem_packing,
     mem_pool,
     qemu_run,
-    vm_cluster,
 )
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_qemu_run import tmp_vmdir  # noqa: F401
@@ -339,27 +338,27 @@ class TestAdmission:
         assert "packing_cap 3" in short.message
 
     def test_cluster_counts_expected_holds(self, measured: Path) -> None:
-        nodes = [
-            vm_cluster.parse_node_spec("mgs+mds:k-mds1:1"),
-            vm_cluster.parse_node_spec("client:k-c"),
-        ]
+        def nodes(mem: int) -> list[VMInfo]:
+            return [VMInfo(name=n, ip="", mem=mem) for n in ("k-mds1", "k-c")]
+
         budget = host_memory.MemoryBudget(
             16384, "MemTotal", 1024, 3.0, mem_packing.Packing(0.5, 3.0, 5.0)
         )
         live = host_memory.LiveMemory(5000)
         with (
-            patch(
-                "ltvm_pkg.host_memory.guest_memory_budget", return_value=budget
-            ),
+            patch("ltvm_pkg.host_memory.memory_budget", return_value=budget),
             patch("ltvm_pkg.admission.running_vm_memory", return_value=[]),
+            patch("ltvm_pkg.admission._cpu_shortfall", return_value=None),
             patch(
                 "ltvm_pkg.admission.live_headroom", return_value=(2100, live)
             ),
         ):
             # Two 2048 nodes are expected to hold 2048 together.
-            vm_cluster._require_cluster_memory(nodes, 2048, {}, None, 0)
+            with admission.room_for(nodes(2048)):
+                pass
             with pytest.raises(SystemExit):
-                vm_cluster._require_cluster_memory(nodes, 2560, {}, None, 0)
+                with admission.room_for(nodes(2560)):
+                    pytest.fail("let in")
 
 
 def test_a_recent_pss_is_not_read_again(

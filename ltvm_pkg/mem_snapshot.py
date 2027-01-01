@@ -87,7 +87,7 @@ _CLUSTER_DEPLOY = (
 )
 
 
-class SnapshotError(Exception):
+class SnapshotError(RuntimeError):
     """A refusal or failure, with the message to print."""
 
 
@@ -425,17 +425,29 @@ def _put_back(copy: Path, disk: Path, *, sparse: bool) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _qemu_img(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _qemu_img(
+    args: list[str], timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [QEMU_IMG, *args], capture_output=True, text=True, check=False
+        [QEMU_IMG, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
     )
 
 
-def overlay_tags(vm: VMInfo) -> set[str]:
-    from .vm_commands import _parse_snapshot_tags
-
-    r = _qemu_img(["snapshot", "-l", "-U", str(vm.overlay_path)])
-    return _parse_snapshot_tags(r.stdout or "")
+def overlay_tags(vm: VMInfo, timeout: float | None = None) -> set[str]:
+    """The names of the snapshots in *vm*'s root disk, which may be open
+    in a QEMU.  Not from `qemu-img snapshot -l`, whose table does not show
+    where a name with a space ends."""
+    r = _qemu_img(
+        ["info", "-U", "--output=json", str(vm.overlay_path)], timeout
+    )
+    if r.returncode != 0:
+        why = (r.stderr or "").strip() or f"qemu-img: rc={r.returncode}"
+        raise SnapshotError(f"cannot list the snapshots of {vm.name}: {why}")
+    return {s["name"] for s in json.loads(r.stdout).get("snapshots", [])}
 
 
 def du(path: Path) -> int:
@@ -460,7 +472,7 @@ def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> list[str]:
         for fut in [pool.submit(fn, i) for i in items]:
             try:
                 fut.result()
-            except (SnapshotError, OSError, RuntimeError) as e:
+            except (RuntimeError, OSError) as e:
                 errors.append(str(e))
     return errors
 
@@ -849,7 +861,7 @@ def _create(
             with contextlib.suppress(RuntimeError, OSError):
                 qmp.root_snapshot_delete(vm, root_id)
         shutil.rmtree(work, ignore_errors=True)
-        if isinstance(e, (SnapshotError, RuntimeError, OSError)):
+        if isinstance(e, (RuntimeError, OSError)):
             raise SnapshotError(f"snapshot failed: {e}") from e
         raise
     timings["total_s"] = round(time.monotonic() - t0, 2)
@@ -1031,11 +1043,15 @@ def restore_problems(
             )
         if not vm.overlay_path.exists():
             out.append(f"{vm.name}: overlay {vm.overlay_path} is missing")
-        elif manifest["root_snapshot"] not in tags(vm):
-            out.append(
-                f"{vm.name}: its overlay has no snapshot "
-                f"{manifest['root_snapshot']!r}"
-            )
+            continue
+        try:
+            if manifest["root_snapshot"] not in tags(vm):
+                out.append(
+                    f"{vm.name}: its overlay has no snapshot "
+                    f"{manifest['root_snapshot']!r}"
+                )
+        except SnapshotError as e:
+            out.append(str(e))
     for disk in manifest["disks"]:
         copy = where / disk["copy"]
         if not copy.is_file():
@@ -1203,7 +1219,7 @@ def _restore_kept(
                 f"(a node's QEMU did not start; "
                 f"--wait SECONDS waits for host memory)"
             ) from e
-        if isinstance(e, (SnapshotError, RuntimeError, OSError)):
+        if isinstance(e, (RuntimeError, OSError)):
             raise SnapshotError(
                 f"restore failed after applying snapshot disks, {state}: {e}"
             ) from e
