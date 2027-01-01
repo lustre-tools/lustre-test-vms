@@ -72,9 +72,10 @@ writing the same files ("Cannot open: File exists") and two ldconfigs
 racing on `/etc/ld.so.cache~`, each run failing on the nodes the other
 finished first.
 
-Memory snapshot and restore, `start`, `stop` and `set` take the same
-lock (`doing=` names which, written after the pid, for the refusal), so
-none runs on a VM another has in hand.  A cluster deploy holds its
+Memory snapshot and restore, `start`, `stop`, `reimage`, `set` and
+`power` take the same lock (`doing=` names which, one of `_DOINGS`,
+written after the pid, for the refusal), so none runs on a VM another
+has in hand.  A cluster deploy holds its
 nodes' locks with `deploy_locks()` from their deploys until the cluster
 record is written; a `deploy_lock()` of one of those nodes inside it,
 from any thread of the process, passes.  Nothing waits on this lock, so

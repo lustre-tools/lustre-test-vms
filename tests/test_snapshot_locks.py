@@ -168,6 +168,27 @@ class TestSet:
         vm_claim.require_no_deploy([vm.name])
 
 
+class TestWhoHoldsIt:
+    @pytest.mark.parametrize("doing", vm_claim._DOINGS)
+    def test_the_refusal_names_what_runs(self, doing: str) -> None:
+        with (
+            vm_claim.deploy_lock("co5-a", doing=doing),
+            pytest.raises(vm_claim.DeployInProgress) as e,
+            vm_claim.deploy_lock("co5-a", doing="start"),
+        ):
+            pass
+        assert f"co5-a is busy: a {doing} of it is running" in str(e.value)
+
+    def test_a_word_it_does_not_know_is_a_bug(self) -> None:
+        """A reimage was missing from the list, so the refusal called it
+        a deploy."""
+        with (
+            pytest.raises(ValueError, match="'mend' is not in"),
+            vm_commands._in_hand(["co5-a"], "mend"),
+        ):
+            pass
+
+
 class TestClusterDeploy:
     """The nodes stay locked until the cluster record is written."""
 
