@@ -86,18 +86,18 @@ def left_alone() -> str | None:
 
 def apply() -> str:
     files = list(slow_cpus())
-    write(dict.fromkeys(files, WANT))
+    write(WANT, files)
     write_boot_file(TMPFILES, TMPFILES_TEXT)
     return f"{WANT} on {len(files)} CPU(s), and at boot ({TMPFILES})"
 
 
-def problems() -> list[str]:
+def look() -> tuple[list[str], list[str]]:
     """A load-following governor.  One that is right now and not kept at
     boot, which wanted() has install put right, is not reported: a host
     may have its own way to set it."""
     slow = slow_cpus()
     if not slow:
-        return []
+        return [], []
     counts = Counter(slow.values())
     what = ", ".join(
         f"{gov} on {n} CPU(s) ({driver})" for (gov, driver), n in counts.items()
@@ -105,8 +105,4 @@ def problems() -> list[str]:
     return [
         f"cpufreq governor {what}: vCPUs run at a low clock between "
         f"bursts (docs/VM_EXIT_OVERHEAD.md)"
-    ]
-
-
-def notes() -> list[str]:
-    return []
+    ], []

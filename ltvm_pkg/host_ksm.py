@@ -366,7 +366,9 @@ def wanted() -> bool:
 
 def apply() -> str:
     want = desired()
-    write({KSM_DIR / name: v for name, v in live_gaps(want).items()})
+    # One by one, so that run stays off if a setting before it failed.
+    for name, value in live_gaps(want).items():
+        write(value, [KSM_DIR / name])
     ours, conflicts = boot_plan(want)
     have = _tmpfiles_settings(TMPFILES)
     if any(not _equivalent(n, v, have.get(n)) for n, v in ours.items()):
@@ -416,24 +418,27 @@ def _scan_basis() -> tuple[int, str]:
     return guests, f"{what} {gib:.1f} GiB"
 
 
-def problems() -> list[str]:
-    """KSM is off, or what keeps it from keeping up."""
+def look() -> tuple[list[str], list[str]]:
+    """KSM is off, or what keeps it from keeping up; and what else there
+    is to say.  Both are of one walk through the guests."""
     state = running()
-    if state is None or ksmtuned_active():
-        return []
+    if state is None:
+        return [], []
+    if ksmtuned_active():
+        note = ksmtuned_note()
+        return [], [note] if note else []
     if not state:
-        return [
+        found = [
             "KSM is off: guests booted from one image cannot share their "
             "identical pages"
         ]
+        return found, _ksmtuned_hint()
     found = []
     pages, basis = _scan_basis()
     secs, how = scan_estimate(pages)
+    scan = f"a full scan of {basis} takes about {_duration(secs)}"
     if secs > SLOW_SCAN_S:
-        found.append(
-            f"KSM is too slow to keep up: at {how}, a full scan of "
-            f"{basis} takes about {_duration(secs)}"
-        )
+        found.append(f"KSM is too slow to keep up: at {how}, {scan}")
     if _read(KSM_DIR / "use_zero_pages") == "0":
         found.append(
             "KSM leaves guests' zero pages unmerged (use_zero_pages=0)"
@@ -444,23 +449,13 @@ def problems() -> list[str]:
             f"KSM's settings are not kept at boot: no tmpfiles.d line sets "
             f"{_settings(gaps)}"
         )
-    return found
+    if found:
+        return found, _ksmtuned_hint()
+    return [], [f"KSM: on, sharing {saved_mb()} MiB of guest memory; {scan}"]
 
 
-def notes() -> list[str]:
-    if running() is None:
-        return []
-    if ksmtuned_active():
-        note = ksmtuned_note()
-        return [note] if note else []
-    if problems():
-        return [] if ksmtuned_installed() else [f"note: KSM: {KSMTUNED_HINT}"]
-    pages, basis = _scan_basis()
-    secs, _ = scan_estimate(pages)
-    return [
-        f"KSM: on, sharing {saved_mb()} MiB of guest memory; a full "
-        f"scan of {basis} takes about {_duration(secs)}"
-    ]
+def _ksmtuned_hint() -> list[str]:
+    return [] if ksmtuned_installed() else [f"note: KSM: {KSMTUNED_HINT}"]
 
 
 def shortfall_hint(overcommit: float) -> list[str]:

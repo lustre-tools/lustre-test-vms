@@ -141,18 +141,14 @@ def wanted() -> bool:
     return problem() is not None
 
 
-def problems() -> list[str]:
+def look() -> tuple[list[str], list[str]]:
     line = problem()
-    return [] if line is None else [line]
-
-
-def notes() -> list[str]:
-    return []
+    return ([] if line is None else [line]), []
 
 
 def apply() -> str:
     if (current() or 0) < WANT:
-        write({SYSCTL: str(WANT)})
+        write(str(WANT), [SYSCTL])
     done = f"vm.max_map_count={WANT}"
     if other := _set_elsewhere():
         value, where = other

@@ -20,7 +20,7 @@ import socket
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,7 @@ from . import (
     host_map_count,
     host_setup,
     kernel_setting,
+    rootless,
     vm_state,
 )
 from . import host_setup_version as hsv
@@ -52,20 +53,33 @@ from .vm_state import QEMU_IMG, accel_for, qemu_binary_for_arch
 Data = dict[str, Any]
 Found = Iterable[Finding]
 
-# In the order install sets them.
-KERNEL_SETTINGS: tuple[kernel_setting.Setting, ...] = (
-    host_cpufreq,
-    host_ksm,
-    host_map_count,
-)
+# In the order install sets them, and their keys in CHECKS.
+KERNEL_SETTINGS: dict[str, kernel_setting.Setting] = {
+    "cpufreq": host_cpufreq,
+    "ksm": host_ksm,
+    "max_map_count": host_map_count,
+}
 ROOT_SSH_CONFIG = "/root/.ssh/config"
 PROC_UDP = Path("/proc/net/udp")
 
 
+@dataclass
+class Host:
+    """What more than one check asks about, for one pass over them.
+    *subnet* is the bridge's."""
+
+    subnet: str
+
+    @cached_property
+    def unprivileged(self) -> rootless.Readiness:
+        """Asked at the first use, which is after the repair of the host
+        setup's version: that reruns install."""
+        return rootless.readiness()
+
+
 @dataclass(frozen=True)
 class Check:
-    """*look* gets the bridge's subnet, and returns None where the check
-    does not apply.
+    """*look* returns None where the check does not apply.
 
     *required*: ``install --verify`` fails when this is missing.  These
     are the ones it has always failed for.  The others it says and passes
@@ -73,7 +87,7 @@ class Check:
     what is about the user who asks and not the host.
     """
 
-    look: Callable[[str], Data | None]
+    look: Callable[[Host], Data | None]
     say: Callable[[Data], Found]
     required: bool = False
 
@@ -85,7 +99,7 @@ def _install(step: str = "") -> str:
 # ---- the setup itself ----
 
 
-def _look_version(_subnet: str) -> Data:
+def _look_version(_host: Host) -> Data:
     return {
         **hsv.doctor_report(),
         "installed_copy": hsv.is_installed_copy(),
@@ -125,7 +139,7 @@ def _rerun_install() -> str:
     return "ran ltvm install"
 
 
-def _look_ltvm(_subnet: str) -> Data:
+def _look_ltvm(_host: Host) -> Data:
     path = shutil.which("ltvm")
     return {"installed": path is not None, "path": path}
 
@@ -152,7 +166,7 @@ def _tool(binary: str | None, version: Callable[[str], str]) -> Data:
     return data
 
 
-def _look_qemu(arch: str, _subnet: str) -> Data:
+def _look_qemu(arch: str, _host: Host) -> Data:
     """The QEMU that a launch uses, which need not be in the prefix."""
     binary = qemu_binary_for_arch(arch)
     found = binary if Path(binary).exists() else None
@@ -196,7 +210,7 @@ def _say_qemu(arch: str, data: Data) -> Iterator[Finding]:
         )
 
 
-def _look_macos_qemu(_subnet: str) -> Data | None:
+def _look_macos_qemu(_host: Host) -> Data | None:
     if not is_macos():
         return None
     binary = qemu_binary_for_arch("aarch64")
@@ -261,7 +275,7 @@ def _replace_macos_qemu(still_wrong: Callable[[], bool], what: str) -> str:
     return f"installed {what}"
 
 
-def _look_kvm(_subnet: str) -> Data:
+def _look_kvm(_host: Host) -> Data:
     """ "available" is whether the host has it; "note" says why VMs here
     do without."""
     from . import whpx
@@ -294,7 +308,7 @@ def _say_kvm(data: Data) -> Iterator[Finding]:
 NOT_ON_MACOS = {"note": "not required on macOS"}
 
 
-def _look_bridge(subnet: str) -> Data:
+def _look_bridge(host: Host) -> Data:
     if is_macos():
         return {"up": True, "address": None, **NOT_ON_MACOS}
     # Without -4, which leaves out an interface that has no address.
@@ -304,13 +318,13 @@ def _look_bridge(subnet: str) -> Data:
     flags = re.search(r"<(.*?)>", r.stdout)
     up = flags is not None and "UP" in flags[1].split(",")
     addresses = re.findall(r"inet (\S+)", r.stdout)
-    gateway = [a for a in addresses if a.startswith(f"{subnet}.1/")]
+    gateway = [a for a in addresses if a.startswith(f"{host.subnet}.1/")]
     problem = None
     if not up:
         problem = "is down"
     elif not gateway:
         has = ", ".join(addresses) or "none"
-        problem = f"lacks {subnet}.1, the gateway of VMs (it has {has})"
+        problem = f"lacks {host.subnet}.1, the gateway of VMs (it has {has})"
     return {
         "up": up,
         "address": next(iter(gateway + addresses), None),
@@ -338,7 +352,7 @@ def _dns_at(address: str) -> bool:
     return any(line.split()[1] == f"{want:08X}:0035" for line in lines)
 
 
-def _look_dnsmasq(subnet: str) -> Data:
+def _look_dnsmasq(host: Host) -> Data:
     if is_macos():
         loaded = host_setup._dnsmasq_daemon_loaded()
         return {"running": True, "loaded": loaded, **NOT_ON_MACOS}
@@ -355,10 +369,11 @@ def _look_dnsmasq(subnet: str) -> Data:
                 "legacy": True,
             }
         ltvms = host_setup.LTVM_DNSMASQ_UNIT_PATH.exists()
-    if not ltvms and _dns_at(f"{subnet}.1"):
+    address = f"{host.subnet}.1"
+    if not ltvms and _dns_at(address):
         # A container with no systemd, whose own setup started one.  Where
         # ltvm's service is installed, another server lacks VMs' names.
-        return {"running": True, "service": f"a DNS server at {subnet}.1"}
+        return {"running": True, "service": f"a DNS server at {address}"}
     return {"running": False, "service": unit}
 
 
@@ -394,7 +409,7 @@ def _say_dnsmasq(data: Data) -> Iterator[Finding]:
         yield issue(f"dnsmasq: {service} not running", how=how)
 
 
-def _look_firewall(_subnet: str) -> Data:
+def _look_firewall(_host: Host) -> Data:
     from . import host_firewall
 
     if is_macos():
@@ -418,7 +433,8 @@ def _say_firewall(data: Data) -> Iterator[Finding]:
         )
 
 
-def _look_nat(subnet: str) -> Data:
+def _look_nat(host: Host) -> Data:
+    subnet = host.subnet
     if is_macos():
         return {"masquerade": True, "subnet": subnet, **NOT_ON_MACOS}
     return {
@@ -444,7 +460,7 @@ def _say_nat(data: Data) -> Iterator[Finding]:
         )
 
 
-def _look_ssh(_subnet: str) -> Data:
+def _look_ssh(_host: Host) -> Data:
     """Root's ssh config, which only root can read on most distros.  A
     permission wall is not a finding about the host: "configured" is None.
     """
@@ -476,7 +492,7 @@ def _say_ssh(data: Data) -> Iterator[Finding]:
         yield advice("SSH config: not configured", how=_install(" --ssh"))
 
 
-def _look_socket_vmnet(_subnet: str) -> Data | None:
+def _look_socket_vmnet(_host: Host) -> Data | None:
     if not is_macos():
         return None
     path = host_setup.socket_vmnet_path()
@@ -514,12 +530,12 @@ def _say_socket_vmnet(data: Data) -> Iterator[Finding]:
         )
 
 
-def _look_vhost_net(_subnet: str) -> Data | None:
-    from . import rootless, vhost_net
+def _look_vhost_net(host: Host) -> Data | None:
+    from . import vhost_net
 
     if is_macos():
         return None
-    return vhost_net.look(qemu_as_user=rootless.readiness().ok)
+    return vhost_net.look(qemu_as_user=host.unprivileged.ok)
 
 
 def _say_vhost_net(data: Data) -> Found:
@@ -536,7 +552,7 @@ def _version_in(said: str) -> str:
     return m.group(1) if m else "unknown"
 
 
-def _look_podman(_subnet: str) -> Data:
+def _look_podman(_host: Host) -> Data:
     return _tool(shutil.which("podman"), _version_in)
 
 
@@ -549,7 +565,7 @@ def _say_podman(data: Data) -> Iterator[Finding]:
         yield issue("podman: not installed (builds need it)", how=_install())
 
 
-def _look_zstd(_subnet: str) -> Data:
+def _look_zstd(_host: Host) -> Data:
     return _tool(shutil.which("zstd"), _version_in)
 
 
@@ -565,7 +581,7 @@ def _say_zstd(data: Data) -> Iterator[Finding]:
         )
 
 
-def _look_subids(_subnet: str) -> Data | None:
+def _look_subids(_host: Host) -> Data | None:
     import getpass
 
     from . import host_subids
@@ -587,7 +603,7 @@ def _say_subids(data: Data) -> Iterator[Finding]:
         )
 
 
-def _look_podman_machine(_subnet: str) -> Data | None:
+def _look_podman_machine(_host: Host) -> Data | None:
     small = host_setup.small_podman_machine()
     if small is None:
         return None
@@ -617,10 +633,8 @@ def group_id(name: str) -> int | None:
         return None
 
 
-def _look_unprivileged(_subnet: str) -> Data:
-    from . import rootless
-
-    ready = rootless.readiness()
+def _look_unprivileged(host: Host) -> Data:
+    ready = host.unprivileged
     try:
         set_up = vm_state.VM_DIR.stat().st_gid == group_id(rootless.GROUP)
     except OSError:
@@ -655,7 +669,7 @@ def _say_unprivileged(data: Data) -> Iterator[Finding]:
 # ---- conveniences, and tools of other commands ----
 
 
-def _look_completion(_subnet: str) -> Data:
+def _look_completion(_host: Host) -> Data:
     from . import shell_completion
 
     return {
@@ -696,7 +710,7 @@ def _install_completion(shell: str) -> str:
 
 
 def _look_skills(
-    _subnet: str, root: Path | None = None, home: Path | None = None
+    _host: Host, root: Path | None = None, home: Path | None = None
 ) -> Data:
     """The links belong to the installed ltvm, so from any other checkout
     (a worktree) they are checked, and repaired, against that one."""
@@ -749,7 +763,7 @@ def _link_skills(root: str, home: str | None) -> str:
     return "linked"
 
 
-def _look_export_tools(_subnet: str) -> Data:
+def _look_export_tools(_host: Host) -> Data:
     """What `ltvm target export` needs.
 
     Nothing on macOS: export drives losetup and mount, so it cannot run
@@ -805,7 +819,7 @@ def _say_export_tools(data: Data) -> Iterator[Finding]:
 
 def _setting(setting: kernel_setting.Setting) -> Check:
     return Check(
-        lambda _subnet: kernel_setting.look(setting),
+        lambda _host: kernel_setting.look(setting),
         partial(kernel_setting.say, setting),
     )
 
@@ -829,9 +843,7 @@ CHECKS: dict[str, Check] = {
     "ssh": Check(_look_ssh, _say_ssh, True),
     "socket_vmnet": Check(_look_socket_vmnet, _say_socket_vmnet, True),
     "vhost_net": Check(_look_vhost_net, _say_vhost_net),
-    "cpufreq": _setting(host_cpufreq),
-    "ksm": _setting(host_ksm),
-    "max_map_count": _setting(host_map_count),
+    **{key: _setting(setting) for key, setting in KERNEL_SETTINGS.items()},
     "ltvm": Check(_look_ltvm, _say_ltvm, True),
     "podman": Check(_look_podman, _say_podman, True),
     "podman_machine": Check(_look_podman_machine, _say_podman_machine),
@@ -844,11 +856,11 @@ CHECKS: dict[str, Check] = {
 }
 
 
-def _look(check: Check, subnet: str) -> Data | None:
+def _look(check: Check, host: Host) -> Data | None:
     """What *check* sees.  One that cannot look does not keep the others
     from it."""
     try:
-        return check.look(subnet)
+        return check.look(host)
     except Exception as e:  # noqa: BLE001
         return {"error": reason(e)}
 
@@ -861,10 +873,10 @@ def _say(key: str, data: Data) -> Found:
     return check.say(data)
 
 
-def findings(subnet: str) -> Iterator[Finding]:
+def findings(host: Host) -> Iterator[Finding]:
     """What every check says, each looking when its turn comes."""
     for key, check in CHECKS.items():
-        data = _look(check, subnet)
+        data = _look(check, host)
         if data is not None:
             yield from _say(key, data)
 
@@ -872,10 +884,11 @@ def findings(subnet: str) -> Iterator[Finding]:
 def verify(subnet: str = host_setup.DEFAULT_SUBNET) -> Data:
     """What every check sees, and whether the required ones are all well:
     `install --verify --json`."""
+    host = Host(subnet)
     results: Data = {}
     all_ok = True
     for key, check in CHECKS.items():
-        data = _look(check, subnet)
+        data = _look(check, host)
         if data is None:
             continue
         results[key] = data

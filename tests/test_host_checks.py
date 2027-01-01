@@ -60,7 +60,7 @@ STEPS = {
     "install_dnsmasq_macos": "dnsmasq",
     "install_podman_macos": "podman",
     "_setup_shared_vm_dirs_macos": "unprivileged_vms",
-    # Each of KERNEL_SETTINGS, which the next test goes through.
+    # Each of KERNEL_SETTINGS, whose keys are in the list.
     "kernel_setting.install": "ksm",
 }
 NOT_IN_THE_LIST = {
@@ -97,15 +97,6 @@ def test_every_install_step_has_a_check() -> None:
     both or none, and doctor said "no issues found" without a bridge."""
     assert _steps() == STEPS.keys() | NOT_IN_THE_LIST.keys()
     assert set(STEPS.values()) <= host_checks.CHECKS.keys()
-
-
-def test_every_kernel_setting_has_a_check() -> None:
-    said = {
-        c.say.args[0]
-        for c in host_checks.CHECKS.values()
-        if getattr(c.say, "func", None) is kernel_setting.say
-    }
-    assert said == set(host_checks.KERNEL_SETTINGS)
 
 
 # ---- what is an issue ----
@@ -156,9 +147,24 @@ OLDER = {
         "access": None,
         "closed_to_user": False,
     },
-    "cpufreq": {"problems": ["slow"], "left_alone": None, "notes": []},
-    "ksm": {"problems": ["off"], "left_alone": None, "notes": []},
-    "max_map_count": {"problems": ["low"], "left_alone": None, "notes": []},
+    "cpufreq": {
+        "problems": ["slow"],
+        "left_alone": None,
+        "notes": [],
+        "can_fix": True,
+    },
+    "ksm": {
+        "problems": ["off"],
+        "left_alone": None,
+        "notes": [],
+        "can_fix": True,
+    },
+    "max_map_count": {
+        "problems": ["low"],
+        "left_alone": None,
+        "notes": [],
+        "can_fix": True,
+    },
     "unprivileged_vms": {
         "ready": False,
         "helper": None,
@@ -196,7 +202,7 @@ def test_a_host_an_older_ltvm_set_up_has_no_issue(
 ) -> None:
     """Its VMs run.  What newer installs add is advice, as scripts stop
     on doctor's exit code."""
-    found = list(host_checks.findings(NET))
+    found = list(host_checks.findings(host_checks.Host(NET)))
     assert [f.lines for f in found if f.level == ISSUE] == []
     advised = {f.lines[0].split(":")[0] for f in found if f.level == ADVICE}
     assert {"slow", "off", "low", "vhost-net"} <= advised
@@ -292,7 +298,7 @@ def test_a_check_that_cannot_look_does_not_stop_the_others(
     host_checks.print_verify(results)
     said = capsys.readouterr().out
     levels = set()
-    for f in host_checks.findings(NET):
+    for f in host_checks.findings(host_checks.Host(NET)):
         if f.lines[0].startswith("could not check "):
             assert f.lines[0] in said and type(error).__name__ in f.lines[0]
             levels.add(f.level)
@@ -506,7 +512,9 @@ def test_a_mac_without_qemu_is_one_issue(
     monkeypatch.setattr(host_setup, "install_qemu_macos_vhost", install)
     said: list[str] = []
     found = (
-        f for f in host_checks.findings(NET) if "QEMU x86_64" not in f.lines[0]
+        f
+        for f in host_checks.findings(host_checks.Host(NET))
+        if "QEMU x86_64" not in f.lines[0]
     )
     assert settle(found, True, say=said.append) == (1, 0 if works else 1)
     assert "QEMU aarch64: not installed" in said
@@ -579,7 +587,7 @@ def _boot_files(root: Path) -> dict[str, str]:
 
 
 def test_install_writes_the_files_it_always_has(host: Path) -> None:
-    for setting in host_checks.KERNEL_SETTINGS:
+    for setting in host_checks.KERNEL_SETTINGS.values():
         kernel_setting.install(setting)
     assert _boot_files(host) == BOOT_FILES
     assert (host / "max_map_count").read_text() == "1048576\n"
@@ -602,7 +610,7 @@ def test_a_host_with_those_files_is_well_and_stays_as_it_is(
         "cpu0/cpufreq/scaling_governor": "performance",
     }.items():
         (host / name).write_text(f"{value}\n")
-    for setting in host_checks.KERNEL_SETTINGS:
+    for setting in host_checks.KERNEL_SETTINGS.values():
         data = kernel_setting.look(setting)
         assert {f.level for f in kernel_setting.say(setting, data)} <= {FACT}
         kernel_setting.install(setting)

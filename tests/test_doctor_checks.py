@@ -618,6 +618,17 @@ def test_a_cluster_made_anew_keeps_its_record(host: Host) -> None:
     assert path.exists()
 
 
+def test_unprivileged_vms_are_asked_about_once(
+    host: Host, swap: pytest.MonkeyPatch
+) -> None:
+    """Regression: three checks each looked at the bridge helper, its ACL
+    and the directories."""
+    ask = MagicMock(return_value=rootless.Readiness())
+    swap.setattr(rootless, "readiness", ask)
+    host.doctor()
+    ask.assert_called_once_with()
+
+
 def test_a_cluster_destroyed_meanwhile_is_no_issue(host: Host) -> None:
     names = ["co1"]
     with patch.object(vm_commands.ClusterInfo, "all_names", lambda: names):
@@ -989,7 +1000,7 @@ def test_vhost_net_is_the_users_where_vms_run_as_the_user(
         rootless, "readiness", lambda: rootless.Readiness(problems=problems)
     )
     with patch.object(vhost_net, "look", return_value={}) as look:
-        host_checks.CHECKS["vhost_net"].look("192.168.100")
+        host_checks.CHECKS["vhost_net"].look(host_checks.Host(""))
     look.assert_called_once_with(qemu_as_user=as_user)
 
 

@@ -89,7 +89,8 @@ def test_fix_sets_governor_and_persists(sysfs: Path) -> None:
         issues, notes, failures = _doctor(fix=True)
     assert len(issues) == 1 and failures == 0
     assert "fixed" in notes[0]
-    files = setter.call_args.args[0]
+    value, files = setter.call_args.args
+    assert value == "performance"
     assert sorted(f.parent.parent.name for f in files) == ["cpu0", "cpu2"]
     text = host_cpufreq.TMPFILES.read_text()
     assert (

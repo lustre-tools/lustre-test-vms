@@ -259,7 +259,8 @@ and `ltvm doctor --fix` write, now and at boot
 (`/etc/tmpfiles.d/ltvm-ksm.conf`), `advisor_mode=scan-time` where the
 kernel has it (6.9+, Ubuntu's 6.8) or else a `pages_to_scan` that scans
 the host's memory in 200 s at the current `sleep_millisecs`, then
-`use_zero_pages=1`, then `run=1` last.  The advisor refuses writes to
+`use_zero_pages=1`, then `run=1` last, if the others could be written.
+The advisor refuses writes to
 `pages_to_scan`, so ltvm writes one or the other.
 
 The boot file holds only what no other tmpfiles.d file already sets the
@@ -272,12 +273,14 @@ hand-written or not.
 turns it on at 100 pages every 200 ms, which on Sookie on 2026-12-14
 merged nothing for 16 2 GiB guests), it reports a full scan of the QEMU
 processes' resident memory (the host's MemTotal when none runs) taking
-over 300 s, `use_zero_pages=0`, and settings not kept at boot.  `[host]
-ksm = leave` turns all of these into notes.
+over 300 s, `use_zero_pages=0`, and settings not kept at boot.  It offers
+no repair where every setting is there already and the scan is slow all
+the same.  `[host] ksm = leave` says that they are left as they are.
 
 A host where ksmtuned is active is left to it (it writes `run` and
-`pages_to_scan` itself) with a note of what ltvm would set, and both
-suggest installing ksmtuned where it is missing.  ksmtuned finds guests
+`pages_to_scan` itself) with a note of what ltvm would set.  Where it is
+missing, doctor and install suggest it beside one of these reports, and
+not when KSM keeps up.  ksmtuned finds guests
 with `pgrep -f '^qemu-system.*-enable-kvm'`, so under KVM ltvm execs
 QEMU with its bare name as argv[0] and passes `-enable-kvm`
 (`qemu_run.ksmtuned_visible`); before that ksmtuned saw no ltvm guests

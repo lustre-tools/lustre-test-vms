@@ -3871,7 +3871,7 @@ def run_setup(
     from ltvm_pkg import kernel_setting
     from ltvm_pkg.host_checks import KERNEL_SETTINGS
 
-    for setting in KERNEL_SETTINGS:
+    for setting in KERNEL_SETTINGS.values():
         kernel_setting.install(setting)
 
     if all_steps:

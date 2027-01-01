@@ -8,11 +8,10 @@ is here, and so is writing to /proc and /sys as a user who is not root.
 
 from __future__ import annotations
 
-import itertools
 import logging
 import os
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -33,8 +32,9 @@ class Setting(Protocol):
     def OPT_OUT(self) -> str | None:
         """The [host] key of /etc/ltvm.conf that keeps a host's own value."""
 
-    def problems(self) -> list[str]:
-        """What is wrong with the value here, a line each."""
+    def look(self) -> tuple[list[str], list[str]]:
+        """What is wrong with the value here, and what else there is to
+        say about it, a line each."""
 
     def wanted(self) -> bool:
         """Whether install has something to set here."""
@@ -45,32 +45,30 @@ class Setting(Protocol):
     def apply(self) -> str:
         """Set it now and at boot; what was done.  Raises FAILURES."""
 
-    def notes(self) -> list[str]:
-        """What else there is to say about it."""
 
-
-def write(values: dict[Path, str]) -> None:
-    """Write each value to its /proc or /sys file, in order.
+def write(value: str, files: Sequence[Path]) -> None:
+    """Write *value* to /proc or /sys files that do not depend on each
+    other: where one cannot be written, the others may have been.
 
     Not priv.atomic_write: a kernel file cannot be replaced, only
     written to.
     """
+    if not files:
+        return
     if os.geteuid() == 0:
-        for path, value in values.items():
+        for path in files:
             path.write_text(f"{value}\n")
         return
-    for value, group in itertools.groupby(values.items(), lambda i: i[1]):
-        files = [str(path) for path, _ in group]
-        r = subprocess.run(
-            [*priv.sudo_prefix(), "tee", *files],
-            input=f"{value}\n",
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if r.returncode != 0:
-            why = (r.stderr or "").strip() or "sudo tee failed"
-            raise RuntimeError(f"could not write {value} to {files[0]}: {why}")
+    r = subprocess.run(
+        [*priv.sudo_prefix(), "tee", *map(str, files)],
+        input=f"{value}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        why = (r.stderr or "").strip() or "sudo tee failed"
+        raise RuntimeError(f"could not write {value} to {files[0]}: {why}")
 
 
 def write_boot_file(path: Path, text: str) -> None:
@@ -82,10 +80,12 @@ def write_boot_file(path: Path, text: str) -> None:
 
 
 def look(setting: Setting) -> dict[str, Any]:
+    problems, notes = setting.look()
     return {
-        "problems": setting.problems(),
+        "problems": problems,
         "left_alone": setting.left_alone(),
-        "notes": setting.notes(),
+        "notes": notes,
+        "can_fix": bool(problems) and setting.wanted(),
     }
 
 
@@ -98,6 +98,8 @@ def say(setting: Setting, data: dict[str, Any]) -> Iterator[Finding]:
     problems, why = data["problems"], data["left_alone"]
     if problems and why:
         yield fact(*(f"note: {p}; left as is ({why})" for p in problems))
+    elif problems and not data["can_fix"]:
+        yield advice(*problems)
     elif problems:
         yield advice(
             *problems,
@@ -112,7 +114,7 @@ def install(setting: Setting) -> None:
     """The install step.  A host without the value still runs VMs, so a
     failure is a warning."""
     # Asked first: what they say is about the host as it was.
-    notes = setting.notes()
+    _, notes = setting.look()
     if setting.wanted():
         if why := setting.left_alone():
             log.info("%s: left as is (%s)", setting.NAME, why)

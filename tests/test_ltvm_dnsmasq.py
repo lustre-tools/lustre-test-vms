@@ -288,6 +288,9 @@ class TestSelinuxLabel:
         assert rq.call_args_list[-1].args[0][0] == "restorecon"
 
 
+HOST = host_checks.Host("192.168.200")
+
+
 class TestVerifyDnsmasq:
     @pytest.fixture(autouse=True)
     def _linux(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -300,7 +303,7 @@ class TestVerifyDnsmasq:
 
     def test_reports_ltvm_dnsmasq(self, paths) -> None:
         with patch.object(host_setup, "_run_quiet", return_value=_done(0)):
-            v = host_checks._look_dnsmasq("192.168.200")
+            v = host_checks._look_dnsmasq(HOST)
         assert v == {"running": True, "service": "ltvm-dnsmasq.service"}
 
     def test_old_layout_is_named(self, paths) -> None:
@@ -311,7 +314,7 @@ class TestVerifyDnsmasq:
             return _done(0 if cmd[-1] == "dnsmasq" else 3)
 
         with patch.object(host_setup, "_run_quiet", side_effect=side):
-            v = host_checks._look_dnsmasq("192.168.200")
+            v = host_checks._look_dnsmasq(HOST)
         assert v["legacy"] and v["running"]
         assert v["service"] == "dnsmasq.service"
 
@@ -323,7 +326,7 @@ class TestVerifyDnsmasq:
             return _done(0 if cmd[-1] == "dnsmasq" else 3)
 
         with patch.object(host_setup, "_run_quiet", side_effect=side):
-            assert host_checks._look_dnsmasq("192.168.200")["running"] is False
+            assert host_checks._look_dnsmasq(HOST)["running"] is False
 
     @pytest.mark.parametrize("systemd", [False, True])
     @pytest.mark.parametrize("unit", [False, True])
@@ -360,7 +363,7 @@ class TestVerifyDnsmasq:
             return _done(3)
 
         monkeypatch.setattr(host_setup, "_run_quiet", run)
-        seen = host_checks._look_dnsmasq("192.168.200")
+        seen = host_checks._look_dnsmasq(HOST)
         assert seen["running"] is (here and not (systemd and unit))
 
 

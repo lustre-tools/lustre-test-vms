@@ -26,23 +26,17 @@ def test_root_writes_the_file_itself(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(kernel_setting.os, "geteuid", lambda: 0)
-    kernel_setting.write({tmp_path / "run": "1"})
+    kernel_setting.write("1", [tmp_path / "run"])
     assert (tmp_path / "run").read_text() == "1\n"
 
 
-def test_an_ordinary_user_writes_through_sudo_in_order(
-    ordinary: MagicMock,
-) -> None:
-    """Files that get one value go in one command: a host has a governor
-    for each CPU."""
-    kernel_setting.write(
-        {Path("/a"): "1", Path("/b"): "1", Path("/c"): "2", Path("/d"): "1"}
-    )
-    assert [(c.args[0], c.kwargs["input"]) for c in ordinary.mock_calls] == [
-        (["sudo", "tee", "/a", "/b"], "1\n"),
-        (["sudo", "tee", "/c"], "2\n"),
-        (["sudo", "tee", "/d"], "1\n"),
-    ]
+def test_an_ordinary_user_writes_through_sudo(ordinary: MagicMock) -> None:
+    """In one command: a host has a governor for each CPU."""
+    kernel_setting.write("1", [Path("/a"), Path("/b")])
+    kernel_setting.write("1", [])
+    (ran,) = ordinary.mock_calls
+    assert ran.args[0] == ["sudo", "tee", "/a", "/b"]
+    assert ran.kwargs["input"] == "1\n"
 
 
 def test_a_user_sudo_refused_once_is_not_asked_again(
@@ -50,7 +44,7 @@ def test_a_user_sudo_refused_once_is_not_asked_again(
 ) -> None:
     """Regression: these three prompted again after sudo had refused."""
     monkeypatch.setattr(priv, "_sudo_refused", True)
-    kernel_setting.write({Path("/a"): "1"})
+    kernel_setting.write("1", [Path("/a")])
     assert ordinary.call_args.args[0][:3] == ["sudo", "-n", "tee"]
 
 
@@ -59,24 +53,26 @@ def test_why_sudo_could_not_write_is_said(ordinary: MagicMock) -> None:
         returncode=1, stderr="tee: /a: Read-only file system\n"
     )
     with pytest.raises(RuntimeError, match="/a: .*Read-only file system"):
-        kernel_setting.write({Path("/a"): "1"})
+        kernel_setting.write("1", [Path("/a")])
 
 
-@pytest.mark.parametrize("setting", host_checks.KERNEL_SETTINGS)
+@pytest.mark.parametrize("setting", host_checks.KERNEL_SETTINGS.values())
 def test_a_host_without_the_value_has_advice_and_no_issue(
     setting: kernel_setting.Setting,
 ) -> None:
     """A host from before ltvm set it runs VMs, and scripts stop on an
     issue."""
     data = {"problems": ["low"], "left_alone": None, "notes": []}
-    (found,) = kernel_setting.say(setting, data)
+    (found,) = kernel_setting.say(setting, {**data, "can_fix": True})
     assert found.level == ADVICE and found.repair == setting.apply
+    (found,) = kernel_setting.say(setting, {**data, "can_fix": False})
+    assert found.level == ADVICE and not found.repair and not found.how
 
 
 def test_install_says_a_failure_and_goes_on() -> None:
     setting = MagicMock(NAME="KSM", OPT_OUT="ksm")
     setting.left_alone.return_value = None
-    setting.notes.return_value = []
+    setting.look.return_value = [], []
     setting.apply.side_effect = OSError("read-only")
     with patch.object(kernel_setting, "log") as log:
         kernel_setting.install(setting)

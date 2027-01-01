@@ -165,7 +165,7 @@ def test_fix_without_advisor_sizes_pages_to_scan(ksm: Path, root: None) -> None:
     assert _value(ksm, "use_zero_pages") == "1"
     assert _value(ksm, "run") == "1"
     assert _ours() == want
-    assert host_ksm.problems() == []
+    assert host_ksm.look()[0] == []
 
 
 def test_pages_to_scan_bounds() -> None:
@@ -212,7 +212,7 @@ def test_fix_of_ubuntu_started_ksm(advisor: Path, root: None) -> None:
     assert notes[0].startswith("  fixed:")
     assert _value(advisor, "advisor_mode") == "scan-time"
     assert _value(advisor, "use_zero_pages") == "1"
-    assert host_ksm.problems() == []
+    assert host_ksm.look()[0] == []
 
 
 def test_slow_scan_judged_against_guests_or_host(
@@ -223,10 +223,47 @@ def test_slow_scan_judged_against_guests_or_host(
     (ksm / "run").write_text("1\n")
     (ksm / "pages_to_scan").write_text("1000\n")
     (ksm / "use_zero_pages").write_text("1\n")
-    slow = [p for p in host_ksm.problems() if "too slow" in p]
+    slow = [p for p in host_ksm.look()[0] if "too slow" in p]
     assert len(slow) == 1 and "no guests running" in slow[0]
     _guest(ksm, 200, 8)
-    assert not [p for p in host_ksm.problems() if "too slow" in p]
+    assert not [p for p in host_ksm.look()[0] if "too slow" in p]
+
+
+def test_a_scan_that_no_setting_makes_faster(
+    advisor: Path, root: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: --fix wrote nothing, said "fixed", and the next doctor
+    said the same.  One walk through the guests is enough, too."""
+    for name, value in host_ksm.desired().items():
+        (advisor / name).write_text(f"{value}\n")
+    (advisor / "sleep_millisecs").write_text("200\n")
+    _tmpfile(host_ksm.TMPFILES.parent, "ltvm-ksm.conf", host_ksm.desired())
+    walks = MagicMock(return_value=10**9)
+    monkeypatch.setattr(host_ksm, "guest_pages", walks)
+    (slow,), said, failures = _doctor(fix=True)
+    assert "too slow to keep up: at the scan-time advisor" in slow
+    assert failures == 0 and not [line for line in said if "fix" in line]
+    walks.assert_called_once_with()
+
+
+def test_run_is_written_last_and_only_if_the_rest_was(
+    ksm: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: run and use_zero_pages both get a 1, so one sudo wrote
+    both, and KSM started with the settings that had failed."""
+    monkeypatch.setattr(host_ksm.os, "geteuid", lambda: 1000)
+    wrote: list[str] = []
+
+    def sudo(cmd: list[str], **k: object) -> MagicMock:
+        names = [Path(f).name for f in cmd[cmd.index("tee") + 1 :]]
+        wrote.extend(names)
+        bad = "use_zero_pages" in names
+        return MagicMock(returncode=int(bad), stderr="Permission denied")
+
+    monkeypatch.setattr(kernel_setting.subprocess, "run", sudo)
+    with pytest.raises(RuntimeError, match="use_zero_pages"):
+        host_ksm.apply()
+    assert wrote == ["pages_to_scan", "use_zero_pages"]
 
 
 def test_advisor_estimate(advisor: Path) -> None:

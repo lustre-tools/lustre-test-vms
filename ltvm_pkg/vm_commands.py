@@ -4756,12 +4756,12 @@ def _chmod(path: Path, mode: int) -> str:
     return f"chmod {mode:o}"
 
 
-def _check_base_images_readable() -> Iterator[Finding]:
+def _check_base_images_readable(host: host_checks.Host) -> Iterator[Finding]:
     """Base images every VM user can read, where they run unprivileged."""
     from .release_package import _base_images
     from .target_config import ARTIFACTS_DIR
 
-    if not rootless.readiness().ok:
+    if not host.unprivileged.ok:
         return
     for target_dir in sorted(ARTIFACTS_DIR.glob("*/*")):
         for img in _base_images(target_dir):
@@ -5259,10 +5259,11 @@ def _run_checks(args: argparse.Namespace) -> Iterator[Finding]:
     """
     from . import build_volumes, host_nics, storage
 
+    host = host_checks.Host(SUBNET)
     yield from guard("the VM directories", _check_vm_dir_modes)
     yield from guard("the VM records' modes", _check_info_modes)
-    yield from guard("the host setup", host_checks.findings, SUBNET)
-    yield from guard("base images", _check_base_images_readable)
+    yield from guard("the host setup", host_checks.findings, host)
+    yield from guard("base images", _check_base_images_readable, host)
     records = yield from guard("the VM records", _check_vm_records)
     readable, unreadable = records or ([], VMInfo.all_names())
     yield from guard("whpx", whpx_report.doctor, readable)
