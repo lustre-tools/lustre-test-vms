@@ -190,6 +190,5 @@ def test_a_queue_starts_it_as_it_ends(
             raise queue_command._Stopped
 
         monkeypatch.setattr(q, "run", stop)
-    with (tmp_path / "held").open("w") as held:
-        queue_command._run_held(q, held)
+    queue_command._run_held(q)
     assert events == ["closed", q.forks.cache]

@@ -40,6 +40,7 @@ from .qemu_run import die
 from .queue_base import (
     LOG,
     STATE,
+    SUMMARY,
     _lock,
     _named_roles,
     control_values,
@@ -939,11 +940,32 @@ def machines_in_the_way(q: Queue) -> list[str]:
 
 
 def _run(q: Queue, held: Any) -> int:
-    with stoppable():
-        return _run_held(q, held)
+    try:
+        with stoppable():
+            return _run_held(q)
+    finally:
+        held.close()
 
 
-def _run_held(q: Queue, held: Any) -> int:
+def publish(
+    files: queue_base.RunnerFiles, saved: bool, summary: dict[str, Any]
+) -> bool:
+    """Write summary.json, by which another host knows that the queue has
+    ended.  Not unless its state is *saved*: what that host copies back
+    must have the end too.  False, and it says so, when the disk has no
+    room for both, which leaves the queue to --resume."""
+    if saved and files.write(SUMMARY, json.dumps(summary, indent=1)):
+        return True
+    print(
+        f"error: no room in {files.directory} for how the queue ended.  "
+        "Free some, and write it with: ltvm suite queue --resume "
+        f"{files.directory}",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _run_held(q: Queue) -> int:
     # It is there only when the queue has ended.
     (q.qdir / suite_results.FILE).unlink(missing_ok=True)
     q.disk = DiskWatch.for_queue(q)
@@ -1004,15 +1026,15 @@ def _run_held(q: Queue, held: Any) -> int:
         q.disk.stop()
         q.forks.close()
         fork_idle.schedule(q.forks.cache)
-        held.close()
     with q.lock:
         q.state["finished"] = queue_base.now()
-        q.save()
+        saved = q.save()
     summary = summarize(q.qdir, q.state)
-    (q.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
-    suite_results.write(q.qdir)
+    published = publish(q.files, saved, summary)
+    if published:
+        suite_results.write(q.qdir)
     if q.use_json:
         print(json.dumps(summary, indent=2))
     else:
         print_summary(summary)
-    return queue_exit(summary)
+    return queue_exit(summary) if published else EXIT_ERROR

@@ -18,7 +18,6 @@ import pytest
 from ltvm_pkg import (
     completion,
     failure_capture,
-    queue_base,
     queue_command,
     run_console,
     suite_results,
@@ -301,8 +300,7 @@ class TestQueueWritesIt:
             real()
 
         monkeypatch.setattr(q, "run", run)
-        held = open(tmp_path / queue_base.LOCK, "a")
-        assert queue_command._run_held(q, held) == 0
+        assert queue_command._run_held(q) == 0
         doc = json.loads((tmp_path / "results.json").read_text())
         assert there == [False]
         assert doc["session"]["status"] == "PASS"

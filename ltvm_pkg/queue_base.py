@@ -30,6 +30,7 @@ from .queue_job import Job
 
 STATE = "queue.json"
 LOG = "queue.log"
+SUMMARY = "summary.json"
 LOCK = ".runner.lock"
 # `--set` writes the runner's new limits here; the runner applies them
 # within a second and removes it.

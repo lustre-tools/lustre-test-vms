@@ -188,11 +188,17 @@ follows runs still going on its VMs that are up, or that do not answer
 (they may be rebooting from a crash), and destroys its other VMs the
 dead runner left), `queue.log`, job results in `suite collect`'s layout
 under `jobs/<job>/`, `jobs/<job>.retry/` or
-`jobs/.attempts/<job>/<attempt>/`, and `summary.json` with per suite
-pass/fail/skip, unfinished and planned subtests with no result (`not
-run`, which fail the queue), per job wall time, and VM-hours, vCPU-hours
+`jobs/.attempts/<job>/<attempt>/`, and at the end `summary.json` with per
+suite pass/fail/skip, unfinished and planned subtests with no result
+(`not run`, which fail the queue), per job wall time, and VM-hours, vCPU-hours
 and GB-hours from each VM's QEMU start (`last_boot`; create's wait for
 host memory is reported apart) to its destroy, with the busy share.
+
+The runner ends with the state, then `summary.json`, then `results.json`
+(`queue_command.publish`), and holds its lock until they are there.
+Another host's `bisect` or queue takes `summary.json` for the end, and
+copies the directory when it is there.  With no room for the state or the
+summary the command fails, and `--resume` writes them.
 
 Every attempt, whatever became of it, also has each node's serial
 console from its launch to its end, `console.<node>.log`, and
