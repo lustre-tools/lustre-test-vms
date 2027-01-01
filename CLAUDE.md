@@ -116,6 +116,14 @@ goes with the modules it calls.  For one that is not listed: `grep -l
   set up never get it.  The step must be safe to rerun, and needs its
   inverse in `host_uninstall.py`.
   [host-setup.md](docs/internals/host-setup.md)
+- **A change to QEMU is a patch file in this repository**, prototypes
+  included, not a QEMU tree or fork kept somewhere else.  The Linux build
+  applies `scripts/qemu/*.patch` in the order of their numbers: take the
+  next one.  The macOS patches are in `shmrdma/macos/`, the Windows ones
+  in `ltvm_pkg/host-config/whpx/qemu/`.  Commit the patch with the ltvm
+  code that uses it, and list it in [UPSTREAMING.md](docs/UPSTREAMING.md).
+  Releasing one takes a new package revision:
+  [RELEASING.md](docs/RELEASING.md).
 - **No VM command may need sudo**, on this host or a remote one.  A new
   step that needs root goes into `ltvm install`.
 - **`tests/goldens/` pins QEMU's argv in order, the QMP commands, signals
