@@ -125,6 +125,10 @@ from the cluster record when no flag gives one, and
 `cluster llmount` refuses a first client without the
 cluster block rather than format a one-node filesystem.
 
+A VM with an LNet of its own (`--shmrdma`, `--nic`) gets its NETTYPE and
+MGSNID in a block too (`lnet_script`).  A net that the environment names,
+such as `suite run --env NETTYPE=tcp`, wins over the block.
+
 ## The copy: only what the VM lacks
 
 A deploy opens one ssh connection to each VM

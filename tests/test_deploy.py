@@ -423,6 +423,7 @@ class TestDeployToVm:
                 12345,
                 os_family="rhel",
                 before="",
+                then="",
                 pi_vm=None,
             )
 
@@ -3175,9 +3176,61 @@ class TestSingleLnet:
     def test_shmrdma_vm_mounts_over_o2ib(self) -> None:
         probe, script = self._run("o2ib0(eth0)")
         assert "lnet.conf" in probe
-        assert "NETTYPE=o2ib\\nMGSNID=192.168.100.50@o2ib\\n" in script
+        assert "\nNETTYPE=o2ib\nMGSNID=192.168.100.50@o2ib\n" in script
         # rewritten, not stacked, on every deploy
         assert f"/^{deploy.LNET_BEGIN}/,/^{deploy.LNET_END}/d" in script
+
+    @needs_gnu_sed
+    @pytest.mark.parametrize(
+        ("env", "net"),
+        [
+            ({}, "o2ib 10.0.0.9@o2ib"),
+            ({"NETTYPE": "o2ib"}, "o2ib 10.0.0.9@o2ib"),
+            ({"NETTYPE": "tcp"}, "tcp vm@tcp"),
+            ({"MGSNID": "10.9.9.9@tcp5"}, "tcp 10.9.9.9@tcp5"),
+            (
+                {"NETTYPE": "o2ib3", "MGSNID": "10.9.9.9@o2ib3"},
+                "o2ib3 10.9.9.9@o2ib3",
+            ),
+        ],
+    )
+    def test_the_environment_wins(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        env: dict[str, str],
+        net: str,
+    ) -> None:
+        """Regression: `suite run --env NETTYPE=` was put back to the
+        VM's own net."""
+        monkeypatch.setattr(deploy, "lustre_libdir", lambda _: str(tmp_path))
+        cfg = tmp_path / "tests/cfg/local.sh"
+        cfg.parent.mkdir(parents=True)
+        # The stock lines.
+        cfg.write_text(
+            "NETTYPE=${NETTYPE:-tcp}\nMGSNID=${MGSNID:-vm@$NETTYPE}\n"
+        )
+        addr = "2: eth0    inet 10.0.0.9/24 brd 10.0.0.255 scope global\n"
+        for _ in range(2):
+            script = deploy.lnet_script(
+                f"o2ib0(eth0)\n--\n{addr}", "rhel", required=True
+            )
+            subprocess.run(["bash", "-c", script], check=True)
+        text = cfg.read_text()
+        assert text.count(deploy.LNET_BEGIN) == 1
+        r = subprocess.run(
+            ["bash", "-c", f". {cfg}; echo $NETTYPE $MGSNID"],
+            env={"PATH": os.environ["PATH"], **env},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert r.stdout.strip() == net
+
+        # What is there already is not written again.
+        now = text[text.index(deploy.LNET_BEGIN) :]
+        said = f"o2ib0(eth0)\n--\n{addr}{deploy._LNET_NOW}\n{now}"
+        assert deploy.lnet_script(said, "rhel", required=True) == ""
 
     def test_cluster_member_left_alone(self) -> None:
         from ltvm_pkg.vm_cluster import CLUSTER_BLOCK_BEGIN

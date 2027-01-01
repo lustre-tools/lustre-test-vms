@@ -112,7 +112,9 @@ NOT_FOR_DEPLOYS = {"no format", "servers alone", "json", "json, a failure"}
 
 def _same_names(text: str) -> str:
     """*text* with the names, and the word for what was named, as one."""
+    text = text.replace("`ltvm cluster llmount", "`ltvm llmount")
     text = re.sub(r"\bone-a\b|\bone\b|\bv\b", "NAME", text)
+    text = re.sub(r"root@10\.0\.0\.\d+", "root@IP", text)
     return text.replace('"cluster": "NAME"', '"vm": "NAME"')
 
 
@@ -140,12 +142,18 @@ def _transcript(
     assert not vm_claim._held and not unlocked
     # An unmount asks nothing first.
     look = next((i for i, s in enumerate(g.sent) if LOOK in s[1]), 0)
+    node, first, limit = g.sent[look]
+    # A VM may never have been deployed to, so the look writes its disks
+    # first.  A cluster's block names every node and is its deploy's.
+    config, mark, rest = first.partition("if [ -d /sys/module/libcfs ]")
+    if mark:
+        assert bool(config) is (node == "v")
+        g.sent[look] = (node, mark + rest, limit)
     return {
         "rc": rc,
-        "before": [cmd for _, cmd, _ in g.sent[:look]],
         "sent": [(_same_names(cmd), t) for _, cmd, t in g.sent[look:]],
         "ran": [(script, limit) for script, _, _, limit in g.ran],
-        "real NIDs": g.sent[look][0] in g.real_nids,
+        "real NIDs": node in g.real_nids,
         "err": _same_names(err),
         "out": _same_names(out),
     }
@@ -165,9 +173,6 @@ def test_a_mount_is_the_same_for_both(
     cluster = _transcript(
         guests, setup, ["cluster", "llmount", "one", *words], capsys
     )
-    # A VM may never have been deployed to, so a mount writes its disks and
-    # LNet.  A cluster's block names every node and is its deploy's.
-    assert vm.pop("before") and not cluster.pop("before")
     assert vm == cluster
 
 
@@ -201,7 +206,6 @@ def test_a_deploy_mounts_as_a_mount_does(
         )
         for said in ("out", "err"):
             assert want.pop(said) in got.pop(said)
-        del want["before"], got["before"]
         assert got == want
 
 
@@ -373,9 +377,8 @@ SUITE_RUN = {
     "require_no_moved_facets": "require_no_moved_facets",
     "_family": "_os_family_for_vm",
     "lustre_libdir": "lustre_libdir",
-    "_write_config": "configure_vm",
     "_llmount": "no: auster mounts",
-    "_look": "no: auster's setup sees what is mounted",
+    "_look": "configure_vm",
     "llmount_timeout": "no: a run has limits of its own",
     "_NodeWatch": "Watch",
     "_real_nids": "write_command",

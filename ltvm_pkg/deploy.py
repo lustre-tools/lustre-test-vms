@@ -34,6 +34,7 @@ from .paths import read_modinfo_field
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
     SSH_KEEPALIVE_OPTS,
+    SshFailed,
     SshTimeout,
     fork_source_ssh,
     run_ssh,
@@ -1361,12 +1362,14 @@ def configure_test_disks(
     os_family: str = "rhel",
     *,
     before: str = "",
+    then: str = "",
     pi_vm: VMInfo | None = None,
-) -> None:
+) -> str:
     """Write OSTCOUNT/OSTDEV*/MDSCOUNT/MDSDEV*/OSTSIZE into cfg/local.sh.
 
     Virtio disks are attached in order (MDT first, then OST),
-    starting at /dev/vdb (vda = rootfs).
+    starting at /dev/vdb (vda = rootfs).  *before* and *then* are shell
+    to run around it in the same ssh, whose output is returned.
     """
     testdir = f"{lustre_libdir(os_family)}/tests"
     if pi_vm is not None:
@@ -1375,15 +1378,18 @@ def configure_test_disks(
         mdt_disks, ost_disks, disk_size_bytes, os_family, pi_vm=pi_vm
     )
     try:
-        r = run_ssh(ip, before + script, timeout=step_timeout())
+        r = run_ssh(ip, f"{before}{script}\n{then}", timeout=step_timeout())
     except SshTimeout as e:
         # Name the disk configuration, not the guard prepended to it.
         raise SshTimeout(ip, script, e.timeout, e.output, e.stderr) from None
+    if r.returncode == 255:
+        raise SshFailed(ip, r)
     if r.returncode != 0:
         raise RuntimeError(
             f"Failed to configure test disks in {testdir}/cfg/local.sh: "
             f"{r.stderr.strip()}"
         )
+    return str(r.stdout)
 
 
 def test_disks_script(
@@ -1456,6 +1462,8 @@ ENV_SAVED = (
     "FSTYPE",
     "SHARED_DIRECTORY",
     "LOAD_MODULES_REMOTE",
+    "NETTYPE",
+    "MGSNID",
 )
 ENV_SAVE_BEGIN = "# --- ltvm: target counts from the environment"
 ENV_SAVE_END = "# --- END ltvm: target counts from the environment"
@@ -1802,30 +1810,48 @@ def configure_fstype(ip: str, fstype: str, os_family: str = "rhel") -> None:
 LNET_BEGIN = "# --- LNet"
 LNET_END = "# --- END LNet"
 _CLUSTER_MEMBER = "ltvm-cluster-member"
+_LNET_ASKED, _LNET_NOW = "ltvm-lnet", "ltvm-lnet-block"
 
 
 def configure_vm(
-    vm: VMInfo, os_family: str, *, before: str = "", lnet_required: bool = True
-) -> None:
+    vm: VMInfo,
+    os_family: str,
+    *,
+    before: str = "",
+    then: str = "",
+    lnet_required: bool = True,
+) -> str:
     """Make a single VM's cfg/local.sh describe its disks and its LNet,
     whatever Lustre it has: a deploy writes both, and the stock file that
-    an image's own Lustre comes with names neither.  *before* is shell to
-    run first; *lnet_required* is configure_single_lnet()'s."""
-    _configure_disks(vm, os_family, before)
-    if uses_own_lnet(vm):
-        configure_single_lnet(
-            vm.ssh_host, os_family=os_family, required=lnet_required
+    an image's own Lustre comes with names neither.
+
+    One ssh, unless the LNet block has to change.  *before* is shell to
+    run first in it and *then* once the disks are written, and what they
+    print is returned.  *lnet_required* is configure_single_lnet()'s.
+    """
+    own = uses_own_lnet(vm)
+    if own:
+        then = (
+            f"( {then or 'true'} )\necho {_LNET_ASKED}\n{lnet_probe(os_family)}"
         )
+    out = _configure_disks(vm, os_family, before, then)
+    said, _, lnet = out.partition(f"{_LNET_ASKED}\n")
+    if own:
+        _write_lnet(vm.ssh_host, lnet_script(lnet, os_family, lnet_required))
+    return said
 
 
-def _configure_disks(vm: VMInfo, os_family: str, before: str = "") -> None:
-    configure_test_disks(
+def _configure_disks(
+    vm: VMInfo, os_family: str, before: str = "", then: str = ""
+) -> str:
+    return configure_test_disks(
         vm.ssh_host,
         vm.mdt_disks,
         vm.ost_disks,
         vm.disk_size,
         os_family=os_family,
         before=before,
+        then=then,
         pi_vm=vm if vm.ost_pi else None,
     )
 
@@ -1848,20 +1874,46 @@ def configure_single_lnet(
     cluster block.  Unless *required*, a net that cannot be worked out
     leaves the stock file with a warning rather than failing.
     """
-    from .vm_cluster import CLUSTER_BLOCK_BEGIN, LNET_PROBE, lnet_from_probe
+    r = run_ssh(ip, lnet_probe(os_family), timeout=step_timeout())
+    said = r.stdout if r.returncode == 0 else f"ssh: {r.stderr.strip()}"
+    _write_lnet(ip, lnet_script(said, os_family, required))
+
+
+def _write_lnet(ip: str, script: str) -> None:
+    if not script:
+        return
+    r = run_ssh(ip, script, timeout=step_timeout())
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"Failed to set NETTYPE and MGSNID in cfg/local.sh: "
+            f"{r.stderr.strip()}"
+        )
+
+
+def lnet_probe(os_family: str) -> str:
+    """Shell that prints what lnet_script() reads, and changes nothing."""
+    from .vm_cluster import CLUSTER_BLOCK_BEGIN, LNET_PROBE
 
     cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
-    probe = (
+    return (
         f"grep -q '^{CLUSTER_BLOCK_BEGIN}' {cfg} 2>/dev/null && "
-        f"{{ echo {_CLUSTER_MEMBER}; exit 0; }}; {LNET_PROBE}"
+        f"{{ echo {_CLUSTER_MEMBER}; exit 0; }}; {LNET_PROBE}; "
+        f"echo {_LNET_NOW}; "
+        f"sed -n '/^{LNET_BEGIN}/,/^{LNET_END}/p' {cfg} 2>/dev/null; true"
     )
-    r = run_ssh(ip, probe, timeout=step_timeout())
-    if r.returncode == 0 and r.stdout.startswith(_CLUSTER_MEMBER):
-        return
+
+
+def lnet_script(said: str, os_family: str, required: bool) -> str:
+    """Shell that writes the LNet block for what lnet_probe() printed, or
+    "" if it is there already or is not to be."""
+    from .vm_cluster import lnet_from_probe
+
+    if said.startswith(_CLUSTER_MEMBER):
+        return ""
+    cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
+    probed, _, now = said.partition(f"{_LNET_NOW}\n")
     try:
-        if r.returncode != 0:
-            raise ValueError(f"cannot read the LNet config: {r.stderr.strip()}")
-        lnet = lnet_from_probe(r.stdout)
+        lnet = lnet_from_probe(probed)
     except ValueError as e:
         if required:
             raise RuntimeError(f"cannot set NETTYPE in {cfg}: {e}") from None
@@ -1870,18 +1922,24 @@ def configure_single_lnet(
             f"shipped, which a mount may not reach",
             file=sys.stderr,
         )
-        return
-    script = (
-        f"sed -i '/^{LNET_BEGIN}/,/^{LNET_END}/d' {cfg} && "
-        f"printf '\\n{LNET_BEGIN} (generated by ltvm deploy) ---\\n"
-        f"NETTYPE={lnet.nettype}\\nMGSNID={lnet.mgsnid}\\n"
-        f"{LNET_END} ---\\n' >> {cfg}"
+        return ""
+    net, nid = lnet.nettype, lnet.mgsnid
+    # Another net that the environment names stands, as the stock lines
+    # before this block have it.
+    block = (
+        f"{LNET_BEGIN} (generated by ltvm deploy) ---\n"
+        f'if [ "${{_ltvm_env_NETTYPE:-{net}}}" = "{net}" ] && '
+        f'[ "${{_ltvm_env_MGSNID:-{nid}}}" = "{nid}" ]; then\n'
+        f"NETTYPE={net}\nMGSNID={nid}\nfi\n"
+        f"{LNET_END} ---\n"
     )
-    r = run_ssh(ip, script, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"Failed to set NETTYPE={lnet.nettype} in {cfg}: {r.stderr.strip()}"
-        )
+    if now == block:
+        return ""
+    return (
+        f"{{ {ensure_env_save(cfg)}; }} && "
+        f"sed -i '/^{LNET_BEGIN}/,/^{LNET_END}/d' {cfg} && "
+        f"printf '\\n%s' {shlex.quote(block)} >> {cfg}"
+    )
 
 
 def _kept_blocks() -> list[tuple[str, str]]:

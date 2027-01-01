@@ -2323,6 +2323,39 @@ def test_timewarp_admission_precedes_guest_changes(
     changed.assert_not_called()
 
 
+def test_timewarp_writes_a_vms_own_lnet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: with a fetched image's stock cfg/local.sh it mounted
+    over tcp, which the VM's LNet does not have."""
+    vm = suite_run.VMInfo(
+        "vm", "10.0.0.9", mdt_disks=1, ost_disks=2, shmrdma="auto"
+    )
+    monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+    monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rhel")
+    monkeypatch.setattr(timewarp, "check_guest", lambda machine: None)
+    monkeypatch.setattr(timewarp, "payload", lambda machine, script: script)
+    said = "o2ib0(eth0)\n--\n2: eth0    inet 10.0.0.9/24 scope global\n"
+    scripts = []
+
+    def ssh(node: str, command: str, **kw: Any) -> Any:
+        scripts.append(kw.get("stdin") or "")
+        out = said if "lnet.conf" in command else "boot\n"
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    monkeypatch.setattr(suite_run, "_ssh", ssh)
+    suite_run.start.__wrapped__(
+        suite_run.SuiteTarget("vm", "vm", "vm", ["vm"]),
+        "sanity-20260101-000000",
+        "sanity",
+        suite_run.RunOptions(timewarp=True),
+    )  # type: ignore[attr-defined]
+    assert not any(scripts[:-1])
+    lock = scripts[-1].index("flock")
+    disks = scripts[-1].index("MDSDEV1=/dev/vdb")
+    assert lock < disks < scripts[-1].index("MGSNID=10.0.0.9@o2ib\n")
+
+
 @guest_side
 def test_timewarp_launch_refuses_live_suite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

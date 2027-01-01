@@ -28,6 +28,7 @@ import pytest
 
 from ltvm_pkg import (
     cluster_failover,
+    deploy,
     lustre_mount,
     vm_cluster,
 )
@@ -81,7 +82,7 @@ def _guest(argv: list[str]) -> _Answer | None:
             out += "cluster\n"
     if "ip -o addr show" in command:
         ips = [vm.ip, *filter(None, vm.nic_ips)]
-        out += "--\n" + "".join(
+        out += f"{deploy._LNET_ASKED}\n--\n" + "".join(
             f"{i + 2}: eth{i}    inet {ip}/24 scope global eth{i}\n"
             for i, ip in enumerate(ips)
         )

@@ -1293,8 +1293,8 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         dp,
         "configure_test_disks",
-        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", before="", pi_vm=None: (
-            disks.append((ip, mdt, ost, disk_size_bytes, os_family))
+        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", **kw: (
+            disks.append((ip, mdt, ost, disk_size_bytes, os_family)) or ""
         ),
     )
     t.disks = disks  # type: ignore[attr-defined]
@@ -1445,11 +1445,11 @@ class TestCmdRun:
         monkeypatch.setattr(
             suite_run.vm_claim, "require_all", lambda vms, verb: None
         )
-        lnet = Mock()
-        monkeypatch.setattr(deploy, "configure_single_lnet", lnet)
+        config = Mock(return_value="")
+        monkeypatch.setattr(deploy, "configure_vm", config)
         assert suite_run.cmd_suite_run(_run_args()) == 0
-        lnet.assert_called_once_with(
-            "10.0.0.5", os_family="rhel", required=False
+        config.assert_called_once_with(
+            vm, "rhel", before=suite_run._CHECK_CLOCK, lnet_required=False
         )
 
     @pytest.mark.parametrize(

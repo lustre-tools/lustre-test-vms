@@ -41,7 +41,12 @@ from .deploy import (
 from .qemu_run import die, is_running
 from .vm_cluster import CLUSTER_BLOCK_BEGIN, _node_state
 from .vm_commands import _in_hand, _os_family_for_vm
-from .vm_net import SSH_KEEPALIVE_OPTS, run_ssh, sshpass_ssh_argv
+from .vm_net import (
+    SSH_KEEPALIVE_OPTS,
+    SshFailed,
+    run_ssh,
+    sshpass_ssh_argv,
+)
 from .vm_state import (
     EXIT_TIMEOUT,
     EXIT_UNREACHABLE,
@@ -410,12 +415,16 @@ class _Found:
     cluster: bool
 
 
-def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
+def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
     """Ask every node what the mount needs to know, in one ssh each.
 
-    Dies on a cluster whose cfg/local.sh does not describe it: llmount.sh
-    would format a filesystem on that node alone and report success.
+    A single VM's cfg/local.sh is made to name its disks and its LNet in
+    the same one: an image's own Lustre has the stock file.  A cluster's
+    comes from `cluster deploy` alone, with the settings that only that
+    command is given, and has to be the one on record: llmount.sh would
+    format something else and report success.
     """
+    libdir = lustre_libdir(os_family)
     up = (
         "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || "
         f'[ -n "$({_LUSTRE_MOUNTS})" ]; then echo up; fi; '
@@ -435,21 +444,22 @@ def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
     readers = {c.local_node().name, runner.name}
 
     def ask(name: str) -> dict[str, list[str]]:
+        command = up + (config if name in readers else "true")
+        vm = VMInfo.load(name)
         try:
-            r = run_ssh(
-                _ssh_host(name),
-                up + (config if name in readers else "true"),
-                timeout=deploy.step_timeout(),
-            )
-        except subprocess.TimeoutExpired as e:
-            die(f"{name} does not answer: {e}", EXIT_UNREACHABLE)
-        if r.returncode != 0:
-            die(
-                f"{name} is unreachable (rc={r.returncode}): "
-                f"{(r.stderr or '').strip() or '(no stderr)'}",
-                EXIT_UNREACHABLE,
-            )
-        words = (line.split() for line in r.stdout.splitlines())
+            if c.single:
+                out = deploy.configure_vm(vm, os_family, then=command)
+            else:
+                limit = deploy.step_timeout()
+                r = run_ssh(vm.ssh_host, command, timeout=limit)
+                if r.returncode:
+                    raise SshFailed(vm.ssh_host, r)
+                out = r.stdout
+        except (SshFailed, subprocess.TimeoutExpired) as e:
+            die(f"{name} is unreachable: {e}", EXIT_UNREACHABLE)
+        except RuntimeError as e:
+            die(f"{name}: {e}")
+        words = (line.split() for line in out.splitlines())
         return {w[0]: w[1:] for w in words if w}
 
     said = _each([n.name for n in c.get_nodes()], ask)
@@ -465,21 +475,6 @@ def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
         zfs="zfs" in mine.get("backends", []),
         cluster="cluster" in mine,
     )
-
-
-def _write_config(c: ClusterInfo, os_family: str) -> None:
-    """Make a single VM's cfg/local.sh name its disks and its LNet.
-
-    An image's own Lustre has the stock file, and the disks are known
-    from the VM's record.  A cluster's comes from `cluster deploy` alone,
-    with the settings that only that command is given.
-    """
-    if not c.single:
-        return
-    try:
-        deploy.configure_vm(VMInfo.load(c.name), os_family)
-    except (RuntimeError, subprocess.TimeoutExpired) as e:
-        die(str(e))
 
 
 def _take_down(
@@ -712,9 +707,8 @@ def mount(
     require_no_moved_facets(whole(c), "mount")
     os_family = os_family or _family(c)
     libdir = lustre_libdir(os_family)
-    _write_config(c, os_family)
     runner, script, command = _llmount(c, o, libdir)
-    found = _look(c, runner, libdir)
+    found = _look(c, runner, os_family)
     limit = o.timeout
     if limit is None:
         limit = llmount_timeout(found.targets, zfs=found.zfs)

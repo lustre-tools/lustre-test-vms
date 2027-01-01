@@ -2032,11 +2032,15 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     layout = ""
     # A fork inherits the layout its template mounted.
     if options.timewarp and options.fork_mount is None:
-        from .deploy import test_disks_script
+        from . import deploy
 
-        layout = test_disks_script(
+        layout = deploy.test_disks_script(
             exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
         )
+        if deploy.uses_own_lnet(exec_vm):
+            r = _ssh(t.exec_node, deploy.lnet_probe(os_family))
+            lnet = deploy.lnet_script(r.stdout, os_family, required=False)
+            layout += f"\n{lnet}"
     elif not options.timewarp and options.fork_mount is None:
         _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":
