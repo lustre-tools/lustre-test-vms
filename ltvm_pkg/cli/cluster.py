@@ -40,12 +40,9 @@ from ltvm_pkg.completion import (
     complete_clusters,
     complete_directories,
     complete_targets,
-    complete_vms,
-    complete_zfs_versions,
 )
-from ltvm_pkg.deploy import FSTYPES
+from ltvm_pkg.deploy_options import CLUSTER_WHITEOUTS, DEPLOY_OPTIONS
 from ltvm_pkg.vm_options import _wait_seconds, add_options
-from ltvm_pkg.vm_state import MDT_PLACEMENTS
 
 
 def _handler(name: str) -> Any:
@@ -310,42 +307,11 @@ def cmd_cluster_stop(args: argparse.Namespace) -> int:
 def cmd_cluster_deploy(args: argparse.Namespace) -> int:
     """Build and deploy Lustre to every node in a cluster, or to its
     servers, its pure clients or the named nodes only."""
-    use_json = args.json
-    only_nodes = getattr(args, "only_nodes", None)
     if args.server_only and args.client_only:
         return _error(
-            "--server-only and --client-only exclude each other", use_json
+            "--server-only and --client-only exclude each other", args.json
         )
-    return run_handler(
-        _handler("cmd_cluster_deploy"),
-        _qemu_ns(
-            name=args.name,
-            lustre_source=args.lustre_source,
-            image_lustre=getattr(args, "image_lustre", False),
-            mount=args.mount,
-            mount_timeout=args.mount_timeout,
-            server_only=args.server_only,
-            client_only=args.client_only,
-            only_nodes=only_nodes,
-            userspace_only=args.userspace_only,
-            force_compat=args.force_compat,
-            configure=args.configure,
-            zfs=args.zfs,
-            zfs_version=args.zfs_version,
-            zfs_source=getattr(args, "zfs_source", None),
-            dkms=getattr(args, "dkms", False),
-            e2fsprogs=getattr(args, "e2fsprogs", None),
-            zfs_arc_max=getattr(args, "zfs_arc_max", None),
-            fstype=args.fstype,
-            mdt_fstype=getattr(args, "mdt_fstype", None),
-            ost_fstype=getattr(args, "ost_fstype", None),
-            mgt_fstype=getattr(args, "mgt_fstype", None),
-            ip_family=args.ip_family,
-            ost_count=args.ost_count,
-            mdt_placement=args.mdt_placement,
-        ),
-        use_json,
-    )
+    return run_handler(_handler("cmd_cluster_deploy"), args, args.json)
 
 
 def cmd_cluster_krb5(args: argparse.Namespace) -> int:
@@ -695,8 +661,6 @@ def _add_start_stop_parsers(
 def _add_deploy_parser(
     cluster_sub: Subparsers, common: argparse.ArgumentParser
 ) -> None:
-    from ltvm_pkg.vm_cluster import IP_FAMILIES
-
     cdpl = cluster_sub.add_parser(
         "deploy",
         parents=[common],
@@ -712,162 +676,7 @@ def _add_deploy_parser(
         help="Lustre source tree to build and deploy (default: cwd)",
     )
     _cdpl_build.completer = complete_directories  # type: ignore[attr-defined]
-    cdpl.add_argument(
-        "--image-lustre",
-        dest="image_lustre",
-        action="store_true",
-        help="Build and install nothing: run the Lustre each node's image "
-        "was built with (a fetched image's packaged Lustre), and only make "
-        "the nodes one cluster (hosts, pdsh, cfg/local.sh).  ldiskfs only",
-    )
-    cdpl.add_argument(
-        "--mount", action="store_true", help="Mount Lustre after deploying"
-    )
-    cdpl.add_argument(
-        "--mount-timeout",
-        dest="mount_timeout",
-        type=int,
-        default=None,
-        metavar="SECONDS",
-        help="Time limit for llmount.sh under --mount (default: 3 "
-        "minutes plus 1 per target, 3 per target on ZFS)",
-    )
-    cdpl.add_argument(
-        "--server-only",
-        dest="server_only",
-        action="store_true",
-        help="Build for and deploy to the server nodes (MGS, MDS, OSS) "
-        "only, leaving pure clients as they are; with --mount, mount the "
-        "servers only.  With --client-only, puts two Lustre trees on one "
-        "cluster, e.g. 2.15 servers and a master client",
-    )
-    cdpl.add_argument(
-        "--client-only",
-        dest="client_only",
-        action="store_true",
-        help="Build for and deploy to the pure client nodes only, leaving "
-        "the servers as they are",
-    )
-    _cdpl_node = cdpl.add_argument(
-        "--node",
-        dest="only_nodes",
-        action="append",
-        default=None,
-        metavar="VM",
-        help="Build for and deploy to this node only (repeatable), leaving "
-        "the rest as they are",
-    )
-    _cdpl_node.completer = complete_vms  # type: ignore[attr-defined]
-    cdpl.add_argument(
-        "--userspace-only",
-        dest="userspace_only",
-        action="store_true",
-        help="Deploy only userspace (tools, tests) from the existing "
-        "staging, without building -- skip kernel modules and depmod",
-    )
-    cdpl.add_argument(
-        "--force-compat",
-        dest="force_compat",
-        action="store_true",
-        help="Override a Lustre-tree compatibility refusal (not errors)",
-    )
-    cdpl.add_argument(
-        "--configure",
-        help="Extra configure arguments for the build, as for `build "
-        "lustre` (e.g. --configure=--enable-crypto)",
-    )
-    cdpl.add_argument(
-        "--zfs",
-        action="store_true",
-        help="Ship ZFS and run the cluster on it (implies --fstype zfs)",
-    )
-    _cdpl_zfsv = cdpl.add_argument(
-        "--zfs-version",
-        dest="zfs_version",
-        default=None,
-        metavar="VER",
-        help="OpenZFS release to use (implies --zfs)",
-    )
-    _cdpl_zfsv.completer = complete_zfs_versions  # type: ignore[attr-defined]
-    cdpl.add_argument(
-        "--zfs-source",
-        dest="zfs_source",
-        default=None,
-        metavar="DIR",
-        help="Build OpenZFS from this source tree instead of a release, "
-        "and ship it (implies --zfs)",
-    )
-    cdpl.add_argument(
-        "--dkms",
-        action="store_true",
-        help="Ship modules that dkms built from Lustre's and ZFS's DKMS "
-        "packages (implies --zfs)",
-    )
-    cdpl.add_argument(
-        "--zfs-arc-max",
-        dest="zfs_arc_max",
-        default=None,
-        metavar="SIZE",
-        help="Cap on the ZFS ARC of each ZFS node: auto (default: a "
-        "quarter of the node's memory, at least 640M), off, a size or "
-        "a share of memory (30%%), as for deploy-lustre",
-    )
-    cdpl.add_argument(
-        "--e2fsprogs",
-        default=None,
-        metavar="BUILD",
-        help="Install this e2fsprogs over the image's own on every node "
-        "with RPM packages, as for deploy-lustre: a directory of RPMs, a "
-        "release (1.47.4-wc2), a Jenkins build (e2fsprogs-reviews/1612) or "
-        "a URL",
-    )
-    cdpl.add_argument(
-        "--fstype",
-        choices=FSTYPES,
-        default=None,
-        help="OSD backend written into the cluster's cfg/local.sh "
-        "(default: the backend of the last deploy, else ldiskfs).  wbcfs "
-        "is Lustre's experimental in-memory one: a target is empty again "
-        "after each mount",
-    )
-    for _role, _what in (("mdt", "MDTs"), ("ost", "OSTs"), ("mgt", "MGT")):
-        cdpl.add_argument(
-            f"--{_role}-fstype",
-            dest=f"{_role}_fstype",
-            choices=FSTYPES,
-            default=None,
-            help=f"OSD backend of the {_what} where it is not --fstype's, "
-            f"e.g. --fstype ldiskfs --ost-fstype zfs.  Kept by later deploys "
-            f"until one gives --fstype or --zfs",
-        )
-    cdpl.add_argument(
-        "--ip-family",
-        dest="ip_family",
-        choices=list(IP_FAMILIES),
-        default=None,
-        help="Address family of the cluster's NIDs; ipv6 needs a tcp "
-        "extra NIC (default: the family of the last deploy, else ipv4)",
-    )
-    cdpl.add_argument(
-        "--ost-count",
-        dest="ost_count",
-        type=int,
-        default=None,
-        metavar="N",
-        help="Run N OSTs; those past the OSS disks are file-backed, "
-        "spread over the OSS nodes.  Kept by later deploys; 0 goes back "
-        "to one OST per disk.",
-    )
-    cdpl.add_argument(
-        "--mdt-placement",
-        dest="mdt_placement",
-        choices=list(MDT_PLACEMENTS),
-        default=None,
-        help="How MDTs go across MDS hosts: round-robin as Autotest does "
-        "(mds1 and mds3 on the first of two hosts, mds2 and mds4 on the "
-        "second), or consecutive (each host's MDTs in a run).  Kept by "
-        "later deploys; default round-robin.",
-    )
+    add_options(cdpl, DEPLOY_OPTIONS, cluster=True, whiteouts=CLUSTER_WHITEOUTS)
     cdpl.set_defaults(func=cmd_cluster_deploy)
 
 

@@ -17,21 +17,8 @@ from ltvm_pkg.cli.util import (
     _stdout_to_stderr,
 )
 from ltvm_pkg.completion import complete_clusters, complete_vms
-from ltvm_pkg.vm_options import Option, add_options
-
-MOUNT_OPTIONS = (
-    Option(
-        ("--server-only",),
-        spelling="switch",
-        help="Mount the servers only, no clients",
-    ),
-    Option(
-        ("--no-format",),
-        spelling="switch",
-        help="Mount the file system the disks already hold, without "
-        "formatting them",
-    ),
-)
+from ltvm_pkg.deploy_options import MOUNT_OPTIONS
+from ltvm_pkg.vm_options import add_options
 
 
 def cmd_mount(args: argparse.Namespace) -> int:
@@ -115,7 +102,7 @@ def add_parsers(
                 help="Unmount: run llmountcleanup.sh && lustre_rmmod "
                 f"(same as `{prefix} llumount`)",
             )
-            add_options(sp, MOUNT_OPTIONS)
+            add_options(sp, MOUNT_OPTIONS, whiteouts={})
         sp.add_argument(
             "--timeout",
             type=int,
