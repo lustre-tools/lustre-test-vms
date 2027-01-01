@@ -28,7 +28,7 @@ import pytest
 
 from ltvm_pkg import host_checks, host_setup, update_check, vm_commands
 from ltvm_pkg.cli import setup
-from ltvm_pkg.findings import ADVICE, ISSUE
+from ltvm_pkg.findings import ADVICE, ISSUE, advice
 from ltvm_pkg.vm_state import MARKER, VMInfo
 from tests.host_marks import x86_host  # noqa: F401
 from tests.settled import settled
@@ -1325,6 +1325,19 @@ class TestDoctorSshClientConfig:
         assert "NOT fixed" in out
         assert "1 could not be fixed" in out
         assert rc != 0
+
+    def test_a_note_that_cannot_be_fixed_is_not_an_issue_of_none(
+        self,
+        tmp_vmdir: Path,
+        doctor_env: dict,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Regression: "0 issue(s) found, 1 could not be fixed"."""
+        found = [advice("x", repair=MagicMock(side_effect=OSError("no")))]
+        with patch("ltvm_pkg.vm_commands._run_checks", lambda args: found):
+            assert vm_commands.cmd_doctor(_make_args(fix=True)) == 1
+        last = capsys.readouterr().out.splitlines()[-1]
+        assert last.startswith("no issue(s) found; counting the notes, 1 ")
 
     def test_probes_a_vm_address(
         self, tmp_vmdir: Path, doctor_env: dict

@@ -54,6 +54,10 @@ class TestParse:
             "64M:far=eth0",
             "64M:near",
             "128G",
+            # a BAR is no disk, which is rounded down to a whole MiB
+            "2.9M",
+            "65537K",
+            "65536.5M",
         ],
     )
     def test_bad(self, raw: str) -> None:

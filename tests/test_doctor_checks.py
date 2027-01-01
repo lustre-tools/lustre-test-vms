@@ -906,14 +906,16 @@ def test_stale_claim(host: Host, swap: pytest.MonkeyPatch) -> None:
     swap.setattr(vm_claim, "all_claims", lambda: dict(claims))
     _, _, said = host.doctor()
     assert said == [f"note: stale claim: old ({claims['old'].describe()})"]
-    with patch.object(vm_claim, "forget") as forget:
-        # Regression: forget() says nothing when it fails, and this said
-        # that it was cleared.
-        left = [*said, "  NOT fixed: the claim is still there"]
-        assert host.doctor(fix=True) == (0, 1, left)
-    forget.assert_called_once_with("old")
-    with patch.object(vm_claim, "forget", claims.pop):
-        assert host.doctor(fix=True) == (0, 0, [*said, "  fixed: cleared"])
+    denied = vm_claim.ClaimError("cannot open it")
+    for clear, went in (
+        ({"side_effect": denied}, "  NOT fixed: cannot open it"),
+        ({"return_value": False}, "  fixed: left: it is another now"),
+        ({"return_value": True}, "  fixed: cleared"),
+    ):
+        with patch.object(vm_claim, "clear", **clear) as cleared:
+            failed = int("NOT" in went)
+            assert host.doctor(fix=True) == (0, failed, [*said, went])
+        cleared.assert_called_once_with(claims["old"])
 
 
 # ---- what is about the host's setup ----

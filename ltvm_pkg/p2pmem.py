@@ -63,12 +63,12 @@ class P2PMem:
 
 def _size_mb(value: str) -> int:
     try:
-        mb = sizes.parse(value, bare="M") // sizes.MIB
+        mb, rest = divmod(sizes.parse(value, bare="M"), sizes.MIB)
     except sizes.SizeError:
         raise P2PMemError(
             f"--p2pmem size {value!r}: give a size such as 64M or 1G"
         ) from None
-    if mb < MIN_MB or mb > MAX_MB or mb & (mb - 1):
+    if rest or mb < MIN_MB or mb > MAX_MB or mb & (mb - 1):
         raise P2PMemError(
             f"--p2pmem size {value!r}: must be a power of two from "
             f"{MIN_MB}M to {MAX_MB // 1024}G (ivshmem's BAR)"

@@ -354,7 +354,7 @@ notes and do not change doctor's exit code.
 
 | requirement | needed by | fixed by `doctor --fix` |
 |---|---|---|
-| a C compiler (shmrdmad is built on the host) | shmrdma, shmnet | installs gcc |
+| a C compiler (shmrdmad is built on the host) | shmrdma, shmnet | installs gcc; no where `CC` names a program that is not there |
 | QEMU with vhost-user-fs-pci | shmrdma | Linux: no, `sudo ltvm install --qemu --force`; macOS: installs ltvm's QEMU |
 | QEMU with memory-backend-memfd (memory-backend-shm on macOS) | shmrdma, shmnet | as above |
 | QEMU with the vhost-user netdev | shmnet | as above |
@@ -362,7 +362,7 @@ notes and do not change doctor's exit code.
 | taskset (Linux) | --host-node | installs util-linux |
 | QEMU with libnuma, or numactl (Linux; optional: pinned vCPUs place most memory anyway) | --host-node | installs numactl |
 | TARGET's image built with the guest module (an old one may not be) | shmrdma | `ltvm build image --force` |
-| TARGET's kernel built with SMC (optional: without it SMC falls back to TCP) | SMC | `ltvm build kernel` with `--lustre-tree`, then the image |
+| TARGET's kernel built with SMC (optional: without it SMC falls back to TCP) | SMC | `ltvm build kernel` with `--lustre-tree`, then the image; no where the kernel's config cannot be read |
 
 `ltvm install` installs gcc and numactl with its other prerequisites.
 The daemon's node list (`[shmrdma] nodes`), when set, is checked too.

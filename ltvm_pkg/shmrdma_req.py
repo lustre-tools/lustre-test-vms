@@ -294,10 +294,13 @@ def host_checks(arch: str | None = None) -> list[Req]:
     cmd = shmrdma._compiler()
     cc = " ".join(cmd) if cmd and shutil.which(cmd[0]) else None
     built = not cc and not shmrdma.daemon_needs_compiler()
+    fix: Callable[[], None] | None = partial(install_packages, "gcc")
+    how = "install gcc"
     if cc or built:
         detail = cc or "none, and none needed: shmrdmad is built"
     elif cmd and os.environ.get("CC"):
         detail = f"CC={os.environ['CC']}: {cmd[0]} is not on PATH"
+        fix, how = None, "correct CC, or unset it"
     else:
         detail = "no cc or gcc on PATH"
     reqs.append(
@@ -306,8 +309,9 @@ def host_checks(arch: str | None = None) -> list[Req]:
             frozenset({OWN_DAEMON}),
             bool(cc) or built,
             detail,
-            fix=lambda: install_packages("gcc"),
-            how="install gcc",
+            fix=fix,
+            how=how,
+            recheck=lambda: shmrdma._compiler() is not None,
         )
     )
     qemu = _qemu(arch)
@@ -625,11 +629,7 @@ def target_checks(t: Target) -> list[Req]:
     tree = t.lustre_tree
 
     def rebuild() -> None:
-        if not tree:
-            raise RuntimeError(
-                "a kernel rebuild needs the Lustre tree whose patches it "
-                "carries: pass --lustre-tree"
-            )
+        assert tree  # the one whose patches the kernel carries
         _ltvm("build", "kernel", t.name, *sel, "--lustre-tree", tree)
         _build_image(t)
 
@@ -640,7 +640,8 @@ def target_checks(t: Target) -> list[Req]:
             bool(smc),
             str(t.kernel_dir)
             + ("" if smc is not None else " (no build tree to check)"),
-            fix=rebuild,
+            # Not where a rebuild may change nothing, or cannot start.
+            fix=rebuild if smc is False and tree else None,
             how=f"ltvm build kernel {t.name}{k} --lustre-tree <tree>, then "
             f"ltvm build image {t.name}{k}",
             # shmrdma works without it; SMC connections fall back to TCP.

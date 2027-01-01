@@ -243,12 +243,17 @@ def _option_values(
     ]
 
 
+def _disk(value: str | int) -> int:
+    """The bytes of a disk that create makes: a whole number of MiB."""
+    return parse_size(value) // MIB * MIB
+
+
 def target_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
     """Capacity of the Lustre disks after create option overrides."""
-    sizes = _option_values(spec, cfg, "--disk-size")
-    size = parse_size(
-        sizes[-1]
-        if sizes
+    asked = _option_values(spec, cfg, "--disk-size")
+    size = _disk(
+        asked[-1]
+        if asked
         else spec.get("disk") or cfg.get("disk_size") or DISK_SIZE_BYTES
     )
     if spec["kind"] == suite_shape.CLUSTER:
@@ -267,16 +272,14 @@ def target_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
 def nvme_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
     """The size of the --nvme disks a machine of shape *spec* gets."""
     if spec["kind"] == suite_shape.SINGLE:
-        return sum(
-            parse_size(size) for size in _option_values(spec, cfg, "--nvme")
-        )
+        return sum(_disk(size) for size in _option_values(spec, cfg, "--nvme"))
     clients = sum(
         node.is_client for node in suite_shape.cluster_nodes("x", spec)
     )
     drives = _option_values(spec, cfg, "--client-nvme")
     named = _option_values(spec, cfg, "--node-nvme")
-    return clients * sum(parse_size(size) for size in drives) + sum(
-        parse_size(item.partition("=")[2]) for item in named
+    return clients * sum(_disk(size) for size in drives) + sum(
+        _disk(item.partition("=")[2]) for item in named
     )
 
 
@@ -325,7 +328,7 @@ class Growth:
 
         nodes = len(suite_shape.node_names("x", spec))
         root_args = _option_values(spec, cfg, "--root-size")
-        root = parse_size(
+        root = _disk(
             root_args[-1]
             if root_args
             else spec.get("root_size")

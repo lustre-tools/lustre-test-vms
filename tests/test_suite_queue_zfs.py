@@ -14,6 +14,7 @@ from ltvm_pkg import (
     queue_command,
     queue_ops,
     queue_plan,
+    sizes,
     suite_fork,
     suite_needs,
     suite_plan,
@@ -205,3 +206,17 @@ def test_a_machine_nobody_has_is_not_built(
     cfg: dict[str, Any] = {"shapes": ss.shapes_from_args([], {})}
     with pytest.raises(ss.ShapeError, match="is over"):
         suite_needs.fit("a", "single", needs, cfg)
+
+
+def test_the_planner_has_creates_limit_on_a_disk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two planners had a 100 GiB of their own."""
+    monkeypatch.setattr(sizes, "DISK_MAX", 2 << 30)
+    suite_needs._check_ceilings({"disk": "2G"}, {"disk": "1G"})
+    with pytest.raises(ss.ShapeError, match="disk=3G is over 2G"):
+        suite_needs._check_ceilings({"disk": "3G"}, {"disk": "1G"})
+    package = Path(suite_needs.__file__).parent
+    assert [
+        f.name for f in package.rglob("*.py") if "100 << 30" in f.read_text()
+    ] == []

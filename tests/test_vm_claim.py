@@ -266,6 +266,20 @@ class TestClaims:
         # The file stays: another user may not recreate it in a 1777 dir.
         assert (vm_claim.CLAIMS_DIR / "vm1").exists()
 
+    def test_clear_leaves_a_claim_made_since(self, session) -> None:
+        """Regression: `doctor --fix` dropped the claim of a session that
+        took the VM over after doctor had looked."""
+        stale, _ = vm_claim.claim("vm1", owner="gone", ttl=1e-9)
+        assert not stale.live()
+        mine, _ = vm_claim.claim("vm1", owner="mine", pid=os.getpid())
+        assert not vm_claim.clear(stale)
+        assert vm_claim.load("vm1") == mine
+        vm_claim.release("vm1", owner="mine")
+        assert not vm_claim.clear(stale)
+        stale, _ = vm_claim.claim("vm1", owner="gone", ttl=1e-9)
+        assert vm_claim.clear(stale)
+        assert vm_claim.load("vm1") is None
+
     def test_symlinked_claim_file_refused(
         self, session, tmp_path: Path
     ) -> None:

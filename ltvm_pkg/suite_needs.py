@@ -488,7 +488,6 @@ _CEILINGS = {
     "nics": 8,
     "mem": 16 << 10,
 }
-_DISK_CEILING = 100 << 30
 
 
 def _check_ceilings(want: dict[str, Any], base: dict[str, Any]) -> None:
@@ -496,9 +495,11 @@ def _check_ceilings(want: dict[str, Any], base: dict[str, Any]) -> None:
         if int(want.get(key) or 0) > max(most, int(base.get(key) or 0)):
             raise shape.ShapeError(f"{key}={want[key]} is over {most}")
     if shape._disk_bytes(want["disk"]) > max(
-        _DISK_CEILING, shape._disk_bytes(base["disk"])
+        sizes.DISK_MAX, shape._disk_bytes(base["disk"])
     ):
-        raise shape.ShapeError(f"disk={want['disk']} is over 100G")
+        raise shape.ShapeError(
+            f"disk={want['disk']} is over {sizes.label(sizes.DISK_MAX)}"
+        )
 
 
 def fit(

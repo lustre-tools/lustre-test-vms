@@ -1436,6 +1436,17 @@ def test_cc_with_arguments(tmp_path: Path, monkeypatch) -> None:
         caps.return_value.__getitem__.return_value = True
         r = {r.name: r for r in sr.host_checks()}["C compiler for shmrdmad"]
     assert not r.ok and "no-such-cc-ltvm is not on PATH" in r.detail
+    # Regression: --fix installed gcc, which CC does not name.
+    assert r.fix is None and "CC" in r.how
+    monkeypatch.delenv("CC")
+    with (
+        patch("ltvm_pkg.shmrdma.daemon_needs_compiler", return_value=True),
+        patch("ltvm_pkg.shmrdma_req._qemu_caps") as caps,
+        patch("ltvm_pkg.shmrdma.shutil.which", return_value=None),
+    ):
+        caps.return_value.__getitem__.return_value = True
+        r = {r.name: r for r in sr.host_checks()}["C compiler for shmrdmad"]
+        assert r.fix is not None and r.recheck is not None and not r.recheck()
 
 
 def test_uid_without_passwd_entry(monkeypatch) -> None:
@@ -2204,6 +2215,29 @@ class TestRequirements:
         )
         smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
         assert not smc.ok and not smc.hard
+
+    @pytest.mark.parametrize("tree", ["", "/a/lustre/tree"])
+    @pytest.mark.parametrize("config", [None, "# CONFIG_SMC is not set\n"])
+    def test_smc_is_built_in_where_it_is_known_to_be_missing(
+        self, tmp_path: Path, config: str | None, tree: str
+    ) -> None:
+        """Regression: --fix tried a rebuild for a kernel whose config was
+        not there, failed for want of a tree, and doctor exited 1."""
+        from ltvm_pkg import shmrdma_req as sr
+
+        _image_dir(tmp_path, {"shmrdma_kmod": True})
+        if config:
+            (tmp_path / "build-tree").mkdir()
+            (tmp_path / "build-tree" / ".config").write_text(config)
+        t = sr.Target(
+            "rocky10",
+            image=tmp_path / NEW_IMG,
+            kernel_dir=tmp_path,
+            lustre_tree=tree or None,
+        )
+        smc = [r for r in sr.target_checks(t) if "SMC" in r.name][0]
+        assert not smc.ok and not smc.hard and "ltvm build kernel" in smc.how
+        assert (smc.fix is not None) is bool(config and tree)
 
     def test_old_driver_refuses_only_limited_nics(self, tmp_path: Path) -> None:
         from ltvm_pkg import shmrdma_req as sr

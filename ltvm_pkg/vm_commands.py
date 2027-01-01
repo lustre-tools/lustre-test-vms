@@ -4835,6 +4835,10 @@ def _check_claims() -> Iterator[Finding]:
     A stale claim is not an issue -- the next claim takes it over --
     but --fix clears them.
     """
+
+    def clear(c: vm_claim.Claim) -> str:
+        return "cleared" if vm_claim.clear(c) else "left: it is another now"
+
     if not vm_claim.claims_dir_ok():
         where, mode = vm_claim.CLAIMS_DIR, f"{vm_claim.CLAIMS_DIR_MODE:o}"
 
@@ -4858,17 +4862,8 @@ def _check_claims() -> Iterator[Finding]:
         if not c.live():
             yield advice(
                 f"stale claim: {name} ({c.describe()})",
-                repair=partial(_clear_claim, name),
+                repair=partial(clear, c),
             )
-
-
-def _clear_claim(name: str) -> str:
-    vm_claim.forget(name)
-    # forget() is for a VM that is being destroyed, and says nothing.
-    left = vm_claim.all_claims().get(name)
-    if left is not None and not left.live():
-        raise RuntimeError("the claim is still there")
-    return "cleared"
 
 
 def _check_ssh_client_config() -> Iterator[Finding]:
@@ -5335,7 +5330,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print("---")
     if args.fix:
         if fix_failures:
-            print(f"{issues} issue(s) found, {fix_failures} could not be fixed")
+            print(
+                f"{issues or 'no'} issue(s) found; counting the notes, "
+                f"{fix_failures} could not be fixed"
+            )
             return EXIT_ERROR
         print(f"{issues} issue(s) found and fixed")
         return EXIT_OK
