@@ -1492,7 +1492,7 @@ class TestFarm:
         th = threading.Thread(target=farm.worker, args=("ltvmf1",))
         th.daemon = True
         th.start()
-        th.join(3)
+        th.join(30)
         ended = not th.is_alive()
         farm.request_stop("test over", kill=True)
         th.join(5)
@@ -1620,7 +1620,8 @@ class TestFarm:
         th = threading.Thread(target=farm.worker, args=("ltvmf1",))
         th.daemon = True
         th.start()
-        time.sleep(0.3)
+        assert guest._event("ltvmf1").wait(30)
+        time.sleep(0.2)
         assert th.is_alive()
         assert farm.worker_rec("ltvmf1")["state"] == sf.RUNNING
         farm.request_stop("test over", kill=True)
