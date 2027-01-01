@@ -32,7 +32,7 @@ from typing import Any
 
 from . import remote_host, vm_claim
 from .qmp import Qmp
-from .vm_state import VMInfo
+from .vm_state import CommandError, VMInfo
 
 # QEMU's run state of a machine that was reset and not started.
 OFF = "prelaunch"
@@ -185,13 +185,16 @@ def cmd_power(args: argparse.Namespace) -> int:
 
     vm = VMInfo.load(args.name)
     action = args.action
-    if action == "status":
-        now = state(vm)
-    else:
-        vm_claim.require(vm.name, f"power {action}")
-        with _in_hand([vm.name], "power"):
-            switch(vm, action)
-        now = action
+    try:
+        if action == "status":
+            now = state(vm)
+        else:
+            vm_claim.require(vm.name, f"power {action}")
+            with _in_hand([vm.name], "power"):
+                switch(vm, action)
+            now = action
+    except PowerError as e:
+        raise CommandError(str(e), json_line="stdout") from e
     if args.json:
         print(json.dumps({"name": vm.name, "power": now}))
     else:

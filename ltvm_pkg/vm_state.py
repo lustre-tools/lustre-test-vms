@@ -1327,6 +1327,21 @@ def _load_speed(raw: str) -> int | None:
         return None
 
 
+class CommandError(RuntimeError):
+    """A command's error and exit code, which run_handler reports.
+
+    *json_line*: the stream, "stdout" or "stderr", on which --json prints
+    it as one line, for the commands that always did.
+    """
+
+    def __init__(
+        self, msg: str, code: int = EXIT_ERROR, json_line: str = ""
+    ) -> None:
+        super().__init__(msg)
+        self.exit_code = code
+        self.json_line = json_line
+
+
 class RecordError(RuntimeError, ValueError):
     """A VM's or a cluster's record that does not load: damaged, or
     written by an ltvm that knows more than this one."""

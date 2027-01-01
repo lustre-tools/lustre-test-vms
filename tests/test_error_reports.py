@@ -199,6 +199,26 @@ def test_a_vm_another_session_claimed(
     assert "is claimed by owner claude:other" in error
 
 
+@pytest.mark.parametrize(
+    "command,rc",
+    [(["vm exec", "true"], 4), (["vm nmi"], 4), (["vm power", "status"], 1)],
+    ids=lambda c: c[0] if isinstance(c, list) else "",
+)
+def test_these_print_the_error_of_a_stopped_vm_on_stdout(
+    command: list[str],
+    rc: int,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scripts read one line there, as they do the result."""
+    VMInfo(name="x1", ip="192.0.2.1", os_id="rocky9").save()
+    got, out, err = _run(command, capsys, monkeypatch, "--json")
+    assert (got, err, out.count("\n")) == (rc, "", 1)
+    error = json.loads(out)["error"]
+    assert "x1" in error and "running" in error
+    assert _run(command, capsys, monkeypatch) == (rc, "", f"error: {error}\n")
+
+
 def test_split_json_error_takes_the_last_error() -> None:
     lines = (
         'a {b} {"error": "first"}\n'

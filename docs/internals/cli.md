@@ -45,7 +45,17 @@ JSON errors itself.
 A handler that looks at the exit code of another one in the same process
 (`suite run` and its deploy, `bisect`) calls it through `run_handler`
 too.  One that reads what an ltvm on another host wrote to stderr uses
-`split_json_error`, which also reads the older one-line form.
+`split_json_error`.
+
+Four commands print some of their JSON errors on one line, as they did
+before there was one reporter: `vm exec`, `vm nmi` and `vm power` on
+stdout, where scripts read them, and `vm crash-collect` on stderr, where
+an older ltvm on another host looks for them after the progress.  They
+raise `CommandError` with `json_line`; a new command does not.
+
+To add to an error that code below dies on, run that code in
+`died_as_error()`, which raises it as a `CommandError` and prints
+nothing.
 
 `tests/test_error_reports.py` walks the parser and runs every command
 that takes a VM or cluster name against a missing VM, a record that does

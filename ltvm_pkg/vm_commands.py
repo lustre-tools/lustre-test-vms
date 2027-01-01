@@ -18,7 +18,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from . import (
     admission,
@@ -115,6 +115,7 @@ from .vm_state import (
     VM_DIR,
     ClusterInfo,
     ClusterNotFound,
+    CommandError,
     VMInfo,
     VMNotFound,
     default_disk_cache,
@@ -3494,16 +3495,21 @@ def paused_hint(vm: VMInfo, state: str) -> str:
     )
 
 
+def _die_on_stdout(msg: str, code: int = EXIT_ERROR) -> NoReturn:
+    """die(), for a command whose --json error is a line on stdout."""
+    raise CommandError(msg, code, json_line="stdout")
+
+
 def cmd_exec(args: argparse.Namespace) -> int:
     if not args.exec_command:
-        die("vm exec requires a command to run")
+        _die_on_stdout("vm exec requires a command to run")
     vm_claim.require(args.name, "run commands on")
     vm = VMInfo.load(args.name)
 
     # A cluster node on another host has no QEMU here: ssh, which goes
     # through that host, finds out whether it is up.
     if not remote_host.host_of(vm) and not is_running(vm):
-        die(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
+        _die_on_stdout(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
     # One argument is a command line the user already quoted; several
     # are an argv, which has to survive the remote shell's re-parse.
     if len(args.exec_command) == 1:
@@ -3596,7 +3602,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     vm_claim.require(args.name, "NMI")
     vm = VMInfo.load(args.name)
     if not is_running(vm):
-        die(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
+        _die_on_stdout(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
     # QEMU's inject-nmi and the kernel.*_nmi panic sysctls are x86-only:
     # the aarch64 'virt' machine has no NMI device (QMP inject-nmi replies
     # "not currently supported"), and panic_on_unrecovered_nmi /
@@ -3612,7 +3618,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
             pass  # panic in flight -- ssh dying is the happy path
         else:
             if err := _sysrq_trigger_error(args.name, r):
-                die(err)
+                _die_on_stdout(err)
         print(
             f"crash triggered on '{args.name}' via sysrq "
             f"({vm.arch} has no NMI; expect {_after_panic(vm)})"
@@ -3644,7 +3650,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
         # Without these knobs the injected NMI arrives as an ISA SERR
         # the guest logs and ignores: promising a panic here would leave
         # the user waiting for a vmcore that was never coming.
-        die(
+        _die_on_stdout(
             f"failed to set NMI panic sysctls on '{args.name}' ({err}), "
             f"and it was booted before ltvm set them at boot, so an NMI "
             f"would be ignored.  `ltvm stop {args.name} && ltvm start "
@@ -3663,7 +3669,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     try:
         _qmp_nmi(vm.socket_path)
     except Exception as e:
-        die(f"failed to inject NMI into '{args.name}': {e}")
+        _die_on_stdout(f"failed to inject NMI into '{args.name}': {e}")
     print(f"NMI injected into '{args.name}' (expect {_after_panic(vm)})")
     return EXIT_OK
 
@@ -3738,15 +3744,19 @@ HOST_DUMP_WAIT = 600
 
 
 def cmd_crash_collect(args: argparse.Namespace) -> int:
-    from .cli.util import _claim_error, _stdout_to_stderr
+    from .cli.util import _claim_error, _stdout_to_stderr, died_as_error
 
     use_json = bool(getattr(args, "json", False))
     err = _claim_error([args.name], "collect a crash from", use_json)
     if err is not None:
         return err
     result: dict[str, Any] = {}
-    with _stdout_to_stderr(use_json):
-        rc = _crash_collect(args, result)
+    try:
+        with _stdout_to_stderr(use_json), died_as_error():
+            rc = _crash_collect(args, result)
+    except CommandError as e:
+        e.json_line = "stderr"
+        raise
     if use_json and result:
         print(json.dumps({"vm": args.name, **result, "rc": rc}))
     return rc

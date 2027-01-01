@@ -91,7 +91,7 @@ def _stdout_to_stderr(on: bool) -> Iterator[None]:
 
 class _HeldError:
     """A stderr that holds back an "error: ..." print until the next
-    write, so that _json_errors can replace the one a handler exits on."""
+    write, so that died_as_error can take the one that die() exits on."""
 
     def __init__(self, err: Any) -> None:
         self._err = err
@@ -116,20 +116,22 @@ class _HeldError:
 
 
 @contextlib.contextmanager
-def _json_errors(on: bool) -> Iterator[None]:
-    """Print the error that a handler's die() exits on as JSON."""
-    if not on:
-        yield
-        return
+def died_as_error() -> Iterator[None]:
+    """Raise the error that a die() in the block exits on as a
+    CommandError, unprinted, for a caller that has more to say."""
+    from ltvm_pkg.vm_state import CommandError
+
     err: Any = _HeldError(sys.stderr)
     try:
         with contextlib.redirect_stderr(err):
             yield
-    except SystemExit:
+    except SystemExit as e:
         msg, err.held = err.held, ""
-        if msg:
-            _emit_error(msg.removeprefix("error: ").rstrip("\n"), True)
-        raise
+        if not msg:
+            raise
+        code = e.code if isinstance(e.code, int) else EXIT_ERROR
+        msg = msg.removeprefix("error: ").rstrip("\n")
+        raise CommandError(msg, code) from e
     finally:
         err.release()
 
@@ -155,7 +157,7 @@ def run_handler(
     # A handler that got a namespace of its own (_qemu_ns) reads it there.
     args.json = use_json
     try:
-        with _json_errors(use_json):
+        with died_as_error() if use_json else contextlib.nullcontext():
             rc = fn(args)
     except SystemExit as e:
         if isinstance(e.code, str):  # sys.exit("why")
@@ -168,7 +170,8 @@ def run_handler(
         RuntimeError,
     ) as e:
         code = int(getattr(e, "exit_code", EXIT_ERROR))
-        return _emit_error(str(e), use_json, code=code)
+        line = getattr(e, "json_line", "")
+        return _emit_error(str(e), use_json, code=code, json_line=line)
     return rc if isinstance(rc, int) else EXIT_OK
 
 
@@ -194,8 +197,15 @@ def _emit_error(
     use_json: bool,
     hint: str | None = None,
     code: int = EXIT_ERROR,
+    json_line: str = "",
 ) -> int:
     """Print an error message and return the given exit code.
+
+    JSON goes to stderr, over several lines.  *json_line* names the
+    stream to print it on as one line instead: on "stdout" for `vm exec`,
+    `vm nmi` and `vm power`, whose scripts read it there, and on "stderr"
+    for `vm crash-collect`, whose error an older ltvm on another host
+    looks for at the end of the progress.
 
     When called from inside an ``except`` block with LTVM_VERBOSE=1 (or
     --verbose flipped the root logger to DEBUG), append the in-flight
@@ -207,7 +217,10 @@ def _emit_error(
         err = {"error": msg}
         if hint:
             err["hint"] = hint
-        print(json.dumps(err, indent=2), file=sys.stderr)
+        if json_line:
+            print(json.dumps(err), file=getattr(sys, json_line))
+        else:
+            print(json.dumps(err, indent=2), file=sys.stderr)
     else:
         print(f"error: {msg}", file=sys.stderr)
         if hint:

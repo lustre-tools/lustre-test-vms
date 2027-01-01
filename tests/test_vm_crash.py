@@ -31,7 +31,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import vm_commands
-from ltvm_pkg.cli.util import run_handler, split_json_error
+from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.vm_state import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -999,8 +999,9 @@ class TestCrashTriageScript:
         assert "finding vmcore..." in err
         if not have_dump:
             assert (rc, out) == (1, "")
-            said = split_json_error(err)[1]
-            assert said == "no vmcore found in /var/crash/"
+            assert json.loads(err.splitlines()[-1]) == {
+                "error": "no vmcore found in /var/crash/"
+            }
             return
         got = json.loads(out)
         (core,) = outdir.glob("crash-triage-vm-*/vmcore")

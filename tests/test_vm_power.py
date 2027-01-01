@@ -241,8 +241,7 @@ class TestCommand:
         _vm().save()
         qemu.state = "paused"
         assert self._run("on", use_json=True) == 1
-        out, err = capsys.readouterr()
-        assert "state paused" in json.loads(err)["error"] and out == ""
+        assert "state paused" in json.loads(capsys.readouterr().out)["error"]
 
     def test_another_sessions_vm_is_refused(
         self,
