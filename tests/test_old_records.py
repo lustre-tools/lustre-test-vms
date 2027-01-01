@@ -20,12 +20,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from ltvm_pkg import cluster_failover, vm_cluster
+from ltvm_pkg import (
+    cluster_failover,
+    deploy,
+    mount_check,
+    vm_cluster,
+)
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.golden_host import LINUX, Host, make_host
 from tests.test_qmp_goldens import Facets
@@ -62,18 +68,28 @@ def _guest(argv: list[str]) -> _Answer | None:
     if at is None:
         return None
     vm = next(v for v in map(VMInfo.load, VMS) if f"root@{v.ip}" == at)
-    out = ""
-    if "ip -o addr show" in argv[-1]:
+    command, out = argv[-1], ""
+    kept = RECORDS / f"{vm.name[:4]}.local.sh"
+    text = kept.read_text() if kept.exists() else ""
+    if "|| echo cluster" in command:
+        # What a mount asks first, here of the file that is kept.
+        counts = (
+            re.findall(rf"^{name}=.*:-(\d+)}}", text, re.M) or [default]
+            for name, default in (("MDSCOUNT", "1"), ("OSTCOUNT", "2"))
+        )
+        out = f"targets {' '.join(c[-1] for c in counts)}\n"
+        if vm_cluster.CLUSTER_BLOCK_END in text:
+            out += "cluster\n"
+    if "ip -o addr show" in command:
         ips = [vm.ip, *filter(None, vm.nic_ips)]
-        out = "--\n" + "".join(
+        out += f"{deploy._LNET_ASKED}\n--\n" + "".join(
             f"{i + 2}: eth{i}    inet {ip}/24 scope global eth{i}\n"
             for i, ip in enumerate(ips)
         )
-    elif argv[-1].startswith("cat ") and "cfg/local.sh" in argv[-1]:
-        kept = RECORDS / f"{vm.name[:4]}.local.sh"
-        out = kept.read_text() if kept.exists() else ""
-    elif argv[-1] == vm_cluster._COUNT_MOUNTS:
-        out = f"{vm.mdt_disks + vm.ost_disks} 1\n"
+    elif command.startswith("cat ") and "cfg/local.sh" in command:
+        out = text
+    elif mount_check.DONE in command:
+        out = f"mounts {vm.mdt_disks + vm.ost_disks} 1\n{mount_check.DONE}\n"
     return _Answer(argv, 0, out, "")
 
 

@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from . import whpx_state
 from .lockfiles import lock_file, remove_held
@@ -1491,6 +1491,11 @@ class ClusterInfo:
     # in a run.
     mdt_placement: str = ""
 
+    # Whether this is load_nodes()'s record of one VM, and how a command
+    # on it starts, for messages.  Not fields: the file has neither.
+    single: ClassVar[bool] = False
+    command: ClassVar[str] = "ltvm cluster"
+
     @property
     def path(self) -> Path:
         return SOCKETS / f"{self.name}.cluster"
@@ -1646,3 +1651,45 @@ class ClusterInfo:
         (llmount.sh, auster) start there."""
         clients = self.client_nodes()
         return clients[0] if clients else self.mgs_node()
+
+
+class _OneNode(ClusterInfo):
+    """load_nodes()'s record of a single VM."""
+
+    single = True
+    command = "ltvm"
+
+    def save(self) -> None:
+        raise RuntimeError(f"{self.name} is a single VM, not a cluster")
+
+
+def load_nodes(name: str, kind: str = "") -> ClusterInfo:
+    """The record of *name*, a cluster or a single VM.
+
+    Code that works on a cluster's nodes then does the same for a VM: to
+    it, a VM is a cluster of one node that holds every role.  That record
+    is made here from the VM's own, and cannot be saved.  Use it for which
+    nodes there are, their roles and their disks.
+
+    It has none of the settings that `cluster deploy` records (the OST
+    count, the backends, the address family, the MDT placement): a VM
+    keeps those it has in its cfg/local.sh.
+
+    A cluster comes first where a VM has the same name.  *kind* ("vm" or
+    "cluster") is for a command that names one of the two.  Raises
+    VMNotFound or ClusterNotFound.
+    """
+    if kind != "vm":
+        try:
+            return ClusterInfo.load(name)
+        except ClusterNotFound:
+            if kind:
+                raise
+    vm = VMInfo.load(name)
+    node = {
+        "name": vm.name,
+        "roles": ["mgs", "mds", "oss", "client"],
+        "mdt_disks": vm.mdt_disks,
+        "ost_disks": vm.ost_disks,
+    }
+    return _OneNode(name=vm.name, nodes=[node], owner_id=vm.owner_id)

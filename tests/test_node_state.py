@@ -76,7 +76,7 @@ def nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     ).save()
     listed = [{"name": n, **said} for n, (said, _, _) in THERE.items() if said]
     monkeypatch.setattr(
-        remote_host, "_host_vms", lambda h: listed if h == "h1" else None
+        remote_host, "_host_vms", lambda h, *_: listed if h == "h1" else None
     )
 
     def runs(vm: VMInfo) -> bool:

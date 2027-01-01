@@ -138,6 +138,7 @@ FILESYSTEM = obj(
         "ost_count": NUMBER,
         "mdt_placement": choices(*MDT_PLACEMENTS),
         "ip_family": choices("ipv4", "ipv6"),
+        "real_nids": BOOL,
     },
     "initial configured mounted backend",
 )

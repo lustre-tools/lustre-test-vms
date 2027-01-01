@@ -412,6 +412,30 @@ def test_which_nodes_are_built_for_and_deployed_to(
     assert out.endswith("\n=== Cluster 'cx' deployed ===\n")
 
 
+@pytest.mark.parametrize(
+    ("given", "held"),
+    [
+        ({"real_nids": None}, "node o"),
+        ({"real_nids": False}, ALL),
+        ({"mount": True}, ALL),
+    ],
+)
+def test_every_node_that_is_changed_is_locked(
+    host: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    given: dict[str, Any],
+    held: str,
+) -> None:
+    """Regression: --no-real-nids with --node turned them off on nodes
+    that something else had in hand."""
+    monkeypatch.setattr(
+        "ltvm_pkg.lustre_mount.after_deploy",
+        lambda *a: host._event("after"),
+    )
+    host.deploy(only_nodes=["o"], **given)
+    assert host.events()[-1] == f"after: {held}"
+
+
 def test_nodes_are_named_only_when_there_is_more_than_one_build(
     host: Host, capsys: pytest.CaptureFixture[str]
 ) -> None:

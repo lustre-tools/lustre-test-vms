@@ -31,6 +31,7 @@ from ltvm_pkg import (
     queue_ops,
     queue_plan,
     queue_summary,
+    real_nids,
     suite_fork,
     suite_plan,
     suite_queue,
@@ -2304,23 +2305,65 @@ def test_timewarp_admission_precedes_guest_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
-    vm = SimpleNamespace(mdt_disks=1, ost_disks=2, disk_size=1024, ost_pi="")
+    vm = suite_run.VMInfo(
+        "vm", "10.0.0.9", mdt_disks=1, ost_disks=2, disk_size=1024
+    )
     monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
     monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rhel")
     monkeypatch.setattr(timewarp, "check_guest", lambda machine: None)
     monkeypatch.setattr(
         suite_run,
         "boot_ids",
-        lambda nodes, before="": (_ for _ in ()).throw(RuntimeError("busy")),
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("busy")),
     )
     changed = Mock(side_effect=AssertionError("configuration before admission"))
-    monkeypatch.setattr(suite_run, "_ssh", changed)
+
+    def ssh(node: str, command: str, **kw: Any) -> Any:
+        """Reading the setting changes nothing."""
+        if command != real_nids.READ:
+            changed()
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(suite_run, "_ssh", ssh)
     monkeypatch.setattr(suite_run, "_ensure_layout", changed)
     with pytest.raises(RuntimeError, match="busy"):
         suite_run.start.__wrapped__(
             target, "run", "sanity", suite_run.RunOptions(timewarp=True)
         )  # type: ignore[attr-defined]
     changed.assert_not_called()
+
+
+def test_timewarp_writes_a_vms_own_lnet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: with a fetched image's stock cfg/local.sh it mounted
+    over tcp, which the VM's LNet does not have."""
+    vm = suite_run.VMInfo(
+        "vm", "10.0.0.9", mdt_disks=1, ost_disks=2, shmrdma="auto"
+    )
+    monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+    monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rhel")
+    monkeypatch.setattr(timewarp, "check_guest", lambda machine: None)
+    monkeypatch.setattr(timewarp, "payload", lambda machine, script: script)
+    said = "o2ib0(eth0)\n--\n2: eth0    inet 10.0.0.9/24 scope global\n"
+    scripts = []
+
+    def ssh(node: str, command: str, **kw: Any) -> Any:
+        scripts.append(kw.get("stdin") or "")
+        out = said if "lnet.conf" in command else "boot\n"
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    monkeypatch.setattr(suite_run, "_ssh", ssh)
+    suite_run.start.__wrapped__(
+        suite_run.SuiteTarget("vm", "vm", "vm", ["vm"]),
+        "sanity-20260101-000000",
+        "sanity",
+        suite_run.RunOptions(timewarp=True),
+    )  # type: ignore[attr-defined]
+    assert not any(scripts[:-1])
+    lock = scripts[-1].index("flock")
+    disks = scripts[-1].index("MDSDEV1=/dev/vdb")
+    assert lock < disks < scripts[-1].index("MGSNID=10.0.0.9@o2ib\n")
 
 
 @guest_side

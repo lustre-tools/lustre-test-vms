@@ -436,6 +436,9 @@ def test_a_bundled_deploy_reads_its_meta_under_the_lock(
         kver=K7,
         ost_pi=False,
         fork_ram="",
+        owner_id="",
+        mdt_disks=1,
+        ost_disks=2,
         update_deploy=lambda *a: None,
     )
     monkeypatch.setattr("ltvm_pkg.vm_state.VMInfo.load", lambda n: vm)
@@ -935,6 +938,9 @@ def test_a_deploy_picks_its_zfs_under_the_lock(
         kver=K7,
         ost_pi=False,
         fork_ram="",
+        owner_id="",
+        mdt_disks=1,
+        ost_disks=2,
         update_deploy=lambda *a: None,
     )
     monkeypatch.setattr("ltvm_pkg.vm_state.VMInfo.load", lambda n: vm)

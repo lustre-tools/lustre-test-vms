@@ -693,7 +693,7 @@ class Ops:
                     slow=not fresh
                     and bool(self.cfg.get("slow") or spec.get("slow")),
                     short_timeouts=bool(self.cfg.get("short_timeouts")),
-                    real_nids=bool(self.cfg.get("real_nids")),
+                    real_nids=self.cfg.get("real_nids"),
                     keep_mounted=True,
                     mount_only=True,
                     fresh_mount=fresh,
@@ -840,7 +840,7 @@ class Ops:
                     env=env,
                     slow=bool(self.cfg.get("slow") or spec.get("slow")),
                     short_timeouts=bool(self.cfg.get("short_timeouts")),
-                    real_nids=bool(self.cfg.get("real_nids")),
+                    real_nids=self.cfg.get("real_nids"),
                     timewarp=timewarp,
                     timewarp_budget=self.cfg.get("timewarp_budget")
                     if timewarp

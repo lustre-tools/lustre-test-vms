@@ -804,13 +804,13 @@ _LISTS: dict[str, tuple[float, list[dict] | None]] = {}
 _LIST_TTL = 20.0
 
 
-def _host_vms(host: str) -> list[dict] | None:
+def _host_vms(host: str, timeout: float = 60) -> list[dict] | None:
     """`ltvm list` on *host*, at most _LIST_TTL seconds old."""
     seen = _LISTS.get(host)
     if seen and time.monotonic() - seen[0] < _LIST_TTL:
         return seen[1]
     try:
-        r = run_host_ltvm(host, ["list", "--json"], timeout=60)
+        r = run_host_ltvm(host, ["list", "--json"], timeout=timeout)
         vms = json.loads(r.stdout).get("vms", []) if r.returncode == 0 else None
     except (subprocess.TimeoutExpired, ValueError):
         vms = None
@@ -828,9 +828,9 @@ def node_up(vm: object) -> bool:
     return is_running(vm)  # type: ignore[arg-type]
 
 
-def state(name: str, host: str) -> tuple[str, str | None]:
+def state(name: str, host: str, timeout: float = 60) -> tuple[str, str | None]:
     """NodeState's state and paused of VM *name*, from the list of *host*."""
-    vms = _host_vms(host)
+    vms = _host_vms(host, timeout)
     if vms is None:
         return "unknown", None
     for vm in vms:
@@ -841,12 +841,13 @@ def state(name: str, host: str) -> tuple[str, str | None]:
     return "missing", None
 
 
-def node_gone(vm: object) -> bool:
+def node_gone(vm: object, timeout: float = 60) -> bool:
     """Is this VM's QEMU known to have ended?  A host that does not
     answer says nothing about it."""
     host = host_of(vm)
     if host:
-        return state(getattr(vm, "name", ""), host)[0] in ("down", "missing")
+        now, _paused = state(getattr(vm, "name", ""), host, timeout)
+        return now in ("down", "missing")
     return not node_up(vm)
 
 
@@ -870,12 +871,14 @@ def fetch_dir(host: str, there: str, here: object) -> str:
     return ""
 
 
-def console_tail(vm: object, lines: int = 4000) -> bytes:
+def console_tail(vm: object, lines: int = 4000, timeout: float = 60) -> bytes:
     """The end of the console log of a VM on another host."""
     host, name = host_of(vm), getattr(vm, "name", "")
     try:
         r = run_host_ltvm(
-            host, ["vm", "console-log", name, "--lines", str(lines)], timeout=60
+            host,
+            ["vm", "console-log", name, "--lines", str(lines)],
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return b""
@@ -893,11 +896,11 @@ class ConsoleWatch:
         self.seen = console_tail(vm)[-400:]
         self.due = time.monotonic() + self.PERIOD
 
-    def saw(self, marker: bytes) -> bool:
+    def saw(self, marker: bytes, timeout: float = 60) -> bool:
         """Whether *marker* appeared since the last look."""
         if time.monotonic() < self.due:
             return False
-        text = console_tail(self.vm)
+        text = console_tail(self.vm, timeout=timeout)
         self.due = time.monotonic() + self.PERIOD
         new = text
         if self.seen and self.seen in text:

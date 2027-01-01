@@ -16,10 +16,13 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from ltvm_pkg import (
+    deploy,
+    lustre_mount,
     suite_flake,
     suite_plan,
     suite_run,
@@ -363,6 +366,7 @@ class TestRunScript:
         monkeypatch.setattr(
             suite_run, "_ensure_layout", lambda t, *_a: layouts.append(t.name)
         )
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
         monkeypatch.setattr(suite_run, "run_script", launch)
         with pytest.raises(Launched):
             suite_run.start(
@@ -1290,8 +1294,8 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     monkeypatch.setattr(
         dp,
         "configure_test_disks",
-        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", before="", pi_vm=None: (
-            disks.append((ip, mdt, ost, disk_size_bytes, os_family))
+        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", **kw: (
+            disks.append((ip, mdt, ost, disk_size_bytes, os_family)) or ""
         ),
     )
     t.disks = disks  # type: ignore[attr-defined]
@@ -1429,6 +1433,26 @@ class TestCmdRun:
             ("10.0.0.5", 2, 4, 3 << 30, "rhel")
         ]
 
+    def test_writes_a_vms_own_lnet_too(
+        self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: only a deploy and llmount did, so the suites of a
+        --shmrdma VM from a fetched image mounted an MGS NID that its
+        LNet has no route to."""
+        vm = suite_run.VMInfo.load("co1-single")
+        vm.shmrdma = "auto"
+        monkeypatch.setattr(suite_run.VMInfo, "load", lambda name: vm)
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+        monkeypatch.setattr(
+            suite_run.vm_claim, "require_all", lambda vms, verb: None
+        )
+        config = Mock(return_value="")
+        monkeypatch.setattr(deploy, "configure_vm", config)
+        assert suite_run.cmd_suite_run(_run_args()) == 0
+        config.assert_called_once_with(
+            vm, "rhel", before=suite_run._CHECK_CLOCK, lnet_required=False
+        )
+
     @pytest.mark.parametrize(
         ("rc", "status", "said"),
         [
@@ -1437,7 +1461,7 @@ class TestCmdRun:
                 suite_run.EXIT_UNREACHABLE,
                 "co2-c1 is unreachable: No route",
             ),
-            (1, suite_run.EXIT_ERROR, "has no cluster block"),
+            (1, suite_run.EXIT_ERROR, "has no cluster configuration"),
         ],
     )
     def test_an_unreachable_node_is_not_one_without_a_cluster_block(
@@ -1551,8 +1575,9 @@ class TestCmdRun:
         kw: dict[str, Any],
         unmounts: bool,
     ) -> None:
-        """On every node, before run.sh stops a server, unless the run
-        takes over the mount or there is none."""
+        """On every other node, before run.sh stops a server, unless the
+        run takes over the mount or there is none.  run.sh unmounts its
+        own, and does not leave a program on it running."""
         from ltvm_pkg import cluster_failover, vm_commands
 
         nodes = ["co2-c1", "co2-c2", "co2-mds"]
@@ -1565,7 +1590,7 @@ class TestCmdRun:
             stdin: str | None = None,
             timeout: int = 60,
         ) -> subprocess.CompletedProcess:
-            if stdin is not None and "llmountcleanup.sh" in stdin:
+            if stdin is not None:
                 did.append("run.sh")
             return subprocess.CompletedProcess([], 0, "boot-id\n", "")
 
@@ -1593,9 +1618,7 @@ class TestCmdRun:
             "sanity",
             suite_run.RunOptions(**kw),
         )
-        assert (nodes in did) is unmounts
-        if unmounts:
-            assert did == [nodes, "run.sh"]
+        assert did == [["co2-c2", "co2-mds"], "run.sh"][not unmounts :]
 
     def test_refuses_a_cluster_never_deployed(
         self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch
@@ -1608,7 +1631,7 @@ class TestCmdRun:
 
         def no_block(node, command, *, stdin=None, timeout=60):  # type: ignore[no-untyped-def]
             calls.append(command)
-            rc = 1 if command.startswith("grep -qF") else 0
+            rc = 1 if command.endswith(lustre_mount.HAS_BLOCK) else 0
             return subprocess.CompletedProcess([], rc, "", "")
 
         monkeypatch.setattr(suite_run, "_ssh", no_block)
@@ -1617,6 +1640,7 @@ class TestCmdRun:
         )
         with pytest.raises(SystemExit):
             suite_run.cmd_suite_run(_run_args(target="co2"))
+        assert any(c.endswith(lustre_mount.HAS_BLOCK) for c in calls)
         assert not any("keyctl" in c for c in calls)
 
     def test_refuses_while_another_run_is_going(

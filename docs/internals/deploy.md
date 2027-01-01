@@ -15,17 +15,83 @@ stops only after that long without progress
 ([ltvm_pkg/deploy.py](../../ltvm_pkg/deploy.py) `step_timeout`).  A fixed 120s
 on the whole copy failed every deploy of a 380 MB staging on a host at
 load 60; ssh's keepalives catch a dead guest in 30s, so the limits only
-bound a command that is still running.  llmount.sh under `--mount` gets
-`llmount_timeout()`, which grows with the target count and triples per
-target on ZFS; `--mount-timeout` overrides it.  ssh and scp get the
+bound a command that is still running.  A mount's limit is
+`lustre_mount.llmount_timeout()` of the targets that the guest's
+cfg/local.sh names.  ssh and scp get the
 guest password through `SSHPASS` (`sshpass -e`), never argv, so no
 exception or `ps` listing shows it.
+
+## Mounting: one path
+
+Every mount and unmount ltvm does from the host is `mount()` and
+`unmount()` in [ltvm_pkg/lustre_mount.py](../../ltvm_pkg/lustre_mount.py):
+`llmount`, `llumount`, `deploy-lustre --mount` and their `ltvm cluster`
+forms, with one handler for the first two (`cli/mount.py`).  A single VM
+is a cluster of one node there (`vm_state.load_nodes`).  Until this was
+one path, each fix reached one of three copies: the page cache drop, the
+time limit, the watch for a panic and the check of what is mounted each
+came to the others months later, or never.
+
+A mount goes like this:
+
+1. Ask every node, in one ssh each, whether Lustre is loaded or mounted,
+   and the node that runs llmount.sh what its cfg/local.sh will set up
+   (`_look`).  The time limit and the check in step 4 both come from
+   that, so no command has to pass an OST count or a backend along.  The
+   same ssh first writes a single VM's disks and LNet into that file
+   (`deploy.configure_vm`).  A cluster's block comes only from `cluster
+   deploy`, and it has to be whole and have the counts on record.
+2. Take down what is up, as an unmount does, then sweep every node
+   (`_take_down`).
+   If real NIDs are to go on or off, the same ssh writes that, while no
+   Lustre module is loaded (`_real_nids`).  Nothing is formatted unless
+   all of this ended.
+3. Run llmount.sh (`_llmount` has the command).
+4. Ask every node what is mounted, and if real NIDs are on whether it
+   uses them (`_check`).  A node counts only if its whole answer came
+   ([ltvm_pkg/mount_check.py](../../ltvm_pkg/mount_check.py)).  The page
+   cache is dropped after the answer, so a slow disk costs a warning.
+   llmount.sh's exit status alone proves nothing: master's prints its
+   usage and exits 0 on an option it does not know.
+
+`_NodeWatch` ends the scripts of steps 2 and 3 when a node panics or its
+QEMU exits, and has the one time limit for both steps.
+
+`working_on()` goes around every deploy, mount and unmount.  It checks the
+claims and that the nodes are up, and holds their deploy locks, so a
+snapshot or another deploy cannot start in the middle.  Anything that has
+to begin before such work and end after it goes there.  The build is
+outside: it runs on the host and needs nothing of the nodes.
+
+`llmount` of a VM that is a node of a cluster mounts the whole cluster, as
+its cfg/local.sh names every node.  It warns and names the cluster's
+command (`warn_of_cluster`), which is the better one: llmount.sh run on a
+server also mounts a client there, and only the named node is asked and
+checked.  Its targets are on other nodes, so they are not counted.
+`llumount` of a node takes the whole cluster down.  Both claim and lock
+every node (`whole`), though only the named one has to be running: the
+scripts do without another.  Real NIDs are one setting of all nodes, so
+one node does not take the option.
+
+A suite run mounts inside the guest, through auster, and not here.  It
+shares the shell of the steps: `configure_vm`, `take_down_script`,
+mount_check.py, real_nids.py.
+
+Never start another `ltvm` inside `working_on()`: it would find the nodes
+busy.  `import` deploys in its own process and mounts with a command, so
+it lets go in between.
+
+`tests/test_one_mount_path.py` keeps it one path.  It compares what each
+command sends and prints for a VM and for a cluster of one node, in many
+states of the guest; it fails when a file besides lustre_mount.py names
+llmount.sh and the like; and it has a list of `mount()`'s steps with how a
+suite run does each.  A new case of the guest's state goes in its `CASES`.
 
 ## Unmounting the clients first
 
 `umount -f` of a Lustre client waits 10 s (LU-10824), and
 llmountcleanup.sh always forces.  So everything that takes Lustre down
-(a deploy, llmount, llumount, `suite run`) first runs
+(a deploy, a mount, an unmount, `suite run`) first runs
 `deploy.UNMOUNT_CLIENTS`, which unmounts a node's clients plainly if
 every import is connected and every server answers a ping, and otherwise
 leaves them to the forced unmount.  A server can answer pings and still
@@ -41,6 +107,14 @@ stops, but not if a node would refuse the new modules (`fits_kernel()`).
 A node's own unload always forces its clients there, because the servers
 may be going down at the same time.
 
+The targets on a node are then unmounted together.  An MDT waits about a
+second for each other target that is already gone, and more on a Lustre
+without LU-20076.  On one VM with 2 MDTs and 3 OSTs, one after another
+took 3.3 to 7.1 s, and together 0.1 to 0.4 s; on a cluster, where the
+other targets are still up, the order made no difference.  If one hangs,
+the others are still unmounted, and the deploy fails after 180 s as it
+did before.
+
 ## What a deploy keeps of cfg/local.sh
 
 Every deploy streams the staging's stock `cfg/local.sh`
@@ -53,6 +127,10 @@ single-node deploy.  A `cluster deploy` takes its backend
 from the cluster record when no flag gives one, and
 `cluster llmount` refuses a first client without the
 cluster block rather than format a one-node filesystem.
+
+A VM with an LNet of its own (`--shmrdma`, `--nic`) gets its NETTYPE and
+MGSNID in a block too (`lnet_script`).  A net that the environment names,
+such as `suite run --env NETTYPE=tcp`, wins over the block.
 
 ## The copy: only what the VM lacks
 

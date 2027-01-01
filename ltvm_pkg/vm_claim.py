@@ -393,7 +393,8 @@ def _deploy_busy(
             f"stop it), then deploy again"
         )
     return DeployInProgress(
-        f"{vm} is busy: a {theirs} of it is running{who}; let it finish "
+        f"{vm} is busy: {'an' if theirs[0] in 'aeiou' else 'a'} {theirs} "
+        f"of it is running{who}; let it finish "
         f"(or stop it), then {doing} it again"
     )
 
@@ -421,6 +422,8 @@ _DOINGS = (
     "reimage",
     "set",
     "power",
+    "mount",
+    "unmount",
 )
 
 # VMs whose deploy lock this process holds through deploy_locks(): a

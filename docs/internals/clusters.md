@@ -158,11 +158,9 @@ node's llmount.sh lacks the option, ltvm sources test-framework.sh and
 runs `formatall; setupall server_only` itself, which setupall has long
 supported.
 
-Every cluster mount is then checked (`_check_mounted`): the targets
-mounted across the server nodes must number `expected_targets()` and,
-unless servers-only, the node it ran on must have a client, or the
-command fails.  llmount.sh's exit status alone proves nothing: master's
-prints its usage and exits 0 on an option it does not know.
+The rest of a mount is the same for a single VM:
+[deploy.md](deploy.md), "Mounting: one path", which also says what
+`llmount` of a cluster's node does.
 
 ## MDT placement
 

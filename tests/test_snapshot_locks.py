@@ -21,6 +21,7 @@ import pytest
 
 from ltvm_pkg import (
     fast_copy,
+    lustre_mount,
     mem_snapshot,
     vm_claim,
     vm_cluster,
@@ -185,7 +186,8 @@ class TestWhoHoldsIt:
             vm_claim.deploy_lock("co5-a", doing="start"),
         ):
             pass
-        assert f"co5-a is busy: a {doing} of it is running" in str(e.value)
+        a = "an" if doing == "unmount" else "a"
+        assert f"co5-a is busy: {a} {doing} of it is running" in str(e.value)
 
     def test_a_word_it_does_not_know_is_a_bug(self) -> None:
         """A reimage was missing from the list, so the refusal called it
@@ -244,7 +246,9 @@ class TestClusterDeploy:
         ):
             vm_cluster.cmd_cluster_deploy(
                 argparse.Namespace(
-                    name="co5", lustre_source=str(tmp_path), mount=False, **kw
+                    name="co5",
+                    lustre_source=str(tmp_path),
+                    **{"mount": False, **kw},
                 )
             )
 
@@ -284,12 +288,13 @@ class TestClusterDeploy:
 
         def configure(*a: Any, **k: Any) -> None:
             assert vm_net.SESSIONS and not closed
-            k["before_mount"]()
+
+        def mount(*a: Any) -> None:
             assert closed and not vm_net.SESSIONS
 
-        configure_mock = MagicMock(side_effect=configure)
-        self._deploy(tmp_path, configure_mock)
-        configure_mock.assert_called_once()
+        with patch.object(lustre_mount, "mount", side_effect=mount) as called:
+            self._deploy(tmp_path, MagicMock(side_effect=configure), mount=True)
+        called.assert_called_once()
 
     def test_server_only_holds_only_its_nodes(self, tmp_path: Path) -> None:
         """--server-only and --client-only still run side by side."""

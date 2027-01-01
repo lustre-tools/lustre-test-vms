@@ -48,13 +48,6 @@ from . import (
     whpx_report,
 )
 from .admission import _clusters, keep_room, room_for
-from .deploy import (
-    UNMOUNT_CLIENTS,
-    configure_single_lnet,
-    configure_test_disks,
-    premount_cleanup_script,
-    uses_own_lnet,
-)
 from .findings import ADVICE, Finding, advice, fact, guard, issue, settle
 from .host_setup import is_macos
 from .lustre_build import elf_build_id
@@ -122,7 +115,6 @@ from .vm_state import (
     VMInfo,
     VMNotFound,
     has_record,
-    lustre_libdir,
     nic_ip6,
     resolve_os_artifacts,
 )
@@ -2820,101 +2812,6 @@ def forget_cluster(name: str) -> None:
         ) from e
     mem_snapshot.remove_scope(mem_snapshot.CLUSTER, name)
     power_api.forget(name)
-
-
-def cmd_llmount(args: argparse.Namespace) -> None:
-    from .cli.util import _stdout_to_stderr
-
-    # cli.py parser positional is 'vm'; older call sites used 'name'
-    name = getattr(args, "vm", None) or args.name
-    use_json = bool(getattr(args, "json", False))
-    with _stdout_to_stderr(use_json):
-        rc = _llmount(args, name, use_json)
-    if use_json:
-        action = "unmount" if getattr(args, "cleanup", False) else "mount"
-        print(json.dumps({"vm": name, "action": action, "rc": rc}))
-    sys.exit(rc)
-
-
-def _llmount(args: argparse.Namespace, name: str, use_json: bool) -> int:
-    from .cli.util import _claim_error, _emit_error
-
-    timeout = getattr(args, "timeout", 300)
-    cleanup = getattr(args, "cleanup", False)
-
-    try:
-        vm = VMInfo.load(name)
-    except VMNotFound:
-        sys.exit(
-            _emit_error(f"VM '{name}' not found", use_json, code=EXIT_NOT_FOUND)
-        )
-    err = _claim_error([name], "unmount" if cleanup else "mount", use_json)
-    if err is not None:
-        sys.exit(err)
-
-    if not remote_host.host_of(vm) and not is_running(vm):
-        sys.exit(
-            _emit_error(
-                f"VM '{name}' not running", use_json, code=EXIT_UNREACHABLE
-            )
-        )
-
-    # Debian targets put Lustre under /usr/lib, RHEL under /usr/lib64.
-    # Resolve from the VM's recorded os_id; fall back to rhel with a
-    # warning if the target config is missing/broken.
-    os_family = _os_family_for_vm(vm, "libdir")
-    libdir = lustre_libdir(os_family)
-
-    if cleanup:
-        command = (
-            f"{UNMOUNT_CLIENTS}; "
-            f"cd {libdir}/tests && LUSTRE={libdir} bash llmountcleanup.sh"
-            " && lustre_rmmod"
-        )
-    else:
-        # Image-baked Lustre doesn't know the VM's virtio-disk topology,
-        # so point MDSDEV*/OSTDEV* at the real block devices before the
-        # test harness falls back to loopback files in /tmp.
-        try:
-            configure_test_disks(
-                vm.ssh_host,
-                vm.mdt_disks,
-                vm.ost_disks,
-                disk_size_bytes=vm.disk_size,
-                os_family=os_family,
-                pi_vm=vm if vm.ost_pi else None,
-            )
-            if uses_own_lnet(vm):
-                configure_single_lnet(vm.ssh_host, os_family=os_family)
-        except (RuntimeError, subprocess.TimeoutExpired) as e:
-            sys.exit(_emit_error(str(e), use_json))
-        # The cleanup deploy-lustre --mount runs: llmount.sh alone cannot
-        # reformat disks a mounted Lustre's dm-flakey maps still hold.
-        command = (
-            f"( {premount_cleanup_script(libdir)} ) >/dev/null 2>&1;"
-            f" cd {libdir}/tests && LUSTRE={libdir} bash llmount.sh"
-        )
-
-    try:
-        r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=sys.stdout)
-    except subprocess.TimeoutExpired:
-        sys.exit(
-            _emit_error(
-                f"timeout after {timeout}s", use_json, code=EXIT_TIMEOUT
-            )
-        )
-    if not cleanup and r.returncode == 0 and vm.ost_pi:
-        from . import nvme_pi
-
-        try:
-            print(nvme_pi.verify_mount(vm.ssh_host, libdir))
-        except (RuntimeError, subprocess.TimeoutExpired) as e:
-            sys.exit(_emit_error(str(e), use_json))
-    if not cleanup and r.returncode == 0:
-        from .deploy import drop_page_cache
-
-        drop_page_cache({name: vm.ssh_host})
-    return r.returncode
 
 
 # ── info + observability ─────────────────────────────────

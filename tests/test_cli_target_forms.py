@@ -457,16 +457,16 @@ class TestLlumountAlias:
     def test_llumount_parses_as_cleanup(self) -> None:
         p = ltvm.build_parser()
         args = p.parse_args(["llumount", "co1-single"])
-        assert args.vm == "co1-single"
+        assert (args.kind, args.name) == ("vm", "co1-single")
         assert args.cleanup is True
-        assert args.func is ltvm.cmd_llmount
+        assert args.func.__name__ == "cmd_mount"
 
     def test_llmount_cleanup_still_works(self) -> None:
         p = ltvm.build_parser()
         args = p.parse_args(["llmount", "co1-single", "--cleanup"])
-        assert args.vm == "co1-single"
+        assert (args.kind, args.name) == ("vm", "co1-single")
         assert args.cleanup is True
-        assert args.func is ltvm.cmd_llmount
+        assert args.func.__name__ == "cmd_mount"
 
     def test_llmount_default_is_mount(self) -> None:
         p = ltvm.build_parser()

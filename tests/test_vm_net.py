@@ -1046,9 +1046,8 @@ class TestRunSsh:
         why = {
             # the output goes straight to a file, and can be gigabytes
             "suite_capture.py:_ssh_to_file",
-            # watch.run stops when a node crashes
-            "vm_cluster.py:_run_llmount",
-            "vm_cluster.py:_check_mounted",
+            # stops when a node crashes
+            "lustre_mount.py:run",
         }
         package = Path(vm_net.__file__).parent
         found = set()

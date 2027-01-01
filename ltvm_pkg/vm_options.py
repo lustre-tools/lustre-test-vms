@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import argparse
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, Literal
 
@@ -821,12 +821,16 @@ def add_options(
     options: Sequence[Option] = OPTIONS,
     *,
     cluster: bool = False,
+    whiteouts: Mapping[str, str] | None = None,
 ) -> None:
     """Declare *options* on *parser*: for one VM, or with *cluster* those a
-    cluster takes, worded for its nodes."""
+    cluster takes, worded for its nodes.  *whiteouts* are the ones to leave
+    out, here CLUSTER_WHITEOUTS for a cluster and none for a VM."""
+    if whiteouts is None:
+        whiteouts = CLUSTER_WHITEOUTS if cluster else {}
     groups: dict[str, argparse._ActionsContainer] = {"": parser}
     for option in options:
-        if option.declared or (cluster and option.name in CLUSTER_WHITEOUTS):
+        if option.declared or option.name in whiteouts:
             continue
         if option.group not in groups:
             groups[option.group] = parser.add_mutually_exclusive_group()

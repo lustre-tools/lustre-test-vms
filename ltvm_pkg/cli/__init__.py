@@ -65,7 +65,6 @@ from ltvm_pkg.cli.util import (
 from ltvm_pkg.deploy import (
     configure_fstype,
     deploy_to_vm,
-    lustre_mount_vm,
     retire_stale_zfs,
     targets_unformatted,
 )
@@ -110,16 +109,12 @@ from ltvm_pkg.cli.cluster import (  # noqa: E402
     cmd_cluster_failover,
     cmd_cluster_krb5,
     cmd_cluster_list,
-    cmd_cluster_llmount,
     cmd_cluster_ssh,
     cmd_cluster_start,
     cmd_cluster_status,
     cmd_cluster_stop,
 )
-from ltvm_pkg.cli.deploy import (  # noqa: E402
-    cmd_deploy,
-    cmd_llmount,
-)
+from ltvm_pkg.cli.deploy import cmd_deploy  # noqa: E402
 from ltvm_pkg.cli.fetch import (  # noqa: E402
     _KVER_PREFIX_RE,
     _RHEL_RE,
@@ -150,6 +145,7 @@ from ltvm_pkg.cli.make import (  # noqa: E402
     cmd_make_reinstall,
     cmd_make_uninstall,
 )
+from ltvm_pkg.cli.mount import cmd_mount  # noqa: E402
 from ltvm_pkg.cli.release import cmd_build_release  # noqa: E402
 from ltvm_pkg.cli.setup import (  # noqa: E402
     _current_version,
@@ -295,7 +291,6 @@ __all__ = [
     "cmd_cluster_failover",
     "cmd_cluster_krb5",
     "cmd_cluster_list",
-    "cmd_cluster_llmount",
     "cmd_cluster_ssh",
     "cmd_cluster_start",
     "cmd_cluster_restore",
@@ -313,7 +308,7 @@ __all__ = [
     "cmd_host_capacity",
     "cmd_fetch",
     "cmd_list",
-    "cmd_llmount",
+    "cmd_mount",
     "cmd_bisect_commits",
     "cmd_bisect_resume",
     "cmd_bisect_status",
@@ -373,7 +368,6 @@ __all__ = [
     "list_targets",
     "load_meta_safe",
     "logging",
-    "lustre_mount_vm",
     "retire_stale_zfs",
     "targets_unformatted",
     "os",

@@ -1058,6 +1058,14 @@ def run_ssh(
     return r
 
 
+class SshFailed(RuntimeError):
+    """ssh reached no shell on the node."""
+
+    def __init__(self, ip: str, r: subprocess.CompletedProcess[str]) -> None:
+        why = (r.stderr or "").strip() or f"rc={r.returncode}"
+        super().__init__(f"ssh root@{ip}: {why}")
+
+
 class SshTimeout(subprocess.TimeoutExpired):
     """run_ssh's TimeoutExpired, which names the remote command only.
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 
+from ltvm_pkg import real_nids
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_ERROR, run_handler
 from ltvm_pkg.completion import (
@@ -242,15 +243,7 @@ def _add_run_parser(
         help="Patch-level timeouts: ldlm_enqueue_min=20 on every node and "
         "RECOVERY_TIMEOUT=5; the recovery suites run 20-35%% faster",
     )
-    srp.add_argument(
-        "--real-nids",
-        dest="real_nids",
-        action="store_true",
-        help="Send each node's traffic to itself through its LND (socklnd, "
-        "o2iblnd) instead of 0@lo, so a single VM tests the network code; "
-        "works with --timewarp. Fails if the deployed Lustre still uses "
-        "0@lo (docs/REAL_NIDS.md)",
-    )
+    real_nids.OPTION.add_to(srp, cluster=False)
     srp.add_argument(
         "--random-order",
         dest="random_order",
@@ -894,13 +887,7 @@ def _add_queue_parser(
         help="Patch-level timeouts for every job (see `suite run "
         "--short-timeouts`); --resume keeps it",
     )
-    sqp.add_argument(
-        "--real-nids",
-        dest="real_nids",
-        action="store_true",
-        help="Run every job with each node's own NIDs instead of 0@lo (see "
-        "`suite run --real-nids`); --resume keeps it",
-    )
+    real_nids.OPTION.add_to(sqp, cluster=False)
     sqp.add_argument(
         "--random-order",
         dest="random_order",
@@ -1298,12 +1285,7 @@ def _add_flake_parser(
         action="store_true",
         help="As for suite run",
     )
-    sfp.add_argument(
-        "--real-nids",
-        dest="real_nids",
-        action="store_true",
-        help="As for suite run",
-    )
+    real_nids.OPTION.add_to(sfp, cluster=False)
     sfp.add_argument(
         "--max-remakes",
         dest="max_remakes",

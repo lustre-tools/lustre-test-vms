@@ -91,9 +91,9 @@ worse alone and in every combination, so it is not used.
 ## Page cache drop after the mount
 
 Once the modules are loaded and Lustre is mounted, the guest runs `sync
--f /; echo 1 > /proc/sys/vm/drop_caches` (`deploy.DROP_PAGE_CACHE`):
-after `deploy-lustre --mount`, `ltvm llmount` and `cluster llmount`
-(every node; the servers alone for `--server-only`), and in every suite
+-f /; echo 1 > /proc/sys/vm/drop_caches` (`lustre_mount.DROP_PAGE_CACHE`):
+after every `lustre_mount.mount()` (on every node, or the servers alone
+for `--server-only`), and in every suite
 run, from the run's copy of auster between `setup_if_needed` and the
 suite (`suite_run.DROP_CACHE_HOOK`, on every node through `do_nodes`; it
 writes `drop-cache` in the run dir and never fails auster).  Every suite

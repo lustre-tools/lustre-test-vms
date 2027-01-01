@@ -990,7 +990,7 @@ class Bisect:
             "snapshots": snap,
             "debug_logs": bool(c.get("debug_logs")),
             "short_timeouts": bool(c.get("short_timeouts")),
-            "real_nids": bool(c.get("real_nids")),
+            "real_nids": c.get("real_nids"),
             "job_timeout": c.get("job_timeout"),
             # --job-timeout is its limit: a script is one subtest, however
             # long it takes.

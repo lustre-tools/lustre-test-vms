@@ -1755,25 +1755,24 @@ class TestKernelArgPropagation:
 class TestNoRootRequiredForReadCommands:
     """Read/observe/SSH commands must not call _require_root."""
 
-    def test_cmd_llmount_no_require_root(self, tmp_path: Path) -> None:
+    def test_cmd_llmount_no_require_root(self) -> None:
         from ltvm_pkg import cli as cli_mod
 
-        sockets_dir = tmp_path / "sockets"
-        sockets_dir.mkdir()
-
         with (
-            patch("ltvm_pkg.vm_state.SOCKETS", sockets_dir),
-            patch("ltvm_pkg.vm_commands.cmd_llmount") as mock_llmount,
+            patch.object(cli_mod, "_require_root") as root,
+            patch("ltvm_pkg.cli.mount._act", return_value=(0, 0)) as act,
         ):
             args = argparse.Namespace(
-                vm="co1-test",
+                name="co1-test",
+                kind="vm",
                 json=False,
                 timeout=300,
                 cleanup=False,
             )
-            cli_mod.cmd_llmount(args)
+            cli_mod.cmd_mount(args)
 
-        mock_llmount.assert_called_once()
+        act.assert_called_once()
+        root.assert_not_called()
 
     def test_cmd_deploy_no_require_root(self, tmp_path: Path) -> None:
         from ltvm_pkg import cli as cli_mod

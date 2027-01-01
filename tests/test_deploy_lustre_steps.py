@@ -334,7 +334,7 @@ def test_the_build_gets_everything_the_vm_and_flags_say(
         "2.3.4",
         "--dkms",
     ]
-    assert deploy.build_stdout is sys.stderr
+    assert deploy.build_stdout.fileno() == sys.stderr.fileno()
 
 
 def test_a_kernel_path_without_a_directory_is_not_passed_on(

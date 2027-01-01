@@ -30,10 +30,20 @@ way.
 On a loaded host the deploy's limits are about progress, not totals: the
 copy stops only after 10 minutes without moving a byte, and each guest
 step (depmod, ldconfig, writing cfg/local.sh) may take 10 minutes;
-`LTVM_DEPLOY_TIMEOUT=<seconds>` changes both. llmount.sh under `--mount`
-gets 3 minutes plus 1 per target, 3 per target on ZFS;
-`--mount-timeout <seconds>` overrides it, on `cluster deploy` too, and
-`ltvm llmount <vm> --timeout <seconds>` retries a mount that ran out.
+`LTVM_DEPLOY_TIMEOUT=<seconds>` changes both. A mount, with the cleanup
+of an earlier one, gets 3 minutes plus 1 per target, 3 per target on ZFS.
+`--mount-timeout <seconds>`
+overrides it on a deploy, and `--timeout <seconds>` on `ltvm llmount` and
+`ltvm cluster llmount`, which also retry a mount that ran out.
+
+A mount, by a deploy or by `llmount`, fails when a target or the client
+is missing afterwards, and stops at once when a node panics; the message
+names the command that collects the vmcore. `llmount --no-format` mounts
+what the disks already hold, and `--server-only` mounts no client; both
+work for a VM and a cluster. For a cluster use `ltvm cluster llmount
+<cluster>`: `llmount` of one of its nodes mounts it too, with a warning,
+but checks less, and from a server it also mounts a client there. While a
+deploy, a mount or a snapshot of a VM runs, another one is refused.
 
 Do not use host `make` or `fullbuild` to produce something for a VM. The
 host kernel is not the VM kernel; `ltvm build lustre <target>

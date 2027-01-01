@@ -47,6 +47,7 @@ RESUMED = (
     "timewarp",
     "timewarp_budget",
     "timewarp_vcpus",
+    "real_nids",
 )
 # The options that the queue's config has under another name.
 _SAVED_AS = {

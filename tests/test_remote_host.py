@@ -953,7 +953,7 @@ def test_console_watch_sees_only_what_is_new(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     logs = [b"boot panic one\nlogin:", b"boot panic one\nlogin:"]
-    monkeypatch.setattr(remote_host, "console_tail", lambda _vm: logs[-1])
+    monkeypatch.setattr(remote_host, "console_tail", lambda _vm, **kw: logs[-1])
     watch = remote_host.ConsoleWatch(object())
     watch.PERIOD = 0  # type: ignore[misc]
     watch.due = 0

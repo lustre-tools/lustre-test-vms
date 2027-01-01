@@ -121,6 +121,13 @@ def create_command(
     return cmd + options
 
 
+def mount_command(doc: Record, name: str) -> list[str]:
+    """The last step of a setup that was mounted."""
+    kind = ["cluster"] if doc["kind"] == "cluster" else []
+    real = ["--real-nids"] if doc["filesystem"].get("real_nids") else []
+    return [*kind, "llmount", name, *real]
+
+
 def deploy_commands(
     doc: Record,
     nodes: list[Record],
@@ -165,9 +172,7 @@ def deploy_commands(
     if cluster and not out and fs["configured"]:
         out.append(["cluster", "deploy", name, "--image-lustre", *opts])
     if fs["mounted"]:
-        out.append(
-            ["cluster", "llmount", name] if cluster else ["llmount", name]
-        )
+        out.append(mount_command(doc, name))
     return out
 
 

@@ -143,6 +143,9 @@ The same description is the manifest inside a thick archive.
   backend, target placement and cluster IP family. Export once setup
   has settled. Stopped guests count as unmounted. Use `--mount` or
   `--no-mount` on export to choose the desired result explicitly.
+  A setup that is mounted with real NIDs (`--real-nids`) says so, and
+  the import mounts with them. An ltvm without that option refuses such
+  a description.
 
 This first format covers local setups with common VM settings. Remote
 placement, host devices, external sockets, forked VMs and some build

@@ -1117,6 +1117,20 @@ def _neutralize_unmount_clients() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _fake_nodes_are_up() -> object:
+    """A fake VM has no QEMU, which every deploy and mount asks for, and
+    no guest for a deploy's last question to it.
+
+    tests/test_lustre_mount.py covers both.
+    """
+    with (
+        patch("ltvm_pkg.lustre_mount._require_up", new=_returns()),
+        patch("ltvm_pkg.lustre_mount._leave_unmounted", new=_returns()),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_shared_nfs() -> object:
     """Keep cluster deploy from setting up NFS on fake nodes."""
     with patch("ltvm_pkg.vm_cluster._setup_shared_nfs", new=_returns(False)):
