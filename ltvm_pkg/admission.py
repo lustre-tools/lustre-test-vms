@@ -779,10 +779,11 @@ def _memory_shortfall(
 
     A host that merges identical guest pages (KSM) holds far less than
     that.  ``[memory] overcommit`` in /etc/ltvm.conf lets the running
-    VMs together commit that multiple of the budget; a single VM must
+    VMs together commit that multiple of the budget; each single VM must
     still fit the budget itself.
     """
-    needed_mb = sum(v.fork_mb or v.mem for v in (vm, *others))
+    sizes = [v.fork_mb or v.mem for v in (vm, *others)]
+    needed_mb, largest_mb = sum(sizes), max(sizes)
     budget = host_memory.memory_budget(qemu_scope._guest_cgroup(vm))
     if budget is None:
         # Can't read /proc/meminfo (non-Linux test host?); skip the
@@ -798,12 +799,14 @@ def _memory_shortfall(
         host_memory.charged_mb(v.fork_mb or v.mem, v.unmerged_ram, overcommit)
         for v in (vm, *others)
     )
-    if needed_mb <= budget_mb and committed_mb + charged <= limit_mb:
+    if largest_mb <= budget_mb and committed_mb + charged <= limit_mb:
         return _fixed_shortfall(vm, budget, others) or _live_shortfall(
             vm, *others, kind=kind
         )
 
-    shortfall_mb = max(committed_mb + charged - limit_mb, needed_mb - budget_mb)
+    shortfall_mb = max(
+        committed_mb + charged - limit_mb, largest_mb - budget_mb
+    )
     # Stopping VMs does not shrink the podman machine's count.
     machines = [m for n, m in running if n.startswith(PODMAN_LABEL)]
     podman_mb = sum(machines)
@@ -861,7 +864,7 @@ def _memory_shortfall(
         lines.extend(hint)
     return _Shortfall(
         "\n".join(lines),
-        needed_mb <= budget_mb and podman_mb + charged <= limit_mb,
+        largest_mb <= budget_mb and podman_mb + charged <= limit_mb,
     )
 
 

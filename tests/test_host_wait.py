@@ -467,12 +467,13 @@ class TestMixed:
         monkeypatch: pytest.MonkeyPatch,
         unmerged_first: bool,
     ) -> None:
-        budget = host_memory.MemoryBudget(3000, "MemTotal", 1000, 2.0)
+        # 6000 MiB in all: the unmerged guest counts 4000, the other 2000.
+        budget = host_memory.MemoryBudget(4000, "MemTotal", 1000, 2.0)
         monkeypatch.setattr(host_memory, "memory_budget", lambda c=None: budget)
         monkeypatch.setattr(admission, "_live_shortfall", lambda *a, **k: None)
         vms = [
-            VMInfo(name="a", ip="", mem=1000, no_ksm=unmerged_first),
-            VMInfo(name="b", ip="", mem=1000, no_ksm=not unmerged_first),
+            VMInfo(name="a", ip="", mem=2000, no_ksm=unmerged_first),
+            VMInfo(name="b", ip="", mem=2000, no_ksm=not unmerged_first),
         ]
         assert admission._memory_shortfall(*vms) is None
         vms[1].mem += 1
