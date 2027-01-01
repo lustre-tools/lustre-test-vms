@@ -1799,14 +1799,18 @@ LNET_END = "# --- END LNet"
 _CLUSTER_MEMBER = "ltvm-cluster-member"
 
 
-def configure_vm(vm: VMInfo, os_family: str, *, before: str = "") -> None:
+def configure_vm(
+    vm: VMInfo, os_family: str, *, before: str = "", lnet_required: bool = True
+) -> None:
     """Make a single VM's cfg/local.sh describe its disks and its LNet,
     whatever Lustre it has: a deploy writes both, and the stock file that
     an image's own Lustre comes with names neither.  *before* is shell to
-    run first."""
+    run first; *lnet_required* is configure_single_lnet()'s."""
     _configure_disks(vm, os_family, before)
     if uses_own_lnet(vm):
-        configure_single_lnet(vm.ssh_host, os_family=os_family)
+        configure_single_lnet(
+            vm.ssh_host, os_family=os_family, required=lnet_required
+        )
 
 
 def _configure_disks(vm: VMInfo, os_family: str, before: str = "") -> None:

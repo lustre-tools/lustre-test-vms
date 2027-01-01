@@ -137,7 +137,7 @@ def test_a_cluster_comes_down_from_the_first_client(guests: Guests) -> None:
     others = {"co1-mds", "co1-oss", "co1-cli2"}
     assert first == [(others, 0), (others, 2)]
     for _, _, cmd, _ in (guests.ran[0], guests.ran[2]):
-        assert cmd.startswith(deploy.UNMOUNT_CLIENTS)
+        assert cmd.index(deploy.UNMOUNT_CLIENTS) <= len("( ")
 
 
 @pytest.mark.parametrize("up", [set(), {"co1-mds"}, {"co1-cli"}])
@@ -858,6 +858,13 @@ class TestServerOnlyMountScript:
             "formatall",
             "setupall server_only",
         ]
+
+
+def test_the_cleanup_is_a_subshell() -> None:
+    """Two parentheses together are an arithmetic command."""
+    script = lustre_mount.premount_cleanup_script(LIB)
+    assert script.startswith("( ( ")
+    subprocess.run(["bash", "-n", "-c", script], check=True)
 
 
 class TestSweep:

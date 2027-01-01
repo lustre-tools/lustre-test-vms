@@ -385,13 +385,14 @@ class Chain:
     def mount(self, *, no_format: bool) -> None:
         targets = self.shape["mdts"] * self.shape["mds"]
         targets += self.shape["osts"] * self.shape["oss"]
+        # llmount works out the same limit from the guest.  It also takes
+        # down what is mounted, and sweeps each node.
         limit = lustre_mount.llmount_timeout(
             targets, zfs=bool(self.shape["zfs"])
         )
         self.must(
-            ["cluster", "llmount", self.name, "--timeout", str(limit)]
+            ["cluster", "llmount", self.name]
             + (["--no-format"] if no_format else []),
-            # It also takes down what is mounted, and sweeps each node.
             2 * limit + 600,
         )
 

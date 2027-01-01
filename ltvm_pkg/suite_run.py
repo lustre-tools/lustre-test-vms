@@ -62,7 +62,7 @@ from . import (
     vm_claim,
     wait_census,
 )
-from .deploy import UNMOUNT_CLIENTS
+from .lustre_mount import DROP_PAGE_CACHE, take_down_script
 from .qemu_run import die, is_running
 from .suite_nested import only_var
 from .vm_net import (
@@ -411,17 +411,17 @@ DEBUG_SIZE_EXPORT = r"""n=$(awk -F, '{
 
 # Sourced by the run's copy of auster after setup_if_needed, before the
 # suite: the modules are loaded and Lustre mounted, so the deployed
-# files in the page cache are not read again (deploy.DROP_PAGE_CACHE).
+# files in the page cache are not read again (DROP_PAGE_CACHE).
 # Trim once per boot to reclaim root blocks freed before discard was enabled.
 # $1 is the file to write.  It never fails auster, which runs set -e.
-DROP_CACHE_HOOK = r"""(
+DROP_CACHE_HOOK = rf"""(
 	t0=$(date +%s%N)
 	do_nodes $(comma_list $(all_nodes)) \
 		"if [[ ! -e /run/ltvm-root-trimmed ]]; then
 			timeout 10 fstrim / >/dev/null 2>&1 || true
 			touch /run/ltvm-root-trimmed
 		fi
-		sync -f /; echo 1 > /proc/sys/vm/drop_caches"
+		{DROP_PAGE_CACHE}"
 	echo "rc=$? ms=$((($(date +%s%N) - t0) / 1000000))"
 ) > $1 2>&1 || true
 """
@@ -598,10 +598,7 @@ def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
 def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
     """The lines that take over the mount the suite is to run on, or
     unmount, so that auster makes a new one."""
-    cleanup = (
-        f"{{ {UNMOUNT_CLIENTS}; bash llmountcleanup.sh; }} "
-        f"> {d}/cleanup.log 2>&1"
-    )
+    cleanup = f"{{ {take_down_script()}; }} > {d}/cleanup.log 2>&1"
     if options.fork_mount is not None:
         return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
@@ -1931,45 +1928,32 @@ def _ensure_layout(
     Only deploy writes them, so a VM booted from a fetched image would
     otherwise format the framework's defaults -- one ~120 MB MDT, two
     OSTs, 100k inodes -- and fail the larger tests with ENOSPC.  A VM
-    gets its disk block here, as `ltvm llmount` does; a cluster's block
-    names every node's role, which only `cluster deploy` writes.
+    gets its disks and its LNet here, as `ltvm llmount` does; a cluster's
+    block names every node's role, which only `cluster deploy` writes.
     """
-    if t.kind == "vm":
-        from .deploy import configure_test_disks
+    from . import deploy, lustre_mount
 
-        try:
-            configure_test_disks(
-                exec_vm.ssh_host,
-                exec_vm.mdt_disks,
-                exec_vm.ost_disks,
-                disk_size_bytes=exec_vm.disk_size,
-                before=_CHECK_CLOCK,
-                os_family=os_family,
-                pi_vm=exec_vm if exec_vm.ost_pi else None,
+    if t.kind != "vm":
+        r = _ssh(
+            t.exec_node,
+            f"cd {libdir}/tests && {lustre_mount.HAS_BLOCK}",
+            timeout=30,
+        )
+        if r.returncode == 255:
+            die(
+                f"{t.exec_node} is unreachable: {r.stderr.strip()}",
+                EXIT_UNREACHABLE,
             )
-        except RuntimeError as e:
-            die(str(e))
+        if r.returncode:
+            lustre_mount.no_block(t.exec_node, t.name)
         return
-    from .vm_cluster import CLUSTER_BLOCK_BEGIN
-
-    cfg = f"{libdir}/tests/cfg/local.sh"
-    r = _ssh(
-        t.exec_node,
-        f"grep -qF {shlex.quote(CLUSTER_BLOCK_BEGIN)} {cfg}",
-        timeout=30,
-    )
-    if r.returncode == 255:
-        die(
-            f"{t.exec_node} is unreachable: {r.stderr.strip()}",
-            EXIT_UNREACHABLE,
+    try:
+        # The suite's own environment may set the net.
+        deploy.configure_vm(
+            exec_vm, os_family, before=_CHECK_CLOCK, lnet_required=False
         )
-    if r.returncode != 0:
-        die(
-            f"{t.exec_node}'s {cfg} has no cluster block, so the suite "
-            "would format one node's defaults\n"
-            f"  ltvm cluster deploy {t.name} --build <tree>   (or "
-            "--image-lustre to run the images' Lustre)"
-        )
+    except RuntimeError as e:
+        die(str(e))
 
 
 _Start = Callable[[SuiteTarget, str, str, RunOptions], None]

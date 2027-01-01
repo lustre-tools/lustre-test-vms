@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import NoReturn, TypeVar
 
 from . import admission, deploy, host_dump, nvme_pi, remote_host, vm_claim
 from .cli.util import died_as_error
@@ -219,9 +219,7 @@ def premount_cleanup_script(libdir: str) -> str:
     framework set them up, then the sweep for anything it left.
     """
     return (
-        f"{UNMOUNT_CLIENTS}; "
-        f"({_framework(libdir, 'llmountcleanup.sh')} 2>/dev/null); "
-        f"{premount_sweep_script()}"
+        f"( {take_down_script(libdir)} 2>/dev/null); {premount_sweep_script()}"
     )
 
 
@@ -235,6 +233,15 @@ DROP_PAGE_CACHE = "sync -f /; echo 1 > /proc/sys/vm/drop_caches"
 def _framework(libdir: str, script: str) -> str:
     """Shell that runs one of Lustre's test scripts."""
     return f"cd {libdir}/tests && LUSTRE={libdir} bash {script}"
+
+
+def take_down_script(libdir: str = "") -> str:
+    """Shell that takes Lustre down the way the test framework set it up,
+    a node's clients first.  A suite's run.sh is in the tests directory
+    with LUSTRE set already, and gives no *libdir*."""
+    script = "llmountcleanup.sh"
+    run = _framework(libdir, script) if libdir else f"bash {script}"
+    return f"{UNMOUNT_CLIENTS}; {run}"
 
 
 def _ssh_host(node: str) -> str:
@@ -319,6 +326,20 @@ def require_whole(c: ClusterInfo, doing: str) -> None:
         )
 
 
+# In the tests directory: does its cfg/local.sh describe a cluster?
+HAS_BLOCK = f"grep -q '^{CLUSTER_BLOCK_BEGIN}' cfg/local.sh"
+
+
+def no_block(node: str, cluster: str) -> NoReturn:
+    """Die because *node* fails HAS_BLOCK."""
+    die(
+        f"{node}'s cfg/local.sh has no cluster configuration, so llmount.sh "
+        f"or a suite would format a single-node filesystem on it.  Write it "
+        f"first: ltvm cluster deploy {cluster} --build <lustre tree> "
+        f"--userspace-only, or --image-lustre to run the images' Lustre"
+    )
+
+
 @dataclass(frozen=True)
 class _Found:
     """What _look() read before a mount."""
@@ -349,7 +370,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
     )
     config = (
         f"cd {libdir}/tests 2>/dev/null || exit 0; "
-        f"! grep -q '^{CLUSTER_BLOCK_BEGIN}' cfg/local.sh || echo cluster; "
+        f"! {HAS_BLOCK} || echo cluster; "
         f"LUSTRE={libdir} bash -c {shlex.quote(read)}; true"
     )
     readers = {c.local_node().name, runner.name}
@@ -376,13 +397,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, libdir: str) -> _Found:
     # A single VM has no such block.
     for name in sorted(readers) if not c.single else []:
         if "cluster" not in said[name]:
-            die(
-                f"{name}'s cfg/local.sh has no cluster configuration, so "
-                f"llmount.sh would format a single-node filesystem on it.  "
-                f"Write it first: ltvm cluster deploy {c.name} --build "
-                f"<lustre tree> --userspace-only, or --image-lustre to run "
-                f"the images' Lustre"
-            )
+            no_block(name, c.name)
     mine = said[runner.name]
     return _Found(
         up=[n for n, words in said.items() if "up" in words],
@@ -622,7 +637,6 @@ def unmount(c: ClusterInfo, timeout: int | None = None) -> None:
     watch = _NodeWatch([n.name for n in c.get_nodes()])
     # The node's own clients go with the script.
     deploy.unmount_clients(n.name for n in c.get_nodes() if n.name != node.name)
-    script = "llmountcleanup.sh"
-    command = f"{UNMOUNT_CLIENTS}; {_framework(libdir, script)} && lustre_rmmod"
+    command = f"{take_down_script(libdir)} && lustre_rmmod"
     limit = UNMOUNT_TIMEOUT if timeout is None else timeout
-    _run(c, watch, node, script, command, limit)
+    _run(c, watch, node, "llmountcleanup.sh", command, limit)
