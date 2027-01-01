@@ -59,7 +59,7 @@ class TestScan:
             ("42b", 2, 1798690708),
             ("cleanup", 1, 1798690709),
         ]
-        assert not got.last_open()
+        assert not any(c.open for c in got.cuts)
         texts = [lines(CONSOLE, c) for c in got.cuts]
         assert len(texts[0]) == 2 and "finish setup" in texts[0][1]
         assert len(texts[1]) == 1
@@ -81,9 +81,9 @@ class TestScan:
             b"[ 3.0] Kernel panic - not syncing: LBUG\r\n[ 0.0] Linux ver"
         )
         got = log_cuts.scan(data, console=True)
-        last = got.last_open()
-        assert last and (last.test, last.end) == ("2", len(data))
-        assert not got.cuts[0].open
+        last = got.cuts[-1]
+        assert (last.test, last.end) == ("2", len(data))
+        assert last.open and not got.cuts[0].open
 
     def test_a_suite_inside_a_subtest(self) -> None:
         text = "\n".join(
@@ -113,9 +113,10 @@ class TestScan:
             b"== sanity test 0a: x == 1 (1798690706)\n"
         )
         got = log_cuts.scan(text, console=False)
-        assert [c.open for c in got.cuts] == [True, True]
-        last = got.last_open()
-        assert last and last.test == "0a"
+        assert [(c.test, c.open) for c in got.cuts] == [
+            ("sanity", True),
+            ("0a", True),
+        ]
 
     def test_a_suite_that_prints_another_ones_name(self) -> None:
         text = b"== parallel-scale-nfs test iorssf: x == 1 (1798690705)\n"

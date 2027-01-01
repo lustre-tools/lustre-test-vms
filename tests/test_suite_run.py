@@ -1707,7 +1707,7 @@ class TestCmdRun:
             ]
         )
         monkeypatch.setattr(
-            suite_run, "query", lambda t, rid=None: next(states)
+            suite_run, "query", lambda t, rid=None, **kw: next(states)
         )
         monkeypatch.setattr(suite_run.time, "sleep", lambda s: None)
 
@@ -1754,7 +1754,7 @@ class TestCmdRun:
         )
         states = iter([[], [suite_run.RunStatus(RID, "done", rc=0)]])
         monkeypatch.setattr(
-            suite_run, "query", lambda t, rid=None: next(states)
+            suite_run, "query", lambda t, rid=None, **kw: next(states)
         )
         dests: list[Path] = []
         monkeypatch.setattr(
@@ -1931,7 +1931,7 @@ class TestCutShort:
             nodes = unreachable
             unreachable = lambda: nodes  # noqa: E731
 
-        def query(t: Any, rid: str) -> list[suite_run.RunStatus]:
+        def query(t: Any, rid: str, **kw: Any) -> list[suite_run.RunStatus]:
             return [
                 suite_run.RunStatus(
                     RID,
@@ -1981,7 +1981,7 @@ class TestCutShort:
         assert "crash-collect co2-oss" in err
 
     def test_a_server_that_stays_silent(self) -> None:
-        self.monkeypatch.setattr(suite_run, "LOST_SECONDS", 120)
+        self.monkeypatch.setattr(suite_run.suite_watch, "LOST_SECONDS", 120)
         rc = self._wait(unreachable=["co2-mds"])
         assert rc == suite_run.EXIT_UNREACHABLE
         assert 120 < self.now < 300
@@ -1995,12 +1995,12 @@ class TestCutShort:
         assert "co2-oss crashed under the run" in capsys.readouterr().err
 
     def test_a_node_the_run_powered_off_is_not_silent(self) -> None:
-        self.monkeypatch.setattr(suite_run, "LOST_SECONDS", 120)
+        self.monkeypatch.setattr(suite_run.suite_watch, "LOST_SECONDS", 120)
         rc = self._wait(unreachable=["co2-mds"], powered=["co2-mds"])
         assert rc == suite_run.EXIT_HUNG
 
     def test_servers_down_in_turn_are_not_silent(self) -> None:
-        self.monkeypatch.setattr(suite_run, "LOST_SECONDS", 60)
+        self.monkeypatch.setattr(suite_run.suite_watch, "LOST_SECONDS", 60)
         down = itertools.cycle(["co2-mds", "co2-oss"])
         rc = self._wait(unreachable=lambda: [next(down)])
         assert rc == suite_run.EXIT_HUNG
@@ -2226,7 +2226,7 @@ def test_times_go_where_a_queues_plan_looks_for_them(
     vm_target.kind = kind
     monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
     done = suite_run.RunStatus(RID, "done", rc=0)
-    monkeypatch.setattr(suite_run, "query", lambda t, rid=None: [done])
+    monkeypatch.setattr(suite_run, "query", lambda t, rid=None, **kw: [done])
 
     def collect(t: Any, rid: str, dest: Path, *a: Any, **kw: Any) -> None:
         (dest / "logs").mkdir(parents=True)

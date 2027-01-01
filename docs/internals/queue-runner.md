@@ -116,7 +116,11 @@ its `max_vms` and `max_clusters` stay as caps.
 
 ### Crashes, hangs and lost machines
 
-A crash (died with a new boot_id), a VM that does not answer for 10
+How a run ended is `suite_watch.Watch`'s to say
+([suite-run.md](suite-run.md#hangs-and-crashes-under---wait)); the
+queue adds the job's own limit.
+
+A crash (a new boot_id, or a panic on the console), a VM that does not answer for 10
 minutes, a run that dies, or one past its limit (`--job-timeout`,
 default 4x the estimate and at least an hour over it and over the
 DURATION in its environment) or with a subtest past its own
@@ -131,7 +135,8 @@ started.
 
 Two questions follow a run that broke off, and each has its own answer:
 
-- *What was the run doing?*  `run_end.look`, which bisect asks too, reads
+- *What was the run doing?*  `run_end.look`, which bisect and the results
+  document ask too, reads
   the run's own results, its consoles, suite logs and the kernel log of
   the crash, and the looks at it: a guest that crashes loses the end of
   what it wrote, and the host has its console.  All of these logs have
@@ -183,11 +188,17 @@ follows runs still going on its VMs that are up, or that do not answer
 (they may be rebooting from a crash), and destroys its other VMs the
 dead runner left), `queue.log`, job results in `suite collect`'s layout
 under `jobs/<job>/`, `jobs/<job>.retry/` or
-`jobs/.attempts/<job>/<attempt>/`, and `summary.json` with per suite
-pass/fail/skip, unfinished and planned subtests with no result (`not
-run`, which fail the queue), per job wall time, and VM-hours, vCPU-hours
+`jobs/.attempts/<job>/<attempt>/`, and at the end `summary.json` with per
+suite pass/fail/skip, unfinished and planned subtests with no result
+(`not run`, which fail the queue), per job wall time, and VM-hours, vCPU-hours
 and GB-hours from each VM's QEMU start (`last_boot`; create's wait for
 host memory is reported apart) to its destroy, with the busy share.
+
+The runner ends with the state, then `summary.json`, then `results.json`
+(`queue_command.publish`), and holds its lock until they are there.
+Another host's `bisect` or queue takes `summary.json` for the end, and
+copies the directory when it is there.  With no room for the state or the
+summary the command fails, and `--resume` writes them.
 
 Every attempt, whatever became of it, also has each node's serial
 console from its launch to its end, `console.<node>.log`, and
@@ -271,10 +282,12 @@ the state is saved, runs in the guests and ltvm children go on, and
 same, unless it is ignored (nohup).  It replaces `pkill -f`, whose pattern
 matched the caller's own ssh command line and killed it.
 
-No option given with `--resume` is dropped in silence: `_RESUME_CHANGES`
-are those that it may change, `refuse_new_plan` and `change_resumed`
-refuse some, and `note_ignored` names all the others, a new option too,
-unless the value is the one that the queue has.
+No option given with `--set` or `--resume` is dropped in silence.
+`queue_control.LIMITS` are those that both may change, and `RESUMED` what
+`--resume` takes besides; `refuse_new_plan` and `change_resumed` refuse
+some.  All the others are named, a new option too, unless `--resume` finds
+that the queue has that value.  `options_given` finds what the command line has,
+for which an option's default must be a value that no one can give.
 
 ## Free disk: the floor
 
@@ -331,10 +344,13 @@ asked or resumed.  The queue passes its `--disk-floor` on to `create`
 and `cluster create`.
 
 A full filesystem no longer kills a worker: `queue_base.RunnerFiles`, which
-writes the log and the state for the queue and the flake farm, keeps the
+writes the log and the state for the queue, one over several hosts, the
+bisect and the flake farm, keeps the
 state in memory for the next save and drops the log's line, each with one
 notice, and goes on when its output is on that filesystem too (a bisect's
-runner.out), an ltvm child whose log cannot be opened runs
+runner.out).  What a later runner could not do without is not started: a
+new queue, farm or bisect without its first state, and a host's queue
+that the bisect or the follower has no record of.  An ltvm child whose log cannot be opened runs
 without it (a destroy is what frees the space), and ENOSPC in a worker
 puts its job back to pending without the attempt (not counted, as after
 an eviction) and destroys the machine, which is made again when the

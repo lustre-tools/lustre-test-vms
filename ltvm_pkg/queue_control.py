@@ -26,11 +26,81 @@ from .queue_base import (
     runner_alive,
     runner_info,
     wait_label,
+    write_whole,
 )
 from .queue_job import Job, read_state
 from .queue_ops import Ops
 from .queue_watch import queue_disk_kinds, queue_disk_paths
 from .vm_state import EXIT_ERROR, EXIT_OK
+
+# What --set changes of a queue, with a runner or without, and --resume too.
+LIMITS = ("max_vms", "max_clusters", "resource_target", "disk_floor")
+# What --resume takes besides, or refuses unless the queue has it.
+RESUMED = (
+    "weight",
+    "hang_minutes",
+    "no_fork",
+    "require",
+    "placed_skips_fail",
+    "snapshots",
+    "full_results",
+    "timewarp",
+    "timewarp_budget",
+    "timewarp_vcpus",
+)
+# The options that the queue's config has under another name.
+_SAVED_AS = {
+    "os_target": "target",
+    "create_opt": "create_opts",
+    "deploy_opt": "deploy_opts",
+    "cluster_create_opt": "cluster_create_opts",
+    "cluster_deploy_opt": "cluster_deploy_opts",
+}
+
+
+def options_given(args: argparse.Namespace) -> dict[str, tuple[str, Any]]:
+    """The options of `suite queue` that the command line has: the flag
+    and the value of each."""
+    known = getattr(args, "option_defaults", {})
+    return {
+        dest: (flag, getattr(args, dest))
+        for dest, (flag, default) in known.items()
+        if getattr(args, dest) != default
+    }
+
+
+def _has(cfg: dict[str, Any], dest: str, value: Any) -> bool:
+    """Is *value* of the option *dest* what the queue has anyway?"""
+    if dest == "no_keep_mounted":
+        return not cfg.get("keep_mounted", True)
+    if dest == "image_lustre":
+        return bool(cfg.get(dest))
+    if dest == "lustre_tree":
+        value = os.path.abspath(os.path.expanduser(value))
+    return bool(value == cfg.get(_SAVED_AS.get(dest, dest)))
+
+
+def _note_ignored(why: str, flags: list[str]) -> None:
+    if flags:
+        print(
+            f"note: {why}; ignoring {', '.join(flags)}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def note_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
+    """Name the options that --resume does nothing with, unless they say
+    what the queue (*cfg*) has."""
+    _note_ignored(
+        "--resume keeps the queue's own settings",
+        [
+            flag
+            for dest, (flag, value) in options_given(args).items()
+            if dest not in ("resume", *LIMITS, *RESUMED)
+            and not _has(cfg, dest, value)
+        ],
+    )
 
 
 def queue_status(
@@ -326,16 +396,20 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
     from . import queue_hosts
 
     qdir = _qdir_of(args.set_dir)
-    want = {
-        "max_vms": args.max_vms,
-        "max_clusters": getattr(args, "max_clusters", None),
-        "disk_floor": getattr(args, "disk_floor", None),
-        "resource_target": getattr(args, "resource_target", None),
-    }
+    want = {k: getattr(args, k, None) for k in LIMITS}
     try:
         new = control_values(want)
     except ValueError as e:
         die(f"--set: {e}")
+    if new:
+        _note_ignored(
+            "--set changes the limits of a queue alone",
+            [
+                flag
+                for dest, (flag, _value) in options_given(args).items()
+                if dest not in ("set_dir", *LIMITS)
+            ],
+        )
     if new and queue_hosts.is_spread(args.set_dir):
         return queue_hosts.set_limits(
             args.set_dir,
@@ -357,9 +431,10 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
             **new,
             "at": queue_base.now(),
         }
-        tmp = qdir / f".{CONTROL}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(merged) + "\n")
-        os.replace(tmp, qdir / CONTROL)
+        try:
+            write_whole(qdir / CONTROL, json.dumps(merged) + "\n")
+        except OSError as e:
+            die(f"cannot write {qdir / CONTROL}: {e.strerror}")
         info = runner_info(qdir) or {}
         print(
             f"asked the runner{' (pid ' + str(info['pid']) + ')' if info.get('pid') else ''} "
@@ -370,9 +445,7 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
     try:
         state = json.loads((qdir / STATE).read_text())
         state["config"].update(new)
-        tmp = qdir / f".{STATE}.tmp"
-        tmp.write_text(json.dumps(state, indent=1))
-        os.replace(tmp, qdir / STATE)
+        write_whole(qdir / STATE, json.dumps(state, indent=1))
         (qdir / CONTROL).unlink(missing_ok=True)
     except (OSError, ValueError, KeyError) as e:
         die(f"cannot update {qdir / STATE}: {e}")

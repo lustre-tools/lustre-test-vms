@@ -29,9 +29,10 @@ from ltvm_pkg import (
     queue_ops,
     queue_watch,
     suite_schedule,
+    vm_state,
 )
 from ltvm_pkg import suite_queue as sq
-from ltvm_pkg.queue_job import Job
+from ltvm_pkg.queue_job import Job, read_state
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 G = qd.GIB
@@ -449,6 +450,29 @@ class TestSetCommand:
         with pytest.raises(SystemExit):
             queue_control.cmd_queue_set(_set_args(tmp_path / "nope", max_vms=2))
 
+    def test_no_room(
+        self,
+        tmp_path: Path,
+        no_room: set[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _saved(tmp_path)
+        before = (tmp_path / queue_base.STATE).read_text()
+        no_room.update((queue_base.STATE, queue_base.CONTROL))
+        args = _set_args(tmp_path, max_vms=8)
+        with pytest.raises(SystemExit):
+            queue_control.cmd_queue_set(args)
+        assert "error: cannot update" in capsys.readouterr().err
+        held = queue_base._lock(tmp_path)
+        try:
+            with pytest.raises(SystemExit):
+                queue_control.cmd_queue_set(args)
+        finally:
+            held.close()
+        assert "error: cannot write" in capsys.readouterr().err
+        assert (tmp_path / queue_base.STATE).read_text() == before
+        assert not list(tmp_path.glob(".*.tmp"))
+
     def test_status_shows_limits_and_what_is_asked(
         self, tmp_path: Path
     ) -> None:
@@ -748,6 +772,79 @@ f = queue_base._lock(Path(sys.argv[1]))
 print("locked", flush=True)
 time.sleep(60)
 """
+
+
+class TestEnd:
+    """What tells another host that the queue has ended, summary.json,
+    comes after the state that it copies back."""
+
+    def _run(self, qdir: Path, q: Any) -> int:
+        return queue_command._run(q, queue_base._lock(qdir))
+
+    def _state(self, qdir: Path) -> dict[str, Any]:
+        state: dict[str, Any] = json.loads((qdir / "queue.json").read_text())
+        return state
+
+    def test_the_runner_is_there_until_all_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        q = _queue(
+            tmp_path,
+            [_job("sanity", ["1"], 60)],
+            HookOps({"sanity": [_pass(["1"])]}),
+        )
+        seen: list[Any] = []
+        replace = os.replace
+
+        def note(src: Any, dst: Any) -> None:
+            replace(src, dst)
+            if self._state(tmp_path)["finished"]:
+                alive = queue_base.runner_alive(tmp_path)
+                seen.append((Path(dst).name, alive))
+
+        monkeypatch.setattr(os, "replace", note)
+        assert self._run(tmp_path, q) == vm_state.EXIT_OK
+        assert seen == [
+            ("queue.json", True),
+            ("summary.json", True),
+            ("results.json", True),
+        ]
+        assert not queue_base.runner_alive(tmp_path)
+
+    @pytest.mark.parametrize("full_at", ["queue.json", "summary.json"])
+    def test_no_room_leaves_it_to_resume(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        full_at: str,
+    ) -> None:
+        q = _queue(
+            tmp_path,
+            [_job("sanity", ["1"], 60)],
+            HookOps({"sanity": [_pass(["1"])]}),
+        )
+        write = q.files.write
+
+        def no_room(name: str, text: str) -> bool:
+            if name == full_at and q.state["finished"]:
+                return False
+            return write(name, text)
+
+        monkeypatch.setattr(q.files, "write", no_room)
+        assert self._run(tmp_path, q) == vm_state.EXIT_ERROR
+        assert f"--resume {tmp_path}" in capsys.readouterr().err
+        assert not (tmp_path / "summary.json").exists()
+        assert not (tmp_path / "results.json").exists()
+
+        again = sq.Queue(
+            tmp_path, read_state(tmp_path / "queue.json"), HookOps({})
+        )
+        queue_command.prepare_resume(again)
+        assert self._run(tmp_path, again) == vm_state.EXIT_OK
+        assert self._state(tmp_path)["finished"]
+        summary = json.loads((tmp_path / "summary.json").read_text())
+        assert [j["result"] for j in summary["jobs"]] == ["pass"]
 
 
 class TestStop:

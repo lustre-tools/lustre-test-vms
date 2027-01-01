@@ -328,7 +328,7 @@ class TestCrash:
         assert job.setup == sp.MOUNT_JOB_SECONDS
         assert log(tmp_path)[3:8] == [
             "tt-q1: start sanity (est 1m00s, attempt 1)",
-            "tt-q1: tt-q1 rebooted under sanity",
+            "tt-q1: tt-q1 crashed under sanity",
             "tt-q1: sanity crash in 2 after 30s; going on with the 1 "
             "subtests left",
             "tt-q1: destroyed",
@@ -475,7 +475,7 @@ class TestCrash:
         assert job.attempts[0]["rebooted"] == ["tt-q1-oss1"]
         # Subtest 2 was the last seen, and no result says otherwise.
         assert job.attempts[1]["only"] == ["3"]
-        assert "tt-q1: tt-q1-oss1 rebooted under sanity" in log(tmp_path)
+        assert "tt-q1: tt-q1-oss1 crashed under sanity" in log(tmp_path)
 
     def test_a_reboot_found_as_the_run_ended_keeps_its_results(
         self, tmp_path: Path, clock: Clock
@@ -488,7 +488,7 @@ class TestCrash:
         q.run()
         assert verdicts(job) == ["done"] and job.state == "done"
         assert log(tmp_path)[4:8] == [
-            "tt-q1: tt-q1-oss1 rebooted under sanity",
+            "tt-q1: tt-q1-oss1 crashed under sanity",
             "tt-q1: sanity done in 30s: 3 pass, 0 fail, 0 skip; a node "
             "rebooted, so the machine is remade",
             "tt-q1: destroyed",

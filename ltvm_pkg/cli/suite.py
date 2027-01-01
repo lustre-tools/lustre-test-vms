@@ -978,7 +978,7 @@ def _add_queue_parser(
         "--create-wait",
         dest="create_wait",
         type=int,
-        default=1800,
+        default=None,
         metavar="SECONDS",
         help="How long create waits for host memory (default 1800)",
     )
@@ -1140,7 +1140,8 @@ def _add_queue_parser(
     _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
     sqp.set_defaults(
         func=cmd_suite_queue,
-        # For --resume, which names the options that it ignores.
+        # For --resume and --set, which name the options that they ignore.
+        # So each default is one that no one can give.
         option_defaults={
             a.dest: (a.option_strings[0], a.default)
             for a in sqp._actions
@@ -1253,11 +1254,12 @@ def _add_flake_parser(
     sfp.add_argument(
         "--hang-minutes",
         dest="hang_minutes",
-        type=float,
-        default=30,
+        type=_hang_minutes,
+        default=None,
         metavar="M",
-        help="A batch in which no iteration ends for M minutes is a hang: "
-        "a reproduction, frozen like a failure (default 30; 0: off)",
+        help="An iteration that runs for M minutes is a hang: a "
+        "reproduction, frozen like a failure (default: from what the "
+        "subtest usually takes, as `suite run --hang-minutes`; 0: off)",
     )
     sfp.add_argument(
         "--dump",

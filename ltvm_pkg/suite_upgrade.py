@@ -56,7 +56,7 @@ from . import deploy, suite_shape
 from .cli.util import EXIT_ERROR, EXIT_OK, split_json_error
 from .lustre_build import staging_path
 from .lustre_version import tree_version
-from .queue_base import stop_child
+from .queue_base import stop_child, write_whole
 from .queue_ops import NotOurs, Ops
 from .suite_run import Unreachable, _ssh
 from .vm_cluster import _cluster_staging_fresh
@@ -582,14 +582,13 @@ class Chain:
             t0 = time.monotonic()
             try:
                 self.run_step(step)
-            except StepFailed as e:
+            except (StepFailed, OSError) as e:
                 step.fail(str(e))
                 stop = f"{step.name} failed: {e}"
             step.seconds = round(time.monotonic() - t0)
             self.say(f"  {step.status}" + (step.reason and f": {step.reason}"))
             self.save()
-        self.save()
-        return all(s.status == PASSED for s in self.steps)
+        return self.save() and all(s.status == PASSED for s in self.steps)
 
     def report(self) -> dict[str, Any]:
         return {
@@ -601,10 +600,15 @@ class Chain:
             "steps": [asdict(s) for s in self.steps],
         }
 
-    def save(self) -> None:
-        tmp = self.out / f".{STATE}"
-        tmp.write_text(json.dumps(self.report(), indent=1) + "\n")
-        tmp.replace(self.out / STATE)
+    def save(self) -> bool:
+        """A full disk does not end the chain: the report is printed too."""
+        path = self.out / STATE
+        try:
+            write_whole(path, json.dumps(self.report(), indent=1) + "\n")
+        except OSError as e:
+            self.say(f"cannot write {path}: {e.strerror}")
+            return False
+        return True
 
 
 def _versions(step: Step) -> str:

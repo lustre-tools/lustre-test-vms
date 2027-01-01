@@ -209,7 +209,7 @@ class Deps(Bisect):
                     "id": key,
                     "tree": tree,
                     "only": only,
-                    "except": siblings_ran(order, only),
+                    "except": suite_plan.siblings(order, only),
                     "runs": int(rnd["runs"][key]),
                     "bisect": {"commit": self.commit, "case": key},
                 }
@@ -320,7 +320,7 @@ def deps_report(d: Deps) -> dict[str, Any]:
         result["sequence"] = seq
         result["only"] = " ".join(seq)
         result["except"] = " ".join(
-            siblings_ran(list(d.cfg.get("order") or []), seq)
+            suite_plan.siblings(list(d.cfg.get("order") or []), seq)
         )
     runs_by: dict[str, list[dict[str, Any]]] = {}
     for r in d.state.get("runs") or []:
@@ -486,13 +486,6 @@ def suite_order(repo: Path, sha: str, suite: str) -> list[str] | None:
         return suite_plan.list_subtests(Path(tmp), suite)
 
 
-def siblings_ran(order: list[str], only: list[str]) -> list[str]:
-    """The subtests ONLY would run beyond *only*: a bare number runs its
-    lettered subtests too.  They go in EXCEPT."""
-    ran = suite_plan.framework_only(order, " ".join(only))
-    return [t for t in ran if t not in only]
-
-
 def selection_env(suite: str, env: list[str]) -> str | None:
     """The first --env setting that would change which subtests run."""
     pre = suite.upper().replace("-", "_")
@@ -649,7 +642,6 @@ def cmd_bisect_subtests(args: argparse.Namespace) -> int:
     }
     held = queue_base._lock(bdir)
     d = Deps(bdir, state, args.json)
-    d.save()
     d.log(
         f"subtests in {bdir}: what {args.suite} {subtest} needs of "
         f"{len(cands)} earlier subtests, at {short(sha)}, on "

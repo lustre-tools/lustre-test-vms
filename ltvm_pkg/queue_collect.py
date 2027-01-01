@@ -394,9 +394,10 @@ class Collector:
         status: RunStatus | None,
     ) -> RunEnd:
         """Copy the results of a run without timewarp to the directory
-        chosen when it started."""
+        chosen when it started.  A run lost with a server has them on a
+        client that answers; without a status, its own node does not."""
         dest = self.q.qdir / att["dest"]
-        if verdict not in ("lost", "launch-failed"):
+        if verdict != "launch-failed" and (verdict != "lost" or status):
             try:
                 collected = self.q.ops.collect(vm, att["run_id"], dest)
             except suite_run.CollectionRejected:

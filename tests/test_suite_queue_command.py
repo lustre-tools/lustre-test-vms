@@ -253,6 +253,60 @@ class TestResume:
         )
         assert ran[0].cfg["job_timeout"] == 60.0
 
+    def test_set_names_them_too(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        qdir = _saved(tmp_path)
+        args = _parse(
+            *("--set", str(qdir), "--max-vms", "5", "--weight", "2"),
+            *("--create-wait", "1800"),
+        )
+        assert queue_command.cmd_suite_queue(args) == 0
+        assert capsys.readouterr().err == (
+            "note: --set changes the limits of a queue alone; "
+            "ignoring --create-wait, --weight\n"
+        )
+        saved = json.loads((qdir / queue_base.STATE).read_text())
+        assert saved["config"]["max_vms"] == 5
+        assert "weight" not in saved["config"]
+
+    def test_an_option_that_says_what_the_queue_has(
+        self,
+        tmp_path: Path,
+        ran: list[sq.Queue],
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        qdir = _saved(
+            tmp_path,
+            lustre_tree=str(tmp_path / "tree"),
+            target="rocky9",
+            keep_mounted=False,
+            create_opts=["--no-mac"],
+            deploy_opts=["--x"],
+            create_wait=20,
+        )
+        same = [
+            *("--lustre-tree", "tree", "--target", "rocky9"),
+            *("--no-keep-mounted", "--create-opt=--no-mac"),
+            *("--deploy-opt=--x", "--create-wait", "20"),
+        ]
+        args = _parse("--resume", str(qdir), *same)
+        assert queue_command.cmd_suite_queue(args) == 7
+        assert capsys.readouterr().err == ""
+        other = [
+            *("--lustre-tree", "tree2", "--target", "rocky10"),
+            *("--create-opt=--no-ksm", "--deploy-opt=--y"),
+            *("--create-wait", "1800"),
+        ]
+        args = _parse("--resume", str(qdir), *other)
+        assert queue_command.cmd_suite_queue(args) == 7
+        assert capsys.readouterr().err.endswith(
+            "ignoring --lustre-tree, --target, --create-opt, --deploy-opt, "
+            "--create-wait\n"
+        )
+
     def test_drops_no_option_in_silence(
         self,
         tmp_path: Path,
@@ -261,6 +315,9 @@ class TestResume:
     ) -> None:
         """Each one is refused, or named, or changes the queue."""
         defaults = _parse("sanity").option_defaults
+        # A default that can be given would be dropped.
+        for flag, default in defaults.values():
+            assert default in (None, False, []), flag
         # These act on a queue by themselves, or tell about one.
         for dest in ("resume", "status", "set_dir", "stop", "probe_host"):
             del defaults[dest]
@@ -303,19 +360,24 @@ class TestResume:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """One on several hosts is queue_hosts' to resume, as it is."""
-        (tmp_path / queue_hosts.HOSTS).write_text("{}")
+        qdir = _saved(tmp_path, mem=4096)
+        (qdir / queue_hosts.HOSTS).write_text("{}")
         monkeypatch.setattr(
             queue_hosts, "resume", lambda where, as_json: (where, as_json)
         )
-        where = str(tmp_path)
+        where = str(qdir)
         args = _parse("--resume", where, "--json")
         assert queue_command.cmd_suite_queue(args) == (where, True)
         for more in (["--max-vms", "4"], ["--no-fork"], ["--snapshots"]):
             said = _refused(capsys, _parse("--resume", where, *more))
             assert f"{more[0]}: this queue runs on several hosts" in said
-        args = _parse("--resume", where, "--slow")
+        said = _refused(
+            capsys, _parse("--resume", where, "--no-placed-skips-fail")
+        )
+        assert "--placed-skips-fail: this queue runs on several" in said
+        args = _parse("--resume", where, "--slow", "--mem", "4096")
         assert queue_command.cmd_suite_queue(args) == (where, False)
-        assert "ignoring --slow" in capsys.readouterr().err
+        assert capsys.readouterr().err.endswith("ignoring --slow\n")
         assert ran == []
 
 
@@ -391,13 +453,28 @@ class TestRefused:
         monkeypatch.setattr(mem_snapshot, "host_problems", lambda: problems)
         qdir = tmp_path / "q"
         words = ["sanity", "--snapshots", "--queue-dir", str(qdir)]
-        assert _dry(capsys, tree, *words)["config"]["snapshots"] is True
+        config = _dry(capsys, tree, *words)["config"]
+        assert (config["snapshots"], config["create_wait"]) == (True, 1800)
         said = _refused(capsys, _plan(tree, *words))
         assert "--snapshots: no rootless VMs" in said
         assert ran == [] and not qdir.exists()
         problems.clear()
         assert queue_command.cmd_suite_queue(_plan(tree, *words)) == 7
         assert ran[0].cfg["snapshots"] is True
+
+    def test_no_room_for_its_state(
+        self,
+        tree: Path,
+        ran: list[sq.Queue],
+        no_room: set[str],
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        no_room.add(queue_base.STATE)
+        words = ["sanity", "--queue-dir", str(tmp_path / "q")]
+        said = _refused(capsys, _plan(tree, *words))
+        assert "No space left on device" in said
+        assert ran == []
 
     def test_directory_in_use(
         self,

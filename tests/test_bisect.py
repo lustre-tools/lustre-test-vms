@@ -781,6 +781,86 @@ class TestRun:
             "fails on the good commit" in _report(tmp_path)["result"]["reason"]
         )
 
+    def _resumed(self, tmp_path: Path) -> int:
+        return bi.cmd_bisect_resume(
+            argparse.Namespace(
+                dir=str(tmp_path / "bisect"), ways=None, json=True
+            )
+        )
+
+    def test_nothing_starts_without_room_for_its_record(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        no_room: set[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        r, shas = repo
+        args = _args(tmp_path, r, good=shas[0], bad=shas[-1])
+        no_room.add(bi.STATE)
+        assert bi.cmd_bisect_commits(args) == bi.EXIT_ERROR
+        assert fake.builds == []
+        shutil.rmtree(tmp_path / "bisect")
+
+        # Then a disk that fills as the commits build, for the bisect's
+        # record of a queue or for the queue itself.
+        no_room.clear()
+        make = bi.Bisect.make_queue
+        full = [bi.STATE, queue_base.STATE]
+
+        def fill(self: bi.Bisect, *a: Any) -> Any:
+            no_room.clear()
+            no_room.update(full[:1])
+            return make(self, *a)
+
+        monkeypatch.setattr(bi.Bisect, "make_queue", fill)
+        assert bi.cmd_bisect_commits(args) == bi.EXIT_ERROR
+        assert "without a record" in self._log(tmp_path)
+        full.pop(0)
+        no_room.clear()
+        assert self._resumed(tmp_path) == bi.EXIT_ERROR
+        assert "cannot write its queue" in self._log(tmp_path)
+        assert fake.queues == []
+        full.clear()
+        no_room.clear()
+        assert self._resumed(tmp_path) == bi.EXIT_OK
+        assert _report(tmp_path)["result"]["first_bad"] == shas[17]
+
+    @pytest.mark.parametrize("name", [bi.STATE, bi.REPORT])
+    def test_no_room_for_the_result(
+        self,
+        tmp_path: Path,
+        repo: tuple[Path, list[str]],
+        fake: Fake,
+        no_room: set[str],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        name: str,
+    ) -> None:
+        """It is told, and the worktrees stay for the resume."""
+        r, shas = repo
+        finish = bi.Bisect.finish
+
+        def fill(self: bi.Bisect) -> int:
+            no_room.add(name)
+            return finish(self)
+
+        with monkeypatch.context() as m:
+            m.setattr(bi.Bisect, "finish", fill)
+            rc = bi.cmd_bisect_commits(
+                _args(tmp_path, r, good=shas[0], bad=shas[-1])
+            )
+        assert rc == bi.EXIT_ERROR and fake.removed == []
+        out = capsys.readouterr()
+        assert json.loads(out.out)["result"]["first_bad"] == shas[17]
+        assert f"ltvm bisect resume {tmp_path / 'bisect'}" in out.err
+        no_room.clear()
+        queues = len(fake.queues)
+        assert self._resumed(tmp_path) == bi.EXIT_OK
+        assert len(fake.queues) == queues and fake.removed
+        assert _report(tmp_path)["result"]["first_bad"] == shas[17]
+
     def test_resume_after_a_stop(
         self,
         tmp_path: Path,

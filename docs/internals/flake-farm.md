@@ -21,12 +21,19 @@ changed), skipped or infra.  Every iteration is its own results.yml
 entry under ONLY_REPEAT, so `batch_rows` counts them, with the
 framework's setup and cleanup entries left out.
 
-`follow` waits in `WAIT_WINDOW` windows; between them it reads the live
-count (`suite_run.iteration_counts`), checks the farm's stop flag (and
+`follow` waits in `WAIT_WINDOW` windows.  Between them it asks for the
+run's status, which has the live count, checks the farm's stop flag (and
 stops the run's session with `suite_run.stop_run` when the rule says
-so), and treats a node whose QEMU is gone, or that is silent for
-`LOST_SECONDS`, as a lost machine.  That includes a cluster server dying
-under a run that goes on waiting on its client.
+so), and asks a `suite_watch.Watch` whether the run is over, as the
+queue does
+([suite-run.md](suite-run.md#hangs-and-crashes-under---wait)).  A batch
+that the farm has stopped is not taken as hung.
+
+A hang, a crash, and a failure whose results did not come back are
+named by `Farm.last_subtest`, which asks `queue_collect.what_ran`, as the
+queue does, for the last step that the run was seen in.  A step that the
+farm does not select has no name ("?"): the suite's cleanup, or a subtest
+that `SANITY_ONLY` adds.
 
 ## Freezing a failure
 
@@ -35,8 +42,8 @@ A failure or crash goes to `Farm.freeze`: collect with debug logs,
 node (one at a time, `dump_lock`).  The machine is marked `keep` before
 any of that can fail, and nothing destroys a kept machine.  A frozen
 worker is replaced by a new machine (`Farm.replace`) while the rule
-wants more reproductions.  A batch in which no iteration ends for
-`--hang-minutes` is a hang, frozen too.  A stop the farm sent counts
+wants more reproductions.  A hang (the Watch's `timeout`) is frozen too.
+A stop the farm sent counts
 only when the run did not end on its own first (rc 111 or 0), so a
 failure that raced the stop is kept.
 
@@ -59,9 +66,11 @@ or its event to farm.json, so no error in those loses the reproduction.
 
 A bare number's stop list (`stop_list`) has the number with one or two
 lower case letters, and the names that `suite_run.deployed_subtests`
-finds on the machine.  It is read once per deployment.  When that fails
-the batch goes on with the letters alone, the log says so, and the next
-batch tries again.
+finds on the machine.  They are read once per deployment (`listed`).  When
+that fails the batch goes on with the letters alone, the log says so, and
+the next batch tries again.  `number_of` counts a number's subtests, those
+listed and those with a result, to size a batch and to tell whether all
+iterations are of one subtest, which `flake_stats.rate` asks.
 
 One runner per directory (`flock` on `.runner.lock`); `--thaw` during a
 run goes through `control.json`, and thaw checks each node's QEMU pid

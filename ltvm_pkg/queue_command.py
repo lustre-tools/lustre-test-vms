@@ -38,16 +38,25 @@ from . import (
 )
 from .qemu_run import die
 from .queue_base import (
-    LOG,
     STATE,
+    SUMMARY,
     _lock,
     _named_roles,
     control_values,
     job_shape,
     stop_child,
+    write_whole,
 )
-from .queue_control import cmd_queue_set, cmd_queue_status, cmd_queue_stop
-from .queue_job import read_state
+from .queue_control import (
+    LIMITS,
+    RESUMED,
+    cmd_queue_set,
+    cmd_queue_status,
+    cmd_queue_stop,
+    note_resumed,
+    options_given,
+)
+from .queue_job import dumps, read_state
 from .queue_ops import Ops
 from .queue_plan import (
     QueuePlan,
@@ -451,7 +460,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
         "hang_minutes": getattr(args, "hang_minutes", None),
-        "create_wait": args.create_wait,
+        "create_wait": 1800 if args.create_wait is None else args.create_wait,
         "max_clusters": max_clusters,
         "placed_skips_fail": bool(placed),
         "require": getattr(args, "require", None) or suite_require.DEFAULT_MODE,
@@ -620,27 +629,6 @@ def refuse_new_plan(args: argparse.Namespace) -> None:
         )
 
 
-def note_ignored(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
-    """Name the options that were given and that --resume does nothing
-    with, unless they say what the queue (*cfg*) has."""
-    taken = {"resume", *(dest for _flag, dest in _RESUME_CHANGES)}
-    ignored = [
-        flag
-        for dest, (flag, default) in getattr(
-            args, "option_defaults", {}
-        ).items()
-        if dest not in taken
-        and getattr(args, dest) not in (default, cfg.get(dest))
-    ]
-    if ignored:
-        print(
-            "note: --resume keeps the queue's own settings; ignoring "
-            + ", ".join(ignored),
-            file=sys.stderr,
-            flush=True,
-        )
-
-
 def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
     """Put what --resume may change into the queue's config, and refuse
     the other settings unless they are the queue's own."""
@@ -684,22 +672,21 @@ def resume_queue(args: argparse.Namespace) -> int:
     from . import queue_hosts
 
     refuse_new_plan(args)
-    if queue_hosts.is_spread(args.resume):
-        for flag, dest in _RESUME_CHANGES:
-            value = getattr(args, dest, None)
-            if value is not None and value is not False:
-                die(
-                    f"{flag}: this queue runs on several hosts; change "
-                    f"its limits with --set {args.resume}, and give "
-                    "--resume alone"
-                )
-        note_ignored(args, {})
-        return queue_hosts.resume(args.resume, args.json)
     qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
     try:
         saved = read_state(qdir / STATE)
     except (OSError, ValueError) as e:
         die(f"cannot read {qdir / STATE}: {e}")
+    if queue_hosts.is_spread(args.resume):
+        for dest, (flag, _value) in options_given(args).items():
+            if dest in (*LIMITS, *RESUMED):
+                die(
+                    f"{flag}: this queue runs on several hosts; change "
+                    f"its limits with --set {args.resume}, and give "
+                    "--resume alone"
+                )
+        note_resumed(args, saved["config"])
+        return queue_hosts.resume(args.resume, args.json)
     _resolve_create_options(saved["config"])
     shapes = saved["config"].get("shapes") or {}
     for name in sorted({job_shape(j) for j in saved["jobs"]}):
@@ -709,7 +696,7 @@ def resume_queue(args: argparse.Namespace) -> int:
             except suite_shape.ShapeError as e:
                 die(f"cannot resume {qdir}: {e}")
     change_resumed(args, saved["config"])
-    note_ignored(args, saved["config"])
+    note_resumed(args, saved["config"])
     # Written before the resource scheduler, or by the bisect of such an
     # ltvm on another host.  Its jobs, runs and caps mean the same here.
     old = "resource_target" not in saved["config"]
@@ -800,7 +787,10 @@ def start_queue(
             f"--prefix, or destroy it ({' '.join(taken)})"
         )
     held = _lock(qdir)
-    q.save()
+    try:
+        write_whole(qdir / STATE, dumps(q.state))
+    except OSError as e:
+        die(f"cannot write the queue in {qdir}: {e.strerror}")
     write_exclusions(qdir, plan.exclusions)
     if not args.json:
         plan.show()
@@ -899,25 +889,6 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     return start_queue(args, plan, found)
 
 
-# What --resume may change of a queue of this host.
-_RESUME_CHANGES = (
-    ("--max-vms", "max_vms"),
-    ("--max-clusters", "max_clusters"),
-    ("--resource-target", "resource_target"),
-    ("--disk-floor", "disk_floor"),
-    ("--weight", "weight"),
-    ("--hang-minutes", "hang_minutes"),
-    ("--no-fork", "no_fork"),
-    ("--require", "require"),
-    ("--placed-skips-fail", "placed_skips_fail"),
-    ("--snapshots", "snapshots"),
-    ("--full-results", "full_results"),
-    ("--timewarp", "timewarp"),
-    ("--timewarp-budget", "timewarp_budget"),
-    ("--timewarp-vcpus", "timewarp_vcpus"),
-)
-
-
 def write_exclusions(qdir: Path, rows: list[dict[str, Any]]) -> None:
     if rows:
         (qdir / "pre-run-results.json").write_text(
@@ -939,11 +910,32 @@ def machines_in_the_way(q: Queue) -> list[str]:
 
 
 def _run(q: Queue, held: Any) -> int:
-    with stoppable():
-        return _run_held(q, held)
+    try:
+        with stoppable():
+            return _run_held(q)
+    finally:
+        held.close()
 
 
-def _run_held(q: Queue, held: Any) -> int:
+def publish(
+    files: queue_base.RunnerFiles, saved: bool, summary: dict[str, Any]
+) -> bool:
+    """Write summary.json, by which another host knows that the queue has
+    ended.  Not unless its state is *saved*: what that host copies back
+    must have the end too.  False, and it says so, when the disk has no
+    room for both, which leaves the queue to --resume."""
+    if saved and files.write(SUMMARY, json.dumps(summary, indent=1)):
+        return True
+    print(
+        f"error: no room in {files.directory} for how the queue ended.  "
+        "Free some, and write it with: ltvm suite queue --resume "
+        f"{files.directory}",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _run_held(q: Queue) -> int:
     # It is there only when the queue has ended.
     (q.qdir / suite_results.FILE).unlink(missing_ok=True)
     q.disk = DiskWatch.for_queue(q)
@@ -989,12 +981,7 @@ def _run_held(q: Queue, held: Any) -> int:
             f"Continue with: ltvm suite queue --resume {q.qdir}"
             + (f"\n  or give up: {'; '.join(give_up)}" if give_up else "")
         )
-        print(f"\n{msg}", file=sys.stderr)
-        try:
-            with open(q.qdir / LOG, "a") as f:
-                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-        except OSError:
-            pass
+        q.log(msg)
         return EXIT_ERROR
     finally:
         if q.registration is not None:
@@ -1004,15 +991,15 @@ def _run_held(q: Queue, held: Any) -> int:
         q.disk.stop()
         q.forks.close()
         fork_idle.schedule(q.forks.cache)
-        held.close()
     with q.lock:
         q.state["finished"] = queue_base.now()
-        q.save()
+        saved = q.save()
     summary = summarize(q.qdir, q.state)
-    (q.qdir / "summary.json").write_text(json.dumps(summary, indent=1))
-    suite_results.write(q.qdir)
+    published = publish(q.files, saved, summary)
+    if published:
+        suite_results.write(q.qdir)
     if q.use_json:
         print(json.dumps(summary, indent=2))
     else:
         print_summary(summary)
-    return queue_exit(summary)
+    return queue_exit(summary) if published else EXIT_ERROR

@@ -284,4 +284,5 @@ and a `--shape` whose target is not `--target` too.  At the end the
 worktrees are removed (`--keep-worktrees` keeps them) and `report.json`
 written: result, confidence, per commit verdict, tally, build and runs
 (with each run's results directory), and per round its wall time,
-longest build and longest queue.
+longest build and longest queue.  With no room for the report or the
+state the worktrees stay, the command fails, and `resume` writes them.

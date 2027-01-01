@@ -31,9 +31,6 @@ from .queue_mounts import Mounts, RestoreLost, run_key
 from .queue_state import QueueState
 from .suite_run import RunStatus, Unreachable
 
-# How long a node may not answer before its job is lost.  A crash,
-# dumped and rebooted, is back well inside it.
-LOST_SECONDS = 600
 TERMINAL_RECOVERY_SECONDS = 60
 
 
@@ -46,7 +43,6 @@ class Attempts:
         self.q = q
         self.mounts = mounts
         self.collector = collector
-        self.lost_seconds = LOST_SECONDS
 
     def launch(self, vm: str, job: Job) -> Outcome | None:
         """Start the job's next attempt on *vm*; an Outcome when it could
@@ -181,7 +177,7 @@ class Attempts:
                 verdict = "evicted"
                 break
             if self.q.paused(vm):
-                run.lost_since = None
+                run.watch.forgive()
                 self.q.sleep(1)
                 continue
             if run.needs_stop:
@@ -211,44 +207,36 @@ class Attempts:
                 run.needs_stop = att.get("clock_stop_requested", False)
                 if self.q.evicted(vm) or self.q.paused(vm):
                     continue
-                run.lost_since = run.lost_since or queue_base.now()
-                if queue_base.now() - run.lost_since > self.lost_seconds:
-                    self.q.log(f"{vm}: lost ({e})")
-                    verdict = "lost"
+                if verdict := run.unanswered(str(e)):
+                    run.status = None
                     break
                 self.q.sleep(RETRY_PAUSE)
                 continue
-            run.lost_since = None
+            end = run.watch.see(status, run.paused())
             run.remember_reboot(status)
             run.remember_ack(status)
-            if status is None:
-                if att.get("clock_stop_requested"):
+            if att.get("clock_stop_requested"):
+                if status is None:
                     self.q.drop_attempt(job)
                     return Outcome("unstarted", rebuild=True)
-                verdict = "vanished"
-                break
-            if att.get("clock_stop_requested") and not status.clock_stopped:
-                if status.state != "running":
-                    verdict = run.ended_unconfirmed()
-                    break
-                run.needs_stop = True
-                continue
-            run.remember_progress(status.current, status.test_started)
-            run.log_crashes(status)
-            if status.state == "done":
-                if att.get("timewarp_requested"):
-                    ended = run.settle()
-                    if isinstance(ended, Outcome):
-                        return ended
-                    verdict = ended
+                if not status.clock_stopped:
+                    if status.state != "running":
+                        verdict = run.ended_unconfirmed()
+                        break
+                    run.needs_stop = True
                     continue
-                verdict = "done"
-                break
-            if status.state == "died" or status.rebooted:
-                verdict = "crash" if status.rebooted else "died"
-                break
-            if ended := run.watched(status):
-                verdict = ended
+            if status is not None:
+                run.remember_progress(status.current, status.test_started)
+                run.log_power(status)
+            if end:
+                run.log_end(end)
+                if end.verdict == "done" and att.get("timewarp_requested"):
+                    ended_as = run.settle()
+                    if isinstance(ended_as, Outcome):
+                        return ended_as
+                    verdict = ended_as
+                    continue
+                verdict = end.verdict
                 break
             if run.over_limit():
                 verdict = "timeout"
@@ -294,8 +282,6 @@ class FollowedRun:
         self.needs_stop: bool = self.att.get("clock_stop_requested", False)
         self.stop_attempted = False
         self.limit = attempts.job_timeout(job)
-        # When the node stopped answering; None while it does.
-        self.lost_since: float | None = None
         self.status: RunStatus | None = None
         # The framework's lines that showed the run at its furthest.
         self.live: log_cuts.Cuts | None = None
@@ -307,6 +293,7 @@ class FollowedRun:
             marks=marks,
             minutes=q.cfg.get("hang_minutes"),
             clock=queue_base.now,
+            gone=lambda: q.ops.nodes_down(vm),
         )
         # Set when a timewarp run is first seen done.
         self.terminal_deadline: float | None = None
@@ -314,9 +301,7 @@ class FollowedRun:
     def remember_progress(self, lines: str, at: int | None = None) -> None:
         """Keep *lines* of the suite's output when they show more of the
         run than was seen before.  *at* is when the last was printed."""
-        seen = log_cuts.scan(lines.encode(), console=False)
-        if at and seen.cuts:
-            seen.cuts[-1].epoch = at
+        seen = run_end.heard(lines, at)
         self.live = run_end.both(seen, self.live, self.job.suite)
 
     def remember_reboot(self, found: RunStatus | None) -> None:
@@ -330,14 +315,8 @@ class FollowedRun:
                 if self.att.pop("cleanup_unconfirmed", None):
                     self.q.save()
 
-    def log_crashes(self, status: RunStatus) -> None:
+    def log_power(self, status: RunStatus) -> None:
         q, vm, job, att = self.q, self.vm, self.job, self.att
-        if status.rebooted:
-            # On a cluster the run lives on a client: a server that
-            # crashed and came back leaves it going, or ends it.
-            with q.lock:
-                att["rebooted"] = list(status.rebooted)
-            q.log(f"{vm}: {', '.join(status.rebooted)} rebooted under {job.id}")
         if status.crashed_off and "crashed_off" not in att:
             with q.lock:
                 att["crashed_off"] = list(status.crashed_off)
@@ -347,36 +326,37 @@ class FollowedRun:
                 f"power: no host power service in reach"
             )
 
+    def log_end(self, end: suite_watch.End) -> None:
+        """Keep and log what the run's verdict does not say: the nodes
+        that crashed (a server that did leaves the run going, or ends it),
+        the subtest that hung, the node that went."""
+        q, vm, job, att = self.q, self.vm, self.job, self.att
+        if end.verdict == "lost":
+            q.log(f"{vm}: lost ({end.why})")
+        elif end.nodes:
+            with q.lock:
+                att["rebooted"] = list(end.nodes)
+            q.log(f"{vm}: {', '.join(end.nodes)} crashed under {job.id}")
+        elif end.verdict == "timeout":
+            with q.lock:
+                att["hung"] = end.why
+            q.log(f"{vm}: {job.id} hung: {end.why}")
+
+    def unanswered(self, why: str) -> str:
+        end = self.watch.unanswered(why, self.paused())
+        if end:
+            self.log_end(end)
+        return end.verdict if end else ""
+
+    def paused(self) -> float:
+        return paused_seconds(self.att, queue_base.now())
+
     def deadline(self) -> float:
         """When the job is over its limit, by the time paused so far."""
-        paused = paused_seconds(self.att, queue_base.now())
-        return float(self.att["started"] + self.limit + paused)
+        return float(self.att["started"] + self.limit + self.paused())
 
     def over_limit(self) -> bool:
         return queue_base.now() > self.deadline()
-
-    def watched(self, status: RunStatus) -> str:
-        """The verdict on a run that goes on with a node of its cluster
-        crashed, or in a subtest that has gone on for too long; else ""."""
-        why = self.watch.look(
-            status.current,
-            status.test_started,
-            paused_seconds(self.att, queue_base.now()),
-        )
-        if self.watch.panicked:
-            down = sorted(self.watch.panicked)
-            with self.q.lock:
-                self.att["rebooted"] = down
-            self.q.log(
-                f"{self.vm}: {', '.join(down)} crashed under {self.job.id}"
-            )
-            return "crash"
-        if not why:
-            return ""
-        with self.q.lock:
-            self.att["hung"] = why
-        self.q.log(f"{self.vm}: {self.job.id} hung: {why}")
-        return "timeout"
 
     def verification_expired(self) -> bool:
         """Is the time up to have a timewarp run's end, or its stopped
@@ -413,22 +393,20 @@ class FollowedRun:
         self.remember_ack(status)
         if status is not None and status.clock_stopped:
             self.needs_stop = False
-            self.lost_since = None
+            self.watch.forgive()
             return ""
         if status is not None and status.state != "running":
             return self.ended_unconfirmed()
         if status is not None:
-            self.lost_since = None
+            self.watch.forgive()
             if self.over_limit():
                 return "timeout"
             q.sleep(RETRY_PAUSE)
             return ""
-        self.lost_since = self.lost_since or queue_base.now()
         if self.verification_expired():
             return "verification-failed"
-        if queue_base.now() - self.lost_since > self.attempts.lost_seconds:
-            q.log(f"{vm}: no clock stop acknowledgement for {rid}")
-            return "lost"
+        if lost := self.unanswered(f"no clock stop acknowledgement for {rid}"):
+            return lost
         q.sleep(RETRY_PAUSE)
         return ""
 

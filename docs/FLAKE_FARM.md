@@ -69,7 +69,8 @@ runs each `--batch` times in turn, in the suite's order (auster's
 `--only` selects, it does not order).  A bare number (`56`) selects
 its lettered subtests, and the farm stops on any of them: on those with
 one or two lower case letters, and on the other names (`27Ca`) that it
-finds in the suite's script on the machine.
+finds in the suite's script on the machine.  Each of them counts as a
+subtest: `--iterations 100` of a number with four runs each 25 times.
 
 **On a failure** the worker stops at once and, while the guest still
 runs, copies the batch with its debug logs to `frozen/<machine>/auster/`
@@ -99,10 +100,14 @@ architecture from the vmlinux).  Reading any dump needs QEMU's
 `vmcoreinfo` device, which every ltvm VM now has: a VM started before
 that change must be restarted before its dump is readable.
 
-**A crash** (a node rebooted during the batch: its boot_id changed) is
+**A crash** (a node rebooted during the batch: its boot_id changed, or
+its console has a panic) is
 a reproduction too, counted apart from failures and as one iteration
-(the one that crashed).  **A hang** is a batch in which no iteration
-ended for `--hang-minutes` (default 30; 0 turns it off): test-framework
+(the one that crashed).  **A hang** is an iteration that runs far past
+what the subtest usually takes: 10 times that, at least 30 minutes and
+at most an hour over it, and less once a kernel reports a blocked task,
+as for `suite run --wait`.  `--hang-minutes M` sets the limit yourself,
+and 0 turns it off.  test-framework
 checks `ONLY_MINUTES` only between iterations, so a hung subtest would
 never end its batch.  It is frozen like a failure, with the run still
 going in the guest.  A crashed node is frozen like a failure too.  The
