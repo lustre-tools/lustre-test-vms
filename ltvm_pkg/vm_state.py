@@ -1499,33 +1499,28 @@ class ClusterInfo:
             raise ClusterNotFound(name)
         try:
             data = json.loads(path.read_text())
-        except (ValueError, OSError) as e:
-            # Corrupt cluster state file -- surface a clean error instead
-            # of a raw JSONDecodeError traceback so the user can see what
-            # to do (delete or restore the file).
+            if not isinstance(data, dict) or "nodes" not in data:
+                raise ValueError("missing 'nodes'")
+            if not isinstance(data["nodes"], list):
+                raise ValueError("'nodes' is not a list")
+            return ClusterInfo(
+                name=data.get("name", name),
+                nodes=data["nodes"],
+                owner_id=data.get("owner_id"),
+                ip_family=data.get("ip_family", ""),
+                ost_count=int(data.get("ost_count", 0) or 0),
+                fstype=str(data.get("fstype", "") or ""),
+                fstypes=dict(data.get("fstypes") or {}),
+                mdt_placement=str(data.get("mdt_placement", "") or ""),
+            )
+        except (ValueError, TypeError, OSError) as e:
+            # A truncated, hand-edited or newer file: an error that says
+            # what to do, not a traceback from deep inside a listing.
             raise RecordError(
                 f"corrupt cluster state at {path}: {e}\n"
-                f"  remove the file and recreate the cluster with `ltvm cluster create`"
-            )
-        if not isinstance(data, dict) or "nodes" not in data:
-            # Same contract as the JSON case above: a truncated or
-            # hand-edited .cluster file must produce an actionable
-            # error, not a bare KeyError from deep inside a listing.
-            raise RecordError(
-                f"corrupt cluster state at {path}: missing 'nodes'\n"
                 f"  remove the file and recreate the cluster with "
                 f"`ltvm cluster create`"
-            )
-        return ClusterInfo(
-            name=data.get("name", name),
-            nodes=data["nodes"],
-            owner_id=data.get("owner_id"),
-            ip_family=data.get("ip_family", ""),
-            ost_count=int(data.get("ost_count", 0) or 0),
-            fstype=str(data.get("fstype", "") or ""),
-            fstypes=dict(data.get("fstypes") or {}),
-            mdt_placement=str(data.get("mdt_placement", "") or ""),
-        )
+            ) from e
 
     @staticmethod
     def all_names() -> list[str]:
@@ -1575,9 +1570,16 @@ class ClusterInfo:
                     ", ".join(extra),
                 )
             try:
-                out.append(
-                    ClusterNode(**{k: v for k, v in n.items() if k in known})
-                )
+                node = ClusterNode(**{k: v for k, v in n.items() if k in known})
+                for key, kind in (
+                    ("name", str),
+                    ("roles", list),
+                    ("mdt_disks", int),
+                    ("ost_disks", int),
+                ):
+                    if not isinstance(value := getattr(node, key), kind):
+                        raise TypeError(f"a node's {key!r} is {value!r}")
+                out.append(node)
             except TypeError as e:
                 raise RecordError(
                     f"corrupt cluster state for {self.name!r}: {e}"

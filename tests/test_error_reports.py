@@ -4,6 +4,7 @@ cannot use: an exit code and one error message, JSON under --json."""
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Iterator
 
@@ -154,6 +155,30 @@ def test_a_record_that_does_not_load(
         assert _run(command, capsys, monkeypatch) == (0, text, "")
         return
     assert str(record) in _one_error(command, capsys, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"nodes": None},
+        {"nodes": {}},
+        {"nodes": ["x1"]},
+        {"nodes": [{"name": 1, "roles": ["oss"]}]},
+        {"nodes": [{"name": "x1", "roles": None}]},
+        {"nodes": [{"name": "x1", "roles": ["oss"], "ost_disks": "two"}]},
+        {"nodes": [], "ost_count": "two"},
+        {"nodes": [], "fstypes": "zfs"},
+    ],
+    ids=str,
+)
+def test_a_field_of_the_wrong_type(
+    fields: dict[str, object],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (vm_state.SOCKETS / "x1.cluster").write_text(json.dumps(fields))
+    error = _one_error(["cluster status"], capsys, monkeypatch)
+    assert "corrupt cluster state" in error
 
 
 @pytest.mark.parametrize(
