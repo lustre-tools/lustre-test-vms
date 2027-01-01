@@ -863,7 +863,7 @@ class TestCompileOnly:
         cmd = got["cmd"]
         script = cmd[-1]
         assert 'make -j"$JOBS"' in script
-        assert "make install" not in script
+        assert "/ltvm-install.sh" not in " ".join(cmd)
         assert "/staging" not in script
         assert not any(a.endswith(":/staging") for a in cmd)
         assert not (tree / ".ltvm-staging").exists()

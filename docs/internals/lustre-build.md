@@ -138,6 +138,14 @@ otherwise one that cannot get `min_jobs` waits in line, printing who
 holds what every ten minutes. What the first in line wants is left for
 it.
 
+A small rebuild (below) skips `SETTLE_SECONDS`, which was a fifth of its
+time, and takes at most half of `max_jobs`, so that a build started with
+it still finds room.
+
+Whether podman can limit memory is read from this process's
+`cgroup.controllers`, the file podman itself reads.  `podman info` is
+asked only where that does not say yes: it takes 0.5 to 1 s.
+
 `--jobs` and `LTVM_KERNEL_JOBS` are granted as given and wait until they
 fit. `container_command` puts JOBS and OMP_NUM_THREADS (coreutils nproc
 follows it, which keeps Lustre configure's `TEST_JOBS` probes inside the
@@ -237,6 +245,71 @@ other than the build about to run.  So switching targets
 in one source tree distcleans on each switch, and staying
 on one target never does.  autogen + configure re-run on
 a narrower condition still (`_needs_reconfigure`).
+
+### What a rebuild installs
+
+`make install` copies some 1,000 files and 400 MB, which took longer
+than all of make in a build with nothing to compile.
+`ltvm_pkg/lustre-install-inner.sh` does the install, in the build
+container.
+
+**`changed`** copies only the modules whose content changed.  It is
+tried when the staging holds this same build's last install
+(`_staging_is_last_install`: the same kernel, config, exports, vmlinux
+and configure flags, by the staging's meta) and configure did not run.
+It lists the files in the tree whose change time is later than
+`.ltvm-installed`, a marker in the staging, and does a full install
+unless it knows every one of them:
+
+- a module that is staged is copied, if it differs
+- a file in the staged-sources manifest (a script, a man page, a header)
+  is left to the host, which runs `staging_sources.refresh` afterwards
+- sources and compiler output are not installed, so they are skipped
+- the mount plugins (`lustre/utils/*.so`) are compared with the staged
+  ones: every make relinks them, because their rules name a `.la` that
+  they never create
+- anything else (a program, a library, a new header, a Makefile) means a
+  full install, and so does an installed source that is gone
+
+So a file nobody thought of costs time and is not missed.
+
+It relies on two things about Lustre's `make install`, and checks both on
+the tree itself, so that a change in Lustre turns the shortcut off
+rather than shipping a wrong module.  After each full install the script
+compares every staged module with the one built, and leaves the marker
+only if all are plain copies with mode 0644 and no two have one name (an
+external o2ib and the in-kernel one both make a `ko2iblnd.ko`).  Before
+each shortcut it looks for staged files of the kinds it skips, and
+refuses if there is one that is no copy of a source.
+`LTVM_INSTALL_CHANGED=0` turns the shortcut off.
+
+**`all`** is `make install` into an emptied staging.  Automake visits
+the subdirectories one by one, so the script runs `lustre/tests`,
+`Documentation` and the top directory beside the others.  `lib`,
+`lnet/utils` and `lustre/utils` stay in order, because liblustreapi is
+relinked against what the first two install.  If that fails, it empties
+the staging again and runs plain `make install`.
+
+**2.17.0 and before** have another layout (`lustre` and `lnet`
+themselves in `SUBDIRS`, not `lustre/tests`).  They get plain `make
+install` every time and never the marker, so neither the shortcut nor a
+small rebuild applies to them.
+
+Change times, not modification times: a file copied in with its old
+mtime counts.  The marker is written in the container, on the clock that
+stamps what make writes.  It goes away before the first copy, and when a
+source was saved during the build, since that build's output is then
+dated back.
+
+### Small rebuilds
+
+When the staging holds this build's last install, and only a few `.c`
+files, test scripts or man pages were edited since
+(`_little_to_compile`), the build skips the slot's
+settling wait and runs ccache in depend mode.  An edited file misses the
+cache, and depend mode then does not run the preprocessor first to look
+for the same code under another path or version.  Other builds keep that
+lookup, which is what makes a fresh tree's build cheap.
 
 ## The configure cache
 

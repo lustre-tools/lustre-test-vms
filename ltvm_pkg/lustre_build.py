@@ -957,6 +957,11 @@ COMPILED_MARKER = ".ltvm-compiled"
 # killed.  Emptied, not deleted: that would touch the tree's directory,
 # which deploy takes for an edit.
 UNFINISHED_MARKER = ".ltvm-unfinished"
+# In a staging: what lustre-install-inner.sh leaves when it has installed
+# all that make had built, and the next build may add only what changed.
+INSTALLED_MARKER = ".ltvm-installed"
+INSTALL_SCRIPT = Path(__file__).parent / "lustre-install-inner.sh"
+INSTALL_MOUNT = "/ltvm-install.sh"
 # On a build's container: the tree it builds.
 TREE_LABEL = "ltvm.lustre-tree"
 _COMPILER_OUTPUT = (
@@ -1127,9 +1132,9 @@ def _invalidate_stale_ldiskfs(lustre_tree: Path) -> None:
         pass
 
 
-def _source_edited_since(lustre_tree: Path, since_ns: int) -> str | None:
-    """A source file modified after *since_ns*, if any.  Only files git
-    tracks count: the build writes many others in the tree."""
+def _sources_edited_since(lustre_tree: Path, since_ns: int) -> Iterator[str]:
+    """The source files modified after *since_ns*.  Only files git tracks
+    count: the build writes many others in the tree."""
     from .staging_sources import tracked_files
 
     for rel in sorted(tracked_files(lustre_tree) or ()):
@@ -1138,8 +1143,30 @@ def _source_edited_since(lustre_tree: Path, since_ns: int) -> str | None:
         except OSError:
             continue
         if not stat.S_ISDIR(st.st_mode) and st.st_mtime_ns > since_ns:
-            return rel
-    return None
+            yield rel
+
+
+def _source_edited_since(lustre_tree: Path, since_ns: int) -> str | None:
+    """A source file modified after *since_ns*, if any."""
+    return next(_sources_edited_since(lustre_tree, since_ns), None)
+
+
+def _little_to_compile(lustre_tree: Path, host_staging: Path) -> bool:
+    """Whether the sources edited since *host_staging* was built come to a
+    few compiles: no header or build file, which many objects depend on."""
+    try:
+        built = (host_staging / ".ltvm-staging-stamp").stat().st_mtime_ns
+    except OSError:
+        return False
+    n = 0
+    for rel in _sources_edited_since(lustre_tree, built):
+        if rel.endswith(".c"):
+            n += 1
+        elif not rel.endswith((".sh", ".ltsh")) and not rel.startswith(
+            "Documentation/"
+        ):
+            return False
+    return n <= build_budget.MIN_JOBS
 
 
 @contextlib.contextmanager
@@ -2022,8 +2049,11 @@ else
 fi"""
 
 
-def _make_command(xinfo: CrossInfo | None, args: str) -> str:
-    """`make` with *args*, its libtool noise dropped."""
+def _make_command(
+    xinfo: CrossInfo | None, args: str, program: str = "make"
+) -> str:
+    """`make`, or a *program* that takes make's arguments, with *args*,
+    its libtool noise dropped."""
     make_cross = ""
     if xinfo:
         make_cross = f" ARCH={xinfo.kbuild_arch} CROSS_COMPILE={xinfo.triple}-"
@@ -2047,7 +2077,7 @@ def _make_command(xinfo: CrossInfo | None, args: str) -> str:
         " 2> >(trap '' INT; "
         "awk '!/libtool: warning: .* has not been installed/' >&2)"
     )
-    return f"make{make_cross} {args}{libtool_silent}{noise_filter}"
+    return f"{program}{make_cross} {args}{libtool_silent}{noise_filter}"
 
 
 def _compile_steps(
@@ -2084,24 +2114,21 @@ fi""")
 
 
 def _install_steps(
-    xinfo: CrossInfo | None, kver: str, *, kfabric: bool
+    xinfo: CrossInfo | None, kver: str, *, kfabric: bool, update: bool
 ) -> list[str]:
     """Install into /staging (bind-mounted from
     <lustre_tree>/.ltvm-staging/<target>[/<arch>]/) so build artifacts
     stay outside the autotools tree but still inside the user's lustre
     tree -- which means they're naturally per-user on a multi-user
     host with no extra namespacing.
+
+    With *update* the staging holds this build's last install, and only
+    the modules made since are copied, if nothing else changed.
     """
     from . import lnd_deps
 
-    steps = [
-        # The glob misses the dotfiles that call this staging good.
-        (
-            "rm -rf /staging/.ltvm-staging-stamp "
-            "/staging/.ltvm-staging-meta.json /staging/*"
-        ),
-        _make_command(xinfo, 'install DESTDIR=/staging -j"$JOBS"'),
-    ]
+    run = f"/bin/bash {INSTALL_MOUNT}"
+    steps = [_make_command(xinfo, '-j"$JOBS"', f"{run} all")]
     if kfabric:
         # kkfilnd needs kfabric.ko to load; ship it where its own
         # `make install` puts it (INSTALL_MOD_DIR=kfabric).
@@ -2109,6 +2136,8 @@ def _install_steps(
             f"install -D -m 644 {lnd_deps.KFI_MOUNT}/kfabric.ko "
             f"/staging/lib/modules/{kver}/extra/kfabric/kfabric.ko"
         )
+    if update:
+        steps = [f"if ! {run} changed; then", *steps, "fi"]
     return steps
 
 
@@ -2124,6 +2153,7 @@ def _build_script(
     compiled_token: str | None,
     kver: str,
     kfabric: bool,
+    update: bool,
 ) -> str:
     """The shell script the build container runs.
 
@@ -2150,7 +2180,7 @@ def _build_script(
             *(
                 []
                 if compiled_token
-                else _install_steps(xinfo, kver, kfabric=kfabric)
+                else _install_steps(xinfo, kver, kfabric=kfabric, update=update)
             ),
         ]
     )
@@ -2253,6 +2283,7 @@ def _podman_argv(
     host_staging: Path | None,
     cross: _CrossBuild | None,
     input_mounts: list[str],
+    small: bool,
 ) -> list[str]:
     """The ``podman run`` that runs *script* on *lustre_tree*.
 
@@ -2288,7 +2319,16 @@ def _podman_argv(
             if cross and cross.sysroot_dir
             else []
         ),
-        *(["-v", f"{host_staging}:/staging"] if host_staging else []),
+        *(
+            [
+                "-v",
+                f"{host_staging}:/staging",
+                "-v",
+                f"{INSTALL_SCRIPT}:{INSTALL_MOUNT}:ro",
+            ]
+            if host_staging
+            else []
+        ),
         "-v",
         f"{ccache_src}:/ccache",
         *(
@@ -2298,6 +2338,10 @@ def _podman_argv(
             if ccache_is_volume
             else []
         ),
+        # An edited file misses, and depend mode then spares it the
+        # preprocessor run that looks for the same code under another
+        # path or version, which a tree's first build needs.
+        *(["-e", "CCACHE_DEPEND=1"] if small else []),
         "-v",
         f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
         *input_mounts,
@@ -2322,6 +2366,9 @@ def _output_finished(
             done = ""
         return done == compiled_token
     # installed by this attempt, not left from an earlier build
+    marker = host_staging / INSTALLED_MARKER
+    if marker.is_file() and marker.stat().st_mtime >= attempt_start:
+        return True
     modules = host_staging / "lib" / "modules"
     return modules.is_dir() and any(
         ko.stat().st_mtime >= attempt_start for ko in modules.rglob("*.ko")
@@ -2358,6 +2405,7 @@ def _run_build(
     jobs: int | None,
     timeout: int,
     sources_read: int,
+    small: bool,
 ) -> None:
     """Run the build container in a host build slot; RuntimeError when
     the build failed.
@@ -2394,7 +2442,7 @@ def _run_build(
     with (
         _edits_outdate_output(lustre_tree, sources_read),
         build_budget.slot(
-            "lustre", what=str(lustre_tree), want=jobs
+            "lustre", what=str(lustre_tree), want=jobs, small=small
         ) as build_slot,
     ):
         print(f"--- Building in container (j{build_slot.jobs})...", flush=True)
@@ -2547,6 +2595,8 @@ def _stamp_staging(
             f"  {edited} was saved during the build; the next deploy rebuilds"
         )
         os.utime(stamp, ns=(sources_read, sources_read))
+        # its output was dated back: the next build installs everything
+        (host_staging / INSTALLED_MARKER).unlink(missing_ok=True)
     return edited
 
 
@@ -2614,12 +2664,56 @@ def _staging_meta(
     }
 
 
+def _staging_is_last_install(
+    host_staging: Path,
+    kver: str,
+    kernel_used: _KernelUsed,
+    cfg_hash: str,
+) -> bool:
+    """Whether *host_staging* holds what this same build of the tree last
+    installed, so that only what make has rebuilt since is missing.  Never
+    for a tree that lustre-install-inner.sh does not know (2.17.0 and
+    before), which leaves no marker; LTVM_INSTALL_CHANGED=0 turns it off."""
+    if (
+        os.environ.get("LTVM_INSTALL_CHANGED", "1") == "0"
+        or not (host_staging / INSTALLED_MARKER).is_file()
+    ):
+        return False
+    meta = read_staging_meta(host_staging) or {}
+    return (
+        (host_staging / ".ltvm-staging-stamp").is_file()
+        and not meta.get("dkms")
+        and meta.get("kernel_version") == kver
+        and meta.get("module_symvers_sha256") == kernel_used.symvers_hash
+        and meta.get("kernel_config_sha256") == (kernel_used.kconfig_hash or "")
+        and meta.get("kernel_vmlinux_id") == kernel_used.vmlinux_id
+        and meta.get("configure_sha256") == cfg_hash
+    )
+
+
 def _record_sources(host_staging: Path, lustre_tree: Path) -> None:
     """Record which source each verbatim-installed file came from, so
     deploy can catch a script edited after this install (see
-    staging_sources)."""
-    from .staging_sources import write_manifest
+    staging_sources).  Where the record of an earlier install is still
+    there, only modules were installed, and the other files are brought
+    up to date here."""
+    from .staging_sources import (
+        describe,
+        read_manifest,
+        refresh,
+        write_manifest,
+    )
 
+    if read_manifest(host_staging) is not None:
+        try:
+            refreshed = refresh(host_staging, lustre_tree)
+        except OSError as e:
+            raise RuntimeError(
+                f"Cannot bring {host_staging} up to date with the tree: {e}"
+            ) from e
+        if refreshed:
+            print(describe(refreshed))
+        return
     try:
         write_manifest(host_staging, lustre_tree)
     except OSError as e:
@@ -2738,6 +2832,25 @@ def _build_in_container(
             arch=arch,
         )
     )
+    # arch + kernel are both folded into the path so cross-arch and
+    # cross-kernel builds for the same target don't clobber each
+    # other's .ko files OR the userland portion (usr/sbin, etc.) that
+    # has no per-kver discriminator inside the DESTDIR layout.
+    # Always resolve to the full kernel directory name (e.g.
+    # "5.14-rhel9.5" -> "5.14-rhel9.5-5.14.0-503.40.1.el9_5") so the
+    # staging path matches what other commands (build-image, deploy)
+    # compute via TargetConfig.resolve_kernel(kernel).
+    resolved_kernel, staging_dir = _resolve_staging(
+        lustre_tree, target, arch, kernel, kver, variant
+    )
+    # None for a compile-only build, which mounts and writes no staging.
+    host_staging = None if compile_only else staging_dir
+    update = (
+        host_staging is not None
+        and not (force or need_reconf or dkms)
+        and _staging_is_last_install(host_staging, kver, kernel_used, cfg_hash)
+    )
+    small = update and _little_to_compile(lustre_tree, staging_dir)
     # This build's own token: a marker an earlier build left, or one
     # dated ahead by a clock that moved, is not this build's success.
     compiled_token = secrets.token_hex(8)
@@ -2752,21 +2865,8 @@ def _build_in_container(
         compiled_token=compiled_token if compile_only else None,
         kver=kver,
         kfabric="kfi" in options.lnds,
+        update=update,
     )
-
-    # arch + kernel are both folded into the path so cross-arch and
-    # cross-kernel builds for the same target don't clobber each
-    # other's .ko files OR the userland portion (usr/sbin, etc.) that
-    # has no per-kver discriminator inside the DESTDIR layout.
-    # Always resolve to the full kernel directory name (e.g.
-    # "5.14-rhel9.5" -> "5.14-rhel9.5-5.14.0-503.40.1.el9_5") so the
-    # staging path matches what other commands (build-image, deploy)
-    # compute via TargetConfig.resolve_kernel(kernel).
-    resolved_kernel, staging_dir = _resolve_staging(
-        lustre_tree, target, arch, kernel, kver, variant
-    )
-    # None for a compile-only build, which mounts and writes no staging.
-    host_staging = None if compile_only else staging_dir
     sudo_user = _sudo_user()
     if host_staging is not None:
         _make_staging(host_staging, lustre_tree, sudo_user)
@@ -2798,6 +2898,7 @@ def _build_in_container(
             kernel_used.vmlinux,
             cross.host_tools_dir if cross else None,
         ),
+        small=small,
     )
     _run_build(
         cmd,
@@ -2807,6 +2908,7 @@ def _build_in_container(
         jobs=jobs,
         timeout=timeout,
         sources_read=sources_read,
+        small=small,
     )
     if sudo_user:
         _give_tree_to(sudo_user, lustre_tree)

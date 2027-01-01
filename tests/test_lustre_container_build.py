@@ -64,13 +64,14 @@ class _Build:
         assert claim
         (self.tree / lb.CLAIM_STAMP).write_text(claim[1] + "\n")
         (self.tree / "lnet" / "lnet.ko").write_text("")
-        if "make install" not in script:
+        if f"{lb.INSTALL_MOUNT} all" not in script:
             return
         ko = self.staging / "lib/modules" / KVER / "extra" / "lnet.ko"
         ko.parent.mkdir(parents=True, exist_ok=True)
         ko.write_text("")
         (self.staging / "sbin").mkdir(exist_ok=True)
         (self.staging / "sbin" / "mount.lustre").write_text("")
+        (self.staging / lb.INSTALLED_MARKER).write_text("")
 
     def run(
         self,
@@ -175,6 +176,7 @@ class TestBuildScript:
             "compiled_token": None,
             "kver": KVER,
             "kfabric": False,
+            "update": False,
         }
         return lb._build_script(**{**args, **kwargs})
 
@@ -198,6 +200,7 @@ class TestBuildScript:
             stale_configure=reconf,
             cache_key="k" if reconf else None,
             kfabric=True,
+            update=not reconf,
         )
         done = subprocess.run(
             ["bash", "-n"], input=script, capture_output=True, text=True
@@ -217,8 +220,7 @@ class TestBuildScript:
                 "printf '%s\\n' 'rocky9 x86_64 base it'\"'\"'s' >",
                 "FORCE_RECONF=1",
                 "make -j",
-                "rm -rf /staging/",
-                "make install",
+                f"{lb.INSTALL_MOUNT} all",
             )
         ]
         assert order == sorted(order)
@@ -459,3 +461,162 @@ def test_the_version_is_reported_before_and_after(
     assert "Lustre version: 2.17.1 (from LUSTRE-VERSION-FILE)" in before
     assert "STALE TAGS" in before
     assert "  Lustre version: 2.17.1\n" in after
+
+
+class TestRebuild:
+    """A build over this build's own last install."""
+
+    @pytest.fixture(autouse=True)
+    def _in_git(self, build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
+        (build.tree / "lnet" / "lnet.c").write_text("")
+        (build.tree / "lnet" / "lnet.h").write_text("")
+        for args in (["init", "-q"], ["add", "."]):
+            subprocess.run(["git", "-C", str(build.tree), *args], check=True)
+        # the stand-in's tree has no version to bring along
+        monkeypatch.setattr(lb, "refresh_configured_version", lambda *a: False)
+
+    @staticmethod
+    def _edit(path: Path) -> None:
+        later = time.time() + 5
+        os.utime(path, (later, later))
+
+    def _slots(self, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+        small: list[bool] = []
+        real = lb.build_budget.slot
+
+        def slot(*args: Any, **kwargs: Any) -> Any:
+            small.append(kwargs["small"])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(lb.build_budget, "slot", slot)
+        return small
+
+    def test_copies_only_modules_if_it_can(
+        self, build: _Build, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        small = self._slots(monkeypatch)
+        build.run()
+        build.run()
+        changed = f"{lb.INSTALL_MOUNT} changed"
+        assert [changed in s for s in build.scripts] == [False, True]
+        assert small == [False, True]
+
+    def test_not_over_another_build(self, build: _Build) -> None:
+        build.run()
+        for field, value in (
+            ("configure_sha256", "other"),
+            ("kernel_version", "other"),
+            ("kernel_vmlinux_id", "other"),
+            ("module_symvers_sha256", "other"),
+            ("kernel_config_sha256", "other"),
+            ("dkms", {"packages": []}),
+        ):
+            path = build.staging / ".ltvm-staging-meta.json"
+            good = path.read_text()
+            path.write_text(json.dumps({**json.loads(good), field: value}))
+            build.run()
+            assert f"{lb.INSTALL_MOUNT} changed" not in build.scripts[-1]
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            lb.INSTALLED_MARKER,
+            ".ltvm-staging-stamp",
+            ".ltvm-staging-meta.json",
+        ],
+    )
+    def test_not_over_an_install_cut_short(
+        self, build: _Build, name: str
+    ) -> None:
+        build.run()
+        (build.staging / name).unlink()
+        build.run()
+        assert f"{lb.INSTALL_MOUNT} changed" not in build.scripts[-1]
+
+    def test_off_by_environment(
+        self, build: _Build, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LTVM_INSTALL_CHANGED", "0")
+        build.run()
+        build.run()
+        assert f"{lb.INSTALL_MOUNT} changed" not in build.scripts[-1]
+
+    def test_dkms_installs_everything(self, build: _Build) -> None:
+        build.run()
+        with patch.object(dkms_build, "build", return_value={"packages": []}):
+            build.run(dkms=True)
+        assert f"{lb.INSTALL_MOUNT} changed" not in build.scripts[-1]
+
+    def test_a_source_saved_during_the_build_ends_it(
+        self, build: _Build
+    ) -> None:
+        """Its output is dated back, out of the shortcut's sight."""
+
+        def podman() -> int:
+            self._edit(build.tree / "lnet" / "lnet.c")
+            return 0
+
+        build.run(podman)
+        assert not (build.staging / lb.INSTALLED_MARKER).exists()
+
+    @pytest.mark.parametrize(
+        ("name", "small"),
+        [
+            ("lnet/lnet.c", True),
+            ("lnet/lnet.h", False),
+            ("configure.ac", False),
+        ],
+    )
+    def test_small_when_few_files_compile(
+        self,
+        build: _Build,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str,
+        small: bool,
+    ) -> None:
+        slots = self._slots(monkeypatch)
+        build.run()
+        self._edit(build.tree / name)
+        build.run()
+        assert slots[-1] is small
+
+    def test_many_sources_are_not_small(self, build: _Build) -> None:
+        build.run()
+        n = lb.build_budget.MIN_JOBS
+        files = [build.tree / "lnet" / f"f{i}.c" for i in range(n + 1)]
+        for path in files:
+            path.write_text("")
+        subprocess.run(["git", "-C", str(build.tree), "add", "."], check=True)
+        for path in files[:n]:
+            self._edit(path)
+        os.utime(files[n], (1, 1))
+        assert lb._little_to_compile(build.tree, build.staging)
+        self._edit(files[n])
+        assert not lb._little_to_compile(build.tree, build.staging)
+
+    def test_brings_the_uncompiled_files_along(
+        self, build: _Build, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The container left them, so the staging would be behind."""
+        script = build.tree / "lustre" / "tests" / "sanity.sh"
+        script.parent.mkdir()
+        script.write_text("old")
+        staged = build.staging / "usr/lib64/lustre/tests/sanity.sh"
+        staged.parent.mkdir(parents=True)
+        staged.write_text("old")
+        subprocess.run(["git", "-C", str(build.tree), "add", "."], check=True)
+        build.run()
+        script.write_text("new")
+        build.run()
+        assert staged.read_text() == "new"
+        assert "lustre/tests/sanity.sh" in capsys.readouterr().out
+
+    def test_says_when_it_cannot(self, build: _Build) -> None:
+        build.run()
+        with (
+            patch.object(
+                staging_sources, "refresh", side_effect=OSError("read-only")
+            ),
+            pytest.raises(RuntimeError, match="up to date.*read-only"),
+        ):
+            build.run()

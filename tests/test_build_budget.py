@@ -18,6 +18,9 @@ import pytest
 from ltvm_pkg import build_budget as bb
 from ltvm_pkg.build_budget import Grant, Holder
 
+# conftest.py replaces the module's own.
+_podman_limits_memory = bb.podman_limits_memory
+
 
 def _settings(tmp_path: Path, **kw: object) -> bb.Settings:
     values: dict = {
@@ -648,3 +651,85 @@ class TestOomRetry:
         # `make` carries cross-compile variables on a non-x86 host.
         assert '-j"$JOBS"' in seen[0][-1]
         assert seen[0][-3:-1] == ["ltvm-build-rocky9", "-c"]
+
+
+class TestSmallBuild:
+    @pytest.fixture(autouse=True)
+    def _host(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(bb.SLOTS_ENV, str(tmp_path / "slots"))
+        monkeypatch.setattr(bb, "_usable_cpus", lambda: 16)
+        monkeypatch.setattr(bb, "_meminfo", lambda: {"MemAvailable": 1 << 20})
+
+    def test_does_not_wait_to_see_others(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        slept: list[float] = []
+        monkeypatch.setattr(bb, "SETTLE_SECONDS", 1.5)
+        monkeypatch.setattr(bb.time, "sleep", slept.append)
+        with bb.slot("lustre", small=True):
+            assert slept == []
+        with bb.slot("lustre"):
+            assert slept == [1.5]
+
+    def test_leaves_half_for_the_next(self) -> None:
+        with bb.slot("lustre", small=True) as first:
+            assert first.jobs == 8
+            with bb.slot("lustre") as second:
+                assert second.jobs == 8
+
+    def test_keeps_an_explicit_j(self) -> None:
+        with bb.slot("lustre", want=12, small=True) as s:
+            assert s.jobs == 12
+
+
+class TestMemoryController:
+    @pytest.fixture(autouse=True)
+    def _cgroup(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.asked = 0
+        self.root = tmp_path / "cgroup"
+        self.self_cgroup = tmp_path / "self"
+        self.self_cgroup.write_text("0::/user.slice/me\n")
+        for rel, has in (("", "cpu memory"), ("user.slice/me", "memory pids")):
+            (self.root / rel).mkdir(parents=True, exist_ok=True)
+            (self.root / rel / "cgroup.controllers").write_text(has + "\n")
+
+        def info() -> dict[str, list[str]]:
+            self.asked += 1
+            return {"cgroupControllers": []}
+
+        monkeypatch.setattr(bb, "CGROUP_ROOT", self.root)
+        monkeypatch.setattr(bb, "SELF_CGROUP", self.self_cgroup)
+        monkeypatch.setattr(bb, "_podman_host", info)
+        monkeypatch.setattr(bb, "_limits", [])
+        monkeypatch.setattr(bb, "_warned", set())
+        monkeypatch.delenv("CONTAINER_HOST", raising=False)
+        monkeypatch.setattr(bb.os, "geteuid", lambda: 1000)
+
+    def test_read_without_podman(self) -> None:
+        assert _podman_limits_memory() is True
+        assert self.asked == 0
+
+    def test_rootless_reads_its_own_cgroup(self) -> None:
+        own = self.root / "user.slice/me/cgroup.controllers"
+        own.write_text("pids\n")
+        assert _podman_limits_memory() is False
+        assert self.asked == 1
+
+    def test_root_reads_the_top(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        (self.root / "user.slice/me/cgroup.controllers").write_text("\n")
+        monkeypatch.setattr(bb.os, "geteuid", lambda: 0)
+        assert _podman_limits_memory() is True
+        assert self.asked == 0
+
+    def test_podman_answers_where_the_files_do_not(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for text in ("12:memory:/me\n0::/me\n", ""):
+            self.self_cgroup.write_text(text)
+            assert bb._own_cgroup_controllers() == []
+        self.self_cgroup.unlink()
+        assert bb._own_cgroup_controllers() == []
+        monkeypatch.setenv("CONTAINER_HOST", "ssh://elsewhere")
+        self.self_cgroup.write_text("0::/user.slice/me\n")
+        assert _podman_limits_memory() is False
+        assert self.asked == 1

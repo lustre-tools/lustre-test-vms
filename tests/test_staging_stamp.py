@@ -68,6 +68,7 @@ class _Tree:
         ko.write_text("")
         (self.staging / "sbin").mkdir(exist_ok=True)
         (self.staging / "sbin" / "mount.lustre").write_text("")
+        (self.staging / lb.INSTALLED_MARKER).write_text("")
 
     def build(
         self,
@@ -200,15 +201,24 @@ class TestInstallCutShort:
             """Run the script's install step with a make that fails after
             its first module."""
             script = cmd[-1]
-            step = script[script.index("rm -rf /staging/") :]
-            ko = Path(f"/staging/lib/modules/{KVER}/extra/libcfs.ko")
-            step = f"make() {{ mkdir -p {ko.parent}; touch {ko}; return 1; }}\n{step}"
+            step = script[script.index(f"/bin/bash {lb.INSTALL_MOUNT} all") :]
+            step = step.replace(lb.INSTALL_MOUNT, str(lb.INSTALL_SCRIPT))
+            ko = tree.staging / f"lib/modules/{KVER}/extra/libcfs.ko"
+            make = tree.path.parent / "bin" / "make"
+            make.parent.mkdir()
+            make.write_text(
+                f"#!/bin/sh\nmkdir -p {ko.parent}; touch {ko}; exit 1\n"
+            )
+            make.chmod(0o755)
             return subprocess.run(
-                [
-                    "bash",
-                    "-ec",
-                    step.replace("/staging/", f"{tree.staging}/"),
-                ]
+                ["bash", "-ec", step],
+                cwd=tree.path,
+                env={
+                    **os.environ,
+                    "JOBS": "1",
+                    "STAGING": str(tree.staging),
+                    "PATH": f"{make.parent}:{os.environ['PATH']}",
+                },
             ).returncode
 
         with pytest.raises(RuntimeError, match="Container build failed"):
@@ -237,7 +247,11 @@ class TestBuildInterrupted:
             return 0
 
         tree.build(podman)
-        filters = re.findall(r"^make .*( 2> >\(.*\))$", scripts[0], re.M)
+        filters = re.findall(
+            r"^(?:make|/bin/bash /ltvm-install.sh all) .*( 2> >\(.*\))$",
+            scripts[0],
+            re.M,
+        )
         assert len(filters) == 2
         for stderr_filter in filters:
             p = subprocess.Popen(
