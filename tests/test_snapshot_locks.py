@@ -19,7 +19,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import mem_snapshot, vm_claim, vm_cluster, vm_commands
+from ltvm_pkg import (
+    fast_copy,
+    mem_snapshot,
+    vm_claim,
+    vm_cluster,
+    vm_commands,
+    vm_net,
+)
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 
 
@@ -224,6 +231,36 @@ class TestClusterDeploy:
         self._deploy(tmp_path, MagicMock(side_effect=configure))
         assert held == ["co5-mds", "co5-c1"]
         vm_claim.require_no_deploy(["co5-mds", "co5-c1"])
+
+    def test_connections_close_before_the_mount(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One left open would hold a timewarp node's clock."""
+        monkeypatch.delenv("LTVM_DEPLOY_COPY")
+        closed: list[str] = []
+
+        class Session:
+            broken = ""
+
+            def __init__(self, host: str, timeout: int) -> None:
+                self.host = host
+
+            def lost(self) -> str:
+                return ""
+
+            def close(self) -> None:
+                closed.append(self.host)
+
+        monkeypatch.setattr(fast_copy, "GuestSession", Session)
+
+        def configure(*a: Any, **k: Any) -> None:
+            assert vm_net.SESSIONS and not closed
+            k["before_mount"]()
+            assert closed and not vm_net.SESSIONS
+
+        configure_mock = MagicMock(side_effect=configure)
+        self._deploy(tmp_path, configure_mock)
+        configure_mock.assert_called_once()
 
     def test_server_only_holds_only_its_nodes(self, tmp_path: Path) -> None:
         """--server-only and --client-only still run side by side."""

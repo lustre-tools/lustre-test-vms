@@ -172,8 +172,6 @@ Expect shmrdma-sized effort.  Two designs, cheapest to try first:
   Measure on the subset before building anything.
 - **Huge pages under guests.**  78% of guest memory is on 4 KB host
   pages.  Unknown gain; measure.
-- **Strip module DWARF for queue guests**, keeping the originals on
-  the host for crash analysis.  About 313 MiB less unpacked per deploy.
 - **Shared deployed layer per build** (low value).  Deploy once per
   staging hash into a template overlay that later VMs boot on: per
   extra VM 15 s, about 2 host CPU-s once deploys are uncompressed, 289

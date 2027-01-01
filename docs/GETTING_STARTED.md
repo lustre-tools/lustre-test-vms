@@ -410,7 +410,7 @@ debugging cleanup issues.
 `ltvm deploy-lustre` always:
 1. Unmounts Lustre and unloads modules
 2. Clears dm devices
-3. Streams the staging tree into the VM (tar over ssh)
+3. Sends the VM the files of the staging tree that it does not have
 4. Reconfigures disk mappings in cfg/local.sh
 5. Optionally runs llmount.sh to format and mount
 

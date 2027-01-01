@@ -10,7 +10,7 @@ and a cluster's deploy in [clusters.md](clusters.md).
 ## Time limits, and the guest password
 
 A deploy's guest steps (depmod, ldconfig, cfg/local.sh) may each take
-`LTVM_DEPLOY_TIMEOUT` seconds (default 600), and the tar|gzip|ssh copy
+`LTVM_DEPLOY_TIMEOUT` seconds (default 600), and the copy
 stops only after that long without progress
 ([ltvm_pkg/deploy.py](../../ltvm_pkg/deploy.py) `step_timeout`).  A fixed 120s
 on the whole copy failed every deploy of a 380 MB staging on a host at
@@ -53,6 +53,52 @@ single-node deploy.  A `cluster deploy` takes its backend
 from the cluster record when no flag gives one, and
 `cluster llmount` refuses a first client without the
 cluster block rather than format a one-node filesystem.
+
+## The copy: only what the VM lacks
+
+A deploy opens one ssh connection to each VM
+([ltvm_pkg/fast_copy.py](../../ltvm_pkg/fast_copy.py) `session`) and
+sends the guest's half of the copy over it, `guest_copy_agent.py`, which
+runs on the guest's python3 (3.6 or later, standard library only) and is
+not installed there.  The host hashes the staging while the guest
+unloads Lustre.  The guest compares that list with its own disk and asks
+for the files it lacks.
+
+- **What is skipped is decided from the guest's own state.**
+  `/var/lib/ltvm/deploy-record.json` holds each deployed file's hash with
+  the inode, size, mtime and ctime it had.  A file that still has those is
+  taken as unchanged; any other is hashed again.  The record is on the
+  guest's disk, so a restored snapshot or a fork brings its own.
+- **Files arrive under temporary names (`.ltvm-new`) and are renamed once
+  all of them are there**, so a copy that is cut short changes nothing.
+  From the first rename until the deploy is whole,
+  `/etc/modprobe.d/ltvm-deploy-unfinished.conf` makes `modprobe` refuse
+  libcfs and ldiskfs, and so Lustre.  Only a full deploy removes it.
+- **A deploy that is interrupted ends in the guest too.**  The agent
+  kills the script it is running when its connection closes, and the next
+  deploy's agent waits for it to go (`/var/lib/ltvm/deploy-lock`).
+  Otherwise an old script would remove files under the new deploy.
+- **depmod runs only when its result could change**: a module's imports,
+  exports, aliases or dependencies did (`module_strip.depmod_signature`),
+  or anything under the kernel's module directory was touched since.
+  ldconfig runs only after a library changed; `/var/lib/ltvm/ldconfig-due`
+  carries that over to the next deploy when one stops before it.
+- **Modules are sent without their debug info**
+  (`module_strip.without_debug_info`), which is about 300 MB of 380.
+  `.BTF`, symbols and the build ID stay.  The staging and the build tree
+  keep the debug info, and crash analysis reads it from there.  A signed
+  module is sent whole, since its signature covers all of it.
+- **While the connection is open, every `run_ssh` to that VM uses it**
+  (`vm_net.SESSIONS`), which saves a login each.  If it drops, the command
+  on it returns 255, as ssh does, and later ones log in again.  An open
+  connection also holds the timewarp clock, so a `cluster deploy` closes
+  its connections before it mounts.
+
+`LTVM_DEPLOY_COPY=tar` goes back to streaming the whole staging with
+tar, which is also what a guest without python3 gets, and, with a warning,
+one where the agent does not start.  `LTVM_DEPLOY_STRIP_MODULES=0` sends
+modules with their debug info.  A tar copy strips them only when that is
+set to `1`, as the queue does for its own machines.
 
 ## Files a later deploy removes
 

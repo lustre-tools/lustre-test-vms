@@ -42,6 +42,8 @@ pycodestyle.max-line-length = 100
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Prints every thread's stack when a test takes this long, in seconds.
+faulthandler_timeout = 240
 # tests/e2e/ holds root-filesystem scripts, not pytest tests: they
 # write to / and are run by hand inside a throwaway machine.  The
 # pytest e2e suite is tests/test_e2e/, which skips itself when not

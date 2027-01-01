@@ -1297,11 +1297,10 @@ If a queue cannot save a known crash dump, it keeps the machine and
 reports the copy error. Save the dump before destroying the machine.
 The flake runner and upgrade chains also check for host dumps at teardown.
 
-A queue strips the debug info from the modules it deploys to its own
-machines, forked or not. Tests that reload Lustre would otherwise keep
-about 300 MB of module files in each guest's page cache. The staging and
-the build tree keep theirs, which is what crash analysis reads.
-`ltvm deploy-lustre` by itself does not strip.
+Every deploy sends the modules without their debug info, about 300 MB
+that tests which reload Lustre would otherwise keep in each guest's page
+cache. The staging and the build tree keep theirs, which is what crash
+analysis reads. `LTVM_DEPLOY_STRIP_MODULES=0` sends it.
 
 ### Chasing a flaky subtest: suite flake
 
