@@ -430,6 +430,7 @@ def test_a_lock_in_use_is_no_orphan(host: Host) -> None:
     """Regression: --fix removed it under a `cluster create`."""
     lock = host.sockets / ".co1.info.lock"
     with lockfiles.lock_file(lock):
+        assert host.doctor() == CLEAN
         assert host.doctor(fix=True) == CLEAN
         assert lock.exists()
 

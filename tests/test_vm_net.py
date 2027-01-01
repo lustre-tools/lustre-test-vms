@@ -6,7 +6,6 @@ import errno
 import os
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -431,9 +430,9 @@ class TestAllocIp:
         elif problem == "wrong group":
             real = os.fstat
 
-            def fstat(fd: int) -> object:
+            def fstat(fd: int) -> os.stat_result:
                 st = real(fd)
-                return SimpleNamespace(st_gid=st.st_gid + 1, st_mode=st.st_mode)
+                return os.stat_result((*st[:5], st.st_gid + 1, *st[6:]))
 
             monkeypatch.setattr(bridge_addresses.os, "fstat", fstat)
         with vm_net.alloc_ip("alice") as ips:
