@@ -29,9 +29,11 @@ macOS cleanup-EOF recovery takes that token as proof of success, not the
 presence of new .ko files (make leaves those as it goes, so a make that
 failed half way has some).  A compile that configure says builds modules
 and that leaves none fails.  The children run under
-`release_build.Runner` (each in its own session, stopped on Ctrl-C or
-SIGTERM, and after 60 minutes without output), and `run_parallel`
-schedules them; the container's own `--timeout` still bounds each build.
+`release_build.Runner` (each in its own session, and stopped after 60
+minutes without output), and `run_parallel` schedules them.  The first
+Ctrl-C, SIGTERM or hangup stops them all, and the ones after it are
+ignored until that is done (`release_build.unattended`, for `build
+release` too); the container's own `--timeout` still bounds each build.
 
 The copy (`build_check.copy_tree`) takes what `git ls-files --cached
 --others --exclude-standard` lists, so uncommitted edits come along

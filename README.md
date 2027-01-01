@@ -456,9 +456,10 @@ build all rocky9 finished in 41m 51s
 `LTVM_NO_BELL=1` silences the bell; `LTVM_NOTIFY_COMMAND` (e.g.
 `notify-send ltvm`) is run with the summary as its last argument.
 
-The Lustre, ZFS and MOFED-kmod builds run in a container that podman
+Lustre and the modules built beside it run in a container that podman
 stops at a time limit, so a wedged configure fails rather than hanging:
-an hour for Lustre, 30 minutes for ZFS and MOFED kmods.  A build
+an hour for Lustre, 30 minutes for ZFS, MOFED kmods, kfabric and
+shmrdma.ko, 3 minutes for the `--timewarp` module.  A build
 stopped there says so.  A slow or busy host -- such as a Mac whose
 podman machine several builds share -- can raise it for one command, or
 for every user on the host; `0` means no limit, and the variable wins

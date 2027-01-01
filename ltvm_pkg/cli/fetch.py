@@ -1777,8 +1777,8 @@ def _publish_input_mismatches(
         mofed_kmods_hash,
     )
     from ltvm_pkg.kernel_build import kernel_status
+    from ltvm_pkg.kernel_fit import staging_mismatch
     from ltvm_pkg.paths import load_meta_safe
-    from ltvm_pkg.release_build import lustre_fits_kernel
     from ltvm_pkg.release_package import BUILD_GENERATION, _snapshot_zfs_version
     from ltvm_pkg.target_config import DEFAULT_VARIANT
 
@@ -1934,10 +1934,10 @@ def _publish_input_mismatches(
             if baked:
                 image_inputs_known = False
             problems.append(f"Lustre: {e}")
-        if kmeta is not None and not lustre_fits_kernel(kdir, lustre):
+        if kmeta is not None and staging_mismatch(lustre, kdir):
             problems.append(
                 f"Lustre: built against another build of this kernel (its "
-                f"Module.symvers or vmlinux differs); rebuild with `ltvm build all "
+                f"Module.symvers, .config or vmlinux differs); rebuild with `ltvm build all "
                 f"{tc.name} --kernel {kernel}{v_flag} --lustre-tree <tree>`"
             )
         zfs_version = _snapshot_zfs_version(lustre)

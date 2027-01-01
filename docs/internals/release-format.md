@@ -31,6 +31,15 @@ release that should stay fetchable.  Old clients get a
 clear "upgrade ltvm" error and (interactive) an update
 prompt via [ltvm_pkg/update_check.py](../../ltvm_pkg/update_check.py).
 
+The kernel asset carries the names that `_kernel_members`
+(release_package.py) lists, and nothing else from the
+kernel's directory, where Lustre snapshots, ZFS, MOFED,
+kfabric and shmrdma.ko are built too.  A listed name that is
+a link is packed as what it leads to.  A new file that a
+fetched kernel needs is added there.  Kernel assets
+published before the list may carry shmrdma.ko and its
+lock as well, and fetch the same.
+
 The manifest's top-level `ltvm_version` and `ltvm_commit`
 are real fields; `producer` stays debugging only.  A
 release's notes carry `ltvm-<field>:` lines (target, arch,

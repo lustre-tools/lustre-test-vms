@@ -267,7 +267,8 @@ lasted a minute.
 sends SIGTERM, and waits up to a minute for the lock to go.  `_run`
 turns SIGTERM into the Ctrl-C path (`_Stopped`, a KeyboardInterrupt):
 the state is saved, runs in the guests and ltvm children go on, and
-`--resume DIR` follows them.  It replaces `pkill -f`, whose pattern
+`--resume DIR` follows them.  A SIGHUP, when the terminal goes, does the
+same, unless it is ignored (nohup).  It replaces `pkill -f`, whose pattern
 matched the caller's own ssh command line and killed it.
 
 No option given with `--resume` is dropped in silence: `_RESUME_CHANGES`

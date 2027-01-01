@@ -23,7 +23,7 @@ import pytest
 from ltvm_pkg import host_memory, qemu_run, shmrdma
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
-from tests.conftest import users_own
+from tests.conftest import Owners, mounted_src, users_own
 from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -2989,11 +2989,13 @@ class TestKmodCache:
     @pytest.fixture
     def podman(self) -> Iterator[MagicMock]:
         def run(cmd, **kw):
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"ko")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run) as r:
+        with patch(
+            "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+        ) as r:
             yield r
 
     def test_owner_builds_into_the_kernel_dir(self, tc, podman) -> None:
@@ -3007,6 +3009,53 @@ class TestKmodCache:
             ko = shmrdma.build_kmod(tc, None, "6.12.0")
         assert ko == shmrdma.user_kmod_dir(tc) / "shmrdma.ko"
         assert not shmrdma.kmod_dir(tc).exists()
+
+    def test_one_built_with_sudo_is_the_kernel_owners(
+        self, tc, podman, owners: Owners
+    ) -> None:
+        kdir = tc.kernel_output_dir.return_value
+        owners.give_tree(kdir, Owners.USER)
+        ko = shmrdma.build_kmod(tc, None, "6.12.0")
+        owners.me = Owners.USER
+        assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
+        assert podman.call_count == 1
+        # with the lock, which the owner's next build opens
+        assert owners.of_tree(kdir) == {Owners.USER}
+
+    def test_one_an_older_ltvm_left_to_root_is_not_built_again(
+        self, tc, podman, owners: Owners
+    ) -> None:
+        ko = shmrdma.build_kmod(tc, None, "6.12.0")
+        kdir = tc.kernel_output_dir.return_value
+        owners.give_tree(kdir, Owners.USER)
+        owners.give_tree(ko.parent, 0)
+        owners.chown(kdir / ".shmrdma.lock", 0)
+        assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
+        assert podman.call_count == 1
+        assert owners.of_tree(kdir) == {Owners.USER}
+
+    def test_an_interrupted_rebuild_is_not_taken_for_the_old_module(
+        self, tc, podman, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The module of the new kernel beside the record of the old one
+        would fit again when the old kernel comes back."""
+        shmrdma.build_kmod(tc, None, "6.12.0")
+        meta = tc.kernel_output_dir.return_value / "meta.json"
+        publish = shmrdma._publish
+
+        def interrupted(path: Path, data: bytes) -> None:
+            if path.name == "meta.json":
+                raise KeyboardInterrupt
+            publish(path, data)
+
+        meta.write_text('{"input_hash": "k2"}')
+        monkeypatch.setattr(shmrdma, "_publish", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            shmrdma.build_kmod(tc, None, "6.12.0")
+        monkeypatch.setattr(shmrdma, "_publish", publish)
+        meta.write_text('{"input_hash": "k"}')
+        shmrdma.build_kmod(tc, None, "6.12.0")
+        assert podman.call_count == 3
 
     def test_untrusted_shared_module_ignored(self, tc, podman) -> None:
         shmrdma.build_kmod(tc, None, "6.12.0")
@@ -3027,12 +3076,14 @@ class TestKmodCache:
         def run(cmd, **kw):
             started.set()
             release.wait(10)
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"ko" * 1000)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         got: list[Path | None] = []
-        with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run) as r:
+        with patch(
+            "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+        ) as r:
             threads = [
                 threading.Thread(
                     target=lambda: got.append(
@@ -3062,12 +3113,14 @@ class TestKmodCache:
 
         def run(cmd, **kw):
             seen.append((out / "shmrdma.ko").read_bytes())
-            src = Path(cmd[cmd.index("-v", 6) + 1].split(":")[0])
+            src = mounted_src(cmd)
             (src / "kmod" / "shmrdma.ko").write_bytes(b"new")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with open(out / "shmrdma.ko", "rb") as reader:
-            with patch("ltvm_pkg.shmrdma.subprocess.run", side_effect=run):
+            with patch(
+                "ltvm_pkg.module_build.run_podman_with_cleanup", side_effect=run
+            ):
                 ko = shmrdma.build_kmod(tc, None, "6.12.0")
             assert reader.read() == b"old"
         assert seen == [b"old"]

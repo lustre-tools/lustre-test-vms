@@ -147,7 +147,9 @@ deploy-lustre to stream into a VM).  It is keyed on the
 kernel's release string **and** the kernel artifact's
 `input_hash`, because zfs.ko links against Module.symvers
 -- which moves when a kernel patch changes without
-kernel.release changing.
+kernel.release changing.  A kernel rebuilt by another build generation
+keeps its `input_hash`; `kernel_fit.mismatch` sees that
+([artifacts.md](artifacts.md), "Whether a module fits its kernel").
 
 The ZFS a VM receives is never chosen by the command line:
 `build lustre` records the version and the artifact directory
@@ -162,9 +164,18 @@ default ACL can make `zfs/` group-writable and a group member building
 there would own what every other user loads.  Anyone else builds into
 `$XDG_CACHE_HOME/ltvm/zfs/<target>/<arch>/<kver>/<version>/` (default
 `~/.cache/ltvm/...`), same layout, and downloads the tarball to
-`~/.cache/ltvm/cache/zfs/` when the shared cache is not writable.  After
-every owner's build, failed ones included, `zfs/` loses the group/other
-write bits the kernel dir lacks.
+`~/.cache/ltvm/cache/zfs/` when the shared cache is not writable.  Root
+does too when `zfs/` is a link or some third user's.
+
+After every owner's build, failed ones included, `zfs/` and the build
+lose the group/other write bits the kernel dir lacks.  After root's, what
+root made of it goes to the kernel dir's owner, `zfs/`, the lock and
+`meta.json` included, or the build would be refused under the next rule.
+`_make_trusted` does both, for kfabric and shmrdma.ko as well, and only
+under the build's lock: another version in `zfs/` may be building.  A
+file of any other owner, or with a second hard link, is left as it is,
+so a build with one in it is replaced.  A build that an older ltvm left
+to root is handed over the same way, without compiling it again.
 
 A shared build is used only when it has `meta.json`, belongs
 to the kernel dir's owner, and nothing in it is writable beyond

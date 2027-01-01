@@ -35,11 +35,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import build_budget, build_timeout
+from . import build_budget, build_timeout, kernel_fit
 from .artifact_lock import uses_artifacts
 from .paths import kver_from_build_tree, load_meta_safe
 from .podman_run import run_podman_with_cleanup
-from .target_config import kernel_input_hash, kernel_marks
+from .target_config import kernel_input_hash
 
 if TYPE_CHECKING:
     from .target_config import TargetConfig
@@ -115,13 +115,9 @@ def is_stale(tc: TargetConfig, kernel: str | None = None) -> bool:
     )
     if meta.get("input_hash") != expected:
         return True
-    from .target_config import kernel_abi_mismatch
-
     # A BUILD_GENERATION change rebuilds the kernel with its input_hash
     # unchanged; the kmods must follow it.
-    if kernel_abi_mismatch(
-        meta, load_meta_safe(tc.meta_path("kernel", kernel))
-    ):
+    if kernel_fit.mismatch(meta, tc.kernel_output_dir(kernel)):
         return True
     # The RPMs can be gone from under a matching meta.json; the hash
     # alone would report "up to date" over an empty directory and hand
@@ -328,7 +324,7 @@ def _locked_build(tc: TargetConfig, kernel: str | None, out_dir: Path) -> None:
         "build_date": datetime.now(timezone.utc).isoformat(),
         "build_seconds": elapsed,
         "rpms": rpms,
-        **kernel_marks(tc, kernel),
+        **kernel_fit.marks(tc.kernel_output_dir(kernel)),
     }
     _atomic_write_json(out_dir / "meta.json", meta)
     log.info(

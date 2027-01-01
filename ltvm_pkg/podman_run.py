@@ -1,4 +1,5 @@
-"""Podman subprocess wrapper with Ctrl-C / SIGTERM cleanup.
+"""Podman subprocess wrapper that cleans up after Ctrl-C, a kill, a lost
+terminal and a podman that hangs.
 
 Long-running `podman run ...` invocations (kernel build, Lustre
 build, MOFED kmod build) used to orphan their containers and the
@@ -11,8 +12,8 @@ additions:
 
   1. ``podman run`` gets a ``--cidfile`` injected so we know the
      container id even if we never got to read stdout.
-  2. SIGINT / SIGTERM received by the parent interrupt every process
-     in the container, as a terminal's Ctrl-C would.  After
+  2. SIGINT / SIGTERM / SIGHUP received by the parent interrupt every
+     process in the container, as a terminal's Ctrl-C would.  After
      ``_STOP_SECONDS``, or once the container has ended,
      ``podman rm -f`` removes it, with a final ``killpg(SIGKILL)``
      belt on the podman child's process group.
@@ -25,6 +26,7 @@ cleanly.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import logging
 import os
@@ -41,6 +43,8 @@ from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+from . import build_timeout, interrupts
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +74,9 @@ def _stderr_matches_cleanup_eof(stderr: str) -> bool:
 
 # How long podman-run gets to exit once its container is removed.
 _GRACE_SECONDS = 0.5
+
+# How long podman gets to make a container that is no longer wanted.
+_CREATE_SECONDS = 5
 
 # How long an interrupted container gets to end by itself.  An
 # interrupted make deletes the targets it was writing; one killed
@@ -124,20 +131,27 @@ def run_podman_with_cleanup(
     through unchanged -- they're short-lived and Ctrl-C already
     DTRT for them.
 
-    When a SIGINT or SIGTERM arrives while the child is running,
-    the helper:
+    When a SIGINT, SIGTERM or SIGHUP arrives while the child is running
+    or being started, or podman is still there some time after the
+    ``--timeout`` in ``cmd`` (build_timeout.host_seconds), the helper:
 
-      1. reads the cidfile
+      1. reads the cidfile, and waits for it a moment
       2. sends SIGINT to every process in the container and gives it
          up to ``_STOP_SECONDS`` to end (best-effort)
       3. runs ``podman rm -f --time 0 <cid>``
       4. if podman is still alive after ``_GRACE_SECONDS``:
          ``killpg(SIGKILL)`` on the podman process group
-      5. restores the previous signal handlers and re-raises
+      5. removes the container if podman made it only then
+      6. restores the previous signal handlers and re-raises
          :class:`KeyboardInterrupt` (for SIGINT) or exits the
-         process (for SIGTERM)
+         process (for SIGTERM and SIGHUP)
 
     Previous handlers are always restored on exit via ``finally``.
+
+    Only the main thread can have a signal handler.  Called from
+    another one (a suite queue's worker), the helper does steps 1 to 5
+    when the process exits with the child still running, which is how a
+    Ctrl-C or a SIGTERM of that process ends.
 
     ``cidfile`` note: podman refuses to start if ``--cidfile``
     points at an already-existing path, so we use
@@ -208,27 +222,23 @@ def run_podman_with_cleanup(
 
     proc: subprocess.Popen[Any] | None = None
     signal_received: list[int] = []
+    torn_down = threading.Event()
 
     def _read_cid() -> str | None:
         if cidfile_path is None:
             return None
-        # podman writes the cid as soon as the container is created.
-        # If the signal arrives before that (container image pull,
-        # etc.) the file is empty or missing -- nothing to kill
-        # explicitly; the killpg below will still tear podman down.
         try:
             text = cidfile_path.read_text().strip()
         except OSError:
             return None
         return text or None
 
-    def _interrupt_container() -> None:
+    def _interrupt_container(cid: str) -> None:
         """Let the container's processes stop as on a terminal's Ctrl-C.
 
         Another Ctrl-C ends the wait: it reaches this podman too.
         """
-        cid = _read_cid()
-        if not cid or not own_pids:
+        if not own_pids:
             return
         try:
             subprocess.run(
@@ -242,7 +252,7 @@ def run_podman_with_cleanup(
         except (OSError, subprocess.SubprocessError):
             pass
 
-    def _force_remove_container() -> None:
+    def _force_remove_container(cid: str) -> None:
         """Tear the container down through podman's own database.
 
         ``podman rm -f`` sends SIGKILL to the container's PID 1 and
@@ -251,9 +261,6 @@ def run_podman_with_cleanup(
         reached no one.  The signal handler below explains why nothing
         else is relied on.
         """
-        cid = _read_cid()
-        if not cid:
-            return
         try:
             # --time 0 skips the default 10s stop-timeout: rm -f
             # SIGKILLs PID 1 itself, so there is no graceful shutdown
@@ -264,9 +271,47 @@ def run_podman_with_cleanup(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
+                # Another Ctrl-C must not reach this one.
+                start_new_session=True,
             )
         except (OSError, subprocess.SubprocessError):
             pass
+
+    def _tear_down() -> None:
+        torn_down.set()
+        # podman writes the cid as soon as it has made the container.
+        # Killed just before that, it could leave one that nothing names.
+        cid = _read_cid()
+        deadline = time.monotonic() + _CREATE_SECONDS
+        while (
+            not cid
+            and cidfile_path is not None
+            and (proc is None or proc.poll() is None)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+            cid = _read_cid()
+        if cid:
+            _interrupt_container(cid)
+            # `podman rm -f --time 0` is the only reliable cleanup:
+            # conmon has typically daemonized into its own session by
+            # the time we run, so `killpg` on our podman-run child
+            # doesn't reach it; `podman kill --signal KILL` merely asks
+            # conmon to SIGKILL PID 1, which can race with an in-flight
+            # runc action and leave the container alive.  `rm -f` talks
+            # to podman's own DB and forcibly tears everything down.
+            _force_remove_container(cid)
+        if proc is not None:
+            deadline = time.monotonic() + _GRACE_SECONDS
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+        if not cid and (cid := _read_cid()):
+            _force_remove_container(cid)
 
     def _handler(signum: int, _frame: object) -> None:
         # First signal wins; subsequent ones are swallowed here so a
@@ -278,29 +323,30 @@ def run_podman_with_cleanup(
             "Received signal %s, tearing down container...",
             signum,
         )
-        _interrupt_container()
-        # `podman rm -f --time 0` is the only reliable cleanup:
-        # conmon has typically daemonized into its own session by the
-        # time we run, so `killpg` on our podman-run child doesn't
-        # reach it; `podman kill --signal KILL` merely asks conmon to
-        # SIGKILL PID 1, which can race with an in-flight runc action
-        # and leave the container alive.  `rm -f` talks to podman's
-        # own DB and forcibly tears everything down.
-        _force_remove_container()
-        if proc is not None:
-            deadline = time.monotonic() + _GRACE_SECONDS
-            while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
+        if signum == signal.SIGHUP:
+            interrupts.outlive_terminal()
+        # Without a process it came while podman was being started, and
+        # is acted on below, once that has returned.
+        if proc is not None and not torn_down.is_set():
+            _tear_down()
 
-    prev_int = signal.signal(signal.SIGINT, _handler)
-    prev_term = signal.signal(signal.SIGTERM, _handler)
+    def _at_exit() -> None:
+        # Another Ctrl-C must not cut it short: this is the last chance.
+        interrupts.ignore()
+        _tear_down()
+
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for s in interrupts.SIGNALS:
+            # nohup asks that a hangup be ignored
+            if s != signal.SIGHUP or signal.getsignal(s) != signal.SIG_IGN:
+                previous[s] = signal.signal(s, _handler)
+    else:
+        atexit.register(_at_exit)
     try:
         proc = subprocess.Popen(final_cmd, **popen_kwargs)
+        if signal_received and not torn_down.is_set():
+            _tear_down()
         proc_stderr = getattr(proc, "stderr", None)
         if tee_buffer is not None and proc_stderr is not None:
             tee_thread = threading.Thread(
@@ -310,6 +356,12 @@ def run_podman_with_cleanup(
             )
             tee_thread.start()
         try:
+            limit = build_timeout.host_seconds(cmd)
+            returncode = proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            log.warning("podman is still there after %d s, stopping it", limit)
+            if not torn_down.is_set():
+                _tear_down()
             returncode = proc.wait()
         except KeyboardInterrupt:
             # Shouldn't happen -- our handler catches SIGINT -- but
@@ -320,8 +372,9 @@ def run_podman_with_cleanup(
         if tee_thread is not None:
             tee_thread.join(timeout=1.0)
     finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        atexit.unregister(_at_exit)
         if cidfile_path is not None:
             try:
                 cidfile_path.unlink()
@@ -332,7 +385,7 @@ def run_podman_with_cleanup(
         sig = signal_received[0]
         if sig == signal.SIGINT:
             raise KeyboardInterrupt()
-        # SIGTERM: propagate by exiting with the conventional code.
+        # Propagate the others by exiting with the conventional code.
         # 128 + signum matches what the shell reports.
         raise SystemExit(128 + sig)
 

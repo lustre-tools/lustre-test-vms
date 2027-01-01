@@ -643,14 +643,15 @@ class TestPublish:
         other = _zfs_asset_name("rocky9", "x86_64", "5.14.0-611.el9", "2.2.7")
         assert n != other
 
-    def test_kernel_asset_excludes_zfs(self) -> None:
+    def test_kernel_asset_excludes_zfs(self, tmp_path: Path) -> None:
         """Without this every base fetcher pays for a ZFS they never
         asked for -- the same bug mofed-kmods hit."""
-        src = Path("ltvm_pkg/release_package.py").read_text()
-        kern_block = src[
-            src.index("# ---- kernel asset") : src.index("# ---- image asset")
-        ]
-        assert '"--exclude",\n            f"{kernel_rel}/zfs",' in kern_block
+        from ltvm_pkg.release_package import _kernel_members
+
+        (tmp_path / "zfs" / "2.4.0").mkdir(parents=True)
+        members = _kernel_members(tmp_path)
+        assert "vmlinuz" in members
+        assert "zfs" not in members
 
 
 # ── the CLI's --zfs / --fstype interaction ───────────────

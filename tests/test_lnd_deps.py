@@ -16,8 +16,7 @@ import pytest
 
 from ltvm_pkg import lnd_deps
 from ltvm_pkg import lustre_build as lb
-from ltvm_pkg.target_config import kernel_abi_marks
-from tests.conftest import _make_config
+from tests.conftest import Owners, _make_config
 from tests.ltvm_script import load_ltvm
 from tests.test_zfs import _KVER, _seed_kernel
 from tests.test_zfs_wiring import _capture_container_build, _configure_line
@@ -140,16 +139,16 @@ class TestKfabricFresh:
 
     def test_fresh(self, tmp_path: Path) -> None:
         self._tree(tmp_path, "h")
-        assert lnd_deps._kfabric_fresh(tmp_path, "h", None)
+        assert lnd_deps._kfabric_fresh(tmp_path, "h", tmp_path)
 
     def test_other_inputs_are_stale(self, tmp_path: Path) -> None:
         self._tree(tmp_path, "h")
-        assert not lnd_deps._kfabric_fresh(tmp_path, "other", None)
+        assert not lnd_deps._kfabric_fresh(tmp_path, "other", tmp_path)
 
     def test_missing_module_is_stale(self, tmp_path: Path) -> None:
         self._tree(tmp_path, "h")
         (tmp_path / "kfabric.ko").unlink()
-        assert not lnd_deps._kfabric_fresh(tmp_path, "h", None)
+        assert not lnd_deps._kfabric_fresh(tmp_path, "h", tmp_path)
 
     def test_input_hash_covers_kernel_and_pin(self) -> None:
         a = lnd_deps._kfabric_input_hash("5.14", "k1")
@@ -173,9 +172,9 @@ class TestEnsureKfabric:
         self.user = lnd_deps.user_kfabric_dir(self.tc, None)
         self.built: list[Path] = []
 
-        def build(tc, tree, kver, want, kmeta, out) -> None:
+        def build(tc, tree, kver, want, marks, out) -> None:
             self.built.append(out)
-            self._lay_down(out, want, **kernel_abi_marks(kmeta))
+            self._lay_down(out, want, **marks)
 
         monkeypatch.setattr(lnd_deps, "_build_kfabric", build)
 
@@ -251,13 +250,47 @@ class TestEnsureKfabric:
         ko = self._ensure() / "kfabric.ko"
         assert ko.stat().st_mode & 0o777 == 0o644
 
+    def test_the_directory_it_makes_for_it_is_as_closed(
+        self, monkeypatch
+    ) -> None:
+        """lnds/ takes a shared store's default ACL, as any new one."""
+        build = lnd_deps._build_kfabric
+
+        def group_writable(*args) -> None:
+            build(*args)
+            args[-1].parent.chmod(0o775)
+
+        monkeypatch.setattr(lnd_deps, "_build_kfabric", group_writable)
+        assert self._ensure() == self._ensure() == self.shared
+        assert self.built == [self.shared]
+
+    def test_one_built_with_sudo_is_the_kernel_owners(
+        self, owners: Owners
+    ) -> None:
+        owners.give_tree(self.kdir, Owners.USER)
+        assert self._ensure() == self.shared
+        owners.me = Owners.USER
+        assert self._ensure() == self.shared
+        assert self.built == [self.shared]
+        assert owners.of_tree(self.kdir) == {Owners.USER}
+
+    def test_one_an_older_ltvm_left_to_root_is_not_built_again(
+        self, owners: Owners
+    ) -> None:
+        self._lay_down(self.shared)
+        owners.give_tree(self.kdir, Owners.USER)
+        owners.give_tree(self.shared.parent, 0)
+        assert self._ensure() == self.shared
+        assert self.built == []
+        assert owners.of_tree(self.kdir) == {Owners.USER}
+
     @pytest.mark.parametrize(
         "kernel",
         [
             {"input_hash": "kernelhash2"},
-            {"input_hash": "kernelhash1", "module_symvers_sha256": "new"},
+            {"input_hash": "kernelhash1", "build_generation": "new"},
         ],
-        ids=["inputs", "abi"],
+        ids=["inputs", "generation"],
     )
     def test_a_rebuilt_kernel_makes_it_stale(self, kernel: dict) -> None:
         self._lay_down(self.shared)

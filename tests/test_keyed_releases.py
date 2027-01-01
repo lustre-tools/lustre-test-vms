@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import cli as cli_mod
+from ltvm_pkg import kernel_fit
 from ltvm_pkg import release_build as rb
 from ltvm_pkg import release_tags as rt
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
@@ -3144,7 +3145,7 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
     with patch.object(cfg, "ARTIFACTS_DIR", tmp_path):
         tc = cfg.TargetConfig("rocky9", arch="x86_64", variant="mofed-24")
         _kernel_with_tree(tc, K95)
-        marks = mk.kernel_marks(tc, K95)
+        marks = kernel_fit.marks(tc.kernel_output_dir(K95))
         assert marks == {"kernel_build_generation": BUILD_GENERATION}
         out = mk.mofed_kmod_dir(tc, K95)
         out.mkdir(parents=True)
@@ -3190,7 +3191,10 @@ def test_zfs_follows_the_kernels_build_generation(tmp_path: Path) -> None:
         expected = zb._input_hash(
             "5.14.0-503.40.1.el9_5_lustre", ver, zb.kernel_input_hash(tc, K95)
         )
-        meta = {"input_hash": expected, **zb.kernel_marks(tc, K95)}
+        meta = {
+            "input_hash": expected,
+            **kernel_fit.marks(tc.kernel_output_dir(K95)),
+        }
         (out / "meta.json").write_text(json.dumps(meta))
         assert not zb.is_stale(tc, K95, ver)
         _set_kernel_generation(tc, K95, "2099-01-01-next")
@@ -3201,20 +3205,6 @@ def test_zfs_follows_the_kernels_build_generation(tmp_path: Path) -> None:
         assert not zb.is_stale(tc, K95, ver)
         _set_kernel_generation(tc, K95, "2099-01-01-next")
         assert zb.is_stale(tc, K95, ver)
-
-
-def test_a_symvers_digest_is_followed_when_recorded() -> None:
-    from ltvm_pkg.target_config import kernel_abi_marks, kernel_abi_mismatch
-
-    kernel = {"build_generation": "g", "module_symvers_sha256": "a"}
-    marks = kernel_abi_marks(kernel)
-    assert marks == {
-        "kernel_build_generation": "g",
-        "kernel_module_symvers_sha256": "a",
-    }
-    assert kernel_abi_mismatch(marks, kernel) is None
-    assert kernel_abi_mismatch(marks, {**kernel, "module_symvers_sha256": "b"})
-    assert kernel_abi_mismatch(marks, {"build_generation": "g"}) is None
 
 
 def _zfs_version() -> str:
@@ -3242,7 +3232,7 @@ def _zfs_built(tc: Any, version: str, ko: bool = True) -> Path:
         "input_hash": zb._input_hash(
             KVER, version, zb.kernel_input_hash(tc, K)
         ),
-        **zb.kernel_marks(tc, K),
+        **kernel_fit.marks(tc.kernel_output_dir(K)),
     }
     (zdir / "meta.json").write_text(json.dumps(meta))
     return zdir
@@ -3448,14 +3438,6 @@ def test_the_declared_zfs_moves_the_key_and_no_input_hash() -> None:
         assert [
             tc2.input_hash(a) for a in ("container", "kernel", "image")
         ] == (hashes)
-
-
-def test_an_unmarked_kernel_fits_unmarked_modules() -> None:
-    from ltvm_pkg.target_config import kernel_abi_mismatch
-
-    assert kernel_abi_mismatch({}, {"input_hash": "x"}) is None
-    assert kernel_abi_mismatch({"kernel_build_generation": "g"}, {}) is None
-    assert kernel_abi_mismatch({}, {"build_generation": "g"})
 
 
 def _zfs_tree_staging(tree: Path, tc: Any, version: str | None) -> Path:

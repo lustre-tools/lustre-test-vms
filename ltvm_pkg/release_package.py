@@ -293,6 +293,52 @@ def _tar_zstd(
     subprocess.run(cmd, check=True, env=env)
 
 
+def _kernel_members(kernel_dir: Path) -> list[str]:
+    """The names in *kernel_dir* that the kernel asset carries: the kernel
+    itself, as its build or an import of a distribution's leaves it.
+
+    What goes in is listed, not what stays out, because the directory
+    also holds whatever is built for that kernel later: Lustre snapshots,
+    ZFS, MOFED, kfabric, shmrdma.ko, their locks, links to earlier
+    kernels.  Those have an asset of their own or are built by whoever
+    fetched the kernel.  While the exceptions were listed, each new kind
+    was published until somebody noticed it.
+    """
+    names = ["meta.json", "vmlinux", "vmlinuz", "build-tree", "modules"]
+    if (kernel_dir / "config-overlay-missed").exists():
+        names.append("config-overlay-missed")
+    if initrd := kernel_store.initramfs_for(kernel_dir / "vmlinuz"):
+        names.append(initrd.name)
+    return names
+
+
+def _pack_kernel(kernel_dir: Path, tar_base: Path, out: Path) -> None:
+    """Make *out*, the asset of the kernel in *kernel_dir*.
+
+    In a kernel put there by hand ``vmlinuz`` can be a link, to a file
+    that is not on the list: what it leads to goes in under its name.
+    Links inside the build tree stay links.
+    """
+    rel = kernel_dir.relative_to(tar_base)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        entries, linked = [], ["-C", tmp]
+        for name in _kernel_members(kernel_dir):
+            path = kernel_dir / name
+            if not path.is_symlink():
+                entries.append(str(rel / name))
+                continue
+            copy = Path(tmp) / rel / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                shutil.copytree(path, copy, symlinks=True)
+            else:
+                shutil.copy2(path, copy)
+            linked.append(str(rel / name))
+        if len(linked) > 2:
+            entries += linked
+        _tar_zstd(tar_base, entries, out)
+
+
 def _declared_variant_names(target_name: str, arch: str) -> list[str]:
     """Non-base variant names declared for this target, or [].
 
@@ -994,7 +1040,8 @@ def snapshot_lustre(
     For non-base variants, the snapshot nests under a ``<variant>/``
     subdir so base-variant and MOFED-variant Lustre can coexist.
     """
-    from .lustre_build import staging_path
+    from .kernel_fit import staging_mismatch
+    from .lustre_build import read_staging_meta, staging_path
 
     lustre_tree = Path(lustre_tree).resolve()
     output_dir = Path(output_dir)
@@ -1021,7 +1068,10 @@ def snapshot_lustre(
             f"`ltvm build lustre` may have failed"
         )
 
-    # Verify the staging modules match the target kernel via vermagic.
+    # The release in the modules' own vermagic, beside the staging's record
+    # of its kernel below: it needs no record, which a staging from an old
+    # ltvm may lack, and it is read from a module rather than about it.
+    # It cannot tell two builds of one release apart.
     # This must not be conditional on the meta being readable: guarding
     # the whole check with `if meta is not None` meant a kernel dir with
     # a missing or corrupt meta.json (interrupted build, hand-copied
@@ -1053,6 +1103,14 @@ def snapshot_lustre(
         raise ValueError(
             f"Lustre modules built for {actual_kver} but target "
             f"kernel is {expected_kver}\n"
+            f"  Rebuild: ltvm build lustre <target> --force"
+        )
+    if (read_staging_meta(staging_src) or {}).get("module_symvers_sha256") and (
+        why := staging_mismatch(staging_src, kernel_dir)
+    ):
+        raise ValueError(
+            f"The Lustre staging at {staging_src} was built against another "
+            f"build of this kernel ({why})\n"
             f"  Rebuild: ltvm build lustre <target> --force"
         )
 
@@ -1280,52 +1338,9 @@ def package_target(
     assets["container"] = cont_asset
 
     # ---- kernel asset (variant-independent; same bytes for all variants) ----
-    kernel_rel = kernel_dir.relative_to(tar_base)
     kern_asset = dest_dir / _kernel_asset_name(target_name, arch, kver)
-    # Exclude lustre-artifacts/ from the kernel asset; it gets its own.
-    # tar --exclude is applied after -C, so the path is relative to the
-    # content being added (``kernels/<kver>/lustre-artifacts``).
     print(f"  [kernel]    {kern_asset.name}")
-    _check_zstd()
-    tar, env = _tar_create()
-    subprocess.run(
-        [
-            *tar,
-            f"--use-compress-program=zstd -{ZSTD_LEVEL} -T{ZSTD_THREADS} --long={ZSTD_LONG}",
-            "--exclude",
-            f"{kernel_rel}/lustre-artifacts",
-            # MOFED kmods are variant content living under
-            # kernels/<kver>/mofed-kmods/.  The container, image and
-            # lustre assets all filter their variant subdirs to stay
-            # under GitHub's 2 GiB cap; this one did not, so publishing
-            # the *base* release after building the mofed-24 variant
-            # shipped the kmod RPMs to every base fetcher, which has no
-            # MOFED userspace to use them with.
-            "--exclude",
-            f"{kernel_rel}/mofed-kmods",
-            # ZFS is an opt-in per-build artifact living under
-            # kernels/<kver>/zfs/<version>/.  It is hundreds of MB of
-            # source tree plus a DESTDIR install, and a fetcher who
-            # never passes --zfs has no use for it -- so it is built
-            # locally on demand rather than published.
-            "--exclude",
-            f"{kernel_rel}/zfs",
-            # The versioned links to this and earlier kernels
-            # (kernel_store): the asset carries the current one as
-            # vmlinuz, as it always has, and fetch versions it.
-            "--exclude",
-            f"{kernel_rel}/vmlinuz-*",
-            "--exclude",
-            f"{kernel_rel}/vmlinux-*",
-            "-cf",
-            str(kern_asset),
-            "-C",
-            str(tar_base),
-            str(kernel_rel),
-        ],
-        check=True,
-        env=env,
-    )
+    _pack_kernel(kernel_dir, tar_base, kern_asset)
     assets["kernel"] = kern_asset
 
     # ---- image asset ----

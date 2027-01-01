@@ -78,6 +78,34 @@ ltvm build all rocky9 --lustre-tree ~/lustre-release --force  # everything
 ltvm build mofed-kmods rocky9 --variant mofed-24 # MOFED kmods per variant
 ```
 
+## Whether a module fits its kernel
+
+A kernel that is rebuilt keeps its directory and its release string, so
+a module built against it earlier is checked by what its build recorded
+of the kernel.  `kernel_fit.mismatch` is the only check.  ZFS, MOFED
+kmods, kfabric and shmrdma.ko go through it, and so does Lustre, by `kernel_fit.staging_mismatch`: in `deploy-lustre`,
+`build image --with-lustre`, the snapshot for a release, `build release`
+and publish.  A new kind of module calls it too, with
+`**kernel_fit.marks(kdir)` in its meta.json.  Do not compare these
+fields anywhere else (`tests/test_kernel_fit.py` fails on it).
+ltvm_timewarp.ko needs no check: its directory in the user's cache is
+named after the same record, so two builds of a kernel have one each.
+
+An artifact from an ltvm that recorded less stays in use unless what it
+does record, or its age, shows that it does not fit:
+
+- a Lustre staging without `kernel_config_sha256` or
+  `kernel_vmlinux_id` is judged by its Module.symvers digest.  Only a
+  deploy asks for all three (`strict`), since it builds a staging again
+  at once;
+- shmrdma.ko recorded no mark of the kernel at all.  One without it is
+  rebuilt only when it is older than the kernel's `built_at`;
+- ltvm_timewarp.ko had no record, and its name does not tell two builds
+  of a kernel apart.  Nothing shows that an old one fits, so it is
+  compiled once more, which takes seconds;
+- ZFS and MOFED kmods without the kernel's build generation fit only a
+  kernel that has none either, as before.
+
 ## Image files are never replaced
 
 A VM's root disk is a qcow2 overlay backed by an image file

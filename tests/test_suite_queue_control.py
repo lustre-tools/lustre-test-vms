@@ -9,6 +9,7 @@ import errno
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -801,9 +802,24 @@ class TestStop:
         finally:
             held.close()
 
-    def test_sigterm_is_a_ctrl_c(self) -> None:
-        with pytest.raises(KeyboardInterrupt):
-            queue_command._on_sigterm(15, None)
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+    def test_sigterm_and_a_hangup_are_a_ctrl_c(
+        self, sig: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("stdout", "stderr"):
+            monkeypatch.setattr(sys, name, getattr(sys, name))
+
+        old = signal.signal(sig, signal.default_int_handler)
+        try:
+            with (
+                pytest.raises(queue_command._Stopped),
+                queue_command.stoppable(),
+            ):
+                os.kill(os.getpid(), sig)
+                time.sleep(10)
+            assert signal.getsignal(sig) is signal.default_int_handler
+        finally:
+            signal.signal(sig, old)
 
 
 # -- ltvm create's floor ----------------------------------------------------

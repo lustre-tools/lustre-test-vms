@@ -48,6 +48,7 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import kernel_fit, module_build
 from .artifact_lock import build_lock, uses_artifacts
 from .paths import load_meta_safe
 
@@ -199,13 +200,11 @@ def _kfabric_input_hash(kver: str, kernel_hash: str) -> str:
     return h.hexdigest()
 
 
-def _kfabric_fresh(d: Path, want: str, kernel_meta: dict | None) -> bool:
-    from .target_config import kernel_abi_mismatch
-
+def _kfabric_fresh(d: Path, want: str, kdir: Path) -> bool:
     meta = load_meta_safe(d / "meta.json")
     if meta is None or meta.get("input_hash") != want:
         return False
-    if kernel_abi_mismatch(meta, kernel_meta):
+    if kernel_fit.mismatch(meta, kdir):
         return False
     return all(
         (d / f).is_file()
@@ -218,40 +217,42 @@ def ensure_kfabric(tc: TargetConfig, kernel: str | None) -> Path:
     """A kfabric tree for ``--with-kfi``, built for *kernel* if missing
     or stale.  Raises LndDepError when it cannot be had."""
     from .lustre_build import _kernel_release
-    from .zfs_build import _no_more_writable_than, _shared_is_ours, _untrusted
+    from .target_config import kernel_input_hash
+    from .zfs_build import _make_trusted, _shared_is_ours, _untrusted
 
     kdir = tc.kernel_output_dir(kernel)
     build_tree = kdir / "build-tree"
     if not (build_tree / "Module.symvers").is_file():
         raise LndDepError(f"no built kernel at {build_tree}")
     kver = _kernel_release(build_tree)
-    kmeta = load_meta_safe(tc.meta_path("kernel", kernel))
-    kh = (kmeta or {}).get("input_hash")
-    want = _kfabric_input_hash(kver, kh if isinstance(kh, str) else "")
+    want = _kfabric_input_hash(kver, kernel_input_hash(tc, kernel))
+    marks = kernel_fit.marks(kdir)
     shared = kfabric_dir(tc, kernel)
     user = user_kfabric_dir(tc, kernel)
 
-    if _kfabric_fresh(shared, want, kmeta):
+    if _kfabric_fresh(shared, want, kdir):
         why = _untrusted(shared, kdir)
         if why is None:
             return shared
         log.warning("kfabric: ignoring %s: %s", shared, why)
-    if _kfabric_fresh(user, want, kmeta):
+    if _kfabric_fresh(user, want, kdir):
         return user
 
     ours = _shared_is_ours(shared, kdir)
     out = shared if ours else user
     with build_lock(out):
-        if _kfabric_fresh(out, want, kmeta) and (
+        if ours and out.is_dir():
+            # an older ltvm left what it built with sudo root's
+            _make_trusted(out, kdir, modes=False)
+        if _kfabric_fresh(out, want, kdir) and (
             out != shared or _untrusted(shared, kdir) is None
         ):
             return out
-        _build_kfabric(tc, build_tree, kver, want, kmeta, out)
-    if ours:
         try:
-            _no_more_writable_than(out, kdir)
-        except OSError:
-            pass
+            _build_kfabric(tc, build_tree, kver, want, marks, out)
+        finally:
+            if ours:
+                _make_trusted(out, kdir)
     return out
 
 
@@ -285,12 +286,11 @@ def _build_kfabric(
     build_tree: Path,
     kver: str,
     want: str,
-    kmeta: dict | None,
+    marks: dict,
     out: Path,
 ) -> None:
     from . import build_volumes
     from .cli.util import host_arch
-    from .target_config import kernel_abi_marks
 
     if str(tc.arch) != host_arch():
         raise LndDepError(
@@ -304,27 +304,18 @@ def _build_kfabric(
         kernel_src = build_volumes.kernel_tree_mount(
             build_tree, tc.container_tag
         )
-        cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "--security-opt",
-            "label=disable",
-            "-v",
-            f"{kernel_src}:/kernel:ro",
-            "-v",
-            f"{src}:/src",
-            "--entrypoint",
-            "bash",
+        why = module_build.run(
+            "kfabric",
+            kver,
             tc.container_tag,
-            "-c",
             _KFABRIC_BUILD,
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+            [f"{kernel_src}:/kernel:ro", f"{src}:/src"],
+        )
         ko = src / "kfi" / "kfabric.ko"
-        if r.returncode != 0 or not ko.is_file():
-            tail = "\n".join((r.stdout + r.stderr).splitlines()[-20:])
-            raise LndDepError(f"kfabric did not build for {kver}:\n{tail}")
+        if why or not ko.is_file():
+            raise LndDepError(
+                f"kfabric did not build for {kver}:\n{why or 'no kfabric.ko'}"
+            )
         # meta.json goes last: until then the dir is not fresh
         (out / "meta.json").unlink(missing_ok=True)
         shutil.rmtree(out / "include", ignore_errors=True)
@@ -337,7 +328,7 @@ def _build_kfabric(
         "input_hash": want,
         "kfabric_commit": KFABRIC_COMMIT,
         "kfabric_repo": KFABRIC_REPO,
-        **kernel_abi_marks(kmeta),
+        **marks,
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 

@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import launch_hold, qemu_scope, vm_state
+from . import kernel_fit, launch_hold, module_build, qemu_scope, vm_state
 from .artifact_lock import build_lock
 from .lockfiles import flocked
 from .nic_spec import socket_path_problem, sun_path_problem
@@ -171,19 +171,24 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
     the image is then built without it, and ``create --shmrdma``
     refuses that image.
     """
-    from .zfs_build import _no_more_writable_than, _shared_is_ours, _untrusted
+    from .target_config import kernel_input_hash
+    from .zfs_build import _make_trusted, _shared_is_ours, _untrusted
 
     kdir = tc.kernel_output_dir(kernel)
     shared = kmod_dir(tc, kernel)
     user = user_kmod_dir(tc, kernel)
     build_tree = kdir / "build-tree"
-    kmeta = load_meta_safe(tc.meta_path("kernel", kernel)) or {}
-    kh = kmeta.get("input_hash")
-    want = _kmod_input_hash(kver, kh if isinstance(kh, str) else "")
+    want = _kmod_input_hash(kver, kernel_input_hash(tc, kernel))
+    record = {"kernel": kver, "input_hash": want, **kernel_fit.marks(kdir)}
 
     def fresh(d: Path) -> bool:
         meta = load_meta_safe(d / "meta.json") or {}
-        return meta.get("input_hash") == want and (d / "shmrdma.ko").is_file()
+        ko = d / "shmrdma.ko"
+        return (
+            meta.get("input_hash") == want
+            and ko.is_file()
+            and not kernel_fit.mismatch(meta, kdir, built=ko.stat().st_mtime)
+        )
 
     def usable(d: Path) -> bool:
         return fresh(d) and (d != shared or _untrusted(shared, kdir) is None)
@@ -204,10 +209,17 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
     out = shared if ours else user
     try:
         with build_lock(out):
+            if ours and out.is_dir():
+                # an older ltvm left what it built with sudo root's
+                _make_trusted(out, kdir, modes=False)
             # another image build of this kernel may have built it meanwhile
             if usable(out):
                 return out / "shmrdma.ko"
-            ko = _build_kmod_into(tc, build_tree, kver, want, out)
+            try:
+                return _build_kmod_into(tc, build_tree, kver, record, out)
+            finally:
+                if ours:
+                    _make_trusted(out, kdir)
     except OSError as e:
         log.warning(
             "shmrdma.ko could not be built into %s (%s); the image will "
@@ -216,12 +228,6 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
             e,
         )
         return None
-    if ours:
-        try:
-            _no_more_writable_than(out, kdir)
-        except OSError:
-            pass
-    return ko
 
 
 def _publish(path: Path, data: bytes) -> None:
@@ -239,9 +245,10 @@ def _publish(path: Path, data: bytes) -> None:
 
 def _kmod_make(
     tc: TargetConfig, build_tree: Path
-) -> tuple[str, list[str], str]:
-    """How the module is built against *build_tree*: the tree's mount,
-    any other mounts, and the container command.
+) -> tuple[list[str], str, int | None]:
+    """How the module is built against *build_tree*: the mounts besides
+    its sources', the container command and the jobs it needs (None: a
+    share of the host).
 
     A cross target's build container runs on the host's arch, as for
     Lustre (lustre_build): the module is cross-compiled there, and a
@@ -256,9 +263,9 @@ def _kmod_make(
     x = cross_info(str(tc.arch), host)
     if not x.crossing:
         return (
-            f"{build_tree}:/kbuild:ro",
-            [],
+            [f"{build_tree}:/kbuild:ro"],
             "make -C /kbuild M=/src/kmod modules",
+            1,
         )
     from .lustre_build import cross_host_tools_dir, cross_host_tools_script
     from .target_config import TARGETS_DIR
@@ -273,70 +280,55 @@ def _kmod_make(
         f"ARCH={x.kbuild_arch} CROSS_COMPILE={x.triple}- modules"
     )
     return (
-        # an overlay: the host programs are rebuilt in it
-        f"{build_tree}:/kbuild:O",
         [
-            "-v",
+            # an overlay: the host programs are rebuilt in it
+            f"{build_tree}:/kbuild:O",
             f"{tools.parent}:/hosttools",
-            "-v",
             f"{TARGETS_DIR / 'common'}:/ltvm-common:ro",
         ],
         script,
+        None,
     )
 
 
 def _build_kmod_into(
-    tc: TargetConfig, build_tree: Path, kver: str, want: str, out: Path
+    tc: TargetConfig, build_tree: Path, kver: str, record: dict, out: Path
 ) -> Path | None:
     out.mkdir(parents=True, exist_ok=True)
     ko = out / "shmrdma.ko"
-    tree_mount, mounts, script = _kmod_make(tc, build_tree)
+    mounts, script, jobs = _kmod_make(tc, build_tree)
     with tempfile.TemporaryDirectory(prefix="shmrdma-kmod-") as tmp:
         src = Path(tmp)
         for rel in KMOD_FILES:
             (src / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(SRC_DIR / rel, src / rel)
-        cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "--security-opt",
-            "label=disable",
-            "-v",
-            tree_mount,
-            "-v",
-            f"{src}:/src",
-            *mounts,
-            "--entrypoint",
-            "bash",
-            tc.container_tag,
-            "-c",
-            script,
-        ]
         log.info("Building shmrdma.ko for %s ...", kver)
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        why = module_build.run(
+            "shmrdma",
+            kver,
+            tc.container_tag,
+            script,
+            [f"{src}:/src", *mounts],
+            jobs=jobs,
+        )
         built = src / "kmod" / "shmrdma.ko"
-        if r.returncode != 0 or not built.is_file():
-            tail = "\n".join((r.stdout + r.stderr).splitlines()[-15:])
+        if why or not built.is_file():
             log.warning(
                 "shmrdma.ko did not build for %s; the image will not "
                 "have it, and create --shmrdma will refuse it:\n%s",
                 kver,
-                tail,
+                why or "no shmrdma.ko",
             )
             return None
+        # Until all of them are new the directory is not fresh.
+        (out / "meta.json").unlink(missing_ok=True)
         _publish(ko, built.read_bytes())
         p2p = src / "kmod" / P2PMEM_KO
         if p2p.is_file():
             _publish(out / P2PMEM_KO, p2p.read_bytes())
         else:
             (out / P2PMEM_KO).unlink(missing_ok=True)
-    _publish(
-        out / "meta.json",
-        (
-            json.dumps({"kernel": kver, "input_hash": want}, indent=2) + "\n"
-        ).encode(),
-    )
+    _publish(out / "meta.json", (json.dumps(record, indent=2) + "\n").encode())
     return ko
 
 

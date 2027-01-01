@@ -35,6 +35,7 @@ from ltvm_pkg.cli.util import (
 )
 from ltvm_pkg.completion import complete_targets, complete_vms
 from ltvm_pkg.deploy import FSTYPES
+from ltvm_pkg.kernel_fit import staging_mismatch
 from ltvm_pkg.lustre_build import read_staging_meta
 
 if TYPE_CHECKING:
@@ -212,31 +213,13 @@ def _staging_matches_kernel_and_flags(
     if not isinstance(meta, dict):
         return False
 
-    build_tree = tc.kernel_output_dir(kernel=kernel) / "build-tree"
-    recorded_symvers = meta.get("module_symvers_sha256")
-    if not isinstance(recorded_symvers, str) or not recorded_symvers:
-        return False
-    current_symvers = _cli_attr("_hash_file")(build_tree / "Module.symvers")
-    if current_symvers != recorded_symvers:
-        if not quiet:
-            print("  Kernel ABI changed since staging was built")
-        return False
-
-    recorded_kconfig = meta.get("kernel_config_sha256")
-    current_kconfig = _cli_attr("_hash_file")(build_tree / ".config")
-    if current_kconfig and recorded_kconfig != current_kconfig:
-        if not quiet:
-            print("  Kernel config changed since staging was built")
-        return False
-    # the modules' BTF is split against it; "" when built without,
-    # which a build now able to mount it (the link is there) fixes
-    recorded_vmlinux = meta.get("kernel_vmlinux_id")
-    current_vmlinux = _cli_attr("vmlinux_id")(build_tree)
-    if recorded_vmlinux != current_vmlinux and (
-        recorded_vmlinux or _cli_attr("module_btf_possible")(build_tree)
+    # strict: a staging that records less than a build now would is
+    # rebuilt rather than guessed about.
+    if why := staging_mismatch(
+        staging, tc.kernel_output_dir(kernel=kernel), strict=True
     ):
         if not quiet:
-            print("  Kernel vmlinux changed since staging was built")
+            print(f"  {why}")
         return False
 
     # A staging tree built without ZFS carries the same

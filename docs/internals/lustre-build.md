@@ -2,8 +2,8 @@
 
 Read this before changing `lustre_build.py`, `lustre_version.py`,
 `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`,
-`lnd_deps.py`, `build_budget.py` or `build_timeout.py`, or anything that
-starts a build container.  Streaming the result into a VM is in
+`lnd_deps.py`, `build_budget.py`, `build_timeout.py` or
+`module_build.py`, or anything that starts a build container.  Streaming the result into a VM is in
 [deploy.md](deploy.md), `ltvm build check` in
 [build-check.md](build-check.md), and what differs on a Mac in
 [macos-podman.md](macos-podman.md).
@@ -94,17 +94,20 @@ emulates one.  Cross-arch builds refuse `kfi`.
 
 The container runs under `podman run --timeout`, as the ZFS and
 MOFED-kmod builds do ([ltvm_pkg/build_timeout.py](../../ltvm_pkg/build_timeout.py)):
-3600s for Lustre, 1800s for the other two.  `LTVM_BUILD_TIMEOUT`,
-then `[build] timeout` in `/etc/ltvm.conf`, override all three, and
-`0` drops the flag.  podman reports a stop only as rc=255, so a build
+3600s for Lustre, 1800s for the other two.  The small modules that other
+commands build on their way have one too, or a wedged build would keep its
+slot: 1800s for kfabric and shmrdma.ko, 180s for ltvm_timewarp.ko.
+`LTVM_BUILD_TIMEOUT`, then `[build] timeout` in `/etc/ltvm.conf`,
+override all of them, and `0` drops the flag.  podman reports a stop only as rc=255, so a build
 that failed after running for the limit names it and both settings
-instead of dumping config.log.  It was 600s for Lustre, which a first
+instead of dumping config.log.  (A podman that is still there two minutes
+later is killed by ltvm.)  It was 600s for Lustre, which a first
 build overran on a macOS podman machine shared by several builds.
 
 ## Host build budget
 
-Every Lustre, ZFS, MOFED and kernel build container takes a slot before
-it starts, shared by every ltvm process and every user on the host.  A
+Every Lustre, ZFS, MOFED, kernel and module build container takes a slot
+before it starts, shared by every ltvm process and every user on the host.  A
 build used to size itself from the whole host (one job per CPU, capped
 by MemAvailable at 512 MB a job), so fifty builds started together each
 took the same large -j and nothing bounded their memory; one -j128 build
@@ -148,9 +151,34 @@ kernel usually kills one cc1 and make then exits 2.
 up to twice that limit, as far as MemAvailable (on macOS the podman
 machine's memory) less the reserve and the other builds' charges has it.
 
+kfabric, shmrdma.ko and ltvm_timewarp.ko are built by
+`module_build.run`, which has the slot, the time limit and the cleanup
+after a Ctrl-C, and returns why a build failed with the end of its
+output.  Build another module of this kind through it.  Their make has no
+-j, so they ask for one job.  ltvm_timewarp.ko does not wait
+(`slot(wait=False)`): a VM is up for it and its deploy lock is held, and
+the line can be many minutes long.  Its slot is granted over the budget
+when there is no room, and counted by the builds that come after it.
+`tests/test_module_build.py` lists every function that puts together a
+`podman run`; one that takes no slot gives its reason there.
+
+A suite queue builds ltvm_timewarp.ko in a worker thread, and Python
+handles signals in the main thread only.  There `run_podman_with_cleanup`
+removes the container as the process exits, which is how the queue
+answers a Ctrl-C or a SIGTERM.
+
+In the main thread it removes the container on a Ctrl-C, a SIGTERM and a
+hangup (not one that nohup has ignored), also when the signal comes while
+podman is still making the container: it waits up to 5 s for the id.
+podman itself can hang, so ltvm stops a container two minutes after its
+time limit as well.  A command that stops builds must not set these
+signals to SIG_IGN: a build that one of its threads starts at that moment
+would inherit it (`interrupts.handled(children=False)`).
+
 Not covered: a holder killed with SIGKILL frees its slot while its
-container runs on, and a local user can hold `.admit` or plant slots to
-stall others' builds.
+container runs on (until the time limit), a local user can hold `.admit`
+or plant slots to stall others' builds, and the image build's own tools
+(`image_build._prebuild_tools_native`) are compiled without a slot.
 
 ## Files installed without compiling
 

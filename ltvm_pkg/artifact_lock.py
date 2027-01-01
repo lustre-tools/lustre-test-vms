@@ -229,7 +229,11 @@ def uses_artifacts(param: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
 
 @contextlib.contextmanager
 def build_lock(out: Path) -> Iterator[None]:
-    """Serialize builds into the directory *out*; the lock sits beside it."""
+    """Serialize builds into the directory *out*; the lock sits beside it.
+
+    One that root makes goes to the owner of the directory it is in, whose
+    own builds could not open it otherwise.
+    """
     out.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(
         out.parent / f".{out.name}.lock",
@@ -237,6 +241,10 @@ def build_lock(out: Path) -> Iterator[None]:
         0o644,
     )
     try:
+        mine = os.fstat(fd)
+        if os.geteuid() == mine.st_uid == 0 and mine.st_nlink == 1:
+            st = out.parent.stat()
+            os.fchown(fd, st.st_uid, st.st_gid)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:

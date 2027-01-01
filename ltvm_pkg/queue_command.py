@@ -16,12 +16,14 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from . import (
     disk_floor,
     fork_idle,
+    interrupts,
     ltsh_placement,
     queue_base,
     queue_share,
@@ -162,11 +164,28 @@ def prepare_resume(q: Queue) -> None:
 
 
 class _Stopped(KeyboardInterrupt):
-    """SIGTERM to the runner (`--stop`): handled as a Ctrl-C is."""
+    """SIGTERM to the runner (`--stop`), or its terminal is gone: handled
+    as a Ctrl-C is.  Says which."""
 
 
-def _on_sigterm(signum: int, frame: Any) -> None:
-    raise _Stopped()
+def _on_stop(signum: int, frame: Any) -> None:
+    if signum == signal.SIGHUP:
+        interrupts.outlive_terminal()
+        raise _Stopped("the loss of its terminal")
+    raise _Stopped("`ltvm suite queue --stop`")
+
+
+@contextlib.contextmanager
+def stoppable() -> Iterator[None]:
+    """Raise _Stopped at a SIGTERM or a hangup."""
+    old = {signal.SIGTERM: signal.signal(signal.SIGTERM, _on_stop)}
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # nohup
+        old[signal.SIGHUP] = signal.signal(signal.SIGHUP, _on_stop)
+    try:
+        yield
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
 
 
 def _weight_arg(value: float | None) -> float:
@@ -907,11 +926,8 @@ def machines_in_the_way(q: Queue) -> list[str]:
 
 
 def _run(q: Queue, held: Any) -> int:
-    old_term = signal.signal(signal.SIGTERM, _on_sigterm)
-    try:
+    with stoppable():
         return _run_held(q, held)
-    finally:
-        signal.signal(signal.SIGTERM, old_term)
 
 
 def _run_held(q: Queue, held: Any) -> int:
@@ -934,7 +950,7 @@ def _run_held(q: Queue, held: Any) -> int:
             q.run()
     except KeyboardInterrupt as e:
         if isinstance(e, _Stopped):
-            q.log("stopped by `ltvm suite queue --stop`")
+            q.log(f"stopped by {e}")
         if q.watch is not None:
             q.watch.stop()
         q.disk.stop()
