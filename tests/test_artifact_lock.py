@@ -38,6 +38,7 @@ from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.cli import build as cli_build
 from ltvm_pkg.cli import deploy as cli_deploy
 from ltvm_pkg.cli import fetch as cli_fetch
+from ltvm_pkg.cli.shared_args import shared_parents
 from tests.test_fetch_install import (
     K7,
     KDIR,
@@ -318,6 +319,13 @@ def _between_steps(
     return step, finish, seen
 
 
+# The options of every command that builds Lustre, none given.
+LUSTRE_OPTIONS = {
+    **vars(shared_parents().lustre.parse_args([])),
+    **vars(shared_parents().zfs.parse_args([])),
+}
+
+
 def _build_args(**kw: Any) -> argparse.Namespace:
     return argparse.Namespace(
         json=True,
@@ -329,6 +337,7 @@ def _build_args(**kw: Any) -> argparse.Namespace:
         force=False,
         force_compat=False,
         yes=True,
+        **LUSTRE_OPTIONS,
         **kw,
     )
 
@@ -373,7 +382,7 @@ def test_build_lustre_keeps_a_fetch_out_between_zfs_and_lustre(
     (root / "kernels" / KDIR[K7] / "build-tree").mkdir()
     step, finish, seen = _between_steps(root, releases)
     monkeypatch.setattr(
-        cli_build, "_resolve_zfs", lambda *a: step() or (None, None, None)
+        cli_build, "_resolve_zfs", lambda *a, **k: step() or (None, None, None)
     )
     monkeypatch.setattr(cli_mod, "build_lustre", lambda *a, **k: step() or {})
     assert cli_build.cmd_build_lustre(_build_args()) == EXIT_OK
@@ -859,7 +868,10 @@ def test_make_install_keeps_a_fetch_out_until_it_has_installed(
     monkeypatch.setattr(make, "write_manifest", lambda *a: None)
     monkeypatch.setattr(make, "install_staging_into_root", step)
     monkeypatch.setattr(make, "run_depmod_ldconfig", lambda k: None)
-    assert make._do_install(argparse.Namespace(), True) == EXIT_OK
+    args = argparse.Namespace(
+        rebuild=False, force_compat=False, **LUSTRE_OPTIONS
+    )
+    assert make._do_install(args, True) == EXIT_OK
     finish()
     assert seen == ["vmlinuz b1"] * 4
 

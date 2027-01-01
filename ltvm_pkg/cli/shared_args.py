@@ -144,6 +144,7 @@ class ParentParsers:
     force: argparse.ArgumentParser
     variant: argparse.ArgumentParser
     zfs: argparse.ArgumentParser
+    lustre: argparse.ArgumentParser
     force_compat: argparse.ArgumentParser
 
 
@@ -242,6 +243,53 @@ def shared_parents() -> ParentParsers:
         "<META version>-src-<digest of its files>.  Implies --zfs.",
     )
 
+    # How a Lustre tree is built, for every command that does it in a
+    # build container (cli.build._build_lustre_as_asked).
+    lustre_arg = argparse.ArgumentParser(add_help=False)
+    lustre_arg.add_argument(
+        "--enable-server",
+        action="store_true",
+        default=False,
+        help="Force --enable-server (default: per targets.yaml)",
+    )
+    lustre_arg.add_argument(
+        "--disable-server",
+        action="store_true",
+        default=False,
+        help="Force --disable-server",
+    )
+    lustre_arg.add_argument(
+        "--configure",
+        help="Extra configure arguments (quoted string), e.g. "
+        "--configure --with-o2ib=no.  The = form works too.",
+    )
+    lustre_arg.add_argument(
+        "--lnds",
+        default=None,
+        metavar="LIST",
+        help="Also build these hardware LNDs, comma-separated: kfi "
+        "(kfilnd, against HPE's kfabric, built here for the kernel), "
+        "efa (efalnd, against Amazon's efa_verbs.h), or all.  "
+        "The modules ship and load, but no VM can bring up either "
+        "network: both need hardware.",
+    )
+    lustre_arg.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel jobs for Lustre, and for ZFS (default: this build's "
+        "share of the host build budget)",
+    )
+    lustre_arg.add_argument(
+        "--dkms",
+        action="store_true",
+        default=False,
+        help="Replace the staged modules, ZFS's too, with ones dkms built "
+        "from Lustre's and ZFS's DKMS packages (RHEL family targets).  "
+        "Implies --zfs for a server build.",
+    )
+
     # Shared --force-compat flag for subcommands that gate on Lustre-tree
     # compatibility (build + deploy paths).  'refuse' status is bypassed
     # when set; hard errors (parse/IO) are never bypassed.
@@ -264,5 +312,6 @@ def shared_parents() -> ParentParsers:
         force=force_arg,
         variant=variant_arg,
         zfs=zfs_arg,
+        lustre=lustre_arg,
         force_compat=force_compat_arg,
     )

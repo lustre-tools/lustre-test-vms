@@ -18,6 +18,13 @@ Builds inside the target's build container against the
 target's kernel build tree.  Output goes to the Lustre
 tree's `.ltvm-staging/<target>/<arch>/<kernel>[/<variant>]/`.
 
+`build all`, `target build`, `make-install` and `make-reinstall` build
+Lustre with the same two functions in `cli/build.py`: `_gate_lustre`,
+before anything is built, and `_build_lustre_as_asked`.  Their options
+are the `lustre` and `zfs` parsers in `cli/shared_args.py`.  A new
+option goes there.  `tests/test_lustre_build_options.py` lists the few
+options that only some of them have, with the reason.
+
 ## Cross builds
 
 A cross build (`--arch aarch64` on x86_64, or the reverse) keeps two
@@ -69,8 +76,8 @@ lustre`/`all`, deploy-lustre, cluster deploy and make-install.
 
 ## The hardware LNDs: `--lnds`
 
-`--lnds kfi,efa` (on `build lustre` and `deploy-lustre`; `all` for
-both) builds the two hardware LNDs whose code lives outside the kernel,
+`--lnds kfi,efa` (on every command that builds Lustre, except
+`cluster deploy`; `all` for both) builds the two hardware LNDs whose code lives outside the kernel,
 for compile-checking: `ltvm_pkg/lnd_deps.py`.  `kfi` builds only the
 core `kfabric.ko` of HPE's shs-kfabric (pinned `KFABRIC_COMMIT`,
 fetched by commit id) in the build container, cached per kernel under

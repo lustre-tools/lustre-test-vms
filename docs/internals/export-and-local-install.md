@@ -83,7 +83,9 @@ ltvm make-reinstall --lustre-tree ~/lustre-release
 The build still happens in the target's build container
 (the VM image ships the runtime packages, not the
 toolchain), so the node needs podman plus a
-`ltvm target fetch <target>` first.
+`ltvm target fetch <target>` first.  It is the build of `ltvm build
+lustre`, and takes its options, except `--compile-only`; the variant is
+the machine's own.
 
 On an EL8/EL9 image the distro `python3` (3.6 / 3.9) is
 below ltvm's 3.10 floor, and ltvm restarts itself under

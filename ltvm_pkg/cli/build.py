@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import platform
@@ -23,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ltvm_pkg import build_budget
 from ltvm_pkg.artifact_lock import uses_artifacts, using
@@ -420,15 +421,9 @@ def _cmd_build_all_body(
     # the full cached-dir name or the short form.
     resolved_kernel = tc.resolve_kernel(getattr(args, "kernel", None))
 
-    _cli_attr("_gate_lustre_validation")(
-        tc,
-        lustre_tree,
-        force=args.force_compat,
-        use_json=use_json,
-        kernel_build_tree=tc.kernel_output_dir(kernel=resolved_kernel)
-        / "build-tree",
-        kernel=resolved_kernel,
-    )
+    err = _gate_lustre(args, tc, lustre_tree, resolved_kernel, use_json)
+    if err is not None:
+        return err
 
     if not use_json:
         from ltvm_pkg.cli.util import _lustre_tree_version, host_arch
@@ -524,36 +519,15 @@ def _cmd_build_all_body(
         print("==> Skipping Lustre build and snapshot (--skip-lustre)")
     if not skip_lustre and not use_json:
         print(f"==> Building Lustre against {full_kernel} kernel tree...")
-    build_tree = tc.kernel_output_dir(kernel=full_kernel) / "build-tree"
     if not skip_lustre:
-        with _stdout_to_stderr(use_json):
-            zfs_src, zfs_version, zfs_err = _resolve_zfs(
-                tc, args, full_kernel, use_json
+        with timer.step("lustre"):
+            built, err = _build_lustre_as_asked(
+                args, tc, lustre_tree, full_kernel, use_json, force=args.force
             )
-        if zfs_err is not None:
-            return _error(zfs_err, use_json)
-        results["zfs"] = zfs_version or "skipped"
-        try:
-            container_tag = tc.container_tag
-            with timer.step("lustre"), _stdout_to_stderr(use_json):
-                lmeta = _cli_attr("build_lustre")(
-                    lustre_tree,
-                    build_tree,
-                    container_tag=container_tag,
-                    target=args.target,
-                    enable_server=tc.lustre_mode != LustreMode.CLIENT,
-                    extra_configure=list(tc.configure_args),
-                    jobs=getattr(args, "jobs", None),
-                    force=args.force,
-                    arch=tc.arch,
-                    kernel=full_kernel,
-                    variant=tc.variant_name,
-                    zfs_src=zfs_src,
-                    zfs_version=zfs_version,
-                )
-            results["lustre"] = lmeta
-        except Exception as e:
-            return _error(f"Lustre build failed: {e}", use_json)
+        if built is None:
+            return err
+        results["zfs"] = built.zfs_version or "skipped"
+        results["lustre"] = built.meta
 
         # 4. Snapshot Lustre staging into the artifacts dir so ``ltvm
         # target publish`` can bundle it without re-visiting the Lustre
@@ -617,8 +591,7 @@ def cmd_build_container(args: argparse.Namespace) -> int:
     if not use_json:
         _print_target_header(
             tc,
-            kernel=getattr(args, "kernel", None),
-            variant=getattr(args, "variant", None) or "base",
+            variant=tc.variant_name,
             action="Building container",
         )
 
@@ -689,7 +662,7 @@ def cmd_build_kernel(args: argparse.Namespace) -> int:
             _print_target_header(
                 tc,
                 kernel=kernel,
-                variant=getattr(args, "variant", None) or "base",
+                variant=tc.variant_name,
                 action="Building kernel",
             )
 
@@ -722,7 +695,7 @@ def _resolve_zfs(
     args: argparse.Namespace,
     kernel: str | None,
     use_json: bool,
-    force: bool | None = None,
+    force: bool = False,
 ) -> tuple[Path | None, str | None, str | None]:
     """Build ZFS if this invocation asked for it.
 
@@ -760,9 +733,7 @@ def _resolve_zfs(
             tc,
             kernel,
             version=getattr(args, "zfs_version", None),
-            force=bool(
-                getattr(args, "force", False) if force is None else force
-            ),
+            force=force,
             jobs=getattr(args, "jobs", None),
             source=Path(source) if source else None,
         )
@@ -800,6 +771,125 @@ def _resolve_lnds(
         for name, d in sorted(dirs.items()):
             print(f"  lnd:   {lnd_deps.LNDS[name]} ({d})")
     return dirs, None
+
+
+def _wants_server(args: argparse.Namespace, tc: TargetConfig) -> bool:
+    """Whether Lustre is built --enable-server: as the target says, unless
+    an option says otherwise."""
+    return not args.disable_server and (
+        args.enable_server or tc.lustre_mode != LustreMode.CLIENT
+    )
+
+
+def _gate_lustre(
+    args: argparse.Namespace,
+    tc: TargetConfig,
+    lustre_tree: Path,
+    kernel: str,
+    use_json: bool,
+) -> int | None:
+    """Refuse options that :func:`_build_lustre_as_asked` cannot build
+    with (the exit code), and a tree and a *kernel* that do not go together
+    (by exiting).  Before anything is built: a kernel takes long."""
+    failed = functools.partial(_error, use_json=use_json)
+    server = _wants_server(args, tc)
+    if args.dkms:
+        from ltvm_pkg import dkms_build
+
+        if getattr(args, "compile_only", False):
+            return failed(
+                "--dkms replaces the installed modules, and --compile-only "
+                "installs none"
+            )
+        if why := dkms_build.problem(tc.os_family, str(tc.arch)):
+            return failed(why)
+    if args.disable_server and (
+        args.zfs or args.zfs_version or args.zfs_source
+    ):
+        return failed(
+            "--zfs needs a server build, but this build is client-only",
+            hint="Drop --disable-server, or drop --zfs",
+        )
+    try:
+        shlex.split(args.configure or "")
+    except ValueError as e:
+        return failed(f"--configure: {e}")
+
+    mode = None
+    if not server:
+        mode = LustreMode.CLIENT
+    elif tc.lustre_mode == LustreMode.CLIENT:
+        mode = LustreMode.SERVER_LDISKFS
+    _cli_attr("_gate_lustre_validation")(
+        tc,
+        lustre_tree,
+        force=args.force_compat,
+        use_json=use_json,
+        kernel_build_tree=tc.kernel_output_dir(kernel=kernel) / "build-tree",
+        kernel=kernel,
+        **({"mode": mode} if mode not in (None, tc.lustre_mode) else {}),
+    )
+    return None
+
+
+class _BuiltLustre(NamedTuple):
+    meta: dict[str, Any]
+    zfs_src: Path | None
+    zfs_version: str | None
+
+
+def _build_lustre_as_asked(
+    args: argparse.Namespace,
+    tc: TargetConfig,
+    lustre_tree: Path,
+    kernel: str,
+    use_json: bool,
+    *,
+    force: bool,
+) -> tuple[_BuiltLustre | None, int]:
+    """Build *lustre_tree* against the built *kernel* with the options that
+    shared_args gives every command that builds Lustre, and first what it
+    needs: ZFS and the LNDs' dependencies.  The second value is the exit
+    code, whose error has been printed.
+    """
+    failed = functools.partial(_error, use_json=use_json)
+    with _stdout_to_stderr(use_json):
+        zfs_src, zfs_version, why = _resolve_zfs(
+            tc, args, kernel, use_json, force=force
+        )
+    if why is not None:
+        return None, failed(why)
+    with _stdout_to_stderr(use_json):
+        lnd_dirs, why = _resolve_lnds(tc, args, kernel, use_json)
+    if why is not None:
+        return None, failed(why)
+
+    try:
+        with _stdout_to_stderr(use_json):
+            meta = _cli_attr("build_lustre")(
+                lustre_tree,
+                tc.kernel_output_dir(kernel=kernel) / "build-tree",
+                container_tag=tc.container_tag,
+                target=tc.name,
+                enable_server=_wants_server(args, tc),
+                extra_configure=[
+                    *tc.configure_args,
+                    *shlex.split(args.configure or ""),
+                ],
+                jobs=args.jobs,
+                force=force,
+                arch=tc.arch,
+                kernel=kernel,
+                variant=tc.variant_name,
+                zfs_src=zfs_src,
+                zfs_version=zfs_version,
+                lnd_dirs=lnd_dirs,
+                compile_only=getattr(args, "compile_only", False),
+                dkms=args.dkms,
+            )
+    except Exception as e:
+        return None, failed(f"Lustre build failed: {e}")
+    return _BuiltLustre(meta, zfs_src, zfs_version), EXIT_OK
 
 
 def cmd_build_zfs(args: argparse.Namespace) -> int:
@@ -1296,11 +1386,8 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
     timer = StepTimer(f"build lustre {args.target}", quiet=use_json)
     # ZFS, the LND dependencies and Lustre against one kernel build.
     with _podman_machine_autostop() as autostop, using(tc.output_dir):
-        lustre_tree_arg = getattr(args, "lustre_tree_pos", None) or getattr(
-            args, "lustre_tree", None
-        )
         lustre_tree, err_msg = _cli_attr("_resolve_lustre_tree")(
-            lustre_tree_arg
+            args.lustre_tree
         )
         if err_msg:
             return _error(
@@ -1312,27 +1399,10 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
 
         kernel = getattr(args, "kernel", None)
         resolved_kernel = tc.resolve_kernel(kernel)
+        err = _gate_lustre(args, tc, lustre_tree, resolved_kernel, use_json)
+        if err is not None:
+            return err
         build_tree = tc.kernel_output_dir(kernel=resolved_kernel) / "build-tree"
-
-        # The gate checks what --enable/--disable-server builds.
-        gate_mode = None
-        if getattr(args, "disable_server", False):
-            gate_mode = LustreMode.CLIENT
-        elif (
-            getattr(args, "enable_server", False)
-            and tc.lustre_mode == LustreMode.CLIENT
-        ):
-            gate_mode = LustreMode.SERVER_LDISKFS
-        _cli_attr("_gate_lustre_validation")(
-            tc,
-            lustre_tree,
-            force=args.force_compat,
-            use_json=use_json,
-            kernel_build_tree=build_tree,
-            kernel=resolved_kernel,
-            **({"mode": gate_mode} if gate_mode else {}),
-        )
-
         if not build_tree.is_dir():
             return _error(
                 f"Kernel build-tree not found: {build_tree}",
@@ -1340,33 +1410,6 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
                 hint=f"Run: ltvm build kernel {args.target} "
                 f"--kernel {resolved_kernel}",
             )
-
-        # Server build follows lustre.mode unless overridden
-        enable_server = tc.lustre_mode != LustreMode.CLIENT
-        if getattr(args, "disable_server", False):
-            enable_server = False
-        elif getattr(args, "enable_server", False):
-            enable_server = True
-
-        extra = list(tc.configure_args)
-        if getattr(args, "configure", None):
-            extra += shlex.split(args.configure)
-
-        jobs = getattr(args, "jobs", None)
-
-        dkms = bool(getattr(args, "dkms", False))
-        if dkms:
-            from ltvm_pkg import dkms_build
-
-            if getattr(args, "compile_only", False):
-                return _error(
-                    "--dkms replaces the installed modules, and "
-                    "--compile-only installs none",
-                    use_json,
-                )
-            if why := dkms_build.problem(tc.os_family, str(tc.arch)):
-                return _error(why, use_json)
-
         if not use_json:
             _print_target_header(
                 tc,
@@ -1374,55 +1417,15 @@ def cmd_build_lustre(args: argparse.Namespace) -> int:
                 variant=tc.variant_name,
                 action="Building Lustre",
             )
-            srv = "server+client" if enable_server else "client-only"
+            srv = "server+client" if _wants_server(args, tc) else "client-only"
             print(f"  scope: {srv}")
+        built, err = _build_lustre_as_asked(
+            args, tc, lustre_tree, resolved_kernel, use_json, force=args.force
+        )
+        if built is None:
+            return err
 
-        with _stdout_to_stderr(use_json):
-            zfs_src, zfs_version, zfs_err = _resolve_zfs(
-                tc, args, resolved_kernel, use_json
-            )
-        if zfs_err is not None:
-            return _error(zfs_err, use_json)
-        if zfs_src is not None and not enable_server:
-            return _error(
-                "--zfs needs a server build, but this build is client-only",
-                use_json,
-                hint="Drop --disable-server, or drop --zfs",
-            )
-
-        with _stdout_to_stderr(use_json):
-            lnd_dirs, lnd_err = _resolve_lnds(
-                tc, args, resolved_kernel, use_json
-            )
-        if lnd_err is not None:
-            return _error(lnd_err, use_json)
-
-        container_tag = tc.container_tag
-
-        try:
-            with _stdout_to_stderr(use_json):
-                meta = _cli_attr("build_lustre")(
-                    lustre_tree,
-                    build_tree,
-                    container_tag=container_tag,
-                    target=args.target,
-                    enable_server=enable_server,
-                    extra_configure=extra,
-                    jobs=jobs,
-                    force=getattr(args, "force", False),
-                    arch=tc.arch,
-                    kernel=resolved_kernel,
-                    variant=tc.variant_name,
-                    zfs_src=zfs_src,
-                    zfs_version=zfs_version,
-                    lnd_dirs=lnd_dirs,
-                    compile_only=getattr(args, "compile_only", False),
-                    dkms=dkms,
-                )
-        except Exception as e:
-            return _error(f"Lustre build failed: {e}", use_json)
-
-        _output(meta, use_json)
+        _output(built.meta, use_json)
         autostop.success = True
         timer.report()
         return EXIT_OK
@@ -1831,6 +1834,7 @@ def _add_all_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
             shared.force_compat,
             shared.variant,
             shared.zfs,
+            shared.lustre,
         ],
         help="Build container + kernel + Lustre + image from scratch",
     )
@@ -1913,54 +1917,13 @@ def _add_lustre_parser(build_sub: Subparsers, shared: ParentParsers) -> None:
             shared.force_compat,
             shared.variant,
             shared.zfs,
+            shared.lustre,
         ],
         help="Build a Lustre source tree against the target kernel build-tree",
     )
     _add_target_arg(blp, required=True)
     blp.add_argument(
         "--lustre-tree", help="Path to Lustre source tree (default: cwd)"
-    )
-    blp.add_argument(
-        "--enable-server",
-        action="store_true",
-        default=False,
-        help="Force --enable-server (default: per targets.yaml)",
-    )
-    blp.add_argument(
-        "--disable-server",
-        action="store_true",
-        default=False,
-        help="Force --disable-server",
-    )
-    blp.add_argument(
-        "--configure",
-        help="Extra configure arguments (quoted string), e.g. "
-        "--configure --with-o2ib=no.  The = form works too.",
-    )
-    blp.add_argument(
-        "--lnds",
-        default=None,
-        metavar="LIST",
-        help="Also build these hardware LNDs, comma-separated: kfi "
-        "(kfilnd, against HPE's kfabric, built here for the kernel), "
-        "efa (efalnd, against Amazon's efa_verbs.h), or all.  "
-        "The modules ship and load, but no VM can bring up either "
-        "network: both need hardware.",
-    )
-    blp.add_argument(
-        "--jobs",
-        type=int,
-        default=None,
-        help="Parallel jobs (default: this build's share of the host build "
-        "budget)",
-    )
-    blp.add_argument(
-        "--dkms",
-        action="store_true",
-        default=False,
-        help="Replace the staged modules, ZFS's too, with ones dkms built "
-        "from Lustre's and ZFS's DKMS packages (RHEL family targets).  "
-        "Implies --zfs for a server build.",
     )
     blp.add_argument(
         "--compile-only",
@@ -2069,6 +2032,7 @@ def add_target_build_parser(
             shared.force_compat,
             shared.variant,
             shared.zfs,
+            shared.lustre,
         ],
         help="Build container + kernel + image from scratch "
         "(alias for `build all`)",

@@ -1746,6 +1746,23 @@ def _gh_draft_releases() -> list[dict[str, Any]]:
     return out
 
 
+def _own_lustre_options(tc: Any, meta: dict[str, Any]) -> list[str]:
+    """The options a staged Lustre was built with that its target does not
+    ask for.  A release holds what the target says, for everyone who
+    fetches it.  What an older ltvm did not record is not judged."""
+    from ltvm_pkg.target_config import LustreMode
+
+    own = []
+    configure = meta.get("setup_configure")
+    if configure is not None and configure != list(tc.configure_args):
+        own.append("--configure")
+    server = meta.get("enable_server")
+    if server is not None and server != (tc.lustre_mode != LustreMode.CLIENT):
+        own.append("--enable-server" if server else "--disable-server")
+    own += [f"--{o}" for o in ("lnds", "dkms") if meta.get(o)]
+    return own
+
+
 def _publish_input_mismatches(
     tc: Any,
     kernel: str,
@@ -1778,6 +1795,7 @@ def _publish_input_mismatches(
     )
     from ltvm_pkg.kernel_build import kernel_status
     from ltvm_pkg.kernel_fit import staging_mismatch
+    from ltvm_pkg.lustre_build import read_staging_meta
     from ltvm_pkg.paths import load_meta_safe
     from ltvm_pkg.release_package import BUILD_GENERATION, _snapshot_zfs_version
     from ltvm_pkg.target_config import DEFAULT_VARIANT
@@ -1939,6 +1957,11 @@ def _publish_input_mismatches(
                 f"Lustre: built against another build of this kernel (its "
                 f"Module.symvers, .config or vmlinux differs); rebuild with `ltvm build all "
                 f"{tc.name} --kernel {kernel}{v_flag} --lustre-tree <tree>`"
+            )
+        if own := _own_lustre_options(tc, read_staging_meta(lustre) or {}):
+            problems.append(
+                f"Lustre: built with {', '.join(own)}, and a release holds "
+                f"the Lustre its target asks for; {rebuild} without"
             )
         zfs_version = _snapshot_zfs_version(lustre)
 

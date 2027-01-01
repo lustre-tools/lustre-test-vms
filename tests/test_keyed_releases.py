@@ -1256,6 +1256,40 @@ def test_publish_check_names_what_differs(artifacts: Any) -> None:
     assert problems[2].startswith("image: not current against its inputs")
 
 
+@pytest.mark.parametrize(
+    "recorded,own",
+    [
+        ({}, None),
+        ({"setup_configure": ["@target"], "enable_server": True}, None),
+        ({"setup_configure": ["@target", "--enable-x"]}, "--configure"),
+        ({"enable_server": False}, "--disable-server"),
+        ({"lnds": {"kfi": "1"}, "dkms": {"lustre": "1"}}, "--lnds, --dkms"),
+    ],
+)
+def test_publish_check_refuses_a_lustre_built_with_other_options(
+    artifacts: Any, recorded: dict[str, Any], own: str | None
+) -> None:
+    """`build all` takes them too, and its Lustre is the one published."""
+    tc = artifacts
+    snap = _bake(tc)
+    if "setup_configure" in recorded:
+        recorded = {
+            **recorded,
+            "setup_configure": [
+                *tc.configure_args,
+                *recorded["setup_configure"][1:],
+            ],
+        }
+    path = snap / ".ltvm-staging-meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **recorded}))
+    problems = cli_mod._publish_input_mismatches(tc, K, "base")
+    if own is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1
+        assert problems[0].startswith(f"Lustre: built with {own}, and")
+
+
 @pytest.mark.parametrize("recorded", [None, 0])
 def test_publish_check_refuses_another_build_generation(
     artifacts: Any, recorded: int | None

@@ -21,7 +21,6 @@ from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
-    _cli_attr,
     _error,
     _output,
     _stdout_to_stderr,
@@ -87,18 +86,16 @@ def _build_lustre_locally(
     lustre_tree: Path,
     use_json: bool,
 ) -> tuple[dict | None, int | None]:
-    """`make install DESTDIR=<staging>` inside the build container.
-
-    Mirrors cmd_build_lustre's preflight/gate sequence rather than
-    shelling out to `ltvm build lustre`, so a failure surfaces here
-    instead of as an opaque non-zero from a re-exec.
-    """
+    """`make install DESTDIR=<staging>` inside the build container, as
+    `ltvm build lustre` does it for the target this machine is of."""
     from ltvm_pkg.cli.build import (
+        _build_lustre_as_asked,
+        _gate_lustre,
         _podman_machine_autostop,
         _preflight_container,
         _preflight_podman,
     )
-    from ltvm_pkg.target_config import LustreMode, TargetConfig
+    from ltvm_pkg.target_config import TargetConfig
 
     try:
         tc = TargetConfig(image.target, arch=image.arch, variant=image.variant)
@@ -122,59 +119,25 @@ def _build_lustre_locally(
         return None, err
 
     with _podman_machine_autostop() as autostop:
-        _cli_attr("_gate_lustre_validation")(
-            tc,
-            lustre_tree,
-            force=getattr(args, "force_compat", False),
-            kernel_build_tree=build_tree,
-            kernel=image.kernel,
-            use_json=use_json,
-        )
-
-        enable_server = tc.lustre_mode != LustreMode.CLIENT
-
-        from ltvm_pkg.cli.build import _resolve_zfs
-
-        zfs_src, zfs_version, zfs_err = _resolve_zfs(
-            tc,
-            args,
-            image.kernel,
-            use_json,
-            force=bool(getattr(args, "rebuild", False)),
-        )
-        if zfs_err is not None:
-            return None, _error(zfs_err, use_json)
-
+        err = _gate_lustre(args, tc, lustre_tree, image.kernel, use_json)
+        if err is not None:
+            return None, err
         if not use_json:
             print(
                 f"  Building Lustre for {image.target} "
                 f"(kernel {image.kernel}) in the build container..."
             )
-        try:
-            meta = _cli_attr("build_lustre")(
-                lustre_tree,
-                build_tree,
-                container_tag=tc.container_tag,
-                target=image.target,
-                enable_server=enable_server,
-                extra_configure=list(tc.configure_args),
-                jobs=getattr(args, "jobs", None),
-                force=getattr(args, "rebuild", False),
-                arch=tc.arch,
-                kernel=image.kernel,
-                variant=tc.variant_name,
-                zfs_src=zfs_src,
-                zfs_version=zfs_version,
-            )
-        except Exception as e:
-            return None, _error(f"Lustre build failed: {e}", use_json)
+        built, err = _build_lustre_as_asked(
+            args, tc, lustre_tree, image.kernel, use_json, force=args.rebuild
+        )
+        if built is None:
+            return None, err
         autostop.success = True
 
-    meta["lustre_tree"] = str(lustre_tree)
-    if zfs_version:
-        meta["zfs_version"] = zfs_version
-        assert zfs_src is not None
-        meta["zfs_staging"] = str(Path(zfs_src).parent / "staging")
+    meta = {**built.meta, "lustre_tree": str(lustre_tree)}
+    if built.zfs_src is not None:
+        meta["zfs_version"] = built.zfs_version
+        meta["zfs_staging"] = str(built.zfs_src.parent / "staging")
     return meta, None
 
 
@@ -420,7 +383,13 @@ def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
     # counterpart that pushes into a VM over ssh.
     sp = sub.add_parser(
         "make-install",
-        parents=[shared.common, shared.kernel, shared.force_compat],
+        parents=[
+            shared.common,
+            shared.kernel,
+            shared.force_compat,
+            shared.zfs,
+            shared.lustre,
+        ],
         help="Build a Lustre checkout and `make install` it onto THIS "
         "machine (run inside an ltvm-built VM or cloud node)",
     )
@@ -429,26 +398,6 @@ def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
         "--lustre-tree",
         default=None,
         help="Path to the Lustre source tree (default: cwd)",
-    )
-    sp.add_argument(
-        "--zfs",
-        action="store_true",
-        default=False,
-        help="Build Lustre --with-zfs and install ZFS into / alongside it",
-    )
-    sp.add_argument(
-        "--zfs-version",
-        default=None,
-        metavar="VER",
-        help="OpenZFS release to use (default: the target's zfs.version "
-        "in targets.yaml).  Implies --zfs.",
-    )
-    sp.add_argument(
-        "--jobs",
-        "-j",
-        type=int,
-        default=None,
-        help="Parallel make jobs",
     )
     sp.add_argument(
         "--rebuild",
@@ -480,7 +429,13 @@ def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
 
     sp = sub.add_parser(
         "make-reinstall",
-        parents=[shared.common, shared.kernel, shared.force_compat],
+        parents=[
+            shared.common,
+            shared.kernel,
+            shared.force_compat,
+            shared.zfs,
+            shared.lustre,
+        ],
         help="make-uninstall followed by make-install, on THIS machine",
     )
     _add_make_common(sp)
@@ -488,26 +443,6 @@ def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
         "--lustre-tree",
         default=None,
         help="Path to the Lustre source tree (default: cwd)",
-    )
-    sp.add_argument(
-        "--zfs",
-        action="store_true",
-        default=False,
-        help="Build Lustre --with-zfs and install ZFS into / alongside it",
-    )
-    sp.add_argument(
-        "--zfs-version",
-        default=None,
-        metavar="VER",
-        help="OpenZFS release to use (default: the target's zfs.version "
-        "in targets.yaml).  Implies --zfs.",
-    )
-    sp.add_argument(
-        "--jobs",
-        "-j",
-        type=int,
-        default=None,
-        help="Parallel make jobs",
     )
     sp.add_argument(
         "--rebuild",

@@ -1031,7 +1031,6 @@ class TestMakeCliWiring:
 
 class TestMakeCommandBehaviour:
     def _args(self, tmp_path: Path | None = None, **over):
-        import argparse
 
         base = dict(
             json=False,
@@ -1817,7 +1816,10 @@ def test_a_refused_tree_is_json_under_json(
     monkeypatch.setattr(cli_mod, "validate_target", lambda *a, **kw: result)
     with pytest.raises(SystemExit) as exc:
         mk._build_lustre_locally(
-            argparse.Namespace(), MagicMock(), tmp_path, use_json=True
+            _parser().parse_args(["make-install"]),
+            MagicMock(),
+            tmp_path,
+            use_json=True,
         )
     assert exc.value.code == 1
     assert json.loads(capsys.readouterr().err)["error"] == "no such series"
