@@ -26,6 +26,7 @@ from . import (
     artifact_lock,
     fast_copy,
     nvme_pi,
+    sizes,
     staging_sources,
     vm_claim,
     vm_net,
@@ -1203,14 +1204,6 @@ ZFS_ARC_SHARE = 4
 ZFS_ARC_FLOOR_MB = 640
 # ZFS ignores a zfs_arc_max under 64 MiB (MIN_ARC_MAX).
 _ZFS_ARC_MIN_MB = 64
-_ARC_SIZE_RE = re.compile(r"^([0-9]+)([KMGT]?)i?B?$", re.IGNORECASE)
-_ARC_UNITS = {
-    "": 1 << 20,
-    "K": 1 << 10,
-    "M": 1 << 20,
-    "G": 1 << 30,
-    "T": 1 << 40,
-}
 
 
 def parse_zfs_arc_max(value: str) -> str:
@@ -1232,11 +1225,13 @@ def parse_zfs_arc_max(value: str) -> str:
                 f"zfs_arc_max {value!r}: a percentage is 1% to 99%"
             )
         return f"{int(pct)}%"
-    if not _ARC_SIZE_RE.match(v):
+    try:
+        sizes.parse(v, bare="M", lone_b=True)
+    except sizes.SizeError:
         raise ValueError(
             f"zfs_arc_max {value!r}: give auto, off, a percentage (30%) "
             f"or a size (768M, 1G)"
-        )
+        ) from None
     return v.upper()
 
 
@@ -1259,9 +1254,7 @@ def zfs_arc_max_bytes(mem_mb: int, setting: str | None) -> int | None:
     if s.endswith("%"):
         n = mem * int(s[:-1]) // 100
     else:
-        m = _ARC_SIZE_RE.match(s)
-        assert m is not None
-        n = int(m.group(1)) * _ARC_UNITS[m.group(2).upper()]
+        n = sizes.parse(s, bare="M", lone_b=True)
     if n < _ZFS_ARC_MIN_MB << 20 or n >= mem:
         raise ValueError(
             f"zfs_arc_max {setting}: {n >> 20} MiB is outside what ZFS "

@@ -8,14 +8,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import ltsh_header, nvme_pi, suite_plan
+from . import ltsh_checks, ltsh_header, nvme_pi, sizes, suite_plan
 from . import suite_shape as shape
 from .ltsh_header import Header
 
 log = logging.getLogger(__name__)
 
 _COUNT = re.compile(r"(?:(<=|>=|==|!=|<|>))?[ \t]*([0-9]+)")
-_SIZE = re.compile(r"([0-9]+)(?:([KMGT])(?:I?B)?)?", re.I)
 _COUNTS = {
     "mdtcount": "mdts",
     "ostcount": "osts",
@@ -152,11 +151,10 @@ class Needs:
         return self.memory + 128 + shape.kdump_mem() if self.memory else 0
 
 
-def _size(key: str, value: object, bare: str) -> int:
-    m = _SIZE.fullmatch(str(value))
-    if not m:
+def _size(key: str, value: object) -> int:
+    if not ltsh_checks.SIZE.fullmatch(str(value)):
         raise ValueError(f"bad {key}: {value!r}")
-    return int(m[1]) << (10 * " KMGT".index((m[2] or bare).upper()))
+    return sizes.parse(str(value), bare="K")
 
 
 def _list(key: str, value: object) -> list[str]:
@@ -216,12 +214,12 @@ def _needs(defaults: dict[str, Any], own: dict[str, Any]) -> Needs:
     if "remote_nodes" in req:
         out.remote_nodes = Count.parse("remote_nodes", req["remote_nodes"])
     if "memory" in req:
-        out.memory = -(-_size("memory", req["memory"], "K") // (1 << 20))
+        out.memory = -(-_size("memory", req["memory"]) // (1 << 20))
     if "nics" in req:
         out.nics = Count.parse("nics", req["nics"])
     for key in _SIZE_KEYS:
         if key in req:
-            out.sizes[key] = _size(key, req[key], "K")
+            out.sizes[key] = _size(key, req[key])
     if "mgs" in req:
         if req["mgs"] not in ("combined", "separate"):
             raise ValueError("mgs expects combined or separate")

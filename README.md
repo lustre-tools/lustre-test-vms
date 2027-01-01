@@ -918,7 +918,7 @@ pressure must also be below critical.  `--wait` waits for these conditions too.
 The reserve is what the host keeps for itself: on a Mac a browser and
 the agents' apps run beside the VMs, and guests admitted into that memory send it into swap, where everything slows and
 a podman machine start can time out.  An admin can change it for every
-user on the host, in MiB, with an `M` or `G` suffix, or as a percentage
+user on the host, in MiB, as a size such as `6G`, or as a percentage
 of RAM:
 
 ```ini

@@ -39,6 +39,7 @@ from . import (
     rootless,
     shmrdma,
     shmrdma_req,
+    sizes,
     vm_claim,
     vm_power,
     whpx,
@@ -71,6 +72,7 @@ from .qemu_run import (
     run,
 )
 from .qmp import qmp_execute
+from .sizes import label as _size_label
 from .vm_launch import launch_qemu
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
@@ -616,66 +618,17 @@ def _ago(epoch: int) -> str:
     return f"{delta // 86400}d ago"
 
 
-_SIZE_SUFFIXES = {"M": 1 << 20, "G": 1 << 30}
-_MIN_DISK_BYTES = 64 * (1 << 20)  # 64 MiB
-_MIN_ROOT_BYTES = 1 << 30  # 1 GiB
-_MAX_DISK_BYTES = 100 * (1 << 30)  # 100 GiB
-
-
-def _size_label(nbytes: int) -> str:
-    """A size as the user would have typed it: 8G, 512M."""
-    if nbytes % (1 << 30) == 0:
-        return f"{nbytes // (1 << 30)}G"
-    return f"{nbytes // (1 << 20)}M"
-
-
 def _parse_size(
-    value: str | int | None,
-    *,
-    default: int,
-    flag: str,
-    minimum: int,
-    min_label: str,
+    value: str | int | None, *, default: int, flag: str, minimum: int
 ) -> int:
-    """Parse a disk size to bytes.
-
-    Accepts:
-      * None or "" -> default
-      * str like "500M", "10G" (suffix required, M or G)
-      * int bytes -- validated against the same floor/ceiling as the
-        string path.  A below-floor or above-ceiling int raises
-        SystemExit, matching the string behavior; no silent substitution
-        of the default (which previously surprised callers passing a
-        small-but-deliberate byte count).
-
-    Raises SystemExit on out-of-range or invalid input.
-    """
-    if value is None or value == "":
+    """The bytes of a disk size option; *default* when it is not given
+    or empty.  An int is bytes, and the limits hold for it too."""
+    if value is None or (isinstance(value, str) and not value.strip()):
         return default
-    if isinstance(value, int):
-        if value < minimum:
-            die(f"disk size {value} bytes is below the minimum of {min_label}")
-        if value > _MAX_DISK_BYTES:
-            die(f"disk size {value} bytes exceeds the maximum of 100G")
-        return value
-    s = value.strip().upper()
-    if not s:
-        return default
-    suffix = s[-1]
-    if suffix not in _SIZE_SUFFIXES:
-        die(f"Invalid {flag} '{value}': suffix must be M or G (e.g. 500M, 2G)")
     try:
-        n = int(s[:-1])
-    except ValueError:
-        die(f"Invalid {flag} '{value}': not a number before the suffix")
-    if n <= 0:
-        die(f"Invalid {flag} '{value}': size must be positive")
-    result = n * _SIZE_SUFFIXES[suffix]
-    if result < minimum:
-        die(f"{flag} '{value}' is below the minimum of {min_label}")
-    if result > _MAX_DISK_BYTES:
-        die(f"{flag} '{value}' exceeds the maximum of 100G")
-    return result
+        return sizes.disk(value, minimum)
+    except sizes.SizeError as e:
+        die(f"{flag}: {e}")
 
 
 def _parse_disk_size(value: str | int | None) -> int:
@@ -684,8 +637,7 @@ def _parse_disk_size(value: str | int | None) -> int:
         value,
         default=DISK_SIZE_BYTES,
         flag="--disk-size",
-        minimum=_MIN_DISK_BYTES,
-        min_label="64M",
+        minimum=sizes.DISK_MIN,
     )
 
 
@@ -694,8 +646,7 @@ def parse_nvme_size(value: str, flag: str = "--nvme") -> int:
         value,
         default=0,
         flag=flag,
-        minimum=_MIN_DISK_BYTES,
-        min_label="64M",
+        minimum=sizes.DISK_MIN,
     )
     if not size:
         die(f"{flag} requires a size with suffix M or G (e.g. 2G)")
@@ -719,8 +670,7 @@ def _parse_root_size(value: str | int | None) -> int:
         value,
         default=ROOT_SIZE_BYTES,
         flag="--root-size",
-        minimum=_MIN_ROOT_BYTES,
-        min_label="1G",
+        minimum=sizes.ROOT_MIN,
     )
 
 

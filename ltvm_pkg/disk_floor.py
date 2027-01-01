@@ -24,7 +24,6 @@ from __future__ import annotations
 import configparser
 import math
 import os
-import re
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -37,15 +36,15 @@ from . import (
     mem_packing,
     resource_estimate,
     site_config,
+    sizes,
     suite_shape,
 )
+from .sizes import GIB, MIB, SizeError
 from .vm_state import DISK_SIZE_BYTES
 
 if TYPE_CHECKING:
     from . import disk_reserve
 
-GIB = 1 << 30
-MIB = 1 << 20
 # What create and the queue keep free on each filesystem holding VM
 # disks, unless --disk-floor or `[storage] vm_free_floor` says otherwise.
 # 0 turns the check off.
@@ -64,24 +63,13 @@ DATA_FILL = 0.5
 # How often a create waiting for disk space looks again.
 POLL_SECONDS = 10
 
-_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\s*$", re.IGNORECASE)
-_UNITS = {"": GIB, "K": 1 << 10, "M": MIB, "G": GIB, "T": 1 << 40}
 
-
-class SizeError(ValueError):
-    pass
-
-
-def parse_size(text: str | int | float) -> int:
-    """Bytes from `15G`, `500M`, `1T`; a bare number is GiB."""
-    if isinstance(text, (int, float)):
-        return int(text)
-    m = _SIZE.match(str(text))
-    if not m:
-        raise SizeError(
-            f"{text!r} is not a size (a number with M, G or T, e.g. 15G)"
-        )
-    return int(float(m[1]) * _UNITS[m[2].upper()])
+def parse_size(value: str | int | float) -> int:
+    """The bytes of a floor or a limit, where `15` is 15 GiB.  A number
+    that is no text is bytes."""
+    if isinstance(value, (int, float)):
+        return int(value)
+    return sizes.parse(str(value), bare="G", lone_b=True)
 
 
 def fmt(nbytes: float) -> str:
@@ -238,7 +226,7 @@ def disk_size(spec: dict[str, Any]) -> int:
     if not d:
         return DISK_SIZE_BYTES
     try:
-        return parse_size(d)
+        return sizes.disk(d)
     except SizeError:
         return DISK_SIZE_BYTES
 

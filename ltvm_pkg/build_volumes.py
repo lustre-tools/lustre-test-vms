@@ -421,6 +421,7 @@ def kernel_volumes_under(paths: Iterable[Path]) -> list[Volume] | None:
     ]
 
 
+# What podman prints, in powers of 1000, and so not for sizes.parse.
 _UNITS = {
     "B": 1,
     "kB": 10**3,

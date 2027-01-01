@@ -25,6 +25,7 @@ from . import (
     mem_pool,
     qemu_scope,
     site_config,
+    sizes,
 )
 from .host_setup import is_macos
 from .priv import invoking_user
@@ -164,9 +165,6 @@ _HOST_MEM_RESERVE_PERCENT = 25
 # swapped (2026-12-23), where 4 GiB held back would have stopped at two.
 _MACOS_POOLED_RESERVE_PERCENT = 6.25
 
-# ``[memory] reserve``: MiB, or with a M/G suffix, or a percentage.
-_RESERVE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(%|[mMgG](?:i?[bB])?)?")
-
 
 # A --wait re-reads the site file every few seconds; say what is wrong once.
 _site_config_warned: set[str] = set()
@@ -236,19 +234,11 @@ def _memory_reserve(total_mb: int, pooled: bool | None = None) -> int:
         return default
     if value is None:
         return default
-    match = _RESERVE_RE.fullmatch(value.strip())
-    if match is None:
-        _warn_site_config(
-            f"reserve must be MiB, NM, NG or N%, not {value.strip()!r}"
-        )
+    try:
+        reserve_mb = sizes.mib(value, total_mb)
+    except sizes.SizeError as e:
+        _warn_site_config(f"reserve {e}")
         return default
-    number, unit = float(match.group(1)), (match.group(2) or "").lower()
-    if unit == "%":
-        reserve_mb = int(total_mb * number / 100)
-    elif unit.startswith("g"):
-        reserve_mb = int(number * 1024)
-    else:
-        reserve_mb = int(number)
     if reserve_mb >= total_mb:
         _warn_site_config(
             f"reserve {value.strip()} leaves nothing of {total_mb} MiB"

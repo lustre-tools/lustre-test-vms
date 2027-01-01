@@ -152,6 +152,7 @@ the observed mean is taken over the same basis.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -162,7 +163,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import host_ksm, mac_host, resource_estimate
+from . import host_ksm, mac_host, resource_estimate, sizes
 from .host_setup import is_macos
 from .mem_packing import Packing
 
@@ -834,20 +835,16 @@ def swapped_mb(pid: int, counters: dict[str, int]) -> int | None:
     return int(m.group(1)) >> 10 if m else None
 
 
-_MEM = re.compile(r"^(?:size=)?(\d+(?:\.\d+)?)([kKmMgGtT]?)")
-
-
 def qemu_mem_mb(argv: list[str]) -> int:
     """The -m of a QEMU command line in MiB (QEMU's default unit is M)."""
     for flag, value in zip(argv, argv[1:]):
         if flag != "-m":
             continue
         for part in value.split(","):
-            m = _MEM.match(part)
-            if m:
-                n, unit = float(m.group(1)), m.group(2).lower()
-                scale = {"k": 1 / 1024, "": 1, "m": 1, "g": 1024, "t": 1 << 20}
-                return int(n * scale[unit])
+            # The others are slots= and maxmem=.
+            with contextlib.suppress(sizes.SizeError):
+                size = sizes.parse(part.removeprefix("size="), bare="M")
+                return size // sizes.MIB
     return 0
 
 
