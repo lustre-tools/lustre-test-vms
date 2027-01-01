@@ -40,6 +40,8 @@ LIMIT_FACTOR = 10
 LIMIT_EXTRA = 3600
 TROUBLE_MIN = 300
 TROUBLE_FACTOR = 3
+# These go on for a day when no DURATION is set.
+SCALE_SECONDS = 86400.0
 SCALE_SUITES = (
     "recovery-double-scale",
     "recovery-mds-scale",
@@ -86,15 +88,14 @@ def limit_seconds(usual: float | None, trouble: bool = False) -> float:
     return limit
 
 
-def _asked_seconds(suite: str, env: Iterable[str]) -> float:
+def asked_seconds(env: Iterable[str]) -> float | None:
     """How long the run was asked to go on: the DURATION its environment
-    sets (racer, recovery-*-scale; smoke_DURATION for lnet-selftest), or
-    the day that the recovery-*-scale suites may take without one."""
+    sets (racer, recovery-*-scale; smoke_DURATION for lnet-selftest)."""
     have = dict(item.partition("=")[::2] for item in env)
     for name in ("DURATION", "smoke_DURATION"):
         if have.get(name, "").isdigit():
             return float(have[name])
-    return 86400.0 if suite in SCALE_SUITES else 0.0
+    return None
 
 
 def _fmt(seconds: float) -> str:
@@ -133,7 +134,10 @@ class Watch:
     panicked: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
-        self._asked = _asked_seconds(self.suite, self.env)
+        asked = asked_seconds(self.env)
+        if asked is None:
+            asked = SCALE_SECONDS if self.suite in SCALE_SUITES else 0.0
+        self._asked = asked
         self._seen: tuple[str, int | None] | None = None
         self._since = 0.0
         self._label = (self.suite, "setup")

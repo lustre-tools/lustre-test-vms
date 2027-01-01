@@ -552,6 +552,21 @@ class TestHang:
         # The hung subtest has no result, which is a failure.
         assert result(q)["result"] == "fail"
 
+    @pytest.mark.parametrize(
+        ("name", "verdict"),
+        [("DURATION", "done"), ("smoke_DURATION", "done"), ("X", "timeout")],
+    )
+    def test_a_run_asked_to_go_on_for_a_while(
+        self, tmp_path: Path, clock: Clock, name: str, verdict: str
+    ) -> None:
+        """Two hours, in a job with an estimate of a minute."""
+        looks = [running("1") for _ in range(60)]
+        script = {**_pass(["1", "2", "3"]), "looks": looks}
+        q, job, ops = _story(tmp_path, clock, [script, _pass(["2", "3"])])
+        job.env = [f"{name}=7200"]
+        q.run()
+        assert verdicts(job)[0] == verdict
+
     def test_the_furthest_subtest_seen_counts(
         self, tmp_path: Path, clock: Clock
     ) -> None:

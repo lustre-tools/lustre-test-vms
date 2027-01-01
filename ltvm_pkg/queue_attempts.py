@@ -260,13 +260,11 @@ class Attempts:
     def job_timeout(self, job: Job) -> float:
         """The limit on one attempt: --job-timeout, else four times the
         estimate and at least an hour more than it, or than the DURATION
-        its environment sets (recovery-*-scale)."""
+        its environment sets."""
         if self.q.cfg.get("job_timeout"):
             return float(self.q.cfg["job_timeout"]) * 60
         est = float(job.est)
-        env = dict(e.split("=", 1) for e in job.env or [] if "=" in e)
-        duration = env.get("DURATION", "")
-        asked = float(duration) if duration.isdigit() else 0.0
+        asked = suite_watch.asked_seconds(job.env or []) or 0.0
         return max(4 * est, max(est, asked) + 3600)
 
 

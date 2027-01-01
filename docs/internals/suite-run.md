@@ -59,7 +59,8 @@ blocked task or an LBUG in that subtest, it is 3 times the usual, at
 least 5 minutes.  A report does not end the wait by itself, because some
 subtests block tasks on purpose; it is printed as it comes.  The reports
 are read from the consoles on the host.  `--hang-minutes` replaces the
-limit, 0 turns it off, and DURATION in the run's environment raises it.
+limit, 0 turns it off, and DURATION in the run's environment
+(smoke_DURATION for lnet-selftest) raises it, as it does a queue job's.
 Without DURATION the recovery-*-scale suites get a day.  A subtest that
 repeats (ONLY_REPEAT) has the limit for each round.  `bisect` turns it
 off, as `--job-timeout` is its limit.  The suite's setup and cleanup keep
