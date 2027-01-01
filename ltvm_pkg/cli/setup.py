@@ -36,6 +36,7 @@ from ltvm_pkg.cli.util import (
     _root_nic,
     _vm_privileges,
     _vms_root_nic,
+    boot_privileges,
     run_handler,
 )
 from ltvm_pkg.completion import (
@@ -65,7 +66,15 @@ def cmd_create(args: argparse.Namespace) -> int:
     # A dry run only reads, so priming sudo would prompt for a password
     # that nothing is going to spend -- the one thing guaranteed to stop
     # people using --dry-run.
-    if not getattr(args, "dry_run", False):
+    dry_run = getattr(args, "dry_run", False)
+    from ltvm_pkg.vm_commands import is_down
+
+    if not dry_run and is_down(args.name):
+        # An existing VM, which it starts as `ltvm start` does.
+        err = boot_privileges([args.name], "start", use_json)
+        if err is not None:
+            return err
+    elif not dry_run:
         nics = getattr(args, "nic", None) or []
         from ltvm_pkg import rootless
 

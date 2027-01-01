@@ -128,9 +128,9 @@ Restore:
 
 Each node's deploy lock is held throughout, and the restored deploy
 records are written before it is released, so a deploy cannot write
-into a node while it is saved or put back.  `ltvm start`, `stop` and
-`set` (and `cluster start` and `stop`, which run them) take the same
-lock, so one run by hand on a node while it is saved or restored is
+into a node while it is saved or put back.  `ltvm start`, `stop`,
+`set` and `vm reimage` (and `cluster start` and `stop`) take the same
+lock, as do snapshots of the root disk alone, so one run by hand on a node while it is saved or restored is
 refused, naming what holds it, rather than racing it.  `cluster deploy`
 holds its nodes' locks from their deploys until the cluster record is
 written, so a snapshot never saves the new Lustre under the previous

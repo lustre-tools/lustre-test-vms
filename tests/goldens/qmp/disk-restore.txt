@@ -2,6 +2,7 @@
 # after: ltvm create co1-vm rocky9 --owner golden
 # after: ltvm vm snapshot co1-vm d1
 > ltvm vm restore co1-vm d1
+qmp co1-vm query-status
 $ @ROOT@/qemu/bin/qemu-img snapshot -l -U @ROOT@/vms/overlays/co1-vm.qcow2
 qmp co1-vm query-status
 ssh root@192.168.100.40 sync -f /

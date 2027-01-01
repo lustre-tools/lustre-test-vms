@@ -614,6 +614,22 @@ def _vm_privileges(
     return None
 
 
+def boot_privileges(names: list[str], verb: str, use_json: bool) -> int | None:
+    """What every command that boots existing VMs asks first, in this
+    order: that no other session claimed them, and root if their NICs or
+    this host need it.  Under sudo it goes on as the VMs' owner, or their
+    QEMUs would be root's.  Returns an exit code when one says no."""
+    err = _claim_error(names, verb, use_json)
+    if err is not None:
+        return err
+    return _vm_privileges(
+        f"to {verb} {', '.join(names)}, ltvm needs root for tap setup",
+        use_json,
+        root_nic=_vms_root_nic(names),
+        drop=lambda: _drop_to_vm_owner(names),
+    )
+
+
 def _drop_to_vm_owner(names: list[str]) -> None:
     from ltvm_pkg import rootless
     from ltvm_pkg.vm_state import SOCKETS

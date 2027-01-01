@@ -69,7 +69,7 @@ class TestReimage:
                 args.variant,
             )
 
-        def started(vms: list[VMInfo], wait: int) -> None:
+        def started(vms: list[VMInfo], wait: int, kept: Any) -> None:
             self.order.append(f"start {VMInfo.load(vms[0].name).os_id}")
 
         with (
@@ -86,6 +86,7 @@ class TestReimage:
                 side_effect=lambda vm: self.order.append("stop"),
             ),
             patch.object(vm_commands, "_start_vms", side_effect=started),
+            patch.object(vm_commands, "is_running", return_value=True),
         ):
             yield
 

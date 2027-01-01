@@ -23,10 +23,10 @@ from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
     _claim_error,
-    _drop_to_vm_owner,
     _error,
     _vm_privileges,
     _vms_root_nic,
+    boot_privileges,
     run_handler,
 )
 from ltvm_pkg.completion import (
@@ -45,16 +45,7 @@ from ltvm_pkg.vm_state import DISK_CACHE_MODES
 
 def cmd_vm_start(args: argparse.Namespace) -> int:
     use_json = args.json
-    names = list(args.names)
-    err = _claim_error(list(args.names), "start", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm start needs root for tap setup",
-        use_json,
-        root_nic=_vms_root_nic(names),
-        drop=lambda: _drop_to_vm_owner(names),
-    )
+    err = boot_privileges(list(args.names), "start", use_json)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_start as _start
@@ -170,12 +161,28 @@ def cmd_vm_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def _root_disk_privileges(name: str, verb: str, use_json: bool) -> int | None:
+    """boot_privileges() for a running VM, which is stopped and started
+    again around the change.  With one that is down nothing boots, so
+    nothing needs root; the handler checks its claim."""
+    from ltvm_pkg.qemu_run import is_running
+    from ltvm_pkg.vm_state import VMInfo, VMNotFound
+
+    try:
+        running = is_running(VMInfo.load(name))
+    except (VMNotFound, ValueError):
+        return None  # the handler reports it
+    return boot_privileges([name], verb, use_json) if running else None
+
+
 def cmd_snapshot(args: argparse.Namespace) -> int:
     use_json = args.json
     if getattr(args, "memory", False) or getattr(args, "list", False):
         from ltvm_pkg.cli.snapshot import cmd_vm_snapshot_memory
 
         return cmd_vm_snapshot_memory(args)
+    if err := _root_disk_privileges(args.name, "snapshot", use_json):
+        return err
     from ltvm_pkg.vm_commands import cmd_snapshot as _snapshot
 
     return run_handler(_snapshot, args, use_json)
@@ -187,6 +194,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
         from ltvm_pkg.cli.snapshot import cmd_vm_restore_memory
 
         return cmd_vm_restore_memory(args)
+    if args.tag and (
+        err := _root_disk_privileges(args.name, "restore", use_json)
+    ):
+        return err
     from ltvm_pkg.vm_commands import cmd_restore as _restore
 
     return run_handler(_restore, args, use_json)
@@ -201,16 +212,7 @@ def cmd_vm_set(args: argparse.Namespace) -> int:
 
 def cmd_vm_reimage(args: argparse.Namespace) -> int:
     use_json = args.json
-    names = [args.name]
-    err = _claim_error(names, "reimage", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm vm reimage needs root for tap setup",
-        use_json,
-        root_nic=_vms_root_nic(names),
-        drop=lambda: _drop_to_vm_owner(names),
-    )
+    err = boot_privileges([args.name], "reimage", use_json)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_reimage as _reimage

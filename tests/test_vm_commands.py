@@ -2059,129 +2059,6 @@ class TestOsFamilyForVm:
         assert "cannot resolve target" in capsys.readouterr().err
 
 
-# ── _with_vm_stopped ─────────────────────────────────────
-
-
-class TestWithVmStopped:
-    """Context manager that stops a running VM for the duration of a
-    block then restarts it.  No-op if the VM isn't running."""
-
-    @pytest.fixture(autouse=True)
-    def _no_sync(self) -> Any:
-        with patch("ltvm_pkg.vm_commands._sync_guests") as sync:
-            self.sync = sync
-            yield
-
-    def _vm(self) -> VMInfo:
-        return VMInfo(name="co1-wvs", ip="10.0.0.10")
-
-    def test_guest_is_synced_before_it_stops(self) -> None:
-        """A snapshot taken after a power cut missed the guest's
-        unflushed writes."""
-        vm = self._vm()
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch(
-                "ltvm_pkg.vm_commands.kill_qemu",
-                side_effect=lambda v: self.sync.assert_called_once_with([vm]),
-            ) as kill,
-            patch("ltvm_pkg.vm_commands.launch_qemu"),
-            patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
-            patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                pass
-        kill.assert_called_once()
-
-    def test_noop_when_not_running(self) -> None:
-        """If the VM is stopped, _with_vm_stopped does nothing."""
-        vm = self._vm()
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=False),
-            patch("ltvm_pkg.vm_commands.kill_qemu") as mock_kill,
-            patch("ltvm_pkg.vm_commands.launch_qemu") as mock_launch,
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                pass
-        mock_kill.assert_not_called()
-        mock_launch.assert_not_called()
-
-    def test_running_is_stopped_then_restarted(self) -> None:
-        """Running VM: stop before block, relaunch + provision + kdump
-        after block (always, even on exception)."""
-        vm = self._vm()
-        calls: list[str] = []
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch(
-                "ltvm_pkg.vm_commands.kill_qemu",
-                side_effect=lambda v: calls.append("kill"),
-            ),
-            patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
-                side_effect=lambda v: calls.append("launch"),
-            ),
-            patch(
-                "ltvm_pkg.vm_commands.provision_vm_ssh",
-                side_effect=lambda v, t, **kw: calls.append("prov"),
-            ),
-            patch(
-                "ltvm_pkg.vm_commands._seed_kdump_boot",
-                side_effect=lambda v: calls.append("seed"),
-            ),
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                calls.append("inside")
-        assert calls == ["kill", "inside", "launch", "prov", "seed"]
-
-    def test_restart_after_inner_exception(self) -> None:
-        """Even when the block raises, the VM is restarted."""
-        vm = self._vm()
-        relaunch_called = {"n": 0}
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.kill_qemu"),
-            patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
-                side_effect=lambda v: relaunch_called.__setitem__(
-                    "n", relaunch_called["n"] + 1
-                ),
-            ),
-            patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
-            patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
-            pytest.raises(ValueError, match="inner"),
-        ):
-            with vm_commands._with_vm_stopped(vm, "for test"):
-                raise ValueError("inner")
-        assert relaunch_called["n"] == 1
-
-    def test_get_error_printed_on_restart_SystemExit(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """If restart itself die()s (SystemExit), the inner error
-        returned by get_error() is printed before re-raising."""
-        vm = self._vm()
-        with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.kill_qemu"),
-            patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
-                side_effect=SystemExit("relaunch died"),
-            ),
-            patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
-            patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
-            pytest.raises(SystemExit),
-        ):
-            with vm_commands._with_vm_stopped(
-                vm,
-                "for test",
-                get_error=lambda: "inner snapshot error",
-            ):
-                pass
-        err = capsys.readouterr().err
-        assert "inner snapshot error" in err
-
-
 # ── cmd_start ────────────────────────────────────────────
 
 
@@ -2693,7 +2570,7 @@ class TestCmdSnapshot:
         with (
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
             patch("ltvm_pkg.vm_commands.run", return_value=run_fail),
-            pytest.raises(SystemExit),
+            pytest.raises(RuntimeError, match="disk busy"),
         ):
             vm_commands.cmd_snapshot(args)
 
@@ -2702,7 +2579,8 @@ class TestCmdSnapshot:
     ) -> None:
         _seed_vm_files(tmp_vmdir, "snap-del")
         args = argparse.Namespace(name="snap-del", tag=None, delete="v1")
-        run_ok = MagicMock(returncode=0, stdout="", stderr="")
+        table = TestCmdRestore._SNAP_LIST_V1
+        run_ok = MagicMock(returncode=0, stdout=table, stderr="")
         with (
             patch("ltvm_pkg.vm_commands.is_running", return_value=False),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok) as mock_run,
