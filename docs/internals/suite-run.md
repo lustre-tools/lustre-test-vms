@@ -99,12 +99,19 @@ window), so it notices the end at once.
 ## The timing store
 
 Every collect also feeds the **timing store** (`suite_run.learn`,
-`suite_plan.TimingStore`): the last 5 durations per fstype, suite and
-subtest, in `$XDG_STATE_HOME/ltvm/suite-timings.json`
+`suite_plan.TimingStore`): the last 5 durations per fstype, shape, suite
+and subtest, in `$XDG_STATE_HOME/ltvm/suite-timings.json`
 (`LTVM_SUITE_TIMINGS` moves it), written read-merge-replace under a
 flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
 a results.yml already read is not counted twice.  `ltvm suite timings
 [SUITE] [--import DIR]` shows it and adds old results to it.
+
+The queue knows the shape it gave a machine.  `suite run` and `suite
+collect` file a VM's times under the plain single VM, and add none of a
+cluster's (`SuiteTarget.shape_tag`), whose shape they do not know.  Until
+2027-01-01 they filed a cluster's under the single VM too.  Such a store
+corrects itself: a plan takes the median of the 5, so 3 more runs on a
+VM settle a subtest.
 
 ## Requested subtests and `--require`
 

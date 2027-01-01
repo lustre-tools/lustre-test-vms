@@ -564,7 +564,7 @@ class Collector:
         suite_run.learn(
             dest,
             fstype,
-            suite_shape.tag(spec, self.q.cfg),
+            shape_tag=suite_shape.tag(spec, self.q.cfg),
             # The outer subtest took only this job's share of its time.
             skip=omitted | ({job.outer["subtest"]} if job.outer else set()),
             timewarp=False,

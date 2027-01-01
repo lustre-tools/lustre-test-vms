@@ -13,8 +13,10 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import bisect as bi
+from ltvm_pkg import suite_plan, suite_run
 from ltvm_pkg.bisect_search import FAIL, PASS
 from tests.test_bisect import Fake
+from tests.test_suite_plan import results_yml
 
 WRITTEN = Path(__file__).parent / "fixtures" / "written_by"
 
@@ -27,6 +29,25 @@ def copy(name: str, root: Path) -> Path:
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(src.read_text().replace("@ROOT@", str(root)))
     return root / name
+
+
+def test_the_timing_store_keeps_its_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "suite-timings.json"
+    path.write_text((WRITTEN / path.name).read_text())
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(path))
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "results.yml").write_text(
+        results_yml("sanity", [("27a", "PASS", 22)], "later")
+    )
+    assert suite_run.learn(tmp_path / "run", shape_tag="") == 1
+    store = suite_plan.TimingStore()
+    assert store.durations("ldiskfs", "sanity") == {"1": [3], "27a": [20, 22]}
+    assert store.durations("ldiskfs@cluster", "sanity") == {
+        "1": [3],
+        "27a": [40],
+    }
 
 
 class TestBisect:

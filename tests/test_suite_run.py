@@ -19,7 +19,13 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_flake, suite_run, suite_trim, vm_claim
+from ltvm_pkg import (
+    suite_flake,
+    suite_plan,
+    suite_run,
+    suite_trim,
+    vm_claim,
+)
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
@@ -2189,6 +2195,44 @@ class TestCmdCollect:
         out = capsys.readouterr().out
         assert out.splitlines()[0] == f"collecting {RID} to {dests[0]}"
         assert f"results in {dests[0]}" in out
+
+
+@pytest.mark.parametrize("command", ["run --wait", "collect"])
+@pytest.mark.parametrize(
+    ("kind", "times"), [("vm", {"39r": [12], "42a": [30]}), ("cluster", {})]
+)
+def test_a_clusters_times_are_not_a_single_vms(
+    vm_target: suite_run.SuiteTarget,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    command: str,
+    kind: str,
+    times: dict[str, list[int]],
+) -> None:
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+    monkeypatch.chdir(tmp_path)
+    vm_target.kind = kind
+    monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+    done = suite_run.RunStatus(RID, "done", rc=0)
+    monkeypatch.setattr(suite_run, "query", lambda t, rid=None: [done])
+
+    def collect(t: Any, rid: str, dest: Path, *a: Any, **kw: Any) -> None:
+        (dest / "logs").mkdir(parents=True)
+        shutil.copy(FIXTURE, dest / "logs" / "results.yml")
+
+    monkeypatch.setattr(suite_run, "collect", collect)
+    if command == "collect":
+        suite_run.cmd_suite_collect(
+            argparse.Namespace(
+                target="co1-single", run_id=RID, results_dir=None, json=False
+            )
+        )
+    else:
+        monkeypatch.setattr(suite_run, "require_free", lambda *a: None)
+        monkeypatch.setattr(suite_run, "start", lambda *a, **kw: None)
+        suite_run.cmd_suite_run(_run_args(wait=True))
+    got = suite_plan.TimingStore().durations("ldiskfs", "sanity")
+    assert {t: got[t] for t in got if t in ("39r", "42a")} == times
 
 
 def test_cli_maps_a_missing_target_to_not_found(

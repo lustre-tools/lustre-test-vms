@@ -119,6 +119,12 @@ class SuiteTarget:
     exec_node: str
     nodes: list[str]
 
+    @property
+    def shape_tag(self) -> str | None:
+        """The suite_shape.tag() of the machine for learn(), None for a
+        cluster: nothing says what shape `ltvm cluster create` gave it."""
+        return "" if self.kind == "vm" else None
+
 
 def resolve_target(
     name: str, *, kind: str | None = None, check_vm: bool = True
@@ -2409,7 +2415,8 @@ def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
 def learn(
     dest: Path,
     fstype: str | None = None,
-    shape_tag: str = "",
+    *,
+    shape_tag: str | None,
     skip: set[str] | None = None,
     timewarp: bool | None = None,
 ) -> int:
@@ -2417,15 +2424,16 @@ def learn(
 
     The run's fstype file (run.sh writes it) says ldiskfs or ZFS unless
     the caller knows.  *shape_tag* (suite_shape.tag) files them under
-    the shape the run had, '' being the plain single VM.  Subtests in
-    *skip* (siblings the run excluded, recorded as 0 s skips) are left
-    out.  Returns the
-    subtests recorded; a store that cannot be written is warned about,
-    not fatal.
+    the shape the run had, '' being the plain single VM; with None, for a
+    shape that is not known, nothing is added.  Subtests in *skip*
+    (siblings the run excluded, recorded as 0 s skips) are left out.
+    Returns the subtests recorded; a store that cannot be written is
+    warned about, not fatal.
     """
     from .suite_plan import TimingStore
+    from .suite_shape import store_key
 
-    if short_timeouts_run(dest) or real_nids_run(dest):
+    if shape_tag is None or short_timeouts_run(dest) or real_nids_run(dest):
         return 0
     if timewarp is None:
         timewarp = (dest / "timewarp-requested").is_file()
@@ -2454,9 +2462,8 @@ def learn(
     if not suites:
         return 0
     try:
-        key = fstype or "ldiskfs"
         return TimingStore().record(
-            f"{key}@{shape_tag}" if shape_tag else key, suites
+            store_key(fstype or "ldiskfs", shape_tag), suites
         )
     except (OSError, ValueError) as e:
         print(f"warning: timing store not updated: {e}", file=sys.stderr)
@@ -2908,7 +2915,7 @@ def _wait_and_collect(
     if requested:
         suite_require.save(dest, requested)
     if not timewarp:
-        learn(dest, timewarp=False)
+        learn(dest, shape_tag=t.shape_tag, timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     unmet = (
         suite_require.unmet(summary["requested"], require) if require else []
@@ -3184,7 +3191,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
         if not timewarp:
-            learn(dest, timewarp=False)
+            learn(dest, shape_tag=t.shape_tag, timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     finish_results(
         t,

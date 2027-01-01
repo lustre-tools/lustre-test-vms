@@ -1219,7 +1219,10 @@ class TestTimingsPerShape:
         (d / "results.yml").write_text(
             results_yml("rs", [("1", "PASS", 7)], "x")
         )
-        assert sq.suite_run.learn(tmp_path / "run", "ldiskfs", "cluster") == 1
+        assert (
+            sq.suite_run.learn(tmp_path / "run", "ldiskfs", shape_tag="cluster")
+            == 1
+        )
         assert sp.TimingStore().durations("ldiskfs@cluster", "rs") == {"1": [7]}
         assert sp.TimingStore().durations("ldiskfs", "rs") == {}
 

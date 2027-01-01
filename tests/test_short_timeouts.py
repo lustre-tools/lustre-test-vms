@@ -134,7 +134,7 @@ class TestRun:
             raise AssertionError("parsed a short-timeout run")
 
         monkeypatch.setattr(suite_run, "_results_files", boom)
-        assert suite_run.learn(tmp_path) == 0
+        assert suite_run.learn(tmp_path, shape_tag="") == 0
 
 
 class TestQueue:
