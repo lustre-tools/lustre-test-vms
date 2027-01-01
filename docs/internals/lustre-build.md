@@ -36,6 +36,9 @@ things between runs, both under `~/.cache/ltvm/`:
   `.ltvm-ready`; a rebuilt container gets a new one and the old one is
   removed.  Filling it took most of a cross build's setup; it used to
   happen on every build, inside a container that was then discarded.
+  An image for the other arch has one too, `...-tools`, with fewer
+  packages (`image_build._prebuild_tools_native`): with Lustre's own
+  e2fsprogs in reach, the image's would be configured otherwise.
 - `cross-host-tools/<target>-<arch>-<kernel>-<input hash>-<host arch>/`:
   host programs for a kernel tree built on the other arch.  A release
   kernel published from an arm64 host carries arm64 fixdep, modpost,
@@ -185,9 +188,8 @@ signals to SIG_IGN: a build that one of its threads starts at that moment
 would inherit it (`interrupts.handled(children=False)`).
 
 Not covered: a holder killed with SIGKILL frees its slot while its
-container runs on (until the time limit), a local user can hold `.admit`
-or plant slots to stall others' builds, and the image build's own tools
-(`image_build._prebuild_tools_native`) are compiled without a slot.
+container runs on (until the time limit), and a local user can hold
+`.admit` or plant slots to stall others' builds.
 
 ## Files installed without compiling
 

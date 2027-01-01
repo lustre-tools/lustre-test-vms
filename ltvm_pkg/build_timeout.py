@@ -13,7 +13,7 @@ Precedence, highest first:
 - ``LTVM_BUILD_TIMEOUT=<seconds>`` -- one user or one command;
 - ``[build] timeout = <seconds>`` in /etc/ltvm.conf -- the host;
 - the build's own default (``LUSTRE``, ``ZFS``, ``MOFED_KMODS``,
-  ``MODULE``, ``TIMEWARP``).
+  ``MODULE``, ``TIMEWARP``, ``IMAGE_TOOLS``).
 
 ``0`` means no limit.  The kernel and image builds have none; they
 legitimately run for an hour or more.
@@ -37,6 +37,9 @@ MOFED_KMODS = 1800
 # One module, in seconds (kfabric, shmrdma.ko); a cross build of
 # shmrdma.ko may first have to build the kernel's host programs.
 MODULE = 1800
+# The test tools and e2fsprogs of an image for the other architecture, whose
+# sources it fetches.
+IMAGE_TOOLS = 3600
 # One file, while the VM it is for waits with its locks held.
 TIMEWARP = 180
 

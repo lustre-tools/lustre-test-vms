@@ -33,7 +33,6 @@ SLOT_TAKEN_BY = {
     "kernel_build._build_kernel_srpm": "kernel_build._run_kernel_podman",
 }
 NO_SLOT = {
-    "image_build._prebuild_tools_native": "it compiles, and should have one",
     "image_build._selinux_labels": "reads the image",
     "image_build._export_to_ext4": "writes the image file",
     "image_build._get_package_manifest": "reads the image",

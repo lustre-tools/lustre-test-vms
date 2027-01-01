@@ -32,7 +32,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from . import build_budget, build_timeout, build_volumes
 from .artifact_lock import uses_artifacts
@@ -708,25 +708,31 @@ def _needs_reconfigure(
 SYSROOT_READY = ".ltvm-ready"
 
 
-def cross_sysroot_dir(container_tag: str, host_machine: str) -> Path:
+def cross_sysroot_dir(
+    container_tag: str, host_machine: str, purpose: str = ""
+) -> Path:
     """The kept cross sysroot for builds in *container_tag*: one per
     build of the container, by its image id, so a rebuilt container
-    starts a new one and the old one is removed."""
+    starts a new one and the old ones are removed.  One with other
+    packages than Lustre's has a *purpose*."""
     from .host_uninstall import cache_dir
     from .podman_run import rmtree
     from .release_package import container_image_id
 
     image_id = (container_image_id(container_tag) or "").removeprefix("sha256:")
+    image_id = image_id[:12] or "unknown"
     root = cache_dir() / "cross-sysroot"
-    path = root / f"{container_tag}-{image_id[:12] or 'unknown'}-{host_machine}"
+    suffix = f"-{purpose}" if purpose else ""
+    path = root / f"{container_tag}-{image_id}-{host_machine}{suffix}"
     if root.is_dir():
         # Exactly an image id: other containers' tags start with this one.
         mine = re.compile(
             f"{re.escape(container_tag)}-([0-9a-f]{{12}}|unknown)-"
-            f"{re.escape(host_machine)}"
+            f"{re.escape(host_machine)}(-[a-z]+)?"
         )
         for old in root.iterdir():
-            if old != path and mine.fullmatch(old.name) and old.is_dir():
+            found = mine.fullmatch(old.name)
+            if found and found[1] != image_id and old.is_dir():
                 rmtree(old)
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -1707,9 +1713,7 @@ def _sysroot_lock(sysroot: str) -> str:
     return f"mkdir -p {sysroot} && exec 9>{sysroot}/.ltvm-lock && flock 9 && "
 
 
-def _rpm_sysroot_tail(xinfo: CrossInfo, sysroot: str) -> str:
-    """After the dnf or zypper install: the same sysroot fixups and
-    exports for either."""
+def _keep_links_inside(sysroot: str) -> str:
     return (
         # An absolute lib*.so link (EL10's libkeyutils.so) resolves
         # to the container's own host-arch library, which the cross
@@ -1720,6 +1724,13 @@ def _rpm_sysroot_tail(xinfo: CrossInfo, sysroot: str) -> str:
         f"{sysroot}/*) ;; "
         f'/*) ln -sf "{sysroot}$t" "$l" ;; esac; '
         f"done && "
+    )
+
+
+def _rpm_sysroot_tail(xinfo: CrossInfo, sysroot: str) -> str:
+    """What Lustre needs of an rpm_sysroot besides its packages: the
+    exports for configure, and the WhamCloud e2fsprogs."""
+    return (
         # CC flags:
         #   --sysroot tells the linker / runtime probes where libc lives
         #   -isystem  tells the preprocessor where to find <stdio.h>
@@ -1769,7 +1780,45 @@ def _rpm_sysroot_tail(xinfo: CrossInfo, sysroot: str) -> str:
     )
 
 
-def _dnf_cross_setup(xinfo: CrossInfo, sysroot: str) -> str:
+class RpmPackages(NamedTuple):
+    """The packages of an rpm_sysroot besides the C library, as dnf and as
+    zypper name them."""
+
+    dnf: str
+    zypper: str
+
+
+_LUSTRE_PACKAGES = RpmPackages(
+    dnf="libmount-devel libyaml-devel "
+    "libnl3-devel libaio-devel libselinux-devel zlib-devel "
+    "json-c-devel keyutils-libs-devel libuuid-devel krb5-devel "
+    "openssl-devel",
+    zypper="libmount-devel libyaml-devel "
+    "libnl3-devel libaio-devel libselinux-devel zlib-devel "
+    "libjson-c-devel keyutils-devel libuuid-devel krb5-devel "
+    "libopenssl-devel",
+)
+
+
+def rpm_sysroot(
+    xinfo: CrossInfo, sysroot: str, packages: RpmPackages, then: str
+) -> str:
+    """Shell that installs the cross compiler and fills *sysroot*, which
+    may be a kept one (cross_sysroot_dir), with *packages*, and then runs
+    *then*.  That touches SYSROOT_READY in the sysroot when nothing more
+    goes into it, and lets its lock go (`exec 9>&-`).  It is an `if` left
+    open, for a container with another package manager."""
+    return (
+        "if command -v dnf &>/dev/null; then "
+        + _dnf_sysroot(xinfo, sysroot, packages.dnf)
+        + then
+        + "elif command -v zypper &>/dev/null; then "
+        + _zypper_sysroot(xinfo, sysroot, packages.zypper)
+        + then
+    )
+
+
+def _dnf_sysroot(xinfo: CrossInfo, sysroot: str, packages: str) -> str:
     """RHEL branch: cross-gcc + binutils have no sysroot of their own.  We
     install x86_64 (or aarch64) glibc + dev libs into /sysroot-<arch>
     via `dnf --forcearch --installroot`, then point CC at it via
@@ -1786,15 +1835,12 @@ def _dnf_cross_setup(xinfo: CrossInfo, sysroot: str) -> str:
         f"--installroot={sysroot} -y "
         f"--setopt=tsflags=nodocs --setopt=install_weak_deps=False "
         f"install "
-        f"glibc-devel kernel-headers libgcc libmount-devel libyaml-devel "
-        f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
-        f"json-c-devel keyutils-libs-devel libuuid-devel krb5-devel "
-        f"openssl-devel "
-        f"2>&1 | tail -5; fi && " + _rpm_sysroot_tail(xinfo, sysroot)
+        f"glibc-devel kernel-headers libgcc {packages} "
+        f"2>&1 | tail -5; fi && " + _keep_links_inside(sysroot)
     )
 
 
-def _zypper_cross_setup(xinfo: CrossInfo, sysroot: str) -> str:
+def _zypper_sysroot(xinfo: CrossInfo, sysroot: str, packages: str) -> str:
     """SUSE branch: as RHEL's, with zypper filling the sysroot."""
     return (
         f"zypper -n install --no-recommends cross-{xinfo.target_arch}-gcc7 "
@@ -1809,6 +1855,8 @@ def _zypper_cross_setup(xinfo: CrossInfo, sysroot: str) -> str:
         + _sysroot_lock(sysroot)
         + f"if [ ! -f {sysroot}/{SYSROOT_READY} ]; then "
         f"export ZYPP_CONF=/tmp/zypp-{xinfo.target_arch}.conf && "
+        # An interrupted fill leaves its repos, and addrepo refuses them.
+        f"rm -rf {sysroot}/etc/zypp/repos.d && "
         f"$Z addrepo -f http://download.opensuse.org/"
         + (
             ""
@@ -1819,16 +1867,14 @@ def _zypper_cross_setup(xinfo: CrossInfo, sysroot: str) -> str:
         f"$Z addrepo -f http://download.opensuse.org/update/leap/$VER/sle/ "
         f"sle-update >/dev/null && "
         f"$Z install --no-recommends "
-        f"glibc-devel linux-glibc-devel libmount-devel libyaml-devel "
-        f"libnl3-devel libaio-devel libselinux-devel zlib-devel "
-        f"libjson-c-devel keyutils-devel libuuid-devel krb5-devel "
-        f"libopenssl-devel gcc7 2>&1 | tail -3 && "
+        f"glibc-devel linux-glibc-devel {packages} "
+        f"gcc7 2>&1 | tail -3 && "
         f"unset ZYPP_CONF; fi && "
         # Leap's cross gcc carries no libgcc or crt files for its
         # target; take them from the sysroot's own gcc7.
         f"G=/usr/lib64/gcc/{xinfo.target_arch}-suse-linux/7 && "
         f"for f in {sysroot}$G/crt*.o {sysroot}$G/libgcc*; do "
-        f'ln -sf "$f" "$G/"; done && ' + _rpm_sysroot_tail(xinfo, sysroot)
+        f'ln -sf "$f" "$G/"; done && ' + _keep_links_inside(sysroot)
     )
 
 
@@ -1915,10 +1961,12 @@ def _cross_steps(cross: _CrossBuild) -> list[str]:
             f"echo '--- Installing {xinfo.triple} cross-compiler "
             f"and dev libs...'"
         ),
-        "if command -v dnf &>/dev/null; then "
-        + _dnf_cross_setup(xinfo, sysroot)
-        + "elif command -v zypper &>/dev/null; then "
-        + _zypper_cross_setup(xinfo, sysroot)
+        rpm_sysroot(
+            xinfo,
+            sysroot,
+            _LUSTRE_PACKAGES,
+            _rpm_sysroot_tail(xinfo, sysroot),
+        )
         + "elif command -v apt-get &>/dev/null; then "
         + _apt_cross_setup(xinfo, sysroot, cross.host_machine)
         + "fi",
