@@ -186,10 +186,10 @@ invocation.
 ## Update check
 
 The self-update check ([ltvm_pkg/update_check.py](../../ltvm_pkg/update_check.py))
-runs before every command but `install`, `uninstall` and `completion`.
-In auto mode an interactive run pulls, reinstalls and exits without
-running the command (it goes on when there was nothing to pull), so
-`--no-update` or `LTVM_NO_UPDATE=1` skips the
+runs before every command but `install`, `update`, `uninstall` and
+`completion`.  In auto mode an interactive run pulls, reinstalls and
+exits without running the command (it goes on when there was nothing to
+pull), so `--no-update` or `LTVM_NO_UPDATE=1` skips the
 check for one run (`_update_check_disabled` in `ltvm`).  A checkout
 other than the installed one gets only the daily notice, since installing
 from it would repoint `/usr/local/bin/ltvm`; its own HEAD, not the baked
@@ -202,15 +202,17 @@ so `ltvm --no-update list` and `ltvm list --no-update` both work.
 a yes at the prompt and auto mode all call it, and only what they print
 around it differs.  It refuses a checkout where files that git tracks
 were edited (`--force` overrides that; untracked files do not count,
-since git pull does not overwrite one), pulls with `--ff-only`, writes
-the new version into `ltvm_pkg/_build_info.py` and runs `ltvm install`
-through `update_check.run_install`: a new process on the current
-interpreter; sudo on Linux unless already root; on macOS as the user,
-dropping from `SUDO_UID` under `sudo ltvm update`.  It skips install when nothing was
+since git pull does not overwrite one), pulls with `--ff-only`, runs
+`ltvm install` through `update_check.run_install` and writes the new
+version into `ltvm_pkg/_build_info.py`.  Install runs in a new process on
+the current interpreter; with sudo on Linux unless already root; on macOS
+as the user, dropping from `SUDO_UID` under `sudo ltvm update`.  It skips install when nothing was
 pulled and the host setup is current, or when this checkout is not the
 installed one, which it names; `--no-install` skips it always.  A failed
-install puts the old version back, so that the update is offered again,
-and fails the update.
+install leaves the old version there, so that the update is offered
+again, and fails the update.  Once files were pulled, a failure at the
+prompt or in auto mode ends ltvm with exit code 1 and says what to run:
+the modules it has loaded are the old ones.
 
 With such edits there is no prompt and no automatic update either.  One
 line on stderr says why, once for each new version

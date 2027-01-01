@@ -836,9 +836,11 @@ def main() -> int:
 
     # Daily self-update nag (interactive TTYs only, skipped for
     # --json, and skipped entirely for `install` to avoid recursing
-    # during the install that just wrote our baked version, and for
-    # `uninstall`, which is about to delete the check's state).  See
-    # ltvm_pkg/update_check.py for the full state machine.
+    # during the install that just wrote our baked version, for
+    # `update`, which asks itself and whose --check and --no-install an
+    # update from here would ignore, and for `uninstall`, which is about
+    # to delete the check's state).  See ltvm_pkg/update_check.py for the
+    # full state machine.
     #
     # `completion` is skipped for a different reason: the documented way
     # to use it is `eval "$(ltvm completion)"` from a shell rc file, so
@@ -852,6 +854,7 @@ def main() -> int:
     # must not change ltvm under other sessions) cannot afford.
     if args.command not in (
         "install",
+        "update",
         "uninstall",
         "completion",
     ) and not _update_check_disabled(args):
@@ -865,12 +868,12 @@ def main() -> int:
             logging.getLogger("ltvm.update_check").debug(
                 "update check skipped: %s", e
             )
-        # The stale host setup line, which update (it reruns install)
-        # and doctor (it reports the versions) have no need of.
+        # The stale host setup line, which doctor (it reports the
+        # versions) has no need of.
         try:
             from ltvm_pkg import host_setup_version
 
-            if args.command not in ("update", "doctor"):
+            if args.command != "doctor":
                 host_setup_version.maybe_notify()
         except Exception as e:  # noqa: BLE001
             logging.getLogger("ltvm.update_check").debug(

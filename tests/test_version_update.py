@@ -357,15 +357,9 @@ class TestCmdUpdate:
                 )
             raise AssertionError(f"unexpected git call (force path): {args}")
 
-        versions = iter(["0.10.aaaaaaa", "0.10.bbbbbbb"])
-
         with (
             patch.object(ltvm_cli, "_ltvm_repo_root", return_value=repo),
-            patch.object(
-                ltvm_cli,
-                "_current_version",
-                side_effect=lambda **kw: next(versions),
-            ),
+            patch.object(ltvm_cli, "_current_version", return_value="old"),
             patch.object(ltvm_cli, "_git", side_effect=fake_git),
         ):
             rc = cmd_update(_make_args(force=True))
@@ -373,7 +367,7 @@ class TestCmdUpdate:
         # No status call because --force skips the dirty check
         assert all(args[:1] != ("status",) for args in calls)
         out = capsys.readouterr().out
-        assert "Updated ltvm: 0.10.aaaaaaa -> 0.10.bbbbbbb" in out
+        assert f"Updated ltvm: old -> {ltvm_pkg.BASE_VERSION}+bbbbbbb" in out
         # _build_info.py should have been refreshed with the new hash
         bi = (repo / "ltvm_pkg" / "_build_info.py").read_text()
         assert 'BUILD_HASH = "bbbbbbb"' in bi
@@ -409,20 +403,15 @@ class TestCmdUpdate:
                 )
             raise AssertionError(f"unexpected git call: {args}")
 
-        versions = iter(["0.10.aaaaaaa", "0.10.bbbbbbb"])
         with (
             patch.object(ltvm_cli, "_ltvm_repo_root", return_value=repo),
-            patch.object(
-                ltvm_cli,
-                "_current_version",
-                side_effect=lambda **kw: next(versions),
-            ),
+            patch.object(ltvm_cli, "_current_version", return_value="old"),
             patch.object(ltvm_cli, "_git", side_effect=fake_git),
         ):
             rc = cmd_update(_make_args())
         assert rc == EXIT_OK
         out = capsys.readouterr().out
-        assert "Updated ltvm: 0.10.aaaaaaa -> 0.10.bbbbbbb" in out
+        assert f"Updated ltvm: old -> {ltvm_pkg.BASE_VERSION}+bbbbbbb" in out
         assert "Fast-forward" in out
 
     def test_already_up_to_date(
@@ -459,14 +448,16 @@ class TestCmdUpdate:
         with (
             patch.object(ltvm_cli, "_ltvm_repo_root", return_value=repo),
             patch.object(
-                ltvm_cli, "_current_version", return_value="0.10.aaaaaaa"
+                ltvm_cli,
+                "_current_version",
+                return_value=f"{ltvm_pkg.BASE_VERSION}+aaaaaaa",
             ),
             patch.object(ltvm_cli, "_git", side_effect=fake_git),
         ):
             rc = cmd_update(_make_args())
         assert rc == EXIT_OK
         out = capsys.readouterr().out
-        assert "Already up to date at 0.10.aaaaaaa" in out
+        assert f"Already up to date at {ltvm_pkg.BASE_VERSION}+aaaaaaa" in out
 
     def test_check_flag_reports_behind_count(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

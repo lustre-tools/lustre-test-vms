@@ -528,57 +528,37 @@ def _git(
     )
 
 
-def _current_version(refresh: bool = False) -> str:
-    """Return the version string, recomputing fresh from disk.
-
-    ``ltvm_pkg.__version__`` is captured at import time, so after a
-    successful update we recompute via ``_compute_version`` to pick up
-    the new git hash.  Pass ``refresh=True`` once the update has
-    rewritten ``_build_info.py``: ltvm_pkg imported that module at
-    startup, so without dropping the cached copy the "new" version is
-    the old one and `ltvm update` reports "Already up to date" after a
-    real fast-forward.
-    """
+def _current_version() -> str:
+    """The version this process runs."""
     from ltvm_pkg import _compute_version
 
-    return _compute_version(refresh=refresh)
+    return _compute_version()
 
 
-def _bake_build_info(repo: Path) -> bool:
+def _bake_build_info(repo: Path) -> None:
     """Write *repo*'s HEAD into _build_info.py after a pull or install.
-    Returns whether it is there.
 
     The new version then takes effect immediately, even if the
     post-commit hook isn't installed.
     """
-    import ltvm_pkg.cli as _cli
+    from ltvm_pkg import update_check, version_info
 
     try:
-        from ltvm_pkg import version_info
-
-        new_hash = _cli._git(
-            repo, "rev-parse", "--short", "HEAD"
-        ).stdout.strip()
-        if new_hash:
-            desc = _cli._git(
-                repo, *version_info.describe_args(), check=False
-            ).stdout
+        version, short = update_check.head_version(repo)
+        if short:
             build_info = repo / "ltvm_pkg" / "_build_info.py"
             build_info.write_text(
                 version_info.build_info_text(
-                    "ltvm install or update",
-                    new_hash,
-                    version_info.version_from(new_hash, desc or ""),
+                    "ltvm install or update", short, version
                 )
             )
             owner = _repo_owner(repo)
             if owner is not None:
                 os.chown(build_info, owner[0], owner[1])
-    except (subprocess.SubprocessError, OSError):
+    except (update_check.UpdateError, OSError):
         # Non-fatal: version reporting will fall back to the runtime
         # git rev-parse path.
-        return False
-    return bool(new_hash)
+        pass
 
 
 def cmd_update(args: argparse.Namespace) -> int:

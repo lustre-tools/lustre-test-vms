@@ -18,9 +18,12 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+
+from ltvm_pkg import host_setup_version as hsv
+from ltvm_pkg import version_info
 
 
 @pytest.fixture
@@ -172,7 +175,6 @@ def test_the_notice_names_ltvm_in_full(
 ) -> None:
     """sudo's path may lack /usr/local/bin, and no ltvm may be there."""
     import ltvm_pkg.update_check as uc
-    from ltvm_pkg import host_setup_version as hsv
 
     if installed:
         hsv.LAUNCHER.symlink_to(hsv.this_script())
@@ -615,11 +617,7 @@ def behind(
     monkeypatch.setattr(uc, "_prompt_choice", lambda local, remote: "y")
     monkeypatch.setattr(
         "ltvm_pkg.cli._current_version",
-        lambda refresh=False: (
-            _baked(repo).split('BUILD_HASH = "')[1].split('"')[0]
-            if refresh
-            else uc._local_hash()
-        ),
+        lambda: version_info.version_from(uc._local_hash() or "", ""),
     )
     return repo
 
@@ -667,8 +665,40 @@ def test_yes_on_a_branch_with_its_own_upstream(
     assert "Nothing to pull: feature has all of origin/feature." in out
 
 
+def test_git_that_fails_after_the_pull_stops_the_command(
+    behind: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import ltvm_pkg.cli as cli
+    import ltvm_pkg.update_check as uc
+
+    real = cli._git
+    pulled = False
+
+    def git(repo: Path, *args: str, **kw: Any) -> Any:
+        nonlocal pulled
+        if pulled:
+            raise subprocess.TimeoutExpired("git", 60)
+        pulled = args[0] == "pull"
+        return real(repo, *args, **kw)
+
+    monkeypatch.setattr(cli, "_git", git)
+    with (
+        patch.object(uc, "run_install") as install,
+        pytest.raises(SystemExit) as stopped,
+    ):
+        uc.maybe_check_for_updates()
+    install.assert_not_called()
+    assert stopped.value.code == 1
+    assert "run `ltvm update` again" in capsys.readouterr().err
+    assert uc._load_state()["pending_update"] is not None
+
+
 def test_a_failed_install_is_offered_again(
-    behind: Path, monkeypatch: pytest.MonkeyPatch
+    behind: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The pull worked, so the retry has nothing to pull."""
     import ltvm_pkg.update_check as uc
@@ -680,10 +710,26 @@ def test_a_failed_install_is_offered_again(
         "_local_hash",
         lambda: baked.read_text().split('BUILD_HASH = "')[1].split('"')[0],
     )
-    with patch.object(uc, "run_install", return_value=False) as install:
+    seen: list[str] = []
+    with (
+        patch.object(
+            uc,
+            "run_install",
+            side_effect=lambda *a, **k: seen.append(baked.read_text()),
+        ) as install,
+        pytest.raises(SystemExit) as stopped,
+    ):
         uc.maybe_check_for_updates()
     install.assert_called_once_with(behind, stdout=None)
+    # Regression: the command went on, with the old modules and the new
+    # files.  And the new version was there while install ran, in a
+    # bytecode file that could outlive the old one's return.
+    assert stopped.value.code == 1
+    assert f"Run: {hsv.install_command()}" in capsys.readouterr().err
+    assert seen == ['BUILD_HASH = "aaaaaaa"\n'] == [baked.read_text()]
     assert uc._load_state()["pending_update"] is not None
+    with patch.object(uc, "run_install", return_value=False):
+        uc.maybe_check_for_updates()  # nothing pulled: the command goes on
     with patch.object(uc, "run_install", return_value=True) as install:
         uc.maybe_check_for_updates()
         install.assert_called_once_with(behind, stdout=None)
@@ -838,15 +884,33 @@ class TestEveryWayToUpdate:
         real = cli._git
 
         def slow(repo: Path, *args: str, **kw: Any) -> Any:
-            if args[0] == "fetch":
-                raise subprocess.TimeoutExpired("git fetch", 60)
+            if args[0] == "pull":
+                raise subprocess.TimeoutExpired("git pull", 60)
             return real(repo, *args, **kw)
 
         monkeypatch.setattr(cli, "_git", slow)
         with patch.object(uc, "run_install") as install:
             way()
         install.assert_not_called()
-        assert "git fetch failed" in capsys.readouterr().err
+        said = capsys.readouterr().err
+        assert "git pull failed" in said and "have changed" not in said
+
+    def test_one_fetch(
+        self,
+        behind: Path,
+        way: Callable[[], Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """git pull fetches, and a fetch came before it."""
+        import ltvm_pkg.cli as cli
+        import ltvm_pkg.update_check as uc
+
+        ran = MagicMock(side_effect=cli._git)
+        monkeypatch.setattr(cli, "_git", ran)
+        with patch.object(uc, "run_install", return_value=True):
+            way()
+        commands = [c.args[1] for c in ran.call_args_list]
+        assert commands.count("pull") == 1 and "fetch" not in commands
 
 
 @pytest.mark.parametrize("mode", ["prompt", "auto"])
@@ -916,7 +980,7 @@ def test_update_json_keys(
 
     assert _by_command(json=True, check=True) == 0
     assert json.loads(capsys.readouterr().out) == {
-        "version": "aaaaaaa",
+        "version": version_info.version_from("aaaaaaa", ""),
         "behind": 1,
         "update_available": True,
     }
@@ -926,8 +990,8 @@ def test_update_json_keys(
     done = json.loads(capsys.readouterr().out)
     assert "Fast-forward" in done.pop("git")
     assert done == {
-        "old_version": "aaaaaaa",
-        "new_version": _git(behind, "rev-parse", "--short", "HEAD"),
+        "old_version": version_info.version_from("aaaaaaa", ""),
+        "new_version": uc.head_version(behind)[0],
         "changed": True,
         "install": "ran",
     }

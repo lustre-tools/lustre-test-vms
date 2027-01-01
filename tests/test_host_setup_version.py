@@ -334,7 +334,7 @@ class TestUpdateRunsInstall:
     def _update(
         self,
         tmp_path: Path,
-        versions: list[str],
+        old: str,
         install_ok: bool = True,
         **kw: Any,
     ) -> tuple[int, Any]:
@@ -347,12 +347,13 @@ class TestUpdateRunsInstall:
             rc = 128 if args[:1] == ("describe",) else 0
             return subprocess.CompletedProcess(list(args), rc, out, "")
 
-        it = iter(versions)
         with (
             patch.object(ltvm_cli, "_require_root", return_value=None),
             patch.object(ltvm_cli, "_ltvm_repo_root", return_value=repo),
             patch.object(
-                ltvm_cli, "_current_version", side_effect=lambda **k: next(it)
+                ltvm_cli,
+                "_current_version",
+                return_value=version_info.version_from(old, ""),
             ),
             patch.object(ltvm_cli, "_git", side_effect=fake_git),
             patch.object(
@@ -363,32 +364,32 @@ class TestUpdateRunsInstall:
         return rc, ri
 
     def test_runs_install_after_a_pull(self, tmp_path: Path) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"])
+        rc, ri = self._update(tmp_path, "aaaaaaa")
         assert rc == EXIT_OK
         ri.assert_called_once()
         assert ri.call_args.args[0] == tmp_path / "repo"
 
     def test_up_to_date_and_current_skips_it(self, tmp_path: Path) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.a"])
+        rc, ri = self._update(tmp_path, "bbbbbbb")
         assert rc == EXIT_OK
         ri.assert_not_called()
 
     def test_up_to_date_but_stale_runs_it(
         self, tmp_path: Path, record: Path
     ) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.a"])
+        rc, ri = self._update(tmp_path, "bbbbbbb")
         assert rc == EXIT_OK
         ri.assert_called_once()
 
     def test_no_install(self, tmp_path: Path) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], no_install=True)
+        rc, ri = self._update(tmp_path, "aaaaaaa", no_install=True)
         assert rc == EXIT_OK
         ri.assert_not_called()
 
     def test_failed_install_fails_the_update(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        rc, _ = self._update(tmp_path, ["0.1.a", "0.1.b"], install_ok=False)
+        rc, _ = self._update(tmp_path, "aaaaaaa", install_ok=False)
         assert rc == EXIT_ERROR
         assert "`ltvm install` failed" in capsys.readouterr().err
 
@@ -473,7 +474,7 @@ class TestUpdateRunsInstall:
             rc = 128 if args[:1] == ("describe",) else 0
             return subprocess.CompletedProcess(list(args), rc, out, "")
 
-        def version(refresh: bool = False) -> str:
+        def version() -> str:
             if build_info.exists():
                 return version_info.read_baked_version(build_info) or ""
             return version_info.version_from(head, "")
@@ -510,7 +511,7 @@ class TestUpdateRunsInstall:
         installed.parent.mkdir()
         installed.write_text("# stub\n")
         _launcher(tmp_path, monkeypatch, installed)
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], json=use_json)
+        rc, ri = self._update(tmp_path, "aaaaaaa", json=use_json)
         assert rc == EXIT_OK
         ri.assert_not_called()
         cap = capsys.readouterr()
@@ -524,7 +525,7 @@ class TestUpdateRunsInstall:
     def test_json_keeps_stdout_clean(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], json=True)
+        rc, ri = self._update(tmp_path, "aaaaaaa", json=True)
         assert rc == EXIT_OK
         assert ri.call_args.kwargs["stdout"] is sys.stderr
         assert json.loads(capsys.readouterr().out)["install"] == "ran"
