@@ -21,7 +21,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_memory, qemu_run, shmrdma
+from ltvm_pkg import host_memory, module_dir, qemu_run, shmrdma
+from ltvm_pkg.module_dir import shared_dir, user_dir
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
 from tests.conftest import Owners, mounted_src, users_own
@@ -3049,15 +3050,15 @@ class TestKmodCache:
 
     def test_owner_builds_into_the_kernel_dir(self, tc, podman) -> None:
         ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.kmod_dir(tc) / "shmrdma.ko"
+        assert ko == shared_dir(tc, None, "shmrdma") / "shmrdma.ko"
         assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
         assert podman.call_count == 1
 
     def test_others_build_their_own(self, tc, podman) -> None:
-        with patch("ltvm_pkg.zfs_build._shared_is_ours", return_value=False):
+        with patch("ltvm_pkg.module_dir.may_build", return_value=False):
             ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.user_kmod_dir(tc) / "shmrdma.ko"
-        assert not shmrdma.kmod_dir(tc).exists()
+        assert ko == user_dir(tc, None, "shmrdma") / "shmrdma.ko"
+        assert not shared_dir(tc, None, "shmrdma").exists()
 
     def test_one_built_with_sudo_is_the_kernel_owners(
         self, tc, podman, owners: Owners
@@ -3084,24 +3085,20 @@ class TestKmodCache:
         assert owners.of_tree(kdir) == {Owners.USER}
 
     def test_an_interrupted_rebuild_is_not_taken_for_the_old_module(
-        self, tc, podman, monkeypatch: pytest.MonkeyPatch
+        self, tc, podman
     ) -> None:
         """The module of the new kernel beside the record of the old one
         would fit again when the old kernel comes back."""
         shmrdma.build_kmod(tc, None, "6.12.0")
         meta = tc.kernel_output_dir.return_value / "meta.json"
-        publish = shmrdma._publish
-
-        def interrupted(path: Path, data: bytes) -> None:
-            if path.name == "meta.json":
-                raise KeyboardInterrupt
-            publish(path, data)
-
         meta.write_text('{"input_hash": "k2"}')
-        monkeypatch.setattr(shmrdma, "_publish", interrupted)
-        with pytest.raises(KeyboardInterrupt):
+        with (
+            patch.object(
+                module_dir, "write_meta", side_effect=KeyboardInterrupt
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
             shmrdma.build_kmod(tc, None, "6.12.0")
-        monkeypatch.setattr(shmrdma, "_publish", publish)
         meta.write_text('{"input_hash": "k"}')
         shmrdma.build_kmod(tc, None, "6.12.0")
         assert podman.call_count == 3
@@ -3109,11 +3106,11 @@ class TestKmodCache:
     def test_untrusted_shared_module_ignored(self, tc, podman) -> None:
         shmrdma.build_kmod(tc, None, "6.12.0")
         with (
-            patch("ltvm_pkg.zfs_build._untrusted", return_value="planted"),
-            patch("ltvm_pkg.zfs_build._shared_is_ours", return_value=False),
+            patch("ltvm_pkg.module_dir.untrusted", return_value="planted"),
+            patch("ltvm_pkg.module_dir.may_build", return_value=False),
         ):
             ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.user_kmod_dir(tc) / "shmrdma.ko"
+        assert ko == user_dir(tc, None, "shmrdma") / "shmrdma.ko"
         assert podman.call_count == 2
 
     def test_concurrent_builds_build_once(self, tc) -> None:
@@ -3149,12 +3146,12 @@ class TestKmodCache:
             for t in threads:
                 t.join(10)
         assert r.call_count == 1
-        ko = shmrdma.kmod_dir(tc) / "shmrdma.ko"
+        ko = shared_dir(tc, None, "shmrdma") / "shmrdma.ko"
         assert got == [ko, ko]
         assert ko.read_bytes() == b"ko" * 1000
 
     def test_rebuild_keeps_the_old_module_until_replaced(self, tc) -> None:
-        out = shmrdma.kmod_dir(tc)
+        out = shared_dir(tc, None, "shmrdma")
         out.mkdir()
         (out / "shmrdma.ko").write_bytes(b"old")
         (out / "meta.json").write_text('{"input_hash": "stale"}')
@@ -3181,7 +3178,7 @@ class TestKmodCache:
         cmd = podman.call_args.args[0]
         tree = tc.kernel_output_dir.return_value / "build-tree"
         assert f"{tree}:/kbuild:ro" in cmd
-        assert cmd[-1] == "make -C /kbuild M=/src/kmod modules"
+        assert cmd[-1].startswith("make -C /kbuild M=/src/kmod modules && ")
         assert "/hosttools" not in " ".join(cmd)
 
     def test_cross_build_cross_compiles(
@@ -3196,7 +3193,7 @@ class TestKmodCache:
         tc.arch = "x86_64" if _host_arch() != "x86_64" else "aarch64"
         x = cross_info(tc.arch, _host_arch())
         ko = shmrdma.build_kmod(tc, None, "6.12.0")
-        assert ko == shmrdma.kmod_dir(tc) / "shmrdma.ko"
+        assert ko == shared_dir(tc, None, "shmrdma") / "shmrdma.ko"
         cmd = podman.call_args.args[0]
         tree = tc.kernel_output_dir.return_value / "build-tree"
         assert f"{tree}:/kbuild:O" in cmd
@@ -3206,10 +3203,10 @@ class TestKmodCache:
         assert "bash /ltvm-common/cross-host-tools.sh /kbuild /hosttools/" in (
             script
         )
-        assert script.endswith(
+        assert (
             f"make -C /kbuild M=/src/kmod ARCH={x.kbuild_arch} "
-            f"CROSS_COMPILE={x.triple}- modules"
-        )
+            f"CROSS_COMPILE={x.triple}- modules && "
+        ) in script
         # the cache is Lustre's, keyed the same way
         from ltvm_pkg.lustre_build import cross_host_tools_dir
 
@@ -3220,15 +3217,19 @@ class TestKmodCache:
         assert f"{tools.parent}:/hosttools" in cmd
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root writes anywhere")
-    def test_unwritable_kernel_dir_warns(self, tc, podman) -> None:
+    def test_unwritable_kernel_dir_builds_the_users_own(
+        self, tc, podman
+    ) -> None:
         kdir = tc.kernel_output_dir.return_value
         kdir.chmod(0o555)
         try:
-            with patch("ltvm_pkg.zfs_build._shared_is_ours", return_value=True):
-                assert shmrdma.build_kmod(tc, None, "6.12.0") is None
+            with patch("ltvm_pkg.module_dir.may_build", return_value=True):
+                ko = shmrdma.build_kmod(tc, None, "6.12.0")
         finally:
             kdir.chmod(0o755)
-        podman.assert_not_called()
+        assert ko == user_dir(tc, None, "shmrdma") / "shmrdma.ko"
+        # not tried in the one that cannot keep it
+        podman.assert_called_once()
 
 
 def test_vm_set_checks_the_vms_kernel_dir(tmp_path: Path) -> None:

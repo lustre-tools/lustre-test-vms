@@ -31,14 +31,13 @@ Output layout:
     $XDG_CACHE_HOME/ltvm/lnds/efa-<commit12>/efa_verbs.h
 
 A user who cannot write the kernel artifact builds kfabric into
-``$XDG_CACHE_HOME/ltvm/lnds/<target>/<arch>/<kver>/`` instead, by the
-rules ZFS follows (zfs_build).
+``$XDG_CACHE_HOME/ltvm/lnds/<target>/<arch>/<kver>/`` instead
+(module_dir).
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import shutil
@@ -46,11 +45,13 @@ import subprocess
 import tempfile
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from . import kernel_fit, module_build
-from .artifact_lock import build_lock, uses_artifacts
-from .paths import load_meta_safe
+from . import module_build
+from .artifact_lock import uses_artifacts
+from .cross_compile import native_build_only
+from .module_dir import ModuleDir, unfinish
+from .paths import user_cache_root
 
 if TYPE_CHECKING:
     from .target_config import TargetConfig
@@ -132,8 +133,6 @@ def configure_args(lnds: tuple[str, ...]) -> list[str]:
 
 
 def efa_dir() -> Path:
-    from .zfs_build import user_cache_root
-
     return user_cache_root() / "lnds" / f"efa-{EFA_COMMIT[:12]}"
 
 
@@ -170,26 +169,8 @@ def ensure_efa() -> Path:
 # --- kfabric ----------------------------------------------------------
 
 
-def kfabric_dir(tc: TargetConfig, kernel: str | None) -> Path:
-    """Per-kernel kfabric build in the shared artifacts."""
-    return (
-        tc.kernel_output_dir(kernel) / "lnds" / f"kfabric-{KFABRIC_COMMIT[:12]}"
-    )
-
-
-def user_kfabric_dir(tc: TargetConfig, kernel: str | None) -> Path:
-    """The per-user fallback for :func:`kfabric_dir`."""
-    from .zfs_build import user_cache_root
-
-    kdir = tc.kernel_output_dir(kernel)
-    return (
-        user_cache_root()
-        / "lnds"
-        / tc.name
-        / str(tc.arch)
-        / kdir.name
-        / f"kfabric-{KFABRIC_COMMIT[:12]}"
-    )
+# Of the shared artifacts or the user's cache (module_dir).
+KFABRIC_PATH = ("lnds", f"kfabric-{KFABRIC_COMMIT[:12]}")
 
 
 def _kfabric_input_hash(kver: str, kernel_hash: str) -> str:
@@ -200,12 +181,7 @@ def _kfabric_input_hash(kver: str, kernel_hash: str) -> str:
     return h.hexdigest()
 
 
-def _kfabric_fresh(d: Path, want: str, kdir: Path) -> bool:
-    meta = load_meta_safe(d / "meta.json")
-    if meta is None or meta.get("input_hash") != want:
-        return False
-    if kernel_fit.mismatch(meta, kdir):
-        return False
+def _kfabric_complete(d: Path) -> bool:
     return all(
         (d / f).is_file()
         for f in ("Module.symvers", "kfabric.ko", "include/kfi_endpoint.h")
@@ -218,42 +194,19 @@ def ensure_kfabric(tc: TargetConfig, kernel: str | None) -> Path:
     or stale.  Raises LndDepError when it cannot be had."""
     from .lustre_build import _kernel_release
     from .target_config import kernel_input_hash
-    from .zfs_build import _make_trusted, _shared_is_ours, _untrusted
 
-    kdir = tc.kernel_output_dir(kernel)
-    build_tree = kdir / "build-tree"
+    build_tree = tc.kernel_output_dir(kernel) / "build-tree"
     if not (build_tree / "Module.symvers").is_file():
         raise LndDepError(f"no built kernel at {build_tree}")
     kver = _kernel_release(build_tree)
-    want = _kfabric_input_hash(kver, kernel_input_hash(tc, kernel))
-    marks = kernel_fit.marks(kdir)
-    shared = kfabric_dir(tc, kernel)
-    user = user_kfabric_dir(tc, kernel)
-
-    if _kfabric_fresh(shared, want, kdir):
-        why = _untrusted(shared, kdir)
-        if why is None:
-            return shared
-        log.warning("kfabric: ignoring %s: %s", shared, why)
-    if _kfabric_fresh(user, want, kdir):
-        return user
-
-    ours = _shared_is_ours(shared, kdir)
-    out = shared if ours else user
-    with build_lock(out):
-        if ours and out.is_dir():
-            # an older ltvm left what it built with sudo root's
-            _make_trusted(out, kdir, modes=False)
-        if _kfabric_fresh(out, want, kdir) and (
-            out != shared or _untrusted(shared, kdir) is None
-        ):
-            return out
-        try:
-            _build_kfabric(tc, build_tree, kver, want, marks, out)
-        finally:
-            if ours:
-                _make_trusted(out, kdir)
-    return out
+    return ModuleDir(
+        "kfabric",
+        tc,
+        kernel,
+        KFABRIC_PATH,
+        input_hash=_kfabric_input_hash(kver, kernel_input_hash(tc, kernel)),
+        complete=_kfabric_complete,
+    ).build(lambda out: _build_kfabric(tc, build_tree, kver, out))
 
 
 def _fetch_kfabric(dest: Path) -> None:
@@ -282,55 +235,37 @@ def _fetch_kfabric(dest: Path) -> None:
 
 
 def _build_kfabric(
-    tc: TargetConfig,
-    build_tree: Path,
-    kver: str,
-    want: str,
-    marks: dict,
-    out: Path,
-) -> None:
-    from . import build_volumes
-    from .cli.util import host_arch
-
-    if str(tc.arch) != host_arch():
-        raise LndDepError(
-            f"--lnds kfi is not supported for a cross-arch build "
-            f"({tc.arch} on {host_arch()})"
-        )
+    tc: TargetConfig, build_tree: Path, kver: str, out: Path
+) -> dict[str, Any]:
+    if why := native_build_only("kfabric", tc.arch):
+        raise LndDepError(f"{why}, or leave kfi out of --lnds.")
     print(f"--- Building kfabric {KFABRIC_COMMIT[:12]} for {kver}...")
     with tempfile.TemporaryDirectory(prefix="ltvm-kfabric-") as tmp:
         src = Path(tmp) / "src"
         _fetch_kfabric(src)
-        kernel_src = build_volumes.kernel_tree_mount(
-            build_tree, tc.container_tag
-        )
         why = module_build.run(
             "kfabric",
             kver,
             tc.container_tag,
             _KFABRIC_BUILD,
-            [f"{kernel_src}:/kernel:ro", f"{src}:/src"],
-        )
+            [f"{src}:/src"],
+            kernel=(build_tree, "/kernel"),
+        ).why
         ko = src / "kfi" / "kfabric.ko"
         if why or not ko.is_file():
             raise LndDepError(
                 f"kfabric did not build for {kver}:\n{why or 'no kfabric.ko'}"
             )
-        # meta.json goes last: until then the dir is not fresh
-        (out / "meta.json").unlink(missing_ok=True)
+        unfinish(out)
         shutil.rmtree(out / "include", ignore_errors=True)
-        out.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src / "include", out / "include")
         shutil.copy2(src / "kfi" / "Module.symvers", out / "Module.symvers")
         shutil.copy2(ko, out / "kfabric.ko")
-    meta = {
+    return {
         "kernel": kver,
-        "input_hash": want,
         "kfabric_commit": KFABRIC_COMMIT,
         "kfabric_repo": KFABRIC_REPO,
-        **marks,
     }
-    (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
 
 def ensure(

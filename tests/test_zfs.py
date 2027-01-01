@@ -34,6 +34,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
+from ltvm_pkg import module_build, module_dir
 from ltvm_pkg import zfs_build as zb
 from ltvm_pkg.artifact_lock import build_lock
 from ltvm_pkg.lockfiles import is_locked
@@ -41,6 +42,7 @@ from tests.conftest import (
     Owners,
     _make_config,
     _write_targets_yaml,
+    finish_script,
     users_own,
 )
 from tests.host_marks import x86_host  # noqa: F401
@@ -572,7 +574,7 @@ class TestBuildPreconditions:
         with (
             patch.object(zb.subprocess, "run") as run,
             patch.object(zb, "fetch_tarball", return_value=tb),
-            patch.object(zb, "run_podman_with_cleanup") as podman,
+            patch.object(module_build, "run_podman_with_cleanup") as podman,
         ):
             run.return_value = SimpleNamespace(returncode=0)
             podman.return_value = SimpleNamespace(returncode=1)
@@ -586,7 +588,7 @@ class TestBuildPreconditions:
         _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
         with (
             patch.object(zb.subprocess, "run") as run,
-            patch.object(zb, "run_podman_with_cleanup") as podman,
+            patch.object(module_build, "run_podman_with_cleanup") as podman,
         ):
             run.return_value = SimpleNamespace(returncode=0)
             out = zb.build_zfs(tc, version="2.4.0")
@@ -727,7 +729,9 @@ class TestPodmanInvocation:
             patch.object(zb.subprocess, "run") as run,
             patch.object(zb, "fetch_tarball", return_value=tb),
             patch.object(
-                zb, "run_podman_with_cleanup", side_effect=_fake_podman
+                module_build,
+                "run_podman_with_cleanup",
+                side_effect=_fake_podman,
             ) as podman,
         ):
             run.return_value = SimpleNamespace(returncode=0)
@@ -780,7 +784,9 @@ def _build(tc, tmp: Path, *, podman=_fake_podman_into_mounts, **kw):
     with (
         patch.object(zb.subprocess, "run") as run,
         patch.object(zb, "fetch_tarball", return_value=tb),
-        patch.object(zb, "run_podman_with_cleanup", side_effect=podman) as pm,
+        patch.object(
+            module_build, "run_podman_with_cleanup", side_effect=podman
+        ) as pm,
     ):
         run.return_value = SimpleNamespace(returncode=0)
         out = zb.build_zfs(tc, version="2.4.0", **kw)
@@ -796,8 +802,7 @@ class TestCleanupEof:
         def podman(cmd, **kw):
             _fake_podman_into_mounts(cmd)
             if finished:
-                src = next(a for a in cmd if a.endswith(":/zfs-src"))
-                (Path(src.split(":")[0]) / ".ltvm-built").touch()
+                finish_script(cmd)
             return SimpleNamespace(returncode=126, cleanup_eof=True)
 
         return podman
@@ -805,11 +810,8 @@ class TestCleanupEof:
     def test_finished_build_is_kept(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
         _seed_kernel(tc)
-        _out, pm = _build(tc, tmp_targets, podman=self._eof(True))
+        _build(tc, tmp_targets, podman=self._eof(True))
         assert zb.is_stale(tc, None, "2.4.0") is False
-        assert pm.call_args.args[0][-1].endswith(
-            "bash /zfs-build-inner.sh && touch /zfs-src/.ltvm-built"
-        )
 
     def test_unfinished_install_still_fails(self, tmp_targets: Path) -> None:
         """zfs.ko is in staging, but the script never got to its end."""
@@ -897,8 +899,8 @@ class TestOnlyTheOwnerBuildsShared:
         shared = zb.zfs_dir(tc, None, "2.4.0")
         users_own(kdir)
         # "/" stands in for a directory someone else owns.
-        assert not zb._shared_is_ours(shared, Path("/"))
-        assert zb._shared_is_ours(shared, kdir)
+        assert not module_dir.may_build(shared, Path("/"))
+        assert module_dir.may_build(shared, kdir)
 
     def test_owner_permission_error_falls_back(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
@@ -964,7 +966,7 @@ class TestSharedTreeStaysReadOnly:
         kdir.chmod(0o775)
         (kdir / "zfs" / "2.4.0").mkdir(parents=True)
         (kdir / "zfs" / "2.4.0").chmod(0o775)
-        zb._make_trusted(kdir / "zfs" / "2.4.0", kdir)
+        module_dir.make_trusted(kdir / "zfs" / "2.4.0", kdir)
         assert (kdir / "zfs" / "2.4.0").stat().st_mode & 0o777 == 0o775
 
 
@@ -985,7 +987,7 @@ class TestSharedBuildIsOnlyUsedWhenTrusted:
         _seed_kernel(tc)
         shared = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
         users_own(shared)
-        assert "not owned" in (zb._untrusted(shared, Path("/")) or "")
+        assert "not owned" in (module_dir.untrusted(shared, Path("/")) or "")
 
     def test_trusted_shared_wins_over_user(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
@@ -998,7 +1000,7 @@ class TestSharedBuildIsOnlyUsedWhenTrusted:
 
 
 class TestBuiltWithSudo:
-    """_untrusted wants one owner for the kernel and all of its ZFS, and
+    """module_dir.untrusted wants one owner for the kernel and all of its ZFS, and
     what root builds is root's."""
 
     @pytest.mark.parametrize("kernel_owner", [Owners.USER, 0])
@@ -1040,11 +1042,11 @@ class TestBuiltWithSudo:
         owners.give_tree(kdir, Owners.USER)
         owners.chown(kdir / "zfs", 0)
         owners.chown(out / "meta.json", 0)
-        assert "not owned" in (zb._untrusted(out, kdir) or "")
+        assert "not owned" in (module_dir.untrusted(out, kdir) or "")
         built, podman = _build(tc, tmp_targets)
         assert built == out
         podman.assert_not_called()
-        assert zb._untrusted(out, kdir) is None
+        assert module_dir.untrusted(out, kdir) is None
 
     def test_one_that_was_given_away_from_roots_kernel(
         self, tmp_targets: Path, owners: Owners
@@ -1059,7 +1061,7 @@ class TestBuiltWithSudo:
         built, podman = _build(tc, tmp_targets)
         podman.assert_called_once()
         assert built == out
-        assert zb._untrusted(out, kdir) is None
+        assert module_dir.untrusted(out, kdir) is None
 
     def test_another_users_file_is_not_made_trusted(
         self, tmp_targets: Path, owners: Owners
@@ -1070,8 +1072,8 @@ class TestBuiltWithSudo:
         owners.give_tree(kdir, Owners.USER)
         [ko] = out.rglob("zfs.ko")
         owners.chown(ko, Owners.OTHER)
-        zb._make_trusted(out, kdir)
-        assert str(ko) in (zb._untrusted(out, kdir) or "")
+        module_dir.make_trusted(out, kdir)
+        assert str(ko) in (module_dir.untrusted(out, kdir) or "")
 
     def test_a_link_to_a_file_of_roots_gives_nothing_away(
         self, tmp_targets: Path, owners: Owners
@@ -1089,13 +1091,13 @@ class TestBuiltWithSudo:
         secret.chmod(0o664)
         for name in (out / "planted", out.parent / ".2.4.0.lock"):
             os.link(secret, name)
-        zb._make_trusted(out, kdir)
+        module_dir.make_trusted(out, kdir)
         with build_lock(out):
             pass
         st = secret.stat()
         assert (st.st_uid, st.st_mode & 0o777) == (0, 0o664)
         assert out.parent.stat().st_uid == Owners.USER
-        assert str(out / "planted") in (zb._untrusted(out, kdir) or "")
+        assert str(out / "planted") in (module_dir.untrusted(out, kdir) or "")
 
     def test_another_version_is_left_to_its_own_build(
         self, tmp_targets: Path, owners: Owners
@@ -1120,13 +1122,13 @@ class TestBuiltWithSudo:
         out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
         owners.give_tree(kdir, Owners.USER)
         owners.chown(out / "meta.json", 0)
-        make, held = zb._make_trusted, []
+        make, held = module_dir.make_trusted, []
 
         def make_trusted(*a: Any, **kw: Any) -> None:
             held.append(is_locked(out.parent / ".2.4.0.lock", fcntl.LOCK_EX))
             make(*a, **kw)
 
-        with patch.object(zb, "_make_trusted", make_trusted):
+        with patch.object(module_dir, "make_trusted", make_trusted):
             _build(tc, tmp_targets)
             _build(tc, tmp_targets, force=True)
         assert held == [True, True]
@@ -1159,7 +1161,7 @@ class TestBuildLock:
         _seed_kernel(tc)
         shared = zb.zfs_dir(tc, None, "2.4.0")
         result: dict = {}
-        with zb._build_lock(shared):
+        with build_lock(shared):
             t = threading.Thread(
                 target=lambda: result.update(
                     zip(("out", "pm"), _build(tc, tmp_targets))
@@ -1410,7 +1412,7 @@ class TestZfsSource:
             patch.object(zb.subprocess, "run", side_effect=run),
             patch.object(zb, "fetch_tarball") as fetch,
             patch.object(
-                zb,
+                module_build,
                 "run_podman_with_cleanup",
                 side_effect=_fake_podman_into_mounts,
             ) as pm,
@@ -1422,11 +1424,10 @@ class TestZfsSource:
         assert (src / "module" / "arc.c").read_text().startswith("void")
         assert not (src / ".git").exists()
         cmd = pm.call_args.args[0]
-        assert cmd[-2:] == [
-            "-c",
-            "cd /zfs-src && ./autogen.sh && bash /zfs-build-inner.sh"
-            " && touch /zfs-src/.ltvm-built",
-        ]
+        assert cmd[-2] == "-c"
+        assert cmd[-1].startswith(
+            "cd /zfs-src && ./autogen.sh && bash /zfs-build-inner.sh && "
+        )
         meta = json.loads((out / "meta.json").read_text())
         assert meta["zfs_version"] == label
         assert meta["zfs_source"] == str(tree.resolve())
@@ -1454,7 +1455,7 @@ class TestZfsSource:
         with (
             patch.object(zb.subprocess, "run", side_effect=run),
             patch.object(
-                zb,
+                module_build,
                 "run_podman_with_cleanup",
                 side_effect=_fake_podman_into_mounts,
             ) as pm,

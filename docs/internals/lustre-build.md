@@ -151,11 +151,13 @@ kernel usually kills one cc1 and make then exits 2.
 up to twice that limit, as far as MemAvailable (on macOS the podman
 machine's memory) less the reserve and the other builds' charges has it.
 
-kfabric, shmrdma.ko and ltvm_timewarp.ko are built by
-`module_build.run`, which has the slot, the time limit and the cleanup
-after a Ctrl-C, and returns why a build failed with the end of its
-output.  Build another module of this kind through it.  Their make has no
--j, so they ask for one job.  ltvm_timewarp.ko does not wait
+Every module that is built outside the kernel's tree, and Lustre's DKMS
+packages, are built by `module_build.run`, which has the slot, the time
+limit and the cleanup after a Ctrl-C, takes the kernel through a volume on
+macOS, and returns why a build failed.  It also tells a build that
+finished from one that was cut short when podman on macOS loses its
+connection.  Build another module through it.  The make of kfabric,
+shmrdma.ko and ltvm_timewarp.ko has no -j, so they ask for one job.  ltvm_timewarp.ko does not wait
 (`slot(wait=False)`): a VM is up for it and its deploy lock is held, and
 the line can be many minutes long.  Its slot is granted over the budget
 when there is no room, and counted by the builds that come after it.

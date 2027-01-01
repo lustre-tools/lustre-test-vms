@@ -1273,6 +1273,14 @@ def mounted_src(cmd: list[str]) -> Path:
     return Path(src.removesuffix(":/src"))
 
 
+def finish_script(cmd: list[str]) -> None:
+    """Do the last thing that the script of a ``podman run`` of
+    module_build does, which says that it got there."""
+    assert cmd[-1].endswith(" && touch /ltvm-built/yes")
+    [d] = [a for a in cmd if a.endswith(":/ltvm-built")]
+    (Path(d.removesuffix(":/ltvm-built")) / "yes").touch()
+
+
 def users_own(path: Path) -> Path:
     """*path*, which the test made, as a user's: root gives it away."""
     if path.stat().st_uid == 0:

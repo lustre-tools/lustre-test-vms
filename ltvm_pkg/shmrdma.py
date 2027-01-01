@@ -24,7 +24,6 @@ import errno
 import getpass
 import grp
 import hashlib
-import json
 import logging
 import os
 import pwd
@@ -45,9 +44,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import kernel_fit, launch_hold, module_build, qemu_scope, vm_state
-from .artifact_lock import build_lock
+from . import launch_hold, module_build, qemu_scope, vm_state
 from .lockfiles import flocked
+from .module_dir import ModuleDir, unfinish
 from .nic_spec import socket_path_problem, sun_path_problem
 from .paths import load_meta_safe
 
@@ -140,11 +139,6 @@ def kmod_source_hash() -> bytes:
 # --- the guest module -------------------------------------------------
 
 
-def kmod_dir(tc: TargetConfig, kernel: str | None = None) -> Path:
-    """Per-kernel cache of the built module."""
-    return tc.kernel_output_dir(kernel) / "shmrdma"
-
-
 def _kmod_input_hash(kver: str, kernel_hash: str) -> str:
     h = hashlib.sha256()
     for part in (kver, kernel_hash, _source_hash(KMOD_FILES)):
@@ -153,78 +147,38 @@ def _kmod_input_hash(kver: str, kernel_hash: str) -> str:
     return h.hexdigest()
 
 
-def user_kmod_dir(tc: TargetConfig, kernel: str | None = None) -> Path:
-    """The per-user fallback for :func:`kmod_dir`, as ZFS has."""
-    from .zfs_build import user_cache_root
-
-    kdir = tc.kernel_output_dir(kernel)
-    return user_cache_root() / "shmrdma" / tc.name / str(tc.arch) / kdir.name
+class _NotBuilt(Exception):
+    """Why shmrdma.ko could not be built."""
 
 
 def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
     """shmrdma.ko for *kernel*, built if missing or stale.
 
-    The kernel artifact's owner builds into it, anyone else into
-    :func:`user_kmod_dir`, by the rules ZFS follows (zfs_build): a
-    shared module is used only when nobody but that owner could have
-    written it.  Returns None, with a warning, when it cannot be built:
-    the image is then built without it, and ``create --shmrdma``
-    refuses that image.
+    Returns None, with a warning, when it cannot be built: the image is
+    then built without it, and ``create --shmrdma`` refuses that image.
     """
     from .target_config import kernel_input_hash
-    from .zfs_build import _make_trusted, _shared_is_ours, _untrusted
 
-    kdir = tc.kernel_output_dir(kernel)
-    shared = kmod_dir(tc, kernel)
-    user = user_kmod_dir(tc, kernel)
-    build_tree = kdir / "build-tree"
-    want = _kmod_input_hash(kver, kernel_input_hash(tc, kernel))
-    record = {"kernel": kver, "input_hash": want, **kernel_fit.marks(kdir)}
-
-    def fresh(d: Path) -> bool:
-        meta = load_meta_safe(d / "meta.json") or {}
-        ko = d / "shmrdma.ko"
-        return (
-            meta.get("input_hash") == want
-            and ko.is_file()
-            and not kernel_fit.mismatch(meta, kdir, built=ko.stat().st_mtime)
-        )
-
-    def usable(d: Path) -> bool:
-        return fresh(d) and (d != shared or _untrusted(shared, kdir) is None)
-
-    if fresh(shared):
-        why = _untrusted(shared, kdir)
-        if why is None:
-            return shared / "shmrdma.ko"
-        log.warning(
-            "shmrdma: ignoring the shared module in %s: %s", shared, why
-        )
-    if fresh(user):
-        return user / "shmrdma.ko"
-    if not build_tree.is_dir():
-        log.warning("shmrdma: no kernel build tree at %s", build_tree)
-        return None
-    ours = _shared_is_ours(shared, kdir)
-    out = shared if ours else user
+    build_tree = tc.kernel_output_dir(kernel) / "build-tree"
+    ko = "shmrdma.ko"
+    kmod = ModuleDir(
+        ko,
+        tc,
+        kernel,
+        ("shmrdma",),
+        input_hash=_kmod_input_hash(kver, kernel_input_hash(tc, kernel)),
+        complete=lambda d: (d / ko).is_file(),
+        dated_by=ko,
+    )
     try:
-        with build_lock(out):
-            if ours and out.is_dir():
-                # an older ltvm left what it built with sudo root's
-                _make_trusted(out, kdir, modes=False)
-            # another image build of this kernel may have built it meanwhile
-            if usable(out):
-                return out / "shmrdma.ko"
-            try:
-                return _build_kmod_into(tc, build_tree, kver, record, out)
-            finally:
-                if ours:
-                    _make_trusted(out, kdir)
-    except OSError as e:
+        return (
+            kmod.build(lambda d: _build_kmod_into(tc, build_tree, kver, d)) / ko
+        )
+    except (_NotBuilt, OSError) as e:
         log.warning(
-            "shmrdma.ko could not be built into %s (%s); the image will "
-            "not have it, and create --shmrdma will refuse it",
-            out,
+            "shmrdma.ko did not build for %s; the image will not have it, "
+            "and create --shmrdma will refuse it:\n%s",
+            kver,
             e,
         )
         return None
@@ -292,10 +246,10 @@ def _kmod_make(
 
 
 def _build_kmod_into(
-    tc: TargetConfig, build_tree: Path, kver: str, record: dict, out: Path
-) -> Path | None:
-    out.mkdir(parents=True, exist_ok=True)
-    ko = out / "shmrdma.ko"
+    tc: TargetConfig, build_tree: Path, kver: str, out: Path
+) -> dict[str, Any]:
+    if not build_tree.is_dir():
+        raise _NotBuilt(f"no kernel build tree at {build_tree}")
     mounts, script, jobs = _kmod_make(tc, build_tree)
     with tempfile.TemporaryDirectory(prefix="shmrdma-kmod-") as tmp:
         src = Path(tmp)
@@ -310,26 +264,18 @@ def _build_kmod_into(
             script,
             [f"{src}:/src", *mounts],
             jobs=jobs,
-        )
+        ).why
         built = src / "kmod" / "shmrdma.ko"
         if why or not built.is_file():
-            log.warning(
-                "shmrdma.ko did not build for %s; the image will not "
-                "have it, and create --shmrdma will refuse it:\n%s",
-                kver,
-                why or "no shmrdma.ko",
-            )
-            return None
-        # Until all of them are new the directory is not fresh.
-        (out / "meta.json").unlink(missing_ok=True)
-        _publish(ko, built.read_bytes())
+            raise _NotBuilt(why or "no shmrdma.ko")
+        unfinish(out)
+        _publish(out / "shmrdma.ko", built.read_bytes())
         p2p = src / "kmod" / P2PMEM_KO
         if p2p.is_file():
             _publish(out / P2PMEM_KO, p2p.read_bytes())
         else:
             (out / P2PMEM_KO).unlink(missing_ok=True)
-    _publish(out / "meta.json", (json.dumps(record, indent=2) + "\n").encode())
-    return ko
+    return {"kernel": kver}
 
 
 def image_has_kmod(image: str | Path) -> bool:

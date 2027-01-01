@@ -24,9 +24,9 @@ from . import (
 )
 from .artifact_lock import build_lock
 from .host_setup import check_podman_machine_macos, is_macos
+from .paths import user_cache_root
 from .target_config import TargetConfig
 from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, accel_for
-from .zfs_build import user_cache_root
 
 SRC = Path(__file__).resolve().parents[1] / "timewarp"
 FILES = ("Kbuild", "ltvm_timewarp.c")
@@ -168,7 +168,7 @@ def build(vm: VMInfo) -> Path:
                         [f"{tree}:/kbuild:ro", f"{tmp}:/src"],
                         limit=build_timeout.TIMEWARP,
                         wait=False,
-                    )
+                    ).why
                     machine.success = not why
                 if why:
                     raise RuntimeError(f"ltvm_timewarp build failed: {why}")

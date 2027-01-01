@@ -3140,6 +3140,7 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
 ) -> None:
     import ltvm_pkg.target_config as cfg
     from ltvm_pkg import mofed_kmod_build as mk
+    from ltvm_pkg.module_dir import shared_dir
     from ltvm_pkg.release_package import BUILD_GENERATION
 
     with patch.object(cfg, "ARTIFACTS_DIR", tmp_path):
@@ -3147,7 +3148,7 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
         _kernel_with_tree(tc, K95)
         marks = kernel_fit.marks(tc.kernel_output_dir(K95))
         assert marks == {"kernel_build_generation": BUILD_GENERATION}
-        out = mk.mofed_kmod_dir(tc, K95)
+        out = shared_dir(tc, K95, "mofed-kmods", mk._mofed_version(tc))
         out.mkdir(parents=True)
         (out / "x.rpm").write_bytes(b"r")
         expected = mk._input_hash(
@@ -3157,20 +3158,20 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
         )
         meta = {"input_hash": expected, **marks}
         (out / "meta.json").write_text(json.dumps(meta))
-        assert not mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) == out
         # The kernel rebuilt by a new generation: same input_hash.
         _set_kernel_generation(tc, K95, "2099-01-01-next")
-        assert mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) is None
         # A kernel without the mark is fitted by any kmods: a kernel and
         # kmods both from before it was recorded stay current.
         _set_kernel_generation(tc, K95, None)
-        assert not mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) == out
         (out / "meta.json").write_text(json.dumps({"input_hash": expected}))
-        assert not mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) == out
         # Unmarked kmods against a marked kernel are not: the kernel may
         # have been rebuilt for a generation, its input_hash unchanged.
         _set_kernel_generation(tc, K95, "2099-01-01-next")
-        assert mk.is_stale(tc, K95)
+        assert mk.find_mofed_kmods(tc, K95) is None
 
 
 def test_zfs_follows_the_kernels_build_generation(tmp_path: Path) -> None:
@@ -3254,8 +3255,7 @@ def test_a_release_with_current_lustre_zfs_and_mofed_passes(
     mdir = _mofed_built(tmp_path)
     _bake(tc, zfs=zv, mofed=mdir)
     with (
-        patch("ltvm_pkg.mofed_kmod_build.mofed_kmod_dir", return_value=mdir),
-        patch("ltvm_pkg.mofed_kmod_build.is_stale", return_value=False),
+        patch("ltvm_pkg.mofed_kmod_build.find_mofed_kmods", return_value=mdir),
     ):
         assert cli_mod._publish_input_mismatches(tc, K, "base") == []
 
@@ -3345,8 +3345,7 @@ def test_publish_refuses_stale_mofed_kmods(
     mdir = _mofed_built(tmp_path)
     _bake(artifacts, mofed=mdir)
     with (
-        patch("ltvm_pkg.mofed_kmod_build.mofed_kmod_dir", return_value=mdir),
-        patch("ltvm_pkg.mofed_kmod_build.is_stale", return_value=True),
+        patch("ltvm_pkg.mofed_kmod_build.find_mofed_kmods", return_value=None),
     ):
         problems = cli_mod._publish_input_mismatches(artifacts, K, "base")
     assert problems[0].startswith(
@@ -3412,8 +3411,7 @@ def test_no_lustre_takes_an_image_without_lustre_and_checks_no_zfs(
         mofed_kmods=["x.rpm"],
     )
     with (
-        patch("ltvm_pkg.mofed_kmod_build.mofed_kmod_dir", return_value=mdir),
-        patch("ltvm_pkg.mofed_kmod_build.is_stale", return_value=True),
+        patch("ltvm_pkg.mofed_kmod_build.find_mofed_kmods", return_value=None),
     ):
         problems = cli_mod._publish_input_mismatches(
             artifacts, K, "base", include_lustre=False

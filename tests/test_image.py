@@ -1653,7 +1653,7 @@ class TestMofedKmodsRebuiltDuringTheImageBuild:
         return given, meta
 
     def test_waits_for_the_other_build(self, tmp_targets: Path) -> None:
-        import ltvm_pkg.mofed_kmod_build as mk
+        from ltvm_pkg.artifact_lock import build_lock
 
         threads: list[threading.Thread] = []
 
@@ -1661,7 +1661,7 @@ class TestMofedKmodsRebuiltDuringTheImageBuild:
             wiped = threading.Event()
 
             def rebuild() -> None:
-                with mk.kmod_dir_lock(out):
+                with build_lock(out):
                     meta = (out / "meta.json").read_text()
                     (out / "meta.json").unlink()
                     (out / "kmod-mlnx-ofa.rpm").unlink()

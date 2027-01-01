@@ -13,14 +13,12 @@ the ZFS artifact, so that artifact is shared as before.
 
 from __future__ import annotations
 
-import platform
 import shutil
 import tempfile
-import time
 from pathlib import Path
 
-from . import build_budget, build_timeout
-from .podman_run import run_podman_with_cleanup
+from . import build_timeout, module_build
+from .cross_compile import native_build_only
 
 INNER_SCRIPT = Path(__file__).parent / "dkms-build-inner.sh"
 RESULT = ".ltvm-dkms"
@@ -28,17 +26,12 @@ RESULT = ".ltvm-dkms"
 
 def problem(os_family: str, arch: str) -> str | None:
     """Why a target cannot be built with --dkms, or None."""
-    from .cross_compile import normalize_arch
-
     if os_family != "rhel":
         return (
             f"--dkms builds Lustre's DKMS RPMs, for RHEL family targets "
             f"only (this one is {os_family})"
         )
-    host = normalize_arch(platform.machine())
-    if normalize_arch(arch) != host:
-        return f"--dkms cannot build for {arch} on a {host} host"
-    return None
+    return native_build_only("Lustre's DKMS packages", arch)
 
 
 def parse_result(text: str) -> dict[str, object]:
@@ -72,50 +65,29 @@ def build(
     result = staging / RESULT
     result.unlink(missing_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".dkms-", dir=staging.parent))
-    timeout = build_timeout.seconds(build_timeout.LUSTRE)
     try:
         src = work / "src"
         copy_tree(lustre_tree, src, version)
-        cmd = [
-            "podman",
-            "run",
-            "--rm",
-            "--security-opt",
-            "label=disable",
-            *build_timeout.podman_args(timeout),
-            "-e",
-            f"KVER={kver}",
-            "-e",
-            f"MODULE={module}",
-            "-v",
-            f"{INNER_SCRIPT}:/dkms-build-inner.sh:ro",
-            "-v",
-            f"{build_tree}:/kernel:ro",
-            "-v",
-            f"{src}:/lustre-src",
-            "-v",
-            f"{staging}:/staging",
-            *(["-v", f"{zfs_src}:/zfs:ro"] if zfs_src else []),
-            "--entrypoint",
-            "bash",
-            container_tag,
-            "-c",
-            "bash /dkms-build-inner.sh",
-        ]
         print(f"--- Building the {module} modules with DKMS...", flush=True)
-        with build_budget.slot(
-            "lustre", what=f"{lustre_tree} (dkms)", want=jobs
-        ) as slot:
-            t0 = time.monotonic()
-            r = slot.run(cmd, run_podman_with_cleanup)
-        if r.returncode != 0:
-            why = build_timeout.explain(timeout, time.monotonic() - t0)
-            if r.returncode == build_budget.OOM_EXIT:
-                why = slot.out_of_memory()
-            raise RuntimeError(
-                f"DKMS build failed (rc={r.returncode})"
-                + (f": {why}" if why else "")
-            )
+        why = module_build.run(
+            "lustre",
+            f"{lustre_tree} (dkms)",
+            container_tag,
+            "bash /dkms-build-inner.sh",
+            [
+                f"{INNER_SCRIPT}:/dkms-build-inner.sh:ro",
+                f"{src}:/lustre-src",
+                f"{staging}:/staging",
+                *([f"{zfs_src}:/zfs:ro"] if zfs_src else []),
+            ],
+            kernel=(build_tree, "/kernel"),
+            env={"KVER": kver, "MODULE": module},
+            limit=build_timeout.LUSTRE,
+            jobs=jobs,
+            show=True,
+        ).why
+        if why:
+            raise RuntimeError(f"DKMS build failed ({why})")
         return parse_result(result.read_text())
     finally:
         result.unlink(missing_ok=True)

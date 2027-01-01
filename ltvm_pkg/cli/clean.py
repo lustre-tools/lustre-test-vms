@@ -38,7 +38,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg import artifact_users, build_volumes, podman_gc, podman_store
+from ltvm_pkg import (
+    artifact_users,
+    build_volumes,
+    module_dir,
+    podman_gc,
+    podman_store,
+)
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
@@ -718,18 +724,19 @@ def _print_volumes(rep: _VolumeReport) -> None:
         print()
 
 
-def _scan_user_zfs(target_arg: str | None) -> _TargetReport:
-    """This user's own ZFS builds whose kernel is gone from artifacts.
+def _scan_user_modules(kind: str, target_arg: str | None) -> _TargetReport:
+    """This user's own builds of *kind*, one of module_dir.KINDS, whose
+    kernel is gone from artifacts.
 
-    ZFS falls back to ~/.cache/ltvm/zfs/ for a user who cannot write the
-    shared kernel artifacts; each build there is ~900 MB, and nothing
-    else removes one when its kernel is pruned.
+    A user who cannot write the shared kernel artifacts builds into
+    ~/.cache/ltvm; a ZFS there is ~900 MB, and nothing else removes one
+    when its kernel is pruned.
     """
+    from ltvm_pkg.paths import user_cache_root
     from ltvm_pkg.target_config import ARTIFACTS_DIR
-    from ltvm_pkg.zfs_build import user_cache_root
 
     report = _TargetReport(target=target_arg or "*", arch="*")
-    root = user_cache_root() / "zfs"
+    root = user_cache_root() / kind
     if not root.is_dir():
         return report
     for tdir in sorted(p for p in root.iterdir() if p.is_dir()):
@@ -744,7 +751,7 @@ def _scan_user_zfs(target_arg: str | None) -> _TargetReport:
                     _Candidate(
                         target=tdir.name,
                         arch=adir.name,
-                        kind="user-zfs",
+                        kind=f"user-{kind}",
                         path=kdir,
                         bytes=dir_size_bytes(kdir),
                         reason=f"kernel {kdir.name} is no longer in "
@@ -794,7 +801,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         # Only this user's cache: a slot user on a shared host has no
         # business pruning the shared artifacts, and cannot anyway.
         targets = []
-        reports.append(_scan_user_zfs(target_arg))
+        reports += [_scan_user_modules(k, target_arg) for k in module_dir.KINDS]
 
     users = artifact_users.scan() if targets else artifact_users.Users()
     for what in users.unreadable:
@@ -1103,9 +1110,9 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
         dest="user_zfs",
         action="store_true",
         default=False,
-        help="Instead prune this user's own ZFS builds "
-        "(~/.cache/ltvm/zfs, ~900 MB each) for kernels no longer in "
-        "artifacts",
+        help="Instead prune this user's own builds of ZFS (~900 MB each), "
+        "MOFED's kmods, kfabric and shmrdma.ko in ~/.cache/ltvm, for "
+        "kernels no longer in artifacts",
     )
     sp.add_argument(
         "--idle-days",

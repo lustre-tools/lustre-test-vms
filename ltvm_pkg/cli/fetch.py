@@ -1944,14 +1944,13 @@ def _publish_input_mismatches(
 
     mofed_input = b""
     if imeta is not None and imeta.get("mofed_kmods"):
-        from ltvm_pkg.mofed_kmod_build import is_stale as mofed_is_stale
-        from ltvm_pkg.mofed_kmod_build import mofed_kmod_dir
+        from ltvm_pkg.mofed_kmod_build import find_mofed_kmods
 
         try:
-            mdir: Path | None = mofed_kmod_dir(tc, kernel)
+            mdir = find_mofed_kmods(tc, kernel)
         except Exception:  # noqa: BLE001
             mdir = None
-        if mdir is None or mofed_is_stale(tc, kernel):
+        if mdir is None:
             image_inputs_known = False
             problems.append(
                 f"MOFED kmods: not current against this kernel; rebuild with "

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import kernel_fit, podman_store, priv
-from .artifact_lock import uses_artifacts
+from .artifact_lock import build_lock, uses_artifacts
 from .image_store import current_image, install_image, prune_superseded
 from .paths import load_meta_safe
 from .podman_gc import Superseded, discard, final_image_tag
@@ -1003,22 +1003,11 @@ def build_image(
     if target_config.variant_name != DEFAULT_VARIANT and target_config.variant(
         target_config.variant_name
     ).params.get("mofed_version"):
-        from .mofed_kmod_build import (
-            build_mofed_kmods,
-        )
-        from .mofed_kmod_build import (
-            is_stale as _mofed_is_stale,
-        )
-        from .mofed_kmod_build import (
-            mofed_kmod_dir as _mofed_kmod_dir,
-        )
+        from .mofed_kmod_build import build_mofed_kmods, find_mofed_kmods
 
-        mofed_kmods_dir = _mofed_kmod_dir(target_config, kernel)
-        if (
-            force
-            or _mofed_is_stale(target_config, kernel)
-            or not any(mofed_kmods_dir.glob("*.rpm"))
-        ):
+        if not force:
+            mofed_kmods_dir = find_mofed_kmods(target_config, kernel)
+        if mofed_kmods_dir is None:
             log.info("MOFED kmods missing or stale -- building first...")
             mofed_kmods_dir = build_mofed_kmods(
                 target_config,
@@ -1224,15 +1213,16 @@ def build_image(
             # versions, which Lustre's ko2iblnd was linked against in
             # the build container.
             if mofed_kmods_dir is not None:
-                from .mofed_kmod_build import is_stale as _kmods_stale
-                from .mofed_kmod_build import kmod_dir_lock
+                from .mofed_kmod_build import find_mofed_kmods
 
                 kmod_dest = inject_dir / "mofed-kmods"
                 kmod_dest.mkdir(exist_ok=True)
-                with kmod_dir_lock(mofed_kmods_dir):
+                with build_lock(mofed_kmods_dir):
                     # Another build may have failed since they were built
                     # or found fresh above.
-                    if _kmods_stale(target_config, kernel):
+                    if find_mofed_kmods(target_config, kernel) != (
+                        mofed_kmods_dir
+                    ):
                         raise RuntimeError(
                             f"the MOFED kmods in {mofed_kmods_dir} changed "
                             f"during the image build and are incomplete or "

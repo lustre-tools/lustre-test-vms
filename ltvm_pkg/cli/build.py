@@ -846,18 +846,21 @@ def cmd_build_zfs(args: argparse.Namespace) -> int:
             action=f"Building ZFS {version}",
         )
 
-    try:
-        with _stdout_to_stderr(use_json):
-            out_dir = build_zfs(
-                tc,
-                kernel=kernel,
-                version=version,
-                force=getattr(args, "force", False),
-                jobs=getattr(args, "jobs", None),
-                source=Path(source) if source else None,
-            )
-    except (ZfsBuildError, FileNotFoundError, ValueError) as e:
-        return _error(f"ZFS build failed: {e}", use_json)
+    timer = StepTimer(f"build zfs {args.target}", quiet=use_json)
+    with _podman_machine_autostop() as autostop:
+        try:
+            with _stdout_to_stderr(use_json):
+                out_dir = build_zfs(
+                    tc,
+                    kernel=kernel,
+                    version=version,
+                    force=getattr(args, "force", False),
+                    jobs=getattr(args, "jobs", None),
+                    source=Path(source) if source else None,
+                )
+        except (ZfsBuildError, FileNotFoundError, ValueError) as e:
+            return _error(f"ZFS build failed: {e}", use_json)
+        autostop.success = True
 
     staging = out_dir / "staging"
     modules = sorted(
@@ -875,6 +878,7 @@ def cmd_build_zfs(args: argparse.Namespace) -> int:
         },
         use_json,
     )
+    timer.report()
     return EXIT_OK
 
 
@@ -912,15 +916,18 @@ def cmd_build_mofed_kmods(args: argparse.Namespace) -> int:
             action="Building MOFED kmods",
         )
 
-    try:
-        with _stdout_to_stderr(use_json):
-            out_dir = build_mofed_kmods(
-                tc,
-                kernel=getattr(args, "kernel", None),
-                force=getattr(args, "force", False),
-            )
-    except (FileNotFoundError, ValueError, RuntimeError) as e:
-        return _error(f"MOFED kmod build failed: {e}", use_json)
+    timer = StepTimer(f"build mofed-kmods {args.target}", quiet=use_json)
+    with _podman_machine_autostop() as autostop:
+        try:
+            with _stdout_to_stderr(use_json):
+                out_dir = build_mofed_kmods(
+                    tc,
+                    kernel=getattr(args, "kernel", None),
+                    force=getattr(args, "force", False),
+                )
+        except (FileNotFoundError, ValueError, RuntimeError) as e:
+            return _error(f"MOFED kmod build failed: {e}", use_json)
+        autostop.success = True
 
     rpms = sorted(p.name for p in out_dir.glob("*.rpm"))
     _output(
@@ -933,6 +940,7 @@ def cmd_build_mofed_kmods(args: argparse.Namespace) -> int:
         },
         use_json,
     )
+    timer.report()
     return EXIT_OK
 
 

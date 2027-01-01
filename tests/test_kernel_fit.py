@@ -148,10 +148,10 @@ class TestShmrdma:
     def builds(self) -> Iterator[list]:
         made: list[Path] = []
 
-        def build(tc, tree, kver, record, out) -> Path:
+        def build(tc, tree, kver, out) -> dict:
             made.append(out)
-            self._lay_down(out, record)
-            return out / "shmrdma.ko"
+            (out / "shmrdma.ko").write_bytes(b"ko")
+            return {"kernel": kver}
 
         with patch.object(shmrdma, "_build_kmod_into", side_effect=build):
             yield made

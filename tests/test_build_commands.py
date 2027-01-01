@@ -165,6 +165,32 @@ class TestPodmanMachineAutostop:
     retries don't pay the cold-start cost.
     """
 
+    def test_every_command_that_builds_has_it(self) -> None:
+        """And says how long it took."""
+        import ast
+        import inspect
+
+        from ltvm_pkg.cli import build
+
+        calls = {
+            node.name: {
+                getattr(c.func, "id", "")
+                for c in ast.walk(node)
+                if isinstance(c, ast.Call)
+            }
+            for node in ast.parse(inspect.getsource(build)).body
+            if isinstance(node, ast.FunctionDef)
+        }
+        calls["cmd_build_all"] |= calls["_cmd_build_all_body"]
+        lacking = {
+            name
+            for name, called in calls.items()
+            if name.startswith("cmd_build_")
+            and not {"StepTimer", "_podman_machine_autostop"} <= called
+        }
+        # the user's own shell
+        assert lacking == {"cmd_build_shell"}
+
     def test_sets_success_stops_machine_on_macos(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

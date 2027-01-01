@@ -32,6 +32,12 @@ def usable_cpus() -> int:
     return len(affinity(0)) or 1
 
 
+def user_cache_root() -> Path:
+    """This user's ltvm cache, for what the shared artifacts cannot hold."""
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "ltvm"
+
+
 def ext4_whole(path: Path) -> bool:
     """Whether an ext4 image holds every block its superblock declares,
     so one cut short by an interrupted copy is not taken as whole."""

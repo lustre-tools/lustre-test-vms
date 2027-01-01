@@ -229,23 +229,28 @@ def uses_artifacts(param: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
 
 @contextlib.contextmanager
 def build_lock(out: Path) -> Iterator[None]:
-    """Serialize builds into the directory *out*; the lock sits beside it.
+    """Hold off other builds into the directory *out*, as for a build or
+    to copy what is in it.  The lock sits beside it.
 
     One that root makes goes to the owner of the directory it is in, whose
     own builds could not open it otherwise.
     """
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(
-        out.parent / f".{out.name}.lock",
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-        0o644,
-    )
+    lock = out.parent / f".{out.name}.lock"
+    risk = f"do not start another build of {out}"
+    fd = open_lock(lock, risk)
+    if fd is None:
+        yield
+        return
     try:
         mine = os.fstat(fd)
         if os.geteuid() == mine.st_uid == 0 and mine.st_nlink == 1:
             st = out.parent.stat()
             os.fchown(fd, st.st_uid, st.st_gid)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            acquire(fd, fcntl.LOCK_EX, f"another build of {out}")
+        except OSError as e:
+            # A file system without flock.
+            warn(lock, e, risk)
         yield
     finally:
         os.close(fd)

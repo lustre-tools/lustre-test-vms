@@ -106,6 +106,44 @@ does record, or its age, shows that it does not fit:
 - ZFS and MOFED kmods without the kernel's build generation fit only a
   kernel that has none either, as before.
 
+## Modules built for a kernel
+
+ZFS, MOFED's kmods, kfabric and shmrdma.ko are built for one build of one
+kernel and kept beside it, or in the cache of a user who may not build
+there:
+
+    artifacts/<target>/<arch>/kernels/<kver>/<kind>/...
+    $XDG_CACHE_HOME/ltvm/<kind>/<target>/<arch>/<kver>/...
+
+Each has a `module_dir.ModuleDir`, which finds an up to date build or
+makes one.  `module_build.run` is the container of each
+([lustre-build.md](lustre-build.md)).  A new kind goes through both
+(`tests/test_module_dir.py` fails on one that does not), and into
+`module_dir.KINDS`, which `ltvm clean --user-zfs` goes through.
+
+- Only the kernel artifact's owner (or root) builds into it, and only
+  over a directory it owns.  Ownership decides, not access(): a default
+  ACL can make the directory group-writable, and a group member who built
+  there would own what every other user loads.  Root builds into its own
+  cache when the directory of the kind is a link or some third user's.
+- A shared build is used only when it is complete, fits the kernel,
+  belongs to the kernel directory's owner, and is writable to nobody that
+  the kernel directory is not.  Otherwise it is ignored with a warning
+  and the user's own is built.  MOFED's kmods are not checked for owner
+  and modes, because an older ltvm gave those that root built to the user
+  who ran sudo.
+- After a build, a failed one included, `make_trusted` drops the
+  group/other write bits that the kernel directory lacks, and gives what
+  root made to the kernel directory's owner, the lock and the directories
+  above included.  It does this under the build's lock and for that build
+  only, since another version may be building beside it.  A file of any
+  other owner, or with a second hard link, is left as it is, so a build
+  with one in it is replaced.  A build that an older ltvm left to root is
+  handed over the same way, without compiling it again.
+- Builds into one directory wait for each other on `.<name>.lock` beside
+  it.  `meta.json` is written last, and a build removes the old one
+  (`unfinish`) before it changes the files.
+
 ## Image files are never replaced
 
 A VM's root disk is a qcow2 overlay backed by an image file
