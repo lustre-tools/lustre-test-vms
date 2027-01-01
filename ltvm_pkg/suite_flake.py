@@ -47,7 +47,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -134,6 +134,16 @@ def selected(name: str, subtests: list[str]) -> bool:
     """Whether the framework runs *name* for the farm's ONLY: a bare
     number also takes its lettered subtests."""
     return bool(suite_plan.framework_only([name], " ".join(subtests)))
+
+
+def number_of(subtests: list[str], known: Iterable[str]) -> int:
+    """How many subtests the farm's *subtests* stand for: a bare number is
+    each of the *known* ones that it selects, those of the suite or those
+    that have run, and one where none is known."""
+    names = {n for n in known if selected(n, subtests)}
+    return len(names) + sum(
+        not any(selected(n, [s]) for n in names) for s in subtests
+    )
 
 
 def stop_list(subtests: list[str], listed: list[str]) -> str:
@@ -252,7 +262,7 @@ class Farm:
         self.dump_lock = threading.Lock()
         self.token = farm_token(fdir)
         # By machine, as long as it has the same deployment.
-        self.stop_lists: dict[str, str] = {}
+        self.lists: dict[str, list[str]] = {}
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -311,7 +321,7 @@ class Farm:
     def make(self, name: str) -> str | None:
         """Create and deploy *name*; None, or what went wrong."""
         shape = self.shape()
-        self.stop_lists.pop(name, None)
+        self.lists.pop(name, None)
         owned = self.ops.owned(name, shape)
         if owned is False:
             return f"{name} exists and is not this farm's"
@@ -373,30 +383,27 @@ class Farm:
 
     # -- one batch --
 
-    def stop_list(self, t: SuiteTarget) -> str:
-        """stop_list() by the suite that is deployed on the machine,
-        which is read once.  One that cannot be read is tried again with
-        the next batch."""
-        if t.name in self.stop_lists:
-            return self.stop_lists[t.name]
-        subtests = list(self.cfg["subtests"])
-        listed: list[str] | None = subtests
+    def listed(self, t: SuiteTarget) -> list[str]:
+        """The subtests of the suite that is deployed on the machine, for
+        the bare numbers among the farm's.  They are read once; when that
+        fails there are none, and the next batch tries again."""
+        subtests = self.cfg["subtests"]
+        if t.name in self.lists or not any(s.isdigit() for s in subtests):
+            return self.lists.get(t.name, [])
         why = "its script gave none"
-        if any(s.isdigit() for s in subtests):
-            try:
-                listed = suite_run.deployed_subtests(t, self.cfg["suite"])
-            except Exception as e:  # noqa: BLE001
-                listed, why = None, repr(e)
-        out = stop_list(subtests, listed or [])
+        try:
+            listed = suite_run.deployed_subtests(t, self.cfg["suite"])
+        except Exception as e:  # noqa: BLE001
+            listed, why = None, repr(e)
         if listed:
-            self.stop_lists[t.name] = out
+            self.lists[t.name] = listed
         else:
             self.log(
                 f"{t.name}: could not list {self.cfg['suite']}'s subtests"
                 f" ({why}): a batch may run on after one fails whose name has"
                 " more than one or two lower case letters after its number"
             )
-        return out
+        return listed or []
 
     def watch(
         self, name: str, t: SuiteTarget, suite: str, env: list[str]
@@ -411,7 +418,9 @@ class Farm:
             dumped=True,
         )
 
-    def run_batch(self, name: str, repeat: int, reuse: bool) -> dict[str, Any]:
+    def run_batch(
+        self, name: str, repeat: int, reuse: bool, listed: list[str]
+    ) -> dict[str, Any]:
         rec = self.worker_rec(name)
         cfg = self.cfg
         n = int(rec.get("batches", 0)) + 1
@@ -426,6 +435,7 @@ class Farm:
             shape=self.shape(),
             suite=cfg["suite"],
             only=subtests,
+            stop_on_error=stop_list(subtests, listed),
             env=[
                 *cfg.get("env", []),
                 f"ONLY_REPEAT={repeat}",
@@ -434,7 +444,6 @@ class Farm:
         )
         watch = self.watch(name, t, job.suite, job.env or [])
         try:
-            job.stop_on_error = self.stop_list(t)
             self.ops.start(name, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, SystemExit) as e:
             return {
@@ -726,30 +735,32 @@ class Farm:
         "frozen", "lost" (the machine should be remade) or "done"."""
         rec = self.worker_rec(name)
         cfg = self.cfg
-        per_batch = max(1, len(cfg["subtests"]))
         reuse = False
         strikes = 0
         with self.lock:
             rec["state"] = RUNNING
         self.save()
         while not self.stopping:
+            listed = self.listed(self.target(name))
             with self.lock:
+                total = self.total()
                 running = sum(
                     1
                     for w in self.state["workers"].values()
                     if w["state"] in (RUNNING, MAKING)
                 )
-                # Each subtest of the list runs `repeat` times.
+                # Each subtest runs `repeat` times.
+                each = number_of(cfg["subtests"], [*listed, *total.by_subtest])
                 repeat = flake_stats.batch_repeat(
                     self.rule,
-                    self.total(),
-                    max(1, running) * per_batch,
+                    total,
+                    max(1, running) * each,
                     cfg["batch"],
                 )
             if repeat <= 0:
                 break
             began = now()
-            b = self.run_batch(name, repeat, reuse)
+            b = self.run_batch(name, repeat, reuse, listed)
             kind = b["kind"]
             with self.lock:
                 rec["busy"] = rec.get("busy", 0.0) + now() - began
@@ -972,7 +983,7 @@ def summarize(fdir: Path, state: dict[str, Any]) -> dict[str, Any]:
         total,
         conf,
         stopped_on_failure=state.get("stop_reason") == "failures",
-        single_subtest=len(cfg["subtests"]) == 1,
+        single_subtest=number_of(cfg["subtests"], total.by_subtest) == 1,
     )
     # results.yml durations are whole seconds and leave out auster's own
     # time, so a worker's real pace comes from its batch time.

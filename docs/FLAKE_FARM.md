@@ -69,7 +69,8 @@ runs each `--batch` times in turn, in the suite's order (auster's
 `--only` selects, it does not order).  A bare number (`56`) selects
 its lettered subtests, and the farm stops on any of them: on those with
 one or two lower case letters, and on the other names (`27Ca`) that it
-finds in the suite's script on the machine.
+finds in the suite's script on the machine.  Each of them counts as a
+subtest: `--iterations 100` of a number with four runs each 25 times.
 
 **On a failure** the worker stops at once and, while the guest still
 runs, copies the batch with its debug logs to `frozen/<machine>/auster/`

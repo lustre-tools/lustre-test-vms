@@ -217,6 +217,22 @@ class TestSelection:
     def test_selected(self, name: str, subtests: list[str], want: bool) -> None:
         assert sf.selected(name, subtests) is want
 
+    @pytest.mark.parametrize(
+        ("subtests", "known", "number"),
+        [
+            (["56x"], [], 1),
+            (["56x"], ["56x", "27a"], 1),
+            (["56x", "60a"], ["56x"], 2),
+            (["27"], [], 1),
+            (["27"], ["27", "27a", "27Ca", "270"], 3),
+            (["27", "27a", "60"], ["27a", "27b"], 3),
+        ],
+    )
+    def test_number_of(
+        self, subtests: list[str], known: list[str], number: int
+    ) -> None:
+        assert sf.number_of(subtests, known) == number
+
     def test_judge_ignores_rows_not_selected(self) -> None:
         # sanity-compr's test_sanity logs the inner suite's subtests.
         rows = [_row("1", "FAIL"), _row("2", "PASS"), _row("sanity", "PASS")]
@@ -1207,6 +1223,40 @@ class TestFarm:
         t = Tally.from_dict(w["tally"])
         assert (t.iterations, t.failures, t.infra) == (4, 1, 0)
 
+    @pytest.mark.parametrize("listed", [["27a", "27Ca", "28"], None])
+    def test_an_iteration_cap_counts_each_subtest_of_a_group(
+        self, tmp_path: Path, guest: Guest, listed: list[str] | None
+    ) -> None:
+        """One whose names are not known asks for too many at first."""
+
+        def batch(n: int) -> dict[str, Any]:
+            names = ["27a"] * n + ["27Ca"] * n
+            return {"rows": [(name, "PASS", 3) for name in names]}
+
+        guest.listed = listed
+        guest.scripts = {"ltvmf1": [batch(4), batch(2)]}
+        farm, ops = _farm(
+            *(tmp_path, guest, "--workers", "1", "--batch", "4"),
+            *("--failures", "0", "--iterations", "12"),
+        )
+        farm.cfg["subtests"] = ["27"]
+        assert _run(farm) == sf.EXIT_OK
+        assert [s["repeat"] for s in guest.starts] == [4, 2]
+        assert farm.state["stop_reason"] == "iterations"
+
+    def test_a_cap_below_one_batch(self, tmp_path: Path, guest: Guest) -> None:
+        guest.listed = ["27a", "27Ca"]
+        guest.scripts = {
+            "ltvmf1": [{"rows": [("27a", "PASS", 3), ("27Ca", "PASS", 3)]}]
+        }
+        farm, ops = _farm(
+            *(tmp_path, guest, "--workers", "1"),
+            *("--failures", "0", "--iterations", "2"),
+        )
+        farm.cfg["subtests"] = ["27"]
+        assert _run(farm) == sf.EXIT_OK
+        assert [s["repeat"] for s in guest.starts] == [1]
+
     def test_the_stop_list_is_of_the_suite_on_the_machine(
         self,
         tmp_path: Path,
@@ -1770,6 +1820,23 @@ class TestSummary:
         assert "vmcore of own1-n1: /v0" in out
         assert "vmcore of own1-n2" not in out
         assert f"release: ltvm suite flake --release {tmp_path}" in out
+
+    @pytest.mark.parametrize(
+        ("ran", "interval"), [(["27a"], "geometric"), (["27a", "27Ca"], None)]
+    )
+    def test_a_group_has_the_interval_of_one_subtest_when_one_ran(
+        self, tmp_path: Path, ran: list[str], interval: str | None
+    ) -> None:
+        """So has a farm that an earlier ltvm left."""
+        t = Tally()
+        for name in ran:
+            t.add_iteration(name, "PASS", 2.0)
+        t.add_iteration(ran[-1], "FAIL", 2.0)
+        st = _state(
+            tmp_path, {"own1": {"state": sf.FROZEN, "tally": t.to_dict()}}
+        )
+        st["config"]["subtests"] = ["27"]
+        assert sf.summarize(tmp_path, st)["total"]["interval"] == interval
 
     def test_a_running_frozen_machine_says_ssh(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

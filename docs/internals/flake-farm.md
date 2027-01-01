@@ -60,9 +60,11 @@ or its event to farm.json, so no error in those loses the reproduction.
 
 A bare number's stop list (`stop_list`) has the number with one or two
 lower case letters, and the names that `suite_run.deployed_subtests`
-finds on the machine.  It is read once per deployment.  When that fails
-the batch goes on with the letters alone, the log says so, and the next
-batch tries again.
+finds on the machine.  They are read once per deployment (`listed`).  When
+that fails the batch goes on with the letters alone, the log says so, and
+the next batch tries again.  `number_of` counts a number's subtests, those
+listed and those with a result, to size a batch and to tell whether all
+iterations are of one subtest, which `flake_stats.rate` asks.
 
 One runner per directory (`flock` on `.runner.lock`); `--thaw` during a
 run goes through `control.json`, and thaw checks each node's QEMU pid
