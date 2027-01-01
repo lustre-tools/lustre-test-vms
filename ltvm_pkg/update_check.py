@@ -570,8 +570,8 @@ def update(
         repo,
         "pull",
         "--ff-only",
-        hint="The local branch has diverged from upstream. "
-        "Resolve manually with git.",
+        hint=f"Resolve it with git in {repo}: ltvm only adds upstream's "
+        "commits, and does not merge or overwrite your work.",
     ).strip()
     pulled = _git(repo, "rev-parse", "HEAD") != before
 

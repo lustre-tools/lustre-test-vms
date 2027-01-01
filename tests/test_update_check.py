@@ -790,6 +790,30 @@ class TestEveryWayToUpdate:
             way()
         install.assert_called_once()
 
+    def test_git_names_the_file_it_would_overwrite(
+        self,
+        behind: Path,
+        way: Callable[[], Any],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import ltvm_pkg.update_check as uc
+
+        upstream = behind.parent / "upstream"
+        (upstream / "notes.txt").write_text("theirs\n")
+        _git(upstream, "add", "notes.txt")
+        _git(upstream, "commit", "-q", "-m", "three")
+        (behind / "notes.txt").write_text("mine\n")
+        head = _git(behind, "rev-parse", "HEAD")
+        with patch.object(uc, "run_install") as install:
+            way()
+        install.assert_not_called()
+        assert _git(behind, "rev-parse", "HEAD") == head
+        assert (behind / "notes.txt").read_text() == "mine\n"
+        said = capsys.readouterr().err
+        assert "would be overwritten" in said
+        assert "notes.txt" in said
+        assert f"Resolve it with git in {behind}" in said
+
     def test_a_failed_install_leaves_the_old_version(
         self, behind: Path, way: Callable[[], Any]
     ) -> None:
