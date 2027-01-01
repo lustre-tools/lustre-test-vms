@@ -15,6 +15,7 @@ from ltvm_pkg.findings import (
     Finding,
     advice,
     fact,
+    guard,
     issue,
     settle,
 )
@@ -102,6 +103,24 @@ def test_a_repair_runs_before_the_next_check_looks() -> None:
     assert said[-1] == "by now: ['a']"
 
 
+def test_a_check_that_raises_is_one_finding() -> None:
+    def breaks(what: str) -> Iterator[Finding]:
+        yield fact(what)
+        raise FileNotFoundError("no `ip`")
+
+    def found() -> Iterator[Finding]:
+        yield from guard("the bridge", breaks, "looking")
+        yield issue("the next one")
+
+    said: list[str] = []
+    assert settle(found(), False, say=said.append) == (2, 0)
+    assert said == [
+        "looking",
+        "could not check the bridge: FileNotFoundError: no `ip`",
+        "the next one",
+    ]
+
+
 def _functions(name: str) -> list[ast.FunctionDef]:
     tree = ast.parse((PACKAGE / name).read_text())
     return [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
@@ -119,18 +138,24 @@ def _checks() -> list[tuple[str, ast.FunctionDef]]:
 
 
 def test_every_check_of_doctor_returns_findings() -> None:
-    """The check below sees a check by its return type."""
+    """The check below sees a check by its return type, and each runs
+    under guard(): one that raised took doctor's whole report along."""
     found = {fn.name for name, fn in _checks() if name == "vm_commands.py"}
-    (run,) = (
-        f for f in _functions("vm_commands.py") if f.name == "_run_checks"
-    )
+    calls = [
+        n.value
+        for f in _functions("vm_commands.py")
+        if f.name in ("_run_checks", "_check_names_and_taps")
+        for n in f.body + [s for i in f.body for s in ast.walk(i)]
+        if isinstance(n, ast.YieldFrom)
+    ]
     ran = {
-        n.func.id
-        for n in ast.walk(run)
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Name)
-        and n.func.id.startswith("_check_")
+        ast.unparse(c.args[1])
+        for c in calls
+        if isinstance(c, ast.Call) and ast.unparse(c.func) == "guard"
     }
+    direct = [c for c in map(ast.unparse, calls) if not c.startswith("guard(")]
+    assert direct == ["_check_names('ssh config', ssh_dir / 'config', in_use)"]
+    ran = {name for name in ran if name.startswith("_check_")}
     assert len(ran) > 15 and ran <= found
 
 

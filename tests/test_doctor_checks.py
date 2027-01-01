@@ -595,6 +595,29 @@ def test_corrupt_cluster_does_not_stop_the_others(host: Host) -> None:
     assert "note: orphan cluster: co2 (all nodes destroyed)" in said
 
 
+@pytest.mark.parametrize("nodes", ["[null]", "[{}]", "7"])
+def test_a_cluster_whose_nodes_do_not_load(host: Host, nodes: str) -> None:
+    """Regression: the record loads and its nodes raise, which ended
+    doctor without a report."""
+    path = host.sockets / "co1.cluster"
+    path.write_text(f'{{"name": "co1", "nodes": {nodes}}}')
+    _cluster(host, "co2", "co2-mds")
+    issues, failures, said = host.doctor(fix=True)
+    assert (issues, failures) == (1, 1)
+    assert said[0].startswith("corrupt cluster state: co1: ")
+    assert "note: orphan cluster: co2 (all nodes destroyed)" in said
+    assert path.exists()
+
+
+def test_a_cluster_made_anew_keeps_its_record(host: Host) -> None:
+    path = _cluster(host, "co1", "co1-mds")
+    (orphan,) = vm_commands._check_clusters()
+    assert orphan.repair is not None
+    host.vm("co1-mds")
+    assert orphan.repair() == "replaced"
+    assert path.exists()
+
+
 def test_a_cluster_destroyed_meanwhile_is_no_issue(host: Host) -> None:
     names = ["co1"]
     with patch.object(vm_commands.ClusterInfo, "all_names", lambda: names):
@@ -720,6 +743,41 @@ def test_orphan_tap(host: Host, rc: int, stderr: str | None, said: str) -> None:
     sudo.assert_called_once_with(
         ["ip", "link", "del", "tap-gone"], check=False, quiet=True
     )
+
+
+def test_a_vm_record_this_user_cannot_read(
+    host: Host, swap: pytest.MonkeyPatch
+) -> None:
+    """Regression: doctor ended there, without a report.  Its extra NICs
+    are not known, so no TAP is taken for an orphan."""
+    host.vm("b", pid=10)
+    host.vm("closed")
+    closed = host.sockets / "closed.info"
+    real = Path.read_text
+
+    def read_text(path: Path, *a: Any, **k: Any) -> str:
+        if path == closed:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *a, **k)
+
+    swap.setattr(Path, "read_text", read_text)
+    swap.setattr(vm_commands, "is_running", lambda vm: False)
+    host.run.return_value = _ip_link("tap-closed-1", "tap-gone")
+    denied = f"[Errno 13] Permission denied: '{closed}'"
+    with patch.object(vm_commands, "sudo_run") as sudo:
+        assert host.doctor(fix=True) == (
+            3,
+            2,
+            [
+                "stale PID: b (pid 10 dead)",
+                "  fixed: reset PID to 0",
+                f"unreadable VM state: closed ({denied}); not checked",
+                f"  NOT fixed: {NO_REPAIR}",
+                f"could not check TAPs: PermissionError: {denied}",
+                f"  NOT fixed: {NO_REPAIR}",
+            ],
+        )
+    sudo.assert_not_called()
 
 
 def test_only_the_taps_of_running_and_unreadable_vms_are_theirs(

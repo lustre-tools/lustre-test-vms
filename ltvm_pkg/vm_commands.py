@@ -55,7 +55,7 @@ from .deploy import (
     premount_cleanup_script,
     uses_own_lnet,
 )
-from .findings import ADVICE, Finding, advice, fact, issue, settle
+from .findings import ADVICE, Finding, advice, fact, guard, issue, settle
 from .host_setup import is_macos
 from .lustre_build import elf_build_id
 from .nic_guest import wait_for_layout as guest_nic_layout
@@ -4644,6 +4644,16 @@ def _check_artifacts_disk_usage() -> Iterator[Finding]:
     )
 
 
+def _readable_vms() -> list[VMInfo]:
+    """The VMs as they are now, without those whose record does not load:
+    _check_vm_records reports them."""
+    vms = []
+    for name in sorted(VMInfo.all_names()):
+        with suppress(VMNotFound, ValueError, OSError):
+            vms.append(VMInfo.load(name))
+    return vms
+
+
 def _st_dev(path: Path) -> int | None:
     try:
         return path.stat().st_dev
@@ -4664,15 +4674,8 @@ def _check_vm_disk_usage() -> Iterator[Finding]:
 
     from .target_config import ARTIFACTS_DIR
 
-    dirs = [OVERLAYS]
-    vms: list[VMInfo] = []
-    for name in VMInfo.all_names():
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
-        vms.append(vm)
-        dirs.append(vm.disk_dir_path)
+    vms = _readable_vms()
+    dirs = [OVERLAYS, *(vm.disk_dir_path for vm in vms)]
 
     artifacts_dev = _st_dev(
         ARTIFACTS_DIR if ARTIFACTS_DIR.exists() else ARTIFACTS_DIR.parent
@@ -4783,11 +4786,8 @@ def _check_disk_dirs() -> Iterator[Finding]:
     """
     dirs: set[Path] = set()
     names = set(VMInfo.all_names())
-    for name in sorted(names):
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
+    for vm in _readable_vms():
+        name = vm.name
         if vm.disk_dir:
             dirs.add(vm.disk_dir_path)
         disks = vm.disk_paths() + vm.nvme_paths()
@@ -4816,11 +4816,8 @@ def _check_vm_kernels() -> Iterator[Finding]:
     they boot a kernel their root image has no modules for, or not at
     all.  Never fixed: which way to go is the user's choice.
     """
-    for name in sorted(VMInfo.all_names()):
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
+    for vm in _readable_vms():
+        name = vm.name
         problem = kernel_store.kernel_problem(vm)
         if problem is not None:
             yield issue(
@@ -4888,13 +4885,14 @@ def _unreadable_vm_taps(name: str) -> set[str]:
     """The TAPs a VM whose .info will not load may own.
 
     Counted from the raw NICS= line, which needs no NIC type to be known.
+    Raises when it cannot be read: no TAP may then be taken for an orphan.
     """
     count = 0
     try:
         for line in (SOCKETS / f"{name}.info").read_text().splitlines():
             if line.startswith("NICS="):
                 count = len([s for s in line[5:].split("|") if s])
-    except OSError:
+    except FileNotFoundError:
         pass
     return taps_for_vm(name, count)
 
@@ -4973,7 +4971,7 @@ def _check_vm_records() -> Generator[
             vm = VMInfo.load(name)
         except VMNotFound:
             continue
-        except ValueError as e:
+        except (ValueError, OSError) as e:
             yield issue(f"unreadable VM state: {name} ({e}); not checked")
             unreadable.append(name)
             continue
@@ -5088,9 +5086,10 @@ def _check_clusters() -> Iterator[Finding]:
     for cname in ClusterInfo.all_names():
         try:
             cluster = ClusterInfo.load(cname)
+            missing = cluster.missing()
         except ClusterNotFound:
             continue
-        except RuntimeError as e:
+        except (RuntimeError, ValueError, TypeError, OSError) as e:
             yield issue(f"corrupt cluster state: {cname}: {e}")
             continue
         if cluster.orphaned():
@@ -5098,7 +5097,7 @@ def _check_clusters() -> Iterator[Finding]:
                 f"orphan cluster: {cname} (all nodes destroyed)",
                 repair=partial(forget, cname),
             )
-        elif missing := cluster.missing():
+        elif missing:
             # Not repaired: the user may want to recreate the nodes.
             yield issue(
                 f"degraded cluster: {cname} (missing nodes: "
@@ -5174,11 +5173,7 @@ def _live_taps(in_use: dict[str, str], unreadable: list[str]) -> set[str]:
     for name in unreadable:
         # Its QEMU may be running; never take its TAPs for orphans.
         live_taps |= _unreadable_vm_taps(name)
-    for name in VMInfo.all_names():
-        try:
-            vm = VMInfo.load(name)
-        except (VMNotFound, ValueError):
-            continue
+    for vm in _readable_vms():
         if not is_running(vm):
             continue
         live_taps.add(vm.tap)
@@ -5232,6 +5227,29 @@ def _check_shmrdma_target(args: argparse.Namespace) -> Iterator[Finding]:
     )
 
 
+def _check_names_and_taps(unreadable: list[str]) -> Iterator[Finding]:
+    """What VMs that are gone left in the host's names and TAPs."""
+
+    def ssh_names() -> Iterator[Finding]:
+        _, ssh_dir = _real_user_ssh_dir()
+        yield from _check_names("ssh config", ssh_dir / "config", in_use)
+
+    # Running VMs of every VM directory: the host's names and TAPs are
+    # theirs too.
+    in_use = bridge_addresses.running_nics()
+    yield from guard(
+        str(HOSTS_FILE), _check_names, "hosts entry", HOSTS_FILE, in_use
+    )
+    yield from guard("hosts.d", _check_hosts_dir)
+    yield from guard("the ssh config", ssh_names)
+    if is_macos():
+        # No TAPs to scan: a Mac's VMs are on socket_vmnet, and it has
+        # no `ip`.
+        yield from guard("suite queue forks", _check_macos_suites)
+    else:
+        yield from guard("TAPs", _check_taps, in_use, unreadable)
+
+
 def _run_checks(args: argparse.Namespace) -> Iterator[Finding]:
     """Every check's findings, in order.
 
@@ -5241,42 +5259,30 @@ def _run_checks(args: argparse.Namespace) -> Iterator[Finding]:
     """
     from . import build_volumes, host_nics, storage
 
-    yield from _check_vm_dir_modes()
-    yield from _check_info_modes()
-    yield from host_checks.findings(SUBNET)
-    yield from _check_base_images_readable()
-    readable, unreadable = yield from _check_vm_records()
-    yield from whpx_report.doctor(readable)
-    yield from _check_orphan_overlays()
-    yield from _check_orphan_disks()
-    yield from _check_disk_dirs()
-    yield from _check_vm_kernels()
-    yield from _check_orphan_socket_files()
-    yield from _check_shmrdmad()
-    yield from _check_clusters()
-
-    # Running VMs of every VM directory: the host's names and TAPs are
-    # theirs too.
-    in_use = bridge_addresses.running_nics()
-    yield from _check_names("hosts entry", HOSTS_FILE, in_use)
-    yield from _check_hosts_dir()
-    _, ssh_dir = _real_user_ssh_dir()
-    yield from _check_names("ssh config", ssh_dir / "config", in_use)
-    if is_macos():
-        # No TAPs to scan: a Mac's VMs are on socket_vmnet, and it has
-        # no `ip`.
-        yield from _check_macos_suites()
-    else:
-        yield from _check_taps(in_use, unreadable)
-    yield from _check_claims()
-    yield from _check_ssh_client_config()
-    yield from _check_artifacts_disk_usage()
-    yield from _check_vm_disk_usage()
-    yield from build_volumes.doctor()
-    yield from storage.doctor()
-    yield from _check_shmrdma_target(args)
+    yield from guard("the VM directories", _check_vm_dir_modes)
+    yield from guard("the VM records' modes", _check_info_modes)
+    yield from guard("the host setup", host_checks.findings, SUBNET)
+    yield from guard("base images", _check_base_images_readable)
+    records = yield from guard("the VM records", _check_vm_records)
+    readable, unreadable = records or ([], VMInfo.all_names())
+    yield from guard("whpx", whpx_report.doctor, readable)
+    yield from guard("overlays", _check_orphan_overlays)
+    yield from guard("data disks", _check_orphan_disks)
+    yield from guard("disk dirs", _check_disk_dirs)
+    yield from guard("VM kernels", _check_vm_kernels)
+    yield from guard("the files of VMs", _check_orphan_socket_files)
+    yield from guard("shmrdmad", _check_shmrdmad)
+    yield from guard("clusters", _check_clusters)
+    yield from guard("names and TAPs", _check_names_and_taps, unreadable)
+    yield from guard("VM claims", _check_claims)
+    yield from guard("the ssh client", _check_ssh_client_config)
+    yield from guard("artifacts", _check_artifacts_disk_usage)
+    yield from guard("free disk space", _check_vm_disk_usage)
+    yield from guard("build volumes", build_volumes.doctor)
+    yield from guard("storage", storage.doctor)
+    yield from guard("shmrdma", _check_shmrdma_target, args)
     if not is_macos():
-        yield from host_nics.doctor()
+        yield from guard("host NICs", host_nics.doctor)
 
 
 def _doctor_checks(args: argparse.Namespace) -> tuple[int, int, bool]:

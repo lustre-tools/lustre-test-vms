@@ -2541,7 +2541,10 @@ def _subnet_in_use(subnet: str) -> tuple[str, str] | None:
 
     fcbr0 does not count: that is our own bridge from an earlier install.
     """
-    r = _run_quiet(["ip", "-4", "-o", "addr", "show"], check=False)
+    try:
+        r = _run_quiet(["ip", "-4", "-o", "addr", "show"], check=False)
+    except FileNotFoundError:
+        return None
     if r.returncode != 0:
         return None
     for line in r.stdout.splitlines():

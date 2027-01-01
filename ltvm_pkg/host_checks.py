@@ -8,6 +8,7 @@ an entry here (tests/test_host_checks.py fails until it has one).
 Each check looks and then says.  look() returns plain data, which is its
 part of ``install --verify --json``: scripts read it, so a key that is
 there stays.  say() puts the data in words and attaches the repairs.
+Where look() raises, the data is ``{"error": why}``.
 """
 
 from __future__ import annotations
@@ -40,6 +41,8 @@ from .findings import (
     advice,
     fact,
     issue,
+    not_checked,
+    reason,
     settle,
 )
 from .host_setup import is_macos
@@ -781,12 +784,29 @@ CHECKS: dict[str, Check] = {
 }
 
 
+def _look(check: Check, subnet: str) -> Data | None:
+    """What *check* sees.  One that cannot look does not keep the others
+    from it."""
+    try:
+        return check.look(subnet)
+    except Exception as e:  # noqa: BLE001
+        return {"error": reason(e)}
+
+
+def _say(key: str, data: Data) -> Found:
+    check = CHECKS[key]
+    if "error" in data:
+        level = ISSUE if check.required else ADVICE
+        return [not_checked(key, data["error"], level)]
+    return check.say(data)
+
+
 def findings(subnet: str) -> Iterator[Finding]:
     """What every check says, each looking when its turn comes."""
-    for check in CHECKS.values():
-        data = check.look(subnet)
+    for key, check in CHECKS.items():
+        data = _look(check, subnet)
         if data is not None:
-            yield from check.say(data)
+            yield from _say(key, data)
 
 
 def verify(subnet: str = host_setup.DEFAULT_SUBNET) -> Data:
@@ -795,12 +815,12 @@ def verify(subnet: str = host_setup.DEFAULT_SUBNET) -> Data:
     results: Data = {}
     all_ok = True
     for key, check in CHECKS.items():
-        data = check.look(subnet)
+        data = _look(check, subnet)
         if data is None:
             continue
         results[key] = data
         if check.required:
-            all_ok &= all(f.level == FACT for f in check.say(data))
+            all_ok &= all(f.level == FACT for f in _say(key, data))
     results["all_ok"] = all_ok
     return results
 
@@ -808,12 +828,7 @@ def verify(subnet: str = host_setup.DEFAULT_SUBNET) -> Data:
 def print_verify(results: Data) -> None:
     """verify()'s results in words, whichever of them are there."""
     settle(
-        (
-            f
-            for k, c in CHECKS.items()
-            if k in results
-            for f in c.say(results[k])
-        ),
+        (f for k in CHECKS if k in results for f in _say(k, results[k])),
         fix=False,
         say=lambda line: print(f"  {line}"),
         marks=dict.fromkeys((ADVICE, ISSUE), "WARNING: "),

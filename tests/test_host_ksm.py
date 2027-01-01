@@ -70,6 +70,18 @@ def _doctor(fix: bool) -> tuple[list[str], list[str], int]:
     return doctor_setting(host_ksm, fix)
 
 
+def test_a_process_name_cut_within_a_character(ksm: Path, root: None) -> None:
+    """The kernel keeps 15 bytes of a name.  install and verify read every
+    name too, and a name that is not UTF-8 stopped both."""
+    (ksm / "run").write_text("1\n")
+    _guest(ksm, 1, 2)
+    _guest(ksm, 2, 2)
+    (host_ksm.PROC / "2" / "comm").write_bytes(b"fourteen-bytes\xc3\n")
+    assert host_ksm.guest_pages() * os.sysconf("SC_PAGE_SIZE") == 2 << 30
+    kernel_setting.look(host_ksm)
+    kernel_setting.install(host_ksm)
+
+
 def _guest(ksm: Path, pid: int, rss_gib: float) -> None:
     d = host_ksm.PROC / str(pid)
     d.mkdir()

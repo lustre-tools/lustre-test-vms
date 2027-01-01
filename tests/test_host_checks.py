@@ -248,6 +248,67 @@ def test_verify_keeps_its_keys(
         assert parts <= results[key].keys(), key
 
 
+# What the checks that verify asks call, and how each fails where the tool
+# or the right to look is missing.
+@pytest.mark.parametrize(
+    ("what", "error", "unknown", "passes"),
+    [
+        (
+            "host_setup._run_quiet",
+            FileNotFoundError(2, "No such file or directory", "ip"),
+            {"bridge", "podman"},
+            False,
+        ),
+        ("getpass.getuser", KeyError("uid not found: 1234"), {"subids"}, True),
+        ("skills.link_status", PermissionError("skills"), {"skills"}, True),
+    ],
+)
+def test_a_check_that_cannot_look_does_not_stop_the_others(
+    linux: None,
+    real_host_checks: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    what: str,
+    error: Exception,
+    unknown: set[str],
+    passes: bool,
+) -> None:
+    def fail(*a: object, **k: object) -> None:
+        raise error
+
+    real_host_checks(*unknown)
+    monkeypatch.setattr(host_checks.os, "getuid", lambda: 1234)
+    monkeypatch.setattr(host_checks.shutil, "which", lambda t: f"/bin/{t}")
+    monkeypatch.setattr(
+        what if what.startswith("getpass") else f"ltvm_pkg.{what}", fail
+    )
+    results = host_checks.verify(NET)
+    assert {k for k in KEYS if k not in results} == set()
+    assert {
+        k for k, v in results.items() if k != "all_ok" and "error" in v
+    } == (unknown)
+    assert results["all_ok"] is passes
+    host_checks.print_verify(results)
+    said = capsys.readouterr().out
+    levels = set()
+    for f in host_checks.findings(NET):
+        if f.lines[0].startswith("could not check "):
+            assert f.lines[0] in said and type(error).__name__ in f.lines[0]
+            levels.add(f.level)
+    assert levels == {ADVICE if passes else ISSUE}
+
+
+def test_verify_without_the_ip_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The subnet is asked for before the first check."""
+
+    def no_ip(*a: object, **k: object) -> None:
+        raise FileNotFoundError(2, "No such file or directory", "ip")
+
+    monkeypatch.setattr(host_setup, "_run_quiet", no_ip)
+    monkeypatch.setattr(host_setup, "_recorded_subnet", lambda: "192.168.201")
+    assert host_setup.choose_subnet(None) == "192.168.201"
+
+
 @pytest.mark.parametrize("loaded", [True, False])
 def test_a_mac_passes_without_its_dnsmasq_job(
     monkeypatch: pytest.MonkeyPatch,

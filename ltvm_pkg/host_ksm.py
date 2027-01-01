@@ -87,7 +87,8 @@ KSMTUNED_HINT = (
 
 def _read(path: Path) -> str | None:
     try:
-        return path.read_text().strip()
+        # The kernel cuts a process name within a character.
+        return path.read_text(errors="replace").strip()
     except OSError:
         return None
 

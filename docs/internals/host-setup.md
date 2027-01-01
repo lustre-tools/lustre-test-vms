@@ -209,6 +209,13 @@ unless it is 0), so a host that an older ltvm set up, and whose VMs run,
 must have no issue.  With `--fix` the exit code is 1 when an issue has
 no repair or any repair failed, advice included.
 
+A check that raises (no `ip`, a file that only root can read) is one
+finding, "could not check X: why", and the checks after it still run:
+each goes through `findings.guard`.  In `install --verify --json` the
+data of such a check is `{"error": why}`.  It is an issue, and
+`--verify` fails, unless the check is one that `--verify` does not
+require; then it is advice.
+
 What `ltvm install` sets up is in one list, `CHECKS` in
 [ltvm_pkg/host_checks.py](../../ltvm_pkg/host_checks.py).  Doctor goes
 through it and then through the VMs' files, names and TAPs
