@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from . import remote_host
+from . import remote_host, suite_require
 from .host_dump import POWER_OFF
 from .vm_state import VMInfo, VMNotFound
 
@@ -327,14 +327,14 @@ class Watch:
         )
         if self.minutes is not None:
             own = self.minutes * 60
-            whole = test in ("setup", "cleanup")
+            whole = test in suite_require.FRAMEWORK_ROWS
             limit = max(own, limit) if whole else own
         ran = now - self._since
         if ran <= limit:
             return ""
         what = (
             f"{suite} {test}"
-            if test in ("setup", "cleanup")
+            if test in suite_require.FRAMEWORK_ROWS
             else (f"{suite} test {test}")
         )
         why = f"{what} has run for {_fmt(ran)}"
