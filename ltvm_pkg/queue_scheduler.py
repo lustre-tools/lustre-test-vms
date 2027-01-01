@@ -211,6 +211,9 @@ class Scheduler:
             keys = {self.resource_key(j) for j in self.q.jobs()}
             caps = machine_caps(self.q.cfg)
             target = self.q.cfg["resource_target"]
+            # Before the measuring: a change made while it runs is for
+            # the next one.
+            self.resource_dirty = False
         resources = {
             (shape, suite, mode): (
                 self.q.disk.candidate(shape, suite, kind=mode),
@@ -247,7 +250,6 @@ class Scheduler:
         with self.q.lock:
             self.capacity = capacity
             self.resource_jobs = resources
-            self.resource_dirty = False
 
     def scheduled_job(
         self,
@@ -376,8 +378,22 @@ class Scheduler:
             and self.q.max_of(self.q.kind_of(job_shape(j))) > 0
             and not self.over_limit(self.q.kind_of(job_shape(j)))
         ]
+        capacity = self.capacity
+        if (
+            vm
+            and (kind := self.q.kind_of(self.q.shape_of(vm))) in capacity.caps
+        ):
+            # The limit is on machines made, and *vm* is up already.  One
+            # that retire() gave up counts until it is destroyed, and *vm*
+            # is not to leave for it: both would be gone, and one made
+            # again.
+            up = 1 + sum(a.demand.kind == kind for a in active)
+            capacity = replace(
+                capacity,
+                caps=capacity.caps | {kind: max(up, capacity.caps[kind])},
+            )
         chosen = suite_schedule.choose(
-            pending, active, self.capacity, reusable=usable
+            pending, active, capacity, reusable=usable
         )
         if vm is None:
             self.short = {}

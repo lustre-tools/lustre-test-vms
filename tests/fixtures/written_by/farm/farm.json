@@ -1,0 +1,215 @@
+{
+ "config": {
+  "batch": 20,
+  "batch_minutes": 10,
+  "chunk_minutes": 40.0,
+  "cluster_create_opts": [],
+  "cluster_deploy_opts": [],
+  "confidence": 0.95,
+  "create_opts": [],
+  "create_wait": 1800,
+  "debug_logs": false,
+  "deploy_opts": [],
+  "disk_cache": null,
+  "disk_floor": null,
+  "disk_size": null,
+  "dump": null,
+  "env": [],
+  "explicit_chunk": false,
+  "fork": true,
+  "full_results": false,
+  "hang_minutes": 30,
+  "image_lustre": null,
+  "job_timeout": null,
+  "json": false,
+  "keep_mounted": true,
+  "kernel": null,
+  "lustre_tree": "@ROOT@/tree",
+  "max_clusters": 1,
+  "max_remakes": 2,
+  "max_vms": 1,
+  "mdt_disks": null,
+  "mem": null,
+  "no_ksm": false,
+  "ost_disks": null,
+  "owner": "suite-flake:@ROOT@/farm",
+  "pause": true,
+  "placed_skips_fail": false,
+  "prefix": "ltvmf",
+  "prep": null,
+  "prep_file": null,
+  "real_nids": false,
+  "require": "pass",
+  "resource_target": 85.0,
+  "root_size": null,
+  "rule": {
+   "failures": 1,
+   "iterations": null,
+   "seconds": null
+  },
+  "shape": "single",
+  "shapes": {
+   "cluster": {
+    "clients": 2,
+    "disk": "3G",
+    "failover": "",
+    "interop": "",
+    "ipv6": 0,
+    "kind": "cluster",
+    "krb5": 0,
+    "mds": 1,
+    "mds_kernel": "",
+    "mds_target": "",
+    "mds_variant": "",
+    "mdt_fs": "",
+    "mdt_placement": "round-robin",
+    "mdts": 2,
+    "mem": 1536,
+    "mgs": "combined",
+    "mgs_kernel": "",
+    "mgs_target": "",
+    "mgs_variant": "",
+    "mgt_fs": "",
+    "nics": 1,
+    "oss": 1,
+    "oss_kernel": "",
+    "oss_target": "",
+    "oss_variant": "",
+    "ost_fs": "",
+    "ost_pi": "",
+    "osts": 4,
+    "rdma": 0,
+    "run_from": "",
+    "selinux": 0,
+    "server_kernel": "",
+    "server_target": "",
+    "server_variant": "",
+    "servers": "separate",
+    "slow": 0,
+    "ssk": 0,
+    "target": "",
+    "variant": "",
+    "vcpus": 4,
+    "zfs": 0
+   },
+   "single": {
+    "cgroup1": 0,
+    "disk": "",
+    "fs2": 0,
+    "kind": "single",
+    "mdts": 2,
+    "mem": 1792,
+    "mgs": 0,
+    "nics": 1,
+    "numa": 1,
+    "ost_pi": "",
+    "osts": 4,
+    "rdma": 0,
+    "selinux": 0,
+    "slow": 0,
+    "target": "",
+    "variant": "",
+    "vcpus": 4,
+    "zfs": 0
+   }
+  },
+  "short_timeouts": false,
+  "slow": false,
+  "snapshots": false,
+  "subtests": [
+   "56x"
+  ],
+  "suite": "sanity",
+  "target": null,
+  "target_minutes": null,
+  "vcpus": null,
+  "wait_census": false,
+  "weight": 1.0,
+  "workers": 1,
+  "zfs": false
+ },
+ "ended": 1798829196.0140314,
+ "events": [
+  {
+   "failed": [
+    {
+     "error": "",
+     "status": "FAIL",
+     "subtest": "56x"
+    }
+   ],
+   "kind": "failure",
+   "machine": "ltvmf1",
+   "nodes": [],
+   "run_id": "flake-0c4039-0001-124635",
+   "t": 1798829196.0071135
+  }
+ ],
+ "runner": {
+  "host": "host1",
+  "pid": 643057
+ },
+ "started": 1798829196.0026913,
+ "stop_reason": "failures",
+ "stopped_at": 1798829196.0086937,
+ "version": 1,
+ "workers": {
+  "ltvmf1": {
+   "adopted": false,
+   "batches": 1,
+   "busy": 0.003164052963256836,
+   "frozen": {
+    "at": 1798829196.0072176,
+    "captures": {
+     "ltvmf1": {
+      "dest": "@ROOT@/farm/frozen/ltvmf1/ltvmf1",
+      "errors": {},
+      "files": {},
+      "node": "ltvmf1"
+     }
+    },
+    "dir": "@ROOT@/farm/frozen/ltvmf1",
+    "errors": {},
+    "exec_node": "ltvmf1",
+    "failed": [
+     {
+      "error": "",
+      "status": "FAIL",
+      "subtest": "56x"
+     }
+    ],
+    "kind": "failure",
+    "nodes": [
+     "ltvmf1"
+    ],
+    "paused": {
+     "ltvmf1": "paused"
+    },
+    "qemu": {
+     "ltvmf1": 1000
+    },
+    "run_id": "flake-0c4039-0001-124635"
+   },
+   "keep": true,
+   "live": null,
+   "run_id": null,
+   "state": "frozen",
+   "tally": {
+    "by_subtest": {
+     "56x": {
+      "failures": 1,
+      "iterations": 2
+     }
+    },
+    "crashes": 0,
+    "failures": 1,
+    "infra": 0,
+    "iter_seconds": 7.0,
+    "iter_sq": 25.0,
+    "iterations": 2,
+    "skips": 0,
+    "timed": 2
+   }
+  }
+ }
+}

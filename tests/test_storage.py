@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import storage
+from ltvm_pkg import qemu_run, storage
 from ltvm_pkg.vm_state import VMInfo
 
 
@@ -54,14 +54,13 @@ def tiers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict]:
     (idir / "current.ext4").symlink_to(img.name)
     os.utime(img, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
     monkeypatch.setattr("ltvm_pkg.target_config.ARTIFACTS_DIR", hot)
-    with patch.object(storage, "_vm_running", return_value=False):
-        yield {
-            "hot": hot,
-            "cold": cold,
-            "arch": arch,
-            "image": img,
-            "kernel": kdir / "vmlinuz",
-        }
+    yield {
+        "hot": hot,
+        "cold": cold,
+        "arch": arch,
+        "image": img,
+        "kernel": kdir / "vmlinuz",
+    }
 
 
 def _tree(root: Path) -> dict[str, tuple]:
@@ -577,7 +576,7 @@ class TestVMReferences:
     def test_a_running_vm_blocks_even_with_force(self, tiers: dict) -> None:
         self._vm("co1-live", tiers["image"], tiers["kernel"])
         with (
-            patch.object(storage, "_vm_running", return_value=True),
+            patch.object(qemu_run, "is_running", return_value=True),
             pytest.raises(storage.StorageError, match="running"),
         ):
             storage.move_target("rocky8", None, to_cold=True, force=True)

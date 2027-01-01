@@ -10,11 +10,11 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -1519,10 +1519,60 @@ def test_cross_preflight_needs_artifact_space(tmp_path: Path) -> None:
     assert "about 14 GiB needed for artifacts" in problem
 
 
-def test_a_silent_build_is_stopped_as_stalled(tmp_path: Path) -> None:
+def _until(true: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 60
+    while not true():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _clock_by_polls(
+    monkeypatch: pytest.MonkeyPatch,
+    poll_seconds: float,
+    before_poll: Callable[[int], bool],
+) -> None:
+    """Give the runner a clock that moves only when it polls its build.
+
+    On a loaded machine a build can be silent for longer than it means
+    to.  *before_poll*(n) waits for what the build does before the runner
+    looks for the nth time, and returns False when the build is to end.
+    """
+    now = 0.0
+    polls = 0
+
+    class Popen(subprocess.Popen):  # type: ignore[type-arg]
+        def wait(self, timeout: float | None = None) -> int:
+            nonlocal now, polls
+            if timeout != poll_seconds:
+                return super().wait(timeout)
+            polls += 1
+            assert polls < 100, "the runner never stopped polling"
+            if not before_poll(polls):
+                return super().wait()
+            now += timeout
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    clock = MagicMock(wraps=time)
+    clock.monotonic = lambda: now
+    monkeypatch.setattr(rb, "time", clock)
+
+
+def test_a_silent_build_is_stopped_as_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pidfile = tmp_path / "child.pid"
     script = tmp_path / "quiet.sh"
-    script.write_text(f"echo started\nsleep 60 & echo $! > {pidfile}\nwait\n")
+    script.write_text(
+        f"echo started\nsleep 60 & echo $! > {pidfile}.new\n"
+        f"mv {pidfile}.new {pidfile}\nwait\n"
+    )
+
+    def running(n: int) -> bool:
+        _until(pidfile.exists)
+        return True
+
+    _clock_by_polls(monkeypatch, 0.1, running)
     runner = rb.Runner(
         ltvm=["bash", str(script)],
         arch="x86_64",
@@ -1542,18 +1592,35 @@ def test_a_silent_build_is_stopped_as_stalled(tmp_path: Path) -> None:
         time.sleep(0.05)
 
 
-def test_a_build_that_keeps_writing_is_not_stalled(tmp_path: Path) -> None:
+def test_a_build_that_keeps_writing_is_not_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A line in every 0.4 s, for well over the limit of 0.5 s."""
     script = tmp_path / "chatty.sh"
-    script.write_text("for i in 1 2 3 4 5 6; do echo $i; sleep 0.15; done\n")
+    script.write_text(
+        "for i in 1 2 3 4 5 6; do\n"
+        f"until [ -e {tmp_path}/say$i ]; do sleep 0.01; done\n"
+        "echo line $i; done\n"
+    )
+    log = tmp_path / "log"
+
+    def another_line(n: int) -> bool:
+        if n > 6:
+            return False
+        (tmp_path / f"say{n}").touch()
+        _until(lambda: f"line {n}\n" in log.read_text())
+        return True
+
+    _clock_by_polls(monkeypatch, 0.4, another_line)
     runner = rb.Runner(
         ltvm=["bash", str(script)],
         arch="x86_64",
         cpus=[None],
         say=lambda m: None,
         stall_seconds=0.5,
-        poll_seconds=0.1,
+        poll_seconds=0.4,
     )
-    assert runner.run(0, [], tmp_path / "log") == 0
+    assert runner.run(0, [], log) == 0
 
 
 def test_a_custom_tag_is_found_by_its_manifest() -> None:

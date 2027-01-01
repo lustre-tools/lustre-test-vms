@@ -6,6 +6,7 @@ runner itself is a stub; tests/test_suite_queue_life.py follows jobs."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from ltvm_pkg import (
     queue_plan,
     suite_fork,
     suite_plan,
+    suite_schedule,
     suite_shape,
 )
 from ltvm_pkg import suite_queue as sq
@@ -202,6 +204,7 @@ class TestResume:
             (["--timewarp"], "keeps the queue's own --timewarp setting"),
             (["--timewarp-budget", "9"], "queue's own --timewarp-budget"),
             (["--timewarp-vcpus", "9"], "queue's own --timewarp-vcpus"),
+            (["--dry-run"], "give no --dry-run with it"),
         ],
     )
     def test_refuses_another_plan(
@@ -232,6 +235,60 @@ class TestResume:
         assert ran[0].cfg["snapshots"] is True
         assert "snapshots: off" not in (qdir / queue_base.LOG).read_text()
 
+    def test_names_the_options_it_ignores(
+        self,
+        tmp_path: Path,
+        ran: list[sq.Queue],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        qdir = _saved(tmp_path, mem=4096, job_timeout=60.0)
+        args = _parse(
+            *("--resume", str(qdir), "--mem", "4096", "--job-timeout", "90"),
+            *("--slow", "--max-vms", "5"),
+        )
+        assert queue_command.cmd_suite_queue(args) == 7
+        assert capsys.readouterr().err == (
+            "note: --resume keeps the queue's own settings; "
+            "ignoring --slow, --job-timeout\n"
+        )
+        assert ran[0].cfg["job_timeout"] == 60.0
+
+    def test_drops_no_option_in_silence(
+        self,
+        tmp_path: Path,
+        ran: list[sq.Queue],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Each one is refused, or named, or changes the queue."""
+        defaults = _parse("sanity").option_defaults
+        # These act on a queue by themselves, or tell about one.
+        for dest in ("resume", "status", "set_dir", "stop", "probe_host"):
+            del defaults[dest]
+        silent = []
+        for i, (flag, _default) in enumerate(defaults.values()):
+            (tmp_path / str(i)).mkdir()
+            qdir = _saved(tmp_path / str(i), fork=True)
+            before = json.loads((qdir / queue_base.STATE).read_text())
+            args = None
+            for value in ([], ["7"], ["ran"], ["none"]):
+                with contextlib.suppress(SystemExit):
+                    args = _parse("--resume", str(qdir), flag, *value)
+                    break
+            assert args, f"{flag}: no value that it takes"
+            capsys.readouterr()
+            try:
+                queue_command.cmd_suite_queue(args)
+                before["config"]["resource_target"] = (
+                    suite_schedule.DEFAULT_TARGET
+                )
+                told = ran[-1].cfg != before["config"]
+            except SystemExit:
+                told = True
+            if not told and flag not in capsys.readouterr().err:
+                silent.append(flag)
+        # The queue has that one already.
+        assert silent == ["--fork"]
+
     def test_no_queue_there(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -256,6 +313,9 @@ class TestResume:
         for more in (["--max-vms", "4"], ["--no-fork"], ["--snapshots"]):
             said = _refused(capsys, _parse("--resume", where, *more))
             assert f"{more[0]}: this queue runs on several hosts" in said
+        args = _parse("--resume", where, "--slow")
+        assert queue_command.cmd_suite_queue(args) == (where, False)
+        assert "ignoring --slow" in capsys.readouterr().err
         assert ran == []
 
 

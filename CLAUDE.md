@@ -31,7 +31,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | Files and commands | Read |
 |---|---|
 | `target_config.py`, `meta_schema.py`, `image_store.py`, `kernel_store.py`, `artifact_lock.py`, `cli/fetch.py`; `build status`, `target fetch` | [artifacts.md](docs/internals/artifacts.md) |
-| `storage.py`, `podman_gc.py`, `podman_store.py`, `cli/clean.py`; `ltvm clean`, `target archive`, `restore`, `delete` | [storage-and-pruning.md](docs/internals/storage-and-pruning.md) |
+| `storage.py`, `artifact_users.py`, `podman_gc.py`, `podman_store.py`, `cli/clean.py`; `ltvm clean`, `target archive`, `restore`, `delete` | [storage-and-pruning.md](docs/internals/storage-and-pruning.md) |
 | `targets/` (targets.yaml, Dockerfiles, package lists, setup scripts), `image_build.py`, `mofed_kmod_build.py`, `mofed-kmod-build-inner.sh`; adding a target, kernel or variant; the e2fsprogs tag | [targets-and-images.md](docs/internals/targets-and-images.md) |
 | `kernel_build.py`, `kernel-build-inner*.sh`, `upstream_kernel.py`, `lustre_compat.py`, `targets/common/kernel-*` | [kernel-builds.md](docs/internals/kernel-builds.md) |
 | `lustre_build.py`, `lustre_version.py`, `lustre_tree.py`, `staging_sources.py`, `cross_compile.py`, `lnd_deps.py`, `build_budget.py`, `build_timeout.py`; anything that starts a build container | [lustre-build.md](docs/internals/lustre-build.md) |
@@ -60,7 +60,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | Files and commands | Read |
 |---|---|
 | `suite_run.py`, `suite_require.py`, `run_record.py`, `random_order.py`, `wait_census.py`, `wait-census.sh`, `wait_report.py`, `suite_trim.py` | [suite-run.md](docs/internals/suite-run.md) |
-| `suite_results.py`, `results_command.py`, `log_cuts.py`, `run_console.py`, `failure_capture.py`, `crash_text.py`; `suite results`, `suite logs`, `--full-results` | [ci-results.md](docs/internals/ci-results.md), [CI_RESULTS.md](docs/CI_RESULTS.md) |
+| `suite_results.py`, `results_command.py`, `log_cuts.py`, `run_end.py`, `run_console.py`, `failure_capture.py`, `crash_text.py`; `suite results`, `suite logs`, `--full-results` | [ci-results.md](docs/internals/ci-results.md), [CI_RESULTS.md](docs/CI_RESULTS.md) |
 | `suite_queue.py`, `queue_state.py`, `queue_job.py`, `queue_scheduler.py`, `queue_machines.py`, `queue_attempts.py`, `queue_collect.py`, `queue_ops.py`, `queue_command.py`, `queue_control.py`, `queue_watch.py` (disk), `queue_summary.py`, `queue_hosts.py`, `queue_base.py`, `suite_schedule.py` | [queue-runner.md](docs/internals/queue-runner.md), which lists the other queue files |
 | `queue_watch.py` (memory), `mem_watch.py`, `queue_share.py`, `host_capacity.py`; evictions, `suite queue --status` | [queue-host-sharing.md](docs/internals/queue-host-sharing.md) |
 | `suite_plan.py`, `queue_plan.py`, `suite_needs.py`, `suite_mdts.py`, `suite_nested.py`, `suite_slow.py`, `suite_inspect.py`, `suite_timings.py`, `ltsh_*.py`, `suite-data/` | [queue-planning.md](docs/internals/queue-planning.md) |
@@ -197,6 +197,9 @@ written by another agent asks for it.
 - Never send QMP `cont` to a VM that could be powered off: it would boot
   a server whose targets its partner has.
   [failover.md](docs/internals/failover.md)
+- Whatever removes, replaces or moves an image or a kernel asks
+  `artifact_users` who uses it.
+  [storage-and-pruning.md](docs/internals/storage-and-pruning.md)
 - Whatever counts running VMs uses `_running_vms`, which includes those
   still being started.  [vm-launch.md](docs/internals/vm-launch.md)
 - Anything new that waits for room on the host uses `host_wait.Wait`.

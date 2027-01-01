@@ -93,6 +93,8 @@ CURRENT_TEST = re.compile(r"^== (\S+) test (\S+?):")
 # guest, so it is held to characters that need no quoting there.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+# In the run.sh of a run with --slow, or with SLOW=yes in its environment.
+_SLOW = re.compile(r"/auster -k -v -s |\bSLOW=yes\b")
 POLL_SECONDS = 30
 # How long --wait keeps polling a node that does not answer.  A crash,
 # dumped and rebooted, is back well inside it; a hung node never is.
@@ -1871,6 +1873,29 @@ def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
     die(f"VM '{t.name}' not running", EXIT_UNREACHABLE)
 
 
+def require_free(
+    t: SuiteTarget, suite: str, env: list[str], timewarp: bool = False
+) -> None:
+    """Exit unless *suite* may start on a machine that the caller did not
+    make: no other session's claim is on it, its nodes are up, and no
+    suite runs there (which a --timewarp run looks for itself)."""
+    vm_claim.require_all(t.nodes, "run a suite on")
+    _require_up(t, t.nodes)
+    if not timewarp:
+        try:
+            busy = [s for s in query(t) if s.state == "running"]
+        except Unreachable as e:
+            die(str(e), EXIT_UNREACHABLE)
+        if busy:
+            die(
+                f"{busy[0].run_id} is still running on {t.exec_node}; two "
+                "suites on one filesystem break each other\n"
+                f"  ltvm suite status {t.name} {busy[0].run_id}"
+            )
+    if note := mdt_skip_note(t, suite, env):
+        print(f"note: {note}", file=sys.stderr, flush=True)
+
+
 def _emit(data: dict[str, Any]) -> None:
     print(json.dumps(data, indent=2))
 
@@ -2346,7 +2371,9 @@ def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
             f"pid=$(cat {d}/pid 2>/dev/null)\n"
             "[[ -n $pid ]] || exit 0\n"
             f'timeout {int(seconds)} tail --pid="$pid" -n +1 -f {d}/out | '
-            "awk '/^== [^ ]+ test [^ ]+:/ { print substr($0, 1, 100); fflush() }'"
+            # Whole lines: the time is at the end.
+            "awk '/^(== [^ ]+ test [^ ]+:|=== [^ ]+: start cleanup)/ "
+            "{ print; fflush() }'"
         )
     return "\n".join(
         [
@@ -2383,26 +2410,43 @@ def _pause(t: SuiteTarget, run_id: str, seconds: int) -> None:
         time.sleep(seconds)
 
 
+def run_shape(t: SuiteTarget, dest: Path) -> dict[str, Any] | None:
+    """The shape (suite_shape) that the collected run in *dest* had, None
+    on a cluster, which may be given by the name of the node that the run
+    was on: nothing says what `ltvm cluster create` gave it."""
+
+    def text(name: str) -> str:
+        try:
+            return (dest / name).read_text()
+        except OSError:
+            return ""
+
+    if t.kind != "vm" or len(text("boots").split()) > 1:
+        return None
+    return {"kind": "single", "slow": int(bool(_SLOW.search(text("run.sh"))))}
+
+
 def learn(
     dest: Path,
-    fstype: str | None = None,
-    shape_tag: str = "",
+    shape: dict[str, Any] | None,
+    cfg: dict[str, Any] | None = None,
+    *,
     skip: set[str] | None = None,
     timewarp: bool | None = None,
 ) -> int:
     """Add the durations in a collected run to the timing store.
 
-    The run's fstype file (run.sh writes it) says ldiskfs or ZFS unless
-    the caller knows.  *shape_tag* (suite_shape.tag) files them under
-    the shape the run had, '' being the plain single VM.  Subtests in
-    *skip* (siblings the run excluded, recorded as 0 s skips) are left
-    out.  Returns the
-    subtests recorded; a store that cannot be written is warned about,
-    not fatal.
+    They go under the *shape* the run had, in a queue of *cfg*
+    (suite_shape.timings_key); with None, for a shape that is not known,
+    nothing is added.  Subtests in *skip*
+    (siblings the run excluded, recorded as 0 s skips) are left out.
+    Returns the subtests recorded; a store that cannot be written is
+    warned about, not fatal.
     """
     from .suite_plan import TimingStore
+    from .suite_shape import timings_key
 
-    if short_timeouts_run(dest) or real_nids_run(dest):
+    if shape is None or short_timeouts_run(dest) or real_nids_run(dest):
         return 0
     if timewarp is None:
         timewarp = (dest / "timewarp-requested").is_file()
@@ -2410,11 +2454,10 @@ def learn(
         # Keep the timing store on the default profile.
         return 0
     files = _results_files(dest)
-    if fstype is None:
-        try:
-            fstype = (dest / "fstype").read_text().strip() or None
-        except OSError:
-            fstype = None
+    try:
+        fstype = (dest / "fstype").read_text().strip()
+    except OSError:
+        fstype = ""
     suites = [s for path in files for s in read_results(path)]
     if skip:
         suites = [
@@ -2431,9 +2474,8 @@ def learn(
     if not suites:
         return 0
     try:
-        key = fstype or "ldiskfs"
         return TimingStore().record(
-            f"{key}@{shape_tag}" if shape_tag else key, suites
+            timings_key(shape, cfg or {}, fstype), suites
         )
     except (OSError, ValueError) as e:
         print(f"warning: timing store not updated: {e}", file=sys.stderr)
@@ -2523,22 +2565,7 @@ def _run_suite(args: argparse.Namespace) -> int:
     census = getattr(args, "wait_census", False)
     if census and timewarp:
         die("--wait-census cannot be used with --timewarp")
-    vm_claim.require_all(t.nodes, "run a suite on")
-    _require_up(t, t.nodes)
-    if not timewarp:
-        try:
-            busy = [s for s in query(t) if s.state == "running"]
-        except Unreachable as e:
-            die(str(e), EXIT_UNREACHABLE)
-        if busy:
-            die(
-                f"{busy[0].run_id} is still running on {t.exec_node}; two "
-                "suites on one filesystem break each other\n"
-                f"  ltvm suite status {t.name} {busy[0].run_id}"
-            )
-
-    if note := mdt_skip_note(t, args.suite, env):
-        print(f"note: {note}", file=sys.stderr, flush=True)
+    require_free(t, args.suite, env, timewarp)
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
     if timewarp:
         run_id += TIMEWARP_RUN_SUFFIX
@@ -2900,7 +2927,7 @@ def _wait_and_collect(
     if requested:
         suite_require.save(dest, requested)
     if not timewarp:
-        learn(dest, timewarp=False)
+        learn(dest, run_shape(t, dest), timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     unmet = (
         suite_require.unmet(summary["requested"], require) if require else []
@@ -3176,7 +3203,7 @@ def cmd_suite_collect(args: argparse.Namespace) -> int:
     if status.state != "running":
         run_record.write(t, args.run_id, dest)
         if not timewarp:
-            learn(dest, timewarp=False)
+            learn(dest, run_shape(t, dest), timewarp=False)
     summary = summarize(dest, timewarp=timewarp)
     finish_results(
         t,

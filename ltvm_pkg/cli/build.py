@@ -29,7 +29,12 @@ from ltvm_pkg import build_budget
 from ltvm_pkg.artifact_lock import uses_artifacts, using
 from ltvm_pkg.cli.check import add_check_parser
 from ltvm_pkg.cli.release import add_release_parser
-from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers, _add_target_arg
+from ltvm_pkg.cli.shared_args import (
+    ParentParsers,
+    Subparsers,
+    _add_target_arg,
+    add_force_removal_arg,
+)
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
@@ -1073,12 +1078,25 @@ def cmd_clean(args: argparse.Namespace) -> int:
     arch (x86_64).  --arch narrows to a specific arch; --all-arches
     wipes the whole artifacts/<target>/ tree.
     """
-    from ltvm_pkg.podman_run import rmtree as podman_rmtree
+    return remove_artifacts(args)
+
+
+def remove_artifacts(args: argparse.Namespace, *, ask: bool = False) -> int:
+    """``target clean``, and ``target delete``, which shows what it will
+    remove and asks first (*ask*).
+
+    Refused while a VM runs on any of it and, without --force, while a
+    stopped VM needs it (artifact_users).
+    """
+    from ltvm_pkg import build_volumes
+    from ltvm_pkg.artifact_users import removal_refusal
+    from ltvm_pkg.storage import archived_links
     from ltvm_pkg.target_config import ARTIFACTS_DIR
 
     use_json = args.json
     target = args.target
     all_arches = bool(getattr(args, "all_arches", False))
+    force = bool(getattr(args, "force", False))
     arch_flag = resolve_arch(args, target)
 
     # Validate target exists (via TargetConfig).  We don't need to
@@ -1094,49 +1112,48 @@ def cmd_clean(args: argparse.Namespace) -> int:
             "--arch and --all-arches are mutually exclusive", use_json
         )
 
-    if all_arches:
-        wipe_paths = [ARTIFACTS_DIR / target]
-    else:
-        # Use the arch actually configured in the TargetConfig (honors
-        # --arch override; defaults to x86_64).
-        wipe_paths = [ARTIFACTS_DIR / target / tc.arch]
+    # Without --all-arches, the arch actually configured in the
+    # TargetConfig (honors --arch override; defaults to x86_64).
+    top = ARTIFACTS_DIR / target
+    path = top if all_arches else top / tc.arch
+    links = archived_links(path)
+    there = os.path.lexists(path)
+
+    if there:
+        refusal = removal_refusal(path, *(r for _, r in links), force=force)
+        if refusal:
+            return _error(refusal, use_json)
+    if ask and path.exists():
+        stop = _confirm_removal(args, tc, path)
+        if stop is not None:
+            return stop
 
     # On macOS the kernels' build-tree volumes go with them; asked for
     # before the wipe, since it is the labels that say where each one
     # was copied from.  See build_volumes.
-    from ltvm_pkg import build_volumes
+    doomed = build_volumes.kernel_volumes_under([path])
 
-    doomed = build_volumes.kernel_volumes_under(wipe_paths)
+    wiped: list[dict[str, Any]] = [
+        {"path": str(real), "bytes": dir_size_bytes(real), "removed": True}
+        for _, real in links
+    ]
+    if path not in dict(links) and (there or not links):
+        size = 0 if path.is_symlink() else dir_size_bytes(path)
+        wiped.append({"path": str(path), "bytes": size, "removed": there})
 
-    from ltvm_pkg.storage import archived_links
-
-    wiped: list[dict[str, Any]] = []
-    for p in wipe_paths:
-        # An archived arch dir is a symlink into cold storage
-        # (storage.py): remove what it points at too, and the link,
-        # rather than orphan the cold copy or fail on the link.
-        links = archived_links(p)
-        for link, real in links:
-            size = dir_size_bytes(real)
-            try:
-                podman_rmtree(real)
-                link.unlink()
-            except OSError as e:
-                return _error(f"Failed to remove {real}: {e}", use_json)
-            wiped.append({"path": str(real), "bytes": size, "removed": True})
-        if p.is_symlink():
-            # A link archive did not make: drop the link, not its target.
-            p.unlink()
-            wiped.append({"path": str(p), "bytes": 0, "removed": True})
-        elif p.exists():
-            size = dir_size_bytes(p)
-            try:
-                podman_rmtree(p)
-            except OSError as e:
-                return _error(f"Failed to remove {p}: {e}", use_json)
-            wiped.append({"path": str(p), "bytes": size, "removed": True})
-        elif not links:
-            wiped.append({"path": str(p), "bytes": 0, "removed": False})
+    # One arch at a time: who holds an arch's lock exclusive waits for no
+    # other (artifact_lock).
+    whole = all_arches and path.is_dir() and not path.is_symlink()
+    for d in sorted(path.iterdir()) if whole else [path]:
+        why_not = _remove_artifact_dir(d, force)
+        if why_not:
+            return _error(why_not, use_json)
+    if whole:
+        try:
+            # Not what a fetch has put there since, which needs its lock.
+            path.rmdir()
+        except OSError as e:
+            return _error(f"Failed to remove {path}: {e}", use_json)
 
     volumes: list[dict[str, Any]] = []
     for v in doomed or []:
@@ -1179,6 +1196,73 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 "`ltvm clean` lists the ones left behind"
             )
     return EXIT_OK
+
+
+def _confirm_removal(
+    args: argparse.Namespace, tc: TargetConfig, path: Path
+) -> int | None:
+    """Show what ``target delete`` removes and ask, unless --yes.
+    Returns the exit status when it is not to go on."""
+    size = format_bytes(dir_size_bytes(path))
+    if not args.json:
+        _print_target_header(
+            tc,
+            kernel=getattr(args, "kernel", None),
+            variant=getattr(args, "variant", None) or "base",
+            action="Deleting",
+        )
+        print(f"  {path} ({size})")
+        print(f"  total: {size}")
+    if getattr(args, "yes", False):
+        return None
+    if args.json:
+        return _error(
+            "--yes required to delete in --json mode",
+            args.json,
+            hint=f"Would delete: {path}",
+        )
+    try:
+        reply = input("Proceed? [y/N]: ").strip().lower()
+    except EOFError:
+        reply = ""
+    if reply in ("y", "yes"):
+        return None
+    print("aborted")
+    return EXIT_ERROR
+
+
+def _remove_artifact_dir(d: Path, force: bool) -> str | None:
+    """Remove *d*, an arch directory or something else of a target's.
+    Returns why not.
+
+    An archived arch dir is a symlink into cold storage (storage.py):
+    what it points at goes too, rather than orphan the cold copy or fail
+    on the link.  Of any other link only the link goes.
+    """
+    from ltvm_pkg.artifact_lock import replacing
+    from ltvm_pkg.artifact_users import removal_refusal
+    from ltvm_pkg.podman_run import rmtree as podman_rmtree
+    from ltvm_pkg.storage import archived_links
+
+    if not os.path.lexists(d):
+        return None
+    try:
+        # Waits for a create, which records its VM before it lets go, so
+        # the second look sees the VM.
+        with replacing(d) if d.is_dir() else contextlib.nullcontext():
+            trees = [real for _, real in archived_links(d)]
+            refusal = removal_refusal(d, *trees, force=force)
+            if refusal:
+                return refusal
+            for tree in trees:
+                podman_rmtree(tree)
+            if d.is_dir() and not d.is_symlink():
+                podman_rmtree(d)
+            else:
+                d.unlink()
+    except OSError as e:
+        return f"Failed to remove {d}: {e}"
+    return None
 
 
 # ------------------------------------------------------------------
@@ -2000,4 +2084,5 @@ def add_target_clean_parser(
         default=False,
         help="Wipe every arch under artifacts/<target>/",
     )
+    add_force_removal_arg(tcp)
     tcp.set_defaults(func=cmd_clean)

@@ -157,6 +157,23 @@ def is_running(vm: VMInfo) -> bool:
     return False
 
 
+def may_be_running(vm: VMInfo) -> bool:
+    """is_running(), for who removes what a VM runs on: a process that
+    this user may not look at counts.  /proc can be mounted so that the
+    processes of others are hidden (hidepid)."""
+    if is_running(vm):
+        return True
+    pid = vm.pid if vm.pid > 0 else _pidfile_pid(vm)
+    if pid <= 0:
+        # QEMU makes its pidfile 0600.
+        return vm.pid_path.exists() and not os.access(vm.pid_path, os.R_OK)
+    return (
+        not is_macos()  # where ps shows them all
+        and _pid_alive(pid)
+        and not os.access(f"/proc/{pid}/comm", os.R_OK)
+    )
+
+
 # shmrdmad maps at most this many guest RAM regions (VU_MAX_REGIONS).
 # Shared RAM is one memfd per NUMA node.  On x86 the 32-bit PCI hole
 # and the VGA hole at 0xa0000 each split a node, for two more regions.

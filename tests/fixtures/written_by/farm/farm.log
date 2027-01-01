@@ -1,0 +1,5 @@
+12:46:35 farm: sanity 56x on 1 single machine(s), stop at the first failure; state in @ROOT@/farm
+12:46:35 ltvmf1: making (single)
+12:46:36 ltvmf1: flake-0c4039-0001-124635 failure, 2 iteration(s)
+12:46:36 farm: stopping (failures)
+12:46:36 ltvmf1: FROZEN after a failure (56x); evidence in @ROOT@/farm/frozen/ltvmf1

@@ -3080,6 +3080,34 @@ class TestPidfileFallback:
         check.assert_called_once_with(51721, vm.name)
         assert vm.pid == 51721
 
+    @pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+    def test_a_hidden_process_may_be_running(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As with a /proc mounted hidepid, where this user can only tell
+        that there is a process."""
+        vm = VMInfo("a", "", pid=os.getpid())
+        recorded_as_stopped = VMInfo("b", "", pid=0)
+        vm_state.SOCKETS.mkdir(exist_ok=True)
+        recorded_as_stopped.pid_path.write_text(f"{os.getpid()}\n")
+        gone = VMInfo("c", "", pid=2**22 + 1)
+        for v in (vm, recorded_as_stopped, gone):
+            assert not qemu_run.may_be_running(v)
+        monkeypatch.setattr(os, "access", lambda path, mode: False)
+        assert qemu_run.may_be_running(vm)
+        assert qemu_run.may_be_running(recorded_as_stopped)
+        assert not qemu_run.may_be_running(gone)
+
+    def test_a_hidden_pidfile_may_be_a_running_one(
+        self, tmp_vmdir: Path
+    ) -> None:
+        """QEMU makes it 0600."""
+        vm = VMInfo("a", "", pid=0)
+        assert not qemu_run.may_be_running(vm)
+        vm_state.SOCKETS.mkdir(exist_ok=True)
+        vm.pid_path.touch(mode=0)
+        assert qemu_run.may_be_running(vm)
+
     def test_stale_pidfile_is_ignored(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)
         vm.pid = 0

@@ -759,14 +759,14 @@ class TestMixedQueue:
         assert ops.vms == set()
         recs = {r["name"]: r for r in q.state["vms"]}
         assert recs["tt-q-cl1"]["nodes"] == 4 and recs["tt-q1"]["nodes"] == 1
-        # Timings go under each shape's key (FakeOps reports "sanity").
+        # Timings go under each shape's key.
         store = sp.TimingStore()
-        assert set(store.durations("ldiskfs@cluster", "sanity")) == {
-            "61d",
-            "66b",
-            "0",
+        on_cluster = store.load()["fstypes"]["ldiskfs@cluster"]
+        assert {s: set(t) for s, t in on_cluster.items()} == {
+            "rs+cluster": {"61d", "66b"},
+            "sn+cluster": {"0"},
         }
-        assert set(store.durations("ldiskfs", "sanity")) == {
+        assert set(store.durations("ldiskfs", "rs")) == {
             "0a",
             "0b",
             "1",
@@ -1199,7 +1199,7 @@ class TestTimingsPerShape:
             tree,
             36000,
             ci=lambda s: {"2": 40.0},
-            shape_tags={"cluster": "cluster"},
+            shape_keys={"cluster": "ldiskfs@cluster"},
         )
         assert jobs[0].weights == {"1": 50.0, "2": 20.0, "3": 5.0, "4": 10.0}
         assert jobs[0].sources == {
@@ -1219,7 +1219,7 @@ class TestTimingsPerShape:
         (d / "results.yml").write_text(
             results_yml("rs", [("1", "PASS", 7)], "x")
         )
-        assert sq.suite_run.learn(tmp_path / "run", "ldiskfs", "cluster") == 1
+        assert sq.suite_run.learn(tmp_path / "run", {"kind": "cluster"}) == 1
         assert sp.TimingStore().durations("ldiskfs@cluster", "rs") == {"1": [7]}
         assert sp.TimingStore().durations("ldiskfs", "rs") == {}
 
@@ -1550,8 +1550,8 @@ class TestReviewFixes2:
         assert ("save_crash", "tt-q-cl1") in ops.calls
         # Not reused for b, and its times kept out of the store.
         assert ops.made == [("tt-q-cl1", "cluster")] * 2
-        assert sp.TimingStore().durations("ldiskfs@cluster", "sanity") == {
-            "1": [3]
+        assert sp.TimingStore().load()["fstypes"] == {
+            "ldiskfs@cluster": {"b+cluster": {"1": [3]}}
         }
 
     def test_a_timeout_saves_crash_dumps(self, tmp_path: Path) -> None:
@@ -1696,7 +1696,7 @@ class TestReviewFixes2:
             ),
         ]
         jobs = sp.plan(
-            specs, tree, 3600, ci=ci, shape_tags={"cluster": "cluster"}
+            specs, tree, 3600, ci=ci, shape_keys={"cluster": "ldiskfs@cluster"}
         )
         assert asked == ["rs"]
         assert jobs[0].sources == {"local": 1}

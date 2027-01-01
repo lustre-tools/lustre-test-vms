@@ -57,6 +57,8 @@ from . import (
     queue_command,
     queue_ops,
     suite_capture,
+    suite_plan,
+    suite_require,
     suite_run,
     suite_shape,
 )
@@ -131,28 +133,22 @@ def _duration(row: dict[str, Any]) -> float | None:
 
 
 def selected(name: str, subtests: list[str]) -> bool:
-    """Whether result *name* is one of the farm's subtests: itself, or a
-    lettered member of a bare number (ONLY=56 runs 56a, 56b...)."""
-    for s in subtests:
-        if name == s:
-            return True
-        if s.isdigit() and re.fullmatch(rf"{s}[a-z]+", name):
-            return True
-    return False
+    """Whether the framework runs *name* for the farm's ONLY: a bare
+    number also takes its lettered subtests."""
+    return bool(suite_plan.framework_only([name], " ".join(subtests)))
 
 
-def stop_list(subtests: list[str]) -> str:
+def stop_list(subtests: list[str], listed: list[str]) -> str:
     """auster's --stop-on-error list.  test-framework looks up
     STOP_ON_ERROR_<the subtest that ran>, so a bare number stands for
-    every lettered subtest it selects."""
-    out: list[str] = []
+    itself with one or two lower case letters, and for every other
+    subtest that it selects among *listed*, those found in the suite's
+    script.  The script can run some that no reader finds."""
     letters = [chr(c) for c in range(ord("a"), ord("z") + 1)]
-    for s in subtests:
-        out.append(s)
-        if s.isdigit():
-            out += [s + a for a in letters]
-            out += [s + a + b for a in letters for b in letters]
-    return ",".join(out)
+    two = [a + b for a in letters for b in letters]
+    guessed = [s + x for s in subtests if s.isdigit() for x in letters + two]
+    found = [t for t in listed if selected(t, subtests)]
+    return ",".join(dict.fromkeys(subtests + guessed + found))
 
 
 def judge(
@@ -173,7 +169,7 @@ def judge(
         r
         for r in rows
         if r.get("status")
-        and r["name"] not in queue_base.FRAMEWORK_STEPS
+        and r["name"] not in suite_require.FRAMEWORK_ROWS
         # A subtest that runs another suite (sanity-compr's sanity)
         # logs that suite's subtests too: they are not iterations.
         and (subtests is None or selected(r["name"], subtests))
@@ -181,7 +177,7 @@ def judge(
     framework = [
         r
         for r in rows
-        if r["name"] in queue_base.FRAMEWORK_STEPS
+        if r["name"] in suite_require.FRAMEWORK_ROWS
         and r.get("status") not in (None, "PASS", "SKIP")
     ]
     failed = [r for r in its if r["status"] not in ("PASS", "SKIP")]
@@ -244,7 +240,10 @@ class Farm:
         self.fdir = fdir
         self.state = state
         self.ops = ops or queue_ops.Ops(self.cfg, fdir)
-        self.lock = threading.RLock()
+        self.files = queue_base.RunnerFiles(
+            fdir, LOG, bool(self.cfg.get("json"))
+        )
+        self.lock = self.files.lock
         self.stopping: str | None = state.get("stop_reason")
         self.kill_runs = False
         self.threads: list[threading.Thread] = []
@@ -253,6 +252,8 @@ class Farm:
         # itself alone.
         self.dump_lock = threading.Lock()
         self.token = farm_token(fdir)
+        # By machine, as long as it has the same deployment.
+        self.stop_lists: dict[str, str] = {}
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -264,18 +265,20 @@ class Farm:
         return StopRule.from_dict(self.cfg["rule"])
 
     def log(self, msg: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {msg}"
-        print(line, file=sys.stderr if self.cfg.get("json") else sys.stdout)
-        sys.stdout.flush()
-        try:
-            with open(self.fdir / LOG, "a") as f:
-                f.write(line + "\n")
-        except OSError:
-            pass
+        self.files.log(msg)
 
-    def save(self) -> None:
+    def save(self) -> bool:
         with self.lock:
-            _write(self.fdir, self.state)
+            return _write(self.files, self.state)
+
+    def recorded(self) -> bool:
+        """Save the state where an error must not end the worker: a
+        machine that failed would go with it."""
+        try:
+            return self.save()
+        except OSError as e:
+            self.log(f"cannot write {self.fdir / STATE}: {e!r}")
+            return False
 
     def worker_rec(self, name: str) -> dict[str, Any]:
         out: dict[str, Any] = self.state["workers"][name]
@@ -309,6 +312,7 @@ class Farm:
     def make(self, name: str) -> str | None:
         """Create and deploy *name*; None, or what went wrong."""
         shape = self.shape()
+        self.stop_lists.pop(name, None)
         owned = self.ops.owned(name, shape)
         if owned is False:
             return f"{name} exists and is not this farm's"
@@ -378,6 +382,31 @@ class Farm:
 
     # -- one batch --
 
+    def stop_list(self, t: SuiteTarget) -> str:
+        """stop_list() by the suite that is deployed on the machine,
+        which is read once.  One that cannot be read is tried again with
+        the next batch."""
+        if t.name in self.stop_lists:
+            return self.stop_lists[t.name]
+        subtests = list(self.cfg["subtests"])
+        listed: list[str] | None = subtests
+        why = "its script gave none"
+        if any(s.isdigit() for s in subtests):
+            try:
+                listed = suite_run.deployed_subtests(t, self.cfg["suite"])
+            except Exception as e:  # noqa: BLE001
+                listed, why = None, repr(e)
+        out = stop_list(subtests, listed or [])
+        if listed:
+            self.stop_lists[t.name] = out
+        else:
+            self.log(
+                f"{t.name}: could not list {self.cfg['suite']}'s subtests"
+                f" ({why}): a batch may run on after one fails whose name has"
+                " more than one or two lower case letters after its number"
+            )
+        return out
+
     def run_batch(self, name: str, repeat: int, reuse: bool) -> dict[str, Any]:
         rec = self.worker_rec(name)
         cfg = self.cfg
@@ -393,7 +422,6 @@ class Farm:
             shape=self.shape(),
             suite=cfg["suite"],
             only=subtests,
-            stop_on_error=stop_list(subtests),
             env=[
                 *cfg.get("env", []),
                 f"ONLY_REPEAT={repeat}",
@@ -401,6 +429,7 @@ class Farm:
             ],
         )
         try:
+            job.stop_on_error = self.stop_list(t)
             self.ops.start(name, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, SystemExit) as e:
             return {
@@ -548,7 +577,8 @@ class Farm:
     def freeze(self, name: str, batch: dict[str, Any]) -> None:
         """Keep the machine and its evidence.  The machine is marked kept
         before anything that can fail, so no error here lets the farm
-        destroy it."""
+        destroy it.  It is paused only when farm.json has its nodes: a
+        --thaw after this runner has gone finds them there."""
         cfg = self.cfg
         rec = self.worker_rec(name)
         out = self.fdir / "frozen" / name
@@ -564,22 +594,34 @@ class Farm:
         }
         with self.lock:
             rec.update(state=CAPTURING, keep=True, frozen=info)
-        self.save()
+        pause = cfg.get("pause", True)
         try:
             t = self.target(name)
-            info.update(nodes=list(t.nodes), exec_node=t.exec_node)
-            info["qemu"] = suite_capture.qemu_pids(t.nodes)
+            qemu = suite_capture.qemu_pids(t.nodes)
             out.mkdir(parents=True, exist_ok=True)
+            with self.lock:
+                info.update(
+                    nodes=list(t.nodes), exec_node=t.exec_node, qemu=qemu
+                )
+                if pause:
+                    info["paused"] = dict.fromkeys(t.nodes, "paused")
         except Exception as e:  # noqa: BLE001
             info["errors"]["target"] = repr(e)
             self._frozen(name, rec, info, batch)
             return
+        if not self.recorded() and pause:
+            pause = False
+            info["paused"] = {}
+            info["errors"]["pause"] = (
+                f"not paused: {STATE} could not be written, and --thaw"
+                " would not know of it"
+            )
         suite_capture.capture_failure(
             t,
             info,
             out,
             since=self.state["started"],
-            pause=cfg.get("pause", True),
+            pause=pause,
             dump=cfg.get("dump"),
             dump_lock=self.dump_lock,
             timeout=COLLECT_TIMEOUT,
@@ -595,7 +637,7 @@ class Farm:
     ) -> None:
         with self.lock:
             rec.update(state=FROZEN, frozen=info, run_id=None, live=None)
-        self.save()
+        self.recorded()
         failed = ", ".join(f["subtest"] for f in batch.get("failed") or [])
         self.log(
             f"{name}: FROZEN after a {batch['kind']}"
@@ -609,13 +651,13 @@ class Farm:
         try:
             self._worker(name)
         except Exception as e:  # noqa: BLE001
-            self.log(f"{name}: worker failed: {e!r}")
             with self.lock:
                 rec = self.worker_rec(name)
                 rec.update(
                     state=FROZEN if rec.get("keep") else LOST, error=repr(e)
                 )
-            self.save()
+            self.recorded()
+            self.log(f"{name}: worker failed: {e!r}")
 
     def _worker(self, name: str) -> None:
         rec = self.worker_rec(name)
@@ -741,6 +783,10 @@ class Farm:
                     t.add_iteration(b.get("subtest") or "?", "HANG", None)
                 rec["tally"] = t.to_dict()
                 rec["live"] = None
+            reproduced = kind in ("failure", "crash", "hang")
+            if reproduced:
+                # Before all that can fail, a line in the log too.
+                self.freeze(name, b)
             self.save()
             its = len(b["iterations"])
             self.log(
@@ -749,7 +795,7 @@ class Farm:
             )
             if kind == "stopped":
                 break
-            if kind in ("failure", "crash", "hang"):
+            if reproduced:
                 self.event(
                     name,
                     kind,
@@ -757,7 +803,6 @@ class Farm:
                     failed=b.get("failed", []),
                     nodes=b.get("nodes", []),
                 )
-                self.freeze(name, b)
                 return "frozen"
             if kind == "skipped":
                 self.event(name, "skipped", run_id=b["run_id"])
@@ -832,7 +877,9 @@ class Farm:
 
     def run(self) -> int:
         self.state["runner"] = {"pid": os.getpid(), "host": os.uname()[1]}
-        self.save()
+        if not self.save():
+            self.log("farm: not started")
+            return EXIT_ERROR
         self.log(
             f"farm: {self.cfg['suite']} {' '.join(self.cfg['subtests'])}"
             f" on {len(self.state['workers'])} {self.shape()} machine(s),"
@@ -867,13 +914,26 @@ class Farm:
                 with self.lock:
                     w["destroyed"] = True
         self.state["ended"] = now()
-        self.save()
+        saved = self.recorded()
         summary = summarize(self.fdir, self.state)
-        (self.fdir / SUMMARY).write_text(json.dumps(summary, indent=1))
+        self.files.write(SUMMARY, json.dumps(summary, indent=1))
         if self.cfg.get("json"):
             print(json.dumps(summary, indent=2))
         else:
             print_summary(summary)
+        if not saved:
+            left = [
+                f"{name} ({w['state']})"
+                for name, w in self.state["workers"].items()
+                if not w.get("destroyed") and not w.get("not_ours")
+            ]
+            print(
+                f"error: {self.fdir / STATE} could not be written and"
+                " does not have the end of this farm.  Machines still there: "
+                + (", ".join(left) or "none"),
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
         return EXIT_OK if summary["total"]["iterations"] else EXIT_ERROR
 
 
@@ -1080,13 +1140,30 @@ def runner_alive(state: dict[str, Any], fdir: Path | None = None) -> bool:
     return not state.get("ended")
 
 
-def cmd_status(where: str, use_json: bool) -> int:
+def _open(where: str) -> tuple[Path, dict[str, Any], bool]:
+    """A farm's directory, its state, and whether its runner goes on.  One
+    that has gone wrote of a machine that it was capturing before it
+    paused it, and may not have got to write the rest: it is frozen."""
     fdir = _fdir(where)
     state = load(fdir)
+    alive = runner_alive(state, fdir)
+    for w in state["workers"].values():
+        if not alive and w["state"] == CAPTURING:
+            w["state"] = FROZEN
+    return fdir, state, alive
+
+
+def _summary(where: str) -> tuple[Path, dict[str, Any]]:
+    fdir, state, alive = _open(where)
     s = summarize(fdir, state)
-    s["runner_alive"] = runner_alive(state, fdir)
-    if not s["runner_alive"] and s["state"] == "running":
+    s["runner_alive"] = alive
+    if not alive and s["state"] == "running":
         s["state"] = "runner gone"
+    return fdir, s
+
+
+def cmd_status(where: str, use_json: bool) -> int:
+    _, s = _summary(where)
     if use_json:
         print(json.dumps(s, indent=2))
     else:
@@ -1098,12 +1175,7 @@ def cmd_collect(where: str, use_json: bool) -> int:
     """Write summary.json again from the saved state, and print it: for
     a farm whose runner died before it wrote one.  A batch copied back
     after the last save of the state is not in it."""
-    fdir = _fdir(where)
-    state = load(fdir)
-    s = summarize(fdir, state)
-    s["runner_alive"] = runner_alive(state, fdir)
-    if not s["runner_alive"] and s["state"] == "running":
-        s["state"] = "runner gone"
+    fdir, s = _summary(where)
     (fdir / SUMMARY).write_text(json.dumps(s, indent=1))
     if use_json:
         print(json.dumps(s, indent=2))
@@ -1160,15 +1232,14 @@ def _failed(result: dict[str, dict[str, str]]) -> bool:
 
 
 def cmd_thaw(where: str, use_json: bool) -> int:
-    fdir = _fdir(where)
-    state = load(fdir)
-    if runner_alive(state, fdir):
+    fdir, state, alive = _open(where)
+    if alive:
         # The runner owns the state while it runs: it thaws them.
         (fdir / CONTROL).write_text(json.dumps({"thaw": True}))
         print(f"asked the farm in {fdir} to thaw its frozen machines")
         return EXIT_OK
     out = thaw_frozen(state)
-    _write(fdir, state)
+    saved = _write(queue_base.RunnerFiles(fdir, LOG, use_json), state)
     if use_json:
         print(json.dumps(out, indent=2))
     else:
@@ -1176,16 +1247,15 @@ def cmd_thaw(where: str, use_json: bool) -> int:
             print(
                 f"{name}: " + ", ".join(f"{n} {s}" for n, s in states.items())
             )
-    return EXIT_ERROR if _failed(out) else EXIT_OK
+    return EXIT_ERROR if _failed(out) or not saved else EXIT_OK
 
 
 def cmd_release(where: str, use_json: bool) -> int:
     """Destroy the farm's frozen machines (a machine given with --on is
     thawed and left), and any other machine of the farm still there.  A
     machine whose crash dump cannot be saved is kept."""
-    fdir = _fdir(where)
-    state = load(fdir)
-    if runner_alive(state, fdir):
+    fdir, state, alive = _open(where)
+    if alive:
         die(f"{fdir}: the farm is still running; --stop it first")
     ops = queue_ops.Ops(state["config"], fdir)
     shape = state["config"]["shape"]
@@ -1219,19 +1289,17 @@ def cmd_release(where: str, use_json: bool) -> int:
         else:
             out[name] = "destroyed"
         w["state"] = RELEASED
-    _write(fdir, state)
+    saved = _write(queue_base.RunnerFiles(fdir, LOG, use_json), state)
     if use_json:
         print(json.dumps(out, indent=2))
     else:
         for name, what in out.items():
             print(f"{name}: {what}")
-    return EXIT_ERROR if failed else EXIT_OK
+    return EXIT_ERROR if failed or not saved else EXIT_OK
 
 
-def _write(fdir: Path, state: dict[str, Any]) -> None:
-    tmp = fdir / f".{STATE}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
-    tmp.replace(fdir / STATE)
+def _write(files: queue_base.RunnerFiles, state: dict[str, Any]) -> bool:
+    return files.write(STATE, json.dumps(state, indent=1, sort_keys=True))
 
 
 # -- starting a farm ---------------------------------------------------------
@@ -1353,10 +1421,12 @@ def machine_names(cfg: dict[str, Any], cluster: bool, n: int) -> list[str]:
     ]
 
 
-def _check_on(names: list[str]) -> dict[str, str]:
+def _check_on(names: list[str], suite: str, env: list[str]) -> dict[str, str]:
     """Each --on name's kind; dies on a name that is neither a VM nor a
-    cluster, and on two that share a node."""
+    cluster, on two that share a node, and on a machine that ltvm suite
+    run would not run *suite* on."""
     kinds: dict[str, str] = {}
+    targets: list[SuiteTarget] = []
     seen: dict[str, str] = {}
     for name in names:
         try:
@@ -1373,6 +1443,9 @@ def _check_on(names: list[str]) -> dict[str, str]:
             if n in seen:
                 die(f"--on {name} and --on {seen[n]} share the VM {n}")
             seen[n] = name
+        targets.append(target)
+    for target in targets:
+        suite_run.require_free(target, suite, env)
     return kinds
 
 
@@ -1400,7 +1473,7 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
     ops = queue_ops.Ops(cfg, fdir)
     if args.on:
         names = list(dict.fromkeys(args.on))
-        ops.kinds.update(_check_on(names))
+        ops.kinds.update(_check_on(names, cfg["suite"], cfg["env"]))
     else:
         if args.workers < 1:
             die("--workers must be at least 1")

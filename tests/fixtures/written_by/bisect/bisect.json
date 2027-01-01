@@ -1,0 +1,169 @@
+{
+ "version": 2,
+ "kind": "commits",
+ "id": "bisect-50b3c6",
+ "repo": "@ROOT@/repo",
+ "config": {
+  "suite": "sanity",
+  "only": [
+   "27"
+  ],
+  "judge": [
+   "27"
+  ],
+  "script": null,
+  "script_path": null,
+  "ways": 3,
+  "check_ends": true,
+  "fresh_vm": false,
+  "env": [],
+  "iterations": 1,
+  "policy": {
+   "repeats": 1,
+   "needed": 1,
+   "fail_rate": null,
+   "confidence": 0.95,
+   "infra_retries": 1,
+   "setup_fail_is_bad": false
+  },
+  "target": "rocky9",
+  "kernel": null,
+  "zfs": false,
+  "configure": null,
+  "shape": {
+   "kind": "single",
+   "vcpus": 4,
+   "mem": 1792,
+   "mdts": 2,
+   "osts": 4,
+   "mgs": 0,
+   "fs2": 0,
+   "nics": 1,
+   "slow": 0,
+   "selinux": 0,
+   "target": "",
+   "variant": "",
+   "ost_pi": "",
+   "zfs": 0,
+   "numa": 1,
+   "cgroup1": 0,
+   "rdma": 0,
+   "disk": ""
+  },
+  "slow": false,
+  "short_timeouts": false,
+  "real_nids": false,
+  "debug_logs": false,
+  "job_timeout": null,
+  "disk_floor": null,
+  "est": 600,
+  "worktree_dir": "@ROOT@/wt",
+  "keep_worktrees": false,
+  "snapshots": true,
+  "vcpus": null,
+  "mem": null,
+  "mdt_disks": null,
+  "ost_disks": null,
+  "disk_size": null
+ },
+ "hosts": [
+  {
+   "name": "local",
+   "vms": 2,
+   "clusters": 1,
+   "builds": 2,
+   "prefix": "ltvmb",
+   "ssh": null,
+   "port": null,
+   "dir": null,
+   "ltvm": null,
+   "repo": null,
+   "seed": null
+  }
+ ],
+ "commits": [
+  "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6",
+  "742088608975516f04f7557abd16a3647c3d0f06",
+  "291a3b62a8354ed3b260512ae72a8629e231f811",
+  "a8408032b287c57c268d80428ebf91b744b83acd"
+ ],
+ "builds": {
+  "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6": {
+   "host": "local",
+   "ok": true,
+   "kind": "ok",
+   "seconds": 2.0,
+   "log": "@ROOT@/bisect/builds/57e4b9dd7f5c.local.log",
+   "tree": "@ROOT@/wt/wt-bisect-bisect-50b3c6-1",
+   "round": 1
+  },
+  "291a3b62a8354ed3b260512ae72a8629e231f811": {
+   "host": "local",
+   "ok": true,
+   "kind": "ok",
+   "seconds": 2.0,
+   "log": "@ROOT@/bisect/builds/291a3b62a835.local.log",
+   "tree": "@ROOT@/wt/wt-bisect-bisect-50b3c6-2",
+   "round": 1
+  },
+  "a8408032b287c57c268d80428ebf91b744b83acd": {
+   "host": "local",
+   "ok": true,
+   "kind": "ok",
+   "seconds": 2.0,
+   "log": "@ROOT@/bisect/builds/a8408032b287.local.log",
+   "tree": "@ROOT@/wt/wt-bisect-bisect-50b3c6-3",
+   "round": 1
+  }
+ },
+ "runs": [],
+ "rounds": [
+  {
+   "n": 1,
+   "started": 1798827645.3913043,
+   "ended": null,
+   "range": [
+    "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6",
+    "a8408032b287c57c268d80428ebf91b744b83acd",
+    2
+   ],
+   "runs": {
+    "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6": 1,
+    "291a3b62a8354ed3b260512ae72a8629e231f811": 1,
+    "a8408032b287c57c268d80428ebf91b744b83acd": 1
+   },
+   "hosts": {
+    "local": [
+     "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6",
+     "291a3b62a8354ed3b260512ae72a8629e231f811",
+     "a8408032b287c57c268d80428ebf91b744b83acd"
+    ]
+   },
+   "queues": {
+    "local": {
+     "qdir": "@ROOT@/bisect/rounds/1/local",
+     "started": 1798827645.3964112,
+     "ended": 1798827645.4673266,
+     "launches": 1,
+     "launched": 1798827645.4671376,
+     "jobs": 3
+    }
+   },
+   "judged": false,
+   "build_seconds": {
+    "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6": 2.0,
+    "291a3b62a8354ed3b260512ae72a8629e231f811": 2.0,
+    "a8408032b287c57c268d80428ebf91b744b83acd": 2.0
+   }
+  }
+ ],
+ "worktrees": {
+  "local": {
+   "@ROOT@/wt/wt-bisect-bisect-50b3c6-1": "57e4b9dd7f5cdf91df20ad137a195d756c1da8f6",
+   "@ROOT@/wt/wt-bisect-bisect-50b3c6-2": "291a3b62a8354ed3b260512ae72a8629e231f811",
+   "@ROOT@/wt/wt-bisect-bisect-50b3c6-3": "a8408032b287c57c268d80428ebf91b744b83acd"
+  }
+ },
+ "started": 1798827645.3908968,
+ "finished": null
+}

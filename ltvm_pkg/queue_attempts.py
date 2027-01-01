@@ -8,7 +8,14 @@ import shutil
 import time
 from typing import Any
 
-from . import queue_base, suite_run, suite_watch, vm_claim
+from . import (
+    log_cuts,
+    queue_base,
+    run_end,
+    suite_run,
+    suite_watch,
+    vm_claim,
+)
 from .queue_base import (
     RETRY_PAUSE,
     WAIT_WINDOW,
@@ -17,7 +24,6 @@ from .queue_base import (
     fills_targets,
     job_shape,
     paused_seconds,
-    run_order,
 )
 from .queue_collect import Collector
 from .queue_job import Job
@@ -227,7 +233,7 @@ class Attempts:
                     break
                 run.needs_stop = True
                 continue
-            run.remember_progress(status.current)
+            run.remember_progress(status.current, status.test_started)
             run.log_crashes(status)
             if status.state == "done":
                 if att.get("timewarp_requested"):
@@ -254,19 +260,17 @@ class Attempts:
                 verdict = "evicted"
             att["ending"] = True
         return self.collector.finish_attempt(
-            vm, job, verdict, run.status, run.current
+            vm, job, verdict, run.status, run.live
         )
 
     def job_timeout(self, job: Job) -> float:
         """The limit on one attempt: --job-timeout, else four times the
         estimate and at least an hour more than it, or than the DURATION
-        its environment sets (recovery-*-scale)."""
+        its environment sets."""
         if self.q.cfg.get("job_timeout"):
             return float(self.q.cfg["job_timeout"]) * 60
         est = float(job.est)
-        env = dict(e.split("=", 1) for e in job.env or [] if "=" in e)
-        duration = env.get("DURATION", "")
-        asked = float(duration) if duration.isdigit() else 0.0
+        asked = suite_watch.asked_seconds(job.env or []) or 0.0
         return max(4 * est, max(est, asked) + 3600)
 
 
@@ -290,18 +294,11 @@ class FollowedRun:
         self.needs_stop: bool = self.att.get("clock_stop_requested", False)
         self.stop_attempted = False
         self.limit = attempts.job_timeout(job)
-        self.order = {
-            t: i
-            for i, t in enumerate(
-                run_order(q.cfg, job, self.att.get("only") or job.tests) or []
-            )
-        }
         # When the node stopped answering; None while it does.
         self.lost_since: float | None = None
         self.status: RunStatus | None = None
-        # The furthest subtest seen starting, and its place in the order.
-        self.current: str | None = None
-        self.furthest = -1
+        # The framework's lines that showed the run at its furthest.
+        self.live: log_cuts.Cuts | None = None
         marks: dict[str, dict[str, Any]] = self.att.get("console") or {}
         self.watch = suite_watch.Watch(
             list(marks),
@@ -314,14 +311,13 @@ class FollowedRun:
         # Set when a timewarp run is first seen done.
         self.terminal_deadline: float | None = None
 
-    def remember_progress(self, progress: str) -> None:
-        for line in reversed(progress.splitlines()):
-            marker = suite_run.CURRENT_TEST.match(line)
-            if marker and marker[1] == self.job.suite:
-                position = self.order.get(marker[2], -1)
-                if position >= self.furthest and position >= 0:
-                    self.furthest, self.current = position, marker[2]
-                    break
+    def remember_progress(self, lines: str, at: int | None = None) -> None:
+        """Keep *lines* of the suite's output when they show more of the
+        run than was seen before.  *at* is when the last was printed."""
+        seen = log_cuts.scan(lines.encode(), console=False)
+        if at and seen.cuts:
+            seen.cuts[-1].epoch = at
+        self.live = run_end.both(seen, self.live, self.job.suite)
 
     def remember_reboot(self, found: RunStatus | None) -> None:
         if found is not None and found.rebooted:
@@ -440,10 +436,9 @@ class FollowedRun:
         """Know only what *found* says: the guest may be back at an
         earlier time than was seen."""
         self.status = found
-        self.current = None
-        self.furthest = -1
+        self.live = None
         if found is not None:
-            self.remember_progress(found.current)
+            self.remember_progress(found.current, found.test_started)
             self.remember_reboot(found)
             self.remember_ack(found)
 
@@ -486,7 +481,7 @@ class FollowedRun:
                     att["ending"] = True
                 try:
                     return self.attempts.collector.finish_attempt(
-                        vm, job, "done", fresh, self.current, terminal=fresh
+                        vm, job, "done", fresh, self.live, terminal=fresh
                     )
                 except suite_run.TerminalChanged:
                     with q.lock:

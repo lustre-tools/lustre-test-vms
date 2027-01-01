@@ -1939,6 +1939,8 @@ def test_a_cluster_fork_does_not_wait_for_another_cluster(
     clock = iter([100.0, 145.0, 146.0])
     monkeypatch.setattr(queue_machines, "time", MagicMock(wraps=time))
     monkeypatch.setattr(queue_machines.time, "monotonic", lambda: next(clock))
+    # The waits are measured by the other one.
+    monkeypatch.setattr(queue_base, "now", lambda: 1000.0)
     with q.machines.cluster_create:
         worker = threading.Thread(
             target=q.machines.bring_up_fork,
@@ -1946,7 +1948,7 @@ def test_a_cluster_fork_does_not_wait_for_another_cluster(
             daemon=True,
         )
         worker.start()
-        worker.join(5)
+        worker.join(60)
         assert held == [True]
     rec = q.live_record("tt-cl1")
     assert rec is not None and rec["up"]

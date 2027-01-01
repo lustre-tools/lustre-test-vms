@@ -1,0 +1,9 @@
+Tests:
+-
+        name: sanity
+        submission: sanity.1of2.20270101-124635
+        SubTests:
+        -
+            name: test_1
+            status: PASS
+            duration: 3

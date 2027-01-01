@@ -173,6 +173,7 @@ class FakeOps(queue_ops.Ops):
         if script.get("raise"):
             raise ValueError("a bug in the worker")
         script["only"] = job.only
+        script.setdefault("suite", job.suite)
         self.runs[run_id] = (vm, script)
 
     def wait(self, vm: str, run_id: str, seconds: int) -> str | None:
@@ -2135,7 +2136,7 @@ class TestDial:
             tree,
             20 * 60,
             ci=None,
-            shape_tags={"single": "", "cluster": "cluster"},
+            shape_keys={"cluster": "ldiskfs@cluster"},
         )
         assert off["jobs"] == [j.as_dict() for j in direct]
         full = self._dry(ltvm, tree, capsys, "--dial", "100")

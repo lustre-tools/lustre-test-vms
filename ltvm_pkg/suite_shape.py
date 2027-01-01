@@ -1106,6 +1106,21 @@ def store_key(fstype: str, shape_tag: str) -> str:
     return f"{fstype}@{shape_tag}" if shape_tag else fstype
 
 
+def timings_key(
+    shape: dict[str, Any], cfg: dict[str, Any], fstype: str = ""
+) -> str:
+    """Where the times of a run on *shape* are in the timing store: a
+    plan looks where the runs before it put theirs.  *cfg* is the
+    queue's, empty for a VM of the user's own.  *fstype* is what the run
+    itself reports, for a shape that does not say."""
+    if cfg.get("zfs"):
+        fstype = "zfs" if on_zfs(cfg, shape) else "ldiskfs"
+    elif shape.get("zfs") or shape.get("mdt_fs"):
+        # Its tag has the backends.
+        fstype = "ldiskfs"
+    return store_key(fstype or "ldiskfs", tag(shape, cfg))
+
+
 def node_specs(name: str, shape: dict[str, Any]) -> list[str]:
     """`ltvm cluster create` node specs for cluster *name*."""
     return [node.create_spec() for node in cluster_nodes(name, shape)]

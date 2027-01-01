@@ -19,14 +19,13 @@ from . import (
     mount_state,
     queue_base,
     random_order,
+    run_end,
     run_record,
     suite_plan,
     suite_require,
     suite_run,
-    suite_shape,
 )
 from .queue_base import (
-    FRAMEWORK_STEPS,
     MAX_ATTEMPTS,
     RETRY_PAUSE,
     Outcome,
@@ -73,11 +72,7 @@ def result_entries(
     for path in paths:
         for suite in suite_run.read_results(path):
             for row in suite["subtests"]:
-                yield {
-                    "suite": suite["name"],
-                    **row,
-                    "name": subname(row["name"]),
-                }
+                yield {"suite": suite["name"], **row}
 
 
 def result_rows(
@@ -86,7 +81,7 @@ def result_rows(
     """(subtest, status) for every row of the results under *dest*, with
     *nested* those of the inner suite alone."""
     return [
-        (t["name"], t.get("status"))
+        (subname(t["name"]), t.get("status"))
         for t in result_entries(dest, timewarp=timewarp)
         if not nested or t.get("within")
     ]
@@ -104,6 +99,48 @@ def collected_done(dest: Path) -> tuple[bool, int | None]:
     return True, int(m[1]) if m else None
 
 
+def what_ran(
+    qdir: Path, job: Job, att: dict[str, Any], live: log_cuts.Cuts | None = None
+) -> run_end.Seen:
+    """What the attempt was seen to do, from what was copied back of it
+    and *live*, what the runner saw."""
+    found = []
+    rows: list[run_end.Row] = []
+    if dest := att.get("dest"):
+        rows = [
+            (subname(t["name"]), t.get("status"))
+            for t in result_entries(
+                qdir / dest, timewarp=bool(att.get("timewarp_requested"))
+            )
+            # A suite that runs inside one of the job's own subtests, or
+            # a stray results.yml, says nothing of the job's.
+            if (
+                t.get("within")
+                if job.outer
+                else t["suite"] == job.suite and not t.get("within")
+            )
+        ]
+    if where := dest or att.get("diagnostics"):
+        found = run_end.logs(qdir / where, str(att.get("run_id") or ""))
+    only = bool(att.get("only") or job.outer)
+    return run_end.look(
+        found + ([live] if live else []),
+        job.suite,
+        rows,
+        run_end.rounds(job.env or [], job.suite, only),
+    )
+
+
+def left_to_run(
+    cfg: dict[str, Any], job: Job, att: dict[str, Any], began: frozenset[str]
+) -> list[str]:
+    """The planned subtests after the furthest that *began*.  None are
+    left of a run that got to no subtest."""
+    tests = run_order(cfg, job, att.get("only") or job.tests) or []
+    last = max((i for i, t in enumerate(tests) if t in began), default=-1)
+    return tests[last + 1 :] if last >= 0 else []
+
+
 class Collector:
     """finish_attempt() is the way in; the rest are its steps."""
 
@@ -118,7 +155,7 @@ class Collector:
         job: Job,
         verdict: str,
         status: RunStatus | None,
-        current: str | None,
+        live: log_cuts.Cuts | None,
         terminal: RunStatus | None = None,
     ) -> Outcome:
         att = job.attempts[-1]
@@ -196,7 +233,7 @@ class Collector:
             return Outcome("skip", rebuild=False)
         if verdict == "done":
             return self.settle_done(vm, job, att, summary, dest, took)
-        return self.go_on_or_fail(vm, job, att, verdict, rows, current, took)
+        return self.go_on_or_fail(vm, job, att, verdict, bool(rows), live, took)
 
     def evict_attempt(self, vm: str, job: Job, att: dict[str, Any]) -> Outcome:
         """The watcher killed the machine under the attempt: requeue
@@ -474,7 +511,9 @@ class Collector:
         ran = sum(
             1
             for name, st in rows
-            if st and name not in FRAMEWORK_STEPS and name not in omitted
+            if st
+            and name not in suite_require.FRAMEWORK_ROWS
+            and name not in omitted
         )
         if requested and verdict == "done" and status and status.rc == 125:
             verdict = "cleanup-failed" if ran else "setup-fail"
@@ -506,18 +545,10 @@ class Collector:
 
     def learn_times(self, job: Job, dest: Path, omitted: set[str]) -> None:
         """Keep the subtests' times for later plans, less *omitted*."""
-        spec = self.q.ops.spec(job_shape(job))
-        # The plan looks under the queue's backend; a shape with its
-        # own has it in its tag.
-        fstype = "ldiskfs" if spec.get("zfs") or spec.get("mdt_fs") else None
-        if self.q.cfg.get("zfs"):
-            fstype = (
-                "zfs" if suite_shape.on_zfs(self.q.cfg, spec) else "ldiskfs"
-            )
         suite_run.learn(
             dest,
-            fstype,
-            suite_shape.tag(spec, self.q.cfg),
+            self.q.ops.spec(job_shape(job)),
+            self.q.cfg,
             # The outer subtest took only this job's share of its time.
             skip=omitted | ({job.outer["subtest"]} if job.outer else set()),
             timewarp=False,
@@ -729,15 +760,20 @@ class Collector:
         job: Job,
         att: dict[str, Any],
         verdict: str,
-        rows: list[tuple[str, str | None]],
-        current: str | None,
+        recorded: bool,
+        live: log_cuts.Cuts | None,
         took: str,
     ) -> Outcome:
         """The attempt is no good.  Queue the subtests its run had not
         started, or fail the job when there are none, or when too many of
         its runs crashed or hung.  What is seen to have started never
-        runs again."""
-        rest, interrupted = self.remainder(job, att, rows, current, verdict)
+        runs again.  A run that ended by itself had its go at all."""
+        rest: list[str] = []
+        interrupted = None
+        if verdict in CUT_OFF or (verdict == "cleanup-failed" and recorded):
+            seen = what_ran(self.q.qdir, job, att, live)
+            rest = left_to_run(self.q.cfg, job, att, seen.began)
+            interrupted = seen.stopped_in
         # A run that died or was lost is most likely the host's doing.  A
         # guest that crashes or hangs again and again has its Lustre to
         # blame, and each time costs a machine and a dump.
@@ -749,7 +785,7 @@ class Collector:
         single = job.max_attempts == 1
         go_on = bool(rest) and not single and crashes < MAX_ATTEMPTS
         with self.q.lock:
-            if interrupted and not single:
+            if interrupted:
                 att["interrupted"] = interrupted
             job.vm = None
             if go_on:
@@ -774,49 +810,6 @@ class Collector:
         if job.state == "failed":
             self.log_mandatory(vm, job)
         return Outcome(verdict, rebuild=True)
-
-    def remainder(
-        self,
-        job: Job,
-        att: dict[str, Any],
-        rows: list[tuple[str, str | None]],
-        current: str | None,
-        verdict: str,
-    ) -> tuple[list[str], str | None]:
-        """The subtests that did not start, and the one the run was in.
-        None are left of a run that got to no subtest, or that ended by
-        itself: it had its go at all of them."""
-        tests = run_order(self.q.cfg, job, att.get("only") or job.tests) or []
-        cut_off = verdict in CUT_OFF or (verdict == "cleanup-failed" and rows)
-        if not cut_off:
-            return [], None
-        recorded = dict(rows)
-        started = {*recorded, current, *self.seen_starting(job, att)}
-        last = max((i for i, t in enumerate(tests) if t in started), default=-1)
-        if last < 0:
-            return [], None
-        inside = None if recorded.get(tests[last]) else tests[last]
-        return tests[last + 1 :], inside
-
-    def seen_starting(self, job: Job, att: dict[str, Any]) -> set[str]:
-        """The job's subtests that the attempt's logs show starting.  A
-        guest that crashed can lose the end of what it wrote; the host
-        has its console."""
-        where = att.get("dest") or att.get("diagnostics")
-        if not where:
-            return set()
-        directory = self.q.qdir / where
-        seen: set[str] = set()
-        for pattern, read in (
-            ("console.*.log", log_cuts.of_console),
-            ("**/*.suite_log.*.log", log_cuts.of_suite_log),
-        ):
-            for path in directory.glob(pattern):
-                try:
-                    seen |= read(path).started(job.suite)
-                except OSError:
-                    continue
-        return seen
 
     def log_mandatory(self, vm: str, job: Job) -> None:
         """Log the outcome of each mandatory subtest *job* ran."""

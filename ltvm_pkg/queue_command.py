@@ -581,6 +581,32 @@ def refuse_new_plan(args: argparse.Namespace) -> None:
             "--resume keeps the queue's own plan; give no "
             "--changed-since or --must-run with it"
         )
+    if getattr(args, "dry_run", False):
+        die(
+            "--resume runs the queue; give no --dry-run with it "
+            f"(--status {args.resume} shows what is left)"
+        )
+
+
+def note_ignored(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
+    """Name the options that were given and that --resume does nothing
+    with, unless they say what the queue (*cfg*) has."""
+    taken = {"resume", *(dest for _flag, dest in _RESUME_CHANGES)}
+    ignored = [
+        flag
+        for dest, (flag, default) in getattr(
+            args, "option_defaults", {}
+        ).items()
+        if dest not in taken
+        and getattr(args, dest) not in (default, cfg.get(dest))
+    ]
+    if ignored:
+        print(
+            "note: --resume keeps the queue's own settings; ignoring "
+            + ", ".join(ignored),
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
@@ -635,6 +661,7 @@ def resume_queue(args: argparse.Namespace) -> int:
                     f"its limits with --set {args.resume}, and give "
                     "--resume alone"
                 )
+        note_ignored(args, {})
         return queue_hosts.resume(args.resume, args.json)
     qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
     try:
@@ -650,6 +677,7 @@ def resume_queue(args: argparse.Namespace) -> int:
             except suite_shape.ShapeError as e:
                 die(f"cannot resume {qdir}: {e}")
     change_resumed(args, saved["config"])
+    note_ignored(args, saved["config"])
     # Written before the resource scheduler, or by the bisect of such an
     # ltvm on another host.  Its jobs, runs and caps mean the same here.
     old = "resource_target" not in saved["config"]
@@ -776,11 +804,11 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
         return cmd_queue_stop(args.stop, getattr(args, "stop_wait", 60))
     if getattr(args, "set_dir", None):
         return cmd_queue_set(args)
-    if getattr(args, "subtests_key", None) and not args.subtests_file:
-        args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
     if args.resume:
         return resume_queue(args)
 
+    if getattr(args, "subtests_key", None) and not args.subtests_file:
+        args.subtests_file = str(suite_plan.SUITE_DATA / "cluster-subsets.json")
     if not args.lustre_tree and not getattr(args, "image_lustre", False):
         die("--lustre-tree is required, or --image-lustre to run the image's")
     if getattr(args, "full", False) and getattr(args, "review", False):

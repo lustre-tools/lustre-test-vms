@@ -162,9 +162,11 @@ of symbol module_layout", `modprobe lnet`: Exec format error.
 - `ltvm clean` offers superseded versioned files in the
   kernel dirs it keeps (`kernel-file`), never one a VM's
   `KERNEL` names or whose identity a `KERNEL_ID` records;
-  an `.info` this ltvm cannot load is read raw for those two
-  keys.  `fetch --replace` still removes the whole dir, as
-  it does the image dir.
+  an `.info` this ltvm cannot load is read raw for those
+  keys.  `fetch --replace` removes the whole dir, as it does
+  the image dir, and is refused while a VM uses either
+  ([storage-and-pruning.md](storage-and-pruning.md), "What uses
+  an image or a kernel").
 
 ## The lock between fetch and everything that uses artifacts
 

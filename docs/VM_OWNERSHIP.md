@@ -92,7 +92,7 @@ asking for sudo or building anything: `deploy-lustre`, `llmount`/`llumount`,
 `start`, `stop`, `destroy`, `create` of a VM that is there but does not
 run, `vm
 exec/link/snapshot/restore/nmi/power/crash-collect/set/reimage`, `suite
-run`, and
+run`, `suite flake --on`, and
 `cluster start/stop/deploy/llmount/exec/snapshot/restore/failover/failback/krb5/destroy`
 (all nodes are checked before any is touched).  `ltvm release --force <vm>` breaks the claim.
 `ssh` cannot be gated.

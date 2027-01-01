@@ -1138,7 +1138,15 @@ def _add_queue_parser(
         "recorded in DIR's lock, so no pkill is needed",
     )
     _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
-    sqp.set_defaults(func=cmd_suite_queue)
+    sqp.set_defaults(
+        func=cmd_suite_queue,
+        # For --resume, which names the options that it ignores.
+        option_defaults={
+            a.dest: (a.option_strings[0], a.default)
+            for a in sqp._actions
+            if a.option_strings and a.default is not argparse.SUPPRESS
+        },
+    )
 
 
 def _add_flake_parser(
