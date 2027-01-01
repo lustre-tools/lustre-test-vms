@@ -1,0 +1,66 @@
+"""load_nodes(): one record for a cluster or a single VM."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from ltvm_pkg import vm_state
+from ltvm_pkg.vm_cluster import expected_targets
+from ltvm_pkg.vm_state import (
+    ClusterInfo,
+    ClusterNotFound,
+    VMInfo,
+    VMNotFound,
+    load_nodes,
+)
+
+
+@pytest.fixture(autouse=True)
+def sockets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(vm_state, "SOCKETS", tmp_path)
+    VMInfo("v", "10.0.0.5", mdt_disks=2, ost_disks=3, owner_id="me").save()
+    ClusterInfo(
+        "c", [{"name": "c-mds", "roles": ["mgs", "mds"], "mdt_disks": 1}]
+    ).save()
+    return tmp_path
+
+
+def test_a_vm_is_a_node_with_every_role() -> None:
+    c = load_nodes("v")
+    (node,) = c.get_nodes()
+    assert node.name == "v"
+    assert node.is_mgs and node.is_mds and node.is_oss and node.is_client
+    assert c.local_node() == c.mgs_node() == node
+    assert c.owner_id == "me"
+    assert not c.failover_partners()
+    assert not node.own_mgt
+    assert expected_targets(c) == 5
+
+
+def test_a_cluster_is_its_record() -> None:
+    assert load_nodes("c") == ClusterInfo.load("c")
+
+
+def test_the_cluster_comes_first_unless_a_vm_is_asked_for() -> None:
+    VMInfo("c", "10.0.0.6").save()
+    assert load_nodes("c").mgs_node().name == "c-mds"
+    assert load_nodes("c", "cluster").mgs_node().name == "c-mds"
+    assert load_nodes("c", "vm").mgs_node().name == "c"
+
+
+def test_an_unknown_name_says_what_was_looked_for() -> None:
+    with pytest.raises(VMNotFound):
+        load_nodes("x")
+    with pytest.raises(VMNotFound):
+        load_nodes("x", "vm")
+    with pytest.raises(ClusterNotFound):
+        load_nodes("v", "cluster")
+
+
+def test_a_vms_record_is_never_saved(sockets: Path) -> None:
+    """A v.cluster file would make the VM a cluster's node everywhere."""
+    with pytest.raises(RuntimeError, match="single VM"):
+        load_nodes("v").save()
+    assert ClusterInfo.all_names() == ["c"]
