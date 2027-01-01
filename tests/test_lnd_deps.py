@@ -16,7 +16,7 @@ import pytest
 
 from ltvm_pkg import lnd_deps
 from ltvm_pkg import lustre_build as lb
-from tests.conftest import _make_config
+from tests.conftest import Owners, _make_config
 from tests.ltvm_script import load_ltvm
 from tests.test_zfs import _KVER, _seed_kernel
 from tests.test_zfs_wiring import _capture_container_build, _configure_line
@@ -249,6 +249,40 @@ class TestEnsureKfabric:
         monkeypatch.setattr(lnd_deps, "_build_kfabric", build_open)
         ko = self._ensure() / "kfabric.ko"
         assert ko.stat().st_mode & 0o777 == 0o644
+
+    def test_the_directory_it_makes_for_it_is_as_closed(
+        self, monkeypatch
+    ) -> None:
+        """lnds/ takes a shared store's default ACL, as any new one."""
+        build = lnd_deps._build_kfabric
+
+        def group_writable(*args) -> None:
+            build(*args)
+            args[-1].parent.chmod(0o775)
+
+        monkeypatch.setattr(lnd_deps, "_build_kfabric", group_writable)
+        assert self._ensure() == self._ensure() == self.shared
+        assert self.built == [self.shared]
+
+    def test_one_built_with_sudo_is_the_kernel_owners(
+        self, owners: Owners
+    ) -> None:
+        owners.give_tree(self.kdir, Owners.USER)
+        assert self._ensure() == self.shared
+        owners.me = Owners.USER
+        assert self._ensure() == self.shared
+        assert self.built == [self.shared]
+        assert owners.of_tree(self.kdir) == {Owners.USER}
+
+    def test_one_an_older_ltvm_left_to_root_is_not_built_again(
+        self, owners: Owners
+    ) -> None:
+        self._lay_down(self.shared)
+        owners.give_tree(self.kdir, Owners.USER)
+        owners.give_tree(self.shared.parent, 0)
+        assert self._ensure() == self.shared
+        assert self.built == []
+        assert owners.of_tree(self.kdir) == {Owners.USER}
 
     @pytest.mark.parametrize(
         "kernel",

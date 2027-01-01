@@ -225,7 +225,16 @@ def _shared_is_ours(shared_dir: Path, kdir: Path) -> bool:
     """
     euid = os.geteuid()
     if euid == 0:
-        return True
+        # It hands over what it builds (_make_trusted), which is no use
+        # in a directory of somebody else's.
+        try:
+            st = shared_dir.parent.lstat()
+        except FileNotFoundError:
+            return True
+        return stat.S_ISDIR(st.st_mode) and st.st_uid in (
+            0,
+            kdir.stat().st_uid,
+        )
     for p in (kdir, shared_dir.parent, shared_dir):
         try:
             st = p.lstat()
@@ -653,29 +662,6 @@ def _unpack(
         inner.rename(src_dir)
 
 
-def _chown_to_sudo_user(path: Path) -> None:
-    """Hand build output back to the invoking user under sudo.
-
-    Rootful podman maps container root to host root in bind mounts, so
-    everything the build wrote is root-owned; without this a later
-    non-sudo `ltvm build status` or `ltvm clean` cannot read or remove
-    it.  Same pattern as lustre_build / mofed_kmod_build.
-    """
-    sudo_user = os.environ.get("SUDO_USER")
-    if not sudo_user or os.getuid() != 0:
-        return
-    try:
-        import pwd
-
-        pw = pwd.getpwnam(sudo_user)
-        subprocess.run(
-            ["chown", "-R", f"{pw.pw_uid}:{pw.pw_gid}", str(path)],
-            check=False,
-        )
-    except (KeyError, OSError):
-        pass
-
-
 @uses_artifacts("tc")
 def build_zfs(
     tc: TargetConfig,
@@ -753,8 +739,9 @@ def build_zfs(
     # Only the kernel artifact's owner builds into it; anyone else gets
     # a build of their own, however the directory modes read.
     ours = _shared_is_ours(shared_dir, kdir)
-    if ours and shared_dir.parent.is_dir():
-        _no_more_writable_than(shared_dir.parent, kdir)
+    if ours and shared_dir.is_dir() and _untrusted(shared_dir, kdir):
+        with _build_lock(shared_dir):
+            _make_trusted(shared_dir, kdir)
     if not force:
         fresh = fresh_zfs_dir(tc, kernel, ver)
         if fresh is not None:
@@ -799,11 +786,6 @@ def build_zfs(
         return _locked_build(
             tc, kernel, kver, ver, expected_hash, tarball, user_dir, force, jobs
         )
-    finally:
-        # Also after a failed build: its half-made tree must not be left
-        # writable to the group.
-        if shared_dir.parent.is_dir():
-            _no_more_writable_than(shared_dir.parent, kdir)
 
 
 @contextlib.contextmanager
@@ -831,27 +813,36 @@ def _locked_build(
 ) -> Path:
     """Build ZFS into ``out_dir`` under its lock, unless a build that
     finished while this one waited already made it fresh."""
+    shared = out_dir == zfs_dir(tc, kernel, ver)
+    kdir = tc.kernel_output_dir(kernel)
     with _build_lock(out_dir):
+        trusted = not shared or _untrusted(out_dir, kdir) is None
         if (
             not force
+            and trusted
             and not is_stale(tc, kernel, ver, out_dir=out_dir)
-            and (
-                out_dir != zfs_dir(tc, kernel, ver)
-                or _untrusted(out_dir, tc.kernel_output_dir(kernel)) is None
-            )
         ):
             return out_dir
-        _prepare_out_dir(tarball, ver, out_dir)
-        _run_build(
-            tc,
-            kernel,
-            kver,
-            ver,
-            expected_hash,
-            out_dir,
-            jobs,
-            source=str(tarball) if tarball.is_dir() else "",
-        )
+        if not trusted and out_dir.exists():
+            # Anything left of another owner's would keep the new build
+            # from being used as well.
+            shutil.rmtree(out_dir)
+        try:
+            _prepare_out_dir(tarball, ver, out_dir)
+            _run_build(
+                tc,
+                kernel,
+                kver,
+                ver,
+                expected_hash,
+                out_dir,
+                jobs,
+                source=str(tarball) if tarball.is_dir() else "",
+            )
+        finally:
+            # Also after a failed build: its half-made tree must not be
+            # left writable to the group, or root's.
+            _make_trusted(out_dir, kdir if shared else user_cache_root().parent)
     return out_dir
 
 
@@ -924,8 +915,6 @@ def _run_build(
             + (f": {why}" if why else "")
         )
 
-    _chown_to_sudo_user(out_dir)
-
     elapsed = round(time.monotonic() - t0, 1)
     kmods = sorted(
         p.name for p in (staging_dir / "lib" / "modules").rglob("*.ko*")
@@ -952,25 +941,55 @@ def _run_build(
     )
 
 
-def _no_more_writable_than(root: Path, like: Path) -> None:
-    """Drop from ``root``'s tree the group/other write bits ``like`` lacks.
+def _make_trusted(out_dir: Path, like: Path, *, modes: bool = True) -> None:
+    """Give the build in ``out_dir``, whose lock the caller holds, what
+    :func:`_untrusted` asks for: the owner of ``like``, a directory above
+    it (the kernel's, or the one the user's cache is in), and no
+    group/other write bits that ``like`` lacks.
+
+    Under sudo all that a build makes is root's, and so are the
+    directories it had to create.  Only root's files change hands: one
+    that another user put there stays that user's, and untrusted.  The
+    other versions beside it are left alone, and so is a file with a
+    second name, which may be another store's: it stays untrusted, and
+    the next build replaces it.
 
     A kernel artifact that other users may only read keeps its ZFS that
     way too.  The directories a build creates would otherwise take the
     shared tree's default ACL (group rwx on a multi-user host), letting
     any group member rewrite modules every other user then loads.
+    ``modes=False`` leaves the bits, and with them the sign that others
+    could have written an old build.
     """
-    strip = ~like.stat().st_mode & 0o022
-    if not strip:
-        return
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for p in [Path(dirpath), *(Path(dirpath) / f for f in filenames)]:
-            if p.is_symlink():
-                continue
-            mode = p.stat().st_mode & 0o7777
-            if mode & strip:
-                with contextlib.suppress(PermissionError):
-                    os.chmod(p, mode & ~strip)
+    st = like.stat()
+    strip = ~st.st_mode & 0o022 if modes else 0
+    owner = (st.st_uid, st.st_gid) if os.geteuid() == 0 != st.st_uid else None
+
+    def fix(name: str, fd: int) -> None:
+        # By directory fd: the new owner can move what was already handed
+        # over, and a path could lead out of the tree by then.  NFS may
+        # not let root give files away.
+        with contextlib.suppress(OSError):
+            f = os.lstat(name, dir_fd=fd)
+            if not stat.S_ISDIR(f.st_mode) and f.st_nlink > 1:
+                return
+            if f.st_mode & strip and not stat.S_ISLNK(f.st_mode):
+                os.chmod(name, f.st_mode & 0o7777 & ~strip, dir_fd=fd)
+            if owner and f.st_uid == 0:
+                os.chown(name, *owner, dir_fd=fd, follow_symlinks=False)
+
+    made = [(p, ".") for p in out_dir.parents if like in p.parents]
+    for d, name in [*made, (out_dir.parent, f".{out_dir.name}.lock")]:
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fix(name, dir_fd)
+            finally:
+                os.close(dir_fd)
+    with contextlib.suppress(FileNotFoundError):  # the build failed early
+        for _path, _dirnames, filenames, dir_fd in os.fwalk(out_dir):
+            for name in (".", *filenames):
+                fix(name, dir_fd)
 
 
 def _prepare_out_dir(tarball: Path, version: str, out_dir: Path) -> None:

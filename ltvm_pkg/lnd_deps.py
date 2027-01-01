@@ -218,7 +218,7 @@ def ensure_kfabric(tc: TargetConfig, kernel: str | None) -> Path:
     or stale.  Raises LndDepError when it cannot be had."""
     from .lustre_build import _kernel_release
     from .target_config import kernel_input_hash
-    from .zfs_build import _no_more_writable_than, _shared_is_ours, _untrusted
+    from .zfs_build import _make_trusted, _shared_is_ours, _untrusted
 
     kdir = tc.kernel_output_dir(kernel)
     build_tree = kdir / "build-tree"
@@ -241,16 +241,18 @@ def ensure_kfabric(tc: TargetConfig, kernel: str | None) -> Path:
     ours = _shared_is_ours(shared, kdir)
     out = shared if ours else user
     with build_lock(out):
+        if ours and out.is_dir():
+            # an older ltvm left what it built with sudo root's
+            _make_trusted(out, kdir, modes=False)
         if _kfabric_fresh(out, want, kdir) and (
             out != shared or _untrusted(shared, kdir) is None
         ):
             return out
-        _build_kfabric(tc, build_tree, kver, want, marks, out)
-    if ours:
         try:
-            _no_more_writable_than(out, kdir)
-        except OSError:
-            pass
+            _build_kfabric(tc, build_tree, kver, want, marks, out)
+        finally:
+            if ours:
+                _make_trusted(out, kdir)
     return out
 
 

@@ -12,6 +12,7 @@ import tempfile
 import textwrap
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
 
@@ -1161,6 +1162,85 @@ def users_own(path: Path) -> Path:
     if path.stat().st_uid == 0:
         os.chown(path, _ORDINARY_UID, -1)
     return path
+
+
+class Owners:
+    """Who owns which file, as root sees it and sets it, in a test that
+    may run as anyone.  A file is root's until it is given away."""
+
+    USER, OTHER = 4001, 4002
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._owner: dict[tuple[int, int], int] = {}
+        # Open, so that no later file gets the inode of one given away.
+        self._held: list[int] = []
+        self.me = 0
+        self._stat = os.stat
+        fstat, lstat = os.fstat, os.lstat
+
+        def owned(real: Any) -> Any:
+            def call(*args: Any, **kw: Any) -> Any:
+                st = real(*args, **kw)
+                uid = self._owner.get((st.st_dev, st.st_ino), 0)
+                fields = {n: getattr(st, n) for n in dir(st) if n[:3] == "st_"}
+                return SimpleNamespace(**{**fields, "st_uid": uid})
+
+            return call
+
+        for name, real in (
+            ("stat", self._stat),
+            ("lstat", lstat),
+            ("fstat", fstat),
+        ):
+            monkeypatch.setattr(os, name, owned(real))
+        monkeypatch.setattr(Path, "stat", lambda p, **kw: os.stat(p, **kw))
+        monkeypatch.setattr(Path, "lstat", lambda p: os.lstat(p))
+        monkeypatch.setattr(os, "chown", self.chown)
+        monkeypatch.setattr(os, "fchown", self.chown)
+        monkeypatch.setattr(os, "geteuid", lambda: self.me)
+        monkeypatch.setattr(os, "getuid", lambda: self.me)
+
+    def chown(
+        self,
+        path: Any,
+        uid: int,
+        gid: int = -1,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        if uid == -1:
+            return
+        if isinstance(path, int):
+            # not a dup(), which would keep a lock on it held
+            path = f"/proc/self/fd/{path}"
+        flags = os.O_PATH | (0 if follow_symlinks else os.O_NOFOLLOW)
+        fd = os.open(path, flags, dir_fd=dir_fd)
+        self._held.append(fd)
+        st = self._stat(fd)
+        self._owner[st.st_dev, st.st_ino] = uid
+
+    def give_tree(self, top: Path, uid: int) -> None:
+        for p in (top, *top.rglob("*")):
+            self.chown(p, uid, follow_symlinks=False)
+
+    def of_tree(self, top: Path) -> set[int]:
+        """Who owns something in the tree at *top*."""
+        return {p.lstat().st_uid for p in (top, *top.rglob("*"))}
+
+    def close(self) -> None:
+        for fd in self._held:
+            os.close(fd)
+
+
+@pytest.fixture
+def owners(monkeypatch: pytest.MonkeyPatch) -> Iterator[Owners]:
+    """ltvm run as root, for what a command does under sudo."""
+    if not hasattr(os, "O_PATH"):
+        pytest.skip("needs O_PATH; rootful podman is Linux's as well")
+    o = Owners(monkeypatch)
+    yield o
+    o.close()
 
 
 @contextlib.contextmanager

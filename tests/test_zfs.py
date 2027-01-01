@@ -13,6 +13,7 @@ properties worth pinning down are:
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -27,13 +28,21 @@ import urllib.error
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
 from ltvm_pkg import zfs_build as zb
-from tests.conftest import _make_config, _write_targets_yaml, users_own
+from ltvm_pkg.artifact_lock import build_lock
+from ltvm_pkg.lockfiles import is_locked
+from tests.conftest import (
+    Owners,
+    _make_config,
+    _write_targets_yaml,
+    users_own,
+)
 from tests.host_marks import x86_host  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("x86_host")
@@ -955,7 +964,7 @@ class TestSharedTreeStaysReadOnly:
         kdir.chmod(0o775)
         (kdir / "zfs" / "2.4.0").mkdir(parents=True)
         (kdir / "zfs" / "2.4.0").chmod(0o775)
-        zb._no_more_writable_than(kdir / "zfs", kdir)
+        zb._make_trusted(kdir / "zfs" / "2.4.0", kdir)
         assert (kdir / "zfs" / "2.4.0").stat().st_mode & 0o777 == 0o775
 
 
@@ -986,6 +995,158 @@ class TestSharedBuildIsOnlyUsedWhenTrusted:
         assert zb.fresh_zfs_dir(tc, None, "2.4.0") == zb.zfs_dir(
             tc, None, "2.4.0"
         )
+
+
+class TestBuiltWithSudo:
+    """_untrusted wants one owner for the kernel and all of its ZFS, and
+    what root builds is root's."""
+
+    @pytest.mark.parametrize("kernel_owner", [Owners.USER, 0])
+    def test_is_used(
+        self, tmp_targets: Path, owners: Owners, kernel_owner: int
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        owners.give_tree(kdir, kernel_owner)
+        out, _ = _build(tc, tmp_targets)
+        assert out == zb.zfs_dir(tc, None, "2.4.0")
+        owners.me = Owners.USER
+        assert zb.fresh_zfs_dir(tc, None, "2.4.0") == out
+        # The lock as well, or the owner's next build goes elsewhere.
+        assert owners.of_tree(kdir / "zfs") == {kernel_owner}
+
+    def test_a_failed_build_is_handed_over_too(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        owners.give_tree(kdir, Owners.USER)
+        with pytest.raises(zb.ZfsBuildError):
+            _build(
+                tc,
+                tmp_targets,
+                podman=lambda cmd, **kw: SimpleNamespace(returncode=2),
+            )
+        assert owners.of_tree(kdir / "zfs") == {Owners.USER}
+
+    def test_one_an_older_ltvm_built_is_used_by_the_next(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        """It gave the version's directory to the user, before it wrote
+        meta.json, and nothing above it."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        owners.give_tree(kdir, Owners.USER)
+        owners.chown(kdir / "zfs", 0)
+        owners.chown(out / "meta.json", 0)
+        assert "not owned" in (zb._untrusted(out, kdir) or "")
+        built, podman = _build(tc, tmp_targets)
+        assert built == out
+        podman.assert_not_called()
+        assert zb._untrusted(out, kdir) is None
+
+    def test_one_that_was_given_away_from_roots_kernel(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        """An older ltvm gave the user the ZFS of a kernel that is
+        root's.  A build in that directory must not be refused too."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        (out / "left-over").touch()
+        owners.give_tree(out, Owners.USER)
+        built, podman = _build(tc, tmp_targets)
+        podman.assert_called_once()
+        assert built == out
+        assert zb._untrusted(out, kdir) is None
+
+    def test_another_users_file_is_not_made_trusted(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        owners.give_tree(kdir, Owners.USER)
+        [ko] = out.rglob("zfs.ko")
+        owners.chown(ko, Owners.OTHER)
+        zb._make_trusted(out, kdir)
+        assert str(ko) in (zb._untrusted(out, kdir) or "")
+
+    def test_a_link_to_a_file_of_roots_gives_nothing_away(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        """Neither the owner nor the mode: it may be another store's."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        kdir.chmod(0o755)
+        out = kdir / "zfs" / "2.4.0"
+        out.mkdir(parents=True)
+        owners.give_tree(kdir, Owners.USER)
+        owners.chown(out.parent, 0)
+        secret = tmp_targets / "roots"
+        secret.touch()
+        secret.chmod(0o664)
+        for name in (out / "planted", out.parent / ".2.4.0.lock"):
+            os.link(secret, name)
+        zb._make_trusted(out, kdir)
+        with build_lock(out):
+            pass
+        st = secret.stat()
+        assert (st.st_uid, st.st_mode & 0o777) == (0, 0o664)
+        assert out.parent.stat().st_uid == Owners.USER
+        assert str(out / "planted") in (zb._untrusted(out, kdir) or "")
+
+    def test_another_version_is_left_to_its_own_build(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        kdir.chmod(0o755)
+        owners.give_tree(kdir, Owners.USER)
+        other = kdir / "zfs" / "2.3.0" / "src"
+        other.mkdir(parents=True)
+        other.chmod(0o775)
+        out, _ = _build(tc, tmp_targets)
+        assert owners.of_tree(out) == {Owners.USER}
+        st = other.stat()
+        assert (st.st_uid, st.st_mode & 0o777) == (0, 0o775)
+
+    def test_it_is_handed_over_inside_the_lock(
+        self, tmp_targets: Path, owners: Owners
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        out = _seed_zfs(tc, "2.4.0", _fresh_hash(tc, "2.4.0"))
+        owners.give_tree(kdir, Owners.USER)
+        owners.chown(out / "meta.json", 0)
+        make, held = zb._make_trusted, []
+
+        def make_trusted(*a: Any, **kw: Any) -> None:
+            held.append(is_locked(out.parent / ".2.4.0.lock", fcntl.LOCK_EX))
+            make(*a, **kw)
+
+        with patch.object(zb, "_make_trusted", make_trusted):
+            _build(tc, tmp_targets)
+            _build(tc, tmp_targets, force=True)
+        assert held == [True, True]
+
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_root_does_not_build_where_another_user_rules(
+        self, tmp_targets: Path, owners: Owners, linked: bool
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        owners.give_tree(kdir, Owners.USER)
+        if linked:
+            (tmp_targets / "elsewhere").mkdir()
+            (kdir / "zfs").symlink_to(tmp_targets / "elsewhere")
+        else:
+            (kdir / "zfs").mkdir()
+            owners.chown(kdir / "zfs", Owners.OTHER)
+        out, _ = _build(tc, tmp_targets)
+        assert out == zb.user_zfs_dir(tc, None, "2.4.0")
+        assert not list((kdir / "zfs").iterdir())
 
 
 class TestBuildLock:

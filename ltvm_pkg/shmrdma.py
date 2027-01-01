@@ -172,7 +172,7 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
     refuses that image.
     """
     from .target_config import kernel_input_hash
-    from .zfs_build import _no_more_writable_than, _shared_is_ours, _untrusted
+    from .zfs_build import _make_trusted, _shared_is_ours, _untrusted
 
     kdir = tc.kernel_output_dir(kernel)
     shared = kmod_dir(tc, kernel)
@@ -209,10 +209,17 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
     out = shared if ours else user
     try:
         with build_lock(out):
+            if ours and out.is_dir():
+                # an older ltvm left what it built with sudo root's
+                _make_trusted(out, kdir, modes=False)
             # another image build of this kernel may have built it meanwhile
             if usable(out):
                 return out / "shmrdma.ko"
-            ko = _build_kmod_into(tc, build_tree, kver, record, out)
+            try:
+                return _build_kmod_into(tc, build_tree, kver, record, out)
+            finally:
+                if ours:
+                    _make_trusted(out, kdir)
     except OSError as e:
         log.warning(
             "shmrdma.ko could not be built into %s (%s); the image will "
@@ -221,12 +228,6 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
             e,
         )
         return None
-    if ours:
-        try:
-            _no_more_writable_than(out, kdir)
-        except OSError:
-            pass
-    return ko
 
 
 def _publish(path: Path, data: bytes) -> None:

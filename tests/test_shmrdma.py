@@ -23,7 +23,7 @@ import pytest
 from ltvm_pkg import host_memory, qemu_run, shmrdma
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_state import VMInfo
-from tests.conftest import mounted_src, users_own
+from tests.conftest import Owners, mounted_src, users_own
 from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -3009,6 +3009,30 @@ class TestKmodCache:
             ko = shmrdma.build_kmod(tc, None, "6.12.0")
         assert ko == shmrdma.user_kmod_dir(tc) / "shmrdma.ko"
         assert not shmrdma.kmod_dir(tc).exists()
+
+    def test_one_built_with_sudo_is_the_kernel_owners(
+        self, tc, podman, owners: Owners
+    ) -> None:
+        kdir = tc.kernel_output_dir.return_value
+        owners.give_tree(kdir, Owners.USER)
+        ko = shmrdma.build_kmod(tc, None, "6.12.0")
+        owners.me = Owners.USER
+        assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
+        assert podman.call_count == 1
+        # with the lock, which the owner's next build opens
+        assert owners.of_tree(kdir) == {Owners.USER}
+
+    def test_one_an_older_ltvm_left_to_root_is_not_built_again(
+        self, tc, podman, owners: Owners
+    ) -> None:
+        ko = shmrdma.build_kmod(tc, None, "6.12.0")
+        kdir = tc.kernel_output_dir.return_value
+        owners.give_tree(kdir, Owners.USER)
+        owners.give_tree(ko.parent, 0)
+        owners.chown(kdir / ".shmrdma.lock", 0)
+        assert shmrdma.build_kmod(tc, None, "6.12.0") == ko
+        assert podman.call_count == 1
+        assert owners.of_tree(kdir) == {Owners.USER}
 
     def test_untrusted_shared_module_ignored(self, tc, podman) -> None:
         shmrdma.build_kmod(tc, None, "6.12.0")
