@@ -41,6 +41,14 @@ ltvm build lustre rocky9 --lustre-tree ~/lustre-release   # incremental, fast
 ltvm deploy-lustre co1-single --lustre-tree ~/lustre-release --mount
 ```
 
+`--quick-mount` in place of `--mount` takes about half the time. It
+formats and mounts without the test framework's `llmount.sh`, so Lustre
+has its default settings: use it to run your own commands or a reproducer
+after each edit, and `--mount` to run `sanity.sh` by hand. `ltvm llmount
+--quick-mount` does the same without a deploy, and both work on a cluster
+too. The differences are listed in
+[skills/ltvm/references/quick-mount.md](skills/ltvm/references/quick-mount.md).
+
 ## Sharing a setup
 
 `ltvm export co2` prints JSON that another developer can paste into

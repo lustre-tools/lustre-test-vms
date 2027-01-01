@@ -6,9 +6,9 @@ version: 0.1.0
 
 # ltvm: Lustre test VMs
 
-`ltvm` builds and runs QEMU microVMs for Lustre development. Four
-cacheable artifacts per target OS (build container, kernel, VM base
-image, Lustre staging) are each rebuilt only when their inputs change.
+`ltvm` builds and runs QEMU microVMs for Lustre development. Each target
+OS has a build container, kernel, VM image and Lustre staging, rebuilt
+only when their inputs change.
 
 Creating, destroying, building and mounting are ordinary operations in
 this test environment: do them rather than asking whether to.
@@ -25,6 +25,7 @@ every option.
 | Get or build a kernel or image; something is stale; a VM's kernel does not match your build; publish a build; the disk is filling up | `references/artifacts.md` |
 | Choose sizes for many or big VMs; a `create` or `start` was refused, or waits, for memory, CPU or disk; "SSH not ready" | `references/host-room.md` |
 | Give a VM NVMe drives, a real host disk, NUMA nodes, a NIC speed, kernel debugging arguments; make timing runs | `references/vm-options.md` |
+| Run a reproducer, not the test suite, against a build; edit and reload over and over | `references/quick-mount.md` |
 | ZFS; configure flags; a build that fails; a refused target; more OSTs than disks; compile-check several targets | `references/build-deploy.md` |
 | A cluster with mixed OSes, kernels or Lustre versions (interop), SLES or 16K-page clients, SSK or Kerberos, the images' own Lustre; wait until a cluster has recovered | `references/clusters.md` |
 | LNet on o2ib/RDMA, a fast path between VMs, breaking a link under Lustre, IPv6 NIDs | `references/networks.md` |
@@ -75,18 +76,21 @@ rebuild: `--userspace-only` copies scripts and tools and leaves a running
 Lustre alone. **The tree flag is never positional**: `--lustre-tree
 <path>` or `--build <path>`.
 
+**`--quick-mount` in place of `--mount` is a different setup, in half
+the time**: no `llmount.sh`, and Lustre's default settings. Use it to
+edit and run a reproducer over and over, and `--mount` to run `sanity.sh`
+or `auster` by hand. First read `references/quick-mount.md`.
+
 `--disk-size` (MDT/OST disks) and `--root-size` (the OS disk, default 8G)
 are fixed at create time. vCPUs and memory are not: `ltvm stop`, then
 `ltvm vm set <name> --vcpus 2 --mem 4096`, then `ltvm start`.
 
-`stop` (and `cluster stop`) flushes each guest's root filesystem over
-ssh before cutting its power, so files written just before survive;
-`--force` skips that for a guest that no longer answers.
+`stop` (and `cluster stop`) flushes each guest's root filesystem before
+cutting its power; `--force` skips that for a guest that no longer answers.
 
-VMs are disposable: destroying and recreating takes about 15-20 seconds,
-usually less than unpicking a broken mount. Use `ltvm llmount
-<vm> --cleanup` (or `ltvm llumount <vm>`) only when the logs or crash
-dumps on that VM still matter; `ltvm llmount <vm>` mounts, reformatted.
+VMs are disposable: recreating one takes 15 to 20 seconds, usually less
+than unpicking a broken mount. `ltvm llumount <vm>` is for a VM whose logs
+or dumps still matter; `ltvm llmount <vm>` mounts, reformatted.
 
 ## A cluster
 
@@ -155,7 +159,7 @@ ltvm vm nmi bl1-single                   # hung: force a panic and a dump
 ```
 
 Collect before you destroy: the dumps go with the VM. `--mod-dir` is the
-build that crashed; a later `git checkout` or build changes its modules.
+build that crashed, not rebuilt since.
 
 ## Talking to a VM
 
@@ -170,9 +174,8 @@ ssh -o ConnectTimeout=10 -o ServerAliveInterval=5 \
 
 Bound anything that might hang. Those options give up on a silent VM in
 about 15 seconds. For a long command, set a timeout on your command
-runner, or use `timeout` (on macOS `gtimeout`, from Homebrew's
-coreutils). A VM that stops answering needs `ltvm vm console-log`, not a
-longer wait.
+runner, or use `timeout` (macOS: `gtimeout`, in coreutils). A VM that
+stops answering needs `ltvm vm console-log`, not a longer wait.
 
 ## Root
 
@@ -194,8 +197,7 @@ name (`hostname -s`; `buildhost` is `bl`, `testnode` is `ts`), a number
 no VM on that host uses, and what it is for: `bl1-single`, `ts2-mds`,
 `ts5-ec-dom`. The tag says in any report which machine a VM is on, and
 keeps two hosts from handing out the same name. Never a bare `testvm`.
-VMs named `co<N>-...` (also in the reference files' examples) predate
-this and keep their names: ltvm cannot rename a VM.
+Older VMs, and the reference files' examples, are named `co<N>-...`.
 
 ## Sharing VMs with other sessions
 
@@ -223,10 +225,8 @@ is a fresh shell), or passes `--owner`/`--pid`; `--ttl 4h` ends a claim
 after a while regardless. A human's claims (`user:<name>`) last until
 released, and a hand deploy never claims.
 
-An agent controller exports `LTVM_OWNER_ID=<durable-session-id>` before
-creating VMs, so their owner is the session, not a pid. `ltvm list
---json` gives each VM's owner and `cluster`, and in `clusters` each
-cluster's owner and VMs.
+An agent controller exports `LTVM_OWNER_ID=<durable-session-id>` before it
+creates VMs, to own them. `ltvm list --json` gives every owner.
 
 Destroy the VMs a task made when it is done: a stopped VM keeps its
 disks, a few GB each.
@@ -242,17 +242,17 @@ disks, a few GB each.
 - **Losing configure flags.** Pass the `--configure` given to `build
   lustre` to `deploy-lustre` or `cluster deploy` as well.
 - **Running a suite by hand on a mounted Lustre.** It then uses the raw
-  disks, and tests that read them behind Lustre's back (sanity 39r) fail
-  every time. `suite run` starts unmounted.
-- **Remounting a target by hand from `/dev/vdb`.** After llmount or a
-  suite each target sits on a dm-flakey device: `mount -t lustre_tgt
+  disks, and tests that read them (sanity 39r) fail every time. `suite
+  run` starts unmounted.
+- **Remounting a target by hand from `/dev/vdb`.** After `--mount` or a
+  suite it is on a dm-flakey device: `mount -t lustre_tgt
   /dev/mapper/ost1_flakey /mnt/lustre-ost1` (`/dev/mapper/<facet>_flakey`).
 - **A single VM with 1 MDT for a suite.** That is `create`'s default, and
   every DNE subtest skips on it: `--mdt-disks 2`.
 - **sanity-krb5 or SSK on one VM.** Its connections are all `0@lo`, which
   never gets a security flavor. Use a cluster.
 - **`ltvm vm console-log -f`.** It streams until Ctrl-C and hangs you.
-  Take another `console-log`: rereading the file costs nothing.
+  Take another `console-log` instead.
 - **`pkill -f` on a queue's runner.** The pattern matches your own ssh
   command line too. `ltvm suite queue --stop DIR`.
 - **Stopping other sessions' VMs, or changing `[memory]` in

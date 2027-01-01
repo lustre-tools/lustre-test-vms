@@ -9,7 +9,7 @@ reaches both commands of a pair, unless ``CLUSTER_WHITEOUTS`` or
 
 from __future__ import annotations
 
-from . import real_nids
+from . import quick_mount, real_nids
 from .completion import complete_vms
 from .deploy import FSTYPES
 from .vm_cluster import IP_FAMILIES, MDT_PLACEMENTS
@@ -38,6 +38,7 @@ MOUNT_OPTIONS: tuple[Option, ...] = (
         help="Mount the file system the disks already hold, without "
         "formatting them",
     ),
+    quick_mount.OPTION,
     real_nids.OPTION,
 )
 
@@ -63,6 +64,7 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
     Option(
         ("--mount",), spelling="switch", help="Mount Lustre after deploying"
     ),
+    quick_mount.OPTION,
     Option(
         ("--mount-timeout",),
         type=int,
