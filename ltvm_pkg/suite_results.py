@@ -947,9 +947,9 @@ def write(root: Path) -> dict[str, Any] | None:
     there without it, and document() can be asked again."""
     try:
         doc = document(root)
-        tmp = root / f".{FILE}.tmp"
-        tmp.write_text(json.dumps(doc, separators=(",", ":")) + "\n")
-        os.replace(tmp, root / FILE)
+        queue_base.write_whole(
+            root / FILE, json.dumps(doc, separators=(",", ":")) + "\n"
+        )
     except Exception as e:  # noqa: BLE001 - it must not cost the results
         print(f"warning: no {FILE} in {root}: {e!r}", file=sys.stderr)
         return None

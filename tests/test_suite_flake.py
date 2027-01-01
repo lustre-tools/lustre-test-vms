@@ -2012,6 +2012,7 @@ class TestReleaseAndThaw:
         tmp_path: Path,
         guest: Guest,
         monkeypatch: pytest.MonkeyPatch,
+        no_room: set[str],
         capsys: pytest.CaptureFixture[str],
         command: Callable[[str, bool], int],
     ) -> None:
@@ -2019,15 +2020,25 @@ class TestReleaseAndThaw:
         fdir, st = self._write(tmp_path)
         ops = FakeOps(st["config"], fdir, guest)
         monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
-
-        def full(*a: Any) -> None:
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        monkeypatch.setattr(os, "replace", full)
+        no_room.add(sf.STATE)
         assert command(str(fdir), False) == sf.EXIT_ERROR
         assert ["on1-a", "on1-b"] in guest.thawed
         out = capsys.readouterr().out
         assert f"cannot write {fdir / sf.STATE}" in out and "on1: " in out
+
+    def test_no_room_for_the_summary(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        no_room: set[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fdir, _ = self._write(tmp_path)
+        no_room.add(sf.SUMMARY)
+        assert sf.cmd_collect(str(fdir), False) == sf.EXIT_ERROR
+        out = capsys.readouterr().out
+        assert f"cannot write {fdir / sf.SUMMARY}" in out
+        assert f"flake farm {fdir}" in out and "summary: " not in out
 
     def test_release_refuses_a_running_farm(
         self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch

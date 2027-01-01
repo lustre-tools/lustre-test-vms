@@ -642,7 +642,6 @@ def cmd_bisect_subtests(args: argparse.Namespace) -> int:
     }
     held = queue_base._lock(bdir)
     d = Deps(bdir, state, args.json)
-    d.save()
     d.log(
         f"subtests in {bdir}: what {args.suite} {subtest} needs of "
         f"{len(cands)} earlier subtests, at {short(sha)}, on "

@@ -1181,13 +1181,15 @@ def cmd_collect(where: str, use_json: bool) -> int:
     a farm whose runner died before it wrote one.  A batch copied back
     after the last save of the state is not in it."""
     fdir, s = _summary(where)
-    (fdir / SUMMARY).write_text(json.dumps(s, indent=1))
+    files = queue_base.RunnerFiles(fdir, LOG, use_json)
+    written = files.write(SUMMARY, json.dumps(s, indent=1))
     if use_json:
         print(json.dumps(s, indent=2))
     else:
         print_summary(s)
-        print(f"  summary: {fdir / SUMMARY}")
-    return EXIT_OK
+        if written:
+            print(f"  summary: {fdir / SUMMARY}")
+    return EXIT_OK if written else EXIT_ERROR
 
 
 def cmd_stop(where: str) -> int:

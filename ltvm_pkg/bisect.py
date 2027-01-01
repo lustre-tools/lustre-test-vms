@@ -457,7 +457,8 @@ class Bisect:
         self.bdir = bdir
         self.state = state
         self.use_json = use_json
-        self.lock = threading.RLock()
+        self.files = queue_base.RunnerFiles(bdir, LOG, use_json)
+        self.lock = self.files.lock
         self.hosts = [Host.from_dict(h) for h in state["hosts"]]
         self.gits = {
             h.name: Git(h, Path(state["repo"]), bdir) for h in self.hosts
@@ -478,22 +479,11 @@ class Bisect:
         return c
 
     def log(self, msg: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {msg}"
-        with self.lock:
-            print(
-                line,
-                file=sys.stderr if self.use_json else sys.stdout,
-                flush=True,
-            )
-            with contextlib.suppress(OSError):
-                with open(self.bdir / LOG, "a") as f:
-                    f.write(line + "\n")
+        self.files.log(msg)
 
-    def save(self) -> None:
+    def save(self) -> bool:
         with self.lock:
-            tmp = self.bdir / f".{STATE}.tmp"
-            tmp.write_text(json.dumps(self.state, indent=1))
-            os.replace(tmp, self.bdir / STATE)
+            return self.files.write(STATE, json.dumps(self.state, indent=1))
 
     # -- verdicts
 
@@ -528,6 +518,9 @@ class Bisect:
     # -- the rounds
 
     def run(self) -> int:
+        if not self.save():
+            self.log("nothing is started without a record of it")
+            return EXIT_ERROR
         while not self.stopping:
             rnd = self.current_round()
             if rnd is None:
@@ -1032,7 +1025,10 @@ class Bisect:
         state, qdir = self.make_queue(h, rnd, built)
         local = self.local_qdir(h, rnd)
         local.mkdir(parents=True, exist_ok=True)
-        (local / queue_base.STATE).write_text(dumps(state))
+        try:
+            queue_base.write_whole(local / queue_base.STATE, dumps(state))
+        except OSError as e:
+            raise QueueLost(f"cannot write its queue: {e.strerror}") from e
         if h.remote:
             h.run(["mkdir", "-p", qdir], timeout=120, check=True)
             h.rsync_to(local / queue_base.STATE, f"{qdir}/{queue_base.STATE}")
@@ -1048,7 +1044,9 @@ class Bisect:
         # again over itself, nor started again before its grace ends.
         with self.lock:
             rnd["queues"][h.name] = q
-            self.save()
+            if not self.save():
+                del rnd["queues"][h.name]
+                raise QueueLost("its queue is not started without a record")
         self.launch(h, q)
         self.log(
             f"{h.name}: queue of {len(state['jobs'])} runs on up to "
@@ -1238,19 +1236,26 @@ class Bisect:
 
     def finish(self) -> int:
         report = self.report()
-        (self.bdir / REPORT).write_text(json.dumps(report, indent=1))
+        written = self.files.write(REPORT, json.dumps(report, indent=1))
         with self.lock:
             self.state["finished"] = now() if not self.stopping else None
             self.state["result"] = report["result"]
-            self.save()
+            written = self.save() and written
         if self.stopping:
             return EXIT_ERROR
-        if not self.cfg.get("keep_worktrees"):
+        if written and not self.cfg.get("keep_worktrees"):
             self.remove_worktrees()
         if self.use_json:
             print(json.dumps(report, indent=2))
         else:
             print("\n".join(self.report_text(report)))
+        if not written:
+            print(
+                f"error: no room in {self.bdir} for the result.  Free some, "
+                f"and write it with: ltvm bisect resume {self.bdir}",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
         st = report["result"]["status"]
         if st == "found":
             return EXIT_OK
@@ -1757,7 +1762,6 @@ def cmd_bisect_commits(args: argparse.Namespace) -> int:
     }
     held = queue_base._lock(bdir)
     b = Bisect(bdir, state, args.json)
-    b.save()
     b.log(
         f"bisect in {bdir}: {len(commits) - 2} commits between "
         f"{short(commits[0])} (good) and {short(commits[-1])} (bad), "

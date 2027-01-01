@@ -26,6 +26,7 @@ from .queue_base import (
     runner_alive,
     runner_info,
     wait_label,
+    write_whole,
 )
 from .queue_job import Job, read_state
 from .queue_ops import Ops
@@ -430,9 +431,10 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
             **new,
             "at": queue_base.now(),
         }
-        tmp = qdir / f".{CONTROL}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(merged) + "\n")
-        os.replace(tmp, qdir / CONTROL)
+        try:
+            write_whole(qdir / CONTROL, json.dumps(merged) + "\n")
+        except OSError as e:
+            die(f"cannot write {qdir / CONTROL}: {e.strerror}")
         info = runner_info(qdir) or {}
         print(
             f"asked the runner{' (pid ' + str(info['pid']) + ')' if info.get('pid') else ''} "
@@ -443,9 +445,7 @@ def cmd_queue_set(args: argparse.Namespace) -> int:
     try:
         state = json.loads((qdir / STATE).read_text())
         state["config"].update(new)
-        tmp = qdir / f".{STATE}.tmp"
-        tmp.write_text(json.dumps(state, indent=1))
-        os.replace(tmp, qdir / STATE)
+        write_whole(qdir / STATE, json.dumps(state, indent=1))
         (qdir / CONTROL).unlink(missing_ok=True)
     except (OSError, ValueError, KeyError) as e:
         die(f"cannot update {qdir / STATE}: {e}")

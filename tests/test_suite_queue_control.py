@@ -450,6 +450,29 @@ class TestSetCommand:
         with pytest.raises(SystemExit):
             queue_control.cmd_queue_set(_set_args(tmp_path / "nope", max_vms=2))
 
+    def test_no_room(
+        self,
+        tmp_path: Path,
+        no_room: set[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _saved(tmp_path)
+        before = (tmp_path / queue_base.STATE).read_text()
+        no_room.update((queue_base.STATE, queue_base.CONTROL))
+        args = _set_args(tmp_path, max_vms=8)
+        with pytest.raises(SystemExit):
+            queue_control.cmd_queue_set(args)
+        assert "error: cannot update" in capsys.readouterr().err
+        held = queue_base._lock(tmp_path)
+        try:
+            with pytest.raises(SystemExit):
+                queue_control.cmd_queue_set(args)
+        finally:
+            held.close()
+        assert "error: cannot write" in capsys.readouterr().err
+        assert (tmp_path / queue_base.STATE).read_text() == before
+        assert not list(tmp_path.glob(".*.tmp"))
+
     def test_status_shows_limits_and_what_is_asked(
         self, tmp_path: Path
     ) -> None:

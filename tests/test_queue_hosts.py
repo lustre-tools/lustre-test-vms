@@ -481,6 +481,50 @@ class TestSpread:
         assert "lost" not in summary["hosts"]["far"]
         assert (s.qdir / "results.json").exists()
 
+    def test_no_queue_starts_without_a_record(
+        self,
+        world: World,
+        no_room: set[str],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        s = world.spread(far=["sanity"])
+        no_room.add(queue_hosts.HOSTS)
+        assert s.run() == EXIT_ERROR
+        assert world.started == []
+        assert "not started without a record" in capsys.readouterr().out
+        no_room.clear()
+        assert queue_hosts.resume(str(s.qdir), False) == 0
+        assert world.started == ["far"]
+
+    @pytest.mark.parametrize("name", ["queue.json", "summary.json"])
+    def test_no_room_for_how_it_ended(
+        self,
+        world: World,
+        no_room: set[str],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        name: str,
+    ) -> None:
+        s = world.spread(far=["sanity"])
+        merged = Spread.merged
+
+        def fill(self: Spread) -> dict[str, Any]:
+            assert queue_base.runner_alive(self.qdir)
+            no_room.add(name)
+            return merged(self)
+
+        with monkeypatch.context() as m:
+            m.setattr(Spread, "merged", fill)
+            assert s.run() == EXIT_ERROR
+        assert f"--resume {s.qdir}" in capsys.readouterr().err
+        assert not (s.qdir / "summary.json").exists()
+        assert not (s.qdir / "results.json").exists()
+        no_room.clear()
+        assert queue_hosts.resume(str(s.qdir), False) == 0
+        assert world.started == ["far"]
+        summary = json.loads((s.qdir / "summary.json").read_text())
+        assert summary["result"] == "pass"
+
     def test_ctrl_c_leaves_the_hosts_working(
         self,
         world: World,

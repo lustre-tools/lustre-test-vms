@@ -38,7 +38,6 @@ from . import (
 )
 from .qemu_run import die
 from .queue_base import (
-    LOG,
     STATE,
     SUMMARY,
     _lock,
@@ -46,6 +45,7 @@ from .queue_base import (
     control_values,
     job_shape,
     stop_child,
+    write_whole,
 )
 from .queue_control import (
     LIMITS,
@@ -56,7 +56,7 @@ from .queue_control import (
     note_resumed,
     options_given,
 )
-from .queue_job import read_state
+from .queue_job import dumps, read_state
 from .queue_ops import Ops
 from .queue_plan import (
     QueuePlan,
@@ -787,7 +787,10 @@ def start_queue(
             f"--prefix, or destroy it ({' '.join(taken)})"
         )
     held = _lock(qdir)
-    q.save()
+    try:
+        write_whole(qdir / STATE, dumps(q.state))
+    except OSError as e:
+        die(f"cannot write the queue in {qdir}: {e.strerror}")
     write_exclusions(qdir, plan.exclusions)
     if not args.json:
         plan.show()
@@ -978,12 +981,7 @@ def _run_held(q: Queue) -> int:
             f"Continue with: ltvm suite queue --resume {q.qdir}"
             + (f"\n  or give up: {'; '.join(give_up)}" if give_up else "")
         )
-        print(f"\n{msg}", file=sys.stderr)
-        try:
-            with open(q.qdir / LOG, "a") as f:
-                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-        except OSError:
-            pass
+        q.log(msg)
         return EXIT_ERROR
     finally:
         if q.registration is not None:

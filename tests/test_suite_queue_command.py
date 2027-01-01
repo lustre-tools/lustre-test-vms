@@ -462,6 +462,20 @@ class TestRefused:
         assert queue_command.cmd_suite_queue(_plan(tree, *words)) == 7
         assert ran[0].cfg["snapshots"] is True
 
+    def test_no_room_for_its_state(
+        self,
+        tree: Path,
+        ran: list[sq.Queue],
+        no_room: set[str],
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        no_room.add(queue_base.STATE)
+        words = ["sanity", "--queue-dir", str(tmp_path / "q")]
+        said = _refused(capsys, _plan(tree, *words))
+        assert "No space left on device" in said
+        assert ran == []
+
     def test_directory_in_use(
         self,
         tree: Path,

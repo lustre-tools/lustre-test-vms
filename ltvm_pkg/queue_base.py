@@ -335,6 +335,25 @@ def runner_alive(qdir: Path) -> bool:
     return is_locked(qdir / LOCK)
 
 
+def write_whole(path: Path, text: str) -> None:
+    """Put *text* in the file *path*, all of it or none."""
+    # Two commands can write one file, and two threads of one.
+    me = f"{os.getpid()}.{threading.get_ident()}"
+    tmp = path.with_name(f".{path.name}.{me}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        # A half-written file must not hold the space that the next write
+        # needs.
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 class RunnerFiles:
     """What a runner writes in its directory: a log, which it prints too,
     and its state.  A full filesystem does not end the runner.  It goes
@@ -351,8 +370,8 @@ class RunnerFiles:
         # The files whose last write failed.
         self.unwritten: set[str] = set()
 
-    def log(self, msg: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {msg}"
+    def log(self, msg: str, stamp: bool = True) -> None:
+        line = f"{time.strftime('%H:%M:%S')} {msg}" if stamp else msg
         path = self.directory / self.log_name
         with self.lock:
             self._say(line, sys.stderr if self.use_json else sys.stdout)
@@ -380,22 +399,12 @@ class RunnerFiles:
                 raise
 
     def write(self, name: str, text: str) -> bool:
-        """Put *text* in the file *name*, all of it or none."""
-        # Two commands can write one file, each with its own lock here.
-        me = f"{os.getpid()}.{threading.get_ident()}"
-        tmp = self.directory / f".{name}.{me}.tmp"
+        """Put *text* in the file *name*, all of it or none.  False when
+        the disk is full."""
         with self.lock:
             try:
-                with open(tmp, "w") as f:
-                    f.write(text)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, self.directory / name)
+                write_whole(self.directory / name, text)
             except OSError as e:
-                # A half-written file must not hold the space that the
-                # next write needs.
-                with contextlib.suppress(OSError):
-                    tmp.unlink()
                 if e.errno != errno.ENOSPC:
                     raise
                 if name not in self.unwritten:

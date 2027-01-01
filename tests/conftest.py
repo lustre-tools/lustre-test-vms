@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import os
 import shlex
@@ -309,6 +310,21 @@ def _real_artifacts_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
         return real_open(path, risk, shared)
 
     monkeypatch.setattr(artifact_lock, "open_lock", open_lock)
+
+
+@pytest.fixture
+def no_room(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """The names of the files that the disk has no room for."""
+    names: set[str] = set()
+    replace = os.replace
+
+    def full(src: Any, dst: Any) -> None:
+        if Path(dst).name in names:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", full)
+    return names
 
 
 @pytest.fixture(autouse=True)
