@@ -798,6 +798,10 @@ def require_zfs_modules(vm: VMInfo) -> None:
 _LUSTRE_MOUNTS = (
     'awk \'$3 == "lustre" || $3 == "lustre_tgt" {print $2}\' /proc/mounts'
 )
+# A client's device is NID:/FSNAME, a target's a local disk or dataset.
+_LUSTRE_CLIENTS = (
+    "awk '$3 == \"lustre\" && $1 ~ /:\\// {print $2}' /proc/mounts"
+)
 
 # Unmounts the node's clients without -f, when all their servers answer.
 # `umount -f` of a client waits 10 s for a reference that is never dropped
@@ -836,8 +840,7 @@ UNMOUNT_CLIENTS = (
     "ends $! 50 || { lctl set_param 'mdc.*.active=0' 'osc.*.active=0' "
     ">/dev/null 2>&1 & ends $! 50; exit 0; }; "
     "up || exit 0; "
-    "for m in $(awk '$3 == \"lustre\" && $1 ~ /:\\// {print $2}' "
-    "/proc/mounts | tac); do "
+    f"for m in $({_LUSTRE_CLIENTS} | tac); do "
     'umount "$m" >/dev/null 2>&1 & ends $! 300; done; true )'
 )
 
@@ -849,10 +852,12 @@ _UNLOAD_SCRIPT = (
     # Not on a cluster, where the servers may be going down on another
     # node at the same time.  unmount_clients() has done it there.
     f'if [ -n "$single" ]; then {UNMOUNT_CLIENTS}; fi; '
-    # Reverse mount order, so a client goes before the targets under it.
-    # Forced, as llmountcleanup.sh does.
-    f"mnts=$({_LUSTRE_MOUNTS} | tac); "
-    'for m in $mnts; do umount -f "$m"; done; '
+    # The clients that are left, then the targets, forced as
+    # llmountcleanup.sh does.  The targets together: an MDT waits about
+    # a second for each other target that is already gone.
+    f"for m in $({_LUSTRE_CLIENTS} | tac); do "
+    'umount -f "$m"; done; '
+    f'for m in $({_LUSTRE_MOUNTS} | tac); do umount -f "$m" & done; wait; '
     "lustre_rmmod >/dev/null 2>&1; "
     'echo "unmounted" $all; '
     f'echo "mounted" $({_LUSTRE_MOUNTS}); '

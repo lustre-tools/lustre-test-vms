@@ -733,6 +733,37 @@ class TestUnloadLustre:
         assert "llmountcleanup" not in script
         assert script.index("umount -f") < script.index("lustre_rmmod")
 
+    def test_clients_first_then_the_targets_together(
+        self, tmp_path: Path
+    ) -> None:
+        """An MDT waits for the targets that went before it, so they all
+        have to be under way at once."""
+        mounts, log = tmp_path / "mounts", tmp_path / "log"
+        mounts.write_text(
+            "/dev/vda / ext4 rw 0 0\n"
+            "/dev/vdb /mnt/mds1 lustre_tgt rw 0 0\n"
+            "pool/ost1 /mnt/ost1 lustre rw 0 0\n"
+            "10.0.0.1@tcp:/lustre /mnt/lustre lustre rw 0 0\n"
+        )
+        # Each target's umount ends only once the other has started.
+        script = (
+            "tac() { sed '1!G;h;$!d'; }\nlustre_rmmod() { :; }\n"
+            "[() { case $* in '-d '*) return 0;; *) builtin [ \"$@\";; esac; }\n"
+            f"umount() {{ echo $2 >> {log}; case $2 in *mds1|*ost1) "
+            f"n=0; until builtin [ $(grep -c '[st]1' {log}) = 2 ]; do "
+            "builtin [ $((n += 1)) -lt 500 ] || echo alone; "
+            "builtin [ $n -lt 500 ] || return; sleep 0.01; done;; esac; }\n"
+            + deploy._UNLOAD_SCRIPT.replace("/proc/mounts", str(mounts))
+        )
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, timeout=30
+        )
+        assert "alone" not in r.stdout
+        got = log.read_text().splitlines()
+        assert got[0] == "/mnt/lustre"
+        # The stub's list never shrinks, so the client comes up again.
+        assert {"/mnt/mds1", "/mnt/ost1"} <= set(got[1:])
+
 
 class TestUnmountClients:
     """UNMOUNT_CLIENTS: plain where every server answers, else nothing,

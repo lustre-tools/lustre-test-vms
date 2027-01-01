@@ -41,6 +41,14 @@ stops, but not if a node would refuse the new modules (`fits_kernel()`).
 A node's own unload always forces its clients there, because the servers
 may be going down at the same time.
 
+The targets on a node are then unmounted together.  An MDT waits about a
+second for each other target that is already gone, and more on a Lustre
+without LU-20076.  On one VM with 2 MDTs and 3 OSTs, one after another
+took 3.3 to 7.1 s, and together 0.1 to 0.4 s; on a cluster, where the
+other targets are still up, the order made no difference.  If one hangs,
+the others are still unmounted, and the deploy fails after 180 s as it
+did before.
+
 ## What a deploy keeps of cfg/local.sh
 
 Every deploy streams the staging's stock `cfg/local.sh`
