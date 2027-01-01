@@ -21,7 +21,11 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import build_budget, build_timeout, build_volumes
-from .podman_run import _stderr_matches_cleanup_eof, run_podman_with_cleanup
+from .podman_run import (
+    _stderr_matches_cleanup_eof,
+    end_mark,
+    run_podman_with_cleanup,
+)
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +83,7 @@ def run(
         source = build_volumes.kernel_tree_mount(tree, image)
         mounts = [f"{source}:{at}:ro", *mounts]
     with (
-        tempfile.TemporaryDirectory(prefix="ltvm-built-") as done,
+        end_mark() as end,
         tempfile.TemporaryFile() as output,
         # stderr: with `suite run` stdout carries only the run id.
         build_budget.slot(
@@ -90,10 +94,10 @@ def run(
             out=None if show else sys.stderr,
         ) as slot,
     ):
-        for mount in [*mounts, f"{done}:/ltvm-built"]:
+        for mount in [*mounts, end.mount]:
             cmd += ["-v", mount]
         # The slot runs it under bash, and adds the entrypoint.
-        cmd += [image, "-c", f"{script} && touch /ltvm-built/yes"]
+        cmd += [image, "-c", end.after(script)]
         to: dict[str, Any] = {}
         if not show:
             to = {"stdout": output, "stderr": subprocess.STDOUT}
@@ -108,7 +112,7 @@ def run(
         eof = getattr(r, "cleanup_eof", False) or _stderr_matches_cleanup_eof(
             text
         )
-        if eof and (Path(done) / "yes").exists():
+        if eof and end.reached:
             log.warning(
                 "The %s build finished but podman cleanup exited %d with an "
                 "EOF (macOS podman-machine socket drop); treating it as a "

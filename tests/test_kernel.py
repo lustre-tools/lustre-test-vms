@@ -18,7 +18,6 @@ from ltvm_pkg.kernel_build import (
     _build_config_fragment,
     _build_config_overlay,
     _ensure_container_image,
-    _kernel_outputs_complete,
     _list_lustre_kernel_targets,
     _lustre_target_family,
     _run_kernel_podman,
@@ -1058,89 +1057,35 @@ class TestApplySrpmOverride:
             apply_srpm_override(self._TI, "nohyphen", "6.12-rhel10.0")
 
 
-class TestKernelOutputsComplete:
-    """Artifact presence check used by the cleanup-EOF tolerance path."""
-
-    def _make_complete(self, base: Path) -> None:
-        (base / "vmlinux").write_bytes(b"\x7fELF")
-        (base / "vmlinuz").write_bytes(b"MZ")
-        bt = base / "build-tree"
-        bt.mkdir()
-        (bt / ".config").write_text("CONFIG_FOO=y\n")
-        mod = base / "modules" / "lib" / "modules" / "6.1.0"
-        mod.mkdir(parents=True)
-        (mod / "kernel.ko").write_bytes(b"x")
-
-    def test_complete(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        assert _kernel_outputs_complete(tmp_path)
-
-    def test_missing_vmlinux(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        (tmp_path / "vmlinux").unlink()
-        assert not _kernel_outputs_complete(tmp_path)
-
-    def test_missing_build_tree_config(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        (tmp_path / "build-tree" / ".config").unlink()
-        assert not _kernel_outputs_complete(tmp_path)
-
-    def test_no_modules(self, tmp_path: Path) -> None:
-        self._make_complete(tmp_path)
-        import shutil as _sh
-
-        _sh.rmtree(tmp_path / "modules")
-        (tmp_path / "modules").mkdir()
-        assert not _kernel_outputs_complete(tmp_path)
-
-
 class TestRunKernelPodman:
-    """Wrapper that tolerates cleanup EOF when outputs are on disk."""
+    """A podman that fails after the build (macOS) is told from one that
+    fails in it."""
 
-    def _populate_outputs(self, base: Path) -> None:
-        (base / "vmlinux").write_bytes(b"\x7fELF")
-        (base / "vmlinuz").write_bytes(b"MZ")
-        bt = base / "build-tree"
-        bt.mkdir()
-        (bt / ".config").write_text("CONFIG_FOO=y\n")
-        mod = base / "modules" / "lib" / "modules" / "6.1.0"
-        mod.mkdir(parents=True)
-        (mod / "kernel.ko").write_bytes(b"x")
+    def _run(self, out: Path, reached: bool, eof: bool) -> None:
+        def podman(cmd: list[str], **kw: object) -> MagicMock:
+            assert cmd[-1] == "x.sh && touch /ltvm-built/yes"
+            (mount,) = [a for a in cmd if a.endswith(":/ltvm-built:Z")]
+            if reached:
+                (Path(mount.split(":")[0]) / "yes").touch()
+            return MagicMock(returncode=126, cleanup_eof=eof)
 
-    def test_cleanup_eof_with_outputs_is_success(self, tmp_path: Path) -> None:
-        self._populate_outputs(tmp_path)
-        fake = MagicMock()
-        fake.returncode = 126
-        fake.cleanup_eof = True
-        with patch(
-            "ltvm_pkg.kernel_build.run_podman_with_cleanup", return_value=fake
-        ):
-            _run_kernel_podman(["podman", "run", "foo"], tmp_path)
+        with patch("ltvm_pkg.kernel_build.run_podman_with_cleanup", podman):
+            _run_kernel_podman(["podman", "run", "foo", "-c", "x.sh"], out)
 
-    def test_cleanup_eof_without_outputs_raises(self, tmp_path: Path) -> None:
-        import subprocess as _subprocess
+    def test_cleanup_eof_after_the_build_is_success(
+        self, tmp_path: Path
+    ) -> None:
+        self._run(tmp_path, reached=True, eof=True)
 
-        fake = MagicMock()
-        fake.returncode = 126
-        fake.cleanup_eof = True
-        with patch(
-            "ltvm_pkg.kernel_build.run_podman_with_cleanup", return_value=fake
-        ):
-            with pytest.raises(_subprocess.CalledProcessError):
-                _run_kernel_podman(["podman", "run", "foo"], tmp_path)
-
-    def test_nonzero_without_eof_raises(self, tmp_path: Path) -> None:
-        import subprocess as _subprocess
-
-        self._populate_outputs(tmp_path)
-        fake = MagicMock()
-        fake.returncode = 2
-        fake.cleanup_eof = False
-        with patch(
-            "ltvm_pkg.kernel_build.run_podman_with_cleanup", return_value=fake
-        ):
-            with pytest.raises(_subprocess.CalledProcessError):
-                _run_kernel_podman(["podman", "run", "foo"], tmp_path)
+    @pytest.mark.parametrize("reached,eof", [(False, True), (True, False)])
+    def test_another_failure_raises(
+        self, tmp_path: Path, reached: bool, eof: bool
+    ) -> None:
+        """Whatever files are there: the build before left some too."""
+        for name in ("vmlinux", "vmlinuz"):
+            (tmp_path / name).write_bytes(b"x")
+        with pytest.raises(subprocess.CalledProcessError):
+            self._run(tmp_path, reached, eof)
 
     def test_success_returns(self, tmp_path: Path) -> None:
         fake = MagicMock()

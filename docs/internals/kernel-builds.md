@@ -54,6 +54,15 @@ the whiteouts are all inputs to every kernel's hash.  SRPMs cache under
 `artifacts/<target>/<arch>/cache/` with a Rocky-vault fallback for older
 minors.
 
+Each family has a function in `kernel_build.py` (`_build_kernel_srpm`,
+`_deb`, `_suse`, `_upstream`) that says where its kernel comes from, as a
+`_KernelSource`: the version and so the directory, the inner script and
+its environment, what to download, and what of it decides about a
+rebuild.  Everything else is `_build_from`, once for all: the staleness
+check, the staging directory, the container, and the outputs.  The
+Debian family's version is not known before the build, so a newer
+linux-source in the container does not make its kernel stale.
+
 ## Ownership of the build's files
 
 The container's tar and `rsync -a` run as container root and keep a

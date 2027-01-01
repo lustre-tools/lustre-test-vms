@@ -27,10 +27,7 @@ PACKAGE = Path(module_build.__file__).parent
 SLOT_TAKEN_BY = {
     "module_build.run": "module_build.run",
     "lustre_build._podman_argv": "lustre_build._run_build",
-    "kernel_build._build_kernel_upstream": "kernel_build._run_kernel_podman",
-    "kernel_build._build_kernel_deb": "kernel_build._run_kernel_podman",
-    "kernel_build._build_kernel_suse": "kernel_build._run_kernel_podman",
-    "kernel_build._build_kernel_srpm": "kernel_build._run_kernel_podman",
+    "kernel_build._build_from": "kernel_build._run_kernel_podman",
 }
 NO_SLOT = {
     "image_build._selinux_labels": "reads the image",
