@@ -1407,6 +1407,8 @@ class TestSweep:
             "1@tcp:/lustre /mnt/lustre lustre rw 0 0\n"
         )
         script = (
+            # A Mac has none.
+            "command -v tac > /dev/null || tac() { tail -r; }\n"
             f'umount() {{ echo "$2" >> {log}; case $2 in */ost*) '
             f"until [ $(grep -c ost {log}) = 2 ]; do sleep 0.01; done; esac; "
             f"}}\n{deploy.FORCE_UNMOUNT}"
