@@ -90,12 +90,11 @@ def limit_seconds(usual: float | None, trouble: bool = False) -> float:
 
 def asked_seconds(env: Iterable[str]) -> float | None:
     """How long the run was asked to go on: the DURATION its environment
-    sets (racer, recovery-*-scale; smoke_DURATION for lnet-selftest)."""
+    sets (racer, recovery-*-scale) or smoke_DURATION (lnet-selftest), the
+    longer where it sets both."""
     have = dict(item.partition("=")[::2] for item in env)
-    for name in ("DURATION", "smoke_DURATION"):
-        if have.get(name, "").isdigit():
-            return float(have[name])
-    return None
+    asked = [have.get(name, "") for name in ("DURATION", "smoke_DURATION")]
+    return max((float(s) for s in asked if s.isdigit()), default=None)
 
 
 def _fmt(seconds: float) -> str:
