@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -556,21 +557,26 @@ class TestStreamTree:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Takes longer in total than the limit, but never stalls."""
+        """Takes longer in total than the limit, but never stalls.  The
+        clock is what the guest has read, 0.1 s for 64 KiB, so that a busy
+        host is not a stall."""
+        read = tmp_path / "read"
+        read.write_text("")
+        clock = SimpleNamespace(monotonic=lambda: read.stat().st_size / 10)
+        monkeypatch.setattr(deploy, "time", clock)
         monkeypatch.setattr(deploy, "step_timeout", lambda: 0.6)
         monkeypatch.setattr(deploy, "_CHUNK", 64 * 1024)
         (staging / "big").write_bytes(os.urandom(1 << 20))
         root = tmp_path / "root"
         root.mkdir()
-        # Reads 64 KiB every 0.05s: about 0.8s for the 1 MiB.
+        # Long enough for the watchdog to look a few times.
         slow = (
             "while dd bs=64k count=1 iflag=fullblock status=none "
-            "| grep -qc ''; do sleep 0.05; done"
+            f"| grep -qc ''; do printf . >> {read}; sleep 0.05; done"
         )
-        start = time.monotonic()
         with self._remote(root, script=slow):
             deploy._stream_tree(_make_vm(ip="10.9.8.7"), staging)
-        assert time.monotonic() - start > 0.6
+        assert clock.monotonic() > 2 * 0.6
 
     def test_stall_is_stopped_and_named(
         self,
@@ -826,7 +832,12 @@ class TestUnmountClients:
         flag, now = tmp_path / "inactive", tmp_path / "state"
         now.write_text("state: FULL\n")
         script = (
-            "real=$(command -v sleep)\nsleep() { $real 0.001; }\n"
+            # Waits for what happens and not for a time: a stuck clear has
+            # started, and anything else has ended.
+            "real=$(command -v sleep)\n"
+            "sleep() { : ${first:=$!}; "
+            f"if [ {clear} = ok ] || [ $! != $first ]; then wait $!; else "
+            f"until [ -s {log} ]; do $real 0.01; done; fi; }}\n"
             "tac() { sed '1!G;h;$!d'; }\nping() { :; }\n"
             "lctl() { case $* in\n"
             f"get_param*) cat {now};;\n"
