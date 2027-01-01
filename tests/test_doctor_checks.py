@@ -801,7 +801,7 @@ def test_stale_claim(host: Host, swap: pytest.MonkeyPatch) -> None:
         assert host.doctor(fix=True) == (0, 0, [*said, "  fixed: cleared"])
 
 
-# ── what is about the host's setup ───────────────────────
+# ---- what is about the host's setup ----
 
 
 def _sees(key: str, data: Any) -> Any:
@@ -908,7 +908,7 @@ def test_user_without_subordinate_ids(
         assert host.doctor() == CLEAN
 
 
-# ── the other files' checks ──────────────────────────────
+# ---- the other files' checks ----
 
 
 @pytest.mark.parametrize(
@@ -938,7 +938,7 @@ def test_disk_usage_that_cannot_be_read(
     assert list(vm_commands._check_artifacts_disk_usage()) == []
 
 
-# ── --shmrdma ────────────────────────────────────────────
+# ---- --shmrdma ----
 
 
 def test_shmrdma_is_checked_only_when_asked(host: Host) -> None:

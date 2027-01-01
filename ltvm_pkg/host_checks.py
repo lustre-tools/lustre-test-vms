@@ -79,7 +79,7 @@ def _install(step: str = "") -> str:
     return f"`{'' if is_macos() else 'sudo '}ltvm install{step}`"
 
 
-# ── the setup itself ─────────────────────────────────────
+# ---- the setup itself ----
 
 
 def _look_version(_subnet: str) -> Data:
@@ -134,7 +134,7 @@ def _say_ltvm(data: Data) -> Iterator[Finding]:
         yield advice("ltvm: not in PATH", how=_install())
 
 
-# ── QEMU and KVM ─────────────────────────────────────────
+# ---- QEMU and KVM ----
 
 
 def _look_qemu(arch: str, _subnet: str) -> Data:
@@ -243,7 +243,7 @@ def _say_kvm(data: Data) -> Iterator[Finding]:
         )
 
 
-# ── the network ──────────────────────────────────────────
+# ---- the network ----
 
 NOT_ON_MACOS = {"note": "not required on macOS"}
 
@@ -465,7 +465,7 @@ def _say_vhost_net(data: Data) -> Found:
     return vhost_net.say(data)
 
 
-# ── builds ───────────────────────────────────────────────
+# ---- builds ----
 
 
 def _version_of(tool: str) -> Data:
@@ -542,7 +542,7 @@ def _say_podman_machine(data: Data) -> Iterator[Finding]:
     yield (issue if data["can_grow"] else advice)(text)
 
 
-# ── running VMs without root ─────────────────────────────
+# ---- running VMs without root ----
 
 
 def group_id(name: str) -> int | None:
@@ -589,7 +589,7 @@ def _say_unprivileged(data: Data) -> Iterator[Finding]:
             yield level(f"unprivileged VMs unavailable: {problem}")
 
 
-# ── conveniences, and tools of other commands ────────────
+# ---- conveniences, and tools of other commands ----
 
 
 def _look_completion(_subnet: str) -> Data:
@@ -737,7 +737,7 @@ def _say_export_tools(data: Data) -> Iterator[Finding]:
         )
 
 
-# ── the list ─────────────────────────────────────────────
+# ---- the list ----
 
 
 def _setting(setting: kernel_setting.Setting) -> Check:

@@ -36,7 +36,7 @@ def linux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(host_setup, "_host_qemu_arch", lambda: "x86_64")
 
 
-# ── the list is complete ─────────────────────────────────
+# ---- the list is complete ----
 
 # What install does, and the check that says whether it is there.  A step
 # without one says why.
@@ -107,7 +107,7 @@ def test_every_kernel_setting_has_a_check() -> None:
     assert said == set(host_checks.KERNEL_SETTINGS)
 
 
-# ── what is an issue ─────────────────────────────────────
+# ---- what is an issue ----
 
 
 @pytest.mark.parametrize(
@@ -206,7 +206,7 @@ def test_a_host_an_older_ltvm_set_up_has_no_issue(
     assert "All checks passed." in capsys.readouterr().out
 
 
-# ── install --verify ─────────────────────────────────────
+# ---- install --verify ----
 
 # The keys of `install --verify --json` on Linux before doctor and it
 # had one list.
@@ -313,7 +313,7 @@ def test_windows_runs_the_vms_where_there_is_no_kvm(
         assert data is not None and _levels("kvm", data) == {level}
 
 
-# ── a host that today's install set up ───────────────────
+# ---- a host that today's install set up ----
 
 # What install wrote before the three had one helper, to the byte.
 BOOT_FILES = {
