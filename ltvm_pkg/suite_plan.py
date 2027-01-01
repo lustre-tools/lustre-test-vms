@@ -1021,7 +1021,7 @@ def narrow(
     sels = [*sels, *spec.extra]
     only = _words(vars_["ONLY"]) if "ONLY" in vars_ else None
     if listed is not None:
-        env, suite_only = _take_suite_only(env, spec.suite)
+        env, suite_only = take_suite_var(env, spec.suite, "ONLY")
         if suite_only:
             picked = select(listed, only or [], spec.suite)
             only = picked + framework_only(listed, suite_only)
@@ -1551,18 +1551,21 @@ def siblings(tests: list[str], only: list[str]) -> list[str]:
     return [t for t in ran if t not in only]
 
 
-def _take_suite_only(env: list[str], suite: str) -> tuple[list[str], str]:
-    name = suite.replace("-", "_") + "_ONLY"
-    keys = {name, name.upper()}
+def take_suite_var(
+    env: list[str], suite: str, kind: str
+) -> tuple[list[str], str]:
+    """*env* without <suite>_ONLY or <suite>_EXCEPT (*kind*), and its value
+    there.  The framework honours it in either case."""
+    name = suite.replace("-", "_") + "_" + kind
+    values = {name: "", name.upper(): ""}
     rest = []
-    values = {}
     for item in env:
         k, _, v = item.partition("=")
-        if k in keys:
+        if k in values:
             values[k] = v
         else:
             rest.append(item)
-    return rest, values.get(name, "") or values.get(name.upper(), "")
+    return rest, values[name] or values[name.upper()]
 
 
 def framework_only(tests: list[str], value: str) -> list[str]:
