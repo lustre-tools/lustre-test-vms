@@ -1,0 +1,25 @@
+{
+  "name": "oldc",
+  "nodes": [
+    {
+      "name": "oldc-mds",
+      "roles": [
+        "mgs",
+        "mds"
+      ],
+      "mdt_disks": 1,
+      "ost_disks": 0,
+      "ip": "192.168.100.13"
+    },
+    {
+      "name": "oldc-oss",
+      "roles": [
+        "oss"
+      ],
+      "mdt_disks": 0,
+      "ost_disks": 2,
+      "ip": "192.168.100.14"
+    }
+  ],
+  "owner_id": "pid:4321"
+}

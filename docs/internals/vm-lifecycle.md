@@ -99,6 +99,14 @@ resumes all together.  The manifest's `.info` fields must match before
 anything is stopped.  Design, measurements and the refusals:
 [docs/CLUSTER_SNAPSHOTS.md](../CLUSTER_SNAPSHOTS.md).
 
+## Records from earlier versions
+
+A VM or cluster made by an earlier ltvm works after an update, with
+nothing to convert: a field the record lacks means what ltvm did before
+it had the field, and a command that only reads writes no record.
+`tests/test_old_records.py` holds to that with records of an earlier
+ltvm.  A new field needs a default that fits them.
+
 ## VMs on other hosts
 
 `create --host` and `cluster create --node-host` make them
