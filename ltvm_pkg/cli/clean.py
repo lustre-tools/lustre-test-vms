@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg import build_volumes, podman_gc, podman_store
+from ltvm_pkg import artifact_users, build_volumes, podman_gc, podman_store
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
@@ -171,24 +171,15 @@ def _scan_target(
     keep: int,
     older_than_days: float | None,
     force: bool,
-    referenced: tuple[set[str], list[str]] | None = None,
-    vm_kernels: set[str] | None = None,
-    kernel_refs: tuple[set[str], set[str]] | None = None,
+    users: artifact_users.Users | None = None,
 ) -> _TargetReport | None:
     """Walk artifacts/<target>/<arch>/{kernels,images} and produce a
     report.  Returns None when the target/arch dir doesn't exist.
 
-    ``referenced`` is image_store.referenced_images(), computed here
-    when not given.  While any overlay's backing file is unknown, no
-    image is offered for removal.  ``kernel_refs`` is
-    kernel_store.referenced_kernels(), likewise.
+    *users* is artifact_users.scan(), made here when not given.
     """
     from ltvm_pkg import kernel_store
-    from ltvm_pkg.image_store import (
-        current_image,
-        image_files,
-        referenced_images,
-    )
+    from ltvm_pkg.image_store import current_image, image_files
     from ltvm_pkg.target_config import ARTIFACTS_DIR, DEFAULT_VARIANT
 
     arch_dir = ARTIFACTS_DIR / target / arch
@@ -223,16 +214,8 @@ def _scan_target(
             )
         )
 
-    refs, unknown_refs = (
-        referenced if referenced is not None else referenced_images()
-    )
-    if vm_kernels is None:
-        vm_kernels = _vm_kernel_dirs()
-
-    def _in_use(files: list[Path]) -> bool:
-        return bool(unknown_refs) or any(
-            os.path.realpath(f) in refs for f in files
-        )
+    if users is None:
+        users = artifact_users.scan()
 
     # Resolve declared shorts + protected shorts (default + variant pins)
     # from a TargetConfig.  If the target was removed from yaml, fall
@@ -335,7 +318,7 @@ def _scan_target(
             doomed = [d for d in doomed if d != latest]
 
         for d in doomed:
-            if os.path.realpath(d) in vm_kernels:
+            if users.keeps(d):
                 report.skipped += 1
                 continue
             age = _entry_age_days(d)
@@ -359,12 +342,10 @@ def _scan_target(
     # ---- Kernel files: versioned vmlinuz a rebuild superseded ----
     # Within the kernel dirs that stay; only those no VM records, by
     # path or by identity (kernel_store).
-    if kernel_refs is None:
-        kernel_refs = kernel_store.referenced_kernels()
     for d in on_disk_kernel_dirs:
         if d.name in pruned_kernel_names:
             continue
-        for f in kernel_store.superseded(d, kernel_refs):
+        for f in kernel_store.superseded(d, users):
             age = _file_age_days(f)
             if older_than_days is not None and (
                 age is None or age < older_than_days
@@ -420,7 +401,7 @@ def _scan_target(
                     for f in image_files(idir):
                         if f == current:
                             continue
-                        if _in_use([f]):
+                        if users.keeps(f):
                             report.skipped += 1
                             continue
                         age = _file_age_days(f)
@@ -443,12 +424,7 @@ def _scan_target(
                     continue
 
                 # rmtree of the base dir takes its variant subdirs too.
-                tree_files = [
-                    f
-                    for d in [idir, *(p for p in idir.rglob("*") if p.is_dir())]
-                    for f in image_files(d)
-                ]
-                if _in_use(tree_files):
+                if users.keeps(idir):
                     report.skipped += 1
                     continue
 
@@ -536,21 +512,6 @@ def _scan_templates(days: float) -> _TargetReport:
             for t in Cache().unused(days)
         ],
     )
-
-
-def _vm_kernel_dirs() -> set[str]:
-    """Real paths of the kernel dirs the VMs on this host boot from."""
-    from ltvm_pkg import vm_state
-
-    dirs: set[str] = set()
-    for name in vm_state.VMInfo.all_names():
-        try:
-            kernel = vm_state.VMInfo.load(name).kernel
-        except (vm_state.VMNotFound, ValueError, OSError):
-            continue
-        if kernel:
-            dirs.add(os.path.realpath(Path(kernel).parent))
-    return dirs
 
 
 def _allocated_bytes(paths: list[Path]) -> int:
@@ -835,23 +796,12 @@ def cmd_prune(args: argparse.Namespace) -> int:
         targets = []
         reports.append(_scan_user_zfs(target_arg))
 
-    from ltvm_pkg.image_store import referenced_images
-
-    referenced: tuple[set[str], list[str]] = (
-        referenced_images() if targets else (set(), [])
-    )
-    if referenced[1]:
+    users = artifact_users.scan() if targets else artifact_users.Users()
+    for what in users.unreadable:
         print(
-            f"  WARNING: cannot tell which base image the overlay of "
-            f"{', '.join(referenced[1])} is backed by; keeping every image",
+            f"  WARNING: keeping every image and kernel: cannot read {what}",
             file=sys.stderr,
         )
-    vm_kernels = _vm_kernel_dirs() if targets else set()
-    from ltvm_pkg.kernel_store import referenced_kernels
-
-    kernel_refs: tuple[set[str], set[str]] = (
-        referenced_kernels() if targets else (set(), set())
-    )
     for t in targets:
         for a in _arches_for_target(t, arch_flag):
             r = _scan_target(
@@ -860,9 +810,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 keep=keep,
                 older_than_days=older_than_days,
                 force=force,
-                referenced=referenced,
-                vm_kernels=vm_kernels,
-                kernel_refs=kernel_refs,
+                users=users,
             )
             if r is not None:
                 reports.append(r)
@@ -929,6 +877,11 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 elif c.kind == "fork-template":
                     if busy := Cache().remove_unused(c.path, template_days):
                         raise OSError(busy)
+                # Sizing a large tree takes a while: a VM may be new.
+                elif c.kind.startswith(
+                    ("kernel", "image")
+                ) and artifact_users.scan().keeps(c.path):
+                    raise OSError("a VM has started to use it")
                 elif c.path.is_dir() and not c.path.is_symlink():
                     podman_rmtree(c.path)
                 else:

@@ -37,6 +37,17 @@ _TARGET_FLAG_DEST = "_target_flag"
 _EXTRA_POSITIONALS_DEST = "_extra_positionals"
 
 
+def add_force_removal_arg(subparser: argparse.ArgumentParser) -> None:
+    """--force of the commands that remove a target's local artifacts."""
+    subparser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Remove local artifacts even though stopped VMs use them: "
+        "those VMs can never be started again.  Never under a running VM.",
+    )
+
+
 def _add_target_arg(
     subparser: argparse.ArgumentParser,
     *,

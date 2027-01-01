@@ -536,9 +536,9 @@ def _isolate_vm_state(_scratch_base: Path) -> object:
             new=_returns(_scratch(_scratch_base, "refusals") / "log.jsonl"),
         ),
         patch("ltvm_pkg.bridge_addresses.enabled", return_value=False),
-        # `ltvm clean` reads every overlay's backing file
-        # (image_store.referenced_images); the host's VMs must not
-        # decide what a test may prune.
+        # What removes artifacts reads every overlay's backing file
+        # (artifact_users); the host's VMs must not decide what a test
+        # may prune.
         patch(
             "ltvm_pkg.vm_state.OVERLAYS", _scratch(_scratch_base, "overlays")
         ),
@@ -1056,13 +1056,12 @@ def _neutralize_orphan_builds() -> object:
 def _neutralize_host_clean_state() -> object:
     """Keep the host's VMs, disk and image files out of clean and builds.
 
-    `ltvm clean` lists the host's idle VMs and protects their kernels,
-    builds warn on a nearly full disk, and an image build prunes the
-    image files no overlay on the host uses.  Each has its own tests.
+    `ltvm clean` lists the host's idle VMs, builds warn on a nearly full
+    disk, and an image build prunes the image files no overlay on the
+    host uses.  Each has its own tests.
     """
     with (
         patch("ltvm_pkg.cli.clean._idle_vms", new=_returns([])),
-        patch("ltvm_pkg.cli.clean._vm_kernel_dirs", new=_returns(set())),
         patch("ltvm_pkg.cli.build._warn_low_disk", new=_returns()),
         patch("ltvm_pkg.image_build.prune_superseded", new=_returns(0)),
     ):

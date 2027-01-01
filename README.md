@@ -515,6 +515,12 @@ asset in flight, and one bar for the whole set with its rate and ETA.
 
 Off a TTY (CI, a pipe, a log file) it prints one line per asset instead.
 
+`clean`, `delete` and `fetch --replace` refuse while a VM uses an image
+or a kernel they would remove, and name the VMs: a VM's root disk holds
+only what differs from its image, so it is lost with the image.
+`--force` (for `fetch`, `--break-vms`) goes ahead under stopped VMs,
+which then cannot be started again, and never under a running one.
+
 `cluster` sub-actions (each takes `--help`):
 
 ```

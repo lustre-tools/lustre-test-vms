@@ -45,9 +45,12 @@ class Cache:
             128 * disk_floor.GIB, shutil.disk_usage(self.root).total // 4
         )
 
+    def lock_path(self, key: str) -> Path:
+        return self.root / f".{key}.lock"
+
     def lock(self, key: str, mode: int) -> IO[str] | None:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        f = (self.root / f".{key}.lock").open("a")
+        f = self.lock_path(key).open("a")
         try:
             fcntl.flock(f, mode | fcntl.LOCK_NB)
         except BlockingIOError:
