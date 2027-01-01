@@ -17,6 +17,7 @@ import platform
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -89,9 +90,10 @@ def _stdout_to_stderr(on: bool) -> Iterator[None]:
         os.close(saved)
 
 
-class _HeldError:
+class _HeldError(threading.local):
     """A stderr that holds back an "error: ..." print until the next
-    write, so that died_as_error can take the one that die() exits on."""
+    write, so that died_as_error can take the one that die() exits on.
+    Each thread has its own held text."""
 
     def __init__(self, err: Any) -> None:
         self._err = err
@@ -102,7 +104,8 @@ class _HeldError:
 
     def release(self) -> None:
         held, self.held = self.held, ""
-        self._err.write(held)
+        if held:
+            self._err.write(held)
 
     def write(self, text: str) -> int:
         # print() writes its newline separately.
@@ -118,12 +121,18 @@ class _HeldError:
 @contextlib.contextmanager
 def died_as_error() -> Iterator[None]:
     """Raise the error that a die() in the block exits on as a
-    CommandError, unprinted, for a caller that has more to say."""
+    CommandError, unprinted, for a caller that has more to say.
+
+    Inside another one it leaves sys.stderr alone, so threads can each
+    have one while the thread that started them is in its own."""
     from ltvm_pkg.vm_state import CommandError
 
-    err: Any = _HeldError(sys.stderr)
+    now = sys.stderr
+    err: Any = now if isinstance(now, _HeldError) else _HeldError(now)
+    err.release()
+    ours = contextlib.nullcontext if err is now else contextlib.redirect_stderr
     try:
-        with contextlib.redirect_stderr(err):
+        with ours(err):
             yield
     except SystemExit as e:
         msg, err.held = err.held, ""

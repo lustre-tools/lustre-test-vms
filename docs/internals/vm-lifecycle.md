@@ -147,6 +147,9 @@ hold the VM's lock:
   that runs is left alone, whoever has claimed it, also when it goes down
   a moment later: its lock was not taken.  One that is powered off is
   powered on.
+  Several are launched one after another and boot at the same time, each
+  waited for in a thread of its own.  A launch that fails ends the
+  launches, not the boots before it, and one error has all the failures.
 - A snapshot or restore of the root disk, and `reimage`, through
   `_while_stopped`: it stops the VM for the change and starts it again,
   also when the change fails, if it was running and powered on.  The VM's

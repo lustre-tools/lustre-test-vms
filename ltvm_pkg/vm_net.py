@@ -1258,8 +1258,11 @@ def wait_for_ssh(
     # take tens of seconds, and it is silent otherwise.  stderr, so
     # --json callers still get a clean stdout.
     more = ", longer while its console shows it booting" if vm else ""
+    on = f"{vm.name} at {ip}" if vm else ip
+    # Each line is one write, as several VMs are waited for in threads.
     print(
-        f"waiting for ssh on {ip} (up to {max_wait}s{more})...",
+        f"waiting for ssh on {on} (up to {max_wait}s{more})...\n",
+        end="",
         file=sys.stderr,
         flush=True,
     )
@@ -1283,7 +1286,8 @@ def wait_for_ssh(
                 stretched = True
                 print(
                     f"  {vm.name} is still booting (its console is moving); "
-                    f"waiting up to {ssh_wait_cap(max_wait)}s",
+                    f"waiting up to {ssh_wait_cap(max_wait)}s\n",
+                    end="",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1331,7 +1335,7 @@ def wait_for_ssh(
     elapsed = int(time.monotonic() - start)
     detail = f"; last ssh error: {last}" if last else ""
     die(
-        f"SSH not ready after {elapsed}s on {ip}{detail}\n"
+        f"SSH not ready after {elapsed}s on {on}{detail}\n"
         f"  if the guest is still booting, set LTVM_SSH_TIMEOUT to wait "
         f"longer{_quiet_boot_hint(vm)}"
     )

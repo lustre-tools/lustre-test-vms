@@ -12,6 +12,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterator
@@ -2420,27 +2421,56 @@ def _start_vms(
     of those it started.  The caller has them in hand, and holds the room
     of the *kept* ones (keep_room).
 
+    They are launched one after another and boot at the same time.  When
+    a launch fails, the ones before it are still waited for.  The errors
+    of all are raised as one.
+
     The one place where an existing VM's QEMU is launched, but for memory
     snapshots (mem_snapshot), which load its RAM as well.
     """
+    from .cli.util import died_as_error
+
     started = set()
-    for vm in vms:
-        name = vm.name
-        # Short-circuit when already running: launch_qemu also detects
-        # this and prints "already running" to stderr, but the
-        # subsequent provision/seed/"started" calls here would still
-        # run, producing a contradictory "already running ... started"
-        # log.  Gate the whole post-launch sequence on a real launch.
-        if name in leave or not _down(vm):
-            print(f"{name}: already running")
-            continue
-        if is_running(vm):
-            vm_power.on(vm)
+    failed: list[BaseException] = []
+
+    def finish(vm: VMInfo) -> None:
+        try:
+            with died_as_error():
+                _finish_boot(vm, register_first=True)
+        except (Exception, SystemExit) as e:  # raised below
+            failed.append(e)
         else:
-            launch_qemu(vm, wait_seconds=wait, kept=name in kept)
-        _finish_boot(vm, register_first=True)
-        print(f"started {name}")
-        started.add(name)
+            started.add(vm.name)
+            print(f"started {vm.name}\n", end="", flush=True)
+
+    boots = []
+    with died_as_error():
+        for vm in vms:
+            # Not left to launch_qemu, which also sees that it runs: the
+            # rest would follow, and say that it was started.
+            if vm.name in leave or not _down(vm):
+                print(f"{vm.name}: already running")
+                continue
+            try:
+                with died_as_error():
+                    if is_running(vm):
+                        vm_power.on(vm)
+                    else:
+                        launch_qemu(vm, wait_seconds=wait, kept=vm.name in kept)
+            except (Exception, SystemExit) as e:  # raised below
+                failed.append(e)
+                break
+            # A daemon, or a Ctrl-C would wait until all have booted.
+            boot = threading.Thread(target=finish, args=(vm,), daemon=True)
+            boot.start()
+            boots.append(boot)
+        for boot in boots:
+            boot.join()
+    if len(failed) == 1:
+        raise failed[0]
+    if failed:
+        code = getattr(failed[0], "exit_code", EXIT_ERROR)
+        raise CommandError("\n".join(map(str, failed)), code)
     of = _clusters()
     power_api.refresh(sorted({of[vm.name] for vm in vms if vm.name in of}))
     return started

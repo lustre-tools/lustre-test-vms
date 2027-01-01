@@ -9,12 +9,17 @@ here through main(), as a user or another ltvm runs them.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -141,6 +146,110 @@ def _ltvm(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     rc = load_ltvm().main()
     assert isinstance(rc, int)
     return rc
+
+
+@pytest.fixture
+def three(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """VMs v1 to v3 of cluster co1, none running: what was launched, and
+    what to raise for a VM's launch or boot."""
+    monkeypatch.setattr(rootless, "ready", lambda: True)
+    monkeypatch.setattr(vm_commands.power_api, "refresh", lambda names: None)
+    monkeypatch.setattr(
+        vm_commands, "room_for", lambda *a, **kw: contextlib.nullcontext()
+    )
+    for n in ("v1", "v2", "v3"):
+        VMInfo(name=n, ip=f"192.0.2.{n[1]}", created=1).save()
+    nodes = [{"name": n, "roles": ["client"]} for n in ("v1", "v2", "v3")]
+    ClusterInfo("co1", nodes).save()
+    got: dict[str, Any] = {"launched": [], "launch": {}, "boot": {}}
+
+    def launch(vm: VMInfo, **_kw: Any) -> None:
+        if vm.name in got["launch"]:
+            qemu_run.die(got["launch"][vm.name])
+        got["launched"].append(vm.name)
+
+    def finish(vm: VMInfo, **_kw: Any) -> None:
+        if vm.name in got["boot"]:
+            got["boot"][vm.name]()
+
+    monkeypatch.setattr(vm_commands, "launch_qemu", launch)
+    monkeypatch.setattr(vm_commands, "_finish_boot", finish)
+    return got
+
+
+SEVERAL = [["start", "v1", "v2", "v3"], ["cluster", "start", "co1"]]
+
+
+@pytest.mark.parametrize("argv", SEVERAL)
+def test_several_boot_at_the_same_time(
+    argv: list[str],
+    three: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Each was waited for before the next one was launched."""
+    meet = threading.Barrier(3, timeout=10)
+    three["boot"] = dict.fromkeys(("v1", "v2", "v3"), meet.wait)
+    assert _ltvm(monkeypatch, argv) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert sorted(out) == ["started v1", "started v2", "started v3"]
+
+
+@pytest.mark.parametrize("argv", SEVERAL)
+def test_one_error_has_every_vm_that_did_not_start(
+    argv: list[str],
+    three: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    both = threading.Barrier(2, timeout=10)
+
+    def dies(name: str) -> None:  # as die() does, at the same moment
+        print(f"error: no ssh on {name}", file=sys.stderr)
+        both.wait()
+        sys.exit(4)
+
+    three["boot"] = {n: partial(dies, n) for n in ("v1", "v3")}
+    assert _ltvm(monkeypatch, [*argv, "--json"]) == 4
+    out, err = capsys.readouterr()
+    assert out.splitlines() == ["started v2"]
+    assert sorted(json.loads(err)["error"].splitlines()) == [
+        "no ssh on v1",
+        "no ssh on v3",
+    ]
+
+
+def test_a_failed_launch_ends_the_launches_not_the_boots(
+    three: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    three["launch"] = {"v2": "no room for v2"}
+    three["boot"] = {"v1": lambda: time.sleep(0.05)}
+    assert _ltvm(monkeypatch, SEVERAL[0]) == 1
+    assert three["launched"] == ["v1"]
+    assert capsys.readouterr() == ("started v1\n", "error: no room for v2\n")
+
+
+def test_an_interrupt_does_not_wait_for_the_boots(
+    three: dict[str, Any],
+) -> None:
+    done = threading.Event()
+
+    def boot() -> None:
+        main = threading.main_thread().ident
+        assert main is not None
+        time.sleep(0.2)  # until it waits
+        signal.pthread_kill(main, signal.SIGINT)
+        done.wait(20)
+
+    three["boot"] = {"v1": boot}
+    began = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        vm_commands.cmd_start(argparse.Namespace(names=["v1"]))
+    took = time.monotonic() - began
+    done.set()
+    assert took < 10
 
 
 @pytest.mark.parametrize("state", ["", "running", vm_power.OFF])
@@ -658,5 +767,5 @@ def test_one_place_starts_an_existing_vm() -> None:
     ]
     assert [line for name, line in calls if name == "vm_commands.py"] == [
         "launch_qemu(vm, wait_seconds=wait_seconds)",  # a new VM
-        "launch_qemu(vm, wait_seconds=wait, kept=name in kept)",
+        "launch_qemu(vm, wait_seconds=wait, kept=vm.name in kept)",
     ]
