@@ -377,7 +377,9 @@ lists the configure flags and the two QEMU patches).  `ltvm install` and
 pinned in `ltvm_pkg/host_setup.py` (`_QEMU_MACOS_SHA256`), unpack it
 under `/opt/qemu/macos-<version>` and point
 `/opt/qemu/bin/qemu-system-aarch64` at it; Homebrew's QEMU stays for
-x86_64 guests and `qemu-img`.  It carries the few Homebrew libraries
+x86_64 guests and `qemu-img`.  A QEMU that you put there yourself is
+replaced by `ltvm install --qemu` only, never by a full install, an
+update or `doctor --fix`.  ltvm's carries the few Homebrew libraries
 it loads, so it runs without them.  Guest RAM is POSIX shared memory
 (`memory-backend-shm`) instead of a memfd, and the daemon runs on
 kqueue and pipes (`shmrdma/daemon/plat_macos.h`).  `--host-node` does

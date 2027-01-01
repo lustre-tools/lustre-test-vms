@@ -332,10 +332,13 @@ def host_checks(arch: str | None = None) -> list[Req]:
         )
     elif is_macos():
         # Homebrew's QEMU has no vhost-user; ltvm publishes one that does
-        from .host_setup import install_qemu_macos_vhost
+        from . import host_setup
 
-        reinstall = "install ltvm's QEMU for macOS"
-        qemu_fix = install_qemu_macos_vhost
+        if own := host_setup.qemu_macos_users_own():
+            reinstall = f"{own} {host_setup.NOT_LTVMS_QEMU}"
+        else:
+            reinstall = "install ltvm's QEMU for macOS"
+            qemu_fix = host_setup.install_qemu_macos_vhost
 
     def _recheck(cap: str) -> Callable[[], bool] | None:
         if qemu_fix is None:

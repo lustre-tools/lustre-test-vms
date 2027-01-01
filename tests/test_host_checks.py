@@ -22,7 +22,7 @@ from ltvm_pkg import (
     kernel_setting,
     vhost_net,
 )
-from ltvm_pkg.findings import ADVICE, FACT, ISSUE
+from ltvm_pkg.findings import ADVICE, FACT, ISSUE, settle
 
 NET = "192.168.100"
 
@@ -480,6 +480,36 @@ def test_the_qemu_on_path_is_the_one_looked_at(
     monkeypatch.setattr(host_setup, "_run_quiet", lambda cmd, **k: r)
     data = host_checks.verify(NET)["qemu_aarch64"]
     assert (data["version"], data["binary"]) == ("9.1.0", str(distros))
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_a_mac_without_qemu_is_one_issue(
+    monkeypatch: pytest.MonkeyPatch,
+    real_host_checks: Callable[..., None],
+    tmp_path: Path,
+    works: bool,
+) -> None:
+    """Regression: two checks said it, and after the repair of one of them
+    worked, the other still counted as not fixed."""
+    real_host_checks("qemu_aarch64", "macos_qemu")
+    monkeypatch.setattr(host_checks, "is_macos", lambda: True)
+    monkeypatch.setattr(host_setup, "_host_qemu_arch", lambda: "aarch64")
+    monkeypatch.setattr(host_setup, "qemu_macos_users_own", lambda: None)
+    monkeypatch.setattr(host_setup, "qemu_macos_outdated", lambda: None)
+    monkeypatch.setattr(host_checks, "hvf_el2_supported", lambda: True)
+    monkeypatch.setattr(host_checks, "qemu_supports_hvf_vgic", lambda b: True)
+    binary = tmp_path / "qemu-system-aarch64"
+    monkeypatch.setattr(
+        host_checks, "qemu_binary_for_arch", lambda arch: str(binary)
+    )
+    install = binary.touch if works else lambda: None
+    monkeypatch.setattr(host_setup, "install_qemu_macos_vhost", install)
+    said: list[str] = []
+    found = (
+        f for f in host_checks.findings(NET) if "QEMU x86_64" not in f.lines[0]
+    )
+    assert settle(found, True, say=said.append) == (1, 0 if works else 1)
+    assert "QEMU aarch64: not installed" in said
 
 
 # ---- a host that today's install set up ----

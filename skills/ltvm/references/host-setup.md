@@ -32,8 +32,9 @@ A kernel build on a Mac needs a podman machine with 8192 MiB of memory.
 `ltvm doctor` reports a smaller one with the commands that enlarge it, and
 `./ltvm install` does it when nothing is using the machine.
 
-On a capable Mac, `ltvm doctor` flags an older QEMU. Run
-`ltvm doctor --fix` to install the current bundle from GitHub.
+On a Mac, `ltvm doctor` has a note about an older QEMU. Run
+`ltvm doctor --fix` to install the current bundle from GitHub. It leaves
+a QEMU that the user built; `ltvm install --qemu` replaces that one.
 Use `ltvm vm exec <vm> -- ls -l /dev/kvm` to check the guest.
 
 **macOS** has the shared layout too, once `./ltvm install` has set it

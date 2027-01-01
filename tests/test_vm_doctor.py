@@ -107,8 +107,19 @@ def _a_mac() -> Iterator[None]:
 
 
 @pytest.fixture
-def macos_qemu(real_host_checks: Callable[..., None]) -> None:
+def macos_qemu(
+    real_host_checks: Callable[..., None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    """The aarch64 QEMU that VMs here run on."""
+    binary = tmp_path / "qemu-system-aarch64"
+    binary.touch()
+    monkeypatch.setattr(
+        "ltvm_pkg.host_checks.qemu_binary_for_arch", lambda arch: str(binary)
+    )
     real_host_checks("macos_qemu")
+    return str(binary)
 
 
 def _make_args(fix: bool = False) -> argparse.Namespace:
@@ -312,16 +323,14 @@ def test_doctor_qemu_unsupported_host(
 )
 def test_doctor_checks_and_repairs_selected_qemu_for_nesting(
     doctor_env: dict,
-    macos_qemu: None,
+    macos_qemu: str,
     capsys: pytest.CaptureFixture[str],
     fix: bool,
     supported_after_fix: bool,
 ) -> None:
-    binary = "/custom/qemu/bin/qemu-system-aarch64"
     with (
         _a_mac(),
         patch("ltvm_pkg.host_checks.hvf_el2_supported", return_value=True),
-        patch("ltvm_pkg.host_checks.qemu_binary_for_arch", return_value=binary),
         patch(
             "ltvm_pkg.host_checks.qemu_supports_hvf_vgic",
             side_effect=[False, supported_after_fix],
@@ -331,13 +340,15 @@ def test_doctor_checks_and_repairs_selected_qemu_for_nesting(
         rc = vm_commands.cmd_doctor(_make_args(fix=fix))
     output = capsys.readouterr().out
     assert (
-        f"nested virtualization needs QEMU 11.1 or newer at {binary}" in output
+        f"nested virtualization needs QEMU 11.1 or newer at {macos_qemu}"
+        in output
     )
     assert install.call_count == int(fix)
     assert check.call_count == 1 + int(fix)
-    assert all(call.args == (binary,) for call in check.call_args_list)
+    assert all(call.args == (macos_qemu,) for call in check.call_args_list)
     assert ("fixed: installed QEMU" in output) is supported_after_fix
-    assert (rc == 0) is supported_after_fix
+    # Its VMs run, so that alone is no reason to exit 1.
+    assert (rc == 0) is (supported_after_fix or not fix)
 
 
 @pytest.mark.parametrize(
@@ -364,14 +375,14 @@ def test_doctor_says_whether_a_mac_can_fork(
 @pytest.mark.parametrize(
     ("fix", "after_fix", "ok"),
     [
-        (False, "ltvm's 0.0.0-1", False),
+        (False, "ltvm's 0.0.0-1", True),
         (True, None, True),
         (True, "ltvm's 0.0.0-1", False),
     ],
 )
 def test_doctor_reports_and_updates_an_outdated_macos_qemu(
     doctor_env: dict,
-    macos_qemu: None,
+    macos_qemu: str,
     capsys: pytest.CaptureFixture[str],
     fix: bool,
     after_fix: str | None,
@@ -398,12 +409,12 @@ def test_doctor_reports_and_updates_an_outdated_macos_qemu(
 @pytest.mark.parametrize("nesting", [False, True])
 def test_doctor_fix_leaves_the_users_own_macos_qemu(
     doctor_env: dict,
-    macos_qemu: None,
+    macos_qemu: str,
     capsys: pytest.CaptureFixture[str],
     nesting: bool,
 ) -> None:
     """Regression: --fix replaced a QEMU the user built into ltvm's
-    prefix.  Too old for nested KVM is an issue; not ltvm's is not."""
+    prefix."""
     own = Path("/opt/qemu/bin/qemu-system-aarch64")
     with (
         _a_mac(),
@@ -417,7 +428,7 @@ def test_doctor_fix_leaves_the_users_own_macos_qemu(
         rc = vm_commands.cmd_doctor(_make_args(fix=True))
     install.assert_not_called()
     assert f"{own} is not one ltvm installed" in capsys.readouterr().out
-    assert (rc == 0) is not nesting
+    assert rc == 0
 
 
 # ── clean ─────────────────────────────────────────────────

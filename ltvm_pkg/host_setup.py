@@ -1215,15 +1215,23 @@ def _socket_vmnet_daemon_loaded() -> bool:
 
 
 def socket_vmnet_reachable() -> bool:
-    """Return True if the socket_vmnet socket exists and is a UNIX socket."""
-    import stat as _stat
+    """Whether socket_vmnet listens on its socket.  The file alone says
+    nothing: it stays when the daemon is gone."""
+    import socket
 
-    sock = socket_vmnet_socket_path()
-    try:
-        mode = sock.stat().st_mode
-        return _stat.S_ISSOCK(mode)
-    except (OSError, TypeError):
-        return False
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(2)
+        try:
+            s.connect(str(socket_vmnet_socket_path()))
+            return True
+        except PermissionError:
+            # It may still serve VMs that run as root.
+            return (
+                _socket_vmnet_daemon_loaded()
+                or not SOCKET_VMNET_PLIST_PATH.exists()
+            )
+        except OSError:
+            return False
 
 
 def install_socket_vmnet_launchd_macos(force: bool = False) -> None:
@@ -2182,6 +2190,9 @@ def qemu_macos_outdated() -> str | None:
     return str(binary.resolve()) if _is_homebrew_qemu(binary) else None
 
 
+NOT_LTVMS_QEMU = "is not one ltvm installed (`ltvm install --qemu` replaces it)"
+
+
 def qemu_macos_users_own() -> Path | None:
     """The aarch64 QEMU in QEMU_PREFIX on an Apple Silicon Mac, when it
     is neither ltvm's nor Homebrew's: one the user put there."""
@@ -2213,8 +2224,11 @@ def _qemu_macos_problem(binary: Path) -> str | None:
     )
 
 
-def install_qemu_macos_vhost(force: bool = False) -> None:
+def install_qemu_macos_vhost(force: bool = False, asked: bool = False) -> None:
     """Install ltvm's macOS QEMU and make it QEMU_PREFIX's aarch64 QEMU.
+
+    One that the user put there is replaced only if they *asked* for
+    QEMU to be installed: never by a repair or an update.
 
     The tarball is self-contained (its Homebrew dylibs are bundled under
     lib/) and unpacks into qemu_macos_dir(); bin/qemu-system-aarch64
@@ -2228,6 +2242,9 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
             "Homebrew's (no --shmrdma or --nic shmnet on this Mac)"
         )
         return
+    own = qemu_macos_users_own()
+    if own and not asked:
+        raise RuntimeError(f"left as it is: {own} {NOT_LTVMS_QEMU}")
     dest = qemu_macos_dir()
     target = dest / "bin" / "qemu-system-aarch64"
     works = target.is_file() and _qemu_macos_problem(target) is None
@@ -2308,16 +2325,20 @@ def install_qemu_macos_vhost(force: bool = False) -> None:
     )
 
 
-def install_qemu_macos(force: bool = False) -> None:
+def install_qemu_macos(force: bool = False, asked: bool = False) -> None:
     """Install QEMU on macOS: Homebrew's, and ltvm's own aarch64 QEMU
     on Apple Silicon (install_qemu_macos_vhost)."""
+    own = None if asked else qemu_macos_users_own()
     existing = _qemu_installed_version()
     if existing and not force:
         log.info("QEMU %s already installed", existing)
     else:
-        _install_brew_qemu_macos()
+        _install_brew_qemu_macos(keep=own)
+    if own:
+        log.info("left as it is: %s %s", own, NOT_LTVMS_QEMU)
+        return
     try:
-        install_qemu_macos_vhost(force=force)
+        install_qemu_macos_vhost(force=force, asked=asked)
     except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
         log.warning(
             "ltvm's QEMU for macOS was not installed, so --shmrdma and "
@@ -2327,8 +2348,9 @@ def install_qemu_macos(force: bool = False) -> None:
         )
 
 
-def _install_brew_qemu_macos() -> None:
-    """Link Homebrew's QEMU (installing it if needed) into QEMU_PREFIX."""
+def _install_brew_qemu_macos(keep: Path | None = None) -> None:
+    """Link Homebrew's QEMU (installing it if needed) into QEMU_PREFIX,
+    but for *keep*, which is the user's."""
     brew_prefix = _brew_qemu_prefix()
 
     if not brew_prefix:
@@ -2354,7 +2376,7 @@ def _install_brew_qemu_macos() -> None:
         link = QEMU_PREFIX / "bin" / tool
         # ltvm's own QEMU stays until install_qemu_macos_vhost has its
         # replacement, whose download may fail.
-        if src.exists() and not _qemu_macos_release(link):
+        if link != keep and src.exists() and not _qemu_macos_release(link):
             _sudo_run(["rm", "-f", str(link)], quiet=True)
             _sudo_run(["ln", "-s", str(src), str(link)], quiet=True)
 
@@ -3645,7 +3667,7 @@ def _run_setup_macos(
         )
 
     if "qemu" in active:
-        install_qemu_macos(force=force)
+        install_qemu_macos(force=force, asked=not all_steps)
         install_image_tools_macos(force=force)
         from ltvm_pkg import vm_claim
 

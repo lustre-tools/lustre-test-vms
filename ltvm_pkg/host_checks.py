@@ -179,7 +179,17 @@ def _say_qemu(arch: str, data: Data) -> Iterator[Finding]:
             + (f" at {where}" if where else "")
         )
     elif own_arch:
-        yield issue(f"QEMU {arch}: not installed", how=_install(" --qemu"))
+        # On an Intel Mac there is no QEMU of ltvm's to install.
+        repair = partial(
+            _replace_macos_qemu,
+            lambda: not Path(qemu_binary_for_arch(arch)).exists(),
+            "QEMU",
+        )
+        yield issue(
+            f"QEMU {arch}: not installed",
+            how=_install(" --qemu"),
+            repair=repair if is_macos() and arch == "aarch64" else None,
+        )
     else:
         yield fact(
             f"QEMU {arch}: not installed (optional, for cross-arch targets)"
@@ -189,8 +199,10 @@ def _say_qemu(arch: str, data: Data) -> Iterator[Finding]:
 def _look_macos_qemu(_subnet: str) -> Data | None:
     if not is_macos():
         return None
-    own = host_setup.qemu_macos_users_own()
     binary = qemu_binary_for_arch("aarch64")
+    if not Path(binary).exists():
+        return None  # qemu_aarch64 says it
+    own = host_setup.qemu_macos_users_own()
     return {
         "binary": binary,
         "own": str(own) if own else None,
@@ -201,6 +213,7 @@ def _look_macos_qemu(_subnet: str) -> Data | None:
 
 
 def _say_macos_qemu(data: Data) -> Iterator[Finding]:
+    """Advice: VMs run on an older one, without what it lacks."""
     own, how = data["own"], _install(" --qemu")
     newest = host_setup.QEMU_MACOS_VERSION
     if data["no_nesting"]:
@@ -210,9 +223,9 @@ def _say_macos_qemu(data: Data) -> Iterator[Finding]:
         )
         if own:
             left = f"{own} is not one ltvm installed, so doctor leaves it"
-            yield issue(line, how=f"{left}; {how} replaces it")
+            yield advice(line, how=f"{left}; {how} replaces it")
             return
-        yield issue(
+        yield advice(
             line,
             how=f"{how} installs ltvm's macOS bundle from GitHub",
             repair=partial(
@@ -229,7 +242,7 @@ def _say_macos_qemu(data: Data) -> Iterator[Finding]:
             f"({how} replaces it with ltvm's {newest})"
         )
     elif data["outdated"]:
-        yield issue(
+        yield advice(
             f"QEMU for aarch64 guests is {data['outdated']}; this ltvm "
             f"installs {newest}",
             how=how,
