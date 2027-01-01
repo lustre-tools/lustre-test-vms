@@ -15,10 +15,12 @@ import pytest
 from ltvm_pkg import (
     host_checks,
     host_setup,
+    interrupts,
     priv,
     qemu_run,
     rootless,
     vm_commands,
+    vm_create,
     vm_net,
 )
 from ltvm_pkg.cli import cluster as cli_cluster
@@ -620,10 +622,11 @@ class TestAnotherDirectorysTap:
         self, tmp_vmdir: Path, running_qemu: Any, deleted: list[str]
     ) -> None:
         vm = self._vm(tmp_vmdir, running_qemu)
-        vm_commands._rollback_launch_failure(vm)
+        with interrupts.handled():
+            vm_create._undo([vm], vm_commands.Boots())
         assert not vm.info_path.exists()
         # The extra NIC's TAP is nobody else's.
-        assert deleted == [vm.extra_nics()[0][2]]
+        assert set(deleted) == {vm.extra_nics()[0][2]}
 
     def test_destroy(
         self, tmp_vmdir: Path, running_qemu: Any, deleted: list[str]
@@ -909,7 +912,7 @@ class TestVmPrivileges:
         with (
             patch.object(cli_util.os, "geteuid", return_value=0),
             patch.object(rootless, "drop_to_sudo_user") as drop,
-            patch("ltvm_pkg.vm_commands.cmd_create"),
+            patch("ltvm_pkg.vm_create.cmd_create"),
         ):
             cli_setup.cmd_create(
                 argparse.Namespace(

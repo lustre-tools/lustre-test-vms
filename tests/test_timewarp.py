@@ -41,6 +41,7 @@ from ltvm_pkg import (
     timewarp,
     vm_claim,
     vm_commands,
+    vm_create,
 )
 from ltvm_pkg.queue_job import Job, read_state
 from ltvm_pkg.vm_state import VMInfo
@@ -139,7 +140,7 @@ def test_default_create(
 ) -> None:
     args = ltvm.build_parser().parse_args(["create", "co40-timewarp", "rocky9"])
     with _create_env(tmp_vmdir) as env:
-        vm_commands.cmd_create(args)
+        vm_create.cmd_create(args)
     env["launch"].assert_called_once()
     vm = VMInfo.load(args.name)
     assert not vm.kernel_args

@@ -1,4 +1,4 @@
-"""Phase-scoped tests for cmd_create in ltvm_pkg/vm_commands.py.
+"""Phase-scoped tests for cmd_create in ltvm_pkg/vm_create.py.
 
 cmd_create is ~350 lines spanning disk allocation, networking, kernel
 resolution, QEMU launch, SSH provisioning, VMInfo persistence, and
@@ -37,7 +37,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_commands
+from ltvm_pkg import vm_create
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import DISK_SIZE_BYTES, ROOT_SIZE_BYTES, VMInfo
 
@@ -142,9 +142,9 @@ def _create_env(
         patch(
             "ltvm_pkg.vm_commands.alloc_ip", side_effect=fake_alloc
         ) as m_alloc,
-        patch("ltvm_pkg.vm_commands.tap_for_name", return_value="tap-x"),
+        patch("ltvm_pkg.vm_create.tap_for_name", return_value="tap-x"),
         patch(
-            "ltvm_pkg.vm_commands.mac_for_name",
+            "ltvm_pkg.vm_create.mac_for_name",
             return_value="52:54:00:00:00:01",
         ),
         patch(
@@ -155,7 +155,9 @@ def _create_env(
             "ltvm_pkg.vm_commands.sudo_run",
             side_effect=m_exec,
         ),
-        patch("ltvm_pkg.vm_commands.launch_qemu") as m_launch,
+        patch("ltvm_pkg.vm_create.launch_together") as m_launch,
+        patch("ltvm_pkg.vm_create.kill_qemu"),
+        patch("ltvm_pkg.vm_commands.kill_qemu"),
         patch("ltvm_pkg.vm_commands.provision_vm_ssh") as m_prov,
         patch("ltvm_pkg.vm_commands._seed_kdump_boot") as m_seed,
         patch("ltvm_pkg.vm_commands._check_nic_numa") as m_numa,
@@ -187,7 +189,7 @@ class TestCreateDiskAllocation:
 
     def test_no_data_disks_creates_overlay_only(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(_create_args(name="co1-nodisks"))
+            vm_create.cmd_create(_create_args(name="co1-nodisks"))
         # Expect at least: qemu-img create, qemu-img resize
         cmds = [c.args[0] for c in env["run"].call_args_list]
         create_cmds = [c for c in cmds if "create" in c]
@@ -198,7 +200,7 @@ class TestCreateDiskAllocation:
 
     def test_disk_count_matches_mdt_plus_ost(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-5disks", mdt_disks=2, ost_disks=3)
             )
         truncs = [
@@ -210,34 +212,32 @@ class TestCreateDiskAllocation:
 
     def test_disk_size_default_persisted_on_vm(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
-                _create_args(name="co1-def-size", mdt_disks=1)
-            )
+            vm_create.cmd_create(_create_args(name="co1-def-size", mdt_disks=1))
         vm = VMInfo.load("co1-def-size")
         assert vm.disk_size == DISK_SIZE_BYTES
 
     def test_root_size_default_persisted_on_vm(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(_create_args(name="co1-def-root"))
+            vm_create.cmd_create(_create_args(name="co1-def-root"))
         assert VMInfo.load("co1-def-root").root_size == ROOT_SIZE_BYTES
 
     def test_root_size_explicit_persisted_on_vm(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-big-root", root_size="20G")
             )
         assert VMInfo.load("co1-big-root").root_size == 20 * (1 << 30)
 
     def test_kernel_args_persisted_on_vm(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-kargs", kernel_args=" slub_debug=FZPU ")
             )
         assert VMInfo.load("co1-kargs").kernel_args == "slub_debug=FZPU"
 
     def test_disable_nesting_persists(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-noel2", disable_nesting=True)
             )
         assert VMInfo.load("co1-noel2").disable_nesting
@@ -247,17 +247,17 @@ class TestCreateDiskAllocation:
     ) -> None:
         with (
             _create_env(tmp_vmdir),
-            patch("ltvm_pkg.vm_commands.is_macos", return_value=False),
+            patch("ltvm_pkg.vm_create.is_macos", return_value=False),
         ):
-            vm_commands.cmd_create(_create_args(name="co1-el2", nesting=True))
-            vm_commands.cmd_create(_create_args(name="co1-plain"))
+            vm_create.cmd_create(_create_args(name="co1-el2", nesting=True))
+            vm_create.cmd_create(_create_args(name="co1-plain"))
         assert VMInfo.load("co1-el2").nesting
         assert not VMInfo.load("co1-plain").nesting
         assert "--nesting is for Macs" in capsys.readouterr().err
 
     def test_refused_kernel_args_write_nothing(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir) as env, pytest.raises(SystemExit):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-badargs", kernel_args="root=/dev/vdb")
             )
         assert not (tmp_vmdir / "sockets" / "co1-badargs.info").exists()
@@ -267,7 +267,7 @@ class TestCreateDiskAllocation:
         """The overlay has to actually be grown -- persisting the number
         alone would leave an 8G VM claiming 20G."""
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-resize", root_size="20G")
             )
         resizes = [
@@ -282,7 +282,7 @@ class TestCreateDiskAllocation:
         self, tmp_vmdir: Path
     ) -> None:
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(_create_args(name="co1-defresize"))
+            vm_create.cmd_create(_create_args(name="co1-defresize"))
         resizes = [
             c.args[0]
             for c in env["run"].call_args_list
@@ -299,7 +299,7 @@ class TestCreateDiskAllocation:
             with image.open("wb") as f:
                 f.truncate(3 << 30)  # sparse: no 3 GiB written
             with pytest.raises(SystemExit):
-                vm_commands.cmd_create(
+                vm_create.cmd_create(
                     _create_args(name="co1-tinyroot", root_size="2G")
                 )
         assert "smaller than the base image" in capsys.readouterr().err
@@ -308,7 +308,7 @@ class TestCreateDiskAllocation:
     def test_disk_size_explicit_megs_persisted(self, tmp_vmdir: Path) -> None:
         """--disk-size 200M threads to VMInfo.disk_size (208 MiB)."""
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-200m", mdt_disks=1, disk_size="200M")
             )
         vm = VMInfo.load("co1-200m")
@@ -351,14 +351,16 @@ class TestCreateKernelResolution:
                 "ltvm_pkg.vm_commands.resolve_os_artifacts", return_value=arts
             ) as m_resolve,
             patch("ltvm_pkg.vm_commands.alloc_ip", side_effect=fake_alloc),
-            patch("ltvm_pkg.vm_commands.tap_for_name", return_value="tap-x"),
+            patch("ltvm_pkg.vm_create.tap_for_name", return_value="tap-x"),
             patch(
-                "ltvm_pkg.vm_commands.mac_for_name",
+                "ltvm_pkg.vm_create.mac_for_name",
                 return_value="52:54:00:00:00:02",
             ),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok),
             patch("ltvm_pkg.vm_commands.sudo_run", return_value=run_ok),
-            patch("ltvm_pkg.vm_commands.launch_qemu"),
+            patch("ltvm_pkg.vm_create.launch_together"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
+            patch("ltvm_pkg.vm_commands.kill_qemu"),
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
             patch(
@@ -366,7 +368,7 @@ class TestCreateKernelResolution:
                 return_value={"kernel_version": "5.14.0-test"},
             ),
         ):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(
                     name="co1-kver", os="rocky9", kernel="5.14-rhel9.5"
                 )
@@ -385,11 +387,11 @@ class TestCreateKernelResolution:
             _create_env(tmp_vmdir, meta={}),
             pytest.raises(RuntimeError, match="kernel_version"),
         ):
-            vm_commands.cmd_create(_create_args(name="co1-bad-meta"))
+            vm_create.cmd_create(_create_args(name="co1-bad-meta"))
 
     def test_kver_persisted_on_vm(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir, meta={"kernel_version": "5.14.0-999.el9"}):
-            vm_commands.cmd_create(_create_args(name="co1-kver2"))
+            vm_create.cmd_create(_create_args(name="co1-kver2"))
         vm = VMInfo.load("co1-kver2")
         assert vm.kver == "5.14.0-999.el9"
 
@@ -411,7 +413,7 @@ class TestCreateNicValidation:
             patch("ltvm_pkg.vm_commands.run") as m_run,
             pytest.raises(SystemExit),
         ):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-bad-nic", nic=["bogus"])
             )
         m_alloc.assert_not_called()
@@ -429,14 +431,14 @@ class TestCreateNicValidation:
             patch("ltvm_pkg.vm_commands.alloc_ip") as m_alloc,
             pytest.raises(SystemExit),
         ):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-nic-node", nic=["tcp:node=1"])
             )
         m_alloc.assert_not_called()
 
     def test_nic_node_persisted_on_vminfo(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(
                     name="co1-nic-node",
                     vcpus=4,
@@ -451,7 +453,7 @@ class TestCreateNicValidation:
 
     def test_tcp_nic_persisted_on_vminfo(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(_create_args(name="co1-tcp", nic=["tcp"]))
+            vm_create.cmd_create(_create_args(name="co1-tcp", nic=["tcp"]))
         vm = VMInfo.load("co1-tcp")
         assert vm.nics == [NicSpec.parse("tcp")]
 
@@ -470,7 +472,7 @@ class TestCreateNicValidation:
             patch("ltvm_pkg.vfio.iommu_enabled", return_value=False),
             pytest.raises(SystemExit),
         ):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-pt-iommu", nic=[f"passthrough:{bdf}"])
             )
         m_alloc.assert_not_called()
@@ -486,7 +488,7 @@ class TestCreateNicValidation:
             patch("ltvm_pkg.vfio.iommu_enabled", return_value=True),
             pytest.raises(SystemExit),
         ):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(
                     name="co1-pt-nodev",
                     nic=["passthrough:ffff:ff:ff.f"],
@@ -508,7 +510,7 @@ class TestCreateVMInfoPersistence:
             patch("pwd.getpwnam") as m_pw,
         ):
             m_pw.return_value = MagicMock(pw_uid=1001, pw_gid=1001)
-            vm_commands.cmd_create(_create_args(name="co1-alice"))
+            vm_create.cmd_create(_create_args(name="co1-alice"))
         vm = VMInfo.load("co1-alice")
         assert vm.creator == "alice"
 
@@ -520,13 +522,13 @@ class TestCreateVMInfoPersistence:
             _create_env(tmp_vmdir),
             patch("getpass.getuser", return_value="patrick"),
         ):
-            vm_commands.cmd_create(_create_args(name="co1-asroot"))
+            vm_create.cmd_create(_create_args(name="co1-asroot"))
         vm = VMInfo.load("co1-asroot")
         assert vm.creator == "patrick"
 
     def test_default_variant_is_base(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(_create_args(name="co1-var", variant=None))
+            vm_create.cmd_create(_create_args(name="co1-var", variant=None))
         vm = VMInfo.load("co1-var")
         assert vm.variant == "base"
 
@@ -534,7 +536,7 @@ class TestCreateVMInfoPersistence:
         """arch comes from resolve_os_artifacts, not args."""
         with _create_env(tmp_vmdir) as env:
             env["arts"].arch = "aarch64"
-            vm_commands.cmd_create(_create_args(name="co1-arm"))
+            vm_create.cmd_create(_create_args(name="co1-arm"))
         vm = VMInfo.load("co1-arm")
         assert vm.arch == "aarch64"
 
@@ -544,7 +546,7 @@ class TestCreateVMInfoPersistence:
         """When --mem isn't passed (None), target's default_mem wins."""
         with _create_env(tmp_vmdir) as env:
             env["arts"].default_mem = 4096
-            vm_commands.cmd_create(_create_args(name="co1-dmem", mem=None))
+            vm_create.cmd_create(_create_args(name="co1-dmem", mem=None))
         vm = VMInfo.load("co1-dmem")
         assert vm.mem == 4096
 
@@ -568,7 +570,7 @@ class TestCreateIdempotence:
             patch("ltvm_pkg.vm_commands.wait_for_ssh"),
             patch("ltvm_pkg.vm_commands.register_ssh_name"),
         ):
-            vm_commands.cmd_create(args)
+            vm_create.cmd_create(args)
         out = json.loads(capsys.readouterr().out)
         assert out["action"] == "none"
         assert out["status"] == "already running"
@@ -592,7 +594,7 @@ class TestCreateIdempotence:
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
         ):
-            vm_commands.cmd_create(args)
+            vm_create.cmd_create(args)
         sys.stdout.flush()
         out = json.loads(capfd.readouterr().out)
         assert out["action"] == "started"
@@ -609,7 +611,7 @@ class TestCreateRollback:
     def test_launch_failure_removes_info_and_overlay(
         self, tmp_vmdir: Path
     ) -> None:
-        # launch_qemu raises -> rollback must clean up .info + overlay
+        # The launch raises -> rollback must clean up .info + overlay
         arts = _make_arts(tmp_vmdir)
 
         @contextmanager
@@ -629,19 +631,20 @@ class TestCreateRollback:
                 "ltvm_pkg.vm_commands.resolve_os_artifacts", return_value=arts
             ),
             patch("ltvm_pkg.vm_commands.alloc_ip", side_effect=fake_alloc),
-            patch("ltvm_pkg.vm_commands.tap_for_name", return_value="tap-x"),
+            patch("ltvm_pkg.vm_create.tap_for_name", return_value="tap-x"),
             patch(
-                "ltvm_pkg.vm_commands.mac_for_name",
+                "ltvm_pkg.vm_create.mac_for_name",
                 return_value="52:54:00:00:00:03",
             ),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok),
             patch("ltvm_pkg.vm_commands.sudo_run", return_value=run_ok),
             patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
+                "ltvm_pkg.vm_create.launch_together",
                 side_effect=RuntimeError("qemu boom"),
             ),
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
             patch("ltvm_pkg.vm_commands.kill_qemu"),
             patch("ltvm_pkg.vm_commands.unregister_ssh_name") as unregister,
             patch(
@@ -650,7 +653,7 @@ class TestCreateRollback:
             ),
             pytest.raises(RuntimeError, match="qemu boom"),
         ):
-            vm_commands.cmd_create(_create_args(name="co1-fails", mdt_disks=1))
+            vm_create.cmd_create(_create_args(name="co1-fails", mdt_disks=1))
         unregister.assert_called_once_with("co1-fails", "192.168.100.60")
         # .info gone, overlay gone, disk gone
         assert not (tmp_vmdir / "sockets" / "co1-fails.info").exists()
@@ -677,8 +680,8 @@ class TestCreateRollback:
 
         run_ok = MagicMock(returncode=0, stdout="", stderr="")
 
-        def seed_log_then_fail(vm: Any, **_kwargs: Any) -> None:
-            vm.log_path.write_text("fake qemu stderr\n")
+        def seed_log_then_fail(vms: Any, **_kwargs: Any) -> None:
+            vms[0].log_path.write_text("fake qemu stderr\n")
             raise RuntimeError("launch failed")
 
         with (
@@ -686,19 +689,20 @@ class TestCreateRollback:
                 "ltvm_pkg.vm_commands.resolve_os_artifacts", return_value=arts
             ),
             patch("ltvm_pkg.vm_commands.alloc_ip", side_effect=fake_alloc),
-            patch("ltvm_pkg.vm_commands.tap_for_name", return_value="tap-y"),
+            patch("ltvm_pkg.vm_create.tap_for_name", return_value="tap-y"),
             patch(
-                "ltvm_pkg.vm_commands.mac_for_name",
+                "ltvm_pkg.vm_create.mac_for_name",
                 return_value="52:54:00:00:00:04",
             ),
             patch("ltvm_pkg.vm_commands.run", return_value=run_ok),
             patch("ltvm_pkg.vm_commands.sudo_run", return_value=run_ok),
             patch(
-                "ltvm_pkg.vm_commands.launch_qemu",
+                "ltvm_pkg.vm_create.launch_together",
                 side_effect=seed_log_then_fail,
             ),
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
             patch("ltvm_pkg.vm_commands.kill_qemu"),
             patch("ltvm_pkg.vm_commands.unregister_ssh_name"),
             patch(
@@ -707,7 +711,7 @@ class TestCreateRollback:
             ),
             pytest.raises(RuntimeError),
         ):
-            vm_commands.cmd_create(_create_args(name="co1-logfail"))
+            vm_create.cmd_create(_create_args(name="co1-logfail"))
         preserved = tmp_vmdir / "sockets" / "co1-logfail.log.failed"
         assert preserved.exists()
         assert "fake qemu stderr" in preserved.read_text()
@@ -728,7 +732,7 @@ class TestCreateOutput:
             name="co1-out", mdt_disks=1, ost_disks=2, _quiet=False
         )
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(args)
+            vm_create.cmd_create(args)
         out = capsys.readouterr().out
         assert "VM created: co1-out" in out
         assert "192.168.100.50" in out
@@ -741,7 +745,7 @@ class TestCreateOutput:
         # that would pollute stdout when --os wasn't explicit.
         args = _create_args(name="co1-json", json=True, os="rocky9")
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(args)
+            vm_create.cmd_create(args)
         # The JSON line is the last non-empty line.
         lines = [
             ln for ln in capsys.readouterr().out.splitlines() if ln.strip()
@@ -758,7 +762,7 @@ class TestCreateOutput:
 class TestCreateDryRun:
     """--dry-run resolves and validates, then writes nothing.
 
-    The boundary it stops at is _allocate_and_persist_vm: everything
+    The boundary it stops at is create_nodes: everything
     before that -- artifact resolution, bounds checks, the TAP-collision
     scan -- is a read, and that function is both the first write and
     where the IP is claimed under a lock.
@@ -768,7 +772,7 @@ class TestCreateDryRun:
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-dry", dry_run=True, _quiet=False)
             )
         assert not (tmp_vmdir / "sockets" / "co1-dry.info").exists()
@@ -786,7 +790,7 @@ class TestCreateDryRun:
     ) -> None:
         """The point of a dry run is the *resolved* values, not the flags."""
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(
                     name="co1-dry2",
                     dry_run=True,
@@ -805,7 +809,7 @@ class TestCreateDryRun:
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-dry3", dry_run=True, json=True)
             )
         plan = json.loads(capsys.readouterr().out)
@@ -819,7 +823,7 @@ class TestCreateDryRun:
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(
                     name="co1-dry6",
                     dry_run=True,
@@ -834,7 +838,7 @@ class TestCreateDryRun:
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(
                     name="co1-dry4",
                     dry_run=True,
@@ -850,11 +854,11 @@ class TestCreateDryRun:
         """cmd_create is idempotent and starts a stopped VM.  A dry run
         must say so rather than doing it."""
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(_create_args(name="co1-dry5"))
+            vm_create.cmd_create(_create_args(name="co1-dry5"))
         assert (tmp_vmdir / "sockets" / "co1-dry5.info").exists()
 
         with _create_env(tmp_vmdir) as env:
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-dry5", dry_run=True, _quiet=False)
             )
         out = capsys.readouterr().out
@@ -866,7 +870,7 @@ class TestCreateDryRun:
         worse than useless."""
         with _create_env(tmp_vmdir):
             with pytest.raises(SystemExit):
-                vm_commands.cmd_create(
+                vm_create.cmd_create(
                     _create_args(name="bad name!", dry_run=True)
                 )
 
@@ -880,7 +884,7 @@ class TestCreateDryRun:
         went unnoticed.
         """
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-dry6", dry_run=True, json=True)
             )
         out = capsys.readouterr().out
@@ -892,7 +896,7 @@ class TestCreateDryRun:
     ) -> None:
         """Suppressing it under --json must not remove it otherwise."""
         with _create_env(tmp_vmdir):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="co1-dry7", dry_run=True, _quiet=False)
             )
         assert "using default target" in capsys.readouterr().out

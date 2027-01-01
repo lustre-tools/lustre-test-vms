@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import vm_cluster, vm_commands
+from ltvm_pkg import vm_cluster, vm_commands, vm_create
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_owner import resolve_owner_id, validate_owner_id
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
@@ -152,7 +152,7 @@ class TestVMOwnerPersistence:
             patch("ltvm_pkg.vm_commands.wait_for_ssh"),
             patch("ltvm_pkg.vm_commands.register_ssh_name"),
         ):
-            vm_commands.cmd_create(_create_args(name="existing", json=True))
+            vm_create.cmd_create(_create_args(name="existing", json=True))
 
         payload = json.loads(capsys.readouterr().out)
         assert payload["owner_id"] == "patch-watcher:original-session"
@@ -179,7 +179,7 @@ class TestVMOwnerPersistence:
             ),
             patch("ltvm_pkg.vm_commands.alloc_ip", return_value=Allocation()),
             patch(
-                "ltvm_pkg.vm_commands._resolve_os_and_kernel",
+                "ltvm_pkg.vm_create._resolve_os_and_kernel",
                 return_value=(
                     arts,
                     "/tmp/base.ext4",
@@ -189,11 +189,14 @@ class TestVMOwnerPersistence:
                     "base",
                 ),
             ),
-            patch("ltvm_pkg.vm_commands._create_disks"),
-            patch("ltvm_pkg.vm_commands._chown_disks_to_sudo_user"),
-            patch("ltvm_pkg.vm_commands._launch_and_wait"),
+            patch("ltvm_pkg.vm_create._create_disks"),
+            patch("ltvm_pkg.vm_create._chown_disks_to_sudo_user"),
+            patch("ltvm_pkg.vm_create.launch_together"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
+            patch("ltvm_pkg.vm_commands.kill_qemu"),
+            patch("ltvm_pkg.vm_create._finish_boot"),
         ):
-            vm_commands.cmd_create(_create_args())
+            vm_create.cmd_create(_create_args())
 
         assert (sockets / "owned-vm.info").exists()
         assert VMInfo.load("owned-vm").owner_id == "patch-watcher:session-env"

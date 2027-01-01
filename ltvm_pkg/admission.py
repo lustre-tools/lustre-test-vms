@@ -1089,9 +1089,21 @@ def room_for(
             vms,
             lambda loads: holds.enter_context(launch_hold.reserve(vms)),
             wait_seconds=wait_seconds,
+            admitted=lambda: reserved(vms),
             kind=kind,
         )
         yield
+
+
+def reserved(vms: Sequence[VMInfo]) -> bool:
+    """Whether the room of all of *vms* is reserved."""
+    room = {v.name: v for v in launch_hold.reserved()}
+    return all(
+        v.name in room
+        and room[v.name].mem >= (v.fork_mb or v.mem)
+        and room[v.name].vcpus >= v.vcpus
+        for v in vms
+    )
 
 
 _T = TypeVar("_T")

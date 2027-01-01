@@ -419,7 +419,7 @@ def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
     machine it runs on has, or on an earlier test having asked."""
     monkeypatch.setattr("ltvm_pkg.qemu_run.machine_types", _returns({}))
     monkeypatch.setattr("ltvm_pkg.qemu_run.newest_machine", _returns(""))
-    monkeypatch.setattr("ltvm_pkg.vm_commands.newest_machine", _returns(""))
+    monkeypatch.setattr("ltvm_pkg.vm_create.newest_machine", _returns(""))
 
 
 @pytest.fixture(autouse=True)

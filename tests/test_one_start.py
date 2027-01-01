@@ -762,10 +762,10 @@ def test_one_place_starts_an_existing_vm() -> None:
     assert sorted({name for name, _ in calls}) == [
         "mem_snapshot.py",  # loads the VM's RAM as well
         "vm_commands.py",
+        "vm_create.py",  # new VMs
         "vm_fork.py",  # new VMs
         "vm_launch.py",  # launch_qemu() itself
     ]
     assert [line for name, line in calls if name == "vm_commands.py"] == [
-        "launch_qemu(vm, wait_seconds=wait_seconds)",  # a new VM
         "launch_qemu(vm, wait_seconds=wait, kept=vm.name in kept)",
     ]

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qmp, vm_cluster, vm_commands
+from ltvm_pkg import qmp, vm_cluster, vm_commands, vm_create
 from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.target_config import TARGETS_DIR
@@ -234,13 +234,13 @@ class TestCheckRootSizeFits:
         image = tmp_path / "base.ext4"
         image.write_bytes(b"\0" * (4 << 20))
         with pytest.raises(SystemExit):
-            vm_commands._check_root_size_fits(2 << 20, str(image))
+            vm_create._check_root_size_fits(2 << 20, str(image))
 
     def test_error_names_both_sizes(self, tmp_path: Path, capsys: Any) -> None:
         image = tmp_path / "base.ext4"
         image.write_bytes(b"\0" * (4 << 20))
         with pytest.raises(SystemExit):
-            vm_commands._check_root_size_fits(2 << 20, str(image))
+            vm_create._check_root_size_fits(2 << 20, str(image))
         err = capsys.readouterr().err
         assert "2M" in err
         assert "4M" in err
@@ -248,19 +248,19 @@ class TestCheckRootSizeFits:
     def test_equal_to_base_image_is_allowed(self, tmp_path: Path) -> None:
         image = tmp_path / "base.ext4"
         image.write_bytes(b"\0" * (4 << 20))
-        vm_commands._check_root_size_fits(4 << 20, str(image))
+        vm_create._check_root_size_fits(4 << 20, str(image))
 
     def test_larger_than_base_image_is_allowed(self, tmp_path: Path) -> None:
         image = tmp_path / "base.ext4"
         image.write_bytes(b"\0" * (4 << 20))
-        vm_commands._check_root_size_fits(8 << 30, str(image))
+        vm_create._check_root_size_fits(8 << 30, str(image))
 
     def test_missing_image_is_not_this_check_s_error(
         self, tmp_path: Path
     ) -> None:
         """A missing image is reported by the resolver, with a better
         message than this could give."""
-        vm_commands._check_root_size_fits(1 << 30, str(tmp_path / "nope.ext4"))
+        vm_create._check_root_size_fits(1 << 30, str(tmp_path / "nope.ext4"))
 
 
 # ── _size_label ──────────────────────────────────────────
@@ -562,7 +562,7 @@ class TestCmdCreateValidation:
         vm.save()
         with patch.object(vm_commands, "launch_qemu") as start:
             with pytest.raises(SystemExit):
-                vm_commands.cmd_create(
+                vm_create.cmd_create(
                     _create_args(name=vm.name, require_new=True)
                 )
             start.assert_not_called()
@@ -587,7 +587,7 @@ class TestCmdCreateValidation:
             patch("ltvm_pkg.vm_commands.wait_for_ssh"),
             patch("ltvm_pkg.vm_commands.register_ssh_name"),
         ):
-            vm_commands.cmd_create(_create_args(name="running"))
+            vm_create.cmd_create(_create_args(name="running"))
         out = capsys.readouterr().out
         assert "already running" in out
 
@@ -598,7 +598,7 @@ class TestCmdCreateValidation:
             patch("ltvm_pkg.vm_commands.wait_for_ssh") as wait,
             patch("ltvm_pkg.vm_commands.register_ssh_name") as register,
         ):
-            vm_commands.cmd_create(_create_args(name="forked"))
+            vm_create.cmd_create(_create_args(name="forked"))
         assert wait.call_args.args[0] == "ltvm-fork/forked"
         register.assert_not_called()
 
@@ -613,28 +613,28 @@ class TestCmdCreateValidation:
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
         ):
-            vm_commands.cmd_create(_create_args(name="stopped-c"))
+            vm_create.cmd_create(_create_args(name="stopped-c"))
         out = capsys.readouterr().out
         assert "started" in out
 
     def test_nonpositive_vcpus_dies(self, tmp_vmdir: Path) -> None:
         with pytest.raises(SystemExit):
-            vm_commands.cmd_create(_create_args(name="bad-vcpus", vcpus=0))
+            vm_create.cmd_create(_create_args(name="bad-vcpus", vcpus=0))
 
     def test_nonpositive_mem_dies(self, tmp_vmdir: Path) -> None:
         with pytest.raises(SystemExit):
-            vm_commands.cmd_create(_create_args(name="bad-mem", mem=-1))
+            vm_create.cmd_create(_create_args(name="bad-mem", mem=-1))
 
     def test_too_many_data_disks_dies(self, tmp_vmdir: Path) -> None:
         """vda is rootfs; max 25 data disks (vdb..vdz)."""
         with pytest.raises(SystemExit):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 _create_args(name="too-many", mdt_disks=20, ost_disks=10)
             )
 
     def test_invalid_name_dies(self, tmp_vmdir: Path) -> None:
         with pytest.raises(SystemExit):
-            vm_commands.cmd_create(_create_args(name="bad name"))
+            vm_create.cmd_create(_create_args(name="bad name"))
 
 
 # ── cmd_destroy ──────────────────────────────────────────
@@ -1535,9 +1535,9 @@ class TestCmdCreateChown:
         with (
             patch("ltvm_pkg.vm_commands.resolve_os_artifacts") as mock_arts,
             patch("ltvm_pkg.vm_commands.alloc_ip") as mock_alloc,
-            patch("ltvm_pkg.vm_commands.tap_for_name", return_value="tap0"),
+            patch("ltvm_pkg.vm_create.tap_for_name", return_value="tap-x"),
             patch(
-                "ltvm_pkg.vm_commands.mac_for_name",
+                "ltvm_pkg.vm_create.mac_for_name",
                 return_value="AA:BB:CC:DD:EE:FF",
             ),
             patch("ltvm_pkg.vm_commands.run") as mock_run,
@@ -1545,7 +1545,9 @@ class TestCmdCreateChown:
                 "ltvm_pkg.vm_commands.sudo_run",
                 side_effect=fake_sudo_run,
             ),
-            patch("ltvm_pkg.vm_commands.launch_qemu"),
+            patch("ltvm_pkg.vm_create.launch_together"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
+            patch("ltvm_pkg.vm_commands.kill_qemu"),
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
             patch("ltvm_pkg.vm_commands.os.environ", env),
@@ -1579,7 +1581,7 @@ class TestCmdCreateChown:
                 "ltvm_pkg.vm_commands.load_meta_safe",
                 return_value={"kernel_version": "5.14.0-test"},
             ):
-                vm_commands.cmd_create(
+                vm_create.cmd_create(
                     _create_args(name="co1-chown", mdt_disks=1, ost_disks=2)
                 )
 

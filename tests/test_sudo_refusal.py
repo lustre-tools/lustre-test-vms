@@ -108,7 +108,7 @@ class TestLifecycleWithoutSudo:
                     "ltvm create needs root, and sudo refused"
                 ),
             ),
-            patch("ltvm_pkg.vm_commands.cmd_create") as create,
+            patch("ltvm_pkg.vm_create.cmd_create") as create,
         ):
             rc = cli_setup.cmd_create(_ns(name="co1-x", dry_run=False))
         create.assert_not_called()

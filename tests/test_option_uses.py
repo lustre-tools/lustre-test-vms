@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import timewarp, vm_commands, whpx_create
+from ltvm_pkg import timewarp, vm_commands, vm_create, whpx_create
 from ltvm_pkg.vm_options import CLUSTER_WHITEOUTS, OPTIONS, SET_OPTIONS
 from ltvm_pkg.vm_state import VMInfo
 from tests.test_cluster_create import children  # noqa: F401
@@ -93,13 +93,14 @@ def able_host(
     def resolve(args: Any, _nics: Any) -> tuple[Any, ...]:
         image, kernel = args.image or "/i", args.kernel or "6.1"
         target, variant = args.target or "rocky8", args.variant or "base"
-        arts = SimpleNamespace(arch="x86_64")
+        args.mem = args.mem or 2048
+        arts = SimpleNamespace(arch=args.arch or "x86_64")
         return arts, image, f"/{kernel}/vmlinuz", kernel, target, variant
 
     def nothing(*_a: Any, **_kw: Any) -> None:
         return None
 
-    monkeypatch.setattr(vm_commands, "_resolve_os_and_kernel", resolve)
+    monkeypatch.setattr(vm_create, "_resolve_os_and_kernel", resolve)
     for name in (
         "_check_shmrdma_socket",
         "_check_shmrdma_image",

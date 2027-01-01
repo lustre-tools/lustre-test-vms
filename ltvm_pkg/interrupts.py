@@ -14,6 +14,7 @@ SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 # While this is not None a signal is noted in it: see deferred().
 _noted: list[int] | None = None
+_handling = False
 
 
 class _Tolerant:
@@ -75,9 +76,11 @@ def handled(*, children: bool = True) -> Iterator[None]:
 
     The children started from then on ignore them too, such as the ssh
     that destroys a half made VM.  *children* is False when another thread
-    may be about to start a build, which a SIGINT has to stop.
+    may be about to start a build, which a SIGINT has to stop.  Inside
+    another one this does nothing.
     """
-    if threading.current_thread() is not threading.main_thread():
+    global _handling
+    if _handling or (threading.current_thread() is not threading.main_thread()):
         yield
         return
     # One that is ignored already (nohup) stays ignored.
@@ -93,9 +96,11 @@ def handled(*, children: bool = True) -> Iterator[None]:
 
     streams = sys.stdout, sys.stderr
     old = {s: signal.signal(s, first) for s in mine}
+    _handling = True
     try:
         yield
     finally:
+        _handling = False
         for s, handler in old.items():
             signal.signal(s, handler)
         sys.stdout, sys.stderr = streams

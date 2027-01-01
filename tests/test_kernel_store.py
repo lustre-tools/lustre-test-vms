@@ -302,7 +302,7 @@ class TestCreateRecordsIt:
         assert arts.kernel == k
 
     def test_identity_recorded(self, tmp_path: Path, vmdir: Path) -> None:
-        from ltvm_pkg import vm_commands
+        from ltvm_pkg import vm_commands, vm_create
 
         k = _build(tmp_path / "k", b"kernel")
         img = tmp_path / "base.ext4"
@@ -329,22 +329,8 @@ class TestCreateRecordsIt:
             patch.object(vm_commands, "_checked"),
             patch.object(vm_commands, "_user_can_write", return_value=True),
         ):
-            vm_commands._allocate_and_persist_vm(
-                args,
-                vmdir.parent / "sockets" / "co1-x.info",
-                "tap-x",
-                "52:54:00:00:00:01",
-                MagicMock(arch="x86_64"),
-                str(img),
-                str(k),
-                "5.14",
-                "rocky9",
-                "",
-                "base",
-                [],
-                1 << 20,
-                1 << 30,
-            )
+            vm = VMInfo("co1-x", "", image=str(img), kernel=str(k))
+            vm_create._make(args, vm, [])
         vm = VMInfo.load("co1-x")
         assert vm.kernel == str(k)
         assert vm.kernel_id == kernel_identity(k)

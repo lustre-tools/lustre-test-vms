@@ -84,11 +84,9 @@ def cmd_create(args: argparse.Namespace) -> int:
         )
         if err is not None:
             return err
-    from ltvm_pkg import interrupts
-    from ltvm_pkg.vm_commands import cmd_create as _create
+    from ltvm_pkg.vm_create import cmd_create as _create
 
-    with interrupts.handled():
-        return run_handler(_create, args, use_json)
+    return run_handler(_create, args, use_json)
 
 
 def cmd_destroy(args: argparse.Namespace) -> int:
