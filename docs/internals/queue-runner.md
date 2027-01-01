@@ -259,6 +259,11 @@ the state is saved, runs in the guests and ltvm children go on, and
 `--resume DIR` follows them.  It replaces `pkill -f`, whose pattern
 matched the caller's own ssh command line and killed it.
 
+No option given with `--resume` is dropped in silence: `_RESUME_CHANGES`
+are those that it may change, `refuse_new_plan` and `change_resumed`
+refuse some, and `note_ignored` names all the others, a new option too,
+unless the value is the one that the queue has.
+
 ## Free disk: the floor
 
 `DiskWatch` keeps a queue from filling the disk (`ltvm create`'s own
