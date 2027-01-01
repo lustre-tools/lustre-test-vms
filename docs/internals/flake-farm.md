@@ -42,9 +42,26 @@ failure that raced the stop is kept.
 
 farm.json, farm.log and summary.json are written by the queue's
 `RunnerFiles` ([queue-runner.md](queue-runner.md)), so a full filesystem
-does not end a farm.  The log line names what could not be written, and
-the next write has it.  `--release` and `--thaw` then exit 1: what they
-did is done, and farm.json does not say so.
+does not end a farm that runs.  The log line names what could not be
+written, and the next write has it.  Three cases are apart:
+
+- A farm whose first farm.json cannot be written does not start.
+- `freeze` writes a machine's nodes, with their QEMU pids and as paused,
+  before it pauses them, and leaves them running when it cannot.  So a
+  worker that farm.json has as `capturing`, with no runner, is a frozen
+  one (`_open`), and `--thaw` and `--release` find its nodes.
+- When the last write fails, the farm names the machines that are still
+  there and exits 1.  So do `--release` and `--thaw` when what they did
+  could not be written.
+
+`loop` freezes the machine before it writes the batch's line to the log
+or its event to farm.json, so no error in those loses the reproduction.
+
+A bare number's stop list (`stop_list`) has the number with one or two
+lower case letters, and the names that `suite_run.deployed_subtests`
+finds on the machine.  It is read once per deployment.  When that fails
+the batch goes on with the letters alone, the log says so, and the next
+batch tries again.
 
 One runner per directory (`flock` on `.runner.lock`); `--thaw` during a
 run goes through `control.json`, and thaw checks each node's QEMU pid

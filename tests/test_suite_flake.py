@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -186,12 +186,14 @@ class TestSelection:
     def test_stop_list(self) -> None:
         suite = ["27", "27a", "27Ca", "28", "56aB", "60a", "270a"]
         assert sf.stop_list(["56x"], suite) == "56x"
-        assert sf.stop_list(["27", "60a"], suite) == "27,60a,27a,27Ca"
-        assert sf.stop_list(["56"], suite) == "56,56aB"
+        got = sf.stop_list(["27", "60a"], suite).split(",")
+        assert got[:4] == ["27", "60a", "27a", "27b"]
+        assert got[-2:] == ["27zz", "27Ca"]
+        assert len(got) == 2 + 26 + 26 * 26 + 1
 
-    def test_stop_list_of_a_suite_that_cannot_be_read(self) -> None:
-        assert sf.stop_list(["56x", "60a"], None) == "56x,60a"
-        got = sf.stop_list(["56"], None).split(",")
+    def test_stop_list_of_names_that_no_reader_finds(self) -> None:
+        assert sf.stop_list(["56x", "60a"], []) == "56x,60a"
+        got = sf.stop_list(["56"], []).split(",")
         assert got[:3] == ["56", "56a", "56b"]
         assert "56z" in got and "56aa" in got and "56zz" in got
         assert len(got) == 1 + 26 + 26 * 26
@@ -1054,17 +1056,28 @@ class TestFarm:
         assert f"release: ltvm suite flake --release {fdir}" in out
         assert "infrastructure trouble" not in out
 
-    @pytest.mark.parametrize("space_returns", [True, False])
+    @pytest.mark.parametrize(
+        ("space", "ends", "paused", "on_disk"),
+        [
+            # Gone with the first batch.  farm.json does not have the
+            # nodes, so they are not paused.
+            ("comes back", sf.EXIT_OK, False, sf.FROZEN),
+            ("stays away", sf.EXIT_ERROR, False, sf.RUNNING),
+            # Gone with the evidence, after farm.json had the nodes.
+            ("goes late", sf.EXIT_ERROR, True, sf.CAPTURING),
+        ],
+    )
     def test_a_full_filesystem_does_not_end_it(
         self,
         tmp_path: Path,
         guest: Guest,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
-        space_returns: bool,
+        space: str,
+        ends: int,
+        paused: bool,
+        on_disk: str,
     ) -> None:
-        """From the first batch on, until the failure is captured or to
-        the end."""
         real = os.replace
         full = threading.Event()
 
@@ -1074,32 +1087,134 @@ class TestFarm:
             real(src, dst, **kw)
 
         def start(*a: Any) -> None:
-            full.set()
+            if space != "goes late":
+                full.set()
             guest.start(*a)
 
         def capture(*a: Any, **kw: Any) -> dict[str, Any]:
-            if space_returns:
+            if space == "comes back":
                 full.clear()
+            else:
+                full.set()
             return guest.capture_node(*a, **kw)
 
         monkeypatch.setattr(os, "replace", replace)
         monkeypatch.setattr(suite_run, "start", start)
         monkeypatch.setattr(sf.suite_capture, "capture_node", capture)
-        guest.scripts = {"ltvmf1": [{"pass": True}, FAIL_BATCH]}
-        farm, ops = _farm(tmp_path, guest, "--workers", "1")
-        assert _run(farm) == sf.EXIT_OK
-        assert farm.state["workers"]["ltvmf1"]["state"] == sf.FROZEN
-        out = capsys.readouterr().out
+        guest.scripts = {"on1": [{"pass": True}, FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, names=["on1"], adopted=True)
+        assert _run(farm) == ends
+        w = farm.state["workers"]["on1"]
+        assert w["state"] == sf.FROZEN
+        assert guest.frozen == ([["on1"]] if paused else [])
+        assert ("pause" in w["frozen"]["errors"]) is not paused
+        out, err = capsys.readouterr()
         assert out.count(f"cannot write {farm.fdir / sf.STATE}") == 1
-        assert "FROZEN ltvmf1" in out
+        assert "FROZEN on1" in out
+        assert (f"{sf.STATE} written again" in out) is (ends == sf.EXIT_OK)
+        assert ("Machines still there: on1 (frozen)" in err) is (
+            ends == sf.EXIT_ERROR
+        )
         assert not list(farm.fdir.glob(".*.tmp"))
+        state = json.loads((farm.fdir / sf.STATE).read_text())
+        assert state["workers"]["on1"]["state"] == on_disk
+
+        # A paused machine can be thawed, whatever farm.json has.
+        full.clear()
+        (farm.fdir / queue_base.LOCK).touch()
+        assert sf.cmd_status(str(farm.fdir), False) == sf.EXIT_OK
+        assert ("--thaw" in capsys.readouterr().out) is paused
+        assert sf.cmd_release(str(farm.fdir), False) == sf.EXIT_OK
+        assert guest.thawed == (
+            [["on1"]] if on_disk in (sf.FROZEN, sf.CAPTURING) else []
+        )
+
+    def test_it_does_not_start_without_its_state(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def full(*a: Any) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "replace", full)
+        farm, ops = _farm(tmp_path, guest, names=["on1"], adopted=True)
+        assert _run(farm) == sf.EXIT_ERROR
+        assert guest.starts == [] and ops.calls == []
+        out = capsys.readouterr().out
+        assert f"cannot write {farm.fdir / sf.STATE}" in out
+        assert "farm: not started" in out
+
+    @pytest.mark.parametrize("broken", ["the file", "the output"])
+    def test_a_log_error_does_not_lose_the_machine(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        broken: str,
+    ) -> None:
+        guest.scripts = {"ltvmf1": [FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+
+        def start(*a: Any) -> None:
+            if broken == "the file":
+                (farm.fdir / sf.LOG).unlink()
+                (farm.fdir / sf.LOG).mkdir()
+            guest.start(*a)
+
+        def say(line: str, stream: Any) -> None:
+            if threading.current_thread().name == "ltvmf1" and guest.starts:
+                raise OSError(errno.EIO, "Input/output error")
+
+        if broken == "the output":
+            monkeypatch.setattr(farm.files, "_say", say)
+        monkeypatch.setattr(suite_run, "start", start)
+        monkeypatch.setattr(threading, "excepthook", lambda args: None)
+        assert _run(farm) == sf.EXIT_OK
+        assert guest.frozen == [["ltvmf1"]]
+        assert ops.did("destroy", "ltvmf1") == 0
         on_disk = json.loads((farm.fdir / sf.STATE).read_text())
-        if space_returns:
-            assert f"{sf.STATE} written again" in out
-            assert on_disk["workers"]["ltvmf1"]["state"] == sf.FROZEN
-            assert (farm.fdir / sf.SUMMARY).exists()
-        else:
-            assert on_disk["workers"]["ltvmf1"]["state"] != sf.FROZEN
+        w = on_disk["workers"]["ltvmf1"]
+        assert w["state"] == sf.FROZEN
+        assert w["frozen"]["paused"] == {"ltvmf1": "paused"}
+        assert ("error" in w) is (broken == "the output")
+        if broken == "the file":
+            assert capsys.readouterr().err.count("cannot write") == 1
+
+    def test_a_state_error_does_not_lose_the_machine(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """One that, unlike a full filesystem, ends the worker."""
+        guest.scripts = {"ltvmf1": [FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        replace, batch_rows = os.replace, sf.batch_rows
+
+        def broken(src: Any, dst: Any) -> None:
+            if threading.current_thread().name == "ltvmf1":
+                raise OSError(errno.EIO, "Input/output error")
+            replace(src, dst)
+
+        def rows(dest: Path) -> list[dict[str, Any]]:
+            monkeypatch.setattr(os, "replace", broken)
+            return batch_rows(dest)
+
+        monkeypatch.setattr(sf, "batch_rows", rows)
+        assert _run(farm) == sf.EXIT_OK
+        assert guest.frozen == []
+        assert [n for n, _ in guest.captures] == ["ltvmf1"]
+        assert ops.did("destroy", "ltvmf1") == 0
+        on_disk = json.loads((farm.fdir / sf.STATE).read_text())
+        w = on_disk["workers"]["ltvmf1"]
+        assert w["state"] == sf.FROZEN
+        assert "could not be written" in w["frozen"]["errors"]["pause"]
+        assert "Input/output error" in capsys.readouterr().out
 
     def test_a_bare_number_takes_every_form_of_its_names(
         self, tmp_path: Path, guest: Guest
@@ -1115,12 +1230,53 @@ class TestFarm:
         farm, ops = _farm(tmp_path, guest, "--workers", "1")
         farm.cfg["subtests"] = ["27"]
         assert _run(farm) == sf.EXIT_OK
-        assert {s["stop_on_error"] for s in guest.starts} == {"27,27a,27Ca"}
+        assert {s["stop_on_error"] for s in guest.starts} == {
+            sf.stop_list(["27"], ["27Ca"])
+        }
         w = farm.state["workers"]["ltvmf1"]
         assert w["state"] == sf.FROZEN
         assert [f["subtest"] for f in w["frozen"]["failed"]] == ["27Ca"]
         t = Tally.from_dict(w["tally"])
         assert (t.iterations, t.failures, t.infra) == (4, 1, 0)
+
+    def test_the_stop_list_is_of_the_suite_on_the_machine(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A list that cannot be read is guessed for that batch alone, and
+        a machine made again can have another suite."""
+        lists: list[Any] = [
+            OSError(errno.ENOSPC, "No space left on device"),
+            None,
+            ["27Ca"],
+            ["27Cb"],
+        ]
+
+        def listing(t: SuiteTarget, suite: str) -> list[str] | None:
+            got = lists.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return cast("list[str] | None", got)
+
+        monkeypatch.setattr(suite_run, "deployed_subtests", listing)
+        ok = {"rows": [("27a", "PASS", 3)]}
+        fail = {"rows": [("27Cb", "FAIL", 3)], "rc": sf.STOP_NOW_RC}
+        guest.scripts = {"ltvmf1": [ok, ok, ok, {"lost": True}, fail]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        farm.cfg["subtests"] = ["27"]
+        assert _run(farm) == sf.EXIT_OK
+        _no_worker_error(farm)
+        assert ops.did("create", "ltvmf1") == 2
+        assert [s["stop_on_error"] for s in guest.starts] == [
+            sf.stop_list(["27"], listed)
+            for listed in ([], [], ["27Ca"], ["27Ca"], ["27Cb"])
+        ]
+        out = capsys.readouterr().out
+        assert out.count("could not list sanity's subtests") == 2
+        assert "No space left on device" in out
 
     def test_no_pause_and_no_dump(self, tmp_path: Path, guest: Guest) -> None:
         guest.scripts = {"ltvmf1": [FAIL_BATCH]}
