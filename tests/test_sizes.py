@@ -17,6 +17,7 @@ from ltvm_pkg import (
     fork_cache,
     host_memory,
     mem_packing,
+    meminfo,
     p2pmem,
     queue_command,
     site_config,
@@ -177,7 +178,7 @@ def test_a_site_file_means_what_it_did(
     conf = tmp_path / "ltvm.conf"
     conf.write_text(SITE)
     monkeypatch.setenv("LTVM_SITE_CONFIG", str(conf))
-    monkeypatch.setattr(mem_packing, "_meminfo_mb", lambda key: 64000)
+    monkeypatch.setattr(meminfo, "total", lambda: 64000 << 20)
     parser = site_config.load()
 
     assert disk_floor.floor_of({}) == 40 * G

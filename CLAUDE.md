@@ -49,7 +49,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | `vm_commands.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
 | `disk_floor.py`, `disk_reserve.py`, `disk_usage.py`, `disk_io.py`, `sizes.py`; `--disk-*`, `--root-size` | [vm-disks.md](docs/internals/vm-disks.md) |
 | `vm_launch.py`, `qemu_run.py`, `qemu_scope.py`, `host_wait.py`, `lockfiles.py`, `launch_hold.py`, `launch_waits.py`, `bridge_addresses.py`, `vcpu_pin.py`, `l3_bind.py` | [vm-launch.md](docs/internals/vm-launch.md) |
-| `admission.py`, `host_memory.py`, `mem_pool.py`, `mem_packing.py`, `mac_host.py`, `resource_estimate.py`, `refusal_log.py`; `[memory]` in `/etc/ltvm.conf` | [memory-admission.md](docs/internals/memory-admission.md) |
+| `admission.py`, `host_memory.py`, `meminfo.py`, `mem_pool.py`, `mem_packing.py`, `mac_host.py`, `resource_estimate.py`, `refusal_log.py`; `[memory]` in `/etc/ltvm.conf` | [memory-admission.md](docs/internals/memory-admission.md) |
 | `page_reporting.py`, `guest_reclaim.py`; `--no-ksm`, the page cache drop | [guest-memory.md](docs/internals/guest-memory.md) |
 | `nic_*.py`, `numa_dist.py`; `--nic`, `--numa-*`, `--nesting` | [vm-devices.md](docs/internals/vm-devices.md) |
 | `vm_cluster.py`, `cluster_krb5.py`, `krb5-*.sh`, `cluster_lustre_state.py`, `cli/cluster.py`; a cluster's cfg/local.sh | [clusters.md](docs/internals/clusters.md) |

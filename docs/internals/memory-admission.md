@@ -2,8 +2,9 @@
 
 Read this before changing whether a VM or cluster may start:
 `mem_packing.py`, `mem_pool.py`, `mac_host.py`, `refusal_log.py`,
-`resource_estimate.py`, `host_memory.py` (the readers, the budget and
-the reserve) and `admission.py` (whether a VM fits, and the wait for
+`resource_estimate.py`, `meminfo.py` (the one reader of `/proc/meminfo`),
+`host_memory.py` (what a cgroup's limit leaves, the budget and the
+reserve) and `admission.py` (whether a VM fits, and the wait for
 room); or the `[memory]` keys of `/etc/ltvm.conf`.  How a guest comes to hold less
 memory is in [guest-memory.md](guest-memory.md), the suite queue's
 watcher, the share between queues and `ltvm host capacity` in
