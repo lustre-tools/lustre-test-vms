@@ -23,6 +23,8 @@ Lustre commit skips them.
 
 from __future__ import annotations
 
+import contextlib
+import getpass
 import json
 import os
 import re
@@ -33,13 +35,13 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast
 
-from . import artifact_lock, target_config
+from . import artifact_lock, interrupts, target_config
 from .build_budget import RUN_CPUS_ENV
 from .vcpu_pin import parse_cpulist
 
@@ -314,6 +316,40 @@ def stay_awake(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+def user_dir(base: Path) -> Path:
+    """This user's directory in *base*: git refuses a clone that another
+    user owns."""
+    try:
+        name = getpass.getuser()
+    except (ImportError, KeyError, OSError):
+        # a CI container's arbitrary uid has no passwd entry
+        name = f"uid{os.getuid()}"
+    return base / name
+
+
+@contextlib.contextmanager
+def unattended() -> Iterator[None]:
+    """For a command that runs builds as children, for hours: a Mac stays
+    awake, and the first Ctrl-C, SIGTERM or hangup raises
+    KeyboardInterrupt.  The ones after it are ignored, or they would cut
+    short stopping the builds, whose containers then stay behind."""
+    sigint = signal.getsignal(signal.SIGINT)
+    # Launched in the background, SIGINT can arrive ignored, and the
+    # builds would inherit that and skip their cleanup when stopped.
+    if sigint is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    awake = None
+    try:
+        with interrupts.handled():
+            awake = stay_awake()
+            yield
+    finally:
+        if sigint is signal.SIG_IGN:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if awake is not None:
+            awake.terminate()
 
 
 def numa_nodes(

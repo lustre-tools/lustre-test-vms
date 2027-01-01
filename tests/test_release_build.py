@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import signal
@@ -18,8 +19,8 @@ from unittest.mock import patch
 
 import pytest
 
+from ltvm_pkg import interrupts
 from ltvm_pkg import release_build as rb
-from ltvm_pkg.cli import release as release_mod
 from ltvm_pkg.cli.fetch import _is_base_stem
 
 
@@ -1109,6 +1110,8 @@ class TestCommand:
             "6.12-debian13-6.12.107",
         )
 
+        handlers = [signal.getsignal(s) for s in interrupts.SIGNALS]
+
         def fake_pre_record(todo: list[rb.Build], *a: Any) -> Any:
             _PREFLIGHT_SEEN[:] = todo
             return fake_pre(todo, *a)
@@ -1166,12 +1169,7 @@ class TestCommand:
         pre_targets = [b.target for b in rb_preflight_calls(summary)]
         assert "debian13" in pre_targets
         # the handlers and locks are put back
-        import signal as _signal
-
-        assert (
-            _signal.getsignal(_signal.SIGTERM)
-            is not release_mod._raise_interrupt
-        )
+        assert [signal.getsignal(s) for s in interrupts.SIGNALS] == handlers
         rb.lock_dir(tmp_path / "work", "x").close()
 
     def test_fresh_ignores_the_ledger(
@@ -1439,7 +1437,7 @@ def test_unwritable_lock_dir_is_an_error_not_a_crash(tmp_path: Path) -> None:
 def test_background_launch_gets_a_working_sigint(
     lustre_repo: Path, tmp_path: Path
 ) -> None:
-    import signal as sig
+    sig = signal
 
     from ltvm_pkg.cli.release import cmd_build_release
 
@@ -1459,10 +1457,113 @@ def test_background_launch_gets_a_working_sigint(
             ),
         ):
             cmd_build_release(t._args(lustre_repo, tmp_path, dry_run=False))
-        assert seen == [sig.default_int_handler]
+        assert len(seen) == 1
+        assert seen[0] not in (sig.SIG_IGN, sig.SIG_DFL)
         assert sig.getsignal(sig.SIGINT) is sig.SIG_IGN
     finally:
         sig.signal(sig.SIGINT, old)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("command", ["release", "check"])
+def test_a_second_signal_lets_the_builds_stop(
+    command: str,
+    sig: signal.Signals,
+    lustre_repo: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """systemd, CI and an impatient user send another one while the
+    running builds are being stopped.  One that cuts that short leaves
+    their containers running."""
+    from ltvm_pkg.cli.check import cmd_build_check
+    from ltvm_pkg.cli.release import cmd_build_release
+    from tests import test_build_check as check_tests
+
+    stopped: list[str] = []
+    over = threading.Event()
+
+    def run(self: rb.Runner, slot: int, argv: list[str], log: Path) -> int:
+        os.kill(os.getpid(), sig)
+        over.wait(20)
+        return 130
+
+    def stop(self: rb.Runner, grace: float = 0.0) -> None:
+        self.stopping.set()
+        try:
+            for again in interrupts.SIGNALS:
+                os.kill(os.getpid(), again)
+            time.sleep(0.01)
+            stopped.append(command)
+        finally:
+            over.set()
+
+    def release() -> int:
+        t = TestCommand()
+        with (
+            t._patches([]),
+            patch.object(rb, "disk_problems", return_value=[]),
+        ):
+            return cmd_build_release(
+                t._args(
+                    lustre_repo,
+                    tmp_path,
+                    dry_run=False,
+                    jobs=1,
+                    no_preflight=True,
+                )
+            )
+
+    def check() -> int:
+        here = tmp_path / "check"
+        check_tests._lustre_tree(here)
+        with (
+            patch(
+                "ltvm_pkg.build_check.resolve",
+                side_effect=check_tests._fake_resolve(set()),
+            ),
+            patch("ltvm_pkg.cli.build._preflight_podman", return_value=None),
+        ):
+            return cmd_build_check(check_tests._args(here, jobs=1))
+
+    # So that one the command does not handle fails this test, and does
+    # not end the run of the suite.
+    old = {
+        s: signal.signal(s, signal.default_int_handler)
+        for s in interrupts.SIGNALS
+    }
+    rc = None
+    try:
+        with (
+            patch.object(rb.Runner, "run", run),
+            patch.object(rb.Runner, "stop", stop),
+            contextlib.suppress(KeyboardInterrupt),
+        ):
+            rc = {"release": release, "check": check}[command]()
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+    assert stopped == [command]
+    assert rc == 130
+
+
+def test_a_uid_without_a_name_has_a_work_dir(
+    lustre_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A CI container runs as a uid that no passwd file lists."""
+    from ltvm_pkg.cli.release import cmd_build_release
+
+    t = TestCommand()
+    with (
+        t._patches([]),
+        patch.object(rb, "disk_problems", return_value=[]),
+        patch("getpass.getuser", side_effect=OSError("no user")),
+    ):
+        args = t._args(lustre_repo, tmp_path, work_dir=None)
+        assert cmd_build_release(args) == 0
+    work = Path(json.loads(capsys.readouterr().out)["work_dir"])
+    assert work.name == f"uid{os.getuid()}"
+    assert work.parent.name == ".release-build"
 
 
 def test_new_ccache_space_is_counted(tmp_path: Path) -> None:

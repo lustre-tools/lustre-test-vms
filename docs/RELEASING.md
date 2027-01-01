@@ -53,7 +53,9 @@ podman machine and is not checked.
 Finished builds go in a ledger in the work directory
 (`<artifacts>/.release-build/<user>`, with the Lustre clones).  Rerunning the
 same command with the same ltvm and Lustre commit skips them, so after
-a failure, fix the cause and run it again.  The ledger knows only those
+a failure, fix the cause and run it again.  Ctrl-C, SIGTERM or closing
+the terminal stops the running builds and their containers; `nohup`
+keeps the run going without the terminal.  The ledger knows only those
 two commits: an ltvm checkout with uncommitted changes skips nothing.
 
 After anything else changes, `--fresh` runs every build with
