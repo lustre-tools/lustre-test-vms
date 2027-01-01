@@ -476,7 +476,7 @@ def test_delete_does_not_ask_what_it_will_refuse(
 ) -> None:
     host.vm()
     monkeypatch.setattr("builtins.input", None)
-    assert _run_main(DELETE[:-1]) == EXIT_ERROR
+    assert _run_main([*DELETE[:-1], "--arch", "x86_64"]) == EXIT_ERROR
 
 
 def test_replacing_a_variant_leaves_the_vms_of_the_base(host: Host) -> None:
