@@ -17,6 +17,7 @@ import platform
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -89,9 +90,10 @@ def _stdout_to_stderr(on: bool) -> Iterator[None]:
         os.close(saved)
 
 
-class _HeldError:
+class _HeldError(threading.local):
     """A stderr that holds back an "error: ..." print until the next
-    write, so that died_as_error can take the one that die() exits on."""
+    write, so that died_as_error can take the one that die() exits on.
+    Each thread has its own held text."""
 
     def __init__(self, err: Any) -> None:
         self._err = err
@@ -102,7 +104,8 @@ class _HeldError:
 
     def release(self) -> None:
         held, self.held = self.held, ""
-        self._err.write(held)
+        if held:
+            self._err.write(held)
 
     def write(self, text: str) -> int:
         # print() writes its newline separately.
@@ -118,12 +121,18 @@ class _HeldError:
 @contextlib.contextmanager
 def died_as_error() -> Iterator[None]:
     """Raise the error that a die() in the block exits on as a
-    CommandError, unprinted, for a caller that has more to say."""
+    CommandError, unprinted, for a caller that has more to say.
+
+    Inside another one it leaves sys.stderr alone, so threads can each
+    have one while the thread that started them is in its own."""
     from ltvm_pkg.vm_state import CommandError
 
-    err: Any = _HeldError(sys.stderr)
+    now = sys.stderr
+    err: Any = now if isinstance(now, _HeldError) else _HeldError(now)
+    err.release()
+    ours = contextlib.nullcontext if err is now else contextlib.redirect_stderr
     try:
-        with contextlib.redirect_stderr(err):
+        with ours(err):
             yield
     except SystemExit as e:
         msg, err.held = err.held, ""
@@ -627,19 +636,26 @@ def _vm_privileges(
     return None
 
 
-def boot_privileges(names: list[str], verb: str, use_json: bool) -> int | None:
-    """What every command that boots existing VMs asks first, in this
-    order: that no other session claimed them, and root if their NICs or
-    this host need it.  Under sudo it goes on as the VMs' owner, or their
-    QEMUs would be root's.  Returns an exit code when one says no."""
+def boot_privileges(
+    names: list[str], verb: str, use_json: bool, *, boots: bool = True
+) -> int | None:
+    """What every command that boots or ends existing VMs asks first, in
+    this order: that no other session claimed them, and root if the NICs
+    of those on this host, or the host, need it.  Under sudo one that
+    *boots* goes on as the VMs' owner, or their QEMUs would be root's.
+    Returns an exit code when one says no."""
+    from ltvm_pkg import remote_host
+
     err = _claim_error(names, verb, use_json)
-    if err is not None:
+    here = remote_host.remote_nodes(names)[0]
+    if err is not None or not here:
         return err
     return _vm_privileges(
-        f"to {verb} {', '.join(names)}, ltvm needs root for tap setup",
+        f"to {verb} {', '.join(here)}, ltvm needs root for tap "
+        f"{'setup' if boots else 'teardown'}",
         use_json,
-        root_nic=_vms_root_nic(names),
-        drop=lambda: _drop_to_vm_owner(names),
+        root_nic=_vms_root_nic(here),
+        drop=(lambda: _drop_to_vm_owner(here)) if boots else None,
     )
 
 

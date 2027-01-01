@@ -561,10 +561,10 @@ class TestCreate:
         from ltvm_pkg import vm_claim
 
         def busy(vm: str, **kw: Any) -> Any:
-            raise vm_claim.DeployInProgress("another deploy is running")
+            raise vm_claim.DeployInProgress(f"another deploy to {vm}")
 
         monkeypatch.setattr(vm_claim, "deploy_lock", busy)
-        with pytest.raises(ms.SnapshotError, match="co1-a: another deploy"):
+        with pytest.raises(ms.SnapshotError, match="deploy to co1-a"):
             _snap([_vm("co1-a")])
         assert fake.calls == []
 

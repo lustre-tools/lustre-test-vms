@@ -30,6 +30,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 # IP~HOST: a VM on HOST.  "~" appears in neither an IP nor an ssh
@@ -513,6 +514,49 @@ def on_hosts(
     return failed
 
 
+def on_each_host(
+    action: str,
+    names: list[str],
+    here: Callable[[list[str]], object],
+    *extra: str,
+    wait: int = 0,
+) -> None:
+    """Start, stop or destroy the VMs *names*, each on its own host: as
+    `ltvm ACTION [EXTRA] NAME...` there, and with *here* on this one.
+
+    The VMs here get their turn also when another host fails, and one
+    error names all that failed.  The caller has checked the claims.
+    """
+    from .cli.util import died_as_error
+    from .vm_commands import _in_hand
+    from .vm_state import CommandError
+
+    local, by_host = remote_nodes(names)
+    # A mount or deploy from here holds a VM's lock here, and its own
+    # host does not see that.  Nothing mounts one that a start finds
+    # down, and a destroy takes no lock (vm_commands._destroy).
+    away = [n for ns in by_host.values() for n in ns]
+    with (
+        _in_hand(away, action)
+        if away and action == "stop"
+        else contextlib.nullcontext()
+    ):
+        failed = on_hosts(action, by_host, *extra, wait=wait)
+    if not failed:
+        if local:
+            here(local)
+        return
+    why = f"{action} failed on their hosts for {', '.join(failed)}"
+    try:
+        if local:
+            with died_as_error():
+                here(local)
+    except Exception as e:
+        code = getattr(e, "exit_code", 1)
+        raise CommandError(f"{why}; here: {e}", code) from e
+    raise CommandError(why, 1)
+
+
 def _refresh(host: str, name: str) -> None:
     """Bring this host's copy of a record up to date; a warning if not."""
     try:
@@ -535,16 +579,12 @@ _ONE_VM = (
     "reimage",
 )
 _CHANGES_RECORD = ("restore", "set", "reimage")
-_MANY_VMS = ("start", "stop", "destroy")
 
 
 def forward(args: argparse.Namespace, argv: list[str]) -> int | None:
-    """Run a command about nodes on other hosts there.
-
-    *argv* is the command line as typed, which goes to the host as it is
-    for a command about one VM.  For one about several, the host's nodes
-    are done and dropped from ``args.names``.  Returns the exit code, or
-    None when this host has (the rest of) the command to run.
+    """Run a command about one VM of another host there: *argv*, the
+    command line as typed.  Returns the exit code, or None when the
+    command is this host's, or is about several VMs (on_each_host).
     """
     from .vm_state import remote_dir
 
@@ -560,10 +600,19 @@ def forward(args: argparse.Namespace, argv: list[str]) -> int | None:
                 from .vm_commands import refuse_spanning_node
 
                 refuse_spanning_node(args.name)
-            return _on_its_host(host, args.name, args.vm_action, argv)
-    if args.command in _MANY_VMS:
-        return _many_on_hosts(args)
+            return _on_its_host(host, args, argv)
     return None
+
+
+def _changes(args: argparse.Namespace) -> bool:
+    """Does this `ltvm vm` command take the VM's lock where it runs?"""
+    if args.vm_action == "power":
+        return bool(getattr(args, "action", "") != "status")
+    if args.vm_action in ("snapshot", "restore"):  # else it lists them
+        return bool(getattr(args, "tag", "") or getattr(args, "delete", ""))
+    return args.vm_action in ("set", "reimage") and not getattr(
+        args, "live", False
+    )
 
 
 def _without_host(argv: list[str]) -> list[str]:
@@ -667,13 +716,17 @@ def _create_there(
             raise
 
 
-def _on_its_host(host: str, name: str, action: str, argv: list[str]) -> int:
+def _on_its_host(host: str, args: argparse.Namespace, argv: list[str]) -> int:
     from . import vm_claim
+    from .vm_commands import _in_hand
 
+    name, action = args.name, args.vm_action
     if action != "console-log":
         vm_claim.require(name, action)
     tty = sys.stdin.isatty() and sys.stdout.isatty()
-    rc = subprocess.run(host_ltvm_argv(host, argv, tty=tty)).returncode
+    # As in on_each_host().
+    with _in_hand([name] if _changes(args) else [], action):
+        rc = subprocess.run(host_ltvm_argv(host, argv, tty=tty)).returncode
     if rc == 255:
         print(f"error: cannot reach {host}, which runs {name}", file=sys.stderr)
         return 1
@@ -681,37 +734,6 @@ def _on_its_host(host: str, name: str, action: str, argv: list[str]) -> int:
     if rc == 0 and action in _CHANGES_RECORD:
         _refresh(host, name)
     return rc
-
-
-def _many_on_hosts(args: argparse.Namespace) -> int | None:
-    from . import vm_claim
-
-    local, by_host = remote_nodes(args.names)
-    if not by_host:
-        return None
-    vm_claim.require_all(args.names, args.command)
-    force = args.command == "stop" and getattr(args, "force", False)
-    failed = on_hosts(
-        args.command,
-        by_host,
-        *(["--force"] if force else []),
-        wait=getattr(args, "wait", 0) or 0,
-    )
-    if failed:
-        print(
-            f"error: {args.command} failed on their hosts for "
-            f"{', '.join(failed)}",
-            file=sys.stderr,
-        )
-        return 1
-    if local:
-        args.names = local
-        return None
-    if args.command == "destroy":
-        from .vm_commands import drop_orphan_clusters
-
-        drop_orphan_clusters(set(args.names))
-    return 0
 
 
 # -- claims -------------------------------------------------------------------
@@ -800,21 +822,23 @@ def node_up(vm: object) -> bool:
     """Is this VM running: its QEMU here, or on its own host?"""
     host = host_of(vm)
     if host:
-        return state(getattr(vm, "name", ""), host) == "up"
+        return state(getattr(vm, "name", ""), host)[0] == "up"
     from .qemu_run import is_running
 
     return is_running(vm)  # type: ignore[arg-type]
 
 
-def state(name: str, host: str) -> str:
-    """Whether VM *name* on *host* is "up", "down", "missing" or "unknown"."""
+def state(name: str, host: str) -> tuple[str, str | None]:
+    """NodeState's state and paused of VM *name*, from the list of *host*."""
     vms = _host_vms(host)
     if vms is None:
-        return "unknown"
+        return "unknown", None
     for vm in vms:
         if vm.get("name") == name:
-            return "up" if vm.get("status") == "running" else "down"
-    return "missing"
+            status = str(vm.get("status"))
+            known = {"running": "up", "corrupt": "corrupt"}
+            return known.get(status, "down"), vm.get("paused")
+    return "missing", None
 
 
 def node_gone(vm: object) -> bool:
@@ -822,7 +846,7 @@ def node_gone(vm: object) -> bool:
     answer says nothing about it."""
     host = host_of(vm)
     if host:
-        return state(getattr(vm, "name", ""), host) in ("down", "missing")
+        return state(getattr(vm, "name", ""), host)[0] in ("down", "missing")
     return not node_up(vm)
 
 

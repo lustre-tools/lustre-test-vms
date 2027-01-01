@@ -1,8 +1,8 @@
 # VM commands: create, start, stop, set, claims, crash dumps
 
 Read this before changing `vm_commands.py`, `vm_state.py`,
-`vm_claim.py`, `vm_owner.py`, `remote_host.py`, `host_dump.py`,
-`interrupts.py`, or adding a VM command.  Disks are in
+`vm_claim.py`, `vm_owner.py`, `node_state.py`, `remote_host.py`,
+`host_dump.py`, `interrupts.py`, or adding a VM command.  Disks are in
 [vm-disks.md](vm-disks.md), what QEMU is started with in
 [vm-launch.md](vm-launch.md) and [vm-devices.md](vm-devices.md), and
 whether the host has room in [memory-admission.md](memory-admission.md).
@@ -114,7 +114,12 @@ ltvm.  A new field needs a default that fits them.
 is a copy, so nothing may act on such a VM through `pid`, `log_path`,
 the QMP socket or the overlay.  `remote_host.forward()` runs the command
 on the node's host before the handler here sees it; a new VM command
-goes in its tables, or reaches the guest over ssh, or refuses.  Ask
+goes in its tables, or reaches the guest over ssh, or refuses.  start,
+stop and destroy, and their cluster forms, take VMs of several hosts:
+`on_each_host()` does each host's there, and this host's also when
+another one fails, and reports all failures in one error.  A command
+that changes the VM there takes its deploy lock here as well, since a
+mount or a deploy from here holds only that one.  Ask
 `host_of(vm)`, and `node_up()` or `node_gone()` in place of
 `is_running()`.  A create there is *tied* to its ssh (it ends when its
 stdin closes), because sshd leaves a command running when its client
@@ -144,6 +149,9 @@ hold the VM's lock:
   that runs is left alone, whoever has claimed it, also when it goes down
   a moment later: its lock was not taken.  One that is powered off is
   powered on.
+  Several are launched one after another and boot at the same time, each
+  waited for in a thread of its own.  A launch that fails ends the
+  launches, not the boots before it, and one error has all the failures.
 - A snapshot or restore of the root disk, and `reimage`, through
   `_while_stopped`: it stops the VM for the change and starts it again,
   also when the change fails, if it was running and powered on.  The VM's

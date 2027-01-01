@@ -897,7 +897,7 @@ class TestCmdList:
         args = argparse.Namespace(json=True)
         # a is "running" (pid 100 live), b is stopped (pid 0)
         with patch(
-            "ltvm_pkg.vm_commands.is_running",
+            "ltvm_pkg.node_state.is_running",
             side_effect=lambda vm: vm.pid > 0,
         ):
             vm_commands.cmd_list(args)
@@ -919,7 +919,7 @@ class TestCmdList:
         VMInfo(name="full", ip="10.0.0.1", pid=100, vcpus=2, mem=1024).save()
         VMInfo(name="fine", ip="10.0.0.2", pid=101, vcpus=2, mem=1024).save()
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.node_state.is_running", return_value=True),
             patch(
                 "ltvm_pkg.vm_commands.run_state",
                 side_effect=lambda vm: (
@@ -976,7 +976,7 @@ class TestCmdList:
             owner_id="patch-watcher:abc",
         ).save()
         (tmp_vmdir / "sockets" / "broken.cluster").write_text("{")
-        with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
+        with patch("ltvm_pkg.node_state.is_running", return_value=False):
             vm_commands.cmd_list(argparse.Namespace(json=True))
         captured = capsys.readouterr()
         out = json.loads(captured.out)
@@ -2743,7 +2743,7 @@ class TestCmdListRendering:
         v.save()
         args = argparse.Namespace(json=False)
         with patch(
-            "ltvm_pkg.vm_commands.is_running",
+            "ltvm_pkg.node_state.is_running",
             side_effect=lambda vm: vm.pid > 0,
         ):
             vm_commands.cmd_list(args)
@@ -2773,7 +2773,7 @@ class TestCmdListMemory:
         VMInfo(name="mem-a", ip="10.0.0.6", pid=42, vcpus=2, mem=4096).save()
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
@@ -2788,7 +2788,7 @@ class TestCmdListMemory:
     ) -> None:
         VMInfo(name="mem-b", ip="10.0.0.7", pid=0, vcpus=2, mem=4096).save()
         with patch(
-            "ltvm_pkg.vm_commands.is_running", side_effect=lambda vm: False
+            "ltvm_pkg.node_state.is_running", side_effect=lambda vm: False
         ):
             vm_commands.cmd_list(argparse.Namespace(json=False))
         out = capsys.readouterr().out
@@ -2801,7 +2801,7 @@ class TestCmdListMemory:
         VMInfo(name="mem-c", ip="10.0.0.8", pid=42, vcpus=2, mem=4096).save()
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
@@ -2848,7 +2848,7 @@ class TestCmdListBudget:
         budget = MemoryBudget(27107, "cgroup memory.max", 2710, 1.0)
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
@@ -2880,7 +2880,7 @@ class TestCmdListBudget:
         budget = MemoryBudget(49152, "MemTotal", 8192, 1.0)
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),
@@ -2919,7 +2919,7 @@ class TestCmdListBudget:
         budget = MemoryBudget(11264, "MemTotal", 1024, 2.0)
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),

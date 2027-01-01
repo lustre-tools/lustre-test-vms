@@ -965,9 +965,9 @@ class TestCluster:
         )
         vm_cluster.cmd_cluster_create(args)
         out = capsys.readouterr().out
-        assert f"disks:   in {disks}" in out
+        assert f"disk dir: {disks}" in out
         assert "cache:   none" in out
-        assert "prealloc: falloc" in out
+        assert "disk prealloc: falloc" in out
 
     def test_dry_run_names_the_default(
         self, vm_dirs: Any, capsys: pytest.CaptureFixture[str]

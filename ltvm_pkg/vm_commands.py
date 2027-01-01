@@ -12,6 +12,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterator
@@ -25,16 +26,15 @@ from . import (
     admission,
     bridge_addresses,
     fork_net,
-    guest_reclaim,
     host_checks,
     host_dump,
     host_memory,
     kernel_store,
     lockfiles,
     mem_packing,
+    node_state,
     numa_dist,
     p2pmem,
-    page_reporting,
     power_api,
     remote_host,
     rootless,
@@ -59,7 +59,7 @@ from .findings import ADVICE, Finding, advice, fact, guard, issue, settle
 from .host_setup import is_macos
 from .lustre_build import elf_build_id
 from .nic_guest import wait_for_layout as guest_nic_layout
-from .nic_spec import DEFAULT_SPEED, NicSpec, NicSpecError, parse_speed
+from .nic_spec import DEFAULT_SPEED, NicSpec, NicSpecError
 from .nic_spec import numa_problem as nic_numa_problem
 from .paths import format_bytes, load_meta_safe
 from .priv import SudoUnavailable, chmod_regular, sudo_prime, sudo_run
@@ -97,7 +97,7 @@ from .vm_net import (
     unregister_ssh_name,
     wait_for_ssh,
 )
-from .vm_options import VMOptions
+from .vm_options import OPTIONS, SET_OPTIONS, Option, VMOptions
 from .vm_owner import resolve_owner_id
 from .vm_state import (
     DEFAULT_TARGET,
@@ -121,7 +121,6 @@ from .vm_state import (
     CommandError,
     VMInfo,
     VMNotFound,
-    default_disk_cache,
     has_record,
     lustre_libdir,
     nic_ip6,
@@ -785,32 +784,6 @@ def _validate_kernel_args(raw: str | None) -> str:
     return args
 
 
-# create flags fixed at create time: the overlay, data disks and QEMU
-# cmdline are all built from them.
-_RESOURCE_FLAGS = {
-    "vcpus": "--vcpus",
-    "mem": "--mem",
-    "mdt_disks": "--mdt-disks",
-    "ost_disks": "--ost-disks",
-    "disk_size": "--disk-size",
-    "nvme_sizes": "--nvme",
-    "ost_pi": "--ost-pi",
-    "root_size": "--root-size",
-    "kernel_args": "--kernel-args",
-    "disable_nesting": "--disable-nesting",
-    "nesting": "--nesting",
-    "numa_nodes": "--numa-nodes",
-    "no_ksm": "--no-ksm",
-    "numa_dist": "--numa-dist",
-    "disk_dir": "--disk-dir",
-    "disk_cache": "--disk-cache",
-    "disk_prealloc": "--disk-prealloc",
-    "shmrdma": "--shmrdma",
-    "host_node": "--host-node",
-    "p2pmem": "--p2pmem",
-}
-
-_NO_KSM_DESC = "off (memory not merged, counted in full)"
 _NESTING_MAC_ONLY = (
     "note: --nesting is for Macs; elsewhere a guest has nested "
     "virtualization when the host allows it"
@@ -820,110 +793,133 @@ _NO_KSM_MACOS = (
 )
 
 
-def _pin_label(pin: bool | None) -> str:
-    return "default" if pin is None else ("on" if pin else "off")
-
-
-# Flags whose typed spelling differs from the stored one only cosmetically.
-_FLAG_NORMALIZERS = {"disk_dir": os.path.normpath}
-
-# Size flags are typed as "500M" and stored as bytes, so they have to be
-# compared through the parser -- a straight string compare reported
-# `--disk-size 500M` as ignored on a VM that has exactly that.
-_SIZE_FLAG_PARSERS = {
-    "disk_size": _parse_disk_size,
-    "root_size": _parse_root_size,
-}
-
-
 def _explicit_flags(argv: list[str] | None = None) -> set[str]:
-    """Which --flags the user actually typed.
+    """The names of the options the user actually typed.
 
     argparse defaults are indistinguishable from a typed value in the
     namespace, and _handle_existing_vm needs the difference to tell
     "user asked for 8G" from "user said nothing and the default is
     4096".  Reading argv is contained and testable.
     """
-    argv = sys.argv if argv is None else argv
-    seen = set()
-    for dest, flag in _RESOURCE_FLAGS.items():
-        if any(a == flag or a.startswith(flag + "=") for a in argv):
-            seen.add(dest)
-    return seen
+    words = {a.split("=", 1)[0] for a in (sys.argv if argv is None else argv)}
+    return {
+        option.name
+        for option in OPTIONS
+        if words
+        & {*option.flags, *(f"--no-{f.lstrip('-')}" for f in option.flags)}
+    }
+
+
+def _asked_and_has(
+    option: Option, args: argparse.Namespace, vm: VMInfo
+) -> tuple[Any, Any]:
+    """What *args* ask of *option* and what *vm* has, spelled alike."""
+    name = option.name
+    asked: Any = getattr(args, name, None)
+    has: Any = getattr(vm, name, None)
+    if name in ("disk_size", "root_size"):
+        parse = _parse_disk_size if name == "disk_size" else _parse_root_size
+        return _size_label(parse(asked)), _size_label(has or 0)
+    if name == "nvme":
+        sizes = getattr(args, "nvme_sizes", [])
+        return nvme_summary(sizes), nvme_summary(vm.nvme_sizes)
+    if name == "nic":
+        try:
+            asked = [NicSpec.parse(spec) for spec in asked]
+        except NicSpecError:
+            pass  # only a create says what is wrong with it
+        return tuple(map(str, asked)), tuple(map(str, vm.nics))
+    if name == "p2pmem":
+        try:
+            return str(p2pmem.parse(asked)), has
+        except p2pmem.P2PMemError:
+            return asked, has
+    if name == "eth0_speed":
+        default = has is None and asked == DEFAULT_SPEED
+        return asked, asked if default else has
+    if name == "disk_dir":
+        return os.path.normpath(asked), has
+    if name == "image":
+        asked = os.path.realpath(asked)
+        return asked, vm.image and os.path.realpath(vm.image) or asked
+    if name == "target":
+        return asked, vm.os_id or asked
+    if name == "kernel":  # its directory's name, or the start of that
+        kernel = Path(vm.kernel).parent.name
+        known = kernel and not kernel.startswith(f"{asked}-")
+        return asked, kernel if known else asked
+    if name == "backend":
+        return asked, whpx_create.name_of(vm.backend)
+    if name == "timewarp":
+        from .timewarp import tickless_args
+
+        try:
+            return asked, tickless_args(vm.kernel_args) == vm.kernel_args
+        except ValueError:
+            return asked, False
+    return asked, has
 
 
 def _warn_ignored_resource_flags(
     vm: VMInfo, args: argparse.Namespace, argv: list[str] | None = None
 ) -> None:
-    """Warn when an idempotent create silently drops hardware flags.
+    """Warn when a create that found its VM drops what was asked for.
 
     `ltvm create co1-single --mem 8192 --ost-disks 6` against an
     existing stopped VM just restarted it with the stored 4096/3 and
     printed "started", with no hint that the flags did nothing.
     """
-    _warn_ignored_eth0_speed(vm, getattr(args, "eth0_speed", None))
-    ignored = []
-    for dest in sorted(_explicit_flags(argv)):
-        requested = getattr(args, dest, None)
-        if requested is None:
+    typed = _explicit_flags(argv)
+    if "numa_dist_file" in typed:  # create has read it
+        typed = typed - {"numa_dist_file"} | {"numa_dist"}
+    if getattr(args, "target", None):  # or given without a flag
+        typed.add("target")
+    ignored, settings, fixed = [], [], []
+    for option in OPTIONS:
+        if option.name not in typed or not (option.set_help or option.fixed):
             continue
-        current = getattr(vm, dest, None)
-        if current is None:
+        if getattr(args, option.name, None) is None:
             continue
-        parse = _SIZE_FLAG_PARSERS.get(dest)
-        if parse is not None:
-            if parse(requested) == current:
-                continue
-            ignored.append(
-                f"{_RESOURCE_FLAGS[dest]}: requested {requested}, "
-                f"VM has {_size_label(current)}"
-            )
-        elif dest == "nvme_sizes":
-            if requested != current:
-                ignored.append(
-                    f"--nvme: requested {nvme_summary(requested)}, "
-                    f"VM has {nvme_summary(current) or '(none)'}"
-                )
-        elif str(current) != str(_FLAG_NORMALIZERS.get(dest, str)(requested)):
-            ignored.append(
-                f"{_RESOURCE_FLAGS[dest]}: requested "
-                f"{requested if requested != '' else '(none)'}, "
-                f"VM has {current if current != '' else '(none)'}"
-            )
+        asked, has = _asked_and_has(option, args, vm)
+        if asked == has:
+            continue
+        flag = option.flags[-1]
+        ignored.append(
+            f"{flag}: VM has {option.title} {option.show(has)}"
+            if option.spelling == "switch"
+            else f"{flag}: requested {option.show(asked)}, "
+            f"VM has {option.show(has)}"
+        )
+        if option.set_help:
+            value = str(asked) if option.type is int else option.show(asked)
+            settings += [option.set_flag, value]
+        else:
+            fixed.append(flag)
     if not ignored:
         return
-    print(
-        f"warning: {vm.name} already exists; these flags were ignored:",
-        file=sys.stderr,
-    )
-    for line in ignored:
-        print(f"  {line}", file=sys.stderr)
-    print(
-        f"  these are fixed at create time -- "
-        f"`ltvm destroy {vm.name}` first to change them",
-        file=sys.stderr,
-    )
-
-
-def _warn_ignored_eth0_speed(vm: VMInfo, requested: int | None) -> None:
-    """Warn when create gives an existing VM another eth0 speed.
-
-    The speed is not fixed at create time, so the warning names
-    `vm set`.  An unset speed is DEFAULT_SPEED on both sides.
-    """
-    if requested is None:
-        return
-    current = DEFAULT_SPEED if vm.eth0_speed is None else vm.eth0_speed
-    if requested == current:
-        return
-    label = _speed_label(requested)
-    print(
-        f"warning: {vm.name} already exists; --eth0-speed was ignored: "
-        f"requested {label}, VM has {_speed_label(vm.eth0_speed)}\n"
-        f"  `ltvm vm set {vm.name} --eth0-speed {label}` changes it "
-        f"on a stopped VM",
-        file=sys.stderr,
-    )
+    lines = [f"warning: {vm.name} already exists; these flags were ignored:"]
+    lines += [f"  {line}" for line in ignored]
+    if settings:
+        lines.append(
+            f"  `ltvm vm set {vm.name} {shlex.join(settings)}` makes the "
+            f"change on a stopped VM"
+        )
+    root = [flag for flag in fixed if flag in ("--target", "--kernel")]
+    if root and vm.os_id and not (vm.backend or vm.fork_ram):
+        fixed = [flag for flag in fixed if flag not in root]
+        words = ["--target", getattr(args, "target", None) or vm.os_id]
+        if "--kernel" in root:
+            words += ["--kernel", args.kernel]
+        lines.append(
+            f"  `ltvm vm reimage {vm.name} {shlex.join(words)}` gives it a "
+            f"new root disk and keeps its data disks"
+        )
+    if fixed:
+        lines.append(
+            f"  {', '.join(fixed)}: fixed at create time; "
+            f"`ltvm destroy {vm.name}` first to change"
+        )
+    print("\n".join(lines), file=sys.stderr)
 
 
 def _handle_existing_vm(name: str, args: argparse.Namespace) -> bool:
@@ -1209,52 +1205,42 @@ def _print_create_plan(
     root_size: int,
 ) -> None:
     """Report what `create` would do, for --dry-run."""
-    size_mb = disk_size // (1024 * 1024)
-    root_mb = root_size // (1024 * 1024)
-    plan: dict[str, Any] = {
-        "action": "would-create",
-        "name": args.name,
-        "backend": whpx_create.name_of(whpx_create.backend_for(args)),
-        "already_exists": exists,
-        "target": os_target,
-        "variant": variant,
-        "arch": getattr(args, "arch", None) or os_arch_of(image),
-        "disable_nesting": getattr(args, "disable_nesting", False),
-        "nesting": getattr(args, "nesting", False),
-        "kernel": kernel,
-        "kernel_version": kver,
-        "image": image,
-        "vcpus": args.vcpus,
-        "mem_mb": args.mem,
-        "mdt_disks": args.mdt_disks,
-        "ost_disks": args.ost_disks,
-        "disk_size_mb": size_mb,
-        "root_size_mb": root_mb,
-        "ip": getattr(args, "ip", None),
-        "tap": tap,
-        "mac": mac,
-        "extra_nics": [str(n) for n in extra_nic_types],
-        "kernel_args": getattr(args, "kernel_args", ""),
-        "numa_nodes": getattr(args, "numa_nodes", 0) or 0,
-        "numa_dist": getattr(args, "numa_dist", "") or "",
-        "no_ksm": bool(getattr(args, "no_ksm", False)),
-        "pin": getattr(args, "pin", None),
-        "l3_bind": getattr(args, "l3_bind", None),
-        "page_reporting": getattr(args, "page_reporting", None),
-        "guest_reclaim": getattr(args, "guest_reclaim", None),
-        "init_on_free": getattr(args, "init_on_free", None),
-        "kdump": getattr(args, "kdump", None),
-        "share_disks": bool(getattr(args, "share_disks", False)),
-        "disks_from": getattr(args, "disks_from", None) or "",
-        "disk_dir": getattr(args, "disk_dir", "") or "",
-        "disk_cache": getattr(args, "disk_cache", "") or "",
-        "disk_prealloc": getattr(args, "disk_prealloc", "") or "",
-        "nvme_sizes": getattr(args, "nvme_sizes", []),
-        "ost_pi": getattr(args, "ost_pi", None) or "",
-        "eth0_speed": getattr(args, "eth0_speed", None),
-        "owner_id": getattr(args, "owner_id", None),
-    }
+    given = VMOptions.from_args(args)
+    backend = whpx_create.name_of(whpx_create.backend_for(args))
+    arch = given.arch or os_arch_of(image)
+    nvme_sizes = getattr(args, "nvme_sizes", [])
     if args.json:
+        plan = {
+            option.name: getattr(given, option.name)
+            for option in OPTIONS
+            if option.passed
+        }
+        # As `create --json` has them, or about this create alone.
+        for name in ("mem", "disk_size", "root_size", "nic", "nvme"):
+            del plan[name]
+        for name in ("creation_id", "require_new"):
+            del plan[name]
+        plan |= {
+            "action": "would-create",
+            "name": args.name,
+            "already_exists": exists,
+            "backend": backend,
+            "target": os_target,
+            "variant": variant,
+            "arch": arch,
+            "kernel": kernel,
+            "kernel_version": kver,
+            "image": image,
+            "mem_mb": args.mem,
+            "disk_size_mb": disk_size >> 20,
+            "root_size_mb": root_size >> 20,
+            "ip": getattr(args, "ip", None),
+            "tap": tap,
+            "mac": mac,
+            "extra_nics": [str(n) for n in extra_nic_types],
+            "nvme_sizes": nvme_sizes,
+            "timewarp": bool(getattr(args, "timewarp", False)),
+        }
         print(json.dumps(plan))
         return
 
@@ -1264,74 +1250,47 @@ def _print_create_plan(
             f"(and start it if stopped) rather than build the below."
         )
     print(f"Would create VM: {args.name}")
-    if plan["backend"] == whpx.BACKEND:
+    if backend == whpx.BACKEND:
         print("  backend: whpx")
-    print(f"  target:  {os_target} (variant={variant})")
+    print(f"  target:  {os_target} (arch={arch} variant={variant})")
     print(f"  kernel:  {kver}")
     print(f"           {kernel}")
     print(f"  image:   {image}")
     print(f"  cpu/mem: {args.vcpus} vcpus, {args.mem} MB")
-    if plan["disable_nesting"]:
-        print("  nesting: disabled")
-    if plan["nesting"]:
-        print("  nesting: on (macOS)")
-    if getattr(args, "numa_nodes", 0):
-        print(f"  numa:    {args.numa_nodes} nodes")
-    if getattr(args, "numa_dist", ""):
-        print(f"  dist:    {args.numa_dist}")
-    if plan["no_ksm"]:
-        print(f"  ksm:     {_NO_KSM_DESC}")
-    if plan["pin"] is not None:
-        print(f"  pin:     {'on' if plan['pin'] else 'off'}")
-    if plan["l3_bind"] is not None:
-        print(f"  l3 bind: {'on' if plan['l3_bind'] else 'off'}")
-    if plan["page_reporting"] is not None:
-        print(f"  reports: {page_reporting.label(plan['page_reporting'])}")
-    if plan["guest_reclaim"] is not None:
-        print(f"  reclaim: {guest_reclaim.label(plan['guest_reclaim'])}")
-    if plan["init_on_free"] is not None:
-        print(f"  zeroing: {guest_reclaim.label(plan['init_on_free'])}")
-    if plan["kdump"] is not None:
-        print(f"  kdump:   {host_dump.label(plan['kdump'])}")
-    if getattr(args, "disks_from", None):
-        print(f"  disks:   those of {args.disks_from}, shared")
+    if given.disks_from:
+        print(f"  disks:   those of {given.disks_from}, shared")
     else:
         print(
             f"  disks:   {args.mdt_disks} MDT + {args.ost_disks} OST "
-            f"@ {size_mb}M each"
-            + (", shared" if getattr(args, "share_disks", False) else "")
-            + _disk_option_desc(
-                getattr(args, "disk_dir", "") or "",
-                getattr(args, "disk_prealloc", "") or "",
-            )
+            f"@ {disk_size >> 20}M each"
+            + (", shared" if given.share_disks else "")
+            + _disk_option_desc(given.disk_dir, given.disk_prealloc)
         )
     planned = VMInfo(
         name=args.name,
         ip="",
         mdt_disks=args.mdt_disks,
         ost_disks=args.ost_disks,
-        share_disks=plan["share_disks"],
-        disks_from=plan["disks_from"],
-        disk_cache=plan["disk_cache"],
+        share_disks=given.share_disks,
+        disks_from=given.disks_from,
+        disk_cache=given.disk_cache,
     )
     print(f"  cache:   {_cache_desc(planned)}")
-    if plan["ost_pi"]:
-        print(f"  OST PI:  {plan['ost_pi']}")
-    if plan["nvme_sizes"]:
-        print(f"  nvme:    {nvme_summary(plan['nvme_sizes'])}")
+    if nvme_sizes:
+        print(f"  nvme:    {nvme_summary(nvme_sizes)}")
     print(f"  root:    {_size_label(root_size)}")
     # The IP is claimed under a lock by the step this stops short of, so
     # there is no honest way to name the one a real run would get.
     print(f"  ip:      {getattr(args, 'ip', None) or 'next free (auto)'}")
     print(f"  tap/mac: {tap} / {mac}")
-    if extra_nic_types:
-        print(
-            f"  nics:    eth0 (mgmt) + "
-            f"{', '.join(str(n) for n in extra_nic_types)}"
-        )
-    if getattr(args, "kernel_args", ""):
-        print(f"  cmdline: + {args.kernel_args}")
-    print(f"  owner:   {getattr(args, 'owner_id', None)}")
+    for line in given.plan(
+        *("target", "arch", "kernel", "variant", "backend", "vcpus", "mem"),
+        *("mdt_disks", "ost_disks", "disk_size", "root_size", "nvme"),
+        *("share_disks", "disks_from", "disk_dir", "disk_cache"),
+        *("disk_prealloc", "owner_id", "creation_id", "require_new"),
+    ):
+        print(line)
+    print(f"  owner:   {given.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
 
@@ -2372,10 +2331,13 @@ def is_down(name: str) -> bool:
 
 
 def cmd_start(args: argparse.Namespace) -> None:
-    _start(
+    wait = getattr(args, "wait", 0) or 0
+    together = getattr(args, "together", False)
+    remote_host.on_each_host(
+        "start",
         args.names,
-        getattr(args, "wait", 0),
-        together=getattr(args, "together", False),
+        lambda names: _start(names, wait, together=together),
+        wait=wait,
     )
 
 
@@ -2416,27 +2378,56 @@ def _start_vms(
     of those it started.  The caller has them in hand, and holds the room
     of the *kept* ones (keep_room).
 
+    They are launched one after another and boot at the same time.  When
+    a launch fails, the ones before it are still waited for.  The errors
+    of all are raised as one.
+
     The one place where an existing VM's QEMU is launched, but for memory
     snapshots (mem_snapshot), which load its RAM as well.
     """
+    from .cli.util import died_as_error
+
     started = set()
-    for vm in vms:
-        name = vm.name
-        # Short-circuit when already running: launch_qemu also detects
-        # this and prints "already running" to stderr, but the
-        # subsequent provision/seed/"started" calls here would still
-        # run, producing a contradictory "already running ... started"
-        # log.  Gate the whole post-launch sequence on a real launch.
-        if name in leave or not _down(vm):
-            print(f"{name}: already running")
-            continue
-        if is_running(vm):
-            vm_power.on(vm)
+    failed: list[BaseException] = []
+
+    def finish(vm: VMInfo) -> None:
+        try:
+            with died_as_error():
+                _finish_boot(vm, register_first=True)
+        except (Exception, SystemExit) as e:  # raised below
+            failed.append(e)
         else:
-            launch_qemu(vm, wait_seconds=wait, kept=name in kept)
-        _finish_boot(vm, register_first=True)
-        print(f"started {name}")
-        started.add(name)
+            started.add(vm.name)
+            print(f"started {vm.name}\n", end="", flush=True)
+
+    boots = []
+    with died_as_error():
+        for vm in vms:
+            # Not left to launch_qemu, which also sees that it runs: the
+            # rest would follow, and say that it was started.
+            if vm.name in leave or not _down(vm):
+                print(f"{vm.name}: already running")
+                continue
+            try:
+                with died_as_error():
+                    if is_running(vm):
+                        vm_power.on(vm)
+                    else:
+                        launch_qemu(vm, wait_seconds=wait, kept=vm.name in kept)
+            except (Exception, SystemExit) as e:  # raised below
+                failed.append(e)
+                break
+            # A daemon, or a Ctrl-C would wait until all have booted.
+            boot = threading.Thread(target=finish, args=(vm,), daemon=True)
+            boot.start()
+            boots.append(boot)
+        for boot in boots:
+            boot.join()
+    if len(failed) == 1:
+        raise failed[0]
+    if failed:
+        code = getattr(failed[0], "exit_code", EXIT_ERROR)
+        raise CommandError("\n".join(map(str, failed)), code)
     of = _clusters()
     power_api.refresh(sorted({of[vm.name] for vm in vms if vm.name in of}))
     return started
@@ -2559,8 +2550,18 @@ def _sync_guests(vms: list[VMInfo]) -> None:
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
+    force = bool(getattr(args, "force", False))
+    remote_host.on_each_host(
+        "stop",
+        args.names,
+        lambda names: _stop(names, force),
+        *(["--force"] if force else []),
+    )
+
+
+def _stop(names: list[str], force: bool) -> None:
     vms: list[VMInfo] = []
-    for name in args.names:
+    for name in names:
         _validate_vm_name_for_lookup(name)
         try:
             vm = VMInfo.load(name)
@@ -2573,7 +2574,7 @@ def cmd_stop(args: argparse.Namespace) -> None:
         _require_signalable(vm, "stop")
         vms.append(vm)
     with _in_hand([vm.name for vm in vms], "stop"):
-        if not getattr(args, "force", False):
+        if not force:
             _sync_guests(vms)
         for vm in vms:
             kill_qemu(vm)
@@ -2684,18 +2685,31 @@ def _refuse_orphaned_partners(names: list[str]) -> None:
 
 
 def cmd_destroy(args: argparse.Namespace) -> None:
-    # Takes no deploy lock, on purpose: whatever hangs while it has the VM
-    # in hand, cleaning up must work.  So whoever holds the lock checks
-    # that the VM is still there before it starts it or writes its record
-    # (_refuse_destroyed).
-    creation_id = getattr(args, "if_creation_id", None)
-    if creation_id:
+    if creation_id := getattr(args, "if_creation_id", None):
         if len(args.names) != 1:
             die("expected a single node for cluster rollback")
-        args.drop_cluster_records = False
-    else:
-        _refuse_orphaned_partners(args.names)
-    for name in args.names:
+        _destroy(args.names, str(creation_id))
+        return
+    try:
+        remote_host.on_each_host("destroy", args.names, _destroy)
+    finally:
+        # A cluster whose nodes were destroyed one by one would otherwise
+        # keep its record, and `cluster create` of the same name refuses.
+        if getattr(args, "drop_cluster_records", True):
+            drop_orphan_clusters(set(args.names))
+
+
+def _destroy(names: list[str], creation_id: str = "") -> None:
+    """Destroy the VMs *names* of this host; with *creation_id*, a node
+    only if that is still its own.
+
+    Takes no deploy lock, on purpose: whatever hangs while it has the VM
+    in hand, cleaning up must work.  So whoever holds the lock checks
+    that the VM is still there before it starts it or writes its record
+    (_refuse_destroyed)."""
+    if not creation_id:
+        _refuse_orphaned_partners(names)
+    for name in names:
         _validate_vm_name_for_lookup(name)
         existed = (SOCKETS / f"{name}.info").exists()
         passthrough_rebinds: dict[str, str] = {}
@@ -2704,9 +2718,9 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         try:
             vm = VMInfo.load(name)
             if creation_id:
-                if vm.creation_id != str(creation_id):
+                if vm.creation_id != creation_id:
                     return
-                _refuse_orphaned_partners(args.names)
+                _refuse_orphaned_partners(names)
             ip = vm.ip
             _require_manageable(vm, "destroy")
             _require_signalable(vm, "destroy")
@@ -2757,10 +2771,6 @@ def cmd_destroy(args: argparse.Namespace) -> None:
             print(f"destroyed {name}")
         else:
             print(f"destroy: {name} not found")
-    # A cluster whose nodes were destroyed one by one would otherwise
-    # keep its record, and `cluster create` of the same name refuses.
-    if getattr(args, "drop_cluster_records", True):
-        drop_orphan_clusters(set(args.names))
 
 
 def drop_orphan_clusters(members: set[str]) -> None:
@@ -2981,37 +2991,22 @@ def cmd_list(args: argparse.Namespace) -> None:
     claims = vm_claim.all_claims()
 
     for name in VMInfo.all_names():
-        try:
-            vm = VMInfo.load(name)
-        except VMNotFound:
-            # Race: .info file disappeared between all_names() and load().
-            # Skip this entry rather than crashing.
-            continue
-        except ValueError as exc:
-            # Corrupt int field.  VMInfo.load fails loud by design, but
-            # `ltvm list` is how a user *finds out* something is wrong;
-            # aborting the whole listing on one damaged file hides every
-            # healthy VM behind a traceback.  Report the casualty in
-            # place instead.  (Named `exc`, not `e`: the render loop
-            # below binds `e`, and Python deletes an except-name at
-            # block exit.)
+        now = node_state.of_name(name)
+        vm = now.vm
+        if now.state == "missing":
+            continue  # gone since all_names()
+        if vm is None:
             print(
-                f"warning: {name}: unreadable VM state ({exc})",
+                f"warning: {name}: unreadable VM state ({now.error})",
                 file=sys.stderr,
             )
             entries.append(
-                {"name": name, "status": "corrupt", "error": str(exc)}
+                {"name": name, "status": "corrupt", "error": now.error}
             )
             continue
-        status = "running" if is_running(vm) else "stopped"
-        # QEMU keeps the process when it pauses a guest (a full disk
-        # under it), so ask QEMU itself.
-        state = run_state(vm) if status == "running" else None
-        paused = state if state and state != "running" else None
-        if paused == vm_power.OFF:
-            paused = "off"
-        elif paused:
-            paused_vms.append((vm, paused))
+        status = "running" if now.state == "up" else "stopped"
+        if now.paused and now.paused != "off":
+            paused_vms.append((vm, now.paused))
 
         rss = _vm_rss_mb(vm) if status == "running" else None
         windows.add(vm, rss, running=status == "running")
@@ -3037,7 +3032,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "status": status,
                 # QEMU's run state when it has paused the guest
                 # ("io-error", "paused", ...); None when running or unknown
-                "paused": paused,
+                "paused": now.paused,
                 "pid": vm.pid,
                 "vcpus": vm.vcpus,
                 "backend": whpx_create.name_of(vm.backend),
@@ -3173,7 +3168,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 else f"{e['mem']}M"
             )
             cluster = f" cluster={e['cluster']}" if e["cluster"] else ""
-            shown = e.get("paused") or e["status"]
+            shown = e["paused"] or e["status"]
             if e.get("backend") == whpx.BACKEND:
                 cluster += " whpx"
             elif e.get("no_ksm"):
@@ -3475,63 +3470,56 @@ def cmd_exec(args: argparse.Namespace) -> int:
     if not args.exec_command:
         _die_on_stdout("vm exec requires a command to run")
     vm_claim.require(args.name, "run commands on")
-    vm = VMInfo.load(args.name)
+    use_json = bool(getattr(args, "json", False))
+    command = remote_command(args.exec_command)
+    r, why = exec_on(
+        VMInfo.load(args.name), command, args.timeout, use_json=use_json
+    )
+    if why and not (use_json and r["timed_out"]):
+        _die_on_stdout(why, r["rc"])
+    if use_json:
+        doc = {"name": args.name, "command": command, **r}
+        print(json.dumps(doc, indent=2))
+    return int(r["rc"])
+
+
+def remote_command(argv: list[str]) -> str:
+    """One argument is a command line the user already quoted; several
+    are an argv, which has to survive the remote shell's re-parse."""
+    return argv[0] if len(argv) == 1 else shlex.join(argv)
+
+
+def exec_on(
+    vm: VMInfo, command: str, timeout: int, *, use_json: bool
+) -> tuple[dict[str, Any], str]:
+    """Run *command* on *vm* for `vm exec` and `cluster exec`: what their
+    JSON says about it, and why ltvm gave up, or "".  Without *use_json*
+    the output goes to the terminal as it comes, with the hint."""
+
+    def gave_up(rc: int, why: str) -> tuple[dict[str, Any], str]:
+        timed_out = rc == EXIT_TIMEOUT
+        r = {"rc": rc, "timed_out": timed_out, "stdout": "", "stderr": why}
+        return r, why
 
     # A cluster node on another host has no QEMU here: ssh, which goes
     # through that host, finds out whether it is up.
     if not remote_host.host_of(vm) and not is_running(vm):
-        _die_on_stdout(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
-    # One argument is a command line the user already quoted; several
-    # are an argv, which has to survive the remote shell's re-parse.
-    if len(args.exec_command) == 1:
-        command = args.exec_command[0]
-    else:
-        command = shlex.join(args.exec_command)
-    use_json = bool(getattr(args, "json", False))
+        return gave_up(EXIT_UNREACHABLE, f"VM '{vm.name}' not running")
+    stream = None if use_json else sys.stdout
     try:
-        # Text mode streams, so a long command shows progress as it runs.
-        r = run_ssh(
-            vm.ssh_host,
-            command,
-            timeout=args.timeout,
-            stream=None if use_json else sys.stdout,
-        )
+        r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
     except subprocess.TimeoutExpired:
-        if use_json:
-            print(
-                json.dumps(
-                    {
-                        "name": args.name,
-                        "command": command,
-                        "rc": EXIT_TIMEOUT,
-                        "timed_out": True,
-                        "stdout": "",
-                        "stderr": f"timeout after {args.timeout}s",
-                    },
-                    indent=2,
-                )
-            )
-            return EXIT_TIMEOUT
-        die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)
-    hint = _connection_lost_hint(args.name, r.returncode, r.stderr)
-    if use_json:
-        print(
-            json.dumps(
-                {
-                    "name": args.name,
-                    "command": command,
-                    "rc": r.returncode,
-                    "timed_out": False,
-                    "stdout": r.stdout or "",
-                    "stderr": r.stderr or "",
-                    **({"hint": hint} if hint else {}),
-                },
-                indent=2,
-            )
-        )
-    elif hint:
+        return gave_up(EXIT_TIMEOUT, f"timeout after {timeout}s")
+    hint = _connection_lost_hint(vm.name, r.returncode, r.stderr)
+    if hint and not use_json:
         print(hint, file=sys.stderr)
-    return r.returncode
+    return {
+        "rc": r.returncode,
+        "timed_out": False,
+        "stdout": r.stdout or "",
+        "stderr": r.stderr or "",
+        **({"hint": hint} if hint else {}),
+    }, ""
 
 
 def _connection_lost_hint(
@@ -4329,74 +4317,33 @@ def cmd_set(args: argparse.Namespace) -> None:
     if getattr(args, "live", False):
         whpx_create.set_live(args)
         return
-    numa = getattr(args, "numa_nodes", None)
-    dist_inline = getattr(args, "numa_dist", None)
-    dist_file = getattr(args, "numa_dist_file", None)
-    cache = getattr(args, "disk_cache", None)
-    shm = getattr(args, "shmrdma", None)
-    host_node = getattr(args, "host_node", None)
-    if host_node is not None:
-        host_node = max(host_node, -1)
-    p2p = getattr(args, "p2pmem", None)
-    ksm = getattr(args, "ksm", None)
-    pin = getattr(args, "pin", None)
-    l3 = getattr(args, "l3_bind", None)
-    reporting = getattr(args, "page_reporting", None)
-    reclaim = getattr(args, "guest_reclaim", None)
-    zeroing = getattr(args, "init_on_free", None)
-    nesting = getattr(args, "nesting", None)
-    kdump = getattr(args, "kdump", None)
-    speed_arg = getattr(args, "eth0_speed", None)
+    given = {
+        option: value
+        for option in SET_OPTIONS
+        if (value := getattr(args, option.set_name, None)) is not None
+    }
     set_kernel = bool(getattr(args, "current_kernel", None))
-    if (
-        not set_kernel
-        and args.vcpus is None
-        and args.mem is None
-        and numa is None
-        and dist_inline is None
-        and dist_file is None
-        and cache is None
-        and shm is None
-        and host_node is None
-        and p2p is None
-        and ksm is None
-        and pin is None
-        and l3 is None
-        and reporting is None
-        and reclaim is None
-        and zeroing is None
-        and nesting is None
-        and kdump is None
-        and speed_arg is None
-    ):
-        die(
-            "nothing to set: give --vcpus, --mem, --numa-nodes, "
-            "--numa-dist[-file], --disk-cache, --host-node, --shmrdma, "
-            "--p2pmem, --ksm, --pin, --l3-bind, --page-reporting, "
-            "--guest-reclaim, --init-on-free, --nesting, --kdump, "
-            "--eth0-speed and/or --current-kernel"
-        )
-    if shm == "none":
-        shm = ""
-    if shm:
-        _check_shmrdma_socket(shm)
-    speed: int | None = None
-    if speed_arg is not None and speed_arg != "default":
+    if not given and not set_kernel:
+        flags = [option.set_flag for option in SET_OPTIONS]
+        die(f"nothing to set: give {', '.join(flags)} and/or --current-kernel")
+    wanted = {}
+    for option, value in given.items():
         try:
-            speed = parse_speed(speed_arg)
-        except NicSpecError as e:
-            die(f"--eth0-speed: {e}")
-    if cache == "default":
-        cache = ""
-    if cache and cache not in DISK_CACHE_MODES:
+            wanted[option.name] = option.from_set(value)
+        except argparse.ArgumentTypeError as e:
+            die(f"{option.set_flag}: {e}")
+    if wanted.get("shmrdma"):
+        _check_shmrdma_socket(wanted["shmrdma"])
+    if (cache := wanted.get("disk_cache")) and cache not in DISK_CACHE_MODES:
         die(
             f"--disk-cache {cache}: not one of "
             f"{', '.join(DISK_CACHE_MODES)} or default"
         )
-    if args.vcpus is not None and args.vcpus <= 0:
-        die(f"--vcpus must be > 0 (got {args.vcpus})")
-    if args.mem is not None and args.mem <= 0:
-        die(f"--mem must be > 0 (got {args.mem})")
+    for name in ("vcpus", "mem"):
+        if name in wanted and wanted[name] <= 0:
+            die(f"--{name} must be > 0 (got {wanted[name]})")
+    if "host_node" in wanted:
+        wanted["host_node"] = max(wanted["host_node"], -1)
 
     vm_claim.require(args.name, "change")
     with _in_hand([args.name], "set"):
@@ -4406,136 +4353,29 @@ def cmd_set(args: argparse.Namespace) -> None:
         if vm.backend:
             whpx_create.check_set(vm, args)
 
-        changes = []
-        if args.vcpus is not None and args.vcpus != vm.vcpus:
-            changes.append(f"vcpus {vm.vcpus} -> {args.vcpus}")
-            vm.vcpus = args.vcpus
-        if args.mem is not None and args.mem != vm.mem:
-            changes.append(f"mem {vm.mem}M -> {args.mem}M")
-            vm.mem = args.mem
-        if numa is not None and numa != vm.numa_nodes:
-            changes.append(f"numa nodes {vm.numa_nodes} -> {numa}")
-            vm.numa_nodes = numa
-        if shm is not None and shm != vm.shmrdma:
-            if shm:
-                _check_shmrdma_image(vm, shm)
-            changes.append(f"shmrdma {vm.shmrdma or 'none'} -> {shm or 'none'}")
-            vm.shmrdma = shm
-        if host_node is not None and host_node != vm.host_node:
-            problem = host_node_problem(host_node, backend=vm.backend)
-            if problem:
-                die(problem)
-            changes.append(f"host node {vm.host_node} -> {host_node}")
-            vm.host_node = host_node
-        if p2p is not None:
-            p2p = "" if p2p == "none" else p2p
-            if p2p:
-                why = p2pmem.problem(p2p, vm.shmrdma, vm.nics)
-                if why:
-                    die(why)
-                if shmrdma.image_has_p2pmem(vm.image) is False:
-                    die(_P2PMEM_NO_KMOD.format(image=vm.image))
-                p2p = str(p2pmem.parse(p2p))
-            if p2p != vm.p2pmem:
-                changes.append(
-                    f"p2pmem {vm.p2pmem or 'none'} -> {p2p or 'none'}"
-                )
-                vm.p2pmem = p2p
-        if pin is not None:
-            want = {"on": True, "off": False, "default": None}[pin]
-            if want != vm.pin:
-                changes.append(
-                    f"pin {_pin_label(vm.pin)} -> {_pin_label(want)}"
-                )
-                vm.pin = want
-        if l3 is not None:
-            want = {"on": True, "off": False, "default": None}[l3]
-            if want != vm.l3_bind:
-                changes.append(
-                    f"l3 bind {_pin_label(vm.l3_bind)} -> {_pin_label(want)}"
-                )
-                vm.l3_bind = want
-        if reporting is not None:
-            want = {"on": True, "off": False, "default": None}[reporting]
-            if want != vm.page_reporting:
-                changes.append(
-                    f"page reporting {page_reporting.label(vm.page_reporting)}"
-                    f" -> {page_reporting.label(want)}"
-                )
-                vm.page_reporting = want
-        if reclaim is not None:
-            want = {"on": True, "off": False, "default": None}[reclaim]
-            if want != vm.guest_reclaim:
-                changes.append(
-                    f"guest reclaim {guest_reclaim.label(vm.guest_reclaim)}"
-                    f" -> {guest_reclaim.label(want)}"
-                )
-                vm.guest_reclaim = want
-        if zeroing is not None:
-            want = {"on": True, "off": False, "default": None}[zeroing]
-            if want != vm.init_on_free:
-                changes.append(
-                    f"init_on_free {guest_reclaim.label(vm.init_on_free)}"
-                    f" -> {guest_reclaim.label(want)}"
-                )
-                vm.init_on_free = want
-        if nesting is not None and (nesting == "on") != vm.nesting:
-            changes.append(
-                f"nesting {'on' if vm.nesting else 'off'} -> {nesting}"
-            )
-            vm.nesting = nesting == "on"
-        if kdump is not None:
-            want = {"on": True, "off": False, "default": None}[kdump]
-            if want != vm.kdump:
-                changes.append(
-                    f"kdump {host_dump.label(vm.kdump)} -> {host_dump.label(want)}"
-                )
-                vm.kdump = want
-        if ksm is not None and (ksm == "off") != vm.no_ksm:
-            changes.append(f"ksm {'off' if vm.no_ksm else 'on'} -> {ksm}")
-            vm.no_ksm = ksm == "off"
-            if vm.no_ksm and is_macos():
-                print(_NO_KSM_MACOS, file=sys.stderr)
-        if dist_inline == "default":
-            dist = ""
-        else:
+        dist_file = wanted.pop("numa_dist_file", None)
+        if dist_file is not None or wanted.get("numa_dist"):
             try:
-                dist = numa_dist.resolve(dist_inline, dist_file, vm.numa_nodes)
+                wanted["numa_dist"] = numa_dist.resolve(
+                    wanted.get("numa_dist"),
+                    dist_file,
+                    wanted.get("numa_nodes", vm.numa_nodes),
+                )
             except numa_dist.NumaDistError as e:
                 die(str(e))
-        if (dist_inline is not None or dist_file is not None) and (
-            dist != vm.numa_dist
-        ):
-            changes.append(
-                f"numa dist {vm.numa_dist or 'default'} -> {dist or 'default'}"
-            )
-            vm.numa_dist = dist
-        elif vm.numa_dist:
-            # A new node count must still fit the stored table.
-            why = numa_dist.problem(
-                numa_dist.parse_matrix(vm.numa_dist), vm.numa_nodes
-            )
-            if why:
-                die(
-                    f"{why}; {vm.name} keeps its --numa-dist table: give a new "
-                    f"one, or --numa-dist default"
+        changes = []
+        # In the table's order, by which --p2pmem finds the new --shmrdma.
+        for option in SET_OPTIONS:
+            name = option.name
+            if name not in wanted:
+                continue
+            value = _checked_setting(vm, name, wanted[name])
+            old = getattr(vm, name)
+            if value != old:
+                changes.append(
+                    f"{option.title} {option.show(old)} -> {option.show(value)}"
                 )
-        if cache is not None and cache != vm.disk_cache:
-            if cache not in ("", "none") and (vm.share_disks or vm.disks_from):
-                die(
-                    f"--disk-cache {cache}: {vm.name}'s disks are shared, and "
-                    f"shared disks are always cache=none"
-                )
-            changes.append(
-                f"disk cache {vm.disk_cache or 'default'} -> "
-                f"{cache or 'default (' + default_disk_cache() + ')'}"
-            )
-            vm.disk_cache = cache
-        if speed_arg is not None and speed != vm.eth0_speed:
-            changes.append(
-                f"eth0 speed {_speed_label(vm.eth0_speed)} -> {_speed_label(speed)}"
-            )
-            vm.eth0_speed = speed
+                setattr(vm, name, value)
         if set_kernel:
             if not vm.kernel:
                 die(f"{vm.name} records no kernel; recreate it")
@@ -4549,6 +4389,16 @@ def cmd_set(args: argparse.Namespace) -> None:
                 changes.append(f"kernel {vm.kernel} -> {cur}")
                 vm.kernel = str(cur)
                 vm.kernel_id = ident
+        if vm.numa_dist and "numa_dist" not in wanted:
+            # A new node count must still fit the stored table.
+            why = numa_dist.problem(
+                numa_dist.parse_matrix(vm.numa_dist), vm.numa_nodes
+            )
+            if why:
+                die(
+                    f"{why}; {vm.name} keeps its --numa-dist table: give a new "
+                    f"one, or --numa-dist default"
+                )
         problem = numa_problem(
             vm.vcpus,
             vm.mem,
@@ -4556,7 +4406,7 @@ def cmd_set(args: argparse.Namespace) -> None:
             vm.shared_ram and not vm.backend,
             vm.arch,
         ) or (nic_numa_problem(vm.nics, vm.numa_nodes))
-        if vm.backend and (shm is not None or numa is not None):
+        if vm.backend and wanted.keys() & {"shmrdma", "numa_nodes"}:
             problem = problem or whpx.shm_problem(
                 vm.shmrdma, vm.nics, vm.numa_nodes
             )
@@ -4570,11 +4420,31 @@ def cmd_set(args: argparse.Namespace) -> None:
         print(f"{vm.name}: {', '.join(changes)} (takes effect at next start)")
 
 
-def _speed_label(speed: int | None) -> str:
-    """A stored eth0 speed as `vm set` reports it."""
-    if speed is None:
-        return f"default ({DEFAULT_SPEED})"
-    return str(speed) if speed else "none"
+def _checked_setting(vm: VMInfo, name: str, value: Any) -> Any:
+    """*value* as the record of *vm* is to hold it, or an error that says
+    why this VM cannot have it."""
+    if value == getattr(vm, name):
+        return value
+    if name == "shmrdma" and value:
+        _check_shmrdma_image(vm, value)
+    elif name == "host_node":
+        if why := host_node_problem(value, backend=vm.backend):
+            die(why)
+    elif name == "p2pmem" and value:
+        if why := p2pmem.problem(value, vm.shmrdma, vm.nics):
+            die(why)
+        if shmrdma.image_has_p2pmem(vm.image) is False:
+            die(_P2PMEM_NO_KMOD.format(image=vm.image))
+        return str(p2pmem.parse(value))
+    elif name == "disk_cache":
+        if value not in ("", "none") and (vm.share_disks or vm.disks_from):
+            die(
+                f"--disk-cache {value}: {vm.name}'s disks are shared, and "
+                f"shared disks are always cache=none"
+            )
+    elif name == "no_ksm" and value and is_macos():
+        print(_NO_KSM_MACOS, file=sys.stderr)
+    return value
 
 
 # ── doctor ───────────────────────────────────────────────

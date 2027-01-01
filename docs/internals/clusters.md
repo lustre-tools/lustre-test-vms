@@ -46,9 +46,19 @@ ltvm cluster list
 sudo ltvm cluster destroy co2
 ```
 
+`ltvm list`, `cluster list` and `cluster status` get a node's state from
+`node_state`, and nowhere else.  In the JSON of the cluster commands
+`state` is "up", "down", "missing", "corrupt" or "unknown" (its host does
+not answer), and "up" means that it has a QEMU.  `paused` says why a guest
+that is up does not run, "off" or QEMU's run state, as in `ltvm list`; the
+text shows that instead.
+
 `cluster exec <role>` fans out across every node holding the role and
 exits non-zero if any node did; `cluster ssh <role>` opens a session on
-the first, since it execs a single interactive ssh.
+the first, since it execs a single interactive ssh.  `cluster exec` and
+`vm exec` run a command through `vm_commands.exec_on`: a VM that is down
+gives 4 at once, output appears as it comes, and a connection lost in the
+middle names the commands that show a crash.
 
 A cluster ends with `cluster destroy`, with the destroy of its last
 node, when a new one of the name replaces it, or in `ltvm doctor --fix`.

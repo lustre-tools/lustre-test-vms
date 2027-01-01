@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import errno
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -937,12 +938,44 @@ class TestRunSsh:
         ):
             out.flush.side_effect = lambda: flushed.append("stdout")
             err.flush.side_effect = lambda: flushed.append("stderr")
-            run.side_effect = lambda *a, **k: flushed.append("run")
+            run.side_effect = lambda *a, **k: (
+                flushed.append("run") or (subprocess.CompletedProcess([], 0))
+            )
             vm_net.run_ssh("10.0.0.5", "llmount", stream=stream)
         assert flushed == ["stdout", "stderr", "run"]
         kwargs = run.call_args.kwargs
         assert kwargs["capture_output"] is False
         assert kwargs["stdout"] is stream
+
+    def test_a_streamed_command_is_retried_until_it_gets_in(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """Only a captured one was: ssh's message was not seen, and `vm
+        exec` took a refused connection for a guest that had crashed."""
+        sshd_up = tmp_path / "up"
+        ssh = (
+            f"[ -e {sshd_up} ] && {{ echo out; echo of the guest >&2; "
+            'echo "Connection closed" >"$1"; exit 255; }; '
+            f'touch {sshd_up}; echo "ssh: connect to host x: refused" >"$1"; '
+            "exit 255"
+        )
+
+        def argv(ip: str, command: str, *, extra_opts: list[str]) -> list[str]:
+            assert extra_opts[-2] == "-E"
+            return ["sh", "-c", ssh, "ssh", extra_opts[-1]]
+
+        monkeypatch.setattr(vm_net, "sshpass_ssh_argv", argv)
+        monkeypatch.setattr(vm_net.time, "sleep", lambda s: None)
+        with (tmp_path / "out").open("w") as f:
+            r = vm_net.run_ssh("10.0.0.5", "x", stream=f)
+        assert r.returncode == 255 and r.stderr == "Connection closed\n"
+        assert (tmp_path / "out").read_text() == "out\n"
+        err = capfd.readouterr().err
+        assert "refused; retrying in 2s" in err and "of the guest" in err
+        assert err.endswith("Connection closed\n")
 
     def test_retries_a_connection_that_never_got_in(self) -> None:
         """Regression: cluster deploy lost two of four nodes booted
@@ -999,6 +1032,14 @@ class TestRunSsh:
         with patch.object(vm_net, "sshpass_ssh_argv", return_value=argv):
             assert vm_net.run_ssh("10.0.0.5", "dmesg").stdout == "a\ufffdb"
 
+    @pytest.mark.skipif(not shutil.which("ssh"), reason="asks ssh itself")
+    def test_a_command_is_not_an_option_of_ssh(self) -> None:
+        """`cluster exec c oss --json 'lctl dl'` printed ssh's usage."""
+        argv = vm_net.sshpass_ssh_argv("10.0.0.5", "--json 'lctl dl'")
+        ssh = argv[argv.index("ssh") :]
+        r = subprocess.run(["ssh", "-G", *ssh[1:]], capture_output=True)
+        assert r.returncode == 0, r.stderr
+
     def test_no_other_function_runs_ssh_and_waits(self) -> None:
         """Seven did, each without some of: the limit on a login, the one
         on a dead guest, and the retry."""
@@ -1024,8 +1065,9 @@ class TestRunSsh:
                 }
                 if {"sshpass_ssh_argv", "run"} <= calls:
                     found.add(f"{f.relative_to(package)}:{node.name}")
-        assert "vm_net.py:run_ssh" in found
-        assert found - {"vm_net.py:run_ssh"} <= why
+        ours = {"vm_net.py:run_ssh", "vm_net.py:once"}
+        assert ours <= found
+        assert found - ours <= why
 
     def test_a_failure_after_login_is_not_retried(self) -> None:
         """255 from the remote side, or a dropped session, may come

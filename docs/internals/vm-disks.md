@@ -59,8 +59,10 @@ meaning.
 VM's own OS disk (default 8G, floor 1G, and never smaller than the base
 image it overlays).  The guest's rc.local grows the root filesystem into
 whatever the overlay is, so the flag is the whole mechanism.  Both are
-fixed at create time -- `ltvm create` against an existing VM warns that
-a differing value was ignored.  `cluster create` takes `--root-size` too
+fixed at create time: `ltvm create` against an existing VM warns that
+a differing value was ignored, as for every option of the VM's, and
+names `ltvm destroy` here, and `ltvm vm set` or `ltvm vm reimage` where
+one of those changes it.  `cluster create` takes `--root-size` too
 and applies it to every node.
 
 ## Where the data disks live and how QEMU opens them

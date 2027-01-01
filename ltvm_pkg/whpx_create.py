@@ -17,6 +17,7 @@ from typing import Any
 
 from . import qemu_run, vm_claim, vm_state, whpx
 from .nic_spec import NicSpec
+from .vm_options import SET_OPTIONS
 from .vm_state import DEFAULT_TARGET, QEMU_IMG, ClusterNode, VMInfo
 
 # -- the backend ---------------------------------------------------------
@@ -321,25 +322,6 @@ def cluster_memory(
 
 # -- set and destroy -----------------------------------------------------
 
-_SET_ARGS = (
-    "vcpus",
-    "numa_nodes",
-    "numa_dist",
-    "numa_dist_file",
-    "disk_cache",
-    "shmrdma",
-    "host_node",
-    "p2pmem",
-    "ksm",
-    "pin",
-    "l3_bind",
-    "page_reporting",
-    "guest_reclaim",
-    "init_on_free",
-    "kdump",
-    "eth0_speed",
-)
-
 
 def check_set(vm: VMInfo, args: argparse.Namespace) -> None:
     if getattr(args, "ksm", None) == "on":
@@ -360,7 +342,11 @@ def set_live(args: argparse.Namespace) -> None:
     if (
         mem is None
         or getattr(args, "current_kernel", None)
-        or any(getattr(args, name, None) is not None for name in _SET_ARGS)
+        or any(
+            getattr(args, option.set_name, None) is not None
+            for option in SET_OPTIONS
+            if option.name != "mem"
+        )
     ):
         qemu_run.die("--live requires --mem and accepts no other changes")
     if mem <= 0:

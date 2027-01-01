@@ -150,7 +150,7 @@ class TestBudget:
         budget = MemoryBudget(11264, "MemTotal", 1024, 2.0)
         with (
             patch(
-                "ltvm_pkg.vm_commands.is_running",
+                "ltvm_pkg.node_state.is_running",
                 side_effect=lambda vm: vm.pid > 0,
             ),
             patch("ltvm_pkg.vm_commands._rss_mb", return_value=900),

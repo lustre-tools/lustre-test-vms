@@ -22,10 +22,7 @@ from ltvm_pkg.cli.shared_args import (
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
-    _claim_error,
     _error,
-    _vm_privileges,
-    _vms_root_nic,
     boot_privileges,
     run_handler,
 )
@@ -34,13 +31,7 @@ from ltvm_pkg.completion import (
     complete_targets,
     complete_vms,
 )
-from ltvm_pkg.nic_spec import DEFAULT_SPEED
-from ltvm_pkg.vm_options import (
-    _wait_seconds,
-    add_options,
-    numa_dist_options,
-)
-from ltvm_pkg.vm_state import DISK_CACHE_MODES
+from ltvm_pkg.vm_options import _wait_seconds, add_set_options
 
 
 def cmd_vm_start(args: argparse.Namespace) -> int:
@@ -55,14 +46,7 @@ def cmd_vm_start(args: argparse.Namespace) -> int:
 
 def cmd_vm_stop(args: argparse.Namespace) -> int:
     use_json = args.json
-    err = _claim_error(list(args.names), "stop", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm stop needs root for tap teardown",
-        use_json,
-        root_nic=_vms_root_nic(list(args.names)),
-    )
+    err = boot_privileges(list(args.names), "stop", use_json, boots=False)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_stop as _stop
@@ -810,130 +794,11 @@ def _add_set_parser(
     )
     _vsetp_name = vsetp.add_argument("name", help="VM name")
     _vsetp_name.completer = complete_vms  # type: ignore[attr-defined]
-    vsetp.add_argument("--vcpus", type=int, default=None, help="New vCPU count")
-    vsetp.add_argument(
-        "--mem", type=int, default=None, help="New memory size in MB"
-    )
+    add_set_options(vsetp)
     vsetp.add_argument(
         "--live",
         action="store_true",
         help="Use --mem as a balloon target for this running WHPX VM",
-    )
-    vsetp.add_argument(
-        "--numa-nodes",
-        dest="numa_nodes",
-        type=int,
-        default=None,
-        metavar="N",
-        help="New simulated NUMA node count (0 for none)",
-    )
-    add_options(vsetp, numa_dist_options("('default' for QEMU's)"))
-    vsetp.add_argument(
-        "--ksm",
-        dest="ksm",
-        choices=["on", "off"],
-        default=None,
-        help="Whether the host may merge the VM's memory (KSM): 'off' "
-        "is `ltvm create --no-ksm`",
-    )
-    vsetp.add_argument(
-        "--disk-cache",
-        dest="disk_cache",
-        choices=[*DISK_CACHE_MODES, "default"],
-        default=None,
-        help="New QEMU cache mode for the root overlay and data disks; "
-        "'default' is ltvm's (unsafe, or [storage] disk_cache in "
-        "/etc/ltvm.conf)",
-    )
-    vsetp.add_argument(
-        "--host-node",
-        dest="host_node",
-        type=int,
-        default=None,
-        metavar="N",
-        help="Bind to host NUMA node N (-1 for none)",
-    )
-    vsetp.add_argument(
-        "--guest-reclaim",
-        dest="guest_reclaim",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Guest memory reclaim ('default' for [memory] guest_reclaim "
-        "in /etc/ltvm.conf), as `ltvm create --guest-reclaim`",
-    )
-    vsetp.add_argument(
-        "--init-on-free",
-        dest="init_on_free",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Zero freed pages in the guest ('default' for what guest "
-        "reclaim makes of it).  off boots a 4 GiB VM in about 4 s, not 11 "
-        "to 13, on a host with KSM: for a VM that you expect to reboot "
-        "over and over, and not otherwise, as it holds more of the host's "
-        "memory",
-    )
-    vsetp.add_argument(
-        "--kdump",
-        dest="kdump",
-        choices=["on", "off", "default"],
-        default=None,
-        help="In-guest kdump ('default' for [crash] kdump in "
-        "/etc/ltvm.conf), as `ltvm create --kdump`",
-    )
-    vsetp.add_argument(
-        "--nesting",
-        dest="nesting",
-        choices=["on", "off"],
-        default=None,
-        help="Nested virtualization on a Mac, as `ltvm create --nesting`",
-    )
-    vsetp.add_argument(
-        "--page-reporting",
-        dest="page_reporting",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Free page reporting ('default' for [memory] page_reporting "
-        "in /etc/ltvm.conf), as `ltvm create --page-reporting`",
-    )
-    vsetp.add_argument(
-        "--pin",
-        dest="pin",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Pin each vCPU to a host core of its own ('default' for "
-        "[host] pin in /etc/ltvm.conf), as `ltvm create --pin`",
-    )
-    vsetp.add_argument(
-        "--l3-bind",
-        dest="l3_bind",
-        choices=["on", "off", "default"],
-        default=None,
-        help="Bind QEMU to one L3 cache group ('default' for [host] "
-        "l3_bind in /etc/ltvm.conf), as `ltvm create --l3-bind`",
-    )
-    vsetp.add_argument(
-        "--shmrdma",
-        dest="shmrdma",
-        default=None,
-        metavar="auto|SOCKET|none",
-        help="Add a shmrdma device ('auto' for ltvm's daemon), or "
-        "'none' to drop it",
-    )
-    vsetp.add_argument(
-        "--p2pmem",
-        dest="p2pmem",
-        default=None,
-        metavar="SIZE[:near=NIC]|none",
-        help="Add or change P2PDMA memory, as `ltvm create --p2pmem`, or "
-        "'none' to drop it",
-    )
-    vsetp.add_argument(
-        "--eth0-speed",
-        dest="eth0_speed",
-        default=None,
-        metavar="MBPS",
-        help="New link speed for eth0 in Mbps; 0 or 'none' advertises "
-        f"none, 'default' is ltvm's ({DEFAULT_SPEED})",
     )
     vsetp.add_argument(
         "--current-kernel",

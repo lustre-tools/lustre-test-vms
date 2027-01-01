@@ -181,7 +181,7 @@ def sshpass_ssh_argv(
     *,
     extra_opts: list[str] | None = None,
 ) -> list[str]:
-    """argv for `sshpass ssh [opts] root@<ip> <command>`.
+    """argv for `sshpass ssh [opts] -- root@<ip> <command>`.
 
     *ip* is anything ssh_endpoint() resolves: a VM's ssh_host.
     """
@@ -191,6 +191,8 @@ def sshpass_ssh_argv(
         *sshpass_argv(),
         "ssh",
         *opts,
+        # Or ssh takes a command that starts with "-" as options of its own.
+        "--",
         f"root@{ip}",
         command,
     ]
@@ -1000,11 +1002,12 @@ def run_ssh(
 
     Output is captured unless *stream* is given: the remote stdout then
     goes to *stream* and its stderr to ours as it is written, and the
-    result's ``stdout``/``stderr`` are None.  That is for a long remote
-    command whose progress is the point, such as llmount.sh -- captured,
-    its output would arrive all at once when it finished.
+    result has only what ssh itself had to say, as ``stderr``.  That is
+    for a long remote command whose progress is the point, such as
+    llmount.sh: captured, its output would arrive all at once when it
+    finished.
 
-    A captured run whose connection never got in is retried, with
+    A run whose connection never got in is retried, with
     SSH_CONNECT_RETRY_DELAYS between the tries, unless *retry_connect*
     is False: a probe that must give up on a dead node at once.
 
@@ -1013,41 +1016,46 @@ def run_ssh(
     """
     if stream is None and (session := open_session(ip)) is not None:
         return session.run(command, timeout, stdin=stdin)
-    ssh_cmd = sshpass_ssh_argv(
-        ip,
-        command,
-        extra_opts=[
-            *extra_opts,
-            "-o",
-            "ConnectTimeout=5",
-            *SSH_KEEPALIVE_OPTS,
-        ],
-    )
     # Any bytes the guest prints must do, as they do in an open session.
     how: dict[str, Any] = {"timeout": timeout, "errors": "replace"}
     if stdin is not None:
         how["input"] = stdin
     if start_new_session:
         how["start_new_session"] = True
-    try:
+    opts = [*extra_opts, "-o", "ConnectTimeout=5", *SSH_KEEPALIVE_OPTS]
+
+    def once() -> subprocess.CompletedProcess:
         if stream is None:
-            r = run(ssh_cmd, **how)
-            for delay in SSH_CONNECT_RETRY_DELAYS if retry_connect else ():
-                if not ssh_never_connected(r.returncode, r.stderr):
-                    break
-                print(
-                    f"ssh {ip}: {_one_line(r.stderr)}; retrying in {delay}s",
-                    file=sys.stderr,
-                )
-                time.sleep(delay)
-                r = run(ssh_cmd, **how)
-            return r
+            return run(sshpass_ssh_argv(ip, command, extra_opts=opts), **how)
         # Our own buffered output has to land before the child's.
         sys.stdout.flush()
         sys.stderr.flush()
-        return run(ssh_cmd, **how, capture_output=False, stdout=stream)
+        # The guest's stderr is not captured, so ssh's own messages go
+        # to a file: they say whether it got in.
+        with tempfile.NamedTemporaryFile("r", errors="replace") as said:
+            argv = sshpass_ssh_argv(
+                ip, command, extra_opts=[*opts, "-E", said.name]
+            )
+            r = run(argv, **how, capture_output=False, stdout=stream)
+            r.stderr = said.read() or None
+        return r
+
+    try:
+        r = once()
+        for delay in SSH_CONNECT_RETRY_DELAYS if retry_connect else ():
+            if not ssh_never_connected(r.returncode, r.stderr):
+                break
+            print(
+                f"ssh {ip}: {_one_line(r.stderr)}; retrying in {delay}s",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+            r = once()
     except subprocess.TimeoutExpired as e:
         raise SshTimeout(ip, command, e.timeout, e.output, e.stderr) from None
+    if stream is not None and r.stderr:
+        print(r.stderr, end="", file=sys.stderr)
+    return r
 
 
 class SshTimeout(subprocess.TimeoutExpired):
@@ -1252,8 +1260,11 @@ def wait_for_ssh(
     # take tens of seconds, and it is silent otherwise.  stderr, so
     # --json callers still get a clean stdout.
     more = ", longer while its console shows it booting" if vm else ""
+    on = f"{vm.name} at {ip}" if vm else ip
+    # Each line is one write, as several VMs are waited for in threads.
     print(
-        f"waiting for ssh on {ip} (up to {max_wait}s{more})...",
+        f"waiting for ssh on {on} (up to {max_wait}s{more})...\n",
+        end="",
         file=sys.stderr,
         flush=True,
     )
@@ -1277,7 +1288,8 @@ def wait_for_ssh(
                 stretched = True
                 print(
                     f"  {vm.name} is still booting (its console is moving); "
-                    f"waiting up to {ssh_wait_cap(max_wait)}s",
+                    f"waiting up to {ssh_wait_cap(max_wait)}s\n",
+                    end="",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1325,7 +1337,7 @@ def wait_for_ssh(
     elapsed = int(time.monotonic() - start)
     detail = f"; last ssh error: {last}" if last else ""
     die(
-        f"SSH not ready after {elapsed}s on {ip}{detail}\n"
+        f"SSH not ready after {elapsed}s on {on}{detail}\n"
         f"  if the guest is still booting, set LTVM_SSH_TIMEOUT to wait "
         f"longer{_quiet_boot_hint(vm)}"
     )

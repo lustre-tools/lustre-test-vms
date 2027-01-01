@@ -26,6 +26,7 @@ from . import (
     fast_copy,
     host_dump,
     interrupts,
+    node_state,
     numa_dist,
     remote_host,
     shmrdma_req,
@@ -1410,54 +1411,18 @@ def _print_cluster_plan(
         print(f"  backend: {backend}")
     print(f"  kernel:  {options.kernel or 'target default'}")
     print(f"  cpu/mem: {vm.vcpus} vcpus, {mem_desc}")
-    if vm.disk_size:
-        print(f"  disk:    {vm.disk_size} each")
-    if vm.root_size:
-        print(f"  root:    {vm.root_size} each")
-    if vm.disk_dir:
-        print(f"  disks:   in {vm.disk_dir}")
     cache = vm.disk_cache or f"{default_disk_cache()} (default)"
     if any(n.failover_for for n in node_specs):
         cache += f", {SHARED_DISK_CACHE} on the failover pairs' shared disks"
     print(f"  cache:   {cache}")
-    if vm.disk_prealloc:
-        print(f"  prealloc: {vm.disk_prealloc}")
-    if vm.disk_floor is not None:
-        print(f"  floor:   {vm.disk_floor} kept free")
-    if vm.nic:
-        print(f"  nics:    eth0 (mgmt) + {', '.join(vm.nic)}")
-    if vm.kernel_args:
-        print(f"  cmdline: + {vm.kernel_args}")
-    if vm.disable_nesting:
-        print("  nesting: disabled for every node")
-    if vm.nesting:
-        print("  nesting: on for every node (macOS)")
-    if vm.numa_nodes:
-        print(f"  numa:    {vm.numa_nodes} nodes")
-    if vm.numa_dist:
-        print(f"  dist:    {vm.numa_dist}")
-    if vm.host_node >= 0:
-        print(f"  host:    NUMA node {vm.host_node}")
-    if vm.shmrdma:
-        print(f"  shmrdma: {vm.shmrdma}")
     if vm.p2pmem:
         print(f"  p2pmem:  {vm.p2pmem} on client nodes")
-    if vm.eth0_speed is not None:
-        speed = f"{vm.eth0_speed} Mbps" if vm.eth0_speed else "no link speed"
-        print(f"  eth0:    {speed}")
-    if vm.no_ksm:
-        print("  ksm:     off (memory not merged, counted in full)")
-    # None is the host's default, which each node's create reads for itself.
-    for label, value in (
-        ("pin:", vm.pin),
-        ("l3 bind:", vm.l3_bind),
-        ("reports:", vm.page_reporting),
-        ("reclaim:", vm.guest_reclaim),
-        ("zeroing:", vm.init_on_free),
-        ("kdump:", vm.kdump),
+    for line in vm.plan(
+        *("target", "arch", "kernel", "variant", "backend", "vcpus", "mem"),
+        *("disk_cache", "p2pmem", "ost_pi"),
+        *("owner_id", "creation_id", "require_new"),
     ):
-        if value is not None:
-            print(f"  {label:<8} {'on' if value else 'off'}")
+        print(line)
     print(f"  owner:   {vm.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
 
@@ -4268,45 +4233,16 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
             # an error, so a cleanup script can run it unconditionally.
             print(f"destroy: cluster {name} not found")
             continue
-        vm_claim.require_all([n.name for n in cluster.get_nodes()], "destroy")
+        nodes = [n.name for n in cluster.get_nodes()]
+        vm_claim.require_all(nodes, "destroy")
         print(f"=== Destroying cluster '{cluster.name}' ===")
-        local, by_host = remote_host.remote_nodes(
-            [n.name for n in cluster.get_nodes()]
-        )
-        failed = remote_host.on_hosts("destroy", by_host)
-        if local:
-            cmd_destroy(
-                argparse.Namespace(names=local, drop_cluster_records=False)
-            )
-        if failed:
-            die(
-                f"cluster {cluster.name}: could not destroy "
-                f"{', '.join(failed)} on their hosts; the record stays"
-            )
+        cmd_destroy(argparse.Namespace(names=nodes, drop_cluster_records=False))
         forget_if_gone(name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 
-def _node_status(name: str) -> tuple[str, list[int]]:
-    """Power state and local NVMe sizes for one cluster member.
-
-    ValueError is VMInfo.load's deliberate failure on a truncated or
-    hand-edited .info; one casualty must not take out a whole listing.
-    """
-    try:
-        vm = VMInfo.load(name)
-    except VMNotFound:
-        return "missing", []
-    except ValueError:
-        return "corrupt", []
-    host = remote_host.host_of(vm)
-    if host:
-        return remote_host.state(name, host), vm.nvme_sizes
-    return ("up" if is_running(vm) else "down"), vm.nvme_sizes
-
-
 def _node_state(name: str) -> str:
-    return _node_status(name)[0]
+    return node_state.of_name(name).state
 
 
 def cmd_cluster_list(args: argparse.Namespace) -> None:
@@ -4324,6 +4260,7 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
             # "clusterA: <BROKEN: ...>" than to get nothing at all.
             clusters.append({"cluster": cname, "error": str(e)})
             continue
+        nodes = [(n, node_state.of_name(n.name)) for n in cluster.get_nodes()]
         clusters.append(
             {
                 "cluster": cname,
@@ -4332,9 +4269,10 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
                     {
                         "name": n.name,
                         "roles": list(n.roles),
-                        "state": _node_state(n.name),
+                        "state": now.state,
+                        "paused": now.paused,
                     }
-                    for n in cluster.get_nodes()
+                    for n, now in nodes
                 ],
             }
         )
@@ -4350,7 +4288,7 @@ def cmd_cluster_list(args: argparse.Namespace) -> None:
             print(f"{c['cluster']}: <BROKEN: {c['error']}>")
             continue
         summary = " ".join(
-            f"{n['name']}({'+'.join(n['roles'])},{n['state']})"
+            f"{n['name']}({'+'.join(n['roles'])},{n['paused'] or n['state']})"
             for n in c["nodes"]
         )
         print(f"{c['cluster']}: {summary} owner={c['owner_id'] or '-'}")
@@ -4376,7 +4314,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     else:
         lustre, recovered, history = wait_recovery(cluster, wait)
 
-    states = [_node_status(node.name) for node in nodes]
+    states = [node_state.of_name(node.name) for node in nodes]
+    nvme = [now.vm.nvme_sizes if now.vm else [] for now in states]
     facets: dict[str, list[str]] = {}
     for i, (node, _) in enumerate(cluster.mdt_hosts(), 1):
         facets.setdefault(node.name, []).append(f"mds{i}")
@@ -4393,7 +4332,8 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                         {
                             "name": node.name,
                             "ip": node.ip,
-                            "state": state,
+                            "state": now.state,
+                            "paused": now.paused,
                             "roles": list(node.roles),
                             "mdt_disks": node.mdt_disks,
                             "mdt_facets": facets.get(node.name, []),
@@ -4404,7 +4344,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
                             "host": node.host or None,
                             "addr": node.addr or None,
                         }
-                        for node, (state, sizes) in zip(nodes, states)
+                        for node, now, sizes in zip(nodes, states, nvme)
                     ],
                     "lustre": lustre,
                     **(
@@ -4430,8 +4370,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
     print(f"nodes:   {len(nodes)}")
     print()
 
-    for node, (state, sizes) in zip(nodes, states):
-        status = "running" if state == "up" else "stopped"
+    for node, now, sizes in zip(nodes, states, nvme):
         disks = ""
         if node.mdt_disks:
             disks += f" mdt={node.mdt_disks}"
@@ -4447,7 +4386,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> None:
             disks += f" disks of {node.failover_for}"
         roles = "+".join(node.roles)
         print(
-            f"  {node.name:<20} {node.ip:<18} {status:<8} {roles:<12}{disks}",
+            f"  {node.name:<20} {node.ip:<18} {now!s:<8} {roles:<12}{disks}",
         )
     print_lustre_state(lustre)
     if recovered is False:
@@ -4500,6 +4439,8 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
     `command` is the argv.  It is not the argparse namespace: there the
     argv is `exec_command` and `command` is the subcommand name.
     """
+    from .vm_commands import exec_on, remote_command
+
     cluster = ClusterInfo.load(args.name)
     target = args.target
     nodes = cluster.get_nodes()
@@ -4517,87 +4458,31 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
         )
         raise AssertionError("unreachable")
 
-    # Two idioms the user might type:
-    #   ltvm cluster exec co2 oss 'lctl dl'     -> argv=['lctl dl']
-    #   ltvm cluster exec co2 oss lctl dl       -> argv=['lctl', 'dl']
-    #
-    # shlex.join unconditionally quotes each arg, so the first form
-    # becomes "'lctl dl'" -- a single shell token the remote bash
-    # reads as a command name containing a space ("lctl dl: command
-    # not found", rc=127).  When the argv is already one pre-joined
-    # shell string (the user did the quoting), pass it verbatim;
-    # otherwise safely quote each argv element so spaces / globs /
-    # quotes inside individual args survive transport.
-    if len(args.command) == 1:
-        command = args.command[0]
-    else:
-        command = shlex.join(args.command)
+    command = remote_command(args.command)
     use_json = bool(getattr(args, "json", False))
     multi = len(matches) > 1
     worst = 0
-    # Under --json the per-node output is collected and emitted as one
-    # document at the end rather than streamed: a caller parsing stdout
-    # cannot use a stream of remote command output interleaved with
-    # "--- node ---" separators.  The human path is unchanged, and
-    # still streams.
+    # One document at the end: the output of several nodes as it comes is
+    # of no use to a program.
     results: list[dict[str, Any]] = []
     vm_claim.require_all([n.name for n in matches], "run commands on")
     for node in matches:
-        vm = VMInfo.load(node.name)
         if multi and not use_json:
             print(f"--- {node.name} ---")
-        try:
-            r = run_ssh(vm.ssh_host, command, timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            if not multi and not use_json:
-                die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)
-            results.append(
-                {
-                    "node": node.name,
-                    "rc": EXIT_TIMEOUT,
-                    "timed_out": True,
-                    "stdout": "",
-                    "stderr": f"timeout after {args.timeout}s",
-                }
-            )
-            if not use_json:
-                print(
-                    f"{node.name}: timeout after {args.timeout}s",
-                    file=sys.stderr,
-                )
-            worst = EXIT_TIMEOUT
-            continue
-        results.append(
-            {
-                "node": node.name,
-                "rc": r.returncode,
-                "timed_out": False,
-                "stdout": r.stdout or "",
-                "stderr": r.stderr or "",
-            }
-        )
-        if not use_json:
-            if r.stdout:
-                print(r.stdout, end="")
-            if r.stderr:
-                print(r.stderr, end="", file=sys.stderr)
+        vm = VMInfo.load(node.name)
+        r, why = exec_on(vm, command, args.timeout, use_json=use_json)
+        if why and not use_json:
+            if not multi:
+                die(why, r["rc"])
+            print(f"{node.name}: {why}", file=sys.stderr)
+        results.append({"node": node.name, **r})
         # Exit non-zero if any node did; a role-wide command that
         # failed somewhere must not look like a clean run.
-        if r.returncode != 0 and worst == 0:
-            worst = r.returncode
+        if r["timed_out"] or worst == 0:
+            worst = r["rc"]
     if use_json:
-        print(
-            json.dumps(
-                {
-                    "cluster": args.name,
-                    "target": target,
-                    "command": command,
-                    "rc": worst,
-                    "nodes": results,
-                },
-                indent=2,
-            )
-        )
+        doc = {"cluster": args.name, "target": target, "command": command}
+        print(json.dumps({**doc, "rc": worst, "nodes": results}, indent=2))
     sys.exit(worst)
 
 

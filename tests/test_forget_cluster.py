@@ -47,8 +47,7 @@ def _last_node() -> None:
 def _last_node_destroyed_on_its_host() -> None:
     _gone()
     VMInfo(name="a", ip="192.0.2.1~h1", remote_host="h1").save()
-    args = argparse.Namespace(command="destroy", names=["a"])
-    assert remote_host.forward(args, []) == 0
+    vm_commands.cmd_destroy(argparse.Namespace(names=["a"]))
 
 
 def _created_again() -> None:

@@ -54,8 +54,8 @@ def _vm(name: str = "co5-a") -> VMInfo:
 
 
 def _snapshotting(vm: VMInfo) -> Any:
-    """The locks a restore of *vm* holds."""
-    return mem_snapshot._locked([vm], "restore")
+    """The lock that a restore of *vm* in another process holds."""
+    return vm_claim.deploy_lock(vm.name, doing="restore")
 
 
 class TestStart:
@@ -169,6 +169,14 @@ class TestSet:
 
 
 class TestWhoHoldsIt:
+    def test_a_memory_snapshot_holds_every_node(self, vm_dirs: Any) -> None:
+        names = ["co5-a", "co5-b"]
+        with mem_snapshot._locked([_vm(n) for n in names], "restore"):
+            for name in names:
+                with pytest.raises(vm_claim.DeployInProgress, match=name):
+                    vm_claim.require_no_deploy([name])
+        vm_claim.require_no_deploy(names)
+
     @pytest.mark.parametrize("doing", vm_claim._DOINGS)
     def test_the_refusal_names_what_runs(self, doing: str) -> None:
         with (

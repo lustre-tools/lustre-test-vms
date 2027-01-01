@@ -29,13 +29,11 @@ from ltvm_pkg.cli.shared_args import (
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
-    _claim_error,
     _cli_attr,
     _error,
     _output,
     _root_nic,
     _vm_privileges,
-    _vms_root_nic,
     boot_privileges,
     run_handler,
 )
@@ -95,14 +93,7 @@ def cmd_create(args: argparse.Namespace) -> int:
 
 def cmd_destroy(args: argparse.Namespace) -> int:
     use_json = args.json
-    err = _claim_error(list(args.names), "destroy", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm destroy needs root for tap teardown and VM_DIR cleanup",
-        use_json,
-        root_nic=_vms_root_nic(list(args.names)),
-    )
+    err = boot_privileges(list(args.names), "destroy", use_json, boots=False)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_destroy as _destroy

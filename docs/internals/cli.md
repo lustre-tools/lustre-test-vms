@@ -19,7 +19,10 @@ The options of a new VM are the exception: `create` and `cluster create`
 both take them from the `OPTIONS` table in `vm_options.py`, whose
 `VMOptions` carries the values on to each node's create and to the VM's
 `.info`.  One a cluster does not take is listed there in
-`CLUSTER_WHITEOUTS`, with the reason.
+`CLUSTER_WHITEOUTS`, with the reason.  The dry runs of both, `vm set`
+(`set_help`) and the warning of a `create` that finds the VM there are
+made from the table as well, and `tests/test_option_uses.py` tries each
+option in all of them: a new one needs a line in its `WORDS`.
 
 All build commands accept `--arch <arch>` to override
 the target's configured architecture (e.g. `aarch64`).

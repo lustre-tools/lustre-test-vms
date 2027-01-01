@@ -34,7 +34,7 @@ from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import admission, deploy, vm_cluster
+from ltvm_pkg import admission, deploy, node_state, vm_cluster, vm_commands
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
 from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import (
@@ -42,7 +42,6 @@ from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
-    VMNotFound,
 )
 
 # ── helpers ──────────────────────────────────────────────
@@ -1110,12 +1109,9 @@ class TestCmdClusterListBehavior:
     ) -> None:
         _save_cluster(name="co1")
 
-        # Force is_running -> False and VMInfo.load -> a stub.
-        with (
-            patch.object(vm_cluster, "is_running", return_value=False),
-            patch.object(vm_cluster, "VMInfo") as mock_vm,
+        with patch.object(
+            node_state, "of_name", return_value=node_state.NodeState("down")
         ):
-            mock_vm.load.return_value = MagicMock()
             vm_cluster.cmd_cluster_list(argparse.Namespace())
 
         out = capsys.readouterr().out
@@ -1127,12 +1123,9 @@ class TestCmdClusterListBehavior:
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _save_cluster(name="co1")
-        with patch.object(vm_cluster, "VMInfo") as mock_vm:
-            mock_vm.load.side_effect = VMNotFound("co1-mds")
-            vm_cluster.cmd_cluster_list(argparse.Namespace())
+        vm_cluster.cmd_cluster_list(argparse.Namespace())
         out = capsys.readouterr().out
-        # Both nodes show as "missing" since VMInfo.load always raises.
-        assert "missing" in out
+        assert "co1-mds(mgs+mds,missing) co1-oss(oss,missing)" in out
 
     def test_skips_disappeared_cluster(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
@@ -1202,11 +1195,9 @@ class TestCmdClusterStatusBehavior:
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _save_cluster(name="co1")
-        with (
-            patch.object(vm_cluster, "is_running", return_value=True),
-            patch.object(vm_cluster, "VMInfo") as mock_vm,
+        with patch.object(
+            node_state, "of_name", return_value=node_state.NodeState("up")
         ):
-            mock_vm.load.return_value = MagicMock()
             vm_cluster.cmd_cluster_status(argparse.Namespace(name="co1"))
 
         out = capsys.readouterr().out
@@ -1221,15 +1212,13 @@ class TestCmdClusterStatusBehavior:
         # OSS node disk count too
         assert "ost=3" in out
 
-    def test_status_shows_stopped_when_vm_missing(
+    def test_status_says_a_vm_is_missing(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _save_cluster(name="co1")
-        with patch.object(vm_cluster, "VMInfo") as mock_vm:
-            mock_vm.load.side_effect = VMNotFound("co1-mds")
-            vm_cluster.cmd_cluster_status(argparse.Namespace(name="co1"))
+        vm_cluster.cmd_cluster_status(argparse.Namespace(name="co1"))
         out = capsys.readouterr().out
-        assert "stopped" in out
+        assert out.count(" missing ") == 2 and "stopped" not in out
 
     def test_status_standalone_mgs_shows_mgs_disk(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
@@ -2601,13 +2590,17 @@ class TestCmdClusterDeployUserspaceOnly:
 class TestCmdClusterExecBehavior:
     """cmd_cluster_exec resolves the target by name OR role."""
 
+    @pytest.fixture(autouse=True)
+    def _up(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(vm_commands, "is_running", lambda vm: True)
+
     def test_target_by_role(self, tmp_sockets: Path) -> None:
         _save_cluster(name="co1")
         fake_vm = VMInfo("co1-oss", "10.0.0.11")
         completed = MagicMock(stdout="ok\n", stderr="", returncode=0)
         with (
             patch.object(vm_cluster, "VMInfo") as mock_vm,
-            patch.object(vm_cluster, "run_ssh", return_value=completed) as ssh,
+            patch.object(vm_commands, "run_ssh", return_value=completed) as ssh,
         ):
             mock_vm.load.return_value = fake_vm
             with pytest.raises(SystemExit) as exc:
@@ -2633,7 +2626,7 @@ class TestCmdClusterExecBehavior:
         completed = MagicMock(stdout="", stderr="", returncode=0)
         with (
             patch.object(vm_cluster, "VMInfo") as mock_vm,
-            patch.object(vm_cluster, "run_ssh", return_value=completed),
+            patch.object(vm_commands, "run_ssh", return_value=completed),
         ):
             mock_vm.load.return_value = VMInfo("co1-mds", "1.2.3.4")
             with pytest.raises(SystemExit):
@@ -2662,7 +2655,7 @@ class TestCmdClusterExecBehavior:
         completed = MagicMock(stdout="", stderr="", returncode=0)
         with (
             patch.object(vm_cluster, "VMInfo") as mock_vm,
-            patch.object(vm_cluster, "run_ssh", return_value=completed) as ssh,
+            patch.object(vm_commands, "run_ssh", return_value=completed) as ssh,
         ):
             mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             with pytest.raises(SystemExit):
@@ -2689,7 +2682,7 @@ class TestCmdClusterExecBehavior:
         completed = MagicMock(stdout="", stderr="", returncode=0)
         with (
             patch.object(vm_cluster, "VMInfo") as mock_vm,
-            patch.object(vm_cluster, "run_ssh", return_value=completed) as ssh,
+            patch.object(vm_commands, "run_ssh", return_value=completed) as ssh,
         ):
             mock_vm.load.return_value = VMInfo("co1-oss", "10.0.0.11")
             with pytest.raises(SystemExit):
@@ -2721,7 +2714,7 @@ class TestCmdClusterExecBehavior:
         completed = MagicMock(stdout="", stderr="boom", returncode=42)
         with (
             patch.object(vm_cluster, "VMInfo") as mock_vm,
-            patch.object(vm_cluster, "run_ssh", return_value=completed),
+            patch.object(vm_commands, "run_ssh", return_value=completed),
         ):
             mock_vm.load.return_value = VMInfo("co1-mds", "1.2.3.4")
             with pytest.raises(SystemExit) as exc:
@@ -3041,26 +3034,26 @@ class TestClusterCreateDryRun:
     @pytest.mark.parametrize(
         ("flags", "line"),
         [
-            (["--numa-nodes", "2"], "numa:    2 nodes"),
+            (["--numa-nodes", "2"], "numa nodes: 2"),
             (
                 ["--numa-nodes", "2", "--numa-dist", "10,15;15,10"],
-                "dist:    10,15;15,10",
+                "numa dist: 10,15;15,10",
             ),
             (["--shmrdma=auto"], "shmrdma: auto"),
-            (["--host-node", "0"], "host:    NUMA node 0"),
+            (["--host-node", "0"], "host node: 0"),
             (["--p2pmem", "64M"], "p2pmem:  64M on client nodes"),
-            (["--eth0-speed", "10000"], "eth0:    10000 Mbps"),
-            (["--eth0-speed", "none"], "eth0:    no link speed"),
+            (["--eth0-speed", "10000"], "eth0 speed: 10000"),
+            (["--eth0-speed", "none"], "eth0 speed: none"),
             (["--pin"], "pin:     on"),
             (["--no-pin"], "pin:     off"),
             (["--l3-bind"], "l3 bind: on"),
             (["--no-l3-bind"], "l3 bind: off"),
-            (["--page-reporting"], "reports: on"),
-            (["--no-page-reporting"], "reports: off"),
-            (["--guest-reclaim"], "reclaim: on"),
-            (["--no-guest-reclaim"], "reclaim: off"),
-            (["--init-on-free"], "zeroing: on"),
-            (["--no-init-on-free"], "zeroing: off"),
+            (["--page-reporting"], "page reporting: on"),
+            (["--no-page-reporting"], "page reporting: off"),
+            (["--guest-reclaim"], "guest reclaim: on"),
+            (["--no-guest-reclaim"], "guest reclaim: off"),
+            (["--init-on-free"], "init_on_free: on"),
+            (["--no-init-on-free"], "init_on_free: off"),
             (["--kdump"], "kdump:   on"),
             (["--no-kdump"], "kdump:   off"),
         ],
