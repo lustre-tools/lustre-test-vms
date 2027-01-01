@@ -181,7 +181,7 @@ def sshpass_ssh_argv(
     *,
     extra_opts: list[str] | None = None,
 ) -> list[str]:
-    """argv for `sshpass ssh [opts] root@<ip> <command>`.
+    """argv for `sshpass ssh [opts] -- root@<ip> <command>`.
 
     *ip* is anything ssh_endpoint() resolves: a VM's ssh_host.
     """
@@ -191,6 +191,8 @@ def sshpass_ssh_argv(
         *sshpass_argv(),
         "ssh",
         *opts,
+        # Or ssh takes a command that starts with "-" as options of its own.
+        "--",
         f"root@{ip}",
         command,
     ]

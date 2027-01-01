@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import errno
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -1030,6 +1031,14 @@ class TestRunSsh:
         argv = ["sh", "-c", "printf 'a\\377b'"]
         with patch.object(vm_net, "sshpass_ssh_argv", return_value=argv):
             assert vm_net.run_ssh("10.0.0.5", "dmesg").stdout == "a\ufffdb"
+
+    @pytest.mark.skipif(not shutil.which("ssh"), reason="asks ssh itself")
+    def test_a_command_is_not_an_option_of_ssh(self) -> None:
+        """`cluster exec c oss --json 'lctl dl'` printed ssh's usage."""
+        argv = vm_net.sshpass_ssh_argv("10.0.0.5", "--json 'lctl dl'")
+        ssh = argv[argv.index("ssh") :]
+        r = subprocess.run(["ssh", "-G", *ssh[1:]], capture_output=True)
+        assert r.returncode == 0, r.stderr
 
     def test_no_other_function_runs_ssh_and_waits(self) -> None:
         """Seven did, each without some of: the limit on a login, the one
