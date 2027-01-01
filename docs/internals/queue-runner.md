@@ -332,7 +332,8 @@ and `cluster create`.
 A full filesystem no longer kills a worker: `queue_base.RunnerFiles`, which
 writes the log and the state for the queue and the flake farm, keeps the
 state in memory for the next save and drops the log's line, each with one
-notice, an ltvm child whose log cannot be opened runs
+notice, and goes on when its output is on that filesystem too (a bisect's
+runner.out), an ltvm child whose log cannot be opened runs
 without it (a destroy is what frees the space), and ENOSPC in a worker
 puts its job back to pending without the attempt (not counted, as after
 an eviction) and destroys the machine, which is made again when the
