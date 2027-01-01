@@ -993,6 +993,29 @@ def _no_real_node_create() -> object:
 
 
 @pytest.fixture(autouse=True)
+def _a_host_with_64_gib(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host's memory is the same everywhere.  CI's Mac has 7 GiB, so a
+    test that made two VMs without a word about memory failed there and
+    nowhere else.  A test about the memory itself gives its own."""
+    from ltvm_pkg import mac_host, meminfo
+
+    file = tmp_path_factory.getbasetemp() / "meminfo-64g"
+    if not file.exists():
+        file.write_text(
+            f"MemTotal: {64 << 20} kB\nMemAvailable: {48 << 20} kB\n"
+        )
+    monkeypatch.setattr(meminfo, "MEMINFO", file)
+    sysctl = mac_host.sysctl_int
+    monkeypatch.setattr(
+        mac_host,
+        "sysctl_int",
+        lambda name: 64 << 30 if name == "hw.memsize" else sysctl(name),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_guest_memory_budget() -> object:
     """Keep the host's RAM out of `list` and the cluster create preflight.
 
