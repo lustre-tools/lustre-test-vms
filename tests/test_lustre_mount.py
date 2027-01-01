@@ -11,6 +11,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,7 @@ from tests.test_parser_coverage import ltvm
 _REQUIRE_UP = lustre_mount._require_up
 _LEAVE_UNMOUNTED = lustre_mount._leave_unmounted
 _WATCH_RUN = lustre_mount._NodeWatch.run
+_WATCH_RUN_ALL = lustre_mount._NodeWatch.run_all
 
 LIB = "/usr/lib64/lustre"
 RUN = f"cd {LIB}/tests && LUSTRE={LIB} bash "
@@ -697,6 +699,7 @@ class TestTheNodesAreWatched:
             return ["true"]
 
         monkeypatch.setattr(lustre_mount._NodeWatch, "run", _WATCH_RUN)
+        monkeypatch.setattr(lustre_mount._NodeWatch, "run_all", _WATCH_RUN_ALL)
         monkeypatch.setattr(lustre_mount, "sshpass_ssh_argv", argv)
         monkeypatch.setattr(lustre_mount, "is_running", lambda vm: self.running)
 
@@ -817,6 +820,7 @@ class TestTheNodesAreWatched:
 
         def slow(script: str) -> None:
             clock.write_text("x" * 200)
+            time.sleep(0.2)  # the script ends before this does
 
         monkeypatch.setattr(watch, "check", slow)
         self.scripts["llmount.sh"] = (

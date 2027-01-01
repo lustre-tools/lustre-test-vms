@@ -43,7 +43,8 @@ class Guests:
     def __init__(self) -> None:
         # (node, command, limit) in order.
         self.sent: list[tuple[str, str, float]] = []
-        # Those of them that are the test framework's, by script.
+        # Those of them that are the test framework's or the quick mount's,
+        # by script.
         self.ran: list[tuple[str, str, str, float]] = []
         self.up: set[str] = set()
         self.block = True
@@ -53,7 +54,11 @@ class Guests:
             name: f"{sum(disks)} {int('cli' in name or name in ('v', 'one-a'))}"
             for name, disks in DISKS.items()
         }
-        self.status = {"llmount.sh": 0, "llmountcleanup.sh": 0}
+        self.status = {
+            "llmount.sh": 0,
+            "llmountcleanup.sh": 0,
+            lustre_mount.QUICK: 0,
+        }
         # The nodes with real NIDs on, those that loaded LNet so, and
         # whether the Lustre on them has LU-21736.
         self.real_nids: set[str] = set()
@@ -137,8 +142,24 @@ class Guests:
             self.loaded = set(self.real_nids)
         return self.status[script]
 
+    def watched_all(
+        self,
+        watch: lustre_mount._NodeWatch,
+        commands: dict[str, str],
+        script: str,
+    ) -> dict[str, int]:
+        """A status of -1 is a command that does not end."""
+        ended = {
+            node: self.watched(watch, node, command, script)
+            for node, command in commands.items()
+        }
+        if -1 in ended.values():
+            raise subprocess.TimeoutExpired(script, watch.limit)
+        self.loaded |= self.real_nids & commands.keys()
+        return ended
+
     def scripts(self) -> list[tuple[str, str]]:
-        """The framework's scripts that ran, and where."""
+        """The scripts that ran for a mount or unmount, and where."""
         return [(script, node) for script, node, _, _ in self.ran]
 
     def last(self) -> str:
@@ -173,6 +194,11 @@ def install(monkeypatch: pytest.MonkeyPatch, sockets: Path) -> Guests:
         lustre_mount._NodeWatch,
         "run",
         lambda watch, *a, **kw: guests.watched(watch, *a, **kw),
+    )
+    monkeypatch.setattr(
+        lustre_mount._NodeWatch,
+        "run_all",
+        lambda watch, *a, **kw: guests.watched_all(watch, *a, **kw),
     )
     monkeypatch.setattr(lustre_mount, "is_running", lambda vm: True)
     return guests

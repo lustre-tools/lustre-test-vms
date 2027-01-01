@@ -28,6 +28,7 @@ from . import (
     host_dump,
     mount_check,
     nvme_pi,
+    quick_mount,
     real_nids,
     remote_host,
     vm_claim,
@@ -75,6 +76,8 @@ class MountOptions:
     no_format: bool = False
     # None leaves the nodes' setting as it is.
     real_nids: bool | None = None
+    # Without llmount.sh.
+    quick_mount: bool = False
 
     @classmethod
     def of(cls, args: argparse.Namespace) -> MountOptions:
@@ -85,11 +88,13 @@ class MountOptions:
             server_only=bool(getattr(args, "server_only", False)),
             no_format=bool(getattr(args, "no_format", False)),
             real_nids=getattr(args, "real_nids", None),
+            quick_mount=bool(getattr(args, "quick_mount", False)),
         )
 
 
 class ScriptFailed(RuntimeError):
-    """llmount.sh or llmountcleanup.sh exited with a status."""
+    """llmount.sh, llmountcleanup.sh or the quick mount exited with a
+    status."""
 
     def __init__(self, script: str, rc: int) -> None:
         super().__init__(f"{script} failed (rc={rc})")
@@ -140,6 +145,9 @@ class _NodeWatch:
         """The seconds until the limit, 0 once it is over."""
         return max(0.0, self.deadline - time.monotonic())
 
+    # Seconds.  The longest wait in quick-mount.sh is 30.
+    END_LIMIT = 45
+
     def check(self, script: str) -> None:
         """Die if a node panicked since the watch began, or its QEMU
         exited.  For one thread only: a console's saw() uses up the
@@ -170,25 +178,54 @@ class _NodeWatch:
     ) -> int:
         """Run *command* on *node* and return its status; raises
         TimeoutExpired unless it ends within the limit."""
-        argv = sshpass_ssh_argv(
-            _ssh_host(node), command, extra_opts=SSH_KEEPALIVE_OPTS
-        )
+        return self.run_all({node: command}, script, quiet=quiet)[node]
+
+    def run_all(
+        self, commands: dict[str, str], script: str, *, quiet: bool = False
+    ) -> dict[str, int]:
+        """Run each node's command, all at once, and return the statuses;
+        raises TimeoutExpired unless they end within the limit.
+
+        Once one fails the others have END_LIMIT to end, and those that do
+        not are left out.  Killing their ssh at once would leave a guest
+        formatting or mounting under the next attempt."""
         out = subprocess.DEVNULL if quiet else None
-        with subprocess.Popen(argv, stdout=out, stderr=out) as p:
-            try:
-                while True:
+        failed = False
+        started: dict[str, subprocess.Popen[bytes]] = {}
+        try:
+            for node, command in commands.items():
+                argv = sshpass_ssh_argv(
+                    _ssh_host(node), command, extra_opts=SSH_KEEPALIVE_OPTS
+                )
+                started[node] = subprocess.Popen(argv, stdout=out, stderr=out)
+            while True:
+                running = [p for p in started.values() if p.poll() is None]
+                if running:
                     with contextlib.suppress(subprocess.TimeoutExpired):
-                        p.wait(timeout=min(1, self.left()))
-                    # Before the check, which takes time of its own.
-                    late = not self.left()
-                    self.check(script)
-                    if late:
-                        raise subprocess.TimeoutExpired(argv, self.limit)
-                    if p.returncode is not None:
-                        return p.returncode
-            except BaseException:
-                p.kill()
-                raise
+                        running[0].wait(timeout=min(1, self.left()))
+                # Both before the check, which takes time of its own: what
+                # ends during it may have ended too late.
+                ended = {
+                    node: p.returncode
+                    for node, p in started.items()
+                    if p.poll() is not None
+                }
+                late = not self.left()
+                self.check(script)
+                if late and not failed:
+                    raise subprocess.TimeoutExpired(script, self.limit)
+                if late or len(ended) == len(started):
+                    return ended
+                if not failed and any(ended.values()):
+                    failed = True
+                    self.deadline = min(
+                        self.deadline, time.monotonic() + self.END_LIMIT
+                    )
+        finally:
+            for p in started.values():
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
 
 
 def llmount_timeout(targets: int, *, zfs: bool = False) -> int:
@@ -365,7 +402,14 @@ def warn_of_cluster(
 
 def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
     """What the end of a deploy has to say or refuse, before its build,
-    which takes minutes."""
+    which takes minutes.  A quick mount is a mount from here on."""
+    if getattr(args, "quick_mount", False):
+        args.mount = True
+        asked = (getattr(args, k, None) for k in BACKEND_OPTIONS)
+        if why := quick_mount.refusal(filter(None, asked)):
+            die(why)
+        if (cluster := whole(c)) is not c:
+            _no_quick_node(c, cluster.name)
     real = getattr(args, "real_nids", None)
     warn_of_cluster(c, real, args.mount)
     if real and not args.mount:
@@ -374,6 +418,9 @@ def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
             "Lustre uses them"
         )
 
+
+# The options of a deploy that name a backend.
+BACKEND_OPTIONS = ("fstype", *(f"{role}_fstype" for role in ROLE_FSTYPES))
 
 # In the tests directory: does its cfg/local.sh describe a cluster?  Half a
 # block, from a deploy that was interrupted, names no other node.
@@ -408,6 +455,8 @@ class _Found:
     zfs: bool
     # Whether that file describes a cluster.
     cluster: bool
+    # What quick_mount.READ printed, by the first word of each line.
+    layout: dict[str, list[str]]
 
 
 def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
@@ -429,7 +478,8 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
     read = (
         ". cfg/local.sh >/dev/null 2>&1; "
         'echo "targets ${MDSCOUNT:-1} ${OSTCOUNT:-2}"; '
-        f'echo "backends {fstypes}"'
+        f'echo "backends {fstypes}"; '
+        f"{quick_mount.READ}"
     )
     config = (
         f"cd {libdir}/tests 2>/dev/null || exit 0; "
@@ -476,6 +526,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
         targets=sum(map(int, mine["targets"])),
         zfs="zfs" in mine.get("backends", []),
         cluster="cluster" in mine,
+        layout=mine,
     )
 
 
@@ -600,6 +651,56 @@ def _timed_out(
     )
 
 
+QUICK = "the quick mount"
+
+# The framework's record of which node has each target.  llmount.sh starts
+# by deleting it (init_test_env), and `ltvm cluster failover` reads it.
+_FORGET_MOVED = 'rm -f "${TMP:-/tmp}"/{mgs,mds[0-9]*,ost[0-9]*}active'
+
+
+def _no_quick_node(c: ClusterInfo, cluster: str) -> NoReturn:
+    """Die because *c* is one node of a cluster.  llmount.sh reaches the
+    others from there; a quick mount would format them all on this one."""
+    die(
+        f"{c.name} is a node of cluster {cluster}, and a quick mount is for "
+        f"the whole cluster: ltvm cluster llmount {cluster} --quick-mount"
+    )
+
+
+def _quick_steps(
+    c: ClusterInfo, o: MountOptions, found: _Found
+) -> list[dict[str, str]]:
+    """What a quick mount runs on each node, or die saying why it cannot."""
+    if c.single and found.cluster:
+        cluster = whole(c)
+        _no_quick_node(c, "<name>" if cluster is c else cluster.name)
+    layout = quick_mount.parse(found.layout, c.name if c.single else "")
+    if why := quick_mount.refusal(t.backend for t in layout.targets):
+        die(why)
+    clients = [n.name for n in c.client_nodes() or [c.local_node()]]
+    return quick_mount.steps(
+        layout, [] if o.server_only else clients, no_format=o.no_format
+    )
+
+
+def _run_quick(
+    c: ClusterInfo, watch: _NodeWatch, steps: list[dict[str, str]]
+) -> None:
+    """The step of mount() in place of _llmount() and _run()."""
+    left = f"up to {watch.left():.0f}s"
+    print(f"Mounting without llmount.sh ({left})...", flush=True)
+    start = time.monotonic()
+    for step in steps:
+        try:
+            ended = watch.run_all(step, QUICK)
+        except subprocess.TimeoutExpired:
+            _timed_out(c, watch, next(iter(step)), QUICK, "llmount")
+        if rc := next(filter(None, ended.values()), 0):
+            raise ScriptFailed(QUICK, rc)
+    print(f"  Mounted in {time.monotonic() - start:.1f}s")
+    print(quick_mount.NOTE)
+
+
 class _NotReal(RuntimeError):
     """Real NIDs are on, and a node does not use them."""
 
@@ -710,6 +811,7 @@ def mount(
     libdir = lustre_libdir(os_family)
     runner, script, command = _llmount(c, o, libdir)
     found = _look(c, runner, os_family)
+    quick = _quick_steps(c, o, found) if o.quick_mount else []
     limit = o.timeout
     if limit is None:
         limit = llmount_timeout(found.targets, zfs=found.zfs)
@@ -717,8 +819,13 @@ def mount(
     elsewhere = c.single and found.cluster
     watch = _NodeWatch([n.name for n in c.get_nodes()], limit)
     with _real_nids(c, o, found.real_nids) as (real, write):
+        if quick:
+            write = f"{_FORGET_MOVED}; {write}"
         _take_down(c, libdir, watch, found.up, write)
-        _run(c, watch, runner, script, command)
+        if quick:
+            _run_quick(c, watch, quick)
+        else:
+            _run(c, watch, runner, script, command)
         _check(c, o, runner, 0 if elsewhere else found.targets, real)
         _check_pi(c, o, runner.name, libdir)
     what = "Lustre servers" if o.server_only else "Lustre"

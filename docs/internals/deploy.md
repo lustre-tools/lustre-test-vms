@@ -46,7 +46,8 @@ A mount goes like this:
    If real NIDs are to go on or off, the same ssh writes that, while no
    Lustre module is loaded (`_real_nids`).  Nothing is formatted unless
    all of this ended.
-3. Run llmount.sh (`_llmount` has the command).
+3. Run llmount.sh (`_llmount` has the command), or the steps of a quick
+   mount ("Quick mount" below).
 4. Ask every node what is mounted, and if real NIDs are on whether it
    uses them (`_check`).  A node counts only if its whole answer came
    ([ltvm_pkg/mount_check.py](../../ltvm_pkg/mount_check.py)).  The page
@@ -86,6 +87,63 @@ command sends and prints for a VM and for a cluster of one node, in many
 states of the guest; it fails when a file besides lustre_mount.py names
 llmount.sh and the like; and it has a list of `mount()`'s steps with how a
 suite run does each.  A new case of the guest's state goes in its `CASES`.
+
+## Quick mount
+
+`--quick-mount`, on both deploys and both `llmount`s, formats and mounts
+without llmount.sh.  Most of llmount.sh's time is not Lustre: it is the
+framework's own shell work, its polls with `sleep 1`, one target after the
+other, and the client's wait below.  The user's side, and every setting
+that differs, is in the skill's `references/quick-mount.md`; keep that
+table right when either side changes.
+
+It replaces step 3 of a mount and nothing else, for a VM and a cluster
+alike:
+
+- `_look` also runs `quick_mount.READ` in the shell that has read
+  cfg/local.sh, and gets one line for each target: its node, partner,
+  backend, disk, dataset and size.  So cfg/local.sh stays the one place
+  that says what is where, and a refusal comes before anything is taken
+  down.  The defaults in READ are test-framework.sh's.
+- `quick_mount.steps()` plans what each node runs, in steps.
+  [ltvm_pkg/quick-mount.sh](../../ltvm_pkg/quick-mount.sh) has the
+  functions that the guests call.
+- `_NodeWatch.run_all()` runs a step on all its nodes at once, and the next
+  step starts when all have ended.  Calls that would wait only for their
+  own node go in the same ssh, so a single VM has one step.
+
+A node of a cluster is refused (`_no_quick_node`): llmount.sh on one node
+reaches the others, and this would format all their targets on that one.
+
+The order is not free:
+
+- The MGS starts first, then MDT0000, then the other MDTs, and the **OSTs
+  only after every MDT**.  An OST that registers while an MDT does fails
+  with -EINVAL (`log is empty! Logical error`): the MGS has made the MDT's
+  log and not filled it.  A second try fails too, since its index is then
+  in use.  MDTs may register together.
+- Each `start` ends with a `sync`, as the framework's does.  Without it, an
+  OSS that lost power 10 s after the mount could not fail over: its disks
+  did not say yet that the OSTs had registered, and the MGS refused them
+  (-99, `Denying initial registration attempt ... specified as failover`).
+- **The client waits for the MDTs.**  An MDT refuses clients until its
+  OSTs are connected, and a refused client asks again only after 5 s.  So
+  `wait_mdts` polls `osp.*.state`, and mgc is loaded with
+  `mgc_requeue_timeout_min=1`, as the framework does, or the MDT learns of
+  a new OST up to 5 s late.
+- A target with a failover partner is formatted with the partner's NIDs,
+  which it has only once it has loaded LNet.  Partners load their modules
+  in the first step, and `nids_of` asks until one answers.
+
+What it formats and sets is the framework's where a target would otherwise
+differ on disk (`-b 4096`, `sys.timeout`, the identity upcall, the pools'
+`cachefile`, `failmode` and `multihost`), and Lustre's default everywhere
+else on purpose: it is also the way to see Lustre with its own defaults.
+
+mkfs.lustre turns on MMP for a target with a partner, and then each mount
+of it waits about 6 s, with llmount.sh too.  The three rounds of mounts
+make that most of a quick mount's time on such a cluster.  It stays on:
+it is part of what a failover cluster is there to show.
 
 ## Unmounting the clients first
 
