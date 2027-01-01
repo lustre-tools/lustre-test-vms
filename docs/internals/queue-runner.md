@@ -282,10 +282,12 @@ the state is saved, runs in the guests and ltvm children go on, and
 same, unless it is ignored (nohup).  It replaces `pkill -f`, whose pattern
 matched the caller's own ssh command line and killed it.
 
-No option given with `--resume` is dropped in silence: `_RESUME_CHANGES`
-are those that it may change, `refuse_new_plan` and `change_resumed`
-refuse some, and `note_ignored` names all the others, a new option too,
-unless the value is the one that the queue has.
+No option given with `--set` or `--resume` is dropped in silence.
+`queue_control.LIMITS` are those that both may change, and `RESUMED` what
+`--resume` takes besides; `refuse_new_plan` and `change_resumed` refuse
+some.  All the others are named, a new option too, unless `--resume` finds
+that the queue has that value.  `options_given` finds what the command line has,
+for which an option's default must be a value that no one can give.
 
 ## Free disk: the floor
 

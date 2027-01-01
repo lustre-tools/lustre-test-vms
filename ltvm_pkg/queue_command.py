@@ -47,7 +47,15 @@ from .queue_base import (
     job_shape,
     stop_child,
 )
-from .queue_control import cmd_queue_set, cmd_queue_status, cmd_queue_stop
+from .queue_control import (
+    LIMITS,
+    RESUMED,
+    cmd_queue_set,
+    cmd_queue_status,
+    cmd_queue_stop,
+    note_resumed,
+    options_given,
+)
 from .queue_job import read_state
 from .queue_ops import Ops
 from .queue_plan import (
@@ -452,7 +460,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "wait_census": bool(getattr(args, "wait_census", False)),
         "job_timeout": args.job_timeout,
         "hang_minutes": getattr(args, "hang_minutes", None),
-        "create_wait": args.create_wait,
+        "create_wait": 1800 if args.create_wait is None else args.create_wait,
         "max_clusters": max_clusters,
         "placed_skips_fail": bool(placed),
         "require": getattr(args, "require", None) or suite_require.DEFAULT_MODE,
@@ -621,27 +629,6 @@ def refuse_new_plan(args: argparse.Namespace) -> None:
         )
 
 
-def note_ignored(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
-    """Name the options that were given and that --resume does nothing
-    with, unless they say what the queue (*cfg*) has."""
-    taken = {"resume", *(dest for _flag, dest in _RESUME_CHANGES)}
-    ignored = [
-        flag
-        for dest, (flag, default) in getattr(
-            args, "option_defaults", {}
-        ).items()
-        if dest not in taken
-        and getattr(args, dest) not in (default, cfg.get(dest))
-    ]
-    if ignored:
-        print(
-            "note: --resume keeps the queue's own settings; ignoring "
-            + ", ".join(ignored),
-            file=sys.stderr,
-            flush=True,
-        )
-
-
 def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
     """Put what --resume may change into the queue's config, and refuse
     the other settings unless they are the queue's own."""
@@ -685,22 +672,21 @@ def resume_queue(args: argparse.Namespace) -> int:
     from . import queue_hosts
 
     refuse_new_plan(args)
-    if queue_hosts.is_spread(args.resume):
-        for flag, dest in _RESUME_CHANGES:
-            value = getattr(args, dest, None)
-            if value is not None and value is not False:
-                die(
-                    f"{flag}: this queue runs on several hosts; change "
-                    f"its limits with --set {args.resume}, and give "
-                    "--resume alone"
-                )
-        note_ignored(args, {})
-        return queue_hosts.resume(args.resume, args.json)
     qdir = Path(os.path.abspath(os.path.expanduser(args.resume)))
     try:
         saved = read_state(qdir / STATE)
     except (OSError, ValueError) as e:
         die(f"cannot read {qdir / STATE}: {e}")
+    if queue_hosts.is_spread(args.resume):
+        for dest, (flag, _value) in options_given(args).items():
+            if dest in (*LIMITS, *RESUMED):
+                die(
+                    f"{flag}: this queue runs on several hosts; change "
+                    f"its limits with --set {args.resume}, and give "
+                    "--resume alone"
+                )
+        note_resumed(args, saved["config"])
+        return queue_hosts.resume(args.resume, args.json)
     _resolve_create_options(saved["config"])
     shapes = saved["config"].get("shapes") or {}
     for name in sorted({job_shape(j) for j in saved["jobs"]}):
@@ -710,7 +696,7 @@ def resume_queue(args: argparse.Namespace) -> int:
             except suite_shape.ShapeError as e:
                 die(f"cannot resume {qdir}: {e}")
     change_resumed(args, saved["config"])
-    note_ignored(args, saved["config"])
+    note_resumed(args, saved["config"])
     # Written before the resource scheduler, or by the bisect of such an
     # ltvm on another host.  Its jobs, runs and caps mean the same here.
     old = "resource_target" not in saved["config"]
@@ -898,25 +884,6 @@ def cmd_suite_queue(args: argparse.Namespace) -> int:
     if args.dry_run:
         return report_dry_run(plan, use_json)
     return start_queue(args, plan, found)
-
-
-# What --resume may change of a queue of this host.
-_RESUME_CHANGES = (
-    ("--max-vms", "max_vms"),
-    ("--max-clusters", "max_clusters"),
-    ("--resource-target", "resource_target"),
-    ("--disk-floor", "disk_floor"),
-    ("--weight", "weight"),
-    ("--hang-minutes", "hang_minutes"),
-    ("--no-fork", "no_fork"),
-    ("--require", "require"),
-    ("--placed-skips-fail", "placed_skips_fail"),
-    ("--snapshots", "snapshots"),
-    ("--full-results", "full_results"),
-    ("--timewarp", "timewarp"),
-    ("--timewarp-budget", "timewarp_budget"),
-    ("--timewarp-vcpus", "timewarp_vcpus"),
-)
 
 
 def write_exclusions(qdir: Path, rows: list[dict[str, Any]]) -> None:

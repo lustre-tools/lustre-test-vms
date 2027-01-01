@@ -978,7 +978,7 @@ def _add_queue_parser(
         "--create-wait",
         dest="create_wait",
         type=int,
-        default=1800,
+        default=None,
         metavar="SECONDS",
         help="How long create waits for host memory (default 1800)",
     )
@@ -1140,7 +1140,8 @@ def _add_queue_parser(
     _sqp_stop.completer = complete_directories  # type: ignore[attr-defined]
     sqp.set_defaults(
         func=cmd_suite_queue,
-        # For --resume, which names the options that it ignores.
+        # For --resume and --set, which name the options that they ignore.
+        # So each default is one that no one can give.
         option_defaults={
             a.dest: (a.option_strings[0], a.default)
             for a in sqp._actions
