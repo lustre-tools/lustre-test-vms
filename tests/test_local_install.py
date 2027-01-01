@@ -1687,6 +1687,8 @@ class TestMakeJson:
         import ltvm_pkg.cli.make as mk
         import ltvm_pkg.local_install as li
 
+        # A failed reinstall takes the old one's manifest away.
+        monkeypatch.setattr("ltvm_pkg.priv.sudo_run", _nosudo)
         staging = tmp_path / "staging"
         (staging / "usr" / "sbin").mkdir(parents=True)
         (staging / "usr" / "sbin" / "ltvm-test-none").write_text("x")

@@ -342,6 +342,7 @@ class TestKillCommand:
             time.sleep(0.05)
         return proc
 
+    @pytest.mark.host_tools("pkill")
     def test_stops_the_run_and_leaves_a_done_file(
         self, guest_root: Path
     ) -> None:

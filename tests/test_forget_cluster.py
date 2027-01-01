@@ -84,6 +84,7 @@ def test_nothing_of_it_is_left(
     for name in ("SOCKETS", "OVERLAYS"):
         monkeypatch.setattr(vm_commands, name, getattr(vm_state, name))
     monkeypatch.setattr(vm_commands, "unregister_ssh_name", lambda *a: None)
+    monkeypatch.setattr(vm_commands, "kill_qemu", lambda vm: None)
     monkeypatch.setattr(
         remote_host,
         "run_host_ltvm",
@@ -117,6 +118,7 @@ def test_a_new_cluster_of_the_name_stays(
     for name in ("SOCKETS", "OVERLAYS"):
         monkeypatch.setattr(vm_commands, name, getattr(vm_state, name))
     monkeypatch.setattr(vm_commands, "unregister_ssh_name", lambda *a: None)
+    monkeypatch.setattr(vm_commands, "kill_qemu", lambda vm: None)
     VMInfo(name="a", ip="192.0.2.1").save()
     ClusterInfo("co1", [{"name": "a", "roles": ["client"]}]).save()
     new = ClusterInfo("co1", [{"name": "b", "roles": ["client"]}])
