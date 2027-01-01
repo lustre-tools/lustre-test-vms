@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .priv import ensure_lock_file
+from .priv import ensure_lock_file, sudo_run
 
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 # The most of a file that is read: a big cluster's names each node.
@@ -84,17 +84,50 @@ def lock_file(
     path: Path, op: int = fcntl.LOCK_EX, *, noninteractive: bool = False
 ) -> Iterator[None]:
     """Hold the flock on *path* in the VM directory, which root may own:
-    it is made there for every user to lock (priv.ensure_lock_file)."""
-    ensure_lock_file(path, noninteractive=noninteractive)
-    # Read only: it may be another user's, and flock asks for no more.
+    it is made there for every user to lock (priv.ensure_lock_file).
+
+    The one who holds it may remove the file.  Who waited for it then has
+    the lock on a file nobody else will find, and starts again.
+    """
+    while True:
+        ensure_lock_file(path, noninteractive=noninteractive)
+        # Read only: it may be another user's, and flock asks for no more.
+        try:
+            # It may have been removed since.
+            fd = os.open(path, _READ | os.O_CREAT, 0o666)
+        except PermissionError:
+            # fs.protected_regular: another user's, and there all the same.
+            fd = os.open(path, _READ)
+        with flocked(fd, op):
+            if _is_at(fd, path):
+                yield
+                return
+
+
+def _is_at(fd: int, path: Path) -> bool:
+    """Whether *path* is still the file open as *fd*."""
     try:
-        # A destroy may have removed it since.
-        fd = os.open(path, _READ | os.O_CREAT, 0o666)
-    except PermissionError:
-        # fs.protected_regular: another user's, and there all the same.
-        fd = os.open(path, _READ)
-    with flocked(fd, op):
-        yield
+        return os.path.samestat(os.fstat(fd), path.lstat())
+    except FileNotFoundError:
+        return False
+
+
+def remove_held(path: Path) -> None:
+    """Remove a lock file whose lock this process holds.
+
+    One that only root can remove, and sudo asks for a password, stays
+    for `ltvm doctor --fix`: it does no harm.
+    """
+    with contextlib.suppress(OSError):
+        try:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            sudo_run(
+                ["rm", "-f", str(path)],
+                check=False,
+                quiet=True,
+                noninteractive=True,
+            )
 
 
 def _taken(fd: int, op: int = fcntl.LOCK_SH) -> bool:

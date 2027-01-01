@@ -10,6 +10,11 @@ ltvm target fetch rocky9        # pre-built artifacts: much faster than building
 ltvm build status               # what is stale
 ```
 
+Doctor exits 1 when something does not work, or a VM that is gone still
+has a name or TAP here.  Its `note:` lines are advice: a host with only
+those runs VMs.  `ltvm doctor --fix` also does what they say where it can,
+such as removing the files of VMs that are gone.
+
 ## macOS and Windows
 
 On macOS it is `./ltvm install` with no `sudo`: it refuses to run as
@@ -27,8 +32,9 @@ A kernel build on a Mac needs a podman machine with 8192 MiB of memory.
 `ltvm doctor` reports a smaller one with the commands that enlarge it, and
 `./ltvm install` does it when nothing is using the machine.
 
-On a capable Mac, `ltvm doctor` flags an older QEMU. Run
-`ltvm doctor --fix` to install the current bundle from GitHub.
+On a Mac, `ltvm doctor` has a note about an older QEMU. Run
+`ltvm doctor --fix` to install the current bundle from GitHub. It leaves
+a QEMU that the user built; `ltvm install --qemu` replaces that one.
 Use `ltvm vm exec <vm> -- ls -l /dev/kvm` to check the guest.
 
 **macOS** has the shared layout too, once `./ltvm install` has set it
@@ -109,7 +115,9 @@ update failed.
 In auto-update mode an interactive run pulls and reinstalls first, then
 exits without running the command.  `--no-update` (before or after the
 subcommand) or `LTVM_NO_UPDATE=1` skips the check for that run, so the
-command runs now on the ltvm already installed.
+command runs now on the ltvm already installed.  When the checkout has
+local changes it does not update: it says so once for each new version
+and runs the command.
 
 ## Telemetry notice
 

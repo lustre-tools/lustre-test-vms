@@ -14,8 +14,11 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
+
+from .findings import Finding, advice, fact
 
 log = logging.getLogger(__name__)
 
@@ -163,73 +166,68 @@ def ensure() -> None:
     ensure_access()
 
 
-@dataclass
-class Report:
-    issues: int = 0
-    failures: int = 0
-    lines: list[str] = field(default_factory=list)
-
-
-def doctor(fix: bool, qemu_as_user: bool) -> Report:
-    """Check vhost-net for `ltvm doctor`; with *fix*, load and persist it.
+def look(qemu_as_user: bool) -> dict[str, Any]:
+    """vhost-net here, as data.
 
     *qemu_as_user*: VMs here run QEMU as the user (a set-up host), so
     the user must be able to open the device; otherwise QEMU is root.
     """
     from .qemu_run import vhost_net_setting
 
-    rep = Report()
+    seen: dict[str, Any] = {
+        "note": None,
+        "problems": [],
+        "access": None,
+        "closed_to_user": False,
+    }
     if vhost_net_setting() == "off":
-        rep.lines.append(
-            "vhost-net: off ([network] vhost_net or LTVM_VHOST_NET)"
+        seen["note"] = "off ([network] vhost_net or LTVM_VHOST_NET)"
+    elif rules := blocked():
+        seen["note"] = (
+            f"blocked by a modprobe install rule for {', '.join(rules)}; "
+            f"NICs run without it (not overridden)"
         )
-        return rep
-    rules = blocked()
-    if rules:
-        rep.lines.append(
-            f"vhost-net: blocked by a modprobe install rule for "
-            f"{', '.join(rules)}; NICs run without it (not overridden)"
-        )
-        return rep
-    problems = []
-    if not loaded():
-        problems.append("the vhost_net module is not loaded")
-    if not persistent():
-        problems.append("nothing loads vhost_net at boot")
-    if problems:
-        rep.issues += 1
-        rep.lines.append(f"vhost-net: {'; '.join(problems)}")
-        if fix:
-            try:
-                ensure()
-                rep.lines.append(f"  fixed: modprobe vhost_net, {MODULES_LOAD}")
-            except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
-                rep.lines.append(f"  could not fix: {e}")
-                rep.failures += 1
-    access = access_problem()
-    if access and not problems:
-        rep.issues += 1
-        rep.lines.append(f"vhost-net: {access}")
-        if fix:
-            try:
-                ensure_access()
-                rep.lines.append(f"  fixed: {UDEV_RULE}, applied to {DEVICE}")
-            except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
-                rep.lines.append(f"  could not fix: {e}")
-                rep.failures += 1
-    elif (
-        qemu_as_user
-        and not access
-        and DEVICE.exists()
-        and not os.access(DEVICE, os.R_OK | os.W_OK)
-    ):
+    else:
+        if not loaded():
+            seen["problems"].append("the vhost_net module is not loaded")
+        if not persistent():
+            seen["problems"].append("nothing loads vhost_net at boot")
+        seen["access"] = access_problem()
         # The device is the group's, but this login is not in it yet.
-        rep.issues += 1
-        rep.lines.append(
+        seen["closed_to_user"] = (
+            qemu_as_user
+            and not seen["access"]
+            and DEVICE.exists()
+            and not os.access(DEVICE, os.R_OK | os.W_OK)
+        )
+    return seen
+
+
+def say(seen: dict[str, Any]) -> Iterator[Finding]:
+    """look() in words.  Advice: NICs run without vhost, only slower."""
+    if seen["note"]:
+        yield fact(f"vhost-net: {seen['note']}")
+        return
+    if seen["problems"]:
+        # ensure() puts the access right too.
+        yield advice(f"vhost-net: {'; '.join(seen['problems'])}", repair=_load)
+    elif seen["access"]:
+        yield advice(f"vhost-net: {seen['access']}", repair=_open)
+    if seen["closed_to_user"]:
+        yield advice(
             f"vhost-net: this user cannot open {DEVICE}, so NICs run "
             f"without it; log in again if you were just added to the "
             f"ltvm group"
         )
-    if not rep.lines:
-        rep.lines.append("vhost-net: ok")
-    return rep
+    elif not seen["problems"] and not seen["access"]:
+        yield fact("vhost-net: ok")
+
+
+def _load() -> str:
+    ensure()
+    return f"modprobe vhost_net, {MODULES_LOAD}"
+
+
+def _open() -> str:
+    ensure_access()
+    return f"{UDEV_RULE}, applied to {DEVICE}"

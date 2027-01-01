@@ -113,11 +113,9 @@ stale files and writes them with `--fix`.  Writes go through
 `priv.atomic_write`, so only the write elevates -- the command itself
 does not need root.
 
-`ltvm install --verify` reports it too (`host_setup.verify`), but
-deliberately *not* as part of `all_ok`: a file gone stale across a
-version bump is normal and self-heals on the next install, so failing
-that command's exit code over it would cry wolf.  `ltvm doctor` is the
-one that exits non-zero and fixes it.
+`ltvm install --verify` reports it too, and neither command's exit code
+changes for it (`host_checks`, where it is advice): a file gone stale
+across a version bump is normal and self-heals on the next install.
 
 Wiring lives in `ltvm`: `_COMPLETERS_BY_OPTION` is attached across the
 whole subparser tree by `_attach_completers(p)` at the end of
@@ -188,10 +186,10 @@ invocation.
 ## Update check
 
 The self-update check ([ltvm_pkg/update_check.py](../../ltvm_pkg/update_check.py))
-runs before every command but `install`, `uninstall` and `completion`.
-In auto mode an interactive run pulls, reinstalls and exits without
-running the command (it goes on when there was nothing to pull), so
-`--no-update` or `LTVM_NO_UPDATE=1` skips the
+runs before every command but `install`, `update`, `uninstall` and
+`completion`.  In auto mode an interactive run pulls, reinstalls and
+exits without running the command (it goes on when there was nothing to
+pull), so `--no-update` or `LTVM_NO_UPDATE=1` skips the
 check for one run (`_update_check_disabled` in `ltvm`).  A checkout
 other than the installed one gets only the daily notice, since installing
 from it would repoint `/usr/local/bin/ltvm`; its own HEAD, not the baked
@@ -200,14 +198,25 @@ the top-level parser and in `common`, with `default=SUPPRESS`: a
 subparser's False default would otherwise overwrite the top-level True,
 so `ltvm --no-update list` and `ltvm list --no-update` both work.
 
-`ltvm update` reruns `ltvm install` after the pull, as the automatic
-path does, through one helper (`update_check.run_install`: a new
-process on the current interpreter; sudo on Linux unless already root;
-on macOS as the user, dropping from `SUDO_UID` under `sudo ltvm
-update`).  It skips install when nothing was pulled and the host setup
-is current, or when this checkout is not the installed one, which it
-names; `--no-install` skips it always, and a failed install fails the
-update.
+**`update_check.update` is the one function that pulls**: `ltvm update`,
+a yes at the prompt and auto mode all call it, and only what they print
+around it differs.  It refuses a checkout where files that git tracks
+were edited (`--force` overrides that; untracked files do not count,
+since git pull does not overwrite one), pulls with `--ff-only`, runs
+`ltvm install` through `update_check.run_install` and writes the new
+version into `ltvm_pkg/_build_info.py`.  Install runs in a new process on
+the current interpreter; with sudo on Linux unless already root; on macOS
+as the user, dropping from `SUDO_UID` under `sudo ltvm update`.  It skips install when nothing was
+pulled and the host setup is current, or when this checkout is not the
+installed one, which it names; `--no-install` skips it always.  A failed
+install leaves the old version there, so that the update is offered
+again, and fails the update.  Once files were pulled, a failure at the
+prompt or in auto mode ends ltvm with exit code 1 and says what to run:
+the modules it has loaded are the old ones.
+
+With such edits there is no prompt and no automatic update either.  One
+line on stderr says why, once for each new version
+(`told_local_changes` in the cached verdict), and the command goes on.
 
 ## Telemetry site ID
 

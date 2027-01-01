@@ -24,7 +24,6 @@ from __future__ import annotations
 import configparser
 import math
 import os
-import re
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -37,15 +36,15 @@ from . import (
     mem_packing,
     resource_estimate,
     site_config,
+    sizes,
     suite_shape,
 )
+from .sizes import GIB, MIB, SizeError
 from .vm_state import DISK_SIZE_BYTES
 
 if TYPE_CHECKING:
     from . import disk_reserve
 
-GIB = 1 << 30
-MIB = 1 << 20
 # What create and the queue keep free on each filesystem holding VM
 # disks, unless --disk-floor or `[storage] vm_free_floor` says otherwise.
 # 0 turns the check off.
@@ -64,24 +63,13 @@ DATA_FILL = 0.5
 # How often a create waiting for disk space looks again.
 POLL_SECONDS = 10
 
-_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\s*$", re.IGNORECASE)
-_UNITS = {"": GIB, "K": 1 << 10, "M": MIB, "G": GIB, "T": 1 << 40}
 
-
-class SizeError(ValueError):
-    pass
-
-
-def parse_size(text: str | int | float) -> int:
-    """Bytes from `15G`, `500M`, `1T`; a bare number is GiB."""
-    if isinstance(text, (int, float)):
-        return int(text)
-    m = _SIZE.match(str(text))
-    if not m:
-        raise SizeError(
-            f"{text!r} is not a size (a number with M, G or T, e.g. 15G)"
-        )
-    return int(float(m[1]) * _UNITS[m[2].upper()])
+def parse_size(value: str | int | float) -> int:
+    """The bytes of a floor or a limit, where `15` is 15 GiB.  A number
+    that is no text is bytes."""
+    if isinstance(value, (int, float)):
+        return int(value)
+    return sizes.parse(str(value), bare="G", lone_b=True)
 
 
 def fmt(nbytes: float) -> str:
@@ -238,7 +226,7 @@ def disk_size(spec: dict[str, Any]) -> int:
     if not d:
         return DISK_SIZE_BYTES
     try:
-        return parse_size(d)
+        return sizes.disk(d)
     except SizeError:
         return DISK_SIZE_BYTES
 
@@ -255,12 +243,17 @@ def _option_values(
     ]
 
 
+def _disk(value: str | int) -> int:
+    """The bytes of a disk that create makes: a whole number of MiB."""
+    return parse_size(value) // MIB * MIB
+
+
 def target_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
     """Capacity of the Lustre disks after create option overrides."""
-    sizes = _option_values(spec, cfg, "--disk-size")
-    size = parse_size(
-        sizes[-1]
-        if sizes
+    asked = _option_values(spec, cfg, "--disk-size")
+    size = _disk(
+        asked[-1]
+        if asked
         else spec.get("disk") or cfg.get("disk_size") or DISK_SIZE_BYTES
     )
     if spec["kind"] == suite_shape.CLUSTER:
@@ -279,16 +272,14 @@ def target_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
 def nvme_bytes(spec: dict[str, Any], cfg: dict[str, Any]) -> int:
     """The size of the --nvme disks a machine of shape *spec* gets."""
     if spec["kind"] == suite_shape.SINGLE:
-        return sum(
-            parse_size(size) for size in _option_values(spec, cfg, "--nvme")
-        )
+        return sum(_disk(size) for size in _option_values(spec, cfg, "--nvme"))
     clients = sum(
         node.is_client for node in suite_shape.cluster_nodes("x", spec)
     )
     drives = _option_values(spec, cfg, "--client-nvme")
     named = _option_values(spec, cfg, "--node-nvme")
-    return clients * sum(parse_size(size) for size in drives) + sum(
-        parse_size(item.partition("=")[2]) for item in named
+    return clients * sum(_disk(size) for size in drives) + sum(
+        _disk(item.partition("=")[2]) for item in named
     )
 
 
@@ -337,7 +328,7 @@ class Growth:
 
         nodes = len(suite_shape.node_names("x", spec))
         root_args = _option_values(spec, cfg, "--root-size")
-        root = parse_size(
+        root = _disk(
             root_args[-1]
             if root_args
             else spec.get("root_size")

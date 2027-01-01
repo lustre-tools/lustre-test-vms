@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import site_config
+from .findings import Finding, fact, issue
 
 if TYPE_CHECKING:
     from .artifact_users import Use, Users
@@ -987,15 +988,13 @@ def _describe_dir(path: Path) -> tuple[str, bool]:
     return ", ".join(bits), writable
 
 
-def doctor_report() -> tuple[list[str], list[str]]:
-    """(issues, notes) about the hot and cold directories, for doctor."""
-    issues: list[str] = []
-    notes: list[str] = []
+def doctor() -> Iterator[Finding]:
+    """The hot and cold directories, for `ltvm doctor`."""
     site = site_config.path()
     for key in ("hot", "cold"):
         _path, problem = _read(key)
         if problem:
-            issues.append(f"storage: {problem}")
+            yield issue(f"storage: {problem}")
 
     hot = hot_root()
     src = hot_source()
@@ -1004,13 +1003,13 @@ def doctor_report() -> tuple[list[str], list[str]]:
     desc, writable = _describe_dir(hot)
     if not hot.exists():
         if src == "default":
-            notes.append(f"storage hot: {hot} (default): not created yet")
+            yield fact(f"storage hot: {hot} (default): not created yet")
         else:
-            issues.append(f"storage hot: {hot} ({src}): does not exist")
+            yield issue(f"storage hot: {hot} ({src}): does not exist")
     else:
-        notes.append(f"storage hot: {hot} ({src}): {desc}")
+        yield fact(f"storage hot: {hot} ({src}): {desc}")
         if not writable:
-            issues.append(
+            yield issue(
                 f"storage hot: {hot} is not writable by you -- builds and "
                 f"fetches will fail (on a shared host, join its group)"
             )
@@ -1018,27 +1017,26 @@ def doctor_report() -> tuple[list[str], list[str]]:
     cold, problem = _read("cold")
     if cold is None:
         if not problem:
-            notes.append(
+            yield fact(
                 f"storage cold: not configured ([{SECTION}] cold in {site})"
             )
-        return issues, notes
+        return
     desc, writable = _describe_dir(cold)
     if not cold.is_dir():
-        issues.append(
+        yield issue(
             f"storage cold: {cold} ([{SECTION}] cold in {site}) {desc} -- "
             f"is its filesystem mounted?"
         )
-        return issues, notes
+        return
     archived_n = 0
     if hot.is_dir():
         for tdir in hot.iterdir():
             if tdir.is_dir() and not tdir.is_symlink():
                 archived_n += len(archived_links(tdir))
-    notes.append(
+    yield fact(
         f"storage cold: {cold}: {desc}; {archived_n} arch dir(s) archived"
     )
     if not writable:
-        notes.append(
+        yield fact(
             "  (not writable by you: target archive/restore will be refused)"
         )
-    return issues, notes

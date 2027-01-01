@@ -12,13 +12,14 @@ import pytest
 from ltvm_pkg import (
     guest_reclaim,
     host_map_count,
-    host_setup,
+    kernel_setting,
     mem_snapshot_qmp,
     page_reporting,
     vm_fork,
     vm_launch,
 )
 from ltvm_pkg.vm_state import VMInfo
+from tests.settled import doctor_setting
 from tests.test_host_cpufreq import _install
 
 WANT = host_map_count.WANT
@@ -45,6 +46,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         yield tmp_path
 
 
+def _doctor(fix: bool) -> tuple[list[str], list[str], int]:
+    return doctor_setting(host_map_count, fix)
+
+
 def _is(value: int) -> None:
     host_map_count.SYSCTL.write_text(f"{value}\n")
 
@@ -64,34 +69,35 @@ def test_macos_has_no_limit(
 ) -> None:
     """No /proc: neither doctor nor install does anything."""
     assert host_map_count.current() is None
-    assert host_map_count.doctor_report(fix=True) == ([], [], 0)
+    assert _doctor(fix=True) == ([], [], 0)
     _install(monkeypatch, tmp_path)
     assert not host_map_count.CONF.exists()
 
 
 def test_the_default_is_an_issue(host: Path) -> None:
-    issues, notes, failures = host_map_count.doctor_report(fix=False)
-    assert len(issues) == 1 and not notes and failures == 0
+    issues, notes, failures = _doctor(fix=False)
+    assert len(issues) == 1 and failures == 0
     assert "vm.max_map_count is 65530" in issues[0]
-    assert f"--fix sets {WANT}" in issues[0]
+    (how,) = notes
+    assert "ltvm doctor --fix" in how and str(WANT) in how
     assert host_map_count.current() == LOW
 
 
 def test_fix_raises_it_now_and_at_boot(host: Path) -> None:
-    issues, notes, failures = host_map_count.doctor_report(fix=True)
+    issues, notes, failures = _doctor(fix=True)
     assert len(issues) == 1 and failures == 0
     assert notes == [
         f"  fixed: vm.max_map_count={WANT}, and at boot ({host_map_count.CONF})"
     ]
     assert host_map_count.current() == WANT
     assert host_map_count._setting(host_map_count.CONF) == WANT
-    assert host_map_count.doctor_report(fix=False) == ([], [], 0)
+    assert _doctor(fix=False) == ([], [], 0)
 
 
 def test_a_higher_limit_is_left_alone(host: Path) -> None:
     """Even when no file explains it: what does may not be a file."""
     _is(2147483642)
-    assert host_map_count.doctor_report(fix=True) == ([], [], 0)
+    assert _doctor(fix=True) == ([], [], 0)
     assert host_map_count.current() == 2147483642
     assert not host_map_count.CONF.exists()
 
@@ -99,9 +105,9 @@ def test_a_higher_limit_is_left_alone(host: Path) -> None:
 def test_a_limit_not_kept_at_boot_is_an_issue(host: Path) -> None:
     """After an uninstall it stays raised until the next boot."""
     _is(WANT)
-    issues, _, _ = host_map_count.doctor_report(fix=False)
+    issues, _, _ = _doctor(fix=False)
     assert len(issues) == 1 and "not kept at boot" in issues[0]
-    host_map_count.doctor_report(fix=True)
+    _doctor(fix=True)
     assert host_map_count.CONF.read_text() == host_map_count.CONF_TEXT
 
 
@@ -111,18 +117,18 @@ def test_a_distribution_that_sets_it_needs_no_file(
 ) -> None:
     where = host / "lib/10-map-count.conf"
     where.write_text(f"vm.max_map_count={value}\n")
-    _, notes, failures = host_map_count.doctor_report(fix=True)
+    _, notes, failures = _doctor(fix=True)
     assert failures == 0 and f"{value} at boot ({where})" in notes[0]
     assert host_map_count.current() == WANT
     assert not host_map_count.CONF.exists()
-    assert host_map_count.doctor_report(fix=False) == ([], [], 0)
+    assert _doctor(fix=False) == ([], [], 0)
 
 
 def test_another_file_that_sets_less_is_named(host: Path) -> None:
     """Ours sorts first, so it could not win."""
     where = host / "lib/elasticsearch.conf"
     where.write_text("vm.max_map_count=262144\n")
-    _, notes, failures = host_map_count.doctor_report(fix=True)
+    _, notes, failures = _doctor(fix=True)
     assert failures == 0 and f"{where} sets 262144" in notes[0]
     assert host_map_count.current() == WANT
     assert not host_map_count.CONF.exists()
@@ -163,7 +169,7 @@ def test_the_last_file_by_name_wins_and_etc_masks_lib(host: Path) -> None:
 
 @pytest.mark.usefixtures("read_only")
 def test_in_a_container_it_is_a_note(host: Path) -> None:
-    issues, notes, failures = host_map_count.doctor_report(fix=True)
+    issues, notes, failures = _doctor(fix=True)
     assert issues == [] and failures == 0
     assert "note: " in notes[0] and "read-only" in notes[0]
     assert host_map_count.current() == LOW
@@ -171,8 +177,8 @@ def test_in_a_container_it_is_a_note(host: Path) -> None:
 
 
 def test_a_failed_write_is_a_failure(host: Path) -> None:
-    with patch.object(host_map_count, "_set", return_value=False):
-        issues, notes, failures = host_map_count.doctor_report(fix=True)
+    with patch.object(host_map_count, "write", side_effect=RuntimeError):
+        issues, notes, failures = _doctor(fix=True)
     assert len(issues) == 1 and failures == 1 and "NOT fixed" in notes[0]
     assert not host_map_count.CONF.exists()
 
@@ -180,25 +186,13 @@ def test_a_failed_write_is_a_failure(host: Path) -> None:
 def test_a_failed_sudo_write_is_reported(host: Path) -> None:
     """priv raises RuntimeError when the command it runs under sudo fails."""
     err = RuntimeError("Command failed (rc=1): sudo install")
-    with patch.object(host_map_count, "atomic_write", side_effect=err):
-        ok, why = host_map_count.apply()
-    assert not ok
-    assert str(host_map_count.CONF) in why and "sudo install" in why
-
-
-def test_an_ordinary_user_writes_through_sudo(
-    host: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(host_map_count.os, "geteuid", lambda: 1000)
-    ran = MagicMock(return_value=SimpleNamespace(returncode=0))
-    monkeypatch.setattr(host_map_count.subprocess, "run", ran)
-    assert host_map_count._set()
-    assert ran.call_args.args[0] == [
-        "sudo",
-        "tee",
-        str(host_map_count.SYSCTL),
-    ]
-    assert ran.call_args.kwargs["input"] == f"{WANT}\n"
+    with (
+        patch("ltvm_pkg.priv.atomic_write", side_effect=err),
+        pytest.raises(RuntimeError) as why,
+    ):
+        host_map_count.apply()
+    assert str(host_map_count.CONF) in str(why.value)
+    assert "sudo install" in str(why.value)
 
 
 # ── ltvm install ─────────────────────────────────────────
@@ -222,7 +216,7 @@ def test_install_goes_on_in_a_container(
     host: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     log = MagicMock()
-    monkeypatch.setattr(host_setup, "log", log)
+    monkeypatch.setattr(kernel_setting, "log", log)
     _install(monkeypatch, tmp_path)
     assert host_map_count.current() == LOW
     said = " ".join(c.args[0] % c.args[1:] for c in log.info.mock_calls)
@@ -233,8 +227,9 @@ def test_install_goes_on_after_a_failed_write(
     host: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     log = MagicMock()
-    monkeypatch.setattr(host_setup, "log", log)
-    monkeypatch.setattr(host_map_count, "_set", lambda: False)
+    monkeypatch.setattr(kernel_setting, "log", log)
+    no = MagicMock(side_effect=RuntimeError("could not write"))
+    monkeypatch.setattr(host_map_count, "write", no)
     _install(monkeypatch, tmp_path)
     said = " ".join(c.args[0] % c.args[1:] for c in log.warning.mock_calls)
     assert "vm.max_map_count: could not write" in said

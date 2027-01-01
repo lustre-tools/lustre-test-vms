@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import socket
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+from ltvm_pkg import host_checks, shell_completion, vm_claim
 from ltvm_pkg import host_setup as hs
-from ltvm_pkg import shell_completion, vm_claim
 
 
 @pytest.fixture
@@ -16,11 +19,11 @@ def vmnet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """A host whose socket_vmnet plist is current and loaded."""
     plist = tmp_path / "socket_vmnet.plist"
     plist.write_text("current")
-    socket = tmp_path / "keg" / "var" / "run" / "socket_vmnet"
+    sock = tmp_path / "keg" / "var" / "run" / "socket_vmnet"
     sudo = MagicMock()
     monkeypatch.setattr(hs, "SOCKET_VMNET_PLIST_PATH", plist)
     monkeypatch.setattr(hs, "_render_socket_vmnet_plist", lambda: "current")
-    monkeypatch.setattr(hs, "socket_vmnet_socket_path", lambda: socket)
+    monkeypatch.setattr(hs, "socket_vmnet_socket_path", lambda: sock)
     monkeypatch.setattr(hs, "_socket_vmnet_daemon_loaded", lambda: True)
     monkeypatch.setattr(hs, "_sudo_prime", MagicMock())
     monkeypatch.setattr(hs, "_sudo_run", sudo)
@@ -98,3 +101,61 @@ def test_completion_failure_does_not_fail_install(
     ]
     hs.run_setup()
     assert hs._record_host_setup.called  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(("steps", "asked"), [(None, False), (["qemu"], True)])
+def test_only_install_qemu_asks_for_qemu(
+    mac_install: MagicMock, steps: list[str] | None, asked: bool
+) -> None:
+    """A full install is also what an update and doctor --fix run."""
+    hs.run_setup(steps=steps)
+    install = hs.install_qemu_macos
+    install.assert_called_once_with(  # type: ignore[attr-defined]
+        force=False, asked=asked
+    )
+
+
+@pytest.mark.parametrize("plist", [True, False])
+@pytest.mark.parametrize("loaded", [True, False])
+@pytest.mark.parametrize("state", ["open", "stale", "closed to us", "none"])
+def test_a_socket_that_nobody_listens_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    real_host_checks: Callable[..., None],
+    state: str,
+    loaded: bool,
+    plist: bool,
+) -> None:
+    """Regression: the file that a dead daemon leaves was "reachable", so
+    doctor said so and a launch did not start the daemon."""
+    monkeypatch.chdir(tmp_path)  # a socket's path has room for 103 bytes
+    sock = Path("sock")
+    (tmp_path / "plist").write_text("")
+    monkeypatch.setattr(hs, "socket_vmnet_socket_path", lambda: sock)
+    monkeypatch.setattr(hs, "socket_vmnet_path", lambda: Path("/brew/bin"))
+    monkeypatch.setattr(hs, "_socket_vmnet_daemon_loaded", lambda: loaded)
+    monkeypatch.setattr(
+        hs, "SOCKET_VMNET_PLIST_PATH", tmp_path / ("plist" if plist else "no")
+    )
+    monkeypatch.setattr(host_checks, "is_macos", lambda: True)
+    real_host_checks("socket_vmnet")
+    listener = socket.socket(socket.AF_UNIX)
+    if state != "none":
+        listener.bind(str(sock))
+    if state != "stale":
+        with contextlib.suppress(OSError):  # one not bound
+            listener.listen()
+    else:
+        listener.close()
+    if state == "closed to us":
+
+        def connect(*a: object) -> None:
+            raise PermissionError(13, "Permission denied")
+
+        client = MagicMock()
+        client.__enter__.return_value.connect = connect
+        monkeypatch.setattr(socket, "socket", lambda *a: client)
+    with contextlib.closing(listener):
+        well = host_checks.verify()["all_ok"]
+    believed = state == "closed to us" and (loaded or not plist)
+    assert well is (state == "open" or believed)

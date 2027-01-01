@@ -16,9 +16,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import cli as ltvm_cli
-from ltvm_pkg import host_setup, update_check, version_info, vm_commands
+from ltvm_pkg import (
+    host_checks,
+    host_setup,
+    update_check,
+    version_info,
+)
 from ltvm_pkg import host_setup_version as hsv
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK, cmd_update
+from ltvm_pkg.findings import ADVICE
+from tests.settled import settled
 
 # conftest stubs run_install for the whole suite; keep the real one.
 _REAL_RUN_INSTALL = update_check.run_install
@@ -327,7 +334,7 @@ class TestUpdateRunsInstall:
     def _update(
         self,
         tmp_path: Path,
-        versions: list[str],
+        old: str,
         install_ok: bool = True,
         **kw: Any,
     ) -> tuple[int, Any]:
@@ -340,12 +347,13 @@ class TestUpdateRunsInstall:
             rc = 128 if args[:1] == ("describe",) else 0
             return subprocess.CompletedProcess(list(args), rc, out, "")
 
-        it = iter(versions)
         with (
             patch.object(ltvm_cli, "_require_root", return_value=None),
             patch.object(ltvm_cli, "_ltvm_repo_root", return_value=repo),
             patch.object(
-                ltvm_cli, "_current_version", side_effect=lambda **k: next(it)
+                ltvm_cli,
+                "_current_version",
+                return_value=version_info.version_from(old, ""),
             ),
             patch.object(ltvm_cli, "_git", side_effect=fake_git),
             patch.object(
@@ -356,32 +364,32 @@ class TestUpdateRunsInstall:
         return rc, ri
 
     def test_runs_install_after_a_pull(self, tmp_path: Path) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"])
+        rc, ri = self._update(tmp_path, "aaaaaaa")
         assert rc == EXIT_OK
         ri.assert_called_once()
         assert ri.call_args.args[0] == tmp_path / "repo"
 
     def test_up_to_date_and_current_skips_it(self, tmp_path: Path) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.a"])
+        rc, ri = self._update(tmp_path, "bbbbbbb")
         assert rc == EXIT_OK
         ri.assert_not_called()
 
     def test_up_to_date_but_stale_runs_it(
         self, tmp_path: Path, record: Path
     ) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.a"])
+        rc, ri = self._update(tmp_path, "bbbbbbb")
         assert rc == EXIT_OK
         ri.assert_called_once()
 
     def test_no_install(self, tmp_path: Path) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], no_install=True)
+        rc, ri = self._update(tmp_path, "aaaaaaa", no_install=True)
         assert rc == EXIT_OK
         ri.assert_not_called()
 
     def test_failed_install_fails_the_update(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        rc, _ = self._update(tmp_path, ["0.1.a", "0.1.b"], install_ok=False)
+        rc, _ = self._update(tmp_path, "aaaaaaa", install_ok=False)
         assert rc == EXIT_ERROR
         assert "`ltvm install` failed" in capsys.readouterr().err
 
@@ -466,7 +474,7 @@ class TestUpdateRunsInstall:
             rc = 128 if args[:1] == ("describe",) else 0
             return subprocess.CompletedProcess(list(args), rc, out, "")
 
-        def version(refresh: bool = False) -> str:
+        def version() -> str:
             if build_info.exists():
                 return version_info.read_baked_version(build_info) or ""
             return version_info.version_from(head, "")
@@ -503,7 +511,7 @@ class TestUpdateRunsInstall:
         installed.parent.mkdir()
         installed.write_text("# stub\n")
         _launcher(tmp_path, monkeypatch, installed)
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], json=use_json)
+        rc, ri = self._update(tmp_path, "aaaaaaa", json=use_json)
         assert rc == EXIT_OK
         ri.assert_not_called()
         cap = capsys.readouterr()
@@ -517,7 +525,7 @@ class TestUpdateRunsInstall:
     def test_json_keeps_stdout_clean(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        rc, ri = self._update(tmp_path, ["0.1.a", "0.1.b"], json=True)
+        rc, ri = self._update(tmp_path, "aaaaaaa", json=True)
         assert rc == EXIT_OK
         assert ri.call_args.kwargs["stdout"] is sys.stderr
         assert json.loads(capsys.readouterr().out)["install"] == "ran"
@@ -529,20 +537,28 @@ class TestUpdateRunsInstall:
         assert args.no_install is True
 
 
+def _doctor(fix: bool = False) -> tuple[list[str], list[str], int]:
+    data = host_checks._look_version("")
+    return settled(host_checks._say_version(data), fix, ADVICE)
+
+
 class TestDoctor:
     def test_current(
         self, record: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         hsv.write_record()
-        assert vm_commands._check_host_setup_version(fix=False) == (0, 0)
-        out = capsys.readouterr().out
+        old, (out,), _ = _doctor()
+        assert not old
         assert f"{hsv.HOST_SETUP_VERSION} recorded in {record}" in out
 
     def test_stale_reports(
         self, record: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        assert vm_commands._check_host_setup_version(fix=False) == (1, 0)
-        assert "host setup is behind this ltvm" in capsys.readouterr().out
+        """As advice: a VM that the older setup cannot run has an issue
+        of its own."""
+        (old,), (_, how), _ = _doctor()
+        assert old == "host setup is behind this ltvm"
+        assert hsv.install_command() in how
 
     def test_fix_runs_install(
         self, record: Path, capsys: pytest.CaptureFixture[str]
@@ -552,15 +568,19 @@ class TestDoctor:
             "run_install",
             side_effect=lambda r: hsv.write_record() or True,
         ):
-            assert vm_commands._check_host_setup_version(fix=True) == (1, 0)
-        assert "fixed: ran ltvm install" in capsys.readouterr().out
+            _, said, failures = _doctor(fix=True)
+        assert said[-1] == "  fixed: ran ltvm install" and failures == 0
 
     def test_fix_that_fails(
         self, record: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         with patch.object(update_check, "run_install", return_value=False):
-            assert vm_commands._check_host_setup_version(fix=True) == (1, 1)
-        assert "FAILED: run" in capsys.readouterr().out
+            _, said, failures = _doctor(fix=True)
+        assert said[-1].startswith("  NOT fixed: run ") and failures == 1
+
+    def test_fix_that_says_it_worked_and_did_not(self, record: Path) -> None:
+        with patch.object(update_check, "run_install", return_value=True):
+            assert _doctor(fix=True)[2] == 1
 
 
 class TestInstalledCopy:
@@ -595,9 +615,10 @@ class TestInstalledCopy:
     ) -> None:
         _launcher(tmp_path, monkeypatch, tmp_path / "main" / "ltvm")
         with patch.object(update_check, "run_install") as ri:
-            assert vm_commands._check_host_setup_version(fix=True) == (0, 0)
+            old, said, failures = _doctor(fix=True)
         ri.assert_not_called()
-        out = capsys.readouterr().out
+        assert (old, failures) == ([], 0)
+        out = "\n".join(said)
         assert "so doctor leaves it" in out
         assert str(hsv.this_script()) in out
 
@@ -613,9 +634,8 @@ class TestInstalledCopy:
     ) -> None:
         """Install needs root on Linux and refuses it on macOS."""
         _launcher(tmp_path, monkeypatch, tmp_path / "main" / "ltvm")
-        monkeypatch.setattr(vm_commands, "is_macos", lambda: macos)
-        vm_commands._check_host_setup_version(fix=False)
-        out = capsys.readouterr().out
+        monkeypatch.setattr(host_checks, "is_macos", lambda: macos)
+        out = "\n".join(_doctor()[1])
         assert f"install this one: {sudo}{hsv.this_script()} install)" in out
 
     def test_no_notice_from_other_checkout(

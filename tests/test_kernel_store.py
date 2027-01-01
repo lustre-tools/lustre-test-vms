@@ -38,6 +38,7 @@ from ltvm_pkg.kernel_store import (
     versioned_files,
 )
 from ltvm_pkg.vm_state import VMInfo
+from tests.settled import settled
 from tests.test_package import _make_fake_output, needs_host_tools
 
 
@@ -492,12 +493,13 @@ class TestDoctor:
         _vm("co1-ok", k, kernel_id=kernel_identity(k))
         _vm("co1-bad", k, kernel_id="0:0")
         _vm("co1-gone", tmp_path / "k" / "vmlinuz-gone", kernel_id="1:1")
-        assert vm_commands._check_vm_kernels(fix=False) == (2, 0)
-        out = capsys.readouterr().out
+        issues, _, _ = settled(vm_commands._check_vm_kernels())
+        assert len(issues) == 2
+        out = "\n".join(issues)
         assert "co1-bad: kernel changed since create" in out
         assert "co1-gone: kernel file gone" in out
         assert "co1-ok" not in out
-        assert vm_commands._check_vm_kernels(fix=True) == (2, 2)
+        assert settled(vm_commands._check_vm_kernels(), fix=True)[2] == 2
 
 
 class TestVmSetCurrentKernel:

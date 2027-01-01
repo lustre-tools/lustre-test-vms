@@ -33,9 +33,11 @@ import shlex
 import shutil
 import struct
 import subprocess
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 
+from .findings import Finding, fact, issue
 from .nic_spec import NicSpec, NicSpecError
 from .priv import atomic_write, ensure_lock_file
 from .vm_state import SOCKETS
@@ -504,14 +506,12 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
     return sudo_run(argv, check=False, quiet=True)
 
 
-def doctor_lines() -> tuple[list[str], list[str]]:
-    """(problems, notes) for `ltvm doctor`."""
-    problems, notes = [], []
+def doctor() -> Iterator[Finding]:
     for spec in allowed()[0]:
         nic = parse(spec)
         why = problem(nic)
         if why:
-            problems.append(f"nic {spec}: {why}")
+            yield issue(f"nic {spec}: {why}")
         elif nic.lan and not is_bridge(nic.lan):
             names = ports(nic.lan)
             free = 0
@@ -520,7 +520,6 @@ def doctor_lines() -> tuple[list[str], list[str]]:
                 if fd is not None:
                     free += 1
                     os.close(fd)
-            notes.append(f"nic {spec}: {len(names)} ports, {free} free")
+            yield fact(f"nic {spec}: {len(names)} ports, {free} free")
         else:
-            notes.append(f"nic {spec}: ok")
-    return problems, notes
+            yield fact(f"nic {spec}: ok")

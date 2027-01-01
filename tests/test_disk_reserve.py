@@ -25,6 +25,7 @@ from ltvm_pkg import (
     queue_base,
     queue_watch,
     resource_estimate,
+    sizes,
     suite_shape,
     vm_cluster,
     vm_commands,
@@ -307,6 +308,20 @@ def test_refused_snapshot_preserves_capacity_and_history_key(
     )
 
 
+def test_a_disk_is_counted_as_create_makes_it() -> None:
+    """Regression: 1.1G was counted to the byte, over what the disk has."""
+    made = sizes.disk("1.1G")
+    assert made % M == 0
+    spec = suite_shape.parse("single:disk=1.1G", {})
+    disks = qd.data_disks(spec)
+    cfg = {"create_opts": ["--nvme", "1.1G", "--root-size=1.1G"]}
+    assert qd.target_bytes(spec, {}) == disks * made
+    assert qd.nvme_bytes(spec, cfg) == made
+    whole = {"create_opts": ["--root-size", str(made // M) + "M"]}
+    got, want = (qd.Growth.capacity(spec, c).root for c in (cfg, whole))
+    assert got == want
+
+
 def test_nvme_disks_count_for_every_node() -> None:
     cfg = {"create_opts": ["--nvme", "1G", "--nvme=2G"]}
     assert qd.nvme_bytes(suite_shape.single_default({}), cfg) == 3 * G
@@ -326,10 +341,10 @@ def test_cluster_nvme_matches_create() -> None:
         ]
     }
     nodes = suite_shape.cluster_nodes("q", shape)
-    sizes = vm_cluster._node_nvme_sizes(
+    drives = vm_cluster._node_nvme_sizes(
         nodes, ["1G", "2G"], ["q-oss1=1G", "q-c1=2G"]
     )
-    assert qd.nvme_bytes(shape, cfg) == sum(map(sum, sizes.values())) == 12 * G
+    assert qd.nvme_bytes(shape, cfg) == sum(map(sum, drives.values())) == 12 * G
     assert (
         qd.Growth.capacity(shape, cfg).data
         == qd.Growth.capacity(shape, {}).data + 12 * G

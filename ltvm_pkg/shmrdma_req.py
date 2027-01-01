@@ -15,11 +15,13 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from . import shmrdma, vm_state
+from .findings import Finding, advice, fact, issue
 
 SHMRDMA = "shmrdma"  # --shmrdma
 SHMNET = "shmnet"  # --nic shmnet
@@ -292,10 +294,13 @@ def host_checks(arch: str | None = None) -> list[Req]:
     cmd = shmrdma._compiler()
     cc = " ".join(cmd) if cmd and shutil.which(cmd[0]) else None
     built = not cc and not shmrdma.daemon_needs_compiler()
+    fix: Callable[[], None] | None = partial(install_packages, "gcc")
+    how = "install gcc"
     if cc or built:
         detail = cc or "none, and none needed: shmrdmad is built"
     elif cmd and os.environ.get("CC"):
         detail = f"CC={os.environ['CC']}: {cmd[0]} is not on PATH"
+        fix, how = None, "correct CC, or unset it"
     else:
         detail = "no cc or gcc on PATH"
     reqs.append(
@@ -304,8 +309,9 @@ def host_checks(arch: str | None = None) -> list[Req]:
             frozenset({OWN_DAEMON}),
             bool(cc) or built,
             detail,
-            fix=lambda: install_packages("gcc"),
-            how="install gcc",
+            fix=fix,
+            how=how,
+            recheck=lambda: shmrdma._compiler() is not None,
         )
     )
     qemu = _qemu(arch)
@@ -330,10 +336,13 @@ def host_checks(arch: str | None = None) -> list[Req]:
         )
     elif is_macos():
         # Homebrew's QEMU has no vhost-user; ltvm publishes one that does
-        from .host_setup import install_qemu_macos_vhost
+        from . import host_setup
 
-        reinstall = "install ltvm's QEMU for macOS"
-        qemu_fix = install_qemu_macos_vhost
+        if own := host_setup.qemu_macos_users_own():
+            reinstall = f"{own} {host_setup.NOT_LTVMS_QEMU}"
+        else:
+            reinstall = "install ltvm's QEMU for macOS"
+            qemu_fix = host_setup.install_qemu_macos_vhost
 
     def _recheck(cap: str) -> Callable[[], bool] | None:
         if qemu_fix is None:
@@ -620,11 +629,7 @@ def target_checks(t: Target) -> list[Req]:
     tree = t.lustre_tree
 
     def rebuild() -> None:
-        if not tree:
-            raise RuntimeError(
-                "a kernel rebuild needs the Lustre tree whose patches it "
-                "carries: pass --lustre-tree"
-            )
+        assert tree  # the one whose patches the kernel carries
         _ltvm("build", "kernel", t.name, *sel, "--lustre-tree", tree)
         _build_image(t)
 
@@ -635,7 +640,8 @@ def target_checks(t: Target) -> list[Req]:
             bool(smc),
             str(t.kernel_dir)
             + ("" if smc is not None else " (no build tree to check)"),
-            fix=rebuild,
+            # Not where a rebuild may change nothing, or cannot start.
+            fix=rebuild if smc is False and tree else None,
             how=f"ltvm build kernel {t.name}{k} --lustre-tree <tree>, then "
             f"ltvm build image {t.name}{k}",
             # shmrdma works without it; SMC connections fall back to TCP.
@@ -755,35 +761,24 @@ def _current_has_kmod(t: Target) -> bool:
     return cur is not None and shmrdma.image_has_kmod(cur)
 
 
-def doctor(t: Target, fix: bool) -> tuple[int, int]:
-    """Report every requirement; with *fix*, repair what can be.
-
-    Returns (issues, fixes that failed).
-    """
-    issues = failures = 0
-    print(f"shmrdma, shmnet, --host-node and SMC ({t.name}):")
+def doctor(t: Target) -> Iterator[Finding]:
+    """Every requirement.  An optional one that is missing is advice."""
+    yield fact(f"shmrdma, shmnet, --host-node and SMC ({t.name}):")
     for r in host_checks(t.arch) + target_checks(t):
-        feats = ", ".join(sorted(r.features))
+        what = f"{r.name} ({', '.join(sorted(r.features))}): {r.detail}"
         if r.ok:
-            print(f"  ok       {r.name} ({feats}): {r.detail}")
+            yield fact(f"  ok       {what}")
             continue
-        # An optional item is reported and fixed, but not an issue.
-        issues += r.hard
-        label = "missing " if r.hard else "optional"
-        print(f"  {label} {r.name} ({feats}): {r.detail}")
-        if not fix:
-            print(f"           fix: {r.how}")
-            continue
-        if r.fix is None:
-            print(f"           cannot fix automatically: {r.how}")
-            failures += r.hard
-            continue
-        try:
-            r.fix()
-            if r.recheck is not None and not r.recheck():
-                raise RuntimeError(f"still missing after: {r.how}")
-            print(f"           fixed: {r.how}")
-        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
-            print(f"           could not fix: {e}")
-            failures += r.hard
-    return issues, failures
+        repair = None if r.fix is None else partial(_repair, r)
+        if r.hard:
+            yield issue(f"  missing  {what}", how=r.how, repair=repair)
+        else:
+            yield advice(f"optional {what}", how=r.how, repair=repair)
+
+
+def _repair(r: Req) -> str:
+    assert r.fix is not None
+    r.fix()
+    if r.recheck is not None and not r.recheck():
+        raise RuntimeError(f"still missing after: {r.how}")
+    return r.how

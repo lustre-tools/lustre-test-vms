@@ -12,7 +12,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_setup, priv, qemu_run, rootless, vm_commands, vm_net
+from ltvm_pkg import (
+    host_checks,
+    host_setup,
+    priv,
+    qemu_run,
+    rootless,
+    vm_commands,
+    vm_net,
+)
 from ltvm_pkg.cli import cluster as cli_cluster
 from ltvm_pkg.cli import util as cli_util
 from ltvm_pkg.nic_spec import NicSpec
@@ -793,17 +801,11 @@ def doctor(tmp_path: Path) -> Iterator[Path]:
         patch.object(vm_commands, "OVERLAYS", overlays),
         patch.object(vm_commands, "HOSTS_FILE", hosts),
         patch.object(vm_commands, "run", return_value=ok),
-        patch.object(vm_commands, "_check_export_tools", return_value=[]),
         patch.object(
-            vm_commands, "_check_skill_links", return_value=([], [], 0)
-        ),
-        patch.object(
-            vm_commands, "_check_completion", return_value=([], [], 0)
-        ),
-        patch.object(
-            vm_commands, "_check_artifacts_disk_usage", return_value=([], None)
+            vm_commands, "_check_artifacts_disk_usage", return_value=[]
         ),
         patch.object(vm_commands, "is_macos", return_value=False),
+        patch.object(host_checks, "is_macos", return_value=False),
         patch.object(
             vm_commands,
             "_real_user_ssh_dir",
@@ -857,8 +859,8 @@ class TestDoctorShared:
     ) -> None:
         gid = os.getgid()
         with (
-            patch.object(vm_commands, "_group_id", return_value=gid),
-            patch.object(vm_commands, "VM_DIR", doctor),
+            patch.object(host_checks, "group_id", return_value=gid),
+            patch("ltvm_pkg.vm_state.VM_DIR", doctor),
             patch.object(
                 rootless,
                 "readiness",

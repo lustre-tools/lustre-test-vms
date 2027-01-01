@@ -25,6 +25,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from . import sizes
+
 if TYPE_CHECKING:
     from .nic_spec import NicSpec
     from .vm_state import VMInfo
@@ -37,8 +39,6 @@ MAX_MB = 64 * 1024
 # Slot numbers for the switch's ports; chassis numbers clear of the
 # passthrough root ports (one per NIC index).
 _CHASSIS = 200
-
-_SIZE_RE = re.compile(r"^(\d+)([MmGg])?$")
 
 
 class P2PMemError(ValueError):
@@ -57,22 +57,18 @@ class P2PMem:
     near: str = "auto"
 
     def __str__(self) -> str:
-        size = (
-            f"{self.size_mb // 1024}G"
-            if self.size_mb % 1024 == 0
-            else f"{self.size_mb}M"
-        )
+        size = sizes.label(self.size_mb * sizes.MIB)
         return size if self.near == "auto" else f"{size}:near={self.near}"
 
 
 def _size_mb(value: str) -> int:
-    m = _SIZE_RE.match(value)
-    if not m:
+    try:
+        mb, rest = divmod(sizes.parse(value, bare="M"), sizes.MIB)
+    except sizes.SizeError:
         raise P2PMemError(
             f"--p2pmem size {value!r}: give a size such as 64M or 1G"
-        )
-    mb = int(m.group(1)) * (1024 if (m.group(2) or "M") in "Gg" else 1)
-    if mb < MIN_MB or mb > MAX_MB or mb & (mb - 1):
+        ) from None
+    if rest or mb < MIN_MB or mb > MAX_MB or mb & (mb - 1):
         raise P2PMemError(
             f"--p2pmem size {value!r}: must be a power of two from "
             f"{MIN_MB}M to {MAX_MB // 1024}G (ivshmem's BAR)"

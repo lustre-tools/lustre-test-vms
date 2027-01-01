@@ -82,6 +82,16 @@ def _run(
     return r
 
 
+def sudo_prefix(*, noninteractive: bool = False) -> list[str]:
+    """What to put before a command that needs root: nothing as root, and
+    ``sudo -n`` once sudo has refused or when nobody may be asked."""
+    if os.geteuid() == 0:
+        return []
+    if noninteractive or _sudo_refused:
+        return ["sudo", "-n"]
+    return ["sudo"]
+
+
 def sudo_run(
     cmd: list[str],
     *,
@@ -94,11 +104,8 @@ def sudo_run(
     ``noninteractive`` adds ``-n``: use a credential that is already
     there (cached timestamp, NOPASSWD) and fail rather than prompt.
     """
-    if os.geteuid() == 0:
-        return _run(cmd, check=check, quiet=quiet)
-    if noninteractive or _sudo_refused:
-        return _run(["sudo", "-n", *cmd], check=check, quiet=quiet)
-    return _run(["sudo", *cmd], check=check, quiet=quiet)
+    prefix = sudo_prefix(noninteractive=noninteractive)
+    return _run([*prefix, *cmd], check=check, quiet=quiet)
 
 
 def sudo_ready() -> bool:

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import ltsh_checks as checks
-from . import lustre_version, suite_needs, suite_plan
+from . import lustre_version, sizes, suite_needs, suite_plan
 from . import suite_shape as shape
 from .image_store import current_image
 from .ltsh_header import Header
@@ -20,7 +20,6 @@ from .target_config import TargetConfig
 from .vm_state import DEFAULT_TARGET
 
 _MIB = 1 << 20
-_MAX_DISK = 100 << 30
 # Lustre does not format or mount much below this.
 _MIN_DISK = 256 << 20
 _BIN_DIRS = (
@@ -333,7 +332,7 @@ class Inventory:
         cfg = self.cfg
         spec = cfg["shapes"][result.name]
         want = shape._disk_bytes(spec["disk"])
-        maximum = max(_MAX_DISK, want)
+        maximum = max(sizes.DISK_MAX, want)
         for finding in result.findings[:]:
             if finding.field not in checks.FREE or finding.status != "unknown":
                 continue

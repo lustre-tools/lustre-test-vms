@@ -958,6 +958,7 @@ class TestZfsArcCap:
             ("1GiB", 1024),
             ("768M", 768),
             ("768", 768),  # a bare number is MiB
+            ("1.5G", 1536),
             ("65536K", 64),
             ("25%", 512),
             (" 30% ", 614),
@@ -973,7 +974,7 @@ class TestZfsArcCap:
         assert dp.zfs_arc_max_bytes(2048, setting) is None
 
     @pytest.mark.parametrize(
-        "setting", ["lots", "1.5G", "0%", "100%", "32M", "2G", "4G", "-1G"]
+        "setting", ["lots", "1,5G", "0%", "100%", "32M", "2G", "4G", "-1G"]
     )
     def test_refuses_what_zfs_would_ignore(self, setting: str) -> None:
         with pytest.raises(ValueError):

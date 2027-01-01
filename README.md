@@ -362,7 +362,8 @@ Top-level:
 ```
 ltvm install                    One-time host setup (sudo)
 ltvm uninstall                  Undo install (no sudo; asks first)
-ltvm update                     git fast-forward ltvm itself
+ltvm update                     git fast-forward ltvm itself; refused
+                                when its checkout has local changes
                                 (any command: --no-update, or
                                 LTVM_NO_UPDATE=1, skips the self-update
                                 check, auto mode included)
@@ -406,7 +407,8 @@ ltvm clean                      Prune superseded artifacts, dead podman
                                 images and unused suite queue templates,
                                 list idle VMs (dry-run by default)
 ltvm completion                 Print/install shell tab completion
-ltvm doctor                     Host health check (--fix on request)
+ltvm doctor                     Host health check (--fix on request);
+                                exits 1 when something does not work
 ltvm skills                     Link the agent skill into ~/.claude/skills
 ltvm telemetry  <action> ...    Anonymous check-in: status/show/on/off/send
 ```
@@ -918,7 +920,7 @@ pressure must also be below critical.  `--wait` waits for these conditions too.
 The reserve is what the host keeps for itself: on a Mac a browser and
 the agents' apps run beside the VMs, and guests admitted into that memory send it into swap, where everything slows and
 a podman machine start can time out.  An admin can change it for every
-user on the host, in MiB, with an `M` or `G` suffix, or as a percentage
+user on the host, in MiB, as a size such as `6G`, or as a percentage
 of RAM:
 
 ```ini
@@ -1632,7 +1634,7 @@ ltvm completion                      # print the code for $SHELL
 ltvm completion --shell zsh          # ...or for a named shell
 sudo ltvm completion --install       # (re)install system-wide
 sudo ltvm completion --uninstall     # remove it
-ltvm doctor                          # reports missing/stale; --fix installs
+ltvm doctor                          # notes missing/stale; --fix installs
 ```
 
 To keep it in your own dotfiles rather than system-wide, add

@@ -112,7 +112,8 @@ record yet has nothing removed by it.
 ## Without `--lustre-tree`: the bundled Lustre
 
 `deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
-`ltvm fetch` (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
+`ltvm target fetch`
+(`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
 `.ltvm-snapshot.json`) for the kernel the VM boots, straight from the
 artifacts dir, with nothing written there but the lock file
 ([artifacts.md](artifacts.md)): on a shared host or in a Patch Watcher

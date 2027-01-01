@@ -28,6 +28,7 @@ from . import (
     queue_base,
     queue_share,
     random_order,
+    sizes,
     suite_plan,
     suite_require,
     suite_results,
@@ -207,6 +208,17 @@ def _disk_floor_arg(value: str) -> str:
     return str(value)
 
 
+def _root_size_arg(value: str | None) -> str | None:
+    """Refuse what `ltvm create --root-size` would refuse, before there
+    is a queue whose creates all fail.  Empty is its default."""
+    if value and value.strip():
+        try:
+            sizes.disk(value, sizes.ROOT_MIN)
+        except sizes.SizeError as e:
+            die(f"--root-size: {e}")
+    return value
+
+
 def default_qdir() -> Path:
     return suite_run.results_root() / time.strftime("queue-%Y%m%d-%H%M%S")
 
@@ -328,6 +340,7 @@ def _resolve_create_options(cfg: dict[str, Any]) -> None:
                 suite_shape.check_disk(kind, overrides.disk_size)
             except suite_shape.ShapeError as e:
                 die(str(e))
+        _root_size_arg(overrides.root_size)
         if not cfg.get("shapes"):
             cfg["shapes"] = {
                 suite_shape.SINGLE: suite_shape.single_default(cfg)
@@ -401,7 +414,7 @@ def config_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "mdt_disks": args.mdt_disks,
         "ost_disks": args.ost_disks,
         "disk_size": args.disk_size,
-        "root_size": args.root_size,
+        "root_size": _root_size_arg(args.root_size),
         "disk_cache": args.disk_cache,
         "no_ksm": args.no_ksm,
         "create_opts": list(args.create_opt or []),

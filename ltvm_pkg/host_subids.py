@@ -131,14 +131,3 @@ def ensure(name: str, uid: int) -> bool:
             timeout=120,
         )
     return True
-
-
-def doctor_report(name: str, uid: int) -> list[str]:
-    """Issue lines for a user rootless podman cannot run builds as."""
-    lacking = missing(name, uid)
-    if not lacking:
-        return []
-    return [
-        f"rootless podman: {name} has no {' or '.join(lacking)} range, so "
-        "build containers will not unpack -- run `sudo ltvm install`"
-    ]

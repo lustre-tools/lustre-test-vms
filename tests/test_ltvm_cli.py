@@ -2312,9 +2312,10 @@ class TestNoUpdate:
         else:
             monkeypatch.delenv("LTVM_NO_UPDATE", raising=False)
         p = ltvm.build_parser()
-        p._subparsers._group_actions[0].choices["list"].set_defaults(
-            func=lambda a: 0
-        )
+        for command in ("list", "update"):
+            p._subparsers._group_actions[0].choices[command].set_defaults(
+                func=lambda a: 0
+            )
         calls: list[dict[str, Any]] = []
         with (
             patch.object(ltvm, "build_parser", return_value=p),
@@ -2330,6 +2331,14 @@ class TestNoUpdate:
 
     def test_checked_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert self._checks(["list"], monkeypatch) == 1
+
+    def test_an_update_is_not_overtaken(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: auto mode pulled and installed before `ltvm update
+        --check` and --no-install were looked at."""
+        assert self._checks(["update", "--check"], monkeypatch) == 0
+        assert self._checks(["update", "--no-install"], monkeypatch) == 0
 
     def test_flag_skips_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert self._checks(["--no-update", "list"], monkeypatch) == 0

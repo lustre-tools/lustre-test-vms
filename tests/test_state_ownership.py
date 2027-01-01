@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import priv
-from ltvm_pkg.vm_state import VMInfo
+from ltvm_pkg.vm_state import VMInfo, VMNotFound
 
 
 @pytest.fixture()
@@ -43,6 +43,31 @@ class TestInfoLock:
         vm.update_pid(1)
         mode = (sockets / ".co1-lock.info.lock").stat().st_mode & 0o666
         assert mode == 0o666
+
+    def test_a_lock_of_no_vm_goes_with_its_holder(self, sockets: Path) -> None:
+        """`cluster create` locks the cluster's name.  The file stayed,
+        and every host that had had a cluster failed `ltvm doctor`."""
+        lock = sockets / ".co1.info.lock"
+        with VMInfo("co1", "")._info_lock():
+            assert lock.exists()
+            (sockets / "co1.cluster").write_text("{}")
+        assert not lock.exists()
+        with pytest.raises(KeyError), VMInfo("co1", "")._info_lock():
+            raise KeyError
+        assert not lock.exists()
+
+    def test_an_update_after_the_destroy_leaves_no_lock(
+        self, sockets: Path
+    ) -> None:
+        with pytest.raises(VMNotFound):
+            VMInfo("co1-gone", "").update_pid(1)
+        assert list(sockets.iterdir()) == []
+
+    def test_a_node_on_another_host_keeps_its_lock(self, sockets: Path) -> None:
+        (sockets / "remote").mkdir()
+        with VMInfo("co1-far", "")._info_lock():
+            (sockets / "remote" / "co1-far.info").write_text("")
+        assert (sockets / ".co1-far.info.lock").exists()
 
     def test_read_only_lock_still_locks(self, sockets: Path) -> None:
         """A lock left behind root-owned by an earlier `sudo` run can

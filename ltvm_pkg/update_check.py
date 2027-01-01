@@ -11,8 +11,8 @@ The work is split three ways because each part has different rules:
   * **notify** -- tell somebody.  Interactive callers get the prompt;
     everyone else gets one line on stderr, at most daily while an
     update is pending.
-  * **act** -- ``git pull`` + reinstall.  Only ever from an
-    interactive prompt in the installed copy, or an explicit ``sudo
+  * **act** -- ``git pull`` + reinstall, in update().  Only ever from
+    an interactive prompt in the installed copy, or an explicit ``sudo
     ltvm update``.
 
 Splitting them is what makes the check useful to non-TTY callers --
@@ -38,7 +38,8 @@ The cached verdict lives apart from them, in
     {
       "last_check_iso": "2026-04-16T16:00:00+00:00",
       "last_notice_iso": "2026-04-16T16:00:00+00:00",
-      "pending_update": {"local": "abc1234", "remote": "def5678"}
+      "pending_update": {"local": "abc1234", "remote": "def5678"},
+      "told_local_changes": "def5678"
     }
 
 Two files, because they have different writers.  The config records
@@ -60,6 +61,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -96,6 +98,7 @@ _DEFAULT_STATE: dict[str, Any] = {
     "last_check_iso": None,
     "last_notice_iso": None,
     "pending_update": None,
+    "told_local_changes": None,
 }
 
 
@@ -466,60 +469,217 @@ def run_install(
     return True
 
 
-def _apply_update() -> bool | None:
-    """Attempt `git pull` + `sudo ./ltvm install` in the checkout
-    this package was loaded from.  Returns True on success, None when
-    there was nothing to pull and so this process runs the current code.
+class UpdateError(Exception):
+    """Why the checkout was not updated, and what to do about it.
+
+    *changed*: the pull may have replaced files all the same.
     """
-    repo = Path(__file__).resolve().parent.parent
+
+    def __init__(
+        self, problem: str, hint: str | None = None, *, changed: bool = False
+    ) -> None:
+        super().__init__(problem)
+        self.hint = hint
+        self.changed = changed
+
+
+@dataclass(frozen=True)
+class Update:
+    """What update() did."""
+
+    old: str
+    new: str
+    git: str
+    """What git pull printed."""
+    pulled: bool
+    install: str
+    """ran, failed, skipped or not needed"""
+
+
+def _git(repo: Path, *args: str, hint: str | None = None) -> str:
+    """What git prints, run as *repo*'s owner when this is root."""
+    import ltvm_pkg.cli as cli
+
+    try:
+        return str(cli._git(repo, *args).stdout)
+    except (subprocess.SubprocessError, OSError) as e:
+        why = str(getattr(e, "stderr", None) or e).strip()
+        raise UpdateError(f"git {args[0]} failed: {why}", hint) from None
+
+
+def _check_is_git(repo: Path) -> None:
     if not (repo / ".git").exists():
+        raise UpdateError(
+            f"{repo} is not a git checkout -- cannot update",
+            f"Reinstall ltvm by cloning https://github.com/{REPO_SLUG}",
+        )
+
+
+def commits_behind(repo: Path) -> int:
+    """How many commits the upstream of *repo*'s branch has on it."""
+    _check_is_git(repo)
+    _git(repo, "fetch", "--quiet")
+    count = _git(
+        repo,
+        "rev-list",
+        "--count",
+        "HEAD..@{u}",
+        hint="Is the current branch tracking an upstream?",
+    )
+    return int(count.strip() or "0")
+
+
+def local_changes(repo: Path) -> bool:
+    """Whether files that git tracks were edited.  Others do not count:
+    git pull refuses by itself to overwrite one."""
+    return bool(
+        _git(repo, "status", "--porcelain", "--untracked-files=no").strip()
+    )
+
+
+def head_version(repo: Path) -> tuple[str, str]:
+    """(version, short hash) of *repo*'s HEAD."""
+    from . import version_info
+
+    short = _git(repo, "rev-parse", "--short", "HEAD").strip()
+    desc = ""
+    with contextlib.suppress(UpdateError):  # a clone without tags
+        desc = _git(repo, *version_info.describe_args())
+    return version_info.version_from(short, desc), short
+
+
+def _pull(repo: Path) -> tuple[str, bool, str]:
+    """(what git said, whether HEAD moved, the version now)."""
+    before = _git(repo, "rev-parse", "HEAD")
+    try:
+        said = _git(
+            repo,
+            "pull",
+            "--ff-only",
+            hint=f"Resolve it with git in {repo}: ltvm only adds upstream's "
+            "commits, and does not merge or overwrite your work.",
+        ).strip()
+        moved = _git(repo, "rev-parse", "HEAD") != before
+        return said, moved, head_version(repo)[0]
+    except UpdateError as e:
+        now = None
+        with contextlib.suppress(UpdateError):
+            now = _git(repo, "rev-parse", "HEAD")
+        if now == before:
+            raise
+        raise UpdateError(
+            str(e), "Files have changed: run `ltvm update` again", changed=True
+        ) from None
+
+
+def update(
+    repo: Path,
+    *,
+    force: bool = False,
+    install: bool = True,
+    use_json: bool = False,
+) -> Update:
+    """Pull *repo* and run `ltvm install` from it if that is needed.
+
+    The one way ltvm updates itself: `ltvm update`, a yes at the prompt
+    and auto mode all come here.  Raises UpdateError when *repo* is not
+    updated: no git checkout, edited files without *force*, or a pull
+    that is no fast-forward, so that no merge commit is made in it.
+
+    The new version is baked after install, and not if that fails: with
+    it there the next update finds nothing changed and does not install.
+    """
+    import ltvm_pkg.cli as cli
+
+    from . import host_setup_version
+    from .cli.setup import _bake_build_info
+
+    _check_is_git(repo)
+    old = cli._current_version()
+    if not force and local_changes(repo):
+        raise UpdateError(
+            "working tree has local changes -- refusing to update",
+            "Commit or stash your changes, or pass --force",
+        )
+    if not (repo / "ltvm_pkg" / "_build_info.py").exists():
+        _bake_build_info(repo)
+    said, pulled, new = _pull(repo)
+    if not use_json:
+        if old == new:
+            print(f"Already up to date at {new}")
+        else:
+            print(f"Updated ltvm: {old} -> {new}")
+        if said:
+            print(said)
+
+    def done(install: str) -> Update:
+        if install != "failed":
+            _bake_build_info(repo)
+        return Update(old, new, said, pulled, install)
+
+    # New code can bring new install steps, which only `ltvm install`
+    # applies.  Also run it with nothing pulled when this host's setup is
+    # behind the code, as after a plain `git pull`.  Never from a checkout
+    # other than the installed one: the launcher would then run this one.
+    if not install:
+        return done("skipped")
+    if _is_second_copy():
+        sudo = "" if host_setup_version._is_macos() else "sudo "
         print(
-            "  ltvm is not installed from a git checkout -- "
-            "can't self-update.  Re-clone to update.",
+            f"`ltvm install` not run: the installed ltvm is "
+            f"{host_setup_version.installed_script()} (to install this one: "
+            f"{sudo}{host_setup_version.this_script()} install)",
             file=sys.stderr,
         )
-        return False
-    # As the checkout's owner under sudo, like `ltvm update`.
-    from . import host_setup_version
-    from .cli.setup import _bake_build_info, _git
+        return done("skipped")
+    if old == new and not pulled and not host_setup_version.is_stale():
+        return done("not needed")
+    # Under --json, install's chatter goes to stderr.
+    ok = run_install(repo, stdout=sys.stderr if use_json else None)
+    return done("ran" if ok else "failed")
 
+
+def _apply_update() -> bool | None:
+    """Update the checkout this package was loaded from, for the prompt
+    and auto mode.  Returns True on success, None when there was nothing
+    to pull and so this process runs the current code.  False if it
+    failed and nothing was pulled; otherwise a failure ends the process.
+    """
+    from .host_setup_version import install_command
+
+    repo = Path(__file__).resolve().parent.parent
     print(f"  Updating {repo}...")
     try:
-        before = _git(repo, "rev-parse", "HEAD").stdout
-        pull = _git(repo, "pull", "--ff-only")
-        head = _git(repo, "rev-parse", "HEAD").stdout
-    except (subprocess.SubprocessError, OSError) as e:
-        why = (getattr(e, "stderr", None) or str(e)).strip()
-        print(f"  git pull failed; aborting update: {why}", file=sys.stderr)
+        done = update(repo)
+    except UpdateError as e:
+        print(f"  ltvm not updated: {e}", file=sys.stderr)
+        if e.hint:
+            print(f"  {e.hint}", file=sys.stderr)
+        if e.changed:
+            _exit_after_update(1)
         return False
-    if pull.stdout.strip():
-        print(pull.stdout.strip())
-    pulled = head != before
-    # The baked hash is old after a plain `git pull` or a failed install.
-    needed = (
-        pulled
-        or host_setup_version.is_stale()
-        or not head.startswith(_local_hash() or "")
-    )
-    if needed and not run_install(repo):
+    if done.install == "failed":
+        print(f"  Run: {install_command()}", file=sys.stderr)
+        if done.pulled:
+            print("  Then run your command again.", file=sys.stderr)
+            _exit_after_update(1)
         return False
-    # Only now: the baked hash is what offers a failed install again.
-    _bake_build_info(repo)
-    if not pulled:
-        names = _git(
-            repo, "rev-parse", "--abbrev-ref", "HEAD", "@{u}", check=False
-        ).stdout.split()
-        if len(names) == 2:
-            print(f"  Nothing to pull: {names[0]} has all of {names[1]}.")
-        else:
-            print("  Nothing to pull.")
-        return None
-    print("  ltvm updated.  Re-run your command.")
-    return True
+    if done.pulled:
+        print("  ltvm updated.  Re-run your command.")
+        return True
+    try:
+        names = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", "@{u}").split()
+    except UpdateError:
+        names = []
+    if len(names) == 2:
+        print(f"  Nothing to pull: {names[0]} has all of {names[1]}.")
+    else:
+        print("  Nothing to pull.")
+    return None
 
 
-def _exit_after_update() -> None:
-    """Stop after a successful self-update instead of continuing.
+def _exit_after_update(rc: int = 0) -> None:
+    """Stop once an update has changed files, instead of continuing.
 
     _apply_update() does `git pull --ff-only` + `ltvm install` and then
     returned, so main() went on to run the user's command with the
@@ -531,7 +691,7 @@ def _exit_after_update() -> None:
     _KNOWN_TARGET_KEYS immediately after a "successful" update.  The
     message already says "Re-run your command"; make that true.
     """
-    raise SystemExit(0)
+    raise SystemExit(rc)
 
 
 def _update_now(state: dict[str, Any]) -> None:
@@ -670,15 +830,41 @@ def _emit_notice(state: dict[str, Any], pending: dict[str, Any]) -> None:
     _mark_noticed(state)
 
 
+def _say_local_changes(
+    state: dict[str, Any], local: str, remote: str, repo: Path
+) -> None:
+    """Why there is no prompt and no automatic update: once for each new
+    version, and not at every command."""
+    if state.get("told_local_changes") == remote:
+        return
+    advice = (
+        f"Not installed, because {repo} has local changes: commit or stash "
+        f"them first."
+    )
+    print(
+        _NOTICE.format(local=local, remote=remote, advice=advice),
+        file=sys.stderr,
+    )
+    state["told_local_changes"] = remote
+    _mark_noticed(state)
+
+
 def _handle_interactive(
     cfg: dict[str, Any],
     state: dict[str, Any],
     mode: str,
     pending: dict[str, Any],
 ) -> None:
-    """Prompt (or auto-apply) for a caller that has a human attached."""
+    """Prompt (or auto-apply) for a caller that has a human attached,
+    unless the checkout has edits that update() would refuse."""
     local = pending.get("local", "?")
     remote = pending.get("remote", "?")
+
+    repo = Path(__file__).resolve().parent.parent
+    with contextlib.suppress(UpdateError):  # update() will say it
+        if local_changes(repo):
+            _say_local_changes(state, local, remote, repo)
+            return
 
     if mode == "auto":
         _mark_noticed(state)

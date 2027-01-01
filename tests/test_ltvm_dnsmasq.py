@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import host_setup, vm_net
+from ltvm_pkg import host_checks, host_setup, vm_net
 
 # What `ss -Hlntup` printed on a Rocky 9 host an older ltvm set up.
 SS_LEGACY = """\
@@ -288,10 +288,22 @@ class TestSelinuxLabel:
         assert rq.call_args_list[-1].args[0][0] == "restorecon"
 
 
+HOST = host_checks.Host("192.168.200")
+
+
 class TestVerifyDnsmasq:
+    @pytest.fixture(autouse=True)
+    def _linux(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(host_checks, "is_macos", lambda: False)
+        monkeypatch.setattr(host_checks, "PROC_UDP", tmp_path / "udp")
+        monkeypatch.setattr(host_checks.shutil, "which", lambda tool: tool)
+        monkeypatch.setattr(
+            host_setup, "LTVM_DNSMASQ_UNIT_PATH", tmp_path / "unit"
+        )
+
     def test_reports_ltvm_dnsmasq(self, paths) -> None:
         with patch.object(host_setup, "_run_quiet", return_value=_done(0)):
-            v = host_setup._verify_dnsmasq()
+            v = host_checks._look_dnsmasq(HOST)
         assert v == {"running": True, "service": "ltvm-dnsmasq.service"}
 
     def test_old_layout_is_named(self, paths) -> None:
@@ -302,7 +314,7 @@ class TestVerifyDnsmasq:
             return _done(0 if cmd[-1] == "dnsmasq" else 3)
 
         with patch.object(host_setup, "_run_quiet", side_effect=side):
-            v = host_setup._verify_dnsmasq()
+            v = host_checks._look_dnsmasq(HOST)
         assert v["legacy"] and v["running"]
         assert v["service"] == "dnsmasq.service"
 
@@ -314,7 +326,45 @@ class TestVerifyDnsmasq:
             return _done(0 if cmd[-1] == "dnsmasq" else 3)
 
         with patch.object(host_setup, "_run_quiet", side_effect=side):
-            assert host_setup._verify_dnsmasq()["running"] is False
+            assert host_checks._look_dnsmasq(HOST)["running"] is False
+
+    @pytest.mark.parametrize("systemd", [False, True])
+    @pytest.mark.parametrize("unit", [False, True])
+    @pytest.mark.parametrize(
+        ("listens", "here"),
+        # 192.168.200.1:53, and 127.0.0.1:53
+        [("01C8A8C0:0035", True), ("0100007F:0035", False)],
+    )
+    def test_another_dns_server_counts_where_ltvm_has_none(
+        self,
+        paths,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        systemd: bool,
+        unit: bool,
+        listens: str,
+        here: bool,
+    ) -> None:
+        """Regression: a container starts its own, and was fine before
+        doctor asked.  One in the place of ltvm's own service, which
+        failed, does not know the VMs' names."""
+        if unit:
+            (tmp_path / "unit").write_text("")
+        (tmp_path / "udp").write_text(
+            f"  sl  local_address\n   1: {listens} 00000000:0000 07\n"
+        )
+        monkeypatch.setattr(
+            host_checks.shutil, "which", lambda tool: tool if systemd else None
+        )
+
+        def run(cmd: list[str], **kw: object) -> MagicMock:
+            if not systemd:
+                raise FileNotFoundError(2, "No such file", cmd[0])
+            return _done(3)
+
+        monkeypatch.setattr(host_setup, "_run_quiet", run)
+        seen = host_checks._look_dnsmasq(HOST)
+        assert seen["running"] is (here and not (systemd and unit))
 
 
 class TestReloadDns:

@@ -18,13 +18,15 @@ the normal setting) are left alone: they were not measured.
 
 from __future__ import annotations
 
-import os
-import subprocess
 from collections import Counter
 from pathlib import Path
 
 from . import site_config
-from .priv import atomic_write
+from .kernel_setting import write, write_boot_file
+
+NAME = "cpufreq governor"
+OPT_OUT = "cpufreq"
+OFFER = "sets performance, now and at boot"
 
 SYSFS_CPU = Path("/sys/devices/system/cpu")
 TMPFILES = Path("/etc/tmpfiles.d/ltvm-cpufreq.conf")
@@ -79,59 +81,28 @@ def wanted() -> bool:
 
 def left_alone() -> str | None:
     """Why /etc/ltvm.conf keeps ltvm from changing the governor, or None."""
-    return site_config.leave_reason("cpufreq")
+    return site_config.leave_reason(OPT_OUT)
 
 
-def _set(files: list[Path]) -> bool:
-    data = f"{WANT}\n"
-    if os.geteuid() == 0:
-        try:
-            for f in files:
-                f.write_text(data)
-        except OSError:
-            return False
-        return True
-    r = subprocess.run(
-        ["sudo", "tee", *map(str, files)],
-        input=data,
-        text=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return r.returncode == 0
-
-
-def apply() -> tuple[bool, str]:
-    """Set the governor now and at boot.  Returns (ok, what was done)."""
+def apply() -> str:
     files = list(slow_cpus())
-    if files and not _set(files):
-        return False, f"could not write {WANT} to {len(files)} CPU(s)"
-    try:
-        atomic_write(TMPFILES, TMPFILES_TEXT)
-    except (OSError, RuntimeError) as e:
-        return False, f"could not write {TMPFILES}: {e}"
-    return True, f"{WANT} on {len(files)} CPU(s), and at boot ({TMPFILES})"
+    write(WANT, files)
+    write_boot_file(TMPFILES, TMPFILES_TEXT)
+    return f"{WANT} on {len(files)} CPU(s), and at boot ({TMPFILES})"
 
 
-def doctor_report(fix: bool) -> tuple[list[str], list[str], int]:
-    """(issue lines, note lines, failed repairs) for ``ltvm doctor``."""
+def look() -> tuple[list[str], list[str]]:
+    """A load-following governor.  One that is right now and not kept at
+    boot, which wanted() has install put right, is not reported: a host
+    may have its own way to set it."""
     slow = slow_cpus()
     if not slow:
-        return [], [], 0
+        return [], []
     counts = Counter(slow.values())
     what = ", ".join(
         f"{gov} on {n} CPU(s) ({driver})" for (gov, driver), n in counts.items()
     )
-    line = (
+    return [
         f"cpufreq governor {what}: vCPUs run at a low clock between "
         f"bursts (docs/VM_EXIT_OVERHEAD.md)"
-    )
-    if why := left_alone():
-        return [], [f"note: {line}; left as is ({why})"], 0
-    if not fix:
-        return [f"{line}; --fix sets {WANT}"], [], 0
-    ok, done = apply()
-    if ok:
-        return [line], [f"  fixed: {done}"], 0
-    return [line], [f"  NOT fixed: {done}"], 1
+    ], []

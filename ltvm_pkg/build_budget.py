@@ -50,7 +50,6 @@ import contextlib
 import json
 import math
 import os
-import re
 import subprocess
 import sys
 import time
@@ -59,7 +58,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import host_wait, lockfiles, site_config
+from . import host_wait, lockfiles, site_config, sizes
 
 SLOTS_ENV = "LTVM_BUILD_SLOTS"
 DEFAULT_SLOTS = Path("/var/tmp/ltvm-build-slots")
@@ -113,8 +112,6 @@ OOM_WRAP = (
     f"exit {OOM_EXIT}; fi; exit $rc"
 )
 OOM_ENTRYPOINT = json.dumps(["/bin/bash", "-c", OOM_WRAP, "ltvm-build"])
-
-_RESERVE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(%|[mMgG](?:i?[bB])?)?")
 
 _warned: set[str] = set()
 
@@ -201,18 +198,6 @@ def _positive(parser: configparser.ConfigParser, key: str) -> int | None:
     return None
 
 
-def _reserve(raw: str, total_mb: int | None) -> int | None:
-    match = _RESERVE_RE.fullmatch(raw)
-    if match is None:
-        return None
-    number, unit = float(match.group(1)), (match.group(2) or "").lower()
-    if unit == "%":
-        return None if total_mb is None else int(total_mb * number / 100)
-    if unit.startswith("g"):
-        return int(number * 1024)
-    return int(number)
-
-
 def settings() -> Settings:
     """The budget, from /etc/ltvm.conf's ``[build]`` and the host.
 
@@ -240,12 +225,10 @@ def settings() -> Settings:
     reserve = None
     raw = parser.get("build", "reserve", fallback="").strip()
     if raw:
-        reserve = _reserve(raw, total)
-        if reserve is None:
-            _warn(
-                f"ignoring [build] reserve in {site}: {raw!r} is not MiB, "
-                f"NM, NG or N%"
-            )
+        try:
+            reserve = sizes.mib(raw, total)
+        except sizes.SizeError as e:
+            _warn(f"ignoring [build] in {site}: reserve {e}")
     if reserve is None:
         reserve = min(
             RESERVE_CAP_MB,

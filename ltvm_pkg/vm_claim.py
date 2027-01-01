@@ -703,6 +703,16 @@ def forget(vm: str) -> None:
                 _write(fd, None)
 
 
+def clear(stale: Claim) -> bool:
+    """Clear a claim whose session has gone.  False if it is no longer
+    there: somebody may have claimed the VM since it was looked at."""
+    with _locked(stale.vm, create=False) as fd:
+        if fd is None or _read(fd, stale.vm) != stale:
+            return False
+        _write(fd, None)
+    return True
+
+
 def _held_message(c: Claim, verb: str) -> str:
     msg = (
         f"{c.vm} is claimed by {c.describe()}; refusing to {verb} it.  "

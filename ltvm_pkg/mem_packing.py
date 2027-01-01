@@ -71,7 +71,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import host_ksm, mac_host, site_config
+from . import host_ksm, mac_host, site_config, sizes
 from .host_setup import is_macos
 
 MODES = ("reserved", "measured", "pooled")
@@ -270,9 +270,6 @@ def settings() -> Packing | None:
     )
 
 
-_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([mMgG]i?[bB]?|%)?")
-
-
 def _size(parser: configparser.ConfigParser, key: str) -> int:
     """A line in MiB: MiB, NM, NG or N% of MemTotal; 0 when unset."""
     try:
@@ -282,16 +279,11 @@ def _size(parser: configparser.ConfigParser, key: str) -> int:
         return 0
     if value is None:
         return 0
-    m = _SIZE_RE.fullmatch(value.strip())
-    if m is None:
-        _warn(f"{key} must be MiB, NM, NG or N%, not {value.strip()!r}")
+    try:
+        return sizes.mib(value, _meminfo_mb("MemTotal"))
+    except sizes.SizeError as e:
+        _warn(f"{key} {e}")
         return 0
-    number, unit = float(m.group(1)), (m.group(2) or "").lower()
-    if unit == "%":
-        return int(_meminfo_mb("MemTotal") * number / 100)
-    if unit.startswith("g"):
-        return int(number * 1024)
-    return int(number)
 
 
 def _meminfo_mb(key: str) -> int:

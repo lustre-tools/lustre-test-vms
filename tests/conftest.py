@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import shlex
 import shutil
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 from collections.abc import Callable, Generator, Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -621,6 +623,67 @@ def _isolate_cpufreq(_scratch_base: Path) -> object:
         patch("ltvm_pkg.host_cpufreq.TMPFILES", tmp / "ltvm-cpufreq.conf"),
     ):
         yield
+
+
+# What a host that is set up has, for the checks that would ask the real
+# one: whether its bridge is up, what podman says its version is.
+_SET_UP: dict[str, dict[str, Any] | None] = {
+    "qemu": {"installed": True, "version": "11.2.0", "path": "/opt/qemu"},
+    "qemu_aarch64": {"installed": True, "version": "11.2.0"},
+    "macos_qemu": None,
+    "kvm": {"available": True},
+    "bridge": {"up": True, "address": "192.168.100.1/24"},
+    "dnsmasq": {"running": True},
+    "firewall": {"active": None, "trusted": True},
+    "nat": {"masquerade": True, "subnet": "192.168.100"},
+    "ssh": {"configured": True},
+    "socket_vmnet": None,
+    "ltvm": {"installed": True, "path": "/usr/local/bin/ltvm"},
+    "podman": {"installed": True, "version": "5.4.0"},
+    "zstd": {"installed": True, "version": "1.5.5"},
+    "completion": {},
+    "skills": {"blocked": {}, "missing": {}},
+    "export_tools": {"missing": [], "note": None},
+}
+
+
+@functools.cache
+def _checks_of_a_set_up_host() -> tuple[dict[str, Any], dict[str, Any]]:
+    from ltvm_pkg import host_checks
+
+    real = host_checks.CHECKS
+    return real, {
+        k: replace(c, look=_returns(_SET_UP[k])) if k in _SET_UP else c
+        for k, c in real.items()
+    }
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep doctor and install --verify off the real host's setup.
+
+    The checks that are not in _SET_UP read files that other fixtures
+    here put in a scratch directory.  `real_host_checks` is for a test
+    that says what the others see.
+    """
+    monkeypatch.setattr(
+        "ltvm_pkg.host_checks.CHECKS", _checks_of_a_set_up_host()[1]
+    )
+
+
+@pytest.fixture
+def real_host_checks(
+    _isolate_host_checks: None, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., None]:
+    """``real_host_checks("ssh", "nat")`` has these look for themselves,
+    and without a name all of them do."""
+    real, stubs = _checks_of_a_set_up_host()
+
+    def use(*keys: str) -> None:
+        picked = {k: real[k] for k in keys or real}
+        monkeypatch.setattr("ltvm_pkg.host_checks.CHECKS", stubs | picked)
+
+    return use
 
 
 @pytest.fixture(autouse=True)

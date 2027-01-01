@@ -29,7 +29,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import completion, shell_completion
+from ltvm_pkg import completion, host_checks, shell_completion
+from ltvm_pkg.findings import ADVICE, ISSUE
+from tests.settled import settled
 
 
 @pytest.fixture(autouse=True)
@@ -751,56 +753,61 @@ class TestParserWiring:
 
 
 class TestDoctorCheck:
-    def test_reports_each_shell_that_is_missing(self, tmp_path: Path) -> None:
-        from ltvm_pkg import vm_commands
+    """A missing completion file is advice: scripts stop on doctor's exit
+    code, and no VM needs one."""
 
+    def _doctor(
+        self, fix: bool
+    ) -> tuple[list[str], list[str], tuple[list[str], int]]:
+        """(the issues, the advice, (the other lines, failures))."""
+        data = host_checks._look_completion("")
+        found = list(host_checks._say_completion(data))
+        issues = [line for f in found if f.level == ISSUE for line in f.lines]
+        advice, rest, failures = settled(found, fix, ADVICE)
+        return issues, advice, (rest, failures)
+
+    def test_reports_each_shell_that_is_missing(self, tmp_path: Path) -> None:
         with (
             patch("shutil.which", return_value="/bin/sh"),
             patch.dict("os.environ", {"LTVM_COMPLETION_ROOT": str(tmp_path)}),
         ):
-            issues, notes, failures = vm_commands._check_completion(fix=False)
-        assert len(issues) == len(shell_completion.SHELLS)
-        assert all("tab completion missing" in i for i in issues)
-        assert notes == [] and failures == 0
+            issues, advice, _ = self._doctor(fix=False)
+        assert issues == []
+        assert len(advice) == len(shell_completion.SHELLS)
+        assert all(": missing: " in line for line in advice)
 
     def test_fix_installs_and_then_finds_nothing(self, tmp_path: Path) -> None:
-        from ltvm_pkg import vm_commands
-
         with (
             patch("shutil.which", return_value="/bin/sh"),
             patch.dict("os.environ", {"LTVM_COMPLETION_ROOT": str(tmp_path)}),
         ):
-            _, notes, failures = vm_commands._check_completion(fix=True)
+            _, _, (notes, failures) = self._doctor(fix=True)
             assert failures == 0
             assert any("fixed: wrote" in n for n in notes)
-            again, _, _ = vm_commands._check_completion(fix=False)
-        assert again == []
+            assert self._doctor(fix=False)[1] == []
 
     def test_a_clean_host_reports_nothing(self, tmp_path: Path) -> None:
-        from ltvm_pkg import vm_commands
-
         with (
             patch("shutil.which", return_value="/bin/sh"),
             patch.dict("os.environ", {"LTVM_COMPLETION_ROOT": str(tmp_path)}),
         ):
             shell_completion.install(root=tmp_path)
-            assert vm_commands._check_completion(fix=False) == ([], [], 0)
+            (fact,) = self._doctor(fix=False)[2][0]
+        assert fact == "tab completion: bash, fish, zsh"
 
     def test_an_unwritable_location_counts_as_unfixable(
         self, tmp_path: Path
     ) -> None:
         """doctor --fix must report a failure it could not repair, not
         claim success."""
-        from ltvm_pkg import vm_commands
-
         with (
             patch("shutil.which", return_value="/bin/bash"),
             patch.dict("os.environ", {"LTVM_COMPLETION_ROOT": str(tmp_path)}),
             patch("ltvm_pkg.priv.atomic_write", side_effect=OSError("nope")),
         ):
-            _, notes, failures = vm_commands._check_completion(fix=True)
+            _, _, (notes, failures) = self._doctor(fix=True)
         assert failures == len(shell_completion.SHELLS)
-        assert all("FAILED to write" in n for n in notes)
+        assert all("NOT fixed: could not write" in n for n in notes)
 
 
 # ── the `ltvm completion` subcommand ──────────────────────
@@ -978,18 +985,12 @@ class TestVerifyReporting:
     sets up completion -- so it reports completion too.  Deliberately not
     part of `all_ok`: a file gone stale across a version bump is normal
     and self-heals on the next install, and failing the exit code over
-    that would cry wolf.  `ltvm doctor` is what exits non-zero."""
-
-    # verify() itself probes QEMU, /dev/kvm, the bridge and dnsmasq, and
-    # has no unit test in this repo for that reason -- its completion
-    # block is just shell_completion.status(), covered above.  What is
-    # worth pinning is the rendering, which is where a wrong status would
-    # actually mislead someone.
+    that would cry wolf."""
 
     def test_stale_is_surfaced_as_a_warning(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         r = _all_ok_result()
@@ -1004,7 +1005,7 @@ class TestVerifyReporting:
     def test_current_shells_are_listed_on_one_line(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         r = _all_ok_result()
@@ -1018,7 +1019,7 @@ class TestVerifyReporting:
     def test_no_supported_shell_is_not_a_warning(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         r = _all_ok_result()
@@ -1032,7 +1033,7 @@ class TestVerifyReporting:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """An older cached result, or a caller that built its own."""
-        from ltvm_pkg.host_setup import print_verify
+        from ltvm_pkg.host_checks import print_verify
         from tests.test_setup import _all_ok_result
 
         print_verify(_all_ok_result())
