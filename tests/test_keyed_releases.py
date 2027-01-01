@@ -29,6 +29,7 @@ from ltvm_pkg import kernel_fit
 from ltvm_pkg import release_build as rb
 from ltvm_pkg import release_tags as rt
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
+from ltvm_pkg.lustre_build import read_staging_meta
 
 # Saved before the suite's autouse fixture replaces them.
 _DEFAULT_BRANCH_HEAD = rt.default_branch_head
@@ -1203,7 +1204,7 @@ def _bake(
     (snap / ".ltvm-snapshot.json").write_text(
         json.dumps({"zfs_version": zfs} if zfs else {})
     )
-    extra = _lustre_staging_hash_input(snap) + (
+    extra = _lustre_staging_hash_input(snap, read_staging_meta(snap)) + (
         mofed_kmods_hash(mofed) if mofed else b""
     )
     fields: dict[str, Any] = {
@@ -3181,7 +3182,7 @@ def test_mofed_kmods_follow_the_kernels_build_generation(
         tc = cfg.TargetConfig("rocky9", arch="x86_64", variant="mofed-24")
         _kernel_with_tree(tc, K95)
         marks = kernel_fit.marks(tc.kernel_output_dir(K95))
-        assert marks == {"kernel_build_generation": BUILD_GENERATION}
+        assert marks["kernel_build_generation"] == BUILD_GENERATION
         out = shared_dir(tc, K95, "mofed-kmods", mk._mofed_version(tc))
         out.mkdir(parents=True)
         (out / "x.rpm").write_bytes(b"r")
@@ -3316,7 +3317,7 @@ def test_publish_refuses_a_zfs_built_against_other_kernel_inputs(
     tc.write_meta(
         "image",
         kernel=K,
-        extra_hash=_lustre_staging_hash_input(snap),
+        extra_hash=_lustre_staging_hash_input(snap, read_staging_meta(snap)),
         with_lustre="/lustre",
     )
     problems = cli_mod._publish_input_mismatches(tc, K, "base")

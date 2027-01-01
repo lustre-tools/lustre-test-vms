@@ -215,7 +215,7 @@ def _staging_matches_kernel_and_flags(
     # strict: a staging that records less than a build now would is
     # rebuilt rather than guessed about.
     if why := staging_mismatch(
-        staging, tc.kernel_output_dir(kernel=kernel), strict=True
+        meta, tc.kernel_output_dir(kernel=kernel), strict=True
     ):
         if not quiet:
             print(f"  {why}")

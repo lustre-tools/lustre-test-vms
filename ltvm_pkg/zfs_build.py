@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import build_timeout, download, module_build, module_dir
+from . import build_timeout, download, kernel_fit, module_build, module_dir
 from .artifact_lock import uses_artifacts
 from .cross_compile import native_build_only
 from .module_dir import ModuleDir, unfinish
@@ -102,11 +102,13 @@ def zfs_staging_dir(tc: TargetConfig, kernel: str | None, version: str) -> Path:
     return zfs_dir(tc, kernel, version) / "staging"
 
 
-def _incomplete(out_dir: Path, version: str) -> str | None:
-    """Why ``out_dir`` holds no finished ZFS ``version`` build, or None.
+def _unusable(out_dir: Path, version: str, kdir: Path) -> str | None:
+    """Why ``out_dir`` holds no finished ZFS ``version`` build for the
+    kernel in ``kdir``, or None.
 
     meta.json is written last, so without it the tree is a build that
-    failed, was interrupted or is still running.
+    failed, was interrupted or is still running.  The ZFS sources are not
+    looked at: a fetched ZFS comes without them.
     """
     meta = load_meta_safe(out_dir / "meta.json")
     if meta is None:
@@ -116,7 +118,7 @@ def _incomplete(out_dir: Path, version: str) -> str | None:
         return f"it holds ZFS {built}, not {version}"
     if not any((out_dir / "staging" / "lib" / "modules").rglob("zfs.ko*")):
         return "its staging has no zfs.ko"
-    return None
+    return kernel_fit.mismatch(meta, kdir, what="it")
 
 
 def find_zfs_staging(
@@ -132,30 +134,36 @@ def find_zfs_staging(
     so it is the only candidate, and anything wrong with it is an error.
     Staging from before the record existed takes the shared artifact,
     then this user's.  Raises ZfsBuildError when there is nothing
-    complete to ship.
+    complete to ship that fits the kernel.
     """
     kdir = tc.kernel_output_dir(kernel)
     shared = zfs_dir(tc, kernel, version)
-    if isinstance(recorded, str) and recorded:
-        d = Path(recorded)
-        why = _incomplete(d, version)
+
+    def refused(d: Path) -> str | None:
+        why = _unusable(d, version, kdir)
         if why is None and d == shared:
             why = module_dir.untrusted(d, kdir)
-        if why is not None:
+        return why
+
+    if isinstance(recorded, str) and recorded:
+        if why := refused(Path(recorded)):
             raise ZfsBuildError(
-                f"Lustre staging was built against the ZFS in {d}, but {why}"
+                f"Lustre staging was built against the ZFS in {recorded}, "
+                f"which cannot be used: {why}"
             )
-        return d / "staging"
-    if _incomplete(shared, version) is None:
-        why = module_dir.untrusted(shared, kdir)
-        if why is None:
-            return shared / "staging"
-        _warn(f"ignoring the shared ZFS in {shared}: {why}")
+        return Path(recorded) / "staging"
+    not_shared = refused(shared)
+    if not_shared is None:
+        return shared / "staging"
     user = user_zfs_dir(tc, kernel, version)
-    if _incomplete(user, version) is None:
+    not_users = refused(user)
+    if not_users is None:
+        if (shared / "meta.json").exists():
+            _warn(f"ignoring the shared ZFS in {shared}: {not_shared}")
         return user / "staging"
     raise ZfsBuildError(
-        f"no complete ZFS {version} build in {shared} or {user}"
+        f"no complete ZFS {version} build for this kernel: in {shared}, "
+        f"{not_shared}; in {user}, {not_users}"
     )
 
 

@@ -150,11 +150,16 @@ kernel's release string **and** the kernel artifact's
 kernel.release changing.  A kernel rebuilt by another build generation
 keeps its `input_hash`; `kernel_fit.mismatch` sees that
 ([artifacts.md](artifacts.md), "Whether a module fits its kernel").
+Deploy refuses a ZFS that it rejects, such as one left behind by a fetch
+of another build of the kernel.
 
 The ZFS a VM receives is never chosen by the command line:
 `build lustre` records the version and the artifact directory
 (`zfs_dir`) in the staging meta and deploy ships exactly that
 one, since osd_zfs.ko is linked against one specific ZFS build.
+A fetched Lustre snapshot records the directory on the host that
+published it, which `read_staging_meta` leaves out, so deploy takes the
+ZFS that the release put beside the kernel.
 
 ### Shared artifacts on a multi-user host
 

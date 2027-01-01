@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import ltvm_pkg.image_build as ib
+from ltvm_pkg.lustre_build import read_staging_meta
 from ltvm_pkg.target_config import TARGETS_DIR, TargetConfig
 from tests.host_marks import x86_host  # noqa: F401
 
@@ -1000,7 +1001,7 @@ class TestBuildImageWithLustre:
         staging = staging_path(
             lt, "rocky9", arch="x86_64", kernel="5.14-rhel9.7"
         )
-        extra = _lustre_staging_hash_input(staging)
+        extra = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         h1 = tc.input_hash("image", kernel="5.14-rhel9.7", extra=extra)
         assert h0 != h1
 
@@ -1014,11 +1015,11 @@ class TestBuildImageWithLustre:
         (staging / ".ltvm-staging-meta.json").write_text(
             '{"module_symvers_sha256": "aaaa", "lustre_modules_sha256": "zzzz"}'
         )
-        h0 = _lustre_staging_hash_input(staging)
+        h0 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         (staging / ".ltvm-staging-meta.json").write_text(
             '{"module_symvers_sha256": "bbbb", "lustre_modules_sha256": "zzzz"}'
         )
-        h1 = _lustre_staging_hash_input(staging)
+        h1 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         assert h0 != h1
 
     def test_staging_hash_changes_when_lustre_modules_change(
@@ -1039,12 +1040,12 @@ class TestBuildImageWithLustre:
             '{"module_symvers_sha256": "same",'
             ' "lustre_modules_sha256": "before"}'
         )
-        h0 = _lustre_staging_hash_input(staging)
+        h0 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         (staging / ".ltvm-staging-meta.json").write_text(
             '{"module_symvers_sha256": "same",'
             ' "lustre_modules_sha256": "after"}'
         )
-        h1 = _lustre_staging_hash_input(staging)
+        h1 = _lustre_staging_hash_input(staging, read_staging_meta(staging))
         assert h0 != h1
 
     def test_staging_meta_without_lustre_digest_is_refused(
@@ -1063,7 +1064,7 @@ class TestBuildImageWithLustre:
             '{"module_symvers_sha256": "aaaa"}'
         )
         with pytest.raises(FileNotFoundError, match="build lustre"):
-            _lustre_staging_hash_input(staging)
+            _lustre_staging_hash_input(staging, read_staging_meta(staging))
 
 
 class TestGetPackageManifest:

@@ -190,11 +190,7 @@ def cmd_build_release(args: argparse.Namespace) -> int:
 
     use_json = args.json
 
-    def say(msg: str) -> None:
-        # looked up each time: after a hangup it is one that still takes
-        # what the cleanup says (interrupts.handled)
-        print(msg, file=sys.stderr if use_json else sys.stdout, flush=True)
-
+    say = rb.sayer(use_json)
     arch = args.arch or host_arch()
     tree, err = _cli_attr("_resolve_lustre_tree")(args.lustre_tree)
     if err:

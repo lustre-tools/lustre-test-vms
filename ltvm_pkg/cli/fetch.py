@@ -1948,19 +1948,20 @@ def _publish_input_mismatches(
     elif (lustre / ".ltvm-staging-meta.json").exists() or (
         lustre / ".ltvm-snapshot.json"
     ).exists():
+        staged = read_staging_meta(lustre)
         try:
-            lustre_input = _lustre_staging_hash_input(lustre)
+            lustre_input = _lustre_staging_hash_input(lustre, staged)
         except FileNotFoundError as e:
             if baked:
                 image_inputs_known = False
             problems.append(f"Lustre: {e}")
-        if kmeta is not None and staging_mismatch(lustre, kdir):
+        if kmeta is not None and staging_mismatch(staged or {}, kdir):
             problems.append(
                 f"Lustre: built against another build of this kernel (its "
                 f"Module.symvers, .config or vmlinux differs); rebuild with `ltvm build all "
                 f"{tc.name} --kernel {kernel}{v_flag} --lustre-tree <tree>`"
             )
-        if own := _own_lustre_options(tc, read_staging_meta(lustre) or {}):
+        if own := _own_lustre_options(tc, staged or {}):
             problems.append(
                 f"Lustre: built with {', '.join(own)}, and a release holds "
                 f"the Lustre its target asks for; {rebuild} without"

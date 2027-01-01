@@ -83,9 +83,10 @@ ltvm build mofed-kmods rocky9 --variant mofed-24 # MOFED kmods per variant
 A kernel that is rebuilt keeps its directory and its release string, so
 a module built against it earlier is checked by what its build recorded
 of the kernel.  `kernel_fit.mismatch` is the only check.  ZFS, MOFED
-kmods, kfabric and shmrdma.ko go through it, and so does Lustre, by `kernel_fit.staging_mismatch`: in `deploy-lustre`,
-`build image --with-lustre`, the snapshot for a release, `build release`
-and publish.  A new kind of module calls it too, with
+kmods, kfabric and shmrdma.ko go through it, when they are built and, for
+ZFS, when it is deployed.  So does Lustre, by
+`kernel_fit.staging_mismatch`: in `deploy-lustre`, `build image
+--with-lustre`, the snapshot for a release, `build release` and publish.  A new kind of module calls it too, with
 `**kernel_fit.marks(kdir)` in its meta.json.  Do not compare these
 fields anywhere else (`tests/test_kernel_fit.py` fails on it).
 ltvm_timewarp.ko needs no check: its directory in the user's cache is

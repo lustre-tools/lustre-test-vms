@@ -316,9 +316,15 @@ def read_staging_meta(staging: Path) -> dict | None:
         return None
     try:
         data = json.loads(meta_file.read_text())
-        return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict):
+        return None
+    if (staging / ".ltvm-snapshot.json").is_file():
+        # Where the ZFS was on the host that published it.  Here it is
+        # beside the kernel, where a fetch puts it.
+        data.pop("zfs_dir", None)
+    return data
 
 
 def staging_path(

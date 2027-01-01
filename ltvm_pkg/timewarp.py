@@ -133,7 +133,7 @@ def build(vm: VMInfo) -> Path:
     identity = {
         "kernel": vm.kver,
         **kernel_fit.contents(kernel.parent),
-        **kernel_fit.marks(kernel.parent),
+        **kernel_fit.generation(kernel.parent),
     }
     digest.update(json.dumps(identity, sort_keys=True).encode())
     out = user_cache_root() / "timewarp" / digest.hexdigest()

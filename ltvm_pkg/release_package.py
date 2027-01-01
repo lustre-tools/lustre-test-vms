@@ -293,6 +293,10 @@ def _tar_zstd(
     subprocess.run(cmd, check=True, env=env)
 
 
+# What a kernel cannot be published without, beside its meta.json.
+_KERNEL_FILES = ("vmlinux", "vmlinuz", "build-tree", "modules")
+
+
 def _kernel_members(kernel_dir: Path) -> list[str]:
     """The names in *kernel_dir* that the kernel asset carries: the kernel
     itself, as its build or an import of a distribution's leaves it.
@@ -304,7 +308,7 @@ def _kernel_members(kernel_dir: Path) -> list[str]:
     fetched the kernel.  While the exceptions were listed, each new kind
     was published until somebody noticed it.
     """
-    names = ["meta.json", "vmlinux", "vmlinuz", "build-tree", "modules"]
+    names = ["meta.json", *_KERNEL_FILES]
     if (kernel_dir / "config-overlay-missed").exists():
         names.append("config-overlay-missed")
     if initrd := kernel_store.initramfs_for(kernel_dir / "vmlinuz"):
@@ -1105,8 +1109,9 @@ def snapshot_lustre(
             f"kernel is {expected_kver}\n"
             f"  Rebuild: ltvm build lustre <target> --force"
         )
-    if (read_staging_meta(staging_src) or {}).get("module_symvers_sha256") and (
-        why := staging_mismatch(staging_src, kernel_dir)
+    staged_meta = read_staging_meta(staging_src) or {}
+    if staged_meta.get("module_symvers_sha256") and (
+        why := staging_mismatch(staged_meta, kernel_dir)
     ):
         raise ValueError(
             f"The Lustre staging at {staging_src} was built against another "
@@ -1137,16 +1142,10 @@ def snapshot_lustre(
 
     lustre_commit = _lustre_commit(lustre_tree)
 
-    # Which ZFS this Lustre was built against, if any.  build_lustre
-    # records it in the staging meta, which the rsync above copied in;
-    # lifting it to the snapshot is what lets package_target decide
-    # whether to publish a ZFS asset without re-deriving it.
-    staged_meta = load_meta_safe(dest / ".ltvm-staging-meta.json")
-    zfs_version = (
-        staged_meta.get("zfs_version")
-        if isinstance(staged_meta, dict)
-        else None
-    )
+    # Which ZFS this Lustre was built against, if any, as build_lustre
+    # recorded it.  Lifting it to the snapshot is what lets package_target
+    # decide whether to publish a ZFS asset without re-deriving it.
+    zfs_version = staged_meta.get("zfs_version")
 
     snap_meta = {
         "source": str(lustre_tree),
@@ -1238,10 +1237,7 @@ def package_target(
     # Sanity: container/kernel/image must exist; lustre is optional.
     required = {
         "container": paths["container_dir"] / "image.tar",
-        "kernel_vmlinux": kernel_dir / "vmlinux",
-        "kernel_vmlinuz": kernel_dir / "vmlinuz",
-        "kernel_build_tree": kernel_dir / "build-tree",
-        "kernel_modules": kernel_dir / "modules",
+        **{f"kernel {name}": kernel_dir / name for name in _KERNEL_FILES},
         "image_dir": paths["image_dir"],
     }
     missing = [k for k, p in required.items() if not p.exists()]

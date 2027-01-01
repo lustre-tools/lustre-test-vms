@@ -377,9 +377,11 @@ def mofed_kmods_hash(kmods_dir: Path) -> bytes:
     return h.digest()
 
 
-def _lustre_staging_hash_input(staging: Path) -> bytes:
+def _lustre_staging_hash_input(
+    staging: Path, meta: dict[str, Any] | None
+) -> bytes:
     """Return bytes to fold into the image input hash when --with-lustre
-    is active.
+    is active, from *meta*, the record in *staging*.
 
     Folds two recorded digests: the kernel's Module.symvers (kernel ABI)
     and the staged Lustre modules themselves.  Both are needed --
@@ -391,9 +393,6 @@ def _lustre_staging_hash_input(staging: Path) -> bytes:
     fallback over the entire staging tree was multi-GB-expensive and
     has been removed.
     """
-    from .lustre_build import read_staging_meta
-
-    meta = read_staging_meta(staging)
     if not meta or not isinstance(meta.get("module_symvers_sha256"), str):
         raise FileNotFoundError(
             f"missing or invalid .ltvm-staging-meta.json under {staging}; "
@@ -925,6 +924,7 @@ def build_image(
     lustre_staging: Path | None = None
     lustre_hash_input: bytes = b""
     if with_lustre is not None:
+        from .lustre_build import read_staging_meta
         from .lustre_build import staging_path as _staging_path
 
         lustre_tree = Path(with_lustre).resolve()
@@ -943,9 +943,10 @@ def build_image(
             )
         # before the next check, which says more about a staging without
         # a readable record
-        lustre_hash_input = _lustre_staging_hash_input(lustre_staging)
+        staged = read_staging_meta(lustre_staging)
+        lustre_hash_input = _lustre_staging_hash_input(lustre_staging, staged)
         if why := kernel_fit.staging_mismatch(
-            lustre_staging, target_config.kernel_output_dir(kernel=kernel)
+            staged or {}, target_config.kernel_output_dir(kernel=kernel)
         ):
             raise FileNotFoundError(
                 f"The Lustre staging at {lustre_staging} was built against "

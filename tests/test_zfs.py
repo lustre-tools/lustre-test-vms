@@ -33,10 +33,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from ltvm_pkg import module_build, module_dir
+from ltvm_pkg import kernel_fit, module_build, module_dir
 from ltvm_pkg import zfs_build as zb
 from ltvm_pkg.artifact_lock import build_lock
 from ltvm_pkg.lockfiles import is_locked
+from ltvm_pkg.lustre_build import read_staging_meta
 from tests.conftest import (
     Owners,
     _make_config,
@@ -1228,6 +1229,56 @@ class TestFindZfsStaging:
         with pytest.raises(zb.ZfsBuildError, match="writable"):
             zb.find_zfs_staging(tc, None, "2.4.0", recorded=str(shared))
 
+    @pytest.mark.parametrize("changed", ["input_hash", "build_generation"])
+    def test_one_for_another_build_of_the_kernel_is_an_error(
+        self, tmp_targets: Path, changed: str
+    ) -> None:
+        """As after a fetch of a kernel without its ZFS.  Like a fetched
+        one, this has no sources."""
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        kernel = {"input_hash": "k", "build_generation": "g"}
+        (kdir / "meta.json").write_text(json.dumps(kernel))
+        shared = _seed_complete(zb.zfs_dir(tc, None, "2.4.0"))
+        meta = {"zfs_version": "2.4.0", **kernel_fit.marks(kdir)}
+        (shared.parent / "meta.json").write_text(json.dumps(meta))
+        for recorded in (None, str(shared.parent)):
+            assert shared == zb.find_zfs_staging(
+                tc, None, "2.4.0", recorded=recorded
+            )
+        kernel[changed] = "other"
+        (kdir / "meta.json").write_text(json.dumps(kernel))
+        for recorded in (None, str(shared.parent)):
+            with pytest.raises(zb.ZfsBuildError, match="since it was built"):
+                zb.find_zfs_staging(tc, None, "2.4.0", recorded=recorded)
+
+    @pytest.mark.parametrize("variant", ["base", "mofed-24"])
+    def test_a_release_names_no_directory_of_its_publisher(
+        self, tmp_targets: Path, variant: str
+    ) -> None:
+        tc = _zfs_tc(tmp_targets)
+        kdir = _seed_kernel(tc)
+        shared = _seed_complete(zb.zfs_dir(tc, None, "2.4.0"))
+        snap = kdir / "lustre-artifacts"
+        if variant != "base":
+            snap /= variant
+        snap.mkdir(parents=True)
+        (snap / ".ltvm-staging-meta.json").write_text(
+            json.dumps({"zfs_version": "2.4.0", "zfs_dir": "/there/zfs/2.4.0"})
+        )
+
+        def find() -> Path:
+            meta = read_staging_meta(snap)
+            assert meta
+            return zb.find_zfs_staging(
+                tc, None, meta["zfs_version"], recorded=meta.get("zfs_dir")
+            )
+
+        with pytest.raises(zb.ZfsBuildError, match="/there"):
+            find()  # a build in a tree here
+        (snap / ".ltvm-snapshot.json").write_text("{}")
+        assert find() == shared
+
     def test_a_non_string_record_is_ignored(self, tmp_targets: Path) -> None:
         tc = _zfs_tc(tmp_targets)
         _seed_kernel(tc)
@@ -1423,7 +1474,6 @@ class TestZfsSource:
         assert meta["zfs_version"] == label
         assert meta["zfs_source"] == str(tree.resolve())
         # What deploy checks before shipping it.
-        assert zb._incomplete(out, label) is None
         assert zb.find_zfs_staging(tc, None, label, recorded=str(out)) == (
             out / "staging"
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import signal
@@ -2197,3 +2198,18 @@ def test_damage_since_an_older_build_is_forced(
             )
             cmd_build_release(t._args(lustre_repo, tmp_path, dry_run=False))
         assert ball.call_args.kwargs["force"] == forced
+
+
+@pytest.mark.parametrize("use_json", [False, True])
+def test_progress_follows_the_stream(
+    use_json: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hangup replaces the streams of a terminal that is gone."""
+    say = rb.sayer(use_json)
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    say("built")
+    assert (out.getvalue(), err.getvalue()) == (
+        ("", "built\n") if use_json else ("built\n", "")
+    )
