@@ -29,7 +29,7 @@ ranges of the suite's order, default every subtest before `--subtest`;
 `suite_order` reads the order from the commit's own scripts with `git
 archive`, and those after the subtest are dropped), run as `ONLY='<case>
 <subtest>'`, so in the suite's order, with any lettered subtests a bare
-number would also run put in EXCEPT (`siblings_ran`), and judged on the
+number would also run put in EXCEPT (`suite_plan.siblings`), and judged on the
 subtest's own row alone (`exact`: `185` is not `185a`).  `case_key`
 names it by a hash of its subtests; the run records carry it (`case`,
 from the job's `bisect.case`), and `Deps.tallies` counts by it.  Each

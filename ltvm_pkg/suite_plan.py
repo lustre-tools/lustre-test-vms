@@ -978,18 +978,7 @@ def plan(
                 else 1.0
             )
             w = {t: round(secs[t] * multiplier, 1) for t in piece}
-            bare = {t for t in piece if t[:1].isdigit() and t == basetest(t)}
-            extra = (
-                [
-                    t
-                    for t in listed or []
-                    if t != basetest(t)
-                    and basetest(t) in bare
-                    and t not in piece
-                ]
-                if only
-                else []
-            )
+            extra = siblings(listed or [], only or [])
             jobs.append(
                 _job(
                     job_spec,
@@ -1553,6 +1542,13 @@ def apply_dial(resolved: list[_Resolved], dial: Dial) -> dict[str, Any]:
         "curve": curve,
         "left_out_by": left_out,
     }
+
+
+def siblings(tests: list[str], only: list[str]) -> list[str]:
+    """Those of *tests* that ONLY=*only* would run besides: a bare number
+    runs its lettered subtests too.  They go in EXCEPT."""
+    ran = framework_only(tests, " ".join(only))
+    return [t for t in ran if t not in only]
 
 
 def _take_suite_only(env: list[str], suite: str) -> tuple[list[str], str]:

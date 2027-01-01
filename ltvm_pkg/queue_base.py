@@ -158,15 +158,7 @@ def run_order(
 def sibling_exclusions(job: Job, only: list[str] | None) -> list[str]:
     """The job's other subtests that a bare number of *only* would also
     run."""
-    selected = set(only or [])
-    bare = {
-        t for t in selected if t[:1].isdigit() and t == suite_plan.basetest(t)
-    }
-    return [
-        t
-        for t in job.tests or []
-        if t not in selected and suite_plan.basetest(t) in bare
-    ]
+    return suite_plan.siblings(job.tests or [], only or [])
 
 
 def scripts_tree(cfg: dict[str, Any]) -> str | None:
