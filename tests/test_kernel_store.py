@@ -598,6 +598,10 @@ class TestPublish:
         from ltvm_pkg import release_package
 
         out = _make_fake_output(tmp_path)
+        # the second is what kernel_build keeps for crash dumps on this host
+        kept = ("vmlinuz-20261216T144710-ec8138", "vmlinux-dead175d780c")
+        for name in kept:
+            (out / "kernels" / "5.14-rhel9.7" / name).write_bytes(b"x")
         cmds: list[list[str]] = []
 
         class Done(Exception):
@@ -623,9 +627,10 @@ class TestPublish:
                 include_lustre=False,
             )
         (kern,) = [c for c in cmds if any("kernel-" in a for a in c)]
-        assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinuz-*" in kern
-        # what kernel_build keeps for crash dumps on this host
-        assert "rocky9/x86_64/kernels/5.14-rhel9.7/vmlinux-*" in kern
+        kdir = "rocky9/x86_64/kernels/5.14-rhel9.7"
+        assert f"{kdir}/vmlinuz" in kern
+        assert kdir not in kern
+        assert not {f"{kdir}/{name}" for name in kept} & set(kern)
 
 
 @needs_host_tools
