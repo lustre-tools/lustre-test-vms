@@ -47,7 +47,7 @@ from .findings import (
 )
 from .host_setup import is_macos
 from .qemu_run import hvf_el2_supported, qemu_supports_hvf_vgic
-from .vm_state import QEMU_IMG, qemu_binary_for_arch
+from .vm_state import QEMU_IMG, accel_for, qemu_binary_for_arch
 
 Data = dict[str, Any]
 Found = Iterable[Finding]
@@ -140,21 +140,45 @@ def _say_ltvm(data: Data) -> Iterator[Finding]:
 # ---- QEMU and KVM ----
 
 
+def _tool(binary: str | None, version: Callable[[str], str]) -> Data:
+    """Whether *binary* is there, the *version* in what it prints, and
+    the problem of one that does not run."""
+    data: Data = {"installed": binary is not None, "version": None}
+    if binary is not None:
+        try:
+            data["version"] = version(host_setup.version_output(binary))
+        except RuntimeError as e:
+            data["problem"] = str(e)
+    return data
+
+
 def _look_qemu(arch: str, _subnet: str) -> Data:
-    version = host_setup._qemu_installed_version(arch)
+    """The QEMU that a launch uses, which need not be in the prefix."""
+    binary = qemu_binary_for_arch(arch)
+    found = binary if Path(binary).exists() else None
     return {
-        "installed": version is not None,
-        "version": version,
+        **_tool(found, host_setup.qemu_version),
         "path": str(host_setup.QEMU_PREFIX),
+        "binary": found,
     }
 
 
 def _say_qemu(arch: str, data: Data) -> Iterator[Finding]:
     """Only the host's own arch is needed; the other is cross-arch."""
-    if data["installed"]:
-        where = f" at {data['path']}" if data.get("path") else ""
-        yield fact(f"QEMU {arch}: {data['version']}{where}")
-    elif arch == host_setup._host_qemu_arch():
+    own_arch = arch == host_setup._host_qemu_arch()
+    if problem := data.get("problem"):
+        if own_arch:
+            how = _install(" --qemu --force")
+            yield issue(f"QEMU {arch}: {problem}", how=how)
+        else:
+            yield advice(f"QEMU {arch}: {problem} (for cross-arch targets)")
+    elif data["installed"]:
+        where = data.get("binary") or data.get("path")
+        yield fact(
+            f"QEMU {arch}: {data['version']}"
+            + (f" at {where}" if where else "")
+        )
+    elif own_arch:
         yield issue(f"QEMU {arch}: not installed", how=_install(" --qemu"))
     else:
         yield fact(
@@ -225,13 +249,19 @@ def _replace_macos_qemu(still_wrong: Callable[[], bool], what: str) -> str:
 
 
 def _look_kvm(_subnet: str) -> Data:
+    """ "available" is whether the host has it; "note" says why VMs here
+    do without."""
     from . import whpx
 
     if is_macos():
         return {"available": True, "note": "Hypervisor.framework (macOS)"}
     data: Data = {"available": Path("/dev/kvm").exists()}
-    if not data["available"] and whpx.site_default():
-        data.update(available=True, note="not needed, new VMs here use WHPX")
+    if data["available"]:
+        return data
+    if whpx.site_default() and not whpx.host_problem():
+        data["note"] = "not needed, new VMs here use WHPX"
+    elif accel_for(host_setup._host_qemu_arch()) == "tcg":
+        data["note"] = "not needed, VMs here run in software (TCG)"
     return data
 
 
@@ -251,24 +281,37 @@ def _say_kvm(data: Data) -> Iterator[Finding]:
 NOT_ON_MACOS = {"note": "not required on macOS"}
 
 
-def _look_bridge(_subnet: str) -> Data:
+def _look_bridge(subnet: str) -> Data:
     if is_macos():
         return {"up": True, "address": None, **NOT_ON_MACOS}
-    r = host_setup._run_quiet(
-        ["ip", "-4", "addr", "show", "fcbr0"], check=False
-    )
-    up = r.returncode == 0
-    m = re.search(r"inet (\S+)", r.stdout) if up else None
-    return {"up": up, "address": m.group(1) if m else None}
+    # Without -4, which leaves out an interface that has no address.
+    r = host_setup._run_quiet(["ip", "addr", "show", "fcbr0"], check=False)
+    if r.returncode != 0:
+        return {"up": False, "address": None, "problem": "not found"}
+    flags = re.search(r"<(.*?)>", r.stdout)
+    up = flags is not None and "UP" in flags[1].split(",")
+    addresses = re.findall(r"inet (\S+)", r.stdout)
+    gateway = [a for a in addresses if a.startswith(f"{subnet}.1/")]
+    problem = None
+    if not up:
+        problem = "is down"
+    elif not gateway:
+        has = ", ".join(addresses) or "none"
+        problem = f"lacks {subnet}.1, the gateway of VMs (it has {has})"
+    return {
+        "up": up,
+        "address": next(iter(gateway + addresses), None),
+        "problem": problem,
+    }
 
 
 def _say_bridge(data: Data) -> Iterator[Finding]:
     if data.get("note"):
         yield fact(f"Bridge: {data['note']}")
-    elif data["up"]:
-        yield fact(f"Bridge: fcbr0 at {data['address']}")
+    elif problem := data.get("problem"):
+        yield issue(f"Bridge: fcbr0 {problem}", how=_install(" --network"))
     else:
-        yield issue("Bridge: fcbr0 not found", how=_install(" --network"))
+        yield fact(f"Bridge: fcbr0 at {data['address']}")
 
 
 def _dns_at(address: str) -> bool:
@@ -286,18 +329,22 @@ def _look_dnsmasq(subnet: str) -> Data:
     if is_macos():
         loaded = host_setup._dnsmasq_daemon_loaded()
         return {"running": True, "loaded": loaded, **NOT_ON_MACOS}
-    active = partial(host_setup._systemctl_ok, "is-active", "--quiet")
     unit = host_setup.LTVM_DNSMASQ_UNIT
-    if active(unit):
-        return {"running": True, "service": unit}
-    if host_setup.LEGACY_DNSMASQ_CONF.exists():
-        return {
-            "running": active("dnsmasq"),
-            "service": "dnsmasq.service",
-            "legacy": True,
-        }
-    if _dns_at(f"{subnet}.1"):
-        # A container with no systemd, whose own setup started one.
+    ltvms = False
+    if shutil.which("systemctl"):
+        active = partial(host_setup._systemctl_ok, "is-active", "--quiet")
+        if active(unit):
+            return {"running": True, "service": unit}
+        if host_setup.LEGACY_DNSMASQ_CONF.exists():
+            return {
+                "running": active("dnsmasq"),
+                "service": "dnsmasq.service",
+                "legacy": True,
+            }
+        ltvms = host_setup.LTVM_DNSMASQ_UNIT_PATH.exists()
+    if not ltvms and _dns_at(f"{subnet}.1"):
+        # A container with no systemd, whose own setup started one.  Where
+        # ltvm's service is installed, another server lacks VMs' names.
         return {"running": True, "service": f"a DNS server at {subnet}.1"}
     return {"running": False, "service": unit}
 
@@ -471,32 +518,32 @@ def _say_vhost_net(data: Data) -> Found:
 # ---- builds ----
 
 
-def _version_of(tool: str) -> Data:
-    version = None
-    if shutil.which(tool):
-        r = host_setup._run_quiet([tool, "--version"], check=False)
-        m = re.search(r"(\d+\.\d+\.\d+)", r.stdout or "")
-        version = m.group(1) if m else "unknown"
-    return {"installed": version is not None, "version": version}
+def _version_in(said: str) -> str:
+    m = re.search(r"(\d+\.\d+\.\d+)", said)
+    return m.group(1) if m else "unknown"
 
 
 def _look_podman(_subnet: str) -> Data:
-    return _version_of("podman")
+    return _tool(shutil.which("podman"), _version_in)
 
 
 def _say_podman(data: Data) -> Iterator[Finding]:
-    if data["installed"]:
+    if problem := data.get("problem"):
+        yield issue(f"podman: {problem}", how="reinstall podman")
+    elif data["installed"]:
         yield fact(f"podman: {data['version']}")
     else:
         yield issue("podman: not installed (builds need it)", how=_install())
 
 
 def _look_zstd(_subnet: str) -> Data:
-    return _version_of("zstd")
+    return _tool(shutil.which("zstd"), _version_in)
 
 
 def _say_zstd(data: Data) -> Iterator[Finding]:
-    if data["installed"]:
+    if problem := data.get("problem"):
+        yield advice(f"zstd: {problem}", how="reinstall zstd")
+    elif data["installed"]:
         yield fact(f"zstd: {data['version']}")
     else:
         yield advice(

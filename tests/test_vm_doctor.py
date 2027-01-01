@@ -133,7 +133,11 @@ def qemu_offer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     monkeypatch.setattr(
         host_setup,
         "_run_quiet",
-        MagicMock(return_value=MagicMock(stdout="QEMU emulator version 9.2.2")),
+        MagicMock(
+            return_value=MagicMock(
+                returncode=0, stdout="QEMU emulator version 9.2.2"
+            )
+        ),
     )
     # Only the version probe runs here. Both repairs and existing doctor
     # checks are covered elsewhere without involving the real host.
@@ -198,7 +202,7 @@ def test_doctor_qemu_current(
     qemu_offer: MagicMock, capsys: pytest.CaptureFixture[str], version: str
 ) -> None:
     host_setup._run_quiet.return_value = MagicMock(
-        stdout=f"QEMU emulator version {version}"
+        returncode=0, stdout=f"QEMU emulator version {version}"
     )
     with patch("builtins.input") as ask:
         assert _run_doctor_with_tty(_make_args()) == 0

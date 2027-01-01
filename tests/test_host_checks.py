@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -115,7 +116,7 @@ def test_every_kernel_setting_has_a_check() -> None:
     [
         ("qemu", {"installed": False, "version": None}),
         ("kvm", {"available": False}),
-        ("bridge", {"up": False, "address": None}),
+        ("bridge", {"up": False, "address": None, "problem": "not found"}),
         ("dnsmasq", {"running": False}),
         ("firewall", {"active": "ufw", "trusted": False}),
         ("podman", {"installed": False, "version": None}),
@@ -256,7 +257,7 @@ def test_verify_keeps_its_keys(
         (
             "host_setup._run_quiet",
             FileNotFoundError(2, "No such file or directory", "ip"),
-            {"bridge", "podman"},
+            {"bridge"},
             False,
         ),
         ("getpass.getuser", KeyError("uid not found: 1234"), {"subids"}, True),
@@ -359,19 +360,126 @@ def test_a_check_that_fails_verify_is_one_that_always_did(
     assert required == always | {"socket_vmnet"}
 
 
-def test_windows_runs_the_vms_where_there_is_no_kvm(
+@pytest.mark.parametrize(
+    ("env", "whpx_problem", "level"),
+    [
+        ({}, None, ISSUE),
+        ({"LTVM_FORCE_TCG": "1"}, None, FACT),
+        ({"LTVM_BACKEND": "whpx"}, None, FACT),
+        ({"LTVM_BACKEND": "whpx"}, "needs WSL2", ISSUE),
+    ],
+)
+def test_kvm_is_needed_where_vms_would_use_it(
     linux: None,
     real_host_checks: Callable[..., None],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    whpx_problem: str | None,
+    level: str,
 ) -> None:
+    """ "available" in the JSON is whether the host has it, needed or not."""
     real_host_checks("kvm")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("ltvm_pkg.whpx.host_problem", lambda: whpx_problem)
+    for name in ("LTVM_FORCE_TCG", "LTVM_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(host_checks, "Path", lambda p: tmp_path / "none")
-    kvm = host_checks.CHECKS["kvm"]
-    for default, level in ((True, FACT), (False, ISSUE)):
-        monkeypatch.setattr("ltvm_pkg.whpx.site_default", lambda d=default: d)
-        data = kvm.look(NET)
-        assert data is not None and _levels("kvm", data) == {level}
+    results = host_checks.verify(NET)
+    assert results["kvm"]["available"] is False
+    assert _levels("kvm", results["kvm"]) == {level}
+    assert results["all_ok"] is (level == FACT)
+
+
+IP = "5: fcbr0: <{flags}> mtu 1500 state DOWN\n    link/ether 02:00\n"
+INET = "    inet {addr} scope global fcbr0\n"
+
+
+@pytest.mark.parametrize(
+    ("flags", "addresses", "problem"),
+    [
+        ("BROADCAST,MULTICAST,UP,LOWER_UP", ["192.168.100.1/24"], None),
+        # no VM runs, and another address is there too
+        ("NO-CARRIER,UP", ["10.0.0.1/24", "192.168.100.1/24"], None),
+        ("BROADCAST,MULTICAST", ["192.168.100.1/24"], "is down"),
+        ("UP,LOWER_UP", [], "lacks 192.168.100.1"),
+        ("UP", ["192.168.100.10/24"], "lacks 192.168.100.1"),
+    ],
+)
+def test_a_bridge_that_vms_cannot_use(
+    linux: None,
+    monkeypatch: pytest.MonkeyPatch,
+    real_host_checks: Callable[..., None],
+    flags: str,
+    addresses: list[str],
+    problem: str | None,
+) -> None:
+    """Regression: "fcbr0 at None", and a bridge that was down was fine."""
+    real_host_checks("bridge")
+    said = IP.format(flags=flags)
+    said += "".join(INET.format(addr=a) for a in addresses)
+    ip = subprocess.CompletedProcess([], 0, said, "")
+    monkeypatch.setattr(host_setup, "_run_quiet", lambda *a, **k: ip)
+    results = host_checks.verify(NET)
+    (found,) = host_checks.CHECKS["bridge"].say(results["bridge"])
+    assert results["all_ok"] is (problem is None)
+    assert found.level == (ISSUE if problem else FACT)
+    assert (problem or "fcbr0 at 192.168.100.1/24") in found.lines[0]
+
+
+@pytest.mark.parametrize(
+    ("key", "level"),
+    [("qemu", ISSUE), ("podman", ISSUE), ("zstd", ADVICE)],
+)
+def test_a_tool_that_does_not_run(
+    linux: None,
+    monkeypatch: pytest.MonkeyPatch,
+    real_host_checks: Callable[..., None],
+    tmp_path: Path,
+    key: str,
+    level: str,
+) -> None:
+    """Regression: it was "installed, version unknown", which is for a tool
+    that says its version in other words."""
+    real_host_checks(key)
+    monkeypatch.setattr(
+        host_checks, "qemu_binary_for_arch", lambda arch: str(tmp_path)
+    )
+    monkeypatch.setattr(host_checks.shutil, "which", lambda t: f"/bin/{t}")
+    why = "error while loading shared libraries: libfoo.so.1"
+    for rc, want in ((127, level), (0, FACT)):
+        r = subprocess.CompletedProcess([], rc, "other words", why)
+        monkeypatch.setattr(host_setup, "_run_quiet", lambda *a, r=r, **k: r)
+        results = host_checks.verify(NET)
+        assert results["all_ok"] is (rc == 0)
+        (found,) = host_checks.CHECKS[key].say(results[key])
+        assert found.level == want
+        assert (why if rc else "unknown") in found.lines[0]
+
+
+def test_the_qemu_on_path_is_the_one_looked_at(
+    monkeypatch: pytest.MonkeyPatch,
+    real_host_checks: Callable[..., None],
+    tmp_path: Path,
+) -> None:
+    """Regression: an arm64 host with its distro's QEMU runs VMs on it,
+    and doctor asked for ltvm's."""
+    real_host_checks("qemu_aarch64")
+    monkeypatch.setattr(host_checks, "is_macos", lambda: False)
+    monkeypatch.setattr(host_setup, "_host_qemu_arch", lambda: "aarch64")
+    monkeypatch.delenv("LTVM_QEMU_PREFIX", raising=False)
+    monkeypatch.setattr("ltvm_pkg.vm_state.QEMU_PREFIX", tmp_path)
+    monkeypatch.setattr("ltvm_pkg.vm_state.QEMU_BIN", tmp_path / "bin")
+    distros = tmp_path / "qemu-system-aarch64"
+    distros.touch()
+    monkeypatch.setattr(host_checks.shutil, "which", lambda t: str(distros))
+    r = subprocess.CompletedProcess([], 0, "QEMU emulator version 9.1.0", "")
+    monkeypatch.setattr(host_setup, "_run_quiet", lambda cmd, **k: r)
+    data = host_checks.verify(NET)["qemu_aarch64"]
+    assert (data["version"], data["binary"]) == ("9.1.0", str(distros))
 
 
 # ---- a host that today's install set up ----

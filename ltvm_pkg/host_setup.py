@@ -819,10 +819,34 @@ def check_kvm(require: bool = True) -> bool:
 # ------------------------------------------------------------------
 
 
+def version_output(binary: str) -> str:
+    """What ``binary --version`` prints.  RuntimeError when it fails: a
+    tool whose libraries were upgraded is there and does not run."""
+    try:
+        r = _run_quiet([binary, "--version"], check=False)
+    except OSError as e:
+        raise RuntimeError(f"{binary} does not run: {e}") from e
+    if r.returncode != 0:
+        why = (r.stderr or r.stdout or "").strip() or f"rc={r.returncode}"
+        raise RuntimeError(f"{binary} does not run: {why}")
+    return r.stdout
+
+
+def qemu_version(said: str) -> str:
+    """The version in what QEMU's --version prints."""
+    m = re.search(r"version (\d+\.\d+\.\d+)", said)
+    if m is None:
+        return "unknown"
+    base = m.group(1)
+    revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", said)
+    return f"{base}-{revision.group(1)}" if revision else base
+
+
 def _qemu_installed_version(
     arch: str = "x86_64", *, binary: str | None = None
 ) -> str | None:
-    """Return installed QEMU version string, or None."""
+    """Return installed QEMU version string, or None, also for one that
+    does not run."""
     qemu = (
         Path(binary)
         if binary is not None
@@ -831,14 +855,8 @@ def _qemu_installed_version(
     if not qemu.exists():
         return None
     try:
-        r = _run_quiet([str(qemu), "--version"], check=False)
-        m = re.search(r"version (\d+\.\d+\.\d+)", r.stdout)
-        if m is None:
-            return "unknown"
-        base = m.group(1)
-        revision = re.search(rf"\(ltvm-{re.escape(base)}-(\d+)\)", r.stdout)
-        return f"{base}-{revision.group(1)}" if revision else base
-    except OSError:
+        return qemu_version(version_output(str(qemu)))
+    except RuntimeError:
         return None
 
 
