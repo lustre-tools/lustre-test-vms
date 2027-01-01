@@ -75,7 +75,7 @@ def on_everywhere(said: dict[str, bool]) -> bool:
     off = sorted(said.keys() - set(on))
     if on and off:
         raise ValueError(
-            f"real NIDs are on on {', '.join(on)} but not on "
+            f"real NIDs are on for {', '.join(on)} but not for "
             f"{', '.join(off)}: give --real-nids or --no-real-nids to set "
             f"every node"
         )

@@ -269,23 +269,25 @@ def test_a_cluster_without_its_block_is_refused(
     assert guests.scripts() == [("llmountcleanup.sh", "co1-cli")]
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["llmount", "co1-mds"],
-        ["llumount", "co1-mds"],
-        ["llmount", "co1-mds", "--cleanup"],
-    ],
-)
 def test_a_clusters_node_is_refused(
-    guests: Guests, argv: list[str], capsys: pytest.CaptureFixture[str]
+    guests: Guests, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Its cfg/local.sh names the whole cluster, so llmount.sh on the MDS
-    would mount a client there too, which no cleanup takes down."""
-    assert command(*argv) == EXIT_ERROR
-    script = "llmount" if argv == ["llmount", "co1-mds"] else "llumount"
-    assert f"ltvm cluster {script} co1" in capsys.readouterr().err
+    would mount a client there too."""
+    assert command("llmount", "co1-mds") == EXIT_ERROR
+    assert "ltvm cluster llmount co1" in capsys.readouterr().err
     assert not guests.sent
+
+
+@pytest.mark.parametrize(
+    "argv", [["llumount", "co1-mds"], ["llmount", "co1-mds", "--cleanup"]]
+)
+def test_a_clusters_node_can_unmount_it(
+    guests: Guests, argv: list[str]
+) -> None:
+    """It always could: llmountcleanup.sh works from any node."""
+    assert command(*argv) == 0
+    assert guests.scripts() == [("llmountcleanup.sh", "co1-mds")]
 
 
 def test_an_unknown_name(
@@ -799,7 +801,7 @@ class TestRealNids:
         guests.real_nids = {"co1-oss"}
         assert command(*self.MOUNT) == EXIT_ERROR
         err = capsys.readouterr().err
-        assert "on on co1-oss but not on co1-cli, co1-cli2, co1-mds" in err
+        assert "on for co1-oss but not for co1-cli, co1-cli2, co1-mds" in err
         assert not guests.ran and not _swept(guests)
         assert command(*self.MOUNT, "--real-nids") == 0
         assert guests.loaded == self.ALL

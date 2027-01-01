@@ -323,18 +323,17 @@ def _require_up(c: ClusterInfo, names: list[str]) -> None:
         die("\n  ".join(off), EXIT_UNREACHABLE)
 
 
-def require_whole(c: ClusterInfo, doing: str) -> None:
-    """Refuse a VM that is a node of a cluster: its cfg/local.sh names the
-    other nodes, so the test framework would act on all of them, from a
-    node that may be the wrong one."""
+def require_whole(c: ClusterInfo) -> None:
+    """Refuse to mount on a VM that is a node of a cluster: its
+    cfg/local.sh names the other nodes, so the test framework would mount
+    on all of them, from a node that may be the wrong one."""
     if not c.single:
         return
     cluster = admission._clusters().get(c.name)
     if cluster:
-        script = "llumount" if doing == "unmount" else "llmount"
         die(
             f"{c.name} is a node of cluster {cluster}, which mounts as a "
-            f"whole: ltvm cluster {script} {cluster}"
+            f"whole: ltvm cluster llmount {cluster}"
         )
 
 
@@ -342,7 +341,7 @@ def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
     """Refuse what the end of a deploy would, before its build, which
     takes minutes."""
     if args.mount:
-        require_whole(c, "mount")
+        require_whole(c)
     elif getattr(args, "real_nids", None):
         die(
             "--real-nids needs --mount: only a mount shows whether this "
@@ -676,7 +675,7 @@ def mount(
     """
     from .cluster_failover import require_no_moved_facets
 
-    require_whole(c, "mount")
+    require_whole(c)
     require_no_moved_facets(c, "mount")
     os_family = os_family or _family(c)
     libdir = lustre_libdir(os_family)
@@ -778,10 +777,13 @@ def _leave_unmounted(c: ClusterInfo, o: MountOptions) -> None:
 
 
 def unmount(c: ClusterInfo, timeout: int | None = None) -> None:
-    """Unmount Lustre on *c* and unload its modules; as mount()."""
+    """Unmount Lustre on *c* and unload its modules; as mount().
+
+    On a node of a cluster, the test framework takes down the whole
+    cluster, which works from any node.
+    """
     from .cluster_failover import require_no_moved_facets
 
-    require_whole(c, "unmount")
     require_no_moved_facets(c, "unmount")
     libdir = lustre_libdir(_family(c))
     node = c.local_node()

@@ -127,7 +127,7 @@ def test_a_run_refuses_nodes_that_differ(
     with pytest.raises(SystemExit):
         suite_run.cmd_suite_run(_run_args())
     err = capsys.readouterr().err
-    assert "on on co1-oss but not on co1-single" in err
+    assert "on for co1-oss but not for co1-single" in err
     assert not any("keyctl" in c for _, c, _ in guest.calls)
 
 
