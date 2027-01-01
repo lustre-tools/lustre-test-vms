@@ -131,6 +131,13 @@ goes with the modules it calls.  For one that is not listed: `grep -l
   so a changed golden is a behaviour change.  Regenerate one only when
   that is meant, and review the diff in the same commit.
   [testing.md](docs/internals/testing.md)
+- **`deploy-lustre` and `cluster deploy` are one function**,
+  `lustre_deploy.run()`, where one VM is a cluster of one node.  A check,
+  a fix or a new step goes there, once, and an option into
+  `DEPLOY_OPTIONS`, with the reason if a VM, a cluster or
+  `--image-lustre` cannot take it.  Code under `c.single` needs a reason
+  too.  Give each a case in `tests/test_one_deploy.py`, which runs both
+  commands and compares them.  [deploy.md](docs/internals/deploy.md)
 - **Lustre is mounted and unmounted in `lustre_mount.py` alone**, where one
   VM is a cluster of one node.  A fix or a new step goes into `mount()`,
   so that `llmount`, `deploy-lustre --mount` and their `cluster` forms all

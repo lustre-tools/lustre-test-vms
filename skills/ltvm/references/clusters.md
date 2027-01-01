@@ -104,7 +104,9 @@ default kernel and base variant (`--kernel` and `--variant` name things
 in the cluster-wide target); `--node-kernel VM=KERNEL` gives it another
 of its own target's kernels, and `--node-variant VM=VARIANT` one of its
 variants (`--node-variant co9-c1=selinux` for an SELinux client).
-`cluster deploy` builds Lustre once per distinct target and kernel.
+`cluster deploy` builds Lustre once per distinct target and kernel.  In
+a directory that is no Lustre tree, and with no `--build`, it deploys the
+Lustre that `ltvm target fetch` brought for each node's kernel.
 Targets that install Lustre in different places (Debian and Ubuntu under
 /usr/lib, the rest under /usr/lib64) mix too: deploy links each node's
 directory under the other name.

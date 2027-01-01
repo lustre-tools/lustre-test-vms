@@ -271,8 +271,8 @@ show/validate/fetch/delete`, `create`, `deploy-lustre`, `llmount`,
 `llumount`, `doctor`, `claim`, `vm crash-collect`, `suite
 run --wait/status/collect`, `suite queue --dry-run/--status`, `suite
 flake --status`, `bisect status`, and `cluster
-status/list/exec/llmount/llumount/failover/failback/snapshot/restore`.
-Don't parse the other `cluster` actions, which stream human progress, or
+status/list/deploy/exec/llmount/llumount/failover/failback/snapshot/restore`.
+Don't parse the other `cluster` actions, which stream progress, or
 `cluster ssh`, which is interactive.
 
 The VM commands also answer under `vm`: `ltvm vm create` is `ltvm

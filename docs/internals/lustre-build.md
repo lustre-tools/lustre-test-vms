@@ -79,9 +79,9 @@ lustre`/`all`, deploy-lustre, cluster deploy and make-install.
 
 ## The hardware LNDs: `--lnds`
 
-`--lnds kfi,efa` (on every command that builds Lustre, except
-`cluster deploy`; `all` for both) builds the two hardware LNDs whose code lives outside the kernel,
-for compile-checking: `ltvm_pkg/lnd_deps.py`.  `kfi` builds only the
+`--lnds kfi,efa` (on every command that builds Lustre; `all` for both)
+builds the two hardware LNDs whose code lives outside the kernel, for
+compile-checking: `ltvm_pkg/lnd_deps.py`.  `kfi` builds only the
 core `kfabric.ko` of HPE's shs-kfabric (pinned `KFABRIC_COMMIT`,
 fetched by commit id) in the build container, cached per kernel under
 `kernels/<k>/lnds/kfabric-<commit12>/` (or `~/.cache/ltvm/lnds/...`
@@ -235,11 +235,11 @@ exclusive request would wait on it forever.
 
 What a deploy holds instead is its build turn (`lustre_build.build_turn`,
 `.<kernel>[__<variant>].build.lock`), across the freshness check
-(`cli.deploy.staging_is_fresh`) and the build.  Deploys that start
+(`lustre_deploy.staging_is_fresh`) and the build.  Deploys that start
 together then build a stale staging once: the rest wait and find it
 fresh.  Before, a suite queue's fourteen deploys each found it stale
-and built in turn.  `cluster deploy` makes the same check per build
-group and skips a fresh staging; it used to build every time, and
+and built in turn.  A cluster's nodes share one check and build for each
+target and kernel; `cluster deploy` used to build every time, and
 without ZFS, which on a tree a ZFS queue shared reconfigured away the
 ZFS build, so every ZFS deploy after it rebuilt.  A deploy without
 ZFS takes a staging built with it (it has ldiskfs too).
