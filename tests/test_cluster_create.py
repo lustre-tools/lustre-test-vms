@@ -705,7 +705,7 @@ def test_the_header_names_what_the_nodes_boot(
 def test_the_images_lustre_is_set_up_last(
     children: Children, capsys: pytest.CaptureFixture[str], mount: bool
 ) -> None:
-    with patch.object(vm_cluster, "_deploy_image_lustre") as deploy:
+    with patch.object(vm_cluster, "cmd_cluster_deploy") as deploy:
         vm_cluster.cmd_cluster_create(_args(image_lustre=True, mount=mount))
     (args,) = deploy.call_args.args
     assert vars(args) == {"name": "cx", "image_lustre": True, "mount": mount}

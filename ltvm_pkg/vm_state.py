@@ -1345,15 +1345,21 @@ class CommandError(RuntimeError):
     """A command's error and exit code, which run_handler reports.
 
     *json_line*: the stream, "stdout" or "stderr", on which --json prints
-    it as one line, for the commands that always did.
+    it as one line, for the commands that always did.  *hint*: what to do
+    about it, which --json gives apart.
     """
 
     def __init__(
-        self, msg: str, code: int = EXIT_ERROR, json_line: str = ""
+        self,
+        msg: str,
+        code: int = EXIT_ERROR,
+        json_line: str = "",
+        hint: str = "",
     ) -> None:
         super().__init__(msg)
         self.exit_code = code
         self.json_line = json_line
+        self.hint = hint
 
 
 class RecordError(RuntimeError, ValueError):

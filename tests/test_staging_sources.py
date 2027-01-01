@@ -7,15 +7,18 @@ sanity-quota.sh, because nothing but a rebuild ever rewrote staging.
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from ltvm_pkg import deploy_options, lustre_deploy
 from ltvm_pkg import staging_sources as ss
 from tests.test_deploy import (
     _deploy_args,
@@ -189,8 +192,13 @@ class TestDeployRefreshes:
             seen["script"] = p.read_text()
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm", side_effect=fake_deploy_to_vm),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch(
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
+                side_effect=fake_deploy_to_vm,
+            ),
         ):
             rc = cli_mod.cmd_deploy(
                 _deploy_args(
@@ -594,13 +602,16 @@ class TestDeployShipsRenamedTestFiles:
         assert sorted(p.name for p in d.iterdir()) == ["test_398za.ltsh"]
 
 
-class TestClusterFastPathRefreshes:
+class TestFastPathRefreshes:
     """A full cluster deploy that skips the build refreshed nothing, so
     neither an edited script nor a renamed test file reached the nodes."""
 
-    def test_rename_and_edit_reach_staging(self, tmp_path: Path) -> None:
-        from ltvm_pkg.vm_cluster import _refresh_fresh_staging
+    def _refresh(self, staging: Path, tree: Path) -> None:
+        args = deploy_options.given(argparse.Namespace())
+        build = SimpleNamespace(staging=staging, source=tree)
+        lustre_deploy._refresh(args, build)
 
+    def test_rename_and_edit_reach_staging(self, tmp_path: Path) -> None:
         tree, staging = _with_ltsh(tmp_path)
         _git_mv(
             tree,
@@ -610,7 +621,7 @@ class TestClusterFastPathRefreshes:
         _edit_keeping_old_mtime(
             tree / "lustre/tests/sanity-quota.sh", "echo v2\n"
         )
-        _refresh_fresh_staging(staging, tree)
+        self._refresh(staging, tree)
         d = staging / _TESTS / "sanity.d"
         assert sorted(p.name for p in d.iterdir()) == ["test_398za.ltsh"]
         assert (staging / _TESTS / "sanity-quota.sh").read_text() == "echo v2\n"
@@ -618,11 +629,9 @@ class TestClusterFastPathRefreshes:
     def test_nothing_to_do_takes_no_exclusive_lock(
         self, tmp_path: Path
     ) -> None:
-        from ltvm_pkg import vm_cluster
-
         tree, staging = _with_ltsh(tmp_path)
         with patch("ltvm_pkg.lustre_deploy.refresh_staged_sources") as refresh:
-            vm_cluster._refresh_fresh_staging(staging, tree)
+            self._refresh(staging, tree)
         refresh.assert_not_called()
 
 

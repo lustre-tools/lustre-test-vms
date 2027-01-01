@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -19,9 +21,9 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    e2fsprogs,
     lustre_build,
     lustre_deploy,
-    lustre_version,
     setup_source,
     staging_sources,
     target_config,
@@ -31,7 +33,9 @@ from ltvm_pkg import (
     vm_state,
     zfs_build,
 )
+from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests import fake_deploy
 from tests.test_staging_lock import _lock_state
 
 K9, K10 = "5.14-rhel9.7", "6.12-rhel10.2"
@@ -55,10 +59,11 @@ class Host:
         self.shipped: dict[str, dict[str, Any]] = {}
         self.fails: dict[str, Any] = {}  # an event, and its rc or exception
         self.at: dict[str, Callable[[], object]] = {}  # done at an event
-        self.meta: dict[str, Any] = {"zfs_version": "2.4.4"}
+        self.meta: dict[str, Any] = {}
         self.fresh = False
         self.stale_scripts = True
         self.refresh_error: str | None = None
+        self.fetched: Path | None = None  # what is sent, if not the tree's
         self._events: list[str] = []
         self._mutex = threading.Lock()
 
@@ -74,18 +79,23 @@ class Host:
             self.vm(n["name"])
         ClusterInfo("cx", [dict(n) for n in NODES]).save()
 
-        mp.setattr(vm_cluster.subprocess, "run", self._build)
+        self._run = subprocess.run
+        mp.setattr(subprocess, "run", self._build)
         mp.setattr(vm_cluster, "_ltvm", lambda: ["ltvm"])
-        mp.setattr(vm_cluster, "_deploy_one_node", self._deploy)
+        mp.setattr("ltvm_pkg.cli._gate_lustre_validation", self._gate)
+        mp.setattr(lustre_deploy, "deploy_to_vm", self._deploy)
+        mp.setattr(e2fsprogs, "install", self._e2fsprogs)
         mp.setattr(vm_cluster, "probe_mgs_lnet", self._probe)
         mp.setattr(vm_cluster, "_distribute_cluster_hosts", self._hosts)
         mp.setattr(vm_cluster, "_write_cluster_local_sh", self._local_sh)
         mp.setattr(lustre_deploy, "staging_is_fresh", self._is_fresh)
         mp.setattr(lustre_deploy, "refresh_staged_sources", self._refresh)
         mp.setattr(staging_sources, "needs_refresh", self._needs_refresh)
-        mp.setattr(lustre_version, "version_warning", lambda tree: None)
-        mp.setattr(lustre_build, "read_staging_meta", lambda s: self.meta)
+        mp.setattr(lustre_deploy, "version_warning", lambda tree: None)
+        for module in (lustre_build, lustre_deploy):
+            mp.setattr(module, "read_staging_meta", lambda s: self.meta)
         mp.setattr(zfs_build, "find_zfs_staging", self._find_zfs)
+        mp.setattr(zfs_build, "source_label", lambda tree: "src")
         real_save = ClusterInfo.save
 
         def save(cluster: ClusterInfo) -> None:
@@ -95,16 +105,11 @@ class Host:
         mp.setattr(ClusterInfo, "save", save)
 
     def deploy(self, **kw: Any) -> None:
-        vm_cluster.cmd_cluster_deploy(
-            argparse.Namespace(
-                **{
-                    "name": "cx",
-                    "lustre_source": str(self.tree),
-                    "mount": False,
-                    **kw,
-                }
-            )
-        )
+        args = {"name": "cx", "lustre_source": str(self.tree), "mount": False}
+        handler = vm_cluster.cmd_cluster_deploy
+        given = argparse.Namespace(**{**args, **kw})
+        if rc := run_handler(handler, given, kw.get("json", False)):
+            raise SystemExit(rc)
 
     @staticmethod
     def vm(name: str, **kw: Any) -> None:
@@ -120,9 +125,9 @@ class Host:
         }
         VMInfo(**given).save()
 
-    def staging(self, target: str, kernel: str) -> Path:
+    def staging(self, target: str, kernel: str, variant: str = "base") -> Path:
         return lustre_build.staging_path(
-            self.tree, target, arch="x86_64", kernel=kernel
+            self.tree, target, arch="x86_64", kernel=kernel, variant=variant
         )
 
     def built(self) -> list[str]:
@@ -133,7 +138,7 @@ class Host:
         that are served at the same time as one."""
         out: list[str] = []
         for event in self._events:
-            what = re.sub(r"^(deploy|local\.sh) \w+", r"\1 nodes", event)
+            what = re.sub(r"^(deploy|local\.sh) [\w-]+", r"\1 nodes", event)
             if what != event and out and out[-1] == what:
                 continue
             out.append(what)
@@ -169,23 +174,36 @@ class Host:
             raise fault
         return fault
 
+    def _gate(self, tc: Any, tree: Path, **kw: Any) -> None:
+        assert tree == self.tree
+        self._event(f"gate {tc.name}")
+
     def _build(self, cmd: list[str], **kw: Any) -> Any:
+        if "ltvm" not in cmd:  # find, git
+            return self._run(cmd, **kw)
         at = cmd.index("ltvm")
-        assert cmd[at + 1 : at + 3] == ["build", "lustre"] and not kw
+        assert cmd[at + 1 : at + 3] == ["build", "lustre"]
+        assert kw.keys() == {"stdout"}
         self.builds.append(cmd)
+        fake_deploy.build(cmd)
+        if "--zfs" in cmd:
+            self.meta["zfs_version"] = "2.4.4"
         return SimpleNamespace(returncode=self._event(f"build {cmd[at + 3]}"))
 
     def _deploy(
-        self,
-        name: str,
-        tree: str,
-        os_family: str,
-        zfs_staging: Path | None,
-        **kw: Any,
-    ) -> tuple[str, int, str]:
-        assert (tree, os_family) == (str(self.tree), "rhel")
-        self.shipped[name] = {"zfs_staging": zfs_staging, **kw}
-        return name, self._event(f"deploy {name}"), f"{name} says no"
+        self, vm: VMInfo, staging: Path, *, os_family: str, **kw: Any
+    ) -> None:
+        if kernel := Path(vm.kernel).parent.name:
+            tree = self.staging(vm.os_id, kernel, vm.variant)
+            assert staging == (self.fetched or tree)
+        assert os_family == "rhel"
+        self.shipped[vm.name] = kw
+        if self._event(f"deploy {vm.name}"):
+            raise RuntimeError(f"{vm.name} says no")
+
+    def _e2fsprogs(self, vm: VMInfo, source: str) -> str:
+        self.shipped[vm.name]["e2fsprogs"] = source
+        return "1.47.4"
 
     def _probe(self, _cluster: ClusterInfo, ip_family: str) -> Any:
         self._event(f"probe {ip_family}")
@@ -198,9 +216,9 @@ class Host:
     def _local_sh(self, name: str, *_a: Any) -> tuple[str, int, str]:
         return name, self._event(f"local.sh {name}"), f"{name} says no"
 
-    def _is_fresh(self, *_a: Any, **_kw: Any) -> bool:
+    def _is_fresh(self, staging: Path, *_a: Any, **_kw: Any) -> bool:
         self._event("check")
-        return self.fresh
+        return self.fresh and (staging / ".ltvm-staging-stamp").is_file()
 
     def _needs_refresh(self, *_a: Any) -> bool:
         self._event("compare")
@@ -233,8 +251,17 @@ def test_the_steps_and_their_locks(host: Host) -> None:
     host.deploy(zfs=True, mdt_placement="consecutive")
     assert host.events() == [
         "probe ipv4: -",
+        "check: rocky9 turn",
+        "gate rocky9: rocky9 turn",
         "build rocky9: rocky9 turn",
+        # The build's child takes the staging lock itself.
+        "compare: rocky9 staging (shared)",
+        "refresh rocky9: rocky9 staging",
+        "check: rocky10 turn",
+        "gate rocky10: rocky10 turn",
         "build rocky10: rocky10 turn",
+        "compare: rocky10 staging (shared)",
+        "refresh rocky10: rocky10 staging",
         f"zfs rocky9: {ALL}, rocky9 staging (shared), "
         f"rocky9 artifacts (shared)",
         f"zfs rocky10: {STREAM}",
@@ -270,7 +297,7 @@ def test_the_clients_are_unmounted_before_any_node_is_deployed(
     def unmount(nodes: Iterable[str]) -> None:
         seen.append((sorted(nodes), len(host.shipped)))
 
-    monkeypatch.setattr("ltvm_pkg.deploy.unmount_clients", unmount)
+    monkeypatch.setattr(lustre_deploy, "unmount_clients", unmount)
     host.meta["kernel_vmlinux_id"] = "same"
     monkeypatch.setattr(
         "ltvm_pkg.vm_commands._vm_kernel_build_id",
@@ -326,7 +353,7 @@ def test_another_deploy_that_starts_during_the_build_is_left_alone(
     finally:
         lock.__exit__(None, None, None)
     assert "another deploy to o is running" in capsys.readouterr().err
-    assert host.events()[-1].startswith("build rocky10")
+    assert host.events()[-1].startswith("refresh rocky10")
     assert not host.shipped and host.held() == []
 
 
@@ -345,21 +372,22 @@ def test_a_failed_node_does_not_stop_the_others(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    real_die = vm_cluster.die
+    real_die = lustre_deploy.die
     monkeypatch.setattr(
-        vm_cluster, "die", lambda msg: host._event("die") or real_die(msg)
+        lustre_deploy, "die", lambda msg: host._event("die") or real_die(msg)
     )
     host.fails["deploy m"] = 3
     with pytest.raises(SystemExit):
         host.deploy()
     out, err = capsys.readouterr()
-    assert "\n--- m: FAILED (rc=3) ---\nm says no\n" in out
+    assert "\n--- m: FAILED ---\nm says no\n" in out
     assert "  c: deployed\n" in out and "  o: deployed\n" in out
     assert err == "error: deploy failed for: m\n"
     assert set(host.shipped) == {"m", "m2", "o", "c"}
     assert VMInfo.load("o").last_deploy == 0
-    # Another deploy may have the stagings by then, but not the nodes.
-    assert host.events()[-1] == f"die: {ALL}"
+    # Another deploy may not have the nodes by then.
+    assert host.events()[-1].startswith(f"die: {ALL}, ")
+    assert host.held() == []
 
 
 # -- which nodes ----------------------------------------------------------
@@ -459,7 +487,7 @@ FAULTS: list[tuple[str, dict[str, Any]]] = [
     ("--server-only, --client-only and --node exclude", {"client_only": True}),
     ("has no node y, z", {"only_nodes": ["z", "m", "y"]}),
     ("another deploy to o is running", {"busy": "o"}),
-    ("cluster 'cx': target 'none'", {"target": "none"}),
+    ("m: unknown target 'none'", {"target": "none"}),
     (
         "pass --zfs-version or --zfs-source, not both",
         {"zfs_source": "/", "zfs_version": "2.4.4"},
@@ -612,21 +640,27 @@ def test_under_sudo_the_build_is_the_users(
     assert host.builds[0][:5] == ["sudo", "-u", "al", "ltvm", "build"]
 
 
-def test_a_vm_without_a_kernel_or_target(
+def test_a_record_that_names_no_kernel(host: Host) -> None:
+    """It gets the target's default, as a single VM does."""
+    host.vm("c", kernel="")
+    host.deploy(client_only=True)
+    (build,) = host.builds
+    default = target_config.TargetConfig("rocky10").default_kernel
+    assert build[build.index("--kernel") + 1].startswith(default)
+
+
+def test_a_record_that_names_no_target(
     host: Host, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Its build is for the target's default kernel; the node's deploy is
-    what refuses it."""
-    host.vm("c", kernel="", os_id="")
-    host.deploy(client_only=True)
-    build = host.builds[0]
-    assert build[build.index("lustre") + 1] == vm_state.DEFAULT_TARGET
-    assert "--kernel" not in build
-    assert host.events()[1:3] == ["build rocky9: -", "deploy nodes: node c"]
-    assert VMInfo.load("c").setup_source == ""
+    """Modules for a guess would not load."""
+    host.vm("c", os_id="")
     with pytest.raises(SystemExit):
-        host.deploy(client_only=True, userspace_only=True)
-    assert capsys.readouterr().err == "error: cluster 'cx': c has no kernel\n"
+        host.deploy()
+    assert "Cannot detect the target OS of VM 'c'" in capsys.readouterr().err
+    assert host.events() == ["probe ipv4: -"]
+    # It is asked only of those that get a build.
+    host.deploy(server_only=True)
+    assert host.built() == ["rocky9"]
 
 
 @pytest.fixture
@@ -647,21 +681,21 @@ def test_a_fresh_staging_is_refreshed_not_built(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(lustre_version, "version_warning", lambda t: "OLD TAGS")
+    monkeypatch.setattr(lustre_deploy, "version_warning", lambda t: "OLD TAGS")
     fresh.deploy()
     assert fresh.events()[1:8] == [
         "check: rocky9 turn",
-        "compare: rocky9 turn, rocky9 staging (shared)",
-        "refresh rocky9: rocky9 turn, rocky9 staging",
+        "compare: rocky9 staging (shared)",
+        "refresh rocky9: rocky9 staging",
         "check: rocky10 turn",
-        "compare: rocky10 turn, rocky10 staging (shared)",
-        "refresh rocky10: rocky10 turn, rocky10 staging",
+        "compare: rocky10 staging (shared)",
+        "refresh rocky10: rocky10 staging",
         f"deploy nodes: {ALL}, rocky10 staging (shared), "
         f"rocky9 staging (shared)",
     ]
     out = capsys.readouterr().out
     assert (
-        "--- Staging up to date for m, m2, o, skipping build\nOLD TAGS\n"
+        "--- Staging up to date for m, m2, o, skipping build\n"
         "--- Staging up to date for c, skipping build\nOLD TAGS\n"
     ) in out
     assert not fresh.builds
@@ -692,14 +726,16 @@ def test_userspace_only(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(lustre_version, "version_warning", lambda t: "OLD TAGS")
+    monkeypatch.setattr(lustre_deploy, "version_warning", lambda t: "OLD TAGS")
     # Its Lustre stays mounted.
     monkeypatch.setattr(
-        "ltvm_pkg.deploy.unmount_clients", lambda n: pytest.fail("unmounted")
+        lustre_deploy, "unmount_clients", lambda n: pytest.fail("unmounted")
     )
     fresh.deploy(userspace_only=True, fstype="zfs", zfs_arc_max="1g")
-    assert fresh.events()[1:4] == [
+    assert fresh.events()[1:6] == [
+        "compare: rocky9 staging (shared)",
         "refresh rocky9: rocky9 staging",
+        "compare: rocky10 staging (shared)",
         "refresh rocky10: rocky10 staging",
         f"deploy nodes: {ALL}, rocky10 staging (shared), "
         f"rocky9 staging (shared)",
@@ -718,7 +754,6 @@ def test_userspace_only(
         "userspace_only": True,
         "need_zfs": True,
         "zfs_arc_max": "1G",
-        "e2fsprogs": None,
     }
 
 
@@ -787,8 +822,9 @@ def test_a_vm_destroyed_meanwhile_is_not_recorded(
     with pytest.raises(SystemExit):
         host.deploy()
     # Its record is wanted again for the cluster's configuration.
-    err = capsys.readouterr().err
-    assert err == "error: cluster node missing: VM 'o' not found\n"
+    warning, error = capsys.readouterr().err.splitlines()
+    assert warning.endswith("for o: it was destroyed mid-deploy")
+    assert error == "error: cluster node missing: VM 'o' not found"
     assert VMInfo.load("m").last_deploy and VMInfo.load("c").last_deploy
 
 
@@ -814,3 +850,35 @@ def test_the_stamp_of_a_template_deploy(
     assert path == str(host.staging("rocky10", K10))
     assert ident.startswith(f"id of {K10}: ")
     assert "rocky10 staging (shared)" in ident
+
+
+# -- what it says under --json --------------------------------------------
+
+
+def test_json(
+    host: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """One document on stdout, and the progress on stderr."""
+    # capfd's own sys.stdout does not go through fd 1.
+    monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
+    host.deploy(json=True, zfs=True)
+    sys.stdout.flush()
+    out, err = capfd.readouterr()
+    doc = json.loads(out)
+    builds = doc.pop("builds")
+    assert doc == {
+        "action": "deploy",
+        "cluster": "cx",
+        "zfs": True,
+        "ost_count": None,
+        "mounted": False,
+    }
+    assert [(b["nodes"], b["target"], b["kernel"]) for b in builds] == [
+        (["m", "m2", "o"], "rocky9", K9),
+        (["c"], "rocky10", K10),
+    ]
+    assert builds[0]["staging"] == str(host.staging("rocky9", K9))
+    assert "--- Building Lustre" not in out + err
+    assert "Deploying to 4 nodes" in err

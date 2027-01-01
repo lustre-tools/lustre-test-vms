@@ -40,6 +40,9 @@ from ltvm_pkg.cli import build as cli_build
 from ltvm_pkg.cli import deploy as cli_deploy
 from ltvm_pkg.cli import fetch as cli_fetch
 from ltvm_pkg.cli.shared_args import shared_parents
+from ltvm_pkg.target_config import TargetConfig
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests import fake_deploy
 from tests.test_fetch_install import (
     K7,
     KDIR,
@@ -440,25 +443,11 @@ def test_a_bundled_deploy_reads_its_meta_under_the_lock(
     snap.mkdir()
     (snap / ".ltvm-snapshot.json").write_text("{}")
     step, finish, seen = _between_steps(root, releases)
-    vm = SimpleNamespace(
-        name="co1-single",
-        os_id="rocky9",
-        arch="x86_64",
-        variant="base",
-        kernel=str(snap.parent / "vmlinuz"),
-        kver=K7,
-        ost_pi=False,
-        fork_ram="",
-        owner_id="",
-        mdt_disks=1,
-        ost_disks=2,
-        update_deploy=lambda *a: None,
-    )
-    monkeypatch.setattr("ltvm_pkg.vm_state.VMInfo.load", lambda n: vm)
-    for check in ("check", "require_no_deploy", "auto_claim"):
-        monkeypatch.setattr(f"ltvm_pkg.vm_claim.{check}", lambda *a: None)
-    monkeypatch.setattr(cli_deploy, "read_staging_meta", step)
-    monkeypatch.setattr(cli_mod, "deploy_to_vm", step)
+    vm = fake_deploy.node(KDIR[K7], name="co1-single")
+    monkeypatch.setattr(VMInfo, "load", lambda n: vm)
+    monkeypatch.setattr(VMInfo, "update_deploy", lambda *a: None)
+    monkeypatch.setattr(lustre_deploy, "read_staging_meta", step)
+    monkeypatch.setattr(lustre_deploy, "deploy_to_vm", step)
     args = argparse.Namespace(
         json=True, vm="co1-single", mount=False, force_compat=False
     )
@@ -946,33 +935,19 @@ def test_a_deploy_picks_its_zfs_under_the_lock(
     for d in ("configure.ac", "lustre", "lnet"):
         (tree / d).mkdir(parents=True)
     step, finish, seen = _between_steps(root, releases)
-    vm = SimpleNamespace(
-        name="co1-single",
-        os_id="rocky9",
-        arch="x86_64",
-        variant="base",
-        kernel=str(root / "kernels" / KDIR[K7] / "vmlinuz"),
-        kver=K7,
-        ost_pi=False,
-        fork_ram="",
-        owner_id="",
-        mdt_disks=1,
-        ost_disks=2,
-        update_deploy=lambda *a: None,
-    )
-    monkeypatch.setattr("ltvm_pkg.vm_state.VMInfo.load", lambda n: vm)
-    for check in ("check", "require_no_deploy", "auto_claim"):
-        monkeypatch.setattr(f"ltvm_pkg.vm_claim.{check}", lambda *a: None)
+    vm = fake_deploy.node(KDIR[K7], name="co1-single")
+    monkeypatch.setattr(VMInfo, "load", lambda n: vm)
+    monkeypatch.setattr(VMInfo, "update_deploy", lambda *a: None)
     monkeypatch.setattr(lustre_deploy, "staging_is_fresh", lambda *a, **k: True)
     monkeypatch.setattr(lustre_deploy, "warn_version", lambda *a: None)
     monkeypatch.setattr(
         lustre_deploy, "refresh_staged_sources", lambda *a, **k: None
     )
     monkeypatch.setattr(
-        cli_deploy, "read_staging_meta", lambda s: {"zfs_version": "2.3"}
+        lustre_deploy, "read_staging_meta", lambda s: {"zfs_version": "2.3"}
     )
     monkeypatch.setattr(zfs_build, "find_zfs_staging", step)
-    monkeypatch.setattr(cli_mod, "deploy_to_vm", step)
+    monkeypatch.setattr(lustre_deploy, "deploy_to_vm", step)
     args = argparse.Namespace(
         json=True,
         vm="co1-single",
@@ -986,63 +961,19 @@ def test_a_deploy_picks_its_zfs_under_the_lock(
 
 
 def test_cluster_deploy_picks_its_zfs_under_the_lock(
-    root: Path,
-    releases: Releases,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    root: Path, releases: Releases, tmp_path: Path
 ) -> None:
-    from ltvm_pkg import vm_cluster
-
     assert releases.fetch(K7) == EXIT_OK
     step, finish, seen = _between_steps(root, releases)
-    cluster = vm_cluster.ClusterInfo(
+    cluster = ClusterInfo(
         name="co3",
         nodes=[{"name": "co3-mds", "roles": ["mgs", "mds"], "mdt_disks": 1}],
     )
-    node = MagicMock(
-        ost_pi="",
-        os_id="rocky9",
-        arch="x86_64",
-        variant="base",
-        kernel=str(root / "kernels" / KDIR[K7] / "vmlinuz"),
-        ip="10.0.0.5",
-        disk_size=500 << 20,
-    )
-    monkeypatch.setattr(vm_cluster.ClusterInfo, "load", lambda n: cluster)
-    monkeypatch.setattr(vm_cluster.ClusterInfo, "save", lambda *a: None)
-    monkeypatch.setattr(vm_cluster.VMInfo, "load", lambda n: node)
-    monkeypatch.setattr(vm_cluster, "_validate_lustre_source", lambda *a: None)
-    real_run = subprocess.run
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **k: (
-            MagicMock(returncode=0)
-            if cmd[-1] == "--zfs"
-            else real_run(cmd, **k)
-        ),
-    )
-    monkeypatch.setattr(vm_cluster, "_staged_zfs", step)
-    monkeypatch.setattr(
-        vm_cluster,
-        "_deploy_one_node",
-        lambda name, *a, **k: step() or (name, 0, ""),
-    )
-    monkeypatch.setattr(vm_cluster, "probe_mgs_lnet", lambda *a, **k: None)
-    monkeypatch.setattr(vm_cluster, "generate_local_sh", lambda *a, **k: "")
-    monkeypatch.setattr(
-        vm_cluster,
-        "_write_cluster_local_sh",
-        lambda name, *a, **k: (name, 0, ""),
-    )
-    monkeypatch.setattr(
-        vm_cluster, "_distribute_cluster_hosts", lambda *a, **k: []
-    )
-    vm_cluster.cmd_cluster_deploy(
-        argparse.Namespace(
-            name="co3", lustre_source=str(tmp_path), mount=False, zfs=True
-        )
-    )
+    node = fake_deploy.node(KDIR[K7])
+    with fake_deploy.faked(cluster, node, target=TargetConfig) as fakes:
+        fakes.find_zfs.side_effect = step
+        fakes.sent.side_effect = step
+        fake_deploy.deploy("co3", tmp_path, zfs=True)
     finish()
     assert seen == ["vmlinuz b1", "vmlinuz b1"]
 

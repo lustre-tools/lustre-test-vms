@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import vm_state
 from .cli import GITHUB_REPO
+from .lustre_build import TREE_MARKERS
 from .qemu_run import newest_machine
 from .release_package import _manifest_name
 from .setup_export import hashes
@@ -264,9 +265,7 @@ class Plan:
 
 
 def _check_tree(tree: Path) -> bool:
-    return all(
-        (tree / name).exists() for name in ("configure.ac", "lustre", "lnet")
-    )
+    return all((tree / name).exists() for name in TREE_MARKERS)
 
 
 def plan(

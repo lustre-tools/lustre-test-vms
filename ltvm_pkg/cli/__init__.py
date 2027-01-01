@@ -64,9 +64,7 @@ from ltvm_pkg.cli.util import (
 )
 from ltvm_pkg.deploy import (
     configure_fstype,
-    deploy_to_vm,
     retire_stale_zfs,
-    targets_unformatted,
 )
 from ltvm_pkg.image_build import build_image, build_image_base, image_status
 from ltvm_pkg.kernel_build import (
@@ -75,9 +73,7 @@ from ltvm_pkg.kernel_build import (
     kernel_status,
 )
 from ltvm_pkg.lustre_build import (
-    _stamp_suffix,
     build_lustre,
-    read_staging_meta,
     staging_path,
 )
 from ltvm_pkg.lustre_compat import ValidationResult, validate_target
@@ -359,7 +355,6 @@ __all__ = [
     "cmd_claim",
     "cmd_release",
     "configure_fstype",
-    "deploy_to_vm",
     "fetch_target",
     "host_setup",
     "image_status",
@@ -369,11 +364,8 @@ __all__ = [
     "load_meta_safe",
     "logging",
     "retire_stale_zfs",
-    "targets_unformatted",
     "os",
     "package_target",
-    "_stamp_suffix",
-    "read_staging_meta",
     "shlex",
     "snapshot_lustre",
     "staging_path",

@@ -180,7 +180,8 @@ def run_handler(
     ) as e:
         code = int(getattr(e, "exit_code", EXIT_ERROR))
         line = getattr(e, "json_line", "")
-        return _emit_error(str(e), use_json, code=code, json_line=line)
+        hint = getattr(e, "hint", "") or None
+        return _emit_error(str(e), use_json, hint, code, line)
     return rc if isinstance(rc, int) else EXIT_OK
 
 

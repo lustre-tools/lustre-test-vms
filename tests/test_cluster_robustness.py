@@ -17,10 +17,7 @@ class TestParallelClusterOpErrorHandling:
     def test_one_node_raising_does_not_abort_the_rest(
         self, capsys: Any
     ) -> None:
-        """_deploy_one_node can raise past its own except RuntimeError.
-
-        VMInfo.load raises VMNotFound, which is not a RuntimeError, and
-        an unguarded future.result() aborted the whole fan-out with a
+        """An unguarded future.result() aborted the whole fan-out with a
         traceback: no per-node report, no failure summary, local.sh
         never distributed.
         """

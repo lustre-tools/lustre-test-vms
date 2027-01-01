@@ -194,9 +194,6 @@ READ_UNDECLARED = {
     ("_confirm_removal", "yes"): "target clean does not take --yes",
     ("_load_target_args", "variant"): "the base variant",
     ("_load_target_args", "mofed_version"): "needs a variant",
-    ("of", "timeout"): "a mount's; a deploy has --mount-timeout",
-    ("of", "no_format"): "a mount's; a deploy formats",
-    ("of", "server_only"): "deploy_options.VM_WHITEOUTS says why",
     ("cmd_telemetry", "quiet"): "only telemetry send has it",
 }
 

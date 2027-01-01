@@ -8,7 +8,6 @@ we read it", "./etc: File removed before we read it").
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import os
 import subprocess
@@ -22,6 +21,7 @@ import pytest
 from ltvm_pkg import lustre_build as lb
 from ltvm_pkg import lustre_deploy, vm_cluster
 from ltvm_pkg.vm_cluster import ClusterInfo
+from tests import fake_deploy
 from tests.test_deploy import _mark_staging_fresh, _stub_tc
 from tests.test_staging_sources import (
     _TESTS,
@@ -241,9 +241,11 @@ class TestDeploy:
             ).read_text()
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(ss, "refresh", side_effect=refresh),
-            patch("ltvm_pkg.cli.deploy_to_vm", side_effect=deploy),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm", side_effect=deploy),
         ):
             rc = cli_mod.cmd_deploy(
                 _deploy_args(vm="co1-lock", lustre_tree=str(tree))
@@ -278,9 +280,11 @@ class TestDeploy:
 
         out: list[int] = []
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(ss, "refresh", side_effect=refresh),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             lb.staging_lock(staging, exclusive=False),
         ):
             # Another deploy streams: this one must not wait for it.
@@ -298,7 +302,7 @@ class TestDeploy:
         t.join(20)
         assert finished, "the deploy waited for the streaming deploy"
         assert out == [0]
-        assert seen == {"refresh": "shared"}
+        assert seen == {}
 
     def test_no_lock_is_held_across_the_build(
         self, tmp_sockets: Path, tmp_path: Path
@@ -306,7 +310,6 @@ class TestDeploy:
         """The child `ltvm build lustre` takes the lock exclusive, so
         the parent holding it in any mode would deadlock."""
         from ltvm_pkg import cli as cli_mod
-        from ltvm_pkg.cli import deploy as cli_deploy
         from tests.test_deploy import _deploy_args
 
         tree, staging = _tree_and_staging(tmp_path)
@@ -321,10 +324,12 @@ class TestDeploy:
             return MagicMock(returncode=0, stdout="", stderr="")
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(cli_mod, "_gate_lustre_validation"),
-            patch.object(cli_deploy.subprocess, "run", side_effect=run),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(subprocess, "run", side_effect=run),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
         ):
             rc = cli_mod.cmd_deploy(
                 _deploy_args(vm="co1-lock", lustre_tree=str(tree))
@@ -347,7 +352,6 @@ class TestBuildTurn:
         self, tmp_sockets: Path, tmp_path: Path
     ) -> None:
         from ltvm_pkg import cli as cli_mod
-        from ltvm_pkg.cli import deploy as cli_deploy
         from tests.test_deploy import _deploy_args
 
         tree, staging = _tree_and_staging(tmp_path)
@@ -369,11 +373,11 @@ class TestBuildTurn:
             return MagicMock(returncode=0, stdout="", stderr="")
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
             patch.object(cli_mod, "_gate_lustre_validation"),
             patch.object(lustre_deploy, "staging_is_fresh", side_effect=fresh),
-            patch.object(cli_deploy.subprocess, "run", side_effect=run),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(subprocess, "run", side_effect=run),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
         ):
             for _ in range(2):
                 rc = cli_mod.cmd_deploy(
@@ -426,7 +430,6 @@ class TestDeployInProgress:
     ) -> None:
         from ltvm_pkg import cli as cli_mod
         from ltvm_pkg import vm_claim
-        from ltvm_pkg.cli import deploy as cli_deploy
         from tests.test_deploy import _deploy_args, _make_vm
 
         tree, _staging = _tree_and_staging(tmp_path)
@@ -434,8 +437,8 @@ class TestDeployInProgress:
         vm.os_id = "rocky9"
         vm.save()
         with (
-            patch.object(cli_deploy.subprocess, "run") as run,
-            patch("ltvm_pkg.cli.deploy_to_vm") as deploy,
+            patch.object(subprocess, "run") as run,
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm") as deploy,
             vm_claim.deploy_lock("co1-lock"),
         ):
             rc = cli_mod.cmd_deploy(
@@ -460,34 +463,26 @@ class TestDeployInProgress:
                 {"name": "co3-c1", "roles": ["client"]},
             ],
         )
-        args = argparse.Namespace(
-            name="co3", lustre_source=str(tmp_path), mount=False
-        )
         with (
             patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster, "_validate_lustre_source"),
             patch.object(
                 vm_cluster, "probe_mgs_lnet", side_effect=SystemExit("built")
             ),
             vm_claim.deploy_lock("co3-c1"),
         ):
             with pytest.raises(SystemExit):
-                vm_cluster.cmd_cluster_deploy(args)
+                fake_deploy.deploy("co3", tmp_path)
             assert "another deploy to co3-c1" in capsys.readouterr().err
             # --server-only leaves the client alone, so it goes on.
-            args.server_only = True
             with pytest.raises(SystemExit, match="built"):
-                vm_cluster.cmd_cluster_deploy(args)
+                fake_deploy.deploy("co3", tmp_path, server_only=True)
 
 
 class TestClusterDeploy:
     def test_build_unlocked_streams_shared(self, tmp_path: Path) -> None:
-        class _TC:
-            os_family = "rhel"
-
-        kernel_dir = "5.14-rhel9.7-5.14.0-611.55.1.el9_7"
+        kernel = "5.14-rhel9.7-5.14.0-611.55.1.el9_7"
         staging = lb.staging_path(
-            tmp_path, "rocky9", arch="x86_64", kernel=kernel_dir
+            tmp_path, "rocky9", arch="x86_64", kernel=kernel
         )
         cluster = ClusterInfo(
             name="co3",
@@ -496,49 +491,19 @@ class TestClusterDeploy:
                 {"name": "co3-oss1", "roles": ["oss"]},
             ],
         )
-        node = MagicMock(
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel=f"/a/kernels/{kernel_dir}/vmlinuz",
-            ip="10.0.0.5",
-            ost_pi="",
-        )
         seen: dict = {"streams": []}
 
-        def run(cmd, *a, **kw):
+        def build(cmd: list[str]) -> None:
             seen["build"] = _lock_state(staging)
-            return MagicMock(returncode=0)
+            fake_deploy.build(cmd)
 
-        def deploy_one(name, *a, **kw):
+        def deploy(*a, **kw):
             seen["streams"].append(_lock_state(staging))
-            return name, 0, ""
 
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(vm_cluster.subprocess, "run", side_effect=run),
-            patch.object(
-                vm_cluster, "_deploy_one_node", side_effect=deploy_one
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3", lustre_source=str(tmp_path), mount=False
-                )
-            )
+        node = fake_deploy.node(kernel)
+        with fake_deploy.faked(cluster, node, on_build=build) as fakes:
+            fakes.sent.side_effect = deploy
+            fake_deploy.deploy("co3", tmp_path)
         assert seen == {"build": "free", "streams": ["shared", "shared"]}
         assert _lock_state(staging) == "free"
 
@@ -561,54 +526,13 @@ class TestClusterDeploy:
         )
         (staging / ".ltvm-staging-stamp").touch()
         assert _STUB_KERNELS_ROOT
-        real_run = subprocess.run
-        builds: list[list[str]] = []
-
-        def run(cmd, *a, **kw):
-            # the freshness check's find and the refresh's git ls-files
-            # run for real
-            if cmd[0] in ("find", "git"):
-                return real_run(cmd, *a, **kw)
-            builds.append(cmd)
-            return MagicMock(returncode=0)
-
         cluster = ClusterInfo(
             name="co3",
             nodes=[{"name": "co3-mds", "roles": ["mgs", "mds"]}],
         )
-        node = MagicMock(
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/5.14-rhel9.7/vmlinuz",
-            ip="10.0.0.5",
-            ost_pi="",
-        )
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=tc),
-            patch.object(vm_cluster.subprocess, "run", side_effect=run),
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3", lustre_source=str(tree), mount=False
-                )
-            )
-        assert builds == []
+        node = fake_deploy.node("5.14-rhel9.7")
+        with fake_deploy.faked(
+            cluster, node, target=lambda *a, **kw: tc
+        ) as fakes:
+            fake_deploy.deploy("co3", tree)
+        assert fakes.builds == []

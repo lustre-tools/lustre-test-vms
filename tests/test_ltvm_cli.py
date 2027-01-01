@@ -28,6 +28,7 @@ from tests.ltvm_script import load_ltvm
 
 ltvm = load_ltvm()
 
+from ltvm_pkg import lustre_deploy  # noqa: E402
 from ltvm_pkg.cli import (  # noqa: E402, I001
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -40,7 +41,6 @@ from ltvm_pkg.cli import (  # noqa: E402, I001
     _resolve_lustre_tree,
     cmd_status,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1283,7 +1283,7 @@ class TestValidationGating:
 
             with (
                 patch("ltvm_pkg.vm_state.VMInfo.load", return_value=vm),
-                patch.object(cli_mod, "TargetConfig", return_value=tc),
+                patch.object(lustre_deploy, "TargetConfig", return_value=tc),
                 patch.object(
                     cli_mod,
                     "validate_target",
@@ -1301,10 +1301,8 @@ class TestValidationGating:
                     userspace_only=False,
                     force_compat=False,
                 )
-                with pytest.raises(SystemExit) as exc:
-                    cli_mod.cmd_deploy(args)
+                assert cli_mod.cmd_deploy(args) == EXIT_ERROR
 
-        assert exc.value.code == EXIT_ERROR
         # subprocess.run must NOT have been called to spawn build-lustre.
         calls = [
             c
@@ -1355,7 +1353,7 @@ class TestCmdDeployBuildGating:
 
             with (
                 patch("ltvm_pkg.vm_state.VMInfo.load", return_value=vm),
-                patch("ltvm_pkg.cli.TargetConfig") as mock_tc,
+                patch("ltvm_pkg.lustre_deploy.TargetConfig") as mock_tc,
                 patch("subprocess.run", return_value=fail_result),
             ):
                 mock_tc.return_value.os_family = "rhel"
@@ -1407,7 +1405,7 @@ class TestCmdDeployBuildGating:
 
             with (
                 patch("ltvm_pkg.vm_state.VMInfo.load", return_value=vm),
-                patch("ltvm_pkg.cli.TargetConfig") as mock_tc,
+                patch("ltvm_pkg.lustre_deploy.TargetConfig") as mock_tc,
                 patch("subprocess.run", return_value=ok_result),
             ):
                 mock_tc.return_value.os_family = "rhel"
@@ -1455,7 +1453,7 @@ class TestCmdDeployBuildGating:
 
             with (
                 patch("ltvm_pkg.vm_state.VMInfo.load", return_value=vm),
-                patch("ltvm_pkg.cli.TargetConfig") as mock_tc,
+                patch("ltvm_pkg.lustre_deploy.TargetConfig") as mock_tc,
                 patch("subprocess.run", side_effect=_track_run),
             ):
                 mock_tc.return_value.os_family = "rhel"
@@ -1831,8 +1829,8 @@ class TestNoRootRequiredForReadCommands:
         with (
             patch("ltvm_pkg.vm_state.SOCKETS", sockets_dir),
             patch("ltvm_pkg.vm_state.VMInfo.load", return_value=vm),
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch("ltvm_pkg.cli._require_root") as mock_rr,
         ):
             args = argparse.Namespace(

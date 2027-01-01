@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -68,15 +69,15 @@ class Deploy:
         )
         self.target_config = MagicMock(return_value=self.tc)
 
-        mp.setattr(cli_mod, "TargetConfig", self.target_config)
+        mp.setattr(lustre_deploy, "TargetConfig", self.target_config)
         mp.setattr(cli_mod, "_gate_lustre_validation", self._gate)
-        mp.setattr(cli_mod, "deploy_to_vm", self._deploy_to_vm)
-        mp.setattr(cli_mod, "targets_unformatted", lambda vm: False)
-        mp.setattr(cli_deploy.subprocess, "run", self._build)
+        mp.setattr(lustre_deploy, "deploy_to_vm", self._deploy_to_vm)
+        mp.setattr(lustre_deploy, "targets_unformatted", lambda vm: False)
+        mp.setattr(subprocess, "run", self._build)
         mp.setattr(lustre_deploy, "staging_is_fresh", self._staging_is_fresh)
         mp.setattr(lustre_deploy, "warn_version", lambda *a: None)
         mp.setattr(lustre_deploy, "refresh_staged_sources", self._refresh)
-        mp.setattr(cli_deploy, "read_staging_meta", lambda s: self.meta)
+        mp.setattr(lustre_deploy, "read_staging_meta", lambda s: self.meta)
         mp.setattr(staging_sources, "needs_refresh", self._needs_refresh)
         mp.setattr(lustre_build, "build_turn", self._lock("build turn"))
         mp.setattr(artifact_lock, "using", self._lock("artifacts"))
@@ -205,7 +206,7 @@ def test_a_vm_claimed_meanwhile_is_refused(
             {"zfs": True, "userspace_only": True},
             "--zfs and --userspace-only are incompatible: a userspace-only "
             "deploy ships no kernel modules (--fstype zfs alone keeps a VM "
-            "that already has ZFS on it)",
+            "or a cluster that already has ZFS on it)",
         ),
         *(
             (
@@ -262,7 +263,7 @@ def test_arc_max_and_e2fsprogs_reach_the_vm(
     assert deploy(zfs_arc_max=" 030% ", e2fsprogs="rpms") == 0
     assert deploy.sent["zfs_arc_max"] == "30%"
     out = capsys.readouterr().out
-    assert "  Installed 1.47.3-wc1 from /abs/rpms\n" in out
+    assert f"  {VM}: installed 1.47.3-wc1 from /abs/rpms\n" in out
     # Under the lock still, and after the stream.
     assert deploy.events[-4:] == [
         "+shared",
@@ -338,14 +339,15 @@ def test_the_build_gets_everything_the_vm_and_flags_say(
     assert deploy.build_stdout.fileno() == sys.stderr.fileno()
 
 
-def test_a_kernel_path_without_a_directory_is_not_passed_on(
+def test_a_kernel_path_without_a_directory_is_the_targets_default(
     deploy: Deploy,
 ) -> None:
     deploy.fresh = False
     deploy.vm.kernel = "vmlinuz"
     deploy.vm.save()
     assert deploy() == 0
-    assert "--kernel" not in deploy.build_cmd
+    at = deploy.build_cmd.index("--kernel")
+    assert deploy.build_cmd[at + 1] == KERNEL
     assert deploy.build_stdout is None
 
 
@@ -392,9 +394,6 @@ def test_locks_of_a_deploy_that_builds_with_zfs(deploy: Deploy) -> None:
         "-build turn",
         "+shared",
         "compare",
-        "-shared",
-        "+shared",
-        "refresh",
         "-shared",
         "+shared",
         "+artifacts",
@@ -503,7 +502,7 @@ def test_a_fork_queue_is_told_what_was_deployed(
     ("e", "warning"),
     [
         (PermissionError("sudo"), "deploy metadata not recorded"),
-        (VMNotFound(VM), f"VM '{VM}' was destroyed mid-deploy"),
+        (VMNotFound(VM), f"{VM}: it was destroyed mid-deploy"),
     ],
 )
 def test_a_deploy_that_cannot_be_recorded_still_succeeds(
@@ -526,6 +525,6 @@ def test_a_deploy_that_cannot_be_recorded_still_succeeds(
 def test_unformatted_targets_are_pointed_out(
     deploy: Deploy, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    deploy.mp.setattr(cli_mod, "targets_unformatted", lambda vm: True)
+    deploy.mp.setattr(lustre_deploy, "targets_unformatted", lambda vm: True)
     assert deploy() == 0
     assert f"`ltvm llmount {VM}`" in capsys.readouterr().out

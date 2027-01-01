@@ -17,10 +17,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import deploy, lustre_mount, vm_net
+from ltvm_pkg import deploy, lustre_deploy, lustre_mount, vm_net
 from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.nic_spec import NicSpec
-from ltvm_pkg.vm_state import VMInfo, VMNotFound, load_nodes
+from ltvm_pkg.vm_state import CommandError, VMInfo, VMNotFound, load_nodes
 from tests.host_marks import needs_gnu_sed
 
 # conftest stubs it.
@@ -954,8 +954,11 @@ class TestCmdDeployPerKernelStaging:
             captured["staging"] = Path(staging_arg)
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch("ltvm_pkg.cli.deploy_to_vm", side_effect=fake_deploy_to_vm),
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
+            patch(
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
+                side_effect=fake_deploy_to_vm,
+            ),
             patch("subprocess.run") as run_mock,
         ):
             # If _staging_is_fresh does get invoked it calls `find`,
@@ -993,7 +996,6 @@ class TestCmdDeployPerKernelStaging:
         import argparse as ap
 
         from ltvm_pkg import cli as cli_mod
-        from ltvm_pkg.cli import deploy as cli_deploy
 
         build_path = tmp_path / "lustre-release"
         self._setup_lustre_tree(build_path)
@@ -1011,11 +1013,11 @@ class TestCmdDeployPerKernelStaging:
         tc.resolve_kernel.side_effect = lambda k: k or "5.14-rhel9.7"
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
             patch.object(cli_mod, "_gate_lustre_validation"),
-            patch("ltvm_pkg.cli.deploy_to_vm") as deploy_mock,
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm") as deploy_mock,
             patch.object(
-                cli_deploy.subprocess,
+                subprocess,
                 "run",
                 return_value=MagicMock(returncode=1, stdout="", stderr=""),
             ) as run_mock,
@@ -1156,7 +1158,7 @@ class TestCmdDeployErrorPaths:
         from ltvm_pkg import cli as cli_mod
 
         args = _deploy_args(vm="ghost", lustre_tree=None)
-        with patch("ltvm_pkg.cli.TargetConfig") as tc_mock:
+        with patch("ltvm_pkg.lustre_deploy.TargetConfig") as tc_mock:
             rc = cli_mod.cmd_deploy(args)
         assert rc == 1
         # TargetConfig is never even instantiated when VM lookup fails.
@@ -1186,13 +1188,16 @@ class TestCmdDeployErrorPaths:
 
         args = _deploy_args(vm="co1-unknown", lustre_tree=str(tmp_path))
         with patch.object(
-            cli_mod, "TargetConfig", side_effect=ValueError("nope")
+            lustre_deploy, "TargetConfig", side_effect=ValueError("nope")
         ):
             rc = cli_mod.cmd_deploy(args)
         assert rc == 1
 
     def test_kernel_the_vm_does_not_boot_errors(
-        self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        tmp_sockets: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         """--kernel was checked, then replaced by the VM's own kernel."""
         from ltvm_pkg import cli as cli_mod
@@ -1202,19 +1207,29 @@ class TestCmdDeployErrorPaths:
         vm.kernel = "/a/kernels/5.14-rhel9.7-5.14.0-611.el9_7/vmlinuz"
         vm.save()
 
+        _setup_lustre_tree(tmp_path / "tree")
+
         def deploy(kernel: str) -> str:
-            args = _deploy_args(vm="co1-kern", lustre_tree="/no/such/tree")
+            args = _deploy_args(
+                vm="co1-kern", lustre_tree=str(tmp_path / "tree")
+            )
             args.kernel = kernel
-            with patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()):
+            next_step = CommandError("preparing")
+            with (
+                patch.object(
+                    lustre_deploy, "TargetConfig", return_value=_stub_tc()
+                ),
+                patch.object(lustre_deploy, "_prepare", side_effect=next_step),
+            ):
                 assert cli_mod.cmd_deploy(args) == 1
             return capsys.readouterr().err
 
         err = deploy("5.14-rhel9.5")
         assert "boots kernel 5.14-rhel9.7-5.14.0-611.el9_7" in err
         assert "5.14-rhel9.5" in err
-        # Its own, by either name, goes on to the missing tree.
+        # Its own, by either name, goes on.
         for own in ("5.14-rhel9.7", "5.14-rhel9.7-5.14.0-611.el9_7"):
-            assert "boots kernel" not in deploy(own)
+            assert deploy(own) == "error: preparing\n"
 
     def test_build_path_missing_errors(
         self, tmp_sockets: Path, tmp_path: Path
@@ -1229,7 +1244,9 @@ class TestCmdDeployErrorPaths:
         args = _deploy_args(
             vm="co1-nodir", lustre_tree=str(tmp_path / "does-not-exist")
         )
-        with patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()):
+        with patch.object(
+            lustre_deploy, "TargetConfig", return_value=_stub_tc()
+        ):
             rc = cli_mod.cmd_deploy(args)
         assert rc == 1
 
@@ -1247,7 +1264,9 @@ class TestCmdDeployErrorPaths:
         vm.save()
 
         args = _deploy_args(vm="co1-bad", lustre_tree=str(bad))
-        with patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()):
+        with patch.object(
+            lustre_deploy, "TargetConfig", return_value=_stub_tc()
+        ):
             rc = cli_mod.cmd_deploy(args)
         assert rc == 1
 
@@ -1268,8 +1287,10 @@ class TestCmdDeployErrorPaths:
             vm="co1-uspace", lustre_tree=str(build_path), userspace_only=True
         )
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm") as deploy_mock,
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm") as deploy_mock,
         ):
             rc = cli_mod.cmd_deploy(args)
         assert rc == 1
@@ -1298,9 +1319,11 @@ class TestCmdDeployErrorPaths:
 
         args = _deploy_args(vm="co1-rterr", lustre_tree=str(build_path))
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch(
-                "ltvm_pkg.cli.deploy_to_vm",
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
                 side_effect=RuntimeError("ssh died"),
             ),
             patch(
@@ -1347,9 +1370,11 @@ class TestCmdDeployUserspaceOnly:
             userspace_only=True,
         )
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch(
-                "ltvm_pkg.cli.deploy_to_vm",
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
                 side_effect=fake_deploy_to_vm,
             ),
         ):
@@ -1409,9 +1434,9 @@ class TestCmdDeployBundledSnapshot:
         try:
             _os.chdir(tmp_path)
             with (
-                patch.object(cli_mod, "TargetConfig", return_value=tc),
+                patch.object(lustre_deploy, "TargetConfig", return_value=tc),
                 patch(
-                    "ltvm_pkg.cli.deploy_to_vm",
+                    "ltvm_pkg.lustre_deploy.deploy_to_vm",
                     side_effect=fake_deploy_to_vm,
                 ),
                 patch("subprocess.run") as run_mock,
@@ -1452,8 +1477,11 @@ class TestCmdDeployBundledSnapshot:
 
         args = _deploy_args(vm="co1-bundled98", lustre_tree=None)
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch("ltvm_pkg.cli.deploy_to_vm", side_effect=fake_deploy_to_vm),
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
+            patch(
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
+                side_effect=fake_deploy_to_vm,
+            ),
         ):
             rc = cli_mod.cmd_deploy(args)
 
@@ -1486,8 +1514,8 @@ class TestCmdDeployBundledSnapshot:
         try:
             _os.chdir(tmp_path)
             with (
-                patch.object(cli_mod, "TargetConfig", return_value=tc),
-                patch("ltvm_pkg.cli.deploy_to_vm") as deploy_mock,
+                patch.object(lustre_deploy, "TargetConfig", return_value=tc),
+                patch("ltvm_pkg.lustre_deploy.deploy_to_vm") as deploy_mock,
             ):
                 rc = cli_mod.cmd_deploy(args)
         finally:
@@ -1518,8 +1546,8 @@ class TestCmdDeployBundledSnapshot:
         tc.output_dir = tc_out
         args = _deploy_args(vm="co1-snapkern", lustre_tree=None)
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch("ltvm_pkg.cli.deploy_to_vm") as deploy_mock,
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm") as deploy_mock,
         ):
             rc = cli_mod.cmd_deploy(args)
 
@@ -1547,8 +1575,8 @@ class TestCmdDeployBundledSnapshot:
         tc.output_dir = tc_out
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout="", stderr=""),
@@ -1598,10 +1626,10 @@ class TestCmdDeployVariantPropagation:
         args = _deploy_args(vm="co1-mofed", lustre_tree=str(build_path))
         with (
             patch.object(
-                cli_mod, "TargetConfig", return_value=_stub_tc()
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
             ) as tc_mock,
             patch(
-                "ltvm_pkg.cli.deploy_to_vm",
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
                 side_effect=fake_deploy_to_vm,
             ),
             patch(
@@ -1661,9 +1689,11 @@ class TestCmdDeployKernelMismatch:
 
         args = _deploy_args(vm="co1-altkern", lustre_tree=str(build_path))
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch(
-                "ltvm_pkg.cli.deploy_to_vm",
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
                 side_effect=fake_deploy_to_vm,
             ),
             patch(
@@ -1702,7 +1732,9 @@ class TestCmdDeployKernelMismatch:
 
         args = _deploy_args(vm="co1-fwd", lustre_tree=str(build_path))
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(cli_mod, "_gate_lustre_validation"),
             patch("subprocess.run", side_effect=fake_run),
         ):
@@ -1762,7 +1794,9 @@ class TestCmdDeployKernelMismatch:
         args = _deploy_args(vm="co1-cfg", lustre_tree=str(build_path))
         args.configure = "--enable-crypto"
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(cli_mod, "_gate_lustre_validation"),
             patch("subprocess.run", side_effect=fake_run),
         ):
@@ -1811,7 +1845,9 @@ class TestCmdDeployForceCompat:
             vm="co1-fc", lustre_tree=str(build_path), force_compat=True
         )
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(
                 cli_mod, "_gate_lustre_validation", side_effect=fake_gate
             ),
@@ -1859,14 +1895,13 @@ class TestCmdDeployForceCompat:
         # so SystemExit propagates -- this is intentional, since the
         # caller is the top-level dispatch table which converts it to rc.
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(cli_mod, "validate_target", return_value=hard_err),
-            patch("ltvm_pkg.cli.deploy_to_vm") as deploy_mock,
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm") as deploy_mock,
         ):
-            with pytest.raises(SystemExit) as exc:
-                cli_mod.cmd_deploy(args)
-
-        assert exc.value.code == 1
+            assert cli_mod.cmd_deploy(args) == 1
         deploy_mock.assert_not_called()
 
     @pytest.mark.parametrize("status", ["refuse", "error"])
@@ -1896,12 +1931,12 @@ class TestCmdDeployForceCompat:
             vm="co1-fc-json", lustre_tree=str(build_path), json=True
         )
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
             patch.object(cli_mod, "validate_target", return_value=result),
-            pytest.raises(SystemExit) as exc,
         ):
-            cli_mod.cmd_deploy(args)
-        assert exc.value.code == 1
+            assert cli_mod.cmd_deploy(args) == 1
         out, err = capsys.readouterr()
         assert out == ""
         assert json.loads(err)["error"] == "no such series"
@@ -1934,8 +1969,10 @@ class TestCmdDeployMountAndKver:
             vm="co1-mount", lustre_tree=str(build_path), mount=True
         )
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -1963,7 +2000,11 @@ class TestCmdDeployMountAndKver:
         ClusterInfo("co1", [{"name": "co1-mds", "roles": ["mgs"]}]).save()
         args = _deploy_args(vm="co1-mds", lustre_tree="/x", mount=True)
         for args.mount in (True, False):
-            with patch("ltvm_pkg.cli.deploy._resolve_guest", return_value=9):
+            # The next step.
+            stop = patch.object(
+                lustre_deploy, "_tree", side_effect=CommandError("", 9)
+            )
+            with stop:
                 assert cli_mod.cmd_deploy(args) == 9
             said = "ltvm cluster llmount co1" in capsys.readouterr().err
             assert said is args.mount
@@ -1977,11 +2018,8 @@ class TestCmdDeployMountAndKver:
         _make_vm(name="co1-single", ip="10.0.0.25").save()
         args = _deploy_args(vm="co1-single", lustre_tree="/x", mount=False)
         args.real_nids = True
-        with (
-            patch.object(vm_claim, "auto_claim") as claim,
-            pytest.raises(SystemExit),
-        ):
-            cli_mod.cmd_deploy(args)
+        with patch.object(vm_claim, "auto_claim") as claim:
+            assert cli_mod.cmd_deploy(args) == 1
         assert "--real-nids needs --mount" in capsys.readouterr().err
         claim.assert_not_called()
 
@@ -2010,8 +2048,10 @@ class TestCmdDeployMountAndKver:
         )
         args.mount_timeout = 1234
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -2051,8 +2091,10 @@ class TestCmdDeployMountAndKver:
             vm="co1-json", lustre_tree=str(build_path), json=True
         )
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -2103,8 +2145,10 @@ class TestCmdDeployMountAndKver:
         # capfd's own sys.stdout does not go through fd 1.
         monkeypatch.setattr(sys, "stdout", open(1, "w", closefd=False))
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -2150,8 +2194,10 @@ class TestCmdDeployMountAndKver:
             vm="co1-mount-fail", lustre_tree=str(build_path), mount=True
         )
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -2203,8 +2249,10 @@ class TestCmdDeployMountAndKver:
             return orig(self, epoch, build_path, kver, setup_source)
 
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -2240,8 +2288,10 @@ class TestCmdDeployMountAndKver:
 
         args = _deploy_args(vm="co1-perm", lustre_tree=str(build_path))
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm"),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -2795,8 +2845,10 @@ class TestCmdDeployOstCount:
         for k, v in flags.items():
             setattr(args, k, v)
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=_stub_tc()),
-            patch("ltvm_pkg.cli.deploy_to_vm") as deploy_mock,
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=_stub_tc()
+            ),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm") as deploy_mock,
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -3342,9 +3394,9 @@ class TestCmdDeployKernelConfig:
         vm.save()
         args = _deploy_args(vm="co1-kconfig", lustre_tree=str(build_path))
         with (
-            patch.object(cli_mod, "TargetConfig", return_value=tc),
+            patch.object(lustre_deploy, "TargetConfig", return_value=tc),
             patch(
-                "ltvm_pkg.cli.deploy_to_vm",
+                "ltvm_pkg.lustre_deploy.deploy_to_vm",
                 side_effect=RuntimeError("stop here"),
             ),
             patch(

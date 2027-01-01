@@ -1246,7 +1246,10 @@ def _neutralize_unmount_clients() -> object:
 
     tests/test_deploy.py covers it.
     """
-    with patch("ltvm_pkg.deploy.unmount_clients", new=_returns()):
+    with (
+        patch("ltvm_pkg.deploy.unmount_clients", new=_returns()),
+        patch("ltvm_pkg.lustre_deploy.unmount_clients", new=_returns()),
+    ):
         yield
 
 

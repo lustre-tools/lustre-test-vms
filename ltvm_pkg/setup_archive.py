@@ -462,91 +462,77 @@ def _deploy(
     nodes: list[Record],
     names: dict[str, str],
 ) -> None:
-    from time import time
-
     from . import lustre_mount, vm_cluster
-    from .deploy import deploy_to_vm
+    from .lustre_deploy import Shipment, record, send
     from .vm_commands import _os_family_for_vm
     from .vm_state import load_nodes
 
     fs = doc["filesystem"]
     made = load_nodes(name, doc["kind"])
-    cluster = None if made.single else made
     families = {}
-    records: dict[str, str] = {}
+    shipments: dict[str, Shipment] = {}
+    for node in nodes:
+        vm = VMInfo.load(names[node["id"]])
+        families[vm.name] = _os_family_for_vm(vm)
+        key = node["build"]
+        b = doc["builds"][key]
+        lustre = b["lustre"]
+        if lustre["kind"] == "image":
+            continue
+        if key in shipments:
+            shipments[key].vms.append(vm)
+            continue
+        base = root / "builds" / key
+        source = stage = base / "lustre"
+        if lustre["kind"] == "build":
+            source = base / "source"
+            stage = staging_path(
+                source,
+                b["target"],
+                arch=b["arch"],
+                kernel=b["kernel"],
+                variant=b["variant"],
+            )
+        zfs = base / "zfs" if lustre.get("zfs_version") else None
+        shipments[key] = Shipment([vm], stage, source, families[vm.name], zfs)
+    own = {}
+    if made.single:
+        own = {
+            "fstype": fs["backend"],
+            "ost_count": fs.get("ost_count", 0),
+            "lnet": True,
+            "lnet_required": fs["mounted"],
+        }
     with lustre_mount.working_on(made, "deploy"):
-        for node in nodes:
-            vm = VMInfo.load(names[node["id"]])
-            families[vm.name] = _os_family_for_vm(vm)
-            key = node["build"]
-            b = doc["builds"][key]
-            lustre = b["lustre"]
-            if lustre["kind"] == "image":
-                continue
-            base = root / "builds" / key
-            if lustre["kind"] == "build":
-                tree = base / "source"
-                stage = staging_path(
-                    tree,
-                    b["target"],
-                    arch=b["arch"],
-                    kernel=b["kernel"],
-                    variant=b["variant"],
+        send(made, list(shipments.values()), **own)
+        for key, s in shipments.items():
+            lustre = doc["builds"][key]["lustre"]
+            source = json.dumps(
+                dict(
+                    lustre=lustre,
+                    backend=fs["backend"],
+                    ost_count=fs.get("ost_count", 0),
+                    stage_id=deployed_id(s.staging),
+                    zfs_id=deployed_id(s.zfs) if s.zfs else "",
+                    packed=True,
+                    packed_source=tree_hash(s.source, source_files(s.source))
+                    if lustre["kind"] == "build"
+                    else "",
                 )
-            else:
-                tree = stage = base / "lustre"
-            deploy_to_vm(
-                vm,
-                stage,
-                os_family=families[vm.name],
-                zfs_staging=base / "zfs" if lustre.get("zfs_version") else None,
-                fstype=None if cluster else fs["backend"],
-                ost_count=None if cluster else fs.get("ost_count", 0),
-                lnet=not cluster,
-                lnet_required=not cluster and fs["mounted"],
             )
-            if key not in records:
-                records[key] = json.dumps(
-                    dict(
-                        lustre=lustre,
-                        backend=fs["backend"],
-                        ost_count=fs.get("ost_count", 0),
-                        stage_id=deployed_id(stage),
-                        zfs_id=deployed_id(base / "zfs")
-                        if lustre.get("zfs_version")
-                        else "",
-                        packed=True,
-                        packed_source=tree_hash(tree, source_files(tree))
-                        if lustre["kind"] == "build"
-                        else "",
-                    )
-                )
-            try:
-                vm.update_deploy(int(time()), str(tree), vm.kver, records[key])
-            except PermissionError:
-                print(
-                    f"Warning: {vm.name}: Lustre installed but deploy metadata "
-                    "could not be recorded. Run sudo -v before importing to record it.",
-                    file=sys.stderr,
-                )
-        if cluster:
+            record(s, source)
+        if not made.single:
             ip = fs.get("ip_family", "ipv4")
-            old = cluster.mdt_placement
-            placement = fs.get("mdt_placement", "round-robin")
-            cluster.mdt_placement = (
-                "" if placement == "round-robin" else placement
-            )
             vm_cluster._configure_cluster(
-                cluster,
-                cluster.get_nodes(),
+                made,
+                made.get_nodes(),
                 families,
                 vm_cluster._cluster_os_family(families),
                 fstype=fs["backend"],
-                lnet=vm_cluster.probe_mgs_lnet(cluster, ip),
+                lnet=vm_cluster.probe_mgs_lnet(made, ip),
                 ip_family=ip,
-                ost_count=fs.get("ost_count", 0),
-                ost_count_arg=fs.get("ost_count") or None,
-                recorded_placement=old,
+                ost_count=fs.get("ost_count") or None,
+                mdt_placement=fs.get("mdt_placement"),
                 prune=True,
                 fstypes=fs.get("backends"),
             )

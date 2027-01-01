@@ -536,13 +536,9 @@ class TestClusterDeployNeverPrompts:
     ) -> None:
         """The deploy itself succeeded on every node; an unrecordable
         LAST_DEPLOY must not abort the command (or prompt)."""
-        import argparse
-
-        from ltvm_pkg import vm_cluster
         from ltvm_pkg.vm_state import ClusterInfo
+        from tests import fake_deploy
 
-        for n in ("co3-mds", "co3-oss1"):
-            VMInfo(name=n, ip="10.0.0.5", os_id="rocky9", arch="x86_64").save()
         cluster = ClusterInfo(
             name="co3",
             nodes=[
@@ -550,38 +546,13 @@ class TestClusterDeployNeverPrompts:
                 {"name": "co3-oss1", "roles": ["oss"]},
             ],
         )
-        args = argparse.Namespace(
-            name="co3", lustre_source=str(tmp_path), mount=False
-        )
-
-        class _TC:
-            os_family = "rhel"
-
         with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(vm_cluster.subprocess, "run", return_value=_Ok()),
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
+            fake_deploy.faked(cluster, fake_deploy.node()),
             patch.object(
                 VMInfo, "update_deploy", side_effect=PermissionError("nope")
             ),
         ):
-            vm_cluster.cmd_cluster_deploy(args)
+            fake_deploy.deploy("co3", tmp_path)
 
         err = capsys.readouterr().err
         assert "not recorded" in err

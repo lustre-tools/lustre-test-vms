@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 from ltvm_pkg import (
-    deploy,
+    lustre_deploy,
     lustre_mount,
     setup_export,
     setup_import,
@@ -254,7 +254,7 @@ def test_staged_source(
     restored.name = "co7-restored"
     restored.save()
     stream = Mock()
-    monkeypatch.setattr(deploy, "deploy_to_vm", stream)
+    monkeypatch.setattr(lustre_deploy, "deploy_to_vm", stream)
     monkeypatch.setattr(
         lustre_mount, "working_on", lambda c, doing: nullcontext()
     )
@@ -362,7 +362,7 @@ def test_read_only_records(
     monkeypatch.setattr(vm_cluster, "_configure_cluster", configure)
     monkeypatch.setattr(vm_cluster, "probe_mgs_lnet", Mock())
     monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda vm: "rhel")
-    monkeypatch.setattr(deploy, "deploy_to_vm", Mock())
+    monkeypatch.setattr(lustre_deploy, "deploy_to_vm", Mock())
     monkeypatch.setattr(
         VMInfo, "update_deploy", Mock(side_effect=PermissionError)
     )
@@ -370,7 +370,7 @@ def test_read_only_records(
         doc, tmp_path, "co7", archive.validate(doc), {"vm": guest.name}
     )
     configure.assert_called_once()
-    assert "could not be recorded" in capsys.readouterr().err
+    assert "not recorded for co7-original" in capsys.readouterr().err
 
 
 def test_output_without_links(

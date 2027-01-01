@@ -1,7 +1,7 @@
 """Deploy Lustre staging tree to a running VM.
 
-Shared by single-node deploy (cli.py cmd_deploy) and
-multi-node cluster deploy (vm_cluster.py).
+lustre_deploy.py decides what to send, for one VM or a cluster's nodes, and
+calls deploy_to_vm() for each.
 """
 
 from __future__ import annotations
@@ -447,6 +447,7 @@ def deploy_to_vm(
     lnet: bool = False,
     lnet_required: bool = False,
     zfs_arc_max: str | None = None,
+    need_zfs: bool = False,
 ) -> None:
     """Stream a Lustre staging tree into a VM.
 
@@ -468,7 +469,9 @@ def deploy_to_vm(
        cannot work out fails the deploy only with ``lnet_required``
 
     A ZFS deploy also caps the ARC (configure_zfs_arc, ``zfs_arc_max``)
-    and turns off MMP's pool suspend (configure_zfs_mmp).
+    and turns off MMP's pool suspend (configure_zfs_mmp).  With
+    ``need_zfs`` a ``userspace_only`` one does, where the cluster block
+    puts the VM's targets on ZFS, and it refuses a VM without ZFS.
 
     Raises RuntimeError on failure.
     """
@@ -502,6 +505,7 @@ def deploy_to_vm(
                 lnet=lnet,
                 lnet_required=lnet_required,
                 zfs_arc_max=zfs_arc_max,
+                need_zfs=need_zfs or fstype == "zfs",
             )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
@@ -559,12 +563,13 @@ def _deploy_to_vm(
     ost_count: int | None,
     lnet: bool,
     lnet_required: bool,
-    zfs_arc_max: str | None = None,
+    zfs_arc_max: str | None,
+    need_zfs: bool,
 ) -> None:
     if not staging.is_dir():
         raise RuntimeError(f"Staging directory not found: {staging}")
 
-    if userspace_only and fstype == "zfs":
+    if userspace_only and need_zfs:
         require_zfs_modules(vm)
 
     session = vm_net.open_session(vm.ssh_host)
@@ -602,7 +607,7 @@ def _deploy_to_vm(
     if zfs_staging is not None and not userspace_only:
         retire_stale_zfs(vm)
 
-    if (zfs_staging is not None and not userspace_only) or fstype == "zfs":
+    if (zfs_staging is not None and not userspace_only) or need_zfs:
         configure_zfs_mmp(vm)
         configure_zfs_arc(vm, zfs_arc_max)
 

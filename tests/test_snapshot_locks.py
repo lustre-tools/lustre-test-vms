@@ -29,6 +29,7 @@ from ltvm_pkg import (
     vm_net,
 )
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests import fake_deploy
 
 
 @pytest.fixture
@@ -203,9 +204,6 @@ class TestClusterDeploy:
     """The nodes stay locked until the cluster record is written."""
 
     def _deploy(self, tmp_path: Path, configure: Any, **kw: Any) -> None:
-        class _TC:
-            os_family = "rhel"
-
         cluster = ClusterInfo(
             name="co5",
             nodes=[
@@ -213,44 +211,20 @@ class TestClusterDeploy:
                 {"name": "co5-c1", "roles": ["client"]},
             ],
         )
-        node = MagicMock(
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/5.14-rhel9.7/vmlinuz",
-            ip="10.0.0.5",
-        )
 
-        def deploy_one(name: str, *a: Any, **k: Any) -> Any:
-            # As deploy_to_vm does: the cluster deploy's own hold must
+        def deploy_to_vm(vm: VMInfo, *a: Any, **k: Any) -> None:
+            # As the real one does: the cluster deploy's own hold must
             # not refuse it.
-            with vm_claim.deploy_lock(name):
+            with vm_claim.deploy_lock(vm.name):
                 pass
-            return name, 0, ""
 
         with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(
-                vm_cluster.subprocess,
-                "run",
-                return_value=MagicMock(returncode=0),
-            ),
-            patch.object(
-                vm_cluster, "_deploy_one_node", side_effect=deploy_one
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
+            fake_deploy.faked(cluster, fake_deploy.node()) as fakes,
             patch.object(vm_cluster, "_configure_cluster", configure),
         ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co5",
-                    lustre_source=str(tmp_path),
-                    **{"mount": False, **kw},
-                )
-            )
+            fakes.sent.side_effect = deploy_to_vm
+            fake_deploy.deploy("co5", tmp_path, **kw)
+        assert fakes.sent.called
 
     def test_record_written_under_the_locks(self, tmp_path: Path) -> None:
         held: list[str] = []

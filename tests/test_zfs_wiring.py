@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -620,7 +621,7 @@ class TestCliFlagSemantics:
         """Run cmd_deploy with the build and the VM stubbed: whether it
         had Lustre built with ZFS, and the fstype it deployed.  The
         cluster's rule is in TestCmdClusterDeployFstype."""
-        from ltvm_pkg import cli
+        from ltvm_pkg import cli, lustre_deploy
         from ltvm_pkg.setup_source import deployed_id
         from ltvm_pkg.vm_state import VMInfo
         from tests import test_deploy as td
@@ -649,7 +650,7 @@ class TestCliFlagSemantics:
         def run(**flags: object) -> tuple[bool, str | None]:
             args = td._deploy_args(vm="co1-zfs", lustre_tree=str(tree))
             vars(args).update(flags)
-            with patch.object(cli, "deploy_to_vm") as sent:
+            with patch.object(lustre_deploy, "deploy_to_vm") as sent:
                 assert cli.cmd_deploy(args) == cli.EXIT_OK
 
             record = json.loads(VMInfo.load("co1-zfs").setup_source)
@@ -662,9 +663,11 @@ class TestCliFlagSemantics:
 
         with (
             patch("ltvm_pkg.vm_state.SOCKETS", tmp_path),
-            patch.object(cli, "TargetConfig", return_value=td._stub_tc()),
+            patch.object(
+                lustre_deploy, "TargetConfig", return_value=td._stub_tc()
+            ),
             patch.object(cli, "_gate_lustre_validation"),
-            patch("ltvm_pkg.cli.deploy.subprocess.run", side_effect=build),
+            patch.object(subprocess, "run", side_effect=build),
             patch(
                 "ltvm_pkg.lustre_deploy.refresh_staged_sources",
                 return_value=None,
@@ -743,8 +746,8 @@ class TestCliFlagSemantics:
 class TestUserspaceOnlyGuard:
     def test_zfs_with_userspace_only_is_refused(self) -> None:
         """--zfs ships modules, which --userspace-only does not."""
-        src = Path("ltvm_pkg/cli/deploy.py").read_text()
-        assert "if ship_zfs and userspace_only:" in src
+        src = Path("ltvm_pkg/lustre_deploy.py").read_text()
+        assert "if ship_zfs and a.userspace_only:" in src
         assert "incompatible" in src
 
     def test_fstype_zfs_needs_zfs_on_the_vm(self) -> None:
@@ -871,10 +874,8 @@ class TestZfsSourceWiring:
             assert ns.zfs_source == "/src/zfs", argv
 
     def test_deploy_builds_with_it(self) -> None:
-        src = Path("ltvm_pkg/cli/deploy.py").read_text()
-        assert 'build_cmd += ["--zfs-source", zfs_source]' in src
-        src = Path("ltvm_pkg/vm_cluster.py").read_text()
-        assert 'build_cmd += ["--zfs-source", zfs_source]' in src
+        src = Path("ltvm_pkg/lustre_deploy.py").read_text()
+        assert 'command += ["--zfs-source", o.zfs_source]' in src
 
 
 class TestZfsArcCap:
@@ -1103,30 +1104,16 @@ class TestZfsArcCap:
     def test_ldiskfs_leaves_it(self, tmp_path: Path) -> None:
         assert not self._deploy(tmp_path).called
 
-    def test_cluster_node_passes_it_on(self, tmp_path: Path) -> None:
-        node = MagicMock(
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/5.14-rhel9.7-5.14.0-611.55.1.el9_7/vmlinuz",
-        )
-        with (
-            patch.object(vc.VMInfo, "load", return_value=node),
-            patch.object(dp, "deploy_to_vm") as deploy,
-            patch.object(dp, "require_zfs_modules"),
-            patch.object(dp, "configure_zfs_mmp"),
-            patch.object(dp, "configure_zfs_arc") as arc,
-        ):
-            got = vc._deploy_one_node(
-                "co7-oss",
-                tmp_path,
-                userspace_only=True,
-                need_zfs=True,
-                zfs_arc_max="512M",
+    def test_userspace_only_on_a_zfs_clusters_server(
+        self, tmp_path: Path
+    ) -> None:
+        """Its block of cfg/local.sh says ZFS, not an --fstype."""
+        with patch.object(dp, "require_zfs_modules") as required:
+            arc = self._deploy(
+                tmp_path, userspace_only=True, need_zfs=True, zfs_arc_max="512M"
             )
-        assert got[1] == 0, got
-        assert arc.call_args.args == (node, "512M")
-        assert deploy.call_args.kwargs["zfs_arc_max"] == "512M"
+        required.assert_called_once()
+        assert arc.call_args.args[1] == "512M"
 
     def test_both_deploy_commands_take_the_flag(self) -> None:
 

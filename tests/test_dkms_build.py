@@ -118,5 +118,5 @@ def test_client_only_build_does_not_pull_in_zfs() -> None:
 
 
 def test_deploys_pass_it_to_the_build() -> None:
-    for f in ("ltvm_pkg/cli/deploy.py", "ltvm_pkg/vm_cluster.py"):
-        assert 'build_cmd += ["--dkms"]' in Path(f).read_text()
+    source = Path("ltvm_pkg/lustre_deploy.py").read_text()
+    assert 'command += ["--dkms"]' in source
