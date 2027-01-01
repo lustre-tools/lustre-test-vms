@@ -103,7 +103,20 @@ def children(
     monkeypatch.setattr(vm_cluster.subprocess, "run", fake.destroy)
     monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", _told([]))
     monkeypatch.setattr(vm_cluster, "_preflight_hosts", lambda *_a: None)
+    _host_memory(monkeypatch, 1 << 20)
     yield fake
+
+
+def _host_memory(
+    monkeypatch: pytest.MonkeyPatch, mb: int, overcommit: float = 1.0
+) -> None:
+    """A host with *mb* for its VMs and none running, whatever this one
+    has."""
+    budget = host_memory.MemoryBudget(mb, "MemTotal", 0, overcommit)
+    monkeypatch.setattr(host_memory, "memory_budget", lambda *_a: budget)
+    for name in ("_live_shortfall", "_cpu_shortfall"):
+        monkeypatch.setattr(admission, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(admission, "running_vm_memory", lambda **_kw: [])
 
 
 def _told(failed: list[str]) -> Callable[..., list[str]]:
@@ -297,11 +310,7 @@ def test_memory_is_checked_once_and_before_the_first_node(
     mem: int,
     fits: bool,
 ) -> None:
-    budget = host_memory.MemoryBudget(3000, "MemTotal", 0, overcommit)
-    monkeypatch.setattr(host_memory, "memory_budget", lambda *_a: budget)
-    for name in ("_live_shortfall", "_cpu_shortfall"):
-        monkeypatch.setattr(admission, name, lambda *_a, **_kw: None)
-    monkeypatch.setattr(admission, "running_vm_memory", lambda **_kw: [])
+    _host_memory(monkeypatch, 3000, overcommit)
     if fits:
         vm_cluster.cmd_cluster_create(_args(mem=mem))
         assert children.created == {"s1", "c1"}

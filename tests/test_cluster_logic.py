@@ -1472,6 +1472,11 @@ class TestNodeVariants:
             patch.object(
                 vm_cluster, "_distribute_cluster_hosts", return_value=[]
             ),
+            patch.object(
+                vm_cluster,
+                "room_for",
+                return_value=contextlib.nullcontext(),
+            ),
         ):
             vm_cluster.cmd_cluster_create(args)
         assert got == {"g-mds1": "base", "g-c1": "selinux", "g-c2": "selinux"}
