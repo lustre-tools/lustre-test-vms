@@ -13,10 +13,23 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import bisect as bi
-from ltvm_pkg import suite_plan, suite_run
+from ltvm_pkg import (
+    queue_base,
+    queue_command,
+    queue_control,
+    queue_watch,
+    suite_plan,
+    suite_results,
+    suite_run,
+)
+from ltvm_pkg import suite_flake as sf
 from ltvm_pkg.bisect_search import FAIL, PASS
+from tests.ltvm_script import load_ltvm
 from tests.test_bisect import Fake
+from tests.test_suite_flake import FakeOps as FarmOps
+from tests.test_suite_flake import Guest, guest  # noqa: F401
 from tests.test_suite_plan import results_yml
+from tests.test_suite_queue import FakeOps, _pass
 
 WRITTEN = Path(__file__).parent / "fixtures" / "written_by"
 
@@ -48,6 +61,79 @@ def test_the_timing_store_keeps_its_times(
         "1": [3],
         "27a": [40],
     }
+
+
+class TestQueue:
+    def test_it_is_shown(self, tmp_path: Path, capsys: Any) -> None:
+        qdir = copy("queue", tmp_path)
+        assert queue_control.cmd_queue_status(str(qdir), True) == 0
+        jobs = json.loads(capsys.readouterr().out)["jobs"]
+        assert {k: n for k, n in jobs.items() if n} == {
+            "total": 2,
+            "waiting": 1,
+            "running": 1,
+        }
+        doc = suite_results.document(qdir)
+        assert doc["session"]["status"] != "PASS"
+
+    def test_it_is_resumed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    ) -> None:
+        qdir = copy("queue", tmp_path)
+        cfg = json.loads((qdir / queue_base.STATE).read_text())["config"]
+        ops = FakeOps({"sanity.1of2": [_pass(["3"])]})
+        ops.cfg = cfg
+        ops.vms = {"tt-q1"}
+        ops.runs["sanity.2of2.20270101-124635"] = ("tt-q1", _pass(["4", "5"]))
+        monkeypatch.setattr(queue_command, "Ops", lambda cfg, qdir: ops)
+        monkeypatch.setattr(queue_watch.QueueWatch, "for_queue", lambda q: None)
+        monkeypatch.setattr(
+            queue_watch.DiskWatch,
+            "for_queue",
+            lambda q: queue_watch.DiskWatch(q, 0),
+        )
+        args = (
+            load_ltvm()
+            .build_parser()
+            .parse_args(["suite", "queue", "--resume", str(qdir), "--json"])
+        )
+        # A subtest crashed.
+        assert queue_command.cmd_suite_queue(args) == 1
+        summary = json.loads(capsys.readouterr().out)
+        first, second = summary["jobs"]
+        assert [a["verdict"] for a in first["attempts"]] == ["crash", "done"]
+        assert [a["verdict"] for a in second["attempts"]] == ["done"]
+        assert [(f["name"], f["status"]) for f in summary["failures"]] == [
+            ("test_2", "unfinished")
+        ]
+
+
+class TestFarm:
+    def test_it_is_shown(self, tmp_path: Path, capsys: Any) -> None:
+        fdir = copy("farm", tmp_path)
+        then = json.loads((fdir / sf.SUMMARY).read_text())
+        assert sf.cmd_status(str(fdir), True) == 0
+        now = json.loads(capsys.readouterr().out)
+        assert sf.cmd_collect(str(fdir), True) == 0
+        assert json.loads((fdir / sf.SUMMARY).read_text()) == now
+        assert now.pop("runner_alive") is False
+        assert now == then
+
+    def test_it_is_released(
+        self,
+        tmp_path: Path,
+        guest: Guest,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fdir = copy("farm", tmp_path)
+        ops = FarmOps(sf.load(fdir)["config"], fdir, guest)
+        ops.vms = {"ltvmf1"}
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
+        assert sf.cmd_thaw(str(fdir), False) == 0
+        assert guest.thawed == [["ltvmf1"]]
+        assert sf.cmd_release(str(fdir), False) == 0
+        assert ops.vms == set()
+        assert sf.load(fdir)["workers"]["ltvmf1"]["state"] == sf.RELEASED
 
 
 class TestBisect:

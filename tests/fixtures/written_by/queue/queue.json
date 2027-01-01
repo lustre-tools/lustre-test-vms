@@ -1,0 +1,356 @@
+{
+ "version": 1,
+ "config": {
+  "vcpus": null,
+  "mem": null,
+  "prefix": "tt-q",
+  "resource_target": 85.0,
+  "max_vms": 1,
+  "lustre_tree": "@ROOT@/tree",
+  "image_lustre": null,
+  "target": "rocky9",
+  "kernel": null,
+  "mdt_disks": null,
+  "ost_disks": null,
+  "disk_size": null,
+  "root_size": null,
+  "disk_cache": null,
+  "no_ksm": false,
+  "create_opts": [],
+  "deploy_opts": [],
+  "zfs": false,
+  "explicit_chunk": false,
+  "chunk_minutes": 40.0,
+  "target_minutes": null,
+  "slow": false,
+  "keep_mounted": true,
+  "debug_logs": false,
+  "full_results": false,
+  "short_timeouts": false,
+  "real_nids": false,
+  "snapshots": false,
+  "fork": false,
+  "wait_census": false,
+  "job_timeout": 90.0,
+  "hang_minutes": null,
+  "create_wait": 1800,
+  "max_clusters": null,
+  "placed_skips_fail": false,
+  "require": "pass",
+  "weight": 1.0,
+  "disk_floor": null,
+  "cluster_create_opts": [],
+  "cluster_deploy_opts": [],
+  "shapes": {
+   "single": {
+    "kind": "single",
+    "vcpus": 4,
+    "mem": 1792,
+    "mdts": 2,
+    "osts": 4,
+    "mgs": 0,
+    "fs2": 0,
+    "nics": 1,
+    "slow": 0,
+    "selinux": 0,
+    "target": "",
+    "variant": "",
+    "ost_pi": "",
+    "zfs": 0,
+    "numa": 1,
+    "cgroup1": 0,
+    "rdma": 0,
+    "disk": ""
+   },
+   "cluster": {
+    "kind": "cluster",
+    "mds": 1,
+    "oss": 1,
+    "clients": 2,
+    "mdts": 2,
+    "osts": 4,
+    "vcpus": 4,
+    "mem": 1536,
+    "disk": "3G",
+    "mgs": "combined",
+    "failover": "",
+    "mdt_placement": "round-robin",
+    "servers": "separate",
+    "nics": 1,
+    "slow": 0,
+    "ipv6": 0,
+    "selinux": 0,
+    "ssk": 0,
+    "krb5": 0,
+    "target": "",
+    "variant": "",
+    "server_target": "",
+    "server_kernel": "",
+    "server_variant": "",
+    "mds_target": "",
+    "mds_kernel": "",
+    "mds_variant": "",
+    "oss_target": "",
+    "oss_kernel": "",
+    "oss_variant": "",
+    "mgs_target": "",
+    "mgs_kernel": "",
+    "mgs_variant": "",
+    "run_from": "",
+    "interop": "",
+    "ost_pi": "",
+    "zfs": 0,
+    "mdt_fs": "",
+    "ost_fs": "",
+    "mgt_fs": "",
+    "rdma": 0
+   }
+  },
+  "default_shape": "single",
+  "owner": "suite-queue:@ROOT@/queue"
+ },
+ "jobs": [
+  {
+   "id": "sanity.1of2",
+   "tag": "sanity",
+   "kind": "single",
+   "suite": "sanity",
+   "env": [],
+   "tests": [
+    "1",
+    "2",
+    "3"
+   ],
+   "only": [
+    "3"
+   ],
+   "weights": {
+    "1": 10.0,
+    "2": 10.0,
+    "3": 10.0
+   },
+   "est": 56,
+   "sources": {
+    "default": 3
+   },
+   "state": "pending",
+   "attempts": [
+    {
+     "n": 1,
+     "vm": "tt-q1",
+     "shape": "single",
+     "run_id": "sanity.1of2.20270101-124635",
+     "only": [
+      "1",
+      "2",
+      "3"
+     ],
+     "started": 1798829195.776754,
+     "ended": 1798829195.7919452,
+     "verdict": "crash",
+     "dest": "jobs/sanity.1of2",
+     "start": {
+      "from": "format"
+     },
+     "console": {},
+     "rebooted": [
+      "tt-q1"
+     ],
+     "ending": true,
+     "resource_kind": "ordinary",
+     "resource_usage": {},
+     "collected": true,
+     "rc": null,
+     "counts": {
+      "PASS": 1
+     },
+     "interrupted": "2"
+    }
+   ],
+   "vm": null,
+   "setup": 46.0
+  },
+  {
+   "id": "sanity.2of2",
+   "tag": "sanity",
+   "kind": "single",
+   "suite": "sanity",
+   "env": [],
+   "tests": [
+    "4",
+    "5"
+   ],
+   "only": [
+    "4",
+    "5"
+   ],
+   "weights": {
+    "4": 10.0,
+    "5": 10.0
+   },
+   "est": 60,
+   "sources": {
+    "default": 2
+   },
+   "state": "running",
+   "attempts": [
+    {
+     "n": 1,
+     "vm": "tt-q1",
+     "shape": "single",
+     "run_id": "sanity.2of2.20270101-124635",
+     "only": [
+      "4",
+      "5"
+     ],
+     "started": 1798829195.883742,
+     "ended": null,
+     "verdict": null,
+     "dest": "jobs/sanity.2of2",
+     "start": {
+      "from": "format"
+     },
+     "console": {},
+     "resource_samples": [
+      {
+       "t": 276228.531367169
+      }
+     ]
+    }
+   ],
+   "vm": "tt-q1"
+  }
+ ],
+ "vms": [
+  {
+   "name": "tt-q1",
+   "index": 1,
+   "shape": "single",
+   "kind": "single",
+   "nodes": 1,
+   "created": 1798829195.7345598,
+   "booted": 1798829195.7683704,
+   "up": 1798829195.7724504,
+   "destroyed": 1798829195.8004193,
+   "vcpus": 2,
+   "mem": 3072,
+   "result": "done",
+   "waiting": null,
+   "waits": {},
+   "resource_nodes": [
+    "tt-q1"
+   ],
+   "resource_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ],
+    "memory": [
+     720,
+     240.0,
+     1792
+    ]
+   },
+   "disk_estimate": [
+    939524096,
+    1829349949
+   ],
+   "disk_capacity": [
+    8740929536,
+    3145728000
+   ],
+   "disk_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ]
+   },
+   "disk_admitted": true,
+   "mounted": null,
+   "ran": true,
+   "at_snapshot": false,
+   "crash_dest": "jobs/sanity.1of2"
+  },
+  {
+   "name": "tt-q1",
+   "index": 1,
+   "shape": "single",
+   "kind": "single",
+   "nodes": 1,
+   "created": 1798829195.8405788,
+   "booted": 1798829195.8761477,
+   "up": 1798829195.880135,
+   "destroyed": null,
+   "vcpus": 2,
+   "mem": 3072,
+   "result": "up",
+   "waiting": null,
+   "waits": {},
+   "resource_nodes": [
+    "tt-q1"
+   ],
+   "resource_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ],
+    "memory": [
+     720,
+     240.0,
+     1792
+    ]
+   },
+   "disk_estimate": [
+    939524096,
+    1829349949
+   ],
+   "disk_capacity": [
+    8740929536,
+    3145728000
+   ],
+   "disk_forecast": {
+    "root": [
+     536870912,
+     134217728.0,
+     536870912
+    ],
+    "data": [
+     843055104.0,
+     328764948.03566253,
+     843055104.0
+    ]
+   },
+   "disk_admitted": true,
+   "mounted": null,
+   "ran": true,
+   "at_snapshot": false
+  }
+ ],
+ "started": 1798829194.4069042,
+ "finished": null,
+ "short": {
+  "reasons": {
+   "limit": "2 single machines, limit 1"
+  },
+  "since": 1798829195.7309391,
+  "logged": false
+ }
+}

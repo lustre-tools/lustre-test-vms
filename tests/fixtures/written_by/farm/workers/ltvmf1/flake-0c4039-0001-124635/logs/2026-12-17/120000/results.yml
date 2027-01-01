@@ -1,0 +1,13 @@
+Tests:
+-
+        name: sanity
+        submission: Thu Dec 17 12:00:00 UTC 2026
+        SubTests:
+        -
+            name: test_56x
+            status: PASS
+            duration: 3
+        -
+            name: test_56x
+            status: FAIL
+            duration: 4
