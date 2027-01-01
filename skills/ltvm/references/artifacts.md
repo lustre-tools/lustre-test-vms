@@ -18,6 +18,14 @@ caught up (`ltvm target fetch <target> --dry-run` says what it would
 take). A release rebuilt for the same kernel version (new config or
 image) makes fetch stop and ask for `--replace`.
 
+A VM's root disk needs the image the VM was created from. So
+`target fetch --replace`, `target clean` and `target delete` refuse
+while a VM uses what they would remove, and name the VMs. Destroy the
+ones nobody needs, then run the command again. Overriding it
+(`--force`, or `--break-vms` for fetch) leaves the stopped VMs
+unusable, so do that only for your own VMs; nothing overrides a running
+VM.
+
 ## Which kernel an image and a VM go with
 
 Images are per-kernel. A target with two kernels has an image for each,

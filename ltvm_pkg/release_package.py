@@ -1797,6 +1797,7 @@ def fetch_target(
     output_base: str | Path,
     arch: str = "x86_64",
     variant: str = DEFAULT_VARIANT,
+    check: Callable[[], None] = lambda: None,
     clear: Callable[[], None] = lambda: None,
 ) -> Path:
     """Download and extract a split-asset release.
@@ -1807,6 +1808,8 @@ def fetch_target(
 
     ``clear`` removes what the release replaces.  It runs once every
     asset is unpacked, so a fetch that fails before then costs nothing.
+    ``check`` runs just before anything local changes, under the same
+    lock, and raises if it must not.
 
     The build container is ``podman load``-ed so ``ltvm build lustre``
     can find it.
@@ -1903,6 +1906,7 @@ def fetch_target(
             # sees one asset of this release beside another's old one.
             # Podman first: it can fail while the old release is whole.
             with artifact_lock.replacing(arch_dir):
+                check()
                 if ref is None:
                     ref = load_container_archive(archive, tag)
                 else:

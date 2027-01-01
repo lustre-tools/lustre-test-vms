@@ -47,8 +47,12 @@ import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import site_config
+
+if TYPE_CHECKING:
+    from .artifact_users import Use, Users
 
 ENV = "LTVM_ARTIFACTS_DIR"
 SECTION = "storage"
@@ -300,28 +304,31 @@ def archived_links(path: Path) -> list[tuple[Path, Path]]:
     """(link, real dir) for each archived arch dir at or under *path*.
 
     *path* is ``<hot>/<target>/<arch>`` or ``<hot>/<target>``.  Only
-    links into the cold directory count: a link somewhere else was not
-    made by archive, and deleting what it points at is not ltvm's call.
-    A directory this user cannot read, such as lost+found when hot is
-    a filesystem of its own, holds nothing archive made.
+    the links that archive makes count, from an arch directory to the
+    same place under the cold one: deleting what any other link points at
+    is not ltvm's call.  A directory this user cannot read, such as
+    lost+found when hot is a filesystem of its own, holds nothing archive
+    made.
     """
     try:
-        cold = os.path.realpath(cold_root())
-    except StorageError:
+        cold = cold_root()
+        depth = len(path.relative_to(hot_root()).parts)
+        entries = sorted(path.iterdir()) if depth == 1 else [path]
+    except (StorageError, ValueError, OSError):
         return []
-    if path.is_symlink():
-        candidates = [path]
-    elif path.is_dir():
-        try:
-            candidates = sorted(p for p in path.iterdir() if p.is_symlink())
-        except OSError:
-            return []
-    else:
+    if depth > 2 or (depth == 1 and path.is_symlink()):
         return []
     out = []
-    for link in candidates:
-        real = os.path.realpath(link)
-        if os.path.isdir(real) and _under(real, cold):
+    for link in entries:
+        there = cold / link.parent.name / link.name
+        real = os.path.realpath(there)
+        if (
+            link.is_symlink()
+            and os.path.realpath(link) == real
+            and there.is_dir()
+            and not there.is_symlink()
+            and _under(real, os.path.realpath(cold))
+        ):
             out.append((link, Path(real)))
     return out
 
@@ -679,77 +686,6 @@ def relocate(
 
 
 # ------------------------------------------------------------------
-# VMs that use a tree
-# ------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class VMRef:
-    """One path a VM uses: its .info IMAGE or KERNEL, or its backing file."""
-
-    vm: str
-    running: bool
-    what: str  # "IMAGE", "KERNEL" or "backing file"
-    path: str
-    overlay: Path | None = None
-    has_info: bool = True
-
-
-def _vm_running(vm: object) -> bool:
-    from .qemu_run import is_running
-
-    try:
-        return bool(is_running(vm))  # type: ignore[arg-type]
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def vm_references() -> list[VMRef]:
-    """Every artifact path a VM on this host uses."""
-    from . import image_store, vm_state
-
-    refs: list[VMRef] = []
-    names = vm_state.VMInfo.all_names()
-    for name in names:
-        try:
-            vm = vm_state.VMInfo.load(name)
-        except (vm_state.VMNotFound, ValueError, OSError):
-            continue
-        running = _vm_running(vm)
-        if vm.image:
-            refs.append(VMRef(name, running, "IMAGE", vm.image))
-        if vm.kernel:
-            refs.append(VMRef(name, running, "KERNEL", vm.kernel))
-        backing = image_store.overlay_backing_file(vm.overlay_path)
-        if backing is not None:
-            refs.append(
-                VMRef(
-                    name, running, "backing file", str(backing), vm.overlay_path
-                )
-            )
-    try:
-        overlays = sorted(vm_state.OVERLAYS.glob("*.qcow2"))
-    except OSError:
-        overlays = []
-    for overlay in overlays:
-        if overlay.stem in names:
-            continue
-        backing = image_store.overlay_backing_file(overlay)
-        if backing is not None:
-            refs.append(
-                VMRef(
-                    overlay.stem,
-                    False,
-                    "backing file",
-                    str(backing),
-                    overlay,
-                    has_info=False,
-                )
-            )
-    return refs
-
-
-# ------------------------------------------------------------------
 # archive / restore
 # ------------------------------------------------------------------
 
@@ -763,9 +699,9 @@ class Move:
     src: Path  # what moves: hot on archive, cold on restore
     dest: Path
     bytes: int = 0
-    refs: list[VMRef] = field(default_factory=list)
+    refs: list[Use] = field(default_factory=list)
     # (ref, new path) for references a restore would leave dangling.
-    repoint: list[tuple[VMRef, str]] = field(default_factory=list)
+    repoint: list[tuple[Use, str]] = field(default_factory=list)
     warning: str | None = None
 
 
@@ -844,8 +780,8 @@ def _plan(target: str, arch: str | None, *, to_cold: bool) -> list[Move]:
     return moves
 
 
-def _match_refs(moves: list[Move], refs: list[VMRef], *, to_cold: bool) -> None:
-    """Attach to each move the VM references into it.
+def _match_refs(moves: list[Move], users: Users, *, to_cold: bool) -> None:
+    """Attach to each move what uses the tree it moves.
 
     A reference spelled through the hot path keeps working either way:
     archive leaves a symlink there and restore puts the tree back.  One
@@ -853,48 +789,31 @@ def _match_refs(moves: list[Move], refs: list[VMRef], *, to_cold: bool) -> None:
     stops working on restore and is what --force repoints.
     """
     for m in moves:
-        real_src = os.path.realpath(m.src)
-        for ref in refs:
-            via_hot = _under(ref.path, m.hot)
-            via_cold = _under(ref.path, m.cold)
-            real = os.path.realpath(ref.path)
-            if not (via_hot or via_cold or _under(real, real_src)):
+        m.refs = users.under(m.hot, m.cold)
+        for ref in m.refs:
+            if to_cold or ref.template or _under(ref.path, m.hot):
                 continue
-            m.refs.append(ref)
-            if to_cold or via_hot:
-                continue
-            if via_cold:
+            if _under(ref.path, m.cold):
                 rel = os.path.relpath(os.path.normpath(ref.path), m.cold)
             else:
-                rel = os.path.relpath(real, real_src)
+                rel = os.path.relpath(ref.real, os.path.realpath(m.src))
             m.repoint.append((ref, str(m.hot / rel)))
 
 
-def _refusal(moves: list[Move], *, force: bool, to_cold: bool) -> str | None:
-    running = sorted({r.vm for m in moves for r in m.refs if r.running})
-    if running:
-        return (
-            f"VMs running on these artifacts: {', '.join(running)}.  "
-            f"Stop them first (ltvm stop <vm>); a running VM is never "
-            f"moved under, --force included."
-        )
-    users = sorted({r.vm for m in moves for r in m.refs})
-    if users and not force:
-        lines = [f"VMs use these artifacts: {', '.join(users)}"]
-        for m in moves:
-            for r in m.refs:
-                lines.append(f"  {r.vm}: {r.what} {r.path}")
-        if to_cold:
-            lines.append(
-                "--force archives anyway: the VMs keep working through the "
-                "symlink left at the old path, reading from cold storage."
-            )
-        else:
-            lines.append(
-                "--force restores anyway, repointing any VM that names a "
-                "cold path (its .info and its overlay's backing file)."
-            )
-        return "\n".join(lines)
+def _refusal(
+    moves: list[Move], users: Users, *, force: bool, to_cold: bool
+) -> str | None:
+    refusal = users.refusal(
+        *(p for m in moves for p in (m.hot, m.cold)),
+        force=force,
+        forced="--force archives anyway: the VMs keep working through the "
+        "symlink left at the old path, reading from cold storage."
+        if to_cold
+        else "--force restores anyway, repointing any VM that names a "
+        "cold path (its .info and its overlay's backing file).",
+    )
+    if refusal:
+        return refusal
     for m in moves:
         for ref, _new in m.repoint:
             if ref.what == "backing file" and ref.overlay is not None:
@@ -905,14 +824,22 @@ def _refusal(moves: list[Move], *, force: bool, to_cold: bool) -> str | None:
                         f"cannot be repointed; ask its owner to run the "
                         f"restore"
                     )
+            elif ref.what != "backing file":
+                try:
+                    _repoint(ref, ref.path)
+                except Exception as e:  # noqa: BLE001
+                    return (
+                        f"{ref.vm}'s record names {ref.path} and cannot be "
+                        f"repointed ({e}); ask its owner to run the restore"
+                    )
     return None
 
 
-def _repoint(ref: VMRef, new: str) -> None:
-    from . import vm_state
+def _repoint(ref: Use, new: str) -> None:
+    from . import artifact_users, vm_state
 
     if ref.what in ("IMAGE", "KERNEL"):
-        vm = vm_state.VMInfo.load(ref.vm)
+        vm = artifact_users.record(ref.vm)
         vm._update_fields({ref.what: new}, noninteractive=True)
         return
     assert ref.overlay is not None
@@ -967,9 +894,12 @@ def move_target(
     StorageError when nothing was moved; returns the moves, each with a
     warning when something after the switch went wrong.
     """
+    from . import artifact_users
+
     moves = _plan(target, arch, to_cold=to_cold)
-    _match_refs(moves, vm_references(), to_cold=to_cold)
-    refusal = _refusal(moves, force=force, to_cold=to_cold)
+    users = artifact_users.scan()
+    _match_refs(moves, users, to_cold=to_cold)
+    refusal = _refusal(moves, users, force=force, to_cold=to_cold)
     if refusal:
         raise StorageError(refusal)
 

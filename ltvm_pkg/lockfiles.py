@@ -97,24 +97,30 @@ def lock_file(
         yield
 
 
-def _taken(fd: int) -> bool:
+def _taken(fd: int, op: int = fcntl.LOCK_SH) -> bool:
     """Whether someone else has *fd*'s file locked.  Without an answer
     (ENOLCK) it counts as locked: nothing is removed on a guess."""
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, op | fcntl.LOCK_NB)
     except OSError:
         return True
     return False
 
 
-def is_locked(path: Path) -> bool:
-    """Whether a live process has *path* locked."""
+def is_locked(
+    path: Path, op: int = fcntl.LOCK_SH, *, unknown: bool = False
+) -> bool:
+    """Whether a live process has *path* locked, or with LOCK_EX as *op*
+    whether one has it locked shared or not.  *unknown* is the answer for
+    a file that is there and cannot be opened."""
     try:
         fd = os.open(path, _READ)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return unknown
     try:
-        return _taken(fd)
+        return _taken(fd, op)
     finally:
         os.close(fd)
 

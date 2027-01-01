@@ -88,9 +88,10 @@ def _path(name: str) -> Path:
     return vm_state.SOCKETS / f".{name}.launch.lock"
 
 
-def held(name: str) -> bool:
-    """Whether a live process is starting VM *name*."""
-    return lockfiles.is_locked(_path(name))
+def held(name: str, *, unknown: bool = False) -> bool:
+    """Whether a live process is starting VM *name*.  *unknown* is the
+    answer when this user may not look."""
+    return lockfiles.is_locked(_path(name), unknown=unknown)
 
 
 def _try(path: Path) -> int | None:

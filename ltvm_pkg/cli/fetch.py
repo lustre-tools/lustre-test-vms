@@ -26,7 +26,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from ltvm_pkg.cli.shared_args import ParentParsers, Subparsers, _add_target_arg
+from ltvm_pkg.cli.shared_args import (
+    ParentParsers,
+    Subparsers,
+    _add_target_arg,
+    add_force_removal_arg,
+)
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -1282,6 +1287,23 @@ def _fetch(args: argparse.Namespace) -> int:
     # reports the resolved URL.  A duplicate block used to sit here and
     # was dead code -- mypy flagged it as unreachable.)
 
+    def in_use() -> str | None:
+        """Why what --replace removes must stay.  --force does not answer
+        it: that one asks for the same release again."""
+        from ltvm_pkg.artifact_users import removal_refusal
+
+        if not replace:
+            return None
+        return removal_refusal(
+            *_replace_scope(target, arch, fetch_kver, variant),
+            force=bool(getattr(args, "break_vms", False)),
+            flag="--break-vms",
+        )
+
+    refusal = in_use()
+    if refusal:
+        return _error(refusal, use_json)
+
     # What is on disk is not this release whole: whatever completes it
     # later, this tag must not vouch for it.
     if missing or not replace:
@@ -1290,6 +1312,11 @@ def _fetch(args: argparse.Namespace) -> int:
     import shutil as _shutil
 
     aside: list[Path] = []
+
+    def check() -> None:
+        """Raise if a VM has come to use what clear() would remove."""
+        if refusal := in_use():
+            raise RuntimeError(refusal)
 
     def clear() -> None:
         """Remove what --replace replaces: called by fetch_target once
@@ -1344,6 +1371,7 @@ def _fetch(args: argparse.Namespace) -> int:
             ARTIFACTS_DIR,
             arch=arch,
             variant=variant,
+            check=check,
             clear=clear,
         )
         # Record the release tag so repeat fetches are instant
@@ -2807,74 +2835,13 @@ def cmd_delete(args: argparse.Namespace) -> int:
     """
     import ltvm_pkg.cli as _cli
 
+    if not getattr(args, "remote", False):
+        from ltvm_pkg.cli.build import remove_artifacts
+
+        return remove_artifacts(args, ask=True)
+
     use_json = args.json
-    remote = bool(getattr(args, "remote", False))
     yes = bool(getattr(args, "yes", False))
-
-    if not remote:
-        from ltvm_pkg.cli.build import (
-            cmd_clean as _cmd_clean,
-        )
-        from ltvm_pkg.paths import dir_size_bytes, format_bytes
-        from ltvm_pkg.target_config import ARTIFACTS_DIR
-
-        target = args.target
-        all_arches = bool(getattr(args, "all_arches", False))
-        arch_flag = resolve_arch(args, target)
-        tc, err = _load_target(target, use_json, arch=arch_flag)
-        if err is not None:
-            return err
-        assert tc is not None
-        if all_arches and getattr(args, "arch", None):
-            return _error(
-                "--arch and --all-arches are mutually exclusive", use_json
-            )
-        preview_paths = (
-            [ARTIFACTS_DIR / target]
-            if all_arches
-            else [ARTIFACTS_DIR / target / tc.arch]
-        )
-        existing = [(p, dir_size_bytes(p)) for p in preview_paths if p.exists()]
-        if not existing:
-            # Nothing to confirm, so hand straight to _cmd_clean: it
-            # reports an absent path in BOTH modes (a `wiped` entry with
-            # removed=false under --json, "nothing to clean at <p>"
-            # otherwise).  This branch used to print plain text
-            # unconditionally -- the one path in cmd_delete that did --
-            # so `target delete --json` emitted a bare sentence on
-            # stdout and exit 0 where every other path emits an
-            # envelope.
-            return _cmd_clean(args)
-        if not use_json:
-            from ltvm_pkg.cli.util import _print_target_header
-
-            _print_target_header(
-                tc,
-                kernel=getattr(args, "kernel", None),
-                variant=getattr(args, "variant", None) or "base",
-                action="Deleting",
-            )
-            for p, sz in existing:
-                print(f"  {p} ({format_bytes(sz)})")
-            total = sum(sz for _, sz in existing)
-            print(f"  total: {format_bytes(total)}")
-        if not yes:
-            if use_json:
-                return _error(
-                    "--yes required to delete in --json mode",
-                    use_json,
-                    hint=f"Would delete: "
-                    f"{', '.join(str(p) for p, _ in existing)}",
-                )
-            try:
-                reply = input("Proceed? [y/N]: ").strip().lower()
-            except EOFError:
-                reply = ""
-            if reply not in ("y", "yes"):
-                print("aborted")
-                return EXIT_ERROR
-        return _cmd_clean(args)
-
     target = args.target
     if not target:
         return _error("target required for --remote delete", use_json)
@@ -3045,6 +3012,7 @@ def add_delete_parser(
         default=False,
         help="(--remote) Also delete the git tag",
     )
+    add_force_removal_arg(tdp)
     tdp.add_argument(
         "-y",
         "--yes",
@@ -3101,6 +3069,14 @@ def add_fetch_parser(
         action="store_true",
         help="With --replace, re-fetch even when the local tag "
         "already matches the remote release.",
+    )
+    tfp.add_argument(
+        "--break-vms",
+        dest="break_vms",
+        action="store_true",
+        help="With --replace, go ahead even though stopped VMs use the "
+        "image or kernel it removes: those VMs can never be started "
+        "again.  Never under a running VM.",
     )
     _tfp_variant = tfp.add_argument(
         "--variant",
