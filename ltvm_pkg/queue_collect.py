@@ -19,6 +19,7 @@ from . import (
     mount_state,
     queue_base,
     random_order,
+    run_end,
     run_record,
     suite_plan,
     suite_require,
@@ -72,11 +73,7 @@ def result_entries(
     for path in paths:
         for suite in suite_run.read_results(path):
             for row in suite["subtests"]:
-                yield {
-                    "suite": suite["name"],
-                    **row,
-                    "name": subname(row["name"]),
-                }
+                yield {"suite": suite["name"], **row}
 
 
 def result_rows(
@@ -85,7 +82,7 @@ def result_rows(
     """(subtest, status) for every row of the results under *dest*, with
     *nested* those of the inner suite alone."""
     return [
-        (t["name"], t.get("status"))
+        (subname(t["name"]), t.get("status"))
         for t in result_entries(dest, timewarp=timewarp)
         if not nested or t.get("within")
     ]
@@ -103,50 +100,46 @@ def collected_done(dest: Path) -> tuple[bool, int | None]:
     return True, int(m[1]) if m else None
 
 
-def remainder(
-    qdir: Path,
-    cfg: dict[str, Any],
-    job: Job,
-    att: dict[str, Any],
-    rows: list[tuple[str, str | None]],
-    current: str | None,
-    verdict: str,
-) -> tuple[list[str], str | None]:
-    """The subtests that an attempt did not start, and the one its run
-    was in.  None are left of a run that got to no subtest, or that
-    ended by itself: it had its go at all of them."""
+def what_ran(
+    qdir: Path, job: Job, att: dict[str, Any], live: log_cuts.Cuts | None = None
+) -> run_end.Seen:
+    """What the attempt was seen to do, from what was copied back of it
+    and *live*, what the runner saw."""
+    found = []
+    rows: list[run_end.Row] = []
+    if dest := att.get("dest"):
+        rows = [
+            (subname(t["name"]), t.get("status"))
+            for t in result_entries(
+                qdir / dest, timewarp=bool(att.get("timewarp_requested"))
+            )
+            # A suite that runs inside one of the job's own subtests, or
+            # a stray results.yml, says nothing of the job's.
+            if (
+                t.get("within")
+                if job.outer
+                else t["suite"] == job.suite and not t.get("within")
+            )
+        ]
+    if where := dest or att.get("diagnostics"):
+        found = run_end.logs(qdir / where, str(att.get("run_id") or ""))
+    only = bool(att.get("only") or job.outer)
+    return run_end.look(
+        found + ([live] if live else []),
+        job.suite,
+        rows,
+        run_end.rounds(job.env or [], job.suite, only),
+    )
+
+
+def left_to_run(
+    cfg: dict[str, Any], job: Job, att: dict[str, Any], began: frozenset[str]
+) -> list[str]:
+    """The planned subtests after the furthest that *began*.  None are
+    left of a run that got to no subtest."""
     tests = run_order(cfg, job, att.get("only") or job.tests) or []
-    cut_off = verdict in CUT_OFF or (verdict == "cleanup-failed" and rows)
-    if not cut_off:
-        return [], None
-    recorded = dict(rows)
-    where = att.get("dest") or att.get("diagnostics")
-    begun = log_cuts.started_in(qdir / where, job.suite) if where else []
-    started = {*recorded, current, *begun}
-    last = max((i for i, t in enumerate(tests) if t in started), default=-1)
-    if last >= 0:
-        inside, rest = tests[last], tests[last + 1 :]
-    else:
-        # ltvm bisect gives its job ONLY's words, a bare number or a span,
-        # and not the subtests that they select.
-        omitted = {*(job.except_ or []), *sibling_exclusions(job, tests)}
-        seen = dict.fromkeys([*recorded, *begun, current])
-        named = suite_plan.framework_only(
-            [t for t in seen if t and t not in omitted], " ".join(tests)
-        )
-        if not named:
-            return [], None
-        inside, rest = named[-1], []
-    # Under ONLY_REPEAT a subtest that passes starts again, and each round
-    # has a row.  ONLY_MINUTES can end it earlier.
-    env = dict(e.partition("=")[::2] for e in job.env or [])
-    asked = "" if env.get("ONLY_MINUTES") else env.get("ONLY_REPEAT", "")
-    rounds = int(asked) if asked.isdigit() else 1
-    results = [status for name, status in rows if name == inside]
-    if results and results[-1]:
-        if results[-1] != "PASS" or len(results) >= rounds:
-            return rest, None
-    return rest, inside
+    last = max((i for i, t in enumerate(tests) if t in began), default=-1)
+    return tests[last + 1 :] if last >= 0 else []
 
 
 class Collector:
@@ -163,7 +156,7 @@ class Collector:
         job: Job,
         verdict: str,
         status: RunStatus | None,
-        current: str | None,
+        live: log_cuts.Cuts | None,
         terminal: RunStatus | None = None,
     ) -> Outcome:
         att = job.attempts[-1]
@@ -241,7 +234,7 @@ class Collector:
             return Outcome("skip", rebuild=False)
         if verdict == "done":
             return self.settle_done(vm, job, att, summary, dest, took)
-        return self.go_on_or_fail(vm, job, att, verdict, rows, current, took)
+        return self.go_on_or_fail(vm, job, att, verdict, bool(rows), live, took)
 
     def evict_attempt(self, vm: str, job: Job, att: dict[str, Any]) -> Outcome:
         """The watcher killed the machine under the attempt: requeue
@@ -520,7 +513,7 @@ class Collector:
             1
             for name, st in rows
             if st
-            and not suite_require.is_framework(name)
+            and name not in suite_require.FRAMEWORK_ROWS
             and name not in omitted
         )
         if requested and verdict == "done" and status and status.rc == 125:
@@ -776,17 +769,20 @@ class Collector:
         job: Job,
         att: dict[str, Any],
         verdict: str,
-        rows: list[tuple[str, str | None]],
-        current: str | None,
+        recorded: bool,
+        live: log_cuts.Cuts | None,
         took: str,
     ) -> Outcome:
         """The attempt is no good.  Queue the subtests its run had not
         started, or fail the job when there are none, or when too many of
         its runs crashed or hung.  What is seen to have started never
-        runs again."""
-        rest, interrupted = remainder(
-            self.q.qdir, self.q.cfg, job, att, rows, current, verdict
-        )
+        runs again.  A run that ended by itself had its go at all."""
+        rest: list[str] = []
+        interrupted = None
+        if verdict in CUT_OFF or (verdict == "cleanup-failed" and recorded):
+            seen = what_ran(self.q.qdir, job, att, live)
+            rest = left_to_run(self.q.cfg, job, att, seen.began)
+            interrupted = seen.stopped_in
         # A run that died or was lost is most likely the host's doing.  A
         # guest that crashes or hangs again and again has its Lustre to
         # blame, and each time costs a machine and a dump.

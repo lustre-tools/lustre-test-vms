@@ -51,8 +51,8 @@ from typing import Any
 from . import (
     bisect_hosts,
     queue_base,
-    queue_collect,
     queue_command,
+    run_end,
     suite_plan,
     suite_run,
     suite_schedule,
@@ -177,6 +177,22 @@ STATUSES = ("PASS", "FAIL", "SKIP")
 VERDICTS = ("done", "crash", "timeout", "skip", "setup-fail")
 
 
+def _stopped_in(
+    dest: Path,
+    att: dict[str, Any],
+    suite: str | None,
+    rows: list[dict[str, Any]],
+    iterations: int,
+) -> str | None:
+    """The subtest that the run was in when it broke off."""
+    return run_end.look(
+        run_end.logs(dest, str(att.get("run_id") or "")),
+        suite,
+        [(r["name"], r.get("status")) for r in rows if not r.get("within")],
+        iterations,
+    ).stopped_in
+
+
 def judge_attempt(
     qdir: Path,
     att: dict[str, Any],
@@ -224,16 +240,23 @@ def judge_attempt(
     crashed = bool(att.get("rebooted")) or verdict in ("crash", "timeout")
     how = "crashed" if verdict != "timeout" else "hung past the job limit"
     unfinished = [r for r in rows if r.get("status") not in STATUSES]
-    if unfinished and crashed:
-        out.update(outcome=FAIL, crash=True)
-        out["why"] = f"the guest {how} during {unfinished[0]['name']}"
-        return out
-    inside = str(att.get("interrupted") or "") if crashed else ""
-    if inside and any(matches(inside, w, exact) for w in decisive):
-        # results.yml has no row for a subtest until it ends.
-        out.update(outcome=FAIL, crash=True)
-        out["why"] = f"the guest {how} during {inside}"
-        return out
+    if crashed:
+        # An earlier ltvm did not record it for a bisect's job.
+        inside = att.get("interrupted") or _stopped_in(
+            dest, att, suite, every, iterations
+        )
+        culprits = [inside] if inside else []
+        # One of a suite that runs inside that subtest may decide.
+        culprits += [
+            r["name"]
+            for r in unfinished
+            if suite_plan.subtest_name(r.get("within") or "") == inside
+        ]
+        for name in culprits:
+            if any(matches(name, w, exact) for w in decisive):
+                out.update(outcome=FAIL, crash=True)
+                out["why"] = f"the guest {how} during {name}"
+                return out
     if verdict == "skip":
         out.update(outcome=SKIP, why="the suite skipped itself")
         return out
@@ -313,22 +336,6 @@ def judge_attempt(
     return out
 
 
-def _stopped_in(
-    qdir: Path, state: dict[str, Any], job: Job, att: dict[str, Any]
-) -> str | None:
-    """The subtest that the run was in when it broke off, as the queue
-    finds it, from what was copied back."""
-    rows = (
-        queue_collect.result_rows(qdir / att["dest"], nested=bool(job.outer))
-        if att.get("dest")
-        else []
-    )
-    _rest, inside = queue_collect.remainder(
-        qdir, state.get("config") or {}, job, att, rows, None, att["verdict"]
-    )
-    return inside
-
-
 def judge_queue(
     qdir: Path,
     decisive: list[str],
@@ -360,14 +367,9 @@ def judge_queue(
                 "dest": None,
             }
         else:
-            att = done[-1]
-            if "interrupted" not in att:
-                # The host's ltvm may be one that does not record it for
-                # a bisect's job.
-                att = {**att, "interrupted": _stopped_in(qdir, state, job, att)}
             rec = judge_attempt(
                 qdir,
-                att,
+                done[-1],
                 decisive,
                 setup_fail_is_bad,
                 iterations,

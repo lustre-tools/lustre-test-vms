@@ -452,10 +452,9 @@ def summarize(qdir: Path, state: dict[str, Any]) -> dict[str, Any]:
             st = r.get("status")
             if job.outer and name == suite_label(job):
                 continue  # outer_results
-            if suite_require.is_framework(name.rpartition("/")[2]) and st in (
-                "PASS",
-                "SKIP",
-            ):
+            if name.rpartition("/")[
+                2
+            ] in suite_require.FRAMEWORK_ROWS and st in ("PASS", "SKIP"):
                 continue
             if not st:
                 s["unfinished"] += 1

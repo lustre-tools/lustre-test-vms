@@ -173,6 +173,7 @@ class FakeOps(queue_ops.Ops):
         if script.get("raise"):
             raise ValueError("a bug in the worker")
         script["only"] = job.only
+        script.setdefault("suite", job.suite)
         self.runs[run_id] = (vm, script)
 
     def wait(self, vm: str, run_id: str, seconds: int) -> str | None:

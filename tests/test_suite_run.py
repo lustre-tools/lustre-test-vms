@@ -2305,6 +2305,25 @@ class TestWaitFor:
         )
         assert r.stdout == marker
 
+    @pytest.mark.skipif(
+        sys.platform == "darwin", reason="guest wait uses GNU tail"
+    )
+    def test_wait_script_keeps_the_time_and_the_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Which put what is seen in order, and say when a subtest is no
+        longer the one to blame."""
+        monkeypatch.setattr(suite_run, "run_dir", lambda _: str(tmp_path))
+        long = f"== sanity test 51f: {'x' * 120} ==== 12:00:01 (1798000001)\n"
+        end = "=== sanity: start cleanup 12:00:02 (1798000002) ===\n"
+        (tmp_path / "out").write_text(f"{long}PASS 51f (1s)\n{end}")
+        (tmp_path / "pid").write_text("2147483647\n")
+        cmd = suite_run.wait_command(RID, 5, progress=True)
+        r = subprocess.run(
+            ["bash", "-c", cmd], capture_output=True, text=True, check=True
+        )
+        assert r.stdout == long + end
+
     def test_run_sh_records_the_fstype(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")
         assert f"> /root/ltvm-suite/{RID}/fstype" in s

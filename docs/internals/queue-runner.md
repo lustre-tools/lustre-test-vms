@@ -127,13 +127,24 @@ saves the crash dmesg and the VM's dumps (the host's and the guest's
 **The queue retries no subtest.**  The one the run stopped in has failed
 (`interrupted` in the attempt, a `CRASH`, `TIMEOUT` or `ABORT` in
 results.json), and the job goes on with those after it, which had not
-started.  How far a run got (`remainder`) is the furthest subtest that
-its results, the looks at it, or its consoles and suite logs show
-starting (`log_cuts.started_in`): a guest that crashes loses the end of
-what it wrote, and the host has its console.  Where no console shows a
-subtest start, the kernel log of the crash is read instead.  A
-subtest that passed fewer times than ONLY_REPEAT asks is the one the run
-stopped in.
+started.
+
+Two questions follow a run that broke off, and each has its own answer:
+
+- *What was the run doing?*  `run_end.look`, which bisect asks too, reads
+  the run's own results, its consoles, suite logs and the kernel log of
+  the crash, and the looks at it: a guest that crashes loses the end of
+  what it wrote, and the host has its console.  All of these logs have
+  the client's time on each line, so the log with the latest is the one
+  that goes furthest, and the last step in it is the last thing that the
+  run did.  The run stopped in that subtest unless it ended or the
+  suite went on to its cleanup.  Only lines of the job's suite count,
+  and of a kernel log, which goes back to the boot, only what follows
+  the run's own `ltvm: suite run <id>`.  A subtest that passed fewer
+  times than ONLY_REPEAT asks is the one the run stopped in, when the run
+  selected its subtests and no ONLY_MINUTES could end the rounds.
+- *What is left to run?*  `left_to_run`: the planned subtests after the
+  furthest that `look` saw begin.
 
 - A job goes on after one crash or hang; the second fails it
   (`MAX_ATTEMPTS`), and what it had not started is `not run`.  Runs that

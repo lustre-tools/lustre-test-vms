@@ -169,7 +169,7 @@ def judge(
         r
         for r in rows
         if r.get("status")
-        and not suite_require.is_framework(r["name"])
+        and r["name"] not in suite_require.FRAMEWORK_ROWS
         # A subtest that runs another suite (sanity-compr's sanity)
         # logs that suite's subtests too: they are not iterations.
         and (subtests is None or selected(r["name"], subtests))
@@ -177,7 +177,7 @@ def judge(
     framework = [
         r
         for r in rows
-        if suite_require.is_framework(r["name"])
+        if r["name"] in suite_require.FRAMEWORK_ROWS
         and r.get("status") not in (None, "PASS", "SKIP")
     ]
     failed = [r for r in its if r["status"] not in ("PASS", "SKIP")]

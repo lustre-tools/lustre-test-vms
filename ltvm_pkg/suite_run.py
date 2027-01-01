@@ -2375,7 +2375,9 @@ def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
             f"pid=$(cat {d}/pid 2>/dev/null)\n"
             "[[ -n $pid ]] || exit 0\n"
             f'timeout {int(seconds)} tail --pid="$pid" -n +1 -f {d}/out | '
-            "awk '/^== [^ ]+ test [^ ]+:/ { print substr($0, 1, 100); fflush() }'"
+            # Whole lines: the time is at the end.
+            "awk '/^(== [^ ]+ test [^ ]+:|=== [^ ]+: start cleanup)/ "
+            "{ print; fflush() }'"
         )
     return "\n".join(
         [

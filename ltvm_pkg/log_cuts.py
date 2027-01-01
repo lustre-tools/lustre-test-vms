@@ -15,22 +15,24 @@ crashed in, or the last one before it stopped printing.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 MARK = b"DEBUG MARKER: "
 _IN_LOG = re.compile(
-    rb"^(?:== |=== | ?SKIP: |-----=+ acceptance-small: )[^\n]*", re.M
+    rb"^(?:== |=== | ?SKIP: |-----=+ acceptance-small: |(?:PASS|FAIL|SKIP) )"
+    rb"[^\n]*",
+    re.M,
 )
-_TEST = re.compile(r"== (\S+) test (\S+?): ")
+_TEST = re.compile(r"== (\S+) test (\S+?):(?: |$)")
 _STEP = re.compile(r"=== (\S+): (start|finish) (setup|cleanup)\b")
 _COMPLETE = re.compile(r"== (\S+) test complete\b")
 _EXCLUDED = re.compile(r"SKIP: (\S+) test_(\S+) ")
 _TITLE = re.compile(r"-----=+ acceptance-small: ")
+_RESULT = re.compile(r"(PASS|FAIL|SKIP) (\S+) \(\d+s\)$")
 # From the second iteration of ONLY_REPEAT on.
 _REPEAT = re.compile(r"\(repeat (\d+)/")
 _EPOCH = re.compile(r"\((\d{9,})\)[ =]*$")
@@ -46,6 +48,8 @@ class Cut:
     # When it started, by the guest's clock.
     epoch: int | None = None
     open: bool = False
+    # How it ended, which only the suite's own log says.
+    status: str | None = None
 
 
 @dataclass
@@ -82,12 +86,6 @@ class Cuts:
     def _is_of(self, cut: Cut, suite: str) -> bool:
         return cut.suite == suite or (
             suite not in self.suites and len(self.suites) == 1
-        )
-
-    def started(self, suite: str) -> list[str]:
-        """The subtests of *suite* that start in the log, in order."""
-        return list(
-            dict.fromkeys(c.test for c in self.cuts if self._is_of(c, suite))
         )
 
     def last_open(self) -> Cut | None:
@@ -166,6 +164,9 @@ def scan(data: bytes, *, console: bool) -> Cuts:
                 close(m[1], end)
         elif m := _COMPLETE.match(text):
             close(m[1], start)
+        elif m := _RESULT.match(text):
+            if going and going[-1].test == m[2]:
+                going[-1].status = m[1]
         elif _TITLE.match(text):
             close(None, start)
     return out
@@ -177,24 +178,3 @@ def of_console(path: Path) -> Cuts:
 
 def of_suite_log(path: Path) -> Cuts:
     return scan(path.read_bytes(), console=False)
-
-
-def started_in(directory: Path, suite: str) -> list[str]:
-    """What Cuts.started() finds in the logs of a run's results.  A guest
-    that crashed can lose the end of what it wrote; the host has its
-    console.  When no console shows a start (none was saved, or the
-    guest's loglevel keeps the markers from it) there is the kernel log
-    of the crash."""
-
-    def found(pattern: str, read: Callable[[Path], Cuts]) -> list[str]:
-        out: list[str] = []
-        for path in directory.glob(pattern):
-            with contextlib.suppress(OSError):
-                out += read(path).started(suite)
-        return out
-
-    out = (
-        found("console.*.log", of_console)
-        or found("**/crash-dmesg.txt", of_console)
-    ) + found("**/*.suite_log.*.log", of_suite_log)
-    return list(dict.fromkeys(out))

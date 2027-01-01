@@ -143,6 +143,13 @@ class TestJudge:
         assert out["kind"] == "pass"
         assert len(out["iterations"]) == 1
 
+    def test_a_subtest_named_as_a_framework_step(self) -> None:
+        """run_test test_setup runs test_test_setup."""
+        rows = [_row("setup", "PASS"), _row("test_setup", "FAIL")]
+        out = sf.judge(rows, _done(1), ["test_setup"])
+        assert out["kind"] == "failure"
+        assert [r["name"] for r in out["iterations"]] == ["test_setup"]
+
     def test_only_skips_is_skipped(self) -> None:
         rows = [_row("56x", "SKIP", "no feature") for _ in range(2)]
         out = sf.judge(rows, _done(0))
