@@ -186,7 +186,9 @@ class TestIgnoredOnExistingVm:
     def _warning(self, capsys: Any, requested: int | None, **vm_kw: Any) -> str:
         vm = _vm("s-a", **vm_kw)
         vm_commands._warn_ignored_resource_flags(
-            vm, argparse.Namespace(eth0_speed=requested), ["ltvm", "create"]
+            vm,
+            argparse.Namespace(eth0_speed=requested),
+            ["ltvm", "create", "--eth0-speed", str(requested)],
         )
         return capsys.readouterr().err
 

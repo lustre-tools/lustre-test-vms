@@ -779,7 +779,7 @@ nothing. Needs no root, so it never prompts for a password.
 ```
 $ ltvm create co1-single rocky9 --dry-run --ost-disks 3
 Would create VM: co1-single
-  target:  rocky9 (variant=base)
+  target:  rocky9 (arch=x86_64 variant=base)
   kernel:  5.14.0-611.13.1.el9_7_lustre
   cpu/mem: 2 vcpus, 2048 MB
   disks:   1 MDT + 3 OST @ 500M each

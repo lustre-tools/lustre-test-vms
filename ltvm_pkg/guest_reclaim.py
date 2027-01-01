@@ -64,10 +64,6 @@ def site_default() -> bool:
         return DEFAULT
 
 
-def label(value: bool | None) -> str:
-    return "default" if value is None else ("on" if value else "off")
-
-
 def wanted(vm: VMInfo) -> bool:
     """Whether *vm* gets the reclaim arguments at this start.
 

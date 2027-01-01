@@ -1411,54 +1411,18 @@ def _print_cluster_plan(
         print(f"  backend: {backend}")
     print(f"  kernel:  {options.kernel or 'target default'}")
     print(f"  cpu/mem: {vm.vcpus} vcpus, {mem_desc}")
-    if vm.disk_size:
-        print(f"  disk:    {vm.disk_size} each")
-    if vm.root_size:
-        print(f"  root:    {vm.root_size} each")
-    if vm.disk_dir:
-        print(f"  disks:   in {vm.disk_dir}")
     cache = vm.disk_cache or f"{default_disk_cache()} (default)"
     if any(n.failover_for for n in node_specs):
         cache += f", {SHARED_DISK_CACHE} on the failover pairs' shared disks"
     print(f"  cache:   {cache}")
-    if vm.disk_prealloc:
-        print(f"  prealloc: {vm.disk_prealloc}")
-    if vm.disk_floor is not None:
-        print(f"  floor:   {vm.disk_floor} kept free")
-    if vm.nic:
-        print(f"  nics:    eth0 (mgmt) + {', '.join(vm.nic)}")
-    if vm.kernel_args:
-        print(f"  cmdline: + {vm.kernel_args}")
-    if vm.disable_nesting:
-        print("  nesting: disabled for every node")
-    if vm.nesting:
-        print("  nesting: on for every node (macOS)")
-    if vm.numa_nodes:
-        print(f"  numa:    {vm.numa_nodes} nodes")
-    if vm.numa_dist:
-        print(f"  dist:    {vm.numa_dist}")
-    if vm.host_node >= 0:
-        print(f"  host:    NUMA node {vm.host_node}")
-    if vm.shmrdma:
-        print(f"  shmrdma: {vm.shmrdma}")
     if vm.p2pmem:
         print(f"  p2pmem:  {vm.p2pmem} on client nodes")
-    if vm.eth0_speed is not None:
-        speed = f"{vm.eth0_speed} Mbps" if vm.eth0_speed else "no link speed"
-        print(f"  eth0:    {speed}")
-    if vm.no_ksm:
-        print("  ksm:     off (memory not merged, counted in full)")
-    # None is the host's default, which each node's create reads for itself.
-    for label, value in (
-        ("pin:", vm.pin),
-        ("l3 bind:", vm.l3_bind),
-        ("reports:", vm.page_reporting),
-        ("reclaim:", vm.guest_reclaim),
-        ("zeroing:", vm.init_on_free),
-        ("kdump:", vm.kdump),
+    for line in vm.plan(
+        *("target", "arch", "kernel", "variant", "backend", "vcpus", "mem"),
+        *("disk_cache", "p2pmem", "ost_pi"),
+        *("owner_id", "creation_id", "require_new"),
     ):
-        if value is not None:
-            print(f"  {label:<8} {'on' if value else 'off'}")
+        print(line)
     print(f"  owner:   {vm.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
 

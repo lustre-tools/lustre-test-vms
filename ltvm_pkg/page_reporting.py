@@ -56,10 +56,6 @@ def macos_qemu_releases(arch: str) -> bool:
     return qemu_mentions(qemu_binary_for_arch(arch), _RELEASES)
 
 
-def label(value: bool | None) -> str:
-    return "default" if value is None else ("on" if value else "off")
-
-
 def wanted(vm: VMInfo) -> bool:
     """Whether *vm* gets the reporting balloon at this start.
 

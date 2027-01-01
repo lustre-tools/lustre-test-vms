@@ -89,10 +89,6 @@ def site_kdump() -> bool:
         return DEFAULT_KDUMP
 
 
-def label(value: bool | None) -> str:
-    return "default" if value is None else ("on" if value else "off")
-
-
 def kdump_wanted(vm: VMInfo) -> bool:
     """Whether *vm* boots with in-guest kdump at its next start."""
     return site_kdump() if vm.kdump is None else vm.kdump
