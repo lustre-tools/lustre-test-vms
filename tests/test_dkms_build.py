@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import dkms_build, module_build
-from ltvm_pkg.cli.deploy import dkms_note
+from ltvm_pkg.lustre_deploy import dkms_note
 
 _KVER = "4.18.0-553.el8_10_lustre"
 

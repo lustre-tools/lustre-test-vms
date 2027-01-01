@@ -621,7 +621,7 @@ class TestClusterFastPathRefreshes:
         from ltvm_pkg import vm_cluster
 
         tree, staging = _with_ltsh(tmp_path)
-        with patch("ltvm_pkg.cli.deploy._refresh_staged_sources") as refresh:
+        with patch("ltvm_pkg.lustre_deploy.refresh_staged_sources") as refresh:
             vm_cluster._refresh_fresh_staging(staging, tree)
         refresh.assert_not_called()
 

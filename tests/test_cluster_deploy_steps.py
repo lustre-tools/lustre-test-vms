@@ -20,6 +20,7 @@ import pytest
 
 from ltvm_pkg import (
     lustre_build,
+    lustre_deploy,
     lustre_version,
     setup_source,
     staging_sources,
@@ -30,7 +31,6 @@ from ltvm_pkg import (
     vm_state,
     zfs_build,
 )
-from ltvm_pkg.cli import deploy as cli_deploy
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_staging_lock import _lock_state
 
@@ -80,8 +80,8 @@ class Host:
         mp.setattr(vm_cluster, "probe_mgs_lnet", self._probe)
         mp.setattr(vm_cluster, "_distribute_cluster_hosts", self._hosts)
         mp.setattr(vm_cluster, "_write_cluster_local_sh", self._local_sh)
-        mp.setattr(cli_deploy, "staging_is_fresh", self._is_fresh)
-        mp.setattr(cli_deploy, "_refresh_staged_sources", self._refresh)
+        mp.setattr(lustre_deploy, "staging_is_fresh", self._is_fresh)
+        mp.setattr(lustre_deploy, "refresh_staged_sources", self._refresh)
         mp.setattr(staging_sources, "needs_refresh", self._needs_refresh)
         mp.setattr(lustre_version, "version_warning", lambda tree: None)
         mp.setattr(lustre_build, "read_staging_meta", lambda s: self.meta)

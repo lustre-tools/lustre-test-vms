@@ -1714,7 +1714,7 @@ class TestCmdClusterDeployOstCount:
             str(tmp_path), "rocky9", arch="x86_64", kernel="k", variant="base"
         ).mkdir(parents=True)
         with patch(
-            "ltvm_pkg.cli.deploy._refresh_staged_sources", return_value=None
+            "ltvm_pkg.lustre_deploy.refresh_staged_sources", return_value=None
         ):
             plan, _ = self._deploy(
                 self._cluster(), tmp_path, ost_count=8, userspace_only=True
@@ -1858,7 +1858,7 @@ class TestCmdClusterDeployFstype:
             patch.object(vm_cluster, "_validate_lustre_source"),
             patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
             patch(
-                "ltvm_pkg.cli.deploy._refresh_staged_sources",
+                "ltvm_pkg.lustre_deploy.refresh_staged_sources",
                 return_value=None,
             ),
             patch.object(
@@ -1994,7 +1994,7 @@ class TestCmdClusterDeployUserspaceOnly:
                 side_effect=lambda name, *a, **k: (name, 0, ""),
             ) as deploy_one,
             patch(
-                "ltvm_pkg.cli.deploy._refresh_staged_sources",
+                "ltvm_pkg.lustre_deploy.refresh_staged_sources",
                 return_value=None,
             ) as refresh,
             patch.object(vm_cluster, "probe_mgs_lnet", return_value=None),

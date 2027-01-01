@@ -666,7 +666,7 @@ class TestCliFlagSemantics:
             patch.object(cli, "_gate_lustre_validation"),
             patch("ltvm_pkg.cli.deploy.subprocess.run", side_effect=build),
             patch(
-                "ltvm_pkg.cli.deploy._refresh_staged_sources",
+                "ltvm_pkg.lustre_deploy.refresh_staged_sources",
                 return_value=None,
             ),
             patch("ltvm_pkg.zfs_build.find_zfs_staging", return_value=zstage),
@@ -776,13 +776,13 @@ class TestDeployStalenessOnZfsRequest:
         assert '"zfs_version": zfs_version,' in src
 
     def test_deploy_rebuilds_when_staging_lacks_zfs(self) -> None:
-        src = Path("ltvm_pkg/cli/deploy.py").read_text()
+        src = Path("ltvm_pkg/lustre_deploy.py").read_text()
         block = src[src.index("staged_zfs = meta.get") :][:600]
         assert "if want_zfs:" in block
         assert "if not staged_zfs:" in block
 
     def test_deploy_rebuilds_on_version_mismatch(self) -> None:
-        src = Path("ltvm_pkg/cli/deploy.py").read_text()
+        src = Path("ltvm_pkg/lustre_deploy.py").read_text()
         assert "staged_zfs != zfs_version" in src
 
 

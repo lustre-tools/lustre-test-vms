@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import lustre_build as lb
-from ltvm_pkg import vm_cluster
+from ltvm_pkg import lustre_deploy, vm_cluster
 from ltvm_pkg.vm_cluster import ClusterInfo
 from tests.test_deploy import _mark_staging_fresh, _stub_tc
 from tests.test_staging_sources import (
@@ -355,7 +355,7 @@ class TestBuildTurn:
         TestDeploy()._vm()
         builds: list[tuple[str, str]] = []
         checks: list[str] = []
-        real_fresh = cli_deploy.staging_is_fresh
+        real_fresh = lustre_deploy.staging_is_fresh
 
         def fresh(*a, **kw):
             checks.append(self._turn(staging))
@@ -371,7 +371,7 @@ class TestBuildTurn:
         with (
             patch.object(cli_mod, "TargetConfig", return_value=tc),
             patch.object(cli_mod, "_gate_lustre_validation"),
-            patch.object(cli_deploy, "staging_is_fresh", side_effect=fresh),
+            patch.object(lustre_deploy, "staging_is_fresh", side_effect=fresh),
             patch.object(cli_deploy.subprocess, "run", side_effect=run),
             patch("ltvm_pkg.cli.deploy_to_vm"),
         ):

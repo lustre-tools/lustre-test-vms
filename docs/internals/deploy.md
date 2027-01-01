@@ -1,7 +1,7 @@
 # Deploying Lustre into a VM
 
-Read this before changing `deploy.py`, `cli/deploy.py`, `e2fsprogs.py`
-or what a deploy leaves in a guest.  Two deploys into one VM are kept
+Read this before changing `lustre_deploy.py`, `deploy.py`,
+`cli/deploy.py`, `e2fsprogs.py` or what a deploy leaves in a guest.  Two deploys into one VM are kept
 apart by a lock ([vm-lifecycle.md](vm-lifecycle.md), Claims); the
 staging lock and the build turn are in
 [lustre-build.md](lustre-build.md), ZFS's own steps in [zfs.md](zfs.md),

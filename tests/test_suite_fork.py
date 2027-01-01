@@ -604,7 +604,7 @@ def test_staging_identity_matches_a_symlinked_tree(tmp_path, monkeypatch):
         suite_fork, "qemu_binary_for_arch", lambda arch: str(image)
     )
     monkeypatch.setattr(
-        "ltvm_pkg.cli.deploy.staging_is_fresh", lambda *a, **kw: True
+        "ltvm_pkg.lustre_deploy.staging_is_fresh", lambda *a, **kw: True
     )
     monkeypatch.setattr(
         suite_fork.staging_sources, "needs_refresh", lambda *a: False

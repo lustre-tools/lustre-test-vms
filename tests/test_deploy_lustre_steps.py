@@ -22,6 +22,7 @@ from ltvm_pkg import (
     artifact_lock,
     e2fsprogs,
     lustre_build,
+    lustre_deploy,
     staging_sources,
     vm_claim,
     vm_fork,
@@ -72,9 +73,9 @@ class Deploy:
         mp.setattr(cli_mod, "deploy_to_vm", self._deploy_to_vm)
         mp.setattr(cli_mod, "targets_unformatted", lambda vm: False)
         mp.setattr(cli_deploy.subprocess, "run", self._build)
-        mp.setattr(cli_deploy, "staging_is_fresh", self._staging_is_fresh)
-        mp.setattr(cli_deploy, "_warn_version", lambda *a: None)
-        mp.setattr(cli_deploy, "_refresh_staged_sources", self._refresh)
+        mp.setattr(lustre_deploy, "staging_is_fresh", self._staging_is_fresh)
+        mp.setattr(lustre_deploy, "warn_version", lambda *a: None)
+        mp.setattr(lustre_deploy, "refresh_staged_sources", self._refresh)
         mp.setattr(cli_deploy, "read_staging_meta", lambda s: self.meta)
         mp.setattr(staging_sources, "needs_refresh", self._needs_refresh)
         mp.setattr(lustre_build, "build_turn", self._lock("build turn"))

@@ -222,10 +222,10 @@ def _artifacts(b: Record, cache: dict[Path, str]) -> list[str]:
                 f"{target}/{kernel}: {key} mismatch, refusing substitution"
             )
     if b["lustre"]["kind"] == "bundled":
-        from .cli.deploy import _bundled_snapshot
+        from .lustre_deploy import fetched_snapshot
         from .target_config import TargetConfig
 
-        path = _bundled_snapshot(
+        path = fetched_snapshot(
             TargetConfig(target, arch=arch, variant=variant), kernel, variant
         )
         if not path:

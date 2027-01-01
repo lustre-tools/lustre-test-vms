@@ -2789,8 +2789,8 @@ def _validate_lustre_source(path: Path) -> None:
 def _refresh_fresh_staging(staging: Path, src: Path) -> None:
     """Bring a staging the build is skipped for in line with the tree's
     scripts and test files, as single-node deploy does."""
-    from .cli.deploy import _refresh_staged_sources
     from .lustre_build import staging_lock
+    from .lustre_deploy import refresh_staged_sources
     from .staging_sources import needs_refresh
 
     with staging_lock(staging, exclusive=False):
@@ -2801,7 +2801,7 @@ def _refresh_fresh_staging(staging: Path, src: Path) -> None:
     if not copies:
         return
     with staging_lock(staging, exclusive=True):
-        err = _refresh_staged_sources(
+        err = refresh_staged_sources(
             staging, src, userspace_only=False, quiet=False
         )
     if err is not None:
@@ -2830,7 +2830,7 @@ def _cluster_staging_fresh(
     """
     if configure or not (staging / ".ltvm-staging-stamp").is_file():
         return False
-    from .cli.deploy import staging_is_fresh
+    from .lustre_deploy import staging_is_fresh
     from .target_config import TargetConfig
 
     if zfs_source:
@@ -2898,7 +2898,7 @@ def _staged_zfs(
             f"{rebuild_flag(staged_zfs)} --force"
         )
     print(f"    ZFS: {staged_zfs} ({target})")
-    from .cli.deploy import dkms_note
+    from .lustre_deploy import dkms_note
 
     if note := dkms_note(meta):
         print(f"  {note}")
@@ -3335,10 +3335,10 @@ def _refresh_userspace(
             f"lustre {group.target} --lustre-tree {src} --kernel "
             f"{group.kernel}"
         )
-    from .cli.deploy import _refresh_staged_sources
+    from .lustre_deploy import refresh_staged_sources
 
     with staging_lock(staging, exclusive=True):
-        err = _refresh_staged_sources(
+        err = refresh_staged_sources(
             staging, src, userspace_only=True, quiet=False
         )
     if err is not None:

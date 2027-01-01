@@ -30,6 +30,7 @@ from ltvm_pkg import (
     kernel_build,
     lnd_deps,
     lustre_build,
+    lustre_deploy,
     mofed_kmod_build,
     zfs_build,
 )
@@ -962,10 +963,10 @@ def test_a_deploy_picks_its_zfs_under_the_lock(
     monkeypatch.setattr("ltvm_pkg.vm_state.VMInfo.load", lambda n: vm)
     for check in ("check", "require_no_deploy", "auto_claim"):
         monkeypatch.setattr(f"ltvm_pkg.vm_claim.{check}", lambda *a: None)
-    monkeypatch.setattr(cli_deploy, "staging_is_fresh", lambda *a, **k: True)
-    monkeypatch.setattr(cli_deploy, "_warn_version", lambda *a: None)
+    monkeypatch.setattr(lustre_deploy, "staging_is_fresh", lambda *a, **k: True)
+    monkeypatch.setattr(lustre_deploy, "warn_version", lambda *a: None)
     monkeypatch.setattr(
-        cli_deploy, "_refresh_staged_sources", lambda *a, **k: None
+        lustre_deploy, "refresh_staged_sources", lambda *a, **k: None
     )
     monkeypatch.setattr(
         cli_deploy, "read_staging_meta", lambda s: {"zfs_version": "2.3"}
