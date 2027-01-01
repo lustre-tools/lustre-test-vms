@@ -427,8 +427,13 @@ def test_a_bridge_that_vms_cannot_use(
     real_host_checks("bridge")
     said = IP.format(flags=flags)
     said += "".join(INET.format(addr=a) for a in addresses)
-    ip = subprocess.CompletedProcess([], 0, said, "")
-    monkeypatch.setattr(host_setup, "_run_quiet", lambda *a, **k: ip)
+
+    def ip(cmd: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        # With -4 it says nothing of an interface without an address.
+        out = "" if "-4" in cmd and not addresses else said
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(host_setup, "_run_quiet", ip)
     results = host_checks.verify(NET)
     (found,) = host_checks.CHECKS["bridge"].say(results["bridge"])
     assert results["all_ok"] is (problem is None)
@@ -503,7 +508,9 @@ def test_a_mac_without_qemu_is_one_issue(
     monkeypatch.setattr(host_setup, "qemu_macos_users_own", lambda: None)
     monkeypatch.setattr(host_setup, "qemu_macos_outdated", lambda: None)
     monkeypatch.setattr(host_checks, "hvf_el2_supported", lambda: True)
-    monkeypatch.setattr(host_checks, "qemu_supports_hvf_vgic", lambda b: True)
+    monkeypatch.setattr(
+        host_checks, "qemu_supports_hvf_vgic", lambda b: Path(b).exists()
+    )
     binary = tmp_path / "qemu-system-aarch64"
     monkeypatch.setattr(
         host_checks, "qemu_binary_for_arch", lambda arch: str(binary)
