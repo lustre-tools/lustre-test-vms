@@ -38,7 +38,6 @@ import contextlib
 import json
 import math
 import os
-import re
 import secrets
 import shlex
 import signal
@@ -53,6 +52,7 @@ from . import (
     bisect_hosts,
     queue_base,
     queue_command,
+    run_end,
     suite_plan,
     suite_run,
     suite_schedule,
@@ -171,33 +171,26 @@ def framework_state(blocks: list[dict[str, Any]]) -> tuple[str | None, str]:
     return setup, status
 
 
-# test-framework's `lctl mark` as each subtest starts, which reaches the
-# kernel log the queue saves from a crashed guest (crash-dmesg.txt).
-_MARKER = re.compile(r"DEBUG MARKER: == (\S+) test (\S+?): ")
-
-
-def crashed_in(dest: Path, suite: str | None = None) -> str | None:
-    """The subtest a crashed guest had started last, from its kernel
-    log's markers: results.yml has no row for a subtest until it ends,
-    and the copy of it can be shorter still.  None when the last marker
-    is another suite's."""
-    try:
-        text = (dest / "crash-dmesg.txt").read_text(errors="replace")
-    except OSError:
-        return None
-    marks = _MARKER.findall(text)
-    if not marks:
-        return None
-    name, test = marks[-1]
-    if suite is not None and name != suite:
-        return None
-    return str(test)
-
-
 # What test-framework writes as a subtest's status; anything else (none,
 # or a line cut short) means the subtest did not finish.
 STATUSES = ("PASS", "FAIL", "SKIP")
 VERDICTS = ("done", "crash", "timeout", "skip", "setup-fail")
+
+
+def _stopped_in(
+    dest: Path,
+    att: dict[str, Any],
+    suite: str | None,
+    rows: list[dict[str, Any]],
+    iterations: int,
+) -> str | None:
+    """The subtest that the run was in when it broke off."""
+    return run_end.look(
+        run_end.logs(dest, str(att.get("run_id") or "")),
+        suite,
+        [(r["name"], r.get("status")) for r in rows if not r.get("within")],
+        iterations,
+    ).stopped_in
 
 
 def judge_attempt(
@@ -245,29 +238,25 @@ def judge_attempt(
         out.update(outcome=INFRA, why=f"the run ended {verdict}")
         return out
     crashed = bool(att.get("rebooted")) or verdict in ("crash", "timeout")
+    how = "crashed" if verdict != "timeout" else "hung past the job limit"
     unfinished = [r for r in rows if r.get("status") not in STATUSES]
-    if unfinished and crashed:
-        how = "crashed" if verdict != "timeout" else "hung past the job limit"
-        out.update(outcome=FAIL, crash=True)
-        out["why"] = f"the guest {how} during {unfinished[0]['name']}"
-        return out
-    last = crashed_in(dest, suite) if crashed else None
-    done_rows = [
-        r for r in rows if r["name"] == last and r.get("status") in STATUSES
-    ]
-    if (
-        last
-        and any(matches(last, w, exact) for w in decisive)
-        and len(done_rows) < max(1, iterations)
-    ):
-        # Started and not finished: a crash after it ended (in the
-        # suite's cleanup, say) is not the subtest's.
-        out.update(outcome=FAIL, crash=True)
-        out["why"] = (
-            f"the guest {'crashed' if verdict != 'timeout' else 'hung'} "
-            f"during {last} (its kernel log's last subtest marker)"
+    if crashed:
+        # An earlier ltvm did not record it for a bisect's job.
+        inside = att.get("interrupted") or _stopped_in(
+            dest, att, suite, every, iterations
         )
-        return out
+        culprits = [inside] if inside else []
+        # One of a suite that runs inside that subtest may decide.
+        culprits += [
+            r["name"]
+            for r in unfinished
+            if suite_plan.subtest_name(r.get("within") or "") == inside
+        ]
+        for name in culprits:
+            if any(matches(name, w, exact) for w in decisive):
+                out.update(outcome=FAIL, crash=True)
+                out["why"] = f"the guest {how} during {name}"
+                return out
     if verdict == "skip":
         out.update(outcome=SKIP, why="the suite skipped itself")
         return out

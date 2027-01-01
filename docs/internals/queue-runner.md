@@ -118,18 +118,33 @@ its `max_vms` and `max_clusters` stay as caps.
 
 A crash (died with a new boot_id), a VM that does not answer for 10
 minutes, a run that dies, or one past its limit (`--job-timeout`,
-default 4x the estimate and at least an hour over it) or with a subtest
-past its own (`--hang-minutes`, [suite-run.md](suite-run.md#hangs-and-crashes-under---wait)) saves the crash
-dmesg and the VM's dumps (the host's and the guest's /var/crash), and
-remakes the VM.
+default 4x the estimate and at least an hour over it and over the
+DURATION in its environment) or with a subtest past its own
+(`--hang-minutes`, [suite-run.md](suite-run.md#hangs-and-crashes-under---wait))
+saves the crash dmesg and the VM's dumps (the host's and the guest's
+/var/crash), and remakes the VM.
 
 **The queue retries no subtest.**  The one the run stopped in has failed
 (`interrupted` in the attempt, a `CRASH`, `TIMEOUT` or `ABORT` in
 results.json), and the job goes on with those after it, which had not
-started.  How far a run got is the furthest subtest that its results,
-the looks at it, or its consoles and suite logs show starting
-(`seen_starting`): a guest that crashes loses the end of what it wrote,
-and the host has its console.
+started.
+
+Two questions follow a run that broke off, and each has its own answer:
+
+- *What was the run doing?*  `run_end.look`, which bisect asks too, reads
+  the run's own results, its consoles, suite logs and the kernel log of
+  the crash, and the looks at it: a guest that crashes loses the end of
+  what it wrote, and the host has its console.  All of these logs have
+  the client's time on each line, so the log with the latest is the one
+  that goes furthest, and the last step in it is the last thing that the
+  run did.  The run stopped in that subtest unless it ended or the
+  suite went on to its cleanup.  Only lines of the job's suite count,
+  and of a kernel log, which goes back to the boot, only what follows
+  the run's own `ltvm: suite run <id>`.  A subtest that passed fewer
+  times than ONLY_REPEAT asks is the one the run stopped in, when the run
+  selected its subtests and no ONLY_MINUTES could end the rounds.
+- *What is left to run?*  `left_to_run`: the planned subtests after the
+  furthest that `look` saw begin.
 
 - A job goes on after one crash or hang; the second fails it
   (`MAX_ATTEMPTS`), and what it had not started is `not run`.  Runs that
@@ -255,6 +270,11 @@ the state is saved, runs in the guests and ltvm children go on, and
 `--resume DIR` follows them.  It replaces `pkill -f`, whose pattern
 matched the caller's own ssh command line and killed it.
 
+No option given with `--resume` is dropped in silence: `_RESUME_CHANGES`
+are those that it may change, `refuse_new_plan` and `change_resumed`
+refuse some, and `note_ignored` names all the others, a new option too,
+unless the value is the one that the queue has.
+
 ## Free disk: the floor
 
 `DiskWatch` keeps a queue from filling the disk (`ltvm create`'s own
@@ -309,9 +329,11 @@ left to it.  Only the queue's own guests: other users' VMs are never
 asked or resumed.  The queue passes its `--disk-floor` on to `create`
 and `cluster create`.
 
-A full filesystem no longer kills a worker: `QueueState.save` keeps the state
-in memory and writes it on the next save, `QueueState.log` drops the file
-line with one notice, an ltvm child whose log cannot be opened runs
+A full filesystem no longer kills a worker: `queue_base.RunnerFiles`, which
+writes the log and the state for the queue and the flake farm, keeps the
+state in memory for the next save and drops the log's line, each with one
+notice, and goes on when its output is on that filesystem too (a bisect's
+runner.out), an ltvm child whose log cannot be opened runs
 without it (a destroy is what frees the space), and ENOSPC in a worker
 puts its job back to pending without the attempt (not counted, as after
 an eviction) and destroys the machine, which is made again when the

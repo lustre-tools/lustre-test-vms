@@ -807,7 +807,7 @@ def plan(
     selections: Mapping[str, Selection | list[Selection]] | None = None,
     store: TimingStore | None = None,
     ci: Callable[[str], dict[str, float]] | None = ci_means,
-    shape_tags: Mapping[str, str] | None = None,
+    shape_keys: Mapping[str, str] | None = None,
     dial: Dial | None = None,
     subtest_shape: Callable[[SuiteSpec, str], tuple[str, str] | None]
     | None = None,
@@ -837,9 +837,10 @@ def plan(
     (a file's entry, a split between shapes) and its ONLY, EXCEPT,
     START_AT or STOP_AT; a suite left with nothing gets no job.
 
-    Timings come from the store under the spec's shape (*shape_tags*
-    maps a shape to suite_shape.tag; '' or missing is the plain single
-    VM's, which a cluster shape falls back to after CI's).  A job also gets "except":
+    Timings come from the store under the spec's shape (*shape_keys*
+    maps a shape to its suite_shape.timings_key; one that is missing has
+    the plain single VM's, *fstype*, which the others fall back to after
+    CI's).  A job also gets "except":
     subtests of a group whose bare number it runs (185 with 185a) but
     which the selection left out, since --only 185 would run them.
 
@@ -873,7 +874,7 @@ def plan(
         selections or {},
         store or TimingStore(),
         ci,
-        shape_tags or {},
+        shape_keys or {},
     )
     if omit is not None:
         for r in resolved:
@@ -1073,7 +1074,7 @@ def _resolve_specs(
     selections: Mapping[str, Selection | list[Selection]],
     store: TimingStore,
     ci: Callable[[str], dict[str, float]] | None,
-    shape_tags: Mapping[str, str],
+    shape_keys: Mapping[str, str],
 ) -> list[_Resolved]:
     """plan's first pass: each spec's subtests and their estimates."""
     tags = [s.tag for s in specs]
@@ -1091,7 +1092,7 @@ def _resolve_specs(
         given = selections.get(spec.label, [])
         sels = [given] if isinstance(given, Selection) else list(given)
         shape = spec.shape or "single"
-        stag = shape_tags.get(shape, "")
+        key = shape_keys.get(shape, fstype)
         env, tests, limited = narrow(spec, listed, sels)
         if tests == []:
             continue
@@ -1103,8 +1104,8 @@ def _resolve_specs(
                 **store.durations(key, spec.label),
             }
 
-        local = known(f"{fstype}@{stag}" if stag else fstype)
-        single = known(fstype) if stag else {}
+        local = known(key)
+        single = known(fstype) if key != fstype else {}
         # Asked once per suite, by its first spec.
         if ci and spec.suite not in ci_cache:
             ci_cache[spec.suite] = ci(spec.suite)

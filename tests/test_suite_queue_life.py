@@ -455,7 +455,8 @@ class TestCrash:
         assert verdicts(job) == [how]
         assert job.state == "failed"
         assert job.only == ["1", "2", "3"]
-        assert "interrupted" not in job.attempts[0]
+        # What ltvm bisect judges it by.
+        assert job.attempts[0]["interrupted"] == "2"
         assert len(ops.scripts["sanity"]) == 1
         assert ops.commands("create", "destroy") == ["create", "destroy"]
 
@@ -550,6 +551,26 @@ class TestHang:
         )
         # The hung subtest has no result, which is a failure.
         assert result(q)["result"] == "fail"
+
+    @pytest.mark.parametrize(
+        ("env", "verdict"),
+        [
+            (["DURATION=7200"], "done"),
+            (["smoke_DURATION=7200"], "done"),
+            (["DURATION=60", "smoke_DURATION=7200"], "done"),
+            (["X=7200"], "timeout"),
+        ],
+    )
+    def test_a_run_asked_to_go_on_for_a_while(
+        self, tmp_path: Path, clock: Clock, env: list[str], verdict: str
+    ) -> None:
+        """Two hours, in a job with an estimate of a minute."""
+        looks = [running("1") for _ in range(60)]
+        script = {**_pass(["1", "2", "3"]), "looks": looks}
+        q, job, ops = _story(tmp_path, clock, [script, _pass(["2", "3"])])
+        job.env = env
+        q.run()
+        assert verdicts(job)[0] == verdict
 
     def test_the_furthest_subtest_seen_counts(
         self, tmp_path: Path, clock: Clock

@@ -30,6 +30,9 @@ ltvm suite flake --release DIR           # destroy them when done
 ltvm suite flake --collect DIR           # rewrite summary.json
 ```
 
+As `ltvm suite run` does, `--on` refuses a machine that another session
+has claimed, that is down, or on which a suite is still running.
+
 The runner stays in the foreground and prints a line per batch; run it
 in the background (or under nohup) and read `--status` from elsewhere.
 Its directory defaults to `./ltvm-suite/flake-SUITE-<time>/`.
@@ -64,7 +67,9 @@ per machine, and each iteration costs the subtest plus about half a
 second; the batch's own start costs a few seconds.  A list of subtests
 runs each `--batch` times in turn, in the suite's order (auster's
 `--only` selects, it does not order).  A bare number (`56`) selects
-its lettered subtests, and the farm stops on any of them.
+its lettered subtests, and the farm stops on any of them: on those with
+one or two lower case letters, and on the other names (`27Ca`) that it
+finds in the suite's script on the machine.
 
 **On a failure** the worker stops at once and, while the guest still
 runs, copies the batch with its debug logs to `frozen/<machine>/auster/`
@@ -76,7 +81,8 @@ failure, into `auster/logs/*/*/*.debug_log.*`, so that is where the
 failure's trace is; `lctl-dk.log` holds what the node logged after it.  Then it pauses every
 node with QMP `stop` (`--no-pause` leaves them running): the guest's
 clocks stop, so no timer fires and no client is evicted while it waits
-for you.  With `--dump` (format `elf`, or `kdump-zlib`) QEMU writes each
+for you.  A machine that `farm.json` could not record, on a full
+filesystem, is kept but not paused.  With `--dump` (format `elf`, or `kdump-zlib`) QEMU writes each
 node's memory to `frozen/<machine>/<node>/vmcore` with
 `dump-guest-memory`; the guest is not killed and stays paused.  An ELF
 dump of a 2 GB guest takes about a second and 2 GB of disk; kdump-zlib

@@ -1,0 +1,75 @@
+{
+ "dir": "@ROOT@/farm",
+ "suite": "sanity",
+ "subtests": [
+  "56x"
+ ],
+ "shape": "single",
+ "rule": "stop at the first failure",
+ "state": "ended",
+ "stop_reason": "failures",
+ "elapsed_seconds": 0.011340141296386719,
+ "total": {
+  "iterations": 2,
+  "reproductions": 1,
+  "confidence": 0.95,
+  "mean_seconds": 3.5,
+  "stdev_seconds": 0.7071067811865476,
+  "per_hour": 2275562.414286791,
+  "interval": "geometric",
+  "rate": null,
+  "low": 0.01257911709342506,
+  "high": 0.975,
+  "trials_to_failure": 2,
+  "note": "The farm stopped at the first failure, so the interval comes from the number of iterations to it and assumes independent iterations. For a rate, run with --failures 0 --iterations N.",
+  "failures": 1,
+  "crashes": 0,
+  "skips": 0,
+  "infra": 0,
+  "by_subtest": {
+   "56x": {
+    "iterations": 2,
+    "failures": 1
+   }
+  }
+ },
+ "workers": [
+  {
+   "machine": "ltvmf1",
+   "state": "frozen",
+   "adopted": false,
+   "batches": 1,
+   "iterations": 2,
+   "reproductions": 1,
+   "infra": 0,
+   "live": null,
+   "busy_seconds": 0.003164052963256836,
+   "destroy_failed": false
+  }
+ ],
+ "frozen": [
+  {
+   "machine": "ltvmf1",
+   "kind": "failure",
+   "failed": [
+    {
+     "subtest": "56x",
+     "status": "FAIL",
+     "error": ""
+    }
+   ],
+   "nodes": [
+    "ltvmf1"
+   ],
+   "exec_node": "ltvmf1",
+   "dir": "@ROOT@/farm/frozen/ltvmf1",
+   "paused": true,
+   "dumps": {}
+  }
+ ],
+ "infra_events": [],
+ "throughput": {
+  "per_hour": 634912.7239088386,
+  "batch_seconds_per_iteration": 0.001582026481628418
+ }
+}

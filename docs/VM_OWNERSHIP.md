@@ -90,7 +90,8 @@ each JSON entry.
 These commands refuse a VM that another owner holds a live claim on, before
 asking for sudo or building anything: `deploy-lustre`, `llmount`/`llumount`,
 `start`, `stop`, `destroy`, `vm
-exec/link/snapshot/restore/nmi/crash-collect/set`, `suite run`, and
+exec/link/snapshot/restore/nmi/crash-collect/set`, `suite run`, `suite
+flake --on`, and
 `cluster start/stop/deploy/llmount/exec/snapshot/restore/failover/failback/krb5/destroy`
 (all nodes are checked before any is touched).  `ltvm release --force <vm>` breaks the claim.
 `ssh` cannot be gated.

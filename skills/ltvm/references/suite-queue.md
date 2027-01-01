@@ -126,7 +126,12 @@ A decrease allows active jobs to finish before reclaiming their machines.
 
 Stop a runner with `--stop DIR`, never `pkill -f` (its pattern also
 matches your own ssh command line): it ends as Ctrl-C does, the guests'
-runs go on, and `--resume DIR` picks them up.
+runs go on, and `--resume DIR` picks them up.  The queue keeps its own
+settings: `--resume` takes a new `--max-vms`, `--max-clusters`,
+`--resource-target`, `--disk-floor`, `--weight`, `--hang-minutes`,
+`--require`, `--placed-skips-fail`, `--full-results` and `--no-fork`,
+names on stderr any other option that it ignores, and refuses those that
+ask for another plan, and `--dry-run`.
 
 The queue makes a machine only while the filesystem holding the VM disks
 keeps `--disk-floor` (default 15G) free after the machines have grown,

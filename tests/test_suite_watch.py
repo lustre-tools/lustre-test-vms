@@ -177,6 +177,11 @@ def test_a_run_asked_to_go_on_for_a_while(clock: Clock) -> None:
         ("recovery-mds-scale", ["DURATION=1800"], 1800 + 3600),
         ("recovery-double-scale", ["FAILOVER_PERIOD=1200"], 86400),
         ("lnet-selftest", ["smoke_DURATION=7200"], 7200 + 3600),
+        (
+            "lnet-selftest",
+            ["DURATION=60", "smoke_DURATION=7200"],
+            7200 + 3600,
+        ),
         ("parallel-scale", [], 1800),
     ],
 )

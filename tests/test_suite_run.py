@@ -12,13 +12,20 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_run, suite_trim
+from ltvm_pkg import (
+    suite_flake,
+    suite_plan,
+    suite_run,
+    suite_trim,
+    vm_claim,
+)
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
@@ -26,6 +33,7 @@ from ltvm_pkg.vm_state import (
     VMNotFound,
 )
 from tests.host_marks import needs_gnu_sed
+from tests.ltvm_script import load_ltvm
 
 FIXTURE = Path(__file__).parent / "fixtures" / "suite" / "results.yml"
 RID = "sanity-20261008-120000"
@@ -1306,6 +1314,73 @@ def _run_args(**kw: Any) -> argparse.Namespace:
     return argparse.Namespace(**base)
 
 
+class TestAMachineThatWasThere:
+    """suite run, and suite flake --on, put a suite on a machine that
+    they did not make."""
+
+    @pytest.fixture(params=["run", "flake"])
+    def start(
+        self,
+        request: pytest.FixtureRequest,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> Callable[[], int]:
+        """The command, which ends with 77 where it would start."""
+
+        def started(*a: Any, **kw: Any) -> None:
+            sys.exit(77)
+
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+        monkeypatch.setattr(suite_run, "results_dest", started)
+        monkeypatch.setattr(suite_flake.Farm, "run", started)
+        argv = {
+            "run": ["run", "co1-single", "sanity"],
+            "flake": ["flake", "sanity", "56x", "--on", "co1-single"]
+            + ["--dir", str(tmp_path / "farm")],
+        }[request.param]
+        args = load_ltvm().build_parser().parse_args(["suite", *argv])
+
+        def run() -> int:
+            try:
+                return int(args.func(args))
+            except SystemExit as e:
+                return int(str(e.code))
+
+        return run
+
+    def test_free(self, start: Callable[[], int]) -> None:
+        assert start() == 77
+
+    def test_claimed_by_another_session(
+        self, start: Callable[[], int], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        vm_claim.claim("co1-single", owner="claude:other")
+        assert start() == 1
+        assert "claude:other" in capsys.readouterr().err
+
+    def test_down(
+        self,
+        start: Callable[[], int],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(suite_run, "is_running", lambda vm: False)
+        assert start() == suite_run.EXIT_UNREACHABLE
+        assert "not running" in capsys.readouterr().err
+
+    def test_a_suite_runs_there(
+        self,
+        start: Callable[[], int],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        going = suite_run.RunStatus("sanityn-1", "running")
+        monkeypatch.setattr(suite_run, "query", lambda t: [going])
+        assert start() == 1
+        assert "sanityn-1 is still running on" in capsys.readouterr().err
+
+
 class TestCmdRun:
     def test_launches_with_the_script_on_stdin(
         self,
@@ -2122,6 +2197,64 @@ class TestCmdCollect:
         assert f"results in {dests[0]}" in out
 
 
+@pytest.mark.parametrize("command", ["run --wait", "collect"])
+@pytest.mark.parametrize(
+    ("kind", "nodes", "options", "key"),
+    [
+        ("vm", "co1-single", {}, "ldiskfs"),
+        ("cluster", "co9-c1 co9-oss1", {}, None),
+        # A cluster's run, collected by the name of its node.
+        ("vm", "co9-c1 co9-oss1", {}, None),
+        # As the queue files a shape with slow=1.
+        ("vm", "co1-single", {"slow": True}, "ldiskfs@single:slow=1"),
+        ("vm", "co1-single", {"env": ["SLOW=yes"]}, "ldiskfs@single:slow=1"),
+    ],
+)
+def test_times_go_where_a_queues_plan_looks_for_them(
+    vm_target: suite_run.SuiteTarget,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    command: str,
+    kind: str,
+    nodes: str,
+    options: dict[str, Any],
+    key: str | None,
+) -> None:
+    monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
+    monkeypatch.chdir(tmp_path)
+    vm_target.kind = kind
+    monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+    done = suite_run.RunStatus(RID, "done", rc=0)
+    monkeypatch.setattr(suite_run, "query", lambda t, rid=None: [done])
+
+    def collect(t: Any, rid: str, dest: Path, *a: Any, **kw: Any) -> None:
+        (dest / "logs").mkdir(parents=True)
+        shutil.copy(FIXTURE, dest / "logs" / "results.yml")
+        boots = "".join(f"{n}=b0\n" for n in nodes.split())
+        (dest / "boots").write_text(boots)
+        (dest / "run.sh").write_text(
+            suite_run.run_script(
+                rid, "/lib", "sanity", suite_run.RunOptions(**options)
+            )
+        )
+
+    monkeypatch.setattr(suite_run, "collect", collect)
+    if command == "collect":
+        suite_run.cmd_suite_collect(
+            argparse.Namespace(
+                target="co1-single", run_id=RID, results_dir=None, json=False
+            )
+        )
+    else:
+        monkeypatch.setattr(suite_run, "require_free", lambda *a: None)
+        monkeypatch.setattr(suite_run, "start", lambda *a, **kw: None)
+        suite_run.cmd_suite_run(_run_args(wait=True))
+    got = suite_plan.TimingStore().load()["fstypes"]
+    assert list(got) == ([key] if key else [])
+    if key:
+        assert got[key]["sanity"]["39r"] == [12]
+
+
 def test_cli_maps_a_missing_target_to_not_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2191,6 +2324,25 @@ class TestWaitFor:
             ["bash", "-c", cmd], capture_output=True, text=True, check=True
         )
         assert r.stdout == marker
+
+    @pytest.mark.skipif(
+        sys.platform == "darwin", reason="guest wait uses GNU tail"
+    )
+    def test_wait_script_keeps_the_time_and_the_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Which put what is seen in order, and say when a subtest is no
+        longer the one to blame."""
+        monkeypatch.setattr(suite_run, "run_dir", lambda _: str(tmp_path))
+        long = f"== sanity test 51f: {'x' * 120} ==== 12:00:01 (1798000001)\n"
+        end = "=== sanity: start cleanup 12:00:02 (1798000002) ===\n"
+        (tmp_path / "out").write_text(f"{long}PASS 51f (1s)\n{end}")
+        (tmp_path / "pid").write_text("2147483647\n")
+        cmd = suite_run.wait_command(RID, 5, progress=True)
+        r = subprocess.run(
+            ["bash", "-c", cmd], capture_output=True, text=True, check=True
+        )
+        assert r.stdout == long + end
 
     def test_run_sh_records_the_fstype(self) -> None:
         s = suite_run.run_script(RID, "/usr/lib64/lustre", "sanity")

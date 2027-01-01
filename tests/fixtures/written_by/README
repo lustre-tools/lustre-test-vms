@@ -1,0 +1,14 @@
+Directories that ltvm at fe1dbd3e (2027-01-01) wrote, for
+tests/test_written_by_older.py: an ltvm must go on reading what an earlier
+one left.  Its own code wrote them, with its tests' fakes in the place of
+guests.  @ROOT@ is the directory it ran in, and host1 the host.  Do not
+write them again with newer code: add one beside them instead.
+
+suite-timings.json   the timing store, after a run of 1 and 27a on a VM
+         and one on a cluster.
+queue    its runner gone while a second job ran.  The first had crashed
+         in 2 and was to go on with 3.
+farm     a flake farm that ended with a failure of 56x, its machine frozen.
+bisect   stopped as its first round ended, not judged.  27a crashed the
+         guest at two of its three commits before 27a had a result.
+         Its repository is the one that the test makes.

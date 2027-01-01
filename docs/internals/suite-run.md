@@ -59,7 +59,8 @@ blocked task or an LBUG in that subtest, it is 3 times the usual, at
 least 5 minutes.  A report does not end the wait by itself, because some
 subtests block tasks on purpose; it is printed as it comes.  The reports
 are read from the consoles on the host.  `--hang-minutes` replaces the
-limit, 0 turns it off, and DURATION in the run's environment raises it.
+limit, 0 turns it off, and DURATION in the run's environment
+(smoke_DURATION for lnet-selftest) raises it, as it does a queue job's.
 Without DURATION the recovery-*-scale suites get a day.  A subtest that
 repeats (ONLY_REPEAT) has the limit for each round.  `bisect` turns it
 off, as `--job-timeout` is its limit.  The suite's setup and cleanup keep
@@ -98,12 +99,22 @@ window), so it notices the end at once.
 ## The timing store
 
 Every collect also feeds the **timing store** (`suite_run.learn`,
-`suite_plan.TimingStore`): the last 5 durations per fstype, suite and
-subtest, in `$XDG_STATE_HOME/ltvm/suite-timings.json`
+`suite_plan.TimingStore`): the last 5 durations per fstype, shape, suite
+and subtest, in `$XDG_STATE_HOME/ltvm/suite-timings.json`
 (`LTVM_SUITE_TIMINGS` moves it), written read-merge-replace under a
 flock.  run.sh records the run's fstype (from cfg/local.sh) for it, and
 a results.yml already read is not counted twice.  `ltvm suite timings
 [SUITE] [--import DIR]` shows it and adds old results to it.
+
+`suite_shape.timings_key` makes the key, for a queue's plan, for what its
+runs add and for `suite run`.  The queue knows the shape it gave a
+machine.  `suite run` and `suite collect` (`run_shape`) file a VM's times
+under the plain single VM, those of a run with SLOW=yes under
+`single:slow=1`, and add none of a cluster's, whose shape they do not
+know, also when the run is collected by its node's name.  Until
+2027-01-01 they filed all of these under the plain single VM.  Such a store
+corrects itself: a plan takes the median of the 5, so 3 more runs on a
+VM settle a subtest.
 
 ## Requested subtests and `--require`
 

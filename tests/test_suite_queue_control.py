@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import io
 import json
 import os
 import subprocess
@@ -653,7 +654,7 @@ class TestNoSpace:
         q.state["marker"] = 1
         q.save()
         assert _unsaved(q)
-        assert not (tmp_path / f".{queue_base.STATE}.tmp").exists()
+        assert not list(tmp_path.glob(".*.tmp"))
         full[0] = False
         q.save()
         assert not _unsaved(q)
@@ -682,6 +683,57 @@ class TestNoSpace:
         out = capsys.readouterr()
         assert "one" in out.out and "two" in out.out
         assert out.err.count("cannot write") == 1
+
+    def test_the_output_is_on_the_full_disk_too(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A bisect sends it to runner.out in the queue's directory."""
+
+        class Full(io.StringIO):
+            error = errno.ENOSPC
+
+            def flush(self) -> None:
+                raise OSError(self.error, os.strerror(self.error))
+
+        def no_room(fd: int) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        out = Full()
+        monkeypatch.setattr(sys, "stdout", out)
+        monkeypatch.setattr(sys, "stderr", out)
+        q = _queue(tmp_path, [], HookOps({}))
+        q.log("one")
+        assert _log(tmp_path).endswith(" one\n")
+        monkeypatch.setattr(os, "fsync", no_room)
+        assert q.save() is False
+        assert "cannot write" in _log(tmp_path)
+        (tmp_path / queue_base.LOG).unlink()
+        (tmp_path / queue_base.LOG).mkdir()
+        q.log("two")
+        assert "two" in out.getvalue()
+        Full.error = errno.EIO
+        with pytest.raises(OSError, match="Input/output"):
+            q.log("three")
+
+    def test_two_commands_write_one_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first has written its text, and not yet put it in place,
+        when the second does all of its own."""
+        real = os.fsync
+        other = queue_base.RunnerFiles(tmp_path)
+
+        def fsync(fd: int) -> None:
+            real(fd)
+            monkeypatch.setattr(os, "fsync", real)
+            th = threading.Thread(target=other.write, args=("s", "second"))
+            th.start()
+            th.join(10)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+        assert queue_base.RunnerFiles(tmp_path).write("s", "first")
+        assert (tmp_path / "s").read_text() == "first"
+        assert not list(tmp_path.glob(".*.tmp"))
 
 
 # -- stopping the runner -------------------------------------------------
