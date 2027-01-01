@@ -30,7 +30,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 
 | Files and commands | Read |
 |---|---|
-| `target_config.py`, `meta_schema.py`, `image_store.py`, `kernel_store.py`, `artifact_lock.py`, `cli/fetch.py`; `build status`, `target fetch` | [artifacts.md](docs/internals/artifacts.md) |
+| `target_config.py`, `meta_schema.py`, `image_store.py`, `kernel_store.py`, `kernel_fit.py`, `artifact_lock.py`, `cli/fetch.py`; `build status`, `target fetch` | [artifacts.md](docs/internals/artifacts.md) |
 | `storage.py`, `artifact_users.py`, `podman_gc.py`, `podman_store.py`, `cli/clean.py`; `ltvm clean`, `target archive`, `restore`, `delete` | [storage-and-pruning.md](docs/internals/storage-and-pruning.md) |
 | `targets/` (targets.yaml, Dockerfiles, package lists, setup scripts), `image_build.py`, `mofed_kmod_build.py`, `mofed-kmod-build-inner.sh`; adding a target, kernel or variant; the e2fsprogs tag | [targets-and-images.md](docs/internals/targets-and-images.md) |
 | `kernel_build.py`, `kernel-build-inner*.sh`, `upstream_kernel.py`, `lustre_compat.py`, `targets/common/kernel-*` | [kernel-builds.md](docs/internals/kernel-builds.md) |
@@ -185,6 +185,8 @@ written by another agent asks for it.
 - Image and kernel files that a VM may use are never replaced in place:
   each build gets a new name, and `current_image()` and `current_kernel()`
   find the current one.  [artifacts.md](docs/internals/artifacts.md)
+- Whether a module fits a kernel is `kernel_fit.mismatch`'s to answer,
+  for every kind of module.  [artifacts.md](docs/internals/artifacts.md)
 - Whatever reads or builds into `artifacts/<target>/<arch>` holds that
   arch's lock (`artifact_lock.using`, `@uses_artifacts`).  Every `podman
   build` goes through `podman_store.build`, and every build container

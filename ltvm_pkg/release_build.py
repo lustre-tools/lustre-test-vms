@@ -742,22 +742,6 @@ def build_payload(build: Build, arch: str, kdir_name: str) -> str:
     )
 
 
-def lustre_fits_kernel(kdir: Path, staged: Path) -> bool:
-    """Whether the Lustre staged (or snapshotted) in ``staged`` was built
-    against the kernel in ``kdir``: its recorded Module.symvers digest
-    is that kernel's."""
-    from .lustre_build import _hash_file, staging_fits_vmlinux
-    from .paths import load_meta_safe
-
-    staged_meta = load_meta_safe(staged / ".ltvm-staging-meta.json") or {}
-    symvers = _hash_file(kdir / "build-tree" / "Module.symvers")
-    return (
-        symvers is not None
-        and symvers == staged_meta.get("module_symvers_sha256")
-        and staging_fits_vmlinux(staged_meta, kdir / "build-tree")
-    )
-
-
 def verify(
     build: Build,
     arch: str,
@@ -770,6 +754,7 @@ def verify(
     with modules), an image current against both, and when ``payload``
     is given, the same files as when the build was verified."""
     from .image_build import _lustre_staging_hash_input
+    from .kernel_fit import staging_mismatch
     from .paths import load_meta_safe
     from .target_config import TargetConfig
 
@@ -791,10 +776,10 @@ def verify(
         )
     elif not any(snap_dir.rglob("*.ko")):
         problems.append(f"Lustre snapshot in {kdir} has no modules")
-    if got == head and not lustre_fits_kernel(kdir, snap_dir):
+    if got == head and staging_mismatch(snap_dir, kdir):
         problems.append(
             f"Lustre snapshot in {kdir} was built against another build of "
-            f"its kernel (Module.symvers or vmlinux)"
+            f"its kernel (Module.symvers, .config or vmlinux)"
         )
     try:
         extra = _lustre_staging_hash_input(snap_dir)

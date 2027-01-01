@@ -253,7 +253,7 @@ Publish refuses:
   Lustre, beside a separate Lustre asset, does not depend on it); the kernel's status and its per-input digests (it
   cannot recompute a kernel's Lustre patch inputs without the tree);
   `ltvm build release`'s check that the Lustre was built against this
-  kernel's Module.symvers; and the MOFED kmods' and the ZFS's own
+  kernel's Module.symvers, .config and vmlinux; and the MOFED kmods' and the ZFS's own
   staleness, which see a kernel rebuilt from other inputs or for
   another build generation, and an incomplete ZFS.  Each refusal names
   what to rebuild.  With `--lustre-tree`, the Lustre checked is that

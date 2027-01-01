@@ -147,7 +147,9 @@ deploy-lustre to stream into a VM).  It is keyed on the
 kernel's release string **and** the kernel artifact's
 `input_hash`, because zfs.ko links against Module.symvers
 -- which moves when a kernel patch changes without
-kernel.release changing.
+kernel.release changing.  A kernel rebuilt by another build generation
+keeps its `input_hash`; `kernel_fit.mismatch` sees that
+([artifacts.md](artifacts.md), "Whether a module fits its kernel").
 
 The ZFS a VM receives is never chosen by the command line:
 `build lustre` records the version and the artifact directory

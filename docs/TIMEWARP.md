@@ -98,9 +98,11 @@ mounting the matching kernel artifact's `build-tree` read only. The VM
 must use that artifact's current kernel. A superseded kernel can have
 the same release string but different module versions. The per-user
 cache under `$XDG_CACHE_HOME/ltvm/timewarp` (normally
-`~/.cache/ltvm/timewarp`) is keyed by the sources, kernel release,
-configuration and Module.symvers. The guest needs neither headers nor a
-compiler. A missing tree, failed build or rejected module fails the run.
+`~/.cache/ltvm/timewarp`) is keyed by the sources and the kernel
+build: its release, configuration, Module.symvers and vmlinux. A rebuilt
+kernel gets a new module beside the old one. The guest needs neither
+headers nor a compiler. A missing tree, failed build or rejected
+module fails the run.
 
 The guest needs kernel tracepoints and kprobes, plus a clocksource and
 per-CPU timer it can use. Under KVM these are kvm-clock and the local

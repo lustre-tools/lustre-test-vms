@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import launch_hold, qemu_scope, vm_state
+from . import kernel_fit, launch_hold, qemu_scope, vm_state
 from .artifact_lock import build_lock
 from .lockfiles import flocked
 from .nic_spec import socket_path_problem, sun_path_problem
@@ -171,19 +171,24 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
     the image is then built without it, and ``create --shmrdma``
     refuses that image.
     """
+    from .target_config import kernel_input_hash
     from .zfs_build import _no_more_writable_than, _shared_is_ours, _untrusted
 
     kdir = tc.kernel_output_dir(kernel)
     shared = kmod_dir(tc, kernel)
     user = user_kmod_dir(tc, kernel)
     build_tree = kdir / "build-tree"
-    kmeta = load_meta_safe(tc.meta_path("kernel", kernel)) or {}
-    kh = kmeta.get("input_hash")
-    want = _kmod_input_hash(kver, kh if isinstance(kh, str) else "")
+    want = _kmod_input_hash(kver, kernel_input_hash(tc, kernel))
+    record = {"kernel": kver, "input_hash": want, **kernel_fit.marks(kdir)}
 
     def fresh(d: Path) -> bool:
         meta = load_meta_safe(d / "meta.json") or {}
-        return meta.get("input_hash") == want and (d / "shmrdma.ko").is_file()
+        ko = d / "shmrdma.ko"
+        return (
+            meta.get("input_hash") == want
+            and ko.is_file()
+            and not kernel_fit.mismatch(meta, kdir, built=ko.stat().st_mtime)
+        )
 
     def usable(d: Path) -> bool:
         return fresh(d) and (d != shared or _untrusted(shared, kdir) is None)
@@ -207,7 +212,7 @@ def build_kmod(tc: TargetConfig, kernel: str | None, kver: str) -> Path | None:
             # another image build of this kernel may have built it meanwhile
             if usable(out):
                 return out / "shmrdma.ko"
-            ko = _build_kmod_into(tc, build_tree, kver, want, out)
+            ko = _build_kmod_into(tc, build_tree, kver, record, out)
     except OSError as e:
         log.warning(
             "shmrdma.ko could not be built into %s (%s); the image will "
@@ -286,7 +291,7 @@ def _kmod_make(
 
 
 def _build_kmod_into(
-    tc: TargetConfig, build_tree: Path, kver: str, want: str, out: Path
+    tc: TargetConfig, build_tree: Path, kver: str, record: dict, out: Path
 ) -> Path | None:
     out.mkdir(parents=True, exist_ok=True)
     ko = out / "shmrdma.ko"
@@ -331,12 +336,7 @@ def _build_kmod_into(
             _publish(out / P2PMEM_KO, p2p.read_bytes())
         else:
             (out / P2PMEM_KO).unlink(missing_ok=True)
-    _publish(
-        out / "meta.json",
-        (
-            json.dumps({"kernel": kver, "input_hash": want}, indent=2) + "\n"
-        ).encode(),
-    )
+    _publish(out / "meta.json", (json.dumps(record, indent=2) + "\n").encode())
     return ko
 
 

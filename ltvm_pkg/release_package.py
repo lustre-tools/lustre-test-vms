@@ -994,7 +994,8 @@ def snapshot_lustre(
     For non-base variants, the snapshot nests under a ``<variant>/``
     subdir so base-variant and MOFED-variant Lustre can coexist.
     """
-    from .lustre_build import staging_path
+    from .kernel_fit import staging_mismatch
+    from .lustre_build import read_staging_meta, staging_path
 
     lustre_tree = Path(lustre_tree).resolve()
     output_dir = Path(output_dir)
@@ -1021,7 +1022,10 @@ def snapshot_lustre(
             f"`ltvm build lustre` may have failed"
         )
 
-    # Verify the staging modules match the target kernel via vermagic.
+    # The release in the modules' own vermagic, beside the staging's record
+    # of its kernel below: it needs no record, which a staging from an old
+    # ltvm may lack, and it is read from a module rather than about it.
+    # It cannot tell two builds of one release apart.
     # This must not be conditional on the meta being readable: guarding
     # the whole check with `if meta is not None` meant a kernel dir with
     # a missing or corrupt meta.json (interrupted build, hand-copied
@@ -1053,6 +1057,14 @@ def snapshot_lustre(
         raise ValueError(
             f"Lustre modules built for {actual_kver} but target "
             f"kernel is {expected_kver}\n"
+            f"  Rebuild: ltvm build lustre <target> --force"
+        )
+    if (read_staging_meta(staging_src) or {}).get("module_symvers_sha256") and (
+        why := staging_mismatch(staging_src, kernel_dir)
+    ):
+        raise ValueError(
+            f"The Lustre staging at {staging_src} was built against another "
+            f"build of this kernel ({why})\n"
             f"  Rebuild: ltvm build lustre <target> --force"
         )
 

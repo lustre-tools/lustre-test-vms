@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import platform
 import re
 import shutil
@@ -13,7 +14,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from . import artifact_lock, kernel_store, release_package
+from . import artifact_lock, kernel_fit, kernel_store, release_package
 from .artifact_lock import build_lock
 from .host_setup import check_podman_machine_macos, is_macos
 from .target_config import TargetConfig
@@ -117,14 +118,17 @@ def build(vm: VMInfo) -> Path:
         raise RuntimeError(
             f"--timewarp needs a build tree for {vm.kver} at {tree}"
         )
+    # The name says which build of the kernel the module is for, so a
+    # module that is there fits, and stays what a reader found.
     digest = hashlib.sha256()
-    for path in [
-        tree / ".config",
-        tree / "Module.symvers",
-        *(SRC / f for f in FILES),
-    ]:
+    for path in (SRC / f for f in FILES):
         digest.update(path.read_bytes())
-    digest.update(vm.kver.encode())
+    identity = {
+        "kernel": vm.kver,
+        **kernel_fit.contents(kernel.parent),
+        **kernel_fit.marks(kernel.parent),
+    }
+    digest.update(json.dumps(identity, sort_keys=True).encode())
     out = user_cache_root() / "timewarp" / digest.hexdigest()
     ko = out / "ltvm_timewarp.ko"
     with build_lock(out):

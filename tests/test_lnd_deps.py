@@ -16,7 +16,6 @@ import pytest
 
 from ltvm_pkg import lnd_deps
 from ltvm_pkg import lustre_build as lb
-from ltvm_pkg.target_config import kernel_abi_marks
 from tests.conftest import _make_config
 from tests.ltvm_script import load_ltvm
 from tests.test_zfs import _KVER, _seed_kernel
@@ -140,16 +139,16 @@ class TestKfabricFresh:
 
     def test_fresh(self, tmp_path: Path) -> None:
         self._tree(tmp_path, "h")
-        assert lnd_deps._kfabric_fresh(tmp_path, "h", None)
+        assert lnd_deps._kfabric_fresh(tmp_path, "h", tmp_path)
 
     def test_other_inputs_are_stale(self, tmp_path: Path) -> None:
         self._tree(tmp_path, "h")
-        assert not lnd_deps._kfabric_fresh(tmp_path, "other", None)
+        assert not lnd_deps._kfabric_fresh(tmp_path, "other", tmp_path)
 
     def test_missing_module_is_stale(self, tmp_path: Path) -> None:
         self._tree(tmp_path, "h")
         (tmp_path / "kfabric.ko").unlink()
-        assert not lnd_deps._kfabric_fresh(tmp_path, "h", None)
+        assert not lnd_deps._kfabric_fresh(tmp_path, "h", tmp_path)
 
     def test_input_hash_covers_kernel_and_pin(self) -> None:
         a = lnd_deps._kfabric_input_hash("5.14", "k1")
@@ -173,9 +172,9 @@ class TestEnsureKfabric:
         self.user = lnd_deps.user_kfabric_dir(self.tc, None)
         self.built: list[Path] = []
 
-        def build(tc, tree, kver, want, kmeta, out) -> None:
+        def build(tc, tree, kver, want, marks, out) -> None:
             self.built.append(out)
-            self._lay_down(out, want, **kernel_abi_marks(kmeta))
+            self._lay_down(out, want, **marks)
 
         monkeypatch.setattr(lnd_deps, "_build_kfabric", build)
 
@@ -255,9 +254,9 @@ class TestEnsureKfabric:
         "kernel",
         [
             {"input_hash": "kernelhash2"},
-            {"input_hash": "kernelhash1", "module_symvers_sha256": "new"},
+            {"input_hash": "kernelhash1", "build_generation": "new"},
         ],
-        ids=["inputs", "abi"],
+        ids=["inputs", "generation"],
     )
     def test_a_rebuilt_kernel_makes_it_stale(self, kernel: dict) -> None:
         self._lay_down(self.shared)

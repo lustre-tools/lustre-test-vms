@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import podman_store, priv
+from . import kernel_fit, podman_store, priv
 from .artifact_lock import uses_artifacts
 from .image_store import current_image, install_image, prune_superseded
 from .paths import load_meta_safe
@@ -1046,19 +1046,18 @@ def build_image(
                 f"run: ltvm build lustre {target_config.name} "
                 f"--kernel {kernel_name} --lustre-tree {lustre_tree}"
             )
-        from .lustre_build import read_staging_meta, staging_fits_vmlinux
-
-        if not staging_fits_vmlinux(
-            read_staging_meta(lustre_staging) or {},
-            target_config.kernel_output_dir(kernel=kernel) / "build-tree",
+        # before the next check, which says more about a staging without
+        # a readable record
+        lustre_hash_input = _lustre_staging_hash_input(lustre_staging)
+        if why := kernel_fit.staging_mismatch(
+            lustre_staging, target_config.kernel_output_dir(kernel=kernel)
         ):
             raise FileNotFoundError(
                 f"The Lustre staging at {lustre_staging} was built against "
-                f"another build of this kernel -- run: ltvm build lustre "
+                f"another build of this kernel ({why}) -- run: ltvm build lustre "
                 f"{target_config.name} --kernel {kernel_name} --lustre-tree "
                 f"{lustre_tree}"
             )
-        lustre_hash_input = _lustre_staging_hash_input(lustre_staging)
 
     combined_extra_hash = lustre_hash_input + mofed_kmods_hash_input
     out_dir = target_config.image_output_dir(kernel)

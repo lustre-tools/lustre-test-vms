@@ -1353,13 +1353,6 @@ def vmlinux_id(build_tree: Path) -> str:
     return elf_build_id(vmlinux) or f"{st.st_size}:{st.st_mtime_ns}"
 
 
-def staging_fits_vmlinux(meta: dict, build_tree: Path) -> bool:
-    """Whether a staging's modules, by its *meta*, have BTF split
-    against the vmlinux of *build_tree*, or none at all."""
-    recorded = meta.get("kernel_vmlinux_id")
-    return not recorded or recorded == vmlinux_id(build_tree)
-
-
 def _config_has(build_tree: Path, option: str) -> bool:
     try:
         return f"\n{option}=y\n" in "\n" + (build_tree / ".config").read_text()
