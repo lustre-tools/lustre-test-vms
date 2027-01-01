@@ -1562,6 +1562,8 @@ def test_a_signal_while_a_command_starts(tmp_path: Path) -> None:
 
     r = rb.Runner(["sleep"], None, [None], print)
     with (
+        # a Mac starts caffeinate first
+        patch.object(rb, "stay_awake", return_value=None),
         patch.object(rb.subprocess, "Popen", interrupted),
         pytest.raises(KeyboardInterrupt),
         rb.unattended(),
