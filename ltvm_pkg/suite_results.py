@@ -38,7 +38,7 @@ from . import (
     suite_require,
     suite_run,
 )
-from .queue_base import FRAMEWORK_STEPS, STATE, subname, suite_label
+from .queue_base import STATE, subname, suite_label
 from .queue_job import Job
 
 SCHEMA = "ltvm-results/1"
@@ -648,7 +648,7 @@ def _subtest(
         **({"iteration": iteration} if iteration else {}),
         **({"suite": row["suite"]} if row["suite"] != label else {}),
         **({"within": row["within"]} if row.get("within") else {}),
-        **({"framework": True} if subname(name) in FRAMEWORK_STEPS else {}),
+        **({"framework": True} if suite_require.is_framework(name) else {}),
         **({"crashed": crashed} if crashed else {}),
         "logs": logs,
     }

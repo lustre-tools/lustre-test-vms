@@ -57,6 +57,8 @@ from . import (
     queue_command,
     queue_ops,
     suite_capture,
+    suite_plan,
+    suite_require,
     suite_run,
     suite_shape,
 )
@@ -131,28 +133,23 @@ def _duration(row: dict[str, Any]) -> float | None:
 
 
 def selected(name: str, subtests: list[str]) -> bool:
-    """Whether result *name* is one of the farm's subtests: itself, or a
-    lettered member of a bare number (ONLY=56 runs 56a, 56b...)."""
-    for s in subtests:
-        if name == s:
-            return True
-        if s.isdigit() and re.fullmatch(rf"{s}[a-z]+", name):
-            return True
-    return False
+    """Whether the framework runs *name* for the farm's ONLY: a bare
+    number also takes its lettered subtests."""
+    return bool(suite_plan.framework_only([name], " ".join(subtests)))
 
 
-def stop_list(subtests: list[str]) -> str:
+def stop_list(subtests: list[str], listed: list[str] | None) -> str:
     """auster's --stop-on-error list.  test-framework looks up
     STOP_ON_ERROR_<the subtest that ran>, so a bare number stands for
-    every lettered subtest it selects."""
-    out: list[str] = []
-    letters = [chr(c) for c in range(ord("a"), ord("z") + 1)]
-    for s in subtests:
-        out.append(s)
-        if s.isdigit():
-            out += [s + a for a in letters]
-            out += [s + a + b for a in letters for b in letters]
-    return ",".join(out)
+    every subtest it selects among *listed*, the suite's.  Without a
+    list they are guessed: one or two lower case letters."""
+    if listed is None:
+        letters = [chr(c) for c in range(ord("a"), ord("z") + 1)]
+        two = [a + b for a in letters for b in letters]
+        listed = [s + x for s in subtests if s.isdigit() for x in letters + two]
+    return ",".join(
+        dict.fromkeys(subtests + [t for t in listed if selected(t, subtests)])
+    )
 
 
 def judge(
@@ -173,7 +170,7 @@ def judge(
         r
         for r in rows
         if r.get("status")
-        and r["name"] not in queue_base.FRAMEWORK_STEPS
+        and not suite_require.is_framework(r["name"])
         # A subtest that runs another suite (sanity-compr's sanity)
         # logs that suite's subtests too: they are not iterations.
         and (subtests is None or selected(r["name"], subtests))
@@ -181,7 +178,7 @@ def judge(
     framework = [
         r
         for r in rows
-        if r["name"] in queue_base.FRAMEWORK_STEPS
+        if suite_require.is_framework(r["name"])
         and r.get("status") not in (None, "PASS", "SKIP")
     ]
     failed = [r for r in its if r["status"] not in ("PASS", "SKIP")]
@@ -253,6 +250,7 @@ class Farm:
         # itself alone.
         self.dump_lock = threading.Lock()
         self.token = farm_token(fdir)
+        self.stop_lists: dict[str, str] = {}
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -378,6 +376,19 @@ class Farm:
 
     # -- one batch --
 
+    def stop_list(self, t: SuiteTarget) -> str:
+        """stop_list() by the suite that is deployed on the machine,
+        which is read once."""
+        if t.name not in self.stop_lists:
+            subtests = list(self.cfg["subtests"])
+            listed = (
+                suite_run.deployed_subtests(t, self.cfg["suite"])
+                if any(s.isdigit() for s in subtests)
+                else subtests
+            )
+            self.stop_lists[t.name] = stop_list(subtests, listed)
+        return self.stop_lists[t.name]
+
     def run_batch(self, name: str, repeat: int, reuse: bool) -> dict[str, Any]:
         rec = self.worker_rec(name)
         cfg = self.cfg
@@ -393,7 +404,6 @@ class Farm:
             shape=self.shape(),
             suite=cfg["suite"],
             only=subtests,
-            stop_on_error=stop_list(subtests),
             env=[
                 *cfg.get("env", []),
                 f"ONLY_REPEAT={repeat}",
@@ -401,6 +411,7 @@ class Farm:
             ],
         )
         try:
+            job.stop_on_error = self.stop_list(t)
             self.ops.start(name, job, run_id, reuse=reuse)
         except (Unreachable, RuntimeError, SystemExit) as e:
             return {

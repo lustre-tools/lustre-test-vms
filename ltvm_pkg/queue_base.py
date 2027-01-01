@@ -33,8 +33,6 @@ CONTROL = "control.json"
 RETRY_PAUSE = 10
 # A job gives up when this many of its runs crashed or hung.
 MAX_ATTEMPTS = 2
-# What auster records beside the subtests: counted only when they fail.
-FRAMEWORK_STEPS = frozenset({"setup", "cleanup"})
 
 
 # One blocking wait in the guest lasts this long, so the runner looks at

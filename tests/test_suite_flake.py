@@ -175,9 +175,14 @@ class TestJudge:
 
 class TestSelection:
     def test_stop_list(self) -> None:
-        assert sf.stop_list(["56x"]) == "56x"
-        assert sf.stop_list(["56x", "60a"]) == "56x,60a"
-        got = sf.stop_list(["56"]).split(",")
+        suite = ["27", "27a", "27Ca", "28", "56aB", "60a", "270a"]
+        assert sf.stop_list(["56x"], suite) == "56x"
+        assert sf.stop_list(["27", "60a"], suite) == "27,60a,27a,27Ca"
+        assert sf.stop_list(["56"], suite) == "56,56aB"
+
+    def test_stop_list_of_a_suite_that_cannot_be_read(self) -> None:
+        assert sf.stop_list(["56x", "60a"], None) == "56x,60a"
+        got = sf.stop_list(["56"], None).split(",")
         assert got[:3] == ["56", "56a", "56b"]
         assert "56z" in got and "56aa" in got and "56zz" in got
         assert len(got) == 1 + 26 + 26 * 26
@@ -190,6 +195,8 @@ class TestSelection:
             ("56", ["56"], True),
             ("56b", ["56"], True),
             ("56ab", ["56"], True),
+            ("27Ca", ["27"], True),
+            ("56aB", ["56"], True),
             ("560", ["56"], False),
             ("57", ["56"], False),
             ("56xa", ["56x"], False),
@@ -597,6 +604,8 @@ class Guest:
         self.capture_error: Exception | None = None
         self.collect_error: Exception | None = None
         self.farm: sf.Farm | None = None
+        # The suite's subtests as its script on the guest has them.
+        self.listed: list[str] | None = None
 
     def nodes(self, m: str) -> list[str]:
         if self.nodes_per == 1:
@@ -867,6 +876,9 @@ def guest(monkeypatch: pytest.MonkeyPatch) -> Guest:
     monkeypatch.setattr(suite_run, "query", g.query)
     monkeypatch.setattr(suite_run, "_ssh", g.ssh_)
     monkeypatch.setattr(suite_run, "collect", g.collect)
+    monkeypatch.setattr(
+        suite_run, "deployed_subtests", lambda t, suite: g.listed
+    )
     monkeypatch.setattr(sf.suite_capture, "capture_node", g.capture_node)
     monkeypatch.setattr(sf.suite_capture, "freeze", g.freeze)
     monkeypatch.setattr(sf.suite_capture, "thaw", g.thaw)
@@ -1031,6 +1043,27 @@ class TestFarm:
         assert f"vmcore of ltvmf1-n2: {frozen / 'ltvmf1-n2' / 'vmcore'}" in out
         assert f"release: ltvm suite flake --release {fdir}" in out
         assert "infrastructure trouble" not in out
+
+    def test_a_bare_number_takes_every_form_of_its_names(
+        self, tmp_path: Path, guest: Guest
+    ) -> None:
+        """sanity has 27a, 27aa and 27Ca."""
+        guest.listed = ["26", "27a", "27Ca", "28"]
+        guest.scripts = {
+            "ltvmf1": [
+                {"rows": [("27a", "PASS", 3), ("27Ca", "PASS", 3)]},
+                {"rows": [("27a", "PASS", 3), ("27Ca", "FAIL", 3)], "rc": 111},
+            ]
+        }
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        farm.cfg["subtests"] = ["27"]
+        assert _run(farm) == sf.EXIT_OK
+        assert {s["stop_on_error"] for s in guest.starts} == {"27,27a,27Ca"}
+        w = farm.state["workers"]["ltvmf1"]
+        assert w["state"] == sf.FROZEN
+        assert [f["subtest"] for f in w["frozen"]["failed"]] == ["27Ca"]
+        t = Tally.from_dict(w["tally"])
+        assert (t.iterations, t.failures, t.infra) == (4, 1, 0)
 
     def test_no_pause_and_no_dump(self, tmp_path: Path, guest: Guest) -> None:
         guest.scripts = {"ltvmf1": [FAIL_BATCH]}

@@ -26,7 +26,6 @@ from . import (
     suite_shape,
 )
 from .queue_base import (
-    FRAMEWORK_STEPS,
     MAX_ATTEMPTS,
     RETRY_PAUSE,
     Outcome,
@@ -520,7 +519,9 @@ class Collector:
         ran = sum(
             1
             for name, st in rows
-            if st and name not in FRAMEWORK_STEPS and name not in omitted
+            if st
+            and not suite_require.is_framework(name)
+            and name not in omitted
         )
         if requested and verdict == "done" and status and status.rc == 125:
             verdict = "cleanup-failed" if ran else "setup-fail"
