@@ -1117,6 +1117,29 @@ def test_the_cleanup_is_a_subshell() -> None:
 class TestSweep:
     """What frees the disks for a format, whichever backend is next."""
 
+    def test_a_target_that_hangs_does_not_keep_the_others_up(
+        self, tmp_path: Path
+    ) -> None:
+        """As in a deploy's unload, which has the same shell.  The client
+        is first, and each target ends only once the other was tried."""
+        mounts, log = tmp_path / "mounts", tmp_path / "log"
+        mounts.write_text(
+            "/dev/a /mnt/ost1 lustre_tgt rw 0 0\n"
+            "/dev/b /mnt/ost2 lustre_tgt rw 0 0\n"
+            "1@tcp:/lustre /mnt/lustre lustre rw 0 0\n"
+        )
+        script = (
+            f'umount() {{ echo "$2" >> {log}; case $2 in */ost*) '
+            f"until [ $(grep -c ost {log}) = 2 ]; do sleep 0.01; done; esac; "
+            f"}}\n{deploy.FORCE_UNMOUNT}"
+        ).replace("/proc/mounts", str(mounts))
+        subprocess.run(["bash", "-c", script], check=True, timeout=20)
+        first, *targets = log.read_text().split()
+        assert first == "/mnt/lustre"
+        assert {"/mnt/ost1", "/mnt/ost2"} <= set(targets)
+        assert deploy.FORCE_UNMOUNT in lustre_mount.premount_sweep_script()
+        assert deploy.FORCE_UNMOUNT in deploy._UNLOAD_SCRIPT
+
     def test_zpools_are_exported(self) -> None:
         """An imported pool holds its vdev open, so the next format fails
         with "apparently in use by the system".  Whatever is formatted

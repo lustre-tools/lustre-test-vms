@@ -823,6 +823,16 @@ UNMOUNT_CLIENTS = (
     'umount "$m" >/dev/null 2>&1 & ends $! 300; done; true )'
 )
 
+# Unmounts by force what is left: the clients, then the targets, as
+# llmountcleanup.sh does.  The targets together: an MDT waits about a
+# second for each other target that is already gone.
+FORCE_UNMOUNT = (
+    f"for m in $({_LUSTRE_CLIENTS} | tac); do "
+    'umount -f "$m" 2>/dev/null; done; '
+    f"for m in $({_LUSTRE_MOUNTS} | tac); do "
+    'umount -f "$m" 2>/dev/null & done; wait'
+)
+
 # libcfs is under every Lustre and LNet module; ldiskfs is the one that
 # is not, and lustre_rmmod unloads it too.
 _UNLOAD_SCRIPT = (
@@ -831,12 +841,7 @@ _UNLOAD_SCRIPT = (
     # Not on a cluster, where the servers may be going down on another
     # node at the same time.  unmount_clients() has done it there.
     f'if [ -n "$single" ]; then {UNMOUNT_CLIENTS}; fi; '
-    # The clients that are left, then the targets, forced as
-    # llmountcleanup.sh does.  The targets together: an MDT waits about
-    # a second for each other target that is already gone.
-    f"for m in $({_LUSTRE_CLIENTS} | tac); do "
-    'umount -f "$m"; done; '
-    f'for m in $({_LUSTRE_MOUNTS} | tac); do umount -f "$m" & done; wait; '
+    f"{FORCE_UNMOUNT}; "
     "lustre_rmmod >/dev/null 2>&1; "
     'echo "unmounted" $all; '
     f'echo "mounted" $({_LUSTRE_MOUNTS}); '

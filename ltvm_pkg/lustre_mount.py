@@ -32,7 +32,12 @@ from . import (
     vm_claim,
 )
 from .cli.util import died_as_error
-from .deploy import _LUSTRE_MOUNTS, ROLE_FSTYPES, UNMOUNT_CLIENTS
+from .deploy import (
+    _LUSTRE_MOUNTS,
+    FORCE_UNMOUNT,
+    ROLE_FSTYPES,
+    UNMOUNT_CLIENTS,
+)
 from .qemu_run import die, is_running
 from .vm_cluster import CLUSTER_BLOCK_BEGIN, _node_state
 from .vm_commands import _in_hand, _os_family_for_vm
@@ -205,8 +210,7 @@ def premount_sweep_script() -> str:
     be removed.  Every step tolerates having nothing to do.
     """
     return (
-        f"for m in $({_LUSTRE_MOUNTS} | tac); do "
-        'umount -f "$m" 2>/dev/null; done; '
+        f"{FORCE_UNMOUNT}; "
         # Export any imported zpool, as unconditionally as the dmsetup
         # sweep and for the same reason: an imported pool holds its vdev
         # open whichever backend is formatted next.  Export, not
