@@ -42,6 +42,11 @@ def tickless_args(args: str) -> str:
             )
         if not modes:
             args = f"{args} {required}".strip()
+    # A task that waits for the host to read in its page leaves the vCPU
+    # idle, and the clock would skip the wait: up to 70 ms seen in a fork,
+    # whose RAM is a file.  Without these faults KVM holds the vCPU itself.
+    if not arm and "no-kvmapf" not in args.split():
+        args = f"{args} no-kvmapf"
     return args
 
 

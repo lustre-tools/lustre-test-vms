@@ -27,12 +27,17 @@ ltvm deploy-lustre co1-clock --lustre-tree ~/lustre-release
 ltvm suite run co1-clock recovery-small --timewarp --wait
 ```
 
-The create option sets `nohz=on ibt=off`. The first lets Linux stop the
-periodic tick in idle, even on a host set to `[host] tick = periodic`.
-It costs extra timer programming on busy workloads. The second disables
-kernel indirect branch tracking for this VM. This removes a protection
-against invalid indirect calls. Use it only for disposable test guests.
-Creation loads no module and leaves time sync alone.
+The create option sets `nohz=on ibt=off no-kvmapf`. The first lets Linux
+stop the periodic tick in idle, even on a host set to `[host] tick =
+periodic`. It costs extra timer programming on busy workloads. The
+second disables kernel indirect branch tracking for this VM. This
+removes a protection against invalid indirect calls. Use it only for
+disposable test guests. The third turns off KVM's asynchronous page
+faults. With them a task that waits for the host to read in one of its
+pages leaves the CPU idle, and a jump would make the wait look far
+longer (42 to 69 ms instead of at most 10 in a fork whose template had
+left the host's page cache). Creation loads no module and leaves time
+sync alone.
 
 The suite option enables jumps for that invocation of auster. It also
 works on an existing VM. If the VM booted with a periodic tick, each
@@ -71,7 +76,8 @@ or HVF, single VMs only. These parts differ from x86_64:
   the kernel's timer broadcast IPI (`tick_broadcast`) to every CPU
   instead, which runs the same timer handler. The module does not load
   on a kernel without that function.
-* `ibt=off` is an x86 option, so create sets only `nohz=on`.
+* `ibt=off` and `no-kvmapf` are x86 options, so create sets only
+  `nohz=on`.
 * The module has no host halt polling to turn off from the guest.
 * An IPI sets a CPU's pending work flag when it is sent, and again on
   entry if the CPU was halted. The flag clears before the interrupt that
@@ -437,12 +443,12 @@ pending wall time correction along with the clock.
 
 ## Forked workers
 
-A timewarp queue forks its eligible jobs from mounted templates, like
-an ordinary queue. The template is a VM made with `create --timewarp`,
-so it boots with `nohz=on` (and `ibt=off` on x86_64). Its deploy, format and mount run in
-ordinary time. It is saved with no module loaded, no supervisor running
-and no `/run/ltvm-timewarp.json`, so it holds no skipped time and no
-grant.
+A timewarp queue forks its eligible jobs from mounted templates, like an
+ordinary queue. The template is a VM made with `create --timewarp`, so
+it boots with `nohz=on` (and `ibt=off no-kvmapf` on x86_64). Its deploy,
+format and mount run in ordinary time. It is saved with no module
+loaded, no supervisor running and no `/run/ltvm-timewarp.json`, so it
+holds no skipped time and no grant.
 
 Each worker resumes with its base clock and the monotonic clock at the
 template's saved values. The queue then launches the job with the usual

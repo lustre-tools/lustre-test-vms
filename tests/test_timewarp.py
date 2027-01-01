@@ -64,13 +64,15 @@ def test_switches_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         assert not parser.parse_args(command).timewarp
         assert parser.parse_args([*command, "--timewarp"]).timewarp
-    assert timewarp.tickless_args("foo") == "foo nohz=on ibt=off"
-    assert timewarp.tickless_args("nohz=on") == "nohz=on ibt=off"
+    added = "nohz=on ibt=off no-kvmapf"
+    assert timewarp.tickless_args("foo") == f"foo {added}"
+    assert timewarp.tickless_args("nohz=on") == added
     with pytest.raises(ValueError, match="conflicts"):
         timewarp.tickless_args("nohz=off")
     with pytest.raises(ValueError, match="ibt=warn"):
         timewarp.tickless_args("ibt=warn")
-    assert timewarp.tickless_args("nohz=on ibt=off") == "nohz=on ibt=off"
+    assert timewarp.tickless_args("nohz=on ibt=off") == added
+    assert timewarp.tickless_args(added) == added
     for value in ("1", "-1", "0x10"):
         with pytest.raises(ValueError, match="ntp_tick_adj"):
             timewarp.tickless_args(f"ntp_tick_adj={value}")
