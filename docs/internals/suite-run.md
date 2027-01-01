@@ -216,9 +216,10 @@ have set it, and says so when it is on.  The parameter alone still
 leaves imports on `0@lo` on a node that is its own MGS, so the Lustre
 needs the LNetDist() change that ranks `0@lo` last with it (LU-21736).
 `REAL_NIDS_HOOK`, sourced in the run's auster copy after
-`setup_if_needed`, reads `current_connection` of every import into
-`real-nids` in the run dir and exits 1 when one is `0@lo` or it read
-none, so a run never tests `0@lo` by mistake.  Its runs stay out of the
+`setup_if_needed`, runs the check of a mount (`mount_check.script`) on
+every node, keeps the answers in `real-nids` in the run dir, and exits 1
+when a node has a problem, such as an import on `0@lo`, or has not
+answered, so a run never tests `0@lo` by mistake.  Its runs stay out of the
 timing store (run.sh carries `# ltvm real nids`), and it is in a fork
 template's key.  Timewarp ignores TCP connections to any of the guest's
 own addresses (`external_peer` in the module, `own_addresses` in

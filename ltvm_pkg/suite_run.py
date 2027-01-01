@@ -31,6 +31,7 @@ what it ran and with which build, scripts and inputs.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import functools
 import glob
@@ -51,6 +52,7 @@ from typing import Any
 from . import (
     ltsh_header,
     ltsh_preflight,
+    mount_check,
     mount_state,
     power_api,
     random_order,
@@ -63,7 +65,8 @@ from . import (
     vm_claim,
     wait_census,
 )
-from .lustre_mount import DROP_PAGE_CACHE, take_down_script
+from .lustre_mount import take_down_script
+from .mount_check import DROP_PAGE_CACHE
 from .qemu_run import die, is_running
 from .suite_nested import only_var
 from .vm_net import (
@@ -260,17 +263,28 @@ def short_timeouts_env(env: Sequence[str] | None) -> list[str]:
 # In the run.sh of a run with real NIDs on.
 REAL_NIDS_MARK = "# ltvm real nids"
 # Sourced by the run's copy of auster after setup_if_needed.  $1 is the
-# file to keep each node's connections in, and $2 is "kept" for a run that
-# follows the VM's setting.
-REAL_NIDS_HOOK = rf"""do_nodes $(comma_list $(all_nodes)) \
-	"{real_nids.IMPORTS}" > $1 2>&1 || true
-if grep -q '0@lo' $1 || ! grep -q 'current_connection:.*@' $1; then
-	echo "ltvm: --real-nids: this Lustre still connects over 0@lo:" >&2
+# file to keep what each node said of its connections in (mount_check),
+# and $2 is "kept" for a run that follows the VM's setting.  In base64, as
+# do_nodes takes no quotes, and with the node's name on each line, as it
+# strips the one that pdsh puts there.
+_ASK_NIDS = base64.b64encode(
+    f'{{\n{mount_check.script(True)}}} | sed "s/^/$HOSTNAME: /"'.encode()
+).decode()
+REAL_NIDS_HOOK = rf"""(
+	nodes=$(comma_list $(all_nodes))
+	do_nodes $nodes "echo {_ASK_NIDS} | base64 -d | bash" > $1 2>&1 || true
+	asked=$(tr -s ', ' '\n' <<< "$nodes" | grep -c .)
+	if grep -q '{mount_check.PROBLEM}' $1; then
+		echo "ltvm: --real-nids: this run would not test them:" >&2
+	elif (( $(grep -c '{mount_check.DONE}' $1) < asked )); then
+		echo "ltvm: --real-nids: not every node of $nodes answered:" >&2
+	else
+		exit 0
+	fi
 	cat $1 >&2
-	echo "ltvm: {real_nids.NEEDS}" >&2
 	[[ $2 != kept ]] || echo "ltvm: {real_nids.KEPT}" >&2
 	exit 1
-fi
+) || exit 1
 """
 
 

@@ -9,7 +9,7 @@ node, so every mount checks its imports.
 The setting is a file in the guest and is kept nowhere else.  So it stays
 until a command turns it off, a mount by hand uses it, a snapshot or a
 fork carries it, and no record can disagree with it.  lustre_mount and
-suite_run set it, read it and check it with the shell here.
+suite_run set it and read it with the shell here, and mount_check checks it.
 docs/REAL_NIDS.md says what it covers.
 """
 
@@ -37,12 +37,6 @@ OPTION = Option(
 SAID = "real-nids"
 READ = f"[ ! -e {CONF} ] || echo {SAID}"
 
-# Prints the NIDs that a node's imports are connected to, with counts.
-IMPORTS = (
-    "lctl get_param -n '*.*.import' 2>/dev/null | "
-    "grep -o 'current_connection:.*' | sort | uniq -c"
-)
-
 NEEDS = (
     "it needs LU-21736 (Gerrit 73312), which ranks 0@lo last when lnet's "
     "local_nid_dist_zero=0 (docs/REAL_NIDS.md)"
@@ -60,12 +54,6 @@ def write_command(on: bool) -> str:
     if not on:
         return f"rm -f {CONF}"
     return f"echo {shlex.quote(LNET_OPTIONS)} > {CONF} || exit {CANNOT_WRITE}"
-
-
-def connected(imports: str) -> bool:
-    """Whether *imports*, as IMPORTS prints them, are on real NIDs alone.
-    With none connected nothing is known, and it is not."""
-    return "0@lo" not in imports and "@" in imports
 
 
 def kept(said: dict[str, bool]) -> str:

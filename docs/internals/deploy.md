@@ -40,14 +40,17 @@ A mount goes like this:
    that, so no command has to pass an OST count or a backend along.  The
    same ssh first writes a single VM's disks and LNet into that file
    (`deploy.configure_vm`).  A cluster's block comes only from `cluster
-   deploy`.
+   deploy`, and it has to be whole and have the counts on record.
 2. Take down what is up, as an unmount does, then sweep every node
    (`_take_down`).
    If real NIDs are to go on or off, the same ssh writes that, while no
-   Lustre module is loaded (`_real_nids`).
+   Lustre module is loaded (`_real_nids`).  Nothing is formatted unless
+   all of this ended.
 3. Run llmount.sh (`_llmount` has the command).
-4. Count what is mounted, check that it uses real NIDs if they are on,
-   and drop the page cache (`_check`).
+4. Ask every node what is mounted, and if real NIDs are on whether it
+   uses them (`_check`).  A node counts only if its whole answer came
+   ([ltvm_pkg/mount_check.py](../../ltvm_pkg/mount_check.py)).  The page
+   cache is dropped after the answer, so a slow disk costs a warning.
    llmount.sh's exit status alone proves nothing: master's prints its
    usage and exits 0 on an option it does not know.
 
@@ -72,7 +75,7 @@ one node does not take the option.
 
 A suite run mounts inside the guest, through auster, and not here.  It
 shares the shell of the steps: `configure_vm`, `take_down_script`,
-`DROP_PAGE_CACHE`, real_nids.py.
+mount_check.py, real_nids.py.
 
 Never start another `ltvm` inside `working_on()`: it would find the nodes
 busy.  `import` deploys in its own process and mounts with a command, so

@@ -23,12 +23,17 @@ from ltvm_pkg import (
     cluster_failover,
     deploy,
     lustre_mount,
+    mount_check,
     real_nids,
     remote_host,
     vm_claim,
     vm_power,
 )
-from ltvm_pkg.vm_cluster import CLUSTER_BLOCK_BEGIN, generate_local_sh
+from ltvm_pkg.vm_cluster import (
+    CLUSTER_BLOCK_BEGIN,
+    CLUSTER_BLOCK_END,
+    generate_local_sh,
+)
 from ltvm_pkg.vm_state import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -74,7 +79,7 @@ def _swept(guests: Guests) -> set[str]:
 
 
 def _dropped(guests: Guests) -> set[str]:
-    drop = lustre_mount.DROP_PAGE_CACHE
+    drop = mount_check.DROP_PAGE_CACHE
     return {n for n, cmd, _ in guests.sent if drop in cmd}
 
 
@@ -178,7 +183,8 @@ def test_the_cleanup_needs_something_to_clean(
 def test_a_cluster_without_a_client_mounts_from_its_mgs(
     guests: Guests,
 ) -> None:
-    ClusterInfo("co2", [{"name": "co1-mds", "roles": ["mgs", "mds"]}]).save()
+    node = {"name": "co1-mds", "roles": ["mgs", "mds"], "mdt_disks": 1}
+    ClusterInfo("co2", [node]).save()
     guests.counts = "targets 1 0\nbackends ldiskfs"
     assert command("cluster", "llmount", "co2", "--server-only") == 0
     assert guests.scripts() == [("llmount.sh", "co1-mds")]
@@ -292,6 +298,44 @@ def test_a_cluster_without_its_block_is_refused(
     assert not _swept(guests)
     assert command("cluster", "llumount", "co1") == 0
     assert guests.scripts() == [("llmountcleanup.sh", "co1-cli")]
+
+
+@pytest.mark.parametrize(
+    ("text", "whole"),
+    [
+        ("{begin} ---\nMDSCOUNT=1\n{end} ---\n", True),
+        ("A=1\n{begin} ---\n{end} ---\n{begin} ---\n", True),
+        ("", False),
+        ("{begin} ---\nMDSCOUNT=1\n", False),
+        ("{end} ---\n{begin} ---\nMDSCOUNT=1\n", False),
+    ],
+)
+def test_half_a_cluster_block_is_none(
+    tmp_path: Path, text: str, whole: bool
+) -> None:
+    """A deploy that was interrupted left its first lines, and llmount.sh
+    would have formatted this one node."""
+    (tmp_path / "cfg").mkdir()
+    (tmp_path / "cfg/local.sh").write_text(
+        text.format(begin=CLUSTER_BLOCK_BEGIN, end=CLUSTER_BLOCK_END)
+    )
+    r = subprocess.run(["bash", "-c", lustre_mount.HAS_BLOCK], cwd=tmp_path)
+    assert (r.returncode == 0) is whole
+
+
+@pytest.mark.parametrize(
+    "counts", ["", "backends ldiskfs", "targets 1", "targets 1 x"]
+)
+def test_no_target_counts_is_no_mount(
+    both: Any, guests: Guests, counts: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression: they were taken for none, and a mount that brought up
+    nothing then had all it wanted."""
+    guests.counts = counts
+    assert command(*both[0]) == EXIT_ERROR
+    assert "cannot read how many targets" in capsys.readouterr().err
+    assert not guests.ran
+    assert not _swept(guests)
 
 
 @pytest.mark.parametrize("node", ["co1-mds", "co1-oss", "co1-cli"])
@@ -596,6 +640,9 @@ class TestLimit:
         self, both: Any, guests: Guests, counts: str, want: int
     ) -> None:
         guests.counts = counts
+        c = ClusterInfo.load("one")
+        c.nodes[0]["mdt_disks"], c.ost_count = map(int, counts.split()[1:3])
+        c.save()
         guests.mounted[both[2]] = "99 1"
         assert command(*both[0]) == 0
         assert guests.limit() == want
@@ -867,7 +914,8 @@ class TestTheMountIsChecked:
     ) -> None:
         nodes = [
             {"name": "co1-mds", "roles": ["mgs"]},
-            {"name": "co1-oss", "roles": ["mds", "oss"]},
+            {"name": "co1-oss", "roles": ["mds", "oss"]}
+            | {"mdt_disks": 2, "ost_disks": 3},
             {"name": "co1-cli", "roles": ["client"]},
         ]
         ClusterInfo("co1", nodes).save()
@@ -878,6 +926,14 @@ class TestTheMountIsChecked:
         guests.mounted["co1-mds"] = "1 0"
         assert command("cluster", "llmount", "co1") == 0
 
+    def test_every_client_of_a_cluster(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: only the one that llmount.sh ran on was looked at."""
+        guests.mounted["co1-cli2"] = "0 0"
+        assert command("cluster", "llmount", "co1") == EXIT_ERROR
+        assert "no client is mounted on co1-cli2;" in capsys.readouterr().err
+
     def test_no_client(
         self, both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -886,6 +942,10 @@ class TestTheMountIsChecked:
         err = capsys.readouterr().err
         assert f"no client is mounted on {both[2]}" in err
         assert command(*both[0], "--server-only") == 0
+        guests.mounted[both[2]] = "3 1"
+        assert command(*both[0], "--server-only") == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"a client is mounted on {both[2]} too" in err
 
     def test_an_ssh_failure_is_reported_as_one(
         self, both: Any, guests: Guests, capsys: pytest.CaptureFixture[str]
@@ -896,7 +956,7 @@ class TestTheMountIsChecked:
             [], 255, "", "ssh: connect to host 10.0.0.1 port 22: No route\n"
         )
         guests.instead = lambda name, cmd: (
-            failed if lustre_mount._COUNT_MOUNTS in cmd else None
+            failed if mount_check.DONE in cmd else None
         )
         assert command(*both[0]) == EXIT_ERROR
         err = capsys.readouterr().err
@@ -939,8 +999,10 @@ def test_the_page_cache_is_dropped_on_every_node(
 ) -> None:
     """A node that fails is a warning."""
     guests.instead = lambda name, cmd: (
-        subprocess.CompletedProcess([], 1, "2 0\n", "Permission denied\n")
-        if name == "co1-oss" and lustre_mount.DROP_PAGE_CACHE in cmd
+        subprocess.CompletedProcess(
+            [], 1, guests.checked(name, real=False), "Permission denied\n"
+        )
+        if name == "co1-oss" and mount_check.DROP_PAGE_CACHE in cmd
         else None
     )
     assert command("cluster", "llmount", "co1") == 0
@@ -1037,7 +1099,7 @@ class TestRealNids:
         guests.real_nids = {node} if was else set()
         assert command(*mount, *options) == EXIT_ERROR
         err = capsys.readouterr().err
-        assert f"0@lo on {node}" in err
+        assert f"{node}: 0@lo" in err
         assert "LU-21736" in err and "73312" in err
         assert "Lustre is unmounted again" in err
         assert says in err
@@ -1045,44 +1107,6 @@ class TestRealNids:
         assert guests.real_nids == ({node} if was else set())
         # Nobody is told of it without the setting.
         assert command(*mount, "--no-real-nids") == 0
-
-    def test_one_import_on_lo_is_enough(
-        self, guests: Guests, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        def answer(imports: str) -> Any:
-            out = f"3 1\ndist 0\n{imports}"
-            return lambda name, cmd: (
-                subprocess.CompletedProcess([], 0, out, "")
-                if lustre_mount._COUNT_MOUNTS in cmd
-                else None
-            )
-
-        real = ' 9 current_connection: "10.0.0.1@o2ib"\n'
-        guests.instead = answer(real)
-        assert command("llmount", "v", "--real-nids") == 0
-        guests.instead = answer(f'{real} 1 current_connection: "0@lo"\n')
-        assert command("llmount", "v") == EXIT_ERROR
-        assert "0@lo on v" in capsys.readouterr().err
-        # Nothing read back proves nothing.
-        guests.instead = answer("")
-        assert command("llmount", "v") == EXIT_ERROR
-        assert "no import is connected on v" in capsys.readouterr().err
-
-    def test_lnet_loaded_without_it(
-        self, guests: Guests, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """An OST's node has no traffic to itself, so its imports would
-        not show it."""
-        guests.instead = lambda name, cmd: (
-            subprocess.CompletedProcess(
-                [], 0, f'{guests.mounted[name]}\ndist 1\n 1 "10.0.0.1@tcp"', ""
-            )
-            if lustre_mount._COUNT_MOUNTS in cmd and name == "co1-oss"
-            else None
-        )
-        assert command(*self.MOUNT, "--real-nids") == EXIT_ERROR
-        assert "LNet on co1-oss loaded without" in capsys.readouterr().err
-        assert not guests.real_nids
 
     def test_a_mount_that_fails_puts_it_back(
         self, both: Any, guests: Guests
@@ -1219,6 +1243,13 @@ def test_the_targets_are_read_from_what_llmount_reads(
     found = _look_at(tmp_path, guests, "co1", sh)
     assert (found.targets, found.zfs) == (3, True)
     sh = stock + generate_local_sh(c, ost_count=6)
+    # The record follows once every node has the file, so a deploy that
+    # stopped before that leaves this one alone with it.
+    with pytest.raises(SystemExit):
+        _look_at(tmp_path, guests, "co1", sh)
+    assert isinstance(c, ClusterInfo)
+    c.ost_count = 6
+    c.save()
     assert _look_at(tmp_path, guests, "co1", sh).targets == 7
     with pytest.raises(SystemExit):
         _look_at(tmp_path, guests, "co1", sh.replace(CLUSTER_BLOCK_BEGIN, "# "))

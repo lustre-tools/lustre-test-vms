@@ -31,6 +31,7 @@ import ltvm_pkg
 from ltvm_pkg import (
     deploy,
     lustre_mount,
+    mount_check,
     setup_archive,
     setup_import,
     suite_run,
@@ -76,13 +77,13 @@ def _script_ends(script: str, rc: int) -> Setup:
 
 NODES = {"v", "one-a"}
 LOOK = "echo up"
-COUNT = lustre_mount._COUNT_MOUNTS
+COUNT = mount_check.DONE
 
 # What the guest is like, and what is asked for.
 CASES: dict[str, tuple[Setup, list[str]]] = {
     "plain": (_set(), []),
     "mounted": (_set(up=NODES), []),
-    "zfs": (_set(counts="targets 2 4\nbackends ldiskfs zfs"), []),
+    "zfs": (_set(counts="targets 1 2\nbackends ldiskfs zfs"), []),
     "no configuration to read": (_set(counts=""), []),
     "real NIDs": (_set(), ["--real-nids"]),
     "real NIDs, mounted": (_set(up=NODES), ["--real-nids"]),
@@ -93,9 +94,10 @@ CASES: dict[str, tuple[Setup, list[str]]] = {
     ),
     "the script fails": (_script_ends("llmount.sh", 5), []),
     "the cleanup fails": (_script_ends("llmountcleanup.sh", 1), []),
-    "too few targets": (_answers(COUNT, 0, "1 1"), []),
-    "no client": (_answers(COUNT, 0, "9 0"), []),
+    "too few targets": (_answers(COUNT, 0, f"mounts 1 1\n{COUNT}"), []),
+    "no client": (_answers(COUNT, 0, f"mounts 9 0\n{COUNT}"), []),
     "nothing counted": (_answers(COUNT, 255), []),
+    "counted in part": (_answers(COUNT, 255, "mounts 3 1"), []),
     "the count hangs": (_times_out(COUNT), []),
     "unreachable": (_answers(LOOK, 255), []),
     "the look hangs": (_times_out(LOOK), []),
@@ -384,7 +386,7 @@ SUITE_RUN = {
     "_real_nids": "write_command",
     "_take_down": "take_down_script",
     "_run": "no: auster mounts",
-    "_check": "DROP_PAGE_CACHE",
+    "_check": "mount_check",
     "_check_pi": "mount_check",
 }
 

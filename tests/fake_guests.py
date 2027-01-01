@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from ltvm_pkg import deploy, lustre_mount, real_nids, vm_state
+from ltvm_pkg import deploy, lustre_mount, mount_check, real_nids, vm_state
 from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.test_parser_coverage import ltvm
@@ -59,6 +59,8 @@ class Guests:
         self.real_nids: set[str] = set()
         self.loaded: set[str] = set()
         self.lu_21736 = True
+        # The nodes whose setting cannot be changed.
+        self.read_only: set[str] = set()
         # An answer to put in place of the usual one, or None for that.
         self.instead: Callable[[str, str], Any] = lambda name, command: None
         self.ips = {n: f"10.0.0.{i}" for i, n in enumerate(DISKS, 10)}
@@ -75,6 +77,10 @@ class Guests:
             raise r
         if r is not None:
             return r  # type: ignore[no-any-return]
+        if self._changes(command) is not None and name in self.read_only:
+            return subprocess.CompletedProcess(
+                [], real_nids.CANNOT_WRITE, "", "Read-only file system"
+            )
         out = ""
         if "echo up" in command:
             out = "up\n" if name in self.up else ""
@@ -83,22 +89,34 @@ class Guests:
             if "cfg/local.sh" in command:
                 out += "cluster\n" if self.block and name != "v" else ""
                 out += self.counts + "\n"
-        elif lustre_mount._COUNT_MOUNTS in command:
-            out = self.mounted[name] + "\n"
-            if lustre_mount._REAL_NIDS in command:
-                real = name in self.loaded
-                nid = "10.0.0.1@tcp" if real and self.lu_21736 else "0@lo"
-                out += f"dist {int(not real)}\n"
-                out += f'      2 current_connection: "{nid}"\n'
+        elif mount_check.DONE in command:
+            out = self.checked(name, real=mount_check.script(True) in command)
         elif command == real_nids.READ and name in self.real_nids:
             out = f"{real_nids.SAID}\n"
         return subprocess.CompletedProcess([], 0, out, "")
 
+    def checked(self, name: str, real: bool) -> str:
+        """What mount_check.script() prints."""
+        out = f"mounts {self.mounted[name]}\n"
+        if real and name not in self.loaded:
+            out += f"{mount_check.PROBLEM} LNet loaded without it\n"
+        elif real and not self.lu_21736:
+            out += f"{mount_check.PROBLEM} 0@lo: {real_nids.NEEDS}\n"
+        return f"{out}{mount_check.DONE}\n"
+
+    @staticmethod
+    def _changes(command: str) -> bool | None:
+        """What *command* sets real NIDs to, if it does."""
+        for on in (True, False):
+            if real_nids.write_command(on) in command:
+                return on
+        return None
+
     def _write(self, name: str, command: str) -> None:
-        if real_nids.write_command(True) in command:
-            self.real_nids.add(name)
-        elif real_nids.write_command(False) in command:
-            self.real_nids.discard(name)
+        on = self._changes(command)
+        if on is None or name in self.read_only:
+            return
+        (self.real_nids.add if on else self.real_nids.discard)(name)
 
     def watched(
         self,
@@ -113,6 +131,8 @@ class Guests:
         self.sent.append((node, command, timeout))
         self.ran.append((script, node, command, timeout))
         self._write(node, command)
+        if self._changes(command) is not None and node in self.read_only:
+            return real_nids.CANNOT_WRITE
         if script == "llmount.sh":
             self.loaded = set(self.real_nids)
         return self.status[script]

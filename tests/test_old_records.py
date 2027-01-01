@@ -29,7 +29,7 @@ import pytest
 from ltvm_pkg import (
     cluster_failover,
     deploy,
-    lustre_mount,
+    mount_check,
     vm_cluster,
 )
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
@@ -88,8 +88,8 @@ def _guest(argv: list[str]) -> _Answer | None:
         )
     elif command.startswith("cat ") and "cfg/local.sh" in command:
         out = text
-    elif lustre_mount._COUNT_MOUNTS in command:
-        out = f"{vm.mdt_disks + vm.ost_disks} 1\n"
+    elif mount_check.DONE in command:
+        out = f"mounts {vm.mdt_disks + vm.ost_disks} 1\n{mount_check.DONE}\n"
     return _Answer(argv, 0, out, "")
 
 

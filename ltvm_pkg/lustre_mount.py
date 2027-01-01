@@ -26,6 +26,7 @@ from . import (
     admission,
     deploy,
     host_dump,
+    mount_check,
     nvme_pi,
     real_nids,
     remote_host,
@@ -39,7 +40,7 @@ from .deploy import (
     UNMOUNT_CLIENTS,
 )
 from .qemu_run import die, is_running
-from .vm_cluster import CLUSTER_BLOCK_BEGIN, _node_state
+from .vm_cluster import CLUSTER_BLOCK_BEGIN, CLUSTER_BLOCK_END, _node_state
 from .vm_commands import _in_hand, _os_family_for_vm
 from .vm_net import (
     SSH_KEEPALIVE_OPTS,
@@ -107,15 +108,6 @@ _SERVER_ONLY_MOUNT = (
     '. "$LUSTRE/tests/test-framework.sh"; init_test_env; '
     '[ -z "$NOFORMAT" ] && formatall; '
     "setupall server_only"
-)
-
-
-# Lustre mounts on a node: its targets, and its clients (whose device is
-# the MGS NID and fsname, nid:/fsname).
-_COUNT_MOUNTS = (
-    'awk \'$3 == "lustre" || $3 == "lustre_tgt" '
-    '{ if (index($1, ":/")) c++; else t++ } '
-    "END { print t + 0, c + 0 }' /proc/mounts"
 )
 
 
@@ -248,13 +240,6 @@ def premount_cleanup_script(libdir: str) -> str:
     return (
         f"( {take_down_script(libdir)} 2>/dev/null); {premount_sweep_script()}"
     )
-
-
-# Run once the modules are loaded and Lustre is mounted: nothing reads
-# the deployed files again, and guest reclaim returns them to the host
-# only once they are dropped.  Root's filesystem alone is synced, since
-# a whole sync on a Lustre client can hang.
-DROP_PAGE_CACHE = "sync -f /; echo 1 > /proc/sys/vm/drop_caches"
 
 
 def _framework(libdir: str, script: str) -> str:
@@ -390,17 +375,22 @@ def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
         )
 
 
-# In the tests directory: does its cfg/local.sh describe a cluster?
-HAS_BLOCK = f"grep -q '^{CLUSTER_BLOCK_BEGIN}' cfg/local.sh"
+# In the tests directory: does its cfg/local.sh describe a cluster?  Half a
+# block, from a deploy that was interrupted, names no other node.
+HAS_BLOCK = (
+    f"sed -n '/^{CLUSTER_BLOCK_BEGIN}/,/^{CLUSTER_BLOCK_END}/p' cfg/local.sh "
+    f"| grep -q '^{CLUSTER_BLOCK_END}'"
+)
 
 
 def no_block(node: str, cluster: str) -> NoReturn:
-    """Die because *node* fails HAS_BLOCK."""
+    """Die because *node*'s cfg/local.sh is not the cluster's."""
     die(
-        f"{node}'s cfg/local.sh has no cluster configuration, so llmount.sh "
-        f"or a suite would format a single-node filesystem on it.  Write it "
-        f"first: ltvm cluster deploy {cluster} --build <lustre tree> "
-        f"--userspace-only, or --image-lustre to run the images' Lustre"
+        f"{node}'s cfg/local.sh has no cluster configuration, or not the one "
+        f"on record, so llmount.sh or a suite would format another "
+        f"filesystem.  Write it first: ltvm cluster deploy {cluster} --build "
+        f"<lustre tree> --userspace-only, or --image-lustre to run the "
+        f"images' Lustre"
     )
 
 
@@ -412,8 +402,8 @@ class _Found:
     up: list[str]
     # Which nodes have real NIDs on.
     real_nids: dict[str, bool]
-    # The MDTs and OSTs that llmount.sh will set up, and whether any is
-    # on ZFS, by the cfg/local.sh it reads.
+    # The targets that llmount.sh will set up, and whether any is on ZFS,
+    # by the cfg/local.sh it reads.
     targets: int
     zfs: bool
     # Whether that file describes a cluster.
@@ -468,18 +458,31 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
         return {w[0]: w[1:] for w in words if w}
 
     said = _each([n.name for n in c.get_nodes()], ask)
-    # A single VM has no such block.
-    for name in sorted(readers) if not c.single else []:
-        if "cluster" not in said[name]:
+    for name in sorted(readers):
+        counts = said[name].get("targets", [])
+        if len(counts) != 2 or not all(n.isdigit() for n in counts):
+            die(
+                f"cannot read how many targets {libdir}/tests/cfg/local.sh on "
+                f"{name} sets up: is Lustre installed there?"
+            )
+        if not c.single and (
+            "cluster" not in said[name] or not _on_record(c, *map(int, counts))
+        ):
             no_block(name, c.name)
     mine = said[runner.name]
     return _Found(
         up=[n for n, words in said.items() if "up" in words],
         real_nids={n: real_nids.SAID in words for n, words in said.items()},
-        targets=sum(int(n) for n in mine.get("targets", []) if n.isdigit()),
+        targets=sum(map(int, mine["targets"])),
         zfs="zfs" in mine.get("backends", []),
         cluster="cluster" in mine,
     )
+
+
+def _on_record(c: ClusterInfo, mdts: int, osts: int) -> bool:
+    """Whether *c* has these.  The framework makes up OSTs for none."""
+    recorded = c.ost_count or sum(n.ost_disks for n in c.oss_nodes()) or osts
+    return (sum(n.mdt_disks for n in c.mds_nodes()), recorded) == (mdts, osts)
 
 
 def _take_down(
@@ -601,11 +604,6 @@ class _NotReal(RuntimeError):
     """Real NIDs are on, and a node does not use them."""
 
 
-# What _check() asks a node besides its mounts when real NIDs are on.
-_LNET_DIST = "/sys/module/lnet/parameters/local_nid_dist_zero"
-_REAL_NIDS = f"echo dist $(cat {_LNET_DIST}); {real_nids.IMPORTS}; "
-
-
 def _check(
     c: ClusterInfo,
     o: MountOptions,
@@ -613,9 +611,9 @@ def _check(
     targets: int,
     real: bool,
 ) -> None:
-    """Die unless the targets, and unless servers-only a client on
-    *runner*, are mounted; and drop the nodes' page cache.  With *real*,
-    raise _NotReal unless they use real NIDs.
+    """Die unless the targets and the clients are mounted, or after a
+    servers-only mount a client is not on *runner*; and drop the nodes'
+    page cache.  With *real*, raise _NotReal unless they use real NIDs.
 
     llmount.sh's exit status is not enough: one that does not know an
     option may print its usage and exit 0, or ignore it and mount
@@ -623,29 +621,27 @@ def _check(
     """
     # A servers-only mount leaves the clients to whatever they hold.
     nodes = [n for n in c.get_nodes() if n.is_server or not o.server_only]
-    asked = _REAL_NIDS if real else ""
-    command = f"{_COUNT_MOUNTS}; {asked}{DROP_PAGE_CACHE}"
+    command = mount_check.script(real) + mount_check.TRY_DROP_PAGE_CACHE
     t0 = time.monotonic()
 
-    def ask(name: str) -> tuple[int, int, list[str], str]:
+    def ask(name: str) -> tuple[mount_check.Answer, str]:
         try:
             r = run_ssh(_ssh_host(name), command, timeout=60)
         except subprocess.TimeoutExpired as e:
             die(f"cannot read the Lustre mounts on {name}: {e}")
-        why = (r.stderr or "").strip() or f"rc={r.returncode}"
-        counts, *rest = r.stdout.splitlines() or [""]
-        if len(counts.split()) != 2:
+        why = (r.stderr or "").strip() or "(no stderr)"
+        answer = mount_check.read(r.stdout)
+        if answer is None:
             die(
                 f"cannot read the Lustre mounts on {name} "
                 f"(rc={r.returncode}): {why}"
             )
-        held, clients = map(int, counts.split())
-        return held, clients, rest, why if r.returncode else ""
+        return answer, why if r.returncode else ""
 
     said = _each([n.name for n in nodes], ask)
     # An MGT that is not MDT0 is a target too.
     want = targets + int(c.mgs_node().own_mgt)
-    mounted = {n.name: said[n.name][0] for n in nodes if n.is_server}
+    mounted = {n.name: said[n.name][0].targets for n in nodes if n.is_server}
     problems = []
     if sum(mounted.values()) < want:
         per_node = ", ".join(f"{k} {v}" for k, v in sorted(mounted.items()))
@@ -653,44 +649,30 @@ def _check(
             f"{sum(mounted.values())} of {want} targets are mounted "
             f"({per_node})"
         )
-    if not o.server_only and not said[runner.name][1]:
-        problems.append(f"no client is mounted on {runner.name}")
+    if not o.server_only:
+        clients = {runner.name, *(n.name for n in c.client_nodes())}
+        if lacking := [n for n in sorted(clients) if not said[n][0].clients]:
+            problems.append(f"no client is mounted on {', '.join(lacking)}")
+    elif said[runner.name][0].clients:
+        problems.append(f"a client is mounted on {runner.name} too")
     if problems:
         die(
             f"the mount exited 0, but {' and '.join(problems)}; the output "
             f"above says why"
         )
-    if real:
-        _check_real_nids({name: rest for name, (_, _, rest, _) in said.items()})
-    dropped = []
-    for name, (_, _, _, kept) in said.items():
-        if kept:
-            print(
-                f"  warning: could not drop the page cache on {name}: {kept}",
-                file=sys.stderr,
-            )
-        else:
-            dropped.append(name)
-    if dropped:
+    for name, (answer, _) in sorted(said.items()):
+        if answer.problems:
+            raise _NotReal(f"{name}: {answer.problems[0]}")
+    if dropped := [n for n, (_, kept) in said.items() if not kept]:
         print(
             f"  Dropped the page cache on {', '.join(dropped)} "
             f"({time.monotonic() - t0:.1f}s)"
         )
-
-
-def _check_real_nids(said: dict[str, list[str]]) -> None:
-    """Raise _NotReal unless each node, by what _REAL_NIDS printed on it,
-    loaded LNet with the setting and has every import on a real NID."""
-    for name, lines in sorted(said.items()):
-        if "dist 0" not in lines:
-            raise _NotReal(f"LNet on {name} loaded without {real_nids.CONF}")
-        imports = "\n".join(lines)
-        if not real_nids.connected(imports):
-            raise _NotReal(
-                f"this Lustre still connects over 0@lo on {name}: "
-                f"{real_nids.NEEDS}"
-                if "0@lo" in imports
-                else f"no import is connected on {name}"
+    for name, (_, kept) in said.items():
+        if kept:
+            print(
+                f"  warning: could not drop the page cache on {name}: {kept}",
+                file=sys.stderr,
             )
 
 

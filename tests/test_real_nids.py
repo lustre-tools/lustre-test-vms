@@ -18,6 +18,7 @@ from ltvm_pkg import (
 )
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.queue_job import Job
+from tests.test_mount_check import LO, node
 from tests.test_suite_run import (  # noqa: F401  (vm_target is a fixture)
     FakeGuest,
     _run_args,
@@ -142,17 +143,60 @@ def test_the_error_of_a_kept_setting_says_where_it_is_from(
     tmp_path: Path, kept: bool
 ) -> None:
     (tmp_path / "hook").write_text(suite_run.REAL_NIDS_HOOK)
-    fake = "comma_list() { :; }; all_nodes() { :; }; do_nodes() { echo 0@lo; }"
+    fake = (
+        "comma_list() { echo x; }; all_nodes() { :; }; "
+        'do_nodes() { bash -c "$2"; }'
+    )
     how = "kept" if kept else "given"
     r = subprocess.run(
         ["bash", "-ec", f"{fake}; . ./hook ./out {how}"],
         cwd=tmp_path,
+        env={"PATH": node(tmp_path / "bin", imports=LO)},
         capture_output=True,
         text=True,
     )
     assert r.returncode == 1
     assert "Gerrit 73312" in r.stderr
     assert (real_nids.KEPT in r.stderr) is kept
+
+
+@pytest.mark.parametrize(
+    ("nodes", "rc", "says"),
+    [
+        ("a b", 0, ""),
+        ("a b lost", 1, "not every node of a,b,lost answered"),
+        ("a b cut", 1, "not every node of a,b,cut answered"),
+    ],
+)
+def test_every_node_has_to_answer(
+    tmp_path: Path, nodes: str, rc: int, says: str
+) -> None:
+    """Regression: one good node was enough, whatever became of the
+    others."""
+    (tmp_path / "hook").write_text(suite_run.REAL_NIDS_HOOK)
+    fake = """
+    comma_list() { echo "$*" | tr " " ","; }
+    all_nodes() { echo $NODES; }
+    do_nodes() {
+        for n in ${1//,/ }; do case $n in
+            lost) echo "pdsh@a: lost: ssh exited with exit code 255" >&2;;
+            cut) echo "mounts 1 0";;
+            *) HOSTNAME=$n bash -c "$2";;
+        esac; done; return 1
+    }"""
+    r = subprocess.run(
+        ["bash", "-c", f"set -e\n{fake}\n. ./hook ./out given; echo suite"],
+        cwd=tmp_path,
+        env={"PATH": node(tmp_path / "bin"), "NODES": nodes},
+        capture_output=True,
+        text=True,
+    )
+    assert (r.returncode, r.stdout) == (rc, "" if rc else "suite\n"), r.stderr
+    assert says in r.stderr
+    out = (tmp_path / "out").read_text().splitlines()
+    assert {"a: mounts 3 1", "b: ltvm: asked"} <= set(out)
+    if "lost" in nodes:
+        assert "lost: ssh exited" in r.stderr
 
 
 def test_timewarp_sets_it_in_the_run_script() -> None:
@@ -194,12 +238,11 @@ def test_auster_stops_when_lustre_still_uses_lo(
     (tmp_path / "auster").write_text(
         "set -e\n"
         "comma_list() { echo x; }\nall_nodes() { echo x; }\n"
-        f"do_nodes() {{ case $2 in *lctl*) cat {tmp_path}/imports;; esac; }}\n"
+        'do_nodes() { case $2 in *base64*) bash -c "$2";; esac; }\n'
         "setup_if_needed() { :; }\ncleanup_if_needed() { :; }\n"
         "setup_if_needed\n"
         "echo suite ran\n"
     )
-    (tmp_path / "imports").write_text(imports + "\n")
     build = "\n".join(lines[first : last + 1])
     subprocess.run(["bash", "-c", build], cwd=tmp_path, check=True)
     (d / "exports.sh").write_text("")
@@ -207,6 +250,7 @@ def test_auster_stops_when_lustre_still_uses_lo(
     r = subprocess.run(
         ["bash", str(d / "auster")],
         cwd=tmp_path,
+        env={"PATH": node(tmp_path / "bin", imports=imports)},
         capture_output=True,
         text=True,
     )

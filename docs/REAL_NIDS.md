@@ -78,12 +78,15 @@ replay-single 160. replay-ost-single 13 has the same code.
 
 `ltvm_pkg/real_nids.py` has the setting: the file
 `/etc/modprobe.d/ltvm-real-nids.conf` on each node, which is its only
-record, and the commands that write it, read it and read the imports.
+record, and the commands that write it and read it.
+`ltvm_pkg/mount_check.py` has the check: LNet on every node must have
+loaded with the parameter at 0, no import may be on `0@lo`, and a node
+with something mounted must have an import that is connected. A failover
+partner that waits has none.
 
 A mount (`lustre_mount._real_nids`) writes the file between taking the
-old mount down and llmount.sh, while no Lustre module is loaded. After
-llmount.sh, LNet on every node must have loaded with the parameter at 0,
-and no import may be on `0@lo`.
+old mount down and llmount.sh, while no Lustre module is loaded, and runs
+the check after llmount.sh.
 
 A suite run:
 
