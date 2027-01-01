@@ -2373,10 +2373,13 @@ def is_down(name: str) -> bool:
 
 
 def cmd_start(args: argparse.Namespace) -> None:
-    _start(
+    wait = getattr(args, "wait", 0) or 0
+    together = getattr(args, "together", False)
+    remote_host.on_each_host(
+        "start",
         args.names,
-        getattr(args, "wait", 0),
-        together=getattr(args, "together", False),
+        lambda names: _start(names, wait, together=together),
+        wait=wait,
     )
 
 
@@ -2560,8 +2563,18 @@ def _sync_guests(vms: list[VMInfo]) -> None:
 
 
 def cmd_stop(args: argparse.Namespace) -> None:
+    force = bool(getattr(args, "force", False))
+    remote_host.on_each_host(
+        "stop",
+        args.names,
+        lambda names: _stop(names, force),
+        *(["--force"] if force else []),
+    )
+
+
+def _stop(names: list[str], force: bool) -> None:
     vms: list[VMInfo] = []
-    for name in args.names:
+    for name in names:
         _validate_vm_name_for_lookup(name)
         try:
             vm = VMInfo.load(name)
@@ -2574,7 +2587,7 @@ def cmd_stop(args: argparse.Namespace) -> None:
         _require_signalable(vm, "stop")
         vms.append(vm)
     with _in_hand([vm.name for vm in vms], "stop"):
-        if not getattr(args, "force", False):
+        if not force:
             _sync_guests(vms)
         for vm in vms:
             kill_qemu(vm)
@@ -2685,18 +2698,31 @@ def _refuse_orphaned_partners(names: list[str]) -> None:
 
 
 def cmd_destroy(args: argparse.Namespace) -> None:
-    # Takes no deploy lock, on purpose: whatever hangs while it has the VM
-    # in hand, cleaning up must work.  So whoever holds the lock checks
-    # that the VM is still there before it starts it or writes its record
-    # (_refuse_destroyed).
-    creation_id = getattr(args, "if_creation_id", None)
-    if creation_id:
+    if creation_id := getattr(args, "if_creation_id", None):
         if len(args.names) != 1:
             die("expected a single node for cluster rollback")
-        args.drop_cluster_records = False
-    else:
-        _refuse_orphaned_partners(args.names)
-    for name in args.names:
+        _destroy(args.names, str(creation_id))
+        return
+    try:
+        remote_host.on_each_host("destroy", args.names, _destroy)
+    finally:
+        # A cluster whose nodes were destroyed one by one would otherwise
+        # keep its record, and `cluster create` of the same name refuses.
+        if getattr(args, "drop_cluster_records", True):
+            drop_orphan_clusters(set(args.names))
+
+
+def _destroy(names: list[str], creation_id: str = "") -> None:
+    """Destroy the VMs *names* of this host; with *creation_id*, a node
+    only if that is still its own.
+
+    Takes no deploy lock, on purpose: whatever hangs while it has the VM
+    in hand, cleaning up must work.  So whoever holds the lock checks
+    that the VM is still there before it starts it or writes its record
+    (_refuse_destroyed)."""
+    if not creation_id:
+        _refuse_orphaned_partners(names)
+    for name in names:
         _validate_vm_name_for_lookup(name)
         existed = (SOCKETS / f"{name}.info").exists()
         passthrough_rebinds: dict[str, str] = {}
@@ -2705,9 +2731,9 @@ def cmd_destroy(args: argparse.Namespace) -> None:
         try:
             vm = VMInfo.load(name)
             if creation_id:
-                if vm.creation_id != str(creation_id):
+                if vm.creation_id != creation_id:
                     return
-                _refuse_orphaned_partners(args.names)
+                _refuse_orphaned_partners(names)
             ip = vm.ip
             _require_manageable(vm, "destroy")
             _require_signalable(vm, "destroy")
@@ -2758,10 +2784,6 @@ def cmd_destroy(args: argparse.Namespace) -> None:
             print(f"destroyed {name}")
         else:
             print(f"destroy: {name} not found")
-    # A cluster whose nodes were destroyed one by one would otherwise
-    # keep its record, and `cluster create` of the same name refuses.
-    if getattr(args, "drop_cluster_records", True):
-        drop_orphan_clusters(set(args.names))
 
 
 def drop_orphan_clusters(members: set[str]) -> None:

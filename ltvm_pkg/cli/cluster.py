@@ -30,7 +30,6 @@ from ltvm_pkg.cli.snapshot import add_snapshot_parsers
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
-    _claim_error,
     _cli_attr,
     _error,
     _qemu_ns,
@@ -284,52 +283,30 @@ def _node_names(names: list[str]) -> list[str]:
     return [n.name for c in names for n in ClusterInfo.load(c).get_nodes()]
 
 
-def _start_or_stop(
-    args: argparse.Namespace, action: str, *extra: str, **options: Any
-) -> int:
-    """`ltvm start` or `ltvm stop` for every node of the named clusters,
-    each on its own host: there with *extra*, here with *options*."""
-    from ltvm_pkg import remote_host
-    from ltvm_pkg.cli import vm
-
-    nodes = _node_names(args.names)
-    err = _claim_error(nodes, action, args.json)
-    if err is not None:
-        return err
-    nodes, by_host = remote_host.remote_nodes(nodes)
-    failed = remote_host.on_hosts(
-        action, by_host, *extra, wait=options.get("wait") or 0
-    )
-    run, done = {
-        "start": (vm.cmd_vm_start, "started"),
-        "stop": (vm.cmd_vm_stop, "stopped"),
-    }[action]
-    rc = run(_qemu_ns(names=nodes, json=args.json, **options)) if nodes else 0
-    if failed:
-        return _error(
-            f"not {done} on their hosts: {', '.join(failed)}", args.json
-        )
-    return rc
-
-
 def cmd_cluster_start(args: argparse.Namespace) -> int:
     """Start every node of the named clusters, as `ltvm start` would."""
-    return run_handler(
-        lambda a: _start_or_stop(a, "start", wait=a.wait, together=True),
-        args,
-        args.json,
-    )
+
+    def start(a: argparse.Namespace) -> int:
+        from ltvm_pkg.cli import vm
+
+        names = _node_names(a.names)
+        ns = _qemu_ns(names=names, json=a.json, wait=a.wait, together=True)
+        return vm.cmd_vm_start(ns)
+
+    return run_handler(start, args, args.json)
 
 
 def cmd_cluster_stop(args: argparse.Namespace) -> int:
     """Stop every node of the named clusters, as `ltvm stop` would."""
-    force = bool(getattr(args, "force", False))
-    extra = ("--force",) if force else ()
-    return run_handler(
-        lambda a: _start_or_stop(a, "stop", *extra, force=force),
-        args,
-        args.json,
-    )
+
+    def stop(a: argparse.Namespace) -> int:
+        from ltvm_pkg.cli import vm
+
+        force = bool(getattr(a, "force", False))
+        ns = _qemu_ns(names=_node_names(a.names), json=a.json, force=force)
+        return vm.cmd_vm_stop(ns)
+
+    return run_handler(stop, args, args.json)
 
 
 def cmd_cluster_deploy(args: argparse.Namespace) -> int:

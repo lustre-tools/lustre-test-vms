@@ -114,7 +114,10 @@ ltvm.  A new field needs a default that fits them.
 is a copy, so nothing may act on such a VM through `pid`, `log_path`,
 the QMP socket or the overlay.  `remote_host.forward()` runs the command
 on the node's host before the handler here sees it; a new VM command
-goes in its tables, or reaches the guest over ssh, or refuses.  Ask
+goes in its tables, or reaches the guest over ssh, or refuses.  start,
+stop and destroy, and their cluster forms, take VMs of several hosts:
+`on_each_host()` does each host's there, and this host's also when
+another one fails, and reports all failures in one error.  Ask
 `host_of(vm)`, and `node_up()` or `node_gone()` in place of
 `is_running()`.  A create there is *tied* to its ssh (it ends when its
 stdin closes), because sshd leaves a command running when its client

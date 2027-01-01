@@ -627,19 +627,26 @@ def _vm_privileges(
     return None
 
 
-def boot_privileges(names: list[str], verb: str, use_json: bool) -> int | None:
-    """What every command that boots existing VMs asks first, in this
-    order: that no other session claimed them, and root if their NICs or
-    this host need it.  Under sudo it goes on as the VMs' owner, or their
-    QEMUs would be root's.  Returns an exit code when one says no."""
+def boot_privileges(
+    names: list[str], verb: str, use_json: bool, *, boots: bool = True
+) -> int | None:
+    """What every command that boots or ends existing VMs asks first, in
+    this order: that no other session claimed them, and root if the NICs
+    of those on this host, or the host, need it.  Under sudo one that
+    *boots* goes on as the VMs' owner, or their QEMUs would be root's.
+    Returns an exit code when one says no."""
+    from ltvm_pkg import remote_host
+
     err = _claim_error(names, verb, use_json)
-    if err is not None:
+    here = remote_host.remote_nodes(names)[0]
+    if err is not None or not here:
         return err
     return _vm_privileges(
-        f"to {verb} {', '.join(names)}, ltvm needs root for tap setup",
+        f"to {verb} {', '.join(here)}, ltvm needs root for tap "
+        f"{'setup' if boots else 'teardown'}",
         use_json,
-        root_nic=_vms_root_nic(names),
-        drop=lambda: _drop_to_vm_owner(names),
+        root_nic=_vms_root_nic(here),
+        drop=(lambda: _drop_to_vm_owner(here)) if boots else None,
     )
 
 

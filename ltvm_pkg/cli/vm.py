@@ -22,10 +22,7 @@ from ltvm_pkg.cli.shared_args import (
 from ltvm_pkg.cli.util import (
     EXIT_ERROR,
     EXIT_OK,
-    _claim_error,
     _error,
-    _vm_privileges,
-    _vms_root_nic,
     boot_privileges,
     run_handler,
 )
@@ -55,14 +52,7 @@ def cmd_vm_start(args: argparse.Namespace) -> int:
 
 def cmd_vm_stop(args: argparse.Namespace) -> int:
     use_json = args.json
-    err = _claim_error(list(args.names), "stop", use_json)
-    if err is not None:
-        return err
-    err = _vm_privileges(
-        "ltvm stop needs root for tap teardown",
-        use_json,
-        root_nic=_vms_root_nic(list(args.names)),
-    )
+    err = boot_privileges(list(args.names), "stop", use_json, boots=False)
     if err is not None:
         return err
     from ltvm_pkg.vm_commands import cmd_stop as _stop

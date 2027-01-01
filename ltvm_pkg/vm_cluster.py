@@ -4269,21 +4269,10 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
             # an error, so a cleanup script can run it unconditionally.
             print(f"destroy: cluster {name} not found")
             continue
-        vm_claim.require_all([n.name for n in cluster.get_nodes()], "destroy")
+        nodes = [n.name for n in cluster.get_nodes()]
+        vm_claim.require_all(nodes, "destroy")
         print(f"=== Destroying cluster '{cluster.name}' ===")
-        local, by_host = remote_host.remote_nodes(
-            [n.name for n in cluster.get_nodes()]
-        )
-        failed = remote_host.on_hosts("destroy", by_host)
-        if local:
-            cmd_destroy(
-                argparse.Namespace(names=local, drop_cluster_records=False)
-            )
-        if failed:
-            die(
-                f"cluster {cluster.name}: could not destroy "
-                f"{', '.join(failed)} on their hosts; the record stays"
-            )
+        cmd_destroy(argparse.Namespace(names=nodes, drop_cluster_records=False))
         forget_if_gone(name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
