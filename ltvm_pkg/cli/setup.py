@@ -36,6 +36,7 @@ from ltvm_pkg.cli.util import (
     _root_nic,
     _vm_privileges,
     _vms_root_nic,
+    run_handler,
 )
 from ltvm_pkg.completion import (
     complete_targets,
@@ -45,18 +46,6 @@ from ltvm_pkg.vm_options import add_options
 from ltvm_pkg.vm_state import DEFAULT_TARGET
 
 log = logging.getLogger("ltvm.setup")
-
-
-def _vm_call(*a: Any, **kw: Any) -> int:
-    """Thunk to ltvm_pkg.cli._vm_call (from cli.vm).
-
-    Tests don't currently patch _vm_call itself, but going through the
-    package attribute keeps the dispatch consistent with every other
-    vm-dispatching command.
-    """
-    import ltvm_pkg.cli as _cli
-
-    return _cli._vm_call(*a, **kw)
 
 
 # ------------------------------------------------------------------
@@ -92,7 +81,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     from ltvm_pkg.vm_commands import cmd_create as _create
 
     with interrupts.handled():
-        return _vm_call(_create, args, use_json)
+        return run_handler(_create, args, use_json)
 
 
 def cmd_destroy(args: argparse.Namespace) -> int:
@@ -109,7 +98,7 @@ def cmd_destroy(args: argparse.Namespace) -> int:
         return err
     from ltvm_pkg.vm_commands import cmd_destroy as _destroy
 
-    return _vm_call(_destroy, args, use_json)
+    return run_handler(_destroy, args, use_json)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -125,7 +114,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             log.warning("%s -- repairs that need root will fail", e)
     from ltvm_pkg.vm_commands import cmd_doctor as _doctor
 
-    rc = _vm_call(_doctor, args, use_json)
+    rc = run_handler(_doctor, args, use_json)
     qemu_rc = _offer_linux_qemu_update(args)
     return rc or qemu_rc
 

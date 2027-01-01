@@ -134,6 +134,61 @@ def _json_errors(on: bool) -> Iterator[None]:
         err.release()
 
 
+def run_handler(
+    fn: Callable[[argparse.Namespace], object],
+    args: argparse.Namespace,
+    use_json: bool,
+) -> int:
+    """Run a command's handler: its exit code.
+
+    The one place that turns a handler's failure into an exit code and a
+    message, which is JSON under --json.  A handler die()s, or lets
+    through what the code under it raised: a VM or cluster that is not
+    there, a record that does not load, a missing file, or a
+    RuntimeError.  An exception may name its own ``exit_code``.
+
+    ltvm's main() runs every command through this.  A handler that does
+    something with the code of another runs that one through it too.
+    """
+    from ltvm_pkg.vm_state import ClusterNotFound, VMNotFound
+
+    # A handler that got a namespace of its own (_qemu_ns) reads it there.
+    args.json = use_json
+    try:
+        with _json_errors(use_json):
+            rc = fn(args)
+    except SystemExit as e:
+        if isinstance(e.code, str):  # sys.exit("why")
+            return _emit_error(e.code, use_json)
+        return EXIT_ERROR if e.code is None else e.code
+    except (
+        VMNotFound,
+        ClusterNotFound,
+        FileNotFoundError,
+        RuntimeError,
+    ) as e:
+        code = int(getattr(e, "exit_code", EXIT_ERROR))
+        return _emit_error(str(e), use_json, code=code)
+    return rc if isinstance(rc, int) else EXIT_OK
+
+
+def split_json_error(text: str) -> tuple[str, str]:
+    """What another ltvm wrote to stderr under --json, as its progress
+    and the last error in it ("" for none).  The error is an object, on
+    one line or several, which may follow progress on the same line."""
+    found = (len(text), len(text), "")
+    at = text.find("{")
+    while at >= 0:
+        end = at + 1
+        with contextlib.suppress(ValueError):
+            got, end = json.JSONDecoder().raw_decode(text, at)
+            if "error" in got:
+                found = at, end, str(got["error"]).strip()
+        at = text.find("{", end)
+    at, end, error = found
+    return text[:at] + text[end:].removeprefix("\n"), error
+
+
 def _emit_error(
     msg: str,
     use_json: bool,

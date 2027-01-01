@@ -1167,8 +1167,18 @@ class VMInfo:
             path = remote_dir() / f"{name}.info"
         if not path.exists():
             raise VMNotFound(name)
+        try:
+            return VMInfo._parse(name, path.read_text())
+        except ValueError as e:
+            raise RecordError(
+                f"{e} (in the record of VM '{name}', {path}: it is "
+                f"damaged, or a newer ltvm wrote it)"
+            ) from e
+
+    @staticmethod
+    def _parse(name: str, text: str) -> VMInfo:
         vals = {}
-        for line in path.read_text().splitlines():
+        for line in text.splitlines():
             if "=" in line:
                 k, v = line.split("=", 1)
                 vals[k] = v
@@ -1315,6 +1325,11 @@ def _load_speed(raw: str) -> int | None:
     except NicSpecError:
         log.warning("ignoring unreadable ETH0_SPEED=%s", raw)
         return None
+
+
+class RecordError(RuntimeError, ValueError):
+    """A VM's or a cluster's record that does not load: damaged, or
+    written by an ltvm that knows more than this one."""
 
 
 class VMNotFound(Exception):
@@ -1484,11 +1499,11 @@ class ClusterInfo:
             raise ClusterNotFound(name)
         try:
             data = json.loads(path.read_text())
-        except (json.JSONDecodeError, OSError) as e:
+        except (ValueError, OSError) as e:
             # Corrupt cluster state file -- surface a clean error instead
             # of a raw JSONDecodeError traceback so the user can see what
             # to do (delete or restore the file).
-            raise RuntimeError(
+            raise RecordError(
                 f"corrupt cluster state at {path}: {e}\n"
                 f"  remove the file and recreate the cluster with `ltvm cluster create`"
             )
@@ -1496,7 +1511,7 @@ class ClusterInfo:
             # Same contract as the JSON case above: a truncated or
             # hand-edited .cluster file must produce an actionable
             # error, not a bare KeyError from deep inside a listing.
-            raise RuntimeError(
+            raise RecordError(
                 f"corrupt cluster state at {path}: missing 'nodes'\n"
                 f"  remove the file and recreate the cluster with "
                 f"`ltvm cluster create`"
@@ -1542,7 +1557,7 @@ class ClusterInfo:
         out: list[ClusterNode] = []
         for n in self.nodes:
             if not isinstance(n, dict):
-                raise RuntimeError(
+                raise RecordError(
                     f"corrupt cluster state for {self.name!r}: "
                     f"node entry is {type(n).__name__}, expected object"
                 )
@@ -1559,9 +1574,9 @@ class ClusterInfo:
                     ClusterNode(**{k: v for k, v in n.items() if k in known})
                 )
             except TypeError as e:
-                raise RuntimeError(
+                raise RecordError(
                     f"corrupt cluster state for {self.name!r}: {e}"
-                )
+                ) from e
         return out
 
     def mgs_node(self) -> ClusterNode:

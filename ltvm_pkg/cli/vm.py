@@ -2,8 +2,8 @@
 observation commands.
 
 Each cmd_* here just forwards args to the underlying vm_commands
-function through ``_vm_call``, which normalizes SystemExit and
-VMNotFound into the CLI's (int exit code) protocol. Lifecycle commands
+function through ``run_handler``, which turns its failures into an exit
+code. Lifecycle commands
 prime sudo once and their implementation elevates only the individual
 host operations that require it.
 """
@@ -27,6 +27,7 @@ from ltvm_pkg.cli.util import (
     _error,
     _vm_privileges,
     _vms_root_nic,
+    run_handler,
 )
 from ltvm_pkg.completion import (
     complete_snapshot_tags,
@@ -40,25 +41,6 @@ from ltvm_pkg.vm_options import (
     numa_dist_options,
 )
 from ltvm_pkg.vm_state import DISK_CACHE_MODES
-
-
-def _vm_call(fn: Any, ns: argparse.Namespace, use_json: bool) -> int:
-    """Call a vm_commands function, catching SystemExit and VMNotFound.
-
-    Honors the return code of the wrapped function so handlers like
-    cmd_doctor can signal "issues found" via a non-zero exit.
-    """
-    from ltvm_pkg.vm_state import VMNotFound
-
-    try:
-        rc = fn(ns)
-        return rc if isinstance(rc, int) else EXIT_OK
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
-    except VMNotFound as e:
-        return _error(str(e), use_json)
-    except FileNotFoundError as e:
-        return _error(str(e), use_json)
 
 
 def cmd_vm_start(args: argparse.Namespace) -> int:
@@ -77,7 +59,7 @@ def cmd_vm_start(args: argparse.Namespace) -> int:
         return err
     from ltvm_pkg.vm_commands import cmd_start as _start
 
-    return _vm_call(_start, args, use_json)
+    return run_handler(_start, args, use_json)
 
 
 def cmd_vm_stop(args: argparse.Namespace) -> int:
@@ -94,48 +76,48 @@ def cmd_vm_stop(args: argparse.Namespace) -> int:
         return err
     from ltvm_pkg.vm_commands import cmd_stop as _stop
 
-    return _vm_call(_stop, args, use_json)
+    return run_handler(_stop, args, use_json)
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_list as _list
 
-    return _vm_call(_list, args, use_json)
+    return run_handler(_list, args, use_json)
 
 
 def cmd_console_log(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_console_log as _log
 
-    return _vm_call(_log, args, use_json)
+    return run_handler(_log, args, use_json)
 
 
 def cmd_crash_collect(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_crash_collect as _crash_collect
 
-    return _vm_call(_crash_collect, args, use_json)
+    return run_handler(_crash_collect, args, use_json)
 
 
 def cmd_exec(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_exec as _exec
 
-    return _vm_call(_exec, args, use_json)
+    return run_handler(_exec, args, use_json)
 
 
 def cmd_nmi(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_nmi as _nmi
 
-    return _vm_call(_nmi, args, use_json)
+    return run_handler(_nmi, args, use_json)
 
 
 def cmd_vm_power(args: argparse.Namespace) -> int:
     from ltvm_pkg.vm_power import cmd_power
 
-    return _vm_call(cmd_power, args, args.json)
+    return run_handler(cmd_power, args, args.json)
 
 
 def _create_problems(name: str, nics: list[str] | None) -> list[str]:
@@ -172,7 +154,7 @@ def cmd_vm_record(args: argparse.Namespace) -> int:
     nodes' records with this (remote_host.mirror_record).
     """
     from ltvm_pkg.vm_commands import _validate_vm_name
-    from ltvm_pkg.vm_state import SOCKETS
+    from ltvm_pkg.vm_state import SOCKETS, VMNotFound
 
     _validate_vm_name(args.name)
     path = SOCKETS / f"{args.name}.info"
@@ -184,8 +166,7 @@ def cmd_vm_record(args: argparse.Namespace) -> int:
     try:
         sys.stdout.write(path.read_text())
     except FileNotFoundError:
-        print(f"error: VM {args.name!r} not found", file=sys.stderr)
-        return 1
+        raise VMNotFound(args.name) from None
     return 0
 
 
@@ -197,7 +178,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         return cmd_vm_snapshot_memory(args)
     from ltvm_pkg.vm_commands import cmd_snapshot as _snapshot
 
-    return _vm_call(_snapshot, args, use_json)
+    return run_handler(_snapshot, args, use_json)
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -208,14 +189,14 @@ def cmd_restore(args: argparse.Namespace) -> int:
         return cmd_vm_restore_memory(args)
     from ltvm_pkg.vm_commands import cmd_restore as _restore
 
-    return _vm_call(_restore, args, use_json)
+    return run_handler(_restore, args, use_json)
 
 
 def cmd_vm_set(args: argparse.Namespace) -> int:
     use_json = args.json
     from ltvm_pkg.vm_commands import cmd_set as _set
 
-    return _vm_call(_set, args, use_json)
+    return run_handler(_set, args, use_json)
 
 
 def cmd_vm_reimage(args: argparse.Namespace) -> int:
@@ -234,7 +215,7 @@ def cmd_vm_reimage(args: argparse.Namespace) -> int:
         return err
     from ltvm_pkg.vm_commands import cmd_reimage as _reimage
 
-    return _vm_call(_reimage, args, use_json)
+    return run_handler(_reimage, args, use_json)
 
 
 def cmd_vm_link(args: argparse.Namespace) -> int:

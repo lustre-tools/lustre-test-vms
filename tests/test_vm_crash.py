@@ -31,6 +31,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import vm_commands
+from ltvm_pkg.cli.util import run_handler, split_json_error
 from ltvm_pkg.vm_state import (
     EXIT_ERROR,
     EXIT_NOT_FOUND,
@@ -74,6 +75,11 @@ def _seed_vm(tmp_vmdir: Path, name: str, **kw) -> VMInfo:
     return vm
 
 
+def _collect(args: argparse.Namespace) -> int:
+    """cmd_crash_collect as the command line runs it."""
+    return run_handler(vm_commands.cmd_crash_collect, args, args.json)
+
+
 def _args(name: str, **overrides) -> argparse.Namespace:
     defaults = dict(
         name=name,
@@ -100,7 +106,7 @@ class TestCrashNotRunning:
         _seed_vm(tmp_vmdir, "dead-vm")
         args = _args("dead-vm", outdir=str(tmp_path / "out"))
         with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_ERROR
         assert "not running" in capsys.readouterr().err
 
@@ -113,7 +119,7 @@ class TestCrashNotRunning:
         _seed_vm(tmp_vmdir, "stopped-trig")
         args = _args("stopped-trig", outdir=str(tmp_path / "out"), trigger=True)
         with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc != 0
         assert "can't trigger crash" in capsys.readouterr().err
 
@@ -194,9 +200,7 @@ class TestCrashVmcoreResolution:
             patch("ltvm_pkg.vm_commands.run_ssh", side_effect=ssh),
             patch("ltvm_pkg.vm_commands.run", side_effect=unexpected_copy),
         ):
-            rc = vm_commands.cmd_crash_collect(
-                _args("no-core", outdir=str(tmp_path / "out"))
-            )
+            rc = _collect(_args("no-core", outdir=str(tmp_path / "out")))
         assert rc != 0
         assert "no vmcore found" in capsys.readouterr().err
 
@@ -214,9 +218,7 @@ class TestCrashVmcoreResolution:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=ssh_fail),
         ):
-            rc = vm_commands.cmd_crash_collect(
-                _args("ssh-err", outdir=str(tmp_path / "out"))
-            )
+            rc = _collect(_args("ssh-err", outdir=str(tmp_path / "out")))
         assert rc != 0
         err = capsys.readouterr().err
         assert "failed to probe /var/crash" in err
@@ -237,9 +239,7 @@ class TestCrashVmcoreResolution:
                 side_effect=subprocess.TimeoutExpired("ssh", 10),
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(
-                _args("ssh-timeout", outdir=str(tmp_path / "out"))
-            )
+            rc = _collect(_args("ssh-timeout", outdir=str(tmp_path / "out")))
         assert rc == EXIT_TIMEOUT
         assert "timed out" in capsys.readouterr().err
 
@@ -320,7 +320,7 @@ class TestCrashFullFlow:
                 side_effect=self._fake_scp_run(),
             ) as mock_run,
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_OK
         # scp was invoked once (the vmcore copy)
         assert mock_run.called
@@ -362,7 +362,7 @@ class TestCrashFullFlow:
                 side_effect=self._fake_scp_run(rc=1),
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc != 0
         assert "failed to copy vmcore" in capsys.readouterr().err
 
@@ -397,7 +397,7 @@ class TestCrashFullFlow:
                 side_effect=subprocess.TimeoutExpired("scp", 300),
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_TIMEOUT
         # The partial vmcore (if any) must be unlinked
         partials = list(outdir.glob("crash-*/vmcore"))
@@ -439,14 +439,19 @@ class TestCrashFullFlow:
                 side_effect=self._fake_scp_run(),
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_NOT_FOUND
         err = capsys.readouterr().err
         assert "no vmlinux found" in err
 
-    def test_no_os_id_raises(self, tmp_vmdir: Path, tmp_path: Path) -> None:
-        """An os_id-less .info file cannot reach vmlinux; we prefer a
-        loud RuntimeError over a silent NotFound."""
+    def test_no_os_id_is_an_error(
+        self,
+        tmp_vmdir: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """An os_id-less .info file cannot reach vmlinux: an error, and
+        not the exit code of a file that was not found."""
         kdir = tmp_path / "kernels" / "5.14"
         kdir.mkdir(parents=True)
         (kdir / "vmlinuz").write_bytes(b"bz")
@@ -469,9 +474,9 @@ class TestCrashFullFlow:
                 "ltvm_pkg.vm_commands.run",
                 side_effect=self._fake_scp_run(),
             ),
-            pytest.raises(RuntimeError, match="no os_id"),
         ):
-            vm_commands.cmd_crash_collect(args)
+            assert _collect(args) == EXIT_ERROR
+        assert "no os_id" in capsys.readouterr().err
 
 
 # ── pairing the dump with its vmlinux ─────────────────────
@@ -722,7 +727,7 @@ class TestCrashTriageScript:
                 clear=False,
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_OK
         # One of the run() calls must be the triage invocation using the
         # env-var script
@@ -771,7 +776,7 @@ class TestCrashTriageScript:
             patch("ltvm_pkg.vm_commands.Path.home", return_value=fake_home),
             patch.dict(os.environ, {}, clear=True),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_OK
         out = capsys.readouterr().out
         assert "LTVM_TRIAGE_SCRIPT" in out
@@ -821,7 +826,7 @@ class TestCrashTriageScript:
                 clear=False,
             ),
         ):
-            vm_commands.cmd_crash_collect(args)
+            _collect(args)
 
         triage_calls = [
             c
@@ -878,7 +883,7 @@ class TestCrashTriageScript:
             # Short-circuit the 5s warm-up sleep and per-probe sleep
             patch("ltvm_pkg.vm_commands.time.sleep"),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_OK
         # The sysrq trigger command was the first ssh call
         assert "kexec_crash_loaded" in ssh_calls[0]
@@ -905,7 +910,7 @@ class TestCrashTriageScript:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=ssh_fail),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc != 0
         assert "failed to trigger crash" in capsys.readouterr().err
 
@@ -951,7 +956,7 @@ class TestCrashTriageScript:
             patch("ltvm_pkg.host_dump.latest", return_value=tmp_path),
             patch("ltvm_pkg.vm_commands._wait_crash_kernel"),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_TIMEOUT
         err = capsys.readouterr().err
         assert f"did not come back after {ends}s" in err
@@ -988,17 +993,14 @@ class TestCrashTriageScript:
             patch("ltvm_pkg.vm_commands.run_ssh", side_effect=_ssh),
             patch("ltvm_pkg.vm_commands.run", side_effect=_scp),
         ):
-            rc = vm_commands.cmd_crash_collect(
-                _args("triage-vm", outdir=str(outdir), json=True)
-            )
+            rc = _collect(_args("triage-vm", outdir=str(outdir), json=True))
         sys.stdout.flush()
         out, err = capfd.readouterr()
         assert "finding vmcore..." in err
         if not have_dump:
             assert (rc, out) == (1, "")
-            assert json.loads(err.splitlines()[-1]) == {
-                "error": "no vmcore found in /var/crash/"
-            }
+            said = split_json_error(err)[1]
+            assert said == "no vmcore found in /var/crash/"
             return
         got = json.loads(out)
         (core,) = outdir.glob("crash-triage-vm-*/vmcore")
@@ -1013,7 +1015,7 @@ class TestCrashTriageScript:
     ) -> None:
         held = vm_commands.vm_claim.ClaimHeld("held")
         with patch("ltvm_pkg.vm_claim.check", side_effect=held):
-            assert vm_commands.cmd_crash_collect(_args("x", json=True)) == 1
+            assert _collect(_args("x", json=True)) == 1
         out, err = capsys.readouterr()
         assert out == ""
         assert json.loads(err) == {"error": "held"}
@@ -1060,7 +1062,7 @@ class TestCrashTriageScript:
                 clear=False,
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(args)
+            rc = _collect(args)
         assert rc == EXIT_OK
         err = capsys.readouterr().err
         assert "triage script failed" in err
@@ -1138,9 +1140,7 @@ class TestHostDumps:
                 "ltvm_pkg.vm_commands.resolve_os_artifacts", return_value=arts
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(
-                _args("hd-stopped", outdir=str(outdir))
-            )
+            rc = _collect(_args("hd-stopped", outdir=str(outdir)))
         assert rc == EXIT_OK
         ssh.assert_not_called()
         (got,) = outdir.glob("crash-hd-stopped-*")
@@ -1175,10 +1175,7 @@ class TestHostDumps:
             vm_commands, "resolve_os_artifacts", lambda *_a, **_kw: arts
         )
         outdir = tmp_path / "out"
-        assert (
-            vm_commands.cmd_crash_collect(_args(name, outdir=str(outdir)))
-            == EXIT_OK
-        )
+        assert _collect(_args(name, outdir=str(outdir))) == EXIT_OK
         (core,) = outdir.glob(f"crash-{name}-*/vmcore")
         assert core.read_bytes() == b"KDUMP   core"
 
@@ -1214,9 +1211,7 @@ class TestHostDumps:
                 "ltvm_pkg.vm_commands.resolve_os_artifacts", return_value=arts
             ),
         ):
-            rc = vm_commands.cmd_crash_collect(
-                _args("hd-trig", outdir=str(outdir), trigger=True)
-            )
+            rc = _collect(_args("hd-trig", outdir=str(outdir), trigger=True))
         assert rc == EXIT_OK
         assert not any("find /var/crash" in c for c in calls)
         assert not any("kexec_crash_loaded" in c for c in calls)
@@ -1243,7 +1238,7 @@ class TestHostDumps:
             patch("ltvm_pkg.vm_commands.HOST_DUMP_WAIT", 0),
             patch("ltvm_pkg.vm_commands.time.sleep"),
         ):
-            rc = vm_commands.cmd_crash_collect(
+            rc = _collect(
                 _args("hd-none", outdir=str(tmp_path / "out"), trigger=True)
             )
         assert rc == EXIT_TIMEOUT

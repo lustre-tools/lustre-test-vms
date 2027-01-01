@@ -181,20 +181,17 @@ def switch(vm: VMInfo, action: str) -> None:
 
 def cmd_power(args: argparse.Namespace) -> int:
     """`ltvm vm power NAME [status|off|on]`, on the VM's own host."""
-    from .vm_commands import _handler_error, _in_hand
+    from .vm_commands import _in_hand
 
     vm = VMInfo.load(args.name)
     action = args.action
-    try:
-        if action == "status":
-            now = state(vm)
-        else:
-            vm_claim.require(vm.name, f"power {action}")
-            with _in_hand([vm.name], "power"):
-                switch(vm, action)
-            now = action
-    except PowerError as e:
-        return _handler_error(args, str(e))
+    if action == "status":
+        now = state(vm)
+    else:
+        vm_claim.require(vm.name, f"power {action}")
+        with _in_hand([vm.name], "power"):
+            switch(vm, action)
+        now = action
     if args.json:
         print(json.dumps({"name": vm.name, "power": now}))
     else:

@@ -436,7 +436,7 @@ _CLUSTER_ARGS: dict[str, list[str]] = {
     "llmount": ["co1"],
     "llumount": ["co1"],
     "status": ["co1"],
-    # The listing forms: they read the snapshot directory and nothing else.
+    # The listing forms: they read the snapshots and the cluster's record.
     "snapshot": ["co1", "--list"],
     "restore": ["co1"],
     "exec": ["co1", "oss", "lctl dl"],
@@ -486,6 +486,7 @@ class TestClusterActionsDispatch:
             patch("ltvm_pkg.cli.cluster._node_names", return_value=["co1-a"]),
             patch("ltvm_pkg.cli.vm.cmd_vm_start", return_value=0),
             patch("ltvm_pkg.cli.vm.cmd_vm_stop", return_value=0),
+            patch("ltvm_pkg.vm_state.ClusterInfo.load"),
         ]
         with contextlib.ExitStack() as stack:
             for p in _cluster_patches:

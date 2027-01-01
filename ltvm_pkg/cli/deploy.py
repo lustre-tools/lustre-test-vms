@@ -27,11 +27,11 @@ from ltvm_pkg.cli.shared_args import (
     Subparsers,
 )
 from ltvm_pkg.cli.util import (
-    EXIT_ERROR,
     EXIT_OK,
     _cli_attr,
     _error,
     _output,
+    run_handler,
 )
 from ltvm_pkg.completion import complete_targets, complete_vms
 from ltvm_pkg.deploy import FSTYPES
@@ -1270,11 +1270,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
 def cmd_llmount(args: argparse.Namespace) -> int:
     from ltvm_pkg.vm_commands import cmd_llmount as _qllmount
 
-    try:
-        _qllmount(args)
-        return EXIT_OK
-    except SystemExit as e:
-        return int(e.code) if e.code is not None else EXIT_ERROR
+    return run_handler(_qllmount, args, args.json)
 
 
 # ------------------------------------------------------------------

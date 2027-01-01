@@ -435,3 +435,19 @@ def test_a_shape_with_the_carried_settings_is_taken() -> None:
     spec = "cluster:mds=2,mdts=2,mgs=separate,failover=oss,mem=2048,nics=2"
     assert su.parse_shape(spec, True)["zfs"]
     assert su.parse_shape("cluster:servers=combined,clients=1", False)
+
+
+@pytest.mark.parametrize(
+    "said,why",
+    [
+        ('{"run": "r1"}\n{\n  "error": "no such suite"\n}\n', "no such suite"),
+        ("error: VM 'n1' not found\n", "VM 'n1' not found"),
+    ],
+)
+def test_the_error_of_a_command_with_and_without_json(
+    said: str, why: str, tmp_path: Path
+) -> None:
+    log = tmp_path / "n1.log"
+    log.write_text("of the command before\n" + said)
+    got = su.Chain._why(log, len("of the command before\n"))
+    assert got == f"error: {why} (see {log})"

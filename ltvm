@@ -287,6 +287,7 @@ try:
         _TARGET_FLAG_DEST,
         shared_parents,
     )
+    from ltvm_pkg.cli.util import run_handler  # noqa: E402
     from ltvm_pkg.completion import (  # noqa: E402
         complete_arches,
         complete_directories,
@@ -878,8 +879,11 @@ def main() -> int:
 
     from ltvm_pkg import remote_host
 
-    forwarded = remote_host.forward(args, sys.argv[1:])
-    result: int = args.func(args) if forwarded is None else forwarded
+    def run(args: argparse.Namespace) -> int:
+        forwarded = remote_host.forward(args, sys.argv[1:])
+        return int(args.func(args)) if forwarded is None else forwarded
+
+    result = run_handler(run, args, bool(getattr(args, "json", False)))
 
     # Note what ran, then send if a week is up.  Skipped for `install`
     # (still in flight), for `uninstall` (which just removed the state

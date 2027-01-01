@@ -770,9 +770,14 @@ class TestPreflight:
 @pytest.mark.parametrize(
     "stderr,said",
     [
+        # On one line, as an older ltvm there prints it.
         (
             'waiting....{"error": "\\nVM \'n1\' did not come back"}\n',
             "error: h1: VM 'n1' did not come back",
+        ),
+        (
+            'collecting\n{\n  "error": "VM \'n1\' not found"\n}\n',
+            "error: h1: VM 'n1' not found",
         ),
         ("ssh: no route\n", "error: h1: collected no dump of 'n1' (rc=3)"),
         ('{"error" broken', "error: h1: collected no dump of 'n1' (rc=3)"),
@@ -787,10 +792,13 @@ def test_crash_collect_passes_on_the_hosts_error(
     vm = VMInfo(name="n1", ip="10.0.0.1~h1", remote_host="h1")
     args = argparse.Namespace(name="n1", trigger=True, wait=None, json=False)
     far = subprocess.CompletedProcess([], 3, "", stderr)
-    with patch.object(remote_host, "run_host_ltvm", return_value=far):
-        rc = vm_commands._collect_from_host(args, vm, tmp_path, {})
+    with (
+        patch.object(remote_host, "run_host_ltvm", return_value=far),
+        pytest.raises(SystemExit) as e,
+    ):
+        vm_commands._collect_from_host(args, vm, tmp_path, {})
     err = capsys.readouterr().err
-    assert rc == 3
+    assert e.value.code == 3
     assert err.splitlines()[-1] == said
     assert ('{"error"' in err) == ("broken" in stderr)
 

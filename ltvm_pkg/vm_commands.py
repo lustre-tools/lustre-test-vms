@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import getpass
 import io
 import json
@@ -125,24 +124,6 @@ from .vm_state import (
     qemu_binary_for_arch,
     resolve_os_artifacts,
 )
-
-
-def _handler_error(
-    args: argparse.Namespace, msg: str, code: int = EXIT_ERROR
-) -> int:
-    """Emit a handler error honoring ``args.json``.
-
-    JSON mode: print ``{"error": msg}`` to stdout (so wrapper scripts
-    can parse stdout).  Text mode: print ``error: msg`` to stderr.
-    Returns ``code`` so the caller can ``return _handler_error(...)``
-    and let the outer wrapper propagate the exit code.
-    """
-    use_json = bool(getattr(args, "json", False))
-    if use_json:
-        print(json.dumps({"error": msg}))
-    else:
-        print(f"error: {msg}", file=sys.stderr)
-    return code
 
 
 def check_layout(vm: VMInfo) -> None:
@@ -3451,16 +3432,14 @@ def paused_hint(vm: VMInfo, state: str) -> str:
 
 def cmd_exec(args: argparse.Namespace) -> int:
     if not args.exec_command:
-        return _handler_error(args, "vm exec requires a command to run")
+        die("vm exec requires a command to run")
     vm_claim.require(args.name, "run commands on")
     vm = VMInfo.load(args.name)
 
     # A cluster node on another host has no QEMU here: ssh, which goes
     # through that host, finds out whether it is up.
     if not remote_host.host_of(vm) and not is_running(vm):
-        return _handler_error(
-            args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
-        )
+        die(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
     # One argument is a command line the user already quoted; several
     # are an argv, which has to survive the remote shell's re-parse.
     if len(args.exec_command) == 1:
@@ -3492,9 +3471,7 @@ def cmd_exec(args: argparse.Namespace) -> int:
                 )
             )
             return EXIT_TIMEOUT
-        return _handler_error(
-            args, f"timeout after {args.timeout}s", EXIT_TIMEOUT
-        )
+        die(f"timeout after {args.timeout}s", EXIT_TIMEOUT)
     hint = _connection_lost_hint(args.name, r.returncode, r.stderr)
     if use_json:
         print(
@@ -3555,9 +3532,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     vm_claim.require(args.name, "NMI")
     vm = VMInfo.load(args.name)
     if not is_running(vm):
-        return _handler_error(
-            args, f"VM '{args.name}' not running", EXIT_UNREACHABLE
-        )
+        die(f"VM '{args.name}' not running", EXIT_UNREACHABLE)
     # QEMU's inject-nmi and the kernel.*_nmi panic sysctls are x86-only:
     # the aarch64 'virt' machine has no NMI device (QMP inject-nmi replies
     # "not currently supported"), and panic_on_unrecovered_nmi /
@@ -3573,7 +3548,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
             pass  # panic in flight -- ssh dying is the happy path
         else:
             if err := _sysrq_trigger_error(args.name, r):
-                return _handler_error(args, err)
+                die(err)
         print(
             f"crash triggered on '{args.name}' via sysrq "
             f"({vm.arch} has no NMI; expect {_after_panic(vm)})"
@@ -3605,8 +3580,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
         # Without these knobs the injected NMI arrives as an ISA SERR
         # the guest logs and ignores: promising a panic here would leave
         # the user waiting for a vmcore that was never coming.
-        return _handler_error(
-            args,
+        die(
             f"failed to set NMI panic sysctls on '{args.name}' ({err}), "
             f"and it was booted before ltvm set them at boot, so an NMI "
             f"would be ignored.  `ltvm stop {args.name} && ltvm start "
@@ -3625,9 +3599,7 @@ def cmd_nmi(args: argparse.Namespace) -> int:
     try:
         _qmp_nmi(vm.socket_path)
     except Exception as e:
-        return _handler_error(
-            args, f"failed to inject NMI into '{args.name}': {e}"
-        )
+        die(f"failed to inject NMI into '{args.name}': {e}")
     print(f"NMI injected into '{args.name}' (expect {_after_panic(vm)})")
     return EXIT_OK
 
@@ -3730,9 +3702,7 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
 
     if args.trigger:
         if not running:
-            return _handler_error(
-                args, f"VM '{args.name}' not running, can't trigger crash"
-            )
+            die(f"VM '{args.name}' not running, can't trigger crash")
         _wait_crash_kernel(vm)
         print(f"triggering crash on {args.name}...")
         # File times come from the kernel's coarse clock, which lags this.
@@ -3751,15 +3721,14 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
             pass  # panic in flight; proceed to wait-for-reboot
         else:
             if err := _sysrq_trigger_error(args.name, r):
-                return _handler_error(args, err)
+                die(err)
 
         if host:
             print("waiting for the host to dump it...", end="", flush=True)
             deadline = time.monotonic() + HOST_DUMP_WAIT
             while host_dump.latest(args.name, since=fired) is None:
                 if time.monotonic() > deadline:
-                    return _handler_error(
-                        args,
+                    die(
                         f"\nno dump of '{args.name}' after "
                         f"{HOST_DUMP_WAIT}s; see `ltvm vm console-log "
                         f"{args.name}`",
@@ -3788,8 +3757,7 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
             print(".", end="", flush=True)
             time.sleep(1)
         else:
-            return _handler_error(
-                args,
+            die(
                 f"\nVM '{args.name}' did not come back after {wait + 5}s; "
                 "once it does, collect the dump with `ltvm vm crash-collect "
                 f"{args.name}`, without --trigger",
@@ -3808,7 +3776,7 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
     # The watcher can finish writing the dump while SSH reconnects.
     host_dir = host_dump.latest(args.name)
     if not running and host_dir is None:
-        return _handler_error(args, f"VM '{args.name}' not running")
+        die(f"VM '{args.name}' not running")
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     local_dir = outdir / f"crash-{args.name}-{ts}"
@@ -3819,12 +3787,10 @@ def _crash_collect(args: argparse.Namespace, result: dict[str, Any]) -> int:
         try:
             host_dump.copy_dump(host_dir, local_dir)
         except OSError as e:
-            return _handler_error(args, f"failed to copy {host_dir}: {e}")
+            die(f"failed to copy {host_dir}: {e}")
         print(f"vmcore: {local_vmcore}")
     else:
-        rc = _fetch_guest_vmcore(args, vm, local_dir)
-        if rc is not None:
-            return rc
+        _fetch_guest_vmcore(args, vm, local_dir)
 
     result.update(
         dir=str(local_dir), vmcore=str(local_vmcore), vmlinux=None, match=None
@@ -3840,6 +3806,8 @@ def _collect_from_host(
 ) -> int:
     """Collect the dump of a cluster node on another host: that host's
     ltvm triggers, waits and collects, and the result comes here."""
+    from .cli.util import split_json_error
+
     host = vm.remote_host
     cmd = ["vm", "crash-collect", vm.name, "--json"]
     if args.trigger:
@@ -3851,29 +3819,19 @@ def _collect_from_host(
     try:
         r = remote_host.run_host_ltvm(host, cmd, timeout=limit)
     except subprocess.TimeoutExpired:
-        return _handler_error(
-            args, f"{host}: no answer in {limit}s", EXIT_TIMEOUT
-        )
-    # Under --json its error is an object, at the end of its progress.
-    progress, why = r.stderr, ""
-    at = progress.rfind('{"error"')
-    if at >= 0:
-        with contextlib.suppress(TypeError, ValueError):
-            why = str(json.loads(progress[at:])["error"]).strip()
-            progress = progress[:at]
+        die(f"{host}: no answer in {limit}s", EXIT_TIMEOUT)
+    progress, why = split_json_error(r.stderr)
     if progress.strip():
         print(progress.rstrip(), file=sys.stderr)
     try:
         there = json.loads(r.stdout.splitlines()[-1])["dir"]
     except (IndexError, KeyError, TypeError, ValueError):
         why = why or f"collected no dump of '{vm.name}' (rc={r.returncode})"
-        return _handler_error(args, f"{host}: {why}", r.returncode or 1)
+        die(f"{host}: {why}", r.returncode or 1)
     local_dir = outdir / Path(there).name
     copied = remote_host.fetch_dir(host, there, local_dir)
     if copied:
-        return _handler_error(
-            args, f"the dump is in {there} on {host}; not copied here: {copied}"
-        )
+        die(f"the dump is in {there} on {host}; not copied here: {copied}")
     print(f"vmcore: {local_dir / 'vmcore'}")
     result.update(
         dir=str(local_dir),
@@ -3886,9 +3844,9 @@ def _collect_from_host(
 
 def _fetch_guest_vmcore(
     args: argparse.Namespace, vm: VMInfo, local_dir: Path
-) -> int | None:
+) -> None:
     """Copy the newest vmcore kdump left in the guest's /var/crash into
-    *local_dir*; None when done, else the exit code."""
+    *local_dir*."""
     print("finding vmcore...")
     # Support both RHEL format (/var/crash/*/vmcore) and
     # Ubuntu kdump-tools format (/var/crash/<ts>/dump.<ts>)
@@ -3901,22 +3859,20 @@ def _fetch_guest_vmcore(
             timeout=10,
         )
     except subprocess.TimeoutExpired as e:
-        return _handler_error(
-            args,
+        die(
             f"timed out after {e.timeout}s probing /var/crash on '{args.name}'",
             EXIT_TIMEOUT,
         )
     if r.returncode != 0:
         # SSH failure (host unreachable, key mismatch, etc.) -- surface
         # the real error rather than the misleading "no vmcore found".
-        return _handler_error(
-            args,
+        die(
             f"failed to probe /var/crash on '{args.name}' "
             f"(rc={r.returncode}): {(r.stderr or r.stdout or '').strip()}",
         )
     vmcore_path = r.stdout.strip()
     if not vmcore_path:
-        return _handler_error(args, "no vmcore found in /var/crash/")
+        die("no vmcore found in /var/crash/")
 
     r = run_ssh(vm.ssh_host, f"ls -lh {shlex.quote(vmcore_path)}", timeout=5)
     print(f"found: {r.stdout.strip()}")
@@ -3936,21 +3892,19 @@ def _fetch_guest_vmcore(
         )
     except subprocess.TimeoutExpired as e:
         local_vmcore.unlink(missing_ok=True)
-        return _handler_error(
-            args,
+        die(
             f"timed out after {e.timeout}s copying vmcore from '{args.name}'",
             EXIT_TIMEOUT,
         )
     if r.returncode != 0:
         local_vmcore.unlink(missing_ok=True)
-        return _handler_error(args, "failed to copy vmcore")
+        die("failed to copy vmcore")
 
     # Make vmcore readable by non-root so triage tools (run as SUDO_USER)
     # can open it.
     local_vmcore.chmod(0o644)
 
     print(f"vmcore: {local_vmcore}")
-    return None
 
 
 def _triage_vmcore(

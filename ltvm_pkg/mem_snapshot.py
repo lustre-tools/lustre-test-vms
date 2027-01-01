@@ -87,7 +87,7 @@ _CLUSTER_DEPLOY = (
 )
 
 
-class SnapshotError(Exception):
+class SnapshotError(RuntimeError):
     """A refusal or failure, with the message to print."""
 
 
@@ -460,7 +460,7 @@ def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> list[str]:
         for fut in [pool.submit(fn, i) for i in items]:
             try:
                 fut.result()
-            except (SnapshotError, OSError, RuntimeError) as e:
+            except (RuntimeError, OSError) as e:
                 errors.append(str(e))
     return errors
 
@@ -849,7 +849,7 @@ def _create(
             with contextlib.suppress(RuntimeError, OSError):
                 qmp.root_snapshot_delete(vm, root_id)
         shutil.rmtree(work, ignore_errors=True)
-        if isinstance(e, (SnapshotError, RuntimeError, OSError)):
+        if isinstance(e, (RuntimeError, OSError)):
             raise SnapshotError(f"snapshot failed: {e}") from e
         raise
     timings["total_s"] = round(time.monotonic() - t0, 2)
@@ -1203,7 +1203,7 @@ def _restore_kept(
                 f"(a node's QEMU did not start; "
                 f"--wait SECONDS waits for host memory)"
             ) from e
-        if isinstance(e, (SnapshotError, RuntimeError, OSError)):
+        if isinstance(e, (RuntimeError, OSError)):
             raise SnapshotError(
                 f"restore failed after applying snapshot disks, {state}: {e}"
             ) from e

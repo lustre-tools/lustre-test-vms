@@ -107,7 +107,7 @@ class Unreachable(RuntimeError):
 
 
 class TargetNotFound(RuntimeError):
-    pass
+    exit_code = EXIT_NOT_FOUND
 
 
 @dataclass

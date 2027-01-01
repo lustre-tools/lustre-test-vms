@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import qmp, vm_cluster, vm_commands
+from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.deploy import UNMOUNT_CLIENTS, premount_cleanup_script
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.target_config import TARGETS_DIR
@@ -449,6 +450,11 @@ def tmp_vmdir(tmp_path: Path) -> Path:
         patch("ltvm_pkg.vm_commands.OVERLAYS", overlays),
     ):
         yield tmp_path
+
+
+def _run(handler: Any, args: argparse.Namespace) -> int:
+    """*handler* as the command line runs it."""
+    return run_handler(handler, args, bool(getattr(args, "json", False)))
 
 
 def _seed_vm_files(
@@ -1996,49 +2002,9 @@ class TestCmdCrashCollectOutdir:
                 mod_dir=None,
                 json=False,
             )
-            # cmd_crash_collect now returns an error code (EXIT_ERROR)
-            # instead of raising SystemExit, so the outer JSON-aware
-            # wrapper can emit {"error": ...} cleanly.
-            rc = vm_commands.cmd_crash_collect(args)
-            assert rc != 0
+            assert _run(vm_commands.cmd_crash_collect, args) != 0
 
         assert Path(explicit).exists()
-
-
-# ── _handler_error ───────────────────────────────────────
-
-
-class TestHandlerError:
-    """_handler_error emits JSON to stdout or text to stderr based on
-    args.json, and returns the caller-supplied exit code."""
-
-    def test_json_mode_stdout(self, capsys: pytest.CaptureFixture[str]) -> None:
-        args = argparse.Namespace(json=True)
-        rc = vm_commands._handler_error(args, "boom", code=7)
-        assert rc == 7
-        captured = capsys.readouterr()
-        # JSON on stdout, not stderr
-        assert json.loads(captured.out) == {"error": "boom"}
-        assert captured.err == ""
-
-    def test_text_mode_stderr(self, capsys: pytest.CaptureFixture[str]) -> None:
-        args = argparse.Namespace(json=False)
-        rc = vm_commands._handler_error(args, "bad thing")
-        # Default code is EXIT_ERROR (1)
-        assert rc == 1
-        captured = capsys.readouterr()
-        assert captured.out == ""
-        assert "error: bad thing" in captured.err
-
-    def test_missing_json_attr_treated_as_false(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """args without a json attr: default to text mode (CLI callers
-        always set it, but the handler must not crash if a caller forgets).
-        """
-        args = argparse.Namespace()
-        vm_commands._handler_error(args, "oops")
-        assert "error: oops" in capsys.readouterr().err
 
 
 # ── _os_family_for_vm ────────────────────────────────────
@@ -2345,7 +2311,7 @@ class TestCmdExec:
     def test_no_command_is_an_error(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        rc = vm_commands.cmd_exec(self._args("x-none", []))
+        rc = _run(vm_commands.cmd_exec, self._args("x-none", []))
         assert rc == 1
         assert "requires a command" in capsys.readouterr().err
 
@@ -2354,7 +2320,7 @@ class TestCmdExec:
     ) -> None:
         _seed_vm_files(tmp_vmdir, "x-stopped")
         with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
-            rc = vm_commands.cmd_exec(self._args("x-stopped", ["true"]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-stopped", ["true"]))
         assert rc == 4
         assert "not running" in capsys.readouterr().err
 
@@ -2367,7 +2333,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
         ):
-            rc = vm_commands.cmd_exec(self._args("x-ok", ["echo", "a b"]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-ok", ["echo", "a b"]))
         assert rc == 3
         assert ssh.call_args.args[1] == "echo 'a b'"
         assert ssh.call_args.kwargs["timeout"] == 7
@@ -2379,7 +2345,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
         ):
-            vm_commands.cmd_exec(self._args("x-one", ["lctl dl | wc -l"]))
+            _run(vm_commands.cmd_exec, self._args("x-one", ["lctl dl | wc -l"]))
         assert ssh.call_args.args[1] == "lctl dl | wc -l"
 
     def test_timeout(
@@ -2393,7 +2359,7 @@ class TestCmdExec:
                 side_effect=subprocess.TimeoutExpired("ssh", 7),
             ),
         ):
-            rc = vm_commands.cmd_exec(self._args("x-slow", ["sleep 99"]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-slow", ["sleep 99"]))
         assert rc == 3
         assert "timeout after 7s" in capsys.readouterr().err
 
@@ -2408,7 +2374,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
         ):
-            rc = vm_commands.cmd_exec(args)
+            rc = _run(vm_commands.cmd_exec, args)
         assert rc == 0
         assert ssh.call_args.kwargs["stream"] is None
         out = json.loads(capsys.readouterr().out)
@@ -2430,10 +2396,10 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
         ):
-            rc = vm_commands.cmd_exec(self._args("x-lbug", ["dd ..."]))
+            rc = _run(vm_commands.cmd_exec, self._args("x-lbug", ["dd ..."]))
             args = self._args("x-lbug", ["dd ..."])
             args.json = True
-            vm_commands.cmd_exec(args)
+            _run(vm_commands.cmd_exec, args)
         assert rc == 255
         captured = capsys.readouterr()
         assert "ltvm vm crash-collect x-lbug" in captured.err
@@ -2452,7 +2418,7 @@ class TestCmdExec:
             patch("ltvm_pkg.vm_commands.is_running", return_value=True),
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
         ):
-            vm_commands.cmd_exec(self._args("x-boot", ["true"]))
+            _run(vm_commands.cmd_exec, self._args("x-boot", ["true"]))
         assert "crash-collect" not in capsys.readouterr().err
 
 
@@ -2468,7 +2434,7 @@ class TestCmdNmi:
         _seed_vm_files(tmp_vmdir, "nmi-stopped")
         args = argparse.Namespace(name="nmi-stopped", json=False)
         with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc == 4  # EXIT_UNREACHABLE
         assert "not running" in capsys.readouterr().err
 
@@ -2483,7 +2449,7 @@ class TestCmdNmi:
             patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as mock_ssh,
             patch("ltvm_pkg.vm_commands._qmp_nmi") as mock_nmi,
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc == 0
         # The first run_ssh call must enable all three panic sysctls; the
         # second waits for the crash kernel, which a VM just started may
@@ -2509,7 +2475,7 @@ class TestCmdNmi:
             ),
             patch("ltvm_pkg.vm_commands._qmp_nmi") as mock_nmi,
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc != 0
         # Must not attempt NMI injection after sysctl failure.
         mock_nmi.assert_not_called()
@@ -2534,7 +2500,7 @@ class TestCmdNmi:
             ),
             patch("ltvm_pkg.vm_commands._qmp_nmi") as mock_nmi,
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc == 0
         mock_nmi.assert_called_once()
         assert "set at boot" in capsys.readouterr().err
@@ -2583,7 +2549,7 @@ class TestCmdNmi:
                 side_effect=RuntimeError("qmp busted"),
             ),
         ):
-            rc = vm_commands.cmd_nmi(args)
+            rc = _run(vm_commands.cmd_nmi, args)
         assert rc != 0
         assert "failed to inject NMI" in capsys.readouterr().err
 
