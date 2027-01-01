@@ -1364,10 +1364,12 @@ def machine_names(cfg: dict[str, Any], cluster: bool, n: int) -> list[str]:
     ]
 
 
-def _check_on(names: list[str]) -> dict[str, str]:
+def _check_on(names: list[str], suite: str, env: list[str]) -> dict[str, str]:
     """Each --on name's kind; dies on a name that is neither a VM nor a
-    cluster, and on two that share a node."""
+    cluster, on two that share a node, and on a machine that ltvm suite
+    run would not run *suite* on."""
     kinds: dict[str, str] = {}
+    targets: list[SuiteTarget] = []
     seen: dict[str, str] = {}
     for name in names:
         try:
@@ -1384,6 +1386,9 @@ def _check_on(names: list[str]) -> dict[str, str]:
             if n in seen:
                 die(f"--on {name} and --on {seen[n]} share the VM {n}")
             seen[n] = name
+        targets.append(target)
+    for target in targets:
+        suite_run.require_free(target, suite, env)
     return kinds
 
 
@@ -1411,7 +1416,7 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
     ops = queue_ops.Ops(cfg, fdir)
     if args.on:
         names = list(dict.fromkeys(args.on))
-        ops.kinds.update(_check_on(names))
+        ops.kinds.update(_check_on(names, cfg["suite"], cfg["env"]))
     else:
         if args.workers < 1:
             die("--workers must be at least 1")

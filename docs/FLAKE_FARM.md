@@ -30,6 +30,9 @@ ltvm suite flake --release DIR           # destroy them when done
 ltvm suite flake --collect DIR           # rewrite summary.json
 ```
 
+As `ltvm suite run` does, `--on` refuses a machine that another session
+has claimed, that is down, or on which a suite is still running.
+
 The runner stays in the foreground and prints a line per batch; run it
 in the background (or under nohup) and read `--status` from elsewhere.
 Its directory defaults to `./ltvm-suite/flake-SUITE-<time>/`.

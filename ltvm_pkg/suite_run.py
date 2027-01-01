@@ -1871,6 +1871,29 @@ def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
     die(f"VM '{t.name}' not running", EXIT_UNREACHABLE)
 
 
+def require_free(
+    t: SuiteTarget, suite: str, env: list[str], timewarp: bool = False
+) -> None:
+    """Exit unless *suite* may start on a machine that the caller did not
+    make: no other session's claim is on it, its nodes are up, and no
+    suite runs there (which a --timewarp run looks for itself)."""
+    vm_claim.require_all(t.nodes, "run a suite on")
+    _require_up(t, t.nodes)
+    if not timewarp:
+        try:
+            busy = [s for s in query(t) if s.state == "running"]
+        except Unreachable as e:
+            die(str(e), EXIT_UNREACHABLE)
+        if busy:
+            die(
+                f"{busy[0].run_id} is still running on {t.exec_node}; two "
+                "suites on one filesystem break each other\n"
+                f"  ltvm suite status {t.name} {busy[0].run_id}"
+            )
+    if note := mdt_skip_note(t, suite, env):
+        print(f"note: {note}", file=sys.stderr, flush=True)
+
+
 def _emit(data: dict[str, Any]) -> None:
     print(json.dumps(data, indent=2))
 
@@ -2523,22 +2546,7 @@ def _run_suite(args: argparse.Namespace) -> int:
     census = getattr(args, "wait_census", False)
     if census and timewarp:
         die("--wait-census cannot be used with --timewarp")
-    vm_claim.require_all(t.nodes, "run a suite on")
-    _require_up(t, t.nodes)
-    if not timewarp:
-        try:
-            busy = [s for s in query(t) if s.state == "running"]
-        except Unreachable as e:
-            die(str(e), EXIT_UNREACHABLE)
-        if busy:
-            die(
-                f"{busy[0].run_id} is still running on {t.exec_node}; two "
-                "suites on one filesystem break each other\n"
-                f"  ltvm suite status {t.name} {busy[0].run_id}"
-            )
-
-    if note := mdt_skip_note(t, args.suite, env):
-        print(f"note: {note}", file=sys.stderr, flush=True)
+    require_free(t, args.suite, env, timewarp)
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
     if timewarp:
         run_id += TIMEWARP_RUN_SUFFIX

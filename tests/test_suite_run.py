@@ -12,13 +12,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from ltvm_pkg import suite_run, suite_trim
+from ltvm_pkg import suite_flake, suite_run, suite_trim, vm_claim
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
@@ -26,6 +27,7 @@ from ltvm_pkg.vm_state import (
     VMNotFound,
 )
 from tests.host_marks import needs_gnu_sed
+from tests.ltvm_script import load_ltvm
 
 FIXTURE = Path(__file__).parent / "fixtures" / "suite" / "results.yml"
 RID = "sanity-20261008-120000"
@@ -1304,6 +1306,73 @@ def _run_args(**kw: Any) -> argparse.Namespace:
     )
     base.update(kw)
     return argparse.Namespace(**base)
+
+
+class TestAMachineThatWasThere:
+    """suite run, and suite flake --on, put a suite on a machine that
+    they did not make."""
+
+    @pytest.fixture(params=["run", "flake"])
+    def start(
+        self,
+        request: pytest.FixtureRequest,
+        vm_target: suite_run.SuiteTarget,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> Callable[[], int]:
+        """The command, which ends with 77 where it would start."""
+
+        def started(*a: Any, **kw: Any) -> None:
+            sys.exit(77)
+
+        monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
+        monkeypatch.setattr(suite_run, "results_dest", started)
+        monkeypatch.setattr(suite_flake.Farm, "run", started)
+        argv = {
+            "run": ["run", "co1-single", "sanity"],
+            "flake": ["flake", "sanity", "56x", "--on", "co1-single"]
+            + ["--dir", str(tmp_path / "farm")],
+        }[request.param]
+        args = load_ltvm().build_parser().parse_args(["suite", *argv])
+
+        def run() -> int:
+            try:
+                return int(args.func(args))
+            except SystemExit as e:
+                return int(str(e.code))
+
+        return run
+
+    def test_free(self, start: Callable[[], int]) -> None:
+        assert start() == 77
+
+    def test_claimed_by_another_session(
+        self, start: Callable[[], int], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        vm_claim.claim("co1-single", owner="claude:other")
+        assert start() == 1
+        assert "claude:other" in capsys.readouterr().err
+
+    def test_down(
+        self,
+        start: Callable[[], int],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(suite_run, "is_running", lambda vm: False)
+        assert start() == suite_run.EXIT_UNREACHABLE
+        assert "not running" in capsys.readouterr().err
+
+    def test_a_suite_runs_there(
+        self,
+        start: Callable[[], int],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        going = suite_run.RunStatus("sanityn-1", "running")
+        monkeypatch.setattr(suite_run, "query", lambda t: [going])
+        assert start() == 1
+        assert "sanityn-1 is still running on" in capsys.readouterr().err
 
 
 class TestCmdRun:

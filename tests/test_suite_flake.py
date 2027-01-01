@@ -539,9 +539,10 @@ class TestCheckOn:
             suite_run, "ClusterInfo", SimpleNamespace(load=cl_load)
         )
         monkeypatch.setattr(suite_run, "VMInfo", SimpleNamespace(load=vm_load))
+        monkeypatch.setattr(suite_run, "require_free", lambda *a: None)
 
     def test_kinds(self, machines: None) -> None:
-        assert sf._check_on(["cl1", "vm1", "cl2"]) == {
+        assert sf._check_on(["cl1", "vm1", "cl2"], "sanity", []) == {
             "cl1": "cluster",
             "vm1": "single",
             "cl2": "cluster",
@@ -554,7 +555,7 @@ class TestCheckOn:
         self, machines: None, names: list[str]
     ) -> None:
         with pytest.raises(SystemExit):
-            sf._check_on(names)
+            sf._check_on(names, "sanity", [])
 
 
 # -- the farm, with a scripted guest ------------------------------------------
