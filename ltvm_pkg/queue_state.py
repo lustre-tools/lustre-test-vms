@@ -4,16 +4,12 @@ changes that every part of the runner makes of it.
 
 from __future__ import annotations
 
-import errno
-import os
-import sys
-import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import queue_base, queue_share, suite_shape
-from .queue_base import LOG, STATE, machine_caps, machine_name
+from .queue_base import LOG, STATE, RunnerFiles, machine_caps, machine_name
 from .queue_job import Job, dumps
 from .queue_ops import Ops
 
@@ -36,7 +32,8 @@ class QueueState:
         self.state = state
         self.ops = ops
         self.use_json = use_json
-        self.lock = threading.RLock()
+        self.files = RunnerFiles(qdir, LOG, use_json)
+        self.lock = self.files.lock
         self.sleep = time.sleep
         ops.on_child = self.note_child
         for rec in state.get("vms") or []:
@@ -53,10 +50,6 @@ class QueueState:
         self.registration: queue_share.Held | None = None
         # Free disk space (DiskWatch), while the runner runs.
         self.disk: DiskWatch | None = None
-        # Set while the state could not be written (a full filesystem):
-        # the next save tries again.
-        self.unsaved = False
-        self._log_failed = False
 
     @property
     def cfg(self) -> dict[str, Any]:
@@ -68,28 +61,12 @@ class QueueState:
         return jobs
 
     def log(self, msg: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {msg}"
-        with self.lock:
-            print(
-                line,
-                file=sys.stderr if self.use_json else sys.stdout,
-                flush=True,
-            )
-            try:
-                with open(self.qdir / LOG, "a") as f:
-                    f.write(line + "\n")
-                self._log_failed = False
-            except OSError as e:
-                if e.errno != errno.ENOSPC:
-                    raise
-                if not self._log_failed:
-                    self._log_failed = True
-                    print(
-                        f"{time.strftime('%H:%M:%S')} cannot write "
-                        f"{self.qdir / LOG}: {e.strerror}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+        self.files.log(msg)
+
+    @property
+    def unsaved(self) -> bool:
+        """The state could not be written (a full filesystem)."""
+        return STATE in self.files.unwritten
 
     def save(self, force: bool = False) -> bool:
         """Write the state.  Every change to it is made under self.lock,
@@ -97,29 +74,7 @@ class QueueState:
         with self.lock:
             if self.stopping and not force:
                 return False
-            text = dumps(self.state)
-            tmp = self.qdir / f".{STATE}.tmp"
-            try:
-                with open(tmp, "w") as f:
-                    f.write(text)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, self.qdir / STATE)
-            except OSError as e:
-                if e.errno != errno.ENOSPC:
-                    raise
-                # Keep going on the state in memory: the next save
-                # writes it all, and a half-written temp file must not
-                # hold the space it needs.
-                tmp.unlink(missing_ok=True)
-                if not self.unsaved:
-                    self.unsaved = True
-                    self.log(f"cannot write {self.qdir / STATE}: {e.strerror}")
-                return False
-            if self.unsaved:
-                self.unsaved = False
-                self.log(f"{STATE} written again")
-            return True
+            return self.files.write(STATE, dumps(self.state))
 
     def vm_name(self, idx: int) -> str:
         return machine_name(self.cfg["prefix"], False, idx)

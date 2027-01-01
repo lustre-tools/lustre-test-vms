@@ -9,6 +9,7 @@ No VM, ssh, QMP or ltvm child is touched.  The guest-side shell
 from __future__ import annotations
 
 import argparse
+import errno
 import functools
 import json
 import os
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1045,6 +1047,53 @@ class TestFarm:
         assert f"release: ltvm suite flake --release {fdir}" in out
         assert "infrastructure trouble" not in out
 
+    @pytest.mark.parametrize("space_returns", [True, False])
+    def test_a_full_filesystem_does_not_end_it(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        space_returns: bool,
+    ) -> None:
+        """From the first batch on, until the failure is captured or to
+        the end."""
+        real = os.replace
+        full = threading.Event()
+
+        def replace(src: Any, dst: Any, **kw: Any) -> None:
+            if full.is_set():
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(src, dst, **kw)
+
+        def start(*a: Any) -> None:
+            full.set()
+            guest.start(*a)
+
+        def capture(*a: Any, **kw: Any) -> dict[str, Any]:
+            if space_returns:
+                full.clear()
+            return guest.capture_node(*a, **kw)
+
+        monkeypatch.setattr(os, "replace", replace)
+        monkeypatch.setattr(suite_run, "start", start)
+        monkeypatch.setattr(sf.suite_capture, "capture_node", capture)
+        guest.scripts = {"ltvmf1": [{"pass": True}, FAIL_BATCH]}
+        farm, ops = _farm(tmp_path, guest, "--workers", "1")
+        assert _run(farm) == sf.EXIT_OK
+        assert farm.state["workers"]["ltvmf1"]["state"] == sf.FROZEN
+        out = capsys.readouterr().out
+        assert out.count(f"cannot write {farm.fdir / sf.STATE}") == 1
+        assert "FROZEN ltvmf1" in out
+        assert not list(farm.fdir.glob(".*.tmp"))
+        on_disk = json.loads((farm.fdir / sf.STATE).read_text())
+        if space_returns:
+            assert f"{sf.STATE} written again" in out
+            assert on_disk["workers"]["ltvmf1"]["state"] == sf.FROZEN
+            assert (farm.fdir / sf.SUMMARY).exists()
+        else:
+            assert on_disk["workers"]["ltvmf1"]["state"] != sf.FROZEN
+
     def test_a_bare_number_takes_every_form_of_its_names(
         self, tmp_path: Path, guest: Guest
     ) -> None:
@@ -1712,6 +1761,29 @@ class TestReleaseAndThaw:
             "own3": sf.DONE,
             "rel": sf.RELEASED,
         }
+
+    @pytest.mark.parametrize("command", [sf.cmd_release, sf.cmd_thaw])
+    def test_a_full_filesystem(
+        self,
+        tmp_path: Path,
+        guest: Guest,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        command: Callable[[str, bool], int],
+    ) -> None:
+        """What was done is told, and that it was not recorded."""
+        fdir, st = self._write(tmp_path)
+        ops = FakeOps(st["config"], fdir, guest)
+        monkeypatch.setattr(sf.queue_ops, "Ops", lambda cfg, d: ops)
+
+        def full(*a: Any) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "replace", full)
+        assert command(str(fdir), False) == sf.EXIT_ERROR
+        assert ["on1-a", "on1-b"] in guest.thawed
+        out = capsys.readouterr().out
+        assert f"cannot write {fdir / sf.STATE}" in out and "on1: " in out
 
     def test_release_refuses_a_running_farm(
         self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch

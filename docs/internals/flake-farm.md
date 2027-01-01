@@ -40,6 +40,12 @@ wants more reproductions.  A batch in which no iteration ends for
 only when the run did not end on its own first (rc 111 or 0), so a
 failure that raced the stop is kept.
 
+farm.json, farm.log and summary.json are written by the queue's
+`RunnerFiles` ([queue-runner.md](queue-runner.md)), so a full filesystem
+does not end a farm.  The log line names what could not be written, and
+the next write has it.  `--release` and `--thaw` then exit 1: what they
+did is done, and farm.json does not say so.
+
 One runner per directory (`flock` on `.runner.lock`); `--thaw` during a
 run goes through `control.json`, and thaw checks each node's QEMU pid
 against the one recorded at the freeze.

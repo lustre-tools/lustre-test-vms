@@ -1,7 +1,7 @@
 """What the parts of `ltvm suite queue` share: the names of the queue
 directory's files, the clock, a job's shape and label, the limits a
-running queue can be given, the runner's lock, and stopping an ltvm
-child.  It imports nothing of the queue's own.
+running queue can be given, the runner's lock and files, and stopping an
+ltvm child.  It imports nothing of the queue's own.
 
 Read the clock as queue_base.now(), not by importing the name: a test
 that sets it here then sets it for the whole queue.
@@ -9,11 +9,14 @@ that sets it here then sets it for the whole queue.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
 import signal
 import subprocess
+import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -336,3 +339,72 @@ def runner_info(qdir: Path) -> dict[str, Any] | None:
 def runner_alive(qdir: Path) -> bool:
     """Whether a runner holds the queue's lock now."""
     return is_locked(qdir / LOCK)
+
+
+class RunnerFiles:
+    """What a runner writes in its directory: a log, which it prints too,
+    and its state.  A full filesystem does not end the runner.  It goes
+    on with what it has in memory, says once what it could not write, and
+    the next write has it all."""
+
+    def __init__(
+        self, directory: Path, log_name: str = LOG, use_json: bool = False
+    ) -> None:
+        self.directory = directory
+        self.log_name = log_name
+        self.use_json = use_json
+        self.lock = threading.RLock()
+        # The files whose last write failed.
+        self.unwritten: set[str] = set()
+
+    def log(self, msg: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')} {msg}"
+        path = self.directory / self.log_name
+        with self.lock:
+            print(
+                line,
+                file=sys.stderr if self.use_json else sys.stdout,
+                flush=True,
+            )
+            try:
+                with open(path, "a") as f:
+                    f.write(line + "\n")
+                self.unwritten.discard(self.log_name)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+                if self.log_name not in self.unwritten:
+                    self.unwritten.add(self.log_name)
+                    print(
+                        f"{time.strftime('%H:%M:%S')} cannot write "
+                        f"{path}: {e.strerror}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+    def write(self, name: str, text: str) -> bool:
+        """Put *text* in the file *name*, all of it or none."""
+        tmp = self.directory / f".{name}.tmp"
+        with self.lock:
+            try:
+                with open(tmp, "w") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.directory / name)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+                # A half-written file must not hold the space that the
+                # next write needs.
+                tmp.unlink(missing_ok=True)
+                if name not in self.unwritten:
+                    self.unwritten.add(name)
+                    self.log(
+                        f"cannot write {self.directory / name}: {e.strerror}"
+                    )
+                return False
+            if name in self.unwritten:
+                self.unwritten.discard(name)
+                self.log(f"{name} written again")
+            return True

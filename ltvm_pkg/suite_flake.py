@@ -44,7 +44,6 @@ import math
 import os
 import re
 import signal
-import sys
 import threading
 import time
 from pathlib import Path
@@ -241,7 +240,10 @@ class Farm:
         self.fdir = fdir
         self.state = state
         self.ops = ops or queue_ops.Ops(self.cfg, fdir)
-        self.lock = threading.RLock()
+        self.files = queue_base.RunnerFiles(
+            fdir, LOG, bool(self.cfg.get("json"))
+        )
+        self.lock = self.files.lock
         self.stopping: str | None = state.get("stop_reason")
         self.kill_runs = False
         self.threads: list[threading.Thread] = []
@@ -262,18 +264,11 @@ class Farm:
         return StopRule.from_dict(self.cfg["rule"])
 
     def log(self, msg: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {msg}"
-        print(line, file=sys.stderr if self.cfg.get("json") else sys.stdout)
-        sys.stdout.flush()
-        try:
-            with open(self.fdir / LOG, "a") as f:
-                f.write(line + "\n")
-        except OSError:
-            pass
+        self.files.log(msg)
 
     def save(self) -> None:
         with self.lock:
-            _write(self.fdir, self.state)
+            _write(self.files, self.state)
 
     def worker_rec(self, name: str) -> dict[str, Any]:
         out: dict[str, Any] = self.state["workers"][name]
@@ -880,7 +875,7 @@ class Farm:
         self.state["ended"] = now()
         self.save()
         summary = summarize(self.fdir, self.state)
-        (self.fdir / SUMMARY).write_text(json.dumps(summary, indent=1))
+        self.files.write(SUMMARY, json.dumps(summary, indent=1))
         if self.cfg.get("json"):
             print(json.dumps(summary, indent=2))
         else:
@@ -1179,7 +1174,7 @@ def cmd_thaw(where: str, use_json: bool) -> int:
         print(f"asked the farm in {fdir} to thaw its frozen machines")
         return EXIT_OK
     out = thaw_frozen(state)
-    _write(fdir, state)
+    saved = _write(queue_base.RunnerFiles(fdir, LOG, use_json), state)
     if use_json:
         print(json.dumps(out, indent=2))
     else:
@@ -1187,7 +1182,7 @@ def cmd_thaw(where: str, use_json: bool) -> int:
             print(
                 f"{name}: " + ", ".join(f"{n} {s}" for n, s in states.items())
             )
-    return EXIT_ERROR if _failed(out) else EXIT_OK
+    return EXIT_ERROR if _failed(out) or not saved else EXIT_OK
 
 
 def cmd_release(where: str, use_json: bool) -> int:
@@ -1230,19 +1225,17 @@ def cmd_release(where: str, use_json: bool) -> int:
         else:
             out[name] = "destroyed"
         w["state"] = RELEASED
-    _write(fdir, state)
+    saved = _write(queue_base.RunnerFiles(fdir, LOG, use_json), state)
     if use_json:
         print(json.dumps(out, indent=2))
     else:
         for name, what in out.items():
             print(f"{name}: {what}")
-    return EXIT_ERROR if failed else EXIT_OK
+    return EXIT_ERROR if failed or not saved else EXIT_OK
 
 
-def _write(fdir: Path, state: dict[str, Any]) -> None:
-    tmp = fdir / f".{STATE}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_text(json.dumps(state, indent=1, sort_keys=True))
-    tmp.replace(fdir / STATE)
+def _write(files: queue_base.RunnerFiles, state: dict[str, Any]) -> bool:
+    return files.write(STATE, json.dumps(state, indent=1, sort_keys=True))
 
 
 # -- starting a farm ---------------------------------------------------------
