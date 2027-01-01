@@ -49,10 +49,19 @@ them as options (`suite_run.split_selection()`).
 
 ## Hangs and crashes under `--wait`
 
-Nothing in the guest ends a subtest that hangs, so `run --wait` and the
-queue ask a `suite_watch.Watch`
-([ltvm_pkg/suite_watch.py](../../ltvm_pkg/suite_watch.py)) after each
-look.  Its limit on a subtest is 10 times what it usually takes (the
+`suite_watch.Watch`
+([ltvm_pkg/suite_watch.py](../../ltvm_pkg/suite_watch.py)) decides how a
+run ends, for `run --wait`, the queue, the mounts of the queue's
+snapshots and the flake farm.  Each tells it what every look found
+(`see`, or `unanswered` when the run's node did not answer) and gets an
+`End` once the run is over or will come to nothing.  Two things differ,
+as arguments: the queue and the farm have it ask for a node whose QEMU
+has ended, which is lost at once (`gone`), and the farm waits for a
+crashed node to be back, so that the host has written its dump
+(`dumped`).  `tests/test_run_verdict.py` has each event under each
+command.
+
+Nothing in the guest ends a subtest that hangs.  The Watch's limit on a subtest is 10 times what it usually takes (the
 longest median in the timing store, or CI's mean), at least 30 minutes
 and at most an hour over the usual.  Once a node's kernel reports a
 blocked task or an LBUG in that subtest, it is 3 times the usual, at
@@ -68,7 +77,9 @@ their own limit when `--hang-minutes` is shorter.
 
 `run --wait` also ends when a cluster's node crashed (it booted again, or
 its console has a panic that ltvm-power did not make), or did not answer
-for 10 minutes, while the run went on on its client.  Each of these
+for 10 minutes, while the run went on on its client.  A node that
+crashes as the run ends leaves it its own end: a warning and `rebooted`
+in results.json name the node.  Each of these
 (`_cut_short`) collects the run, saves every node's stacks and logs as
 `--full-results` does, whether it was given or not, and leaves the run
 and the machines as they are.  A hang exits 6 (`EXIT_HUNG`), a crash 1, a

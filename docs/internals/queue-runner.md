@@ -116,7 +116,11 @@ its `max_vms` and `max_clusters` stay as caps.
 
 ### Crashes, hangs and lost machines
 
-A crash (died with a new boot_id), a VM that does not answer for 10
+How a run ended is `suite_watch.Watch`'s to say
+([suite-run.md](suite-run.md#hangs-and-crashes-under---wait)); the
+queue adds the job's own limit.
+
+A crash (a new boot_id, or a panic on the console), a VM that does not answer for 10
 minutes, a run that dies, or one past its limit (`--job-timeout`,
 default 4x the estimate and at least an hour over it and over the
 DURATION in its environment) or with a subtest past its own

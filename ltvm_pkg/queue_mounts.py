@@ -7,7 +7,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from . import disk_floor, mount_state, queue_base
+from . import disk_floor, mount_state, queue_base, suite_watch
 from .queue_base import (
     MAX_SETUP_FAILURES,
     RETRY_PAUSE,
@@ -210,6 +210,12 @@ class Mounts:
         mounts/<vm>/<run_id>.  The settings sample it took, relative to
         the queue directory ("" without one), or None when it failed."""
         dest = self.q.qdir / "mounts" / vm / run_id
+        watch = suite_watch.Watch(
+            self.q.ops.nodes(vm, job_shape(job)),
+            "mount",
+            clock=queue_base.now,
+            gone=lambda: self.q.ops.nodes_down(vm),
+        )
         try:
             if preparing:
                 self.q.ops.mount(vm, job, run_id, fresh=True)
@@ -220,26 +226,29 @@ class Mounts:
             return None
         deadline = queue_base.now() + MOUNT_TIMEOUT
         status: RunStatus | None = None
-        while not self.q.stopping and queue_base.now() < deadline:
+        end: suite_watch.End | None = None
+        while not (end or self.q.stopping) and queue_base.now() < deadline:
             left = max(1, int(deadline - queue_base.now()))
             try:
                 self.q.ops.wait(
                     vm, run_id, min(5 if preparing else WAIT_WINDOW, left)
                 )
                 status = self.q.ops.status(vm, run_id)
-            except Unreachable:
-                status = None
+                end = watch.see(status)
+            except Unreachable as e:
+                if end := watch.unanswered(str(e)):
+                    break
                 if preparing and self.q.ops.cancel is not None:
                     if self.q.ops.cancel.wait(RETRY_PAUSE):
                         return None
                 else:
                     self.q.sleep(RETRY_PAUSE)
-                continue
-            if status is None or status.state != "running":
-                break
         if preparing and self.q.stopping:
             return None
-        ok = status is not None and status.state == "done" and status.rc == 0
+        # Nothing starts on a machine with a node that crashed.
+        ok = end == suite_watch.End("done") and status and status.rc == 0
+        if end and end.why:
+            self.q.log(f"{vm}: the mount {end.verdict}: {end.why}")
         if not self.q.ops.collect(vm, run_id, dest):
             self.q.log(f"{vm}: could not collect {run_id}")
         if not ok:

@@ -722,7 +722,9 @@ def _run_state(root: Path) -> dict[str, Any]:
     state = said.get("state") or ("done" if done else "died")
     rebooted = said.get("rebooted") or []
     suites = results["suites"]
-    verdict = {"running": None}.get(state, "crash" if rebooted else state)
+    # A node can crash as the run ends, which leaves the run done.
+    crashed = rebooted and state != "done"
+    verdict = {"running": None}.get(state, "crash" if crashed else state)
     if verdict == "done" and suites:
         if all(s["status"] == "SKIP" for s in suites):
             verdict = "skip"

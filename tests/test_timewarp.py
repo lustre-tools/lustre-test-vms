@@ -36,6 +36,7 @@ from ltvm_pkg import (
     suite_queue,
     suite_run,
     suite_timings,
+    suite_watch,
     timewarp,
     vm_claim,
     vm_commands,
@@ -2790,7 +2791,7 @@ def test_ordinary_wait_checks_marker_at_copy_time(
     monkeypatch.setattr(suite_run, "_require_up", lambda *a: None)
     monkeypatch.setattr(suite_run, "start", lambda *a, **kw: None)
 
-    def query(t: suite_run.SuiteTarget, rid: str | None = None):
+    def query(t: suite_run.SuiteTarget, rid: str | None = None, **kw: Any):
         if rid is None:
             return []
         (dest / "timewarp-requested").write_text("other-timewarp\n")
@@ -2931,7 +2932,7 @@ def test_adopted_failure_stays_failed_after_contact_is_lost(
     ops = FakeOps({"a": [_pass(["1"])]})
     monkeypatch.setattr(suite_run, "stop_clock", Mock(return_value=False))
     q = _queue(tmp_path, jobs, ops, max_vms=1, timewarp=True)
-    q.attempts.lost_seconds = -1
+    monkeypatch.setattr(suite_watch, "LOST_SECONDS", -1)
     q.sleep = lambda _: None
     t0 = queue_base.now()
     q.state["vms"] = [

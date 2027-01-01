@@ -28,6 +28,7 @@ from ltvm_pkg import (
     suite_dial,
     suite_schedule,
     suite_shape,
+    suite_watch,
 )
 from ltvm_pkg import suite_plan as sp
 from ltvm_pkg import suite_queue as sq
@@ -75,6 +76,8 @@ class FakeOps(queue_ops.Ops):
         self.foreign: set[str] = set()
         self.fail_destroy: set[str] = set()
         self.unreachable: set[str] = set()
+        # Nodes whose QEMU ended.
+        self.gone: set[str] = set()
         self.gates: dict[str, threading.Event] = {}
         self.started = threading.Event()
         self.made: list[tuple[str, str]] = []
@@ -240,6 +243,9 @@ class FakeOps(queue_ops.Ops):
             text += f"        -\n            name: test_{s['unfinished']}\n"
         (dest / "logs" / "results.yml").write_text(text)
         return not s.get("collect_fails")
+
+    def nodes_down(self, name: str) -> list[str]:
+        return sorted(self.gone)
 
     def record(
         self, vm: str, run_id: str, dest: Path, probe: bool = True
@@ -952,11 +958,13 @@ class TestWorkers:
         ]
         assert jobs[0].attempts[1]["only"] == ["3"]
 
-    def test_a_vm_lost_before_any_subtest(self, tmp_path: Path) -> None:
+    def test_a_vm_lost_before_any_subtest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         jobs = [_job("sanity", ["1", "2"], 60)]
         ops = FakeOps({"sanity": [{"verdict": "lost"}]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.attempts.lost_seconds = -1
+        monkeypatch.setattr(suite_watch, "LOST_SECONDS", -1)
         q.run()
         assert [a["verdict"] for a in jobs[0].attempts] == ["lost"]
         assert jobs[0].state == "failed"
@@ -966,7 +974,7 @@ class TestWorkers:
         assert s["suites"][0]["not_run"] == 2
 
     def test_two_losses_requeue_the_suffix_and_keep_both_failures(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         jobs = [_job("sanity", ["1", "2", "3", "4"], 60)]
         ops = FakeOps(
@@ -982,7 +990,7 @@ class TestWorkers:
             }
         )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.attempts.lost_seconds = -1
+        monkeypatch.setattr(suite_watch, "LOST_SECONDS", -1)
         q.run()
         atts = jobs[0].attempts
         assert [a["only"] for a in atts] == [
@@ -1025,7 +1033,9 @@ class TestWorkers:
             ("test_2", "unfinished")
         ]
 
-    def test_a_loss_without_progress_ends_the_job(self, tmp_path: Path) -> None:
+    def test_a_loss_without_progress_ends_the_job(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         jobs = [_job("sanity", ["1", "2"], 60)]
         ops = FakeOps(
             {
@@ -1036,7 +1046,7 @@ class TestWorkers:
             }
         )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.attempts.lost_seconds = -1
+        monkeypatch.setattr(suite_watch, "LOST_SECONDS", -1)
         q.run()
         assert [a["only"] for a in jobs[0].attempts] == [
             ["1", "2"],
@@ -1082,7 +1092,7 @@ class TestWorkers:
         )
 
     def test_skipped_suffix_keeps_the_interruption_as_a_failure(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         jobs = [_job("sanity", ["1", "2", "3"], 60)]
         ops = FakeOps(
@@ -1094,7 +1104,7 @@ class TestWorkers:
             }
         )
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.attempts.lost_seconds = -1
+        monkeypatch.setattr(suite_watch, "LOST_SECONDS", -1)
         q.run()
         s = queue_summary.summarize(tmp_path, q.state)
         assert s["jobs"][0]["result"] == "fail"
@@ -1434,12 +1444,12 @@ class TestCollection:
         assert "hung" not in job.attempts[1]
 
     def test_an_adopted_run_keeps_its_rc_after_contact_is_lost(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         jobs = [_job("a", ["1"], 60)]
         ops = FakeOps({"a": [_pass(["1"])]})
         q = _queue(tmp_path, jobs, ops, max_vms=1)
-        q.attempts.lost_seconds = -1
+        monkeypatch.setattr(suite_watch, "LOST_SECONDS", -1)
         t0 = queue_base.now()
         q.state["vms"] = [
             {

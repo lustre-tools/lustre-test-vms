@@ -1253,11 +1253,12 @@ def _add_flake_parser(
     sfp.add_argument(
         "--hang-minutes",
         dest="hang_minutes",
-        type=float,
-        default=30,
+        type=_hang_minutes,
+        default=None,
         metavar="M",
-        help="A batch in which no iteration ends for M minutes is a hang: "
-        "a reproduction, frozen like a failure (default 30; 0: off)",
+        help="An iteration that runs for M minutes is a hang: a "
+        "reproduction, frozen like a failure (default: from what the "
+        "subtest usually takes, as `suite run --hang-minutes`; 0: off)",
     )
     sfp.add_argument(
         "--dump",

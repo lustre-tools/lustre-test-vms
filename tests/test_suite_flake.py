@@ -4,7 +4,7 @@ The Farm runs its workers against FakeOps (create, deploy, destroy and
 collect) and a scripted Guest standing in for suite_run's start, wait,
 query and ssh, and for suite_capture's capture, freeze, thaw and dump.
 No VM, ssh, QMP or ltvm child is touched.  The guest-side shell
-(progress_command, kill_command) runs against a scratch directory."""
+(kill_command) runs against a scratch directory."""
 
 from __future__ import annotations
 
@@ -100,11 +100,11 @@ class TestJudge:
 
     def test_a_reboot_is_a_crash_whatever_the_rows_say(self) -> None:
         rows = [_row("56x", "PASS")]
-        out = sf.judge(rows, _done(0, rebooted=["n2"]))
+        out = sf.judge(rows, _done(0), crashed=["n2"])
         assert out["kind"] == "crash"
         assert out["nodes"] == ["n2"]
         rows.append(_row("56x", "FAIL"))
-        assert sf.judge(rows, _done(1, rebooted=["n2"]))["kind"] == "crash"
+        assert sf.judge(rows, _done(1), crashed=["n2"])["kind"] == "crash"
 
     def test_a_run_that_died_is_infra(self) -> None:
         out = sf.judge([_row("56x", "PASS")], RunStatus(RID, "died"))
@@ -314,38 +314,6 @@ def guest_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-class TestProgressCommand:
-    def test_nothing_yet(self, guest_root: Path) -> None:
-        r = _sh(suite_run.progress_command(RID))
-        assert r.returncode == 0, r.stderr
-        assert r.stdout.split() == ["0", "0"]
-
-    def test_counts_iterations_and_failures(self, guest_root: Path) -> None:
-        _write_results(
-            guest_root,
-            [
-                ("56x", "PASS", 3),
-                ("56x", "PASS", 3),
-                ("56x", "SKIP", 0),
-                ("56x", "FAIL", 3),
-            ],
-        )
-        r = _sh(suite_run.progress_command(RID))
-        assert r.returncode == 0, r.stderr
-        assert r.stdout.split() == ["3", "1"]
-
-    def test_a_results_file_with_no_status_yet(self, guest_root: Path) -> None:
-        p = _write_results(guest_root, [])
-        p.write_text(p.read_text() + "        -\n            name: test_56x\n")
-        r = _sh(suite_run.progress_command(RID))
-        assert r.stdout.split() == ["0", "0"]
-
-    def test_framework_steps_are_not_iterations(self, guest_root: Path) -> None:
-        _write_results(guest_root, [("setup", "PASS", 9), ("56x", "PASS", 3)])
-        r = _sh(suite_run.progress_command(RID))
-        assert r.stdout.split() == ["1", "0"]
-
-
 @_needs_procps
 class TestKillCommand:
     # The command's 3 s grace, shortened.
@@ -516,7 +484,7 @@ class TestConfig:
             _cfg(tmp_path, "--confidence", bad)
 
     def test_hang_minutes(self, tmp_path: Path) -> None:
-        assert _cfg(tmp_path)["hang_minutes"] == sf.DEFAULT_HANG_MINUTES
+        assert _cfg(tmp_path)["hang_minutes"] is None
         assert _cfg(tmp_path, "--hang-minutes", "0")["hang_minutes"] == 0
         with pytest.raises(SystemExit):
             _cfg(tmp_path, "--hang-minutes", "-1")
@@ -1373,7 +1341,7 @@ class TestFarm:
     def test_ssh_lost_is_infra_and_remade(
         self, tmp_path: Path, guest: Guest, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(sf, "LOST_SECONDS", 0)
+        monkeypatch.setattr(sf.suite_watch, "LOST_SECONDS", 0)
         guest.scripts = {"ltvmf1": [{"silent": True}, {"pass": True}]}
         argv = ["--workers", "1", "--batch", "2", "--iterations", "2"]
         farm, ops = _farm(tmp_path, guest, *argv)
@@ -1382,7 +1350,7 @@ class TestFarm:
         w = farm.state["workers"]["ltvmf1"]
         t = Tally.from_dict(w["tally"])
         assert (t.iterations, t.infra) == (2, 1)
-        assert farm.state["events"][0]["reason"] == "ssh lost"
+        assert farm.state["events"][0]["reason"] == ("lost: ltvmf1: no answer")
         assert ops.did("create", "ltvmf1") == 2
 
     def test_remakes_are_bounded(self, tmp_path: Path, guest: Guest) -> None:

@@ -96,9 +96,6 @@ _ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 # In the run.sh of a run with --slow, or with SLOW=yes in its environment.
 _SLOW = re.compile(r"/auster -k -v -s |\bSLOW=yes\b")
 POLL_SECONDS = 30
-# How long --wait keeps polling a node that does not answer.  A crash,
-# dumped and rebooted, is back well inside it; a hung node never is.
-LOST_SECONDS = 600
 _SSH_EXTRA = ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]
 
 
@@ -2308,28 +2305,6 @@ def mdt_skip_note(t: SuiteTarget, suite: str, env: list[str]) -> str | None:
     )
 
 
-def progress_command(run_id: str) -> str:
-    """Shell printing the iterations a running batch has recorded and
-    how many of them failed, framework steps left out."""
-    d = run_dir(run_id)
-    pad = " " * 12
-    prog = (
-        f'/^{pad}name:/ {{ n = $2; sub(/^test_/, "", n) }}\n'
-        f"/^{pad}status:/ {{\n"
-        '\ts = $2; gsub(/\'/, "", s)\n'
-        '\tif (n == "setup" || n == "cleanup" || s == "SKIP") next\n'
-        "\ti++\n"
-        '\tif (s != "PASS") b++\n'
-        "}\n"
-        "END { print i + 0, b + 0 }"
-    )
-    return (
-        f"f=$(ls {d}/logs/*/*/results.yml 2>/dev/null | head -1); "
-        '[[ -n $f ]] || { echo "0 0"; exit 0; }; '
-        f'awk {shlex.quote(prog)} "$f"'
-    )
-
-
 def _live_run(run_id: str) -> str:
     script = shlex.quote(f"/{run_id}/run.sh")
     return (
@@ -2355,12 +2330,6 @@ def kill_command(run_id: str) -> str:
 
 def stop_run(t: SuiteTarget, run_id: str) -> bool:
     return _ssh(t.exec_node, kill_command(run_id), timeout=60).returncode == 0
-
-
-def iteration_counts(t: SuiteTarget, run_id: str) -> tuple[int, int]:
-    r = _ssh(t.exec_node, progress_command(run_id), timeout=30)
-    total, failed = (int(x) for x in r.stdout.split()[:2])
-    return total, failed
 
 
 def wait_command(run_id: str, seconds: int, *, progress: bool = False) -> str:
@@ -2802,6 +2771,14 @@ def save_requested(
         )
 
 
+# The exit status for a run that the wait is given up on.
+_CUT_SHORT = {
+    "crash": EXIT_ERROR,
+    "timeout": EXIT_HUNG,
+    "lost": EXIT_UNREACHABLE,
+}
+
+
 def _wait_and_collect(
     t: SuiteTarget,
     run_id: str,
@@ -2818,57 +2795,38 @@ def _wait_and_collect(
     watch: suite_watch.Watch | None = None,
 ) -> int:
     start = time.monotonic()
-    lost_since: float | None = None
-    silent: dict[str, float] = {}
     shown = ""
     warned: set[str] = set()
     watch = watch or suite_watch.Watch(t.nodes, "", marks=marks)
 
-    def cut_short(status: RunStatus, state: str, why: str, code: int) -> int:
-        return _cut_short(
-            t,
-            replace(status, state=state),
-            why,
-            code,
-            dest,
-            use_json,
-            debug_logs,
-            requested=requested,
-            timewarp=timewarp,
-            marks=marks,
-        )
-
     while True:
         now = time.monotonic()
         try:
-            found = (
-                query(t, run_id, timewarp=True)
-                if timewarp
-                else query(t, run_id)
-            )
+            found = query(t, run_id, report_done=True, timewarp=timewarp)
         except Unreachable as e:
-            lost_since = lost_since or now
-            if now - lost_since > LOST_SECONDS:
+            if end := watch.unanswered(str(e)):
                 finish_results(
                     t,
-                    RunStatus(run_id, "lost"),
+                    RunStatus(run_id, end.verdict),
                     dest,
                     full,
                     marks,
                     ["the node stopped answering"],
                 )
                 print(
-                    f"error: {e}; gave up after {LOST_SECONDS}s.  The run "
-                    f"may still finish: ltvm suite status {t.name} {run_id}",
+                    f"error: {end.why}; gave up after "
+                    f"{suite_watch.LOST_SECONDS}s.  The run may still "
+                    f"finish: ltvm suite status {t.name} {run_id}",
                     file=sys.stderr,
                 )
                 return EXIT_UNREACHABLE
         else:
-            lost_since = None
             if not found:
                 die(f"{run_id} has gone from {t.exec_node}")
             status = found[0]
-            hung = watch.look(status.current, status.test_started)
+            end = watch.see(status)
+            if end and end.nodes and end.verdict != "lost":
+                status = replace(status, rebooted=list(end.nodes))
             if not use_json:
                 at = time.strftime("%H:%M:%S")
                 for f in status.failed:
@@ -2882,23 +2840,22 @@ def _wait_and_collect(
                     if w not in warned:
                         warned.add(w)
                         print(f"warning: {w}", file=sys.stderr, flush=True)
-            if status.state != "running":
+            if end and status.state != "running":
                 break
-            if crashed := sorted({*status.rebooted, *watch.panicked}):
-                # Of a cluster, whose run is on another node and goes on.
-                why = f"{', '.join(crashed)} crashed under the run"
-                status = replace(status, rebooted=crashed)
-                return cut_short(status, "crash", why, EXIT_ERROR)
-            if hung:
-                return cut_short(status, "timeout", hung, EXIT_HUNG)
-            silent = {
-                n: silent.get(n, now)
-                for n in status.unreachable
-                if n not in status.powered
-            }
-            if gone := [n for n in silent if now - silent[n] > LOST_SECONDS]:
-                why = f"{', '.join(gone)} has not answered for {LOST_SECONDS}s"
-                return cut_short(status, "lost", why, EXIT_UNREACHABLE)
+            if end:
+                # It goes on, on another node, but will come to nothing.
+                return _cut_short(
+                    t,
+                    replace(status, state=end.verdict),
+                    end.why,
+                    _CUT_SHORT[end.verdict],
+                    dest,
+                    use_json,
+                    debug_logs,
+                    requested=requested,
+                    timewarp=timewarp,
+                    marks=marks,
+                )
         if timeout is not None and now - start > timeout:
             if full:
                 # It goes on, but nobody may come back for its end.

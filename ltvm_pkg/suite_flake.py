@@ -47,6 +47,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ from . import (
     suite_require,
     suite_run,
     suite_shape,
+    suite_watch,
 )
 from .flake_stats import StopRule, Tally
 from .qemu_run import die
@@ -87,16 +89,12 @@ DEFAULT_MAX_REMAKES = 2
 # One blocking wait in the guest; the worker looks at the stop flag and
 # the guest's progress in between.
 WAIT_WINDOW = 20
-# How long a node whose QEMU is alive may not answer before it is lost.
-LOST_SECONDS = suite_run.LOST_SECONDS
 # Before a batch that follows one infrastructure trouble ended.
 RETRY_PAUSE = 10
 # auster's exit status when a --stop-on-error subtest failed.
 STOP_NOW_RC = 111
 # A copy of a run back from the guest (rsync) may take this long.
 COLLECT_TIMEOUT = 1800
-# No iteration ended for this long: the subtest hangs.
-DEFAULT_HANG_MINUTES = 30
 
 # Worker states.
 MAKING = "making"
@@ -155,12 +153,14 @@ def judge(
     rows: list[dict[str, Any]],
     status: suite_run.RunStatus | None,
     subtests: list[str] | None = None,
+    crashed: Sequence[str] = (),
 ) -> dict[str, Any]:
     """What one batch was: its iterations, and whether it reproduced,
     hit infrastructure trouble, only skipped, or passed.
 
-    A node that rebooted under the run crashed (kind "crash"); a subtest
-    with a status other than PASS or SKIP failed (kind "failure").  A run
+    With a node *crashed* it is a "crash", if the run passed too: the
+    farm hunts crashes as it does failures.  A subtest with a status
+    other than PASS or SKIP failed (kind "failure").  A run
     that ended badly with neither is infrastructure: the suite did not
     get to the subtest (setup failed), or a framework step failed.
     """
@@ -193,9 +193,8 @@ def judge(
             for r in failed
         ],
     }
-    rebooted = list(status.rebooted) if status else []
-    if rebooted:
-        out.update(kind="crash", nodes=rebooted)
+    if crashed:
+        out.update(kind="crash", nodes=list(crashed))
     elif failed:
         out["kind"] = "failure"
     elif status is None or status.state != "done":
@@ -372,14 +371,6 @@ class Farm:
                 rec["destroy_failed"] = True
         return not error
 
-    def nodes_down(self, name: str) -> list[str]:
-        """Nodes whose QEMU is gone."""
-        try:
-            nodes = self.target(name).nodes
-        except (Unreachable, RuntimeError, ValueError):
-            return [name]
-        return suite_run.nodes_down(nodes, confirmed=True)
-
     # -- one batch --
 
     def stop_list(self, t: SuiteTarget) -> str:
@@ -407,6 +398,19 @@ class Farm:
             )
         return out
 
+    def watch(
+        self, name: str, t: SuiteTarget, suite: str, env: list[str]
+    ) -> suite_watch.Watch:
+        return suite_watch.Watch(
+            t.nodes,
+            suite,
+            env=env,
+            minutes=self.cfg.get("hang_minutes"),
+            clock=now,
+            gone=lambda: self.ops.nodes_down(name),
+            dumped=True,
+        )
+
     def run_batch(self, name: str, repeat: int, reuse: bool) -> dict[str, Any]:
         rec = self.worker_rec(name)
         cfg = self.cfg
@@ -428,6 +432,7 @@ class Farm:
                 f"ONLY_MINUTES={cfg['batch_minutes']}",
             ],
         )
+        watch = self.watch(name, t, job.suite, job.env or [])
         try:
             job.stop_on_error = self.stop_list(t)
             self.ops.start(name, job, run_id, reuse=reuse)
@@ -438,7 +443,7 @@ class Farm:
                 "reason": f"could not start: {e}",
                 "iterations": [],
             }
-        status, stop_sent, hung = self.follow(name, t, run_id)
+        status, stop_sent, end = self.follow(name, t, run_id, watch)
         # A stop the farm sent counts only when the run ended by it,
         # not when auster had already ended on its own (rc 111 at a
         # failure, or 0).
@@ -447,7 +452,7 @@ class Farm:
             or status.state == "died"
             or (status.state == "done" and status.rc is None)
         )
-        down = self.nodes_down(name)
+        down = self.ops.nodes_down(name)
         dest = self.fdir / "workers" / name / run_id
         copied = False
         if t.exec_node not in down and (status is not None or down):
@@ -456,21 +461,22 @@ class Farm:
         if killed and rows and rows[-1].get("status") != "PASS":
             # The subtest the farm interrupted: not an iteration.
             rows = rows[:-1]
-        out = judge(rows, status, subtests)
+        out = judge(rows, status, subtests, end.nodes)
         out.update(run_id=run_id, dest=str(dest), copied=copied)
-        if down:
-            # A node's QEMU died: what failed after that is its doing.
+        if down or end.verdict in ("lost", "vanished"):
+            # What failed after the machine went is its doing.
             out.update(
                 kind="infra",
-                reason=f"QEMU gone on {', '.join(down)}",
+                reason=f"QEMU gone on {', '.join(down)}"
+                if down
+                else f"{end.verdict}: {end.why}",
                 iterations=[
                     r for r in out["iterations"] if r["status"] == "PASS"
                 ],
                 failed=[],
+                lost=True,
             )
-        elif status is None:
-            out.update(kind="infra", reason="ssh lost", failed=[])
-        elif hung:
+        elif end.verdict == "timeout":
             out.pop("reason", None)
             out.update(
                 kind="hang",
@@ -479,15 +485,16 @@ class Farm:
                     {
                         "subtest": current_subtest(status) or "?",
                         "status": "HANG",
-                        "error": f"no iteration ended in {hung:.0f}s",
+                        "error": end.why,
                     }
                 ],
             )
         elif killed and out["kind"] not in ("failure", "crash"):
             out.update(kind="stopped", reason=f"stopped ({self.stopping})")
-        elif status.rc == STOP_NOW_RC and out["kind"] not in (
-            "failure",
-            "crash",
+        elif (
+            status is not None
+            and status.rc == STOP_NOW_RC
+            and out["kind"] not in ("failure", "crash")
         ):
             # auster stopped on a failure, but its record of it did not
             # come back: still a reproduction.
@@ -515,19 +522,14 @@ class Farm:
         return out
 
     def follow(
-        self, name: str, t: SuiteTarget, run_id: str
-    ) -> tuple[suite_run.RunStatus | None, bool, float]:
+        self, name: str, t: SuiteTarget, run_id: str, watch: suite_watch.Watch
+    ) -> tuple[suite_run.RunStatus | None, bool, suite_watch.End]:
         """Wait for the batch to end.  Returns its status (None when the
-        machine is lost: QEMU gone, or no answer for LOST_SECONDS),
-        whether the farm sent it a stop, and the seconds without a
-        finished iteration when the farm took it as hung (else 0)."""
+        run's node no longer answers, or has no record of it), whether
+        the farm sent it a stop, and how it ended.  A batch that the farm
+        has stopped is not taken as hung."""
         rec = self.worker_rec(name)
-        cfg = self.cfg
-        hang_after = float(cfg.get("hang_minutes") or 0) * 60
-        silent_since: float | None = None
         stop_sent = False
-        last_its, last_change = -1, now()
-        status: suite_run.RunStatus | None = None
         while True:
             if self.stopping and self.kill_runs and not stop_sent:
                 self.log(f"{name}: stopping {run_id} ({self.stopping})")
@@ -538,39 +540,18 @@ class Farm:
             try:
                 self.ops.wait(name, run_id, WAIT_WINDOW)
                 status = self.ops.status(name, run_id)
-            except Unreachable:
-                if self.nodes_down(name):
-                    return None, stop_sent, 0
-                silent_since = silent_since or now()
-                if now() - silent_since > LOST_SECONDS:
-                    return None, stop_sent, 0
+            except Unreachable as e:
+                if end := watch.unanswered(str(e)):
+                    return None, stop_sent, end
                 time.sleep(5)
                 continue
-            if status is None:
-                return None, stop_sent, 0
-            if status.state != "running" or status.rebooted:
-                return status, stop_sent, 0
-            # The run goes on on its node while another node of a
-            # cluster is gone or silent (a server whose QEMU died).
-            if status.unreachable:
-                if self.nodes_down(name):
-                    return status, stop_sent, 0
-                silent_since = silent_since or now()
-                if now() - silent_since > LOST_SECONDS:
-                    return None, stop_sent, 0
-            else:
-                silent_since = None
-            try:
-                its, bad = suite_run.iteration_counts(t, run_id)
+            if status is not None:
+                failed = len(status.failed)
                 with self.lock:
-                    rec["live"] = [its, bad]
-                if its != last_its:
-                    last_its, last_change = its, now()
-            except (Unreachable, ValueError):
-                pass
-            idle = now() - last_change
-            if hang_after and idle > hang_after and not stop_sent:
-                return status, stop_sent, idle
+                    rec["live"] = [status.passed + failed, failed]
+            end = watch.see(status)
+            if end and not (end.verdict == "timeout" and stop_sent):
+                return status, stop_sent, end
 
     # -- a reproduction --
 
@@ -810,7 +791,7 @@ class Farm:
                 break
             if kind == "infra":
                 self.infra(name, b["run_id"], b.get("reason", "?"))
-                if self.nodes_down(name) or b.get("reason") == "ssh lost":
+                if self.ops.nodes_down(name) or b.get("lost"):
                     return "lost"
                 # A run that failed without the machine going: start
                 # the next batch from a fresh mount, and remake the
@@ -1370,8 +1351,6 @@ def config_from_args(args: argparse.Namespace, fdir: Path) -> dict[str, Any]:
         die("--confidence must be between 0 and 1, such as 0.95")
     if args.time is not None and not math.isfinite(args.time):
         die("--time must be a number of minutes")
-    if args.hang_minutes < 0:
-        die("--hang-minutes must be 0 (off) or more")
     cfg = queue_command.config_from_args(_queue_args(args))
     cfg["shape"] = cfg.pop("default_shape")
     prep = None

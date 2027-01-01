@@ -912,6 +912,14 @@ class Ops:
             return False
         return True
 
+    def nodes_down(self, name: str) -> list[str]:
+        """The machine's nodes whose QEMU is known to have ended."""
+        try:
+            nodes = self._t(name).nodes
+        except (Unreachable, RuntimeError, ValueError):
+            return [name]
+        return suite_run.nodes_down(nodes, confirmed=True)
+
     def remove_run(self, vm: str, run_id: str) -> None:
         """Delete a run's directory in the guest; one that stays only
         takes space."""

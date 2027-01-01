@@ -1,5 +1,9 @@
-"""Whether a running suite is stuck: what `suite run --wait` and the
-queue ask after each look at it.
+"""How a run of a suite ends: the one place that decides it, for
+`suite run --wait`, the queue (so bisect too), the flake farm and a
+queue's mounts.  Each has a Watch and tells it what every look at the run
+found; Watch.see() and Watch.unanswered() return an End once the run is
+over, or will come to nothing.  What a caller does then, and its own time
+limit, are the caller's.
 
 A suite whose subtest hangs goes on "running" until somebody looks, and
 nothing in the guest ends it: test-framework.sh has no limit on a
@@ -26,12 +30,18 @@ import statistics
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import remote_host
 from .host_dump import POWER_OFF
 from .vm_state import VMInfo, VMNotFound
 
+if TYPE_CHECKING:
+    from .suite_run import RunStatus
+
+# How long a node may not answer before its run is lost.  A crash, dumped
+# and rebooted, is back well inside it.
+LOST_SECONDS = 600
 # Of the 27,536 durations one host had on record, 4 were over the limit
 # that the other records gave.  A minimum of 600 also cut off passes: one
 # of sanity 55b took 1130 s, where it usually takes 53.
@@ -104,6 +114,23 @@ def _fmt(seconds: float) -> str:
     return f"{s // 60}m" if s < 7200 else f"{s / 3600:.1f}h"
 
 
+@dataclass(frozen=True)
+class End:
+    """How a run ended, or why it is given up while it goes on.
+
+    - done: it left its exit status.  *nodes* crashed as it ended.
+    - died: it is gone and left none.
+    - crash: the kernels of *nodes* crashed under it.
+    - timeout: a subtest has gone on for too long.
+    - lost: *nodes* do not answer, or their QEMU is gone.
+    - vanished: the guest has no record of it.
+    """
+
+    verdict: str
+    why: str = ""
+    nodes: tuple[str, ...] = ()
+
+
 @dataclass
 class _Console:
     path: str
@@ -117,7 +144,15 @@ class Watch:
     """One run of *suite* on *nodes*.  *marks* is run_console.mark()'s,
     from the run's launch.  *minutes* replaces a subtest's limit, and a
     shorter one leaves the suite's setup and cleanup theirs; 0 turns the
-    limits off."""
+    limits off.
+
+    *gone* returns the nodes whose QEMU has ended, which then are lost at
+    once.  A runner that made its machines gives it.  `suite run` does
+    not: a person's VM may be started again in time.
+
+    With *dumped* a crash counts once the node is back.  The flake farm
+    asks for it: it stops the machine at a crash and takes the dump, which
+    the host writes before the node boots."""
 
     nodes: list[str]
     suite: str
@@ -125,6 +160,8 @@ class Watch:
     marks: dict[str, dict[str, Any]] | None = None
     minutes: float | None = None
     clock: Callable[[], float] = time.monotonic
+    gone: Callable[[], list[str]] | None = None
+    dumped: bool = False
     # What the kernels reported during the subtest that runs now, and
     # since the last look.
     trouble: list[str] = field(default_factory=list)
@@ -142,6 +179,9 @@ class Watch:
         self._label = (self.suite, "setup")
         self._usual: float | None = None
         self._consoles: dict[str, _Console] = {}
+        # Since when each node has not answered; "" is the run's own.
+        self._silent: dict[str, float] = {}
+        self._crashed_at: float | None = None
         for node in self.nodes:
             self._open(node)
 
@@ -192,6 +232,68 @@ class Watch:
                 elif _LBUG.search(line):
                     out.append(f"{node}: LBUG")
         return list(dict.fromkeys(out))
+
+    def see(self, status: RunStatus | None, paused: float = 0.0) -> End | None:
+        """What a look that the run's node answered says: None while the
+        run goes on.  *status* is None when the guest has no record of
+        it, *paused* as look() has it."""
+        now = self.clock() - paused
+        self._silent.pop("", None)
+        if status is None:
+            return End("vanished", "the guest has no record of it")
+        hung = ""
+        if status.state == "running":
+            hung = self.look(status.current, status.test_started, paused)
+        else:
+            self.new_reports = self.reports()
+        down = tuple(sorted({*status.rebooted, *self.panicked}))
+        if down and self._dumping(down, status.rebooted, now):
+            return None
+        names = ", ".join(down)
+        if status.state == "done":
+            return End(
+                "done", f"{names} crashed as it ended" * bool(down), down
+            )
+        if down:
+            return End("crash", f"{names} crashed under the run", down)
+        if status.state != "running":
+            return End("died", "the run is gone and left no exit status")
+        if hung:
+            return End("timeout", hung)
+        silent = [n for n in status.unreachable if n not in status.powered]
+        self._silent = {n: self._silent.get(n, now) for n in silent}
+        return self._lost(silent, now) if silent else None
+
+    def unanswered(self, why: str, paused: float = 0.0) -> End | None:
+        """What a look that the run's own node did not answer, for *why*,
+        says of the run."""
+        now = self.clock() - paused
+        self._silent.setdefault("", now)
+        return self._lost([""], now, why)
+
+    def forgive(self) -> None:
+        """Count a node's silence from the next look again."""
+        self._silent.clear()
+
+    def _lost(self, silent: list[str], now: float, why: str = "") -> End | None:
+        if self.gone and (gone := self.gone()):
+            return End("lost", f"QEMU gone on {', '.join(gone)}", tuple(gone))
+        late = [n for n in silent if now - self._silent[n] > LOST_SECONDS]
+        if not late:
+            return None
+        why = why or f"{', '.join(late)} has not answered for {LOST_SECONDS}s"
+        return End("lost", why, tuple(n for n in late if n))
+
+    def _dumping(
+        self, down: tuple[str, ...], back: Iterable[str], now: float
+    ) -> bool:
+        """Is a crashed node still to come back, for a caller that waits
+        for it?"""
+        if not self.dumped or set(down) <= set(back):
+            return False
+        if self._crashed_at is None:
+            self._crashed_at = now
+        return now - self._crashed_at <= LOST_SECONDS
 
     def look(
         self, line: str, started: int | None = None, paused: float = 0.0
