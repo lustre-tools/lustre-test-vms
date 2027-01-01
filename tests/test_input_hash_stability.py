@@ -33,53 +33,53 @@ from ltvm_pkg.target_config import TargetConfig
 # (target, artifact, kernel, variant, expected)
 GOLDEN = [
     ("rocky8", "container", None, None, "6bc8fe17547406a3"),
-    ("rocky8", "kernel", None, None, "093cb4a137652d36"),
+    ("rocky8", "kernel", None, None, "888046de7fa8b41a"),
     ("rocky8", "image", None, None, "c269f323c47bd69c"),
     ("rocky9", "container", None, None, "cdf01c7bfb762f15"),
-    ("rocky9", "kernel", None, None, "d30735cc59ad159a"),
+    ("rocky9", "kernel", None, None, "5b4da60ff17c9db6"),
     ("rocky9", "image", None, None, "8465904f838dd36b"),
     ("rocky9-64k", "container", None, None, "10047eac09e7cad5"),
-    ("rocky9-64k", "kernel", None, None, "ddeed7e49f95d8ac"),
+    ("rocky9-64k", "kernel", None, None, "e48ef90090ac6192"),
     ("rocky9-64k", "image", None, None, "98fca47ddfae94d3"),
     ("rocky10", "container", None, None, "74dffcb344c400da"),
-    ("rocky10", "kernel", None, None, "6808138742b48f26"),
+    ("rocky10", "kernel", None, None, "ee9d7b9f8f223ef5"),
     ("rocky10", "image", None, None, "32a65932a32c5f32"),
     ("rocky10-kasan", "container", None, None, "16011f6698acab6e"),
-    ("rocky10-kasan", "kernel", None, None, "1ca0905dbb86020c"),
+    ("rocky10-kasan", "kernel", None, None, "8c3fec1e8477dbf2"),
     ("rocky10-kasan", "image", None, None, "d407ab6a2f7bc7c3"),
     ("rocky10-16k", "container", None, None, "2cce70158c0b21a1"),
-    ("rocky10-16k", "kernel", None, None, "5a1762d117c713c2"),
+    ("rocky10-16k", "kernel", None, None, "4a244706ef382932"),
     ("rocky10-16k", "image", None, None, "b39ea37ae78920db"),
     ("mainline", "container", None, None, "216dd2b89b72856d"),
     ("mainline", "kernel", None, None, "fc4bf9e00779a1fe"),
     ("mainline", "image", None, None, "14fbaa731db6fa0e"),
     ("ubuntu2204", "container", None, None, "efc9d1f980631fa5"),
-    ("ubuntu2204", "kernel", None, None, "5eb798466629efde"),
+    ("ubuntu2204", "kernel", None, None, "8f99bf2d3de2c973"),
     ("ubuntu2204", "image", None, None, "acaf28b460d5f5fb"),
     ("ubuntu2404", "container", None, None, "97ade8ecf89bfd17"),
-    ("ubuntu2404", "kernel", None, None, "5b46bde61df7e0fd"),
+    ("ubuntu2404", "kernel", None, None, "4de60c3281a466f4"),
     ("ubuntu2404", "image", None, None, "cba9fb649fd87282"),
     ("ubuntu2604", "container", None, None, "3469b04cc412c1bf"),
-    ("ubuntu2604", "kernel", None, None, "3d682dfc3af21121"),
+    ("ubuntu2604", "kernel", None, None, "16a45ad74f6ce61d"),
     ("ubuntu2604", "image", None, None, "9cfd3d85942ba6fb"),
     ("ubuntu2604-server", "container", None, None, "c89269209b3b344e"),
-    ("ubuntu2604-server", "kernel", None, None, "53711c8c6ddd33bb"),
+    ("ubuntu2604-server", "kernel", None, None, "6fbaae417f8ee36a"),
     ("ubuntu2604-server", "image", None, None, "61332e2aeab24d75"),
     ("debian13", "container", None, None, "66fbdb54bdb626e2"),
-    ("debian13", "kernel", None, None, "1e9cccc6612fa8ce"),
+    ("debian13", "kernel", None, None, "358a37c6f2fa20ec"),
     ("debian13", "image", None, None, "ea6447fadcfac2fa"),
     ("opensuse156", "container", None, None, "1bf433918f746b26"),
-    ("opensuse156", "kernel", None, None, "d0a62c03e962d4e9"),
+    ("opensuse156", "kernel", None, None, "9398fb3043356a19"),
     ("opensuse156", "image", None, None, "c559fa2d7f711d49"),
     ("opensuse160", "container", None, None, "ab056e662ec90c7d"),
-    ("opensuse160", "kernel", None, None, "1e599d56447b1b52"),
+    ("opensuse160", "kernel", None, None, "2064e1acb2b9657d"),
     ("opensuse160", "image", None, None, "fe69f63c76182aa1"),
     # A variant must not perturb the base hashes above, and must differ
     # from them.
     ("rocky9", "container", None, "mofed-24", "83747f1dce854fe1"),
     ("rocky9", "image", None, "mofed-24", "ba26bd0df788ea91"),
     # An explicitly named kernel.
-    ("rocky9", "kernel", "5.14-rhel9.5", None, "784ef4503685bea0"),
+    ("rocky9", "kernel", "5.14-rhel9.5", None, "8fe9d012b69b4d3a"),
     ("rocky9", "image", "5.14-rhel9.5", None, "0af8292654e957f8"),
 ]
 
@@ -126,7 +126,7 @@ def test_extra_bytes_still_fold_in() -> None:
     vmlinuz -- the exact workflow ltvm exists for.
     """
     tc = TargetConfig("rocky9")
-    assert tc.input_hash("kernel", extra=b"patchbytes") == "34943dca0b2af8fb"
+    assert tc.input_hash("kernel", extra=b"patchbytes") == "4820f56240d84d57"
     assert tc.input_hash("kernel", extra=b"patchbytes") != tc.input_hash(
         "kernel"
     )

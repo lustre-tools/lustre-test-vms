@@ -41,6 +41,7 @@ BUILD=/build/kernel-src
 source /input/staging/cross-compile-env.sh
 source /input/staging/kernel-config-overlay.sh
 source /input/staging/kernel-build-common.sh
+source /input/staging/kernel-modules-trim.sh
 SRPM_CONFIG_ARCH="$TARGET_ARCH"
 
 print_build_header kernel-build-inner.sh
@@ -108,6 +109,7 @@ else
 	cp "$SRPM_CONFIG" .config
 fi
 
+trim_modules
 overlay_apply
 
 merge_config_fragment
@@ -118,6 +120,7 @@ echo "    Applied overrides from config fragment"
 
 run_olddefconfig
 verify_config_fragment
+trim_report
 
 # ------------------------------------------------------------------
 # 4b. SBAT data (RHEL 9.8+)

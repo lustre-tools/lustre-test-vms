@@ -1025,6 +1025,12 @@ def _stage_config_inputs(target_config: TargetConfig, staging: Path) -> None:
         "kernel-build-common.sh",
     ):
         shutil.copy2(TARGETS_DIR / "common" / name, staging / name)
+    if not target_config.is_upstream:
+        for name, staged in (
+            ("kernel-modules-trim.sh", "kernel-modules-trim.sh"),
+            ("kernel-modules.keep", "modules.keep"),
+        ):
+            shutil.copy2(TARGETS_DIR / "common" / name, staging / staged)
 
 
 # ------------------------------------------------------------------
@@ -1247,6 +1253,11 @@ def _finalize_kernel_build(
             "\n  ".join(overlay_missed),
         )
 
+    # kernel-modules-trim.sh's list of built-in options that went with the
+    # modules dropped from the distro's config, and that shared code tests.
+    lost_file = kernel_out / "config-trim-lost"
+    trim_lost = lost_file.read_text().splitlines() if lost_file.exists() else []
+
     # Schema: see ltvm_pkg.meta_schema.KernelMeta.
     # target/input_hash are written by TargetConfig.write_meta.
     meta: dict[str, Any] = {
@@ -1268,6 +1279,7 @@ def _finalize_kernel_build(
         # matches the vmcore it is about to be paired with.
         "kernel_build_id": kernel_build_id,
         "config_overlay_missed": overlay_missed,
+        "config_trim_lost": trim_lost,
         "infiniband_opt_out": ib_opt_out,
         "built_at": datetime.now(timezone.utc).isoformat(),
         **extra_meta,
