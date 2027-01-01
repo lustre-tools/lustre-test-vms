@@ -86,7 +86,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | `ltsh_*.py` | [LTSH_HEADERS.md](docs/LTSH_HEADERS.md) |
 | `scripts/`, `qemu_config.py`, any QEMU patch | [RELEASING.md](docs/RELEASING.md), [UPSTREAMING.md](docs/UPSTREAMING.md) |
 | `--ip-family`, `ipv6` shapes | [IPV6.md](docs/IPV6.md) |
-| `--real-nids` | [REAL_NIDS.md](docs/REAL_NIDS.md) |
+| `real_nids.py`; `--real-nids` | [REAL_NIDS.md](docs/REAL_NIDS.md) |
 | guest tick, clock, exits, L3 binding: the measurements | [VM_EXIT_OVERHEAD.md](docs/VM_EXIT_OVERHEAD.md) |
 | subtests a review still skips | [SKIPPED_TESTS.md](docs/SKIPPED_TESTS.md) |
 | `nvme_pi.py`; `--ost-pi` | [README.md](README.md), "NVMe OSTs with T10 protection information" |
@@ -131,6 +131,14 @@ goes with the modules it calls.  For one that is not listed: `grep -l
   so a changed golden is a behaviour change.  Regenerate one only when
   that is meant, and review the diff in the same commit.
   [testing.md](docs/internals/testing.md)
+- **Lustre is mounted and unmounted in `lustre_mount.py` alone**, where one
+  VM is a cluster of one node.  A fix or a new step goes into `mount()`,
+  so that `llmount`, `deploy-lustre --mount` and their `cluster` forms all
+  get it, and an option into the tables of `deploy_options.py`, with the
+  reason if a VM or a cluster cannot take it.  A suite run mounts in the
+  guest, through auster: give it the step too.
+  `tests/test_one_mount_path.py` checks this.
+  [deploy.md](docs/internals/deploy.md)
 - **The version comes from git tags** (`git describe` against `v*`).  Do
   not bump a number per commit.  A new minor or major version is a new
   tag: [cli.md](docs/internals/cli.md).

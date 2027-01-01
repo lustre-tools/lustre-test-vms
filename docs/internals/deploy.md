@@ -60,7 +60,25 @@ snapshot or another deploy cannot start in the middle.  Anything that has
 to begin before such work and end after it goes there.  The build is
 outside: it runs on the host and needs nothing of the nodes.
 
-A suite run mounts inside the guest, through auster, and not here.
+A VM that is a node of a cluster is not mounted alone: its cfg/local.sh
+names every node, and llmount.sh run on a server also mounts a client
+there, which llmountcleanup.sh run on the first client leaves.  So
+`require_whole` refuses it and names the cluster's command.  `llumount` of
+a node takes the whole cluster down.
+
+A suite run mounts inside the guest, through auster, and not here.  It
+shares the shell of the steps: `configure_vm`, `take_down_script`,
+`DROP_PAGE_CACHE`, real_nids.py.
+
+Never start another `ltvm` inside `working_on()`: it would find the nodes
+busy.  `import` deploys in its own process and mounts with a command, so
+it lets go in between.
+
+`tests/test_one_mount_path.py` keeps it one path.  It compares what each
+command sends and prints for a VM and for a cluster of one node, in many
+states of the guest; it fails when a file besides lustre_mount.py names
+llmount.sh and the like; and it has a list of `mount()`'s steps with how a
+suite run does each.  A new case of the guest's state goes in its `CASES`.
 
 ## Unmounting the clients first
 
