@@ -223,7 +223,7 @@ class TestRootSizeOfAQueue:
 
 
 def test_no_module_reads_sizes_by_itself() -> None:
-    """Eleven did, and 16GB, 1.5G and 1T were each good for some of them.
+    """Ten did, and 16GB, 1.5G and 1T were each good for some of them.
 
     ltsh_checks does the sums of Lustre's shell test framework, which
     overflow as bash does; build_volumes reads podman's powers of 1000;
