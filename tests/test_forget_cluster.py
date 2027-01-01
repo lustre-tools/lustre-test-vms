@@ -4,9 +4,10 @@ snapshots, and its power service's port and token."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,11 @@ def _cluster_destroy() -> None:
 
 def _last_node_destroyed() -> None:
     vm_commands.cmd_destroy(argparse.Namespace(names=["a"]))
+
+
+def _last_node() -> None:
+    _gone()
+    vm_commands.drop_orphan_clusters({"a"})
 
 
 def _last_node_destroyed_on_its_host() -> None:
@@ -97,6 +103,36 @@ def test_nothing_of_it_is_left(
     assert not cluster.path.exists()
     assert not snapshot.parent.exists()
     assert not port.path.exists()
+    assert vm_commands._check_orphan_socket_files(fix=False) == (0, 0)
+
+
+@pytest.mark.parametrize("end", [_cluster_destroy, _doctor, _last_node])
+def test_a_new_cluster_of_the_name_stays(
+    end: Callable[[], None],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Made after the old one was found to be gone, it went as well."""
+    monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+    for name in ("SOCKETS", "OVERLAYS"):
+        monkeypatch.setattr(vm_commands, name, getattr(vm_state, name))
+    monkeypatch.setattr(vm_commands, "unregister_ssh_name", lambda *a: None)
+    VMInfo(name="a", ip="192.0.2.1").save()
+    ClusterInfo("co1", [{"name": "a", "roles": ["client"]}]).save()
+    new = ClusterInfo("co1", [{"name": "b", "roles": ["client"]}])
+    lock = VMInfo._info_lock
+
+    @contextlib.contextmanager
+    def made_before(self: VMInfo, **kw: bool) -> Iterator[None]:
+        with lock(self, **kw):
+            if self.name == "co1":
+                VMInfo(name="b", ip="192.0.2.2").save()
+                new.save()
+            yield
+
+    monkeypatch.setattr(VMInfo, "_info_lock", made_before)
+    end()
+    assert [n.name for n in ClusterInfo.load("co1").get_nodes()] == ["b"]
 
 
 def test_nothing_else_removes_a_record() -> None:

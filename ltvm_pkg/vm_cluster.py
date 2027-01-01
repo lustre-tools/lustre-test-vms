@@ -4285,7 +4285,7 @@ def cmd_cluster_llmount(args: argparse.Namespace) -> None:
 def cmd_cluster_destroy(args: argparse.Namespace) -> None:
     # Nodes go through the single-VM destroy, so a cluster node is torn
     # down exactly as `ltvm destroy <node>` would do it.
-    from .vm_commands import cmd_destroy, forget_cluster
+    from .vm_commands import cmd_destroy, forget_if_gone
 
     for name in args.names:
         try:
@@ -4310,7 +4310,7 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
                 f"cluster {cluster.name}: could not destroy "
                 f"{', '.join(failed)} on their hosts; the record stays"
             )
-        forget_cluster(name)
+        forget_if_gone(name)
         print(f"=== Cluster '{cluster.name}' destroyed ===")
 
 

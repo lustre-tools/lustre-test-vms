@@ -2779,14 +2779,29 @@ def drop_orphan_clusters(members: set[str]) -> None:
             names = {n.name for n in cluster.get_nodes()}
         except (ClusterNotFound, RuntimeError, ValueError):
             continue
-        if names & members and cluster.orphaned():
-            forget_cluster(cname)
+        if names & members and cluster.orphaned() and forget_if_gone(cname):
             print(f"removed cluster record {cname}: all its VMs are gone")
+
+
+def forget_if_gone(name: str) -> bool:
+    """Forget cluster *name* if all its VMs are gone.  Looks again under
+    the lock that `cluster create` records a cluster under: there may be a
+    new one of the name by now."""
+    with VMInfo(name, "")._info_lock():
+        try:
+            cluster = ClusterInfo.load(name)
+        except ClusterNotFound:
+            return False
+        if len(cluster.missing()) != len(cluster.nodes):
+            return False
+        forget_cluster(name)
+    return True
 
 
 def forget_cluster(name: str) -> None:
     """Remove all that this host keeps about cluster *name*, whose VMs are
     gone: its record, its memory snapshots, and its power service's port.
+    The caller holds its lock (forget_if_gone).
 
     Nothing else removes a .cluster file: a new cluster of the name would
     be offered the snapshots of this one.  RuntimeError if the record stays.
@@ -2796,6 +2811,9 @@ def forget_cluster(name: str) -> None:
     ok, err = _doctor_unlink(ClusterInfo(name, []).path)
     if not ok:
         raise RuntimeError(f"cannot remove the record of cluster {name}: {err}")
+    vm = VMInfo(name, "")
+    if not vm.info_path.exists():  # else the lock is also that VM's
+        _doctor_unlink(vm._lock_path)
     mem_snapshot.remove_scope(mem_snapshot.CLUSTER, name)
     power_api.forget(name)
 
@@ -5442,9 +5460,9 @@ def _check_clusters(fix: bool) -> tuple[int, int]:
             issues += 1
             if fix:
                 try:
-                    forget_cluster(cname)
-                    print("  fixed: removed")
-                except RuntimeError as e:
+                    gone = forget_if_gone(cname)
+                    print(f"  fixed: {'removed' if gone else 'replaced'}")
+                except (RuntimeError, OSError) as e:
                     print(f"  FAILED: {e}")
                     failures += 1
         elif missing_nodes:

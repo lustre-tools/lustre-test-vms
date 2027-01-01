@@ -53,7 +53,10 @@ the first, since it execs a single interactive ssh.
 A cluster ends with `cluster destroy`, with the destroy of its last
 node, when a new one of the name replaces it, or in `ltvm doctor --fix`.
 All of these call `vm_commands.forget_cluster`, the only code that
-removes a `.cluster` file.  Anything else this host keeps under a
+removes a `.cluster` file.  They do it under the lock that `cluster
+create` records a cluster under (`_info_lock` of its name), and look
+there again whether its VMs are gone (`forget_if_gone`), since there may
+be a new cluster of the name.  Anything else this host keeps under a
 cluster's name (now its memory snapshots and its power service's port)
 goes there, or the next cluster of the name finds it
 (`tests/test_forget_cluster.py`).
