@@ -41,6 +41,13 @@ dkms_build() {
     dkms build -m "$1" -v "$2" -k "$KVER" -a "$ARCH" || {
         echo "error: dkms build of $1 $2 failed; the end of $log:" >&2
         tail -n 100 "$log" >&2
+        # Lustre's configure only points at its log, which goes with the
+        # container.
+        ! grep -q 'config\.log' "$log" || {
+            echo "the last errors in ${log%/*}/config.log:"
+            grep -E '(error|ERROR|Error)[: ]' "${log%/*}/config.log" |
+                tail -n 20 | cut -c 1-300
+        } >&2 || :
         exit 1
     }
     dkms install --force -m "$1" -v "$2" -k "$KVER" -a "$ARCH"

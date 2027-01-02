@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -84,6 +85,37 @@ def test_failure_raises_and_cleans_up(tmp_path: Path) -> None:
         _build(tmp_path, rc=1)
     assert list((tmp_path / "stage" / "kver").iterdir()) == []
     assert [p.name for p in (tmp_path / "stage").iterdir()] == ["kver"]
+
+
+@pytest.mark.parametrize("at_configure", [True, False])
+def test_failure_in_configure_shows_its_log(
+    tmp_path: Path, at_configure: bool
+) -> None:
+    """configure only names config.log, which goes with the container."""
+    text = dkms_build.INNER_SCRIPT.read_text()
+    start = text.index("dkms_build() {")
+    function = text[start : text.index("\n}\n", start) + 3]
+    built = tmp_path / "lustre-all" / "2.17.90" / "build"
+    built.mkdir(parents=True)
+    said = "Consult config.log for details." if at_configure else "ld: no"
+    (built / "make.log").write_text(f"{said}\n")
+    (built / "config.log").write_text(
+        "configure:1: checking\nERROR: modpost: 'x' exported twice\n"
+    )
+    r = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c"]
+        + [
+            "dkms() { [[ $1 != build ]]; }\nKVER=k ARCH=a\n"
+            + function.replace("/var/lib/dkms", str(tmp_path))
+            + "dkms_build lustre-all 2.17.90\n"
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 1
+    assert said in r.stderr
+    assert ("exported twice" in r.stderr) is at_configure
+    assert "checking" not in r.stderr
 
 
 def test_problem() -> None:
