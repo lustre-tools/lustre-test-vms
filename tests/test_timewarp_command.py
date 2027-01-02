@@ -26,6 +26,7 @@ from ltvm_pkg import (
     lustre_mount,
     mem_snapshot,
     qemu_run,
+    suite_active,
     suite_run,
     timewarp,
     timewarp_module,
@@ -50,6 +51,7 @@ from timewarp import guest
 top = Path({top!r})
 guest.PARAMS = top / "params"
 guest.ACTIVE, guest.STATE = top / "active", top / "state"
+guest.WORKED = top / "worked"
 
 
 class Console:
@@ -58,7 +60,7 @@ class Console:
             f.write("[   10.0] " + text.removeprefix("<2>"))
 
 
-def enable(directory):
+def enable(directory, running=False):
     if (top / "ibt").exists():
         raise RuntimeError("--timewarp requires kernel IBT off")
     guest.STATE.touch()
@@ -85,6 +87,7 @@ class Guest:
         self.scripts: list[str] = []
         # What to answer in place of bash, or None.
         self.instead: Callable[[str], Any] = lambda script: None
+        self.at_once = False
 
     def ssh(
         self, ip: str, script: str, timeout: float = 120, **kw: Any
@@ -109,9 +112,17 @@ class Guest:
         )
 
 
-@pytest.fixture
-def tw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Guest]:
+@pytest.fixture(params=["first", "at once"])
+def tw(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> Iterator[Guest]:
+    """The guest before its clock was first on, or after that."""
     g = Guest(tmp_path)
+    g.at_once = request.param == "at once"
+    if g.at_once:
+        (tmp_path / "worked").touch()
     src = tmp_path / "src"
     src.mkdir()
     (src / "guest.py").write_text(
@@ -130,7 +141,9 @@ def tw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Guest]:
     monkeypatch.setattr(timewarp_module, "COMMANDS", str(tmp_path / "commands"))
     monkeypatch.setattr(timewarp_module, "LOCK", str(tmp_path / "lock"))
     monkeypatch.setattr(timewarp_module, "ACTIVE", str(tmp_path / "active"))
-    monkeypatch.setattr(suite_run, "SUITE_ROOT", str(tmp_path / "suites"))
+    monkeypatch.setattr(timewarp_module, "STATE", str(tmp_path / "state"))
+    monkeypatch.setattr(timewarp_module, "WORKED", str(tmp_path / "worked"))
+    monkeypatch.setattr(suite_active, "SUITE_ROOT", str(tmp_path / "suites"))
     monkeypatch.setattr(timewarp_nodes, "CONNECTIONS", ":")
     monkeypatch.setattr(
         VMInfo, "log_path", property(lambda vm: tmp_path / "console.log")
@@ -152,16 +165,23 @@ def test_a_short_command_takes_one_ssh(tw: Guest) -> None:
     r = warp.run("echo out; echo err >&2; exit 3", 60)
     assert (r.returncode, r.stdout, r.stderr) == (3, "out\n", "err\n")
     assert len(tw.scripts) == 1
+    # Each use of the clock skips 5 s here, and a short command uses it only
+    # to find out whether it works.
+    skipped = 0.0 if tw.at_once else 5.0
+    assert warp.skipped == skipped
+    assert (tw.top / "worked").exists()
     warp.run("true", 60)
+    assert warp.skipped == skipped and len(tw.scripts) == 2
+    warp.run("sleep 0.5", 60)
     assert warp.record() == {
-        "skipped_s": 10.0,
+        "skipped_s": skipped + 5,
         "ahead_s": 2.0,
         "budget_s": 1800,
         "ran_out": False,
     }
     assert warp.report() == (
-        "timewarp: skipped 10.0s of v's idle time; its date stays 2s ahead "
-        "until Lustre is unloaded"
+        f"timewarp: skipped {skipped + 5}s of v's idle time; its date stays "
+        "2s ahead until Lustre is unloaded"
     )
 
 
@@ -265,13 +285,84 @@ def test_a_guest_whose_host_is_gone_ends_by_itself(
 @guest_side
 def test_what_keeps_it_from_starting_is_said(tw: Guest) -> None:
     (tw.top / "ibt").touch()
+    (tw.top / "worked").unlink(missing_ok=True)
     warp = _warp()
     with pytest.raises(CommandError) as e:
-        warp.run("touch ran", 60)
+        warp.run(f"touch {tw.top}/ran", 60)
     assert str(e.value) == (
         "--timewarp on v: --timewarp requires kernel IBT off"
     )
-    assert warp.skipped == 0
+    assert warp.skipped == 0 and not (tw.top / "ran").exists()
+
+
+@guest_side
+def test_a_clock_that_worked_and_no_longer_does(tw: Guest) -> None:
+    """The command is running by then, and goes on."""
+    (tw.top / "ibt").touch()
+    (tw.top / "worked").touch()
+    warp = _warp()
+    r = warp.run("sleep 0.5; echo end; exit 4", 60)
+    assert (r.returncode, r.stdout) == (4, "end\n")
+    assert r.stderr == (
+        "ltvm timewarp: this runs on ordinary time: --timewarp requires "
+        "kernel IBT off\n"
+    )
+    assert warp.record()["skipped_s"] == 0 and "incomplete" not in warp.record()
+
+
+@guest_side
+def test_a_started_command_is_as_ssh_starts_it(tw: Guest) -> None:
+    """A shell ignores SIGINT in what it starts with "&"."""
+    r = _warp().run("grep SigIgn /proc/self/status; ls -l /proc/self/fd", 60)
+    ignored = int(r.stdout.split()[1], 16)
+    assert not ignored & (1 << signal.SIGINT - 1 | 1 << signal.SIGTERM - 1)
+    assert "/end" not in r.stdout
+    assert f"{tw.top}/lock" in r.stdout
+
+
+@guest_side
+@pytest.mark.parametrize("wait", ["", "sleep 0.5; "], ids=["short", "long"])
+def test_a_command_that_is_killed(tw: Guest, wait: str) -> None:
+    r = _warp().run(f"{wait}kill -9 $$", 60)
+    assert (r.returncode, r.stderr) == (128 + signal.SIGKILL, "")
+
+
+@guest_side
+@pytest.mark.parametrize("wait", ["", "sleep 0.5; "], ids=["short", "long"])
+def test_a_command_that_kills_its_process_group(tw: Guest, wait: str) -> None:
+    """The shell around it, which has its status, goes too."""
+    r = _warp().run(f"{wait}kill 0; sleep 9", 60)
+    assert r.returncode == 128 + signal.SIGTERM
+
+
+@guest_side
+@pytest.mark.parametrize("wait", ["", "sleep 0.5; "], ids=["short", "long"])
+def test_a_command_has_the_last_word_on_a_signal(tw: Guest, wait: str) -> None:
+    """One to its group, as a stop sends it, finds the shell around it too."""
+    handler = "trap 'sleep 0.1; echo cleaned; exit 7' TERM"
+    r = _warp().run(f"{handler}; {wait}kill 0; sleep 9", 60)
+    assert (r.returncode, r.stdout) == (7, "cleaned\n")
+
+
+@guest_side
+def test_a_command_stopped_at_once(tw: Guest) -> None:
+    """While its run.sh is still a shell."""
+    if not tw.at_once:
+        pytest.skip("it has not begun by then")
+    job = timewarp_module._Job(_warp().vm, "sleep 30", 1800, 60, None)
+    look = job.look
+
+    def start(script: str, timeout: float, stdin: str | None = None) -> bool:
+        # Without the wait for a short command, or for the clock.
+        at = script.index("# A short command ends meanwhile")
+        begun = f"until [[ -s {job.dir}/pid ]]; do sleep 0.01; done\n"
+        return look(script[:at] + begun + job._look_script(), timeout, stdin)
+
+    job.look = start  # type: ignore[method-assign]
+    job.start()
+    job.look = look  # type: ignore[method-assign]
+    job.stop()
+    assert job.rc is not None and not tw.running()
 
 
 @guest_side

@@ -283,6 +283,7 @@ class TestTimewarp:
         """Anything else in it would leave every module that is there
         unused."""
         record = {
+            "stripped": True,
             "kernel": KVER,
             "kernel_build_generation": "g1",
             **kernel_fit.contents(Path(vm.kernel).parent),

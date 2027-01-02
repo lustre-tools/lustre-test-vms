@@ -70,6 +70,7 @@ from . import (
 )
 from .mount_check import DROP_PAGE_CACHE
 from .qemu_run import die
+from .suite_active import SUITE_ROOT, active_run_check
 from .suite_nested import only_var
 from .timewarp import clock_stats, guard_tripped, stop_script, unpack
 from .vm_net import (
@@ -95,7 +96,6 @@ from .vm_state import (
     lustre_libdir,
 )
 
-SUITE_ROOT = "/root/ltvm-suite"
 # A suite or run id becomes a path component and a shell word in the
 # guest, so it is held to characters that need no quoting there.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
@@ -1834,25 +1834,6 @@ def require_free(
 
 def _emit(data: dict[str, Any]) -> None:
     print(json.dumps(data, indent=2))
-
-
-def active_run_check() -> str:
-    """Shell that fails while a suite runs on its node.  A suite in the
-    guest holds no lock here, so whatever takes down the Lustre under it
-    asks the guest."""
-    return f"""\
-for other in {SUITE_ROOT}/*/pid; do
-    [[ -f $other ]] || continue
-    read -r other_pid < "$other" || continue
-    [[ $other_pid =~ ^[0-9]+$ ]] || continue
-    if grep -aqF "${{other%/pid}}/run.sh" "/proc/$other_pid/cmdline" 2>/dev/null; then
-        run=${{other%/pid}}
-        echo "a suite is running on this VM: ${{run##*/}}" >&2
-        echo "  let it finish, or restart the VM" >&2
-        exit 125
-    fi
-done
-"""
 
 
 def _ensure_layout(

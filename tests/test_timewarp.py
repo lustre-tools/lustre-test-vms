@@ -17,6 +17,7 @@ import sys
 import tarfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -33,6 +34,7 @@ from ltvm_pkg import (
     queue_plan,
     queue_summary,
     real_nids,
+    suite_active,
     suite_fork,
     suite_plan,
     suite_queue,
@@ -1275,6 +1277,8 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
         ("ACTIVE", "active"),
         ("KEPT", "kept.py"),
         ("RCU_EXPEDITED", "rcu_expedited"),
+        ("WORKED", "worked"),
+        ("BLOCK", "block"),
     ):
         monkeypatch.setattr(guest, key, tmp_path / name)
     guest.SOURCE.write_text("kvm-clock")
@@ -1511,6 +1515,76 @@ def test_teardown(
         machine.assert_called_once()
     kill.assert_any_call(child.pid, signal.SIGTERM)
     child.wait.assert_called()
+
+
+@guest_side
+def test_beside_a_running_command_the_disks_are_waited_for(
+    machine: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A sync waits for all that the command writes meanwhile."""
+    for disk, now in (("vda", "0 0\n"), ("vdb", "1 2\n")):
+        (guest.BLOCK / disk).mkdir(parents=True)
+        (guest.BLOCK / disk / "inflight").write_text(now)
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        # One that was idle once has done what it had then.
+        (guest.BLOCK / "vda/inflight").write_text("5 5\n")
+        if len(slept) == 3:
+            assert guest.SOURCE.read_text() == "kvm-clock"
+            (guest.BLOCK / "vdb/inflight").write_text("0 0\n")
+
+    monkeypatch.setattr(guest.time, "sleep", sleep)
+    guest.enable(tmp_path, running=True)
+    assert len(slept) == 3 and guest.SOURCE.read_text() == "ltvm"
+    guest.os.sync.assert_not_called()
+
+
+@pytest.mark.parametrize("reaped", [False, True])
+def test_the_status_of_a_started_command(tmp_path: Path, reaped: bool) -> None:
+    """run.sh, which this was, may have waited for it already."""
+    child = subprocess.Popen(["bash", "-c", "exit 1"])
+    status = tmp_path / "rc"
+    started = guest.Started(child.pid, status)
+    if reaped:
+        child.wait()
+        assert started.wait() == -signal.SIGKILL
+        status.write_text("7\n")
+        assert guest.Started(child.pid, status).wait(1) == 7
+    else:
+        assert started.wait(5) == started.poll() == started.returncode == 1
+        child.returncode = 1
+
+
+@guest_side
+def test_stopped_as_the_clock_comes_on_beside_a_running_command(
+    machine: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The date waits for the end of the command, and then is put right."""
+    signals: dict[int, Callable[[int, object], None]] = {}
+    monkeypatch.setattr(guest.signal, "signal", signals.__setitem__)
+    (tmp_path / "ltvm_timewarp.ko").touch()
+    guest.ACTIVE.touch()
+    enable = guest.enable
+
+    def stopped(directory: Path, *, running: bool = False) -> None:
+        enable(directory, running=running)
+        signals[signal.SIGTERM](signal.SIGTERM, None)
+
+    monkeypatch.setattr(guest, "enable", stopped)
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        started = guest.Started(child.pid, tmp_path / "rc")
+        rc = guest.supervise(tmp_path, ["sleep"], 60, 60, started)
+    finally:
+        child.kill()
+        child.wait()
+    assert rc == 128 + signal.SIGTERM
+    machine.assert_called_once()
+    assert not guest.STATE.exists() and not guest.ACTIVE.exists()
+    stats = json.loads((tmp_path / "timewarp.json").read_text())
+    assert (stats["skipped_ns"], stats["wall_ahead_ns"]) == (20, 0)
 
 
 def test_cancel_before_activation(
@@ -2617,7 +2691,8 @@ def test_timewarp_writes_a_vms_own_lnet(
 def test_launch_refuses_live_suite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timewarp: bool
 ) -> None:
-    monkeypatch.setattr(suite_run, "SUITE_ROOT", str(tmp_path))
+    for module in (suite_run, suite_active):
+        monkeypatch.setattr(module, "SUITE_ROOT", str(tmp_path))
     old = tmp_path / "old"
     old.mkdir()
     script = old / "run.sh"

@@ -78,15 +78,17 @@ host that was doing other work too:
 | `llmount --quick-mount` of a mounted VM | 14.3 | 8.0 |
 | `deploy-lustre --quick-mount` | 8.9 | 7.1 |
 | `llumount` | 4.5 | 2.8 |
-| `vm exec true` | 0.6 | 0.9 |
+| `vm exec true` | 0.65 | 0.7 |
 
-Turning it on and off costs about 0.3 s for each command, so one that waits
-for less than that loses. `deploy-lustre --quick-mount` and `llumount` wait
-for 2 or 3 seconds only, and a single run of either can come out slower
-on a busy host. Nothing is gained where the guest works instead of waiting: a
-test that writes data, a loop over many files, the copy of a deploy. Whole
-suites gain most where they wait for recovery: recovery-small ran about 5
-times faster, replay-single and sanityn about 3.5 times.
+A command that ends within 0.2 s runs on ordinary time, and timewarp adds
+about 0.05 s to it. For a longer one the clock comes on and goes off again,
+which costs about 0.3 s, so one that waits for less than that loses.
+`deploy-lustre --quick-mount` and `llumount` wait for 2 or 3 seconds only,
+and a single run of either can come out slower on a busy host. Nothing is
+gained where the guest works instead of waiting: a test that writes data, a
+loop over many files, the copy of a deploy. Whole suites gain most where
+they wait for recovery: recovery-small ran about 5 times faster,
+replay-single and sanityn about 3.5 times.
 
 ## What the guest boots with
 
@@ -138,15 +140,23 @@ makes one.
 ## How a command runs
 
 An open connection would hold the clock, so the command does not run in
-ltvm's ssh. One ssh sends the module and the command, starts it detached
-and stays for 80 ms, in which a short one ends. Then ltvm closes it and
-waits. The guest writes a line to its serial console when the command has
-ended; the console's log is a file on the host, so reading it needs no
+ltvm's ssh. One ssh sends the module and the command and starts it
+detached. The command runs on ordinary time at first. If it ends within
+0.2 s, that ssh returns its output, and the clock was never on. Otherwise
+ltvm closes the ssh, the guest turns the clock on beside the command, and
+ltvm waits. The guest writes a line to its serial console when the command
+has ended; the console's log is a file on the host, so reading it needs no
 connection. A second ssh fetches the rest of the output, the return code and
 the counters. ltvm also looks over ssh after 1 and 3 seconds and then every
 3 to show new output, and less often when nobody is watching it. For a VM
 on another host, whose log is not here, those looks are all it has.
 
+* The first command after a boot starts with the clock on already, so that
+  an explicit `--timewarp` fails before the command runs in a guest that
+  cannot have it. So does one that follows an unmount of Lustre, as the
+  guest's date has to be put right first. If the clock cannot be turned on
+  beside a later command, that one goes on on ordinary time and a line in
+  its error output says why.
 * `--timeout` is in real seconds. When it is over, or at Ctrl-C, the
   command is stopped in the guest before ltvm returns. If ltvm itself is
   killed, the guest ends the command 60 seconds after its time limit.

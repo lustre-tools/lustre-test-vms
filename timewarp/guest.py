@@ -28,6 +28,9 @@ PARAMS = Path("/sys/module/ltvm_timewarp/parameters")
 IPV4 = Path("/proc/sys/net/ipv4")
 STATE = Path("/run/ltvm-timewarp.json")
 ACTIVE = Path("/run/ltvm-timewarp.active")
+# The clock was on since the guest booted.
+WORKED = Path("/run/ltvm-timewarp.worked")
+BLOCK = Path("/sys/block")
 # A copy of this file, for a later command on the host to call --reset of.
 KEPT = Path("/run/ltvm-timewarp.py")
 KMSG = Path("/dev/kmsg")
@@ -640,7 +643,25 @@ def reset_clock(*, keep_active: bool = False) -> None:
             clear_active_if_safe()
 
 
-def enable(directory: Path) -> None:
+def wait_for_io(seconds: float = 2) -> None:
+    """Wait until each disk was seen with nothing to do, or for as long as
+    no request takes: the module does not know of those from before it.
+    A sync can take very long beside a command that writes."""
+    end = time.monotonic() + seconds
+    busy = list(BLOCK.glob("*/inflight"))
+    while busy and time.monotonic() < end:
+        busy = [
+            p
+            for p in busy
+            if p.exists() and p.read_text().split() != ["0", "0"]
+        ]
+        if busy:
+            time.sleep(0.002)
+
+
+def enable(directory: Path, *, running: bool = False) -> None:
+    """Turn the clock on, before the command or, if it is *running*, beside
+    it."""
     check_cmdline()
     source = check_source()
     check_timers(source)
@@ -669,7 +690,10 @@ def enable(directory: Path) -> None:
                 "--timewarp requires kernel IBT off, create the VM with --timewarp"
             ) from None
         raise
-    os.sync()
+    if running:
+        wait_for_io()
+    else:
+        os.sync()
     select("ltvm")
     save(
         directory / "timewarp.json",
@@ -677,7 +701,39 @@ def enable(directory: Path) -> None:
     )
 
 
-def terminate(child: subprocess.Popen[bytes]) -> None:
+class Started:
+    """A command that run.sh started before it became this process, with
+    what is used here of a Popen.  The shell around the command leaves its
+    status in a file: run.sh may have waited for that shell itself."""
+
+    def __init__(self, pid: int, status: Path) -> None:
+        self.pid = pid
+        self.status = status
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is None:
+            code = -signal.SIGKILL
+            with suppress(ChildProcessError):
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+                if not pid:
+                    return None
+                code = os.waitstatus_to_exitcode(status)
+            with suppress(OSError, ValueError):
+                code = int(self.status.read_text())
+            self.returncode = code
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        end = time.monotonic() + (timeout or 0)
+        while (code := self.poll()) is None:
+            if timeout is not None and time.monotonic() >= end:
+                raise subprocess.TimeoutExpired("the command", timeout)
+            time.sleep(0.01)
+        return code
+
+
+def terminate(child: subprocess.Popen[bytes] | Started) -> None:
     with suppress(ProcessLookupError):
         os.killpg(child.pid, signal.SIGTERM)
     with suppress(subprocess.TimeoutExpired):
@@ -691,7 +747,7 @@ def terminate(child: subprocess.Popen[bytes]) -> None:
             os.waitpid(-child.pid, 0)
 
 
-def reap_orphans(child: subprocess.Popen[bytes] | None) -> None:
+def reap_orphans(child: subprocess.Popen[bytes] | Started | None) -> None:
     """As subreaper, reap the zombies of orphaned descendants (daemons
     a test started and killed), so pgrep no longer sees them."""
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
@@ -743,9 +799,11 @@ def supervise(
     argv: list[str],
     budget_s: int = DEFAULT_BUDGET_S,
     limit_s: int | None = None,
+    started: Started | None = None,
 ) -> int:
     """Run *argv* with the clock on.  A suite has no *limit_s*; any other
-    command does."""
+    command does, and may have *started* already.  That one goes on without
+    the clock if it cannot be had."""
     interrupted = 0
     stop_clock = False
 
@@ -768,8 +826,9 @@ def supervise(
         return bool(interrupted)
 
     limit = Limit(limit_s or 0)
-    reset_clock(keep_active=True)
-    child = None
+    if started is None:
+        reset_clock(keep_active=True)
+    child: subprocess.Popen[bytes] | Started | None = started
     finished = False
     deferred = False
     guard = Guard(
@@ -778,15 +837,29 @@ def supervise(
     try:
         try:
             if not (directory / "clock-stop").exists() and not interrupted:
-                enable(directory)
-                guard.arm()
+                try:
+                    if started is not None:
+                        reset_clock(keep_active=True)
+                    enable(directory, running=started is not None)
+                    guard.arm()
+                    WORKED.touch()
+                except Exception as e:
+                    if started is None:
+                        raise
+                    say(f"this runs on ordinary time: {e}")
+                    stop_clock = True
+                    save(
+                        directory / "timewarp.json",
+                        {"skipped_ns": 0, "wall_ahead_ns": 0},
+                    )
             (directory / "ltvm_timewarp.ko").unlink()
-            if interrupted:
-                return 128 + interrupted
-            (directory / "began").touch()
-            child = subprocess.Popen(
-                argv, start_new_session=True, pass_fds=(LOCK_FD,)
-            )
+            if child is None:
+                if interrupted:
+                    return 128 + interrupted
+                (directory / "began").touch()
+                child = subprocess.Popen(
+                    argv, start_new_session=True, pass_fds=(LOCK_FD,)
+                )
             due = 0.0
             while child.poll() is None and not late() and not stop_clock:
                 if (directory / "clock-stop").exists():
@@ -844,18 +917,25 @@ def main(argv: list[str]) -> int:
         reset_clock(keep_active="--keep-active" in argv[1:])
         return 0
     given: dict[str, int] = {}
-    while argv[0] in ("--budget", "--limit"):
+    while argv[0] in ("--budget", "--limit", "--started"):
         given[argv[0]] = int(argv[1])
         argv = argv[2:]
     limit = given.get("--limit")
     root = Path(argv[0]).parent
+    started = None
+    if "--started" in given:
+        started = Started(given["--started"], root / "rc")
     rc = 125
     try:
         # PR_SET_CHILD_SUBREAPER lets terminate reap orphaned group members.
         if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
             raise OSError(ctypes.get_errno(), "prctl")
         rc = supervise(
-            root, argv[1:], given.get("--budget", DEFAULT_BUDGET_S), limit
+            root,
+            argv[1:],
+            given.get("--budget", DEFAULT_BUDGET_S),
+            limit,
+            started,
         )
     except Exception:
         traceback.print_exc()
