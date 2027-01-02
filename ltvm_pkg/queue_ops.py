@@ -35,6 +35,7 @@ from . import (
     suite_nested,
     suite_run,
     suite_shape,
+    timewarp,
     vm_fork,
     vm_power,
 )
@@ -295,7 +296,13 @@ class Ops:
         argv += suite_shape.build_args(name, s, c.get("interop"))
         if c.get("no_ksm"):
             argv.append("--no-ksm")
-        if not cluster and self.timewarp_for(shape):
+        # Said only where it changes the VM, so that ordinary jobs and those
+        # with timewarp share a fork template.
+        if (
+            not cluster
+            and self.timewarp_for(shape)
+            and not timewarp.by_default()
+        ):
             argv.append("--timewarp")
         argv += suite_shape.create_opts(c, s["kind"])
         argv += ["--wait", str(c.get("create_wait", 1800))]

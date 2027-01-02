@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 
-from ltvm_pkg import real_nids
+from ltvm_pkg import real_nids, timewarp
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_ERROR, run_handler
 from ltvm_pkg.completion import (
@@ -17,6 +17,7 @@ from ltvm_pkg.completion import (
     complete_log_suites,
     complete_targets,
 )
+from ltvm_pkg.vm_options import add_options
 
 
 def _call(name: str, args: argparse.Namespace) -> int:
@@ -139,17 +140,8 @@ def _suite_target(sp: argparse.ArgumentParser) -> None:
     a.completer = complete_any  # type: ignore[attr-defined]
 
 
-def _budget_seconds(value: str) -> int:
-    """argparse type for --timewarp-budget: whole seconds, 0 for none."""
-    try:
-        seconds = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"not a whole number of seconds: {value!r}"
-        ) from None
-    if seconds < 0:
-        raise argparse.ArgumentTypeError(f"negative budget {seconds}s")
-    return seconds
+# What --timewarp-budget is for where a suite runs.
+_WARP_LIMITED = "one setup, subtest or cleanup"
 
 
 def _hang_minutes(text: str) -> float:
@@ -219,23 +211,7 @@ def _add_run_parser(
         action="store_true",
         help="Run the slow subtests too (auster -s, SLOW=yes); CI does not",
     )
-    srp.add_argument(
-        "--timewarp",
-        action="store_true",
-        help="Skip idle guest time during tests (single x86_64 Rocky 8/9/10, "
-        "Debian 13, mainline or Ubuntu 26.04 server VMs, or aarch64 Rocky "
-        "9/10 ones on arm64 Linux or a Mac; requires the "
-        "kernel build tree and build container)",
-    )
-    srp.add_argument(
-        "--timewarp-budget",
-        dest="timewarp_budget",
-        type=_budget_seconds,
-        metavar="SECONDS",
-        help="With --timewarp: guest seconds one setup, subtest or cleanup "
-        "may skip before the clock returns to ordinary time (default 1800, "
-        "0 for no limit)",
-    )
+    add_options(srp, timewarp.options("the tests", _WARP_LIMITED))
     srp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",
@@ -853,23 +829,15 @@ def _add_queue_parser(
     sqp.add_argument(
         "--slow", action="store_true", help="Run slow subtests (auster -s)"
     )
-    sqp.add_argument(
-        "--timewarp",
-        action="store_true",
-        help="Skip idle guest time on single x86_64 Rocky 8/9/10, Debian 13, "
-        "mainline or Ubuntu 26.04 server VMs, or aarch64 Rocky 9/10 ones on "
-        "arm64 Linux or a Mac (requires the kernel build tree "
-        "and build container). "
-        "Other jobs run in ordinary time",
-    )
-    sqp.add_argument(
-        "--timewarp-budget",
-        dest="timewarp_budget",
-        type=_budget_seconds,
-        metavar="SECONDS",
-        help="With --timewarp: guest seconds one setup, subtest or cleanup "
-        "may skip before the clock returns to ordinary time (default 1800, "
-        "0 for no limit)",
+    add_options(
+        sqp,
+        timewarp.options(
+            "the tests",
+            _WARP_LIMITED,
+            ".  Jobs on clusters, or on a guest without the module, run in "
+            "ordinary time",
+            follows=False,
+        ),
     )
     sqp.add_argument(
         "--timewarp-vcpus",
@@ -1279,6 +1247,9 @@ def _add_flake_parser(
         help="Environment for auster (repeatable)",
     )
     sfp.add_argument("--slow", action="store_true", help="SLOW=yes")
+    add_options(
+        sfp, timewarp.options("the iterations", _WARP_LIMITED, follows=False)
+    )
     sfp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",

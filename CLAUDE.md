@@ -80,7 +80,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 |---|---|
 | `mem_snapshot.py`, `mem_snapshot_qmp.py`, `cli/snapshot.py` | [CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md) |
 | `shmrdma/`, `shmrdma.py`, `shmrdma_req.py`, `shmlink.py`, `p2pmem.py` | [SHMRDMA.md](docs/SHMRDMA.md) |
-| `timewarp/`, `timewarp.py` | [TIMEWARP.md](docs/TIMEWARP.md) |
+| `timewarp/`, `timewarp*.py` | [TIMEWARP.md](docs/TIMEWARP.md) |
 | `whpx*.py`, `host-config/whpx/` | [WHPX.md](docs/WHPX.md) |
 | `setup_*.py`, `cli/portable.py` | [PORTABLE_SETUPS.md](docs/PORTABLE_SETUPS.md) |
 | `ltsh_*.py` | [LTSH_HEADERS.md](docs/LTSH_HEADERS.md) |

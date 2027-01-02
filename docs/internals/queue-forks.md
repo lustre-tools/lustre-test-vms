@@ -17,8 +17,9 @@ both mounted templates and boot sharing. The queue still accepts
 setting, so queues written before this default keep their original
 behavior. An explicit `--no-fork` on resume turns off forking for
 pending jobs. Timewarp jobs fork as well: the template is mounted in
-ordinary time and each worker loads its own clock module. The create
-options in the template key keep timewarp and ordinary templates apart.
+ordinary time and each worker loads its own clock module. Both kinds of
+job use the same templates, except on a host with `[host] tick = periodic`,
+where the create options in the template key keep them apart.
 
 ## What removes a template
 

@@ -20,6 +20,7 @@ from ltvm_pkg.deploy_options import (
     CLUSTER_WHITEOUTS,
     DEPLOY_OPTIONS,
     MOUNT_OPTIONS,
+    TIMEWARP_OPTIONS,
     VM_WHITEOUTS,
     given,
 )
@@ -54,11 +55,12 @@ def test_both_deploys_take_every_option_or_say_why_not() -> None:
 
 def test_both_mounts_take_every_option() -> None:
     names = {option.name for option in MOUNT_OPTIONS}
+    # A cluster's nodes may not have it; `cluster llmount` says so.
+    warp = {option.name for option in TIMEWARP_OPTIONS}
     for kind in KINDS:
-        assert _options(*kind, "llmount").keys() == (
-            names | COMMON | {"cleanup", "timeout"}
-        )
-        assert _options(*kind, "llumount").keys() == COMMON | {"timeout"}
+        both = COMMON | {"timeout"} | (set() if kind else warp)
+        assert _options(*kind, "llmount").keys() == names | both | {"cleanup"}
+        assert _options(*kind, "llumount").keys() == both
 
 
 @pytest.mark.parametrize("option", MOUNT_OPTIONS, ids=lambda o: o.name)
@@ -112,4 +114,7 @@ def test_a_deploy_reads_only_its_options() -> None:
         "mdt_fstype",
         "ost_fstype",
         "mgt_fstype",
+        # Timewarp.of()
+        "timewarp",
+        "timewarp_budget",
     }

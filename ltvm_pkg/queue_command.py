@@ -35,6 +35,7 @@ from . import (
     suite_run,
     suite_schedule,
     suite_shape,
+    timewarp,
 )
 from .qemu_run import die
 from .queue_base import (
@@ -647,7 +648,7 @@ def change_resumed(args: argparse.Namespace, cfg: dict[str, Any]) -> None:
         die("--resume keeps the queue's own --real-nids setting")
     budget = getattr(args, "timewarp_budget", None)
     if budget is not None and budget != cfg.get(
-        "timewarp_budget", suite_run.TIMEWARP_BUDGET
+        "timewarp_budget", timewarp.BUDGET
     ):
         die("--resume keeps the queue's own --timewarp-budget setting")
     tw_vcpus = getattr(args, "timewarp_vcpus", None)

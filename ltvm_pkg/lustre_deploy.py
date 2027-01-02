@@ -72,7 +72,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
     if a.image_lustre:
         _refuse_with_image(a)
     c = load_nodes(name, kind)
-    lustre_mount.before_deploy(c, a)
+    warp = lustre_mount.before_deploy(c, a)
     tree = _Tree(None, False) if a.image_lustre else _tree(a, c)
     nodes = c.get_nodes()
     vm_claim.require_all([n.name for n in nodes], "deploy to")
@@ -154,9 +154,11 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
             )
         _say_done(c, a, versions)
         close_sessions()
-        lustre_mount.after_deploy(c, a, os_family)
+        lustre_mount.after_deploy(c, a, os_family, warp)
     if a.json:
         doc = _document(c, a, o, builds, shipments, versions)
+        if warp and warp.ran:
+            doc["timewarp"] = warp.record()
         print(json.dumps(doc, indent=2))
     return 0
 

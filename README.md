@@ -1193,7 +1193,7 @@ Templates and forks boot without nested virtualization, which QEMU cannot
 restore reliably. For a suite that needs `/dev/kvm` in the guest, pass
 `--create-opt=--nesting`, which gives its jobs ordinary VMs.
 
-A `--timewarp` queue forks its jobs too, from templates of its own
+A `--timewarp` queue forks its jobs too, from the same templates
 ([Timewarp](docs/TIMEWARP.md#forked-workers)). `--snapshots` turns
 forking off.
 
@@ -1401,17 +1401,29 @@ single subtest can be dropped. It first checks that the subtest fails
 after all the candidates and passes alone. The answer is an `ONLY` list
 to rerun.
 
-### Timewarp for single VM tests
+### Timewarp: skip the idle time of a VM
 
-`ltvm suite run co1-clock recovery-small --timewarp --wait` skips
-idle time while auster runs on an x86_64 Rocky 8, Rocky 9, Rocky 10,
-Debian 13, mainline or Ubuntu 26.04 server guest under KVM or WHPX, or
-on an aarch64 Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac.
-The clock is off by default. `ltvm create co1-clock rocky9 --timewarp`
-allows tickless idle and disables kernel IBT (x86_64) in this disposable guest.
-`ltvm suite queue --timewarp` sets both options for single VM jobs.
-See [Timewarp](docs/TIMEWARP.md) for the build requirements,
-network holds, timing limits and run counters.
+With timewarp the guest's clock jumps over the time in which nothing in the
+VM has work to do, so mounts, recovery tests and anything else that mostly
+waits for timers finish sooner:
+
+```bash
+ltvm create co1-clock rocky9 --timewarp   # a VM that has it on
+ltvm vm timewarp co1-clock off            # and off again; `on` the same way
+ltvm llmount co1-clock --timewarp         # for one command; or --no-timewarp
+```
+
+It is for one VM that holds the client and the servers, never for nodes
+that talk to each other: their clocks would drift apart, and ltvm refuses
+it for a cluster. The guest's date runs ahead until Lustre is unloaded, and
+times taken in the guest are not real ones, so leave it off for performance
+numbers. `deploy-lustre --mount`, `llmount`, `llumount`, `vm exec` and
+`suite run` follow the VM's setting; `suite queue --timewarp` is for the
+single VM jobs of a queue. `ltvm create` prepares every single VM for it
+where the target and the host allow, with the kernel arguments `nohz=on`
+and, on x86_64, `ibt=off`; `--no-timewarp` leaves them out. See
+[Timewarp](docs/TIMEWARP.md) for what to know before using it, the targets,
+and what it gains.
 
 ### Fast networking between VMs: shmrdma
 

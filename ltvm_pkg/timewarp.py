@@ -1,189 +1,323 @@
-"""Build and stage the opt-in clock for an existing single VM."""
+"""--timewarp: skip a VM's idle time while a command runs in it.
+
+What the rest of ltvm asks about it is here, whichever command it is:
+options() declares it, why_not() says whether a VM can have it, and
+boot_args() what a VM that is to have it boots with.  Timewarp.of() is what
+a command is to have, run() runs a shell command in the guest with it, and
+report() and record() say what was skipped.
+
+timewarp_module.py is how it is done, for a command and for a suite, whose
+run.sh has lines of its own for it.
+"""
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import io
-import json
-import platform
-import re
-import shutil
+import argparse
+import contextlib
 import subprocess
-import tarfile
-import tempfile
-from pathlib import Path
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import IO, Any
 
-from . import (
-    artifact_lock,
-    build_timeout,
-    kernel_fit,
-    kernel_store,
-    module_build,
-    release_package,
+from . import timewarp_nodes
+from .timewarp_module import (
+    AHEAD,
+    NOT_ON,
+    PUT_RIGHT,
+    RUN_LINE,
+    NotOn,
+    by_default,
+    capable,
+    check,
+    check_platform,
+    clock_stats,
+    guard_tripped,
+    lock_lines,
+    payload,
+    reset_lines,
+    run,
+    run_line,
+    same_args,
+    stop_script,
+    unpack,
 )
-from .artifact_lock import build_lock
-from .host_setup import check_podman_machine_macos, is_macos
-from .paths import user_cache_root
-from .target_config import TargetConfig
-from .vm_state import VMInfo, accel_for, clusters_of_vms
+from .timewarp_module import default_args as default_boot_args
+from .timewarp_module import tickless_args as boot_args
+from .vm_options import Option
+from .vm_state import CommandError, VMInfo, VMNotFound, load_nodes
 
-SRC = Path(__file__).resolve().parents[1] / "timewarp"
-FILES = ("Kbuild", "ltvm_timewarp.c")
+# What is the same however the time is skipped is below.  The rest is:
+__all__ = [
+    # What a guest boots with for it, and which can have it.
+    "boot_args",
+    "by_default",
+    "capable",
+    "check_platform",
+    "default_boot_args",
+    "same_args",
+    # Shell for an ordinary command to put before, and after, its own.
+    "AHEAD",
+    "NOT_ON",
+    "PUT_RIGHT",
+    # A suite: its launch, the lines of its run.sh, its end and its result.
+    "RUN_LINE",
+    "clock_stats",
+    "guard_tripped",
+    "lock_lines",
+    "payload",
+    "reset_lines",
+    "run_line",
+    "stop_script",
+    "unpack",
+]
+
+# Guest seconds a command may skip, or a suite between two lines of
+# progress, before ordinary time returns.
+BUDGET = 1800
 
 
-def tickless_args(args: str) -> str:
-    for word in args.replace('"', "").split():
-        key, _, value = word.partition("=")
-        if key.replace("-", "_") == "ntp_tick_adj" and not re.fullmatch(
-            r"[+-]?(?:0[xX])?0+", value
-        ):
-            raise ValueError(f"--timewarp conflicts with --kernel-args {word}")
-    # A time warp guest has the host's arch, and only x86_64 has IBT.
-    arm = is_macos() or platform.machine() == "aarch64"
-    for required in ("nohz=on", *(() if arm else ("ibt=off",))):
-        key = required.split("=")[0] + "="
-        modes = [arg for arg in args.split() if arg.startswith(key)]
-        if modes and modes[-1] != required:
-            raise ValueError(
-                f"--timewarp conflicts with --kernel-args {modes[-1]}"
+def _budget_seconds(value: str) -> int:
+    """argparse type for --timewarp-budget: whole seconds, 0 for none."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a whole number of seconds: {value!r}"
+        ) from None
+    if seconds < 0:
+        raise argparse.ArgumentTypeError(f"negative budget {seconds}s")
+    return seconds
+
+
+def options(
+    what: str,
+    limited: str = "the command",
+    more: str = "",
+    *,
+    follows: bool = True,
+) -> tuple[Option, ...]:
+    """--timewarp and --timewarp-budget for a command that skips the idle
+    time of *what*.  The budget is for *limited*, and *more* is help.  A
+    command that *follows* does as its VM is set to without the option."""
+    return (
+        Option(
+            ("--timewarp",),
+            spelling="tristate" if follows else "switch",
+            help=f"Skip the guest's idle time during {what}: a wait for a "
+            "timer ends at once.  For a single VM only, "
+            "never for nodes that talk to each other.  The guest's date "
+            "runs ahead until Lustre is unloaded, and times taken in the "
+            f"guest are not real ones{more} (docs/TIMEWARP.md)"
+            + (
+                ".  Default: as `ltvm vm timewarp` has set the VM"
+                if follows
+                else ""
+            ),
+        ),
+        Option(
+            ("--timewarp-budget",),
+            type=_budget_seconds,
+            metavar="SECONDS",
+            help=f"With --timewarp: guest seconds {limited} may skip before "
+            f"the clock returns to ordinary time (default {BUDGET}, 0 for no "
+            "limit)",
+        ),
+    )
+
+
+def notes(stderr: str | None) -> None:
+    """Pass on what PUT_RIGHT said in an ssh whose stderr was kept."""
+    for line in (stderr or "").splitlines():
+        if "the guest's date was" in line or "the guest's clock right" in line:
+            print(line, file=sys.stderr)
+
+
+def ahead(name: str, said: str, then: str) -> None:
+    """Say so if VM *name*'s date is ahead, by what AHEAD printed, and with
+    *then* when it is put right."""
+    for line in said.splitlines():
+        if line.startswith("ltvm-ahead "):
+            print(
+                f"note: {name}'s date is {line.split()[1]}s ahead since a "
+                f"command with timewarp; {then}",
+                file=sys.stderr,
             )
-        if not modes:
-            args = f"{args} {required}".strip()
-    # A task that waits for the host to read in its page leaves the vCPU
-    # idle, and the clock would skip the wait: up to 70 ms seen in a fork,
-    # whose RAM is a file.  Without these faults KVM holds the vCPU itself.
-    if not arm and "no-kvmapf" not in args.split():
-        args = f"{args} no-kvmapf"
-    return args
-
-
-X86_TARGETS = (
-    "rocky8",
-    "rocky9",
-    "rocky10",
-    "debian13",
-    "mainline",
-    "ubuntu2604-server",
-)
-# aarch64 guests, under KVM or on an Apple silicon Mac under HVF.
-ARM_TARGETS = ("rocky9", "rocky10")
-
-
-def check_platform(target: str, arch: str) -> None:
-    if is_macos():
-        if target not in ARM_TARGETS or accel_for(arch) != "hvf":
-            raise RuntimeError(
-                "--timewarp on macOS requires an aarch64 Rocky 9/10 guest "
-                "on Apple silicon"
-            )
-        return
-    targets = {"x86_64": X86_TARGETS, "aarch64": ARM_TARGETS}
-    if (
-        target not in targets.get(arch, ())
-        or platform.machine() != arch
-        or platform.system() != "Linux"
-    ):
-        raise RuntimeError(
-            "--timewarp requires an x86_64 Rocky 8/9/10, Debian 13, "
-            "mainline or Ubuntu 26.04 server KVM guest, or an aarch64 "
-            "Rocky 9/10 one"
-        )
 
 
 def check_guest(vm: VMInfo) -> None:
-    check_platform(vm.os_id, vm.arch)
-    if vm.share_disks or vm.disks_from:
-        raise RuntimeError("--timewarp cannot run with shared data disks")
-    if name := clusters_of_vms().get(vm.name):
-        raise RuntimeError(
-            f"--timewarp cannot run on a member of cluster {name}"
-        )
+    """Raise RuntimeError, which says what to do instead, where a VM cannot
+    have it."""
+    if why := timewarp_nodes.not_alone(vm):
+        raise RuntimeError(why)
+    check(vm)
 
 
-def build(vm: VMInfo) -> Path:
-    from .cli.build import _podman_machine_autostop
-
-    kernel = Path(vm.kernel)
-    tree = kernel.parent / "build-tree"
-    current = kernel_store.current_kernel(kernel.parent)
-    if (
-        not current
-        or not kernel.is_file()
-        or not kernel_store._same_file(kernel.stat(), current.stat())
-    ):
-        raise RuntimeError(
-            "--timewarp needs the current kernel's matching build tree"
-        )
-    release = tree / "include/config/kernel.release"
-    if not release.is_file() or release.read_text().strip() != vm.kver:
-        raise RuntimeError(
-            f"--timewarp needs a build tree for {vm.kver} at {tree}"
-        )
-    # The name says which build of the kernel the module is for, so a
-    # module that is there fits, and stays what a reader found.
-    digest = hashlib.sha256()
-    for path in (SRC / f for f in FILES):
-        digest.update(path.read_bytes())
-    identity = {
-        "kernel": vm.kver,
-        **kernel_fit.contents(kernel.parent),
-        **kernel_fit.generation(kernel.parent),
-    }
-    digest.update(json.dumps(identity, sort_keys=True).encode())
-    out = user_cache_root() / "timewarp" / digest.hexdigest()
-    ko = out / "ltvm_timewarp.ko"
-    with build_lock(out):
-        if not ko.is_file():
-            target = TargetConfig(vm.os_id, arch=vm.arch or None)
-            tag = target.container_tag
-            check_podman_machine_macos()
-            if not release_package.container_image_id(tag) and not (
-                release_package.load_saved_container(target)
-            ):
-                raise RuntimeError(
-                    f"--timewarp needs build container {tag}; "
-                    f"run ltvm build container {vm.os_id}"
-                )
-            out.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=out) as tmp:
-                for name in FILES:
-                    shutil.copyfile(SRC / name, Path(tmp) / name)
-                # It takes a slot and does not wait for one.  The caller
-                # holds the VM's deploy lock and has the guest ready to
-                # start the suite, and a place behind Lustre builds can
-                # take many minutes.  Going over the budget costs one
-                # compiler process for a few seconds.
-                with _podman_machine_autostop() as machine:
-                    why = module_build.run(
-                        "timewarp",
-                        vm.kver,
-                        tag,
-                        "make -C /kbuild M=/src modules",
-                        [f"{tree}:/kbuild:ro", f"{tmp}:/src"],
-                        limit=build_timeout.TIMEWARP,
-                        wait=False,
-                    ).why
-                    machine.success = not why
-                if why:
-                    raise RuntimeError(f"ltvm_timewarp build failed: {why}")
-                (Path(tmp) / ko.name).replace(ko)
-    return ko
+def one_vm(name: str) -> VMInfo:
+    """The VM *name*.  Raises CommandError for a cluster, whose name many
+    commands take as well."""
+    if not load_nodes(name, "vm", "cluster").single:
+        raise CommandError(timewarp_nodes.refusal("a cluster"))
+    return VMInfo.load(name)
 
 
-def payload(vm: VMInfo, script: str) -> str:
-    """One launch over the suite runner's existing text ssh transport."""
+def why_not(vm: VMInfo) -> str:
+    """Why *vm* cannot have it, and what to do instead, or ""."""
     try:
-        with artifact_lock.using(Path(vm.kernel)):
-            module = build(vm)
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as archive:
-            archive.add(module, arcname=module.name)
-            archive.add(SRC / "guest.py", arcname="guest.py")
-            info = tarfile.TarInfo("run.sh")
-            data = script.encode()
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-        return base64.b64encode(buf.getvalue()).decode()
-    except (OSError, ValueError, subprocess.SubprocessError) as e:
-        raise RuntimeError(f"could not prepare --timewarp: {e}") from e
+        check_guest(vm)
+    except RuntimeError as e:
+        return str(e)
+    if capable(vm):
+        return ""
+    return (
+        f"{vm.name} was created without what that needs, with --no-timewarp "
+        "or by an older ltvm: create it again with `ltvm create --timewarp`"
+    )
+
+
+@dataclass
+class Timewarp:
+    """What one command of ltvm has of it: of() for its options, then any
+    number of run(), then report() or record()."""
+
+    vm: VMInfo
+    # 0 is none.
+    budget: int = BUDGET
+    # By its option.  Otherwise the VM is set to have it, and the command
+    # runs on ordinary time where it cannot.
+    asked: bool = True
+    skipped: float = field(default=0.0, init=False)
+    # Seconds that the guest's date is ahead now.
+    ahead: float = field(default=0.0, init=False)
+    ran_out: bool = field(default=False, init=False)
+    # Something was not counted.
+    incomplete: bool = field(default=False, init=False)
+    ran: bool = field(default=False, init=False)
+    off: bool = field(default=False, init=False)
+
+    @classmethod
+    def of(
+        cls, args: argparse.Namespace, name: str, *, any_vm: bool = False
+    ) -> Timewarp | None:
+        """What a command on *name* has: what its option says, and without
+        one what the VM is set to.  None is ordinary time.
+
+        Raises CommandError where the option asks for what the VM cannot
+        have.  *any_vm* lets it have a VM that was not created for it, which
+        then skips less."""
+        asked = getattr(args, "timewarp", None)
+        budget = getattr(args, "timewarp_budget", None)
+        vm = None
+        if asked:
+            vm = one_vm(name)
+        elif asked is None:
+            with contextlib.suppress(VMNotFound):
+                vm = VMInfo.load(name)
+        if vm is None or not (asked or vm.timewarp):
+            if budget is not None:
+                raise CommandError("--timewarp-budget needs --timewarp")
+            return None
+        warp = cls(vm, BUDGET if budget is None else budget, bool(asked))
+        why = why_not(vm)
+        try:
+            if why and any_vm and asked:
+                check_guest(vm)
+                print(f"note: it skips less: {why}", file=sys.stderr)
+            elif why:
+                raise RuntimeError(why)
+            # The first time it takes a while, which no time limit is for.
+            payload(vm, "")
+        except RuntimeError as e:
+            if asked:
+                raise CommandError(str(e)) from e
+            warp.give_up(str(e))
+            return None
+        return warp
+
+    def give_up(self, why: str) -> None:
+        """Ordinary time from here on, where the VM's setting is all that
+        asks for another."""
+        self.off = True
+        print(
+            f"note: {self.vm.name} runs this on ordinary time, though "
+            f"timewarp is on for it: {why}",
+            file=sys.stderr,
+        )
+
+    def run(
+        self,
+        command: str,
+        timeout: float,
+        *,
+        stream: IO[str] | None = None,
+        check: Callable[[], None] | None = None,
+    ) -> subprocess.CompletedProcess[str] | None:
+        """Run *command* in the guest with the clock on, without standard
+        input, and otherwise as run_ssh() does: the result has its output
+        unless *stream* takes that, and status 255 if the guest went away.
+        None is for the caller to run it on ordinary time: see *asked*.
+
+        *timeout* is in real seconds.  When it is over, or at Ctrl-C, the
+        command is stopped in the guest too.  *check* is called about once
+        a second and may raise."""
+        if self.off:
+            return None
+        try:
+            ran = run(self.vm, command, self.budget, timeout, stream, check)
+        except NotOn as e:
+            if not self.asked:
+                self.give_up(str(e))
+                return None
+            raise CommandError(f"--timewarp on {self.vm.name}: {e}") from e
+        self.ran = True
+        self.skipped += ran.skipped
+        if ran.known:
+            self.ahead = ran.ahead
+        self.ran_out |= ran.ran_out
+        self.incomplete |= not ran.known
+        return ran.result
+
+    def record(self) -> dict[str, Any]:
+        """For --json."""
+        return {
+            "skipped_s": round(self.skipped, 3),
+            "ahead_s": round(self.ahead, 3),
+            "budget_s": self.budget,
+            "ran_out": self.ran_out,
+            **({"incomplete": True} if self.incomplete else {}),
+        }
+
+    def report(self) -> str:
+        """A line for people, or "" if nothing ran with it."""
+        name = self.vm.name
+        if not self.ran:
+            return ""
+        if self.incomplete:
+            text = f"timewarp: {name} did not say how much it skipped"
+        else:
+            text = (
+                f"timewarp: skipped {self.skipped:.1f}s of {name}'s idle time"
+            )
+        if not self.asked:
+            text += " (it is on for this VM)"
+            if self.skipped >= 0.05 or self.incomplete:
+                text += (
+                    ", so times taken there are not real; --no-timewarp is "
+                    "ordinary time"
+                )
+        if self.ran_out:
+            text += (
+                f"; it ran on ordinary time after {self.budget}s of that "
+                "(--timewarp-budget)"
+            )
+        if self.ahead >= 1:
+            text += (
+                f"; its date stays {self.ahead:.0f}s ahead until Lustre is "
+                "unloaded"
+            )
+        return text
+
+    def say(self) -> None:
+        """Print report() on stderr."""
+        if text := self.report():
+            print(text, file=sys.stderr)

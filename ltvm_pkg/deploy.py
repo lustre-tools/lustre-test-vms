@@ -27,6 +27,7 @@ from . import (
     nvme_pi,
     sizes,
     staging_sources,
+    timewarp,
     vm_claim,
     vm_net,
 )
@@ -842,7 +843,7 @@ FORCE_UNMOUNT = (
 # libcfs is under every Lustre and LNet module; ldiskfs is the one that
 # is not, and lustre_rmmod unloads it too.
 _UNLOAD_SCRIPT = (
-    "[ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || exit 0; "
+    "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ]; then "
     f"all=$({_LUSTRE_MOUNTS} | tac); "
     # Not on a cluster, where the servers may be going down on another
     # node at the same time.  unmount_clients() has done it there.
@@ -851,7 +852,8 @@ _UNLOAD_SCRIPT = (
     "lustre_rmmod >/dev/null 2>&1; "
     'echo "unmounted" $all; '
     f'echo "mounted" $({_LUSTRE_MOUNTS}); '
-    'echo "loaded" $(cd /sys/module && ls -d libcfs ldiskfs 2>/dev/null)'
+    'echo "loaded" $(cd /sys/module && ls -d libcfs ldiskfs 2>/dev/null)\n'
+    f"fi\n{timewarp.PUT_RIGHT}"
 )
 
 
@@ -881,6 +883,7 @@ def unload_lustre(vm: VMInfo) -> None:
             f"could not unload Lustre on {vm.name} (rc={r.returncode}): "
             f"{(r.stderr or '').strip()}"
         )
+    timewarp.notes(r.stderr)
     state: dict[str, list[str]] = {}
     for line in (r.stdout or "").splitlines():
         key, _, rest = line.partition(" ")

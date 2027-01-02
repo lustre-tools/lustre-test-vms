@@ -64,14 +64,18 @@ from . import (
     suite_run,
     suite_shape,
     suite_watch,
+    timewarp,
+    timewarp_nodes,
 )
 from .flake_stats import StopRule, Tally
 from .qemu_run import die
 from .queue_job import Job
+from .queue_plan import plan_timewarp_only
 from .suite_run import SuiteTarget, Unreachable
 from .vm_state import (
     EXIT_ERROR,
     EXIT_OK,
+    VMInfo,
 )
 
 STATE = "farm.json"
@@ -420,6 +424,8 @@ class Farm:
         cfg = self.cfg
         n = int(rec.get("batches", 0)) + 1
         run_id = f"flake-{self.token}-{n:04d}-{time.strftime('%H%M%S')}"
+        if self.ops.timewarp_for(self.shape()):
+            run_id += suite_run.TIMEWARP_RUN_SUFFIX
         with self.lock:
             rec.update(batches=n, run_id=run_id, live=[0, 0])
         self.save()
@@ -1379,6 +1385,7 @@ def config_from_args(args: argparse.Namespace, fdir: Path) -> dict[str, Any]:
         die("--time must be a number of minutes")
     cfg = queue_command.config_from_args(_queue_args(args))
     cfg["shape"] = cfg.pop("default_shape")
+    plan_timewarp_only(cfg, [Job(id="", suite=args.suite, shape=cfg["shape"])])
     prep = None
     if args.prep:
         try:
@@ -1426,10 +1433,12 @@ def machine_names(cfg: dict[str, Any], cluster: bool, n: int) -> list[str]:
     ]
 
 
-def _check_on(names: list[str], suite: str, env: list[str]) -> dict[str, str]:
+def _check_on(
+    names: list[str], suite: str, env: list[str], warp: bool = False
+) -> dict[str, str]:
     """Each --on name's kind; dies on a name that is neither a VM nor a
     cluster, on two that share a node, and on a machine that ltvm suite
-    run would not run *suite* on."""
+    run would not run *suite* on, or not with --timewarp if *warp*."""
     kinds: dict[str, str] = {}
     targets: list[SuiteTarget] = []
     seen: dict[str, str] = {}
@@ -1450,6 +1459,13 @@ def _check_on(names: list[str], suite: str, env: list[str]) -> dict[str, str]:
             seen[n] = name
         targets.append(target)
     for target in targets:
+        if warp:
+            try:
+                if target.kind == "cluster":
+                    raise RuntimeError(timewarp_nodes.refusal("a cluster"))
+                timewarp.check_guest(VMInfo.load(target.exec_node))
+            except RuntimeError as e:
+                die(f"--on {target.name}: {e}")
         suite_run.require_free(target, suite, env)
     return kinds
 
@@ -1478,7 +1494,11 @@ def cmd_suite_flake(args: argparse.Namespace) -> int:
     ops = queue_ops.Ops(cfg, fdir)
     if args.on:
         names = list(dict.fromkeys(args.on))
-        ops.kinds.update(_check_on(names, cfg["suite"], cfg["env"]))
+        ops.kinds.update(
+            _check_on(
+                names, cfg["suite"], cfg["env"], bool(cfg.get("timewarp"))
+            )
+        )
     else:
         if args.workers < 1:
             die("--workers must be at least 1")

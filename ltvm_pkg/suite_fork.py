@@ -24,6 +24,7 @@ from . import (
     staging_sources,
     suite_run,
     suite_shape,
+    timewarp,
     vm_fork,
     vm_state,
     whpx_create,
@@ -389,8 +390,9 @@ def base_group(cfg: dict[str, Any], spec: dict[str, Any]) -> str | None:
     with the disks of every shape.  None when *spec* cannot."""
     if spec["kind"] != suite_shape.SINGLE:
         return None
-    # Time warp's guest options are part of its own templates.
-    if cfg.get("timewarp") or cfg.get("timewarp_shapes"):
+    # Where timewarp needs create's option, its templates are its own.
+    warp = cfg.get("timewarp") or cfg.get("timewarp_shapes")
+    if warp and (cfg.get("timewarp_vcpus") or not timewarp.by_default()):
         return None
     base = suite_shape.base_spec(spec)
     want = layout(spec)

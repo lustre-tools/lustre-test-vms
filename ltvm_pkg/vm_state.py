@@ -845,6 +845,10 @@ class VMInfo:
     fork_mb: int = 0
     ssh_port: int = 0
 
+    # Commands use timewarp on it without an option (`ltvm vm timewarp`).
+    # In the .info file only when on, as the lines above.
+    timewarp: bool = False
+
     @property
     def ssh_host(self) -> str:
         return f"ltvm-fork/{self.name}" if self.fork_ram else self.ip
@@ -1062,6 +1066,7 @@ class VMInfo:
             f"BACKEND={self.backend}\n"
             f"{whpx_state.dump(self.backend_state)}"
             + (f"REMOTE_HOST={self.remote_host}\n" if self.remote_host else "")
+            + ("TIMEWARP=1\n" if self.timewarp else "")
         )
         if self.remote_host:
             self.info_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1135,6 +1140,10 @@ class VMInfo:
     def update_pid(self, pid: int) -> None:
         self.pid = pid
         self._update_field("PID", pid)
+
+    def update_timewarp(self, on: bool) -> None:
+        self.timewarp = on
+        self._update_field("TIMEWARP", int(on))
 
     def update_pin_cpus(self, cpus: str) -> None:
         self.pin_cpus = cpus
@@ -1320,6 +1329,7 @@ class VMInfo:
             remote_host=vals.get("REMOTE_HOST", ""),
             backend=vals.get("BACKEND", ""),
             backend_state=whpx_state.load(vals),
+            timewarp=vals.get("TIMEWARP") == "1",
         )
 
     @staticmethod

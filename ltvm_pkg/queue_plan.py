@@ -28,6 +28,7 @@ from . import (
     suite_schedule,
     suite_shape,
     suite_slow,
+    timewarp_nodes,
 )
 from .qemu_run import die
 from .queue_base import (
@@ -184,7 +185,7 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[Job]) -> None:
         die("--timewarp-vcpus must be at least 1")
 
     from .cli.util import arch_for
-    from .timewarp import check_platform, tickless_args
+    from .timewarp import boot_args, check_platform
     from .vm_state import DEFAULT_TARGET
 
     create = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -194,9 +195,12 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[Job]) -> None:
     create.add_argument("--share-disks", action="store_true")
     create.add_argument("--disks-from")
     create.add_argument("--kernel-args", default="")
+    create.add_argument("--timewarp", action=argparse.BooleanOptionalAction)
     opts, _ = create.parse_known_args(cfg.get("create_opts") or [])
     eligible = []
-    if not (opts.ost_pi or opts.share_disks or opts.disks_from):
+    if opts.timewarp is not False and not (
+        opts.ost_pi or opts.share_disks or opts.disks_from
+    ):
         ops = Ops(cfg, Path("."))
         for name in sorted({job_shape(j) for j in jobs}):
             spec = ops.spec(name)
@@ -209,13 +213,28 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[Job]) -> None:
             target = opts.target or ops.target_of(spec) or DEFAULT_TARGET
             try:
                 check_platform(target, arch_for(target, opts.arch))
-                tickless_args(opts.kernel_args)
+                boot_args(opts.kernel_args)
             except (RuntimeError, ValueError):
                 continue
             eligible.append(name)
     if eligible and cfg.get("wait_census"):
         die("--wait-census cannot be used on jobs running with --timewarp")
     cfg["timewarp_shapes"] = eligible
+
+
+def plan_timewarp_only(cfg: dict[str, Any], jobs: list[Job]) -> None:
+    """plan_timewarp() for a command whose jobs are all alike, which so has
+    nothing else to run in ordinary time."""
+    plan_timewarp(cfg, jobs)
+    if not cfg.get("timewarp") or cfg["timewarp_shapes"]:
+        return
+    if Ops(cfg, Path(".")).is_cluster(job_shape(jobs[0])):
+        die(timewarp_nodes.refusal("a cluster"))
+    die(
+        "--timewarp cannot run on these machines: it takes an unshared "
+        "single VM without --ost-pi or --no-timewarp, of a target and an "
+        "architecture that docs/TIMEWARP.md names"
+    )
 
 
 def _own_staging(cfg: dict[str, Any], spec: dict[str, Any]) -> Path | str:
@@ -1449,6 +1468,15 @@ class QueuePlanner:
                 )
         for test, why in cfg.get("nested_whole", {}).items():
             print(f"note: {test} {why}", file=sys.stderr)
+        if cfg.get("timewarp") and any(
+            self.planning.ops.is_cluster(job_shape(j))
+            for j in self.planning.jobs()
+        ):
+            print(
+                "note: jobs on clusters run without --timewarp: "
+                f"{timewarp_nodes.WHY}",
+                file=sys.stderr,
+            )
         if self.slow_out:
             print(
                 f"note: {len(self.slow_out)} slow subtests are left out (--slow runs them)"

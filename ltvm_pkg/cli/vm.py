@@ -33,7 +33,8 @@ from ltvm_pkg.completion import (
     complete_targets,
     complete_vms,
 )
-from ltvm_pkg.vm_options import _wait_seconds, add_set_options
+from ltvm_pkg.timewarp import options as timewarp_options
+from ltvm_pkg.vm_options import _wait_seconds, add_options, add_set_options
 
 
 def cmd_vm_start(args: argparse.Namespace) -> int:
@@ -432,6 +433,12 @@ def _link_change(
     return EXIT_OK
 
 
+def cmd_vm_timewarp(args: argparse.Namespace) -> int:
+    from ltvm_pkg.vm_commands import cmd_timewarp as _timewarp
+
+    return run_handler(_timewarp, args, args.json)
+
+
 def cmd_vm_shmrdmad(args: argparse.Namespace) -> int:
     """Status, start or stop of this user's shmrdmad."""
     import json
@@ -548,6 +555,7 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> Subparsers:
     _add_snapshot_parsers(vm_sub, common)
     _add_reimage_parser(vm_sub, common)
     add_set_parser(vm_sub, common)
+    _add_timewarp_parser(vm_sub, common)
     _add_shmrdmad_parser(vm_sub, common)
     _add_link_parser(vm_sub, common)
 
@@ -640,6 +648,15 @@ def _add_exec_parser(
         default=120,
         help="Command timeout in seconds (default: 120).  Must come "
         "before the VM name -- everything after it is the command.",
+    )
+    add_options(
+        vxp,
+        timewarp_options(
+            "the command",
+            more=".  The command gets no standard input: with something "
+            "there it runs on ordinary time, unless --timewarp is given.  "
+            "As --timeout, this goes before the VM name",
+        ),
     )
     # REMAINDER keeps the command's own flags verbatim, as in `cluster
     # exec`: ltvm's flags have to precede the VM name.  The dest must
@@ -843,6 +860,32 @@ def add_set_parser(
         "then be copied into the guest)",
     )
     vsetp.set_defaults(func=cmd_cluster_set if cluster else cmd_vm_set)
+
+
+def _add_timewarp_parser(
+    vm_sub: Subparsers, common: argparse.ArgumentParser
+) -> None:
+    vtwp = vm_sub.add_parser(
+        "timewarp",
+        parents=[common],
+        help="Show whether commands skip a VM's idle time, or turn that on "
+        "or off",
+        description="While it is on, vm exec, llmount, llumount, "
+        "deploy-lustre --mount and suite run skip the idle time of this VM "
+        "as with --timewarp, and --no-timewarp leaves one of them out.  "
+        "Create a VM with --timewarp for it to be on from the start.  A "
+        "command that is running goes on as it was started.  Queues and "
+        "flake farms have an option of their own.",
+    )
+    _vtwp_name = vtwp.add_argument("name", help="VM name")
+    _vtwp_name.completer = complete_vms  # type: ignore[attr-defined]
+    vtwp.add_argument(
+        "state",
+        nargs="?",
+        choices=["on", "off"],
+        help="What to set it to (default: show it)",
+    )
+    vtwp.set_defaults(func=cmd_vm_timewarp)
 
 
 def _add_shmrdmad_parser(

@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import json
 import os
 import re
+import selectors
+import shutil
 import signal
 import socket
 import struct
@@ -25,6 +28,10 @@ PARAMS = Path("/sys/module/ltvm_timewarp/parameters")
 IPV4 = Path("/proc/sys/net/ipv4")
 STATE = Path("/run/ltvm-timewarp.json")
 ACTIVE = Path("/run/ltvm-timewarp.active")
+# A copy of this file, for a later command on the host to call --reset of.
+KEPT = Path("/run/ltvm-timewarp.py")
+KMSG = Path("/dev/kmsg")
+RCU_EXPEDITED = Path("/sys/kernel/rcu_expedited")
 LOCK_FD = 9
 KEEPALIVE = ("tcp_keepalive_time", "tcp_keepalive_intvl")
 SERVICES = {
@@ -39,6 +46,20 @@ SERVICES = {
     "ptp4l",
     "timemaster",
 }
+# Where systemd looks for units.
+UNIT_DIRS = [
+    Path(top) / name
+    for top in ("/etc", "/run", "/usr/local/lib", "/usr/lib", "/lib")
+    for name in (
+        "systemd/system",
+        "systemd/system.control",
+        "systemd/system.attached",
+        "systemd/transient",
+        "systemd/generator",
+        "systemd/generator.early",
+        "systemd/generator.late",
+    )
+]
 
 
 def command(*args: str) -> str:
@@ -52,6 +73,31 @@ BASE_CLOCKS = {
     "hyperv_clocksource_tsc_page": "Hyper-V clockevent",
     "arch_sys_counter": "arch_sys_timer",
 }
+
+
+def module_command(state: dict[str, Any], *args: str) -> None:
+    """insmod or rmmod.  Most of their time is waits for RCU, several in
+    turn, which are short while grace periods are expedited."""
+    try:
+        before = RCU_EXPEDITED.read_text()
+    except OSError:
+        command(*args)
+        return
+    # For --reset, should this be killed meanwhile.
+    state["rcu_expedited"] = before
+    save(STATE, state)
+    try:
+        RCU_EXPEDITED.write_text("1")
+        command(*args)
+    finally:
+        restore_rcu(state)
+
+
+def restore_rcu(state: dict[str, Any]) -> None:
+    before = state.pop("rcu_expedited", None)
+    if before is not None:
+        RCU_EXPEDITED.write_text(before)
+        save(STATE, state)
 
 
 def check_source() -> str:
@@ -176,21 +222,31 @@ def check_rate() -> None:
 
 
 def sync_units() -> dict[str, dict[str, bool]]:
-    result = {}
-    units = command(
-        "systemctl", "list-unit-files", "--no-legend", "--type=service"
+    """The time services this guest has, under their own names."""
+    # Asking systemctl takes as long as the rest of the switch to the clock.
+    units = [
+        f"{name}.service"
+        for name in sorted(SERVICES)
+        if any(os.path.lexists(d / f"{name}.service") for d in UNIT_DIRS)
+    ]
+    if not units:
+        return {}
+    shown = command(
+        "systemctl",
+        "show",
+        "-p",
+        "Id,LoadState,ActiveState,UnitFileState",
+        *units,
     )
-    for line in units.splitlines():
-        unit, state, *_ = line.split()
-        if unit.removesuffix(".service") not in SERVICES or state == "alias":
-            continue
-        active = command(
-            "systemctl", "show", "-p", "ActiveState", "--value", unit
-        )
-        result[unit] = {
-            "active": active not in ("inactive", "failed"),
-            "masked": state.startswith("masked"),
-        }
+    result = {}
+    for block in shown.split("\n\n"):
+        unit = dict(line.split("=", 1) for line in block.splitlines() if line)
+        # An alias is shown under the name of what it stands for.
+        if unit.get("LoadState", "not-found") != "not-found":
+            result[unit["Id"]] = {
+                "active": unit["ActiveState"] not in ("inactive", "failed"),
+                "masked": unit["UnitFileState"].startswith("masked"),
+            }
     return result
 
 
@@ -205,10 +261,13 @@ def check_sync(units: dict[str, dict[str, bool]]) -> None:
 def suspend_sync() -> None:
     units = sync_units()
     check_sync(units)
-    for unit, state in units.items():
-        if not state["masked"]:
-            command("systemctl", "mask", "--runtime", unit)
-        command("systemctl", "stop", unit)
+    if not any(u["active"] or not u["masked"] for u in units.values()):
+        # None, or an earlier command left them so: Lustre is still loaded.
+        return
+    if unmasked := [u for u, state in units.items() if not state["masked"]]:
+        # Quiet, as this is the stderr of the command in the VM.
+        command("systemctl", "mask", "--runtime", "--quiet", *unmasked)
+    command("systemctl", "stop", *units)
     for unit, state in sync_units().items():
         if state["active"] or not state["masked"]:
             raise RuntimeError(f"could not suspend {unit}")
@@ -231,13 +290,22 @@ def wait_sync_jobs(saved: dict[str, dict[str, bool]]) -> None:
 
 
 def restore_sync(saved: dict[str, dict[str, bool]]) -> None:
+    if not saved:
+        return
     wait_sync_jobs(saved)
     current = sync_units()
-    for unit, state in saved.items():
-        if not state["masked"] and current[unit]["masked"]:
-            command("systemctl", "unmask", "--runtime", unit)
-        if state["active"] and not current[unit]["active"]:
-            command("systemctl", "start", unit)
+    if unmask := [
+        unit
+        for unit, state in saved.items()
+        if not state["masked"] and current[unit]["masked"]
+    ]:
+        command("systemctl", "unmask", "--runtime", "--quiet", *unmask)
+    if start := [
+        unit
+        for unit, state in saved.items()
+        if state["active"] and not current[unit]["active"]
+    ]:
+        command("systemctl", "start", *start)
     wait_sync_jobs(saved)
     restored = sync_units()
     for unit, state in saved.items():
@@ -321,15 +389,18 @@ class Guard:
 
     The module holds the ceiling, so a late check cannot overshoot it.
     Only new lines of the suite's output that the framework writes at a
-    phase change reset it; other output does not.
+    phase change reset it; other output does not.  A command that writes
+    none has one limit, for all of it.
     """
 
-    def __init__(self, directory: Path, budget_s: int) -> None:
+    def __init__(
+        self, directory: Path, budget_s: int, phase: str = "setup"
+    ) -> None:
         self.out = directory / "out"
         self.budget_ns = budget_s * 1_000_000_000
         self.offset = 0
         self.partial = b""
-        self.phase = "setup"
+        self.phase = phase
         self.longest_ns = 0
         self.longest_phase = ""
         self.test = ""
@@ -414,13 +485,35 @@ class Guard:
         }
 
 
-def renew() -> None:
+class Limit:
+    """How long a command may take in real time, 0 for as long as it
+    wants.  The host stops it before that, unless it has gone away."""
+
+    def __init__(self, seconds: int) -> None:
+        self.ns = seconds * 1_000_000_000
+        self.start = time.monotonic_ns()
+        self.skipped = 0
+
+    def over(self) -> bool:
+        if not self.ns:
+            return False
+        # The clock first: what is skipped in between is not real time.
+        now = time.monotonic_ns()
+        with suppress(OSError, ValueError):
+            self.skipped = int((PARAMS / "skipped_ns").read_text())
+        return now - self.start - self.skipped > self.ns
+
+
+def renew() -> bool:
+    """Allow jumps until the next renewal, or say why not and return
+    False."""
     seq = (PARAMS / "packets").read_text()
     if external_tcp():
         seq = "socket"
     elif (PARAMS / "packets").read_text() != seq:
         seq = "packet"
     (PARAMS / "grant").write_text(seq)
+    return seq not in ("socket", "packet")
 
 
 def select(name: str) -> None:
@@ -464,6 +557,7 @@ def cleanup(
     guard: dict[str, Any] | None = None,
 ) -> None:
     state = initial_state()
+    restore_rcu(state)
     if PARAMS.is_dir():
         (PARAMS / "grant").write_text("0")
     if SOURCE.read_text().strip() == "ltvm":
@@ -488,7 +582,7 @@ def cleanup(
             state["wall_ahead_ns"] += stats["skipped_ns"]
             state["accounted"] = True
             save(STATE, state)
-        command("rmmod", "ltvm_timewarp")
+        module_command(state, "rmmod", "ltvm_timewarp")
         if PARAMS.is_dir():
             raise RuntimeError("ltvm_timewarp is still loaded")
     for key, value in state["keepalive"].items():
@@ -529,6 +623,13 @@ def clear_active_if_safe() -> None:
         ACTIVE.unlink(missing_ok=True)
 
 
+def unlock() -> None:
+    """Let the next command have the clock, though something this one
+    left running has the lock's file open too."""
+    with suppress(OSError):
+        fcntl.flock(LOCK_FD, fcntl.LOCK_UN)
+
+
 def reset_clock(*, keep_active: bool = False) -> None:
     try:
         if STATE.exists() or PARAMS.is_dir():
@@ -547,6 +648,7 @@ def enable(directory: Path) -> None:
     state["clocksource"] = source
     check_sync(state["sync"])
     state["accounted"] = False
+    shutil.copyfile(__file__, KEPT)
     save(STATE, state)
     suspend_sync()
     reset_rate()
@@ -555,7 +657,8 @@ def enable(directory: Path) -> None:
         if int(previous) > 2:
             (IPV4 / key).write_text("2")
     try:
-        command(
+        module_command(
+            state,
             "insmod",
             str(directory / "ltvm_timewarp.ko"),
             f"base_clock={source}",
@@ -610,9 +713,39 @@ def reap_orphans(child: subprocess.Popen[bytes] | None) -> None:
                 os.waitpid(exited.si_pid, os.WNOHANG)
 
 
+class Alarm:
+    """Waits that end early when a child exits or a signal comes."""
+
+    def __init__(self) -> None:
+        self.reader, writer = os.pipe()
+        for fd in (self.reader, writer):
+            os.set_blocking(fd, False)
+        signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+        self.ready = selectors.DefaultSelector()
+        self.ready.register(self.reader, selectors.EVENT_READ)
+        # Ignored by default, and then it wakes nobody.
+        signal.signal(signal.SIGCHLD, lambda sig, frame: None)
+
+    def wait(self, seconds: float) -> None:
+        if self.ready.select(seconds):
+            with suppress(BlockingIOError):
+                os.read(self.reader, 4096)
+
+
+# Seconds between two renewals of the grant, and between two looks at
+# whether the connection that the command was started over has closed.
+RENEW = 0.5
+RENEW_HELD = 0.1
+
+
 def supervise(
-    directory: Path, argv: list[str], budget_s: int = DEFAULT_BUDGET_S
+    directory: Path,
+    argv: list[str],
+    budget_s: int = DEFAULT_BUDGET_S,
+    limit_s: int | None = None,
 ) -> int:
+    """Run *argv* with the clock on.  A suite has no *limit_s*; any other
+    command does."""
     interrupted = 0
     stop_clock = False
 
@@ -625,12 +758,23 @@ def supervise(
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
         signal.signal(sig, stop)
+    alarm = Alarm()
 
+    def late() -> bool:
+        nonlocal interrupted
+        if not interrupted and limit.over():
+            say(f"stopped after {limit_s}s: ltvm on the host went away")
+            interrupted = signal.SIGTERM
+        return bool(interrupted)
+
+    limit = Limit(limit_s or 0)
     reset_clock(keep_active=True)
     child = None
     finished = False
     deferred = False
-    guard = Guard(directory, budget_s)
+    guard = Guard(
+        directory, budget_s, "setup" if limit_s is None else "the command"
+    )
     try:
         try:
             if not (directory / "clock-stop").exists() and not interrupted:
@@ -639,24 +783,27 @@ def supervise(
             (directory / "ltvm_timewarp.ko").unlink()
             if interrupted:
                 return 128 + interrupted
+            (directory / "began").touch()
             child = subprocess.Popen(
                 argv, start_new_session=True, pass_fds=(LOCK_FD,)
             )
-            while child.poll() is None and not interrupted and not stop_clock:
+            due = 0.0
+            while child.poll() is None and not late() and not stop_clock:
                 if (directory / "clock-stop").exists():
                     break
                 if guard.check():
-                    print(
-                        f"ltvm timewarp: {guard.phase} skipped its budget of "
+                    say(
+                        f"{guard.phase} skipped its budget of "
                         f"{budget_s}s of guest time without progress; "
-                        "continuing on ordinary time",
-                        flush=True,
+                        "continuing on ordinary time"
                     )
                     (directory / "clock-stop").touch()
                     break
-                renew()
+                now = time.monotonic()
+                if now >= due:
+                    due = now + (RENEW if renew() else RENEW_HELD)
                 reap_orphans(child)
-                time.sleep(0.5)
+                alarm.wait(max(0, due - time.monotonic()))
         finally:
             if STATE.exists():
                 deferred = child is not None and child.poll() is None
@@ -666,9 +813,9 @@ def supervise(
                     guard=guard.record() if PARAMS.is_dir() else None,
                 )
             (directory / "clock-stopped").touch()
-        while child.poll() is None and not interrupted:
+        while child.poll() is None and not late():
             reap_orphans(child)
-            time.sleep(0.2)
+            alarm.wait(RENEW)
         finished = not interrupted
     finally:
         if child is not None and not finished:
@@ -680,23 +827,45 @@ def supervise(
     return 128 - rc if rc < 0 else rc
 
 
-if __name__ == "__main__":
-    if sys.argv[1] == "--reset":
-        reset_clock(keep_active="--keep-active" in sys.argv[2:])
-        sys.exit(0)
-    budget = DEFAULT_BUDGET_S
-    if sys.argv[1] == "--budget":
-        budget = int(sys.argv[2])
-        del sys.argv[1:3]
-    root = Path(sys.argv[1]).parent
+def say(text: str) -> None:
+    print(f"ltvm timewarp: {text}", file=sys.stderr, flush=True)
+
+
+def announce(run_id: str) -> None:
+    """Tell the host that a command has ended, on the serial console: it
+    reads that without a connection, which would hold the clock.  At
+    "critical", which a guest booted with a low loglevel= prints too."""
+    with suppress(OSError):
+        KMSG.write_text(f"<2>ltvm: timewarp {run_id} ended\n")
+
+
+def main(argv: list[str]) -> int:
+    if argv[0] == "--reset":
+        reset_clock(keep_active="--keep-active" in argv[1:])
+        return 0
+    given: dict[str, int] = {}
+    while argv[0] in ("--budget", "--limit"):
+        given[argv[0]] = int(argv[1])
+        argv = argv[2:]
+    limit = given.get("--limit")
+    root = Path(argv[0]).parent
     rc = 125
     try:
         # PR_SET_CHILD_SUBREAPER lets terminate reap orphaned group members.
         if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
             raise OSError(ctypes.get_errno(), "prctl")
-        rc = supervise(root, sys.argv[2:], budget)
+        rc = supervise(
+            root, argv[1:], given.get("--budget", DEFAULT_BUDGET_S), limit
+        )
     except Exception:
         traceback.print_exc()
     clear_active_if_safe()
+    unlock()
     (root / "done").write_text(f"rc={rc}\n")
-    sys.exit(rc)
+    if limit is not None:
+        announce(root.name)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

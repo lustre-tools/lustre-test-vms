@@ -155,7 +155,10 @@ CPU instead of 0.01
 ([docs/VM_EXIT_OVERHEAD.md](../VM_EXIT_OVERHEAD.md)). `[host] tick =
 periodic` in /etc/ltvm.conf gives x86_64 KVM guests `nohz=off`
 (`qemu_run.periodic_tick`); `--kernel-args nohz=off` does it for one VM
-(the last `nohz=` wins).
+(the last `nohz=` wins).  Elsewhere `ltvm create` writes `nohz=on`, and
+`ibt=off` on x86_64, into a single VM's kernel arguments, which change no
+tick but let `ltvm vm timewarp` turn the VM on later
+(`timewarp.default_boot_args`; [docs/TIMEWARP.md](../TIMEWARP.md)).
 
 ## Guest clock
 

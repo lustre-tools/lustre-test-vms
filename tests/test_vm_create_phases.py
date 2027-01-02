@@ -231,7 +231,11 @@ class TestCreateDiskAllocation:
     def test_kernel_args_persisted_on_vm(self, tmp_vmdir: Path) -> None:
         with _create_env(tmp_vmdir):
             vm_create.cmd_create(
-                _create_args(name="co1-kargs", kernel_args=" slub_debug=FZPU ")
+                _create_args(
+                    name="co1-kargs",
+                    kernel_args=" slub_debug=FZPU ",
+                    timewarp=False,
+                )
             )
         assert VMInfo.load("co1-kargs").kernel_args == "slub_debug=FZPU"
 
@@ -829,6 +833,7 @@ class TestCreateDryRun:
                     dry_run=True,
                     json=True,
                     kernel_args="page_owner=on",
+                    timewarp=False,
                 )
             )
         plan = json.loads(capsys.readouterr().out)

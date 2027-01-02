@@ -1,68 +1,184 @@
-# Timewarp for a single VM
+# Timewarp: skip the idle time of a VM
 
-Timewarp is off by default. Without the option, create, suite
-run and the suite queue leave the clock and time services alone. They
-do not build, copy or load the module or record a timewarp run.
+A command in a VM often waits for a timer: a `sleep`, a recovery window,
+a retry in a mount. With timewarp the guest's clock jumps to the end of
+such a wait as soon as nothing in the guest has work to do. Mounts,
+unmounts, single commands and whole suites that mostly wait then finish
+sooner. A command that keeps the guest busy gains nothing, and can take a
+little longer.
 
-A suite can skip idle time when all the work runs inside one VM.
-This can shorten a recovery test that spends most of its time waiting
-for a timer. A busy test may take longer because the clock adds work
-on idle entry, block I/O, network traffic and time reads.
-
-Use a disposable x86_64 Rocky 8, Rocky 9, Rocky 10, Debian 13, mainline
-or Ubuntu 26.04 server guest under Linux KVM or WHPX, or an aarch64
-Rocky 9 or 10 guest on arm64 Linux or an Apple silicon Mac
-([arm64 hosts](#arm64-hosts)). Under WHPX,
-mainline and Ubuntu 26.04 server need a kernel built with the Hyper-V
-drivers `targets.yaml` now enables. The measurements below are
-from Rocky 9 and 10. The guest needs Python 3.9 or newer, as `python3`
-or `python3.11`; the Rocky 8 image has the latter.
-For example, to run a recovery suite on one VM, use the following
-commands.
+It is off unless you turn it on, for a VM or for one command:
 
 ```bash
-ltvm create co1-clock rocky9 --timewarp --vcpus 2 --mem 4096 \
-        --mdt-disks 1 --ost-disks 3
-ltvm deploy-lustre co1-clock --lustre-tree ~/lustre-release
-ltvm suite run co1-clock recovery-small --timewarp --wait
+ltvm create co1-clock rocky9 --timewarp --mdt-disks 1 --ost-disks 3
+ltvm deploy-lustre co1-clock --lustre-tree ~/lustre-release --mount
+ltvm vm exec co1-clock 'sleep 60; lctl dl'      # about 2 seconds
+ltvm suite run co1-clock recovery-small --wait
+
+ltvm vm timewarp co1-clock off                  # ordinary time again
+ltvm vm timewarp co1-clock                      # shows which it is
+ltvm llmount co1-clock --timewarp               # for this command only
 ```
 
-The create option sets `nohz=on ibt=off no-kvmapf`. The first lets Linux
-stop the periodic tick in idle, even on a host set to `[host] tick =
-periodic`. It costs extra timer programming on busy workloads. The
-second disables kernel indirect branch tracking for this VM. This
-removes a protection against invalid indirect calls. Use it only for
-disposable test guests. The third turns off KVM's asynchronous page
-faults. With them a task that waits for the host to read in one of its
-pages leaves the CPU idle, and a jump would make the wait look far
-longer (42 to 69 ms instead of at most 10 in a fork whose template had
-left the host's page cache). Creation loads no module and leaves time
-sync alone.
+* `ltvm create --timewarp` makes a VM that has it on. `deploy-lustre
+  --mount`, `llmount`, `llumount`, `vm exec` and `suite run` then skip
+  its idle time without an option.
+* `ltvm vm timewarp NAME on` and `off` change that at any time, for the
+  commands that start later. Without either word it shows the setting, and
+  `--json` adds whether the VM can have it and, if not, why. `ltvm vm list`
+  says `timewarp` for a VM that has it on.
+* `--timewarp` and `--no-timewarp` on one of those commands decide for
+  that command.
+* `suite queue`, `suite flake` and `bisect` make VMs of their own.
+  They need `--timewarp`, whatever a VM is set to.
 
-The suite option enables jumps for that invocation of auster. It also
-works on an existing VM. If the VM booted with a periodic tick, each
-jump is limited to the next tick. On the published kernels that can
-mean a thousand jumps per guest second. Create a new VM with the option
-for longer jumps. Both options default to off.
+A VM that `ltvm create` makes without either option can be turned on
+later; see [What the guest boots with](#what-the-guest-boots-with).
 
-A queue sets the create and run options together for eligible jobs.
-Each timewarp job starts a new clock, even if it reuses the previous
+## What to know before using it
+
+* **One VM only.** It is for a VM that holds the client and the servers.
+  Never use it on nodes that talk to each other. Each node's idle time is
+  skipped by itself, so their clocks drift apart, and Lustre sees timeouts
+  and evictions. ltvm refuses a cluster, a cluster's node and a VM that
+  shares its disks. It warns when Lustre in the VM is connected to a
+  machine that no cluster record names, and says which.
+* **The guest's date runs ahead** by what was skipped. Lustre compares its
+  deadlines with the date, so it stays ahead, and the guest's time services
+  stay stopped, until Lustre is unloaded. The next `llumount`, mount,
+  deploy or suite run puts it right and says so. Files written
+  meanwhile keep timestamps that are then in the future.
+* **Times taken in the guest are not real.** Do not use it for dd, fio,
+  mdtest or any other performance number. A command that skipped time
+  because of the VM's setting says so on stderr, with the seconds skipped.
+* **An open ssh session stops the speedup**, as does any other connection
+  that leaves the VM. ltvm runs its command without one. Close your own.
+* **A command has no standard input.** With the VM's setting, `vm exec`
+  runs on ordinary time, and says so, when something is waiting to be read
+  or a pipe is open. With `--timewarp` that is an error. `</dev/null`
+  says that there is nothing to read.
+
+Where the VM's setting cannot be followed, a command runs on ordinary
+time and prints one note that says why: the VM joined a cluster, a suite
+is running on it, or the module cannot be built. Only an explicit
+`--timewarp` is an error there. `suite run` turns the clock on for a moment
+first, to find out.
+
+## What it gains
+
+Seconds for the whole command, with and without the option, on one Rocky 9
+VM with 2 vCPUs, an MDT and two OSTs. Medians of 6 runs (24 of `true`), on a
+host that was doing other work too:
+
+| Command | Ordinary | Timewarp |
+|---|---|---|
+| `vm exec 'sleep 60'` | 60.6 | 1.2 |
+| `deploy-lustre --mount` | 21.1 | 11.1 |
+| `llmount` of a mounted VM | 23.7 | 11.9 |
+| `llmount --quick-mount` of a mounted VM | 14.3 | 8.0 |
+| `deploy-lustre --quick-mount` | 8.9 | 7.1 |
+| `llumount` | 4.5 | 2.8 |
+| `vm exec true` | 0.6 | 0.9 |
+
+Turning it on and off costs about 0.3 s for each command, so one that waits
+for less than that loses. `deploy-lustre --quick-mount` and `llumount` wait
+for 2 or 3 seconds only, and a single run of either can come out slower
+on a busy host. Nothing is gained where the guest works instead of waiting: a
+test that writes data, a loop over many files, the copy of a deploy. Whole
+suites gain most where they wait for recovery: recovery-small ran about 5
+times faster, replay-single and sanityn about 3.5 times.
+
+## What the guest boots with
+
+Long jumps need two kernel arguments, and a VM gets them when it is
+created. `ltvm create` adds them to every single VM whose target, host and
+accelerator allow it:
+
+* `nohz=on` lets Linux stop the periodic tick in idle. Guests do that by
+  default, so it changes nothing for a VM that never uses timewarp.
+* `ibt=off`, on x86_64, turns kernel indirect branch tracking off, a
+  protection against invalid indirect calls. The module calls internal
+  kernel functions by their address, and some of them lack the instruction
+  that such a call has to land on. It takes something away only where the
+  guest's kernel is built with it (Rocky 8 and 9 are not; Rocky 10, Debian,
+  Ubuntu and mainline are) and the host gives it to guests, which KVM can
+  do from Linux 6.18 on, on a CPU that has it. Use `--no-timewarp` for a VM
+  that is to test it.
+
+These VMs do not get them, and cannot be turned on later:
+
+* one created with `--no-timewarp`;
+* one whose own `--kernel-args` say otherwise (`nohz=off`, another `ibt=`,
+  a nonzero `ntp_tick_adj`);
+* one on a host with `[host] tick = periodic` in `/etc/ltvm.conf`, unless
+  it was created with `--timewarp`, which wins over that setting;
+* a cluster's node, a VM that shares its disks or has `--ost-pi`, and a VM
+  under emulation (TCG);
+* one that an older ltvm created without `--timewarp`.
+
+Create such a VM again to have it. `suite run --timewarp` works on it all
+the same, with a note: each jump then ends at the next tick, which on the
+published kernels can mean a thousand jumps for a guest second.
+
+The targets are x86_64 Rocky 8, 9 and 10, Debian 13, mainline and Ubuntu
+26.04 server guests under Linux KVM or WHPX, and aarch64 Rocky 9 and 10
+guests on arm64 Linux or an Apple silicon Mac
+([arm64 hosts](#arm64-hosts)). Under WHPX, mainline and Ubuntu 26.04
+server need a kernel built with the Hyper-V drivers that `targets.yaml`
+now enables. The guest needs Python 3.9 or newer, as `python3` or
+`python3.11`; the Rocky 8 image has the latter. The measurements below
+are from Rocky 9 and 10.
+
+The setting is the line `TIMEWARP=1` in the VM's record, which an older
+ltvm ignores and keeps. Forks of a VM start with it off. A snapshot does
+not hold it, so a restore leaves the VM's setting as it is. `setup export`
+leaves it out too. An imported VM is off, and is made as `ltvm create`
+makes one.
+
+## How a command runs
+
+An open connection would hold the clock, so the command does not run in
+ltvm's ssh. One ssh sends the module and the command, starts it detached
+and stays for 80 ms, in which a short one ends. Then ltvm closes it and
+waits. The guest writes a line to its serial console when the command has
+ended; the console's log is a file on the host, so reading it needs no
+connection. A second ssh fetches the rest of the output, the return code and
+the counters. ltvm also looks over ssh after 1 and 3 seconds and then every
+3 to show new output, and less often when nobody is watching it. For a VM
+on another host, whose log is not here, those looks are all it has.
+
+* `--timeout` is in real seconds. When it is over, or at Ctrl-C, the
+  command is stopped in the guest before ltvm returns. If ltvm itself is
+  killed, the guest ends the command 60 seconds after its time limit.
+* A guest that panics or powers off ends the command with status 255, as
+  for an ordinary `vm exec`.
+* Output goes through a file in `/root/ltvm-timewarp` in the guest, so a
+  command that prints gigabytes needs that much room on the root disk. The
+  next command removes it.
+* A suite does not start while such a command runs, nor the command while
+  a suite runs. Ordinary `vm exec` commands may run beside it, and their
+  ssh holds the clock meanwhile.
+
+`deploy-lustre` skips time in its mount only. The unmount before the copy
+happens while the deploy has its connection open, and gains under a second
+without it, so `deploy-lustre --timewarp` needs `--mount` or
+`--quick-mount`.
+
+## Queues
+
+`ltvm suite queue --timewarp` applies to the jobs on single VMs that can
+have it. Each such job starts a new clock, even if it reuses the previous
 job's mount. Clusters and unsupported single VMs run in ordinary time.
 The queue chooses the clock from the job's shape and effective target
 and saves the decision for resume. The dry run labels each job with its
 clock mode. The JSON plan lists eligible shapes in
-`config.timewarp_shapes`. Eligible timewarp jobs also start from forked
+`config.timewarp_shapes`. Eligible jobs also start from forked
 templates, as described under [Forked workers](#forked-workers).
 
 ```bash
 ltvm suite queue --review --subtests-key split --timewarp --dry-run \
         --lustre-tree ~/lustre-release
 ```
-
-NVMe PI and shared data disks require ordinary time. `suite run
---timewarp` requires a standalone VM. Do not use timewarp with other
-clients, external targets, or workloads that rely on time passing at
-the same rate as on the host.
 
 ## arm64 hosts
 
@@ -76,8 +192,7 @@ or HVF, single VMs only. These parts differ from x86_64:
   the kernel's timer broadcast IPI (`tick_broadcast`) to every CPU
   instead, which runs the same timer handler. The module does not load
   on a kernel without that function.
-* `ibt=off` and `no-kvmapf` are x86 options, so create sets only
-  `nohz=on`.
+* `ibt=off` is an x86 option, so create sets only `nohz=on`.
 * The module has no host halt polling to turn off from the guest.
 * An IPI sets a CPU's pending work flag when it is sent, and again on
   entry if the CPU was halted. The flag clears before the interrupt that
@@ -102,7 +217,8 @@ cache under `$XDG_CACHE_HOME/ltvm/timewarp` (normally
 build: its release, configuration, Module.symvers and vmlinux. A rebuilt
 kernel gets a new module beside the old one. The guest needs neither
 headers nor a compiler. A missing tree, failed build or rejected
-module fails the run. The build takes a few seconds and does not wait for
+module fails the run, or puts a command that only follows the VM's
+setting on ordinary time. The build takes a few seconds and does not wait for
 a build slot, since the VM is up and waits for it. It is stopped after
 180 seconds, or after `[build] timeout` when that is set.
 
@@ -128,8 +244,9 @@ program a later retry instead of the requested expiry. The module
 uses that programmed event, so a jump can pass the original expiry
 in this case.
 
-The timewarp run takes a guest lock before changing the disk layout or
-timeout configuration. The pre-run cleanup happens on ordinary time.
+A command or a suite takes a guest lock before it changes anything; a
+suite's disk layout and timeout configuration, and its pre-run cleanup,
+come after that, on ordinary time.
 Before changing clock settings the supervisor saves the keepalive
 values, service states and wall time target in `/run/ltvm-timewarp.json`.
 It stops and temporarily masks installed time services it knows about,
@@ -143,8 +260,10 @@ or a nonstandard tick, or if the boot command line sets a nonzero
 `ntp_tick_adj`. It also refuses an active masked time service because
 systemd cannot restart that service.
 
-The supervisor loads the module and selects ltvm for auster's setup,
-tests and cleanup. On stop or exit it revokes the grant, switches to
+The supervisor loads the module and selects ltvm for the command, which
+for a suite is auster's setup, tests and cleanup. Loading and unloading wait
+for RCU grace periods, which the supervisor has the kernel expedite
+(`/sys/kernel/rcu_expedited`) for those two moments only. On stop or exit it revokes the grant, switches to
 the original clocksource, unloads the module and restores both keepalive
 settings.
 An active clocksource pins the module, so rmmod while selected fails
@@ -155,16 +274,26 @@ back while those deadlines are live can postpone eviction. While a
 Lustre mount or the ptlrpc module remains, the supervisor leaves the
 wall clock ahead and time sync suspended. It saves the cumulative
 `wall_ahead_ns` and the target difference between realtime and monotonic.
-After the suite child exits, timewarp cleanup with no such mount
+After the command exits, timewarp cleanup with no such mount
 and no ptlrpc steps wall time back for all accumulated skips and restores
 the original masks and active services. A mid-run stop leaves the wall
-correction pending until the child exits. A VM kept mounted can stay
-ahead until discarded. Ordinary launches refuse an unrecovered clock
-state or an active clock lock. File timestamps can be
-in the future after the step. Avoid other clock setters, including
+correction pending until the child exits. A VM kept mounted stays
+ahead until Lustre is unloaded: each unmount of ltvm, that before a mount
+or a deploy included, then runs `guest.py --reset` from the copy kept in
+`/run/ltvm-timewarp.py`, and so does the next run of a suite. Ordinary
+commands and suites run on such a VM, and say how far ahead it is.
+Their durations are real, as the clock itself is an ordinary one again.
+While a command has the clock on, an ordinary suite is refused. File
+timestamps can be in the future after the step. Avoid other clock setters, including
 custom daemons, host agents and tests that set time.
 
 ## Runaway guard
+
+A command may skip 1800 seconds of guest time in all
+(`--timewarp-budget SECONDS`, 0 for no limit), and then continues on
+ordinary time. It prints no progress that could say how it is doing, so
+the budget is for the whole of it. For a suite the budget is for each step,
+as follows.
 
 A hung test keeps the suite alive, so the supervisor keeps renewing
 the grant and the guest clock keeps skipping. Before the guard,
@@ -175,8 +304,7 @@ Every Lustre timeout in the guest then expires many times over.
 The guard gives each test-framework phase a budget of skipped guest
 time: 1800 seconds by default. A phase is auster's setup, each
 subtest, the time between subtests, and the suite's cleanup. Set the
-budget with `--timewarp-budget SECONDS` on `suite run` and
-`suite queue`; 0 removes the limit. The queue saves the value for
+budget with `--timewarp-budget SECONDS`; 0 removes the limit. The queue saves the value for
 resume.
 
 ```bash
@@ -228,6 +356,9 @@ counted with the subtest before it. It is empty with `--timewarp-budget
 `queue.json`.
 
 ## Stopping a run
+
+This is about suites; [How a command runs](#how-a-command-runs) says how
+a single command is stopped.
 
 The guest owns cleanup even for a detached run or a failed test.
 Ctrl-C or SIGTERM during the host's wait requests ordinary time while
@@ -284,6 +415,13 @@ following conditions under a raw spinlock.
   completion leaves the entry in place. Requeue and reissue keep a
   single entry. An allocation failure blocks jumps for the rest of the
   run and sets the overflow flag.
+* No task waits for the host to read in a page of the guest's RAM, from
+  the host's swap or, in a fork, from a file. KVM has such a task sleep
+  while the vCPU goes on (asynchronous page faults), and the guest sees no
+  I/O. The module looks at the kernel's list of these tasks,
+  `async_pf_sleepers`, and counts the wait as `iowait`. Without that, a
+  guest whose RAM had been paged out took up to 2.9 s of its own time to
+  touch 6400 pages in 0.05 s.
 * A current grant from the guest runner covers the latest network
   packet. External TCP sockets still connecting also block jumps.
   The lease runs on the unmodified base clock.
@@ -448,9 +586,9 @@ pending wall time correction along with the clock.
 ## Forked workers
 
 A timewarp queue forks its eligible jobs from mounted templates, like an
-ordinary queue. The template is a VM made with `create --timewarp`, so
-it boots with `nohz=on` (and `ibt=off no-kvmapf` on x86_64). Its deploy,
-format and mount run in ordinary time. It is saved with no module
+ordinary queue, and from the same ones: every single VM of a queue can have
+the clock (see [What the guest boots with](#what-the-guest-boots-with)).
+The template's deploy, format and mount run in ordinary time. It is saved with no module
 loaded, no supervisor running and no `/run/ltvm-timewarp.json`, so it
 holds no skipped time and no grant.
 
@@ -463,10 +601,10 @@ settings from its template, so the launch skips the layout step and the
 pre-run cleanup. The queue discards the worker after its job, including
 any wall time still owed.
 
-The create options are part of the template key. An ordinary template
-therefore never serves a timewarp job, and a timewarp template never
-serves an ordinary job. `--timewarp-vcpus` also selects a separate
-template.
+The create options are part of the template key. On a host with `[host]
+tick = periodic` the two kinds of job have templates of their own, as
+only the timewarp job's VM is tickless there, and `--timewarp-vcpus` also
+selects a separate template.
 
 A worker sets its wall clock to the host's as it is restored, before the
 supervisor records the wall time to return to, so skipped time is the

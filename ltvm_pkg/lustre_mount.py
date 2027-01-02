@@ -30,6 +30,7 @@ from . import (
     quick_mount,
     real_nids,
     remote_host,
+    timewarp,
     vm_claim,
 )
 from .cli.util import died_as_error
@@ -77,9 +78,13 @@ class MountOptions:
     real_nids: bool | None = None
     # Without llmount.sh.
     quick_mount: bool = False
+    # Skips the VM's idle time meanwhile.
+    warp: timewarp.Timewarp | None = None
 
     @classmethod
-    def of(cls, args: argparse.Namespace) -> MountOptions:
+    def of(
+        cls, args: argparse.Namespace, warp: timewarp.Timewarp | None = None
+    ) -> MountOptions:
         """What a mount command, or a deploy with --mount, was given."""
         timeout = getattr(args, "timeout", None)
         return cls(
@@ -88,6 +93,7 @@ class MountOptions:
             no_format=bool(getattr(args, "no_format", False)),
             real_nids=getattr(args, "real_nids", None),
             quick_mount=bool(getattr(args, "quick_mount", False)),
+            warp=warp,
         )
 
 
@@ -120,10 +126,17 @@ class _NodeWatch:
     runs when *limit* seconds are over.
 
     The scripts wait on a node that stopped answering for as long as they
-    are let, and ssh does not notice that its own guest rebooted.
+    are let, and ssh does not notice that its own guest rebooted.  With
+    *warp*, of a single VM, its idle time is skipped while they run.
     """
 
-    def __init__(self, names: list[str], limit: int) -> None:
+    def __init__(
+        self,
+        names: list[str],
+        limit: int,
+        warp: timewarp.Timewarp | None = None,
+    ) -> None:
+        self.warp = warp
         self.nodes: list[
             tuple[VMInfo, host_dump.Console | remote_host.ConsoleWatch]
         ] = []
@@ -179,6 +192,17 @@ class _NodeWatch:
         TimeoutExpired unless it ends within the limit."""
         return self.run_all({node: command}, script, quiet=quiet)[node]
 
+    def _run_warped(self, command: str, script: str, quiet: bool) -> int | None:
+        assert self.warp
+        r = self.warp.run(
+            command,
+            self.left(),
+            stream=None if quiet else sys.stdout,
+            check=lambda: self.check(script),
+        )
+        self.check(script)
+        return r.returncode if r else None
+
     def run_all(
         self, commands: dict[str, str], script: str, *, quiet: bool = False
     ) -> dict[str, int]:
@@ -188,6 +212,11 @@ class _NodeWatch:
         Once one fails the others have END_LIMIT to end, and those that do
         not are left out.  Killing their ssh at once would leave a guest
         formatting or mounting under the next attempt."""
+        if self.warp:
+            ((node, command),) = commands.items()
+            rc = self._run_warped(command, script, quiet)
+            if rc is not None:
+                return {node: rc}
         out = subprocess.DEVNULL if quiet else None
         failed = False
         started: dict[str, subprocess.Popen[bytes]] = {}
@@ -395,9 +424,12 @@ def warn_of_cluster(
         )
 
 
-def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
+def before_deploy(
+    c: ClusterInfo, args: argparse.Namespace
+) -> timewarp.Timewarp | None:
     """What the end of a deploy has to say or refuse, before its build,
-    which takes minutes.  A quick mount is a mount from here on."""
+    which takes minutes.  A quick mount is a mount from here on.  Returns
+    what after_deploy() is to have as *warp*."""
     if getattr(args, "quick_mount", False):
         args.mount = True
         asked = (getattr(args, k, None) for k in BACKEND_OPTIONS)
@@ -412,6 +444,14 @@ def before_deploy(c: ClusterInfo, args: argparse.Namespace) -> None:
             "--real-nids needs --mount: only a mount shows whether this "
             "Lustre uses them"
         )
+    if not args.mount:
+        if getattr(args, "timewarp", None):
+            die(
+                "--timewarp needs --mount or --quick-mount: nothing else of "
+                "a deploy waits for the guest"
+            )
+        return None
+    return timewarp.Timewarp.of(args, c.name) if c.single else None
 
 
 # The options of a deploy that name a backend.
@@ -484,7 +524,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
     up = (
         "if [ -d /sys/module/libcfs ] || [ -d /sys/module/ldiskfs ] || "
         f'[ -n "$({_LUSTRE_MOUNTS})" ]; then echo up; fi; '
-        f"{real_nids.READ}; "
+        f"{real_nids.READ}; {timewarp.AHEAD}"
     )
     fstypes = " ".join(f"${v}" for v in ("FSTYPE", *ROLE_FSTYPES.values()))
     read = (
@@ -521,6 +561,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
             die(f"{name} is unreachable: {e}", EXIT_UNREACHABLE)
         except RuntimeError as e:
             die(f"{name}: {e}")
+        timewarp.ahead(name, out, "it is put right now, with Lustre unmounted")
         words = (line.split() for line in out.splitlines())
         return {w[0]: w[1:] for w in words if w}
 
@@ -565,6 +606,7 @@ def _take_down(
     is swept for what that left, or what a node that was restarted never
     took down: dm-flakey maps above all.
     """
+    then = f"{timewarp.PUT_RIGHT}{then}"
     local = c.local_node().name
     others = [n.name for n in c.get_nodes() if n.name != local]
     print(f"Cleaning up previous Lustre state on {c.name}...", flush=True)
@@ -834,7 +876,7 @@ def mount(
         limit = llmount_timeout(found.targets, zfs=found.zfs)
     # A VM that is a cluster's node: most of its targets are on others.
     elsewhere = c.single and found.cluster
-    watch = _NodeWatch([n.name for n in c.get_nodes()], limit)
+    watch = _NodeWatch([n.name for n in c.get_nodes()], limit, o.warp)
     with _real_nids(c, o, found.real_nids) as (real, write):
         if quick:
             write = f"{_FORGET_MOVED}; {write}"
@@ -904,14 +946,19 @@ def _real_nids(
 
 
 def after_deploy(
-    c: ClusterInfo, args: argparse.Namespace, os_family: str
+    c: ClusterInfo,
+    args: argparse.Namespace,
+    os_family: str,
+    warp: timewarp.Timewarp | None = None,
 ) -> None:
     """End a deploy: mount if it was asked to."""
-    o = MountOptions.of(args)
+    o = MountOptions.of(args, warp)
     if args.mount:
         mount(c, o, os_family)
     else:
         _leave_unmounted(c, o)
+    if warp:
+        warp.say()
 
 
 def _ask_nids(name: str, command: str) -> tuple[str, str]:
@@ -944,7 +991,11 @@ def _leave_unmounted(c: ClusterInfo, o: MountOptions) -> None:
         )
 
 
-def unmount(c: ClusterInfo, timeout: int | None = None) -> None:
+def unmount(
+    c: ClusterInfo,
+    timeout: int | None = None,
+    warp: timewarp.Timewarp | None = None,
+) -> None:
     """Unmount Lustre on *c* and unload its modules; as mount().
 
     On a node of a cluster, the test framework takes down the whole
@@ -956,8 +1007,11 @@ def unmount(c: ClusterInfo, timeout: int | None = None) -> None:
     libdir = lustre_libdir(_family(c))
     node = c.local_node()
     limit = UNMOUNT_TIMEOUT if timeout is None else timeout
-    watch = _NodeWatch([n.name for n in c.get_nodes()], limit)
+    watch = _NodeWatch([n.name for n in c.get_nodes()], limit, warp)
     # The node's own clients go with the script.
     deploy.unmount_clients(n.name for n in c.get_nodes() if n.name != node.name)
-    command = f"{take_down_script(libdir)} && lustre_rmmod"
+    command = (
+        f"{take_down_script(libdir)} && lustre_rmmod; rc=$?\n"
+        f"{timewarp.PUT_RIGHT}exit $rc"
+    )
     _run(c, watch, node, "llmountcleanup.sh", command)

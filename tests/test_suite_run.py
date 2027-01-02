@@ -27,6 +27,7 @@ from ltvm_pkg import (
     suite_plan,
     suite_run,
     suite_trim,
+    timewarp,
     vm_claim,
     vm_net,
 )
@@ -1514,7 +1515,10 @@ class TestCmdRun:
         monkeypatch.setattr(deploy, "configure_vm", config)
         assert suite_run.cmd_suite_run(_run_args()) == 0
         config.assert_called_once_with(
-            vm, "rhel", before=suite_run._CHECK_CLOCK, lnet_required=False
+            vm,
+            "rhel",
+            before=timewarp.NOT_ON + timewarp.AHEAD,
+            lnet_required=False,
         )
 
     @pytest.mark.parametrize(

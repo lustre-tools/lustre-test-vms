@@ -44,31 +44,39 @@ host-room.md.
 
 ## Timewarp
 
-Timewarp skips a guest's idle time, so a suite that mostly waits for
-timers ends much sooner (recovery-small is 94% idle). It has two switches,
-one when the VM is made and one for each run:
+Timewarp skips a guest's idle time, so a mount, a `sleep` or a suite that
+mostly waits for timers ends much sooner (recovery-small is 94% idle).
+Turn it on when you create the VM, and use the VM as usual:
 
 ```bash
 ltvm create co1-clock rocky9 --timewarp --mdt-disks 2 --ost-disks 3
-ltvm deploy-lustre co1-clock --lustre-tree <tree>
-ltvm suite run co1-clock recovery-small --timewarp --wait   # on, for this run
-ltvm suite run co1-clock sanity --wait                      # ordinary time
+ltvm deploy-lustre co1-clock --lustre-tree <tree> --mount
+ltvm suite run co1-clock recovery-small --wait
+ltvm vm exec co1-clock 'sleep 60; lctl dl'          # about 2 seconds
+ltvm vm timewarp co1-clock off                      # or on, at any time
+ltvm vm exec --no-timewarp co1-clock 'fio ...'      # for one command
 ```
 
-- `create --timewarp` only boots the guest so that skipping can work:
-  without the periodic tick, kernel IBT and KVM's asynchronous page
-  faults (`nohz=on ibt=off no-kvmapf`). The clock is an ordinary one
-  until a run asks. `vm set` cannot add it later. On a VM made without it
-  a run may be refused (kernel IBT) or skip only one tick at a time.
-- `suite run --timewarp` and `suite queue --timewarp` turn it on, for
-  their own length. A queue makes its VMs with the option by itself.
-- `deploy-lustre`, `llmount` and `vm exec` do not take it yet: they run in
-  ordinary time on any VM.
-- It is for one VM: not for a cluster, and not with NVMe PI or shared
-  disks. A busy test gains nothing and may take longer. Each run with it
-  on costs about 3 s, so it does not pay for a single short subtest.
-- Times measured under it are not wall time, so never use it for a timing
-  run.
+- `deploy-lustre --mount`, `llmount`, `llumount`, `vm exec` and `suite run`
+  follow the VM's setting. `--timewarp` and `--no-timewarp` on one of them
+  win over it. Put them before the VM's name in `vm exec`.
+- `suite queue`, `suite flake` and `bisect` make VMs of their own and need
+  `--timewarp` themselves.
+- Any single VM can be turned on later (`ltvm vm timewarp NAME on`), unless
+  it was created with `--no-timewarp`, by an older ltvm, or where the target
+  or the host does not allow it. The command says why: create it again.
+- **One VM only.** Each node's clock would be skipped by itself, and Lustre
+  between them sees timeouts and evictions. Clusters, their nodes, shared
+  disks and NVMe PI are refused. Mind the warning that Lustre talks to
+  another machine.
+- **Times taken in the guest are not real.** Turn it off for dd, fio and
+  every timing run. The line `timewarp: ... skipped` on stderr says that
+  a command used it.
+- The guest's date stays ahead until Lustre is unloaded (`llumount`, or the
+  next deploy or mount).
+- An open ssh session to the VM stops the speedup.
+- Something piped into `vm exec` runs on ordinary time.
+- A command that keeps the guest busy gains nothing.
 
 Supported targets, and how a hung test is kept from skipping for ever:
 suite-queue.md, "Skipping idle time". How it works: docs/TIMEWARP.md.

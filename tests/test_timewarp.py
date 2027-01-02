@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import fcntl
 import io
@@ -39,13 +40,13 @@ from ltvm_pkg import (
     suite_timings,
     suite_watch,
     timewarp,
+    timewarp_module,
     vm_claim,
     vm_commands,
     vm_create,
-    vm_state,
 )
 from ltvm_pkg.queue_job import Job, read_state
-from ltvm_pkg.vm_state import VMInfo
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.conftest import mounted_src
 from tests.host_marks import x86_host  # noqa: F401
 from tests.test_parser_coverage import ltvm
@@ -60,29 +61,33 @@ guest_side = pytest.mark.skipif(sys.platform != "linux", reason="/proc")
 
 
 def test_switches_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
-    monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
     parser = ltvm.build_parser()
     for command in (
         ["create", "vm"],
         ["suite", "run", "vm", "sanity"],
         ["suite", "queue", "sanity"],
+        ["suite", "flake", "sanity", "56x"],
+        ["llmount", "vm"],
+        ["llumount", "vm"],
+        ["deploy-lustre", "vm"],
     ):
         assert not parser.parse_args(command).timewarp
         assert parser.parse_args([*command, "--timewarp"]).timewarp
-    added = "nohz=on ibt=off no-kvmapf"
-    assert timewarp.tickless_args("foo") == f"foo {added}"
-    assert timewarp.tickless_args("nohz=on") == added
+    added = "nohz=on ibt=off"
+    assert timewarp_module.tickless_args("foo") == f"foo {added}"
+    assert timewarp_module.tickless_args("nohz=on") == added
     with pytest.raises(ValueError, match="conflicts"):
-        timewarp.tickless_args("nohz=off")
+        timewarp_module.tickless_args("nohz=off")
     with pytest.raises(ValueError, match="ibt=warn"):
-        timewarp.tickless_args("ibt=warn")
-    assert timewarp.tickless_args("nohz=on ibt=off") == added
-    assert timewarp.tickless_args(added) == added
+        timewarp_module.tickless_args("ibt=warn")
+    assert timewarp_module.tickless_args("nohz=on ibt=off") == added
+    assert timewarp_module.tickless_args(added) == added
     for value in ("1", "-1", "0x10"):
         with pytest.raises(ValueError, match="ntp_tick_adj"):
-            timewarp.tickless_args(f"ntp_tick_adj={value}")
-    assert "ntp_tick_adj=0" in timewarp.tickless_args("ntp_tick_adj=0")
+            timewarp_module.tickless_args(f"ntp_tick_adj={value}")
+    assert "ntp_tick_adj=0" in timewarp_module.tickless_args("ntp_tick_adj=0")
 
 
 @pytest.mark.parametrize("python3_ok", (True, False))
@@ -115,13 +120,19 @@ def test_timewarp_uses_an_available_guest_python(
 @pytest.fixture
 def no_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     forbidden = Mock(side_effect=AssertionError("unexpected clock operation"))
-    for function in ("build", "payload", "tickless_args"):
+    for function in ("payload", "boot_args"):
         monkeypatch.setattr(timewarp, function, forbidden)
+    for function in ("build", "payload"):
+        monkeypatch.setattr(timewarp_module, function, forbidden)
     monkeypatch.setattr(guest, "command", forbidden)
     monkeypatch.setattr(guest, "suspend_sync", forbidden)
 
 
 def assert_ordinary(commands: str) -> None:
+    # These only act on what an earlier command with --timewarp left, as
+    # tests/test_timewarp_command.py shows.
+    for shell in (timewarp.PUT_RIGHT, timewarp.NOT_ON, timewarp.AHEAD):
+        commands = commands.replace(shell.rstrip("\n"), "")
     for word in (
         "ltvm_timewarp",
         "guest.py",
@@ -144,9 +155,84 @@ def test_default_create(
         vm_create.cmd_create(args)
     env["launch"].assert_called_once()
     vm = VMInfo.load(args.name)
-    assert not vm.kernel_args
+    assert not vm.timewarp
     assert_ordinary(str(env["run"].call_args_list))
-    assert_ordinary((tmp_vmdir / "sockets" / f"{args.name}.info").read_text())
+    record = (tmp_vmdir / "sockets" / f"{args.name}.info").read_text()
+    assert_ordinary(record.replace(f"KERNEL_ARGS={vm.kernel_args}\n", ""))
+
+
+_BOTH = "nohz=on ibt=off"
+
+
+@pytest.mark.parametrize(
+    "words, want",
+    [
+        ([], _BOTH),
+        (["--timewarp"], _BOTH),
+        (["--no-timewarp"], ""),
+        (["--kernel-args=foo=1"], f"foo=1 {_BOTH}"),
+        (["--no-timewarp", "--kernel-args=foo=1"], "foo=1"),
+        # What the user says of the same wins.
+        (["--kernel-args=nohz=off"], "nohz=off"),
+        (["--kernel-args=ibt=warn"], "ibt=warn"),
+        (["--kernel-args=nohz=on"], _BOTH),
+        # No room for them.
+        ([f"--kernel-args={'x' * 1020}"], "x" * 1020),
+        # It can never be used there.
+        (["--share-disks"], ""),
+        (["--ost-pi", "512"], ""),
+        (["--creation-id", "f" * 32], ""),
+    ],
+)
+def test_a_new_vm_can_have_it(
+    tmp_vmdir: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    words: list[str],
+    want: str,
+) -> None:
+    """Off, and able to be turned on."""
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
+    args = ltvm.build_parser().parse_args(["create", "v", "rocky9", *words])
+    with _create_env(tmp_vmdir):
+        vm_create.cmd_create(args)
+    vm = VMInfo.load("v")
+    assert vm.kernel_args == want
+    assert vm.timewarp is ("--timewarp" in words)
+    assert timewarp.capable(vm) is want.endswith(_BOTH)
+
+
+def test_where_a_new_vm_cannot(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
+    args = timewarp.default_boot_args
+    assert args("", "rocky9", "x86_64") == _BOTH
+    assert args("", "opensuse156", "x86_64") == ""
+    assert args("", "rocky9", "aarch64") == ""
+    monkeypatch.setenv("LTVM_FORCE_TCG", "1")
+    assert args("", "rocky9", "x86_64") == ""
+    monkeypatch.delenv("LTVM_FORCE_TCG")
+    # That host's choice.
+    monkeypatch.setattr(timewarp_module, "periodic_tick", lambda: True)
+    assert args("", "rocky9", "x86_64") == ""
+    assert timewarp.boot_args("") == _BOTH
+
+
+def test_what_create_added_is_not_what_was_asked() -> None:
+    for asked, has, same in (
+        ("foo", f"foo {_BOTH}", True),
+        # A VM of an earlier create --timewarp.
+        ("foo", f"foo {_BOTH} no-kvmapf", True),
+        ("foo", "foo", True),
+        ("", _BOTH, True),
+        (_BOTH, _BOTH, True),
+        ("nohz=on", "", False),
+        ("foo", f"bar {_BOTH}", False),
+        ("nohz=off", _BOTH, False),
+    ):
+        assert timewarp.same_args(asked, has) is same, (asked, has)
 
 
 @pytest.mark.parametrize("queued", [False, True], ids=["run", "queue"])
@@ -205,11 +291,13 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     vm = VMInfo(
         "test", "", os_id="rocky9", kernel=str(kernel), kver="test-kernel"
     )
-    monkeypatch.setattr(timewarp, "user_cache_root", lambda: tmp_path)
-    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
-    monkeypatch.setattr(timewarp, "check_podman_machine_macos", lambda: None)
+    monkeypatch.setattr(timewarp_module, "user_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
     monkeypatch.setattr(
-        timewarp,
+        timewarp_module, "check_podman_machine_macos", lambda: None
+    )
+    monkeypatch.setattr(
+        timewarp_module,
         "TargetConfig",
         lambda _, arch: SimpleNamespace(
             container_tag="builder", container_output_dir=lambda: tmp_path
@@ -226,12 +314,12 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     archive.touch()
 
     monkeypatch.setattr(
-        timewarp.release_package,
+        timewarp_module.release_package,
         "container_image_id",
         lambda _: "image-id" if loads else None,
     )
     monkeypatch.setattr(
-        timewarp.release_package,
+        timewarp_module.release_package,
         "load_container_archive",
         lambda path, tag: loads.append((path, tag)),
     )
@@ -258,21 +346,23 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         return real_slot(kind, **kw)
 
     monkeypatch.setattr(build_budget, "slot", slot)
-    monkeypatch.setattr(timewarp.module_build, "run_podman_with_cleanup", run)
-    first = timewarp.build(vm)
+    monkeypatch.setattr(
+        timewarp_module.module_build, "run_podman_with_cleanup", run
+    )
+    first = timewarp_module.build(vm)
     assert machine.success
     # The VM waits for it, so it must not wait behind other builds.
     assert slots == [("timewarp", 1, False)]
     assert "--timeout 180 " in " ".join(builds[0])
-    assert timewarp.build(vm) == first and len(builds) == 1
+    assert timewarp_module.build(vm) == first and len(builds) == 1
     (tree / "Module.symvers").write_text("changed")
-    assert timewarp.build(vm) != first and len(builds) == 2
+    assert timewarp_module.build(vm) != first and len(builds) == 2
     release.write_text("different kernel")
     with pytest.raises(RuntimeError, match="build tree"):
-        timewarp.build(vm)
+        timewarp_module.build(vm)
     kernel.rename(tmp_path / "old")
     with pytest.raises(RuntimeError, match="current kernel"):
-        timewarp.build(vm)
+        timewarp_module.build(vm)
     assert loads == [(archive, "builder")]
 
 
@@ -280,56 +370,56 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     "target", ["rocky8", "debian13", "mainline", "ubuntu2604-server"]
 )
 def test_platform(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
-    monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
-    timewarp.check_platform(target, "x86_64")
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
+    timewarp_module.check_platform(target, "x86_64")
     with pytest.raises(RuntimeError, match="x86_64"):
-        timewarp.check_platform(target, "aarch64")
+        timewarp_module.check_platform(target, "aarch64")
 
 
 def test_arm64_linux(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(timewarp, "is_macos", lambda: False)
-    monkeypatch.setattr(timewarp.platform, "machine", lambda: "aarch64")
-    monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
-    timewarp.check_platform("rocky10", "aarch64")
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
+    timewarp_module.check_platform("rocky10", "aarch64")
     for target, arch in (("rocky9", "x86_64"), ("rocky8", "aarch64")):
         with pytest.raises(RuntimeError, match="Rocky 9/10 one"):
-            timewarp.check_platform(target, arch)
-    assert timewarp.tickless_args("foo") == "foo nohz=on"
+            timewarp_module.check_platform(target, arch)
+    assert timewarp_module.tickless_args("foo") == "foo nohz=on"
 
 
 def test_apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:
     accel = {"aarch64": "hvf", "x86_64": "tcg"}
-    monkeypatch.setattr(timewarp, "is_macos", lambda: True)
-    monkeypatch.setattr(timewarp, "accel_for", accel.get)
-    timewarp.check_platform("rocky9", "aarch64")
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: True)
+    monkeypatch.setattr(timewarp_module, "accel_for", accel.get)
+    timewarp_module.check_platform("rocky9", "aarch64")
     for target, arch in (("rocky9", "x86_64"), ("opensuse156", "aarch64")):
         with pytest.raises(RuntimeError, match="Apple silicon"):
-            timewarp.check_platform(target, arch)
+            timewarp_module.check_platform(target, arch)
     accel["aarch64"] = "tcg"
     with pytest.raises(RuntimeError, match="Apple silicon"):
-        timewarp.check_platform("rocky9", "aarch64")
+        timewarp_module.check_platform("rocky9", "aarch64")
     # IBT is an x86 feature.
-    assert timewarp.tickless_args("foo") == "foo nohz=on"
+    assert timewarp_module.tickless_args("foo") == "foo nohz=on"
 
 
 def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
     for kind in ("cluster", "vm"):
         t = suite_run.SuiteTarget("c", kind, "v", ["v", "v2"])
-        with pytest.raises(RuntimeError, match="single VM"):
+        with pytest.raises(RuntimeError, match="use a single VM"):
             suite_run.start(
                 t, "r", "sanity", suite_run.RunOptions(timewarp=True)
             )
     vm = VMInfo("v", "", os_id="rocky9")
-    monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
-    monkeypatch.setattr(vm_state.ClusterInfo, "all_names", lambda: ["c"])
+    monkeypatch.setattr(timewarp_module, "check_platform", lambda *a: None)
+    monkeypatch.setattr(ClusterInfo, "all_names", lambda: ["c"])
     monkeypatch.setattr(
-        vm_state.ClusterInfo,
+        ClusterInfo,
         "load",
         lambda name: SimpleNamespace(get_nodes=lambda: [vm]),
     )
-    with pytest.raises(RuntimeError, match="member"):
+    with pytest.raises(RuntimeError, match=r"a node of a cluster \(c\)"):
         timewarp.check_guest(vm)
 
 
@@ -344,15 +434,15 @@ def test_launch_and_interrupt(
     monkeypatch.setattr(suite_run, "_ssh", ssh)
     monkeypatch.setattr(suite_run.vm_claim, "require_all", lambda *a: None)
     build = Mock(side_effect=AssertionError("clock built on default path"))
-    monkeypatch.setattr(timewarp, "build", build)
+    monkeypatch.setattr(timewarp_module, "build", build)
     assert suite_run.cmd_suite_run(_run_args()) == 0
-    assert "guest.py" not in (ssh.calls[-1][2] or "")
+    assert_ordinary(ssh.calls[-1][2] or "")
     assert "tar -xz" not in ssh.calls[-1][1]
 
     ko = tmp_path / "ltvm_timewarp.ko"
     ko.write_bytes(b"module")
     monkeypatch.setattr(timewarp, "check_guest", lambda vm: None)
-    monkeypatch.setattr(timewarp, "build", lambda vm: ko)
+    monkeypatch.setattr(timewarp_module, "build", lambda vm: ko)
     previous = signal.getsignal(signal.SIGTERM)
 
     def interrupt(*args: Any, **kwargs: Any) -> None:
@@ -409,7 +499,7 @@ def test_forked_worker_starts_the_clock_on_the_inherited_mount(
     ko = tmp_path / "ltvm_timewarp.ko"
     ko.write_bytes(b"module")
     monkeypatch.setattr(timewarp, "check_guest", lambda vm: None)
-    monkeypatch.setattr(timewarp, "build", lambda vm: ko)
+    monkeypatch.setattr(timewarp_module, "build", lambda vm: ko)
     exports = "export MOUNT=/mnt/lustre\n"
     suite_run.start(
         vm_target,
@@ -434,14 +524,17 @@ def test_forked_worker_starts_the_clock_on_the_inherited_mount(
 
 
 @pytest.mark.usefixtures("x86_host")
-def test_queue_forks_with_the_clock_and_keeps_templates_apart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("by_default", [True, False])
+def test_queue_forks_with_the_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by_default: bool
 ) -> None:
+    """From the templates of ordinary jobs, if their VMs can have it."""
+    monkeypatch.setattr(timewarp, "by_default", lambda: by_default)
     tree = _tree(tmp_path, {"sanity.sh": "test_1() {\n\ttrue\n}\n"})
     monkeypatch.setattr(suite_fork, "host_problem", lambda: None)
     monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
     monkeypatch.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
-    monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
+    monkeypatch.setattr(timewarp_module, "check_platform", lambda *a: None)
     artifact = tmp_path / "kernel"
     artifact.touch()
     monkeypatch.setattr(
@@ -476,8 +569,8 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
             queue_ops.Ops(cfg, tmp_path),
         )
         keys[clock] = q.forks.template_inputs(job)
-    assert "--timewarp" in keys["timewarp"]["create"]
-    keys["timewarp"]["create"].remove("--timewarp")
+    if not by_default:
+        keys["timewarp"]["create"].remove("--timewarp")
     assert keys["timewarp"] == keys["ordinary"]
 
 
@@ -498,6 +591,8 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert cfg["timewarp"]
     ops = queue_ops.Ops(cfg, tmp_path)
+    assert "--timewarp" not in ops.create_argv("vm")
+    monkeypatch.setattr(timewarp, "by_default", lambda: False)
     assert "--timewarp" in ops.create_argv("vm")
     start = Mock()
     monkeypatch.setattr(suite_run, "start", start)
@@ -524,8 +619,8 @@ def test_mixed_queue_plan(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
     tree = _tree(tmp_path, {"sanity.sh": _script(["1"])})
     args = [
         "suite",
@@ -567,6 +662,7 @@ def test_mixed_queue_plan(
     )
     cfg = json.loads(capsys.readouterr().out)["config"]
     assert cfg["timewarp_shapes"] == ["el10", "el9"]
+    monkeypatch.setattr(timewarp, "by_default", lambda: False)
     ops = queue_ops.Ops(cfg, tmp_path)
     assert "--timewarp" in ops.create_argv("vm", "el9")
     assert "--timewarp" not in ops.create_argv("vm", "single")
@@ -623,13 +719,15 @@ def test_queue_timewarp_vcpus_needs_timewarp(tmp_path: Path) -> None:
         ["--share-disks"],
         ["--disks-from=partner"],
         ["--kernel-args=nohz=off"],
+        ["--no-timewarp"],
+        ["--timewarp", "--no-timewarp"],
     ],
 )
 def test_queue_ineligible_create_options(
     create_opts: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(timewarp.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(timewarp.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
     cfg = {"timewarp": True, "create_opts": create_opts}
     queue_plan.plan_timewarp(cfg, [_job("sanity", ["1"], 5)])
     assert cfg["timewarp_shapes"] == []
@@ -818,6 +916,24 @@ def test_clock_stats_reject_invalid(
         assert suite_run.clock_stats(tmp_path, "r1") == {"incomplete": True}
 
 
+def _unit_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str
+) -> None:
+    units = tmp_path / "units"
+    units.mkdir()
+    for name in names:
+        # As a mask is: a link that leads nowhere here.
+        (units / f"{name}.service").symlink_to(units / "none")
+    monkeypatch.setattr(guest, "UNIT_DIRS", [tmp_path / "missing", units])
+
+
+def _shown(unit: str, active: str, file: str, load: str = "loaded") -> str:
+    return (
+        f"Id={unit}\nLoadState={load}\nActiveState={active}\n"
+        f"UnitFileState={file}\n"
+    )
+
+
 def test_active_masked_sync_refused_before_suspend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -828,13 +944,12 @@ def test_active_masked_sync_refused_before_suspend(
     monkeypatch.setattr(guest, "check_timers", lambda source: None)
     suspend = Mock()
     monkeypatch.setattr(guest, "suspend_sync", suspend)
+    _unit_files(tmp_path, monkeypatch, "chronyd")
     for mask in ("masked", "masked-runtime"):
 
         def command(*args: str) -> str:
-            if args[1] == "list-unit-files":
-                return f"chronyd.service {mask}"
             assert args[1] == "show"
-            return "active"
+            return _shown("chronyd.service", "active", mask)
 
         monkeypatch.setattr(guest, "command", command)
         monkeypatch.setattr(
@@ -1014,40 +1129,103 @@ def test_own_addresses_are_not_external(
     assert guest.external_tcp() is external
 
 
-def test_restore_only_active_services(monkeypatch: pytest.MonkeyPatch) -> None:
+class Systemd:
+    """systemctl, of a guest that has *units*."""
+
+    def __init__(self, units: dict[str, dict[str, bool]]) -> None:
+        self.units = units
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(self, *argv: str) -> str:
+        self.calls.append(argv)
+        op, names = argv[1], [a for a in argv[2:] if a.endswith(".service")]
+        if op == "list-jobs":
+            return ""
+        assert names and "sshd.service" not in names
+        if op == "show":
+            return "\n".join(
+                _shown(
+                    name,
+                    "active" if self.units[name]["active"] else "inactive",
+                    "masked-runtime"
+                    if self.units[name]["masked"]
+                    else "enabled",
+                )
+                for name in names
+            )
+        for name in names:
+            state = self.units[name]
+            if op in ("mask", "unmask"):
+                # Without the latter it reports each link on stderr.
+                assert argv[2:4] == ("--runtime", "--quiet")
+                state["masked"] = op == "mask"
+            else:
+                # As systemd does.
+                assert op == "stop" or not state["masked"]
+                state["active"] = op == "start"
+        return ""
+
+    def changes(self) -> list[tuple[str, ...]]:
+        return [c for c in self.calls if c[1] not in ("show", "list-jobs")]
+
+
+def test_restore_only_active_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     units = {
         "chronyd.service": {"active": True, "masked": False},
         "ntp.service": {"active": False, "masked": True},
+        "ntpd.service": {"active": False, "masked": False},
         "sshd.service": {"active": True, "masked": False},
     }
-
-    def control(*argv: str) -> str:
-        if argv[1] == "list-unit-files":
-            return "\n".join(
-                f"{u} {'masked' if v['masked'] else 'enabled'}"
-                for u, v in units.items()
-            )
-        if argv[1] == "list-jobs":
-            return ""
-        assert argv[-1] != "sshd.service"
-        state = units[argv[-1]]
-        if argv[1] == "show":
-            return "active" if state["active"] else "inactive"
-        if argv[1] in ("mask", "unmask"):
-            assert argv[2] == "--runtime"
-            state["masked"] = argv[1] == "mask"
-        else:
-            state["active"] = argv[1] == "start"
-        return ""
-
-    monkeypatch.setattr(guest, "command", control)
+    _unit_files(tmp_path, monkeypatch, "chronyd", "ntp", "ntpd", "sshd")
+    systemd = Systemd(units)
+    monkeypatch.setattr(guest, "command", systemd)
     saved = guest.sync_units()
+    assert saved == {
+        u: v for u, v in copy.deepcopy(units).items() if u != "sshd.service"
+    }
     guest.suspend_sync()
     assert all(
         v["masked"] and not v["active"] for v in guest.sync_units().values()
     )
+    # One call each: starting systemctl is most of what they cost.
+    assert [c[1] for c in systemd.changes()] == ["mask", "stop"]
+    # As with a second command, while Lustre stays loaded.
+    systemd.calls.clear()
+    guest.suspend_sync()
+    assert not systemd.changes()
     guest.restore_sync(saved)
+    assert [c[1] for c in systemd.changes()] == ["unmask", "start"]
     assert guest.sync_units() == saved
+
+
+def test_a_guest_without_time_services_is_not_asked_for_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unit_files(tmp_path, monkeypatch, "sshd")
+    asked = Mock()
+    monkeypatch.setattr(guest, "command", asked)
+    assert guest.sync_units() == {}
+    guest.suspend_sync()
+    guest.restore_sync({})
+    asked.assert_not_called()
+
+
+def test_an_alias_is_the_service_it_stands_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unit_files(tmp_path, monkeypatch, "chrony", "chronyd", "ntp")
+    blocks = [
+        _shown("chrony.service", "active", "enabled"),
+        _shown("chrony.service", "active", "enabled"),
+        # A link that is left of a package that is gone.
+        _shown("ntp.service", "inactive", "", load="not-found"),
+    ]
+    monkeypatch.setattr(guest, "command", lambda *a: "\n".join(blocks))
+    assert guest.sync_units() == {
+        "chrony.service": {"active": True, "masked": False}
+    }
 
 
 class KernelClock:
@@ -1095,6 +1273,8 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
         ("IPV4", "ipv4"),
         ("STATE", "saved"),
         ("ACTIVE", "active"),
+        ("KEPT", "kept.py"),
+        ("RCU_EXPEDITED", "rcu_expedited"),
     ):
         monkeypatch.setattr(guest, key, tmp_path / name)
     guest.SOURCE.write_text("kvm-clock")
@@ -1133,6 +1313,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(guest, "check_timers", Mock())
     monkeypatch.setattr(guest, "lustre_live", lambda: False)
     monkeypatch.setattr(guest.signal, "signal", Mock())
+    monkeypatch.setattr(guest.signal, "set_wakeup_fd", Mock())
     monkeypatch.setattr(guest.os, "sync", Mock())
     monkeypatch.setattr(guest.time, "time_ns", lambda: 1000)
     monkeypatch.setattr(guest.time, "monotonic_ns", lambda: 100)
@@ -1153,6 +1334,68 @@ def test_enable_resets_the_stopped_service_correction(
     assert (kernel.freq, kernel.tick) == (0, kernel.nominal)
     assert (kernel.offset, kernel.adjust) == (0, 0)
     assert kernel.status == 0x40
+
+
+@guest_side
+@pytest.mark.parametrize("fails", [None, "insmod", "rmmod"])
+def test_grace_periods_are_expedited_for_the_module_only(
+    tmp_path: Path,
+    machine: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    fails: str | None,
+) -> None:
+    rcu = guest.RCU_EXPEDITED
+    rcu.write_text("0\n")
+    command = guest.command
+    seen = []
+
+    def noting(op: str, *args: str) -> str:
+        seen.append((op, rcu.read_text()))
+        if op == fails:
+            raise subprocess.CalledProcessError(1, op)
+        return command(op, *args) if op != "dmesg" else ""
+
+    monkeypatch.setattr(guest, "command", noting)
+    steps = [lambda: guest.enable(tmp_path), lambda: guest.cleanup(tmp_path)]
+    for step, op in zip(steps, ("insmod", "rmmod")):
+        with (
+            pytest.raises(subprocess.CalledProcessError)
+            if op == fails
+            else contextlib.nullcontext()
+        ):
+            step()
+        assert (op, "1") in seen
+        assert rcu.read_text() == "0\n"
+        if op == fails:
+            break
+    if fails:
+        assert "rcu_expedited" not in json.loads(guest.STATE.read_text())
+
+
+@guest_side
+def test_a_reset_ends_what_a_killed_one_expedited(
+    tmp_path: Path, machine: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rcu = guest.RCU_EXPEDITED
+    rcu.write_text("0\n")
+    command = guest.command
+    monkeypatch.setattr(guest, "restore_rcu", Mock())
+    guest.enable(tmp_path)
+    assert rcu.read_text() == "1"
+    monkeypatch.undo()
+    for key, name in (
+        ("SOURCE", "clocksource"),
+        ("PARAMS", "params"),
+        ("IPV4", "ipv4"),
+        ("STATE", "saved"),
+        ("ACTIVE", "active"),
+        ("RCU_EXPEDITED", "rcu_expedited"),
+    ):
+        monkeypatch.setattr(guest, key, tmp_path / name)
+    monkeypatch.setattr(guest, "command", command)
+    monkeypatch.setattr(guest, "lustre_live", lambda: True)
+    guest.reset_clock()
+    assert rcu.read_text() == "0\n"
 
 
 @guest_side
@@ -1247,14 +1490,14 @@ def test_teardown(
         (tmp_path / "clock-stop").touch()
         return child
 
-    def send_term(_: float) -> None:
+    def send_term(alarm: guest.Alarm, seconds: float) -> None:
         assert (tmp_path / "clock-stopped").exists()
         assert not child.wait.called
         machine.assert_not_called()
         assert guest.STATE.exists()
         handlers[signal.SIGTERM](signal.SIGTERM, None)
 
-    monkeypatch.setattr(guest.time, "sleep", send_term)
+    monkeypatch.setattr(guest.Alarm, "wait", send_term)
     monkeypatch.setattr(guest.subprocess, "Popen", start)
     if failure:
         monkeypatch.setattr(
@@ -1279,6 +1522,7 @@ def test_cancel_before_activation(
     monkeypatch.setattr(guest, "PARAMS", tmp_path / "missing")
     monkeypatch.setattr(guest, "ACTIVE", tmp_path / "active")
     monkeypatch.setattr(guest.signal, "signal", Mock())
+    monkeypatch.setattr(guest.signal, "set_wakeup_fd", Mock())
     (tmp_path / "ltvm_timewarp.ko").touch()
     (tmp_path / "clock-stop").touch()
     monkeypatch.setattr(guest, "STATE", tmp_path / "state")
@@ -1355,8 +1599,8 @@ def test_queue_timeout(
 
 
 def test_shared_disks(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
-    with pytest.raises(RuntimeError, match="shared data disks"):
+    monkeypatch.setattr(timewarp_module, "check_platform", lambda *a: None)
+    with pytest.raises(RuntimeError, match="shares its data disks"):
         timewarp.check_guest(VMInfo("vm", "", disks_from="another"))
 
 
@@ -2374,7 +2618,6 @@ def test_launch_refuses_live_suite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timewarp: bool
 ) -> None:
     monkeypatch.setattr(suite_run, "SUITE_ROOT", str(tmp_path))
-    monkeypatch.setattr(suite_run, "_CHECK_CLOCK", ":")
     old = tmp_path / "old"
     old.mkdir()
     script = old / "run.sh"
@@ -2474,6 +2717,8 @@ def test_detached_timewarp_collect_infers_mode(
     monkeypatch.setattr(suite_run.vm_claim, "require_all", lambda *a: None)
     monkeypatch.setattr(suite_run, "_require_up", lambda *a: None)
     monkeypatch.setattr(suite_run, "start", Mock())
+    warp = SimpleNamespace(asked=True)
+    monkeypatch.setattr(suite_run, "_run_warped", lambda *a: warp)
     assert suite_run.cmd_suite_run(_run_args(timewarp=True)) == 0
     output = capsys.readouterr()
     run_id = output.out.strip()
@@ -2936,9 +3181,7 @@ def test_disk_timeout_names_the_disk_script(
 
     monkeypatch.setattr(deploy, "run_ssh", timeout)
     with pytest.raises(vm_net.SshTimeout) as e:
-        deploy.configure_test_disks(
-            "192.0.2.1", 1, 1, before=suite_run._CHECK_CLOCK
-        )
+        deploy.configure_test_disks("192.0.2.1", 1, 1, before=timewarp.NOT_ON)
     assert "/run/ltvm-timewarp" not in str(e.value)
     assert "VM disk configuration" in str(e.value)
 
@@ -3238,7 +3481,7 @@ def test_supervise_stops_clock_at_budget(
     monkeypatch.setattr(guest, "reap_orphans", Mock())
     ticks = []
 
-    def sleep(_: float) -> None:
+    def wait(alarm: guest.Alarm, seconds: float) -> None:
         ticks.append(1)
         if (tmp_path / "clock-stopped").exists():
             # Ordinary time from here: the queue's deadline or the test ends it.
@@ -3255,7 +3498,7 @@ def test_supervise_stops_clock_at_budget(
     monkeypatch.setattr(
         guest.time, "clock_settime_ns", lambda _, ns: wall.__setitem__(0, ns)
     )
-    monkeypatch.setattr(guest.time, "sleep", sleep)
+    monkeypatch.setattr(guest.Alarm, "wait", wait)
     assert guest.supervise(tmp_path, ["auster"], 1000) == 0
     assert (tmp_path / "clock-stop").exists()
     assert (tmp_path / "clock-stopped").exists()
@@ -3265,7 +3508,7 @@ def test_supervise_stops_clock_at_budget(
         "skipped_ns": 1000 * S,
     }
     assert stats["guard"]["budget_ns"] == 1000 * S
-    assert "conf-sanity test 109a skipped its budget" in capsys.readouterr().out
+    assert "conf-sanity test 109a skipped its budget" in capsys.readouterr().err
     # The insmod fake starts at 20 ns; the guard allowed 400 s of setup
     # and then 1000 s in 109a, and the deferred cleanup kept the record.
     assert stats["skipped_ns"] == 1400 * S + 20

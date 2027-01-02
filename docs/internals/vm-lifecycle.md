@@ -209,7 +209,10 @@ boot, so a parameter whose last occurrence wins (`crashkernel=`) takes
 the user's value.  `root=`, `console=` and `fc_*` are refused: the VM
 boots and logs through ltvm's values, and rc.local configures the guest
 from `fc_*`.  Fixed at create time like the disks; `cluster create`
-applies it to every node.
+applies it to every node.  A single VM also has what timewarp needs there
+(`nohz=on`, `ibt=off` on x86_64), unless `--no-timewarp` or its own
+arguments say otherwise.  `TIMEWARP=1` in the `.info` file is the switch
+that `ltvm vm timewarp` sets; the line is there only while it is on.
 
 ## NMI
 

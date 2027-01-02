@@ -104,7 +104,7 @@ A suite run:
 
 ## Timewarp
 
-Timewarp may skip time only while nothing outside the VM is pending, so
+[Timewarp](TIMEWARP.md) may skip time only while nothing outside the VM is pending, so
 an open TCP connection to another host holds the clock. It used to
 treat two different addresses of the VM itself as another host. With two
 NICs, Lustre's own connections then held the clock for the whole run.

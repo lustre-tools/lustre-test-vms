@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import quick_mount, real_nids
+from . import quick_mount, real_nids, timewarp, timewarp_nodes
 from .completion import complete_vms
 from .deploy import FSTYPES
 from .vm_cluster import IP_FAMILIES, MDT_PLACEMENTS
@@ -43,6 +43,8 @@ MOUNT_OPTIONS: tuple[Option, ...] = (
     quick_mount.OPTION,
     real_nids.OPTION,
 )
+# Beside them, as an unmount takes these too, and a cluster's neither.
+TIMEWARP_OPTIONS = timewarp.options("the mount or unmount")
 
 
 DEPLOY_OPTIONS: tuple[Option, ...] = (
@@ -236,6 +238,7 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
         "second), or consecutive (each host's MDTs in a run).  Kept by "
         "later deploys; default round-robin.",
     ),
+    *timewarp.options("the mount at its end", "the mount"),
 )
 
 # A deploy to one of them takes every option above, or this is why not.
@@ -244,6 +247,8 @@ CLUSTER_WHITEOUTS = {
     "knows only disks and files",
     "ram_ost_size": "it goes with --ram-osts",
     "ram_mdt": "it goes with --ram-osts",
+    "timewarp": timewarp_nodes.WHY,
+    "timewarp_budget": "it goes with --timewarp",
 }
 VM_WHITEOUTS = {
     "image_lustre": "`create` and `llmount` run it as it is",

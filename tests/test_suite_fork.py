@@ -2076,11 +2076,18 @@ def test_one_small_shape_keeps_its_mounted_template():
 
 
 @pytest.mark.usefixtures("x86_host")
-def test_time_warp_and_larger_queue_disks_stay_off_the_base():
+def test_what_makes_another_machine_stays_off_the_base(monkeypatch):
     shapes = {"mgt": _single(mgs=1), "osts8": _single(osts=8)}
-    for cfg in ({"timewarp_shapes": ["mgt"]}, {"disk_size": "1G"}):
+    warp = {"timewarp_shapes": ["mgt"]}
+    jobs, _ = _planned(shapes, list(shapes), **warp)
+    assert all(j.fork_base for j in jobs)
+    for cfg in ({**warp, "timewarp_vcpus": 2}, {"disk_size": "1G"}):
         jobs, _ = _planned(shapes, list(shapes), **cfg)
         assert not any(j.fork_base for j in jobs)
+    # Then only create --timewarp makes a VM that has it.
+    monkeypatch.setattr(suite_fork.timewarp, "by_default", lambda: False)
+    jobs, _ = _planned(shapes, list(shapes), **warp)
+    assert not any(j.fork_base for j in jobs)
 
 
 @pytest.mark.usefixtures("x86_host")
