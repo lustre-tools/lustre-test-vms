@@ -38,6 +38,10 @@ def _die_on_stdout(msg: str, code: int = EXIT_ERROR) -> NoReturn:
 def cmd_exec(args: argparse.Namespace) -> int:
     if not args.exec_command:
         _die_on_stdout("vm exec requires a command to run")
+    if (first := args.exec_command[0]).startswith("-"):
+        _die_on_stdout(
+            f"vm exec: options go before the VM's name, not after it: {first}"
+        )
     vm_claim.require(args.name, "run commands on")
     use_json = bool(getattr(args, "json", False))
     command = remote_command(args.exec_command)
@@ -122,7 +126,10 @@ def exec_on(
     try:
         r = warp.run(command, timeout, stream=stream) if warp else None
         if r is None:
-            r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
+            # The command gets our standard input.
+            r = run_ssh(
+                vm.ssh_host, command, timeout=timeout, stream=stream, stdin=0
+            )
     except subprocess.TimeoutExpired:
         return gave_up(EXIT_TIMEOUT, f"timeout after {timeout}s")
     hint = _connection_lost_hint(vm.name, r.returncode, r.stderr)

@@ -1840,6 +1840,14 @@ class TestCmdExec:
         assert rc == 1
         assert "requires a command" in capsys.readouterr().err
 
+    def test_an_option_after_the_name_is_no_command(
+        self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """bash took it for options of its own."""
+        args = self._args("x-none", ["--timewarp", "--", "sleep", "9"])
+        assert _run(vm_exec.cmd_exec, args) == 1
+        assert "before the VM's name" in capsys.readouterr().err
+
     def test_not_running_returns_unreachable(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

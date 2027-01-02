@@ -406,6 +406,13 @@ def _no_copy_session(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_guest_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A command goes over ssh, which the tests fake, and not to the agent
+    of a VM of this machine that has the address a test made up."""
+    monkeypatch.setattr("ltvm_pkg.vm_net.agent_connection", _returns(None))
+
+
+@pytest.fixture(autouse=True)
 def _no_power_service(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cluster deploy and a start run a service of their own on the
     bridge, and give the guests its address over ssh."""

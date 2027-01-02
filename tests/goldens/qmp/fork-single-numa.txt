@@ -58,7 +58,7 @@ QEMU
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/tpl.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
-  user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,ipv6=off,dhcpstart=10.77.0.15,hostfwd=tcp:127.0.0.1:40001-10.77.0.15:22,guestfwd=tcp:10.77.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl
+  user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,ipv6=off,dhcpstart=10.77.0.15,hostfwd=tcp:127.0.0.1:40001-10.77.0.15:22,hostfwd=tcp:127.0.0.1:40002-10.77.0.15:10022,guestfwd=tcp:10.77.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork tpl
   -device
   virtio-net-pci,netdev=net0,mac=AA:FC:00:4f:2a:fc,romfile=,speed=100000,duplex=full
   -daemonize
@@ -191,7 +191,7 @@ os.execvp(sys.argv[1], sys.argv[1:])
   -drive
   id=rootfs,file=@ROOT@/vms/overlays/wrk.qcow2,format=qcow2,if=none,discard=unmap,cache=unsafe,file.drop-cache=off,file.inline-max=65536,backing.file.drop-cache=off,backing.file.inline-max=65536
   -netdev
-  user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,ipv6=off,dhcpstart=10.77.0.15,hostfwd=tcp:127.0.0.1:40002-10.77.0.15:22,guestfwd=tcp:10.77.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk
+  user,id=net0,restrict=on,net=10.77.0.0/24,host=10.77.0.2,ipv6=off,dhcpstart=10.77.0.15,hostfwd=tcp:127.0.0.1:40003-10.77.0.15:22,hostfwd=tcp:127.0.0.1:40004-10.77.0.15:10022,guestfwd=tcp:10.77.0.4:8080-cmd:/usr/bin/env PYTHONPATH=@LTVM@ @PYTHON@ -m ltvm_pkg.power_api fork wrk
   -device
   virtio-net-pci,netdev=net0,mac=02:03:03:03:03:03,romfile=,speed=100000,duplex=full
   -daemonize

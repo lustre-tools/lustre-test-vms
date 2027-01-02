@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
-from . import bridge_addresses, rootless, vm_state
+from . import bridge_addresses, guest_commands, rootless, vm_state
 from .lockfiles import lock_file
 from .nic_allocation import alloc_vm_addresses as alloc_vm_addresses
 from .nic_allocation import nic_network_problem as nic_network_problem
@@ -196,6 +197,59 @@ def sshpass_ssh_argv(
         f"root@{ip}",
         command,
     ]
+
+
+# What the connection to a guest's command agent may take, each of connecting
+# and its first word.  After that ssh gets to try, and to say what is wrong.
+_AGENT_TIMEOUT = 2.0
+
+
+def _agent_address(host: str) -> tuple[str, int, str] | None:
+    """The address of the agent of guest_commands.py in the VM with the
+    ssh_host *host*, and the ssh host key that the guest has to have, or ""
+    for any.  None if there cannot be one: for a node on another host, whose
+    agent answers to that host only."""
+    from . import remote_host
+
+    if not host.startswith("ltvm-fork/"):
+        ip, via = remote_host.split(host)
+        return None if via else (ip, guest_commands.PORT, "")
+    try:
+        vm = VMInfo.load(host.removeprefix("ltvm-fork/"))
+        # The port may be another fork's by now, which ssh would notice too.
+        key = vm.fork_key_path.read_text().split()[2] if vm.fork_mb else ""
+    except (OSError, VMNotFound):
+        return None
+    return ("127.0.0.1", vm.command_port, key) if vm.command_port else None
+
+
+def agent_connection(
+    host: str, timeout: float = _AGENT_TIMEOUT
+) -> socket.socket | None:
+    """A connection for one command to the agent in a VM, or None: one made
+    by an older ltvm has none until its next start, and then ssh will do."""
+    where = _agent_address(host)
+    if where is None:
+        return None
+    return guest_commands.connect(*where, min(_AGENT_TIMEOUT, timeout))
+
+
+def command_argv(
+    host: str, command: str | None, *, extra_opts: list[str] | None = None
+) -> list[str]:
+    """argv of a process that runs *command* on a VM, as sshpass_ssh_argv()
+    has it but without an ssh login where the VM's agent answers.  Without
+    a command it is for rsync -e, which adds the host and the command."""
+    where, conn = _agent_address(host), agent_connection(host)
+    if where is not None and conn is not None:
+        conn.close()
+        ip, port, key = where
+        argv = [sys.executable, "-I", "-S", guest_commands.__file__]
+        # It looks at the key again: the port may change hands meanwhile.
+        argv += [ip, str(port), key or "-"]
+        return argv if command is None else [*argv, f"root@{ip}", command]
+    argv = sshpass_ssh_argv(host, command or "", extra_opts=extra_opts)
+    return argv if command is not None else argv[:-3]
 
 
 def sshpass_scp_argv(
@@ -1009,14 +1063,20 @@ def run_ssh(
     command: str,
     timeout: float = 120,
     *,
-    stdin: str | None = None,
+    stdin: str | int | None = None,
     stream: IO[str] | None = None,
     retry_connect: bool = True,
     extra_opts: Sequence[str] = (),
     start_new_session: bool = False,
+    login: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run a command on a VM via SSH with timeout, and *stdin* as its
-    standard input.
+    """Run a command on a VM with timeout, and *stdin* as its standard
+    input: text, or 0 for our own.
+
+    The VM's agent runs it where there is one, in a few ms
+    (guest_commands.py).  Otherwise, or with *login*, which is for finding
+    out whether ssh works, an ssh login does, which takes 0.1 s or more.
+    What is said here of ssh goes for both.
 
     Output is captured unless *stream* is given: the remote stdout then
     goes to *stream* and its stderr to ours as it is written, and the
@@ -1032,11 +1092,17 @@ def run_ssh(
     *extra_opts* win over the limits here on a login and on a dead guest:
     ssh takes the first of each option.
     """
-    if stream is None and (session := open_session(ip)) is not None:
+    if (
+        stream is None
+        and not isinstance(stdin, int)
+        and (session := open_session(ip)) is not None
+    ):
         return session.run(command, timeout, stdin=stdin)
+    if not login and (conn := agent_connection(ip, timeout)) is not None:
+        return _run_by_agent(conn, ip, command, timeout, stdin, stream)
     # Any bytes the guest prints must do, as they do in an open session.
     how: dict[str, Any] = {"timeout": timeout, "errors": "replace"}
-    if stdin is not None:
+    if isinstance(stdin, str):
         how["input"] = stdin
     if start_new_session:
         how["start_new_session"] = True
@@ -1074,6 +1140,60 @@ def run_ssh(
     if stream is not None and r.stderr:
         print(r.stderr, end="", file=sys.stderr)
     return r
+
+
+def _run_by_agent(
+    conn: socket.socket,
+    ip: str,
+    command: str,
+    timeout: float,
+    stdin: str | int | None,
+    stream: IO[str] | None,
+) -> subprocess.CompletedProcess:
+    """run_ssh(), with the same results, over a connection to the agent."""
+    out: int | bytearray = bytearray()
+    err: int | bytearray = bytearray()
+    if stream is not None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        out, err = stream.fileno(), sys.stderr.fileno()
+    lost = ""
+    try:
+        rc = guest_commands.run(
+            conn,
+            command,
+            stdin=stdin if isinstance(stdin, int) else (stdin or "").encode(),
+            stdout=out,
+            stderr=err,
+            timeout=timeout,
+        )
+    except guest_commands.TimedOut:
+        raise SshTimeout(
+            ip, command, timeout, _bytes(out), _bytes(err)
+        ) from None
+    except guest_commands.Lost:
+        rc = 255
+        lost = f"Connection to {ip} closed by remote host.\n"
+    except BrokenPipeError:
+        # Whoever read our output has gone, and would end ssh as well.
+        rc = 128 + signal.SIGPIPE
+    if stream is None:
+        return subprocess.CompletedProcess(
+            command, rc, _text(out), _text(err) + lost
+        )
+    if lost:
+        print(lost, end="", file=sys.stderr)
+    return subprocess.CompletedProcess(command, rc, None, lost or None)
+
+
+def _bytes(captured: int | bytearray) -> bytes | None:
+    return None if isinstance(captured, int) else bytes(captured)
+
+
+def _text(captured: int | bytearray) -> str:
+    """As subprocess makes it: any bytes will do, and lines end in \\n."""
+    text = (_bytes(captured) or b"").decode(errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 class SshFailed(RuntimeError):
@@ -1120,7 +1240,8 @@ def provision_vm_ssh(
 
     1. wait_for_ssh
     2. register_ssh_name (/etc/hosts + ~/.ssh/config)
-    3. deploy_ssh_key (invoking user's pubkey)
+    3. install_agent
+    4. deploy_ssh_key (invoking user's pubkey)
 
     `register_before_wait` flips the first two steps: cmd_start wants
     /etc/hosts populated even if wait_for_ssh times out, so the user
@@ -1128,6 +1249,7 @@ def provision_vm_ssh(
     """
     if vm.fork_ram:
         wait_for_ssh(vm.ssh_host, timeout, vm=vm)
+        install_agent(vm.ssh_host)
         return
     if register_before_wait:
         register_ssh_name(vm.name, vm.ip)
@@ -1135,7 +1257,34 @@ def provision_vm_ssh(
     else:
         wait_for_ssh(vm.ip, timeout, vm=vm)
         register_ssh_name(vm.name, vm.ip)
+    install_agent(vm.ip)
     deploy_ssh_key(vm.ip)
+
+
+def install_agent(host: str) -> None:
+    """Put the agent of guest_commands.py into a VM that has none or an
+    older one.  Commands go over ssh where that fails."""
+    conn = agent_connection(host)
+    if conn is not None:
+        conn.close()
+        return
+    path = guest_commands.PROGRAM + ".new"
+    try:
+        r = run_ssh(
+            host,
+            f"mkdir -p {os.path.dirname(path)} && cat > {path} && "
+            # The shell would run the last command in its own place, and
+            # its environment is what --install reads.
+            f"python3 -I -S {path} --install $$ || exit 1",
+            stdin=Path(guest_commands.__file__).read_text(),
+            timeout=30,
+            retry_connect=False,
+            login=True,
+        )
+        if r.returncode:
+            log.debug("%s: no command agent: %s", host, _one_line(r.stderr))
+    except subprocess.TimeoutExpired as e:
+        log.debug("%s: no command agent: %s", host, e)
 
 
 # ssh stops before connecting with these, so waiting cannot help.
@@ -1327,7 +1476,9 @@ def wait_for_ssh(
             # retry_connect=False: this loop is the retry.  run_ssh's own
             # backoff (2+5+10s) slept through the moment sshd came up, on
             # every probe a booting guest refused.
-            r = run_ssh(ip, "true", timeout=timeout, retry_connect=False)
+            r = run_ssh(
+                ip, "true", timeout=timeout, retry_connect=False, login=True
+            )
             if r.returncode == 0:
                 return
             err = _one_line(r.stderr or "")

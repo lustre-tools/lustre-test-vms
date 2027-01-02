@@ -1,4 +1,6 @@
 artifacts/
+# Results of a suite run from here
+/ltvm-suite/
 *.pyc
 __pycache__/
 .venv/

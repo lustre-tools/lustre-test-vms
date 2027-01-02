@@ -733,7 +733,7 @@ class TestTheNodesAreWatched:
 
         monkeypatch.setattr(lustre_mount._NodeWatch, "run", _WATCH_RUN)
         monkeypatch.setattr(lustre_mount._NodeWatch, "run_all", _WATCH_RUN_ALL)
-        monkeypatch.setattr(lustre_mount, "sshpass_ssh_argv", argv)
+        monkeypatch.setattr(lustre_mount, "command_argv", argv)
         monkeypatch.setattr(lustre_mount, "is_running", lambda vm: self.running)
 
     def _panic(self) -> str:

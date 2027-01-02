@@ -207,9 +207,11 @@ def test_without_a_console_it_is_asked(
         timewarp_module.remote_host, "host_of", lambda vm: "there"
     )
     monkeypatch.setattr(timewarp_module, "LOOKS", (0.1,))
-    r = _warp().run("sleep 0.6; printf end", 60)
+    go = tw.top / "go"
+    # The command ends once it has been asked twice.
+    tw.instead = lambda script: go.touch() if len(tw.scripts) > 2 else None
+    r = _warp().run(f"until [ -e {go} ]; do sleep 0.05; done; printf end", 60)
     assert (r.returncode, r.stdout) == (0, "end")
-    assert len(tw.scripts) > 2
 
 
 @guest_side

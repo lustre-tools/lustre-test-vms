@@ -37,10 +37,10 @@ from .vm_net import (
     SSH_KEEPALIVE_OPTS,
     SshFailed,
     SshTimeout,
+    command_argv,
     fork_source_ssh,
     run_ssh,
     ssh_never_connected,
-    sshpass_ssh_argv,
 )
 from .vm_state import (
     VMInfo,
@@ -162,7 +162,7 @@ def _stream_tree_once(
         tar_argv.append("--exclude=./lib/modules")
     # Never ship ltvm's own build bookkeeping into the VM's /.
     tar_argv += ["--exclude=./.ltvm-*", "."]
-    ssh_argv = sshpass_ssh_argv(
+    ssh_argv = command_argv(
         vm.ssh_host,
         "tar xzf - -C / --keep-directory-symlink --no-same-owner",
         extra_opts=["-o", "ConnectTimeout=5", *SSH_KEEPALIVE_OPTS],

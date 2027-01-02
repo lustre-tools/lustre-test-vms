@@ -195,7 +195,7 @@ class GuestSession:
             f"exec python3 -I -S -c {shlex.quote(_BOOT)}"
         )
         self.proc = subprocess.Popen(
-            vm_net.sshpass_ssh_argv(
+            vm_net.command_argv(
                 host,
                 command,
                 extra_opts=[
