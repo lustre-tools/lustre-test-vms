@@ -394,15 +394,15 @@ ltvm start|stop|destroy <name>  VM power / removal (start takes --wait)
 ltvm list                       Show all VMs
 ltvm export <vm|cluster>        Print a portable setup as JSON
 ltvm import [file|URL|-]        Create a fresh setup (default: stdin)
-ltvm claim|release <vm>...      Claim VMs for this session, or let them go
+ltvm claim|release <name>...    Claim VMs for this session, or let them go
 ltvm host capacity              What this host would admit now
 ltvm deploy-lustre <vm>         Deploy Lustre into a running VM
 ltvm make-install               Build + install Lustre onto THIS machine
                                 (run inside an ltvm VM or cloud node)
 ltvm make-uninstall             Remove what make-install put here
 ltvm make-reinstall             make-uninstall + make-install
-ltvm llmount <vm>               Mount Lustre in a VM
-ltvm llumount <vm>              Unmount (same as llmount --cleanup)
+ltvm llmount <name>             Mount Lustre in a VM
+ltvm llumount <name>            Unmount (same as llmount --cleanup)
 ltvm suite      <action> ...    Run Lustre test suites on VMs or clusters
                                 (run, status, collect, queue, flake, dial,
                                 timings, waits)
@@ -539,6 +539,8 @@ ltvm cluster create <name> [TARGET] <roles:vm[:disks[:osts]]> ...
 ltvm cluster destroy <name>...  Destroy clusters and every node
 ltvm cluster start <name>...    Start every node, as `ltvm start` does
 ltvm cluster stop <name>...     Stop every node
+ltvm cluster set <name> ...     Change every node of a stopped cluster, as
+                                `ltvm vm set` does one VM
 ltvm cluster deploy <name>      Build + deploy Lustre to every node
                                 (--image-lustre: run the images' own)
 ltvm cluster llmount <name>     Mount Lustre across the cluster
@@ -565,6 +567,12 @@ and accepts `--force`/`--yes` anyway. `cluster llmount` and `cluster
 deploy --mount` run llmount.sh from the first client node (the MGS node
 when there is no client), the node the generated `cfg/local.sh` treats
 as local.
+
+`ltvm start`, `stop`, `claim`, `release`, `llmount` and `llumount` take a
+cluster's name too, for all its nodes.  If a VM has the same name they
+mean the VM, and the `cluster` commands mean the cluster; a create that
+makes such a pair says so.  `ltvm destroy` removes VMs only, and names
+`ltvm cluster destroy` for a cluster.
 
 On Linux x86_64 with fork-capable KVM QEMU, `cluster create` boots
 matching local Rocky 9 nodes once per disk layout. Each node resumes

@@ -12,17 +12,13 @@ import re
 import shlex
 import subprocess
 import sys
-import tempfile
-import threading
 import uuid
-from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import (
-    host_dump,
     interrupts,
     node_state,
     numa_dist,
@@ -32,11 +28,11 @@ from . import (
     vm_net,
     whpx_create,
 )
-from .admission import room_for
 from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
     host_node_problem,
+    is_running,
     shared_numa_problem,
 )
 from .vm_net import (
@@ -44,14 +40,11 @@ from .vm_net import (
     SSH_OPTS,
     nic_network_problem,
     run_ssh,
-    ssh_wait_budget,
-    ssh_wait_cap,
     sshpass_argv,
 )
 from .vm_options import VMOptions
 from .vm_owner import resolve_owner_id
 from .vm_state import (
-    CLUSTER_SSH_TIMEOUT,
     DEFAULT_TARGET,
     MDT_PLACEMENTS,
     SHARED_DISK_CACHE,
@@ -61,11 +54,11 @@ from .vm_state import (
     ClusterNotFound,
     VMInfo,
     VMNotFound,
-    cluster_ssh_timeout,
     default_disk_cache,
     lustre_libdir,
     mdt_layout,
     remote_dir,
+    warn_of_namesake,
 )
 
 # Guest helpers that local.sh names: POWER_DOWN/POWER_UP and ZPOOL.
@@ -680,80 +673,40 @@ def generate_local_sh(
 # ── cluster commands ─────────────────────────────────────
 
 
-def _create_one_node(
+def _node_vm(
     node: ClusterNode,
-    options: VMOptions,
-    *,
-    host: str = "",
-    boot: Path | None = None,
-    creation_id: str = "",
-    wait_seconds: int = 0,
-) -> tuple[str, int, str]:
-    """Create a single cluster VM via ltvm subprocess.
+    common: VMOptions,
+    options: _NodeOptions,
+    placement: _Placement,
+    shared: set[str],
+    creation_id: str,
+) -> VMOptions:
+    """What the VM of *node* is made with: what every node has in *common*,
+    and its own.  A partner attaches the disks of a node in *shared*."""
+    from .vm_commands import _size_label
 
-    *options* are this node's, except for what follows from its roles and
-    disks, which is settled here.
-
-    With *host*, the VM is created by ltvm on that host, over ssh, as
-    root there when it has a passthrough NIC.
-
-    Returns (node_name, returncode, combined_output).
-    Running via subprocess avoids threading issues with shared print/state
-    inside cmd_create, and lets all nodes boot concurrently.
-    """
-    own = dataclasses.replace(
-        options,
+    vm = dataclasses.replace(
+        common,
         require_new=True,
         creation_id=creation_id,
+        target=options.target_of(node.name),
+        kernel=options.kernel_of(node.name),
+        variant=options.variant_of(node.name),
+        nic=(*common.nic, *placement.nics.get(node.name, [])),
+        nvme=tuple(_size_label(size) for size in options.nvme[node.name]),
         mdt_disks=node.mdt_slots,
         ost_disks=node.ost_disks,
-        ost_pi=options.ost_pi if node.ost_disks else "",
+        ost_pi=common.ost_pi if node.ost_disks else "",
+        share_disks=node.name in shared,
         disks_from=node.failover_for,
-        p2pmem=options.p2pmem if node.is_client else "",
+        p2pmem=common.p2pmem if node.is_client else "",
     )
-    if node.failover_for and not own.nvme:
+    if node.failover_for and not vm.nvme:
         # It makes no disks: a partner attaches its primary's.
-        own = dataclasses.replace(
-            own, disk_dir="", disk_cache="", disk_prealloc=""
+        vm = dataclasses.replace(
+            vm, disk_dir="", disk_cache="", disk_prealloc=""
         )
-    # No `sudo` prefix when already root: cluster create requires root, so
-    # a nested sudo would reset SUDO_USER to "root" in the child and the
-    # child's ~/.ssh bookkeeping would target root's home instead of the
-    # invoking user's.  (On macOS that is a hard failure -- root's home is
-    # /var/root and /root is on the read-only system volume.)
-    cmd = ["create", node.name, *own.argv()]
-    if wait_seconds:
-        cmd += ["--wait", str(wait_seconds)]
-    if host:
-        env = {
-            "LTVM_SSH_TIMEOUT_DEFAULT": str(CLUSTER_SSH_TIMEOUT),
-            **remote_host.ssh_timeout_env(),
-        }
-        cmd = remote_host.host_ltvm_argv(host, cmd, env=env, tied=True)
-    else:
-        cmd = _sudo_prefix() + [*_ltvm(), *cmd]
-        if boot is not None:
-            from .vm_fork import CLUSTER_BOOT
-
-            cmd = ["env", f"{CLUSTER_BOOT}={boot}", *cmd]
-
-    try:
-        r = _run_prefixed(
-            cmd,
-            node.name,
-            timeout=_node_create_timeout(_node_arch(own.target, own.arch))
-            + wait_seconds,
-            tied=bool(host),
-        )
-    except subprocess.TimeoutExpired as e:
-        # See _write_cluster_local_sh: don't propagate out of the parallel
-        # executor; report the failure via the (name, rc, output) tuple
-        # so the cluster create driver can summarise per-node failures.
-        return node.name, 1, f"create timed out after {e.timeout}s"
-    combined = r.stdout
-    if r.stderr:
-        combined = combined + r.stderr if combined else r.stderr
-    return node.name, r.returncode, combined.rstrip("\n")
+    return vm
 
 
 def _placement(
@@ -922,40 +875,6 @@ def _placement(
     return node_hosts, node_nics, addrs, ib_addrs
 
 
-def _destroy_created(
-    nodes: list[ClusterNode], node_hosts: dict[str, str], creation_id: str
-) -> list[str]:
-    """A failed create can leave a partial VM. Only undo this attempt."""
-    left = []
-    for node in sorted(nodes, key=lambda n: not n.failover_for):
-        host = node_hosts.get(node.name, "")
-        args = ["destroy", node.name, "--if-creation-id", creation_id]
-        cmd = (
-            remote_host.host_ltvm_argv(host, args)
-            if host
-            else _sudo_prefix() + [*_ltvm(), *args]
-        )
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode == 0:
-            if host:
-                with contextlib.suppress(VMNotFound):
-                    mirror = VMInfo.load(node.name)
-                    if (
-                        mirror.remote_host == host
-                        and mirror.creation_id == creation_id
-                    ):
-                        remote_host.drop_record(node.name)
-            continue
-        left.append(node.name)
-        where = f" on {host}" if host else ""
-        print(
-            f"warning: failed to destroy VM '{node.name}'{where} during "
-            f"cleanup: {(r.stderr or r.stdout).strip()[-300:]}",
-            file=sys.stderr,
-        )
-    return left
-
-
 def _preflight_hosts(
     nodes: list[ClusterNode],
     node_hosts: dict[str, str],
@@ -1097,140 +1016,11 @@ def _node_step(
     return node.name, r.returncode, (r.stdout + r.stderr).strip()
 
 
-class _Creates:
-    """The node creates under way, so that an interrupt can end them."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.procs: dict[subprocess.Popen[str], bool] = {}
-        self.stopping = False
-
-    @contextlib.contextmanager
-    def running(
-        self, proc: subprocess.Popen[str], tied: bool
-    ) -> Iterator[None]:
-        with self.lock:
-            self.procs[proc] = tied
-            late = self.stopping
-        if late:
-            self.stop()
-        try:
-            yield
-        finally:
-            with self.lock:
-                self.procs.pop(proc, None)
-
-    @contextlib.contextmanager
-    def ended_by_interrupt(self) -> Iterator[None]:
-        """For inside a pool, which waits for its creates when left."""
-        self.stopping = False
-        try:
-            yield
-        except KeyboardInterrupt:
-            self.stop()
-            raise
-
-    def stop(self) -> None:
-        """Have every create undo itself: a local one on SIGTERM, one on
-        another host (*tied*) when its stdin closes."""
-        with self.lock:
-            self.stopping = True
-            procs = dict(self.procs)
-        for proc, tied in procs.items():
-            with contextlib.suppress(OSError):
-                if tied and proc.stdin is not None:
-                    proc.stdin.close()
-                else:
-                    proc.terminate()
-
-
-_creates = _Creates()
-
-
-def _run_prefixed(
-    cmd: list[str], name: str, *, timeout: float, tied: bool = False
-) -> subprocess.CompletedProcess[str]:
-    """Run a node's child command, echoing each line it writes as
-    ``  <name>: <line>`` as it comes, and return its whole output.
-
-    Captured to the end, a five-node create printed nothing for minutes
-    while the nodes booted, so a redirected log could not show which
-    one was slow.  Raises TimeoutExpired, having killed the child, past
-    ``timeout``.  *tied*: a create on another host
-    (remote_host.host_ltvm_argv), which ends when its stdin does.
-    """
-    # The children wait for ssh as long as cluster_ssh_timeout() says,
-    # unless the user set LTVM_SSH_TIMEOUT, which they inherit as is.
-    env = dict(
-        os.environ,
-        PYTHONUNBUFFERED="1",
-        LTVM_SSH_TIMEOUT_DEFAULT=str(CLUSTER_SSH_TIMEOUT),
-    )
-    lines: list[str] = []
-    expired = threading.Event()
-    with (
-        subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if tied else None,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            env=env,
-            # A Ctrl-C must reach the ltvm on the host, not its ssh.
-            start_new_session=tied,
-        ) as proc,
-        _creates.running(proc, tied),
-    ):
-
-        def _expire() -> None:
-            expired.set()
-            proc.kill()
-
-        timer = threading.Timer(timeout, _expire)
-        timer.start()
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                lines.append(line)
-                print(f"  {name}: {line.rstrip()}", flush=True)
-            rc = proc.wait()
-        finally:
-            timer.cancel()
-    if expired.is_set():
-        raise subprocess.TimeoutExpired(cmd, timeout, "".join(lines))
-    return subprocess.CompletedProcess(cmd, rc, "".join(lines), "")
-
-
-# Headroom over the inner `ltvm create`'s own budgets: disk creation
-# and launching QEMU happen outside them.
-_NODE_CREATE_HEADROOM = 270
-
-
 def _node_arch(os_target: str | None, arch: str | None) -> str:
     """The arch a node's `ltvm create` will boot."""
     from .cli.util import arch_for
 
     return arch_for(os_target or DEFAULT_TARGET, arch)
-
-
-def _node_create_timeout(arch: str = "x86_64") -> int:
-    """Wall-clock budget for one node's child `ltvm create`.
-
-    A backstop over the child's own limits, which end it first: the
-    longest wait for SSH (ssh_wait_cap, which stretches
-    cluster_ssh_timeout() while the guest's console moves) and the kdump seeding after it,
-    whose restart alone may take 300s on a loaded host.  A budget of
-    SSH_TIMEOUT + 270s killed nodes that were up and seeding kdump, and
-    the cleanup loop then destroyed the whole cluster.
-    """
-    from .vm_commands import KDUMP_SEED_BUDGET
-
-    return (
-        ssh_wait_cap(ssh_wait_budget(cluster_ssh_timeout(), arch))
-        + KDUMP_SEED_BUDGET
-        + _NODE_CREATE_HEADROOM
-    )
 
 
 def _node_targets(
@@ -1418,86 +1208,6 @@ def _print_cluster_plan(
         print(line)
     print(f"  owner:   {vm.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
-
-
-def _require_cluster_disk(
-    cluster_name: str,
-    node_specs: list[ClusterNode],
-    node_nvme: dict[str, list[int]],
-    disk_size: str | None,
-    disk_dir: str | None,
-    floor_arg: str | None,
-    wait_seconds: int,
-    *,
-    preallocate: bool = False,
-    room: dict[str, Any] | None = None,
-    boot_bytes: int = 0,
-) -> bool:
-    """Admit the cluster's disk growth as one unit (disk_reserve), or
-    wait up to *wait_seconds* for it: each node's create then finds its
-    VM reserved and adds nothing of its own, so no cluster is left half
-    made for want of disk space."""
-    from . import disk_floor
-    from .vm_commands import _parse_disk_size
-
-    try:
-        floor = disk_floor.floor_of({"disk_floor": floor_arg})
-    except disk_floor.SizeError as e:
-        die(f"--disk-floor: {e}")
-    size = _parse_disk_size(disk_size)
-    data = 0
-    for n in node_specs:
-        disks = 0
-        if not n.failover_for:
-            disks = n.mdt_slots + n.ost_disks
-        data += disks * size + sum(node_nvme.get(n.name) or [])
-    room = room or {}
-    data_dir = Path(
-        disk_dir or room.get("root_dir") or disk_floor.overlays_dir()
-    )
-    nodes = [n.name for n in node_specs]
-    machine = disk_floor.new_machine(
-        data_dir,
-        len(nodes) * disk_floor.ROOT_GROWTH,
-        disk_floor.data_growth(data, preallocate),
-        nodes=nodes,
-        name=cluster_name,
-        **room,
-    )
-    if boot_bytes:
-        with_boot = dataclasses.replace(machine, root=machine.root + boot_bytes)
-        if not disk_floor.create_shortfall(
-            floor, with_boot, extra_root=boot_bytes
-        ):
-            return True
-        print("No disk room for temporary RAM files, booting independently")
-    disk_floor.wait_for_room(floor, machine, wait_seconds)
-    return False
-
-
-def _node_memory(
-    node_specs: list[ClusterNode],
-    mem: int | None,
-    node_targets: dict[str, str | None],
-    os_target: str | None,
-) -> dict[str, int]:
-    """Each node's memory (MiB); empty when a target's default cannot be
-    told here, which leaves each node's own create to check it."""
-    try:
-        return whpx_create.cluster_sizes(
-            node_specs, mem, node_targets, os_target
-        )
-    except (ValueError, FileNotFoundError):
-        return {}
-
-
-def _boot_groups(nodes: list[ClusterNode]) -> list[list[str]]:
-    """Only matching block device layouts can load the same QEMU state."""
-    groups: dict[tuple[int, int], list[str]] = {}
-    for node in nodes:
-        key = (node.mdt_slots, node.ost_disks)
-        groups.setdefault(key, []).append(node.name)
-    return [group for group in groups.values() if len(group) > 1]
 
 
 def _forget_orphan(name: str, dry_run: bool) -> None:
@@ -1706,24 +1416,11 @@ class _Placement:
     ib_addrs: dict[str, str]
 
 
-@dataclass(frozen=True)
-class _CommonOptions:
-    """What every node gets alike, checked or resolved once for all of
-    them.
-
-    *vm* is what a node's create is given, less what the node may have of
-    its own (_NodeOptions, _Placement).
-    """
-
-    vm: VMOptions
-    shared_ram: bool
-    backend: str
-    owner_id: str
-
-
 def _common_options(
     args: argparse.Namespace, nic_specs: list[Any], options: _NodeOptions
-) -> _CommonOptions:
+) -> VMOptions:
+    """What every node is made with, checked or resolved once for all of
+    them, less what one may have of its own (_node_vm)."""
     from .vm_commands import _validate_kernel_args
 
     vm = VMOptions.from_args(args)
@@ -1760,8 +1457,8 @@ def _common_options(
         owner_id = resolve_owner_id(vm.owner_id)
     except ValueError as e:
         die(str(e))
-    # Resolved once (a file is read here, not by every node) and handed
-    # to each node in the stored spelling.
+    # A file is read here, not for every node, which gets the stored
+    # spelling.
     try:
         dist = numa_dist.resolve(
             getattr(args, "numa_dist", None),
@@ -1770,21 +1467,15 @@ def _common_options(
         )
     except numa_dist.NumaDistError as e:
         die(str(e))
-    return _CommonOptions(
-        vm=dataclasses.replace(
-            vm,
-            nic=tuple(str(n) for n in nic_specs),
-            kernel_args=kernel_args,
-            numa_dist=dist,
-            # Any negative number is unbound.
-            host_node=max(vm.host_node, -1),
-            # The resolved value, so all members share one owner even
-            # though each node's create has a different process PID.
-            owner_id=owner_id,
-        ),
-        shared_ram=shared_ram,
-        backend=backend,
+    return dataclasses.replace(
+        vm,
+        nic=tuple(str(n) for n in nic_specs),
+        kernel_args=kernel_args,
+        numa_dist=dist,
+        # Any negative number is unbound.
+        host_node=max(vm.host_node, -1),
         owner_id=owner_id,
+        backend=whpx_create.node_option(backend),
     )
 
 
@@ -1793,9 +1484,10 @@ def _print_dry_run(
     nodes: list[ClusterNode],
     options: _NodeOptions,
     placement: _Placement,
-    common: _CommonOptions,
+    common: VMOptions,
+    backend: str,
 ) -> None:
-    _print_cluster_plan(cluster_name, nodes, options, common.vm, common.backend)
+    _print_cluster_plan(cluster_name, nodes, options, common, backend)
     if placement.hosts or placement.nics:
         print("Placement:")
         for node in nodes:
@@ -1810,136 +1502,13 @@ def _print_dry_run(
             )
 
 
-def _shared_boots(
-    args: argparse.Namespace,
-    nodes: list[ClusterNode],
-    options: _NodeOptions,
-    placement: _Placement,
-    common: _CommonOptions,
-    counted: VMInfo,
-    node_mem: dict[str, int],
-) -> list[list[str]]:
-    """The groups of *nodes* that can each be forked from one boot; none
-    when the host or an option rules that out."""
-    from . import suite_fork, vm_fork
-
-    if not (
-        not getattr(args, "no_fork", False)
-        and sys.platform == "linux"
-        and not os.environ.get(vm_fork.SOURCE_NODES)
-        and not os.environ.get("LTVM_FORK_SOURCE_RAM")
-        and not (
-            any(n.failover_for for n in nodes)
-            or placement.hosts
-            or common.vm.nic
-            or common.vm.shmrdma
-            or common.backend
-            or common.vm.numa_nodes
-            or common.vm.kernel_args
-            or common.vm.p2pmem
-            or common.vm.host_node >= 0
-            or common.vm.ost_pi
-        )
-        and node_mem
-        and (options.target or DEFAULT_TARGET) == "rocky9"
-        and options.variant == "base"
-        and not host_dump.kdump_wanted(counted)
-        and suite_fork.host_arch() == "x86_64"
-        and _node_arch(options.target, options.arch) == "x86_64"
-        and not _sudo_prefix()
-    ):
-        return []
-    groups = _boot_groups(
-        [
-            n
-            for n in nodes
-            if not (
-                options.own_targets[n.name]
-                or options.own_kernels[n.name]
-                or options.own_variants[n.name]
-                or options.nvme[n.name]
-                or placement.nics.get(n.name)
-            )
-        ]
-    )
-    if groups and (why := suite_fork.host_problem()):
-        print(f"Booting nodes independently: {why}")
-        return []
-    return groups
-
-
-def _admit_cluster(
-    args: argparse.Namespace,
-    nodes: list[ClusterNode],
-    options: _NodeOptions,
-    placement: _Placement,
-    common: _CommonOptions,
-) -> tuple[list[VMInfo], set[str]]:
-    """Die unless this host has the disk for the cluster, or gets it
-    within --wait.
-
-    Returns the VMs that room_for() is to hold memory for, or refuse the
-    cluster, and the names of the nodes forked from a shared boot.
-    """
-    vm = common.vm
-    wait_seconds: int = getattr(args, "wait", 0)
-    # What admission counts of a node, until its create has recorded it.
-    counted = VMInfo(
-        name=args.name,
-        ip="",
-        vcpus=vm.vcpus,
-        kernel_args=vm.kernel_args,
-        owner_id=common.owner_id,
-        no_ksm=vm.no_ksm or common.shared_ram,
-        page_reporting=vm.page_reporting,
-        guest_reclaim=vm.guest_reclaim,
-        init_on_free=vm.init_on_free,
-        kdump=vm.kdump,
-    )
-    local = [n for n in nodes if not placement.hosts.get(n.name)]
-    sizes = (vm.mem, options.own_targets, options.target)
-    node_mem: dict[str, int] = {}
-    if common.backend:
-        # Its QEMUs are Windows processes: room_for() leaves them out, and
-        # Windows says what memory it has.
-        whpx_create.cluster_memory(local, *sizes, vm.p2pmem, wait_seconds)
-    else:
-        node_mem = _node_memory(local, *sizes)
-
-    from . import disk_floor
-
-    groups = _shared_boots(
-        args, nodes, options, placement, common, counted, node_mem
-    )
-    use_boot = _require_cluster_disk(
-        args.name,
-        nodes,
-        options.nvme,
-        vm.disk_size,
-        vm.disk_dir,
-        vm.disk_floor,
-        wait_seconds,
-        preallocate=bool(vm.disk_prealloc),
-        boot_bytes=sum(
-            (node_mem[g[0]] << 20) + disk_floor.ROOT_GROWTH for g in groups
-        ),
-        room=whpx_create.disk_room(
-            common.backend,
-            lambda: whpx_create.cluster_sizes(nodes, *sizes),
-        ),
-    )
-    peers = {name for group in groups for name in group} if use_boot else set()
-    room = [
-        dataclasses.replace(counted, name=n, mem=m) for n, m in node_mem.items()
-    ]
-    return room, peers
-
-
 def _print_header(cluster_name: str, options: _NodeOptions) -> None:
     os_target, arch = options.target, options.arch
     print(f"=== Creating cluster '{cluster_name}' ===", flush=True)
-    if os_target:
-        print(f"    Target: {os_target}{(' arch=' + arch) if arch else ''}")
+    print(
+        f"    Target: {os_target or DEFAULT_TARGET + ' (default)'}"
+        f"{(' arch=' + arch) if arch else ''}"
+    )
     if options.kernel:
         print(f"    Kernel: {options.kernel}")
     if options.variant != "base":
@@ -1955,86 +1524,14 @@ def _print_header(cluster_name: str, options: _NodeOptions) -> None:
             print(f"    Variant: {v} for {name}")
 
 
-def _create_wave(
-    wave: list[ClusterNode],
-    start: Callable[
-        [ThreadPoolExecutor, ClusterNode, Path | None],
-        Future[tuple[str, int, str]],
-    ],
-    peers: set[str],
-) -> list[str]:
-    """Create the nodes of *wave* in parallel and return those that failed.
-
-    *start* submits the create of one node to the pool; one of *peers*
-    gets the directory of the boot they share.
-    """
-    from . import vm_state
-
-    failed: list[str] = []
-    with (
-        contextlib.ExitStack() as stack,
-        ThreadPoolExecutor(max_workers=len(wave)) as executor,
-        _creates.ended_by_interrupt(),
-    ):
-        boot = None
-        if peers:
-            boot = Path(
-                stack.enter_context(
-                    tempfile.TemporaryDirectory(
-                        prefix=".cluster-boot-", dir=vm_state.OVERLAYS
-                    )
-                )
-            )
-        futures = {
-            start(executor, node, boot if node.name in peers else None): node
-            for node in wave
-        }
-        for future in as_completed(futures):
-            node = futures[future]
-            try:
-                name, rc, output = future.result()
-            except Exception as e:
-                # Don't let one node's exception (e.g. TimeoutExpired
-                # from the inner subprocess) abandon the remaining
-                # futures.  Mark this one as failed and keep
-                # collecting -- the cleanup loop below needs an
-                # accurate `failed` list.
-                name = node.name
-                rc = -1
-                output = f"exception: {type(e).__name__}: {e}"
-            if rc != 0:
-                print(f"\n--- {name}: FAILED (rc={rc}) ---\n{output}")
-                failed.append(name)
-            else:
-                print(f"  {name}: up")
-    return failed
-
-
-def _load_addresses(
-    nodes: list[ClusterNode], placement: _Placement, creation_id: str
+def _set_addresses(
+    nodes: list[ClusterNode], vms: list[VMInfo], placement: _Placement
 ) -> None:
-    # Load IPs now that all VMs are running; a node on another host is
-    # known here by a copy of that host's record.
-    for node in nodes:
+    for node, vm in zip(nodes, vms, strict=True):
+        node.ip = vm.ip
         node.host = placement.hosts.get(node.name, "")
         node.addr = placement.addrs.get(node.name, "")
         node.ib_addr = placement.ib_addrs.get(node.name, "")
-        if node.host:
-            try:
-                with VMInfo(node.name, "")._info_lock():
-                    if (remote_dir() / f"{node.name}.info").exists():
-                        die(f"{node.name} already exists")
-                    remote_host.mirror_record(node.host, node.name)
-            except (
-                remote_host.RemoteHostError,
-                ValueError,
-                OSError,
-            ) as e:
-                die(f"{node.name}: {e}")
-        vm = VMInfo.load(node.name)
-        if vm.creation_id != creation_id:
-            die(f"{node.name} was replaced during cluster creation")
-        node.ip = vm.ip
         if node.host and not node.addr:
             # All on one other host: they meet on its own VM network.
             node.addr = remote_host.split(vm.ip)[0]
@@ -2096,15 +1593,30 @@ def _connect_nodes(
 
 
 def cmd_cluster_create(args: argparse.Namespace) -> None:
+    from .cli.util import _stdout_to_stderr
+
+    use_json = getattr(args, "json", False) and not getattr(
+        args, "dry_run", False
+    )
+    with _stdout_to_stderr(use_json):
+        cluster = _create_cluster(args)
+    if use_json and cluster:
+        created = {"action": "created", "name": cluster.name}
+        made = {"owner_id": cluster.owner_id, "nodes": cluster.nodes}
+        print(json.dumps({**created, **made}))
+
+
+def _create_cluster(args: argparse.Namespace) -> ClusterInfo | None:
+    """Create the cluster, or only print the plan of a dry run."""
     cluster_name = args.name
     # Cluster name flows into filesystem paths (SOCKETS/<name>.cluster)
     # so it needs the same character whitelist as VM names.
     from .vm_commands import (
-        _size_label,
         _validate_disk_options,
         _validate_vm_name,
-        forget_cluster,
+        forget_if_gone,
     )
+    from .vm_create import create_nodes
 
     _validate_vm_name(cluster_name)
     dry_run = getattr(args, "dry_run", False)
@@ -2113,7 +1625,8 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         _forget_orphan(cluster_name, dry_run)
 
     spec_nodes, partners = _cluster_nodes(args)
-    node_specs = spec_nodes + partners
+    nodes = spec_nodes + partners
+    warn_of_namesake(cluster_name, [n.name for n in nodes])
     # As typed: _validate_disk_options() normalizes some of them on *args*,
     # and _common_options() reads them again after it.
     asked = VMOptions.from_args(args)
@@ -2131,96 +1644,62 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
     common = _common_options(args, nic_specs, options)
 
     if dry_run:
-        # Everything above is validation and reads -- name rules,
-        # duplicate node names, already-taken VMs, the mgs/mds role
-        # rules, owner resolution.  The first thing written is a node,
-        # created by the pool below.
-        _print_dry_run(cluster_name, node_specs, options, placement, common)
-        return
+        # Everything above is validation and reads.
+        backend = whpx_create.backend_for(args)
+        _print_dry_run(cluster_name, nodes, options, placement, common, backend)
+        return None
 
     if placement.hosts or any(n.lan for n in nic_specs):
         _preflight_hosts(
-            node_specs, placement.hosts, list(common.vm.nic), placement.nics
+            nodes, placement.hosts, list(common.nic), placement.nics
         )
-    room, peers = _admit_cluster(args, node_specs, options, placement, common)
     _print_header(cluster_name, options)
+    print(f"    Creating {len(nodes)} nodes in parallel...", flush=True)
 
-    creation_id = str(uuid.uuid4())
-    recorded: os.stat_result | None = None
     shared = {p.failover_for for p in partners}
-
-    def start(
-        executor: ThreadPoolExecutor, node: ClusterNode, boot: Path | None
-    ) -> Future[tuple[str, int, str]]:
-        own = dataclasses.replace(
-            common.vm,
-            target=options.target_of(node.name),
-            kernel=options.kernel_of(node.name),
-            variant=options.variant_of(node.name),
-            nic=(*common.vm.nic, *placement.nics.get(node.name, [])),
-            nvme=tuple(_size_label(size) for size in options.nvme[node.name]),
-            share_disks=node.name in shared,
-            backend=whpx_create.node_option(common.backend),
-        )
-        return executor.submit(
-            _create_one_node,
-            node,
-            own,
-            host=placement.hosts.get(node.name, ""),
-            boot=boot,
-            creation_id=creation_id,
-            wait_seconds=getattr(args, "wait", 0),
-        )
-
+    creation_id = str(uuid.uuid4())
+    specs = []
+    for node in nodes:
+        vm = _node_vm(node, common, options, placement, shared, creation_id)
+        host = placement.hosts.get(node.name, "")
+        # json: the header has said what every node is.
+        specs.append(vm.parsed(name=node.name, host=host, json=True))
+    saved: os.stat_result | None = None
     # Until it is whole, a cluster that fails or is interrupted leaves
     # nothing: no node, on any host, and no record.
-    with room_for(room, getattr(args, "wait", 0)), interrupts.handled():
-        print(f"    Creating {len(spec_nodes)} nodes in parallel...")
+    with interrupts.handled():
         try:
-            failed = _create_wave(spec_nodes, start, peers)
-            # A partner's create reads its primary's .info and opens its disks,
-            # so the partners come up after every primary is up.
-            if partners and not failed:
-                print(f"    Creating {len(partners)} failover partner(s)...")
-                failed = _create_wave(partners, start, peers)
-
-            if failed:
-                die(f"vm create failed for: {', '.join(failed)}")
-
-            _load_addresses(node_specs, placement, creation_id)
-            cluster = _cluster_info(cluster_name, common.owner_id, node_specs)
-            with VMInfo(cluster_name, "")._info_lock():
-                if record.exists():
-                    die(f"cluster '{cluster_name}' already exists")
-                cluster.save()
-                recorded = record.stat()
-            _connect_nodes(
-                cluster_name,
-                node_specs,
-                placement,
-                getattr(args, "cluster_subnet", None),
-            )
-        except BaseException as e:
-            if isinstance(e, KeyboardInterrupt):
-                print("\ninterrupted", file=sys.stderr)
-            interrupts.ignore()
-            print("destroying the cluster's nodes...", file=sys.stderr)
-            # A node that would not go stays in the record, if there is one.
-            if (
-                not _destroy_created(node_specs, placement.hosts, creation_id)
-                and recorded
-            ):
-                with (
-                    VMInfo(cluster_name, "")._info_lock(),
-                    contextlib.suppress(FileNotFoundError),
-                ):
-                    if os.path.samestat(recorded, record.stat()):
-                        forget_cluster(cluster_name)
+            with create_nodes(
+                specs,
+                getattr(args, "wait", 0),
+                cluster=cluster_name,
+                fork=not getattr(args, "no_fork", False),
+            ) as vms:
+                _set_addresses(nodes, vms, placement)
+                with VMInfo(cluster_name, "")._info_lock():
+                    if record.exists():
+                        die(f"cluster '{cluster_name}' already exists")
+                    cluster = _cluster_info(
+                        cluster_name, str(common.owner_id), nodes
+                    )
+                    with interrupts.deferred():
+                        cluster.save()
+                        saved = record.stat()
+                _connect_nodes(
+                    cluster_name,
+                    nodes,
+                    placement,
+                    getattr(args, "cluster_subnet", None),
+                )
+        except BaseException:
+            # A node that would not go stays in the record.
+            if saved:
+                forget_if_gone(cluster_name, saved)
             raise
 
     print(f"\n=== Cluster '{cluster_name}' created ===")
-    print(f"  owner: {common.owner_id}")
-    for n in node_specs:
+    print(f"  owner: {cluster.owner_id}")
+    for n in nodes:
         partner = f" of {n.failover_for}" if n.failover_for else ""
         print(f"  {n.name:<20} {n.ip:<18} {'+'.join(n.roles)}{partner}")
     if getattr(args, "image_lustre", False):
@@ -2232,13 +1711,14 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
                 mount=getattr(args, "mount", False),
             )
         )
-        return
+        return cluster
     print(
         f"\nNext: ltvm cluster deploy {cluster_name} "
         f"--build /path/to/lustre-release [--mount]\n"
         f"  or, with no tree: ltvm cluster deploy {cluster_name} "
         f"--image-lustre [--mount]"
     )
+    return cluster
 
 
 def _deployed_fstype(cluster: ClusterInfo, os_family: str) -> str | None:
@@ -2908,6 +2388,25 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
 
 def _node_state(name: str) -> str:
     return node_state.of_name(name).state
+
+
+def cmd_cluster_set(args: argparse.Namespace) -> None:
+    """cmd_set() on every node of a stopped cluster, one after another."""
+    from .vm_commands import _in_hand, cmd_set
+
+    nodes = ClusterInfo.load(args.name).get_nodes()
+    names = [n.name for n in nodes]
+    vm_claim.require_all(names, "change")
+    if away := [f"{n.name} on {n.host}" for n in nodes if n.host]:
+        die(f"`ltvm vm set` changes a node on its own host: {', '.join(away)}")
+    with _in_hand(names, "set"):
+        if up := [name for name in names if is_running(VMInfo.load(name))]:
+            die(
+                f"running: {', '.join(up)}; stop the cluster first "
+                f"(`ltvm cluster stop {args.name}`)"
+            )
+        for name in names:
+            cmd_set(argparse.Namespace(**{**vars(args), "name": name}))
 
 
 def cmd_cluster_list(args: argparse.Namespace) -> None:

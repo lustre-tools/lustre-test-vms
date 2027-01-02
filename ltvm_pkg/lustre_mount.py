@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from typing import NoReturn, TypeVar
 
 from . import (
-    admission,
     deploy,
     host_dump,
     mount_check,
@@ -54,8 +53,8 @@ from .vm_state import (
     EXIT_UNREACHABLE,
     ClusterInfo,
     ClusterNode,
-    ClusterNotFound,
     VMInfo,
+    clusters_of_vms,
     lustre_libdir,
 )
 
@@ -331,12 +330,12 @@ def working_on(
     own = names or [n.name for n in c.get_nodes()]
     names = names or [n.name for n in whole(c).get_nodes()]
     vm_claim.require_all(names, "deploy to" if doing == "deploy" else doing)
-    _require_up(c, own)
+    require_up(c, own)
     with _in_hand(names, doing):
         yield
 
 
-def _require_up(c: ClusterInfo, names: list[str]) -> None:
+def require_up(c: ClusterInfo, names: list[str]) -> None:
     from . import vm_power
     from .vm_commands import paused_hint
 
@@ -367,12 +366,8 @@ def _require_up(c: ClusterInfo, names: list[str]) -> None:
 def whole(c: ClusterInfo) -> ClusterInfo:
     """The cluster that the VM *c* is a node of, or else *c*: what a mount
     or an unmount on it changes, as its cfg/local.sh names all nodes."""
-    name = admission._clusters().get(c.name) if c.single else None
-    if name:
-        # Not there yet while it is being created.
-        with contextlib.suppress(ClusterNotFound):
-            return ClusterInfo.load(name)
-    return c
+    name = clusters_of_vms().get(c.name) if c.single else None
+    return ClusterInfo.load(name) if name else c
 
 
 def warn_of_cluster(
@@ -459,6 +454,23 @@ class _Found:
     layout: dict[str, list[str]]
 
 
+def _suite_check(c: ClusterInfo) -> str:
+    """Shell that fails while a suite runs on its node, for each node of
+    *c*.  A suite's start has the nodes in hand as working_on() does, but
+    not for as long as the suite then runs."""
+    from .suite_run import active_run_check
+
+    check = active_run_check()
+    # A suite on the whole cluster runs from one node, maybe not in *c*.
+    runs = whole(c).local_node().name
+    if runs not in {n.name for n in c.get_nodes()}:
+        if _node_state(runs) == "up":
+            r = run_ssh(_ssh_host(runs), check, timeout=60)
+            if r.returncode == 125:
+                die(f"{runs}: {r.stderr.strip()}")
+    return check
+
+
 def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
     """Ask every node what the mount needs to know, in one ssh each.
 
@@ -487,18 +499,23 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
         f"LUSTRE={libdir} bash -c {shlex.quote(read)}; true"
     )
     readers = {c.local_node().name, runner.name}
+    free = _suite_check(c)
 
     def ask(name: str) -> dict[str, list[str]]:
         command = up + (config if name in readers else "true")
         vm = VMInfo.load(name)
         try:
             if c.single:
-                out = deploy.configure_vm(vm, os_family, then=command)
+                out = deploy.configure_vm(
+                    vm, os_family, before=free, then=command
+                )
             else:
                 limit = deploy.step_timeout()
-                r = run_ssh(vm.ssh_host, command, timeout=limit)
-                if r.returncode:
+                r = run_ssh(vm.ssh_host, free + command, timeout=limit)
+                if r.returncode == 255:
                     raise SshFailed(vm.ssh_host, r)
+                if r.returncode:
+                    raise RuntimeError(r.stderr.strip())
                 out = r.stdout
         except (SshFailed, subprocess.TimeoutExpired) as e:
             die(f"{name} is unreachable: {e}", EXIT_UNREACHABLE)

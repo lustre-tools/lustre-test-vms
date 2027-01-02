@@ -39,6 +39,7 @@ from ltvm_pkg import (
     suite_shape,
     vcpu_pin,
     vm_commands,
+    vm_create,
     vm_launch,
     whpx,
     whpx_create,
@@ -327,14 +328,14 @@ class TestVmProblem:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         monkeypatch.setattr(vm_commands, "SOCKETS", store.parent / "sockets")
-        monkeypatch.setattr(vm_commands, "_handle_existing_vm", _returns(False))
+        monkeypatch.setattr(vm_create, "_handle_existing_vm", _returns(False))
         monkeypatch.setattr(
-            vm_commands, "_validate_create_bounds", _returns(([], []))
+            vm_create, "_validate_create_bounds", _returns(([], []))
         )
-        monkeypatch.setattr(vm_commands, "check_tap_collision", _returns())
-        monkeypatch.setattr(vm_commands, "_check_root_size_fits", _returns())
+        monkeypatch.setattr(vm_create, "check_tap_collision", _returns())
+        monkeypatch.setattr(vm_create, "_check_root_size_fits", _returns())
         monkeypatch.setattr(
-            vm_commands,
+            vm_create,
             "_resolve_os_and_kernel",
             _returns(
                 (
@@ -351,9 +352,9 @@ class TestVmProblem:
         _bundle(store, whpx.REQUIRED_QEMU_FEATURES - {"aarch64-tcg"})
         monkeypatch.setenv("LTVM_WHPX_QEMU", str(whpx.bundled_qemu_dir()))
         with pytest.raises(SystemExit):
-            vm_commands.cmd_create(
+            vm_create.cmd_create(
                 argparse.Namespace(
-                    name="co1-single", backend="whpx", json=False
+                    name="co1-single", backend="whpx", json=False, mem=2048
                 )
             )
         assert (
@@ -382,40 +383,19 @@ class TestVmProblem:
             asked.append((arch, qemu))
             return "typed"
 
-        monkeypatch.setattr(vm_commands, "newest_machine", newest)
+        monkeypatch.setattr(vm_create, "newest_machine", newest)
         monkeypatch.setattr(
             vm_commands,
             "alloc_ip",
             lambda *_a, **_kw: nullcontext(["192.168.100.5"]),
         )
-        monkeypatch.setattr(vm_commands, "_create_disks", _returns(False))
+        monkeypatch.setattr(vm_create, "_create_disks", _returns(False))
         for name in ("base_image", "check_vm"):
             monkeypatch.setattr(whpx_create, name, _returns(""))
-        args = argparse.Namespace(
-            name="co1-x",
-            vcpus=1,
-            mem=512,
-            mdt_disks=0,
-            ost_disks=0,
-            owner_id=None,
-            backend=backend,
-        )
-        vm_commands._allocate_and_persist_vm(
-            args,
-            store.parent / "sockets" / "co1-x.info",
-            "tap-x",
-            "52:54:00:00:00:01",
-            SimpleNamespace(arch=arch),
-            "root.ext4",
-            "vmlinuz",
-            "5.14",
-            "rocky9",
-            "",
-            "base",
-            [],
-            1 << 20,
-            1 << 30,
-        )
+        args = argparse.Namespace()
+        vm = VMInfo("co1-x", "", arch=arch, image="root.ext4")
+        vm.backend = "" if backend == "native" else backend
+        vm_create._make(args, vm, [])
         assert VMInfo.load("co1-x").machine == "typed"
         assert asked == [(arch, exe)]
 

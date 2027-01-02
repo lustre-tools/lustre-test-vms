@@ -1,17 +1,20 @@
-"""`ltvm cluster create`, driven with its children faked.
-
-Each node's `ltvm create` and `ltvm destroy` is answered here by its
-argv, so the order of the steps, what a failure undoes and what it
-leaves alone are those of the real command.
+"""`ltvm cluster create`: what it refuses and what it says with its nodes
+faked (cluster_nodes.FakeNodes), and what a failure undoes and leaves
+alone on a simulated host (golden_host), where vm_create runs as it is.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import subprocess
-from collections.abc import Callable, Iterator
+import errno
+import os
+import signal
+import sys
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -19,92 +22,39 @@ import pytest
 
 from ltvm_pkg import (
     admission,
-    disk_floor,
     host_dump,
     host_memory,
+    host_nics,
+    interrupts,
     remote_host,
+    rootless,
     suite_fork,
     vm_cluster,
-    vm_fork,
+    vm_create,
     vm_state,
 )
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
+from ltvm_pkg.cli.util import split_json_error
+from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, CommandError, VMInfo
+from tests.cluster_nodes import FakeNodes, OtherHost
+from tests.golden_host import LINUX, Host, make_host
 
 SPECS = ["mgs+mds:s1:1", "client:c1"]
 
-
-def _opt(argv: list[str], flag: str) -> str:
-    return argv[argv.index(flag) + 1]
-
-
-class Children:
-    """The nodes' `ltvm create` and `ltvm destroy`, and what they did."""
-
-    def __init__(self) -> None:
-        self.events: list[str] = []
-        # A node whose create fails, or raises, having written its record.
-        self.fails: dict[str, int | Exception] = {}
-        self.stuck: set[str] = set()  # nodes that will not go
-        self.ids: set[str] = set()
-        self.boots: dict[str, Path] = {}
-
-    def create(
-        self, cmd: list[str], name: str, **_kw: Any
-    ) -> subprocess.CompletedProcess[str]:
-        creation_id = _opt(cmd, "--creation-id")
-        self.ids.add(creation_id)
-        for word in cmd:
-            if word.startswith(f"{vm_fork.CLUSTER_BOOT}="):
-                self.boots[name] = Path(word.partition("=")[2])
-                assert self.boots[name].is_dir()
-        VMInfo(name=name, ip="192.0.2.30", creation_id=creation_id).save()
-        self.events.append(f"create {name}")
-        fault = self.fails.get(name, 0)
-        if isinstance(fault, Exception):
-            raise fault
-        text = f"{name} did not boot\n" if fault else ""
-        return subprocess.CompletedProcess(cmd, fault, text, "")
-
-    def destroy(
-        self, cmd: list[str], **_kw: Any
-    ) -> subprocess.CompletedProcess[str]:
-        assert "destroy" in cmd, cmd
-        name = _opt(cmd, "destroy")
-        assert {_opt(cmd, "--if-creation-id")} == self.ids
-        assert not any(boot.exists() for boot in self.boots.values())
-        self.events.append(f"destroy {name}")
-        if name in self.stuck:
-            return subprocess.CompletedProcess(cmd, 1, "", "it is stuck")
-        record = vm_state.SOCKETS / f"{name}.info"
-        if record.exists() and VMInfo.load(name).creation_id in self.ids:
-            record.unlink()
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    @property
-    def created(self) -> set[str]:
-        return {e.split()[1] for e in self.events if e.startswith("create")}
-
-    @property
-    def destroyed(self) -> list[str]:
-        return [e.split()[1] for e in self.events if e.startswith("destroy")]
+# The simulated host has room for everything.
+_memory_shortfall = admission._memory_shortfall
 
 
 @pytest.fixture
-def children(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[Children]:
-    fake = Children()
+def nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_nodes: FakeNodes
+) -> FakeNodes:
     for name in ("sockets", "overlays"):
         (tmp_path / name).mkdir()
     monkeypatch.setattr(vm_state, "SOCKETS", tmp_path / "sockets")
     monkeypatch.setattr(vm_cluster, "SOCKETS", tmp_path / "sockets")
     monkeypatch.setattr(vm_state, "OVERLAYS", tmp_path / "overlays")
-    monkeypatch.setattr(vm_cluster, "_run_prefixed", fake.create)
-    monkeypatch.setattr(vm_cluster.subprocess, "run", fake.destroy)
-    monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", _told([]))
     monkeypatch.setattr(vm_cluster, "_preflight_hosts", lambda *_a: None)
-    _host_memory(monkeypatch, 1 << 20)
-    yield fake
+    return fake_nodes
 
 
 def _host_memory(
@@ -117,10 +67,6 @@ def _host_memory(
     for name in ("_live_shortfall", "_cpu_shortfall"):
         monkeypatch.setattr(admission, name, lambda *_a, **_kw: None)
     monkeypatch.setattr(admission, "running_vm_memory", lambda **_kw: [])
-
-
-def _told(failed: list[str]) -> Callable[..., list[str]]:
-    return lambda *_a: failed
 
 
 def _args(**kw: Any) -> argparse.Namespace:
@@ -165,7 +111,7 @@ FAULTS: list[tuple[str, dict[str, Any]]] = [
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("first", range(len(FAULTS)))
 def test_the_first_of_several_faults_is_reported(
-    children: Children,
+    nodes: FakeNodes,
     capsys: pytest.CaptureFixture[str],
     first: int,
     dry_run: bool,
@@ -184,11 +130,11 @@ def test_the_first_of_several_faults_is_reported(
     out, err = capsys.readouterr()
     assert text in err
     assert err.count("error:") == 1 and out == ""
-    assert _files() == before and not children.events
+    assert _files() == before and not nodes.specs
 
 
 @pytest.mark.parametrize(
-    ("nodes", "options", "text"),
+    ("specs", "options", "text"),
     [
         (["mgs:m", "oss:o:1"], {}, "at least one node with mds role"),
         (["mds:s:1"], {}, "at least one node with mgs role"),
@@ -206,31 +152,31 @@ def test_the_first_of_several_faults_is_reported(
     ],
 )
 def test_refused_node_specs(
-    children: Children,
+    nodes: FakeNodes,
     capsys: pytest.CaptureFixture[str],
-    nodes: list[str],
+    specs: list[str],
     options: dict[str, Any],
     text: str,
 ) -> None:
     with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args(nodes=nodes, **options))
+        vm_cluster.cmd_cluster_create(_args(nodes=specs, **options))
     assert text in capsys.readouterr().err
-    assert _files() == ["overlays", "sockets"] and not children.events
+    assert _files() == ["overlays", "sockets"] and not nodes.specs
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_a_record_nobody_can_read_is_not_replaced(
-    children: Children, capsys: pytest.CaptureFixture[str], dry_run: bool
+    nodes: FakeNodes, capsys: pytest.CaptureFixture[str], dry_run: bool
 ) -> None:
     _record().write_text("{")
     with pytest.raises(SystemExit):
         vm_cluster.cmd_cluster_create(_args(dry_run=dry_run))
     assert capsys.readouterr().err == "error: cluster 'cx' already exists\n"
-    assert _record().read_text() == "{" and not children.events
+    assert _record().read_text() == "{" and not nodes.specs
 
 
 def test_a_record_that_goes_while_it_is_read_is_no_obstacle(
-    children: Children, monkeypatch: pytest.MonkeyPatch
+    nodes: FakeNodes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def gone(name: str) -> ClusterInfo:
         _record().unlink()
@@ -244,7 +190,7 @@ def test_a_record_that_goes_while_it_is_read_is_no_obstacle(
 
 
 def test_whpx_refuses_shared_memory_it_lacks(
-    children: Children,
+    nodes: FakeNodes,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -259,19 +205,19 @@ def test_whpx_refuses_shared_memory_it_lacks(
     with pytest.raises(SystemExit):
         vm_cluster.cmd_cluster_create(_args(shmrdma="auto", owner_id=""))
     assert capsys.readouterr().err == "error: no auto here\n"
-    assert not children.events
+    assert not nodes.specs
 
 
 def test_a_dry_run_shows_the_placement_and_writes_nothing(
-    children: Children,
+    nodes: FakeNodes,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fail(*_a: object, **_kw: object) -> None:
         raise AssertionError("a dry run went on")
 
-    for name in ("_preflight_hosts", "_node_memory", "room_for"):
-        monkeypatch.setattr(vm_cluster, name, fail)
+    monkeypatch.setattr(vm_cluster, "_preflight_hosts", fail)
+    monkeypatch.setattr(vm_create, "create_nodes", fail)
     vm_cluster.cmd_cluster_create(
         _args(
             dry_run=True,
@@ -291,6 +237,70 @@ def test_a_dry_run_shows_the_placement_and_writes_nothing(
     assert _files() == ["overlays", "sockets"]
 
 
+# -- on a simulated host -------------------------------------------------
+
+
+class Cluster:
+    """`ltvm cluster create cx` on a simulated host, h1 beside it."""
+
+    def __init__(self, host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.host = host
+        self.there = OtherHost(monkeypatch)
+        # What happens to a node, by its name, when its guest should be up.
+        self.up: dict[str, Callable[[VMInfo], object]] = {}
+        self.stuck: set[str] = set()  # nodes that will not go
+        self.destroyed: list[str] = []
+        boot, destroy = vm_create._finish_boot, vm_create._destroy
+
+        def finish_boot(vm: VMInfo, **kw: Any) -> None:
+            boot(vm, **kw)
+            self.up.get(vm.name, lambda _vm: None)(vm)
+
+        def undo(names: list[str]) -> None:
+            self.destroyed += names
+            if self.stuck.intersection(names):
+                raise CommandError("it is stuck")
+            destroy(names)
+
+        monkeypatch.setattr(vm_create, "_finish_boot", finish_boot)
+        monkeypatch.setattr(vm_create, "_destroy", undo)
+
+    def create(self, *words: str) -> int:
+        return self.host.ltvm(
+            *("cluster", "create", "cx", "--target", "rocky9"),
+            *("--owner", "me", *words),
+        )
+
+    def left(self) -> set[str]:
+        """What there is of any VM or cluster, by file name."""
+        host = self.host
+        there = {
+            p.name
+            for d in (host.sockets, host.overlays)
+            for p in d.rglob("*")
+            if p.is_file()
+            and not p.name.endswith((".lock", ".log.failed"))
+            and not p.name.startswith(".")
+        }
+        return there | {q.vm for q in host.procs.values()} | set(self.there.vms)
+
+
+@pytest.fixture
+def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Cluster:
+    # It has an eth9, with a port for each VM.
+    monkeypatch.setattr(host_nics, "_lan_problem", lambda _nic: "")
+    monkeypatch.setattr(
+        host_nics,
+        "take_port",
+        lambda *_a: (os.open(os.devnull, 0), os.open(os.devnull, 0)),
+    )
+    return Cluster(make_host(LINUX, tmp_path / "h", monkeypatch), monkeypatch)
+
+
+def _die(why: str) -> Callable[[VMInfo], object]:
+    return lambda _vm: vm_cluster.die(why)
+
+
 @pytest.mark.parametrize(
     ("overcommit", "mem", "fits"),
     [
@@ -303,7 +313,7 @@ def test_a_dry_run_shows_the_placement_and_writes_nothing(
     ],
 )
 def test_memory_is_checked_once_and_before_the_first_node(
-    children: Children,
+    cluster: Cluster,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     overcommit: float,
@@ -311,239 +321,251 @@ def test_memory_is_checked_once_and_before_the_first_node(
     fits: bool,
 ) -> None:
     _host_memory(monkeypatch, 3000, overcommit)
-    if fits:
-        vm_cluster.cmd_cluster_create(_args(mem=mem))
-        assert children.created == {"s1", "c1"}
-        return
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args(mem=mem, wait=600))
-    err = capsys.readouterr().err
-    assert "not enough host memory to start VM 's1' and 1 more" in err
-    assert f"(s1 {mem}, c1 {mem})" in err
-    assert not children.events and not _record().exists()
+    monkeypatch.setattr(admission, "_memory_shortfall", _memory_shortfall)
+    rc = cluster.create(*SPECS, "--mem", str(mem), "--wait", "600")
+    assert (rc == 0) == fits
+    assert {q.vm for q in cluster.host.procs.values()} == (
+        {"s1", "c1"} if fits else set()
+    )
+    if not fits:
+        err = capsys.readouterr().err
+        assert "not enough host memory to start VM 's1' and 1 more" in err
+        assert f"(s1 {mem}, c1 {mem})" in err
+        assert cluster.left() == set() and cluster.destroyed == []
 
 
 # -- a node that does not come up ----------------------------------------
 
 
 def test_a_failed_node_undoes_the_cluster(
-    children: Children, capsys: pytest.CaptureFixture[str]
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    children.fails = {"c1": 3}
-    with pytest.raises(SystemExit) as e:
-        vm_cluster.cmd_cluster_create(_args(failover={"s2": "s1"}))
+    """Its partner and the others are still waited for."""
+    cluster.up = {"c1": _die("c1 did not boot")}
+    assert cluster.create(*SPECS, "--failover", "s2=s1") == 1
     out, err = capsys.readouterr()
-    assert e.value.code == 1
-    assert "\n--- c1: FAILED (rc=3) ---\nc1 did not boot\n" in out
-    assert "  s1: up\n" in out
-    assert "failover partner(s)" not in out
-    assert err == (
-        "error: vm create failed for: c1\ndestroying the cluster's nodes...\n"
-    )
-    # A partner that was never made is still asked to go, and first.
-    assert children.created == {"s1", "c1"}
-    assert children.destroyed == ["s2", "s1", "c1"]
-    assert not _record().exists()
+    assert "  s1: up\n" in out and "  s2: up\n" in out
+    assert "c1: up" not in out
+    assert err.startswith("destroying the cluster's nodes...\n")
+    assert err.endswith("\nerror: c1 did not boot\n")
+    # A partner goes before its primary.
+    assert cluster.destroyed == ["s2", "c1", "s1"]
+    assert cluster.left() == set()
 
 
-def test_an_error_in_one_create_does_not_abandon_the_others(
-    children: Children, capsys: pytest.CaptureFixture[str]
+def test_all_that_failed_is_reported(
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    children.fails = {"s1": OSError("no fork")}
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args())
-    out, err = capsys.readouterr()
-    assert "--- s1: FAILED (rc=-1) ---\nexception: OSError: no fork" in out
-    assert "  c1: up\n" in out
-    assert "vm create failed for: s1\n" in err
-    assert children.created == {"s1", "c1"}
-    assert children.destroyed == ["s1", "c1"]
+    def no_fork(_vm: VMInfo) -> None:
+        raise OSError("no fork")
+
+    cluster.up = {"s1": no_fork, "c1": _die("no kernel")}
+    assert cluster.create(*SPECS, "--json") == 1
+    _, error = split_json_error(capsys.readouterr().err)
+    assert error == "s1: no fork\nc1: no kernel"
+    assert cluster.left() == set()
 
 
-def test_a_failed_partner_undoes_the_primaries_too(
-    children: Children, capsys: pytest.CaptureFixture[str]
+def test_a_node_that_will_not_go_keeps_no_other(
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    children.fails = {"s2": 1}
-    children.stuck = {"s2"}
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args(failover={"s2": "s1"}))
-    out, err = capsys.readouterr()
-    assert "    Creating 1 failover partner(s)...\n" in out
-    assert children.events[2:] == [
-        "create s2",
-        "destroy s2",
-        "destroy s1",
-        "destroy c1",
-    ]
-    assert "failed to destroy VM 's2' during cleanup: it is stuck" in err
+    cluster.up = {"c1": _die("no")}
+    cluster.stuck = {"c1"}
+    assert cluster.create(*SPECS) == 1
+    assert cluster.destroyed == ["c1", "s1"]
+    err = capsys.readouterr().err
+    assert "warning: c1 is left behind: it is stuck\n" in err
+    assert cluster.left() == {"c1.info", "c1.qcow2"}
 
 
 # -- nodes that share a boot ---------------------------------------------
 
 
 @pytest.fixture
-def forking(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """A host that forks; returns the options of a cluster that does."""
-    monkeypatch.setattr(vm_cluster.sys, "platform", "linux")
-    monkeypatch.setattr(vm_cluster, "_sudo_prefix", lambda: [])
-    monkeypatch.setattr(vm_cluster, "_node_arch", lambda *_a: "x86_64")
+def forking(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """A host that forks; returns the nodes of a cluster that does."""
+    monkeypatch.setattr(vm_create.sys, "platform", "linux")
     monkeypatch.setattr(suite_fork, "host_arch", lambda: "x86_64")
     monkeypatch.setattr(suite_fork, "host_problem", lambda: None)
-    monkeypatch.setattr(host_dump, "kdump_wanted", lambda _vm: False)
-    monkeypatch.setattr(
-        vm_cluster,
-        "_node_memory",
-        lambda nodes, *_a, **_kw: {n.name: 2048 for n in nodes},
-    )
-    monkeypatch.setattr(
-        vm_cluster, "room_for", lambda *_a: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(disk_floor, "create_shortfall", lambda *_a, **_kw: None)
-    return {"nodes": ["mgs+mds:s1:1", "client:c1", "client:c2"]}
+    return [*SPECS, "client:c2"]
 
 
-def test_a_failed_fork_leaves_no_boot_and_no_node(
-    children: Children, forking: dict[str, Any]
+def _qemus(events: list[str]) -> list[str]:
+    """The names of the QEMUs that were started, "+" after one that got its
+    state from another."""
+    found = []
+    for i, line in enumerate(events):
+        if line == "QEMU":
+            end = next(
+                n for n, e in enumerate(events[i + 1 :]) if e[:2] != "  "
+            )
+            argv = [e.strip() for e in events[i + 1 : i + 1 + end]]
+            name = argv[argv.index("-name") + 1]
+            found.append(name + "+" * ("-incoming" in argv))
+    return found
+
+
+def test_nodes_alike_boot_once(
+    cluster: Cluster, forking: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    children.fails = {"c2": 1}
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args(**forking))
-    # Children.destroy asserts that the boot went before the first node.
-    assert set(children.boots) == {"c1", "c2"}
-    assert len(set(children.boots.values())) == 1
-    assert children.destroyed == ["s1", "c1", "c2"]
-    assert not list(vm_state.OVERLAYS.iterdir())
-
-
-def test_an_interrupt_among_forks_leaves_no_boot_and_no_node(
-    children: Children,
-    forking: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    def interrupted(futures: Any) -> Any:
-        yield next(iter(futures))
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(vm_cluster, "as_completed", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        vm_cluster.cmd_cluster_create(_args(**forking))
-    out, err = capsys.readouterr()
-    assert out.count(": up\n") == 1
-    assert err == "\ninterrupted\ndestroying the cluster's nodes...\n"
-    assert set(children.boots) == {"c1", "c2"}
-    assert children.destroyed == ["s1", "c1", "c2"]
-    assert not _record().exists()
+    assert cluster.create(*forking) == 0
+    assert _qemus(cluster.host.take()) == ["s1", "c1", "c1+", "c2+"]
+    out = capsys.readouterr().out
+    assert "  c1: booting for c2 too\n" in out
+    assert {n: VMInfo.load(n).cluster_fork for n in ("s1", "c1", "c2")} == {
+        "s1": False,
+        "c1": True,
+        "c2": True,
+    }
+    assert not list(cluster.host.overlays.glob(".cluster-boot-*"))
 
 
 @pytest.mark.parametrize(
-    "option",
+    "words", [("--no-fork",), ("--failover", "s2=s1")], ids=lambda w: w[0]
+)
+def test_a_cluster_that_boots_each_node(
+    cluster: Cluster, forking: list[str], words: tuple[str, ...]
+) -> None:
+    assert cluster.create(*forking, *words) == 0
+    assert not any("+" in name for name in _qemus(cluster.host.take()))
+
+
+def test_a_failed_fork_leaves_no_boot_and_no_node(
+    cluster: Cluster, forking: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    cluster.up = {"c2": _die("no")}
+    assert cluster.create(*forking) == 1
+    assert capsys.readouterr().err.endswith("error: c2: no\n")
+    assert cluster.left() == set()
+    assert not list(cluster.host.overlays.iterdir())
+
+
+ALIKE = VMInfo(
+    "c1",
+    "",
+    os_id="rocky9",
+    variant="base",
+    arch="x86_64",
+    image="i",
+    kernel="k",
+    mem=2048,
+    vcpus=2,
+)
+
+
+@pytest.mark.parametrize(
+    "own",
     [
         {"kernel_args": "quiet"},
-        {"nic": ["tcp"]},
+        {"nics": ["tcp"]},
         {"numa_nodes": 2},
+        {"host_node": 0},
         {"variant": "selinux"},
-        {"os": "rocky10"},
-        {"failover": {"s2": "s1"}},
-        {"node_kernels": [None, "5.14-rhel9.5", None]},
-        {"node_variants": [None, None, "selinux"]},
-        {"node_nvme": ["c1=1G"]},
+        {"os_id": "rocky10"},
+        {"arch": "aarch64"},
+        {"nvme_sizes": [1 << 30]},
+        {"ost_pi": "512"},
+        {"shmrdma": "auto"},
+        {"p2pmem": "64M"},
+        {"backend": "whpx"},
+        {"kdump": True},
+        {"kernel": "l"},
+        {"image": "j"},
+        {"mem": 4096},
+        {"vcpus": 4},
+        {"ost_disks": 1},
+        {"disk_size": 1 << 30},
+        {"root_size": 1 << 30},
     ],
     ids=lambda o: next(iter(o)),
 )
-def test_nodes_boot_alone_with(
-    children: Children, forking: dict[str, Any], option: dict[str, Any]
+def test_a_node_boots_alone_with(
+    forking: list[str], monkeypatch: pytest.MonkeyPatch, own: dict[str, Any]
 ) -> None:
-    vm_cluster.cmd_cluster_create(_args(**forking, **option))
-    assert children.boots == {}
+    monkeypatch.setattr(rootless, "ready", lambda: True)
+    monkeypatch.setattr(host_dump, "kdump_wanted", lambda vm: bool(vm.kdump))
+    c2, c3 = replace(ALIKE, name="c2"), replace(ALIKE, name="c3", **own)
+    assert vm_create._alike([ALIKE, c3, c2], True) == [[ALIKE, c2]]
+    assert vm_create._alike([ALIKE, c3], True) == []
+    assert vm_create._alike([ALIKE, c2], False) == []
 
 
 # -- once the nodes are up -----------------------------------------------
 
 
 def test_a_node_replaced_meanwhile_is_left_alone(
-    children: Children,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    create = children.create
+    def replaced(vm: VMInfo) -> None:
+        replace(vm, creation_id="another").save()
 
-    def replaced(cmd: list[str], name: str, **kw: Any) -> Any:
-        done = create(cmd, name, **kw)
-        if name == "c1":
-            VMInfo(name=name, ip="192.0.2.31", creation_id="another").save()
-        return done
-
-    monkeypatch.setattr(vm_cluster, "_run_prefixed", replaced)
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args())
-    err = capsys.readouterr().err
-    assert "c1 was replaced during cluster creation" in err
-    assert children.destroyed == ["s1", "c1"]
+    cluster.up = {"c1": replaced}
+    assert cluster.create(*SPECS) == 1
+    assert "c1" in capsys.readouterr().err
+    assert cluster.destroyed == ["s1"]
     assert VMInfo.load("c1").creation_id == "another"
-    assert not (vm_state.SOCKETS / "s1.info").exists()
-    assert not _record().exists()
+    assert not any(name.startswith(("s1", "cx")) for name in cluster.left())
 
 
 def test_a_cluster_of_the_same_name_made_meanwhile_keeps_its_record(
-    children: Children,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    create = children.create
-
-    def raced(cmd: list[str], name: str, **kw: Any) -> Any:
-        ClusterInfo("cx", [{"name": "other"}]).save()
-        return create(cmd, name, **kw)
-
-    monkeypatch.setattr(vm_cluster, "_run_prefixed", raced)
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args())
+    cluster.up = {
+        "c1": lambda _vm: ClusterInfo("cx", [{"name": "other"}]).save()
+    }
+    assert cluster.create(*SPECS) == 1
     assert "cluster 'cx' already exists" in capsys.readouterr().err
-    assert children.destroyed == ["s1", "c1"]
+    assert cluster.left() == {"cx.cluster"}
     assert ClusterInfo.load("cx").nodes == [{"name": "other"}]
 
 
 @pytest.mark.parametrize("stuck", [False, True])
 def test_the_record_stays_while_a_node_does(
-    children: Children, monkeypatch: pytest.MonkeyPatch, stuck: bool
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, stuck: bool
 ) -> None:
     def fail(*_a: object) -> list[str]:
         assert _record().exists()
         raise RuntimeError("ssh is gone")
 
     monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", fail)
-    children.stuck = {"c1"} if stuck else set()
-    with pytest.raises(RuntimeError, match="ssh is gone"):
-        vm_cluster.cmd_cluster_create(_args())
-    assert children.destroyed == ["s1", "c1"]
-    assert _record().exists() == stuck
+    cluster.stuck = {"c1"} if stuck else set()
+    assert cluster.create(*SPECS) == 1
+    assert cluster.destroyed == ["c1", "s1"]
+    assert ("cx.cluster" in cluster.left()) == stuck
+
+
+def test_a_cluster_that_took_its_name_since_stays(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def replaced(*_a: object) -> list[str]:
+        ClusterInfo("cx", [{"name": "other"}]).save()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", replaced)
+    with pytest.raises(KeyboardInterrupt):
+        cluster.create(*SPECS)
+    assert cluster.left() == {"cx.cluster"}
+    assert ClusterInfo.load("cx").nodes == [{"name": "other"}]
 
 
 def test_a_node_without_etc_hosts_is_only_warned_about(
-    children: Children,
+    nodes: FakeNodes,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", _told(["c1"]))
+    monkeypatch.setattr(
+        vm_cluster, "_distribute_cluster_hosts", lambda *_a: ["c1"]
+    )
     vm_cluster.cmd_cluster_create(_args())
     out, err = capsys.readouterr()
     assert "Warning: /etc/hosts not written on c1; those nodes" in err
     assert "=== Cluster 'cx' created ===" in out
-    assert _record().exists() and children.destroyed == []
+    assert _record().exists()
 
 
-def test_an_mgt_disk_is_made_and_recorded(children: Children) -> None:
-    argvs: dict[str, list[str]] = {}
-    create = children.create
-
-    def seen(cmd: list[str], name: str, **kw: Any) -> Any:
-        argvs[name] = cmd
-        return create(cmd, name, **kw)
-
-    with patch.object(vm_cluster, "_run_prefixed", seen):
-        vm_cluster.cmd_cluster_create(_args(mgt_disk=True))
-    assert _opt(argvs["s1"], "--mdt-disks") == "2"
+def test_an_mgt_disk_is_made_and_recorded(nodes: FakeNodes) -> None:
+    vm_cluster.cmd_cluster_create(_args(mgt_disk=True))
+    assert nodes.specs["s1"].mdt_disks == 2
     s1, c1 = ClusterInfo.load("cx").nodes
     assert s1["mdt_disks"] == 1 and s1["mgt_disk"] is True
     assert "mgt_disk" not in c1
@@ -552,51 +574,16 @@ def test_an_mgt_disk_is_made_and_recorded(children: Children) -> None:
 # -- nodes on other hosts ------------------------------------------------
 
 
-@pytest.fixture
-def mirrored(
-    children: Children, monkeypatch: pytest.MonkeyPatch
-) -> dict[str, Exception]:
-    """h1, which c1 runs on; returns the faults of copying a record."""
-    faults: dict[str, Exception] = {}
-
-    def mirror(host: str, name: str) -> None:
-        if name in faults:
-            raise faults[name]
-        (creation_id,) = children.ids
-        VMInfo(
-            name=name,
-            ip=remote_host.join("192.0.2.40", host),
-            remote_host=host,
-            creation_id=creation_id,
-        ).save()
-
-    def create(
-        cmd: list[str], name: str, **kw: Any
-    ) -> subprocess.CompletedProcess[str]:
-        done = made(cmd, name, **kw)
-        if kw["tied"]:
-            (vm_state.SOCKETS / f"{name}.info").unlink()
-        return done
-
-    made = children.create
-    monkeypatch.setattr(remote_host, "mirror_record", mirror)
-    # The words of the command, which ssh gets as one string.
-    monkeypatch.setattr(
-        remote_host, "host_ltvm_argv", lambda _h, argv, **_kw: list(argv)
-    )
-    monkeypatch.setattr(vm_cluster, "_run_prefixed", create)
-    return faults
-
-
-SPREAD: dict[str, Any] = {
-    "nic": ["tcp:lan=eth9"],
-    "node_hosts": {"c1": "h1"},
-    "cluster_subnet": "10.8.0.0/20",
-}
+SPREAD = (
+    *("--nic", "tcp:lan=eth9", "--node-host", "c1=h1"),
+    *("--cluster-subnet", "10.8.0.0/20"),
+)
 
 
 def test_nodes_on_two_hosts_are_joined(
-    mirrored: dict[str, Exception], monkeypatch: pytest.MonkeyPatch
+    cluster: Cluster,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     joined: list[Any] = []
 
@@ -605,11 +592,26 @@ def test_nodes_on_two_hosts_are_joined(
         joined.append(([(n.name, n.host, n.addr) for n in nodes], prefix))
 
     monkeypatch.setattr(vm_cluster, "_join_hosts_network", join)
-    vm_cluster.cmd_cluster_create(_args(**SPREAD))
+    assert cluster.create(*SPECS, *SPREAD, "--wait", "60") == 0
     assert joined == [([("s1", "", "10.8.0.1"), ("c1", "h1", "10.8.0.2")], 20)]
     s1, c1 = ClusterInfo.load("cx").nodes
     assert "host" not in s1 and s1["addr"] == "10.8.0.1"
     assert c1["host"] == "h1" and c1["ip"] == "192.0.2.40~h1"
+    (argv,) = cluster.there.created
+    assert argv[:2] == ["create", "c1"] and argv[-2] == "--wait"
+    assert 0 < int(argv[-1]) <= 60
+    # What the other host says is of that node.
+    assert "  c1: creating\n" in capsys.readouterr().out
+
+
+def test_a_node_that_fails_there_undoes_the_cluster(
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cluster.there.says = "error: no room\n"
+    assert cluster.create(*SPECS, *SPREAD) == 1
+    assert capsys.readouterr().err.endswith("error: c1 on h1: no room\n")
+    assert cluster.destroyed == ["s1"]
+    assert cluster.left() == set()
 
 
 @pytest.mark.parametrize(
@@ -622,46 +624,138 @@ def test_nodes_on_two_hosts_are_joined(
     ids=lambda e: type(e).__name__,
 )
 def test_a_record_that_cannot_be_copied_undoes_the_cluster(
-    children: Children,
-    mirrored: dict[str, Exception],
-    capsys: pytest.CaptureFixture[str],
-    why: Exception,
+    cluster: Cluster, capsys: pytest.CaptureFixture[str], why: Exception
 ) -> None:
-    mirrored["c1"] = why
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args(**SPREAD))
+    cluster.there.fault = why
+    assert cluster.create(*SPECS, *SPREAD) == 1
     assert f"error: c1: {why}\n" in capsys.readouterr().err
-    assert children.destroyed == ["s1", "c1"]
-    assert not _record().exists()
+    assert cluster.left() == set()
 
 
 def test_a_name_taken_on_another_host_meanwhile_is_left_alone(
-    children: Children,
-    mirrored: dict[str, Exception],
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    create = vm_cluster._run_prefixed
+    def raced(_vm: VMInfo) -> None:
+        VMInfo(name="c1", ip="192.0.2.50~h2", remote_host="h2").save()
 
-    def raced(cmd: list[str], name: str, **kw: Any) -> Any:
-        done = create(cmd, name, **kw)
-        if name == "c1":
-            VMInfo(name="c1", ip="192.0.2.50~h2", remote_host="h2").save()
-        return done
-
-    monkeypatch.setattr(vm_cluster, "_run_prefixed", raced)
-    with pytest.raises(SystemExit):
-        vm_cluster.cmd_cluster_create(_args(**SPREAD))
+    cluster.up = {"s1": raced}
+    assert cluster.create(*SPECS, *SPREAD) == 1
     assert "error: c1 already exists\n" in capsys.readouterr().err
-    assert children.destroyed == ["s1", "c1"]
     assert VMInfo.load("c1").remote_host == "h2"
+    assert cluster.left() == {"c1.info"}
+
+
+# -- interrupts ----------------------------------------------------------
+
+
+class Steps:
+    """Interrupts a create at the n-th thing it does to the host.  A
+    SIGHUP comes with the end of the terminal, which takes no output then."""
+
+    def __init__(self, host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in ("stdout", "stderr"):
+            monkeypatch.setattr(sys, name, self)
+        self.gone = False
+        self.seen = 0
+        self.stop_at = 0
+        self.sig = signal.SIGINT
+        note = host.note
+
+        def noted(line: str) -> None:
+            note(line)
+            if not line.startswith("  "):  # the rest of a QEMU's argv
+                self.step()
+
+        def step_after(save: Callable[[Any], None]) -> Callable[[Any], None]:
+            return lambda record: (save(record), self.step())[1]
+
+        monkeypatch.setattr(host, "note", noted)
+        for record in (VMInfo, ClusterInfo):
+            monkeypatch.setattr(record, "save", step_after(record.save))
+
+    def step(self) -> None:
+        if not interrupts._handling:
+            return
+        self.seen += 1
+        if self.seen == self.stop_at:
+            self.gone = self.sig == signal.SIGHUP
+            signal.raise_signal(self.sig)
+
+    def write(self, text: str) -> int:
+        if self.gone:
+            raise OSError(errno.EIO, "Input/output error")
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+CREATES: dict[str, tuple[str, ...]] = {
+    "vm": ("create", "v1", "--mdt-disks", "1"),
+    "cluster": ("cluster", "create", "cx", *SPECS, "--failover", "s2=s1"),
+    "forked": ("cluster", "create", "cx", *SPECS, "client:c2"),
+    "two-hosts": ("cluster", "create", "cx", *SPECS, *SPREAD),
+}
+
+
+@pytest.mark.parametrize("what", CREATES)
+def test_an_interrupt_at_any_step_leaves_nothing(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    what: str,
+) -> None:
+    monkeypatch.setattr(vm_cluster, "_join_hosts_network", lambda *_a: None)
+    monkeypatch.setattr(
+        vm_cluster, "_distribute_cluster_hosts", lambda *_a: steps.step() or []
+    )
+    command = (*CREATES[what], "--target", "rocky9", "--owner", "me")
+    steps = Steps(cluster.host, monkeypatch)
+    before = ("create", "other", "--target", "rocky9", "--owner", "me")
+    assert cluster.host.ltvm(*before) == 0
+    others = cluster.left()
+    pid = cluster.host.next_pid
+    for stop_at in range(1, 1000):
+        cluster.host.next_pid = pid  # or they meet other's threads
+        steps.seen, steps.stop_at, steps.gone = 0, stop_at, False
+        steps.sig = interrupts.SIGNALS[stop_at % len(interrupts.SIGNALS)]
+        try:
+            rc = cluster.host.ltvm(*command)
+        except KeyboardInterrupt:
+            assert cluster.left() == others, stop_at
+            assert not list(cluster.host.overlays.glob(".cluster-boot-*"))
+            continue
+        assert rc == 0 and steps.seen < stop_at
+        break
+    assert stop_at > 8 and cluster.left() > others
+
+
+def test_an_interrupt_after_an_error_leaves_nothing(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As when the terminal closes while a node says that it is up."""
+
+    def failed(_vm: VMInfo) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    def write(text: str) -> int:
+        if text.startswith("destroying"):
+            signal.raise_signal(signal.SIGTERM)
+        return len(text)
+
+    cluster.up = {"s1": failed}
+    stderr = SimpleNamespace(write=write, flush=lambda: None)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    with contextlib.suppress(KeyboardInterrupt):
+        assert cluster.create(*SPECS) == 1
+    assert cluster.left() == set()
 
 
 # -- what it says --------------------------------------------------------
 
 
 def test_the_header_names_what_the_nodes_boot(
-    children: Children, capsys: pytest.CaptureFixture[str]
+    nodes: FakeNodes, capsys: pytest.CaptureFixture[str]
 ) -> None:
     vm_cluster.cmd_cluster_create(
         _args(
@@ -677,7 +771,7 @@ def test_the_header_names_what_the_nodes_boot(
         )
     )
     out = capsys.readouterr().out
-    header, _, rest = out.partition("    Creating 4 nodes in parallel...\n")
+    header, _, rest = out.partition("    Creating 5 nodes in parallel...\n")
     assert header == (
         "=== Creating cluster 'cx' ===\n"
         "    Target: rocky9 arch=x86_64\n"
@@ -691,10 +785,10 @@ def test_the_header_names_what_the_nodes_boot(
     assert report == (
         "  owner: me\n"
         "  s1                   192.0.2.30         mgs+mds\n"
-        "  c1                   192.0.2.30         client\n"
-        "  c2                   192.0.2.30         client\n"
-        "  c3                   192.0.2.30         client\n"
-        "  s2                   192.0.2.30         failover of s1\n"
+        "  c1                   192.0.2.31         client\n"
+        "  c2                   192.0.2.32         client\n"
+        "  c3                   192.0.2.33         client\n"
+        "  s2                   192.0.2.34         failover of s1\n"
         "\nNext: ltvm cluster deploy cx --build /path/to/lustre-release"
         " [--mount]\n"
         "  or, with no tree: ltvm cluster deploy cx --image-lustre [--mount]\n"
@@ -703,7 +797,7 @@ def test_the_header_names_what_the_nodes_boot(
 
 @pytest.mark.parametrize("mount", [False, True])
 def test_the_images_lustre_is_set_up_last(
-    children: Children, capsys: pytest.CaptureFixture[str], mount: bool
+    nodes: FakeNodes, capsys: pytest.CaptureFixture[str], mount: bool
 ) -> None:
     with patch.object(vm_cluster, "cmd_cluster_deploy") as deploy:
         vm_cluster.cmd_cluster_create(_args(image_lustre=True, mount=mount))

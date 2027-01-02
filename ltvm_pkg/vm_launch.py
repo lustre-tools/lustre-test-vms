@@ -17,8 +17,10 @@ from pathlib import Path
 
 from . import (
     admission,
+    bridge_addresses,
     fork_net,
     host_nics,
+    interrupts,
     l3_bind,
     launch_hold,
     qemu_run,
@@ -174,15 +176,6 @@ def launch_together(
     if not vms:
         return
 
-    def admitted() -> bool:
-        room = {v.name: v for v in launch_hold.reserved()}
-        return kept or all(
-            v.name in room
-            and room[v.name].mem >= (v.fork_mb or v.mem)
-            and room[v.name].vcpus >= v.vcpus
-            for v in vms
-        )
-
     with contextlib.ExitStack() as holds:
 
         def take(loads: dict[int, float]) -> list[qemu_run._Place]:
@@ -200,10 +193,17 @@ def launch_together(
             take,
             wait_seconds=wait_seconds,
             waits=waits,
-            admitted=admitted,
+            admitted=lambda: kept or admission.reserved(vms),
         )
+        if len(vms) > 1:
+            bridge_addresses.probe_starts(vms)
         for v, place in zip(vms, places, strict=True):
-            with host_nics.Ports() as ports, _fork_lan(v, incoming, ports.fds):
+            # An interrupt waits until the record has its pid.
+            with (
+                interrupts.deferred(),
+                host_nics.Ports() as ports,
+                _fork_lan(v, incoming, ports.fds),
+            ):
                 qemu_run._start_qemu(
                     v,
                     incoming=incoming,

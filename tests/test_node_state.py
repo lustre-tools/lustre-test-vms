@@ -14,7 +14,9 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import (
+    lustre_mount,
     node_state,
+    qemu_run,
     remote_host,
     suite_run,
     vm_cluster,
@@ -56,6 +58,9 @@ THERE: dict[str, tuple[dict[str, Any] | None, tuple[str, str | None], str]] = {
 }
 ALL = {**HERE, **THERE}
 
+# conftest.py replaces it for every test.
+_REQUIRE_UP = lustre_mount.require_up
+
 
 @pytest.fixture
 def nodes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -83,7 +88,7 @@ def nodes(monkeypatch: pytest.MonkeyPatch) -> None:
         return HERE[vm.name][0] is not None
 
     monkeypatch.setattr(node_state, "is_running", runs)
-    monkeypatch.setattr(suite_run, "is_running", runs)
+    monkeypatch.setattr(qemu_run, "is_running", runs)
     monkeypatch.setattr(
         vm_commands, "run_state", lambda vm: HERE[vm.name][0] or None
     )
@@ -134,17 +139,29 @@ def test_the_json(nodes: None, capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_a_node_without_power_still_has_its_qemu(nodes: None) -> None:
-    """A suite cuts a server's power itself, and is not ended for that."""
+    """A suite cuts a server's power itself, and is not ended for that.
+    One whose host gives no answer, or whose record there is damaged, may
+    still run."""
     down = suite_run.nodes_down([n for n in ALL if n != "broken"])
-    assert down == [
-        "down",
-        "gone",
-        "far-down",
-        "far-broken",
-        "far-gone",
-        "no-answer",
-    ]
-    # One whose host gives no answer, or whose record there is damaged,
-    # may still run.
-    sure = suite_run.nodes_down(list(THERE), confirmed=True)
-    assert sure == ["far-down", "far-gone"]
+    assert down == ["down", "gone", "far-down", "far-gone"]
+
+
+def test_what_a_suite_or_a_mount_needs(
+    nodes: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Nothing starts on a node that is down, nor on one that may be."""
+    monkeypatch.setattr(lustre_mount, "require_up", _REQUIRE_UP)
+    t = suite_run.resolve_target("c")
+    with pytest.raises(SystemExit) as e:
+        suite_run.require_free(t, "sanity", [])
+    assert e.value.code == vm_state.EXIT_UNREACHABLE
+    want = [n for n, (_, (state, _), _) in ALL.items() if state != "up"]
+    err = capsys.readouterr().err
+    assert f"not running: {', '.join(want)}\n" in err
+    assert "ltvm cluster start c" in err
+    t.nodes = ["runs", "off"]
+    with pytest.raises(SystemExit):
+        suite_run.require_free(t, "sanity", [])
+    assert "ltvm vm power off on" in capsys.readouterr().err

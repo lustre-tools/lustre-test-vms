@@ -2806,7 +2806,7 @@ def test_cluster_create_refuses_a_swallowed_spec(capsys) -> None:
     ],
 )
 def test_cluster_create_refuses_before_any_node(
-    tmp_path: Path, capsys, flags: list[str], refused: str
+    tmp_path: Path, capsys, flags: list[str], refused: str, fake_nodes
 ) -> None:
     """What every node would refuse alike is refused once, up front."""
     from ltvm_pkg import vm_cluster
@@ -2828,13 +2828,10 @@ def test_cluster_create_refuses_before_any_node(
                 else None
             ),
         ),
-        patch.object(vm_cluster, "_create_one_node") as create,
-        patch.object(vm_cluster, "_node_memory") as memory,
     ):
         rc = ns.func(ns)
     assert rc != 0
-    create.assert_not_called()
-    memory.assert_not_called()
+    assert not fake_nodes.specs
     out = capsys.readouterr()
     assert refused in out.out + out.err
 

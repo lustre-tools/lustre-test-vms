@@ -239,7 +239,7 @@ class TestCreateUsesTheResolvedFile:
     def test_overlay_is_created_against_it_and_identity_recorded(
         self, tmp_path: Path, vmdir: Path
     ) -> None:
-        from ltvm_pkg import vm_commands
+        from ltvm_pkg import vm_commands, vm_create
 
         image_dir = tmp_path / "images"
         img = _new_image(image_dir, b"new")
@@ -254,7 +254,6 @@ class TestCreateUsesTheResolvedFile:
             ip=None,
             kernel_args="",
         )
-        arts = MagicMock(arch="x86_64")
 
         def fake_checked(cmd: list[str]) -> None:
             calls.append(cmd)
@@ -272,22 +271,8 @@ class TestCreateUsesTheResolvedFile:
             patch.object(vm_commands, "_checked", side_effect=fake_checked),
             patch.object(vm_commands, "_user_can_write", return_value=True),
         ):
-            vm = vm_commands._allocate_and_persist_vm(
-                args,
-                vmdir.parent / "sockets" / "co1-x.info",
-                "tap-x",
-                "52:54:00:00:00:01",
-                arts,
-                str(img),
-                "/k/vmlinuz",
-                "5.14",
-                "rocky9",
-                "",
-                "base",
-                [],
-                1 << 20,
-                1 << 30,
-            )
+            vm = VMInfo("co1-x", "", image=str(img), kernel="/k/vmlinuz")
+            vm_create._make(args, vm, [])
         (create,) = [c for c in calls if c[1] == "create"]
         assert create[create.index("-b") + 1] == str(img)
         assert vm.image_id == image_identity(img)

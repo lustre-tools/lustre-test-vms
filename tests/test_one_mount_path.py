@@ -148,6 +148,8 @@ def _transcript(
     # first.  A cluster's block names every node and is its deploy's.
     config, mark, rest = first.partition("if [ -d /sys/module/libcfs ]")
     if mark:
+        before, free, config = config.partition(suite_run.active_run_check())
+        assert free and not before
         assert bool(config) is (node == "v")
         g.sent[look] = (node, mark + rest, limit)
     return {

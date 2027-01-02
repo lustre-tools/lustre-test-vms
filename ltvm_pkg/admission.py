@@ -49,7 +49,7 @@ from .host_memory import (
 )
 from .host_setup import is_macos
 from .mem_packing import resident_mb
-from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, VMNotFound
+from .vm_state import VMInfo, VMNotFound, clusters_of_vms
 
 # How often a launch waiting for host memory looks again.
 _MEMORY_POLL_SECONDS = 5
@@ -592,14 +592,9 @@ def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
 def _clusters() -> dict[str, str]:
     """Every cluster's nodes, each with its cluster's name; one name for
     all of those being created."""
-    out = {vm.name: "(being created)" for vm in launch_hold.reserved()}
-    for c in ClusterInfo.all_names():
-        try:
-            nodes = ClusterInfo.load(c).get_nodes()
-        except (ClusterNotFound, RuntimeError, ValueError, OSError):
-            continue
-        out.update((n.name, c) for n in nodes)
-    return out
+    nodes = launch_hold.reserved(nodes=True)
+    out = {vm.name: "(being created)" for vm in nodes}
+    return out | clusters_of_vms()
 
 
 def _cluster_nodes() -> set[str]:
@@ -1084,14 +1079,30 @@ def room_for(
     if not vms:
         yield
         return
+    kind = kind or _kind(vms[0])
+    single = kind == mem_pool.SINGLE
     with contextlib.ExitStack() as holds:
         _admit(
             vms,
-            lambda loads: holds.enter_context(launch_hold.reserve(vms)),
+            lambda loads: holds.enter_context(
+                launch_hold.reserve(vms, single=single)
+            ),
             wait_seconds=wait_seconds,
+            admitted=lambda: reserved(vms),
             kind=kind,
         )
         yield
+
+
+def reserved(vms: Sequence[VMInfo]) -> bool:
+    """Whether the room of all of *vms* is reserved."""
+    room = {v.name: v for v in launch_hold.reserved()}
+    return all(
+        v.name in room
+        and room[v.name].mem >= (v.fork_mb or v.mem)
+        and room[v.name].vcpus >= v.vcpus
+        for v in vms
+    )
 
 
 _T = TypeVar("_T")

@@ -23,8 +23,6 @@ import argparse
 import contextlib
 import io
 import json
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -41,13 +39,13 @@ from ltvm_pkg import (
     vm_commands,
 )
 from ltvm_pkg.cli import EXIT_ERROR, EXIT_OK
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import (
     ClusterInfo,
     ClusterNotFound,
     VMInfo,
 )
 from tests import fake_deploy
+from tests.cluster_nodes import FakeNodes, node_argv
 
 # ── helpers ──────────────────────────────────────────────
 
@@ -1901,31 +1899,20 @@ class TestClusterNodeDiskArgs:
     @pytest.mark.parametrize("option", ["nesting", "disable_nesting"])
     def test_nesting_reaches_each_node(self, option: str) -> None:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions(**{option: True}))
-        argv = run.call_args.args[0]
+        argv = node_argv(node, **{option: True})
         assert [a for a in argv if "nesting" in a] == [
             "--" + option.replace("_", "-")
         ]
 
     def test_kernel_and_variant_reach_each_node(self) -> None:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(
-                node, VMOptions(kernel="5.14-rhel9.3", variant="mofed")
-            )
-        argv = run.call_args.args[0]
+        argv = node_argv(node, kernel="5.14-rhel9.3", variant="mofed")
         assert argv[argv.index("--kernel") + 1] == "5.14-rhel9.3"
         assert argv[argv.index("--variant") + 1] == "mofed"
 
     def test_defaults_leave_kernel_and_variant_to_create(self) -> None:
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions())
-        argv = run.call_args.args[0]
+        argv = node_argv(node)
         assert "--kernel" not in argv
         assert "--variant" not in argv
 
@@ -1942,10 +1929,7 @@ class TestClusterNodeDiskArgs:
         from ltvm_pkg import vm_cluster
 
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions())
-        argv = run.call_args.args[0]
+        argv = node_argv(node)
         assert "--mdt-disks" in argv
         assert argv[argv.index("--mdt-disks") + 1] == "0"
         assert argv[argv.index("--ost-disks") + 1] == "3"
@@ -1954,63 +1938,26 @@ class TestClusterNodeDiskArgs:
         from ltvm_pkg import vm_cluster
 
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions(root_size="16G"))
-        argv = run.call_args.args[0]
+        argv = node_argv(node, root_size="16G")
         assert argv[argv.index("--root-size") + 1] == "16G"
 
     def test_kernel_args_reach_each_node_as_one_word(self) -> None:
         from ltvm_pkg import vm_cluster
 
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(
-                node, VMOptions(kernel_args="slub_debug=FZPU quiet")
-            )
-        assert "--kernel-args=slub_debug=FZPU quiet" in run.call_args.args[0]
+        argv = node_argv(node, kernel_args="slub_debug=FZPU quiet")
+        assert "--kernel-args=slub_debug=FZPU quiet" in argv
 
     def test_kernel_args_omitted_when_not_asked_for(self) -> None:
         from ltvm_pkg import vm_cluster
 
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions())
-        assert not any(
-            a.startswith("--kernel-args") for a in run.call_args.args[0]
-        )
+        argv = node_argv(node)
+        assert not any(a.startswith("--kernel-args") for a in argv)
 
-    def test_wait_reaches_each_node_and_extends_its_budget(self) -> None:
-        from ltvm_pkg import vm_cluster
-
-        node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions(), wait_seconds=600)
-        argv = run.call_args.args[0]
-        assert argv[argv.index("--wait") + 1] == "600"
-        # A node that waits for memory must not be killed for waiting.
-        # the budget for the arch the node boots (on an arm64 host, aarch64)
-        budget = vm_cluster._node_create_timeout(
-            vm_cluster._node_arch(None, None)
-        )
-        assert run.call_args.kwargs["timeout"] == budget + 600
-
-    def test_wait_omitted_when_not_asked_for(self) -> None:
-        from ltvm_pkg import vm_cluster
-
-        node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions())
-        assert "--wait" not in run.call_args.args[0]
-        assert run.call_args.kwargs["timeout"] == (
-            vm_cluster._node_create_timeout(vm_cluster._node_arch(None, None))
-        )
-
-    def test_refused_kernel_args_create_no_node(self, tmp_path: Path) -> None:
+    def test_refused_kernel_args_create_no_node(
+        self, tmp_path: Path, fake_nodes: FakeNodes
+    ) -> None:
         from ltvm_pkg import vm_cluster
 
         args = argparse.Namespace(
@@ -2022,39 +1969,30 @@ class TestClusterNodeDiskArgs:
         )
         with (
             patch.object(vm_cluster, "SOCKETS", tmp_path),
-            patch.object(vm_cluster, "_create_one_node") as create,
             pytest.raises(SystemExit),
         ):
             vm_cluster.cmd_cluster_create(args)
-        assert not create.called
+        assert not fake_nodes.specs
 
     def test_root_size_omitted_when_not_asked_for(self) -> None:
         from ltvm_pkg import vm_cluster
 
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions())
-        assert "--root-size" not in run.call_args.args[0]
+        argv = node_argv(node)
+        assert "--root-size" not in argv
 
 
 class TestClusterCreateRefusesExistingVMs:
     def test_existing_node_vm_aborts_before_creating(
-        self, tmp_path: Path
+        self, tmp_path: Path, fake_nodes: FakeNodes
     ) -> None:
-        """Never adopt a VM this command did not create.
-
-        `ltvm create` is idempotent, so an existing VM is silently
-        adopted -- and the failure path destroys every node in the
-        spec, deleting a VM (and its data disks) the cluster never
-        created.
-        """
+        """Never adopt a VM this command did not create: when it fails, it
+        destroys its nodes."""
         from ltvm_pkg import vm_cluster
 
         (tmp_path / "co9-oss.info").write_text("NAME=co9-oss\n")
         with (
             patch.object(vm_cluster, "SOCKETS", tmp_path),
-            patch.object(vm_cluster.subprocess, "run") as run,
             pytest.raises(SystemExit),
         ):
             vm_cluster.cmd_cluster_create(
@@ -2069,8 +2007,7 @@ class TestClusterCreateRefusesExistingVMs:
                     nic=None,
                 )
             )
-        # Aborted before spawning any `ltvm create`/`ltvm destroy`.
-        assert not run.called
+        assert not fake_nodes.specs
 
 
 # ─────────────────────────────────────────────────────────
@@ -2078,32 +2015,34 @@ class TestClusterCreateRefusesExistingVMs:
 # ─────────────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("fake_nodes")
 class TestClusterCreateDryRun:
     """--dry-run validates the whole spec, prints the node plan, and
     creates nothing.
 
-    It stops at the thread pool that runs the per-node `ltvm create`:
-    everything before it -- name rules, duplicate node names, VMs that
-    already exist, the one-MGS and at-least-one-MDS rules, owner
-    resolution -- is a read.
+    It stops before the nodes: everything before them -- name rules,
+    duplicate node names, VMs that already exist, the one-MGS and
+    at-least-one-MDS rules, owner resolution -- is a read.
     """
 
     def test_creates_nothing_and_prints_the_plan(
-        self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        tmp_sockets: Path,
+        capsys: pytest.CaptureFixture[str],
+        fake_nodes: FakeNodes,
     ) -> None:
-        with patch.object(vm_cluster, "_create_one_node") as one:
-            rc = cmd_cluster(
-                _ns(
-                    "create",
-                    "co7",
-                    "rocky9",
-                    "mgs+mds:co7-mds:1",
-                    "oss:co7-oss:3",
-                    "--dry-run",
-                )
+        rc = cmd_cluster(
+            _ns(
+                "create",
+                "co7",
+                "rocky9",
+                "mgs+mds:co7-mds:1",
+                "oss:co7-oss:3",
+                "--dry-run",
             )
+        )
         assert rc == EXIT_OK
-        assert not one.called
+        assert not fake_nodes.specs
         assert not (tmp_sockets / "co7.cluster").exists()
         out = capsys.readouterr().out
         assert "Would create cluster 'co7' with 2 nodes" in out
@@ -2114,19 +2053,18 @@ class TestClusterCreateDryRun:
     def test_plan_names_the_kernel_and_variant(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        with patch.object(vm_cluster, "_create_one_node"):
-            cmd_cluster(
-                _ns(
-                    "create",
-                    "co7",
-                    "mgs+mds:co7-mds:1",
-                    "--kernel",
-                    "5.14-rhel9.3",
-                    "--variant",
-                    "mofed",
-                    "--dry-run",
-                )
+        cmd_cluster(
+            _ns(
+                "create",
+                "co7",
+                "mgs+mds:co7-mds:1",
+                "--kernel",
+                "5.14-rhel9.3",
+                "--variant",
+                "mofed",
+                "--dry-run",
             )
+        )
         out = capsys.readouterr().out
         assert "kernel:  5.14-rhel9.3" in out
         assert "variant=mofed" in out
@@ -2136,17 +2074,15 @@ class TestClusterCreateDryRun:
         just stop people using it.  Note this test does NOT use the
         as_root fixture."""
         with patch("ltvm_pkg.cli._require_root") as req:
-            with patch.object(vm_cluster, "_create_one_node"):
-                rc = cmd_cluster(
-                    _ns("create", "co8", "mgs+mds:co8-mds:1", "--dry-run")
-                )
+            rc = cmd_cluster(
+                _ns("create", "co8", "mgs+mds:co8-mds:1", "--dry-run")
+            )
         assert rc == EXIT_OK
         assert not req.called
 
     def test_short_flag_also_skips_root(self, tmp_sockets: Path) -> None:
         with patch("ltvm_pkg.cli._require_root") as req:
-            with patch.object(vm_cluster, "_create_one_node"):
-                cmd_cluster(_ns("create", "co8b", "mgs+mds:co8b-mds:1", "-n"))
+            cmd_cluster(_ns("create", "co8b", "mgs+mds:co8b-mds:1", "-n"))
         assert not req.called
 
     @pytest.mark.usefixtures("ordinary_user")
@@ -2202,10 +2138,9 @@ class TestClusterCreateDryRun:
             vm_cluster.shmrdma_req, "refusal", lambda *a, **k: ""
         )
         spec = ["create", "co7", "mgs+mds:co7-mds:1", "client:co7-cl"]
-        with patch.object(vm_cluster, "_create_one_node"):
-            assert cmd_cluster(_ns(*spec, "--dry-run")) == EXIT_OK
-            without = capsys.readouterr().out.splitlines()
-            assert cmd_cluster(_ns(*spec, *flags, "--dry-run")) == EXIT_OK
+        assert cmd_cluster(_ns(*spec, "--dry-run")) == EXIT_OK
+        without = capsys.readouterr().out.splitlines()
+        assert cmd_cluster(_ns(*spec, *flags, "--dry-run")) == EXIT_OK
         given = capsys.readouterr().out.splitlines()
         assert f"  {line}" in given
         label = line[:8]
@@ -2214,23 +2149,22 @@ class TestClusterCreateDryRun:
     def test_reports_the_shared_per_node_settings(
         self, tmp_sockets: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        with patch.object(vm_cluster, "_create_one_node"):
-            cmd_cluster(
-                _ns(
-                    "create",
-                    "co9",
-                    "mgs+mds:co9-mds:1",
-                    "--vcpus",
-                    "8",
-                    "--mem",
-                    "4096",
-                    "--target",
-                    "rocky10",
-                    "--nic",
-                    "softroce",
-                    "--dry-run",
-                )
+        cmd_cluster(
+            _ns(
+                "create",
+                "co9",
+                "mgs+mds:co9-mds:1",
+                "--vcpus",
+                "8",
+                "--mem",
+                "4096",
+                "--target",
+                "rocky10",
+                "--nic",
+                "softroce",
+                "--dry-run",
             )
+        )
         out = capsys.readouterr().out
         assert "8 vcpus, 4096 MB" in out
         assert "rocky10" in out
@@ -2258,90 +2192,23 @@ class TestClusterCreateDryRun:
         ],
     )
     def test_validation_still_fires(
-        self, tmp_sockets: Path, specs: list[str], expected: str
+        self,
+        tmp_sockets: Path,
+        specs: list[str],
+        expected: str,
+        fake_nodes: FakeNodes,
     ) -> None:
         """A dry run that printed a plan for an invalid cluster would be
         worse than no dry run at all."""
-        with patch.object(vm_cluster, "_create_one_node") as one:
-            rc = cmd_cluster(_ns("create", "coX", *specs, "--dry-run"))
+        rc = cmd_cluster(_ns("create", "coX", *specs, "--dry-run"))
         assert rc == EXIT_ERROR
-        assert not one.called
+        assert not fake_nodes.specs
 
     def test_an_unknown_flag_is_still_rejected(self, tmp_sockets: Path) -> None:
         err = _expect_usage_error(
             "create", "coY", "mgs+mds:coY-a:1", "--dry-run", "--nope"
         )
         assert "--nope" in err
-
-
-# Taken before conftest's autouse patch refuses every call.
-_RUN_PREFIXED = vm_cluster._run_prefixed
-
-
-class TestNodeCreateProgress:
-    """Each node's create output is shown as it comes, not at the end."""
-
-    def test_lines_are_echoed_with_the_node_name(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-
-        r = _RUN_PREFIXED(
-            [sys.executable, "-c", "print('creating'); print('up')"],
-            "co9-mds",
-            timeout=60,
-        )
-        assert r.returncode == 0
-        assert r.stdout == "creating\nup\n"
-        assert capsys.readouterr().out == (
-            "  co9-mds: creating\n  co9-mds: up\n"
-        )
-
-    def test_child_is_unbuffered(self) -> None:
-
-        r = _RUN_PREFIXED(
-            [
-                sys.executable,
-                "-c",
-                "import os; print(os.environ.get('PYTHONUNBUFFERED'))",
-            ],
-            "n",
-            timeout=60,
-        )
-        assert r.stdout.strip() == "1"
-
-    def test_timeout_kills_the_child(self) -> None:
-        import sys
-
-        with pytest.raises(subprocess.TimeoutExpired):
-            _RUN_PREFIXED(
-                [sys.executable, "-c", "import time; time.sleep(30)"],
-                "n",
-                timeout=0.5,
-            )
-
-    def test_budget_covers_the_childs_own_limits(self) -> None:
-        """Regression: SSH_TIMEOUT + 270s killed a node that was up and
-        seeding kdump, whose restart alone may take 300s."""
-        from ltvm_pkg.vm_commands import KDUMP_SEED_BUDGET
-        from ltvm_pkg.vm_net import ssh_wait_cap
-        from ltvm_pkg.vm_state import SSH_TIMEOUT
-
-        assert vm_cluster._node_create_timeout() > (
-            ssh_wait_cap(SSH_TIMEOUT) + KDUMP_SEED_BUDGET
-        )
-
-    def test_an_emulated_node_gets_the_longer_wait(self, monkeypatch) -> None:
-        """The child waits TCG_SSH_WAIT_FACTOR times longer for an
-        emulated guest; the backstop must not cut it short."""
-        from ltvm_pkg.vm_commands import KDUMP_SEED_BUDGET
-        from ltvm_pkg.vm_net import TCG_SSH_WAIT_FACTOR, ssh_wait_cap
-        from ltvm_pkg.vm_state import SSH_TIMEOUT
-
-        monkeypatch.delenv("LTVM_SSH_TIMEOUT", raising=False)
-        monkeypatch.setattr("ltvm_pkg.vm_net.emulated", lambda arch: True)
-        assert vm_cluster._node_create_timeout("aarch64") > (
-            ssh_wait_cap(SSH_TIMEOUT * TCG_SSH_WAIT_FACTOR) + KDUMP_SEED_BUDGET
-        )
 
 
 @pytest.mark.usefixtures("reserved_packing")
@@ -2352,7 +2219,7 @@ class TestClusterMemoryPreflight:
 
     def _check(
         self,
-        mem: int | None,
+        mem: int,
         running: list,
         wait: int = 0,
         nodes: int = 5,
@@ -2361,9 +2228,7 @@ class TestClusterMemoryPreflight:
     ) -> None:
         from ltvm_pkg.host_memory import MemoryBudget
 
-        specs = [
-            vm_cluster.parse_node_spec(f"oss:co9-n{i}:1") for i in range(nodes)
-        ]
+        vms = [VMInfo(name=f"co9-n{i}", ip="", mem=mem) for i in range(nodes)]
         budget = MemoryBudget(27107, "cgroup memory.max", 2710, 1.0)
         with (
             patch("ltvm_pkg.host_memory.memory_budget", return_value=budget),
@@ -2373,11 +2238,6 @@ class TestClusterMemoryPreflight:
             ),
             patch("ltvm_pkg.admission.live_headroom", return_value=room),
         ):
-            sizes = vm_cluster._node_memory(
-                specs, mem, {s.name: None for s in specs}, "rocky10"
-            )
-            vms = [VMInfo(name=n, ip="", mem=m) for n, m in sizes.items()]
-            assert len(vms) == nodes
             with admission.room_for(vms, wait):
                 pass
 
@@ -2472,11 +2332,6 @@ class TestClusterMemoryPreflight:
     def test_too_big_even_idle(self) -> None:
         with pytest.raises(SystemExit):
             self._check(4096, [], wait=600, nodes=7)
-
-    def test_target_default_memory(self) -> None:
-        """rocky10's default_mem is 4096."""
-        with pytest.raises(SystemExit):
-            self._check(None, [("co3-zil-test", 6144)])
 
 
 class TestCmdClusterDeployServersOrClients:
@@ -2583,30 +2438,3 @@ class TestClusterSshTimeoutDefault:
 
         monkeypatch.setenv("LTVM_SSH_TIMEOUT", "90")
         assert cluster_ssh_timeout() == 90
-
-    def test_backstop_follows_the_cluster_default(self, monkeypatch) -> None:
-        from ltvm_pkg.vm_commands import KDUMP_SEED_BUDGET
-        from ltvm_pkg.vm_net import ssh_wait_cap
-
-        monkeypatch.delenv("LTVM_SSH_TIMEOUT", raising=False)
-        monkeypatch.setattr("ltvm_pkg.vm_net.emulated", lambda arch: False)
-        assert vm_cluster._node_create_timeout() > (
-            ssh_wait_cap(400) + KDUMP_SEED_BUDGET
-        )
-
-    def test_child_gets_the_cluster_default_not_a_forced_value(
-        self, monkeypatch
-    ) -> None:
-        """The child inherits LTVM_SSH_TIMEOUT_DEFAULT=400 and no
-        LTVM_SSH_TIMEOUT, so ltvm_pkg.vm_state.SSH_TIMEOUT is 400 there
-        and TCG scaling still applies; an explicit LTVM_SSH_TIMEOUT
-        passes through and wins."""
-
-        code = "from ltvm_pkg.vm_state import SSH_TIMEOUT; print(SSH_TIMEOUT)"
-        monkeypatch.delenv("LTVM_SSH_TIMEOUT", raising=False)
-        monkeypatch.delenv("LTVM_SSH_TIMEOUT_DEFAULT", raising=False)
-        r = _RUN_PREFIXED([sys.executable, "-c", code], "n", timeout=60)
-        assert r.stdout.split()[-1] == "400"
-        monkeypatch.setenv("LTVM_SSH_TIMEOUT", "77")
-        r = _RUN_PREFIXED([sys.executable, "-c", code], "n", timeout=60)
-        assert r.stdout.split()[-1] == "77"

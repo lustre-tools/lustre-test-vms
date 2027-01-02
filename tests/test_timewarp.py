@@ -41,6 +41,8 @@ from ltvm_pkg import (
     timewarp,
     vm_claim,
     vm_commands,
+    vm_create,
+    vm_state,
 )
 from ltvm_pkg.queue_job import Job, read_state
 from ltvm_pkg.vm_state import VMInfo
@@ -139,7 +141,7 @@ def test_default_create(
 ) -> None:
     args = ltvm.build_parser().parse_args(["create", "co40-timewarp", "rocky9"])
     with _create_env(tmp_vmdir) as env:
-        vm_commands.cmd_create(args)
+        vm_create.cmd_create(args)
     env["launch"].assert_called_once()
     vm = VMInfo.load(args.name)
     assert not vm.kernel_args
@@ -321,9 +323,9 @@ def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
             )
     vm = VMInfo("v", "", os_id="rocky9")
     monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
-    monkeypatch.setattr(timewarp.ClusterInfo, "all_names", lambda: ["c"])
+    monkeypatch.setattr(vm_state.ClusterInfo, "all_names", lambda: ["c"])
     monkeypatch.setattr(
-        timewarp.ClusterInfo,
+        vm_state.ClusterInfo,
         "load",
         lambda name: SimpleNamespace(get_nodes=lambda: [vm]),
     )
@@ -2269,7 +2271,7 @@ def test_start_serializes_on_vm_lock(
 
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     worker = threading.Thread(
-        target=suite_run._timewarp_locked(held),
+        target=suite_run._locked(held),
         args=(target, "a", "sanity", suite_run.RunOptions(timewarp=True)),
     )
     worker.start()
@@ -2292,7 +2294,7 @@ def test_timewarp_start_requires_reservation(
         vm_claim, "deploy_lock_path", lambda vm: tmp_path / "missing" / "lock"
     )
     entered = Mock()
-    start = suite_run._timewarp_locked(entered)
+    start = suite_run._locked(entered)
     target = suite_run.SuiteTarget("vm", "vm", "vm", ["vm"])
     with pytest.raises(vm_claim.ClaimError, match="cannot reserve"):
         start(target, "warped", "sanity", suite_run.RunOptions(timewarp=True))
@@ -2367,8 +2369,9 @@ def test_timewarp_writes_a_vms_own_lnet(
 
 
 @guest_side
-def test_timewarp_launch_refuses_live_suite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("timewarp", [True, False])
+def test_launch_refuses_live_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timewarp: bool
 ) -> None:
     monkeypatch.setattr(suite_run, "SUITE_ROOT", str(tmp_path))
     monkeypatch.setattr(suite_run, "_CHECK_CLOCK", ":")
@@ -2379,7 +2382,7 @@ def test_timewarp_launch_refuses_live_suite(
     child = subprocess.Popen(["bash", str(script)])
     try:
         (old / "pid").write_text(f"{child.pid}\n")
-        cmd = suite_run.launch_command("new", timewarp=True)
+        cmd = suite_run.launch_command("new", timewarp=timewarp)
         result = subprocess.run(
             ["bash", "-c", cmd],
             capture_output=True,
@@ -2387,7 +2390,7 @@ def test_timewarp_launch_refuses_live_suite(
             timeout=5,
         )
         assert result.returncode == 125
-        assert "another suite is running" in result.stderr
+        assert "a suite is running on this VM: old" in result.stderr
         assert not (tmp_path / "new").exists()
     finally:
         child.terminate()

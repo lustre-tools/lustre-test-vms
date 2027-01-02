@@ -6,14 +6,14 @@ import argparse
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import vm_cluster, vm_commands
-from ltvm_pkg.vm_options import VMOptions
+from ltvm_pkg import vm_cluster, vm_commands, vm_create
 from ltvm_pkg.vm_owner import resolve_owner_id, validate_owner_id
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
+from tests.cluster_nodes import node_argv
 
 
 @pytest.fixture
@@ -152,7 +152,7 @@ class TestVMOwnerPersistence:
             patch("ltvm_pkg.vm_commands.wait_for_ssh"),
             patch("ltvm_pkg.vm_commands.register_ssh_name"),
         ):
-            vm_commands.cmd_create(_create_args(name="existing", json=True))
+            vm_create.cmd_create(_create_args(name="existing", json=True))
 
         payload = json.loads(capsys.readouterr().out)
         assert payload["owner_id"] == "patch-watcher:original-session"
@@ -179,7 +179,7 @@ class TestVMOwnerPersistence:
             ),
             patch("ltvm_pkg.vm_commands.alloc_ip", return_value=Allocation()),
             patch(
-                "ltvm_pkg.vm_commands._resolve_os_and_kernel",
+                "ltvm_pkg.vm_create._resolve_os_and_kernel",
                 return_value=(
                     arts,
                     "/tmp/base.ext4",
@@ -189,11 +189,14 @@ class TestVMOwnerPersistence:
                     "base",
                 ),
             ),
-            patch("ltvm_pkg.vm_commands._create_disks"),
-            patch("ltvm_pkg.vm_commands._chown_disks_to_sudo_user"),
-            patch("ltvm_pkg.vm_commands._launch_and_wait"),
+            patch("ltvm_pkg.vm_create._create_disks"),
+            patch("ltvm_pkg.vm_create._chown_disks_to_sudo_user"),
+            patch("ltvm_pkg.vm_create.launch_together"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
+            patch("ltvm_pkg.vm_commands.kill_qemu"),
+            patch("ltvm_pkg.vm_create._finish_boot"),
         ):
-            vm_commands.cmd_create(_create_args())
+            vm_create.cmd_create(_create_args())
 
         assert (sockets / "owned-vm.info").exists()
         assert VMInfo.load("owned-vm").owner_id == "patch-watcher:session-env"
@@ -239,34 +242,13 @@ class TestClusterOwnerPropagation:
 
     def test_child_command_receives_resolved_owner(self) -> None:
         node = vm_cluster.parse_node_spec("mgs+mds:cluster-mds:1")
-        completed = MagicMock(returncode=0, stdout="", stderr="")
-        with (
-            patch("ltvm_pkg.vm_cluster._sudo_prefix", return_value=[]),
-            patch(
-                "ltvm_pkg.vm_cluster._run_prefixed", return_value=completed
-            ) as run,
-        ):
-            vm_cluster._create_one_node(
-                node, VMOptions(mem=2048, owner_id="patch-watcher:cluster-1")
-            )
-
-        command = run.call_args.args[0]
+        command = node_argv(node, mem=2048, owner_id="patch-watcher:cluster-1")
         idx = command.index("--owner-id")
         assert command[idx + 1] == "patch-watcher:cluster-1"
 
     def test_every_member_and_cluster_state_share_environment_owner(
-        self, tmp_vm_state
+        self, tmp_vm_state, fake_nodes
     ) -> None:
-        def fake_create(node, options, **kwargs):
-            owner_id = options.owner_id
-            VMInfo(
-                name=node.name,
-                ip="192.0.2.20",
-                owner_id=owner_id,
-                creation_id=kwargs["creation_id"],
-            ).save()
-            return node.name, 0, ""
-
         args = argparse.Namespace(
             name="cluster-b",
             nodes=["mgs+mds:cluster-b-mds:1", "oss:cluster-b-oss:1"],
@@ -278,19 +260,8 @@ class TestClusterOwnerPropagation:
             nic=[],
             owner_id=None,
         )
-        with (
-            patch.dict(
-                "os.environ",
-                {"LTVM_OWNER_ID": "patch-watcher:cluster-session"},
-                clear=False,
-            ),
-            patch(
-                "ltvm_pkg.vm_cluster._create_one_node", side_effect=fake_create
-            ),
-            patch(
-                "ltvm_pkg.vm_cluster._distribute_cluster_hosts",
-                return_value=[],
-            ),
+        with patch.dict(
+            "os.environ", {"LTVM_OWNER_ID": "patch-watcher:cluster-session"}
         ):
             vm_cluster.cmd_cluster_create(args)
 

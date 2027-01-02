@@ -983,26 +983,25 @@ def test_create_keeps_its_kernel_until_the_vm_records_it(
 ) -> None:
     """A fetch prunes the kernels no VM's record names; a starting VM
     does not hold it off."""
-    from ltvm_pkg import vm_commands
+    from ltvm_pkg import vm_create
 
     assert releases.fetch(K7) == EXIT_OK
     step, finish, seen = _between_steps(root, releases)
     kernel = str(root / "kernels" / KDIR[K7] / "vmlinuz")
     arts = SimpleNamespace(arch="x86_64")
+    # It picks again what it makes the VM of, once there is room for it.
+    picks = iter([lambda: None, step])
     monkeypatch.setattr(
-        vm_commands,
+        vm_create,
         "_resolve_os_and_kernel",
-        lambda *a: step() or (arts, "/i", kernel, K7, "rocky9", "base"),
+        lambda *a: next(picks)() or (arts, "/i", kernel, K7, "rocky9", "base"),
     )
-    monkeypatch.setattr(vm_commands, "_check_root_size_fits", lambda *a: None)
-    monkeypatch.setattr(vm_commands, "_wait_for_disk", lambda *a: 0.0)
-    monkeypatch.setattr(
-        vm_commands,
-        "_allocate_and_persist_vm",
-        lambda *a: step() or MagicMock(),
-    )
-    monkeypatch.setattr(vm_commands, "_launch_and_wait", lambda *a: finish())
-    vm_commands.cmd_create(_create_args(name="co1-single", arch="x86_64"))
+    monkeypatch.setattr(vm_create, "_check_root_size_fits", lambda *a: None)
+    monkeypatch.setattr(vm_create, "_make", step)
+    monkeypatch.setattr(vm_create, "launch_together", lambda *a, **kw: finish())
+    for name in ("_finish_boot", "_refuse_destroyed"):
+        monkeypatch.setattr(vm_create, name, lambda *a, **kw: None)
+    vm_create.cmd_create(_create_args(name="co1-single", arch="x86_64"))
     assert seen == ["vmlinuz b1", "vmlinuz b1"]
 
 
@@ -1011,7 +1010,7 @@ def test_a_create_holds_the_artifacts_of_its_image_too(
     root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, link: bool
 ) -> None:
     """--image can name one of another target."""
-    from ltvm_pkg import artifact_lock, vm_commands
+    from ltvm_pkg import artifact_lock, vm_create
 
     other = root.parent.with_name("rocky10") / "x86_64"
     image = other / "images" / "k" / "base.ext4"
@@ -1023,24 +1022,24 @@ def test_a_create_holds_the_artifacts_of_its_image_too(
     root.mkdir(parents=True, exist_ok=True)
     arts = SimpleNamespace(arch="x86_64")
     monkeypatch.setattr(
-        vm_commands,
+        vm_create,
         "_resolve_os_and_kernel",
         lambda *a: (arts, str(image), "/k", K7, "rocky9", "base"),
     )
-    monkeypatch.setattr(vm_commands, "_check_root_size_fits", lambda *a: None)
+    monkeypatch.setattr(vm_create, "_check_root_size_fits", lambda *a: None)
     seen = []
 
-    def wait_for_disk(*a: object) -> float:
+    def make(*a: object) -> None:
         for d in (root, other):
             with artifact_lock.picked(d) as picked:
                 seen.append(picked)
             seen.extend(_thread_result(lambda d=d: _is_used(d)))
         raise Done
 
-    monkeypatch.setattr(vm_commands, "_wait_for_disk", wait_for_disk)
+    monkeypatch.setattr(vm_create, "_make", make)
     args = _create_args(name="co1-single", arch="x86_64", image=str(image))
     with pytest.raises(Done):
-        vm_commands.cmd_create(args)
+        vm_create.cmd_create(args)
     assert seen == [True] * 4
     assert not _is_used(root) and not _is_used(other)
 
@@ -1096,28 +1095,28 @@ def test_a_create_waits_while_a_build_removes_what_it_supersedes(
 def test_create_for_a_target_that_is_not_there_leaves_no_lock_file(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ltvm_pkg import vm_commands
+    from ltvm_pkg import vm_create
 
     monkeypatch.setattr(
-        vm_commands, "_resolve_os_and_kernel", MagicMock(side_effect=Done)
+        vm_create, "_resolve_os_and_kernel", MagicMock(side_effect=Done)
     )
     with pytest.raises(Done):
-        vm_commands.cmd_create(_create_args(name="co1-single", target="rocy9"))
+        vm_create.cmd_create(_create_args(name="co1-single", target="rocy9"))
     assert not list(root.parent.parent.glob(".use-*"))
 
 
 def test_a_dry_run_of_create_takes_no_lock(
     root: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ltvm_pkg import artifact_lock, vm_commands
+    from ltvm_pkg import artifact_lock, vm_create
 
     def resolve(*args: Any) -> Any:
         with artifact_lock.replacing(root):
             raise Done
 
-    monkeypatch.setattr(vm_commands, "_resolve_os_and_kernel", resolve)
+    monkeypatch.setattr(vm_create, "_resolve_os_and_kernel", resolve)
     with pytest.raises(Done):
-        vm_commands.cmd_create(
+        vm_create.cmd_create(
             _create_args(name="co1-single", arch="x86_64", dry_run=True)
         )
 

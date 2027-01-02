@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_ERROR, EXIT_OK, _error, _output
-from ltvm_pkg.completion import complete_vms
+from ltvm_pkg.completion import complete_any
 
 
 def _claim_line(c: object) -> str:
@@ -21,7 +21,7 @@ def _claim_line(c: object) -> str:
 
 def cmd_claim(args: argparse.Namespace) -> int:
     from ltvm_pkg import vm_claim
-    from ltvm_pkg.vm_state import VMInfo
+    from ltvm_pkg.vm_state import VMInfo, nodes_of
 
     use_json = args.json
     if not args.names:
@@ -43,7 +43,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
     tree = str(Path(args.tree).expanduser().resolve()) if args.tree else None
     results = []
     rc = EXIT_OK
-    for name in args.names:
+    for name in nodes_of(args.names):
         if name not in known:
             rc = _error(f"VM '{name}' not found", use_json)
             continue
@@ -76,11 +76,12 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
 def cmd_release(args: argparse.Namespace) -> int:
     from ltvm_pkg import vm_claim
+    from ltvm_pkg.vm_state import nodes_of
 
     use_json = args.json
     rc = EXIT_OK
     released = []
-    for name in args.names:
+    for name in nodes_of(args.names):
         try:
             prev = vm_claim.release(name, owner=args.owner, force=args.force)
         except (vm_claim.ClaimError, ValueError) as e:
@@ -123,8 +124,10 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
             "after --ttl, or on `ltvm release`.  With no VM, list claims."
         ),
     )
-    _claim_names = sp.add_argument("names", nargs="*", help="VM name(s)")
-    _claim_names.completer = complete_vms  # type: ignore[attr-defined]
+    _claim_names = sp.add_argument(
+        "names", nargs="*", help="VM or cluster name(s)"
+    )
+    _claim_names.completer = complete_any  # type: ignore[attr-defined]
     sp.add_argument(
         "--ttl", help="end the claim after this long (90, 30m, 4h, 2d)"
     )
@@ -145,8 +148,10 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
         parents=[common],
         help="Release claimed VMs",
     )
-    _release_names = sp.add_argument("names", nargs="+", help="VM name(s)")
-    _release_names.completer = complete_vms  # type: ignore[attr-defined]
+    _release_names = sp.add_argument(
+        "names", nargs="+", help="VM or cluster name(s)"
+    )
+    _release_names.completer = complete_any  # type: ignore[attr-defined]
     sp.add_argument(
         "--owner", help="claimant ID (default $LTVM_OWNER_ID or session)"
     )

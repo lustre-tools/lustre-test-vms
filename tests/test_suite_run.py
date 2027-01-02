@@ -1267,6 +1267,17 @@ class FakeGuest:
         return subprocess.CompletedProcess([], 0, out, "")
 
 
+_REQUIRE_UP = lustre_mount.require_up
+
+
+def _nodes(monkeypatch: pytest.MonkeyPatch, state: str, **of: str) -> None:
+    """Every node is in *state*, but those *of* another."""
+    monkeypatch.setattr(lustre_mount, "require_up", _REQUIRE_UP)
+    monkeypatch.setattr(
+        lustre_mount, "_node_state", lambda name: of.get(name, state)
+    )
+
+
 @pytest.fixture
 def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     t = suite_run.SuiteTarget("co1-single", "vm", "co1-single", ["co1-single"])
@@ -1285,7 +1296,6 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
             disk_size=3 << 30,
         ),
     )
-    monkeypatch.setattr(suite_run, "is_running", lambda vm: True)
     import ltvm_pkg.deploy as dp
     import ltvm_pkg.vm_commands as vc
 
@@ -1317,6 +1327,60 @@ def _run_args(**kw: Any) -> argparse.Namespace:
     )
     base.update(kw)
     return argparse.Namespace(**base)
+
+
+class TestTheNodesAreInHand:
+    """A suite's start writes each node's settings, takes its Lustre down
+    and starts to mount it, which held no lock: a mount, a deploy or a
+    snapshot went on meanwhile."""
+
+    @pytest.fixture(params=["vm", "cluster"])
+    def t(
+        self,
+        request: pytest.FixtureRequest,
+        vm_target: suite_run.SuiteTarget,
+    ) -> suite_run.SuiteTarget:
+        if request.param == "vm":
+            return vm_target
+        _cluster(("co9-mds", ["mgs", "mds"]), ("co9-c1", ["client"])).save()
+        return suite_run.SuiteTarget(
+            "co9", "cluster", "co9-c1", ["co9-mds", "co9-c1"]
+        )
+
+    def test_by_something_else(
+        self, t: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        guest = FakeGuest()
+        monkeypatch.setattr(suite_run, "_ssh", guest)
+        for node in t.nodes:
+            with vm_claim.deploy_lock(node, doing="snapshot"):
+                with pytest.raises(vm_claim.DeployInProgress) as e:
+                    suite_run.start(t, RID, "sanity", suite_run.RunOptions())
+            assert f"{node} is busy: a snapshot of it" in str(e.value)
+        assert not guest.calls
+
+    def test_by_the_start(
+        self, t: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        guest, held = FakeGuest(), []
+
+        def ssh(node: str, *a: Any, **kw: Any) -> Any:
+            for name in t.nodes:
+                with pytest.raises(
+                    vm_claim.DeployInProgress, match="a suite start of it"
+                ):
+                    with vm_claim.deploy_lock(name, doing="mount"):
+                        pass
+                held.append(name)
+            return guest(node, *a, **kw)
+
+        monkeypatch.setattr(suite_run, "_ssh", ssh)
+        suite_run.start(t, RID, "sanity", suite_run.RunOptions())
+        assert set(held) == set(t.nodes)
+        assert guest.calls[-1][2]  # run.sh, which the launch waits for
+        for name in t.nodes:
+            with vm_claim.deploy_lock(name, doing="mount"):
+                pass
 
 
 class TestAMachineThatWasThere:
@@ -1370,7 +1434,7 @@ class TestAMachineThatWasThere:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        monkeypatch.setattr(suite_run, "is_running", lambda vm: False)
+        _nodes(monkeypatch, "down")
         assert start() == suite_run.EXIT_UNREACHABLE
         assert "not running" in capsys.readouterr().err
 
@@ -1627,6 +1691,8 @@ class TestCmdRun:
             "co2", "cluster", "co2-c1", ["co2-mds", "co2-c1"]
         )
         monkeypatch.setattr(suite_run, "resolve_target", lambda name: t)
+        _nodes(monkeypatch, "up")
+        ClusterInfo("co2", [{"name": n, "roles": []} for n in t.nodes]).save()
         calls: list[str] = []
 
         def no_block(node, command, *, stdin=None, timeout=60):  # type: ignore[no-untyped-def]
@@ -1663,7 +1729,7 @@ class TestCmdRun:
         monkeypatch.setattr(
             suite_run.vm_claim, "require_all", lambda vms, verb: None
         )
-        monkeypatch.setattr(suite_run, "is_running", lambda vm: False)
+        _nodes(monkeypatch, "down")
         with pytest.raises(SystemExit) as e:
             suite_run.cmd_suite_run(_run_args())
         assert e.value.code == suite_run.EXIT_UNREACHABLE
@@ -1684,16 +1750,8 @@ class TestCmdRun:
         assert guest.calls == []
 
     def test_cluster_nodes_down(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        t = suite_run.SuiteTarget(
-            "co9", "cluster", "co9-c1", ["co9-mds", "co9-c1"]
-        )
-        monkeypatch.setattr(suite_run, "resolve_target", lambda name: t)
-        monkeypatch.setattr(
-            suite_run.VMInfo, "load", lambda name: SimpleNamespace(name=name)
-        )
-        monkeypatch.setattr(
-            suite_run, "is_running", lambda vm: vm.name != "co9-mds"
-        )
+        _cluster(("co9-mds", ["mgs", "mds"]), ("co9-c1", ["client"])).save()
+        _nodes(monkeypatch, "up", **{"co9-mds": "down"})
         monkeypatch.setattr(
             suite_run.vm_claim, "require_all", lambda vms, verb: None
         )
@@ -2248,6 +2306,8 @@ def test_times_go_where_a_queues_plan_looks_for_them(
     monkeypatch.setenv("LTVM_SUITE_TIMINGS", str(tmp_path / "timings.json"))
     monkeypatch.chdir(tmp_path)
     vm_target.kind = kind
+    if kind == "cluster":
+        ClusterInfo("co1-single", [{"name": "co9-c1", "roles": []}]).save()
     monkeypatch.setattr(suite_run, "_ssh", FakeGuest())
     done = suite_run.RunStatus(RID, "done", rc=0)
     monkeypatch.setattr(suite_run, "query", lambda t, rid=None, **kw: [done])

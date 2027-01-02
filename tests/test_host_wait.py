@@ -23,6 +23,7 @@ from ltvm_pkg import (
     host_wait,
     launch_hold,
     mem_packing,
+    mem_pool,
     qemu_run,
     queue_share,
     vm_launch,
@@ -455,6 +456,22 @@ class TestReserved:
             assert seen.mem == 1600
         assert asked == [1600]
         assert vm.fork_mb == 500
+
+    @pytest.mark.parametrize("kind", ["", mem_pool.NODE])
+    def test_a_single_vm_is_no_node(
+        self,
+        tmp_vmdir: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch,
+        kind: str,
+    ) -> None:
+        """Nodes are expected to hold less memory than a VM of its own."""
+        vm = _make_vm(tmp_vmdir, name="c-0")
+        monkeypatch.setattr(
+            admission, "_memory_shortfall", lambda *a, **k: None
+        )
+        with admission.room_for([vm], kind=kind):
+            assert admission._kind(vm) == (kind or mem_pool.SINGLE)
+            assert [v.name for v in launch_hold.reserved()] == ["c-0"]
 
 
 class TestMixed:

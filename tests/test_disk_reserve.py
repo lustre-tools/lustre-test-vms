@@ -28,13 +28,12 @@ from ltvm_pkg import (
     sizes,
     suite_shape,
     vm_cluster,
-    vm_commands,
-    vm_state,
+    vm_create,
     whpx,
-    whpx_create,
     whpx_launch,
 )
 from ltvm_pkg.queue_job import Job
+from ltvm_pkg.vm_state import VMInfo
 from tests.test_suite_queue import _job, _pass, _queue
 from tests.test_suite_queue_control import HookOps
 
@@ -848,33 +847,21 @@ class TestFileBackedRam:
     def test_single_vm_combines_backing_and_overlay_growth(
         self, windows: Path
     ) -> None:
-        args = SimpleNamespace(
-            name="solo", backend="whpx", mem=8192, disk_floor="15G"
-        )
+        solo = VMInfo("solo", "", backend="whpx", mem=8192)
         with pytest.raises(SystemExit):
-            vm_commands._wait_for_disk(args, 0, 0, 0)
+            vm_create._take_disk([solo], "15G", 0)
         assert dr._mine == {}
 
     def test_cluster_combines_backing_before_the_first_node(
         self, windows: Path
     ) -> None:
+        own = {"backend": "whpx", "mem": 4096, "disk_size": 1 * G}
         nodes = [
-            vm_state.ClusterNode("cl-mds", ["mgs", "mds"], mdt_disks=1),
-            vm_state.ClusterNode("cl-client", ["client"]),
+            VMInfo("cl-mds", "", mdt_disks=1, ost_disks=0, **own),
+            VMInfo("cl-client", "", mdt_disks=0, ost_disks=0, **own),
         ]
         with pytest.raises(SystemExit):
-            vm_cluster._require_cluster_disk(
-                "cl",
-                nodes,
-                {},
-                "1G",
-                "",
-                "15G",
-                0,
-                room=whpx_create.disk_room(
-                    "whpx", lambda: {"cl-mds": 4096, "cl-client": 4096}
-                ),
-            )
+            vm_create._take_disk(nodes, "15G", 0, "cl")
         assert dr._mine == {}
 
     def test_queue_reserves_backing_once_until_launch_allocates_it(
@@ -898,8 +885,8 @@ class TestFileBackedRam:
         )
 
         monkeypatch.setattr(qd, "_statvfs", _statvfs(19 * G))
-        args = SimpleNamespace(name="tt-a1", backend="whpx", mem=8192)
-        assert vm_commands._wait_for_disk(args, 0, 0, 0) == 0
+        node = VMInfo("tt-a1", "", backend="whpx", mem=8192)
+        vm_create._take_disk([node], None, 0)
         assert dr._mine == {}
         with dr.host_lock(rdir):
             assert (

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import re
 import shlex
 import subprocess
@@ -22,8 +21,8 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
 from ltvm_pkg.target_config import TARGETS_DIR
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
+from tests.cluster_nodes import FakeNodes
 from tests.host_marks import needs_gnu_sed
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 
@@ -1446,21 +1445,10 @@ class TestNodeVariants:
         }
 
     @pytest.mark.usefixtures("vm_dirs")
-    def test_create_boots_only_the_named_nodes_on_it(self) -> None:
+    def test_create_boots_only_the_named_nodes_on_it(
+        self, fake_nodes: FakeNodes
+    ) -> None:
         import argparse
-
-        from ltvm_pkg.vm_state import VMInfo
-
-        got: dict[str, str] = {}
-
-        def fake_create(
-            node: ClusterNode, options: VMOptions, **kw: Any
-        ) -> Any:
-            got[node.name] = options.variant
-            VMInfo(
-                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
-            ).save()
-            return node.name, 0, ""
 
         args = argparse.Namespace(
             name="g",
@@ -1474,20 +1462,8 @@ class TestNodeVariants:
             nic=[],
             owner_id=None,
         )
-        with (
-            patch.object(
-                vm_cluster, "_create_one_node", side_effect=fake_create
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-            patch.object(
-                vm_cluster,
-                "room_for",
-                return_value=contextlib.nullcontext(),
-            ),
-        ):
-            vm_cluster.cmd_cluster_create(args)
+        vm_cluster.cmd_cluster_create(args)
+        got = {n: args.variant for n, args in fake_nodes.specs.items()}
         assert got == {"g-mds1": "base", "g-c1": "selinux", "g-c2": "selinux"}
 
     def test_an_undeclared_variant_is_refused_up_front(
@@ -1529,89 +1505,3 @@ class TestNodeKernels:
             )
         err = capsys.readouterr().err
         assert "opensuse156 has no kernel '5.14-rhel9.5'" in err
-
-
-def test_only_matching_cluster_disks_share_a_boot():
-    nodes = [
-        vm_cluster.parse_node_spec(spec)
-        for spec in (
-            "mgs+mds:co1-md:1",
-            "oss:co1-oa:2",
-            "oss:co1-ob:2",
-            "oss:co1-oc:1",
-            "client:co1-ca",
-            "client:co1-cb",
-        )
-    ]
-    assert vm_cluster._boot_groups(nodes) == [
-        ["co1-oa", "co1-ob"],
-        ["co1-ca", "co1-cb"],
-    ]
-
-
-@pytest.mark.parametrize(
-    "mode", ["auto", "disabled", "queue", "unsupported", "disk"]
-)
-@pytest.mark.usefixtures("vm_dirs")
-def test_cluster_boot_selection_and_cleanup(monkeypatch, mode):
-    import argparse
-
-    from ltvm_pkg import disk_floor, host_dump, suite_fork, vm_fork
-
-    args = argparse.Namespace(
-        name="co1",
-        nodes=["mgs+mds+oss:co1-s:1:1", "client:co1-a", "client:co1-b"],
-        os="rocky9",
-        mem=1536,
-        vcpus=2,
-        nic=[],
-        no_fork=mode == "disabled",
-    )
-    paths = {}
-
-    def create(node, *args, **kw):
-        paths[node.name] = kw["boot"]
-        if kw["boot"]:
-            assert kw["boot"].is_dir()
-        VMInfo(
-            name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
-        ).save()
-        return node.name, 0, ""
-
-    if mode == "queue":
-        monkeypatch.setenv(vm_fork.SOURCE_NODES, "/queue/source.json")
-    monkeypatch.setattr(vm_cluster.sys, "platform", "linux")
-    monkeypatch.setattr(vm_cluster, "_sudo_prefix", lambda: [])
-    monkeypatch.setattr(vm_cluster, "_node_arch", lambda *a: "x86_64")
-    monkeypatch.setattr(suite_fork, "host_arch", lambda: "x86_64")
-    monkeypatch.setattr(host_dump, "kdump_wanted", lambda vm: False)
-    monkeypatch.setattr(
-        suite_fork,
-        "host_problem",
-        lambda: "QEMU" if mode == "unsupported" else None,
-    )
-    monkeypatch.setattr(vm_cluster, "_create_one_node", create)
-    monkeypatch.setattr(
-        vm_cluster, "_distribute_cluster_hosts", lambda *a, **kw: []
-    )
-    monkeypatch.setattr(
-        vm_cluster,
-        "_node_memory",
-        lambda nodes, *a, **kw: {n.name: 1536 for n in nodes},
-    )
-    monkeypatch.setattr(
-        vm_cluster, "room_for", lambda *a: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(
-        disk_floor,
-        "create_shortfall",
-        lambda *a, **kw: "space" if mode == "disk" else None,
-    )
-    monkeypatch.setattr(disk_floor, "wait_for_room", lambda *a: 0)
-    vm_cluster.cmd_cluster_create(args)
-    assert paths["co1-s"] is None
-    assert paths["co1-a"] == paths["co1-b"]
-    if mode == "auto":
-        assert not paths["co1-a"].exists()
-    else:
-        assert paths["co1-a"] is None

@@ -15,9 +15,17 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Generator, Iterator
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
@@ -25,7 +33,6 @@ from typing import Any, NoReturn
 from . import (
     admission,
     bridge_addresses,
-    fork_net,
     host_checks,
     host_dump,
     host_memory,
@@ -47,7 +54,7 @@ from . import (
     whpx_create,
     whpx_report,
 )
-from .admission import _clusters, keep_room, room_for
+from .admission import keep_room, room_for
 from .findings import ADVICE, Finding, advice, fact, guard, issue, settle
 from .host_setup import is_macos
 from .lustre_build import elf_build_id
@@ -61,7 +68,6 @@ from .qemu_run import (
     host_node_problem,
     is_running,
     kill_qemu,
-    newest_machine,
     numa_problem,
     run,
 )
@@ -71,13 +77,11 @@ from .vm_launch import launch_qemu
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
     HOSTS_FILE,
-    _ip_alloc_lock,
     _real_user_ssh_dir,
     alloc_ip,
     alloc_vm_addresses,
-    check_tap_collision,
-    mac_for_name,
     nic_network_problem,
+    probe_addresses,
     provision_vm_ssh,
     register_ssh_name,
     run_ssh,
@@ -85,13 +89,11 @@ from .vm_net import (
     ssh_client_config_error,
     ssh_never_connected,
     sshpass_scp_argv,
-    tap_for_name,
     taps_for_vm,
     unregister_ssh_name,
     wait_for_ssh,
 )
-from .vm_options import OPTIONS, SET_OPTIONS, Option, VMOptions
-from .vm_owner import resolve_owner_id
+from .vm_options import OPTIONS, SET_OPTIONS, Option
 from .vm_state import (
     DEFAULT_TARGET,
     DISK_CACHE_MODES,
@@ -114,7 +116,9 @@ from .vm_state import (
     CommandError,
     VMInfo,
     VMNotFound,
+    clusters_of_vms,
     has_record,
+    load_nodes,
     nic_ip6,
     resolve_os_artifacts,
 )
@@ -154,14 +158,10 @@ def _os_family_for_vm(vm: VMInfo, context: str = "") -> str:
 
 
 # _seed_kdump_boot's ssh steps: the probe, an initramfs rebuild when the
-# image lacks one, and the kdump restart.  cluster create budgets a
-# node's create on their sum.
+# image lacks one, and the kdump restart.
 KDUMP_PROBE_TIMEOUT = 30
 KDUMP_REGEN_TIMEOUT = 600
 KDUMP_RELOAD_TIMEOUT = 300
-KDUMP_SEED_BUDGET = (
-    KDUMP_PROBE_TIMEOUT + KDUMP_REGEN_TIMEOUT + KDUMP_RELOAD_TIMEOUT
-)
 
 
 NMI_SYSCTL_CONF = "/etc/sysctl.d/90-ltvm-nmi.conf"
@@ -494,9 +494,8 @@ def _seed_kdump_boot(vm: VMInfo) -> None:
     # reload at the end of this function is (see its comment): kdump is
     # a debugging convenience, and on a TCG guest or a loaded host any
     # of these can exceed its timeout.  An unguarded TimeoutExpired
-    # propagated through _launch_and_wait into cmd_create's `except
-    # BaseException`, which destroyed a VM that had booted fine and
-    # exited with a traceback.
+    # made create destroy a VM that had booted fine and exit with a
+    # traceback.
     try:
         # `start` is a no-op for a service already active or starting,
         # so the boot's own run carries on; one that failed is retried.
@@ -979,11 +978,7 @@ def _create_addresses(
             with alloc_vm_addresses(name, nics, explicit_ip) as addresses:
                 yield addresses
         else:
-            private_nics = tuple(
-                idx
-                for idx, nic in enumerate(nics, 1)
-                if nic.type not in bridge_addresses.NIC_TYPES
-            )
+            private_nics = _private_nics(nics)
             with alloc_ip(
                 name,
                 count=1 + len(nics),
@@ -995,308 +990,27 @@ def _create_addresses(
         die(str(exc))
 
 
-def _allocate_and_persist_vm(
-    args: argparse.Namespace,
-    info_path: Path,
-    tap: str,
-    mac: str,
-    os_arts: Any,
-    image: str,
-    kernel: str,
-    kver: str,
-    os_id: str,
-    base_name: str,
-    variant: str,
-    extra_nic_types: list[NicSpec],
-    disk_size: int,
-    root_size: int,
-) -> VMInfo:
-    """Under the alloc_ip file lock, re-check for a racing create,
-    construct the VMInfo, create overlay+backing disks (with inner
-    rollback), chown them to the sudo user, and commit the .info
-    file.  Returns the saved VMInfo.  The lock is released on exit.
-    """
-    name = args.name
-    backend = whpx_create.backend_for(args)
-    from . import vm_fork
-
-    fork_ram = os.environ.get("LTVM_FORK_SOURCE_RAM", "")
-    private = os.environ.get("LTVM_FORK_SOURCE_NODES")
-    fork_network = ""
-    fork_ip = "10.77.0.15"
-    if private:
-        source = json.loads(Path(private).read_text())
-        fork_ram = source["nodes"][name]["ram"]
-        fork_ip = source["nodes"][name]["ip"]
-        fork_network = source["network"]
-    # Allocate IPs for the mgmt NIC + every extra --nic under a file
-    # lock so that concurrent creates cannot race and claim the same
-    # addresses.  The lock is held until vm.save() commits the .info
-    # file, at which point the IPs are visible to peers.
-    with ExitStack() as stack:
-        if fork_ram:
-            stack.enter_context(_ip_alloc_lock())
-            ip = fork_ip
-            nic_ips: list[str] = []
-            nic_ip6s: list[str] = []
-            if extra_nic_types:
-                nic_ips, nic_ip6s = fork_net.nic_addresses(
-                    fork_ip, len(extra_nic_types)
-                )
-        else:
-            ips, nic_ip6s = stack.enter_context(
-                _create_addresses(
-                    name,
-                    extra_nic_types,
-                    explicit_ip=getattr(args, "ip", None) or None,
-                )
-            )
-            ip, nic_ips = ips[0], ips[1:]
-        # Re-check existence under the alloc_ip lock: the earlier check
-        # at the top of the function is unsynchronized so two concurrent
-        # `ltvm create <same name>` could both pass it.
-        if info_path.exists():
-            die(f"VM '{name}' already exists")
-        backing = whpx_create.base_image(image) if backend else image
-        options = VMOptions.from_args(args)
-        if options.p2pmem:
-            options = replace(options, p2pmem=str(p2pmem.parse(options.p2pmem)))
-        vm = VMInfo(
-            **options.info_fields(),
-            name=name,
-            ip=ip,
-            tap="" if fork_ram else tap,
-            cluster_fork=bool(os.environ.get(vm_fork.CLUSTER_BOOT))
-            and not fork_ram,
-            fork_ram=fork_ram,
-            fork_network=fork_network,
-            mac=mac,
-            disk_size=disk_size,
-            root_size=root_size,
-            image=image,
-            kernel=kernel,
-            created=int(time.time()),
-            base_image=base_name,
-            image_id=_image_id(backing),
-            kernel_id=_image_id(kernel),
-            shmrdma_kmod=shmrdma.image_has_kmod(image),
-            os_id=os_id,
-            kver=kver,
-            arch=os_arts.arch,
-            # Track the invoking human.  SUDO_USER preserves the legacy
-            # ``sudo ltvm create`` path; the unified privilege model runs
-            # the command as the user and elevates only individual writes.
-            creator=(os.environ.get("SUDO_USER", "") or getpass.getuser()),
-            variant=variant,
-            nics=list(extra_nic_types),
-            nic_ips=list(nic_ips),
-            # Both families remain reserved until this VM state is saved.
-            nic_ip6s=nic_ip6s,
-            # passthrough_drivers is filled in below, inside the launch
-            # umbrella, after we've actually bound each BDF to vfio-pci.
-            passthrough_drivers={},
-            nvme_sizes=getattr(args, "nvme_sizes", []),
-            machine=newest_machine(
-                os_arts.arch, whpx.qemu_binary(os_arts.arch) if backend else ""
-            ),
-            backend=backend,
-        )
-        problem = numa_problem(
-            vm.vcpus,
-            vm.mem,
-            vm.numa_nodes,
-            vm.shared_ram and not backend,
-            vm.arch,
-        )
-        if problem:
-            die(problem)
-        if backend:
-            whpx_create.check_vm(vm)
-
-        if vm.fork_ram and vm.numa_nodes > 1:
-            # QEMU would make it as big as the first node.
-            with open(vm.fork_ram, "wb") as ram_file:
-                ram_file.truncate(vm.mem << 20)
-
-        if _create_disks(vm, backing):
-            _chown_disks_to_sudo_user(vm)
-
-        vm.save()
-    # Lock released; IP is now committed.
-    return vm
-
-
-def _print_create_report(vm: VMInfo, args: argparse.Namespace) -> None:
-    """Print the final create outcome (JSON or human)."""
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "action": "created",
-                    "name": vm.name,
-                    "status": "running",
-                    "owner_id": vm.owner_id,
-                }
-            )
-        )
-    elif not getattr(args, "_quiet", False):
-        print(
-            f"VM created: {vm.name}\n"
-            f"  ip:    {vm.ip}\n"
-            f"  pid:   {vm.pid}\n"
-            f"  owner: {vm.owner_id}\n"
-            + (
-                f"  disks: those of {vm.disks_from}, shared"
-                if vm.disks_from
-                else f"  disks: {vm.mdt_disks} MDT + {vm.ost_disks} OST"
-                + (", shared" if vm.share_disks else "")
-                + _disk_option_desc(vm.disk_dir, vm.disk_prealloc)
-            )
-            + f"\n  cache: {_cache_desc(vm)}"
-            + (f"\n  OST PI: {vm.ost_pi}" if vm.ost_pi else "")
-            + (
-                f"\n  nvme:  {nvme_summary(vm.nvme_sizes)}"
-                if vm.nvme_sizes
-                else ""
-            )
-        )
-
-
-def _disk_option_desc(disk_dir: str, prealloc: str) -> str:
-    """The disk options in use, as ", in DIR, preallocated (MODE)"."""
-    parts = []
-    if disk_dir:
-        parts.append(f"in {disk_dir}")
-    if prealloc:
-        parts.append(f"preallocated ({prealloc})")
-    return "".join(f", {p}" for p in parts)
-
-
-def _cache_desc(vm: VMInfo) -> str:
-    """The QEMU cache mode of *vm*'s disks, as `create` reports it."""
-    mode = vm.cache_mode + ("" if vm.disk_cache else " (default)")
-    has_data = vm.mdt_disks + vm.ost_disks > 0 or vm.disks_from
-    if has_data and vm.data_cache_mode != vm.cache_mode:
-        return f"{mode}, {vm.data_cache_mode} on the shared data disks"
-    return mode
-
-
-def _print_create_plan(
-    args: argparse.Namespace,
-    *,
-    exists: bool,
-    tap: str,
-    mac: str,
-    image: str,
-    kernel: str,
-    kver: str,
-    os_target: str,
-    variant: str,
-    extra_nic_types: list[NicSpec],
-    disk_size: int,
-    root_size: int,
-) -> None:
-    """Report what `create` would do, for --dry-run."""
-    given = VMOptions.from_args(args)
-    backend = whpx_create.name_of(whpx_create.backend_for(args))
-    arch = given.arch or os_arch_of(image)
-    nvme_sizes = getattr(args, "nvme_sizes", [])
-    if args.json:
-        plan = {
-            option.name: getattr(given, option.name)
-            for option in OPTIONS
-            if option.passed
-        }
-        # As `create --json` has them, or about this create alone.
-        for name in ("mem", "disk_size", "root_size", "nic", "nvme"):
-            del plan[name]
-        for name in ("creation_id", "require_new"):
-            del plan[name]
-        plan |= {
-            "action": "would-create",
-            "name": args.name,
-            "already_exists": exists,
-            "backend": backend,
-            "target": os_target,
-            "variant": variant,
-            "arch": arch,
-            "kernel": kernel,
-            "kernel_version": kver,
-            "image": image,
-            "mem_mb": args.mem,
-            "disk_size_mb": disk_size >> 20,
-            "root_size_mb": root_size >> 20,
-            "ip": getattr(args, "ip", None),
-            "tap": tap,
-            "mac": mac,
-            "extra_nics": [str(n) for n in extra_nic_types],
-            "nvme_sizes": nvme_sizes,
-            "timewarp": bool(getattr(args, "timewarp", False)),
-        }
-        print(json.dumps(plan))
-        return
-
-    if exists:
-        print(
-            f"VM '{args.name}' already exists -- create would converge it "
-            f"(and start it if stopped) rather than build the below."
-        )
-    print(f"Would create VM: {args.name}")
-    if backend == whpx.BACKEND:
-        print("  backend: whpx")
-    print(f"  target:  {os_target} (arch={arch} variant={variant})")
-    print(f"  kernel:  {kver}")
-    print(f"           {kernel}")
-    print(f"  image:   {image}")
-    print(f"  cpu/mem: {args.vcpus} vcpus, {args.mem} MB")
-    if given.disks_from:
-        print(f"  disks:   those of {given.disks_from}, shared")
-    else:
-        print(
-            f"  disks:   {args.mdt_disks} MDT + {args.ost_disks} OST "
-            f"@ {disk_size >> 20}M each"
-            + (", shared" if given.share_disks else "")
-            + _disk_option_desc(given.disk_dir, given.disk_prealloc)
-        )
-    planned = VMInfo(
-        name=args.name,
-        ip="",
-        mdt_disks=args.mdt_disks,
-        ost_disks=args.ost_disks,
-        share_disks=given.share_disks,
-        disks_from=given.disks_from,
-        disk_cache=given.disk_cache,
+def _private_nics(nics: list[NicSpec]) -> tuple[int, ...]:
+    """The numbers of those of *nics* that are not on the host's bridge."""
+    return tuple(
+        idx
+        for idx, nic in enumerate(nics, 1)
+        if nic.type not in bridge_addresses.NIC_TYPES
     )
-    print(f"  cache:   {_cache_desc(planned)}")
-    if nvme_sizes:
-        print(f"  nvme:    {nvme_summary(nvme_sizes)}")
-    print(f"  root:    {_size_label(root_size)}")
-    # The IP is claimed under a lock by the step this stops short of, so
-    # there is no honest way to name the one a real run would get.
-    print(f"  ip:      {getattr(args, 'ip', None) or 'next free (auto)'}")
-    print(f"  tap/mac: {tap} / {mac}")
-    for line in given.plan(
-        *("target", "arch", "kernel", "variant", "backend", "vcpus", "mem"),
-        *("mdt_disks", "ost_disks", "disk_size", "root_size", "nvme"),
-        *("share_disks", "disks_from", "disk_dir", "disk_cache"),
-        *("disk_prealloc", "owner_id", "creation_id", "require_new"),
-    ):
-        print(line)
-    print(f"  owner:   {given.owner_id}")
-    print("Nothing was written.  Re-run without --dry-run to create it.")
 
 
-def os_arch_of(image: str) -> str | None:
-    """Best-effort arch from an artifact path (…/<target>/<arch>/…).
+def _probe_addresses(vms: Sequence[VMInfo]) -> None:
+    """Look at once whether the addresses that _create_addresses() will
+    give each of *vms* are free, which takes it a second for each."""
 
-    Only for the dry-run report, where naming the arch that was actually
-    resolved beats echoing the flag the user may not have passed.
-    """
-    parts = Path(image).parts
-    for i, part in enumerate(parts):
-        if part == "artifacts" and i + 2 < len(parts):
-            return parts[i + 2]
-    return None
+    def probe(vm: VMInfo) -> None:
+        if not vm.fork_ram:
+            probe_addresses(
+                vm.name, 1 + len(vm.nics), None, _private_nics(vm.nics)
+            )
+
+    with ThreadPoolExecutor(max_workers=len(vms)) as pool:
+        list(pool.map(probe, vms))
 
 
 def _resolve_os_and_kernel(
@@ -1528,9 +1242,12 @@ def _validate_create_bounds(
     return extra_nic_types, passthrough_bdfs
 
 
-def _validate_failover_disks(args: argparse.Namespace) -> VMInfo | None:
+def _validate_failover_disks(
+    args: argparse.Namespace, others: Mapping[str, VMInfo] | None = None
+) -> VMInfo | None:
     """Check --share-disks and --disks-from; return the VM whose disks
-    a failover partner attaches, or None.
+    a failover partner attaches, or None.  It may be one of *others*,
+    which are about to be made too.
 
     A partner gets no disks of its own, so its /dev/vd* names match its
     primary's.  It refuses a chain (a partner of a partner) and a
@@ -1555,7 +1272,7 @@ def _validate_failover_disks(args: argparse.Namespace) -> VMInfo | None:
     args.mdt_disks = 0
     args.ost_disks = 0
     try:
-        owner = VMInfo.load(owner_name)
+        owner = (others or {}).get(owner_name) or VMInfo.load(owner_name)
     except VMNotFound:
         die(f"--disks-from {owner_name}: no such VM")
     if whpx_create.backend_for(args) != owner.backend:
@@ -1735,14 +1452,8 @@ def _create_overlay(
 
 
 def _create_disks(vm: VMInfo, image: str) -> bool:
-    """Create overlay + backing disks for *vm*.  On any failure,
-    unlink everything already created (best-effort) and re-raise so
-    we don't leave orphan files for the next `ltvm create <same name>`
-    to trip on.  The .info file isn't written yet so cmd_doctor can't
-    see these orphans either, which makes manual recovery awkward.
-
-    Returns True when the files were made as root and belong to the
-    invoking user instead.
+    """Create overlay + backing disks for *vm*.  True when the files were
+    made as root and belong to the invoking user instead.
     """
     # The overlays/sockets dirs are normally created by `ltvm install`
     # (host_setup.install_scripts).  vm_net._ip_lock() also auto-creates
@@ -1780,32 +1491,27 @@ def _create_disks(vm: VMInfo, image: str) -> bool:
     data_disks = vm.disk_paths()
     disks = data_disks + vm.nvme_paths()
     sizes = [vm.disk_size] * len(data_disks) + vm.nvme_sizes
-    try:
-        _create_overlay(vm, image, vm.overlay_path, make)
-
-        for disk, size in zip(disks, sizes):
-            if vm.backend:
-                whpx_create.data_disk(vm, disk, size, make_disk)
-            elif vm.disk_prealloc:
-                _create_preallocated_disk(vm, disk, size, make_disk)
-            else:
-                make_disk(["truncate", "-s", str(size), str(disk)])
-    except BaseException:
-        leftovers = [vm.overlay_path, *disks]
-        stuck: list[Path] = []
-        for f in leftovers:
-            try:
-                f.unlink(missing_ok=True)
-            except PermissionError:
-                stuck.append(f)
-        if stuck:
-            sudo_run(
-                ["rm", "-f", *(str(f) for f in stuck)],
-                check=False,
-                quiet=True,
-            )
-        raise
+    _create_overlay(vm, image, vm.overlay_path, make)
+    for disk, size in zip(disks, sizes):
+        if vm.backend:
+            whpx_create.data_disk(vm, disk, size, make_disk)
+        elif vm.disk_prealloc:
+            _create_preallocated_disk(vm, disk, size, make_disk)
+        else:
+            make_disk(["truncate", "-s", str(size), str(disk)])
     return not (as_user and disks_as_user)
+
+
+def _unlink(files: Iterable[Path]) -> None:
+    """Remove *files*, through sudo those that only root may."""
+    stuck: list[str] = []
+    for f in files:
+        try:
+            f.unlink(missing_ok=True)
+        except PermissionError:
+            stuck.append(str(f))
+    if stuck:
+        sudo_run(["rm", "-f", *stuck], check=False, quiet=True)
 
 
 def _create_preallocated_disk(
@@ -1873,42 +1579,12 @@ def _chown_disks_to_sudo_user(vm: VMInfo) -> None:
     )
 
 
-def _launch_and_wait(
-    vm: VMInfo, passthrough_bdfs: list[str], wait_seconds: int = 0
+def _finish_boot(
+    vm: VMInfo,
+    *,
+    register_first: bool = False,
+    ssh_timeout: int = SSH_TIMEOUT,
 ) -> None:
-    """Bind any passthrough devices to vfio-pci, launch QEMU, wait
-    for SSH and seed the kdump boot.  The caller wraps this in an
-    except/_rollback_launch_failure block so a launch failure restores
-    host networking state.
-    """
-    # Bind any passthrough devices to vfio-pci and record the from-
-    # driver for destroy-time rebind.  Inside the rollback umbrella
-    # so a launch failure restores host networking.
-    if passthrough_bdfs:
-        from ltvm_pkg import vfio as _vfio
-
-        for bdf in passthrough_bdfs:
-            try:
-                from_drv = _vfio.bind_to_vfio(bdf)
-            except _vfio.VfioError as e:
-                die(f"passthrough {bdf}: {e}")
-            vm.passthrough_drivers[bdf] = from_drv or ""
-        vm.save()
-    if vm.cluster_fork:
-        from . import vm_fork
-
-        vm_fork.boot_node(
-            vm,
-            Path(os.environ[vm_fork.CLUSTER_BOOT]),
-            wait_seconds,
-            SSH_TIMEOUT,
-        )
-    else:
-        launch_qemu(vm, wait_seconds=wait_seconds)
-    _finish_boot(vm)
-
-
-def _finish_boot(vm: VMInfo, *, register_first: bool = False) -> None:
     """What follows every launch of *vm*'s QEMU: wait for its ssh, and
     set up and check what the guest needs.
 
@@ -1918,321 +1594,12 @@ def _finish_boot(vm: VMInfo, *, register_first: bool = False) -> None:
     """
     # Repeating deploy_ssh_key costs little, and sets up a VM whose create
     # was interrupted before it.
-    provision_vm_ssh(vm, SSH_TIMEOUT, register_before_wait=register_first)
+    provision_vm_ssh(vm, ssh_timeout, register_before_wait=register_first)
     check_layout(vm)
     _seed_kdump_boot(vm)
     _check_nic_numa(vm)
     _check_shmrdma_nics(vm)
     _check_p2pmem(vm)
-
-
-def _rollback_launch_failure(vm: VMInfo) -> None:
-    """Unwind the post-vm.save() phase on failure: preserve QEMU log,
-    kill QEMU, destroy artifacts, unregister SSH name, rebind any
-    vfio'd passthrough devices.  Each step is best-effort and logs
-    (to stderr) rather than raising -- the original exception is what
-    should surface to the caller.
-    """
-    # Best-effort cleanup of overlay/disks/.info/TAP.  If any
-    # individual cleanup step fails, swallow it -- the original
-    # exception is what we want to surface to the user.
-    # Preserve the QEMU log out-of-band first; _destroy_vm_artifacts
-    # erases it and the stderr message points users at a path that
-    # no longer exists.
-    if vm.log_path.exists():
-        try:
-            preserved = vm.log_path.with_suffix(".log.failed")
-            vm.log_path.rename(preserved)
-            print(
-                f"  QEMU log preserved at {preserved}",
-                file=sys.stderr,
-            )
-        except OSError as e:
-            print(
-                f"  rollback: preserving QEMU log failed: {e}",
-                file=sys.stderr,
-            )
-    # Log (don't swallow silently) so a later investigator can see
-    # which cleanup step failed; continue through the remaining
-    # steps regardless.
-    try:
-        kill_qemu(vm)
-    except (Exception, SystemExit) as e:
-        # SystemExit: kill_qemu dies when QEMU will not go.
-        print(f"  rollback: kill_qemu failed: {e}", file=sys.stderr)
-    try:
-        _destroy_vm_artifacts(vm.name)
-    except Exception as e:
-        print(
-            f"  rollback: _destroy_vm_artifacts failed: {e}",
-            file=sys.stderr,
-        )
-    try:
-        if not vm.fork_ram:
-            unregister_ssh_name(vm.name, vm.ip)
-    except Exception as e:
-        print(
-            f"  rollback: unregister_ssh_name failed: {e}",
-            file=sys.stderr,
-        )
-    # Rebind any vfio'd devices back to their original drivers so
-    # the host's network state is unchanged from a failed create.
-    if vm.passthrough_drivers:
-        from ltvm_pkg import vfio as _vfio
-
-        for bdf, drv in vm.passthrough_drivers.items():
-            if not drv:
-                continue
-            try:
-                _vfio.rebind(bdf, drv)
-            except Exception as e:
-                print(
-                    f"  rollback: rebind {bdf} -> {drv} failed: {e}",
-                    file=sys.stderr,
-                )
-
-
-def cmd_create(args: argparse.Namespace) -> None:
-    with ExitStack() as held:
-        _cmd_create(args, held)
-
-
-def _cmd_create(args: argparse.Namespace, held: ExitStack) -> None:
-    """cmd_create.  *held* gets the artifacts' lock, from the choice of
-    the kernel and image until the VM's record names them: a fetch
-    prunes what no record names."""
-    name = args.name
-    _validate_vm_name(name)
-
-    # Resolve once in the invoking create process.  This is creation metadata,
-    # not an authorization check: an idempotent create of an existing VM keeps
-    # that VM's persisted owner unchanged.
-    try:
-        args.owner_id = resolve_owner_id(getattr(args, "owner_id", None))
-    except ValueError as e:
-        die(str(e))
-    kernel_args = getattr(args, "kernel_args", None)
-    if getattr(args, "timewarp", False):
-        from .timewarp import tickless_args
-
-        if getattr(args, "share_disks", False) or getattr(
-            args, "disks_from", ""
-        ):
-            die("--timewarp cannot run with shared data disks")
-        try:
-            kernel_args = tickless_args(kernel_args or "")
-        except ValueError as e:
-            die(str(e))
-    args.kernel_args = _validate_kernel_args(kernel_args)
-    args.nvme_sizes = [
-        parse_nvme_size(size) for size in getattr(args, "nvme", None) or []
-    ]
-    if mode := getattr(args, "ost_pi", None):
-        from . import nvme_pi
-
-        if problem := nvme_pi.layout_problem(mode, args.ost_disks):
-            die(problem)
-        if getattr(args, "share_disks", False) or getattr(
-            args, "disks_from", None
-        ):
-            die("--ost-pi cannot be used with shared failover disks")
-        if getattr(args, "timewarp", False):
-            die("--ost-pi cannot be used with --timewarp")
-    if getattr(args, "no_ksm", False) and is_macos():
-        print(_NO_KSM_MACOS, file=sys.stderr)
-    if getattr(args, "nesting", False) and not is_macos():
-        print(_NESTING_MAC_ONLY, file=sys.stderr)
-    if (getattr(args, "numa_nodes", 0) or 0) < 0:
-        die(f"--numa-nodes must be >= 0 (got {args.numa_nodes})")
-    # Before the existing-VM check, which compares the stored table with
-    # this spelling, and so that a bad table writes nothing.  An existing
-    # VM keeps its layout, so only a new one must fit --numa-nodes.
-    try:
-        args.numa_dist = numa_dist.resolve(
-            getattr(args, "numa_dist", None),
-            getattr(args, "numa_dist_file", None),
-            None
-            if (SOCKETS / f"{name}.info").exists()
-            else getattr(args, "numa_nodes", 0) or 0,
-        )
-    except numa_dist.NumaDistError as e:
-        die(str(e))
-
-    dry_run = getattr(args, "dry_run", False)
-    info_path = SOCKETS / f"{name}.info"
-    exists = info_path.exists()
-
-    # Say what is about to happen before the first thing that can
-    # block.  An existing running VM goes straight into a silent wait
-    # for ssh, which from the outside is indistinguishable from a hang
-    # -- and that is the case where the VM is in trouble.
-    if not dry_run and not args.json:
-        print(
-            f"{name}: {'converging existing VM' if exists else 'creating'}",
-            flush=True,
-        )
-
-    # _handle_existing_vm converges an existing VM (it can start one), so
-    # a dry run reports the name is taken rather than calling it.
-    if not dry_run and _handle_existing_vm(name, args):
-        return
-
-    extra_nic_types, passthrough_bdfs = _validate_create_bounds(args)
-    shared_owner = _validate_failover_disks(args)
-    _validate_disk_options(args)
-
-    # Refuse now rather than letting two VMs fight over one host TAP
-    # once they are both running (see check_tap_collision).  Read-only,
-    # so a dry run runs it too -- a collision is exactly the kind of
-    # thing you want surfaced before committing.
-    check_tap_collision(name, len(extra_nic_types))
-
-    tap = tap_for_name(name)
-    mac = mac_for_name(name)
-
-    if not dry_run:
-        from . import artifact_lock
-        from .cli.util import arch_for
-        from .target_config import ARTIFACTS_DIR
-
-        target = getattr(args, "target", "") or DEFAULT_TARGET
-        arch = arch_for(target, getattr(args, "arch", None))
-        picks = [ARTIFACTS_DIR / target / arch]
-        if getattr(args, "image", ""):
-            picks.append(Path(args.image))  # maybe of another target
-        held.enter_context(artifact_lock.picking(*picks))
-    os_arts, image, kernel, kver, os_target, variant = _resolve_os_and_kernel(
-        args, extra_nic_types
-    )
-    backend = whpx_create.backend_for(args)
-    if backend:
-        whpx_create.check_platform(os_arts.arch)
-    if getattr(args, "timewarp", False):
-        from .timewarp import check_platform
-
-        try:
-            check_platform(os_target, os_arts.arch)
-        except RuntimeError as e:
-            die(str(e))
-    base_name = Path(image).name
-    os_id = os_target
-
-    disk_size = _parse_disk_size(getattr(args, "disk_size", None))
-    if shared_owner is not None:
-        # The partner's disks are the owner's; record their real size.
-        disk_size = shared_owner.disk_size
-    root_size = _parse_root_size(getattr(args, "root_size", None))
-    _check_root_size_fits(root_size, image)
-
-    if dry_run:
-        # Everything above resolves and validates without writing: the
-        # artifact lookup, the bounds checks and the TAP-collision scan
-        # are all reads.  The first write is _allocate_and_persist_vm
-        # below, which is also where the IP is claimed under a lock --
-        # so the plan names the IP only when the user pinned one.
-        _print_create_plan(
-            args,
-            exists=exists,
-            tap=tap,
-            mac=mac,
-            image=image,
-            kernel=kernel,
-            kver=kver,
-            os_target=os_target,
-            variant=variant,
-            extra_nic_types=extra_nic_types,
-            disk_size=disk_size,
-            root_size=root_size,
-        )
-        return
-
-    if backend:
-        whpx_create.prepare_host(os_arts.arch)
-
-    wait = getattr(args, "wait", 0) or 0
-    waited = _wait_for_disk(
-        args, disk_size, 0 if shared_owner is not None else None, wait
-    )
-    if waited:
-        args.wait = max(1, int(wait - waited))
-
-    vm = _allocate_and_persist_vm(
-        args,
-        info_path,
-        tap,
-        mac,
-        os_arts,
-        image,
-        kernel,
-        kver,
-        os_id,
-        base_name,
-        variant,
-        extra_nic_types,
-        disk_size,
-        root_size,
-    )
-    held.close()
-    # If anything from launch_qemu through _seed_kdump_boot raises or
-    # die()s, we want to leave the user with a clean slate (no
-    # half-created VM, no leaked overlay/.info/IP/TAP).  Wrap the
-    # remaining steps and unwind via _destroy_vm_artifacts on failure.
-    #
-    # NOTE: deploy_ssh_key and _seed_kdump_boot run on a live VM, so
-    # cmd_start can recover them later -- but if they die() we'd leave
-    # the VM running with no obvious indication.  Catch SystemExit too
-    # so we can re-raise after cleanup.
-    try:
-        _launch_and_wait(vm, passthrough_bdfs, getattr(args, "wait", 0))
-    except BaseException:
-        _rollback_launch_failure(vm)
-        raise
-
-    _print_create_report(vm, args)
-
-
-def _wait_for_disk(
-    args: argparse.Namespace,
-    disk_size: int,
-    data_disks: int | None,
-    wait_seconds: int,
-) -> float:
-    """Refuse a new VM, or wait up to *wait_seconds* for room, while a
-    filesystem its disks go on would keep less than the disk floor
-    (disk_floor) once it and every machine admitted on the host have
-    grown: its root overlay, and half of its data disks (*data_disks*,
-    else --mdt-disks plus --ost-disks), or all of them preallocated.
-    Admitted, the VM's room stays reserved while it runs (disk_reserve).
-    The seconds spent waiting."""
-    from . import disk_floor
-
-    try:
-        floor = disk_floor.floor_of(
-            {"disk_floor": getattr(args, "disk_floor", None)}
-        )
-    except disk_floor.SizeError as e:
-        die(f"--disk-floor: {e}")
-    if data_disks is None:
-        data_disks = int(getattr(args, "mdt_disks", 0) or 0) + int(
-            getattr(args, "ost_disks", 0) or 0
-        )
-    nvme = sum(getattr(args, "nvme_sizes", None) or [])
-    data = disk_floor.data_growth(
-        data_disks * disk_size + nvme,
-        bool(getattr(args, "disk_prealloc", None)),
-    )
-    room = whpx_create.disk_room(
-        whpx_create.backend_for(args), lambda: {args.name: args.mem}
-    )
-    data_dir = Path(
-        getattr(args, "disk_dir", "")
-        or room.get("root_dir")
-        or disk_floor.overlays_dir()
-    )
-    machine = disk_floor.new_machine(
-        data_dir, disk_floor.ROOT_GROWTH, data, nodes=[args.name], **room
-    )
-    return disk_floor.wait_for_room(floor, machine, wait_seconds)
 
 
 def _require_manageable(vm: VMInfo, verb: str) -> None:
@@ -2360,6 +1727,46 @@ def _recheck(vm: VMInfo, verb: str) -> VMInfo:
     return vm
 
 
+class Boots:
+    """VMs that boot at the same time, each waited for in a thread."""
+
+    def __init__(self) -> None:
+        self.failed: list[BaseException] = []
+        self._threads: list[threading.Thread] = []
+
+    def wait_for(self, boot: Callable[[], object]) -> threading.Thread:
+        """Run *boot* in a thread.  What goes wrong there is for finish()."""
+        from .cli.util import died_as_error
+
+        def run() -> None:
+            try:
+                with died_as_error():
+                    boot()
+            except BaseException as e:  # noqa: BLE001
+                self.failed.append(e)
+
+        # A daemon, or a Ctrl-C would wait until all have booted.
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self._threads.append(thread)
+        return thread
+
+    def join(self, seconds: float | None = None) -> None:
+        end = None if seconds is None else time.monotonic() + seconds
+        for thread in self._threads:
+            left = None if end is None else max(0, end - time.monotonic())
+            thread.join(left)
+
+    def finish(self) -> None:
+        """Wait for all, and raise what went wrong, as one error."""
+        self.join()
+        if len(self.failed) == 1:
+            raise self.failed[0]
+        if self.failed:
+            code = getattr(self.failed[0], "exit_code", EXIT_ERROR)
+            raise CommandError("\n".join(map(str, self.failed)), code)
+
+
 def _start_vms(
     vms: list[VMInfo],
     wait: int,
@@ -2380,19 +1787,13 @@ def _start_vms(
     from .cli.util import died_as_error
 
     started = set()
-    failed: list[BaseException] = []
 
     def finish(vm: VMInfo) -> None:
-        try:
-            with died_as_error():
-                _finish_boot(vm, register_first=True)
-        except (Exception, SystemExit) as e:  # raised below
-            failed.append(e)
-        else:
-            started.add(vm.name)
-            print(f"started {vm.name}\n", end="", flush=True)
+        _finish_boot(vm, register_first=True)
+        started.add(vm.name)
+        print(f"started {vm.name}\n", end="", flush=True)
 
-    boots = []
+    boots = Boots()
     with died_as_error():
         for vm in vms:
             # Not left to launch_qemu, which also sees that it runs: the
@@ -2406,21 +1807,12 @@ def _start_vms(
                         vm_power.on(vm)
                     else:
                         launch_qemu(vm, wait_seconds=wait, kept=vm.name in kept)
-            except (Exception, SystemExit) as e:  # raised below
-                failed.append(e)
+            except (Exception, SystemExit) as e:  # raised by finish()
+                boots.failed.append(e)
                 break
-            # A daemon, or a Ctrl-C would wait until all have booted.
-            boot = threading.Thread(target=finish, args=(vm,), daemon=True)
-            boot.start()
-            boots.append(boot)
-        for boot in boots:
-            boot.join()
-    if len(failed) == 1:
-        raise failed[0]
-    if failed:
-        code = getattr(failed[0], "exit_code", EXIT_ERROR)
-        raise CommandError("\n".join(map(str, failed)), code)
-    of = _clusters()
+            boots.wait_for(partial(finish, vm))
+        boots.finish()
+    of = clusters_of_vms()
     power_api.refresh(sorted({of[vm.name] for vm in vms if vm.name in of}))
     return started
 
@@ -2525,8 +1917,6 @@ def _sync_guests(vms: list[VMInfo]) -> None:
     empty or missing after the next start.  Best effort, in parallel; a
     guest that cannot be reached is stopped anyway, with a warning.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     live = [vm for vm in vms if is_running(vm) and not vm_power.is_off(vm)]
     if not live:
         return
@@ -2613,18 +2003,7 @@ def _destroy_vm_artifacts(name: str) -> None:
     targets.append(SOCKETS / f".{name}.info.lock")
     targets.append(SOCKETS / f".{name}.launch.lock")
 
-    sudo_fallback: list[Path] = []
-    for f in targets:
-        try:
-            f.unlink(missing_ok=True)
-        except PermissionError:
-            sudo_fallback.append(f)
-    if sudo_fallback:
-        sudo_run(
-            ["rm", "-f", *(str(f) for f in sudo_fallback)],
-            check=False,
-            quiet=True,
-        )
+    _unlink(targets)
     if vm is not None:
         bridge_addresses.release(vm.info_path, bridge_addresses.vm_ips(vm))
     from . import mem_snapshot
@@ -2763,6 +2142,11 @@ def _destroy(names: list[str], creation_id: str = "") -> None:
             print(f"destroyed {name}")
         else:
             print(f"destroy: {name} not found")
+            if ClusterInfo(name, []).path.exists():
+                print(
+                    f"{name} is a cluster, which `ltvm cluster destroy "
+                    f"{name}` destroys"
+                )
 
 
 def drop_orphan_clusters(members: set[str]) -> None:
@@ -2779,14 +2163,19 @@ def drop_orphan_clusters(members: set[str]) -> None:
             print(f"removed cluster record {cname}: all its VMs are gone")
 
 
-def forget_if_gone(name: str) -> bool:
+def forget_if_gone(name: str, record: os.stat_result | None = None) -> bool:
     """Forget cluster *name* if all its VMs are gone.  Looks again under
     the lock that `cluster create` records a cluster under: there may be a
-    new one of the name by now."""
+    new one of the name by now.  With *record*, only if that is still its
+    file."""
     with VMInfo(name, "")._info_lock():
         try:
+            if record and not os.path.samestat(
+                record, ClusterInfo(name, []).path.stat()
+            ):
+                return False
             cluster = ClusterInfo.load(name)
-        except ClusterNotFound:
+        except (ClusterNotFound, FileNotFoundError):
             return False
         if len(cluster.missing()) != len(cluster.nodes):
             return False
@@ -4103,19 +3492,13 @@ def refuse_spanning_node(name: str) -> None:
     """A node of a cluster that spans hosts has its address on their
     network, its LNet config and the other nodes' keys on its root disk,
     and only `cluster create` puts them there."""
-    for cname in ClusterInfo.all_names():
-        try:
-            nodes = ClusterInfo.load(cname).get_nodes()
-        except (ClusterNotFound, RuntimeError, ValueError):
-            continue
-        if len({n.host for n in nodes}) < 2:
-            continue
-        if any(n.name == name for n in nodes):
-            die(
-                f"{name}: cluster {cname} spans hosts, and a new root disk "
-                f"would lose the node's link to the others; destroy and "
-                f"create the cluster instead"
-            )
+    cname = clusters_of_vms().get(name)
+    if cname and len({n.host for n in load_nodes(cname).get_nodes()}) > 1:
+        die(
+            f"{name}: cluster {cname} spans hosts, and a new root disk "
+            f"would lose the node's link to the others; destroy and "
+            f"create the cluster instead"
+        )
 
 
 @contextmanager

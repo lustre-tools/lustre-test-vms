@@ -16,7 +16,7 @@ from ltvm_pkg.cli.util import (
     _error,
     _stdout_to_stderr,
 )
-from ltvm_pkg.completion import complete_clusters, complete_vms
+from ltvm_pkg.completion import complete_any, complete_clusters
 from ltvm_pkg.deploy_options import MOUNT_OPTIONS
 from ltvm_pkg.vm_options import add_options
 
@@ -58,9 +58,12 @@ def _act(args: argparse.Namespace, action: str) -> None:
     )
 
     try:
-        nodes = load_nodes(args.name, args.kind)
+        # The plain command takes a cluster's name too, if no VM has it.
+        others = ["cluster"] if args.kind == "vm" else []
+        nodes = load_nodes(args.name, args.kind, *others)
     except (VMNotFound, ClusterNotFound) as e:
         raise CommandError(str(e), EXIT_NOT_FOUND) from e
+    args.kind = "vm" if nodes.single else "cluster"
     with lustre_mount.working_on(nodes, action):
         if args.cleanup:
             lustre_mount.unmount(nodes, args.timeout)
@@ -75,7 +78,7 @@ def add_parsers(
 ) -> None:
     """Register both commands, for a *kind* of "vm" or "cluster"."""
     what, where, prefix, complete = {
-        "vm": ("VM name", "inside a VM", "ltvm", complete_vms),
+        "vm": ("VM or cluster name", "inside a VM", "ltvm", complete_any),
         "cluster": (
             "Cluster name",
             "across a cluster",

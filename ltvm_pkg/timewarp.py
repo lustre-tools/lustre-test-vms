@@ -26,7 +26,7 @@ from .artifact_lock import build_lock
 from .host_setup import check_podman_machine_macos, is_macos
 from .paths import user_cache_root
 from .target_config import TargetConfig
-from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, accel_for
+from .vm_state import VMInfo, accel_for, clusters_of_vms
 
 SRC = Path(__file__).resolve().parents[1] / "timewarp"
 FILES = ("Kbuild", "ltvm_timewarp.c")
@@ -95,15 +95,10 @@ def check_guest(vm: VMInfo) -> None:
     check_platform(vm.os_id, vm.arch)
     if vm.share_disks or vm.disks_from:
         raise RuntimeError("--timewarp cannot run with shared data disks")
-    for name in ClusterInfo.all_names():
-        try:
-            nodes = ClusterInfo.load(name).get_nodes()
-        except ClusterNotFound:
-            continue
-        if any(n.name == vm.name for n in nodes):
-            raise RuntimeError(
-                f"--timewarp cannot run on a member of cluster {name}"
-            )
+    if name := clusters_of_vms().get(vm.name):
+        raise RuntimeError(
+            f"--timewarp cannot run on a member of cluster {name}"
+        )
 
 
 def build(vm: VMInfo) -> Path:

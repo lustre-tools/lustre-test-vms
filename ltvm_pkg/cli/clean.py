@@ -536,14 +536,7 @@ def _idle_vms(idle_days: float) -> list[dict[str, Any]]:
     from ltvm_pkg import vm_state
     from ltvm_pkg.qemu_run import is_running
 
-    clusters: dict[str, str] = {}
-    for cname in vm_state.ClusterInfo.all_names():
-        try:
-            for n in vm_state.ClusterInfo.load(cname).get_nodes():
-                clusters[n.name] = cname
-        except Exception:
-            continue
-
+    clusters = vm_state.clusters_of_vms()
     now = datetime.now(tz=timezone.utc).timestamp()
     idle: list[dict[str, Any]] = []
     for name in vm_state.VMInfo.all_names():

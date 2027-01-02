@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -16,8 +16,8 @@ from ltvm_pkg.nic_spec import (
     parse_speed,
     speed_device_opts,
 )
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
+from tests.cluster_nodes import node_argv
 from tests.test_disk_options import _vm, parser, vm_dirs  # noqa: F401
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -227,10 +227,7 @@ class TestIgnoredOnExistingVm:
 class TestCluster:
     def _argv(self, **kw: Any) -> list[str]:
         node = vm_cluster.parse_node_spec("oss:s-oss:2")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions(**kw))
-        return run.call_args.args[0]
+        return node_argv(node, **kw)
 
     def test_reaches_each_node(self) -> None:
         argv = self._argv(eth0_speed=0)

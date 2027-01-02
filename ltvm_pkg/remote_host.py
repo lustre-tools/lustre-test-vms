@@ -685,6 +685,23 @@ def ssh_timeout_env() -> dict[str, str]:
     return {"LTVM_SSH_TIMEOUT": given} if given.isdigit() else {}
 
 
+def start_create(
+    host: str, argv: list[str], *, env: dict[str, str] | None = None, **how: Any
+) -> subprocess.Popen[str]:
+    """Start a create on *host*, which ends with stop_tied()."""
+    env = {**(env or {}), **ssh_timeout_env()}
+    return subprocess.Popen(
+        host_ltvm_argv(host, argv, env=env, tied=True),
+        stdin=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        # Not in this process group, or a Ctrl-C would end the ssh before
+        # the ltvm there has cleaned up.
+        start_new_session=True,
+        **how,
+    )
+
+
 def _create_there(
     host: str, name: str, argv: list[str], capture: bool, *, undo: bool
 ) -> tuple[int, str]:
@@ -694,14 +711,8 @@ def _create_there(
     from . import interrupts
 
     with interrupts.handled():
-        # Not in this process group, or a Ctrl-C would end the ssh
-        # before the ltvm there has cleaned up.
-        proc = subprocess.Popen(
-            host_ltvm_argv(host, argv, env=ssh_timeout_env(), tied=True),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE if capture else None,
-            text=True,
-            start_new_session=True,
+        proc = start_create(
+            host, argv, stdout=subprocess.PIPE if capture else None
         )
         try:
             # Not communicate(): it closes stdin, which ends the create.

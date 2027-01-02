@@ -46,7 +46,6 @@ from .vm_net import _ip_alloc_lock
 from .vm_state import QEMU_IMG, ClusterInfo, VMInfo
 from .vm_state import _atomic_write as atomic_write
 
-CLUSTER_BOOT = "LTVM_CLUSTER_BOOT"
 SOURCE_NODES = "LTVM_FORK_SOURCE_NODES"
 DEPLOY_STAMP = "LTVM_FORK_DEPLOY_STAMP"
 RAM = "guest.ram"
@@ -1001,49 +1000,34 @@ def _save_devices(vm: VMInfo, directory: Path) -> None:
     )
 
 
-def boot_node(vm: VMInfo, directory: Path, wait: int, ssh_timeout: int) -> None:
-    """The first create boots the source, then restores like its peers."""
+def freeze_node(vm: VMInfo, source: Path, ssh_timeout: int) -> None:
+    """Wait for *vm*, which booted with its RAM in the directory *source*,
+    and keep there what fork_nodes() starts it and its like from.  Its QEMU
+    ends."""
     from .vm_net import provision_vm_ssh
 
-    _check_layout(vm)
-    # Check the resolved artifacts as well as the requested target.
-    key = template_id(
-        dict(
-            image=vm.image,
-            image_id=vm.image_id,
-            kernel=vm.kernel,
-            kernel_id=vm.kernel_id,
-            mem=vm.mem,
-            vcpus=vm.vcpus,
-            machine=vm.machine,
-            root=vm.root_size,
-            args=vm.kernel_args,
-            mdt=vm.mdt_disks,
-            ost=vm.ost_disks,
-            size=vm.disk_size,
-        )
-    )
-    source = directory / key
-    source.mkdir(exist_ok=True)
-    ram = {vm.name: source / RAM}
-    with (source / "lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not (source / ROOT).exists():
-            if (source / RAM).exists():
-                raise RuntimeError("a previous cluster boot failed")
-            print(f"Booting {vm.name} for matching cluster nodes", flush=True)
-            vm_launch.launch_together([vm], wait_seconds=wait, ram=ram)
-            provision_vm_ssh(vm, ssh_timeout)
-            _quiesce(vm)
-            mem_snapshot_qmp.pause_all([vm])
-            _save_devices(vm, source)
-            qemu_run.kill_qemu(vm)
-            # Publish only after QEMU has closed the root and RAM files.
-            vm.overlay_path.rename(source / ROOT)
-    print(f"Forking {vm.name} from the cluster boot", flush=True)
-    _copy_disk(source / ROOT, vm.overlay_path, reflink="auto")
-    _restore([vm], {vm.name: source}, ram, wait, {}, {})
-    _ignore_shared(vm, False)
+    provision_vm_ssh(vm, ssh_timeout)
+    _quiesce(vm)
+    mem_snapshot_qmp.pause_all([vm])
+    _save_devices(vm, source)
+    qemu_run.kill_qemu(vm)
+    # Only now has QEMU closed the root and RAM files.
+    vm.overlay_path.rename(source / ROOT)
+
+
+def fork_nodes(groups: dict[Path, list[VMInfo]], wait: int) -> None:
+    """Start the VMs of *groups*, each from what freeze_node() kept in the
+    directory of its group."""
+    source = {vm.name: d for d, vms in groups.items() for vm in vms}
+    vms = [vm for group in groups.values() for vm in group]
+
+    def copy(vm: VMInfo) -> None:
+        _copy_disk(source[vm.name] / ROOT, vm.overlay_path, reflink="auto")
+
+    _parallel(vms, copy)
+    ram = {name: d / RAM for name, d in source.items()}
+    _restore(vms, source, ram, wait, {}, {})
+    _parallel(vms, lambda vm: _ignore_shared(vm, False))
 
 
 def freeze(

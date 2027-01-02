@@ -261,15 +261,7 @@ def _vm_top_level_commands() -> list[str]:
     These are the commands that were previously vm sub-actions and now live
     directly as top-level ltvm subcommands.
     """
-    import inspect
-
-    import ltvm_pkg.vm_commands as vc
-
-    cmd_names = [
-        name
-        for name, obj in inspect.getmembers(vc, inspect.isfunction)
-        if name.startswith("cmd_")
-    ]
+    cmd_names = _vm_command_names()
     # Convert cmd_foo_bar -> foo-bar, and filter to those present in the parser
     p = ltvm.build_parser()
     top_level: set[str] = set()
@@ -299,14 +291,20 @@ def _cluster_parser_choices() -> list[str]:
 
 
 def _vm_command_names() -> list[str]:
-    """Return all public cmd_* function names in ltvm_pkg.vm_commands."""
-    import ltvm_pkg.vm_commands as vc
+    """Return all public cmd_* function names of the VM commands."""
+    return list(_vm_commands())
 
-    return [
-        name
-        for name, obj in inspect.getmembers(vc, inspect.isfunction)
+
+def _vm_commands() -> dict[str, str]:
+    """The module of each, by name."""
+    from ltvm_pkg import vm_commands, vm_create
+
+    return {
+        name: module.__name__
+        for module in (vm_commands, vm_create)
+        for name, _ in inspect.getmembers(module, inspect.isfunction)
         if name.startswith("cmd_")
-    ]
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -396,19 +394,19 @@ class TestVmSubcommandsDispatch:
 
     @pytest.mark.parametrize("subcmd", _vm_top_level_commands())
     def test_vm_subcommand_handler_calls_vm_commands(self, subcmd: str) -> None:
-        """Each VM subcommand's handler must invoke the corresponding vm_commands fn."""
+        """Each VM subcommand's handler must invoke the corresponding function."""
 
         p = ltvm.build_parser()
         extra = _VM_SUBCOMMAND_PARSE_ARGS.get(subcmd, [])
         args = p.parse_args([subcmd] + extra)
 
-        # Map subcommand -> vm_commands function to patch
+        # Map subcommand -> function to patch
         fn_name = subcmd.replace("-", "_")
         patches = [
             patch("ltvm_pkg.cli._require_root", return_value=None),
             patch("ltvm_pkg.cli.util._vm_privileges", return_value=None),
             patch("ltvm_pkg.cli.setup._vm_privileges", return_value=None),
-            patch(f"ltvm_pkg.vm_commands.cmd_{fn_name}"),
+            patch(f"{_vm_commands()[f'cmd_{fn_name}']}.cmd_{fn_name}"),
         ]
         with contextlib.ExitStack() as stack:
             for p_obj in patches:
@@ -432,6 +430,7 @@ _CLUSTER_ARGS: dict[str, list[str]] = {
     "destroy": ["co1"],
     "start": ["co1"],
     "stop": ["co1"],
+    "set": ["co1", "--mem", "2048"],
     "deploy": ["co1"],
     "llmount": ["co1"],
     "llumount": ["co1"],
@@ -473,6 +472,7 @@ class TestClusterActionsDispatch:
             patch("ltvm_pkg.cli._require_root", return_value=None),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_create"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_destroy"),
+            patch("ltvm_pkg.vm_cluster.cmd_cluster_set"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_deploy"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_status"),
             patch("ltvm_pkg.vm_cluster.cmd_cluster_exec"),
@@ -676,14 +676,15 @@ class TestCmdCreateIdempotence:
 
     def test_create_missing_vm_honors_all_fields(self, tmp_path: Path) -> None:
         """When VM does not exist, cmd_create uses all caller-supplied fields."""
-        from ltvm_pkg import vm_commands
+        from ltvm_pkg import vm_create, vm_state
 
         created_vms: list[Any] = []
-        real_VMInfo = vm_commands.VMInfo
+        real_VMInfo = vm_state.VMInfo
 
         class CapturingVMInfo(real_VMInfo):  # type: ignore[misc]
             def save(self) -> None:
                 created_vms.append(self)
+                super().save()
 
         args = self._make_create_args()
 
@@ -693,9 +694,9 @@ class TestCmdCreateIdempotence:
         fake_overlays.mkdir()
 
         patches = [
-            patch.object(vm_commands, "SOCKETS", fake_sockets),
-            patch.object(vm_commands, "OVERLAYS", fake_overlays),
-            patch("ltvm_pkg.vm_commands.VMInfo", CapturingVMInfo),
+            patch.object(vm_state, "SOCKETS", fake_sockets),
+            patch.object(vm_state, "OVERLAYS", fake_overlays),
+            patch("ltvm_pkg.vm_create.VMInfo", CapturingVMInfo),
             patch(
                 "ltvm_pkg.vm_commands.alloc_ip",
                 return_value=contextlib.contextmanager(
@@ -703,10 +704,10 @@ class TestCmdCreateIdempotence:
                 )(),
             ),
             patch(
-                "ltvm_pkg.vm_commands.tap_for_name", return_value="tap-co1-test"
+                "ltvm_pkg.vm_create.tap_for_name", return_value="tap-co1-test"
             ),
             patch(
-                "ltvm_pkg.vm_commands.mac_for_name",
+                "ltvm_pkg.vm_create.mac_for_name",
                 return_value="52:54:00:aa:bb:cc",
             ),
             patch(
@@ -718,7 +719,14 @@ class TestCmdCreateIdempotence:
                     arch="aarch64",
                 ),
             ),
-            patch("ltvm_pkg.vm_commands.launch_qemu"),
+            # It asks for more memory than a small host has.
+            patch(
+                "ltvm_pkg.vm_create.room_for",
+                lambda *a, **kw: contextlib.nullcontext(),
+            ),
+            patch("ltvm_pkg.vm_create.launch_together"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
+            patch("ltvm_pkg.vm_commands.kill_qemu"),
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
             patch("ltvm_pkg.vm_commands.run"),
@@ -734,7 +742,7 @@ class TestCmdCreateIdempotence:
         with contextlib.ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            vm_commands.cmd_create(args)
+            vm_create.cmd_create(args)
 
         assert created_vms, (
             "cmd_create (new-VM path) never called VMInfo.save()"
@@ -790,7 +798,7 @@ class TestCmdCreateIdempotence:
         self, tmp_path: Path
     ) -> None:
         """--target must reach resolve_os_artifacts on the new-VM path."""
-        from ltvm_pkg import vm_commands
+        from ltvm_pkg import vm_create, vm_state
 
         resolve_calls: list[str] = []
 
@@ -830,8 +838,8 @@ class TestCmdCreateIdempotence:
         fake_overlays.mkdir()
 
         patches = [
-            patch.object(vm_commands, "SOCKETS", fake_sockets),
-            patch.object(vm_commands, "OVERLAYS", fake_overlays),
+            patch.object(vm_state, "SOCKETS", fake_sockets),
+            patch.object(vm_state, "OVERLAYS", fake_overlays),
             patch(
                 "ltvm_pkg.vm_commands.resolve_os_artifacts",
                 side_effect=capturing_resolve,
@@ -843,13 +851,15 @@ class TestCmdCreateIdempotence:
                 )(),
             ),
             patch(
-                "ltvm_pkg.vm_commands.tap_for_name", return_value="tap-co1-test"
+                "ltvm_pkg.vm_create.tap_for_name", return_value="tap-co1-test"
             ),
             patch(
-                "ltvm_pkg.vm_commands.mac_for_name",
+                "ltvm_pkg.vm_create.mac_for_name",
                 return_value="52:54:00:aa:bb:cc",
             ),
-            patch("ltvm_pkg.vm_commands.launch_qemu"),
+            patch("ltvm_pkg.vm_create.launch_together"),
+            patch("ltvm_pkg.vm_create.kill_qemu"),
+            patch("ltvm_pkg.vm_commands.kill_qemu"),
             patch("ltvm_pkg.vm_commands.provision_vm_ssh"),
             patch("ltvm_pkg.vm_commands._seed_kdump_boot"),
             patch("ltvm_pkg.vm_commands.run"),
@@ -865,8 +875,7 @@ class TestCmdCreateIdempotence:
         with contextlib.ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            stack.enter_context(patch("ltvm_pkg.vm_commands.VMInfo.save"))
-            vm_commands.cmd_create(args)
+            vm_create.cmd_create(args)
 
         assert resolve_calls, (
             "resolve_os_artifacts was never called on the new-VM path"
@@ -903,7 +912,7 @@ class TestListResilienceToMissingFiles:
 
         args = argparse.Namespace(json=False)
 
-        with patch("ltvm_pkg.vm_commands.VMInfo") as MockVMInfo:
+        with patch("ltvm_pkg.vm_create.VMInfo") as MockVMInfo:
             MockVMInfo.all_names.return_value = ["co1-test"]
             MockVMInfo.side_effect = None
             MockVMInfo.load.side_effect = VMNotFound("co1-test")
@@ -945,7 +954,7 @@ class TestListResilienceToMissingFiles:
             return _real_open(*a, **kw)
 
         with (
-            patch("ltvm_pkg.vm_commands.VMInfo") as MockVMInfo,
+            patch("ltvm_pkg.vm_create.VMInfo") as MockVMInfo,
             patch("builtins.open", side_effect=_open_side),
             patch("os.cpu_count", return_value=4),
             patch("ltvm_pkg.vm_commands.is_macos", return_value=False),

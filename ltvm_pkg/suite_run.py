@@ -52,6 +52,7 @@ from typing import Any
 from . import (
     ltsh_header,
     ltsh_preflight,
+    lustre_mount,
     mount_check,
     mount_state,
     power_api,
@@ -65,9 +66,8 @@ from . import (
     vm_claim,
     wait_census,
 )
-from .lustre_mount import take_down_script
 from .mount_check import DROP_PAGE_CACHE
-from .qemu_run import die, is_running
+from .qemu_run import die
 from .suite_nested import only_var
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
@@ -126,26 +126,23 @@ class SuiteTarget:
 def resolve_target(
     name: str, *, kind: str | None = None, check_vm: bool = True
 ) -> SuiteTarget:
-    """Prefer a cluster unless the caller already knows the machine kind."""
-    if kind != "vm":
-        try:
-            cluster = ClusterInfo.load(name)
-        except ClusterNotFound:
-            if kind == "cluster":
-                raise Unreachable(f"cluster {name} is gone") from None
-        else:
-            return SuiteTarget(
-                name,
-                "cluster",
-                cluster.local_node().name,
-                [n.name for n in cluster.get_nodes()],
-            )
-    if check_vm:
-        try:
-            VMInfo.load(name)
-        except VMNotFound:
+    """Prefer a cluster unless the caller already knows the machine kind.
+    Without *check_vm* a VM need not exist: a queue names those that it
+    has yet to make."""
+    try:
+        c = load_nodes(name, *([kind] if kind else []))
+    except ClusterNotFound:
+        raise Unreachable(f"cluster {name} is gone") from None
+    except VMNotFound:
+        if check_vm:
             raise TargetNotFound(f"no VM or cluster named '{name}'") from None
-    return SuiteTarget(name, "vm", name, [name])
+        return SuiteTarget(name, "vm", name, [name])
+    return SuiteTarget(
+        name,
+        "vm" if c.single else "cluster",
+        c.local_node().name,
+        [n.name for n in c.get_nodes()],
+    )
 
 
 def _ssh(
@@ -599,7 +596,7 @@ def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
 def _mount_lines(d: str, options: RunOptions, assigns: list[str]) -> list[str]:
     """The lines that take over the mount the suite is to run on, or
     unmount, so that auster makes a new one."""
-    cleanup = f"{{ {take_down_script()}; }} > {d}/cleanup.log 2>&1"
+    cleanup = f"{{ {lustre_mount.take_down_script()}; }} > {d}/cleanup.log 2>&1"
     if options.fork_mount is not None:
         return [
             f"[[ -r {MOUNT_EXPORTS} ]] &&",
@@ -822,7 +819,7 @@ def launch_command(
         [
             "set -e",
             f"mkdir -p {SUITE_ROOT}",
-            *(active_run_check().splitlines() if timewarp else []),
+            *active_run_check().splitlines(),
             f"mkdir {d}",
             f"base64 -d | tar -xz -C {d}\necho {run_id} > {d}/timewarp-requested"
             if timewarp
@@ -1842,40 +1839,22 @@ def failed(status: RunStatus, summary: dict[str, Any]) -> bool:
 # -- commands -----------------------------------------------------------
 
 
-def nodes_down(nodes: list[str], *, confirmed: bool = False) -> list[str]:
-    """A host that does not answer cannot confirm a guest is gone."""
+def nodes_down(nodes: list[str]) -> list[str]:
+    """Those of *nodes* whose QEMU is known to have ended, which a suite
+    does not do to a node: it cuts the power, and QEMU stays."""
     from . import remote_host
 
-    down = []
-    for name in nodes:
+    def gone(name: str) -> bool:
         try:
-            vm = VMInfo.load(name)
-            if remote_host.host_of(vm):
-                gone = (
-                    remote_host.node_gone(vm)
-                    if confirmed
-                    else not remote_host.node_up(vm)
-                )
-            else:
-                gone = not is_running(vm)
+            return remote_host.node_gone(VMInfo.load(name))
         except VMNotFound:
-            gone = True
-        if gone:
-            down.append(name)
-    return down
+            return True
+
+    return [name for name in nodes if gone(name)]
 
 
 def _require_up(t: SuiteTarget, nodes: list[str]) -> None:
-    down = nodes_down(nodes)
-    if not down:
-        return
-    if t.kind == "cluster":
-        die(
-            f"cluster '{t.name}' has nodes not running: {', '.join(down)}\n"
-            f"  start them with: ltvm cluster start {t.name}",
-            EXIT_UNREACHABLE,
-        )
-    die(f"VM '{t.name}' not running", EXIT_UNREACHABLE)
+    lustre_mount.require_up(load_nodes(t.name, t.kind), nodes)
 
 
 def require_free(
@@ -1915,13 +1894,18 @@ fi
 
 
 def active_run_check() -> str:
+    """Shell that fails while a suite runs on its node.  A suite in the
+    guest holds no lock here, so whatever takes down the Lustre under it
+    asks the guest."""
     return f"""\
 for other in {SUITE_ROOT}/*/pid; do
     [[ -f $other ]] || continue
     read -r other_pid < "$other" || continue
     [[ $other_pid =~ ^[0-9]+$ ]] || continue
     if grep -aqF "${{other%/pid}}/run.sh" "/proc/$other_pid/cmdline" 2>/dev/null; then
-        echo 'another suite is running on this VM' >&2
+        run=${{other%/pid}}
+        echo "a suite is running on this VM: ${{run##*/}}" >&2
+        echo "  let it finish, or restart the VM" >&2
         exit 125
     fi
 done
@@ -1939,7 +1923,7 @@ def _ensure_layout(
     gets its disks and its LNet here, as `ltvm llmount` does; a cluster's
     block names every node's role, which only `cluster deploy` writes.
     """
-    from . import deploy, lustre_mount
+    from . import deploy
 
     if t.kind != "vm":
         r = _ssh(
@@ -1983,25 +1967,27 @@ def _follow_nids(t: SuiteTarget, options: RunOptions) -> RunOptions:
 _Start = Callable[[SuiteTarget, str, str, RunOptions], None]
 
 
-def _timewarp_locked(fn: _Start) -> _Start:
-    """*fn* under the VM's deploy lock when it starts a timewarp run."""
+def _locked(fn: _Start) -> _Start:
+    """*fn* with the deploy lock of every node, as it changes them: no
+    mount, deploy or snapshot may have one in hand.  A timewarp run does
+    not go ahead where there is no lock to take."""
 
     @functools.wraps(fn)
     def locked(
         t: SuiteTarget, run_id: str, suite: str, options: RunOptions
     ) -> None:
-        lock = (
-            vm_claim.deploy_lock(t.exec_node, required=True)
-            if options.timewarp
-            else contextlib.nullcontext()
-        )
-        with lock:
+        with contextlib.ExitStack() as held:
+            for node in t.nodes:
+                lock = vm_claim.deploy_lock(
+                    node, required=options.timewarp, doing="suite start"
+                )
+                held.enter_context(lock)
             fn(t, run_id, suite, options)
 
     return locked
 
 
-@_timewarp_locked
+@_locked
 def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     """Write run.sh for *suite* and start it detached on the target.
 
@@ -2036,9 +2022,7 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     libdir = lustre_libdir(os_family)
     follow = options.real_nids is None
     if t.kind == "vm":
-        from .lustre_mount import warn_of_cluster
-
-        warn_of_cluster(
+        lustre_mount.warn_of_cluster(
             load_nodes(t.exec_node, "vm"), options.real_nids, mounts=False
         )
     if follow:

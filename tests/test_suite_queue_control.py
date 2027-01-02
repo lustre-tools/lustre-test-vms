@@ -29,10 +29,12 @@ from ltvm_pkg import (
     queue_ops,
     queue_watch,
     suite_schedule,
+    vm_create,
     vm_state,
 )
 from ltvm_pkg import suite_queue as sq
 from ltvm_pkg.queue_job import Job, read_state
+from ltvm_pkg.vm_state import VMInfo
 from tests.test_suite_queue import FakeOps, _job, _pass, _queue
 
 G = qd.GIB
@@ -922,16 +924,13 @@ class TestStop:
 # -- ltvm create's floor ----------------------------------------------------
 
 
-def _create_args(**kw: Any) -> argparse.Namespace:
-    base: dict[str, Any] = {
-        "name": "wb9-x",
-        "disk_floor": None,
-        "mdt_disks": 1,
-        "ost_disks": 2,
-        "disk_dir": "",
-        "nvme_sizes": [],
-    }
-    return argparse.Namespace(**{**base, **kw})
+def _take_disk(
+    size: int = 2 * G, floor: str | None = None, wait: int = 0, **kw: Any
+) -> None:
+    from ltvm_pkg import vm_create
+
+    disks = {"mdt_disks": 1, "ost_disks": 2, "disk_size": size, **kw}
+    vm_create._take_disk([VMInfo("wb9-x", "", **disks)], floor, wait)
 
 
 class TestCreateFloor:
@@ -945,11 +944,9 @@ class TestCreateFloor:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from ltvm_pkg import vm_commands
-
         self._free(monkeypatch, {"/": 16 * G})
         with pytest.raises(SystemExit):
-            vm_commands._wait_for_disk(_create_args(), 2 * G, None, 0)
+            _take_disk()
         err = capsys.readouterr().err
         assert "not enough free disk space" in err
         assert (
@@ -957,27 +954,22 @@ class TestCreateFloor:
         )
 
     def test_fits(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from ltvm_pkg import vm_commands
-
         # 3G root and half of 3 x 2G: 6G over the 15G floor.
         self._free(monkeypatch, {"/": 21 * G})
-        assert vm_commands._wait_for_disk(_create_args(), 2 * G, None, 0) == 0
+        _take_disk()
 
     def test_preallocated_disks_count_in_full(
         self,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from ltvm_pkg import vm_commands
-
         # 3G root, and all of 3 x 2G rather than half.
-        args = _create_args(disk_prealloc="falloc")
         self._free(monkeypatch, {"/": 21 * G})
         with pytest.raises(SystemExit):
-            vm_commands._wait_for_disk(args, 2 * G, None, 0)
+            _take_disk(disk_prealloc="falloc")
         assert "the new one's 9.0G" in capsys.readouterr().err
         self._free(monkeypatch, {"/": 24 * G})
-        assert vm_commands._wait_for_disk(args, 2 * G, None, 0) == 0
+        _take_disk(disk_prealloc="falloc")
 
     @pytest.mark.parametrize(("preallocate", "need"), [(False, 7), (True, 8)])
     def test_a_clusters_preallocated_disks_count_in_full(
@@ -987,45 +979,38 @@ class TestCreateFloor:
         preallocate: bool,
         need: int,
     ) -> None:
-        from ltvm_pkg import vm_cluster
-
+        own: dict[str, Any] = {
+            "disk_size": 1 * G,
+            "disk_prealloc": "falloc" if preallocate else "",
+        }
         nodes = [
-            vm_cluster.parse_node_spec("mgs+mds:cl-mds:1"),
-            vm_cluster.parse_node_spec("oss:cl-oss:1"),
+            VMInfo("cl-mds", "", mdt_disks=1, ost_disks=0, **own),
+            VMInfo("cl-oss", "", mdt_disks=0, ost_disks=1, **own),
         ]
         self._free(monkeypatch, {"/": 15 * G})
         with pytest.raises(SystemExit):
-            vm_cluster._require_cluster_disk(
-                "cl", nodes, {}, "1G", None, "15G", 0, preallocate=preallocate
-            )
+            vm_create._take_disk(nodes, "15G", 0, "cl")
         assert f"the new one's {need}.0G" in capsys.readouterr().err
 
     def test_a_failover_partner_has_no_data_disks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ltvm_pkg import vm_commands
-
         self._free(monkeypatch, {"/": 18 * G + qd.MIB})
-        assert vm_commands._wait_for_disk(_create_args(), 2 * G, 0, 0) == 0
+        _take_disk(mdt_disks=0, ost_disks=0, disks_from="wb9-y")
 
     def test_zero_turns_it_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from ltvm_pkg import vm_commands
-
         self._free(monkeypatch, {"/": 0})
-        args = _create_args(disk_floor="0")
-        assert vm_commands._wait_for_disk(args, 2 * G, None, 0) == 0
+        _take_disk(floor="0")
 
     def test_waits_for_room(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from ltvm_pkg import vm_commands
-
         free = {"/": 1 * G}
         self._free(monkeypatch, free)
 
         def sleep(s: float) -> None:
             free["/"] = 100 * G
 
-        monkeypatch.setattr(vm_commands.time, "sleep", sleep)
-        assert vm_commands._wait_for_disk(_create_args(), G, None, 60) >= 0
+        monkeypatch.setattr(time, "sleep", sleep)
+        _take_disk(G, wait=60)
         assert free["/"] == 100 * G
 
     def test_the_queue_passes_its_floor_on(self) -> None:

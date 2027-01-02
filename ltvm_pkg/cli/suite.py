@@ -9,12 +9,12 @@ from ltvm_pkg import real_nids
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import EXIT_ERROR, run_handler
 from ltvm_pkg.completion import (
+    complete_any,
     complete_directories,
     complete_log_kinds,
     complete_log_nodes,
     complete_log_subtests,
     complete_log_suites,
-    complete_suite_targets,
     complete_targets,
 )
 
@@ -136,7 +136,7 @@ def _suite_target(sp: argparse.ArgumentParser) -> None:
         "target",
         help="VM or cluster name (a cluster runs on its first client)",
     )
-    a.completer = complete_suite_targets  # type: ignore[attr-defined]
+    a.completer = complete_any  # type: ignore[attr-defined]
 
 
 def _budget_seconds(value: str) -> int:

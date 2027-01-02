@@ -12,15 +12,21 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import qemu_run, vm_cluster, vm_commands, whpx_create
+from ltvm_pkg import (
+    qemu_run,
+    vm_cluster,
+    vm_commands,
+    vm_create,
+    whpx_create,
+)
 from ltvm_pkg.cli import clean as _clean_mod
 from ltvm_pkg.findings import ADVICE
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
+from tests.cluster_nodes import node_argv
 from tests.ltvm_script import load_ltvm
 from tests.settled import settled
 from tests.test_qemu_run import (  # noqa: F401
@@ -425,31 +431,17 @@ class TestValidateDiskOptions:
             mdt_disks=1,
             ost_disks=1,
             owner_id="test",
+            nvme_sizes=[],
             disk_dir=str(disks),
             disk_cache="directsync",
             disk_prealloc="falloc",
         )
         with (
-            patch.object(vm_commands, "_create_disks", return_value=False),
+            patch.object(vm_create, "_create_disks", return_value=False),
             patch.object(vm_commands, "alloc_ip") as alloc,
         ):
             alloc.return_value.__enter__.return_value = ["192.0.2.20"]
-            vm_commands._allocate_and_persist_vm(
-                args,
-                VMInfo(name="d-new", ip="").info_path,
-                "tap-d-new",
-                "AA:FC:00:00:00:01",
-                MagicMock(arch="x86_64"),
-                "/nonexistent/base.ext4",
-                "/nonexistent/vmlinuz",
-                "6.0",
-                "rocky9",
-                "base.ext4",
-                "base",
-                [],
-                500 << 20,
-                8 << 30,
-            )
+            vm_create._make(args, vm_create._checked(args), [])
         vm = VMInfo.load("d-new")
         assert vm.disk_dir == str(disks)
         assert vm.disk_cache == "directsync"
@@ -510,6 +502,17 @@ def _create(vm: VMInfo, rec: _Recorder) -> bool:
         patch.object(vm_commands, "_user_can_write", return_value=True),
     ):
         return vm_commands._create_disks(vm, "/nonexistent/base.ext4")
+
+
+def _make(vm: VMInfo, rec: _Recorder) -> None:
+    """Its disks and its record, as a create makes them."""
+    with (
+        patch.object(vm_commands, "_checked", side_effect=rec),
+        patch.object(vm_commands, "_user_can_write", return_value=True),
+        patch.object(vm_commands, "alloc_ip") as alloc,
+    ):
+        alloc.return_value.__enter__.return_value = ["192.0.2.20"]
+        vm_create._make(argparse.Namespace(), vm, [])
 
 
 class TestCreateDisks:
@@ -654,7 +657,7 @@ class TestCreateDisks:
         rec = _Recorder(fail_on="preallocation=falloc")
         rec.fail_message = "No space left on device"
         with pytest.raises(RuntimeError):
-            _create(vm, rec)
+            _make(vm, rec)
         assert not vm.overlay_path.exists()
         assert not vm.disk_path(1).exists()
 
@@ -670,7 +673,7 @@ class TestCreateDisks:
         )
         rec = _Recorder(fail_on=str(disks / "d-a-nvme1.img"))
         with pytest.raises(RuntimeError):
-            _create(vm, rec)
+            _make(vm, rec)
         assert not list(disks.iterdir())
 
 
@@ -754,15 +757,15 @@ def test_clean_counts_disks_in_the_disk_dir(vm_dirs: Any) -> None:
 
 class TestCacheReport:
     def test_create_report(self, vm_dirs: Any) -> None:
-        assert vm_commands._cache_desc(_vm("d-a", ost=1)) == "unsafe (default)"
+        assert vm_create._cache_desc(_vm("d-a", ost=1)) == "unsafe (default)"
         assert (
-            vm_commands._cache_desc(_vm("d-b", ost=1, disk_cache="none"))
+            vm_create._cache_desc(_vm("d-b", ost=1, disk_cache="none"))
             == "none"
         )
-        assert vm_commands._cache_desc(_vm("d-c", mdt=1, share_disks=True)) == (
+        assert vm_create._cache_desc(_vm("d-c", mdt=1, share_disks=True)) == (
             "unsafe (default), none on the shared data disks"
         )
-        assert vm_commands._cache_desc(_vm("d-d", disks_from="d-c")) == (
+        assert vm_create._cache_desc(_vm("d-d", disks_from="d-c")) == (
             "unsafe (default), none on the shared data disks"
         )
 
@@ -780,20 +783,8 @@ class TestCacheReport:
             share_disks=True,
             arch="x86_64",
         )
-        vm_commands._print_create_plan(
-            args,
-            exists=False,
-            tap="tap-d-a",
-            mac="AA:FC:00:01:02:03",
-            image="/img",
-            kernel="/vmlinuz",
-            kver="5.14",
-            os_target="rocky9",
-            variant="base",
-            extra_nic_types=[],
-            disk_size=500 << 20,
-            root_size=10 << 30,
-        )
+        args.nvme_sizes = []
+        vm_create._print_plan(args, vm_create._checked(args), False)
         out = capsys.readouterr().out
         assert (
             "  cache:   unsafe (default), none on the shared data disks\n"
@@ -868,10 +859,7 @@ class TestVmSet:
 
 class TestCluster:
     def _argv(self, node: ClusterNode, **kw: Any) -> list[str]:
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions(**kw))
-        return run.call_args.args[0]
+        return node_argv(node, **kw)
 
     def test_options_reach_each_node(self) -> None:
         argv = self._argv(
@@ -903,7 +891,7 @@ class TestCluster:
         }
         argv = self._argv(
             nodes[0],
-            nvme=tuple(vm_commands._size_label(s) for s in sizes["d-m"]),
+            nvme=sizes["d-m"],
         )
         assert [
             argv[i + 1] for i, item in enumerate(argv) if item == "--nvme"

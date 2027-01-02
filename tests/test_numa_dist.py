@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -13,8 +12,8 @@ import pytest
 from ltvm_pkg import numa_dist, qemu_run, vm_cluster, vm_commands
 from ltvm_pkg.numa_dist import NumaDistError
 from ltvm_pkg.vm_cluster import ClusterNode
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
+from tests.cluster_nodes import FakeNodes, node_argv
 from tests.ltvm_script import load_ltvm
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 from tests.test_qemu_run import (  # noqa: F401
@@ -244,56 +243,29 @@ class TestCluster:
     def test_file_read_once_and_passed_inline(
         self,
         vm_dirs: Any,  # noqa: F811
+        fake_nodes: FakeNodes,
     ) -> None:
-        seen: list[str] = []
-
-        def fake_create(
-            node: ClusterNode, options: VMOptions, **kw: Any
-        ) -> Any:
-            seen.append(options.numa_dist)
-            VMInfo(
-                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
-            ).save()
-            return node.name, 0, ""
-
-        with (
-            patch.object(
-                vm_cluster, "_create_one_node", side_effect=fake_create
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_create(
-                self._args(numa_nodes=6, numa_dist_file=str(FIXTURE))
-            )
-        assert seen == [SIX_TEXT, SIX_TEXT]
+        vm_cluster.cmd_cluster_create(
+            self._args(numa_nodes=6, numa_dist_file=str(FIXTURE))
+        )
+        for name in ("g-mds", "g-c"):
+            assert f"--numa-dist={SIX_TEXT}" in fake_nodes.argv(name)
 
     def test_node_argv(self) -> None:
         node = ClusterNode(name="g-c", roles=["client"])
-        with patch.object(
-            vm_cluster,
-            "_run_prefixed",
-            return_value=subprocess.CompletedProcess([], 0, "", ""),
-        ) as run:
-            vm_cluster._create_one_node(
-                node, VMOptions(vcpus=12, numa_nodes=6, numa_dist=SIX_TEXT)
-            )
-        argv = run.call_args.args[0]
+        argv = node_argv(node, vcpus=12, numa_nodes=6, numa_dist=SIX_TEXT)
         assert f"--numa-dist={SIX_TEXT}" in argv
 
     def test_bad_table_fails_before_any_node(
         self,
         vm_dirs: Any,  # noqa: F811
+        fake_nodes: FakeNodes,
     ) -> None:
-        with (
-            patch.object(vm_cluster, "_create_one_node") as create,
-            pytest.raises(SystemExit),
-        ):
+        with pytest.raises(SystemExit):
             vm_cluster.cmd_cluster_create(
                 self._args(numa_nodes=2, numa_dist_file=str(FIXTURE))
             )
-        create.assert_not_called()
+        assert not fake_nodes.specs
 
 
 def test_cli_flags_parse() -> None:

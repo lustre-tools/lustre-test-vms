@@ -24,7 +24,14 @@ from typing import Any, cast
 
 import pytest
 
-from ltvm_pkg import host_dump, queue_base, queue_ops, suite_run
+from ltvm_pkg import (
+    host_dump,
+    queue_base,
+    queue_ops,
+    remote_host,
+    suite_run,
+    vm_state,
+)
 from ltvm_pkg import suite_flake as sf
 from ltvm_pkg.flake_stats import Tally
 from ltvm_pkg.queue_job import Job
@@ -509,27 +516,16 @@ class TestConfig:
 
 class TestCheckOn:
     @pytest.fixture
-    def machines(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def machines(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(vm_state, "SOCKETS", tmp_path)
         clusters = {"cl1": ["cl1-mds1", "cl1-c1"], "cl2": ["cl2-mds1"]}
-        vms = {"vm1", "cl1-c1", "cl1-mds1", "cl2-mds1"}
-
-        def cl_load(name: str) -> Any:
-            if name not in clusters:
-                raise suite_run.ClusterNotFound(name)
-            nodes = [SimpleNamespace(name=n) for n in clusters[name]]
-            return SimpleNamespace(
-                get_nodes=lambda: nodes, local_node=lambda: nodes[0]
-            )
-
-        def vm_load(name: str) -> Any:
-            if name not in vms:
-                raise suite_run.VMNotFound(name)
-            return SimpleNamespace(name=name)
-
-        monkeypatch.setattr(
-            suite_run, "ClusterInfo", SimpleNamespace(load=cl_load)
-        )
-        monkeypatch.setattr(suite_run, "VMInfo", SimpleNamespace(load=vm_load))
+        for name, nodes in clusters.items():
+            roles = ["mgs", "mds"]
+            vm_state.ClusterInfo(
+                name, [{"name": n, "roles": roles} for n in nodes]
+            ).save()
+        for name in ("vm1", "cl1-c1", "cl1-mds1", "cl2-mds1"):
+            vm_state.VMInfo(name, "192.0.2.1").save()
         monkeypatch.setattr(suite_run, "require_free", lambda *a: None)
 
     def test_kinds(self, machines: None) -> None:
@@ -878,9 +874,7 @@ def guest(monkeypatch: pytest.MonkeyPatch) -> Guest:
     # nodes_down: a node is down when the guest says its QEMU is gone.
     monkeypatch.setattr(suite_run, "VMInfo", SimpleNamespace(load=g.vm))
     monkeypatch.setattr(sf.suite_capture, "VMInfo", SimpleNamespace(load=g.vm))
-    monkeypatch.setattr(
-        suite_run, "is_running", lambda vm: vm.name not in g.down
-    )
+    monkeypatch.setattr(remote_host, "node_gone", lambda vm: vm.name in g.down)
     monkeypatch.setattr(
         sf,
         "time",
