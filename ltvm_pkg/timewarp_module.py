@@ -25,6 +25,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -51,6 +52,7 @@ from .artifact_lock import build_lock
 from .host_setup import check_podman_machine_macos, is_macos
 from .paths import user_cache_root
 from .qemu_run import periodic_tick
+from .suite_active import active_run_check
 from .target_config import TargetConfig
 from .vm_net import run_ssh
 from .vm_state import VMInfo, accel_for
@@ -61,6 +63,8 @@ LOCK = "/run/ltvm-timewarp.lock"
 ACTIVE = "/run/ltvm-timewarp.active"
 # What guest.py has changed and has yet to put back.
 STATE = "/run/ltvm-timewarp.json"
+# The clock was on since the guest booted, so it can be.
+WORKED = "/run/ltvm-timewarp.worked"
 # The guest.py of the last command, and the directories of the commands.
 KEPT = "/run/ltvm-timewarp.py"
 COMMANDS = "/root/ltvm-timewarp"
@@ -75,14 +79,23 @@ for candidate in python3 python3.11; do
 done"""
 
 
-def lock_lines(d: str) -> list[str]:
-    """The lines of *d*/run.sh that take the guest's clock for it, or end
-    it with status 125."""
+def _python_lines(d: str) -> list[str]:
     return [
         *_PYTHON.splitlines(),
         "[[ -n $timewarp_python ]] || { "
         "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
         f"echo rc=125 > {d}/done; exit 125; }}",
+    ]
+
+
+def lock_lines(d: str) -> list[str]:
+    """The lines of *d*/run.sh that take the guest's clock for it, or end
+    it with status 125."""
+    return [*_python_lines(d), *_take_lines(d)]
+
+
+def _take_lines(d: str) -> list[str]:
+    return [
         f"exec 9>{LOCK}",
         "flock -n 9 || { echo 'another timewarp run is active' >&2; "
         f"echo rc=125 > {d}/done; exit 125; }}",
@@ -281,6 +294,7 @@ def build(vm: VMInfo) -> Path:
     for path in (SRC / f for f in FILES):
         digest.update(path.read_bytes())
     identity = {
+        "stripped": True,
         "kernel": vm.kver,
         **kernel_fit.contents(kernel.parent),
         **kernel_fit.generation(kernel.parent),
@@ -314,7 +328,10 @@ def build(vm: VMInfo) -> Path:
                         "timewarp",
                         vm.kver,
                         tag,
-                        "make -C /kbuild M=/src modules",
+                        # Nearly all of it is debug information, which
+                        # every command would send to the guest.
+                        "make -C /kbuild M=/src modules && "
+                        f"strip --strip-debug /src/{ko.name}",
                         [f"{tree}:/kbuild:ro", f"{tmp}:/src"],
                         limit=build_timeout.TIMEWARP,
                         wait=False,
@@ -365,6 +382,8 @@ RARE_LOOKS = (5, 10, 15)
 LOST = 60
 # How much longer than the host the guest lets a command run.
 GRACE = 60
+# Seconds that a command has to end before the guest turns to the clock.
+AT_ONCE = 0.2
 
 
 class NotOn(RuntimeError):
@@ -429,25 +448,119 @@ class _Job:
     # Shell.
 
     def _run_script(self) -> str:
+        """Once the clock has worked in this guest, the command starts
+        before it is on, and guest.py is for one that takes longer: a short
+        one would wait for the clock and have nothing to skip.
+
+        Not so where guest.py has something to put right first, as the
+        date once Lustre is unloaded.  Nor the first time, as whoever asks
+        for a clock that the guest cannot have gets an error instead of the
+        command."""
         d = self.dir
+        command = f"bash -c {shlex.quote(self.command)}"
         return "\n".join(
             [
                 "#!/bin/bash",
                 f"exec > {d}/out 2> {d}/err",
                 f"echo $$ > {d}/pid",
-                *lock_lines(d),
+                "find_python() {",
+                *_python_lines(d),
+                "}",
+                "at_once= started=",
+                f"if [[ -e {WORKED} && ! -d /sys/module/ltvm_timewarp ]] &&",
+                f"    [[ ! -e {STATE} || -d /sys/module/ptlrpc ]]; then",
+                "    at_once=1",
+                "else",
+                "    find_python",
+                "fi",
+                *_take_lines(d),
+                "if [[ $at_once ]]; then",
+                *self._at_once_lines(command),
+                "fi",
                 # Those whose end the host has seen, or a day old.
                 f"for old in {COMMANDS}/*/; do",
                 f"    [[ $old == {d}/ ]] && continue",
                 "    [[ -e $old/seen || $(find $old -maxdepth 0 -mmin +1440) ]]"
                 " && rm -rf $old",
                 "done",
+                "if [[ $at_once ]]; then",
+                *self._short_lines(),
+                "    find_python",
+                "fi",
                 f'exec "$timewarp_python" {d}/guest.py --budget {self.budget} '
-                f"--limit {int(self.timeout) + GRACE} {d}/run.sh "
-                f"bash -c {shlex.quote(self.command)}",
+                f"--limit {int(self.timeout) + GRACE} $started {d}/run.sh "
+                f"{command}",
                 "",
             ]
         )
+
+    def _at_once_lines(self, command: str) -> list[str]:
+        """Start the command, as a job of its own process group.  The shell
+        around it keeps the status for whoever waits: this script, or
+        guest.py in its place."""
+        d = self.dir
+        return [
+            f"mkfifo {d}/end",
+            f"exec 7<> {d}/end",
+            "stopped=",
+            "trap stopped=1 TERM",
+            "set -m",
+            "(",
+            # A signal to the whole group is for the command, which may do
+            # something about it.  This shell waits for it, and then goes on.
+            "trap : HUP INT TERM",
+            f"{command} 2>&8 7>&- 8>&-",
+            "rc=$?",
+            f"echo $rc > {d}/rc",
+            "echo $rc >&7",
+            # Without what bash has to say of a command that was killed.
+            ") 8>&2 2> /dev/null &",
+            "job=$!",
+            "set +m",
+            f": > {d}/began",
+        ]
+
+    def _short_lines(self) -> list[str]:
+        """End here if the command has ended by now."""
+        d = self.dir
+        return [
+            "rc=",
+            f"read -r -t {AT_ONCE} -u 7 rc",
+            # The shell around it is gone as well, if it killed its group.
+            "if [[ ! $rc ]] && ! kill -0 $job; then",
+            "    wait $job",
+            "    rc=$?",
+            "fi 2> /dev/null",
+            "if [[ $stopped ]]; then",
+            "    kill -TERM -- -$job",
+            "    read -r -t 5 -u 7 rc",
+            "    kill -KILL -- -$job",
+            f"    rc={128 + signal.SIGTERM}",
+            "fi 2> /dev/null",
+            "if [[ $rc ]]; then",
+            "    ahead=0",
+            f"    if [[ -e {STATE} && -d /sys/module/ptlrpc ]]; then",
+            f"        ahead=$(grep -o '\"wall_ahead_ns\": [0-9]*' {STATE})",
+            f"    elif [[ -e {STATE} ]]; then",
+            # It has unloaded Lustre.
+            "        find_python",
+            f'        "$timewarp_python" {d}/guest.py --reset',
+            "    fi",
+            f"    [[ -e {STATE} ]] || rm -f {ACTIVE}",
+            # Something it left running may have the file open.
+            "    flock -u 9",
+            '    echo "{\\"skipped_ns\\": 0,'
+            ' \\"wall_ahead_ns\\": ${ahead##* }}"'
+            f" > {d}/timewarp.json",
+            f"    echo rc=$rc > {d}/done",
+            "    exit",
+            "fi",
+            # guest.py takes this signal, once it is there.
+            "trap '' TERM",
+            "exec 7>&-",
+            'started="--started $job"',
+            f": > {d}/late",
+        ]
 
     def _look_script(self) -> str:
         """Prints what there is to know.  The state first: what the command
@@ -474,20 +587,24 @@ true
 """
 
     def _start_script(self) -> str:
-        from .suite_run import active_run_check
-
         d = self.dir
         return f"""\
 {active_run_check()}
 {timewarp_nodes.CONNECTIONS}
 mkdir -p {d} && {unpack(d)} || exit 1
 keyring=$(type -P keyctl) && keyring+=" session -"
-setsid nohup $keyring bash {d}/run.sh > /dev/null 2>&1 < /dev/null &
-# A short command ends meanwhile, and needs no other ssh.
-for ((i = left = 0; i < 250 && left < 4; i++)); do
-    [[ -e {d}/done ]] && break
-    [[ -e {d}/began ]] && ((left++))
-    sleep 0.02
+# The shell ignores both in what it starts with "&", for good.
+(
+    trap - INT QUIT
+    exec setsid $keyring bash {d}/run.sh > /dev/null 2>&1 < /dev/null
+) &
+# A short command ends meanwhile, and needs no other ssh.  The pipe is to wait
+# on: sleep would be a process each time.
+exec 6<> <(:)
+for ((i = left = 0; i < 500 && left < 8; i++)); do
+    [[ -e {d}/done || -e {d}/late ]] && break
+    [[ -e {d}/began && ! -p {d}/end ]] && ((left++))
+    read -r -t 0.01 -u 6
 done
 {self._look_script()}"""
 
@@ -608,9 +725,10 @@ done
             return
         kill = f"""\
 if pid=$(cat {self.dir}/pid 2>/dev/null) && grep -aqsF {self.dir} "/proc/$pid/cmdline"; then
-    kill -TERM "$pid"
     for ((i = 0; i < 150; i++)); do
         [[ -e {self.dir}/done || ! -e /proc/$pid ]] && break
+        # Again, as it does not listen while it starts guest.py.
+        ((i % 10)) || kill -TERM "$pid"
         sleep 0.1
     done
 fi

@@ -498,7 +498,7 @@ def _suite_check(c: ClusterInfo) -> str:
     """Shell that fails while a suite runs on its node, for each node of
     *c*.  A suite's start has the nodes in hand as working_on() does, but
     not for as long as the suite then runs."""
-    from .suite_run import active_run_check
+    from .suite_active import active_run_check
 
     check = active_run_check()
     # A suite on the whole cluster runs from one node, maybe not in *c*.
