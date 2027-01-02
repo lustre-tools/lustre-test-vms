@@ -33,7 +33,8 @@ from ltvm_pkg.completion import (
     complete_targets,
     complete_vms,
 )
-from ltvm_pkg.vm_options import _wait_seconds, add_set_options
+from ltvm_pkg.timewarp import options as timewarp_options
+from ltvm_pkg.vm_options import _wait_seconds, add_options, add_set_options
 
 
 def cmd_vm_start(args: argparse.Namespace) -> int:
@@ -640,6 +641,14 @@ def _add_exec_parser(
         default=120,
         help="Command timeout in seconds (default: 120).  Must come "
         "before the VM name -- everything after it is the command.",
+    )
+    add_options(
+        vxp,
+        timewarp_options(
+            "the command",
+            more=".  The command gets no standard input.  As --timeout, it "
+            "goes before the VM name",
+        ),
     )
     # REMAINDER keeps the command's own flags verbatim, as in `cluster
     # exec`: ltvm's flags have to precede the VM name.  The dest must

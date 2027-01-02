@@ -873,7 +873,7 @@ def test_make_install_keeps_a_fetch_out_until_it_has_installed(
 def test_timewarp_builds_against_one_kernel(
     root: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ltvm_pkg import timewarp
+    from ltvm_pkg import timewarp_module
 
     assert releases.fetch(K7) == EXIT_OK
     step, finish, seen = _between_steps(root, releases)
@@ -882,10 +882,10 @@ def test_timewarp_builds_against_one_kernel(
         step()
         raise RuntimeError("stop here")
 
-    monkeypatch.setattr(timewarp, "build", build)
+    monkeypatch.setattr(timewarp_module, "build", build)
     vm = SimpleNamespace(kernel=str(root / "kernels" / KDIR[K7] / "vmlinuz"))
     with pytest.raises(RuntimeError, match="stop here"):
-        timewarp.payload(vm, "")  # type: ignore[arg-type]
+        timewarp_module.payload(vm, "")  # type: ignore[arg-type]
     finish()
     assert seen == ["vmlinuz b1"]
 

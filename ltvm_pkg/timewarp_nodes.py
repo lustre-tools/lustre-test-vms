@@ -8,7 +8,7 @@ that Lustre in the VM is connected to is worth a warning
 
 from __future__ import annotations
 
-from .vm_state import ClusterInfo, ClusterNotFound, VMInfo
+from .vm_state import VMInfo, clusters_of_vms
 
 WHY = (
     "each node's idle time is skipped by itself, so their clocks drift "
@@ -29,13 +29,8 @@ def not_alone(vm: VMInfo) -> str | None:
     """Why it cannot be used on *vm*, by what ltvm knows of the others."""
     if vm.share_disks or vm.disks_from:
         return refusal("a VM that shares its data disks")
-    for name in ClusterInfo.all_names():
-        try:
-            nodes = ClusterInfo.load(name).get_nodes()
-        except ClusterNotFound:
-            continue
-        if any(n.name == vm.name for n in nodes):
-            return refusal(f"a node of a cluster ({name})")
+    if name := clusters_of_vms().get(vm.name):
+        return refusal(f"a node of a cluster ({name})")
     return None
 
 

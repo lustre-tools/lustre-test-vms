@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from . import random_order
+from . import random_order, timewarp
 
 RECORD = "inputs.json"
 SCHEMA = 1
@@ -274,12 +274,7 @@ def read_command(run_sh: str) -> dict[str, Any]:
         (x for x in run_sh.splitlines() if re.search(r"auster -k\b", x)),
         "",
     )
-    line = re.sub(
-        r'^exec (?:python3|"\$timewarp_python") \S+/guest\.py '
-        r"(?:--budget \d+ )?\S+/run\.sh env ",
-        "",
-        line,
-    )
+    line = timewarp.RUN_LINE.sub("", line)
     env: dict[str, str] = {}
     try:
         words = shlex.split(line)

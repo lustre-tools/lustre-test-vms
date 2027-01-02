@@ -263,6 +263,7 @@ def _missing_dep(name: str) -> NoReturn:
 from ltvm_pkg import __version__ as LTVM_VERSION  # noqa: E402
 
 try:
+    from ltvm_pkg import timewarp_nodes  # noqa: E402
     from ltvm_pkg.cli import (  # noqa: E402
         EXIT_ERROR,
         bisect,
@@ -740,6 +741,8 @@ def parse_cli(
         if extras and not any(e.startswith("-") for e in extras):
             getattr(args, dest).extend(extras)
             extras = []
+    if "--timewarp" in extras and args.command == "cluster":
+        _invoked_parser(parser, args).error(timewarp_nodes.refusal("a cluster"))
     if extras:
         # Reported by the subcommand that got them: its usage line names the
         # flags it does take, where the top-level one names only subcommands.

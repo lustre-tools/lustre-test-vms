@@ -28,6 +28,7 @@ from ltvm_pkg import (
     real_nids,
     remote_host,
     suite_run,
+    timewarp,
     vm_claim,
     vm_power,
 )
@@ -108,7 +109,7 @@ def test_the_unmount_command(both: Any, guests: Guests) -> None:
                 "llmountcleanup.sh",
                 node,
                 f"{deploy.UNMOUNT_CLIENTS}; {RUN}llmountcleanup.sh && "
-                "lustre_rmmod",
+                f"lustre_rmmod; rc=$?\n{timewarp.PUT_RIGHT}exit $rc",
                 300,
             )
         ]

@@ -23,7 +23,7 @@ KEPT_BY = {
     "lnd_deps._build_kfabric": "ModuleDir",
     "shmrdma._build_kmod_into": "ModuleDir",
     "dkms_build.build": "part of Lustre's staging, not kept apart",
-    "timewarp.build": "its directory is named after all that it depends on",
+    "timewarp_module.build": "its directory is named after all that it depends on",
     "image_build._prebuild_tools_native": "no modules, and part of an image",
 }
 

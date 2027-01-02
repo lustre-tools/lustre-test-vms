@@ -283,7 +283,7 @@ def _check_options(args: argparse.Namespace) -> None:
         if shares:
             die("--timewarp cannot run with shared data disks")
         try:
-            kernel_args = timewarp.tickless_args(kernel_args or "")
+            kernel_args = timewarp.boot_args(kernel_args or "")
         except ValueError as e:
             die(str(e))
     args.kernel_args = _validate_kernel_args(kernel_args)

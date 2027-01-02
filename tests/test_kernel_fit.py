@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import image_build, kernel_fit, shmrdma, timewarp
+from ltvm_pkg import image_build, kernel_fit, shmrdma, timewarp_module
 from ltvm_pkg.lustre_build import _hash_file, staging_path
 from ltvm_pkg.release_package import snapshot_lustre
 from ltvm_pkg.vm_state import VMInfo
@@ -230,17 +230,21 @@ class TestTimewarp:
     @pytest.fixture
     def vm(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> VMInfo:
         kdir = kernel_built(tmp_path / "kernels" / KERNEL)
-        monkeypatch.setattr(timewarp, "user_cache_root", lambda: tmp_path)
         monkeypatch.setattr(
-            timewarp, "check_podman_machine_macos", lambda: None
+            timewarp_module, "user_cache_root", lambda: tmp_path
         )
         monkeypatch.setattr(
-            timewarp,
+            timewarp_module, "check_podman_machine_macos", lambda: None
+        )
+        monkeypatch.setattr(
+            timewarp_module,
             "TargetConfig",
             lambda _, arch: SimpleNamespace(container_tag="tag"),
         )
         monkeypatch.setattr(
-            timewarp.release_package, "container_image_id", lambda _: "id"
+            timewarp_module.release_package,
+            "container_image_id",
+            lambda _: "id",
         )
         monkeypatch.setattr(
             "ltvm_pkg.cli.build._podman_machine_autostop",
@@ -256,7 +260,7 @@ class TestTimewarp:
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         monkeypatch.setattr(
-            timewarp.module_build, "run_podman_with_cleanup", run
+            timewarp_module.module_build, "run_podman_with_cleanup", run
         )
         return VMInfo(
             "v", "", os_id="rocky9", kernel=str(kdir / "vmlinuz"), kver=KVER
@@ -266,13 +270,13 @@ class TestTimewarp:
         """A patch to a structure, on a kernel without MODVERSIONS.  A
         queue may be about to send the module of the other build."""
         kdir = Path(vm.kernel).parent
-        first = timewarp.build(vm)
-        assert timewarp.build(vm) == first and len(self.builds) == 1
+        first = timewarp_module.build(vm)
+        assert timewarp_module.build(vm) == first and len(self.builds) == 1
         kernel_built(kdir, vmlinux=2)
-        second = timewarp.build(vm)
+        second = timewarp_module.build(vm)
         assert second.read_bytes() == b"2" and first.read_bytes() == b"1"
         kernel_built(kdir)
-        assert timewarp.build(vm) == first
+        assert timewarp_module.build(vm) == first
         assert len(self.builds) == 2
 
     def test_the_name_says_what_it_always_has(self, vm: VMInfo) -> None:
@@ -284,10 +288,10 @@ class TestTimewarp:
             **kernel_fit.contents(Path(vm.kernel).parent),
         }
         digest = hashlib.sha256()
-        for f in timewarp.FILES:
-            digest.update((timewarp.SRC / f).read_bytes())
+        for f in timewarp_module.FILES:
+            digest.update((timewarp_module.SRC / f).read_bytes())
         digest.update(json.dumps(record, sort_keys=True).encode())
-        assert timewarp.build(vm).parent.name == digest.hexdigest()
+        assert timewarp_module.build(vm).parent.name == digest.hexdigest()
 
     def test_one_from_an_older_ltvm_is_built_once_more(
         self, vm: VMInfo
@@ -298,15 +302,17 @@ class TestTimewarp:
         for path in [
             tree / ".config",
             tree / "Module.symvers",
-            *(timewarp.SRC / f for f in timewarp.FILES),
+            *(timewarp_module.SRC / f for f in timewarp_module.FILES),
         ]:
             digest.update(path.read_bytes())
         digest.update(vm.kver.encode())
-        old = timewarp.user_cache_root() / "timewarp" / digest.hexdigest()
+        old = (
+            timewarp_module.user_cache_root() / "timewarp" / digest.hexdigest()
+        )
         old.mkdir(parents=True)
         (old / "ltvm_timewarp.ko").write_bytes(b"old")
         for _ in range(2):
-            assert timewarp.build(vm).read_bytes() == b"1"
+            assert timewarp_module.build(vm).read_bytes() == b"1"
         assert len(self.builds) == 1
 
 

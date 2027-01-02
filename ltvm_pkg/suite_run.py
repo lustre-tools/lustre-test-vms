@@ -63,12 +63,15 @@ from . import (
     suite_require,
     suite_trim,
     suite_watch,
+    timewarp,
+    timewarp_nodes,
     vm_claim,
     wait_census,
 )
 from .mount_check import DROP_PAGE_CACHE
 from .qemu_run import die
 from .suite_nested import only_var
+from .timewarp import clock_stats, guard_tripped, stop_script, unpack
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
     run_ssh,
@@ -233,10 +236,6 @@ SHORT_TIMEOUTS_ENV = "RECOVERY_TIMEOUT=5"
 SHORT_TIMEOUTS_MARK = "# ltvm short timeouts"
 # As real_nids.write_command(), which boot_ids() runs beside it.
 SHORT_TIMEOUTS_RC = real_nids.CANNOT_WRITE
-
-# Guest seconds a timewarp run may skip between test-framework progress
-# lines before the clock returns to ordinary time.
-TIMEWARP_BUDGET = 1800
 
 
 def timeouts_command(short: bool) -> str:
@@ -500,7 +499,7 @@ class RunOptions:
     real_nids: bool | None = None
     # Log every node's waits (wait_census).
     census: bool = False
-    # Skip idle guest time.  No budget means TIMEWARP_BUDGET.
+    # Skip idle guest time.  No budget means timewarp.BUDGET.
     timewarp: bool = False
     timewarp_budget: int | None = None
 
@@ -562,34 +561,33 @@ def _auster_argv(
 
 
 def _timewarp_lines(d: str, options: RunOptions, layout: str) -> list[str]:
-    """The lines that take the guest's timewarp lock and reset its clock,
-    then make the changes start() makes over ssh for an ordinary run."""
-    # A snapshot may include a supervisor and its still running suite.
+    """The lines that take the guest's clock and put right what an earlier
+    command left of it, then make the changes start() makes over ssh for an
+    ordinary run."""
     return [
-        "timewarp_python=",
-        "for candidate in python3 python3.11; do",
-        '  if "$candidate" -c \'import sys; '
-        "sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then",
-        '    timewarp_python="$candidate"',
-        "    break",
-        "  fi",
-        "done",
-        "[[ -n $timewarp_python ]] || { "
-        "echo 'timewarp needs Python 3.9 or newer in the guest' >&2; "
-        f"echo rc=125 > {d}/done; exit 125; }}",
-        "exec 9>/run/ltvm-timewarp.lock",
-        "flock -n 9 || { echo 'another timewarp run is active' >&2; "
-        f"echo rc=125 > {d}/done; exit 125; }}",
-        "touch /run/ltvm-timewarp.active",
-        "(",
-        "set -e",
-        f'"$timewarp_python" {d}/guest.py --reset --keep-active',
-        layout,
-        timeouts_command(options.short_timeouts),
-        real_nids.write_command(bool(options.real_nids)),
-        ")",
-        f'(( $? == 0 )) || {{ "$timewarp_python" {d}/guest.py --reset; '
-        f"echo rc=125 > {d}/done; exit 125; }}",
+        *timewarp.lock_lines(d),
+        # A snapshot may include a supervisor and its still running suite.
+        *timewarp.reset_lines(
+            d,
+            [
+                layout,
+                timeouts_command(options.short_timeouts),
+                real_nids.write_command(bool(options.real_nids)),
+            ],
+        ),
+    ]
+
+
+def _clock_lines(d: str) -> list[str]:
+    """The lines of an ordinary run that put the guest's date right, if an
+    earlier command with --timewarp left it ahead.  The run began by the
+    date that was wrong."""
+    return [
+        "before=$(date +%s)",
+        timewarp.PUT_RIGHT.rstrip("\n"),
+        "if (( $(date +%s) < before )); then",
+        f"\techo $(( $(<{d}/started) + $(date +%s) - before )) > {d}/started",
+        "fi",
     ]
 
 
@@ -760,6 +758,8 @@ def run_script(
         lines += ltsh_preflight.install(d, options.header_checks)
         assigns += ltsh_preflight.env(d)
     lines += _mount_lines(d, options, assigns)
+    if not options.timewarp:
+        lines += _clock_lines(d)
     lines += _auster_copy_lines(d, options, check_pi, kept_nids)
     if (
         trim_targets
@@ -774,11 +774,8 @@ def run_script(
     if options.timewarp:
         budget = options.timewarp_budget
         if budget is None:
-            budget = TIMEWARP_BUDGET
-        lines.append(
-            f'exec "$timewarp_python" {d}/guest.py --budget {int(budget)} '
-            f"{d}/run.sh env {run}"
-        )
+            budget = timewarp.BUDGET
+        lines.append(timewarp.run_line(d, int(budget), run))
     elif options.census:
         lines += [
             *wait_census.run_lines(run_id),
@@ -820,8 +817,9 @@ def launch_command(
             "set -e",
             f"mkdir -p {SUITE_ROOT}",
             *active_run_check().splitlines(),
+            *(timewarp_nodes.CONNECTIONS.splitlines() if timewarp else []),
             f"mkdir {d}",
-            f"base64 -d | tar -xz -C {d}\necho {run_id} > {d}/timewarp-requested"
+            f"{unpack(d)}\necho {run_id} > {d}/timewarp-requested"
             if timewarp
             else f"cat > {d}/run.sh",
             f"date +%s > {d}/started",
@@ -1315,52 +1313,6 @@ def _clock_present(root: Path) -> bool:
     return (root / "timewarp-requested").exists() or (
         root / "timewarp.json"
     ).exists()
-
-
-def clock_stats(root: Path, run_id: str | None = None) -> dict[str, Any]:
-    counters = (
-        "jumps",
-        "skipped_ns",
-        "longest_ns",
-        "vetoes",
-        "nudges",
-        "wall_ahead_ns",
-    )
-    try:
-        marker = (root / "timewarp-requested").read_text().strip()
-        stats = json.loads((root / "timewarp.json").read_text())
-        if (
-            marker
-            and (run_id is None or marker == run_id)
-            and isinstance(stats, dict)
-            and stats.get("run_id") == marker
-            and stats.get("enabled") is True
-            and type(stats.get("overflow")) is bool
-            and all(
-                type(stats.get(k)) is int and stats[k] >= 0 for k in counters
-            )
-        ):
-            return stats
-    except (OSError, ValueError):
-        pass
-    return {"incomplete": True}
-
-
-def guard_tripped(stats: dict[str, Any]) -> str | None:
-    """What the timewarp guard did, when it returned the run to
-    ordinary time; None when it did not."""
-    guard = stats.get("guard")
-    if not isinstance(guard, dict) or not isinstance(
-        guard.get("tripped"), dict
-    ):
-        return None
-    tripped = guard["tripped"]
-    return (
-        f"timewarp stopped in {tripped.get('phase')}: it skipped "
-        f"{tripped.get('skipped_ns', 0) / 1e9:.0f}s of guest time without "
-        f"test-framework progress (budget {guard.get('budget_ns', 0) / 1e9:.0f}s)"
-        "; the rest ran on ordinary time"
-    )
 
 
 def summarize(root: Path, *, timewarp: bool | None = None) -> dict[str, Any]:
@@ -1884,15 +1836,6 @@ def _emit(data: dict[str, Any]) -> None:
     print(json.dumps(data, indent=2))
 
 
-_CHECK_CLOCK = """\
-if [[ -e /run/ltvm-timewarp.json || -e /run/ltvm-timewarp.active ]]; then
-    echo 'Timewarp active or unrecovered.' >&2
-    echo 'Wait for the suite to exit, then use --timewarp to recover or recreate the VM.' >&2
-    exit 125
-fi
-"""
-
-
 def active_run_check() -> str:
     """Shell that fails while a suite runs on its node.  A suite in the
     guest holds no lock here, so whatever takes down the Lustre under it
@@ -1941,11 +1884,19 @@ def _ensure_layout(
         return
     try:
         # The suite's own environment may set the net.
-        deploy.configure_vm(
-            exec_vm, os_family, before=_CHECK_CLOCK, lnet_required=False
+        said = deploy.configure_vm(
+            exec_vm,
+            os_family,
+            before=timewarp.NOT_ON + timewarp.AHEAD,
+            lnet_required=False,
         )
     except RuntimeError as e:
         die(str(e))
+    timewarp.ahead(
+        exec_vm.name,
+        said,
+        "the run puts it right when it has unmounted Lustre, before the suite",
+    )
 
 
 def _follow_nids(t: SuiteTarget, options: RunOptions) -> RunOptions:
@@ -1997,7 +1948,7 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     from .vm_commands import _os_family_for_vm
 
     if options.timewarp and (t.kind != "vm" or t.nodes != [t.exec_node]):
-        raise RuntimeError("--timewarp requires a single VM, not a cluster")
+        raise RuntimeError(timewarp_nodes.refusal("a cluster"))
     if options.census and options.timewarp:
         raise RuntimeError("--wait-census cannot be used with --timewarp")
     exec_vm = VMInfo.load(t.exec_node)
@@ -2010,14 +1961,10 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
 
         if problem := nvme_pi.suite_problem(suite):
             raise RuntimeError(problem)
-        if options.timewarp:
-            raise RuntimeError("--timewarp cannot be used on NVMe PI shapes")
         if any(e == "FSTYPE=zfs" for e in options.env):
             raise RuntimeError("NVMe PI shapes require ldiskfs")
     if options.timewarp:
-        from .timewarp import check_guest, payload
-
-        check_guest(exec_vm)
+        timewarp.check_guest(exec_vm)
     os_family = _os_family_for_vm(exec_vm, "libdir")
     libdir = lustre_libdir(os_family)
     follow = options.real_nids is None
@@ -2071,7 +2018,9 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
                 tests = shlex.quote(f"{lustre_libdir(family)}/tests")
                 hook = "\n".join(suite_trim.install_lines())
                 r = _ssh(
-                    node, f"{_CHECK_CLOCK}\ncd {tests} &&\n{hook}", timeout=30
+                    node,
+                    f"{timewarp.NOT_ON}\ncd {tests} &&\n{hook}",
+                    timeout=30,
                 )
                 if r.returncode:
                     raise RuntimeError(
@@ -2092,7 +2041,7 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     if not options.timewarp:
         boots = boot_ids(
             t.nodes,
-            before=(_CHECK_CLOCK if t.kind == "cluster" else "")
+            before=(timewarp.NOT_ON if t.kind == "cluster" else "")
             + timeouts_command(options.short_timeouts)
             + "\n"
             + real_nids.write_command(bool(options.real_nids))
@@ -2110,7 +2059,7 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
         kept_nids=follow and bool(options.real_nids),
     )
     if options.timewarp:
-        script = payload(exec_vm, script)
+        script = timewarp.payload(exec_vm, script)
     r = _ssh(
         t.exec_node,
         launch_command(run_id, boots, timewarp=options.timewarp),
@@ -2121,6 +2070,10 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
         raise RuntimeError(
             f"could not start {run_id} on {t.exec_node}: {r.stderr.strip()}"
         )
+    if options.timewarp and (
+        warning := timewarp_nodes.other_machines(t.exec_node, r.stdout or "")
+    ):
+        print(warning, file=sys.stderr, flush=True)
 
 
 def start_census(t: SuiteTarget, run_id: str, libdir: str) -> None:
@@ -2541,7 +2494,7 @@ def _run_suite(args: argparse.Namespace) -> int:
     if budget is not None and not timewarp:
         die("--timewarp-budget needs --timewarp")
     if timewarp and t.kind != "vm":
-        die("--timewarp requires a single VM, not a cluster")
+        die(timewarp_nodes.refusal("a cluster"))
     census = getattr(args, "wait_census", False)
     if census and timewarp:
         die("--wait-census cannot be used with --timewarp")
@@ -2709,18 +2662,8 @@ def _run_suite(args: argparse.Namespace) -> int:
 def stop_clock(node: str, run_id: str) -> bool:
     """Wait for final counters without cancelling the detached suite."""
     try:
-        path = shlex.quote(run_dir(run_id))
-        # If cancellation beat launch, mkdir in launch_command must fail.
         result = _ssh(
-            node,
-            f"mkdir -p {path} && cd {path} && touch clock-stop || exit 1\n"
-            "[[ -e started || -e run.sh ]] || exit 0\n"
-            "for ((i=0; i<100; i++)); do\n"
-            "    [[ -e clock-stopped ]] && exit 0\n"
-            "    sleep 0.1\n"
-            "done\n"
-            "echo 'no clock stop acknowledgement' >&2; exit 1",
-            timeout=15,
+            node, stop_script(shlex.quote(run_dir(run_id))), timeout=15
         )
         if result.returncode:
             raise RuntimeError(result.stderr)

@@ -72,9 +72,12 @@ from .bisect_search import (
 )
 from .qemu_run import die
 from .queue_job import Job, dumps, read_state
+from .queue_plan import plan_timewarp, plan_timewarp_only
 from .vm_state import EXIT_ERROR, EXIT_OK
 
 STATE = "bisect.json"
+# What its queues take of it as it is.
+TIMEWARP = ("timewarp", "timewarp_budget")
 # The state's layout and the rules its runs were judged and counted by.
 # A bisect started under other rules is not resumed under these.
 STATE_VERSION = 2
@@ -990,6 +993,7 @@ class Bisect:
             "snapshots": snap,
             "debug_logs": bool(c.get("debug_logs")),
             "short_timeouts": bool(c.get("short_timeouts")),
+            **{k: c[k] for k in TIMEWARP if c.get(k) is not None},
             "real_nids": c.get("real_nids"),
             "job_timeout": c.get("job_timeout"),
             # --job-timeout is its limit: a script is one subtest, however
@@ -1006,6 +1010,7 @@ class Bisect:
             "default_shape": next(iter(shapes)),
             "owner": f"suite-queue:{qdir}",
         }
+        plan_timewarp(cfg, jobs)
         return {
             "version": 1,
             "config": cfg,
@@ -1633,6 +1638,15 @@ def run_config(args: argparse.Namespace) -> dict[str, Any]:
             f"{args.os_target}: give --target {shape['target']} instead"
         )
     target = args.os_target or shape.get("target") or "rocky9"
+    warp = {
+        k: v
+        for k in TIMEWARP
+        if (v := getattr(args, k, None)) not in (None, False)
+    }
+    plan_timewarp_only(
+        {**warp, "target": target, "shapes": {"bisect": shape}},
+        [Job(id="", suite=args.suite, shape="bisect")],
+    )
     env = list(args.env or [])
     if any(e.split("=", 1)[0] in ("ONLY_REPEAT", "ONLY_MINUTES") for e in env):
         die("give --iterations rather than ONLY_REPEAT or ONLY_MINUTES")
@@ -1653,6 +1667,7 @@ def run_config(args: argparse.Namespace) -> dict[str, Any]:
         "shape": shape,
         "slow": args.slow,
         "short_timeouts": args.short_timeouts,
+        **warp,
         "real_nids": args.real_nids,
         "debug_logs": args.debug_logs,
         "job_timeout": args.job_timeout,

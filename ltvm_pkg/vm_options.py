@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, Literal
 
+from . import timewarp_nodes
 from .completion import complete_directories, complete_vms
 from .nic_spec import DEFAULT_SPEED, NicSpecError, parse_speed
 from .vm_state import (
@@ -759,8 +760,9 @@ OPTIONS: tuple[Option, ...] = (
         ("--timewarp",),
         spelling="switch",
         passed=False,
-        help="Boot with tickless idle and kernel IBT disabled. "
-        "Only suite run --timewarp enables jumps.",
+        help="Boot with tickless idle and kernel IBT disabled, which the "
+        "--timewarp of other commands gains most from.  The clock is "
+        "ordinary until one of them is given it",
         fixed=True,
     ),
     Option(
@@ -809,7 +811,7 @@ CLUSTER_WHITEOUTS = {
     "share_disks": "--failover sets up the pair",
     "disks_from": "--failover sets up the pair",
     "creation_id": "internal; cluster create makes its own",
-    "timewarp": "timewarp runs on a single VM only",
+    "timewarp": timewarp_nodes.WHY,
     "require_new": "cluster create always passes it to its nodes",
 }
 if _stale := CLUSTER_WHITEOUTS.keys() - {o.name for o in OPTIONS}:

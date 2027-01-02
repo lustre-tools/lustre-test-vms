@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import (
@@ -17,7 +18,8 @@ from ltvm_pkg.cli.util import (
     _stdout_to_stderr,
 )
 from ltvm_pkg.completion import complete_any, complete_clusters
-from ltvm_pkg.deploy_options import MOUNT_OPTIONS
+from ltvm_pkg.deploy_options import MOUNT_OPTIONS, TIMEWARP_OPTIONS
+from ltvm_pkg.timewarp import Timewarp
 from ltvm_pkg.vm_options import add_options
 
 
@@ -34,21 +36,29 @@ def cmd_mount(args: argparse.Namespace) -> int:
             return _error(f"{typed} has no effect with --cleanup", use_json)
     try:
         with _stdout_to_stderr(use_json):
-            _act(args, action)
+            warp = _act(args, action)
     except ScriptFailed as e:
         if use_json:  # It has a status to report too.
             _report(args, action, e.rc)
         raise
     if use_json:
-        _report(args, action, 0)
+        _report(args, action, 0, warp)
     return EXIT_OK
 
 
-def _report(args: argparse.Namespace, action: str, rc: int) -> None:
-    print(json.dumps({args.kind: args.name, "action": action, "rc": rc}))
+def _report(
+    args: argparse.Namespace,
+    action: str,
+    rc: int,
+    warp: Timewarp | None = None,
+) -> None:
+    doc = {args.kind: args.name, "action": action, "rc": rc}
+    if warp:
+        doc["timewarp"] = warp.record()
+    print(json.dumps(doc))
 
 
-def _act(args: argparse.Namespace, action: str) -> None:
+def _act(args: argparse.Namespace, action: str) -> Timewarp | None:
     from ltvm_pkg import lustre_mount
     from ltvm_pkg.vm_state import (
         ClusterNotFound,
@@ -64,13 +74,17 @@ def _act(args: argparse.Namespace, action: str) -> None:
     except (VMNotFound, ClusterNotFound) as e:
         raise CommandError(str(e), EXIT_NOT_FOUND) from e
     args.kind = "vm" if nodes.single else "cluster"
+    warp = Timewarp.of(args, args.name)
     with lustre_mount.working_on(nodes, action):
         if args.cleanup:
-            lustre_mount.unmount(nodes, args.timeout)
+            lustre_mount.unmount(nodes, args.timeout, warp)
         else:
-            options = lustre_mount.MountOptions.of(args)
+            options = lustre_mount.MountOptions.of(args, warp)
             lustre_mount.warn_of_cluster(nodes, options.real_nids)
             lustre_mount.mount(nodes, options)
+    if warp:
+        print(warp.report(), file=sys.stderr)
+    return warp
 
 
 def add_parsers(
@@ -108,6 +122,8 @@ def add_parsers(
                 f"(same as `{prefix} llumount`)",
             )
             add_options(sp, MOUNT_OPTIONS, whiteouts={})
+        if kind == "vm":
+            add_options(sp, TIMEWARP_OPTIONS)
         sp.add_argument(
             "--timeout",
             type=int,

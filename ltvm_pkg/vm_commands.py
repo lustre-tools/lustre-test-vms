@@ -48,6 +48,7 @@ from . import (
     shmrdma,
     shmrdma_req,
     sizes,
+    timewarp,
     vm_claim,
     vm_power,
     whpx,
@@ -842,10 +843,10 @@ def _asked_and_has(
     if name == "backend":
         return asked, whpx_create.name_of(vm.backend)
     if name == "timewarp":
-        from .timewarp import tickless_args
+        from .timewarp import boot_args
 
         try:
-            return asked, tickless_args(vm.kernel_args) == vm.kernel_args
+            return asked, boot_args(vm.kernel_args) == vm.kernel_args
         except ValueError:
             return asked, False
     return asked, has
@@ -2758,9 +2759,17 @@ def cmd_exec(args: argparse.Namespace) -> int:
     vm_claim.require(args.name, "run commands on")
     use_json = bool(getattr(args, "json", False))
     command = remote_command(args.exec_command)
+    warp = timewarp.Timewarp.of(args, args.name)
     r, why = exec_on(
-        VMInfo.load(args.name), command, args.timeout, use_json=use_json
+        VMInfo.load(args.name),
+        command,
+        args.timeout,
+        use_json=use_json,
+        warp=warp,
     )
+    if warp:
+        print(warp.report(), file=sys.stderr)
+        r["timewarp"] = warp.record()
     if why and not (use_json and r["timed_out"]):
         _die_on_stdout(why, r["rc"])
     if use_json:
@@ -2776,7 +2785,12 @@ def remote_command(argv: list[str]) -> str:
 
 
 def exec_on(
-    vm: VMInfo, command: str, timeout: int, *, use_json: bool
+    vm: VMInfo,
+    command: str,
+    timeout: int,
+    *,
+    use_json: bool,
+    warp: timewarp.Timewarp | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Run *command* on *vm* for `vm exec` and `cluster exec`: what their
     JSON says about it, and why ltvm gave up, or "".  Without *use_json*
@@ -2793,7 +2807,10 @@ def exec_on(
         return gave_up(EXIT_UNREACHABLE, f"VM '{vm.name}' not running")
     stream = None if use_json else sys.stdout
     try:
-        r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
+        if warp:
+            r = warp.run(command, timeout, stream=stream)
+        else:
+            r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
     except subprocess.TimeoutExpired:
         return gave_up(EXIT_TIMEOUT, f"timeout after {timeout}s")
     hint = _connection_lost_hint(vm.name, r.returncode, r.stderr)
