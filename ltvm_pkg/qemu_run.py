@@ -22,6 +22,7 @@ from . import (
     bridge_addresses,
     disk_io,
     fork_net,
+    guest_commands,
     guest_reclaim,
     host_dump,
     host_ksm,
@@ -1208,7 +1209,8 @@ def _eth0_args(vm: VMInfo, net: _Network, vhost: bool) -> list[str]:
             f"user,id=net0,restrict=on,net={subnet}/24,host={gateway},"
             f"ipv6=off,dhcpstart={boot_ip},"
             f"hostfwd=tcp:127.0.0.1:{vm.ssh_port}-{boot_ip}:22,"
-            + power_api.fork_forward(vm.name, subnet)
+            f"hostfwd=tcp:127.0.0.1:{vm.command_port}-{boot_ip}:"
+            f"{guest_commands.PORT}," + power_api.fork_forward(vm.name, subnet)
         )
     else:
         netdev = _netdev(net, "net0", vm.tap, vhost)

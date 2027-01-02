@@ -46,8 +46,8 @@ from .vm_commands import _in_hand, _os_family_for_vm
 from .vm_net import (
     SSH_KEEPALIVE_OPTS,
     SshFailed,
+    command_argv,
     run_ssh,
-    sshpass_ssh_argv,
 )
 from .vm_state import (
     EXIT_TIMEOUT,
@@ -222,10 +222,12 @@ class _NodeWatch:
         started: dict[str, subprocess.Popen[bytes]] = {}
         try:
             for node, command in commands.items():
-                argv = sshpass_ssh_argv(
+                argv = command_argv(
                     _ssh_host(node), command, extra_opts=SSH_KEEPALIVE_OPTS
                 )
-                started[node] = subprocess.Popen(argv, stdout=out, stderr=out)
+                started[node] = subprocess.Popen(
+                    argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out
+                )
             while True:
                 running = [p for p in started.values() if p.poll() is None]
                 if running:

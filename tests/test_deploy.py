@@ -516,7 +516,7 @@ class TestStreamTree:
             cmd = command.replace(" -C / ", f" -C {root} ")
             return ["bash", "-c", script if script is not None else cmd]
 
-        return patch("ltvm_pkg.deploy.sshpass_ssh_argv", side_effect=argv)
+        return patch("ltvm_pkg.deploy.command_argv", side_effect=argv)
 
     def test_tree_arrives(self, staging: Path, tmp_path: Path) -> None:
         root = tmp_path / "root"

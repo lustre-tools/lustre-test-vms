@@ -590,7 +590,7 @@ class TestRunAll:
         monkeypatch.setattr(lustre_mount, "_ssh_host", lambda node: node)
         monkeypatch.setattr(
             lustre_mount,
-            "sshpass_ssh_argv",
+            "command_argv",
             lambda host, cmd, extra_opts: ["bash", "-c", cmd],
         )
         self.watch = lustre_mount._NodeWatch([], 30)

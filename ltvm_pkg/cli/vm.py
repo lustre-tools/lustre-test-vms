@@ -638,7 +638,7 @@ def _add_exec_parser(
     vxp = vm_sub.add_parser(
         "exec",
         parents=[common],
-        help="Run a command in a VM over ssh and return its exit status",
+        help="Run a command in a VM and return its exit status",
     )
     _vxp_name = vxp.add_argument("name", help="VM name")
     _vxp_name.completer = complete_vms  # type: ignore[attr-defined]

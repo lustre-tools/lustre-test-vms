@@ -1181,7 +1181,8 @@ def test_fork_deploy_shares_only_its_source_connection(monkeypatch, tmp_path):
 def test_initial_fork_ssh_probe_uses_short_timeout(monkeypatch):
     seen = []
 
-    def ssh(ip, command, *, timeout, retry_connect):
+    def ssh(ip, command, *, timeout, retry_connect, login):
+        assert login  # an agent that answers says nothing of sshd
         seen.append(timeout)
         return subprocess.CompletedProcess([], 0)
 

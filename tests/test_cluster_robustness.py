@@ -99,7 +99,7 @@ class TestClusterExecFansOutAcrossRole:
         which reads as "the whole role is healthy"."""
         seen: list[str] = []
 
-        def fake_run_ssh(ip, cmd, timeout=None, stream=None):
+        def fake_run_ssh(ip, cmd, timeout=None, stream=None, stdin=None):
             seen.append(ip)
             return MagicMock(returncode=0, stdout="ok\n", stderr="")
 
@@ -124,7 +124,7 @@ class TestClusterExecFansOutAcrossRole:
         assert seen == ["ip-co2-oss1", "ip-co2-oss2"]
 
     def test_failure_on_any_node_is_reported(self) -> None:
-        def fake_run_ssh(ip, cmd, timeout=None, stream=None):
+        def fake_run_ssh(ip, cmd, timeout=None, stream=None, stdin=None):
             rc = 1 if ip.endswith("oss2") else 0
             return MagicMock(returncode=rc, stdout="", stderr="")
 
@@ -189,7 +189,7 @@ class TestClusterExecFansOutAcrossRole:
     def test_exact_node_name_selects_only_that_node(self) -> None:
         seen: list[str] = []
 
-        def fake_run_ssh(ip, cmd, timeout=None, stream=None):
+        def fake_run_ssh(ip, cmd, timeout=None, stream=None, stdin=None):
             seen.append(ip)
             return MagicMock(returncode=0, stdout="", stderr="")
 

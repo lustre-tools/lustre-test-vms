@@ -112,11 +112,12 @@ def guest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg/guest_copy_agent.py").write_text(source)
     monkeypatch.setattr(fast_copy, "__file__", str(tmp_path / "pkg/x.py"))
-    monkeypatch.setattr(
-        vm_net,
-        "sshpass_ssh_argv",
-        lambda host, command, extra_opts=None: ["bash", "-c", command],
-    )
+    for how in ("command_argv", "sshpass_ssh_argv"):
+        monkeypatch.setattr(
+            vm_net,
+            how,
+            lambda host, command, extra_opts=None: ["bash", "-c", command],
+        )
     return root
 
 
@@ -380,7 +381,7 @@ def test_a_guest_that_stops_reading_is_given_up(
 ) -> None:
     monkeypatch.setattr(
         vm_net,
-        "sshpass_ssh_argv",
+        "command_argv",
         lambda host, command, extra_opts=None: [
             *("bash", "-c", r"printf '\0ltvm-copy-agent\0'; exec sleep 4")
         ],
@@ -438,10 +439,10 @@ def test_a_file_cut_short_by_a_full_disk_is_an_error(
 ) -> None:
     """The write that fills the disk is short, and raises nothing."""
     (staging / "usr/bin/big").write_bytes(b"x" * 300_000)
-    real = vm_net.sshpass_ssh_argv
+    real = vm_net.command_argv
     monkeypatch.setattr(
         vm_net,
-        "sshpass_ssh_argv",
+        "command_argv",
         lambda host, command, extra_opts=None: real(
             host, f"ulimit -f 200; {command}"
         ),
@@ -559,7 +560,7 @@ def test_what_the_login_prints_is_skipped(
 ) -> None:
     monkeypatch.setattr(
         vm_net,
-        "sshpass_ssh_argv",
+        "command_argv",
         lambda host, command, extra_opts=None: [
             *("bash", "-c", f"echo Welcome to a test VM; {command}")
         ],
@@ -574,7 +575,7 @@ def test_what_the_login_prints_is_skipped(
 def test_a_clusters_connections_are_closed_on_request(
     guest: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = vm_net.sshpass_ssh_argv
+    real = vm_net.command_argv
 
     def argv(host: str, command: str, extra_opts: object = None) -> list[str]:
         if host == "down":
@@ -582,7 +583,7 @@ def test_a_clusters_connections_are_closed_on_request(
             return ["bash", "-c", f"echo '{text}' >&2; exit 255"]
         return real(host, command)
 
-    monkeypatch.setattr(vm_net, "sshpass_ssh_argv", argv)
+    monkeypatch.setattr(vm_net, "command_argv", argv)
     monkeypatch.delenv("LTVM_DEPLOY_COPY")
     with fast_copy.sessions(["a", "b", "down"], 10) as close:
         opened = dict(vm_net.SESSIONS)
@@ -649,7 +650,7 @@ def test_copy_changed_removes_what_the_build_lacks(
 def test_a_booting_guest_is_tried_again(
     guest: Path, monkeypatch: pytest.MonkeyPatch, up_after: int
 ) -> None:
-    real, tries = vm_net.sshpass_ssh_argv, []
+    real, tries = vm_net.command_argv, []
     sleeps: list[float] = []
 
     def argv(host: str, command: str, extra_opts: object = None) -> list[str]:
@@ -659,7 +660,7 @@ def test_a_booting_guest_is_tried_again(
             return ["bash", "-c", f"echo '{text}' >&2; exit 255"]
         return real(host, command)
 
-    monkeypatch.setattr(vm_net, "sshpass_ssh_argv", argv)
+    monkeypatch.setattr(vm_net, "command_argv", argv)
     clock = SimpleNamespace(monotonic=time.monotonic, sleep=sleeps.append)
     monkeypatch.setattr(fast_copy, "time", clock)
     monkeypatch.delenv("LTVM_DEPLOY_COPY")
@@ -688,7 +689,7 @@ def test_a_guest_that_cannot_run_the_agent_has_no_session(
 ) -> None:
     """Without python3 quietly, as for some minimal images."""
     monkeypatch.setattr(
-        vm_net, "sshpass_ssh_argv", lambda *a, **k: ["bash", "-c", command]
+        vm_net, "command_argv", lambda *a, **k: ["bash", "-c", command]
     )
     monkeypatch.delenv("LTVM_DEPLOY_COPY")
     with fast_copy.session("vm", 5) as s:

@@ -762,6 +762,7 @@ class Template:
             name=name,
             pid=0,
             ssh_port=0,
+            command_port=0,
             owner_id=owner,
             creation_id="",
             # The saved RDMA device has GIDs of eth0's address.

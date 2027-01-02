@@ -120,14 +120,16 @@ def _claim(vm: VMInfo, loads: dict[int, float]) -> qemu_run._Place:
     if l3_cpus != vm.l3_cpus:
         vm.l3_cpus = fields["L3_CPUS"] = l3_cpus
     if vm.fork_ram:
-        vm.ssh_port = _free_port(
-            {
-                o.ssh_port
-                for o in admission._running_vms(skip=vm.name)
-                if not o.pid
-            }
-        )
+        taken = {
+            port
+            for o in admission._running_vms(skip=vm.name)
+            if not o.pid
+            for port in (o.ssh_port, o.command_port)
+        }
+        vm.ssh_port = _free_port(taken)
+        vm.command_port = _free_port({*taken, vm.ssh_port})
         fields["SSH_PORT"] = str(vm.ssh_port)
+        fields["COMMAND_PORT"] = str(vm.command_port)
     if fields:
         vm._update_fields(fields)
     return qemu_run._Place(pin, l3)

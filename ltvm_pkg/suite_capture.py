@@ -28,7 +28,7 @@ from . import host_dump, remote_host, suite_run
 from .priv import invoking_user, sudo_run
 from .suite_run import Unreachable
 from .vm_commands import qmp_execute, run_state
-from .vm_net import sshpass_ssh_argv
+from .vm_net import command_argv
 from .vm_state import VMInfo, VMNotFound
 
 DUMP_FORMATS = (
@@ -68,7 +68,7 @@ def _ssh_to_file(
     the file, since a debug buffer can be gigabytes.
     """
     ip = VMInfo.load(node).ssh_host
-    argv = sshpass_ssh_argv(ip, command, extra_opts=suite_run._SSH_EXTRA)
+    argv = command_argv(ip, command, extra_opts=suite_run._SSH_EXTRA)
     with open(out, "wb") as f:
         try:
             r = subprocess.run(

@@ -46,6 +46,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 
 | Files and commands | Read |
 |---|---|
+| `guest_commands.py`; anything that runs a command in a guest | [guest-commands.md](docs/internals/guest-commands.md) |
 | `vm_commands.py`, `vm_exec.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `node_state.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
 | `disk_floor.py`, `disk_reserve.py`, `disk_usage.py`, `disk_io.py`, `sizes.py`; `--disk-*`, `--root-size` | [vm-disks.md](docs/internals/vm-disks.md) |
 | `vm_launch.py`, `qemu_run.py`, `qemu_scope.py`, `host_wait.py`, `lockfiles.py`, `launch_hold.py`, `launch_waits.py`, `bridge_addresses.py`, `vcpu_pin.py`, `l3_bind.py` | [vm-launch.md](docs/internals/vm-launch.md) |

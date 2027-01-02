@@ -75,10 +75,10 @@ from .suite_nested import only_var
 from .timewarp import clock_stats, guard_tripped, stop_script, unpack
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
+    command_argv,
     run_ssh,
     ssh_endpoint,
     ssh_never_connected,
-    sshpass_argv,
 )
 from .vm_state import (
     EXIT_ERROR,
@@ -1526,8 +1526,10 @@ def _run_rsync(argv: list[str], node: str, timeout: float | None) -> None:
 
 
 def rsync_transport(node: str) -> tuple[str, str]:
-    ip, opts = ssh_endpoint(VMInfo.load(node).ssh_host)
-    return ip, shlex.join([*sshpass_argv(), "ssh", *opts, *_SSH_EXTRA])
+    """A node's address, and what reaches it, for rsync -e."""
+    host = VMInfo.load(node).ssh_host
+    ip, _ = ssh_endpoint(host)
+    return ip, shlex.join(command_argv(host, None, extra_opts=_SSH_EXTRA))
 
 
 def census_rsync_argv(node: str, run_id: str, dest: Path) -> list[str]:
