@@ -1,4 +1,4 @@
-# Options for one VM: disks, NUMA, NICs, kernel arguments, timing
+# Options for one VM: disks, timewarp, NUMA, NICs, kernel arguments, timing
 
 ## Disks
 
@@ -41,6 +41,37 @@ then `ltvm vm set <name> --vcpus 2 --mem 4096`, and the new size applies
 at the next start. Use it to shrink idle VMs on a crowded host rather
 than destroying them. How big a VM the host has room for:
 host-room.md.
+
+## Timewarp
+
+Timewarp skips a guest's idle time, so a suite that mostly waits for
+timers ends much sooner (recovery-small is 94% idle). It has two switches,
+one when the VM is made and one for each run:
+
+```bash
+ltvm create co1-clock rocky9 --timewarp --mdt-disks 2 --ost-disks 3
+ltvm deploy-lustre co1-clock --lustre-tree <tree>
+ltvm suite run co1-clock recovery-small --timewarp --wait   # on, for this run
+ltvm suite run co1-clock sanity --wait                      # ordinary time
+```
+
+- `create --timewarp` only boots the guest so that skipping can work:
+  without the periodic tick, kernel IBT and KVM's asynchronous page
+  faults (`nohz=on ibt=off no-kvmapf`). The clock is an ordinary one
+  until a run asks. `vm set` cannot add it later. On a VM made without it
+  a run may be refused (kernel IBT) or skip only one tick at a time.
+- `suite run --timewarp` and `suite queue --timewarp` turn it on, for
+  their own length. A queue makes its VMs with the option by itself.
+- `deploy-lustre`, `llmount` and `vm exec` do not take it yet: they run in
+  ordinary time on any VM.
+- It is for one VM: not for a cluster, and not with NVMe PI or shared
+  disks. A busy test gains nothing and may take longer. Each run with it
+  on costs about 3 s, so it does not pay for a single short subtest.
+- Times measured under it are not wall time, so never use it for a timing
+  run.
+
+Supported targets, and how a hung test is kept from skipping for ever:
+suite-queue.md, "Skipping idle time". How it works: docs/TIMEWARP.md.
 
 ## Timing runs
 

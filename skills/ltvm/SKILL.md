@@ -24,7 +24,7 @@ every option.
 | Set up a host, macOS or Windows; `ltvm doctor` complains; sudo asks for a password; an update or telemetry notice | `references/host-setup.md` |
 | Get or build a kernel or image; something is stale; a VM's kernel does not match your build; publish a build; the disk is filling up | `references/artifacts.md` |
 | Choose sizes for many or big VMs; a `create` or `start` was refused, or waits, for memory, CPU or disk; "SSH not ready" | `references/host-room.md` |
-| Give a VM NVMe drives, a real host disk, NUMA nodes, a NIC speed, kernel debugging arguments; make timing runs | `references/vm-options.md` |
+| Give a VM NVMe drives, a real host disk, NUMA nodes, a NIC speed, `--timewarp`, kernel arguments; make timing runs | `references/vm-options.md` |
 | Run a reproducer, not the test suite, against a build; edit and reload over and over | `references/quick-mount.md` |
 | ZFS; configure flags; a build that fails; a refused target; more OSTs than disks; compile-check several targets | `references/build-deploy.md` |
 | A cluster with mixed OSes, kernels or Lustre versions (interop), SLES or 16K-page clients, SSK or Kerberos, the images' own Lustre; wait until a cluster has recovered | `references/clusters.md` |
@@ -34,7 +34,7 @@ every option.
 | VMs on another host; one cluster over several hosts; InfiniBand or the hosts' own Ethernet | `references/multi-host.md` |
 | Random order, short timeouts, real NIDs, debug logs, where a run's time goes | `references/suite-run.md` |
 | Run a test by hand inside the VM, or on fewer targets than it has | `references/suite-by-hand.md` |
-| Run several suites, or split one; test a patch as Autotest's review does; skip idle time (`--timewarp`); control a running queue, read its failures | `references/suite-queue.md` |
+| Run several suites, or split one; test a patch as Autotest's review does; control a running queue, read its failures | `references/suite-queue.md` |
 | Choose what machines a queue's suites run on: more MDTs, a cluster, IPv6, o2ib, SELinux, two Lustre versions | `references/queue-shapes.md` |
 | Run one subtest many times: reproduce an intermittent failure, or measure how often it fails | `references/flaky.md` |
 | Find the commit that broke a test (a flaky one too), or the earlier subtests a failure needs | `references/bisect.md` |
@@ -72,8 +72,8 @@ instead. Use that, not a retry loop.
 `deploy-lustre` is idempotent too: it unmounts and unloads first, builds
 the tree in the target's build container if the staging is stale, pushes
 it over ssh, and mounts with `--mount`. An edited test script needs no
-rebuild: `--userspace-only` copies scripts and tools and leaves a running
-Lustre alone. **The tree flag is never positional**: `--lustre-tree
+rebuild: `--userspace-only` copies scripts and tools, and Lustre keeps
+running. **The tree flag is never positional**: `--lustre-tree
 <path>` or `--build <path>`.
 
 **`--quick-mount` in place of `--mount` is a different setup, in half
@@ -85,12 +85,15 @@ or `auster` by hand. First read `references/quick-mount.md`.
 are fixed at create time. vCPUs and memory are not: `ltvm stop`, then
 `ltvm vm set <name> --vcpus 2 --mem 4096`, then `ltvm start`.
 
-`stop` (and `cluster stop`) flushes each guest's root filesystem before
-cutting its power; `--force` skips that for a guest that no longer answers.
+`stop` (and `cluster stop`) flushes each guest's root filesystem first;
+`--force` skips that for a guest that no longer answers.
 
-VMs are disposable: recreating one takes 15 to 20 seconds, usually less
-than unpicking a broken mount. `ltvm llumount <vm>` is for a VM whose logs
-or dumps still matter; `ltvm llmount <vm>` mounts, reformatted.
+**`create --timewarp`** makes a VM whose idle time `suite run --timewarp`
+can skip, for suites that mostly wait, such as recovery-small.
+
+VMs are disposable: a new one takes 15 to 20 seconds, usually less than
+unpicking a broken mount. `ltvm llumount <vm>` is for a VM whose logs or
+dumps still matter; `ltvm llmount <vm>` mounts, reformatted.
 
 ## A cluster
 
@@ -172,9 +175,8 @@ ssh -o ConnectTimeout=10 -o ServerAliveInterval=5 \
     -o ServerAliveCountMax=3 bl1-single uptime   # when it may be hung
 ```
 
-Bound anything that might hang. Those options give up on a silent VM in
-about 15 seconds. For a long command, set a timeout on your command
-runner, or use `timeout` (macOS: `gtimeout`, in coreutils). A VM that
+Those options give up on a silent VM in 15 seconds. Bound a long command
+with your runner's timeout, or `timeout` (macOS: `gtimeout`). A VM that
 stops answering needs `ltvm vm console-log`, not a longer wait.
 
 ## Root
