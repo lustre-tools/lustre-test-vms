@@ -76,7 +76,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
     c = load_nodes(name, kind)
     _refuse_on_a_node(c, a)
     warp = lustre_mount.before_deploy(c, a)
-    tree = _Tree(None, False) if a.image_lustre else _tree(a, c)
+    tree = None if a.image_lustre else _tree(a)
     nodes = c.get_nodes()
     vm_claim.require_all([n.name for n in nodes], "deploy to")
     which, chosen = _chosen(c, a, nodes)
@@ -85,7 +85,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
         # Before the build, not after it: deploy_to_vm would refuse these.
         vm_claim.require_no_deploy(names)
         for n in nodes:
-            vm_claim.auto_claim(n.name, str(tree.path) if tree.first else None)
+            vm_claim.auto_claim(n.name, str(tree) if tree else None)
     except vm_claim.ClaimError as e:
         die(str(e))
     guests = {
@@ -237,24 +237,14 @@ def _refuse_with_image(a: argparse.Namespace) -> None:
             die(f"--image-lustre {IMAGE_WHITEOUTS['zfs']}")
 
 
-@dataclass(frozen=True)
-class _Tree:
-    """The source tree to deploy, or None, and whether it comes before a
+def _tree(a: argparse.Namespace) -> Path | None:
+    """The source tree to deploy: the one that --lustre-tree names, or else
+    the current directory.  None if that is no tree, and then it is the
     Lustre that `ltvm target fetch` unpacked."""
-
-    path: Path | None
-    first: bool
-
-
-def _tree(a: argparse.Namespace, c: ClusterInfo) -> _Tree:
-    """The tree that --lustre-tree names, or else the current directory if
-    it is one.  Before that a VM's deploy takes the fetched Lustre, and a
-    cluster's does not: each has always had its own order, and the other
-    one would deploy another Lustre than the same command did before."""
     path = Path(a.lustre_tree or ".").expanduser().resolve()
     lacks = [f for f in lustre_build.TREE_MARKERS if not (path / f).exists()]
     if a.lustre_tree is None:
-        return _Tree(None if lacks else path, not (lacks or c.single))
+        return None if lacks else path
     if not path.is_dir():
         die(f"--lustre-tree: {str(path)!r} is not a directory")
     if lacks:
@@ -262,7 +252,7 @@ def _tree(a: argparse.Namespace, c: ClusterInfo) -> _Tree:
             f"--lustre-tree: {str(path)!r} does not look like a Lustre "
             f"source tree (missing: {', '.join(lacks)})"
         )
-    return _Tree(path, True)
+    return path
 
 
 def _chosen(
@@ -474,7 +464,7 @@ class _Build:
 
 
 def _builds(
-    a: argparse.Namespace, guests: list[_Guest], tree: _Tree
+    a: argparse.Namespace, guests: list[_Guest], tree: Path | None
 ) -> list[_Build]:
     """The Lustre that *guests* are to run, one for each that differs.
 
@@ -495,15 +485,10 @@ def _builds(
         if key in builds:
             builds[key].vms.append(vm)
             continue
-        fetched = None
-        if not tree.first:
-            fetched = fetched_snapshot(tc, kernel, vm.variant)
-        source = fetched or tree.path
+        source = tree or fetched_snapshot(tc, kernel, vm.variant)
         if source is None:
             _nothing_to_deploy(vm, tc, kernel)
-        builds[key] = _Build(
-            g.target, tc, kernel, source, fetched is not None, [vm]
-        )
+        builds[key] = _Build(g.target, tc, kernel, source, not tree, [vm])
     out = list(builds.values())
     for b in out:
         if len(out) > 1:

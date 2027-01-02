@@ -681,7 +681,7 @@ class TestParserWiring:
             ("ltvm cluster exec|<name>", "complete_clusters"),
             ("ltvm cluster ssh|<name>", "complete_clusters"),
             (
-                "ltvm cluster deploy|--build/--lustre-tree",
+                "ltvm cluster deploy|--lustre-tree/--build",
                 "complete_directories",
             ),
             ("ltvm make-install|--variant", "complete_variants"),

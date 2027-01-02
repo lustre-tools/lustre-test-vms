@@ -179,8 +179,14 @@ def _run(cmd: list[str], *, artifacts: Path | None = None) -> None:
     if artifacts:
         sudo = [*sudo, "env", f"LTVM_ARTIFACTS_DIR={artifacts}"]
     print("+ ltvm " + shlex.join(cmd), file=sys.stderr, flush=True)
+    deploys = cmd[0] == "deploy-lustre" or cmd[:2] == ["cluster", "deploy"]
     subprocess.run(
-        [*sudo, *_ltvm(), "--no-update", *cmd], check=True, stdout=sys.stderr
+        [*sudo, *_ltvm(), "--no-update", *cmd],
+        check=True,
+        stdout=sys.stderr,
+        # One that names no tree is to deploy the fetched Lustre, and would
+        # build the current directory if that is a Lustre tree.
+        cwd="/" if deploys and "--build" not in cmd else None,
     )
 
 

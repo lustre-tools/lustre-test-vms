@@ -277,18 +277,20 @@ def test_a_deploy_is_the_same_for_both(
     assert not vm["left"]
 
 
-def test_a_fetched_lustre_or_the_current_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "argv", [("deploy-lustre", "v"), ("cluster", "deploy", "one")]
+)
+def test_the_current_directory_or_a_fetched_lustre(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
 ) -> None:
-    """With no tree named and both there, each command keeps to the one
-    that it always took."""
+    """With no tree named and both there."""
     host = _host(tmp_path, monkeypatch)
     _fetched(host)
-    monkeypatch.chdir(host.tree)
-    assert command("deploy-lustre", "v") == 0
+    assert command(*argv) == 0
     assert not host.builds
     host.fetched = None
-    assert command("cluster", "deploy", "one") == 0
+    monkeypatch.chdir(host.tree)
+    assert command(*argv) == 0
     assert host.builds
 
 

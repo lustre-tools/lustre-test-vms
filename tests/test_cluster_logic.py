@@ -695,9 +695,8 @@ class TestWhichTree:
     takes the current directory only if it is one."""
 
     def _tree(self, tree: Path | None) -> Any:
-        args = argparse.Namespace(lustre_source=str(tree) if tree else None)
-        cluster = ClusterInfo("cx", [{"name": "a", "roles": ["mgs"]}])
-        return lustre_deploy._tree(deploy_options.given(args), cluster)
+        args = argparse.Namespace(lustre_tree=str(tree) if tree else None)
+        return lustre_deploy._tree(deploy_options.given(args))
 
     def test_rejects_non_directory(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):
@@ -710,7 +709,7 @@ class TestWhichTree:
         with pytest.raises(SystemExit):
             self._tree(tmp_path)
         monkeypatch.chdir(tmp_path)
-        assert self._tree(None).path is None
+        assert self._tree(None) is None
 
     def test_accepts_minimal_tree(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -719,9 +718,9 @@ class TestWhichTree:
         (tmp_path / "configure.ac").write_text("")
         (tmp_path / "lustre").mkdir()
         (tmp_path / "lnet").mkdir()
-        assert self._tree(tmp_path).path == tmp_path
+        assert self._tree(tmp_path) == tmp_path
         monkeypatch.chdir(tmp_path)
-        assert self._tree(None).path == tmp_path
+        assert self._tree(None) == tmp_path
 
 
 # ── ClusterInfo helpers used by generate_local_sh ────────

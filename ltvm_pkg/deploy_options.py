@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 
 from . import quick_mount, real_nids, timewarp, timewarp_nodes
-from .completion import complete_vms
+from .completion import complete_directories, complete_vms
 from .local_sh import FSTYPES, IP_FAMILIES
 from .vm_cluster import MDT_PLACEMENTS
 from .vm_options import Option
@@ -50,8 +50,9 @@ TIMEWARP_OPTIONS = timewarp.options("the mount or unmount")
 DEPLOY_OPTIONS: tuple[Option, ...] = (
     Option(
         ("--lustre-tree", "--build"),
-        declared="each command has its own default, and its own name for it",
-        help="Lustre source tree to build and deploy",
+        help="Lustre source tree to build and deploy (default: the current "
+        "directory if it is one, else the Lustre from `ltvm target fetch`)",
+        completer=complete_directories,
     ),
     Option(
         ("--kernel",),
@@ -292,7 +293,6 @@ def given(args: argparse.Namespace) -> argparse.Namespace:
     return argparse.Namespace(
         **{
             **{option.name: option.default for option in DEPLOY_OPTIONS},
-            "lustre_tree": getattr(args, "lustre_source", None),
             "target": None,
             "json": False,
             **vars(args),

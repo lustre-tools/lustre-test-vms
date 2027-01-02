@@ -105,7 +105,7 @@ class Host:
         mp.setattr(ClusterInfo, "save", save)
 
     def deploy(self, **kw: Any) -> None:
-        args = {"name": "cx", "lustre_source": str(self.tree), "mount": False}
+        args = {"name": "cx", "lustre_tree": str(self.tree), "mount": False}
         handler = vm_cluster.cmd_cluster_deploy
         given = argparse.Namespace(**{**args, **kw})
         if rc := run_handler(handler, given, kw.get("json", False)):
@@ -483,7 +483,7 @@ def test_nodes_are_named_only_when_there_is_more_than_one_build(
 # In the order they are reported: an error's text and the options that
 # bring it about.
 FAULTS: list[tuple[str, dict[str, Any]]] = [
-    ("does not look like a Lustre source tree", {"lustre_source": "/"}),
+    ("does not look like a Lustre source tree", {"lustre_tree": "/"}),
     ("m is claimed", {"claimed": "m"}),
     ("--server-only, --client-only and --node exclude", {"client_only": True}),
     ("has no node y, z", {"only_nodes": ["z", "m", "y"]}),

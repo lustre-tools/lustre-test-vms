@@ -346,9 +346,15 @@ it installed in the guest's `/var/lib/ltvm/deployed-files`
 and the new staging lacks, never a file a package owns.  A VM with no
 record yet has nothing removed by it.
 
-## Without `--lustre-tree`: the bundled Lustre
+## Without `--lustre-tree`: the current directory, or the bundled Lustre
 
-`deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
+`deploy-lustre` and `cluster deploy` without `--lustre-tree` build and
+deploy the current directory if it is a Lustre tree.  Until 2027-01-02
+`deploy-lustre` did so only when there was no bundled Lustre, and then the
+same command deployed another Lustre to a VM than to a cluster.  To deploy
+the bundled one, run it outside of a Lustre tree.
+
+Anywhere else they deploy the bundled Lustre from
 `ltvm target fetch` or `build all`
 (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
 `.ltvm-snapshot.json`) for the kernel the VM boots, straight from the
@@ -357,13 +363,8 @@ artifacts dir, with nothing written there but the lock file
 run that dir is read-only, and a deploy there goes on without the lock.
 It used to look under the target's default kernel whatever the VM
 booted, and to mirror the snapshot into a staging dir beneath itself,
-which failed with EROFS. With no bundle for the VM's kernel it falls
-back to the current directory, and if that is no Lustre tree, the error
+which failed with EROFS. With no bundle for the VM's kernel, the error
 names the kernels that do have one.
-
-`cluster deploy` without a tree looks in the other order, the current
-directory first, because it always took that one and would otherwise
-deploy another Lustre than it did.
 
 A kernel that is built again keeps its name, and the bundled Lustre
 beside it stays.  The deploy compares the two

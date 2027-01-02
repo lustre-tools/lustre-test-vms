@@ -134,7 +134,7 @@ def faked(
 
 def deploy(name: str, tree: Path, **given: Any) -> None:
     """`ltvm cluster deploy` of a tree, with the options *given*."""
-    args = {"name": name, "lustre_source": str(lustre_tree(tree))}
+    args = {"name": name, "lustre_tree": str(lustre_tree(tree))}
     vm_cluster.cmd_cluster_deploy(
         argparse.Namespace(**{**args, "mount": False, **given})
     )
