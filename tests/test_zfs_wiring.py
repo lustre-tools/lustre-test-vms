@@ -23,6 +23,7 @@ import pytest
 from ltvm_pkg import deploy as dp
 from ltvm_pkg import lustre_build as lb
 from ltvm_pkg import vm_cluster as vc
+from ltvm_pkg.vm_state import ClusterInfo
 from tests.host_marks import x86_host  # noqa: F401
 from tests.ltvm_script import load_ltvm
 
@@ -434,90 +435,17 @@ class TestRetireStaleZfs:
         retire.assert_not_called()
 
 
-class TestConfigureFstype:
-    def _run(self, fstype: str) -> str:
-        with patch.object(dp, "run_ssh") as ssh:
-            ssh.return_value = SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            )
-            dp.configure_fstype("10.0.0.1", fstype)
-        return ssh.call_args[0][1]
-
-    def test_writes_fstype_block(self) -> None:
-        script = self._run("zfs")
-        assert "FSTYPE=${_ltvm_env_FSTYPE:-zfs}" in script
-        assert "cfg/local.sh" in script
-
-    def test_replaces_its_own_block(self) -> None:
-        """Re-deploying, or switching backends, must not stack blocks --
-        cfg/local.sh is sourced, so the file would keep growing and the
-        last one silently wins."""
-        script = self._run("ldiskfs")
-        assert script.startswith(
-            "sed -i '/^# --- FSTYPE/,/^# --- END FSTYPE/d'"
-        )
-
-    def test_rejects_unknown_fstype(self) -> None:
-        with pytest.raises(ValueError, match="unsupported fstype"):
-            dp.configure_fstype("10.0.0.1", "btrfs")
-
-    def test_deploy_writes_fstype_last(self, tmp_path: Path) -> None:
-        """After the disk block, so a reader sees both and the later
-        assignment is the effective one."""
-        lustre = tmp_path / "lustre"
-        (lustre / "lib" / "modules").mkdir(parents=True)
-        vm = _vm()
-        vm.mdt_disks = 1
-        vm.ost_disks = 1
-        calls: list[str] = []
-        with (
-            patch.object(dp, "_stream_tree"),
-            patch.object(dp, "verify_deployed_modules"),
-            patch.object(dp, "run_ssh") as ssh,
-        ):
-            ssh.side_effect = lambda ip, script, **kw: (
-                calls.append(script),
-                SimpleNamespace(returncode=0, stdout="", stderr=""),
-            )[1]
-            dp.deploy_to_vm(vm, lustre, fstype="zfs")
-        disk_idx = next(i for i, c in enumerate(calls) if "OSTDEV1" in c)
-        fst_idx = next(
-            i for i, c in enumerate(calls) if "_ltvm_env_FSTYPE:-zfs" in c
-        )
-        assert disk_idx < fst_idx
-
-
 # ── cluster ──────────────────────────────────────────────
 
 
-def _cluster() -> MagicMock:
-    node = SimpleNamespace(
-        name="co2-mds",
-        ip="192.168.100.10",
-        roles=["mgs", "mds"],
-        mdt_disks=1,
-        ost_disks=0,
-        is_mgs=True,
-        is_mds=True,
-        own_mgt=False,
+def _cluster() -> ClusterInfo:
+    return ClusterInfo(
+        "co2",
+        [
+            {"name": "co2-mds", "roles": ["mgs", "mds"], "mdt_disks": 1},
+            {"name": "co2-oss", "roles": ["oss"], "ost_disks": 2},
+        ],
     )
-    oss = SimpleNamespace(
-        name="co2-oss",
-        ip="192.168.100.11",
-        roles=["oss"],
-        mdt_disks=0,
-        ost_disks=2,
-        is_mgs=False,
-        is_mds=False,
-        own_mgt=False,
-    )
-    c = MagicMock()
-    c.name = "co2"
-    c.mgs_node.return_value = node
-    c.mds_nodes.return_value = [node]
-    c.oss_nodes.return_value = [oss]
-    c.client_nodes.return_value = []
-    return c
 
 
 class TestClusterLocalSh:

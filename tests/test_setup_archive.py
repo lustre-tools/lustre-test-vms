@@ -253,7 +253,7 @@ def test_staged_source(
     restored = VMInfo.load(guest.name)
     restored.name = "co7-restored"
     restored.save()
-    stream = Mock()
+    stream = Mock(return_value={})
     monkeypatch.setattr(lustre_deploy, "deploy_to_vm", stream)
     monkeypatch.setattr(
         lustre_mount, "working_on", lambda c, doing: nullcontext()

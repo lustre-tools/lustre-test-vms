@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from . import (
@@ -13,11 +16,13 @@ from . import (
     image_store,
     kernel_store,
     l3_bind,
+    local_sh,
     page_reporting,
     real_nids,
     vcpu_pin,
 )
 from .cli.util import release_tag_file
+from .deploy import read_local_sh
 from .mem_snapshot import qemu_build
 from .nic_spec import DEFAULT_SPEED
 from .processes import is_running
@@ -29,8 +34,15 @@ from .setup_source import (
     source_files,
     tree_hash,
 )
+from .vm_commands import _os_family_for_vm
 from .vm_net import run_ssh
-from .vm_state import ClusterInfo, ClusterNode, ClusterNotFound, VMInfo
+from .vm_state import (
+    ClusterInfo,
+    ClusterNode,
+    ClusterNotFound,
+    VMInfo,
+    one_node,
+)
 
 MIB = 1024 * 1024
 
@@ -122,6 +134,32 @@ def _deploy(vm: VMInfo) -> Record:
     return {"lustre": {"kind": "image"}}
 
 
+def _last_settings(vm: VMInfo, deploy: Record) -> ClusterInfo:
+    """*vm* with the settings of its last deploy: those on record, or else
+    what its cfg/local.sh has.  Without either, what *deploy*, the record of
+    its Lustre, has of that deploy's options."""
+    has = one_node(vm)
+    deployed = deploy["lustre"]["kind"] != "image"
+    if not has.fstype and deployed and is_running(vm):
+        with contextlib.suppress(
+            OSError, RuntimeError, subprocess.SubprocessError
+        ):
+            text = read_local_sh(vm.ssh_host, _os_family_for_vm(vm))
+            has.set(local_sh.settings(text, single=True))
+    if not has.fstype:
+        has.fstype = deploy.get("backend", "ldiskfs")
+        has.ost_count = deploy.get("ost_count", 0)
+        if deployed:
+            print(
+                f"warning: {vm.name}: its backends and OST count are not on "
+                f"record, and the guest cannot be asked.  The export has the "
+                f"--fstype and --ost-count of the last deploy; if the VM may "
+                f"have others, start it and export it again",
+                file=sys.stderr,
+            )
+    return has
+
+
 def hashes(kernel: Path, image: Path, cache: dict[Path, str]) -> Record:
     paths = {"kernel_sha256": kernel, "image_sha256": image}
     if initrd := kernel_store.initramfs_for(kernel):
@@ -175,6 +213,11 @@ def describe(
         cluster = ClusterInfo.load(name)
     except ClusterNotFound:
         pass
+    if cluster and cluster.ram:
+        raise ValueError(
+            f"{name}: its OSTs are in RAM, which no import sets up; deploy "
+            f"it without --ram-osts first"
+        )
     members = cluster.get_nodes() if cluster else [ClusterNode(name, [])]
     if not members:
         raise ValueError("empty cluster")
@@ -251,10 +294,13 @@ def describe(
         if mount is None and (not cluster or member.is_client):
             seen_mounts.add(mounted(vm))
         if not cluster:
-            fs.update(
-                backend=dep.get("backend", "ldiskfs"),
-                ost_count=dep.get("ost_count", 0),
-            )
+            has = _last_settings(vm, dep)
+            fs.update(backend=has.fstype, ost_count=has.ost_count)
+            # Only if set, as an older ltvm refuses them for a VM.
+            if has.fstypes:
+                fs["backends"] = has.fstypes
+            if has.ip_family == "ipv6":
+                fs["ip_family"] = has.ip_family
     if len(seen_mounts) > 1:
         raise ValueError(
             "clients disagree about mount state, use --mount or --no-mount"

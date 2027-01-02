@@ -267,7 +267,7 @@ def fetch_record(host: str, name: str) -> str:
 
 # What a deploy from this host wrote into the copy; the VM's own host
 # does not know it.
-_DEPLOY_FIELDS = ("last_deploy", "build_path", "kver")
+_DEPLOY_FIELDS = ("last_deploy", "build_path", "kver", "lustre")
 
 
 def mirror_record(host: str, name: str, *, keep_deploy: bool = False) -> None:
@@ -730,6 +730,7 @@ def _create_there(
 def _on_its_host(host: str, args: argparse.Namespace, argv: list[str]) -> int:
     from . import vm_claim
     from .vm_commands import _in_hand
+    from .vm_state import VMInfo
 
     name, action = args.name, args.vm_action
     if action != "console-log":
@@ -737,6 +738,10 @@ def _on_its_host(host: str, args: argparse.Namespace, argv: list[str]) -> int:
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     # As in on_each_host().
     with _in_hand([name] if _changes(args) else [], action):
+        if action in ("restore", "reimage") and _changes(args):
+            # Its cfg/local.sh will be another, and only the copy here has
+            # the settings of a deploy from here.
+            VMInfo.load(name).update_lustre({})
         rc = subprocess.run(host_ltvm_argv(host, argv, tty=tty)).returncode
     if rc == 255:
         print(f"error: cannot reach {host}, which runs {name}", file=sys.stderr)

@@ -318,6 +318,7 @@ def _between_steps(
             )
             fetches[0].join(MOMENT)
         seen.append(_vmlinuz(root))
+        return {}
 
     def finish() -> None:
         fetches[0].join(10)

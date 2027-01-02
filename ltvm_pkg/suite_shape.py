@@ -122,7 +122,7 @@ from pathlib import Path
 from typing import Any
 
 from . import host_dump, sizes, whpx_create
-from .deploy import FSTYPES, ROLE_FSTYPES
+from .local_sh import FSTYPES, ROLE_FSTYPES
 from .nvme_pi import layout_problem
 from .vm_state import (
     DEFAULT_TARGET,

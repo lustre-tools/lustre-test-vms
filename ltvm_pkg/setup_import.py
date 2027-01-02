@@ -142,13 +142,10 @@ def deploy_commands(
     opts = []
     if fs.get("ost_count"):
         opts += ["--ost-count", str(fs["ost_count"])]
+    if cluster or fs.get("ip_family"):
+        opts += ["--ip-family", fs.get("ip_family", "ipv4")]
     if cluster:
-        opts += [
-            "--ip-family",
-            fs.get("ip_family", "ipv4"),
-            "--mdt-placement",
-            fs.get("mdt_placement", "round-robin"),
-        ]
+        opts += ["--mdt-placement", fs.get("mdt_placement", "round-robin")]
     for key, build in doc["builds"].items():
         lustre = build["lustre"]
         if key not in trees and lustre["kind"] == "image":

@@ -22,7 +22,13 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_net import sshpass_scp_argv, sshpass_ssh_argv
-from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo, remote_dir
+from ltvm_pkg.vm_state import (
+    ClusterInfo,
+    ClusterNode,
+    VMInfo,
+    load_nodes,
+    remote_dir,
+)
 from tests.test_one_start import _ltvm
 
 
@@ -586,6 +592,26 @@ class TestForward:
         assert remote_host.forward(args, ["vm", "set", "s1"]) == 0
         vm = VMInfo.load("s1")
         assert (vm.mem, vm.build_path) == (4096, "/tree")
+
+    @pytest.mark.parametrize("rc", [0, 255])
+    @pytest.mark.parametrize("action", ["restore", "reimage"])
+    def test_another_root_disk_has_other_settings(
+        self, far: Host, monkeypatch: pytest.MonkeyPatch, action: str, rc: int
+    ) -> None:
+        """Regression: the record here still had those of the last deploy,
+        though its host may have changed the disk even if the command
+        failed."""
+        ClusterInfo.load("c").path.unlink()
+        has = {"fstype": "zfs", "ost_count": 7}
+        VMInfo.load("s1").update_deploy(12, "/b", "k", "", has)
+        self._one(monkeypatch, rc)
+        # Without a tag it lists the snapshots.
+        args = _ns("vm", vm_action="restore", name="s1", tag="")
+        remote_host.forward(args, ["vm", "restore", "s1"])
+        assert load_nodes("s1").settings() == has
+        args = _ns("vm", vm_action=action, name="s1", tag="t")
+        remote_host.forward(args, ["vm", action, "s1"])
+        assert load_nodes("s1").settings() == {}
 
     def test_local_vms_are_not_forwarded(self, far: Host) -> None:
         args = _ns("vm", vm_action="nmi", name="c1")

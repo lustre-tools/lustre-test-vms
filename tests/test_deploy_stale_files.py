@@ -44,10 +44,9 @@ def _guest(root: Path):
             "stale_files_scripts",
             lambda gone, kept: scripts(gone, kept, root=str(root)),
         ),
-        patch.object(deploy, "read_kept_blocks", lambda *a: {}),
-        patch.object(deploy, "restore_kept_blocks", lambda *a, **kw: None),
+        patch.object(deploy, "read_local_sh", lambda *a: ""),
         patch.object(deploy, "unload_lustre", lambda vm: None),
-        patch.object(deploy, "configure_test_disks", lambda *a, **kw: None),
+        patch.object(deploy, "write_local_sh", lambda *a, **kw: ""),
     ):
         yield
 

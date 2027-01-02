@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from ltvm_pkg import lustre_mount, mount_check, quick_mount
-from ltvm_pkg.vm_cluster import OstFilePlan, generate_local_sh
+from ltvm_pkg.local_sh import OstPlan, generate_local_sh
 from ltvm_pkg.vm_state import EXIT_ERROR, EXIT_TIMEOUT, ClusterInfo, load_nodes
 from tests.fake_guests import NODES, Guests, command, install
 
@@ -139,7 +139,7 @@ def test_a_clusters_own_block_is_read() -> None:
         "oss:o:1",
         "client:c:0",
         "m2=m",
-        ost_files=OstFilePlan({2: "o"}, 300),
+        plan=OstPlan({2: "o"}, 300),
         ost_count=2,
     )
     assert {t.name: (t.host, t.partner) for t in layout.targets} == {

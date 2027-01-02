@@ -107,14 +107,10 @@ def test_a_deploy_reads_only_its_options() -> None:
     given_too = vars(given(argparse.Namespace())).keys() - options
     assert given_too == {"target", "json"}
     assert read <= options | given_too
-    # MountOptions.of() reads the first two, vm_cluster._backends() the rest.
+    # MountOptions.of() reads the first two, Timewarp.of() the others.
     assert options - read == {
         "quick_mount",
         "mount_timeout",
-        "mdt_fstype",
-        "ost_fstype",
-        "mgt_fstype",
-        # Timewarp.of()
         "timewarp",
         "timewarp_budget",
     }

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ltvm_pkg import real_nids, vm_state
+from ltvm_pkg import local_sh, real_nids, vm_state
 from ltvm_pkg import setup_export as export
 from ltvm_pkg import setup_import as imp
 from ltvm_pkg import setup_source as src
@@ -111,6 +111,71 @@ def test_vm_round_trip(
     assert calls == [p.create, ["llmount", "co8-new"]]
     with pytest.raises(FileExistsError):
         imp.plan(doc, vm.name)
+
+
+def test_a_vms_last_deploy_comes_along(
+    vm: VMInfo,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """From the record, or the guest, or what an older ltvm's deploy left."""
+    now = {"ip_family": "ipv4", "fstype": "ldiskfs", "ost_count": 5}
+    vm.update_deploy(42, "/b", vm.kver, "", now)
+    fs = export.describe(vm.name)["filesystem"]
+    assert (fs["backend"], fs["ost_count"]) == ("ldiskfs", 5)
+    # An older ltvm refuses a VM's description with either of these.
+    assert not {"backends", "ip_family"} & fs.keys()
+
+    vm.update_deploy(
+        42,
+        "/b",
+        vm.kver,
+        "",
+        {**now, "fstypes": {"mdt": "zfs"}, "ip_family": "ipv6"},
+    )
+    command = imp.plan(export.describe(vm.name), "co9-new").after[0]
+    args = ltvm.build_parser().parse_args(command)
+    assert (args.ost_count, args.fstype, args.mdt_fstype, args.ip_family) == (
+        5,
+        "ldiskfs",
+        "zfs",
+        "ipv6",
+    )
+
+    source = json.loads(vm.setup_source or "{}")
+    lustre = {"kind": "build", "source": src.ATTACHMENT}
+    source |= {"lustre": lustre, "backend": "zfs", "ost_count": 4}
+    vm._update_fields({"LAST_DEPLOY": 43, "SETUP_SOURCE": json.dumps(source)})
+    fs = export.describe(vm.name)["filesystem"]
+    assert (fs["backend"], fs["ost_count"]) == ("zfs", 4)
+    assert "backends" not in fs
+    # Which may not be all of them, or those of another root disk.
+    assert "warning: co7-original: its backends" in capsys.readouterr().err
+    monkeypatch.setattr(export, "is_running", lambda vm: True)
+    text = local_sh.fstype_block("ldiskfs", {"ost": "zfs"})
+    monkeypatch.setattr(export, "read_local_sh", lambda *a: text)
+    fs = export.describe(vm.name, mount=False)["filesystem"]
+    assert (fs["backend"], fs["ost_count"]) == ("ldiskfs", 0)
+    assert fs["backends"] == {"ost": "zfs"}
+    assert not capsys.readouterr().err
+
+
+def test_osts_in_ram_do_not_come_along(vm: VMInfo) -> None:
+    """Regression: an import of a cluster on its image's Lustre had them on
+    the disks."""
+    node = {
+        "name": vm.name,
+        "roles": ["mgs", "mds", "oss", "client"],
+        "mdt_disks": vm.mdt_disks,
+        "ost_disks": vm.ost_disks,
+    }
+    c = ClusterInfo("co7", [node], fstype="ldiskfs", ost_count=5, ram=True)
+    c.save()
+    with pytest.raises(ValueError, match="co7: its OSTs are in RAM"):
+        export.describe("co7")
+    c.ram = False
+    c.save()
+    assert export.describe("co7")["filesystem"]["ost_count"] == 5
 
 
 def test_paste_ends_at_close_brace(monkeypatch: pytest.MonkeyPatch) -> None:

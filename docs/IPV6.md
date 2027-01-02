@@ -1,8 +1,9 @@
-# IPv6 on ltvm clusters
+# IPv6 on ltvm clusters and VMs
 
 Every extra (`--nic`) NIC holds an IPv4 address and an IPv6 address.
-The management NIC (`eth0`) holds IPv4 only. A cluster's NIDs use one
-family at a time, and `cluster deploy --ip-family` picks it.
+The management NIC (`eth0`) holds IPv4 only. The NIDs of a cluster or a
+single VM use one family at a time, and `--ip-family` of `cluster deploy`
+and `deploy-lustre` picks it.
 
 ## Run Autotest's IPv6 tests
 
@@ -45,7 +46,11 @@ on every node, with `lnetctl lnet configure --all --large`.  A server
 that loads them itself when a target mounts configures LNet without
 `--large`, and its NID is IPv4.
 
-The cluster records the family, so a bare `cluster deploy` keeps it.
+One VM works the same way: create it with `--nic tcp`, then
+`ltvm deploy-lustre co6-one --lustre-tree ~/lustre-release --ip-family
+ipv6`.
+
+The cluster or VM records the family, so a bare deploy keeps it.
 `--ip-family ipv4` writes `FORCE_LARGE_NID=false` and returns to IPv4.
 `ltvm cluster status` shows the family.
 

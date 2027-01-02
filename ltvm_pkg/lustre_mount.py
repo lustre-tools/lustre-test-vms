@@ -25,6 +25,7 @@ from typing import NoReturn, TypeVar
 from . import (
     deploy,
     host_dump,
+    local_sh,
     mount_check,
     nvme_pi,
     quick_mount,
@@ -37,11 +38,11 @@ from .cli.util import died_as_error
 from .deploy import (
     _LUSTRE_MOUNTS,
     FORCE_UNMOUNT,
-    ROLE_FSTYPES,
     UNMOUNT_CLIENTS,
 )
+from .local_sh import BLOCKS, CLUSTER, ROLE_FSTYPES
 from .processes import die, is_running
-from .vm_cluster import CLUSTER_BLOCK_BEGIN, CLUSTER_BLOCK_END, _node_state
+from .vm_cluster import _node_state
 from .vm_commands import _in_hand, _os_family_for_vm
 from .vm_net import (
     SSH_KEEPALIVE_OPTS,
@@ -462,8 +463,8 @@ BACKEND_OPTIONS = ("fstype", *(f"{role}_fstype" for role in ROLE_FSTYPES))
 # In the tests directory: does its cfg/local.sh describe a cluster?  Half a
 # block, from a deploy that was interrupted, names no other node.
 HAS_BLOCK = (
-    f"sed -n '/^{CLUSTER_BLOCK_BEGIN}/,/^{CLUSTER_BLOCK_END}/p' cfg/local.sh "
-    f"| grep -q '^{CLUSTER_BLOCK_END}'"
+    f"sed -n '/^{CLUSTER}/,/^{BLOCKS[CLUSTER]}/p' cfg/local.sh "
+    f"| grep -q '^{BLOCKS[CLUSTER]}'"
 )
 
 
@@ -540,16 +541,20 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
         f"! {HAS_BLOCK} || echo cluster; "
         f"LUSTRE={libdir} bash -c {shlex.quote(read)}; true"
     )
+    files: dict[str, str] = {}
     readers = {c.local_node().name, runner.name}
     free = _suite_check(c)
 
     def ask(name: str) -> dict[str, list[str]]:
-        command = up + (config if name in readers else "true")
+        command = up + "true"
+        if name in readers:
+            # As configure_vm() asks a VM.
+            command = f"( {up}{config} )\n{deploy.ask_local_sh(os_family)}"
         vm = VMInfo.load(name)
         try:
             if c.single:
                 out = deploy.configure_vm(
-                    vm, os_family, before=free, then=command
+                    vm, os_family, before=free, then=up + config
                 )
             else:
                 limit = deploy.step_timeout()
@@ -558,7 +563,7 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
                     raise SshFailed(vm.ssh_host, r)
                 if r.returncode:
                     raise RuntimeError(r.stderr.strip())
-                out = r.stdout
+                out, files[name] = deploy.split_local_sh(r.stdout)
         except (SshFailed, subprocess.TimeoutExpired) as e:
             die(f"{name} is unreachable: {e}", EXIT_UNREACHABLE)
         except RuntimeError as e:
@@ -579,6 +584,8 @@ def _look(c: ClusterInfo, runner: ClusterNode, os_family: str) -> _Found:
             "cluster" not in said[name] or not _on_record(c, *map(int, counts))
         ):
             no_block(name, c.name)
+    if not c.single:
+        local_sh.take_over(c, files[runner.name])
     mine = said[runner.name]
     return _Found(
         up=[n for n, words in said.items() if "up" in words],

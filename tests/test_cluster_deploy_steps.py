@@ -98,9 +98,9 @@ class Host:
         mp.setattr(zfs_build, "source_label", lambda tree: "src")
         real_save = ClusterInfo.save
 
-        def save(cluster: ClusterInfo) -> None:
+        def save(cluster: ClusterInfo, **kw: Any) -> None:
             self._event("record")
-            real_save(cluster)
+            real_save(cluster, **kw)
 
         mp.setattr(ClusterInfo, "save", save)
 
@@ -192,7 +192,7 @@ class Host:
 
     def _deploy(
         self, vm: VMInfo, staging: Path, *, os_family: str, **kw: Any
-    ) -> None:
+    ) -> dict[str, Any]:
         if kernel := Path(vm.kernel).parent.name:
             tree = self.staging(vm.os_id, kernel, vm.variant)
             assert staging == (self.fetched or tree)
@@ -200,6 +200,7 @@ class Host:
         self.shipped[vm.name] = kw
         if self._event(f"deploy {vm.name}"):
             raise RuntimeError(f"{vm.name} says no")
+        return {}
 
     def _e2fsprogs(self, vm: VMInfo, source: str) -> str:
         self.shipped[vm.name]["e2fsprogs"] = source
@@ -498,7 +499,7 @@ FAULTS: list[tuple[str, dict[str, Any]]] = [
         "--zfs and --userspace-only are incompatible",
         {"zfs": True, "userspace_only": True},
     ),
-    ("--mgt-fstype: this cluster's MGT is MDT0", {"mgt_fstype": "zfs"}),
+    ("--mgt-fstype: the MGT of 'cx' is MDT0", {"mgt_fstype": "zfs"}),
     ("--ost-pi requires ldiskfs", {"ost_pi": "512", "ost_fstype": "zfs"}),
     ("--ost-count must be 0 or more", {"ost_count": -1}),
 ]

@@ -1124,14 +1124,12 @@ def make_fake_ko(modinfo: dict[str, str]) -> bytes:
 
 
 @pytest.fixture(autouse=True)
-def _neutralize_deployed_fstype() -> object:
-    """Keep cluster deploy from reading a node's cfg/local.sh over ssh.
-
-    A cluster with no recorded fstype asks its first client which one
-    it was deployed with; the tests' clusters have no real nodes.
-    tests/test_cluster_logic.py::TestDeployedFstype covers the reader.
+def _no_guest_to_learn_from() -> object:
+    """Keep a deploy from reading a node's cfg/local.sh over ssh before it
+    starts: the tests' VMs and clusters have no real nodes.
+    tests/test_lustre_record.py covers what it does with the file.
     """
-    with patch("ltvm_pkg.vm_cluster._deployed_fstype", new=_returns(None)):
+    with patch("ltvm_pkg.lustre_deploy.read_local_sh", new=_returns("")):
         yield
 
 

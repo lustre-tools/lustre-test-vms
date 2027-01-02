@@ -1,8 +1,8 @@
 # Deploying Lustre into a VM
 
 Read this before changing `lustre_deploy.py`, `deploy.py`,
-`cli/deploy.py`, `e2fsprogs.py` or what a deploy leaves in a guest.  Two
-deploys into one VM are kept apart by a lock
+`local_sh.py`, `cli/deploy.py`, `e2fsprogs.py` or what a deploy leaves in
+a guest.  Two deploys into one VM are kept apart by a lock
 ([vm-lifecycle.md](vm-lifecycle.md), Claims); the staging lock and the
 build turn are in [lustre-build.md](lustre-build.md), ZFS's own steps in
 [zfs.md](zfs.md), and what makes the nodes one cluster in
@@ -79,7 +79,9 @@ A mount goes like this:
    that, so no command has to pass an OST count or a backend along.  The
    same ssh first writes a single VM's disks and LNet into that file
    (`deploy.configure_vm`).  A cluster's block comes only from `cluster
-   deploy`, and it has to be whole and have the counts on record.
+   deploy`, and it has to be whole and have the counts on record.  What
+   somebody changed in the file goes into the record ("cfg/local.sh, and
+   the record of it" below).
 2. Take down what is up, as an unmount does, then sweep every node
    (`_take_down`).
    If real NIDs are to go on or off, the same ssh writes that, while no
@@ -216,22 +218,75 @@ other targets are still up, the order made no difference.  If one hangs,
 the others are still unmounted, and the deploy fails after 180 s as it
 did before.
 
-## What a deploy keeps of cfg/local.sh
+## cfg/local.sh, and the record of it
 
-Every deploy streams the staging's stock `cfg/local.sh`
-over the VM's, so `deploy_to_vm` reads ltvm's OST count,
-FSTYPE and cluster blocks first and puts back those it did
-not rewrite (`read_kept_blocks`/`restore_kept_blocks`).
-That is what makes `--ost-count` and `--fstype` sticky,
-and keeps a cluster member's cluster block through a
-single-node deploy.  A `cluster deploy` takes its backend
-from the cluster record when no flag gives one, and
-`cluster llmount` refuses a first client without the
-cluster block rather than format a one-node filesystem.
+[ltvm_pkg/local_sh.py](../../ltvm_pkg/local_sh.py) works out every value,
+for a cluster and for a single VM, and talks to no guest.  A cluster's
+nodes get one block.  A VM has a block for its disks, its OST count or RAM
+targets, its backends and its LNet, because a mount rewrites some of them
+alone.  An older ltvm finds the blocks by their first and last lines, and
+quick_mount.py reads the names in them, so neither may change.  A cluster
+of one node has the targets that a VM with the same disks has, and no
+power control and no pdsh: its node runs the tests, and would cut its own
+power.
+
+Every deploy streams the staging's stock `cfg/local.sh` over the guest's.
+So `deploy_to_vm` reads the file first, and puts back the OST count,
+backends and cluster blocks that it has no option for (`_configure`).  That
+makes `--ost-count` and `--fstype` sticky, and keeps a cluster member's
+block through a single-node deploy.  `cluster llmount` refuses a first
+client without the cluster block rather than format a one-node filesystem.
+
+A deploy that fails once the copy has begun puts the file's former blocks
+back into the stock one (`_blocks_kept`), or the next deploy would take the
+stock values for an edit.  One that is killed, or loses the guest, cannot.
+A file that cannot be read or written stops a deploy and a mount: only a
+missing one is empty.
+
+A cluster's block replaces a VM's backends block, whose OSTFSTYPE the
+cluster's FSTYPE would not undo.  `deploy-lustre` on a cluster's node
+refuses `--ip-family` and the backends per target kind, as all nodes share
+them.
+
+The settings in `vm_state.SETTINGS` (address family, OST count, backends
+and the like) are also on record: in the .cluster file, and for a VM in
+the `LUSTRE={json}` line of its .info, which the deploy saves with
+LAST_DEPLOY.  The line has the number of its deploy.  With another number
+than LAST_DEPLOY it counts for nothing, and the guest's file is read: an
+ltvm that does not know the line changes LAST_DEPLOY alone.
+
+| What happened | What the record says |
+|---|---|
+| The VM's last deploy was an older ltvm's | Nothing.  Reading the guest does not save a line; the next deploy does |
+| An older ltvm did `vm set` or `vm reimage`, which drop the line | The same |
+| A memory snapshot is restored | The line saved with it; one from before the line has none |
+| A root disk snapshot is restored, or a VM on another host is reimaged | Nothing: it may be from before the last deploy |
+| An older ltvm deployed to a cluster whose OSTs were in RAM | Still RAM, as it does not know `ram`.  So the next mount or deploy looks at the OSTDEVn lines |
+| An older ltvm's memory snapshot of a cluster is restored | The snapshot's, with the default for a setting it lacks |
+| A VM is forked from a template | Nothing: an older ltvm that prunes reads every template, and could not read one with the field |
+| Somebody edited ltvm's block | What the guest's file says, from the next mount or deploy on |
+
+The last one is `local_sh.take_over()`.  The file is what a mount sets up,
+so its value is used, one line on stderr says which values differ, and the
+record gets them.  An option on the command line wins over both.  A value
+that is not a plain word stays in the file, and the record does not have
+it.  `cluster deploy` of a cluster with a record does not read the nodes'
+files unless its OSTs are in RAM, so an edit that no mount has seen is
+overwritten.
+
+`tests/test_lustre_record.py` has each of these cases, and
+`tests/guest_cfg.py` runs the shell that a deploy or a mount sends against
+a real file.
 
 A VM with an LNet of its own (`--shmrdma`, `--nic`) gets its NETTYPE and
-MGSNID in a block too (`lnet_script`).  A net that the environment names,
+MGSNID in a block too (`lnet_block`).  A net that the environment names,
 such as `suite run --env NETTYPE=tcp`, wins over the block.
+
+`--ram-osts` and `--ram-mdt` put the targets on brd devices, until
+the next deploy, which goes back to the disks.  On a cluster the OSTs
+are dealt out over the OSS nodes, and every node that has one numbers the
+devices alike, so `OSTDEVn` is the same everywhere.  The MDTs come after
+the OSTs.  A failover partner could not reach them, so that is refused.
 
 ## The copy: only what the VM lacks
 

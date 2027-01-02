@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -31,6 +31,7 @@ from . import (
     artifact_lock,
     e2fsprogs,
     fast_copy,
+    local_sh,
     lustre_build,
     lustre_mount,
     setup_source,
@@ -45,6 +46,7 @@ from .deploy import (
     deploy_to_vm,
     fits_kernel,
     parse_zfs_arc_max,
+    read_local_sh,
     step_timeout,
     targets_unformatted,
     unmount_clients,
@@ -72,6 +74,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
     if a.image_lustre:
         _refuse_with_image(a)
     c = load_nodes(name, kind)
+    _refuse_on_a_node(c, a)
     warp = lustre_mount.before_deploy(c, a)
     tree = _Tree(None, False) if a.image_lustre else _tree(a, c)
     nodes = c.get_nodes()
@@ -85,9 +88,6 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
             vm_claim.auto_claim(n.name, str(tree.path) if tree.first else None)
     except vm_claim.ClaimError as e:
         die(str(e))
-    # Before the build too: an MGS that cannot name its NID.
-    ip_family = a.ip_family or c.ip_family or "ipv4"
-    lnet = None if c.single else vm_cluster.probe_mgs_lnet(c, ip_family)
     guests = {
         # Only a build needs its variant to be one that is still there.
         n.name: _guest(c, n.name, a, n in chosen and not a.image_lustre)
@@ -95,6 +95,14 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
     }
     families = {name: g.os_family for name, g in guests.items()}
     os_family = vm_cluster._cluster_os_family(families)
+    recorded = replace(c)
+    learn(c, os_family, a)
+    # Before the build too: an MGS that cannot name its NID.  A VM's stock
+    # cfg/local.sh can, but for IPv6, and deploy_to_vm() asks it again.
+    ip_family = a.ip_family or c.ip_family or "ipv4"
+    lnet = None
+    if not c.single or ip_family == "ipv6":
+        lnet = vm_cluster.probe_mgs_lnet(c, ip_family)
 
     what = f"{'VM' if c.single else 'cluster'} {c.name!r}"
     builds: list[_Build] = []
@@ -121,7 +129,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
                 f"    {which} only: {', '.join(names)}; leaving "
                 f"{', '.join(kept)} as they are",
             )
-    o = _options(c, a, chosen, os_family)
+    o = _options(c, a, chosen)
     _prepare(a, o, builds)
 
     # The deployed nodes stay locked until their cluster block and the
@@ -151,6 +159,10 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
                 ost_count=a.ost_count,
                 mdt_placement=a.mdt_placement,
                 prune=not a.userspace_only,
+                ram_osts=a.ram_osts or 0,
+                ram_ost_size_gb=a.ram_ost_size,
+                ram_mdt=bool(a.ram_mdt),
+                was=recorded,
             )
         _say_done(c, a, versions)
         close_sessions()
@@ -170,6 +182,46 @@ def _say(a: argparse.Namespace, text: str) -> None:
 
 
 # -- what was asked for ---------------------------------------------------
+
+
+def learn(c: ClusterInfo, os_family: str, a: argparse.Namespace) -> None:
+    """Give *c* the settings that its cfg/local.sh has, but for those that
+    *a* changes.
+
+    A cluster's record has them, unless its last deploy was by an ltvm that
+    did not record the backend.  One that does not know `ram` leaves it
+    there when it puts the OSTs in files again.  A VM's file is always
+    looked at, as what somebody put there stays over a deploy.
+    """
+    if c.fstype and not (c.single or c.ram):
+        return
+    given = {
+        "ost_count": a.ost_count is not None or a.ram_osts,
+        "fstype": a.fstype,
+        "fstypes": a.fstype,
+        "ip_family": a.ip_family,
+    }
+    node = c.local_node().name
+    try:
+        text = read_local_sh(VMInfo.load(node).ssh_host, os_family)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        lustre_mount.require_up(c, [node])
+        die(f"{node}: cannot tell what its last deploy set: {e}")
+    local_sh.take_over(c, text, [k for k, v in given.items() if v])
+
+
+def _refuse_on_a_node(c: ClusterInfo, a: argparse.Namespace) -> None:
+    """Refuse the settings that a cluster's nodes share for one of them
+    alone: the cluster's block in its cfg/local.sh has them."""
+    for name in ("ip_family", "mdt_fstype", "ost_fstype", "mgt_fstype"):
+        value = getattr(a, name)
+        if value and (cluster := lustre_mount.whole(c)) is not c:
+            option = f"--{name.replace('_', '-')}"
+            die(
+                f"{c.name} is a node of cluster {cluster.name}, and {option} "
+                f"is for all of its nodes: give it with {cluster.name}, as in "
+                f"`ltvm cluster deploy {cluster.name} {option} {value}`"
+            )
 
 
 def _refuse_with_image(a: argparse.Namespace) -> None:
@@ -250,13 +302,14 @@ class _Options:
     """A deploy's options, checked against its nodes.
 
     *fstypes* gives the backend of each kind of target whose backend is
-    not *fstype*.  *fstype* and *on_zfs*, whether any target's is ZFS, are
-    None for a VM that keeps what its cfg/local.sh says.  *want_zfs* is
-    whether the Lustre has to be built with ZFS and bring it.
+    not *fstype*, and *new_backends* is whether an option named any.
+    *on_zfs*, whether any target's is ZFS, is None if that is not known.
+    *want_zfs* is whether the Lustre has to be built with ZFS and bring it.
     """
 
-    fstype: str | None
+    fstype: str
     fstypes: dict[str, str]
+    new_backends: bool
     on_zfs: bool | None
     want_zfs: bool
     zfs_version: str | None
@@ -269,10 +322,9 @@ def _options(
     c: ClusterInfo,
     a: argparse.Namespace,
     chosen: list[ClusterNode],
-    os_family: str,
 ) -> _Options:
-    """Check *a*, with what a cluster's record keeps for the options that
-    were not given."""
+    """Check *a*, with what the record keeps for the options that were not
+    given."""
     if a.zfs_source and a.zfs_version:
         die("pass --zfs-version or --zfs-source, not both")
     zfs_version, zfs_source = a.zfs_version, None
@@ -305,18 +357,15 @@ def _options(
             "to no server"
         )
     fstype = a.fstype
-    fstypes: dict[str, str] = {}
     if ship_zfs and fstype is None:
         fstype = "zfs"
     if a.image_lustre:
         fstype = "ldiskfs"
-    if not c.single:
-        fstype, fstypes = vm_cluster._backends(a, c, fstype, os_family)
-    on_zfs = None if fstype is None else "zfs" in (fstype, *fstypes.values())
+    new = bool(fstype or a.mdt_fstype or a.ost_fstype or a.mgt_fstype)
+    fstype, fstypes = vm_cluster._backends(a, c, fstype)
+    on_zfs = "zfs" in (fstype, *fstypes.values())
     if (
-        fstypes.get("ost", fstype) not in (None, "ldiskfs")
-        or a.ost_count
-        or a.ram_osts
+        fstypes.get("ost", fstype) != "ldiskfs" or a.ost_count or a.ram_osts
     ) and any(VMInfo.load(oss.name).ost_pi for oss in c.oss_nodes()):
         whose = "VM" if c.single else "cluster"
         die(f"--ost-pi requires ldiskfs and the {whose}'s configured OSTs")
@@ -325,10 +374,19 @@ def _options(
             die("--ost-count must be 0 or more")
         if a.ram_osts:
             die("--ost-count and --ram-osts both set the OSTs; pass one")
+    if a.ram_osts and a.ram_osts < 0:
+        die("--ram-osts must be 0 or more")
+    if (a.ost_count or a.ram_osts) and not c.oss_nodes():
+        option = "--ram-osts" if a.ram_osts else "--ost-count"
+        die(f"cluster {c.name!r} has no OSS node for {option}")
+    if a.ram_osts and c.failover_partners():
+        die("--ram-osts keeps an OST in its node's memory: no failover")
     return _Options(
         fstype=fstype,
         fstypes=fstypes,
-        on_zfs=on_zfs,
+        new_backends=new,
+        # The cfg/local.sh of a VM that is a cluster's node is not its own.
+        on_zfs=on_zfs if new or c.fstype or not c.single else None,
         # A pure client never mounts a ZFS target.
         want_zfs=ship_zfs
         or bool(on_zfs and not a.userspace_only and to_servers),
@@ -656,11 +714,13 @@ def _ship(
     own: dict[str, Any] = {}
     if c.single:
         own = {
-            "fstype": o.fstype,
+            "fstype": o.fstype if o.new_backends else None,
+            "fstypes": o.fstypes,
             "ost_count": a.ost_count,
             "ram_osts": a.ram_osts or 0,
             "ram_ost_size_gb": a.ram_ost_size,
             "ram_mdt": bool(a.ram_mdt),
+            "ip_family": a.ip_family,
             "lnet": True,
             "lnet_required": bool(a.mount),
         }
@@ -697,8 +757,10 @@ def _ship(
             Path(stamp).write_text(
                 json.dumps([str(last), vm_fork.staging_id(last)])
             )
-    # A cluster's record has these two.
-    kept = {"backend": o.fstype, "ost_count": a.ost_count} if c.single else {}
+    # For an ltvm that looks for a VM's settings here to export them.
+    kept: dict[str, Any] = {}
+    if c.single:
+        kept = {"backend": c.fstype or o.fstype, "ost_count": c.ost_count}
     for b, s, (stage_id, zfs_id) in zip(builds, shipments, stage_ids):
         source = setup_source.deployment(
             b.source,
@@ -717,7 +779,7 @@ def _ship(
             ),
             **kept,
         )
-        record(s, source, quiet=a.json)
+        record(c, s, source, quiet=a.json)
     return shipments
 
 
@@ -783,7 +845,8 @@ def _shipment(
                 "was not built with it",
                 hint="This happens with a bundled snapshot from `ltvm "
                 "target fetch`, which is published without ZFS.  Pass "
-                "--lustre-tree <source tree> to build one with it.",
+                "--lustre-tree <source tree> to build one with it, or "
+                "--fstype ldiskfs if an earlier deploy put this on ZFS.",
             )
         return s
     servers = {n.name for n in c.get_nodes() if n.is_server}
@@ -824,7 +887,8 @@ def send(
     """Send every VM its shipment, all at once.  Dies unless each has it.
 
     *on_zfs* is whether the servers' targets are on ZFS, which a
-    userspace-only deploy does not bring.  *own* goes to deploy_to_vm().
+    userspace-only deploy does not bring.  *own* goes to deploy_to_vm() for
+    a single VM, and *c* gets the settings that it has then.
     """
     servers = {n.name for n in c.get_nodes() if n.is_server}
     gets = {vm.name: s for s in shipments for vm in s.vms}
@@ -834,7 +898,7 @@ def send(
 
     def one(vm: VMInfo) -> tuple[str, int, str]:
         s = gets[vm.name]
-        deploy_to_vm(
+        now = deploy_to_vm(
             vm,
             s.staging,
             os_family=s.os_family,
@@ -844,6 +908,8 @@ def send(
             zfs_arc_max=zfs_arc_max,
             **own,
         )
+        if c.single:
+            c.set(now)
         if e2fs:
             if s.os_family in e2fsprogs.OS_FAMILIES or c.single:
                 said = f"installed {e2fsprogs.install(vm, e2fs)} from {e2fs}"
@@ -875,13 +941,17 @@ def send(
         die(f"deploy failed for: {', '.join(failed)}")
 
 
-def record(s: Shipment, source: str, *, quiet: bool = False) -> None:
-    """Record with each VM what it was sent, and when.  The deploy itself
-    has succeeded, so what cannot be recorded is only a warning."""
+def record(
+    c: ClusterInfo, s: Shipment, source: str, *, quiet: bool = False
+) -> None:
+    """Record with each VM what it was sent, and when, and with a single VM
+    its settings.  The deploy itself has succeeded, so what cannot be
+    recorded is only a warning."""
+    has = c.settings() if c.single else {}
     for vm in s.vms:
         try:
             vm.update_deploy(
-                int(time.time()), str(s.source), s.kver(vm), source
+                int(time.time()), str(s.source), s.kver(vm), source, has
             )
             continue
         except PermissionError:

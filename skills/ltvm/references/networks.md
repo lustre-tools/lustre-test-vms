@@ -67,7 +67,7 @@ detail.
 
 ## IPv6 NIDs
 
-eth0 has no IPv6 address, so a cluster on IPv6 runs LNet on an extra
+eth0 has no IPv6 address, so a cluster or VM on IPv6 runs LNet on an extra
 tcp NIC, which holds both families.  `--ip-family ipv6` writes
 `FORCE_LARGE_NID=true` and the MGS's IPv6 NID into local.sh, and every
 node then comes up with an IPv6 NID:
@@ -79,6 +79,7 @@ ltvm cluster deploy co6 --build <tree> --ip-family ipv6 --mount
 for n in co6-mds co6-oss co6-c1; do ssh $n lctl list_nids; done
 ```
 
+`deploy-lustre --ip-family ipv6` does it for one VM that has such a NIC.
 Mounting needs Lustre 2.17.60 or later (LU-18041); older trees fail
 the mount with "target UUID must be 40 characters or less".  For
 Autotest's review-dne-ipv6 group, use the suite queue's `ipv6` shape

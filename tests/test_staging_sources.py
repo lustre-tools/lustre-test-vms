@@ -190,6 +190,7 @@ class TestDeployRefreshes:
         def fake_deploy_to_vm(vm_arg, staging_arg, **kwargs):
             p = Path(staging_arg) / _TESTS / "sanity-quota.sh"
             seen["script"] = p.read_text()
+            return {}
 
         with (
             patch.object(

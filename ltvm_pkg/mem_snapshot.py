@@ -32,6 +32,7 @@ from . import mem_snapshot_qmp as qmp
 from .vm_state import (
     OVERLAYS,
     QEMU_IMG,
+    SETTINGS,
     ClusterInfo,
     VMInfo,
     VMNotFound,
@@ -53,6 +54,9 @@ LOAD_TIMEOUT = 600.0
 
 _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
+# Written back on restore: the disks now hold that deploy.
+_DEPLOY = ("last_deploy", "build_path", "kver", "setup_source", "lustre")
+
 # .info fields that change on every start or deploy, or only describe
 # who made the VM or where on the host its QEMU runs; everything else
 # shapes QEMU or the guest and must match for a restore.
@@ -62,10 +66,7 @@ _VOLATILE = frozenset(
         "backend_state",
         *whpx_state.LAUNCH_FIELDS,
         "last_boot",
-        "last_deploy",
-        "build_path",
-        "setup_source",
-        "kver",
+        *_DEPLOY,
         "pin_cpus",
         "l3_bind",
         "l3_cpus",
@@ -74,16 +75,6 @@ _VOLATILE = frozenset(
         "owner_id",
         "creator",
     }
-)
-# Written back on restore: the disks now hold that deploy.
-_DEPLOY = ("last_deploy", "build_path", "kver", "setup_source")
-# The .cluster fields a deploy records.
-_CLUSTER_DEPLOY = (
-    "ip_family",
-    "ost_count",
-    "fstype",
-    "fstypes",
-    "mdt_placement",
 )
 
 
@@ -900,7 +891,7 @@ def _create(
     if cluster is not None:
         manifest["cluster"] = {
             "nodes": [n.name for n in cluster.get_nodes()],
-            **{k: getattr(cluster, k) for k in _CLUSTER_DEPLOY},
+            **{k: getattr(cluster, k) for k in SETTINGS},
         }
     t_sync = time.monotonic()
     try:
@@ -1243,6 +1234,7 @@ def _record_deploy(
                 str(deploy.get("build_path", "") or ""),
                 str(deploy.get("kver", "") or ""),
                 str(deploy.get("setup_source", "") or ""),
+                deploy.get("lustre"),
             )
         except (PermissionError, VMNotFound) as e:
             print(
@@ -1250,9 +1242,9 @@ def _record_deploy(
                 file=sys.stderr,
             )
     if cluster is not None and "cluster" in manifest:
-        for key in _CLUSTER_DEPLOY:
-            if key in manifest["cluster"]:
-                setattr(cluster, key, manifest["cluster"][key])
+        # A setting that the ltvm of the snapshot did not know is at its
+        # default.
+        cluster.set(manifest["cluster"])
         try:
             cluster.save()
         except OSError as e:

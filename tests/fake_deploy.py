@@ -109,7 +109,7 @@ def faked(
         patch.object(ld, "TargetConfig", side_effect=target),
         patch("ltvm_pkg.cli._gate_lustre_validation"),
         patch.object(subprocess, "run", side_effect=run),
-        patch.object(ld, "deploy_to_vm") as sent,
+        patch.object(ld, "deploy_to_vm", return_value={}) as sent,
         patch.object(ld, "fits_kernel"),
         patch.object(
             zfs_build, "find_zfs_staging", return_value=None

@@ -33,6 +33,8 @@ import pytest
 from ltvm_pkg import (
     admission,
     fast_copy,
+    local_sh,
+    lustre_deploy,
     lustre_mount,
     node_state,
     vm_cluster,
@@ -1484,7 +1486,7 @@ class TestCmdClusterDeployOstCount:
     def test_never_asked_touches_nothing(self, tmp_path: Path) -> None:
         plan, gen = self._deploy(self._cluster(), tmp_path)
         plan.assert_not_called()
-        assert gen.call_args.kwargs["ost_files"] is None
+        assert gen.call_args.kwargs["plan"] is None
 
     def test_userspace_only_removes_no_files(self, tmp_path: Path) -> None:
         from ltvm_pkg.lustre_build import staging_path
@@ -1503,6 +1505,59 @@ class TestCmdClusterDeployOstCount:
     def test_negative_refused(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):
             self._deploy(self._cluster(), tmp_path, ost_count=-1)
+
+    def test_osts_in_ram_are_for_one_deploy(self, tmp_path: Path) -> None:
+        cluster = self._cluster()
+        ram = {"ram_osts": 6, "ram_ost_size": 1, "ram_mdt": True}
+        with patch.object(vm_cluster, "plan_ram") as plan_ram:
+            plan, gen = self._deploy(cluster, tmp_path, **ram)
+        plan.assert_not_called()
+        assert plan_ram.call_args.args[2:] == (6, 1, 1)
+        assert gen.call_args.kwargs["plan"] is plan_ram.return_value
+        assert cluster.settings() == {
+            "ip_family": "ipv4",
+            "ost_count": 6,
+            "fstype": "ldiskfs",
+            "ram": True,
+        }
+        _, gen = self._deploy(cluster, tmp_path)
+        assert gen.call_args.kwargs["ost_count"] == 0
+        assert cluster.settings() == {"ip_family": "ipv4", "fstype": "ldiskfs"}
+
+    def test_osts_that_do_not_fit_end_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with fake_deploy.faked(self._cluster(), fake_deploy.node()) as fakes:
+            fakes.plan.side_effect = RuntimeError("no room on co3-oss")
+            with pytest.raises(SystemExit):
+                fake_deploy.deploy("co3", tmp_path, ost_count=6)
+        fakes.local_sh.assert_not_called()
+        assert "error: no room on co3-oss" in capsys.readouterr().err
+
+    def test_osts_in_ram_have_no_failover(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = self._cluster()
+        partner = {"name": "co3-b", "roles": [], "failover_for": "co3-oss"}
+        cluster.nodes.append(partner)
+        with pytest.raises(SystemExit):
+            self._deploy(cluster, tmp_path, ram_osts=2)
+        assert "no failover" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("option", ["ram_osts", "ost_count"])
+    def test_osts_need_an_oss_node(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str
+    ) -> None:
+        """Which is said before anything is built or sent."""
+        cluster = self._cluster()
+        cluster.nodes[1] = {"name": "co3-c1", "roles": ["client"]}
+        with fake_deploy.faked(cluster, fake_deploy.node()) as fakes:
+            with pytest.raises(SystemExit):
+                fake_deploy.deploy("co3", tmp_path, **{option: 2})
+        flag = f"--{option.replace('_', '-')}"
+        assert f"no OSS node for {flag}" in capsys.readouterr().err
+        assert not fakes.builds
+        fakes.sent.assert_not_called()
 
 
 class TestCmdClusterDeployMdtPlacement:
@@ -1631,8 +1686,9 @@ class TestCmdClusterDeployFstype:
         assert cluster.fstype == "ldiskfs"
 
     def test_unrecorded_asks_the_nodes(self, tmp_path: Path) -> None:
+        block = local_sh.generate_local_sh(self._cluster("zfs"), fstype="zfs")
         with patch.object(
-            vm_cluster, "_deployed_fstype", return_value="zfs"
+            lustre_deploy, "read_local_sh", return_value=block
         ) as asked:
             fakes = self._deploy(self._cluster(), tmp_path, userspace_only=True)
         assert fakes.local_sh.call_args.kwargs["fstype"] == "zfs"

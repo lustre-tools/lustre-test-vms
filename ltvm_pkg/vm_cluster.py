@@ -20,6 +20,7 @@ from typing import Any
 
 from . import (
     interrupts,
+    local_sh,
     node_state,
     numa_dist,
     remote_host,
@@ -28,12 +29,26 @@ from . import (
     vm_net,
     whpx_create,
 )
+from .deploy import (
+    plan_ost_files,
+    plan_ram,
+    step_timeout,
+    write_local_sh,
+)
+from .local_sh import (
+    LNET_PROBE,
+    POWER_HELPER,
+    SHARED_MOUNT,
+    ZPOOL_HELPER,
+    ClusterLnet,
+    generate_local_sh,
+    lnet_from_probe,
+)
 from .nic_spec import numa_problem as nic_numa_problem
 from .processes import die, is_running
 from .qemu_run import host_node_problem, shared_numa_problem
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
-    SSH_OPTS,
     nic_network_problem,
     run_ssh,
     sshpass_argv,
@@ -52,20 +67,15 @@ from .vm_state import (
     VMNotFound,
     default_disk_cache,
     lustre_libdir,
-    mdt_layout,
     remote_dir,
     warn_of_namesake,
 )
 
-# Guest helpers that local.sh names: POWER_DOWN/POWER_UP and ZPOOL.
-POWER_HELPER = "/usr/sbin/ltvm-power"
-ZPOOL_HELPER = "/usr/sbin/ltvm-zpool"
 GUEST_HELPERS = {
     POWER_HELPER: Path(__file__).parent / "ltvm-power.sh",
     ZPOOL_HELPER: Path(__file__).parent / "ltvm-zpool.sh",
 }
 SHARED_EXPORT = "/export/shared"
-SHARED_MOUNT = "/mnt/shared"
 
 
 def _sudo_prefix() -> list[str]:
@@ -207,115 +217,9 @@ def failover_partners(
     return partners
 
 
-# What a node's LNet will run on: the networks= value of its lnet.conf,
-# a separator, every address the node holds, then each RDMA device's
-# netdevs as <ibdev>/device/net/<netdev>.  rc.local composes lnet.conf
-# at boot from the node's NICs (setup-lnet-config.sh), so asking the
-# node keeps that rule in one place.  A passthrough net is named by its
-# HCA (o2ib0(mlx5_0)), whose address is on one of those netdevs.
-_IBDEV_MARK = "-- ibdev"
-LNET_PROBE = (
-    'sed -n \'s/.*networks="\\([^"]*\\)".*/\\1/p\' '
-    "/etc/modprobe.d/lnet.conf 2>/dev/null | head -n 1; "
-    "echo --; ip -o addr show; "
-    f"echo '{_IBDEV_MARK}'; "
-    "ls -d /sys/class/infiniband/*/device/net/* 2>/dev/null; true"
-)
-
-# The first net of a networks= value: its type ("o2ib" holds a digit,
-# so the index is the digits that end the name), then the interfaces.
-_NET_RE = re.compile(r"\s*([a-z][a-z0-9]*?)(\d*)\s*(?:\(([^)]*)\)|(?=,)|$)")
-
-
 def mdt_placement_name(cluster: ClusterInfo) -> str:
     """The cluster's MDT placement as `--mdt-placement` spells it."""
     return cluster.mdt_placement or MDT_PLACEMENTS[0]
-
-
-# The address families a cluster's NIDs can use.  The extra NICs hold
-# both, so this is a choice made at deploy, not at create.
-IP_FAMILIES = ("ipv4", "ipv6")
-
-
-@dataclass(frozen=True)
-class ClusterLnet:
-    """The LNet net a cluster's local.sh names, as its MGS runs it."""
-
-    nettype: str
-    mgsnid: str
-    # LNet takes an interface's IPv6 address only when it is configured
-    # with `lnetctl lnet configure --large`.  FORCE_LARGE_NID=true is
-    # what makes the test framework do that.
-    force_large_nid: bool = False
-
-
-def lnet_from_probe(
-    output: str, ip_family: str = "ipv4", all_nets: bool = False
-) -> ClusterLnet:
-    """Read LNET_PROBE output from the MGS into its NETTYPE and MGSNID.
-
-    The first net in lnet.conf is the one the MGS NID is on, and its
-    first interface is the one that carries it.  With no lnet.conf,
-    LNet runs tcp on the first interface, which is eth0.  *ip_family*
-    picks which of that interface's addresses the NID uses.  With
-    *all_nets* (a cluster whose clients are on different nets), MGSNID
-    lists the MGS's NID on every net, comma-separated, and NETTYPE is
-    the first one's.
-
-    Raises ValueError when the MGS has no usable address for a net.
-    """
-    networks, _, addrs = output.partition("--\n")
-    addrs, _, ibdevs = addrs.partition(f"{_IBDEV_MARK}\n")
-    networks = networks.strip() or "tcp0(eth0)"
-    if not all_nets:
-        return _net_lnet(networks, addrs, ibdevs, ip_family)
-    # Nets are comma-separated, and so are a net's interfaces.
-    parts = [p for p in re.split(r",(?![^(]*\))", networks) if p.strip()]
-    each = [_net_lnet(p, addrs, ibdevs, ip_family) for p in parts]
-    return dataclasses.replace(each[0], mgsnid=",".join(x.mgsnid for x in each))
-
-
-def _net_lnet(
-    networks: str, addrs: str, ibdevs: str, ip_family: str
-) -> ClusterLnet:
-    """lnet_from_probe() for the first net of *networks*."""
-    m = _NET_RE.match(networks)
-    if not m:
-        raise ValueError(f"cannot parse lnet.conf networks={networks!r}")
-    nettype, index, ifaces = m.group(1), m.group(2), m.group(3) or "eth0"
-    iface = ifaces.split(",")[0].strip()
-    # Every generated config names the net without its index, and
-    # "tcp" and "tcp0" are the same net to Lustre.
-    net = nettype if index in ("", "0") else f"{nettype}{index}"
-    ipv6 = ip_family == "ipv6"
-    if ipv6 and nettype != "tcp":
-        raise ValueError(
-            f"--ip-family ipv6 needs tcp, and the MGS runs {net}: "
-            f'test-framework.sh fails with "FORCE_LARGE_NID only '
-            f'supported by tcp"'
-        )
-
-    netdevs = {iface}
-    for path in ibdevs.split():
-        parts = path.split("/")
-        if parts[-4:-1] == [iface, "device", "net"]:
-            netdevs.add(parts[-1])
-    for line in addrs.splitlines():
-        fields = line.split()
-        if len(fields) < 4 or fields[1] not in netdevs:
-            continue
-        # A link-local IPv6 address is not a NID LNet will use.
-        if fields[2] == ("inet6" if ipv6 else "inet") and (
-            not ipv6 or "global" in fields
-        ):
-            ip = fields[3].split("/")[0]
-            return ClusterLnet(
-                nettype=nettype, mgsnid=f"{ip}@{net}", force_large_nid=ipv6
-            )
-    family = "global IPv6" if ipv6 else "IPv4"
-    others = sorted(netdevs - {iface})
-    where = f"{iface} ({', '.join(others)})" if others else iface
-    raise ValueError(f"no {family} address on {where}, which carries {net}")
 
 
 def _node_ssh(name: str, ip: str) -> str:
@@ -360,310 +264,6 @@ def probe_mgs_lnet(
         return lnet
     other = _probe_node_lnet(cluster.node(partner), ip_family)
     return dataclasses.replace(lnet, mgsnid=f"{lnet.mgsnid}:{other.mgsnid}")
-
-
-CLUSTER_BLOCK_BEGIN = "# --- Cluster configuration"
-CLUSTER_BLOCK_END = "# --- END cluster configuration"
-
-
-@dataclass
-class OstFilePlan:
-    """Where a cluster's file-backed OSTs go: OST index to OSS node."""
-
-    hosts: dict[int, str]
-    size_kb: int
-
-
-def plan_ost_files(
-    cluster: ClusterInfo,
-    ost_count: int,
-    node_ips: dict[str, str],
-    disk_sizes: dict[str, int] | None,
-    *,
-    prune: bool,
-) -> OstFilePlan | None:
-    """Spread the OSTs past the OSS disks over the OSS nodes, in turn.
-
-    Every OSS node is prepared, so one that holds no file OST any more
-    has its old files removed (with ``prune``).  The size is the
-    smallest any node can give its share, so all OSTs stay alike.
-    """
-    from ltvm_pkg.deploy import (
-        ost_file_kb,
-        ost_space_error,
-        prepare_ost_files,
-    )
-
-    oss_list = cluster.oss_nodes()
-    if ost_count and not oss_list:
-        die(f"cluster {cluster.name!r} has no OSS node for --ost-count")
-    first = sum(n.ost_disks for n in oss_list) + 1
-    hosts = {
-        idx: oss_list[i % len(oss_list)].name
-        for i, idx in enumerate(range(first, ost_count + 1))
-    }
-    cap_kb = _min_disk_kb(oss_list, disk_sizes)
-    size_kb = 0
-    for node in oss_list:
-        keep = [i for i, h in hosts.items() if h == node.name]
-        try:
-            space = prepare_ost_files(node_ips[node.name], keep, prune=prune)
-        except RuntimeError as e:
-            die(f"{node.name}: {e}")
-        if not keep:
-            continue
-        kb = ost_file_kb(space, len(keep), cap_kb)
-        if not kb:
-            die(ost_space_error(node.name, len(keep), space))
-        size_kb = min(size_kb, kb) if size_kb else kb
-    if not hosts:
-        return None
-    return OstFilePlan(hosts=hosts, size_kb=size_kb)
-
-
-def _min_disk_kb(
-    nodes: list[ClusterNode], disk_sizes: dict[str, int] | None
-) -> int:
-    """Smallest per-disk size among ``nodes`` in KB, or 0 if unknown."""
-    sizes = [(disk_sizes or {}).get(n.name, 0) for n in nodes]
-    if not sizes or not all(sizes):
-        return 0
-    return min(sizes) // 1024
-
-
-def generate_local_sh(
-    cluster: ClusterInfo,
-    os_family: str = "rhel",
-    fstype: str = "ldiskfs",
-    lnet: ClusterLnet | None = None,
-    disk_sizes: dict[str, int] | None = None,
-    ost_count: int = 0,
-    ost_files: OstFilePlan | None = None,
-    shared_nfs: bool = False,
-    ost_pi: dict[str, str] | None = None,
-    fstypes: dict[str, str] | None = None,
-) -> str:
-    """Generate the cluster block for cfg/local.sh.
-
-    The block goes into the tree's own cfg/local.sh, after each node's
-    disk block, rather than replacing the file: the stock file defines
-    what every suite reads -- TSTUSR, RUNAS, QUOTA_USERS and the rest --
-    with ``${VAR:-default}``, and this block overrides only what the
-    cluster decides.
-
-    ``fstype`` selects the OSD backend.  Only this line changes for
-    ZFS: the MDSDEV*/OSTDEV* written above are the *vdevs* ZFS builds
-    its pools on (test-framework.sh's mdsvdevname/ostvdevname), and the
-    dataset names default to ``$FSNAME-mdt<n>/mdt<n>``.  ``fstypes``
-    names another backend for the "mdt", "ost" or "mgt" targets.
-
-    ``lnet`` is the net the MGS runs, from probe_mgs_lnet().  Without
-    it, the MGS NID is its mgmt address on tcp.
-
-    ``disk_sizes`` maps node name to its per-disk size in bytes.  The
-    sizes go in this block because it is the only one a client gets,
-    and llmount formats every target from the first client: without
-    them it falls back to the framework's few-hundred-MB defaults.
-
-    ``ost_count`` (--ost-count) replaces the count of OSS disks, and
-    ``ost_files`` places the OSTs past those disks in files.
-
-    ``shared_nfs`` means every client has mounted the cluster share.
-    """
-    from . import nvme_pi
-    from .deploy import (
-        FSTYPES,
-        env_count,
-        fstype_line,
-        ost_file_path,
-        role_fstype_line,
-    )
-
-    for fs in (fstype, *(fstypes or {}).values()):
-        if fs not in FSTYPES:
-            raise ValueError(f"unsupported fstype: {fs!r}")
-    mgs = cluster.mgs_node()
-    if lnet is None:
-        lnet = ClusterLnet(nettype="tcp", mgsnid=f"{mgs.ip}@tcp")
-    mds_list = cluster.mds_nodes()
-    oss_list = cluster.oss_nodes()
-    client_list = cluster.client_nodes()
-    # primary -> partner.  The framework moves a facet to
-    # ${facet}failover_HOST on `fail <facet>`, formats it with
-    # --failnode for that host (which turns ldiskfs MMP on), and finds
-    # it there under the same device name: the partner attaches the
-    # primary's disks in the primary's order.
-    partner_of = cluster.failover_partners()
-
-    lustre_dir = lustre_libdir(os_family)
-    lines = [
-        f"{CLUSTER_BLOCK_BEGIN} (generated by ltvm cluster deploy) ---",
-        f"# Cluster: {cluster.name}",
-        "",
-        "FSNAME=lustre",
-        f"NETTYPE={lnet.nettype}",
-        # Written for both families: an explicit false stops a true
-        # from an earlier ipv6 deploy from staying in effect.
-        f"FORCE_LARGE_NID={'true' if lnet.force_large_nid else 'false'}",
-        "",
-        f"LUSTRE={lustre_dir}",
-        f"RLUSTRE={lustre_dir}",
-        f"RPWD={lustre_dir}/tests",
-        "",
-    ]
-
-    lines.append(f"mgs_HOST={mgs.name}")
-    if mgs.name in partner_of:
-        lines.append(f"mgsfailover_HOST={partner_of[mgs.name]}")
-    lines.append(f"MGSNID={lnet.mgsnid}")
-
-    if mgs.own_mgt:
-        # After the MDTs where the host has some, so they keep their names.
-        letter = chr(ord("b") + (mgs.mdt_disks if mgs.is_mds else 0))
-        lines.append(f"MGSDEV=/dev/vd{letter}")
-    lines.append("")
-
-    if mds_list:
-        lines.append(f"mds_HOST={mds_list[0].name}")
-        total_mdts = sum(n.mdt_disks for n in mds_list)
-        lines.append(env_count("MDSCOUNT", total_mdts))
-        mds_kb = _min_disk_kb(mds_list, disk_sizes)
-        if mds_kb:
-            lines.append(f"MDSSIZE={mds_kb}")
-
-        # MDS disks always start at /dev/vdb on the MDS node: a
-        # combined MGS uses the first MDT, and an MGT of its own is
-        # after the MDTs or on another node.
-        layout = mdt_layout(mds_list, cluster.mdt_placement)
-        for mdt_idx, (mds_node, d) in enumerate(layout, 1):
-            lines.append(f"MDSDEV{mdt_idx}=/dev/vd{chr(ord('b') + d)}")
-            # Per target even with one MDS node: all_mdts_nodes()
-            # reads these directly, before facet_host() fills them.
-            lines.append(f"mds{mdt_idx}_HOST={mds_node.name}")
-            if mds_node.name in partner_of:
-                lines.append(
-                    f"mds{mdt_idx}failover_HOST={partner_of[mds_node.name]}"
-                )
-        lines.append("")
-
-    if oss_list:
-        lines.append(f"ost_HOST={oss_list[0].name}")
-        total_osts = ost_count or sum(n.ost_disks for n in oss_list)
-        lines.append(env_count("OSTCOUNT", total_osts))
-        ost_kb = _min_disk_kb(oss_list, disk_sizes)
-        if ost_files is not None:
-            ost_kb = ost_files.size_kb
-        if ost_kb:
-            lines.append(f"OSTSIZE={ost_kb}")
-
-        if ost_pi:
-            lines.extend(("LTVM_PI_INTERVAL=()", *nvme_pi.FLAKEY_CONFIG))
-        ost_idx = 1
-        for oss_node in oss_list:
-            # OST disks come after the node's MDTs and its MGT.
-            disk_offset = 1 + int(oss_node.own_mgt)
-            if oss_node.is_mds:
-                disk_offset += oss_node.mdt_disks
-
-            for d in range(oss_node.ost_disks):
-                mode = (ost_pi or {}).get(oss_node.name)
-                if mode:
-                    lines.extend(
-                        nvme_pi.config_lines(
-                            oss_node.name, d + 1, mode, ost_idx
-                        )
-                    )
-                else:
-                    letter = chr(ord("a") + disk_offset + d)
-                    lines.append(f"OSTDEV{ost_idx}=/dev/vd{letter}")
-                lines.append(f"ost{ost_idx}_HOST={oss_node.name}")
-                if oss_node.name in partner_of:
-                    lines.append(
-                        f"ost{ost_idx}failover_HOST={partner_of[oss_node.name]}"
-                    )
-                ost_idx += 1
-        for idx, host in (ost_files.hosts if ost_files else {}).items():
-            lines.append(f"OSTDEV{idx}={ost_file_path(idx)}")
-            lines.append(f"ost{idx}_HOST={host}")
-        lines.append("")
-
-    if client_list:
-        client_names = ",".join(n.name for n in client_list)
-        lines.append(f"CLIENTS={client_names}")
-        # RCLIENTS is the variable the test framework actually reads.
-        #
-        # init_clients_lists() (test-framework.sh, called unconditionally
-        # from init_logging()) rebuilds CLIENTS *from* RCLIENTS:
-        #
-        #     clients="$SINGLECLIENT $HOSTNAME $RCLIENTS"
-        #     export CLIENTS=$(comma_list $clients)
-        #
-        # so a CLIENTS= set here and nothing else is overwritten with
-        # just the local node, and every remote client silently drops
-        # out.  Multi-client suites (sanityn, parallel-scale,
-        # recovery-*-scale) then run green against one client while
-        # appearing to have used the whole cluster.
-        #
-        # Tests are driven from the first client, which is the node
-        # init_clients_lists() treats as local, so the remote set is
-        # clients[1:].  Space-separated to match what hostlist_expand()
-        # and the rest of the framework expect.
-        rclients = [n.name for n in client_list[1:]]
-        if rclients:
-            lines.append('RCLIENTS="{}"'.format(" ".join(rclients)))
-        # init_gss() reads CLIENTCOUNT during setup, before
-        # init_clients_lists() sets it; empty, its key loop is a bash
-        # syntax error and SHARED_KEY setup never copies the keys out.
-        lines.append(f"CLIENTCOUNT=${{CLIENTCOUNT:-{len(client_list)}}}")
-    if shared_nfs:
-        lines.append("SHARED_DIRECTORY=${_ltvm_env_SHARED_DIRECTORY-}")
-        lines.append(f"SHARED_DIRECTORY=${{SHARED_DIRECTORY:-{SHARED_MOUNT}}}")
-    lines.append("")
-
-    # FSTYPE last: the suite runner records the last one in the file.
-    for role, fs in (fstypes or {}).items():
-        lines.append(role_fstype_line(role, fs))
-    lines.append(fstype_line(fstype))
-    lines.append("OSTSEQWIDTH=${OSTSEQWIDTH:-0x20000}")
-    lines.append("")
-
-    lines.append("LCTL=/usr/sbin/lctl")
-    lines.append("LFS=/usr/bin/lfs")
-    lines.append("")
-
-    # FAILURE_MODE=HARD calls these with a node name; see ltvm-power.sh.
-    lines.append(f'POWER_DOWN="{POWER_HELPER} off"')
-    lines.append(f'POWER_UP="{POWER_HELPER} on"')
-    # What recovery-*-scale runs on the clients, as cfg/ncli.sh sets it.
-    lines.append("CLIENT_LOADS=(${LOADS:-dd tar dbench iozone})")
-    # A failover partner must reread the partitions before an import;
-    # see ltvm-zpool.sh.
-    lines.append(f"ZPOOL={ZPOOL_HELPER}")
-    lines.append("")
-
-    lines.append('PDSH="pdsh -S -Rssh -w"')
-    # The stock file has already set this false when the environment did
-    # not set it, so go back to the environment's value first.
-    lines.append("LOAD_MODULES_REMOTE=${_ltvm_env_LOAD_MODULES_REMOTE-}")
-    lines.append("LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}")
-    if lnet.force_large_nid:
-        # As the stock local.sh does for FORCE_LARGE_NID, which it reads
-        # before this block sets it: a node that loads its modules on
-        # mount configures LNet without --large, on IPv4.
-        lines.append("LOAD_MODULES_REMOTE=true")
-    lines.append("MOUNT=/mnt/lustre")
-    lines.append("MOUNT1=${MOUNT1:-$MOUNT}")
-    lines.append("MOUNT2=/mnt/lustre2")
-    lines.append("MOUNT3=${MOUNT3:-${MOUNT}3}")
-    lines.append("DIR=${DIR:-$MOUNT}")
-    lines.append("DIR1=${DIR1:-$MOUNT1}")
-    lines.append("DIR2=${DIR2:-$MOUNT2}")
-    lines.append("DIR3=${DIR3:-$MOUNT3}")
-    lines.append("")
-
-    lines.append(f"{CLUSTER_BLOCK_END} ---")
-
-    return "\n".join(lines) + "\n"
 
 
 # ── cluster commands ─────────────────────────────────────
@@ -1717,28 +1317,11 @@ def _create_cluster(args: argparse.Namespace) -> ClusterInfo | None:
     return cluster
 
 
-def _deployed_fstype(cluster: ClusterInfo, os_family: str) -> str | None:
-    """The FSTYPE in the cluster block on a cluster deployed before its
-    record kept one, or None."""
-    from ltvm_pkg.deploy import read_kept_blocks
-
-    try:
-        ip = VMInfo.load(cluster.local_node().name).ssh_host
-        block = read_kept_blocks(ip, os_family).get(CLUSTER_BLOCK_BEGIN, "")
-    except (VMNotFound, OSError, RuntimeError, subprocess.SubprocessError):
-        return None
-    m = re.search(r"^FSTYPE=(?:\$\{_ltvm_env_FSTYPE:-)?(\w+)", block, re.M)
-    return m.group(1) if m else None
-
-
 def _backends(
-    args: argparse.Namespace,
-    cluster: ClusterInfo,
-    fstype: str | None,
-    os_family: str,
+    args: argparse.Namespace, cluster: ClusterInfo, fstype: str | None
 ) -> tuple[str, dict[str, str]]:
-    """The cluster's FSTYPE, *fstype* or that of its last deploy, and the
-    backend of each kind of target that has another."""
+    """The FSTYPE of a cluster or a VM, *fstype* or that of its last
+    deploy, and the backend of each kind of target that has another."""
     given = {
         role: fs
         for role in ("mdt", "ost", "mgt")
@@ -1747,12 +1330,13 @@ def _backends(
     roles = given
     if fstype is None:
         roles = {**cluster.fstypes, **given}
-        fstype = (
-            cluster.fstype or _deployed_fstype(cluster, os_family) or "ldiskfs"
-        )
+        fstype = cluster.fstype or "ldiskfs"
     mgs = cluster.mgs_node()
     if "mgt" in given and not mgs.own_mgt:
-        die("--mgt-fstype: this cluster's MGT is MDT0 (see --mdt-fstype)")
+        die(
+            f"--mgt-fstype: the MGT of {cluster.name!r} is MDT0 "
+            f"(see --mdt-fstype)"
+        )
     # The framework tells a wbcfs MDT0 on the MGS's host to be the MGS.
     if roles.get("mdt", fstype) == "wbcfs" and mgs.own_mgt and mgs.is_mds:
         die("a wbcfs MDT0 holds the MGT; this cluster's has its own disk")
@@ -1762,41 +1346,13 @@ def _backends(
 
 
 def _write_cluster_local_sh(
-    node_name: str,
-    node_ip: str,
-    local_sh: str,
-    ssh_opts: list[str],
-    os_family: str = "rhel",
+    node_name: str, node_ip: str, block: str, os_family: str
 ) -> tuple[str, int, str]:
-    """Put the cluster block into a node's cfg/local.sh.
-
-    Returns (node_name, returncode, output).
-    """
-    from ltvm_pkg.deploy import splice_local_sh_block
-
-    lustre_dir = lustre_libdir(os_family)
-    cfg_path = f"{lustre_dir}/tests/cfg/local.sh"
-    script = (
-        f"mkdir -p {lustre_dir}/tests/cfg && t=$(mktemp) && cat > $t && "
-        + splice_local_sh_block(
-            cfg_path, "$t", CLUSTER_BLOCK_BEGIN, CLUSTER_BLOCK_END
-        )
-        + "; rc=$?; rm -f $t; exit $rc"
-    )
-    from ltvm_pkg.deploy import step_timeout
-
-    try:
-        r = run_ssh(node_ip, script, step_timeout(), stdin=local_sh)
-    except subprocess.TimeoutExpired as e:
-        # Don't propagate out of the parallel executor; the caller checks
-        # the returncode field and reports per-node failures.  Without
-        # this catch, one stalled node tracebacks out of future.result()
-        # and aborts the cluster config rollout mid-flight.
-        return node_name, 1, f"timed out after {e.timeout}s writing {cfg_path}"
-    combined = r.stdout
-    if r.stderr:
-        combined = combined + r.stderr if combined else r.stderr
-    return node_name, r.returncode, combined.rstrip("\n")
+    """Put the cluster block into a node's cfg/local.sh, which a node that
+    has no Lustre yet lacks."""
+    mkdir = f"mkdir -p {lustre_libdir(os_family)}/tests/cfg; "
+    write_local_sh(node_ip, os_family, {local_sh.CLUSTER: block}, before=mkdir)
+    return node_name, 0, ""
 
 
 # rocky10 images built before their Dockerfile took pdsh from epel-10
@@ -1831,8 +1387,6 @@ def _install_guest_helpers(
     node drives the suite, and $ZPOOL on the servers.  Returns
     (node_name, returncode, output).
     """
-    from ltvm_pkg.deploy import step_timeout
-
     for dest, src in GUEST_HELPERS.items():
         try:
             r = run_ssh(
@@ -1966,8 +1520,6 @@ def _write_cluster_hosts(
     node_name: str, node_ip: str, block: str
 ) -> tuple[str, int, str]:
     """Put the cluster's hosts block into one node's /etc/hosts."""
-    from ltvm_pkg.deploy import step_timeout
-
     try:
         r = run_ssh(node_ip, _GUEST_HOSTS_SCRIPT, step_timeout(), stdin=block)
     except subprocess.TimeoutExpired as e:
@@ -2233,26 +1785,34 @@ def _configure_cluster(
     mdt_placement: str | None,
     prune: bool,
     fstypes: dict[str, str] | None = None,
+    ram_osts: int = 0,
+    ram_ost_size_gb: int = 32,
+    ram_mdt: bool = False,
+    was: ClusterInfo | None = None,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
-    Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
-    the Lustre directory links and every node's cluster block, then the
-    record.  *ost_count* and *mdt_placement* are None to keep those of the
-    last deploy."""
+    Lustre they hold: OSTs in files or RAM, /etc/hosts, pdsh, the guest
+    helpers, the Lustre directory links and every node's cluster block,
+    then the record.  *ost_count* and *mdt_placement* are None to keep
+    those of the last deploy; targets in RAM are for this one only.  *was*
+    is the cluster as its record has it, if *cluster* is not."""
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
-    was = replace(cluster)
+    was = was or replace(cluster)
     cluster.ip_family = ip_family
     cluster.fstype, cluster.fstypes = fstype, fstypes or {}
     if mdt_placement is not None:
         cluster.mdt_placement = (
             "" if mdt_placement == MDT_PLACEMENTS[0] else mdt_placement
         )
+    if ost_count is None and cluster.ram:
+        ost_count = 0
     # Also when going back to 0, to remove the files.
     plan_files = bool(cluster.ost_count) or ost_count is not None
-    if ost_count is not None:
-        cluster.ost_count = ost_count
+    cluster.ram = bool(ram_osts)
+    if ram_osts or ost_count is not None:
+        cluster.ost_count = ram_osts or ost_count or 0
     disk_sizes = {}
     ost_pi = {}
     for node in nodes:
@@ -2271,21 +1831,23 @@ def _configure_cluster(
         cluster.fstypes.get("ost", fstype) != "ldiskfs" or cluster.ost_count
     ):
         die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
-    ssh_opts = SSH_OPTS
     try:
         node_ips = {node.name: VMInfo.load(node.name).ip for node in nodes}
     except VMNotFound as e:
         die(f"cluster node missing: {e}")
     ssh_hosts = {name: _node_ssh(name, ip) for name, ip in node_ips.items()}
-    ost_files = None
-    if plan_files:
-        ost_files = plan_ost_files(
-            cluster,
-            cluster.ost_count,
-            ssh_hosts,
-            disk_sizes,
-            prune=prune,
-        )
+    plan = None
+    mdts = len(cluster.mdt_hosts()) if ram_mdt else 0
+    count = cluster.ost_count
+    try:
+        if ram_osts:
+            plan = plan_ram(cluster, ssh_hosts, count, ram_ost_size_gb, mdts)
+        elif plan_files:
+            plan = plan_ost_files(
+                cluster, count, ssh_hosts, disk_sizes, prune=prune
+            )
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        die(str(e))
     # Again on every deploy: a cluster made before create wrote it, or a
     # node whose write failed then, gets it here.
     failed_hosts = _distribute_cluster_hosts(cluster.name, nodes, node_ips)
@@ -2318,27 +1880,26 @@ def _configure_cluster(
     failed_links = _link_lustre_libdirs(nodes, ssh_hosts, node_families)
     if failed_links:
         die(f"Lustre directory links failed for: {', '.join(failed_links)}")
-    local_sh = generate_local_sh(
+    block = generate_local_sh(
         cluster,
         os_family=os_family,
         fstype=fstype,
         lnet=lnet,
         disk_sizes=disk_sizes,
         ost_count=cluster.ost_count,
-        ost_files=ost_files,
+        plan=plan,
         shared_nfs=_setup_shared_nfs(cluster, node_ips),
-        **({"ost_pi": ost_pi} if ost_pi else {}),
-        **({"fstypes": cluster.fstypes} if cluster.fstypes else {}),
+        ost_pi=ost_pi,
+        fstypes=cluster.fstypes,
     )
     print("\n--- Distributing cluster config (local.sh)...")
-    print(local_sh)
+    print(block)
     failed_sh = _parallel_cluster_op(
         nodes,
         lambda node: _write_cluster_local_sh(
             node.name,
             ssh_hosts[node.name],
-            local_sh,
-            ssh_opts,
+            block,
             node_families[node.name],
         ),
         success_verb="local.sh written",

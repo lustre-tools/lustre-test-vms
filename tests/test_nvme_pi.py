@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from ltvm_pkg import deploy, mem_snapshot, nvme_pi, qemu_run
+from ltvm_pkg import local_sh, mem_snapshot, nvme_pi, qemu_run
 from ltvm_pkg.vm_state import VMInfo
 
 
@@ -55,7 +56,7 @@ def test_guest_osts_follow_controller_serials() -> None:
         ost_disks=2,
         ost_pi="mixed",
     )
-    script = deploy.test_disks_script(1, 2, 0, "rhel", pi_vm=vm)
+    script = local_sh.disks_block(vm)
     assert "MDSDEV1=/dev/vdb" in script
     assert "OSTDEV1=/dev/vdc" not in script
     for n, interval in [(1, 4096), (2, 512)]:
@@ -66,7 +67,7 @@ def test_guest_osts_follow_controller_serials() -> None:
         )
         assert f"LTVM_PI_INTERVAL[{n}]={interval}" in script
     assert "FLAKEY=false" in script
-    assert "FLAKEY" not in deploy.test_disks_script(1, 2, 0, "rhel")
+    assert "FLAKEY" not in local_sh.disks_block(replace(vm, ost_pi=""))
 
 
 @pytest.mark.parametrize(
