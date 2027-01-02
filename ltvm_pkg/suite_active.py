@@ -18,7 +18,8 @@ def active_run_check() -> str:
 for other in {SUITE_ROOT}/*/pid; do
     [[ -f $other ]] || continue
     read -r other_pid < "$other" || continue
-    [[ $other_pid =~ ^[0-9]+$ ]] || continue
+    # Most runs are over, and a grep for each would take 2 ms.
+    [[ $other_pid =~ ^[0-9]+$ && -d /proc/$other_pid ]] || continue
     if grep -aqF "${{other%/pid}}/run.sh" "/proc/$other_pid/cmdline" 2>/dev/null; then
         run=${{other%/pid}}
         echo "a suite is running on this VM: ${{run##*/}}" >&2
