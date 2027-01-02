@@ -61,7 +61,8 @@ later; see [What the guest boots with](#what-the-guest-boots-with).
 Where the VM's setting cannot be followed, a command runs on ordinary
 time and prints one note that says why: the VM joined a cluster, a suite
 is running on it, or the module cannot be built. Only an explicit
-`--timewarp` is an error there.
+`--timewarp` is an error there. `suite run` turns the clock on for a moment
+first, to find out.
 
 ## What it gains
 

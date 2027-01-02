@@ -2491,8 +2491,9 @@ def _run_suite(args: argparse.Namespace) -> int:
     t = resolve_target(args.target)
     budget = getattr(args, "timewarp_budget", None)
     census = getattr(args, "wait_census", False)
-    timewarp = _run_warped(t, args, census)
-    require_free(t, args.suite, env, timewarp)
+    warp = _run_warped(t, args, census)
+    require_free(t, args.suite, env, bool(warp and warp.asked))
+    timewarp = warp is not None and _clock_goes_on(warp)
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
     if timewarp:
         run_id += TIMEWARP_RUN_SUFFIX
@@ -2653,25 +2654,40 @@ def _run_suite(args: argparse.Namespace) -> int:
         raise
 
 
-def _run_warped(t: SuiteTarget, args: argparse.Namespace, census: bool) -> bool:
-    """Whether a run on *t* is to skip its idle time: what the option says,
-    and without one what the VM is set to."""
+def _run_warped(
+    t: SuiteTarget, args: argparse.Namespace, census: bool
+) -> timewarp.Timewarp | None:
+    """What a run on *t* is to have of timewarp: what the option says, and
+    without one what the VM is set to."""
     asked = getattr(args, "timewarp", None)
     if t.kind != "vm":
         if asked:
             die(timewarp_nodes.refusal("a cluster"))
-        return False
+        return None
     if asked and census:
         die("--wait-census cannot be used with --timewarp")
     warp = timewarp.Timewarp.of(args, t.name, any_vm=True)
-    if warp is None or warp.asked:
-        return bool(warp)
-    if census:
+    if warp and census:
         warp.give_up("--wait-census cannot time it")
+        return None
+    return warp
+
+
+def _clock_goes_on(warp: timewarp.Timewarp) -> bool:
+    """Whether the run is to skip idle time.  One that only follows its VM's
+    setting is to run on ordinary time where the guest cannot, which a suite
+    would find out when it is too late, so a command tries it first."""
+    if warp.asked:
+        return True
+    try:
+        if warp.run("true", 60) is None:
+            return False
+    except subprocess.TimeoutExpired:
+        warp.give_up("it took more than a minute to turn on")
         return False
     print(
-        f"note: timewarp is on for {t.name}, so this run skips its idle "
-        "time; --no-timewarp is ordinary time",
+        f"note: timewarp is on for {warp.vm.name}, so this run skips its "
+        "idle time; --no-timewarp is ordinary time",
         file=sys.stderr,
     )
     return True

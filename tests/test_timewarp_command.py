@@ -799,8 +799,8 @@ def test_suite_run_follows_it(
     args = _args("suite", "run", "v", "sanity")
     assert not suite_run._run_warped(t, args, False)
     vm.timewarp = True
-    assert suite_run._run_warped(t, args, False)
-    assert "--no-timewarp is ordinary time" in capsys.readouterr().err
+    warp = suite_run._run_warped(t, args, False)
+    assert warp and not warp.asked
     assert not suite_run._run_warped(t, args, True)
     assert "--wait-census" in capsys.readouterr().err
     cluster = suite_run.SuiteTarget("c", "cluster", "v", ["v", "w"])
@@ -808,7 +808,34 @@ def test_suite_run_follows_it(
     # It does on a VM that was not created for it, as it always has.
     vm.kernel_args = ""
     args.timewarp = True
-    assert suite_run._run_warped(t, args, False)
+    warp = suite_run._run_warped(t, args, False)
+    assert warp and warp.asked
     assert "it skips less" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         suite_run._run_warped(cluster, args, False)
+
+
+def test_a_suite_runs_on_ordinary_time_where_the_guest_refuses(
+    vm: VMInfo,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """If it only follows the VM's setting.  A suite that has started with
+    the clock could not go on without it."""
+    ok = timewarp_module.Ran(subprocess.CompletedProcess("true", 0, "", ""))
+    run = Mock(return_value=ok)
+    monkeypatch.setattr(timewarp, "run", run)
+    assert suite_run._clock_goes_on(timewarp.Timewarp(vm, asked=False))
+    assert "--no-timewarp is ordinary time" in capsys.readouterr().err
+    for refusal, why in (
+        (timewarp_module.NotOn("cannot mask chronyd"), "cannot mask chronyd"),
+        (subprocess.TimeoutExpired("true", 60), "more than a minute"),
+    ):
+        run.side_effect = refusal
+        follows = timewarp.Timewarp(vm, asked=False)
+        assert not suite_run._clock_goes_on(follows)
+        assert why in capsys.readouterr().err
+    # By the option it is not tried: the run fails, and says why.
+    run.reset_mock()
+    assert suite_run._clock_goes_on(timewarp.Timewarp(vm, asked=True))
+    run.assert_not_called()
