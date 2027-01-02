@@ -810,7 +810,13 @@ def _check(
     said = _each([n.name for n in nodes], ask)
     # An MGT that is not MDT0 is a target too.
     want = targets + int(c.mgs_node().own_mgt)
-    mounted = {n.name: said[n.name][0].targets for n in nodes if n.is_server}
+    # Without an OSS the framework has its OSTs on the node it runs on, which
+    # is a client.
+    mounted = {
+        n.name: said[n.name][0].targets
+        for n in nodes
+        if n.is_server or said[n.name][0].targets
+    }
     problems = []
     if sum(mounted.values()) < want:
         per_node = ", ".join(f"{k} {v}" for k, v in sorted(mounted.items()))

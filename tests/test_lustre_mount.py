@@ -946,6 +946,23 @@ class TestTheMountIsChecked:
         err = capsys.readouterr().err
         assert "2 of 3 targets" in err and "co1-oss 1" in err
 
+    def test_the_osts_of_a_cluster_without_an_oss(
+        self, guests: Guests, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Regression: they are on the client, and were taken for lost."""
+        nodes = [
+            {"name": "co1-mds", "roles": ["mgs", "mds"], "mdt_disks": 1},
+            {"name": "co1-cli", "roles": ["client"]},
+        ]
+        ClusterInfo("co1", nodes).save()
+        guests.counts = "targets 1 2\nbackends ldiskfs"
+        guests.mounted |= {"co1-mds": "1 0", "co1-cli": "2 1"}
+        assert command("cluster", "llmount", "co1") == 0
+        guests.mounted["co1-cli"] = "1 1"
+        assert command("cluster", "llmount", "co1") == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "2 of 3 targets are mounted (co1-cli 1, co1-mds 1)" in err
+
     def test_an_mgt_of_its_own_is_a_target(
         self, guests: Guests, capsys: pytest.CaptureFixture[str]
     ) -> None:
