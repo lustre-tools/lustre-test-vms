@@ -476,6 +476,45 @@ def _bash(script: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="needs /proc")
+@pytest.mark.parametrize(
+    "empty, pid, what, found",
+    [
+        (0, "$$", "ours", True),
+        # It was becoming another program.
+        (3, "$$", "ours", True),
+        (3, "$$", "another", False),
+        # A zombie, or a thread of the kernel.
+        (999, "$$", "ours", False),
+        (0, "99999999", "ours", False),
+        # No pid on file: this would be the kernel's command line.
+        (0, "", "ours", False),
+    ],
+)
+def test_a_process_that_execs_still_runs(
+    empty: int, pid: str, what: str, found: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "left").write_text("x" * empty)
+    script = f"""\
+tr() {{
+    left=$(< {tmp_path}/left)
+    [[ $left ]] || {{ command tr "$@"; return; }}
+    echo -n "${{left#x}}" > {tmp_path}/left
+}}
+sleep() {{ :; }}
+if {suite_active.runs(pid, '"$what"')}; then echo yes; else echo no; fi
+"""
+    r = subprocess.run(
+        ["bash", "-c", script, "ours"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        # Not in the script, which is on the command line too.
+        env={**os.environ, "what": what},
+    )
+    assert (r.stdout, r.stderr) == ("yes\n" if found else "no\n", "")
+
+
 def _left(
     top: Path, where: str = "ltvm-timewarp.py", clean: bool = True
 ) -> None:

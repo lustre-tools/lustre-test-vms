@@ -37,7 +37,7 @@ from typing import IO, TYPE_CHECKING, Any
 
 from . import interrupts, remote_host, timewarp_nodes
 from .processes import is_macos, is_running
-from .suite_active import active_run_check
+from .suite_active import active_run_check, runs
 from .vm_net import run_ssh
 from .vm_state import VMInfo, accel_for
 
@@ -573,7 +573,7 @@ class _Job:
         wrote is whole once it is done."""
         return f"""\
 cd {self.dir} 2>/dev/null || {{ echo 'state gone'; exit 0; }}
-if [[ ! -s done ]] && ! grep -aqsF {self.dir} "/proc/$(<pid)/cmdline"; then
+if [[ ! -s done ]] && ! {runs("$(<pid)", self.dir)}; then
     [[ -s done ]] || echo 'state gone'
 fi
 [[ -s done ]] && ended="$(<done)"
@@ -730,7 +730,7 @@ done
         if self.rc is not None or self._down():
             return
         kill = f"""\
-if pid=$(cat {self.dir}/pid 2>/dev/null) && grep -aqsF {self.dir} "/proc/$pid/cmdline"; then
+if pid=$(cat {self.dir}/pid 2>/dev/null) && {runs("$pid", self.dir)}; then
     for ((i = 0; i < 150; i++)); do
         [[ -e {self.dir}/done || ! -e /proc/$pid ]] && break
         # Again, as it does not listen while it starts guest.py.

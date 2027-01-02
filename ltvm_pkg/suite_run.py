@@ -70,7 +70,7 @@ from . import (
 )
 from .mount_check import DROP_PAGE_CACHE
 from .processes import die
-from .suite_active import SUITE_ROOT, active_run_check
+from .suite_active import SUITE_ROOT, active_run_check, runs
 from .suite_nested import only_var
 from .timewarp import clock_stats, guard_tripped, stop_script, unpack
 from .vm_net import (
@@ -870,8 +870,7 @@ for id in {ids}; do
 	rc=$(cat "$id/done" 2>/dev/null)
 	pid=$(cat "$id/pid" 2>/dev/null)
 	alive=0
-	[[ -n $pid ]] && grep -aqF "/$id/run.sh" "/proc/$pid/cmdline" \\
-		2>/dev/null && alive=1
+	[[ -n $pid ]] && {runs("$pid", '"/$id/run.sh"')} && alive=1
 	# run.sh may have written done and exited since rc was read
 	(( alive )) || rc=$(cat "$id/done" 2>/dev/null)
 	line=$(grep -a '^== ' "$id/out" 2>/dev/null | tail -1 | tr '\\t' ' ')
@@ -2244,9 +2243,7 @@ def mdt_skip_note(t: SuiteTarget, suite: str, env: list[str]) -> str | None:
 
 def _live_run(run_id: str) -> str:
     script = shlex.quote(f"/{run_id}/run.sh")
-    return (
-        f'[[ -n $pid ]] && grep -aqF {script} "/proc/$pid/cmdline" 2>/dev/null'
-    )
+    return f"[[ -n $pid ]] && {runs('$pid', script)}"
 
 
 def kill_command(run_id: str) -> str:
