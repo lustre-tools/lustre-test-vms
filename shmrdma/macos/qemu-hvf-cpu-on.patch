@@ -1,0 +1,47 @@
+hvf: arm: let a vCPU that was switched off start again
+
+After a guest has switched a vCPU off and on again (PSCI CPU_OFF, then
+CPU_ON), the vCPU goes on after its CPU_OFF call in place of starting at
+the address CPU_ON gave.  CPU_ON resets QEMU's copy of the registers,
+but QEMU writes that copy to HVF only while vcpu_dirty is set.  Since
+2a425aae0b5 ("target/arm: ensure PSCI register updates are flushed"),
+first released in 10.2.0, each exit ends by clearing it, CPU_OFF's too.
+
+Take the registers over from the accelerator before the reset, which
+marks QEMU's copy as the one that counts.  The first CPU_ON after a
+reset works without this, as a system reset marks it as well.
+
+diff --git a/target/arm/arm-powerctl.c b/target/arm/arm-powerctl.c
+index ef14a1f8a..c1deb294d 100644
+--- a/target/arm/arm-powerctl.c
++++ b/target/arm/arm-powerctl.c
+@@ -15,6 +15,7 @@
+ #include "arm-powerctl.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
++#include "system/hw_accel.h"
+ #include "system/tcg.h"
+ #include "target/arm/multiprocessing.h"
+ #include "trace.h"
+@@ -59,7 +60,12 @@ static void arm_set_cpu_on_async_work(CPUState *target_cpu_state,
+     ARMCPU *target_cpu = ARM_CPU(target_cpu_state);
+     struct CpuOnInfo *info = (struct CpuOnInfo *) data.host_ptr;
+ 
+-    /* Initialize the cpu we are turning on */
++    /*
++     * Initialize the cpu we are turning on.  If it ran before, the
++     * accelerator has its registers: take them over first, or what is set
++     * here is lost and the cpu goes on after its CPU_OFF call.
++     */
++    cpu_synchronize_state(target_cpu_state);
+     cpu_reset(target_cpu_state);
+     arm_emulate_firmware_reset(target_cpu_state, info->target_el);
+     target_cpu_state->halted = 0;
+@@ -188,6 +194,7 @@ static void arm_set_cpu_on_and_reset_async_work(CPUState *target_cpu_state,
+     ARMCPU *target_cpu = ARM_CPU(target_cpu_state);
+ 
+     /* Initialize the cpu we are turning on */
++    cpu_synchronize_state(target_cpu_state);
+     cpu_reset(target_cpu_state);
+     target_cpu_state->halted = 0;
+ 

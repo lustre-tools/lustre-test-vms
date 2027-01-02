@@ -28,6 +28,7 @@ History:
   13: back to QEMU 11.2.0-2 on macOS (11 and 12 were withdrawn).
   14: vm.max_map_count raised for forked guests, now and at boot.
   15: QEMU 11.2.0-3 on Linux and macOS, and libaio on Linux.
+  16: QEMU 11.2.0-4 on macOS, where a guest can switch a vCPU off and on.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ from typing import Any, NamedTuple
 
 log = logging.getLogger(__name__)
 
-HOST_SETUP_VERSION = 15
+HOST_SETUP_VERSION = 16
 
 NOTICE_INTERVAL = timedelta(hours=24)
 

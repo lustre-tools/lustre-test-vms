@@ -162,6 +162,11 @@ with the Windows series.
   A candidate, not yet assessed.
 - `shmrdma/macos/qemu-migration-zero-pages.patch` and
   `qemu-hvf-release-ram.patch`: not assessed.
+- `shmrdma/macos/qemu-hvf-cpu-on.patch`: a bug fix for HVF on arm64. A
+  vCPU that the guest switches off and on again (PSCI CPU_OFF, CPU_ON)
+  goes on after its CPU_OFF call, and a Linux guest stops with "kernel
+  BUG at arch/arm64/kernel/smp.c". Plain QEMU has had it since 10.2.0. A
+  candidate that stands on its own.
 - `scripts/qemu/`, applied to the Linux build in the order of the
   numbers:
   - `0001-virtio-balloon-reclaim-private-file-RAM.patch`: gives a forked
