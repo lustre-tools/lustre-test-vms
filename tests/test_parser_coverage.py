@@ -719,6 +719,11 @@ class TestCmdCreateIdempotence:
                     arch="aarch64",
                 ),
             ),
+            # It asks for more memory than a small host has.
+            patch(
+                "ltvm_pkg.vm_create.room_for",
+                lambda *a, **kw: contextlib.nullcontext(),
+            ),
             patch("ltvm_pkg.vm_create.launch_together"),
             patch("ltvm_pkg.vm_create.kill_qemu"),
             patch("ltvm_pkg.vm_commands.kill_qemu"),
