@@ -160,6 +160,12 @@ periodic` in /etc/ltvm.conf gives x86_64 KVM guests `nohz=off`
 tick but let `ltvm vm timewarp` turn the VM on later
 (`timewarp.default_boot_args`; [docs/TIMEWARP.md](../TIMEWARP.md)).
 
+Every guest boots with `kfence.deferrable=1` (`qemu_run.KFENCE_ARGS`).
+KFENCE, the kernel's sampling check for bad memory accesses, otherwise wakes
+an idle CPU 10 times a second, and a command with `--timewarp` has to stop at
+each of those timers.  It still samples while the guest runs something.
+`--kernel-args kfence.deferrable=0` puts the timer back for one VM.
+
 ## Guest clock
 
 An x86_64 KVM guest boots with `clocksource=tsc tsc=reliable` when the

@@ -37,7 +37,7 @@ from ltvm_pkg import (
     vm_state,
 )
 from ltvm_pkg.nic_spec import NicSpec
-from ltvm_pkg.qemu_run import NMI_PANIC_ARGS
+from ltvm_pkg.qemu_run import KFENCE_ARGS, NMI_PANIC_ARGS
 from ltvm_pkg.vm_state import VMInfo
 
 # tests/conftest.py stubs these for every test; here are the real ones.
@@ -88,7 +88,7 @@ def tmp_vmdir(tmp_path: Path) -> Path:
 
 def _x86_args() -> str:
     """What ltvm appends for an x86_64 guest by default."""
-    return NMI_PANIC_ARGS
+    return NMI_PANIC_ARGS + KFENCE_ARGS
 
 
 def _site_tick(
@@ -860,7 +860,7 @@ class TestLaunchQemuCommand:
         vm.kernel_args = "user=1"
         args = qemu_run._boot_args(vm, " clock=1", " memory=1 other=1")
         assert args.endswith(
-            f"{NMI_PANIC_ARGS} clock=1 quiet memory=1 other=1 user=1"
+            f"{NMI_PANIC_ARGS}{KFENCE_ARGS} clock=1 quiet memory=1 other=1 user=1"
         )
 
     def test_aarch64_gets_no_tick_args(self, tmp_vmdir: Path) -> None:
