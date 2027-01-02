@@ -29,6 +29,7 @@ MORE: dict[str, list[list[str]]] = {
     "vm snapshot": [["t"], ["--list"], ["t", "--memory"], ["--delete", "t"]],
     "vm restore": [["t"], [], ["t", "--memory"]],
     "vm link": [[], ["eth1", "down"]],
+    "vm timewarp": [[], ["off"]],
     "cluster deploy": [["--image-lustre"]],
     "cluster exec": [["oss", "true"]],
     "cluster ssh": [["oss"]],
@@ -56,7 +57,7 @@ RAW = {"vm record"}
 # They only read.
 ANYONE_MAY = {
     *("vm console-log", "vm power", "vm record", "vm link", "export"),
-    *("vm snapshot --list", "vm restore"),
+    *("vm snapshot --list", "vm restore", "vm timewarp"),
     *("cluster status", "cluster ssh oss"),
     *("cluster snapshot --list", "cluster restore"),
     *("suite status", "suite collect r1"),

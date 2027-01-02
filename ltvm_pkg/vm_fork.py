@@ -1085,7 +1085,11 @@ def freeze(
         manifest = {
             "key": key,
             "boot_args": boot_args,
-            "sources": [asdict(vm) for vm in vms],
+            # A fork starts with timewarp off: what makes it decides.
+            "sources": [
+                {k: v for k, v in asdict(vm).items() if k != "timewarp"}
+                for vm in vms
+            ],
             "budgets": budgets,
             "cluster": asdict(cluster) if cluster else None,
             "mount_base": mount_base,

@@ -830,22 +830,12 @@ def say(text: str) -> None:
     print(f"ltvm timewarp: {text}", file=sys.stderr, flush=True)
 
 
-def announce(directory: Path) -> None:
+def announce(run_id: str) -> None:
     """Tell the host that a command has ended, on the serial console: it
     reads that without a connection, which would hold the clock.  At
-    "critical", which a guest booted with a low loglevel= prints too.
-
-    What a process writes to the console can end up within the line, so
-    it is said again unless the host comes."""
-    for wait in (0.5, 1, 2, 0):
-        with suppress(OSError):
-            KMSG.write_text(f"<2>ltvm: timewarp {directory.name} ended\n")
-        end = time.monotonic() + wait
-        while time.monotonic() < end:
-            # The host makes the one and a later command removes the other.
-            if (directory / "seen").exists() or not directory.exists():
-                return
-            time.sleep(0.05)
+    "critical", which a guest booted with a low loglevel= prints too."""
+    with suppress(OSError):
+        KMSG.write_text(f"<2>ltvm: timewarp {run_id} ended\n")
 
 
 def main(argv: list[str]) -> int:
@@ -872,7 +862,7 @@ def main(argv: list[str]) -> int:
     unlock()
     (root / "done").write_text(f"rc={rc}\n")
     if limit is not None:
-        announce(root)
+        announce(root.name)
     return rc
 
 

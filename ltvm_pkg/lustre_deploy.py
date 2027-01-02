@@ -157,7 +157,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
         lustre_mount.after_deploy(c, a, os_family, warp)
     if a.json:
         doc = _document(c, a, o, builds, shipments, versions)
-        if warp:
+        if warp and warp.ran:
             doc["timewarp"] = warp.record()
         print(json.dumps(doc, indent=2))
     return 0

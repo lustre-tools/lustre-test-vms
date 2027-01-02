@@ -2489,15 +2489,9 @@ def _run_suite(args: argparse.Namespace) -> int:
     require = (asked or suite_require.DEFAULT_MODE) if sel else None
 
     t = resolve_target(args.target)
-    timewarp = getattr(args, "timewarp", False)
     budget = getattr(args, "timewarp_budget", None)
-    if budget is not None and not timewarp:
-        die("--timewarp-budget needs --timewarp")
-    if timewarp and t.kind != "vm":
-        die(timewarp_nodes.refusal("a cluster"))
     census = getattr(args, "wait_census", False)
-    if census and timewarp:
-        die("--wait-census cannot be used with --timewarp")
+    timewarp = _run_warped(t, args, census)
     require_free(t, args.suite, env, timewarp)
     run_id = time.strftime(f"{args.suite}-%Y%m%d-%H%M%S")
     if timewarp:
@@ -2657,6 +2651,30 @@ def _run_suite(args: argparse.Namespace) -> int:
         if timewarp:
             stop_clock(t.exec_node, run_id)
         raise
+
+
+def _run_warped(t: SuiteTarget, args: argparse.Namespace, census: bool) -> bool:
+    """Whether a run on *t* is to skip its idle time: what the option says,
+    and without one what the VM is set to."""
+    asked = getattr(args, "timewarp", None)
+    if t.kind != "vm":
+        if asked:
+            die(timewarp_nodes.refusal("a cluster"))
+        return False
+    if asked and census:
+        die("--wait-census cannot be used with --timewarp")
+    warp = timewarp.Timewarp.of(args, t.name, any_vm=True)
+    if warp is None or warp.asked:
+        return bool(warp)
+    if census:
+        warp.give_up("--wait-census cannot time it")
+        return False
+    print(
+        f"note: timewarp is on for {t.name}, so this run skips its idle "
+        "time; --no-timewarp is ordinary time",
+        file=sys.stderr,
+    )
+    return True
 
 
 def stop_clock(node: str, run_id: str) -> bool:

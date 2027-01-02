@@ -107,7 +107,7 @@ def reset_lines(d: str, prepare: list[str]) -> list[str]:
 # ended may have left the date ahead, which stops nobody.
 NOT_ON = f"""\
 if [[ -e {LOCK} ]] && ! flock -n {LOCK} true; then
-    echo 'a command or a suite is running on this VM with --timewarp: wait until it ends' >&2
+    echo 'a command or a suite is running on this VM with timewarp: wait until it ends' >&2
     exit 125
 fi
 """
@@ -142,7 +142,7 @@ if [[ -e {STATE} ]]; then (
     done
     [[ -e {STATE} ]] || (( ltvm_ahead == 0 )) ||
         printf "note: the guest's date was %ss ahead since a command with %s\\n" \\
-            "$ltvm_ahead" "--timewarp, and is right again" >&2
+            "$ltvm_ahead" "timewarp, and is right again" >&2
 ) 9>&- || :; fi
 """
 
@@ -177,6 +177,15 @@ def tickless_args(args: str) -> str:
     if not arm and "no-kvmapf" not in args.split():
         args = f"{args} no-kvmapf"
     return args
+
+
+def capable(vm: VMInfo) -> bool:
+    """Whether *vm* boots with what tickless_args() adds: its clock can then
+    make long jumps, and the module loads."""
+    modes = dict(a.split("=", 1) for a in vm.kernel_args.split() if "=" in a)
+    return modes.get("nohz") == "on" and (
+        vm.arch != "x86_64" or modes.get("ibt") == "off"
+    )
 
 
 X86_TARGETS = (
@@ -345,6 +354,11 @@ class _Stream:
 
     def add(self, data: bytes, last: bool = False) -> None:
         self.size += len(data)
+        if raw := getattr(self.sink, "buffer", None):
+            # As ssh would pass it on, text or not.
+            raw.write(data)
+            raw.flush()
+            return
         text = self._decoder.decode(data, last)
         if self.sink is None:
             self.text += text

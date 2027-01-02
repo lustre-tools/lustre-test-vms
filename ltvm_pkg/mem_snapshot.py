@@ -148,7 +148,8 @@ def config_of(vm: VMInfo) -> dict[str, Any]:
     """The fields of *vm* a restore needs unchanged, as JSON values."""
     out: dict[str, Any] = {}
     for f in dataclasses.fields(VMInfo):
-        if f.name in _VOLATILE:
+        # Whether commands use timewarp stays as it is, whatever is restored.
+        if f.name in _VOLATILE or f.name == "timewarp":
             continue
         value = getattr(vm, f.name)
         if f.name == "nics":

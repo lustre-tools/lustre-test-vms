@@ -2633,6 +2633,7 @@ def test_detached_timewarp_collect_infers_mode(
     monkeypatch.setattr(suite_run.vm_claim, "require_all", lambda *a: None)
     monkeypatch.setattr(suite_run, "_require_up", lambda *a: None)
     monkeypatch.setattr(suite_run, "start", Mock())
+    monkeypatch.setattr(suite_run, "_run_warped", lambda *a: True)
     assert suite_run.cmd_suite_run(_run_args(timewarp=True)) == 0
     output = capsys.readouterr()
     run_id = output.out.strip()

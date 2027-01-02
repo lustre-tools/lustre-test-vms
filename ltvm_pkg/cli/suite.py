@@ -836,6 +836,7 @@ def _add_queue_parser(
             _WARP_LIMITED,
             ".  Jobs on clusters, or on a guest without the module, run in "
             "ordinary time",
+            follows=False,
         ),
     )
     sqp.add_argument(
@@ -1246,7 +1247,9 @@ def _add_flake_parser(
         help="Environment for auster (repeatable)",
     )
     sfp.add_argument("--slow", action="store_true", help="SLOW=yes")
-    add_options(sfp, timewarp.options("the iterations", _WARP_LIMITED))
+    add_options(
+        sfp, timewarp.options("the iterations", _WARP_LIMITED, follows=False)
+    )
     sfp.add_argument(
         "--short-timeouts",
         dest="short_timeouts",

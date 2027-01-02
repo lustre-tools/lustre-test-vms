@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import getpass
 import io
 import json
 import os
 import re
+import select
 import shlex
 import stat
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 from collections import Counter
@@ -843,12 +847,7 @@ def _asked_and_has(
     if name == "backend":
         return asked, whpx_create.name_of(vm.backend)
     if name == "timewarp":
-        from .timewarp import boot_args
-
-        try:
-            return asked, boot_args(vm.kernel_args) == vm.kernel_args
-        except ValueError:
-            return asked, False
+        return asked, vm.timewarp
     return asked, has
 
 
@@ -906,6 +905,9 @@ def _warn_ignored_resource_flags(
             f"  `ltvm vm reimage {vm.name} {shlex.join(words)}` gives it a "
             f"new root disk and keeps its data disks"
         )
+    if "--timewarp" in fixed and not timewarp.why_not(vm):
+        fixed.remove("--timewarp")
+        lines.append(f"  `ltvm vm timewarp {vm.name} on` turns it on")
     if fixed:
         lines.append(
             f"  {', '.join(fixed)}: fixed at create time; "
@@ -2333,6 +2335,7 @@ def cmd_list(args: argparse.Namespace) -> None:
                 "kdump": vm.kdump,
                 # held only while QEMU runs
                 "pin_cpus": vm.pin_cpus if status == "running" else "",
+                "timewarp": vm.timewarp,
                 "l3_bind": vm.l3_bind,
                 "l3_cpus": vm.l3_cpus if status == "running" else "",
                 "mdt_disks": vm.mdt_disks,
@@ -2460,6 +2463,8 @@ def cmd_list(args: argparse.Namespace) -> None:
                 cluster += " whpx"
             elif e.get("no_ksm"):
                 cluster += " no-ksm"
+            if e.get("timewarp"):
+                cluster += " timewarp"
             if e.get("pin_cpus"):
                 cluster += f" pinned={e['pin_cpus']}"
             if e.get("l3_cpus"):
@@ -2760,6 +2765,10 @@ def cmd_exec(args: argparse.Namespace) -> int:
     use_json = bool(getattr(args, "json", False))
     command = remote_command(args.exec_command)
     warp = timewarp.Timewarp.of(args, args.name)
+    if warp and (why := _reads_stdin(warp.asked)):
+        if warp.asked:
+            _die_on_stdout(f"--timewarp: {why}")
+        warp.give_up(why)
     r, why = exec_on(
         VMInfo.load(args.name),
         command,
@@ -2768,14 +2777,65 @@ def cmd_exec(args: argparse.Namespace) -> int:
         warp=warp,
     )
     if warp:
-        print(warp.report(), file=sys.stderr)
-        r["timewarp"] = warp.record()
+        warp.say()
+        if warp.ran:
+            r["timewarp"] = warp.record()
     if why and not (use_json and r["timed_out"]):
         _die_on_stdout(why, r["rc"])
     if use_json:
         doc = {"name": args.name, "command": command, **r}
         print(json.dumps(doc, indent=2))
     return int(r["rc"])
+
+
+def _reads_stdin(certain: bool) -> str:
+    """Why the command may need our standard input, which ssh passes on and
+    a detached command cannot have, or "".  A pipe that is open and empty
+    may yet be written to; *certain* lets that pass."""
+    try:
+        st = os.fstat(0)
+        if stat.S_ISREG(st.st_mode):
+            waiting = st.st_size > os.lseek(0, 0, os.SEEK_CUR)
+            closed = not waiting
+        elif stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+            n = struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))
+            waiting = n[0] > 0
+            # At its end it can be read, and has nothing.
+            closed = not waiting and bool(select.select([0], [], [], 0)[0])
+        else:
+            return ""
+    except (OSError, ValueError):
+        return ""
+    if closed or (certain and not waiting):
+        return ""
+    return (
+        "the command would not get its standard input (</dev/null says "
+        "that it needs none)"
+    )
+
+
+def cmd_timewarp(args: argparse.Namespace) -> int:
+    """Show or set whether commands skip a VM's idle time by themselves."""
+    vm = timewarp.one_vm(args.name)
+    why = timewarp.why_not(vm)
+    if args.state:
+        vm_claim.require(args.name, "change")
+        if args.state == "on" and why:
+            raise CommandError(why)
+        vm.update_timewarp(args.state == "on")
+    if getattr(args, "json", False):
+        doc = {
+            "name": vm.name,
+            "timewarp": vm.timewarp,
+            "capable": not why,
+            "why_not": why,
+        }
+        print(json.dumps(doc, indent=2))
+        return 0
+    print(f"{vm.name}: timewarp is {'on' if vm.timewarp else 'off'}")
+    if why:
+        print(f"  {why}")
+    return 0
 
 
 def remote_command(argv: list[str]) -> str:
@@ -2807,9 +2867,8 @@ def exec_on(
         return gave_up(EXIT_UNREACHABLE, f"VM '{vm.name}' not running")
     stream = None if use_json else sys.stdout
     try:
-        if warp:
-            r = warp.run(command, timeout, stream=stream)
-        else:
+        r = warp.run(command, timeout, stream=stream) if warp else None
+        if r is None:
             r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
     except subprocess.TimeoutExpired:
         return gave_up(EXIT_TIMEOUT, f"timeout after {timeout}s")

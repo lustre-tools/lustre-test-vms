@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 
 from ltvm_pkg.cli.shared_args import Subparsers
 from ltvm_pkg.cli.util import (
@@ -53,7 +52,7 @@ def _report(
     warp: Timewarp | None = None,
 ) -> None:
     doc = {args.kind: args.name, "action": action, "rc": rc}
-    if warp:
+    if warp and warp.ran:
         doc["timewarp"] = warp.record()
     print(json.dumps(doc))
 
@@ -83,7 +82,7 @@ def _act(args: argparse.Namespace, action: str) -> Timewarp | None:
             lustre_mount.warn_of_cluster(nodes, options.real_nids)
             lustre_mount.mount(nodes, options)
     if warp:
-        print(warp.report(), file=sys.stderr)
+        warp.say()
     return warp
 
 

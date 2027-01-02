@@ -350,6 +350,7 @@ def _checked(
         nics=list(nics),
         nvme_sizes=args.nvme_sizes,
         backend=whpx_create.backend_for(args),
+        timewarp=bool(getattr(args, "timewarp", False)),
     )
 
 

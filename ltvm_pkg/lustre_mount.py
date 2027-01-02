@@ -192,7 +192,7 @@ class _NodeWatch:
         TimeoutExpired unless it ends within the limit."""
         return self.run_all({node: command}, script, quiet=quiet)[node]
 
-    def _run_warped(self, command: str, script: str, quiet: bool) -> int:
+    def _run_warped(self, command: str, script: str, quiet: bool) -> int | None:
         assert self.warp
         r = self.warp.run(
             command,
@@ -201,7 +201,7 @@ class _NodeWatch:
             check=lambda: self.check(script),
         )
         self.check(script)
-        return r.returncode
+        return r.returncode if r else None
 
     def run_all(
         self, commands: dict[str, str], script: str, *, quiet: bool = False
@@ -214,7 +214,9 @@ class _NodeWatch:
         formatting or mounting under the next attempt."""
         if self.warp:
             ((node, command),) = commands.items()
-            return {node: self._run_warped(command, script, quiet)}
+            rc = self._run_warped(command, script, quiet)
+            if rc is not None:
+                return {node: rc}
         out = subprocess.DEVNULL if quiet else None
         failed = False
         started: dict[str, subprocess.Popen[bytes]] = {}
@@ -442,12 +444,14 @@ def before_deploy(
             "--real-nids needs --mount: only a mount shows whether this "
             "Lustre uses them"
         )
-    if getattr(args, "timewarp", False) and not args.mount:
-        die(
-            "--timewarp needs --mount or --quick-mount: nothing else of a "
-            "deploy waits for the guest"
-        )
-    return timewarp.Timewarp.of(args, c.name)
+    if not args.mount:
+        if getattr(args, "timewarp", None):
+            die(
+                "--timewarp needs --mount or --quick-mount: nothing else of "
+                "a deploy waits for the guest"
+            )
+        return None
+    return timewarp.Timewarp.of(args, c.name) if c.single else None
 
 
 # The options of a deploy that name a backend.
@@ -954,7 +958,7 @@ def after_deploy(
     else:
         _leave_unmounted(c, o)
     if warp:
-        print(warp.report(), file=sys.stderr)
+        warp.say()
 
 
 def _ask_nids(name: str, command: str) -> tuple[str, str]:

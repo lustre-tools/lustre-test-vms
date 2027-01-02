@@ -191,7 +191,10 @@ def _bisect_run_args(bp: argparse.ArgumentParser) -> None:
         help="suite queue's --short-timeouts",
     )
     add_options(
-        bp, timewarp.options("the runs", "one setup, subtest or cleanup")
+        bp,
+        timewarp.options(
+            "the runs", "one setup, subtest or cleanup", follows=False
+        ),
     )
     real_nids.OPTION.add_to(bp, cluster=False)
     bp.add_argument(
