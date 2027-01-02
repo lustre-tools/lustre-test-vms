@@ -88,8 +88,8 @@ are fixed at create time. vCPUs and memory are not: `ltvm stop`, then
 `stop` (and `cluster stop`) flushes each guest's root filesystem first;
 `--force` skips that for a guest that no longer answers.
 
-**`create --timewarp`** makes a VM whose idle time `suite run --timewarp`
-can skip, for suites that mostly wait, such as recovery-small.
+**`create --timewarp`** makes a VM whose commands skip idle time, such as
+mounts and recovery-small. Not for clusters or performance tests.
 
 VMs are disposable: a new one takes 15 to 20 seconds, usually less than
 unpicking a broken mount. `ltvm llumount <vm>` is for a VM whose logs or

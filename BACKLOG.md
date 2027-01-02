@@ -86,12 +86,6 @@ memory savers (`docs/VM_EXIT_OVERHEAD.md`).
   one-way completion signal from the guest (virtio-serial or vsock)
   avoids it.  The same channel is what timewarp for clusters needs to
   take ltvm's control traffic off the cluster network.
-- **Any command under timewarp, not only suites.**  `ltvm vm exec` runs
-  on ordinary time, and an ssh connection open for the length of the
-  command would hold the clock anyway.  `timewarp/guest.py` already takes
-  any command, so an option could start it detached and poll: short polls
-  3 s apart did not slow a run (recovery-small 138, 22 s with and
-  without), an open one did (52 s).
 - **Plan timewarp jobs by their timewarp time.**  Chunks are cut by
   ordinary durations, so under timewarp recovery chunks finish in
   minutes while sanity chunks set the tail.  Keep a second timing

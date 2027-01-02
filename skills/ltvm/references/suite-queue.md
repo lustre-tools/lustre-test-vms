@@ -186,8 +186,8 @@ dial` explains how it works and where the numbers come from.
 13, mainline or Ubuntu 26.04 server VMs, and on aarch64 Rocky 9/10 VMs on
 arm64 Linux or an Apple silicon Mac. Cluster jobs and single VMs on
 unsupported targets or with NVMe PI run in ordinary time. The option
-defaults to off. (For one VM without a queue: `ltvm create --timewarp`,
-then `ltvm suite run --timewarp`.) Try `ltvm suite queue --review
+defaults to off, whatever a VM of yours is set to. (For one VM without a
+queue: vm-options.md, "Timewarp".) Try `ltvm suite queue --review
 --subtests-key split --timewarp --lustre-tree <tree> --dry-run` to see
 the clock mode of each job. Resume keeps the planned modes. Results
 record the skipped time, and only ordinary jobs train the timing store. A

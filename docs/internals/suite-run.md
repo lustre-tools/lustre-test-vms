@@ -2,7 +2,7 @@
 
 Read this before changing `suite_run.py`, `suite_require.py`,
 `run_record.py`, `random_order.py`, `wait-census.sh`, `wait_census.py`,
-`wait_report.py`, `suite_trim.py` or `timewarp.py`.  A suite queue
+`wait_report.py`, `suite_trim.py` or `timewarp*.py`.  A suite queue
 starts, follows and collects its jobs through the same functions
 ([queue-runner.md](queue-runner.md)).
 
@@ -230,7 +230,8 @@ where it now skips 173 s.  [docs/REAL_NIDS.md](../REAL_NIDS.md).
 
 ## Timewarp: `--timewarp`
 
-`--timewarp` on `create`, `suite run` and `suite queue` (single x86_64
+`--timewarp` on `suite run` and `suite queue`, or `ltvm vm timewarp NAME
+on` for the suites of one VM (single x86_64
 Rocky 8/9/10, Debian 13, mainline or Ubuntu 26.04 server VMs, or aarch64
 Rocky 9/10 ones on arm64 Linux or macOS, off by default) skips guest
 time while every vCPU is idle and nothing is in flight, so sleeps and
@@ -238,9 +239,12 @@ recovery windows cost little wall time while the guest sees them pass in
 full.  The guest module is `timewarp/ltvm_timewarp.c`, built on first
 use against the kernel artifact's build tree and cached per user;
 `timewarp/guest.py` runs the suite under it and undoes every guest
-change afterwards.  Without the option the ordinary paths are as before,
-apart from two file tests in `/run` before a launch and one refusing an
-ordinary collection into a directory of timewarp results.
+change afterwards.  Callers ask `timewarp.py`, for suites and for the
+other commands that take the option; `timewarp_module.py` is how it is
+done, and `timewarp_nodes.py` who may not have it.  An ordinary launch
+makes two file tests in `/run`: it is refused while another command has the
+clock on, and says how far the date is ahead if an earlier one left it so.
+An ordinary collection into a directory of timewarp results is refused.
 Recovery-small ran about 5 times faster and replay-single and sanityn
 about 3.5 times, with the same results.  A hung test cannot run the
 clock away: each setup, subtest and cleanup may skip at most
