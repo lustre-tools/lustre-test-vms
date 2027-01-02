@@ -11,7 +11,8 @@ import time
 from typing import Any
 
 from . import whpx
-from .qemu_run import die, kill_qemu
+from .processes import die
+from .qemu_run import kill_qemu
 from .vm_state import VMInfo
 
 

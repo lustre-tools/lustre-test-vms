@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import disk_floor, launch_waits, queue_base, queue_share, suite_shape
-from .qemu_run import die
+from .processes import die
 from .queue_base import (
     CONTROL,
     STATE,

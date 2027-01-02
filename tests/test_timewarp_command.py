@@ -25,13 +25,13 @@ from ltvm_pkg import (
     host_dump,
     lustre_mount,
     mem_snapshot,
-    qemu_run,
     suite_active,
     suite_run,
     timewarp,
     timewarp_module,
     timewarp_nodes,
     vm_commands,
+    vm_exec,
 )
 from ltvm_pkg.vm_state import ClusterInfo, CommandError, VMInfo, load_nodes
 from tests.test_parser_coverage import ltvm
@@ -149,7 +149,7 @@ def tw(
         VMInfo, "log_path", property(lambda vm: tmp_path / "console.log")
     )
     monkeypatch.setattr(timewarp_module, "run_ssh", g.ssh)
-    monkeypatch.setattr(qemu_run, "is_running", lambda vm: True)
+    monkeypatch.setattr(timewarp_module, "is_running", lambda vm: True)
     yield g
     assert not g.running()
 
@@ -620,12 +620,10 @@ def test_exec(
     done = subprocess.CompletedProcess("", 4, "said\n", "")
     ran = timewarp_module.Ran(done, skipped=7)
     monkeypatch.setattr(timewarp, "run", lambda *a: ran)
-    monkeypatch.setattr(vm_commands, "is_running", lambda vm: True)
-    monkeypatch.setattr(
-        vm_commands, "run_ssh", Mock(side_effect=AssertionError)
-    )
+    monkeypatch.setattr(vm_exec, "is_running", lambda vm: True)
+    monkeypatch.setattr(vm_exec, "run_ssh", Mock(side_effect=AssertionError))
     args = _args("vm", "exec", "--json", "--timewarp", "v", "x")
-    assert vm_commands.cmd_exec(args) == 4
+    assert vm_exec.cmd_exec(args) == 4
     said = capsys.readouterr()
     doc = json.loads(said.out)
     assert doc["stdout"] == "said\n" and doc["timewarp"]["skipped_s"] == 7
@@ -829,10 +827,10 @@ def test_exec_falls_back(
     monkeypatch.setattr(
         timewarp, "run", Mock(side_effect=timewarp.NotOn("a suite runs"))
     )
-    monkeypatch.setattr(vm_commands, "is_running", lambda vm: True)
+    monkeypatch.setattr(vm_exec, "is_running", lambda vm: True)
     ssh = Mock(return_value=subprocess.CompletedProcess("", 6, "said", ""))
-    monkeypatch.setattr(vm_commands, "run_ssh", ssh)
-    assert vm_commands.cmd_exec(_args("vm", "exec", "--json", "v", "x")) == 6
+    monkeypatch.setattr(vm_exec, "run_ssh", ssh)
+    assert vm_exec.cmd_exec(_args("vm", "exec", "--json", "v", "x")) == 6
     said = capsys.readouterr()
     assert "timewarp" not in json.loads(said.out)
     assert said.err.count("\n") == 1 and "a suite runs" in said.err
@@ -872,8 +870,8 @@ def test_who_needs_standard_input(
     kept = os.dup(0)
     try:
         os.dup2(r if "pipe" in kind else f.fileno(), 0)
-        assert bool(vm_commands._reads_stdin(False)) is needed
-        assert bool(vm_commands._reads_stdin(True)) is certain
+        assert bool(vm_exec._reads_stdin(False)) is needed
+        assert bool(vm_exec._reads_stdin(True)) is certain
     finally:
         os.dup2(kept, 0)
         os.close(kept)

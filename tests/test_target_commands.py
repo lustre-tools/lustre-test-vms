@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -1141,7 +1142,7 @@ class TestCmdTargetExport:
 
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=1000),
+            patch.object(os, "getuid", return_value=1000),
             patch.object(priv, "sudo_prime") as sp,
             patch(
                 "ltvm_pkg.image_export.export_image",
@@ -1164,7 +1165,7 @@ class TestCmdTargetExport:
 
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=1000),
+            patch.object(os, "getuid", return_value=1000),
             patch.object(priv, "sudo_prime") as sp,
             patch(
                 "ltvm_pkg.image_export.export_image",
@@ -1181,7 +1182,7 @@ class TestCmdTargetExport:
     ) -> None:
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=0),
+            patch.object(os, "getuid", return_value=0),
         ):
             rc = cmd_target_export(_ns(target="no_such_target"))
         assert rc == EXIT_NOT_FOUND
@@ -1202,7 +1203,7 @@ class TestCmdTargetExport:
 
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=0),
+            patch.object(os, "getuid", return_value=0),
             patch(
                 "ltvm_pkg.image_export.export_image",
                 side_effect=boom,
@@ -1225,7 +1226,7 @@ class TestCmdTargetExport:
 
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=0),
+            patch.object(os, "getuid", return_value=0),
             patch(
                 "ltvm_pkg.image_export.export_image",
                 side_effect=RuntimeError("parted blew up"),
@@ -1269,7 +1270,7 @@ class TestCmdTargetExport:
 
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=0),
+            patch.object(os, "getuid", return_value=0),
             patch(
                 "ltvm_pkg.image_export.export_image",
                 side_effect=fake_export,
@@ -1308,7 +1309,7 @@ class TestCmdTargetExport:
 
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=0),
+            patch.object(os, "getuid", return_value=0),
             patch(
                 "ltvm_pkg.image_export.export_image",
                 side_effect=fake_export,
@@ -1330,7 +1331,7 @@ class TestCmdTargetExport:
 
         with (
             _patch_cfg_paths(variant_targets),
-            patch.object(cli.os, "getuid", return_value=0),
+            patch.object(os, "getuid", return_value=0),
             patch(
                 "ltvm_pkg.image_export.export_image",
                 return_value=out_file,

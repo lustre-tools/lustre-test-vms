@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from . import build_budget, host_setup_version
+from .processes import is_macos
 from .qemu_config import (
     DEFAULT_QEMU_PREFIX,
     LINUX_BUILD_IMAGES,
@@ -41,10 +42,6 @@ from .qemu_config import (
     linux_asset,
     qemu_bin_dir,
 )
-
-
-def is_macos() -> bool:
-    return platform.system() == "Darwin"
 
 
 def is_wsl2() -> bool:

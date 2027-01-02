@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any
 
 from . import vm_claim, vm_power, whpx_failover
-from .qemu_run import _signal_qemu, die, is_running
+from .processes import die, is_running
+from .qemu_run import _signal_qemu
 from .vm_net import run_ssh
 from .vm_state import ClusterInfo, VMInfo, lustre_libdir
 

@@ -198,10 +198,10 @@ def _starting(name: str) -> bool:
 
 
 def _running(vm: vm_state.VMInfo) -> bool:
-    from . import qemu_run
+    from . import processes
 
     try:
-        return qemu_run.may_be_running(vm)
+        return processes.may_be_running(vm)
     except Exception:  # noqa: BLE001
         return True
 

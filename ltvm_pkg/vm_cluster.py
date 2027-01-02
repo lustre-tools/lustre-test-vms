@@ -29,12 +29,8 @@ from . import (
     whpx_create,
 )
 from .nic_spec import numa_problem as nic_numa_problem
-from .qemu_run import (
-    die,
-    host_node_problem,
-    is_running,
-    shared_numa_problem,
-)
+from .processes import die, is_running
+from .qemu_run import host_node_problem, shared_numa_problem
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
     SSH_OPTS,
@@ -2603,7 +2599,7 @@ def cmd_cluster_exec(args: argparse.Namespace) -> None:
     `command` is the argv.  It is not the argparse namespace: there the
     argv is `exec_command` and `command` is the subcommand name.
     """
-    from .vm_commands import exec_on, remote_command
+    from .vm_exec import exec_on, remote_command
 
     cluster = ClusterInfo.load(args.name)
     target = args.target

@@ -23,7 +23,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import image_build, kernel_fit, shmrdma, timewarp_module
+from ltvm_pkg import (
+    host_setup,
+    image_build,
+    kernel_fit,
+    module_build,
+    paths,
+    release_package,
+    shmrdma,
+    target_config,
+    timewarp_module,
+)
 from ltvm_pkg.lustre_build import _hash_file, staging_path
 from ltvm_pkg.release_package import snapshot_lustre
 from ltvm_pkg.vm_state import VMInfo
@@ -230,19 +240,17 @@ class TestTimewarp:
     @pytest.fixture
     def vm(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> VMInfo:
         kdir = kernel_built(tmp_path / "kernels" / KERNEL)
+        monkeypatch.setattr(paths, "user_cache_root", lambda: tmp_path)
         monkeypatch.setattr(
-            timewarp_module, "user_cache_root", lambda: tmp_path
+            host_setup, "check_podman_machine_macos", lambda: None
         )
         monkeypatch.setattr(
-            timewarp_module, "check_podman_machine_macos", lambda: None
-        )
-        monkeypatch.setattr(
-            timewarp_module,
+            target_config,
             "TargetConfig",
             lambda _, arch: SimpleNamespace(container_tag="tag"),
         )
         monkeypatch.setattr(
-            timewarp_module.release_package,
+            release_package,
             "container_image_id",
             lambda _: "id",
         )
@@ -259,9 +267,7 @@ class TestTimewarp:
             )
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        monkeypatch.setattr(
-            timewarp_module.module_build, "run_podman_with_cleanup", run
-        )
+        monkeypatch.setattr(module_build, "run_podman_with_cleanup", run)
         return VMInfo(
             "v", "", os_id="rocky9", kernel=str(kdir / "vmlinuz"), kver=KVER
         )
@@ -307,9 +313,7 @@ class TestTimewarp:
         ]:
             digest.update(path.read_bytes())
         digest.update(vm.kver.encode())
-        old = (
-            timewarp_module.user_cache_root() / "timewarp" / digest.hexdigest()
-        )
+        old = paths.user_cache_root() / "timewarp" / digest.hexdigest()
         old.mkdir(parents=True)
         (old / "ltvm_timewarp.ko").write_bytes(b"old")
         for _ in range(2):

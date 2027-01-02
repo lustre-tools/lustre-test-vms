@@ -21,10 +21,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ltvm_pkg.paths import load_meta_safe
-from ltvm_pkg.target_config import TargetConfig as _TargetConfig
+
+if TYPE_CHECKING:
+    from ltvm_pkg.target_config import TargetConfig as _TargetConfig
 
 
 # TargetConfig / list_targets are re-exported on ltvm_pkg.cli so that

@@ -47,7 +47,8 @@ from . import (
 )
 from .admission import room_for
 from .host_setup import is_macos
-from .qemu_run import die, kill_qemu, newest_machine, numa_problem
+from .processes import die
+from .qemu_run import kill_qemu, newest_machine, numa_problem
 from .sizes import label as _size_label
 from .vm_commands import (
     _NESTING_MAC_ONLY,

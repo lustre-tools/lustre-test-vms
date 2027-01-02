@@ -37,7 +37,7 @@ from . import (
     suite_shape,
     timewarp,
 )
-from .qemu_run import die
+from .processes import die
 from .queue_base import (
     STATE,
     SUMMARY,

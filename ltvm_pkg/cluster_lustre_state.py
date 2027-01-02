@@ -17,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from .qemu_run import is_running
+from .processes import is_running
 from .vm_net import run_ssh
 from .vm_state import ClusterInfo, ClusterNode, VMInfo, VMNotFound
 

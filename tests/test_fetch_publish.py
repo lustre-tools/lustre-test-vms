@@ -358,7 +358,7 @@ class TestGhReleaseUpload:
             calls.append(cmd)
             return self._proc(0)
 
-        with patch("ltvm_pkg.cli.subprocess.run", side_effect=_run):
+        with patch("subprocess.run", side_effect=_run):
             rc, err = _gh_release_upload(
                 "rocky9-x86_64-5.14", [a], notes="hi", use_json=True
             )
@@ -394,7 +394,7 @@ class TestGhReleaseUpload:
                 "_gh_release_info",
                 return_value={"state": "published", "body": "", "assets": []},
             ),
-            patch("ltvm_pkg.cli.subprocess.run", side_effect=_run),
+            patch("subprocess.run", side_effect=_run),
         ):
             rc, err = _gh_release_upload("tag", [a], notes="n", use_json=True)
         assert (rc, err) == (None, None)
@@ -426,7 +426,7 @@ class TestGhReleaseUpload:
                 "_gh_release_info",
                 return_value={"state": "published", "body": "", "assets": []},
             ),
-            patch("ltvm_pkg.cli.subprocess.run", side_effect=_run),
+            patch("subprocess.run", side_effect=_run),
         ):
             rc, err = _gh_release_upload("tag", [a], notes="n", use_json=True)
         assert rc == EXIT_ERROR
@@ -446,7 +446,7 @@ class TestGhReleaseUpload:
                 return_value={"state": "published", "body": "", "assets": []},
             ),
             patch(
-                "ltvm_pkg.cli.subprocess.run",
+                "subprocess.run",
                 return_value=self._proc(1, stderr="denied"),
             ) as run,
         ):
@@ -462,7 +462,7 @@ class TestGhReleaseUpload:
         a.write_bytes(b"x")
         with (
             patch.object(cli_mod, "_gh_release_info", return_value=None),
-            patch("ltvm_pkg.cli.subprocess.run") as run,
+            patch("subprocess.run") as run,
         ):
             rc, err = _gh_release_upload("tag", [a], notes="n", use_json=True)
         assert rc == EXIT_ERROR
@@ -474,7 +474,7 @@ class TestGhReleaseUpload:
         a = tmp_path / "asset.tar.zst"
         a.write_bytes(b"x")
         with patch(
-            "ltvm_pkg.cli.subprocess.run",
+            "subprocess.run",
             return_value=self._proc(1, stderr="permission denied"),
         ):
             rc, err = _gh_release_upload("tag", [a], notes="n", use_json=True)
@@ -489,7 +489,7 @@ class TestGhReleaseUpload:
 
         run_outputs = iter([self._proc(0), self._proc(1)])
         with patch(
-            "ltvm_pkg.cli.subprocess.run",
+            "subprocess.run",
             side_effect=lambda *a, **k: next(run_outputs),
         ):
             rc, err = _gh_release_upload("tag", [a], notes="n", use_json=True)
@@ -502,7 +502,7 @@ class TestGhReleaseUpload:
         a = tmp_path / "asset.tar.zst"
         a.write_bytes(b"x")
         with patch(
-            "ltvm_pkg.cli.subprocess.run",
+            "subprocess.run",
             side_effect=FileNotFoundError(),
         ):
             rc, err = _gh_release_upload("tag", [a], notes="n", use_json=True)

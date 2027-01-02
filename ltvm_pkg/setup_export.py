@@ -20,7 +20,7 @@ from . import (
 from .cli.util import release_tag_file
 from .mem_snapshot import qemu_build
 from .nic_spec import DEFAULT_SPEED
-from .qemu_run import is_running
+from .processes import is_running
 from .setup_schema import SCHEMA, Record, portable_nic, validate
 from .setup_source import (
     ATTACHMENT,

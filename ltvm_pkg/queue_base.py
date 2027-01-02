@@ -25,7 +25,7 @@ from typing import Any, TextIO
 
 from . import disk_floor, random_order, suite_plan, suite_shape
 from .lockfiles import is_locked
-from .qemu_run import die
+from .processes import die
 from .queue_job import Job
 
 STATE = "queue.json"

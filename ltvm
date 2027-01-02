@@ -118,8 +118,24 @@ if sys.version_info < (3, 10):  # noqa: UP036
     )
     sys.exit(1)
 
+import importlib.util  # noqa: E402
 import os  # noqa: E402
 from pathlib import Path  # noqa: E402
+
+if __name__ == "__main__":
+    # ltvm's own directory ignores __pycache__, and without it each command
+    # compiles the whole of ltvm again, which takes longer than most of them.
+    sys.dont_write_bytecode = False
+    os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+
+
+def _have_deps() -> bool:
+    """Whether this Python has what ltvm needs, without importing it: that
+    would take longer than the rest of this file.  Only a completion needs
+    argcomplete, and starting another Python takes time too."""
+    deps = ["yaml", *(["argcomplete"] if "_ARGCOMPLETE" in os.environ else [])]
+    return all(importlib.util.find_spec(m) for m in deps)
+
 
 # Self-bootstrap into the project venv when invoked via system Python
 # (e.g. `sudo ltvm`, which strips PATH and bypasses any active venv).
@@ -195,10 +211,7 @@ def _venv_meets_floor(venv_py: Path, floor: "tuple[int, ...]") -> bool:
 if __name__ == "__main__" and _VENV_PY.exists():
     _venv_ok = _venv_meets_floor(_VENV_PY, _BOOT_FLOOR)
     if _venv_ok and str(_VENV_PY) != sys.executable:
-        try:
-            import argcomplete  # noqa: F401
-            import yaml  # noqa: F401
-        except ImportError:
+        if not _have_deps():
             os.execv(
                 str(_VENV_PY),
                 [str(_VENV_PY), str(Path(__file__).resolve()), *sys.argv[1:]],
@@ -208,10 +221,7 @@ if __name__ == "__main__" and _VENV_PY.exists():
         # does, the stale venv is harmless (we just won't exec into it).
         # If it doesn't, surface actionable guidance instead of the
         # cryptic "requires Python 3.10+" loop.
-        try:
-            import argcomplete  # noqa: F401
-            import yaml  # noqa: F401
-        except ImportError:
+        if not _have_deps():
             _venv_dir = _VENV_PY.parent.parent
             _floor = f"{_BOOT_FLOOR[0]}.{_BOOT_FLOOR[1]}"
             _newer = f"{_BOOT_FLOOR[0]}.{_BOOT_FLOOR[1] + 1}"
@@ -229,8 +239,10 @@ if __name__ == "__main__" and _VENV_PY.exists():
 # which case any imports here are wasted in the doomed parent process.
 # E402 (module level import not at top) is suppressed for that reason.
 import argparse  # noqa: E402
+import contextlib  # noqa: E402
 import copy  # noqa: E402
 import logging  # noqa: E402
+from collections.abc import Collection, Sequence  # noqa: E402
 from typing import Any, NoReturn  # noqa: E402
 
 # Ensure repo root is importable
@@ -260,49 +272,27 @@ def _missing_dep(name: str) -> NoReturn:
     sys.exit(1)
 
 
-from ltvm_pkg import __version__ as LTVM_VERSION  # noqa: E402
+if importlib.util.find_spec("yaml") is None:
+    _missing_dep("yaml")
 
-try:
-    from ltvm_pkg import timewarp_nodes  # noqa: E402
-    from ltvm_pkg.cli import (  # noqa: E402
-        EXIT_ERROR,
-        bisect,
-        build,
-        claim,
-        clean,
-        cluster,
-        deploy,
-        host,
-        make,
-        mount,
-        setup,
-        suite,
-        targets,
-        telemetry,
-        vm,
-    )
-    from ltvm_pkg.cli.shared_args import (  # noqa: E402
-        _EXTRA_POSITIONALS_DEST,
-        _NO_UPDATE_ARGS,
-        _NO_UPDATE_KWARGS,
-        _TARGET_FLAG_DEST,
-        shared_parents,
-    )
-    from ltvm_pkg.cli.util import run_handler  # noqa: E402
-    from ltvm_pkg.completion import (  # noqa: E402
-        complete_arches,
-        complete_directories,
-        complete_kernels,
-        complete_mofed_versions,
-        complete_node_nvme,
-        complete_nvme_sizes,
-        complete_variants,
-        complete_zfs_versions,
-    )
-except ModuleNotFoundError as e:  # noqa: E402
-    if e.name not in ("yaml", "argcomplete"):
-        raise
-    _missing_dep(e.name)
+from ltvm_pkg.cli.shared_args import (  # noqa: E402
+    _EXTRA_POSITIONALS_DEST,
+    _NO_UPDATE_ARGS,
+    _NO_UPDATE_KWARGS,
+    _TARGET_FLAG_DEST,
+    shared_parents,
+)
+from ltvm_pkg.cli.util import EXIT_ERROR, run_handler  # noqa: E402
+from ltvm_pkg.completion import (  # noqa: E402
+    complete_arches,
+    complete_directories,
+    complete_kernels,
+    complete_mofed_versions,
+    complete_node_nvme,
+    complete_nvme_sizes,
+    complete_variants,
+    complete_zfs_versions,
+)
 
 log = logging.getLogger("ltvm")
 
@@ -473,7 +463,7 @@ _VM_ALIASES = (
 )
 
 
-def _alias_subcommands(src: Any, dst: Any, names: tuple[str, ...]) -> None:
+def _alias_subcommands(src: Any, dst: Any, names: Sequence[str]) -> None:
     """Register src's parsers for `names` under dst as a second spelling.
 
     The same parser object goes in both groups rather than a second one
@@ -534,56 +524,138 @@ class _LtvmParser(argparse.ArgumentParser):
         return ns, extras
 
 
-def build_parser() -> argparse.ArgumentParser:
-    shared = shared_parents()
-    common = shared.common
+class _Version(argparse.Action):
+    """--version.  Without a baked version it is asked of git, which no
+    other command should wait for."""
 
-    p = _LtvmParser(
+    def __call__(self, parser: argparse.ArgumentParser, *_: Any) -> None:
+        from ltvm_pkg import __version__
+
+        print(f"{parser.prog} {__version__}")
+        parser.exit()
+
+
+class _NeedsWhole(Exception):
+    """What a part of the parser leaves to the whole one."""
+
+
+class _PartParser(_LtvmParser):
+    """A parser that lacks most commands.  So it has nothing to say to the
+    user: an error or a help text would be different for that."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _NeedsWhole
+
+    def print_help(self, file: Any = None) -> None:
+        raise _NeedsWhole
+
+
+# What registers each command: the function, in a module of ltvm_pkg/cli/,
+# and whether it takes all the shared parsers or only the common one.
+# --help and tab completion list the commands in this order.
+_REGISTER: tuple[tuple[str, str, bool, tuple[str, ...]], ...] = (
+    (
+        "setup",
+        "add_install_parsers",
+        False,
+        ("install", "uninstall", "update", "skills"),
+    ),
+    ("telemetry", "add_parsers", False, ("telemetry",)),
+    ("build", "add_parsers", True, ("build",)),
+    ("targets", "add_parsers", True, ("target",)),
+    ("portable", "add_parsers", False, ("export", "import")),
+    ("setup", "add_create_parser", True, ("create",)),
+    ("setup", "add_destroy_parser", False, ("destroy",)),
+    ("vm", "add_lifecycle_parsers", False, ("start", "stop", "list")),
+    ("claim", "add_parsers", False, ("claim", "release")),
+    ("vm", "add_parsers", False, ("vm",)),
+    ("setup", "add_doctor_parser", False, ("doctor",)),
+    ("host", "add_parsers", False, ("host",)),
+    ("clean", "add_parsers", False, ("clean",)),
+    ("deploy", "add_deploy_parser", True, ("deploy-lustre",)),
+    (
+        "make",
+        "add_parsers",
+        True,
+        ("make-install", "make-uninstall", "make-reinstall"),
+    ),
+    ("mount", "add_parsers", False, ("llmount", "llumount")),
+    ("cluster", "add_parsers", True, ("cluster",)),
+    ("suite", "add_parsers", False, ("suite",)),
+    ("bisect", "add_parsers", False, ("bisect",)),
+    ("setup", "add_completion_parser", False, ("completion",)),
+)
+
+
+def build_parser(only: Collection[str] = ()) -> argparse.ArgumentParser:
+    """The parser, or a part of it: what registers the commands *only*.
+
+    Each command's options are beside its cmd_* handler, and loading the
+    modules of them all takes longer than most commands run.  See
+    parse_argv(), which is what uses a part."""
+    shared = shared_parents()
+
+    p = (_PartParser if only else _LtvmParser)(
         prog="ltvm",
         description="Lustre test VM infrastructure CLI",
         formatter_class=_HideSuppressedSubcommands,
     )
     p.add_argument(
         "--version",
-        action="version",
-        version=f"%(prog)s {LTVM_VERSION}",
+        action=_Version,
+        nargs=0,
+        default=argparse.SUPPRESS,
+        help="show program's version number and exit",
     )
     p.add_argument(*_NO_UPDATE_ARGS, **_NO_UPDATE_KWARGS)
 
-    sub = p.add_subparsers(dest="command", parser_class=argparse.ArgumentParser)
+    sub = p.add_subparsers(
+        dest="command",
+        parser_class=_PartParser if only else argparse.ArgumentParser,
+    )
+    vm_sub = None
+    for module, function, takes_all, names in _REGISTER:
+        if only and not set(names) & set(only):
+            continue
+        register = getattr(
+            importlib.import_module(f"ltvm_pkg.cli.{module}"), function
+        )
+        got = register(sub, shared if takes_all else shared.common)
+        if names == ("vm",):
+            vm_sub = got
 
-    # --help and tab completion list the commands in this order.  Each
-    # command's options are beside its cmd_* handler, in ltvm_pkg/cli/.
-    setup.add_install_parsers(sub, common)
-    telemetry.add_parsers(sub, common)
-    build.add_parsers(sub, shared)
-    targets.add_parsers(sub, shared)
-
-    from ltvm_pkg.cli import portable
-
-    portable.add_parsers(sub, common)
-
-    setup.add_create_parser(sub, shared)
-    setup.add_destroy_parser(sub, common)
-    vm.add_lifecycle_parsers(sub, common)
-    claim.add_parsers(sub, common)
-    vm_sub = vm.add_parsers(sub, common)
-    setup.add_doctor_parser(sub, common)
-    host.add_parsers(sub, common)
-    clean.add_parsers(sub, common)
-    deploy.add_deploy_parser(sub, shared)
-    make.add_parsers(sub, shared)
-    mount.add_parsers(sub, common, "vm")
-    cluster.add_parsers(sub, shared)
-    suite.add_parsers(sub, common)
-    bisect.add_parsers(sub, common)
-    setup.add_completion_parser(sub, common)
-
-    _alias_subcommands(sub, vm_sub, _VM_ALIASES)
-
-    _attach_completers(p)
-    _set_arch_help(p)
+    if vm_sub:
+        _alias_subcommands(
+            sub, vm_sub, [n for n in _VM_ALIASES if n in sub.choices]
+        )
+    if not only:
+        _attach_completers(p)
+        _set_arch_help(p)
     return p
+
+
+def parse_argv(
+    argv: list[str],
+) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """Parse the command line, with only the part of the parser that it
+    needs where that is enough.  Whatever such a part does not accept, or
+    would print help for, goes to the whole one."""
+    words = [a for a in argv if not a.startswith("-")][:2]
+    only = {n for *_, names in _REGISTER for n in names} & set(words[:1])
+    if "vm" in only:
+        only |= set(words) & set(_VM_ALIASES)
+    # parse_cli() tells a flag for configure from any one of ltvm's own.
+    if only and not _DASH_VALUED_OPTIONS & set(argv):
+        parser = build_parser(only)
+        try:
+            args = parse_cli(parser, argv)
+            # A group without an action prints its help.
+            if getattr(args, f"{args.command}_action", "") is not None:
+                return parser, args
+        except _NeedsWhole:
+            pass
+    parser = build_parser()
+    return parser, parse_cli(parser, argv)
 
 
 # ------------------------------------------------------------------
@@ -742,6 +814,8 @@ def parse_cli(
             getattr(args, dest).extend(extras)
             extras = []
     if "--timewarp" in extras and args.command == "cluster":
+        from ltvm_pkg import timewarp_nodes
+
         _invoked_parser(parser, args).error(timewarp_nodes.refusal("a cluster"))
     if extras:
         # Reported by the subcommand that got them: its usage line names the
@@ -799,18 +873,14 @@ def _writes_artifacts(args: argparse.Namespace) -> bool:
 
 
 def main() -> int:
-    parser = build_parser()
-    # argcomplete hooks here when invoked via the bash completion shim
-    # (detected via _ARGCOMPLETE env var).  In that mode it prints
-    # completions and exits -- nothing below runs.  When not completing,
-    # this is a no-op.
-    try:
-        import argcomplete
+    # Set by the bash completion shim.  argcomplete then prints completions
+    # and exits -- nothing below runs.
+    if "_ARGCOMPLETE" in os.environ:
+        with contextlib.suppress(ImportError):
+            import argcomplete
 
-        argcomplete.autocomplete(parser)
-    except ImportError:
-        pass
-    args = parse_cli(parser, sys.argv[1:])
+            argcomplete.autocomplete(build_parser())
+    parser, args = parse_argv(sys.argv[1:])
 
     level = logging.DEBUG if getattr(args, "verbose", False) else logging.INFO
     logging.basicConfig(level=level, format="%(name)s: %(message)s")

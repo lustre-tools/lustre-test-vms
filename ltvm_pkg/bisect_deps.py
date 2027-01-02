@@ -50,7 +50,7 @@ from ltvm_pkg.bisect_ddmin import (
     case_key,
 )
 from ltvm_pkg.bisect_search import Policy, Tally
-from ltvm_pkg.qemu_run import die
+from ltvm_pkg.processes import die
 
 KIND = "subtests"
 

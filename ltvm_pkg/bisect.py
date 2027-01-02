@@ -70,7 +70,7 @@ from .bisect_search import (
     Tally,
     confidence_line,
 )
-from .qemu_run import die
+from .processes import die
 from .queue_job import Job, dumps, read_state
 from .queue_plan import plan_timewarp, plan_timewarp_only
 from .vm_state import EXIT_ERROR, EXIT_OK

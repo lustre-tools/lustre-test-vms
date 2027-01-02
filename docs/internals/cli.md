@@ -13,7 +13,8 @@ declare their options, plus shared `util.py` and `shared_args.py` (parent
 parsers and arguments several groups take).  The rest of `ltvm_pkg/` is
 implementation.  The `ltvm` script at the repo root is the CLI; its
 `build_parser` only calls those functions, in the order `--help` lists the
-commands, so a new option goes in its group's module.
+commands, so a new option goes in its group's module.  A new command also
+goes in the script's `_REGISTER` table.
 
 Commands that exist for a VM and for a cluster are the exception: both
 take their options from one table, so an option added for one is there
@@ -40,6 +41,27 @@ The VM commands answer under `vm` too: `ltvm vm create` is `ltvm
 create`, and likewise for `destroy`, `start`, `stop`, `list`,
 `claim`, `release`, `deploy-lustre`, `llmount`, `llumount` and `doctor`.  One parser
 registered under both groups, so there is nothing to keep in sync.
+
+## What a command loads
+
+Most commands take less time to run than all of ltvm takes to load, so each
+loads what it needs:
+
+- `parse_argv` in the `ltvm` script builds the parser of the named command
+  only.  Help, errors, completion and a `--configure` value come from the
+  whole parser.
+- `ltvm_pkg.cli` finds a name in its module when it is used.
+- `vm exec`, which runs most often, is in `vm_exec.py` by itself, with
+  `processes.py` for what it needs of `qemu_run.py`.  Import anything more
+  where it is used; `tests/test_partial_parser.py` has the list of what it
+  must not load.
+- ltvm writes its bytecode even where `PYTHONDONTWRITEBYTECODE` is set.
+  Some programs set it for everything they start, and compiling took 0.2 s
+  of every command.
+
+`python -X importtime ltvm ...` shows what a command loads.  `prompt_wait.py`
+is there for the same reason: `subprocess` with a timeout notices the end of
+a process up to 50 ms late.
 
 ## How a command reports an error
 

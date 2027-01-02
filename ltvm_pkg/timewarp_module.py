@@ -28,34 +28,21 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
-from . import (
-    artifact_lock,
-    build_timeout,
-    host_dump,
-    interrupts,
-    kernel_fit,
-    kernel_store,
-    module_build,
-    release_package,
-    remote_host,
-    timewarp_nodes,
-)
-from .artifact_lock import build_lock
-from .host_setup import check_podman_machine_macos, is_macos
-from .paths import user_cache_root
-from .qemu_run import periodic_tick
+from . import interrupts, remote_host, timewarp_nodes
+from .processes import is_macos, is_running
 from .suite_active import active_run_check
-from .target_config import TargetConfig
 from .vm_net import run_ssh
 from .vm_state import VMInfo, accel_for
+
+if TYPE_CHECKING:
+    from . import host_dump
 
 # -- the guest's side ------------------------------------------------------
 
@@ -197,6 +184,8 @@ def tickless_args(args: str) -> str:
 def by_default() -> bool:
     """Whether create makes the VMs of this host capable unasked.  A host
     set to a periodic tick has chosen against it."""
+    from .qemu_run import periodic_tick
+
     return not periodic_tick()
 
 
@@ -270,7 +259,18 @@ def check(vm: VMInfo) -> None:
 
 
 def build(vm: VMInfo) -> Path:
+    from . import (
+        build_timeout,
+        kernel_fit,
+        kernel_store,
+        module_build,
+        release_package,
+    )
+    from .artifact_lock import build_lock
     from .cli.build import _podman_machine_autostop
+    from .host_setup import check_podman_machine_macos
+    from .paths import user_cache_root
+    from .target_config import TargetConfig
 
     kernel = Path(vm.kernel)
     tree = kernel.parent / "build-tree"
@@ -346,6 +346,10 @@ def build(vm: VMInfo) -> Path:
 def payload(vm: VMInfo, script: str) -> str:
     """The module, guest.py and *script* as run.sh, for the standard input
     of an ssh that unpacks them."""
+    import tarfile
+
+    from . import artifact_lock
+
     try:
         with artifact_lock.using(Path(vm.kernel)):
             module = build(vm)
@@ -443,6 +447,8 @@ class _Job:
             with contextlib.suppress(OSError):
                 size = vm.log_path.stat().st_size
                 if os.access(vm.log_path, os.R_OK):
+                    from . import host_dump
+
                     self.console = host_dump.Console(vm.log_path, size)
 
     # Shell.
@@ -677,10 +683,10 @@ done
         raise NotOn((r.stderr or "").strip() or f"rc={r.returncode}")
 
     def _down(self) -> bool:
-        from .qemu_run import is_running
-
         if self.console is None:
             return False
+        from . import host_dump
+
         return host_dump.PANIC_MARKER in self.console.tail or not is_running(
             self.vm
         )

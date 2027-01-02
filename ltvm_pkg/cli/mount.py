@@ -87,7 +87,7 @@ def _act(args: argparse.Namespace, action: str) -> Timewarp | None:
 
 
 def add_parsers(
-    sub: Subparsers, common: argparse.ArgumentParser, kind: str
+    sub: Subparsers, common: argparse.ArgumentParser, kind: str = "vm"
 ) -> None:
     """Register both commands, for a *kind* of "vm" or "cluster"."""
     what, where, prefix, complete = {

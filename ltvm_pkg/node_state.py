@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from . import remote_host, vm_power
-from .qemu_run import is_running
+from .processes import is_running
 from .vm_state import VMInfo, VMNotFound
 
 _SHOWN = {"up": "running", "down": "stopped"}

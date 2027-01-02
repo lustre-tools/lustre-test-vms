@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 from . import suite_plan, suite_run, suite_shape
-from .qemu_run import die
+from .processes import die
 from .queue_base import _fmt
 from .vm_state import EXIT_OK
 

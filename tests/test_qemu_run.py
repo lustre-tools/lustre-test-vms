@@ -29,6 +29,7 @@ from ltvm_pkg import (
     mem_packing,
     mem_pool,
     meminfo,
+    processes,
     qemu_run,
     qemu_scope,
     suite_schedule,
@@ -161,18 +162,18 @@ class TestIsRunning:
 
     def test_zero_pid_is_not_running(self) -> None:
         vm = VMInfo(name="x", ip="1.2.3.4", pid=0)
-        assert qemu_run.is_running(vm) is False
+        assert processes.is_running(vm) is False
 
     def test_negative_pid_is_not_running(self) -> None:
         vm = VMInfo(name="x", ip="1.2.3.4", pid=-1)
-        assert qemu_run.is_running(vm) is False
+        assert processes.is_running(vm) is False
 
     def test_live_qemu_pid_is_running(self) -> None:
         """A live PID whose /proc/<pid>/comm starts with qemu-system is running."""
         vm = VMInfo(name="x", ip="1.2.3.4", pid=42)
-        with patch("ltvm_pkg.qemu_run.Path") as mock_path:
+        with patch("ltvm_pkg.processes.Path") as mock_path:
             mock_path.return_value.read_text.return_value = "qemu-system-x86\n"
-            assert qemu_run.is_running(vm) is True
+            assert processes.is_running(vm) is True
 
     def test_live_qemu_pid_owned_by_other_user_is_running(self) -> None:
         """Regression: `ltvm list` as non-root against a root-owned qemu.
@@ -186,37 +187,37 @@ class TestIsRunning:
         """
         vm = VMInfo(name="x", ip="1.2.3.4", pid=42)
         with (
-            patch("ltvm_pkg.qemu_run.Path") as mock_path,
+            patch("ltvm_pkg.processes.Path") as mock_path,
             patch(
-                "ltvm_pkg.qemu_run.os.kill",
+                "ltvm_pkg.processes.os.kill",
                 side_effect=PermissionError("EPERM"),
             ),
         ):
             mock_path.return_value.read_text.return_value = "qemu-system-x86\n"
-            assert qemu_run.is_running(vm) is True
+            assert processes.is_running(vm) is True
 
     def test_live_pid_but_not_qemu_is_not_running(self) -> None:
         """PID reuse: the pid is live but the process isn't qemu."""
         vm = VMInfo(name="x", ip="1.2.3.4", pid=42)
-        with patch("ltvm_pkg.qemu_run.Path") as mock_path:
+        with patch("ltvm_pkg.processes.Path") as mock_path:
             mock_path.return_value.read_text.return_value = "bash\n"
-            assert qemu_run.is_running(vm) is False
+            assert processes.is_running(vm) is False
 
     def test_dead_pid_is_not_running(self) -> None:
         """A dead PID's /proc/<pid>/comm read raises FileNotFoundError."""
         vm = VMInfo(name="x", ip="1.2.3.4", pid=42)
-        with patch("ltvm_pkg.qemu_run.Path") as mock_path:
+        with patch("ltvm_pkg.processes.Path") as mock_path:
             mock_path.return_value.read_text.side_effect = FileNotFoundError
-            assert qemu_run.is_running(vm) is False
+            assert processes.is_running(vm) is False
 
     def test_proc_comm_permission_error_is_not_running(self) -> None:
         """Edge case: hardened /proc mounts (hidepid=2) may make comm
         unreadable to non-root even when the process exists.  Treat that
         as 'can't tell, assume not running' rather than crash."""
         vm = VMInfo(name="x", ip="1.2.3.4", pid=42)
-        with patch("ltvm_pkg.qemu_run.Path") as mock_path:
+        with patch("ltvm_pkg.processes.Path") as mock_path:
             mock_path.return_value.read_text.side_effect = PermissionError
-            assert qemu_run.is_running(vm) is False
+            assert processes.is_running(vm) is False
 
 
 # ── launch_qemu: command construction ────────────────────
@@ -1519,10 +1520,12 @@ class TestIsRunningMacos:
     def _is_running(self, vm: VMInfo, stdout: str, rc: int = 0) -> bool:
         done = subprocess.CompletedProcess([], rc, stdout=stdout, stderr="")
         with (
-            patch("ltvm_pkg.qemu_run.is_macos", return_value=True),
-            patch("ltvm_pkg.qemu_run.subprocess.run", return_value=done) as run,
+            patch("ltvm_pkg.processes.is_macos", return_value=True),
+            patch(
+                "ltvm_pkg.processes.subprocess.run", return_value=done
+            ) as run,
         ):
-            result = qemu_run.is_running(vm)
+            result = processes.is_running(vm)
         assert "comm=" not in run.call_args.args[0]
         return result
 
@@ -2952,7 +2955,7 @@ class TestKillQemu:
             patch("ltvm_pkg.qemu_run.os.kill", side_effect=fake_kill),
             patch("ltvm_pkg.qemu_run.time.sleep"),
             # is_running() reads /proc/<pid>/comm; pretend the PID is qemu.
-            patch("ltvm_pkg.qemu_run.Path") as mock_path,
+            patch("ltvm_pkg.processes.Path") as mock_path,
             patch.object(VMInfo, "update_pid") as mock_update,
         ):
             mock_path.return_value.read_text.return_value = "qemu-system-x86\n"
@@ -2979,7 +2982,7 @@ class TestKillQemu:
             patch("ltvm_pkg.qemu_run.run"),
             patch("ltvm_pkg.qemu_run.os.kill", side_effect=fake_kill),
             patch("ltvm_pkg.qemu_run.time.sleep"),
-            patch("ltvm_pkg.qemu_run.Path") as mock_path,
+            patch("ltvm_pkg.processes.Path") as mock_path,
             patch.object(VMInfo, "update_pid") as mock_update,
         ):
             mock_path.return_value.read_text.return_value = "qemu-system-x86\n"
@@ -3071,9 +3074,9 @@ class TestPidfileFallback:
         vm.pid = 0
         vm.pid_path.write_text("51721\n")
         with patch(
-            "ltvm_pkg.qemu_run._qemu_pid_is", return_value=True
+            "ltvm_pkg.processes._qemu_pid_is", return_value=True
         ) as check:
-            assert qemu_run.is_running(vm)
+            assert processes.is_running(vm)
         check.assert_called_once_with(51721, vm.name)
         assert vm.pid == 51721
 
@@ -3089,35 +3092,35 @@ class TestPidfileFallback:
         recorded_as_stopped.pid_path.write_text(f"{os.getpid()}\n")
         gone = VMInfo("c", "", pid=2**22 + 1)
         for v in (vm, recorded_as_stopped, gone):
-            assert not qemu_run.may_be_running(v)
+            assert not processes.may_be_running(v)
         monkeypatch.setattr(os, "access", lambda path, mode: False)
-        assert qemu_run.may_be_running(vm)
-        assert qemu_run.may_be_running(recorded_as_stopped)
-        assert not qemu_run.may_be_running(gone)
+        assert processes.may_be_running(vm)
+        assert processes.may_be_running(recorded_as_stopped)
+        assert not processes.may_be_running(gone)
 
     def test_a_hidden_pidfile_may_be_a_running_one(
         self, tmp_vmdir: Path
     ) -> None:
         """QEMU makes it 0600."""
         vm = VMInfo("a", "", pid=0)
-        assert not qemu_run.may_be_running(vm)
+        assert not processes.may_be_running(vm)
         vm_state.SOCKETS.mkdir(exist_ok=True)
         vm.pid_path.touch(mode=0)
-        assert qemu_run.may_be_running(vm)
+        assert processes.may_be_running(vm)
 
     def test_stale_pidfile_is_ignored(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)
         vm.pid = 0
         vm.pid_path.write_text("51721\n")
-        with patch("ltvm_pkg.qemu_run._qemu_pid_is", return_value=False):
-            assert not qemu_run.is_running(vm)
+        with patch("ltvm_pkg.processes._qemu_pid_is", return_value=False):
+            assert not processes.is_running(vm)
         assert vm.pid == 0
 
     def test_no_pidfile(self, tmp_vmdir: Path) -> None:
         vm = _make_vm(tmp_vmdir)
         vm.pid = 0
-        with patch("ltvm_pkg.qemu_run._qemu_pid_is") as check:
-            assert not qemu_run.is_running(vm)
+        with patch("ltvm_pkg.processes._qemu_pid_is") as check:
+            assert not processes.is_running(vm)
         check.assert_not_called()
 
     def test_kill_qemu_tears_down_extra_taps(self, tmp_vmdir: Path) -> None:
@@ -3176,7 +3179,7 @@ class TestPidfileFallback:
         with (
             patch("ltvm_pkg.qemu_run.run"),
             patch("ltvm_pkg.qemu_run.os.kill", side_effect=fake_kill),
-            patch("ltvm_pkg.qemu_run.Path") as mock_path,
+            patch("ltvm_pkg.processes.Path") as mock_path,
             patch.object(VMInfo, "update_pid") as mock_update,
         ):
             # Live PID but the comm is "bash" -- not our qemu.
@@ -3248,14 +3251,14 @@ class TestIsRunningPidIdentity:
         mock_path = MagicMock()
         mock_path.return_value.read_text.return_value = comm
         mock_path.return_value.read_bytes.return_value = cmdline
-        return patch("ltvm_pkg.qemu_run.Path", mock_path)
+        return patch("ltvm_pkg.processes.Path", mock_path)
 
     def test_matching_name_is_running(self) -> None:
         with self._patch_proc(
             "qemu-system-x86\n",
             b"qemu-system-x86_64\x00-name\x00co1-single\x00-machine\x00microvm\x00",
         ):
-            assert qemu_run.is_running(self._vm("co1-single")) is True
+            assert processes.is_running(self._vm("co1-single")) is True
 
     def test_other_vms_qemu_is_not_running(self) -> None:
         """The PID-reuse case that could SIGKILL the wrong VM.
@@ -3268,19 +3271,19 @@ class TestIsRunningPidIdentity:
             "qemu-system-x86\n",
             b"qemu-system-x86_64\x00-name\x00co2-oss\x00-machine\x00microvm\x00",
         ):
-            assert qemu_run.is_running(self._vm("co1-single")) is False
+            assert processes.is_running(self._vm("co1-single")) is False
 
     def test_unreadable_cmdline_keeps_prior_behavior(self) -> None:
         """Don't report a live VM as stopped just because /proc is coy."""
         mock_path = MagicMock()
         mock_path.return_value.read_text.return_value = "qemu-system-x86\n"
         mock_path.return_value.read_bytes.side_effect = PermissionError()
-        with patch("ltvm_pkg.qemu_run.Path", mock_path):
-            assert qemu_run.is_running(self._vm("co1-single")) is True
+        with patch("ltvm_pkg.processes.Path", mock_path):
+            assert processes.is_running(self._vm("co1-single")) is True
 
     def test_non_qemu_pid_reuse_still_rejected(self) -> None:
         with self._patch_proc("bash\n", b"bash\x00-c\x00sleep\x00"):
-            assert qemu_run.is_running(self._vm("co1-single")) is False
+            assert processes.is_running(self._vm("co1-single")) is False
 
 
 class TestLaunchElevation:

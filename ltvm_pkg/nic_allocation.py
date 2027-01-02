@@ -14,7 +14,7 @@ from .nic_network import (
     select_address,
 )
 from .nic_spec import NicSpec
-from .qemu_run import die
+from .processes import die
 from .vm_state import EXTRA_SUBNET6, VMInfo, VMNotFound, nic_ip6, subnet_for_nic
 
 
