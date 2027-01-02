@@ -109,6 +109,7 @@ def able_host(
         monkeypatch.setattr(vm_commands, name, nothing)
     monkeypatch.setattr(vm_commands.shmrdma, "image_has_p2pmem", nothing)
     monkeypatch.setattr(vm_commands, "is_macos", lambda: False)
+    monkeypatch.setattr(vm_create, "is_macos", lambda: False)
     monkeypatch.setattr(whpx_create, "check_platform", nothing)
     monkeypatch.setattr(timewarp, "check_platform", nothing)
     VMInfo(name="x9", ip="192.0.2.9", mdt_disks=1, share_disks=True).save()
