@@ -254,9 +254,11 @@ touched), less what the host's refs already reach; `git push` is not
 used.  The bundle also carries the tags LUSTRE-VERSION-GEN describes
 each commit by (`git describe --match "[0-9]*"`), so a build there gets
 the version it gets here rather than a fallback (the first real run
-built 2.17.61 there against 2.17.61_139_gb70f27e here).  git, rsync and
-flock are needed on every host (`check_tools`, at the start), and git,
-rsync and ssh here when a host is remote (`check_controller`).  ssh,
+built 2.17.61 there against 2.17.61_139_gb70f27e here).  git and rsync
+are needed on every host, and flock on a remote one (`check_tools`, at
+the start; here ltvm tests the lock itself, since macOS has no flock
+command), and git, rsync and ssh here when a host is remote
+(`check_controller`).  ssh,
 rsync and git failures, timeouts included, are `HostError`s, so they
 take the retry paths.
 
