@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -768,6 +771,171 @@ class TestOverlayHelper:
         self._run(tmp_path, "overlay_apply; overlay_report")
         assert (tmp_path / ".config").read_text() == "CONFIG_DRM=y\n"
         assert (tmp_path / "config-overlay-missed").read_text() == ""
+
+
+class TestModulesTrim:
+    """targets/common/kernel-modules-trim.sh, with a stand-in make."""
+
+    # Like localmodconfig: modules not in $LSMOD go, and CONFIG_HIDDEN,
+    # which only a dropped module selects, with them.
+    MAKE = """#!/bin/bash
+for a in "$@"; do case $a in LSMOD=*) lsmod=${a#LSMOD=} ;; esac; done
+[[ $* == *localmodconfig* ]] || exit 0
+[[ -z ${MAKE_FAILS:-} ]] || { echo "Kconfig: broken"; exit 2; }
+read -r answer
+while IFS= read -r line; do
+	case $line in
+	*=m)
+		name=${line#CONFIG_}; name=${name%=m}
+		grep -qix "$name 1 0" "$lsmod" && echo "$line" ;;
+	CONFIG_HIDDEN*) ;;
+	*) echo "$line" ;;
+	esac
+done < .config > .config.new
+mv .config.new .config
+"""
+    CONFIG = (
+        "CONFIG_LOOP=m\nCONFIG_JOYSTICK=m\nCONFIG_NFS=m\nCONFIG_SMP=y\n"
+        "CONFIG_HIDDEN_PCI=y\nCONFIG_HIDDEN_DRIVER=y\n"
+    )
+
+    @pytest.fixture
+    def run(
+        self, tmp_path: Path
+    ) -> Callable[..., subprocess.CompletedProcess[str]]:
+        helper = (
+            target_config.TARGETS_DIR / "common" / "kernel-modules-trim.sh"
+        ).read_text()
+        for name in ("bin", "work", "out", "tree"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "helper.sh").write_text(
+            helper.replace("/input/staging/", f"{tmp_path}/")
+            .replace("TRIM_WORK=/build", f"TRIM_WORK={tmp_path}/work")
+            .replace("/output/", f"{tmp_path}/out/")
+        )
+        (tmp_path / "bin" / "make").write_text(self.MAKE)
+        (tmp_path / "bin" / "make").chmod(0o755)
+        tree = tmp_path / "tree"
+        for d in ("include/linux", "include/net", "kernel", "mm", "block"):
+            (tree / d).mkdir(parents=True)
+        for d in ("fs", "net/core", "drivers/base", "drivers/pci"):
+            (tree / d).mkdir(parents=True)
+        (tree / "fs" / "x.c").write_text("")
+        (tree / "include/linux/pci.h").write_text(
+            "#ifdef CONFIG_HIDDEN_PCI\n#ifdef CONFIG_HIDDEN_DRIVER_X\n"
+            "#if IS_ENABLED(CONFIG_JOYSTICK)\n"
+        )
+        (tree / ".config").write_text(self.CONFIG)
+        (tmp_path / "modules.keep").write_text(
+            "# disks\nloop  # for tests\n\n\tnfs not_there\n"
+        )
+
+        def run(steps: str, **env: str) -> subprocess.CompletedProcess[str]:
+            path = f"{tmp_path}/bin:{os.environ['PATH']}"
+            return subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    "set -euo pipefail; MAKE_ARCH_FLAGS=(ARCH=x86)\n"
+                    f"source {tmp_path}/helper.sh\n{steps}",
+                ],
+                cwd=tree,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PATH": path, **env},
+            )
+
+        return run
+
+    def test_keeps_the_listed_modules(
+        self, tmp_path: Path, run: Callable[..., Any]
+    ) -> None:
+        r = run("trim_modules")
+        assert r.returncode == 0, r.stderr
+        assert "2 of the distro's 3" in r.stdout
+        assert (tmp_path / "tree/.config").read_text().splitlines() == [
+            "CONFIG_LOOP=m",
+            "CONFIG_NFS=m",
+            "CONFIG_SMP=y",
+        ]
+
+    def test_reports_a_lost_option_that_shared_code_tests(
+        self, tmp_path: Path, run: Callable[..., Any]
+    ) -> None:
+        r = run("trim_modules\ntrim_report")
+        assert r.returncode == 0, r.stderr
+        # macOS's wc pads its count
+        assert "3, 2 of them in shared headers" in " ".join(r.stdout.split())
+        lost = (tmp_path / "out/config-trim-lost").read_text()
+        assert lost == "CONFIG_HIDDEN_PCI\nCONFIG_JOYSTICK\n"
+
+    def test_an_option_something_selects_again_is_not_lost(
+        self, tmp_path: Path, run: Callable[..., Any]
+    ) -> None:
+        """The overlay and the fragment go on after the trim."""
+        r = run(
+            "trim_modules\n"
+            "printf 'CONFIG_%s=y\\n' HIDDEN_PCI JOYSTICK >> .config\n"
+            "trim_report"
+        )
+        assert r.returncode == 0, r.stderr
+        assert (tmp_path / "out/config-trim-lost").read_text() == ""
+
+    def test_nothing_to_report_without_a_trim(
+        self, tmp_path: Path, run: Callable[..., Any]
+    ) -> None:
+        """A kernel that starts from defconfig, or an empty list."""
+        assert run("trim_report").returncode == 0
+        (tmp_path / "modules.keep").write_text("")
+        assert run("trim_modules\ntrim_report").returncode == 0
+        assert (tmp_path / "tree/.config").read_text() == self.CONFIG
+        assert not (tmp_path / "out/config-trim-lost").exists()
+
+    def test_a_failed_trim_stops_the_build(
+        self, run: Callable[..., Any]
+    ) -> None:
+        r = run("trim_modules\necho went on", MAKE_FAILS="1")
+        assert r.returncode != 0
+        assert "Kconfig: broken" in r.stderr
+        assert "went on" not in r.stdout
+
+    def test_the_list_names_each_module_once(self) -> None:
+        text = (
+            target_config.TARGETS_DIR / "common" / "kernel-modules.keep"
+        ).read_text()
+        names = [
+            word.replace("-", "_")
+            for line in text.splitlines()
+            for word in line.split("#")[0].split()
+        ]
+        assert len(names) == len(set(names))
+        assert all(re.fullmatch(r"\w+", name) for name in names)
+        # what this must not lose: a guest's disk and network, ko2iblnd's
+        # RDMA, and the targets that tests build on
+        assert {"virtio_scsi", "ib_core", "rdma_rxe", "dm_flakey"} <= set(names)
+
+    @pytest.mark.parametrize(
+        ("target", "trimmed"),
+        [("rocky9", True), ("opensuse156", True), ("mainline", False)],
+    )
+    def test_staged_for_distro_configs(
+        self, tmp_path: Path, target: str, trimmed: bool
+    ) -> None:
+        _stage_config_inputs(TargetConfig(target), tmp_path)
+        assert (tmp_path / "modules.keep").exists() is trimmed
+
+    def test_editing_the_list_makes_the_kernel_stale(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        common = tmp_path / "common"
+        shutil.copytree(target_config.TARGETS_DIR / "common", common)
+        monkeypatch.setattr(target_config, "TARGETS_DIR", tmp_path)
+        targets = [TargetConfig(t) for t in ("rocky9", "mainline")]
+        before = [tc.input_hash("kernel") for tc in targets]
+        with (common / "kernel-modules.keep").open("a") as f:
+            f.write("joystick\n")
+        after = [tc.input_hash("kernel") for tc in targets]
+        assert [b != a for b, a in zip(before, after)] == [True, False]
 
 
 class TestInnerScriptHelpers:

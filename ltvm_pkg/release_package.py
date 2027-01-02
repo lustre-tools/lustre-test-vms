@@ -309,8 +309,9 @@ def _kernel_members(kernel_dir: Path) -> list[str]:
     was published until somebody noticed it.
     """
     names = ["meta.json", *_KERNEL_FILES]
-    if (kernel_dir / "config-overlay-missed").exists():
-        names.append("config-overlay-missed")
+    for name in ("config-overlay-missed", "config-trim-lost"):
+        if (kernel_dir / name).exists():
+            names.append(name)
     if initrd := kernel_store.initramfs_for(kernel_dir / "vmlinuz"):
         names.append(initrd.name)
     return names

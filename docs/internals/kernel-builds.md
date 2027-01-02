@@ -71,6 +71,55 @@ check, the staging directory, the container, and the outputs.  The
 Debian family's version is not known before the build, so a newer
 linux-source in the container does not make its kernel stale.
 
+## The modules kept of a distro's config
+
+RHEL, SUSE and Debian configs build a module for nearly every device and
+protocol.  A guest loads about 25 of them, and compiling the rest was
+most of a kernel build.  So the three inner scripts that can start from
+such a config (EL, SUSE, deb) source
+[targets/common/kernel-modules-trim.sh](../../targets/common/kernel-modules-trim.sh):
+`trim_modules` runs the kernel's own `make localmodconfig` with
+[targets/common/kernel-modules.keep](../../targets/common/kernel-modules.keep)
+in place of lsmod's output, which turns off every other module.  It runs
+on the distro's config before the overlay and the forced fragment, so a
+symbol either of those or a target's `kernels.config` sets to `m` needs
+no line in the list.  Kernels that start from defconfig (mainline,
+Ubuntu) have few modules and are not trimmed.
+
+**One more module.** For every target, a name in `kernel-modules.keep`,
+in the group that says why.  For one target, its symbol in
+`kernels.config`.  Either makes the kernels it touches stale.
+
+**What goes besides modules.** Dropping a module can change a structure
+that the rest of the kernel uses, in two ways.  A header can test
+whether the module is enabled at all: `struct net_device` has a pointer
+for TIPC, MPLS and 802.15.4 each.  And a built-in symbol without a
+prompt goes when only dropped modules select it: `PCI_DOE`, which only
+CXL selects, adds a member to `struct pci_dev`.  The list keeps the small
+modules behind the ones found in EL, in a group of their own.
+`trim_report` names every dropped symbol that a shared header tests, in
+the build log and as `config_trim_lost` in meta.json.  Most of those
+headers are a dropped driver's, so it says where to look and no more.
+
+**Checking a shorter list, or a new kernel.** Build the kernel without
+the trim and with it, and compare them:
+
+```bash
+scripts/kernel_layout_diff.py OLD NEW       # kernel artifact directories
+```
+
+It compares the checksum of every symbol that `vmlinux` exports, which
+covers the types it uses all the way down, and names the structures that
+differ.  The first list passed a check of symbol names and failed this
+one: 2,675 of 11,848 checksums differed, from six features' fields in
+four networking structures.  Debian needed eight more modules than EL,
+bcache for a field of `struct task_struct` among them.  With those kept,
+EL 8.10, 9.9 and 10.3 and Debian 13 differ in `struct fb_info` and
+`struct gpio_chip` alone, in 128 to 147 checksums, all of frame buffer
+and GPIO functions.  Compare the same version: between two updates of
+SLES 15 SP7, SUSE's own changes showed as eleven more.  Lustre's `config.h` must come out the same on both
+kernels too.
+
 ## Where the build runs
 
 The inner scripts unpack and build in `/build`, which

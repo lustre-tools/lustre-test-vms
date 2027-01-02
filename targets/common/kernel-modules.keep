@@ -1,0 +1,171 @@
+# The modules to keep of a distro's kernel config (kernel_build, and
+# trim_modules in kernel-build-common.sh).
+#
+# RHEL, SUSE and Debian build a module for nearly every device and
+# protocol there is, about 1,900 in RHEL 9, and a guest loads 25 of them.
+# Every other module is turned off before the shared overlay and the
+# target's own kernels.config go on, so a module named there needs no line
+# here.  What the distro builds into the kernel stays, apart from options
+# that only a dropped module uses.
+#
+# One module name a line, "-" and "_" alike.  A name that a kernel does not
+# have is skipped.  For one more module on one target, set its symbol to m
+# in the target's kernels.config.
+
+# --- What a guest loads at boot and for Lustre's suites
+virtio_balloon virtio_mem virtio_input virtio_scsi virtio_blk virtio_net
+virtio_console virtio_rng virtio_pmem virtio_mmio virtio_pci virtiofs
+pvpanic pvpanic_mmio pvpanic_pci pcspkr serio_raw joydev rfkill
+i2c_i801 i2c_smbus lpc_ich ahci libahci libata ata_piix ata_generic
+iTCO_wdt iTCO_vendor_support i6300esb softdog
+intel_rapl_common intel_rapl_msr ccp
+qemu_fw_cfg bochs_fb efivarfs binfmt_misc configfs autofs4
+button tiny_power_button evdev psmouse efi_pstore dmi_sysfs rapl
+scsi_mod scsi_common
+msr cpuid hwpoison_inject
+
+# --- Hyper-V (WHPX) and the cloud's virtual devices
+hv_vmbus hv_utils hv_balloon hv_netvsc hv_storvsc hv_sock pci_hyperv
+pci_hyperv_intf hyperv_keyboard
+gve ena e1000 e1000e vmxnet3
+
+# --- Nested guests
+kvm kvm_intel kvm_amd irqbypass vhost vhost_iotlb vhost_net vhost_vsock
+vsock vsock_diag vsock_loopback vmw_vsock_virtio_transport
+vmw_vsock_virtio_transport_common
+
+# --- PCI passthrough, into the guest and on to a nested one
+vfio vfio_pci vfio_pci_core vfio_iommu_type1 vfio_virqfd iommufd mdev
+
+# --- RDMA: ko2iblnd, SoftRoCE, shmrdma, SMC, and the NICs passed through
+ib_core ib_cm iw_cm rdma_cm rdma_ucm ib_uverbs ib_umad ib_ipoib
+ib_iser ib_isert ib_srp ib_srpt rdma_rxe siw rdmavt smc smc_diag
+mlx4_core mlx4_en mlx4_ib mlx5_core mlx5_ib mlx5_dpll mlxfw
+mlx5_vfio_pci
+bnxt_en bnxt_re cxgb4 cxgb4vf iw_cxgb4 efa hfi1 opa_vnic
+ice i40e iavf ixgbe ixgbevf igb igbvf igc irdma
+qed qede qedr mana mana_ib sfc tg3 r8169 dca
+
+# --- Disks, and the ones tests make up
+nvme nvme_core nvme_fabrics nvme_tcp nvme_rdma nvme_loop nvme_auth
+nvme_keyring nvme_common nvmet nvmet_tcp nvmet_rdma
+sd_mod sr_mod sg st ses enclosure cdrom scsi_debug scsi_transport_sas
+scsi_transport_fc scsi_transport_iscsi scsi_transport_srp
+scsi_transport_spi scsi_dh_alua scsi_dh_rdac scsi_dh_emc
+iscsi_tcp libiscsi libiscsi_tcp iscsi_boot_sysfs
+megaraid_sas mpt3sas raid_class hpsa smartpqi
+target_core_mod target_core_iblock target_core_file target_core_pscsi
+target_core_user iscsi_target_mod tcm_loop
+loop brd nbd null_blk zram bfq kyber_iosched mq_deadline
+libnvdimm nd_pmem nd_btt nd_e820 device_dax dax_pmem kmem dax_hmem
+t10_pi crc_t10dif crc64_rocksoft crc64 crc64_rocksoft_generic
+
+# --- Device mapper and software RAID
+dm_mod dm_bio_prison dm_bufio dm_cache dm_cache_smq dm_crypt dm_delay
+dm_dust dm_era dm_flakey dm_integrity dm_log dm_log_writes dm_mirror
+dm_multipath dm_persistent_data dm_queue_length dm_raid dm_region_hash
+dm_round_robin dm_service_time dm_snapshot dm_thin_pool dm_verity
+dm_writecache dm_zero faulty linear raid0 raid1 raid10 raid456 md_mod
+async_memcpy async_pq async_raid6_recov async_tx async_xor raid6_pq xor
+
+# --- File systems: NFS and CIFS export of a Lustre mount, lower and
+# neighbouring file systems
+ext4 jbd2 mbcache xfs btrfs fat vfat msdos exfat isofs udf squashfs
+overlay fuse cuse fscache cachefiles netfs
+nfs nfsv2 nfsv3 nfsv4 nfs_acl nfs_ssc nfs_localio nfsd lockd grace sunrpc
+auth_rpcgss rpcsec_gss_krb5 rpcrdma nfs_layout_nfsv41_files
+nfs_layout_flexfiles blocklayoutdriver
+cifs cifs_arc4 cifs_md4 smbdirect ksmbd dns_resolver
+quota_v2 quota_tree
+nls_cp437 nls_ascii nls_iso8859_1 nls_utf8 nls_ucs2_utils
+
+# --- Crypto: Lustre's checksums and encryption, GSS, dm-crypt, TLS
+crc32c crc32c_generic crc32c_intel crc32_generic crc32_pclmul
+crct10dif_pclmul crct10dif_generic libcrc32c crc_itu_t crc16 crc32
+adler32 md4 md5 sha1_generic sha1_ssse3 sha256_generic sha256_ssse3
+sha512_generic sha512_ssse3 sha3_generic rmd160 michael_mic
+aesni_intel aes_x86_64 aes_generic aes_ce_blk aes_ce_ccm aes_arm64
+ghash_clmulni_intel ghash_ce polyval_clmulni polyval_generic
+crypto_simd cryptd glue_helper cts xts ecb cbc pcbc ctr gcm ccm cmac xcbc
+hmac essiv lrw adiantum nhpoly1305 chacha20poly1305 chacha_generic
+chacha_x86_64 poly1305_generic poly1305_x86_64 libchacha libpoly1305
+libchacha20poly1305 curve25519_x86_64 libcurve25519 blake2b_generic
+camellia_generic camellia_x86_64 camellia_aesni_avx_x86_64
+camellia_aesni_avx2 des_generic libdes libarc4 arc4 krb5 krb5enc
+echainiv seqiv authenc authencesn ansi_cprng drbg jitterentropy_rng
+deflate lzo lzo_rle lz4 lz4hc lz4_compress lz4hc_compress zstd
+zstd_compress 842 xxhash_generic af_alg algif_hash algif_skcipher
+algif_rng algif_aead tcrypt pcrypt intel_qat qat_c62x qat_c62xvf
+qat_4xxx qat_4xxxvf
+
+# --- Network: what containers, netns tests and the tools set up
+bridge br_netfilter stp llc veth tun tap macvlan macvtap ipvlan dummy ifb
+bonding team team_mode_loadbalance team_mode_activebackup 8021q vxlan
+geneve netconsole nlmon pktgen tls sit ip_tunnel ip6_tunnel tunnel4
+tunnel6 udp_tunnel ip6_udp_tunnel ip_gre ip6_gre gre ipip fou vrf
+wireguard esp4 esp6 esp4_offload esp6_offload xfrm_user xfrm_interface
+tcp_bbr tcp_dctcp tcp_htcp
+sch_netem sch_tbf sch_htb sch_fq sch_fq_codel sch_ingress sch_prio
+sch_sfq sch_mqprio sch_red sch_etf sch_ets cls_u32 cls_bpf cls_flower
+cls_matchall cls_fw cls_basic act_mirred act_gact act_police act_bpf
+act_skbedit act_pedit act_ct act_vlan act_tunnel_key act_sample psample
+failover net_failover
+
+# --- Firewalls: iptables and nftables, which also drop Lustre's traffic
+# in tests, and ipset and ipvs for container networks
+nf_conntrack nf_conntrack_netlink nf_conntrack_bridge
+nf_conntrack_broadcast nf_conntrack_ftp nf_conntrack_irc
+nf_conntrack_sip nf_conntrack_tftp nf_conntrack_netbios_ns
+nf_defrag_ipv4 nf_defrag_ipv6 nf_log_syslog nf_log_common nf_log_ipv4
+nf_log_ipv6 nf_nat nf_nat_ftp nf_nat_irc nf_nat_sip nf_nat_tftp
+nf_reject_ipv4 nf_reject_ipv6 nf_socket_ipv4 nf_socket_ipv6
+nf_tproxy_ipv4 nf_tproxy_ipv6 nf_dup_netdev nf_dup_ipv4 nf_dup_ipv6
+nf_flow_table nf_flow_table_inet nf_synproxy_core nf_conncount
+nf_tables nf_tables_set nfnetlink nfnetlink_log nfnetlink_queue
+nfnetlink_cttimeout nfnetlink_cthelper nfnetlink_hook nfnetlink_osf
+nft_chain_nat nft_compat nft_connlimit nft_counter nft_ct nft_dup_netdev
+nft_dup_ipv4 nft_dup_ipv6 nft_fib nft_fib_inet nft_fib_ipv4 nft_fib_ipv6
+nft_fib_netdev nft_flow_offload nft_fwd_netdev nft_hash nft_limit nft_log
+nft_masq nft_meta_bridge nft_nat nft_numgen nft_objref nft_osf nft_queue
+nft_quota nft_redir nft_reject nft_reject_bridge nft_reject_inet
+nft_reject_ipv4 nft_reject_ipv6 nft_reject_netdev nft_socket
+nft_synproxy nft_tproxy nft_tunnel nft_xfrm
+x_tables ip_tables ip6_tables iptable_filter iptable_mangle iptable_nat
+iptable_raw iptable_security ip6table_filter ip6table_mangle
+ip6table_nat ip6table_raw ip6table_security arp_tables arptable_filter
+ebtables ebtable_filter ebtable_nat
+ipt_REJECT ipt_MASQUERADE ipt_rpfilter ipt_ECN ip6t_REJECT ip6t_rpfilter
+ip6t_rt ip6t_hl
+xt_addrtype xt_AUDIT xt_bpf xt_cgroup xt_CHECKSUM xt_CLASSIFY xt_cluster
+xt_comment xt_connbytes xt_connlimit xt_connmark xt_CONNSECMARK
+xt_conntrack xt_cpu xt_CT xt_dscp xt_DSCP xt_ecn xt_esp xt_hashlimit
+xt_helper xt_hl xt_HL xt_iprange xt_length xt_limit xt_LOG xt_mac xt_mark
+xt_MASQUERADE xt_multiport xt_nat xt_NETMAP xt_NFLOG xt_NFQUEUE xt_owner
+xt_physdev xt_pkttype xt_policy xt_quota xt_rateest xt_RATEEST xt_recent
+xt_REDIRECT xt_sctp xt_SECMARK xt_set xt_socket xt_state xt_statistic
+xt_string xt_tcpmss xt_TCPMSS xt_TCPOPTSTRIP xt_TEE xt_time xt_TPROXY
+xt_TRACE xt_u32 ts_bm ts_kmp ts_fsm
+ip_set ip_set_bitmap_ip ip_set_bitmap_port ip_set_hash_ip
+ip_set_hash_ipport ip_set_hash_ipportip ip_set_hash_ipportnet
+ip_set_hash_net ip_set_hash_netport ip_set_list_set
+ip_vs ip_vs_rr ip_vs_wrr ip_vs_sh
+
+# --- Kept for what they switch on in the kernel itself.  Without them
+# struct pci_dev, struct blkcg, el8's struct mm_struct, the conntrack and
+# routing tables or the mlx5 core would be laid out otherwise than the
+# distro's.  The build
+# lists any such option that is still lost (trim_report).
+cxl_core cxl_pci cxl_acpi cxl_mem cxl_port nvme_fc nvmet_fc nvme_fcloop
+nf_conntrack_pptp nf_nat_pptp xt_realm xt_connlabel macsec aer_inject
+test_hmm
+# Fields of struct net_device, struct net, struct phy_device and IPv6's
+# per-packet data.
+tipc mpls_router mpls_iptunnel can ieee802154 ieee802154_6lowpan 6lowpan
+mip6 libfcoe libfc micrel
+# The same in Debian, which has more: task_struct, net_device, hh_cache,
+# struct net, the PCI and USB bus.  dsa_core is SUSE's.
+bcache ax25 appletalk drop_monitor fcoe crypto_user vmd usbmon dsa_core
+
+# --- Test and diagnostic modules: Lustre's kunit tests, netlink dumps
+kunit test_module test_vmalloc inet_diag tcp_diag udp_diag raw_diag
+unix_diag netlink_diag af_packet_diag kheaders

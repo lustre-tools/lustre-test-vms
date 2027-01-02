@@ -1605,6 +1605,13 @@ class TargetConfig:
             if cross_helper.exists():
                 h.label("common/cross-compile-env.sh")
                 h.update(cross_helper.read_bytes())
+            # Only the scripts that may start from a distro's config.
+            if not self.is_upstream:
+                for name in ("kernel-modules-trim.sh", "kernel-modules.keep"):
+                    path = TARGETS_DIR / "common" / name
+                    if path.exists():
+                        h.label(f"common/{name}")
+                        h.update(path.read_bytes())
 
         elif artifact == "image":
             # Image output is keyed per-kernel because /lib/modules/<kver>/

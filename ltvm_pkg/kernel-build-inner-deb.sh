@@ -37,6 +37,7 @@ BUILD=/build/kernel-src
 source /input/staging/cross-compile-env.sh
 source /input/staging/kernel-config-overlay.sh
 source /input/staging/kernel-build-common.sh
+source /input/staging/kernel-modules-trim.sh
 
 print_build_header kernel-build-inner-deb.sh \
 	"Source package: ${KERNEL_DEB_SOURCE}"
@@ -95,6 +96,7 @@ UBUNTU_ANNOTATIONS=$(find "$BUILD" -path "*/debian.master/config/annotations" \
 if [[ -f "$DISTRO_CONFIG" ]]; then
 	echo "    Using the container's distro config: $DISTRO_CONFIG"
 	cp "$DISTRO_CONFIG" .config
+	trim_modules
 elif [[ -n "$UBUNTU_ANNOTATIONS" ]] && [[ -f "$BUILD/debian.master/config/annotations" ]]; then
 	echo "    Using Ubuntu annotations-based config..."
 	# Ubuntu 24.04 uses an annotations file + config script to
@@ -104,6 +106,7 @@ elif [[ -n "$UBUNTU_ANNOTATIONS" ]] && [[ -f "$BUILD/debian.master/config/annota
 elif [[ -n "$UBUNTU_CONFIG2" ]] && [[ -f "$UBUNTU_CONFIG2" ]]; then
 	echo "    Using Ubuntu flavour config: $UBUNTU_CONFIG2"
 	cp "$UBUNTU_CONFIG2" .config
+	trim_modules
 else
 	echo "    No Ubuntu config found, using defconfig as base"
 	make "${MAKE_ARCH_FLAGS[@]}" defconfig 2>&1 | tail -3
@@ -130,6 +133,7 @@ done
 
 run_olddefconfig
 verify_config_fragment
+trim_report
 
 # ------------------------------------------------------------------
 # 4. Build

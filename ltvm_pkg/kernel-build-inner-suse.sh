@@ -38,6 +38,7 @@ BUILD=/build/kernel-src
 source /input/staging/cross-compile-env.sh
 source /input/staging/kernel-config-overlay.sh
 source /input/staging/kernel-build-common.sh
+source /input/staging/kernel-modules-trim.sh
 
 print_build_header kernel-build-inner-suse.sh
 heal_ccache
@@ -94,6 +95,7 @@ cp /input/staging/kernel.config .config
 	--disable CONFIG_SUSE_KERNEL_RELEASED \
 	--disable CONFIG_SUSE_HAVE_STABLE_KABI
 
+trim_modules
 overlay_apply
 
 # The fragment is the common one plus the target's overrides, so a key
@@ -126,6 +128,7 @@ while IFS= read -r line; do
 	echo "      got:    $actual"
 done < /build/config.fragment
 force_config_fragment /build/config.fragment
+trim_report
 
 # ------------------------------------------------------------------
 # 4. Build

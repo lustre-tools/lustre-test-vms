@@ -64,6 +64,7 @@ class KernelMeta(_BaseMeta, total=False):
     built_at: str
     kernel_build_id: str
     config_overlay_missed: list[str]
+    config_trim_lost: list[str]
     infiniband_opt_out: bool
     prebuilt: bool  # laid out by hand from RPMs, never written by a build
 
