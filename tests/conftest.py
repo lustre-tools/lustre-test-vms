@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -251,7 +252,13 @@ def _of_this_run(pid: int) -> bool:
     mine = f"LTVM_TEST_RUN={os.environ['LTVM_TEST_RUN']}".encode()
     try:
         with contextlib.suppress(PermissionError):
-            if mine in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+            environ = Path(f"/proc/{pid}/environ")
+            # Empty for a moment while it execs, and for good in a zombie.
+            for _ in range(100):
+                if found := environ.read_bytes():
+                    break
+                time.sleep(0.001)
+            if mine in found.split(b"\0"):
                 return True
         while pid > 1 and pid != os.getpid():
             stat = Path(f"/proc/{pid}/stat").read_text()
