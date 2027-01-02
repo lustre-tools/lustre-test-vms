@@ -121,7 +121,7 @@ ltvm_ahead=$((${{ltvm_ahead##* }} / 1000000000))"""
 AHEAD = f"""\
 if [[ -e {STATE} ]]; then
     {_AHEAD}
-    echo "ltvm-ahead $ltvm_ahead"
+    (( ltvm_ahead == 0 )) || echo "ltvm-ahead $ltvm_ahead"
 fi
 """
 

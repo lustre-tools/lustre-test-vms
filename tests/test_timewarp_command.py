@@ -427,6 +427,9 @@ def test_it_stays_while_lustre_is_loaded(tmp_path: Path) -> None:
     assert (r.returncode, r.stderr) == (0, "")
     said = _bash(_here(timewarp.AHEAD, tmp_path)).stdout
     assert said == "ltvm-ahead 90\n"
+    state = tmp_path / "ltvm-timewarp.json"
+    state.write_text('{"wall_ahead_ns": 400000000}')
+    assert _bash(_here(timewarp.AHEAD, tmp_path)).stdout == ""
 
 
 @guest_side
