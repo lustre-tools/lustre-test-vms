@@ -411,8 +411,7 @@ def test_an_unknown_name(
     for argv, error in (
         (["llmount", "ghost"], "VM 'ghost' not found"),
         (["cluster", "llmount", "ghost"], "cluster 'ghost' not found"),
-        # The name has to be of the kind the command is for.
-        (["llmount", "co1"], "VM 'co1' not found"),
+        # The plain command takes a cluster too, tests/test_names.py.
         (["cluster", "llumount", "v"], "cluster 'v' not found"),
     ):
         assert command(*argv, "--json") == EXIT_NOT_FOUND

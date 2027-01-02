@@ -42,6 +42,7 @@ from ltvm_pkg import (
     vm_claim,
     vm_commands,
     vm_create,
+    vm_state,
 )
 from ltvm_pkg.queue_job import Job, read_state
 from ltvm_pkg.vm_state import VMInfo
@@ -322,9 +323,9 @@ def test_no_cluster_or_member(monkeypatch: pytest.MonkeyPatch) -> None:
             )
     vm = VMInfo("v", "", os_id="rocky9")
     monkeypatch.setattr(timewarp, "check_platform", lambda *a: None)
-    monkeypatch.setattr(timewarp.ClusterInfo, "all_names", lambda: ["c"])
+    monkeypatch.setattr(vm_state.ClusterInfo, "all_names", lambda: ["c"])
     monkeypatch.setattr(
-        timewarp.ClusterInfo,
+        vm_state.ClusterInfo,
         "load",
         lambda name: SimpleNamespace(get_nodes=lambda: [vm]),
     )

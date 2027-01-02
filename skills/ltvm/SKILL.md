@@ -265,13 +265,13 @@ disks, a few GB each.
 
 ## JSON and shared options
 
-`--json` is accepted everywhere; these have something structured to say:
+`--json` is accepted everywhere; these have structured output:
 `list`, `host capacity`, `build status/check`, `target
 show/validate/fetch/delete`, `create`, `deploy-lustre`, `llmount`,
 `llumount`, `doctor`, `claim`, `vm crash-collect`, `suite
 run --wait/status/collect`, `suite queue --dry-run/--status`, `suite
 flake --status`, `bisect status`, and `cluster
-status/list/deploy/exec/llmount/llumount/failover/failback/snapshot/restore`.
+create/status/list/deploy/exec/llmount/llumount/failover/failback/snapshot/restore`.
 Don't parse the other `cluster` actions, which stream progress, or
 `cluster ssh`, which is interactive.
 

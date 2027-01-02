@@ -130,7 +130,7 @@ def resolve_target(
     Without *check_vm* a VM need not exist: a queue names those that it
     has yet to make."""
     try:
-        c = load_nodes(name, kind or "")
+        c = load_nodes(name, *([kind] if kind else []))
     except ClusterNotFound:
         raise Unreachable(f"cluster {name} is gone") from None
     except VMNotFound:

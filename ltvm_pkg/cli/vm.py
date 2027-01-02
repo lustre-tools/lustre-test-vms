@@ -27,6 +27,8 @@ from ltvm_pkg.cli.util import (
     run_handler,
 )
 from ltvm_pkg.completion import (
+    complete_any,
+    complete_clusters,
     complete_snapshot_tags,
     complete_targets,
     complete_vms,
@@ -35,7 +37,15 @@ from ltvm_pkg.vm_options import _wait_seconds, add_set_options
 
 
 def cmd_vm_start(args: argparse.Namespace) -> int:
+    from ltvm_pkg.vm_state import nodes_of
+
     use_json = args.json
+    names = nodes_of(args.names)
+    # A cluster's nodes start together or not at all.
+    args.together = getattr(args, "together", False) or any(
+        name not in args.names for name in names
+    )
+    args.names = names
     err = boot_privileges(list(args.names), "start", use_json)
     if err is not None:
         return err
@@ -45,7 +55,10 @@ def cmd_vm_start(args: argparse.Namespace) -> int:
 
 
 def cmd_vm_stop(args: argparse.Namespace) -> int:
+    from ltvm_pkg.vm_state import nodes_of
+
     use_json = args.json
+    args.names = nodes_of(args.names)
     err = boot_privileges(list(args.names), "stop", use_json, boots=False)
     if err is not None:
         return err
@@ -192,6 +205,12 @@ def cmd_vm_set(args: argparse.Namespace) -> int:
     from ltvm_pkg.vm_commands import cmd_set as _set
 
     return run_handler(_set, args, use_json)
+
+
+def cmd_cluster_set(args: argparse.Namespace) -> int:
+    from ltvm_pkg.vm_cluster import cmd_cluster_set as _set
+
+    return run_handler(_set, args, args.json)
 
 
 def cmd_vm_reimage(args: argparse.Namespace) -> int:
@@ -464,10 +483,12 @@ def add_lifecycle_parsers(
     sp = sub.add_parser(
         "start",
         parents=[common],
-        help="Start one or more stopped VMs",
+        help="Start one or more stopped VMs, or clusters",
     )
-    _start_names = sp.add_argument("names", nargs="+", help="VM name(s)")
-    _start_names.completer = complete_vms  # type: ignore[attr-defined]
+    _start_names = sp.add_argument(
+        "names", nargs="+", help="VM or cluster name(s)"
+    )
+    _start_names.completer = complete_any  # type: ignore[attr-defined]
     sp.add_argument(
         "--wait",
         type=_wait_seconds,
@@ -484,10 +505,12 @@ def add_lifecycle_parsers(
     sp = sub.add_parser(
         "stop",
         parents=[common],
-        help="Stop one or more running VMs",
+        help="Stop one or more running VMs, or clusters",
     )
-    _stop_names = sp.add_argument("names", nargs="+", help="VM name(s)")
-    _stop_names.completer = complete_vms  # type: ignore[attr-defined]
+    _stop_names = sp.add_argument(
+        "names", nargs="+", help="VM or cluster name(s)"
+    )
+    _stop_names.completer = complete_any  # type: ignore[attr-defined]
     sp.add_argument(
         "--force",
         action="store_true",
@@ -524,7 +547,7 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> Subparsers:
     _add_record_parser(vm_sub, common)
     _add_snapshot_parsers(vm_sub, common)
     _add_reimage_parser(vm_sub, common)
-    _add_set_parser(vm_sub, common)
+    add_set_parser(vm_sub, common)
     _add_shmrdmad_parser(vm_sub, common)
     _add_link_parser(vm_sub, common)
 
@@ -783,23 +806,33 @@ def _add_reimage_parser(
     vrip.set_defaults(func=cmd_vm_reimage)
 
 
-def _add_set_parser(
-    vm_sub: Subparsers, common: argparse.ArgumentParser
+def add_set_parser(
+    sub: Subparsers, common: argparse.ArgumentParser, *, cluster: bool = False
 ) -> None:
-    vsetp = vm_sub.add_parser(
+    """Register ``ltvm vm set``, or ``ltvm cluster set``."""
+    vsetp = sub.add_parser(
         "set",
         parents=[common],
         help="Change the vCPUs, memory, NUMA layout, disk cache or "
-        "kernel of a stopped VM, or balloon a running WHPX VM",
+        + (
+            "kernel of every node of a stopped cluster"
+            if cluster
+            else "kernel of a stopped VM, or balloon a running WHPX VM"
+        ),
     )
-    _vsetp_name = vsetp.add_argument("name", help="VM name")
-    _vsetp_name.completer = complete_vms  # type: ignore[attr-defined]
+    name = vsetp.add_argument(
+        "name", help="Cluster name" if cluster else "VM name"
+    )
+    name.completer = (  # type: ignore[attr-defined]
+        complete_clusters if cluster else complete_vms
+    )
     add_set_options(vsetp)
-    vsetp.add_argument(
-        "--live",
-        action="store_true",
-        help="Use --mem as a balloon target for this running WHPX VM",
-    )
+    if not cluster:
+        vsetp.add_argument(
+            "--live",
+            action="store_true",
+            help="Use --mem as a balloon target for this running WHPX VM",
+        )
     vsetp.add_argument(
         "--current-kernel",
         dest="current_kernel",
@@ -809,7 +842,7 @@ def _add_set_parser(
         "replaced the one the VM was created with (its modules must "
         "then be copied into the guest)",
     )
-    vsetp.set_defaults(func=cmd_vm_set)
+    vsetp.set_defaults(func=cmd_cluster_set if cluster else cmd_vm_set)
 
 
 def _add_shmrdmad_parser(

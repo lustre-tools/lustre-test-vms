@@ -32,6 +32,7 @@ from .nic_spec import numa_problem as nic_numa_problem
 from .qemu_run import (
     die,
     host_node_problem,
+    is_running,
     shared_numa_problem,
 )
 from .vm_net import (
@@ -57,6 +58,7 @@ from .vm_state import (
     lustre_libdir,
     mdt_layout,
     remote_dir,
+    warn_of_namesake,
 )
 
 # Guest helpers that local.sh names: POWER_DOWN/POWER_UP and ZPOOL.
@@ -1624,6 +1626,7 @@ def _create_cluster(args: argparse.Namespace) -> ClusterInfo | None:
 
     spec_nodes, partners = _cluster_nodes(args)
     nodes = spec_nodes + partners
+    warn_of_namesake(cluster_name, [n.name for n in nodes])
     # As typed: _validate_disk_options() normalizes some of them on *args*,
     # and _common_options() reads them again after it.
     asked = VMOptions.from_args(args)
@@ -2385,6 +2388,25 @@ def cmd_cluster_destroy(args: argparse.Namespace) -> None:
 
 def _node_state(name: str) -> str:
     return node_state.of_name(name).state
+
+
+def cmd_cluster_set(args: argparse.Namespace) -> None:
+    """cmd_set() on every node of a stopped cluster, one after another."""
+    from .vm_commands import _in_hand, cmd_set
+
+    nodes = ClusterInfo.load(args.name).get_nodes()
+    names = [n.name for n in nodes]
+    vm_claim.require_all(names, "change")
+    if away := [f"{n.name} on {n.host}" for n in nodes if n.host]:
+        die(f"`ltvm vm set` changes a node on its own host: {', '.join(away)}")
+    with _in_hand(names, "set"):
+        if up := [name for name in names if is_running(VMInfo.load(name))]:
+            die(
+                f"running: {', '.join(up)}; stop the cluster first "
+                f"(`ltvm cluster stop {args.name}`)"
+            )
+        for name in names:
+            cmd_set(argparse.Namespace(**{**vars(args), "name": name}))
 
 
 def cmd_cluster_list(args: argparse.Namespace) -> None:

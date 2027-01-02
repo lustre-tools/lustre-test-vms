@@ -14,6 +14,11 @@ ltvm cluster destroy co2
 `cluster exec <role>` fans out and exits non-zero if any node did.
 `cluster ssh <role>` is interactive and lands on the first node.
 
+`ltvm start`, `stop`, `claim`, `release`, `llmount` and `llumount` take a
+cluster's name too. Do not give a cluster the name of a VM outside it:
+those commands then mean the VM. `ltvm cluster set` is `ltvm vm set` for
+every node of a stopped cluster.
+
 Options can go anywhere after `cluster create <name>`, between the
 target and the node specs included.
 

@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from typing import NoReturn, TypeVar
 
 from . import (
-    admission,
     deploy,
     host_dump,
     mount_check,
@@ -54,8 +53,8 @@ from .vm_state import (
     EXIT_UNREACHABLE,
     ClusterInfo,
     ClusterNode,
-    ClusterNotFound,
     VMInfo,
+    clusters_of_vms,
     lustre_libdir,
 )
 
@@ -367,12 +366,8 @@ def require_up(c: ClusterInfo, names: list[str]) -> None:
 def whole(c: ClusterInfo) -> ClusterInfo:
     """The cluster that the VM *c* is a node of, or else *c*: what a mount
     or an unmount on it changes, as its cfg/local.sh names all nodes."""
-    name = admission._clusters().get(c.name) if c.single else None
-    if name:
-        # Not there yet while it is being created.
-        with contextlib.suppress(ClusterNotFound):
-            return ClusterInfo.load(name)
-    return c
+    name = clusters_of_vms().get(c.name) if c.single else None
+    return ClusterInfo.load(name) if name else c
 
 
 def warn_of_cluster(

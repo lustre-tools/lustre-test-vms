@@ -96,6 +96,7 @@ from .vm_state import (
     VMNotFound,
     cluster_ssh_timeout,
     remote_dir,
+    warn_of_namesake,
 )
 
 # How long an undo waits for the threads that wait for guests, once it has
@@ -107,6 +108,8 @@ def cmd_create(args: argparse.Namespace) -> None:
     name = args.name
     _check_options(args)
     exists = VMInfo(name, "").info_path.exists()
+    if not exists:
+        warn_of_namesake(name)
     if getattr(args, "dry_run", False):
         vm = _checked(args)
         _pick(args, vm)

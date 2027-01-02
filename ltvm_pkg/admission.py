@@ -49,7 +49,7 @@ from .host_memory import (
 )
 from .host_setup import is_macos
 from .mem_packing import resident_mb
-from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, VMNotFound
+from .vm_state import VMInfo, VMNotFound, clusters_of_vms
 
 # How often a launch waiting for host memory looks again.
 _MEMORY_POLL_SECONDS = 5
@@ -593,13 +593,7 @@ def _clusters() -> dict[str, str]:
     """Every cluster's nodes, each with its cluster's name; one name for
     all of those being created."""
     out = {vm.name: "(being created)" for vm in launch_hold.reserved()}
-    for c in ClusterInfo.all_names():
-        try:
-            nodes = ClusterInfo.load(c).get_nodes()
-        except (ClusterNotFound, RuntimeError, ValueError, OSError):
-            continue
-        out.update((n.name, c) for n in nodes)
-    return out
+    return out | clusters_of_vms()
 
 
 def _cluster_nodes() -> set[str]:

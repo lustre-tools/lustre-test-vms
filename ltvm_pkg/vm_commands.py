@@ -54,7 +54,7 @@ from . import (
     whpx_create,
     whpx_report,
 )
-from .admission import _clusters, keep_room, room_for
+from .admission import keep_room, room_for
 from .findings import ADVICE, Finding, advice, fact, guard, issue, settle
 from .host_setup import is_macos
 from .lustre_build import elf_build_id
@@ -116,7 +116,9 @@ from .vm_state import (
     CommandError,
     VMInfo,
     VMNotFound,
+    clusters_of_vms,
     has_record,
+    load_nodes,
     nic_ip6,
     resolve_os_artifacts,
 )
@@ -1810,7 +1812,7 @@ def _start_vms(
                 break
             boots.wait_for(partial(finish, vm))
         boots.finish()
-    of = _clusters()
+    of = clusters_of_vms()
     power_api.refresh(sorted({of[vm.name] for vm in vms if vm.name in of}))
     return started
 
@@ -2140,6 +2142,11 @@ def _destroy(names: list[str], creation_id: str = "") -> None:
             print(f"destroyed {name}")
         else:
             print(f"destroy: {name} not found")
+            if ClusterInfo(name, []).path.exists():
+                print(
+                    f"{name} is a cluster, which `ltvm cluster destroy "
+                    f"{name}` destroys"
+                )
 
 
 def drop_orphan_clusters(members: set[str]) -> None:
@@ -3485,19 +3492,13 @@ def refuse_spanning_node(name: str) -> None:
     """A node of a cluster that spans hosts has its address on their
     network, its LNet config and the other nodes' keys on its root disk,
     and only `cluster create` puts them there."""
-    for cname in ClusterInfo.all_names():
-        try:
-            nodes = ClusterInfo.load(cname).get_nodes()
-        except (ClusterNotFound, RuntimeError, ValueError):
-            continue
-        if len({n.host for n in nodes}) < 2:
-            continue
-        if any(n.name == name for n in nodes):
-            die(
-                f"{name}: cluster {cname} spans hosts, and a new root disk "
-                f"would lose the node's link to the others; destroy and "
-                f"create the cluster instead"
-            )
+    cname = clusters_of_vms().get(name)
+    if cname and len({n.host for n in load_nodes(cname).get_nodes()}) > 1:
+        die(
+            f"{name}: cluster {cname} spans hosts, and a new root disk "
+            f"would lose the node's link to the others; destroy and "
+            f"create the cluster instead"
+        )
 
 
 @contextmanager

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -10,7 +11,7 @@ import mmap
 import os
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1669,7 +1670,53 @@ class _OneNode(ClusterInfo):
         raise RuntimeError(f"{self.name} is a single VM, not a cluster")
 
 
-def load_nodes(name: str, kind: str = "") -> ClusterInfo:
+def clusters_of_vms() -> dict[str, str]:
+    """Every VM that is a node of a cluster, with the cluster's name.  A
+    cluster whose record cannot be read is left out."""
+    out: dict[str, str] = {}
+    for name in ClusterInfo.all_names():
+        with contextlib.suppress(
+            ClusterNotFound, RuntimeError, ValueError, OSError
+        ):
+            nodes = ClusterInfo.load(name).get_nodes()
+            out.update((node.name, name) for node in nodes)
+    return out
+
+
+def nodes_of(names: Iterable[str]) -> list[str]:
+    """*names* with the nodes of a cluster in place of its name, unless a
+    VM has the name too.  One that nothing has stays, for the command to
+    refuse."""
+    out: dict[str, None] = {}
+    for name in names:
+        found = [name]
+        with contextlib.suppress(
+            VMNotFound, ClusterNotFound, RuntimeError, ValueError, OSError
+        ):
+            c = load_nodes(name, "vm", "cluster")
+            found = [n.name for n in c.get_nodes()]
+        out.update(dict.fromkeys(found))
+    return list(out)
+
+
+def warn_of_namesake(name: str, nodes: Iterable[str] | None = None) -> None:
+    """Say so if a new VM *name* is not in the cluster that has the name
+    too, or a new cluster of *nodes* does not have the VM."""
+    if nodes is None:
+        both = ClusterInfo(name, []).path.exists()
+        both = both and clusters_of_vms().get(name) != name
+    else:
+        both = has_record(name) and name not in nodes
+    if both:
+        print(
+            f"warning: {name} is now the name of a VM and of a cluster that "
+            f"it is not in: `ltvm cluster` commands take it as the cluster, "
+            f"and the others as the VM",
+            file=sys.stderr,
+        )
+
+
+def load_nodes(name: str, *kinds: str) -> ClusterInfo:
     """The record of *name*, a cluster or a single VM.
 
     Code that works on a cluster's nodes then does the same for a VM: to
@@ -1681,17 +1728,24 @@ def load_nodes(name: str, kind: str = "") -> ClusterInfo:
     count, the backends, the address family, the MDT placement): a VM
     keeps those it has in its cfg/local.sh.
 
-    A cluster comes first where a VM has the same name.  *kind* ("vm" or
-    "cluster") is for a command that names one of the two.  Raises
-    VMNotFound or ClusterNotFound.
+    *kinds* ("vm", "cluster") are what it may be, in the order to look: a
+    cluster first unless they say.  Raises ClusterNotFound if it may only
+    be a cluster, else VMNotFound.
     """
-    if kind != "vm":
-        try:
+    first, *others = kinds or ("cluster", "vm")
+    try:
+        if first == "cluster":
             return ClusterInfo.load(name)
-        except ClusterNotFound:
-            if kind:
-                raise
-    vm = VMInfo.load(name)
+        vm = VMInfo.load(name)
+    except ClusterNotFound:
+        if not others:
+            raise
+        return load_nodes(name, *others)
+    except VMNotFound:
+        for other in others:
+            with contextlib.suppress(ClusterNotFound):
+                return load_nodes(name, other)
+        raise
     node = {
         "name": vm.name,
         "roles": ["mgs", "mds", "oss", "client"],

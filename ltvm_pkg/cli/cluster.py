@@ -19,7 +19,7 @@ import argparse
 import os
 from typing import Any
 
-from ltvm_pkg.cli import mount
+from ltvm_pkg.cli import mount, vm
 from ltvm_pkg.cli.shared_args import (
     _EXTRA_POSITIONALS_DEST,
     ParentParsers,
@@ -437,6 +437,7 @@ def add_parsers(sub: Subparsers, shared: ParentParsers) -> None:
     _add_create_parser(cluster_sub, shared)
     _add_destroy_parser(cluster_sub, shared.common)
     _add_start_stop_parsers(cluster_sub, shared.common)
+    vm.add_set_parser(cluster_sub, shared.common, cluster=True)
     _add_deploy_parser(cluster_sub, shared.common)
     mount.add_parsers(cluster_sub, shared.common, "cluster")
     _add_krb5_parser(cluster_sub, shared.common)

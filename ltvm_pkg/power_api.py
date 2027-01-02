@@ -50,7 +50,13 @@ from typing import Any
 
 from . import qemu_scope, remote_host, vm_power, vm_state
 from .priv import invoking_user
-from .vm_state import ClusterInfo, ClusterNotFound, VMInfo, VMNotFound
+from .vm_state import (
+    ClusterInfo,
+    ClusterNotFound,
+    VMInfo,
+    VMNotFound,
+    clusters_of_vms,
+)
 
 # Where ltvm-power.sh reads the service's address and token.
 CONF = "/etc/ltvm-power.conf"
@@ -90,10 +96,8 @@ def _cluster_nodes(cluster: str) -> list[VMInfo]:
 
 def _peers(name: str) -> list[VMInfo]:
     """The VMs of the cluster that VM *name* is in, or itself."""
-    for cluster in ClusterInfo.all_names():
-        nodes = _cluster_nodes(cluster)
-        if any(vm.name == name for vm in nodes):
-            return nodes
+    if cluster := clusters_of_vms().get(name):
+        return _cluster_nodes(cluster)
     with contextlib.suppress(VMNotFound, ValueError):
         return [VMInfo.load(name)]
     return []

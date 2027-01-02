@@ -83,7 +83,8 @@ owner. A controller can reconcile by filtering `ltvm list --json` by
 
 A claim says which session is using a VM now, as opposed to which one
 created it.  `ltvm claim <vm>` takes one, `ltvm release <vm>` drops it, and
-`ltvm claim` with no VM lists them (`--json` for a document).  `ltvm list`
+`ltvm claim` with no VM lists them (`--json` for a document).  Both take a
+cluster's name for all its nodes.  `ltvm list`
 adds `claimed=<owner>` to a claimed VM and a `claim` object (or `null`) to
 each JSON entry.
 
@@ -93,7 +94,7 @@ asking for sudo or building anything: `deploy-lustre`, `llmount`/`llumount`,
 run, `vm
 exec/link/snapshot/restore/nmi/power/crash-collect/set/reimage`, `suite
 run`, `suite flake --on`, and
-`cluster start/stop/deploy/llmount/exec/snapshot/restore/failover/failback/krb5/destroy`
+`cluster start/stop/set/deploy/llmount/exec/snapshot/restore/failover/failback/krb5/destroy`
 (all nodes are checked before any is touched).  `ltvm release --force <vm>` breaks the claim.
 `ssh` cannot be gated.
 
