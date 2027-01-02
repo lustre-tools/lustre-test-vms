@@ -1183,8 +1183,7 @@ memory, and a guest running tests soon writes to nearly all of its own.
 So forks save a Mac the time to boot, deploy and mount, not memory.
 Templates and forks boot without nested virtualization, which QEMU cannot
 restore reliably. For a suite that needs `/dev/kvm` in the guest, pass
-`--create-opt=--nesting`, which gives its jobs ordinary VMs. Clusters on `--shmrdma`, `--nic shmrdma` or `--nic shmnet`
-use ordinary VMs on a Mac.
+`--create-opt=--nesting`, which gives its jobs ordinary VMs.
 
 A `--timewarp` queue forks its jobs too, from templates of its own
 ([Timewarp](docs/TIMEWARP.md#forked-workers)). `--snapshots` turns

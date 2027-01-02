@@ -884,7 +884,7 @@ class Template:
             ram = {
                 vm.name: stack.enter_context(_shared_ram(vm))
                 for vm in vms
-                if vm.shared_ram
+                if _fills_ram(vm)
             }
 
             with _timed(stages, "overlays"):
@@ -916,7 +916,7 @@ def _restore(
     grow: list[VMInfo] | None = None,
 ) -> None:
     def load(vm: VMInfo) -> None:
-        if vm.shared_ram:
+        if _fills_ram(vm):
             # Once it was admitted, and before anything uses it.
             _copy_disk(Path(vm.fork_ram), ram[vm.name], reflink="never")
         _ignore_shared(vm)
@@ -947,6 +947,12 @@ def _restore(
         _grow_disks(vm)
     with _timed(stages, "identify"):
         _parallel(vms, _identify)
+
+
+def _fills_ram(vm: VMInfo) -> bool:
+    """Whether *vm*'s RAM is a copy of its template's file that ltvm makes.
+    On macOS shared RAM is in the saved state (qemu_run._fork_ram_backend)."""
+    return vm.shared_ram and not is_macos()
 
 
 @contextlib.contextmanager

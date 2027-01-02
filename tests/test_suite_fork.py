@@ -173,7 +173,8 @@ def test_arm64_linux_forks_its_own_guests(tmp_path, monkeypatch):
     assert suite_fork.job_problem(cfg, spec, job) == "guest architecture"
 
 
-def test_a_mac_forks_its_own_guests_without_shared_memory(monkeypatch):
+def test_a_mac_forks_its_own_guests(monkeypatch):
+    monkeypatch.setattr(shmrdma, "replaceable", lambda *a: None)
     monkeypatch.setattr(suite_fork, "is_macos", lambda: True)
     cfg = {"target": "rocky9"}
     spec = suite_shape.single_default(cfg)
@@ -188,10 +189,13 @@ def test_a_mac_forks_its_own_guests_without_shared_memory(monkeypatch):
         linux.setattr(suite_fork, "arch_for", lambda *a: "x86_64")
         why = suite_fork.job_problem(nested, spec, job)
         assert why == "create option --disable-nesting"
-    cluster = {"kind": "cluster"}
-    shared = {**cfg, "cluster_create_opts": ["--shmrdma"]}
-    why = suite_fork.job_problem(shared, cluster, job)
-    assert why == "shared memory devices on macOS"
+    for shape, opts in (
+        ("cluster:clients=1", "cluster_create_opts"),
+        ("single", "create_opts"),
+    ):
+        spec = suite_shape.parse(shape, {})
+        shared = {**cfg, opts: ["--shmrdma"]}
+        assert suite_fork.job_problem(shared, spec, job) is None
 
 
 def test_a_mac_clones_disks_and_names_its_cpu(tmp_path, monkeypatch):
@@ -1177,10 +1181,7 @@ def test_a_segment_found_ending_stays_for_the_node_that_starts(
             node.connect(str(lan))
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or not shutil.which("cc"),
-    reason="builds shmrdmad for forks, which are Linux only",
-)
+@pytest.mark.skipif(not shutil.which("cc"), reason="builds shmrdmad")
 def test_a_shared_segment_has_a_daemon_that_ends_with_it(
     socket_dir, monkeypatch, tmp_path
 ):
@@ -1213,10 +1214,7 @@ def test_a_shared_segment_has_a_daemon_that_ends_with_it(
     assert not any(d.pid() for d in daemons)
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or not shutil.which("cc"),
-    reason="builds shmrdmad for forks, which are Linux only",
-)
+@pytest.mark.skipif(not shutil.which("cc"), reason="builds shmrdmad")
 def test_a_single_fork_has_a_daemon_that_ends_with_its_qemu(
     socket_dir, monkeypatch, tmp_path
 ):
