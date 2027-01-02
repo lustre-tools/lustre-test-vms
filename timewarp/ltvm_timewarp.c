@@ -440,6 +440,32 @@ static void finish(void *data, struct request *rq, blk_status_t error,
 		retire(data, rq);
 }
 
+#ifdef CONFIG_KVM_GUEST
+/*
+ * The tasks asleep until the host has read a page of the guest's RAM back,
+ * from its swap or a file: async_pf_sleepers of arch/x86/kernel/kvm.c.  The
+ * guest sees no I/O of it, only a CPU with nothing to do.
+ */
+#define PAGE_WAIT_BUCKETS 256
+
+static struct page_waits {
+	raw_spinlock_t lock;
+	struct hlist_head list;
+} *page_waits;
+
+static bool host_reads_page(void)
+{
+	int i;
+
+	for (i = 0; i < PAGE_WAIT_BUCKETS; i++)
+		if (!hlist_empty(&page_waits[i].list))
+			return true;
+	return false;
+}
+#else
+static bool host_reads_page(void) { return false; }
+#endif
+
 /* IRQ work can trace an IPI from an NMI, even inside advance(). */
 static void activity(unsigned int cpu)
 {
@@ -541,6 +567,8 @@ static enum wall_reason advance(unsigned int cpu, struct cpumask *stale)
 		return WALL_IOWAIT;
 	if (atomic_read(&inflight))
 		return WALL_BLOCK;
+	if (host_reads_page())
+		return WALL_IOWAIT;
 
 	/*
 	 * An interrupt that finishes I/O between these checks must show up in
@@ -799,6 +827,13 @@ static int __init clock_init(void)
 	running = (void *)lookup("nr_running");
 	call_queue = (typeof(call_queue))lookup("call_single_queue");
 	irq_work_queue = (typeof(irq_work_queue))lookup("raised_list");
+#ifdef CONFIG_KVM_GUEST
+	page_waits = (typeof(page_waits))lookup("async_pf_sleepers");
+	if (!page_waits) {
+		pr_err("ltvm_timewarp: cannot see waits for the host's pages\n");
+		return -ENODEV;
+	}
+#endif
 	if (!base || strcmp(base->name, base_clock) || !next_event ||
 	    !iowait || !running || !call_queue || !irq_work_queue)
 		return -ENODEV;

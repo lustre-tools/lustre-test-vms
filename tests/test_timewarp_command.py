@@ -245,14 +245,15 @@ def test_a_host_that_gives_up_leaves_nothing_running(
 def test_a_guest_whose_host_is_gone_ends_by_itself(
     tw: Guest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(timewarp_module, "GRACE", 1)
+    # So that the guest is given a second, and this side not.
+    monkeypatch.setattr(timewarp_module, "GRACE", 1 - 60)
 
     def gone() -> None:
         raise ConnectionError
 
     monkeypatch.setattr(timewarp_module._Job, "stop", lambda job: None)
     with pytest.raises(ConnectionError):
-        _warp().run("sleep 30", 0.9, check=gone)
+        _warp().run("sleep 30", 60, check=gone)
     (run,) = (tw.top / "commands").iterdir()
     end = time.monotonic() + 20
     while tw.running() and time.monotonic() < end:

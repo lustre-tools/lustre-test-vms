@@ -758,11 +758,13 @@ OPTIONS: tuple[Option, ...] = (
     ),
     Option(
         ("--timewarp",),
-        spelling="switch",
+        spelling="tristate",
         passed=False,
-        help="Boot with tickless idle and kernel IBT disabled, which the "
-        "--timewarp of other commands gains most from.  The clock is "
-        "ordinary until one of them is given it",
+        help="Skip the guest's idle time in the commands on this VM, as "
+        "`ltvm vm timewarp NAME on` does later (docs/TIMEWARP.md).  Default: "
+        "a single VM is made so that it can be turned on, where the target "
+        "and the host allow it.  --no-timewarp leaves that out, which are "
+        "the kernel arguments nohz=on ibt=off, and for good",
         fixed=True,
     ),
     Option(

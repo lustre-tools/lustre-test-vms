@@ -27,6 +27,7 @@ from .timewarp_module import (
     PUT_RIGHT,
     RUN_LINE,
     NotOn,
+    by_default,
     capable,
     check,
     check_platform,
@@ -37,9 +38,11 @@ from .timewarp_module import (
     reset_lines,
     run,
     run_line,
+    same_args,
     stop_script,
     unpack,
 )
+from .timewarp_module import default_args as default_boot_args
 from .timewarp_module import tickless_args as boot_args
 from .vm_options import Option
 from .vm_state import CommandError, VMInfo, VMNotFound, load_nodes
@@ -48,8 +51,11 @@ from .vm_state import CommandError, VMInfo, VMNotFound, load_nodes
 __all__ = [
     # What a guest boots with for it, and which can have it.
     "boot_args",
+    "by_default",
     "capable",
     "check_platform",
+    "default_boot_args",
+    "same_args",
     # Shell for an ordinary command to put before, and after, its own.
     "AHEAD",
     "NOT_ON",
@@ -99,8 +105,8 @@ def options(
             ("--timewarp",),
             spelling="tristate" if follows else "switch",
             help=f"Skip the guest's idle time during {what}: a wait for a "
-            "timer ends at once.  For a single VM created with --timewarp, "
-            "and never for nodes that talk to each other.  The guest's date "
+            "timer ends at once.  For a single VM only, "
+            "never for nodes that talk to each other.  The guest's date "
             "runs ahead until Lustre is unloaded, and times taken in the "
             f"guest are not real ones{more} (docs/TIMEWARP.md)"
             + (
@@ -164,8 +170,8 @@ def why_not(vm: VMInfo) -> str:
     if capable(vm):
         return ""
     return (
-        f"{vm.name} was not created with --timewarp, so it boots without "
-        "what that needs: create it again with `ltvm create --timewarp`"
+        f"{vm.name} was created without what that needs, with --no-timewarp "
+        "or by an older ltvm: create it again with `ltvm create --timewarp`"
     )
 
 

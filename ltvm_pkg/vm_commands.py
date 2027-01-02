@@ -846,8 +846,10 @@ def _asked_and_has(
         return asked, kernel if known else asked
     if name == "backend":
         return asked, whpx_create.name_of(vm.backend)
-    if name == "timewarp":
-        return asked, vm.timewarp
+    if name == "timewarp":  # --no-timewarp: not even able to
+        return asked, vm.timewarp if asked else timewarp.capable(vm)
+    if name == "kernel_args":
+        return asked, asked if timewarp.same_args(asked, has) else has
     return asked, has
 
 
@@ -905,7 +907,7 @@ def _warn_ignored_resource_flags(
             f"  `ltvm vm reimage {vm.name} {shlex.join(words)}` gives it a "
             f"new root disk and keeps its data disks"
         )
-    if "--timewarp" in fixed and not timewarp.why_not(vm):
+    if "--timewarp" in fixed and args.timewarp and not timewarp.why_not(vm):
         fixed.remove("--timewarp")
         lines.append(f"  `ltvm vm timewarp {vm.name} on` turns it on")
     if fixed:

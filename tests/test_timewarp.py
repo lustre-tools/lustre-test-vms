@@ -75,7 +75,7 @@ def test_switches_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         assert not parser.parse_args(command).timewarp
         assert parser.parse_args([*command, "--timewarp"]).timewarp
-    added = "nohz=on ibt=off no-kvmapf"
+    added = "nohz=on ibt=off"
     assert timewarp_module.tickless_args("foo") == f"foo {added}"
     assert timewarp_module.tickless_args("nohz=on") == added
     with pytest.raises(ValueError, match="conflicts"):
@@ -155,9 +155,84 @@ def test_default_create(
         vm_create.cmd_create(args)
     env["launch"].assert_called_once()
     vm = VMInfo.load(args.name)
-    assert not vm.kernel_args
+    assert not vm.timewarp
     assert_ordinary(str(env["run"].call_args_list))
-    assert_ordinary((tmp_vmdir / "sockets" / f"{args.name}.info").read_text())
+    record = (tmp_vmdir / "sockets" / f"{args.name}.info").read_text()
+    assert_ordinary(record.replace(f"KERNEL_ARGS={vm.kernel_args}\n", ""))
+
+
+_BOTH = "nohz=on ibt=off"
+
+
+@pytest.mark.parametrize(
+    "words, want",
+    [
+        ([], _BOTH),
+        (["--timewarp"], _BOTH),
+        (["--no-timewarp"], ""),
+        (["--kernel-args=foo=1"], f"foo=1 {_BOTH}"),
+        (["--no-timewarp", "--kernel-args=foo=1"], "foo=1"),
+        # What the user says of the same wins.
+        (["--kernel-args=nohz=off"], "nohz=off"),
+        (["--kernel-args=ibt=warn"], "ibt=warn"),
+        (["--kernel-args=nohz=on"], _BOTH),
+        # No room for them.
+        ([f"--kernel-args={'x' * 1020}"], "x" * 1020),
+        # It can never be used there.
+        (["--share-disks"], ""),
+        (["--ost-pi", "512"], ""),
+        (["--creation-id", "f" * 32], ""),
+    ],
+)
+def test_a_new_vm_can_have_it(
+    tmp_vmdir: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    words: list[str],
+    want: str,
+) -> None:
+    """Off, and able to be turned on."""
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
+    args = ltvm.build_parser().parse_args(["create", "v", "rocky9", *words])
+    with _create_env(tmp_vmdir):
+        vm_create.cmd_create(args)
+    vm = VMInfo.load("v")
+    assert vm.kernel_args == want
+    assert vm.timewarp is ("--timewarp" in words)
+    assert timewarp.capable(vm) is want.endswith(_BOTH)
+
+
+def test_where_a_new_vm_cannot(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(timewarp_module.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(timewarp_module.platform, "system", lambda: "Linux")
+    args = timewarp.default_boot_args
+    assert args("", "rocky9", "x86_64") == _BOTH
+    assert args("", "opensuse156", "x86_64") == ""
+    assert args("", "rocky9", "aarch64") == ""
+    monkeypatch.setenv("LTVM_FORCE_TCG", "1")
+    assert args("", "rocky9", "x86_64") == ""
+    monkeypatch.delenv("LTVM_FORCE_TCG")
+    # That host's choice.
+    monkeypatch.setattr(timewarp_module, "periodic_tick", lambda: True)
+    assert args("", "rocky9", "x86_64") == ""
+    assert timewarp.boot_args("") == _BOTH
+
+
+def test_what_create_added_is_not_what_was_asked() -> None:
+    for asked, has, same in (
+        ("foo", f"foo {_BOTH}", True),
+        # A VM of an earlier create --timewarp.
+        ("foo", f"foo {_BOTH} no-kvmapf", True),
+        ("foo", "foo", True),
+        ("", _BOTH, True),
+        (_BOTH, _BOTH, True),
+        ("nohz=on", "", False),
+        ("foo", f"bar {_BOTH}", False),
+        ("nohz=off", _BOTH, False),
+    ):
+        assert timewarp.same_args(asked, has) is same, (asked, has)
 
 
 @pytest.mark.parametrize("queued", [False, True], ids=["run", "queue"])
@@ -449,9 +524,12 @@ def test_forked_worker_starts_the_clock_on_the_inherited_mount(
 
 
 @pytest.mark.usefixtures("x86_host")
-def test_queue_forks_with_the_clock_and_keeps_templates_apart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("by_default", [True, False])
+def test_queue_forks_with_the_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by_default: bool
 ) -> None:
+    """From the templates of ordinary jobs, if their VMs can have it."""
+    monkeypatch.setattr(timewarp, "by_default", lambda: by_default)
     tree = _tree(tmp_path, {"sanity.sh": "test_1() {\n\ttrue\n}\n"})
     monkeypatch.setattr(suite_fork, "host_problem", lambda: None)
     monkeypatch.setattr(suite_fork, "is_macos", lambda: False)
@@ -491,8 +569,8 @@ def test_queue_forks_with_the_clock_and_keeps_templates_apart(
             queue_ops.Ops(cfg, tmp_path),
         )
         keys[clock] = q.forks.template_inputs(job)
-    assert "--timewarp" in keys["timewarp"]["create"]
-    keys["timewarp"]["create"].remove("--timewarp")
+    if not by_default:
+        keys["timewarp"]["create"].remove("--timewarp")
     assert keys["timewarp"] == keys["ordinary"]
 
 
@@ -513,6 +591,8 @@ def test_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert cfg["timewarp"]
     ops = queue_ops.Ops(cfg, tmp_path)
+    assert "--timewarp" not in ops.create_argv("vm")
+    monkeypatch.setattr(timewarp, "by_default", lambda: False)
     assert "--timewarp" in ops.create_argv("vm")
     start = Mock()
     monkeypatch.setattr(suite_run, "start", start)
@@ -582,6 +662,7 @@ def test_mixed_queue_plan(
     )
     cfg = json.loads(capsys.readouterr().out)["config"]
     assert cfg["timewarp_shapes"] == ["el10", "el9"]
+    monkeypatch.setattr(timewarp, "by_default", lambda: False)
     ops = queue_ops.Ops(cfg, tmp_path)
     assert "--timewarp" in ops.create_argv("vm", "el9")
     assert "--timewarp" not in ops.create_argv("vm", "single")

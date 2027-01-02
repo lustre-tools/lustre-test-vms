@@ -50,6 +50,7 @@ from . import (
 from .artifact_lock import build_lock
 from .host_setup import check_podman_machine_macos, is_macos
 from .paths import user_cache_root
+from .qemu_run import periodic_tick
 from .target_config import TargetConfig
 from .vm_net import run_ssh
 from .vm_state import VMInfo, accel_for
@@ -153,7 +154,13 @@ SRC = Path(__file__).resolve().parents[1] / "timewarp"
 FILES = ("Kbuild", "ltvm_timewarp.c")
 
 
+# What tickless_args() adds, or did in an earlier ltvm.
+ADDED = ("nohz=on", "ibt=off", "no-kvmapf")
+
+
 def tickless_args(args: str) -> str:
+    """The kernel arguments *args* of a new VM with those the clock needs.
+    Raises ValueError where *args* say otherwise."""
     for word in args.replace('"', "").split():
         key, _, value = word.partition("=")
         if key.replace("-", "_") == "ntp_tick_adj" and not re.fullmatch(
@@ -171,12 +178,33 @@ def tickless_args(args: str) -> str:
             )
         if not modes:
             args = f"{args} {required}".strip()
-    # A task that waits for the host to read in its page leaves the vCPU
-    # idle, and the clock would skip the wait: up to 70 ms seen in a fork,
-    # whose RAM is a file.  Without these faults KVM holds the vCPU itself.
-    if not arm and "no-kvmapf" not in args.split():
-        args = f"{args} no-kvmapf"
     return args
+
+
+def by_default() -> bool:
+    """Whether create makes the VMs of this host capable unasked.  A host
+    set to a periodic tick has chosen against it."""
+    return not periodic_tick()
+
+
+def default_args(args: str, target: str, arch: str) -> str:
+    """tickless_args() for a VM whose create was not asked for it: *args* as
+    they are where it cannot work, or they or the host's tick say no."""
+    try:
+        check_platform(target, arch)
+        ours = tickless_args(args)
+    except (RuntimeError, ValueError):
+        return args
+    return ours if accel_for(arch) != "tcg" and by_default() else args
+
+
+def same_args(asked: str, has: str) -> bool:
+    """Whether *has*, of a VM, is what a create with *asked* gave it, which
+    may have added the clock's."""
+    words = asked.split()
+    return words == [
+        word for word in has.split() if word in words or word not in ADDED
+    ]
 
 
 def capable(vm: VMInfo) -> bool:

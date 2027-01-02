@@ -52,6 +52,7 @@ from .sizes import label as _size_label
 from .vm_commands import (
     _NESTING_MAC_ONLY,
     _NO_KSM_MACOS,
+    KERNEL_ARGS_MAX,
     Boots,
     _check_passthrough_conflicts,
     _check_root_size_fits,
@@ -399,6 +400,15 @@ def _pick(args: argparse.Namespace, vm: VMInfo) -> None:
             timewarp.check_platform(vm.os_id, vm.arch)
         except RuntimeError as e:
             die(str(e))
+    elif getattr(args, "timewarp", None) is None and not (
+        # A cluster's nodes, and VMs with such disks, can never have it.
+        vm.creation_id or vm.share_disks or vm.disks_from or vm.ost_pi
+    ):
+        kernel_args = timewarp.default_boot_args(
+            args.kernel_args, vm.os_id, vm.arch
+        )
+        if len(kernel_args) <= KERNEL_ARGS_MAX:
+            args.kernel_args = vm.kernel_args = kernel_args
     _check_root_size_fits(vm.root_size, vm.image)
     shared = vm.shared_ram and not vm.backend
     problem = numa_problem(vm.vcpus, vm.mem, vm.numa_nodes, shared, vm.arch)
@@ -817,5 +827,7 @@ def _print_plan(args: argparse.Namespace, vm: VMInfo, exists: bool) -> None:
         *("disk_prealloc", "owner_id", "creation_id", "require_new"),
     ):
         print(line)
+    if vm.timewarp:
+        print("  timewarp: on")
     print(f"  owner:   {vm.owner_id}")
     print("Nothing was written.  Re-run without --dry-run to create it.")
