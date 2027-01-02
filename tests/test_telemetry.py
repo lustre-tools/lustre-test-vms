@@ -1136,7 +1136,8 @@ def test_site_install_id_must_be_a_random_uuid(_home: Path) -> None:
 
     import ltvm_pkg.telemetry as t
 
-    for bad in (str(_uuid.uuid1()), "not-a-uuid"):
+    # Without a node, some Pythons run ip or ifconfig to find it.
+    for bad in (str(_uuid.uuid1(node=1)), "not-a-uuid"):
         _site(_home, f"install_id = {bad}\n")
         assert t._site_install_id() is None
         assert t.install_id() != bad
