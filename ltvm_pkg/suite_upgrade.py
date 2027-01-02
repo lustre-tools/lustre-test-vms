@@ -55,11 +55,12 @@ from typing import Any
 from . import deploy, lustre_mount, suite_shape
 from .cli.util import EXIT_ERROR, EXIT_OK, split_json_error
 from .lustre_build import staging_path
+from .lustre_deploy import staging_is_fresh
 from .lustre_version import tree_version
 from .queue_base import stop_child, write_whole
 from .queue_ops import NotOurs, Ops
 from .suite_run import Unreachable, _ssh
-from .vm_cluster import _cluster_staging_fresh
+from .target_config import TargetConfig
 from .vm_state import ClusterInfo, resolve_os_artifacts
 
 STATE = "upgrade.json"
@@ -547,23 +548,20 @@ class Chain:
 
     def is_built(self, build: Build) -> bool:
         """Would `cluster deploy` ship the build as it stands?"""
+        tc = TargetConfig(build.target, arch=build.arch)
+        kernel = tc.resolve_kernel(build.kernel)
         with contextlib.redirect_stdout(sys.stderr):
-            return _cluster_staging_fresh(
+            return staging_is_fresh(
                 staging_path(
-                    build.tree,
-                    build.target,
-                    build.arch,
-                    kernel=build.kernel,
+                    build.tree, build.target, build.arch, kernel=kernel
                 ),
                 Path(build.tree),
+                tc=tc,
                 target=build.target,
-                kernel_name=build.kernel,
-                arch=build.arch,
-                variant="base",
+                kernel=kernel,
                 want_zfs=bool(self.shape["zfs"]),
                 zfs_version=None,
-                zfs_source=None,
-                configure=None,
+                quiet=False,
             )
 
     def run(self) -> bool:

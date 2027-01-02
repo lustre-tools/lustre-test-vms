@@ -29,7 +29,7 @@ import pytest
 
 import ltvm_pkg
 from ltvm_pkg import (
-    deploy,
+    lustre_deploy,
     lustre_mount,
     mount_check,
     setup_archive,
@@ -40,7 +40,6 @@ from ltvm_pkg import (
 )
 from tests.fake_guests import Guests, command, install
 from tests.test_cluster_deploy_steps import Host
-from tests.test_deploy_lustre_steps import Deploy
 
 PKG = Path(ltvm_pkg.__file__).parent
 
@@ -186,19 +185,13 @@ def test_a_deploy_mounts_as_a_mount_does(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Whatever it did before, it ends as the mount command does."""
-    vm_deploy = Deploy(tmp_path / "vm", monkeypatch)
-    cluster_deploy = Host(tmp_path / "cluster", monkeypatch)
-    cluster_deploy.fresh = True
+    tree = str(Host(tmp_path / "host", monkeypatch).tree)
     guests = install(monkeypatch, tmp_path)
     setup, words = CASES[case]
-    for mount, words_of_deploy in (
-        (["llmount", "v"], ["deploy-lustre", "v", str(vm_deploy.tree)]),
-        (
-            ["cluster", "llmount", "one"],
-            ["cluster", "deploy", "one", str(cluster_deploy.tree)],
-        ),
+    for mount, argv in (
+        (["llmount", "v"], ["deploy-lustre", "v"]),
+        (["cluster", "llmount", "one"], ["cluster", "deploy", "one"]),
     ):
-        *argv, tree = words_of_deploy
         want = _transcript(guests, setup, [*mount, *words], capsys)
         got = _transcript(
             guests,
@@ -301,7 +294,7 @@ def test_an_import_lets_go_before_it_mounts(
     )
     monkeypatch.setattr(setup_import, "_names", lambda *a: {"n1": node})
     monkeypatch.setattr(setup_import, "_run", run)
-    monkeypatch.setattr(deploy, "deploy_to_vm", deploy_to_vm)
+    monkeypatch.setattr(lustre_deploy, "deploy_to_vm", deploy_to_vm)
     monkeypatch.setattr(vm_cluster, "_configure_cluster", lambda *a, **kw: 0)
     monkeypatch.setattr(vm_cluster, "probe_mgs_lnet", lambda *a: None)
     with zipfile.ZipFile(tmp_path / "z", "w") as z:
@@ -332,12 +325,12 @@ MAY_NAME = {
     ("run_record.py", CFG): "sourced, to record a run's settings",
     ("nvme_pi.py", CFG): "an error message",
     ("deploy_options.py", CFG): "the reasons in its whiteouts",
+    ("lustre_deploy.py", "llmount.sh"): "a message: targets not formatted",
+    ("lustre_deploy.py", "mkfs.lustre"): "the same message",
     ("quick_mount.py", CFG): "an error message",
     ("quick_mount.py", "llmount.sh"): "messages: what to use instead",
     ("quick-mount.sh", "mkfs.lustre"): "lustre_mount's step without llmount.sh",
     ("quick-mount.sh", "mount -t lustre"): "the same",
-    ("cli/deploy.py", "llmount.sh"): "a message: targets not formatted",
-    ("cli/deploy.py", "mkfs.lustre"): "the same message",
 }
 HELP = {"help", "node_help", "node_note", "description", "epilog"}
 

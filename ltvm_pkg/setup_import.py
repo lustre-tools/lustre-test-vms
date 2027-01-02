@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import vm_state
 from .cli import GITHUB_REPO
+from .lustre_build import TREE_MARKERS
 from .qemu_run import newest_machine
 from .release_package import _manifest_name
 from .setup_export import hashes
@@ -222,10 +223,10 @@ def _artifacts(b: Record, cache: dict[Path, str]) -> list[str]:
                 f"{target}/{kernel}: {key} mismatch, refusing substitution"
             )
     if b["lustre"]["kind"] == "bundled":
-        from .cli.deploy import _bundled_snapshot
+        from .lustre_deploy import fetched_snapshot
         from .target_config import TargetConfig
 
-        path = _bundled_snapshot(
+        path = fetched_snapshot(
             TargetConfig(target, arch=arch, variant=variant), kernel, variant
         )
         if not path:
@@ -264,9 +265,7 @@ class Plan:
 
 
 def _check_tree(tree: Path) -> bool:
-    return all(
-        (tree / name).exists() for name in ("configure.ac", "lustre", "lnet")
-    )
+    return all((tree / name).exists() for name in TREE_MARKERS)
 
 
 def plan(

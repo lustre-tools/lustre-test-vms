@@ -333,7 +333,7 @@ def _staging(
 ) -> list[Any]:
     """The staging a deploy of *tree* would ship and its identity, None
     when the deploy would build or refresh it first."""
-    from .cli.deploy import staging_is_fresh
+    from .lustre_deploy import staging_is_fresh
     from .target_config import TargetConfig
 
     kernel = arts.kernel.parent.name

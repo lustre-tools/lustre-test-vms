@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import dkms_build, module_build
-from ltvm_pkg.cli.deploy import dkms_note
+from ltvm_pkg.lustre_deploy import dkms_note
 
 _KVER = "4.18.0-553.el8_10_lustre"
 
@@ -150,5 +150,5 @@ def test_client_only_build_does_not_pull_in_zfs() -> None:
 
 
 def test_deploys_pass_it_to_the_build() -> None:
-    for f in ("ltvm_pkg/cli/deploy.py", "ltvm_pkg/vm_cluster.py"):
-        assert 'build_cmd += ["--dkms"]' in Path(f).read_text()
+    source = Path("ltvm_pkg/lustre_deploy.py").read_text()
+    assert 'command += ["--dkms"]' in source

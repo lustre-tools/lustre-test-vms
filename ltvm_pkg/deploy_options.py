@@ -9,6 +9,8 @@ reaches both commands of a pair, unless ``CLUSTER_WHITEOUTS`` or
 
 from __future__ import annotations
 
+import argparse
+
 from . import quick_mount, real_nids
 from .completion import complete_vms
 from .deploy import FSTYPES
@@ -53,6 +55,8 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
         ("--kernel",),
         help="Kernel to deploy for; it must be the one the VM boots, which "
         "is the default",
+        node_help="Kernel to deploy for; it must be the one that every node "
+        "deployed to boots, which is the default",
     ),
     Option(
         ("--image-lustre",),
@@ -236,9 +240,8 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
 
 # A deploy to one of them takes every option above, or this is why not.
 CLUSTER_WHITEOUTS = {
-    "kernel": "each node's record says which it boots",
-    "lnds": "the cluster's own build command does not know them yet",
-    "ram_osts": "the cluster's block in cfg/local.sh has no such devices yet",
+    "ram_osts": "generate_local_sh(), which writes a cluster's cfg/local.sh, "
+    "knows only disks and files",
     "ram_ost_size": "it goes with --ram-osts",
     "ram_mdt": "it goes with --ram-osts",
 }
@@ -249,12 +252,48 @@ VM_WHITEOUTS = {
     "client_only": "it names nodes",
     "only_nodes": "it names nodes",
     "mdt_placement": "every MDT is on the one VM",
-    "mdt_fstype": "a VM's block in cfg/local.sh has one backend for all yet",
+    "mdt_fstype": "deploy.py, which writes a VM's cfg/local.sh, has one "
+    "backend for all its targets",
     "ost_fstype": "as --mdt-fstype",
     "mgt_fstype": "as --mdt-fstype",
     "ip_family": "a VM's NID is the one its lnet.conf gives it",
 }
-if _stale := (CLUSTER_WHITEOUTS | VM_WHITEOUTS).keys() - {
+# `cluster deploy --image-lustre` takes the rest of a cluster's options, and
+# refuses these because it ...
+_BUILDS = "builds and installs nothing"
+_NO_ZFS = "runs on ldiskfs: the published images have no ZFS"
+IMAGE_WHITEOUTS = {
+    "lustre_tree": _BUILDS,
+    "kernel": _BUILDS,
+    "server_only": _BUILDS,
+    "client_only": _BUILDS,
+    "only_nodes": _BUILDS,
+    "userspace_only": _BUILDS,
+    "force_compat": _BUILDS,
+    "configure": _BUILDS,
+    "lnds": _BUILDS,
+    "e2fsprogs": _BUILDS,
+    "zfs": _NO_ZFS,
+    "zfs_version": _NO_ZFS,
+    "zfs_source": _NO_ZFS,
+    "dkms": _NO_ZFS,
+    "zfs_arc_max": _NO_ZFS,
+}
+if _stale := (CLUSTER_WHITEOUTS | VM_WHITEOUTS | IMAGE_WHITEOUTS).keys() - {
     o.name for o in DEPLOY_OPTIONS
 }:
     raise ValueError(f"the whiteouts name no option: {sorted(_stale)}")
+
+
+def given(args: argparse.Namespace) -> argparse.Namespace:
+    """The arguments of either deploy command under the same names, with
+    the defaults of the options that it does not take."""
+    return argparse.Namespace(
+        **{
+            **{option.name: option.default for option in DEPLOY_OPTIONS},
+            "lustre_tree": getattr(args, "lustre_source", None),
+            "target": None,
+            "json": False,
+            **vars(args),
+        }
+    )

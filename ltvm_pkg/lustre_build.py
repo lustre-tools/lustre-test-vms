@@ -198,6 +198,10 @@ def _tree_build_lock(lustre_tree: Path) -> Iterator[None]:
             fcntl.flock(fp, fcntl.LOCK_UN)
 
 
+# What a Lustre source tree has to contain.
+TREE_MARKERS = ("configure.ac", "lustre", "lnet")
+
+
 def staging_lock_path(staging: Path) -> Path:
     """The lock file for one staging dir.
 

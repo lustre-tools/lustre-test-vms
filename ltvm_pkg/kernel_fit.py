@@ -134,6 +134,15 @@ def staging_mismatch(
     return mismatch(meta, kdir, what="staging", strict=strict)
 
 
+def snapshot_mismatch(meta: Mapping[str, Any], kdir: Path) -> str | None:
+    """:func:`staging_mismatch` for a Lustre that is not built again when
+    it does not fit, by its record *meta*: one from before ltvm recorded
+    the kernel passes, as nothing says that it does not fit."""
+    if not meta.get("module_symvers_sha256"):
+        return None
+    return staging_mismatch(meta, kdir)
+
+
 def _kernel_meta(kdir: Path) -> dict[str, Any]:
     meta = load_meta_safe(kdir / "meta.json")
     return meta if isinstance(meta, dict) else {}

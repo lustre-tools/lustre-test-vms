@@ -38,7 +38,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | `build_check.py`, `cli/check.py` | [build-check.md](docs/internals/build-check.md) |
 | `build_volumes.py`, `podman_idle.py`, `podman_run.py`, the podman machine in `host_setup.py` | [macos-podman.md](docs/internals/macos-podman.md) |
 | `zfs_build.py`, `zfs-build-inner.sh`, `dkms_build.py`, `dkms-build-inner.sh`; `--zfs*`, `--dkms` | [zfs.md](docs/internals/zfs.md) |
-| `deploy.py`, `lustre_mount.py`, `quick_mount.py`, `quick-mount.sh`, `deploy_options.py`, `cli/deploy.py`, `cli/mount.py`, `e2fsprogs.py` (`--e2fsprogs`) | [deploy.md](docs/internals/deploy.md) |
+| `lustre_deploy.py`, `deploy.py`, `lustre_mount.py`, `quick_mount.py`, `quick-mount.sh`, `deploy_options.py`, `cli/deploy.py`, `cli/mount.py`, `e2fsprogs.py` (`--e2fsprogs`) | [deploy.md](docs/internals/deploy.md) |
 | `image_export.py`, `local_install.py`, `cli/make.py` | [export-and-local-install.md](docs/internals/export-and-local-install.md) |
 | `release_package.py`, `release_tags.py`, `release_build.py`, `cli/release.py`; `target publish`, `promote`, `build release` | [release-format.md](docs/internals/release-format.md), [RELEASING.md](docs/RELEASING.md) |
 
@@ -131,6 +131,13 @@ goes with the modules it calls.  For one that is not listed: `grep -l
   so a changed golden is a behaviour change.  Regenerate one only when
   that is meant, and review the diff in the same commit.
   [testing.md](docs/internals/testing.md)
+- **`deploy-lustre` and `cluster deploy` are one function**,
+  `lustre_deploy.run()`, where one VM is a cluster of one node.  A check,
+  a fix or a new step goes there, once, and an option into
+  `DEPLOY_OPTIONS`, with the reason if a VM, a cluster or
+  `--image-lustre` cannot take it.  Code under `c.single` needs a reason
+  too.  Give each a case in `tests/test_one_deploy.py`, which runs both
+  commands and compares them.  [deploy.md](docs/internals/deploy.md)
 - **Lustre is mounted and unmounted in `lustre_mount.py` alone**, where one
   VM is a cluster of one node.  A fix or a new step goes into `mount()`,
   so that `llmount`, `deploy-lustre --mount` and their `cluster` forms all

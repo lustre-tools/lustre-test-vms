@@ -26,6 +26,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import DEFAULT, MagicMock, patch
 
@@ -33,6 +34,7 @@ import pytest
 
 from ltvm_pkg import (
     admission,
+    fast_copy,
     lustre_mount,
     node_state,
     vm_cluster,
@@ -45,6 +47,7 @@ from ltvm_pkg.vm_state import (
     ClusterNotFound,
     VMInfo,
 )
+from tests import fake_deploy
 
 # ── helpers ──────────────────────────────────────────────
 
@@ -1309,9 +1312,6 @@ class TestCmdClusterDeployMount:
     """What `cluster deploy --mount` asks of the mount."""
 
     def _deploy(self, tmp_path: Path, **args: Any) -> lustre_mount.MountOptions:
-        class _TC:
-            os_family = "rhel"
-
         cluster = ClusterInfo(
             name="co4",
             nodes=[
@@ -1320,49 +1320,14 @@ class TestCmdClusterDeployMount:
                 {"name": "co4-c1", "roles": ["client"]},
             ],
         )
-        node = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/5.14-rhel9.7-5.14.0-611.55.1.el9_7/vmlinuz",
-            ip="10.0.0.5",
-        )
         with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(vm_cluster.subprocess, "run") as run,
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ) as node_deploy,
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
+            fake_deploy.faked(cluster, fake_deploy.node()) as fakes,
             patch.object(
                 lustre_mount, "mount", side_effect=self.on_mount
             ) as mount,
         ):
-            run.return_value = MagicMock(returncode=0)
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co4",
-                    lustre_source=str(tmp_path),
-                    mount=True,
-                    **{"server_only": False, **args},
-                )
-            )
-        self.node_deploy = node_deploy
+            fake_deploy.deploy("co4", tmp_path, mount=True, **args)
+        self.sent = fakes.sent
         made, options, os_family = mount.call_args.args
         assert made is cluster and os_family == "rhel"
         assert isinstance(options, lustre_mount.MountOptions)
@@ -1376,7 +1341,7 @@ class TestCmdClusterDeployMount:
     ) -> None:
         close = MagicMock()
         monkeypatch.setattr(
-            vm_cluster.fast_copy,
+            fast_copy,
             "sessions",
             lambda hosts, timeout: contextlib.nullcontext(close),
         )
@@ -1385,18 +1350,14 @@ class TestCmdClusterDeployMount:
         close.assert_called_once()
 
     def test_zfs_arc_max_reaches_every_node(self, tmp_path: Path) -> None:
-        with patch.object(vm_cluster, "_staged_zfs", return_value=None):
-            self._deploy(tmp_path, fstype="zfs", zfs_arc_max="768m")
-        got = {c.kwargs["zfs_arc_max"] for c in self.node_deploy.call_args_list}
+        self._deploy(tmp_path, fstype="zfs", zfs_arc_max="768m")
+        got = {c.kwargs["zfs_arc_max"] for c in self.sent.call_args_list}
         assert got == {"768M"}
 
     def test_zfs_arc_max_refused_before_deploying(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        with (
-            patch.object(vm_cluster, "_staged_zfs", return_value=None),
-            pytest.raises(SystemExit),
-        ):
+        with pytest.raises(SystemExit):
             self._deploy(tmp_path, fstype="zfs", zfs_arc_max="lots")
         assert "--zfs-arc-max" in capsys.readouterr().err
 
@@ -1416,64 +1377,20 @@ class TestCmdClusterDeployBuildsForTheNodes:
     """The Lustre build targets the kernel and variant the nodes boot."""
 
     def test_kernel_and_variant_reach_the_build(self, tmp_path: Path) -> None:
-        class _TC:
-            os_family = "rhel"
-
-            def container_variant(self) -> str:
-                return "mofed"
-
         cluster = ClusterInfo(
             name="co3", nodes=[{"name": "co3-mds", "roles": ["mgs", "mds"]}]
         )
-        node = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="x86_64",
-            variant="mofed",
-            kernel="/a/kernels/5.14-rhel9.3-5.14.0-362.18.1.el9_3/vmlinuz",
-            ip="10.0.0.5",
-        )
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(vm_cluster.subprocess, "run") as run,
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            run.return_value = MagicMock(returncode=0)
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3", lustre_source=str(tmp_path), mount=False
-                )
-            )
-        build = run.call_args_list[0].args[0]
-        assert build[build.index("--kernel") + 1] == (
-            "5.14-rhel9.3-5.14.0-362.18.1.el9_3"
-        )
+        kernel = "5.14-rhel9.3-5.14.0-362.18.1.el9_3"
+        node = fake_deploy.node(kernel, variant="mofed")
+        with fake_deploy.faked(cluster, node) as fakes:
+            fake_deploy.deploy("co3", tmp_path)
+        (build,) = fakes.builds
+        assert build[build.index("--kernel") + 1] == kernel
         assert build[build.index("--variant") + 1] == "mofed"
 
     def test_mixed_targets_build_once_per_target(self, tmp_path: Path) -> None:
         """4 KiB-page servers with 16 KiB-page clients: each target gets
         its own build, and nodes sharing one share the build."""
-
-        class _TC:
-            os_family = "rhel"
-
         cluster = ClusterInfo(
             name="co7",
             nodes=[
@@ -1482,66 +1399,18 @@ class TestCmdClusterDeployBuildsForTheNodes:
                 {"name": "co7-c2", "roles": ["client"]},
             ],
         )
-        srv = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="aarch64",
-            variant="base",
-            kernel="/a/kernels/5.14-rhel9.7-5.14.0-611.55.1.el9_7/vmlinuz",
-            ip="10.0.0.5",
-        )
-        cli = MagicMock(
-            ost_pi="",
-            os_id="rocky10-16k",
-            arch="aarch64",
-            variant="base",
-            kernel="/a/kernels/6.12-rhel10.2-6.12.0-211.47.1.el10_2/vmlinuz",
-            ip="10.0.0.6",
-        )
+        k9 = "5.14-rhel9.7-5.14.0-611.55.1.el9_7"
+        k10 = "6.12-rhel10.2-6.12.0-211.47.1.el10_2"
+        srv = fake_deploy.node(k9, arch="aarch64")
+        cli = fake_deploy.node(k10, arch="aarch64", os_id="rocky10-16k")
         vms = {"co7-srv": srv, "co7-c1": cli, "co7-c2": cli}
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(
-                vm_cluster.VMInfo, "load", side_effect=vms.__getitem__
-            ),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(vm_cluster.subprocess, "run") as run,
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ) as deploy,
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            run.return_value = MagicMock(returncode=0)
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co7", lustre_source=str(tmp_path), mount=False
-                )
-            )
-        builds = [c.args[0] for c in run.call_args_list]
+        with fake_deploy.faked(cluster, vms) as fakes:
+            fake_deploy.deploy("co7", tmp_path)
         assert [
             (b[b.index("lustre") + 1], b[b.index("--kernel") + 1])
-            for b in builds
-        ] == [
-            ("rocky9", "5.14-rhel9.7-5.14.0-611.55.1.el9_7"),
-            ("rocky10-16k", "6.12-rhel10.2-6.12.0-211.47.1.el10_2"),
-        ]
-        assert sorted(c.args[0] for c in deploy.call_args_list) == [
-            "co7-c1",
-            "co7-c2",
-            "co7-srv",
-        ]
+            for b in fakes.builds
+        ] == [("rocky9", k9), ("rocky10-16k", k10)]
+        assert fake_deploy.nodes(fakes.sent) == ["co7-c1", "co7-c2", "co7-srv"]
 
 
 class TestCmdClusterDeployIpFamily:
@@ -1550,52 +1419,9 @@ class TestCmdClusterDeployIpFamily:
     def _deploy(
         self, cluster: ClusterInfo, ip_family: str | None, tree: Path
     ) -> MagicMock:
-        class _TC:
-            os_family = "rhel"
-
-        node = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/k/vmlinuz",
-            ip="10.0.0.5",
-        )
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(
-                vm_cluster.subprocess,
-                "run",
-                return_value=MagicMock(returncode=0),
-            ),
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet") as probe,
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3",
-                    lustre_source=str(tree),
-                    mount=False,
-                    ip_family=ip_family,
-                )
-            )
-        return probe
+        with fake_deploy.faked(cluster, fake_deploy.node()) as fakes:
+            fake_deploy.deploy("co3", tree, ip_family=ip_family)
+        return fakes.probe  # type: ignore[no-any-return]
 
     def test_flag_is_recorded(self, tmp_path: Path) -> None:
         cluster = ClusterInfo(
@@ -1621,54 +1447,9 @@ class TestCmdClusterDeployOstCount:
     def _deploy(
         self, cluster: ClusterInfo, tree: Path, **flags: object
     ) -> tuple[MagicMock, MagicMock]:
-        class _TC:
-            os_family = "rhel"
-
-        node = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/k/vmlinuz",
-            ip="10.0.0.5",
-            disk_size=500 << 20,
-        )
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(ClusterInfo, "save"),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(
-                vm_cluster.subprocess,
-                "run",
-                return_value=MagicMock(returncode=0),
-            ),
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "plan_ost_files") as plan,
-            patch.object(
-                vm_cluster, "generate_local_sh", return_value=""
-            ) as gen,
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3", lustre_source=str(tree), mount=False, **flags
-                )
-            )
-        return plan, gen
+        with fake_deploy.faked(cluster, fake_deploy.node()) as fakes:
+            fake_deploy.deploy("co3", tree, **flags)
+        return fakes.plan, fakes.local_sh
 
     def _cluster(self, ost_count: int = 0) -> ClusterInfo:
         return ClusterInfo(
@@ -1714,7 +1495,7 @@ class TestCmdClusterDeployOstCount:
             str(tmp_path), "rocky9", arch="x86_64", kernel="k", variant="base"
         ).mkdir(parents=True)
         with patch(
-            "ltvm_pkg.cli.deploy._refresh_staged_sources", return_value=None
+            "ltvm_pkg.lustre_deploy.refresh_staged_sources", return_value=None
         ):
             plan, _ = self._deploy(
                 self._cluster(), tmp_path, ost_count=8, userspace_only=True
@@ -1732,57 +1513,16 @@ class TestCmdClusterDeployMdtPlacement:
     def _deploy(
         self, cluster: ClusterInfo, tree: Path, **flags: object
     ) -> tuple[str, MagicMock]:
-        class _TC:
-            os_family = "rhel"
-
-        node = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/k/vmlinuz",
-            ip="10.0.0.5",
-            disk_size=500 << 20,
-        )
         seen: list[str] = []
 
         def gen(c: ClusterInfo, **kw: object) -> str:
             seen.append(c.mdt_placement)
             return ""
 
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(ClusterInfo, "save") as save,
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(
-                vm_cluster.subprocess,
-                "run",
-                return_value=MagicMock(returncode=0),
-            ),
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", side_effect=gen),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3", lustre_source=str(tree), mount=False, **flags
-                )
-            )
-        return seen[0], save
+        with fake_deploy.faked(cluster, fake_deploy.node()) as fakes:
+            fakes.local_sh.side_effect = gen
+            fake_deploy.deploy("co3", tree, **flags)
+        return seen[0], fakes.save
 
     def _cluster(self, placement: str = "") -> ClusterInfo:
         return ClusterInfo(
@@ -1833,64 +1573,21 @@ class TestCmdClusterDeployFstype:
 
     def _deploy(
         self, cluster: ClusterInfo, tree: Path, **flags: object
-    ) -> tuple[MagicMock, MagicMock, MagicMock]:
+    ) -> SimpleNamespace:
         from ltvm_pkg.lustre_build import staging_path
 
-        class _TC:
-            os_family = "rhel"
-
-        staging_path(
-            str(tree), "rocky9", arch="x86_64", kernel="k", variant="base"
-        ).mkdir(parents=True, exist_ok=True)
-        node = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/k/vmlinuz",
-            ip="10.0.0.5",
-            disk_size=500 << 20,
+        staging_path(tree, "rocky9", arch="x86_64", kernel="k").mkdir(
+            parents=True, exist_ok=True
         )
         with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(ClusterInfo, "save"),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
+            fake_deploy.faked(cluster, fake_deploy.node()) as fakes,
             patch(
-                "ltvm_pkg.cli.deploy._refresh_staged_sources",
+                "ltvm_pkg.lustre_deploy.refresh_staged_sources",
                 return_value=None,
             ),
-            patch.object(
-                vm_cluster.subprocess,
-                "run",
-                return_value=MagicMock(returncode=0),
-            ) as run,
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ) as one,
-            patch.object(vm_cluster, "_staged_zfs", return_value=None),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(
-                vm_cluster, "generate_local_sh", return_value=""
-            ) as gen,
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
         ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3", lustre_source=str(tree), mount=False, **flags
-                )
-            )
-        return gen, one, run
+            fake_deploy.deploy("co3", tree, **flags)
+        return fakes
 
     def _cluster(self, fstype: str = "") -> ClusterInfo:
         return ClusterInfo(
@@ -1905,46 +1602,47 @@ class TestCmdClusterDeployFstype:
 
     def test_zfs_is_recorded(self, tmp_path: Path) -> None:
         cluster = self._cluster()
-        gen, _, _ = self._deploy(cluster, tmp_path, zfs=True)
-        assert gen.call_args.kwargs["fstype"] == "zfs"
+        fakes = self._deploy(cluster, tmp_path, zfs=True)
+        assert fakes.local_sh.call_args.kwargs["fstype"] == "zfs"
         assert cluster.fstype == "zfs"
 
     def test_userspace_only_keeps_zfs(self, tmp_path: Path) -> None:
         """Regression: a userspace-only redeploy of a ZFS cluster wrote
         FSTYPE=ldiskfs into its cluster block."""
-        gen, one, run = self._deploy(
+        fakes = self._deploy(
             self._cluster("zfs"), tmp_path, userspace_only=True
         )
-        assert gen.call_args.kwargs["fstype"] == "zfs"
-        run.assert_not_called()
-        need = {c.args[0]: c.kwargs["need_zfs"] for c in one.call_args_list}
+        assert fakes.local_sh.call_args.kwargs["fstype"] == "zfs"
+        assert not fakes.builds
+        need = {
+            c.args[0].name: c.kwargs["need_zfs"]
+            for c in fakes.sent.call_args_list
+        }
         assert need == {"co3-mds": True, "co3-oss": True, "co3-c1": False}
 
     def test_a_full_redeploy_builds_zfs_again(self, tmp_path: Path) -> None:
-        _, one, run = self._deploy(self._cluster("zfs"), tmp_path)
-        assert "--zfs" in run.call_args.args[0]
-        assert not any(c.kwargs["need_zfs"] for c in one.call_args_list)
+        fakes = self._deploy(self._cluster("zfs"), tmp_path)
+        assert "--zfs" in fakes.builds[0]
+        assert not any(c.kwargs["need_zfs"] for c in fakes.sent.call_args_list)
 
     def test_fstype_overrides_the_record(self, tmp_path: Path) -> None:
         cluster = self._cluster("zfs")
-        gen, _, run = self._deploy(cluster, tmp_path, fstype="ldiskfs")
-        assert gen.call_args.kwargs["fstype"] == "ldiskfs"
-        assert "--zfs" not in run.call_args.args[0]
+        fakes = self._deploy(cluster, tmp_path, fstype="ldiskfs")
+        assert fakes.local_sh.call_args.kwargs["fstype"] == "ldiskfs"
+        assert "--zfs" not in fakes.builds[0]
         assert cluster.fstype == "ldiskfs"
 
     def test_unrecorded_asks_the_nodes(self, tmp_path: Path) -> None:
         with patch.object(
             vm_cluster, "_deployed_fstype", return_value="zfs"
         ) as asked:
-            gen, _, _ = self._deploy(
-                self._cluster(), tmp_path, userspace_only=True
-            )
-        assert gen.call_args.kwargs["fstype"] == "zfs"
+            fakes = self._deploy(self._cluster(), tmp_path, userspace_only=True)
+        assert fakes.local_sh.call_args.kwargs["fstype"] == "zfs"
         asked.assert_called_once()
 
     def test_never_deployed_is_ldiskfs(self, tmp_path: Path) -> None:
-        gen, _, _ = self._deploy(self._cluster(), tmp_path)
-        assert gen.call_args.kwargs["fstype"] == "ldiskfs"
+        fakes = self._deploy(self._cluster(), tmp_path)
+        assert fakes.local_sh.call_args.kwargs["fstype"] == "ldiskfs"
 
     def test_zfs_flag_with_userspace_only_refused(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):
@@ -1958,10 +1656,7 @@ class TestCmdClusterDeployUserspaceOnly:
 
     def _deploy(
         self, tree: Path, shared_nfs: bool = False, **flags: object
-    ) -> tuple[MagicMock, ...]:
-        class _TC:
-            os_family = "rhel"
-
+    ) -> tuple[Any, ...]:
         cluster = ClusterInfo(
             name="co3",
             nodes=[
@@ -1970,56 +1665,21 @@ class TestCmdClusterDeployUserspaceOnly:
                 {"name": "co3-c2", "roles": ["client"]},
             ],
         )
-        node = MagicMock(
-            ost_pi="",
-            os_id="rocky9",
-            arch="x86_64",
-            variant="base",
-            kernel="/a/kernels/k/vmlinuz",
-            ip="10.0.0.5",
-        )
+        real_local_sh = vm_cluster.generate_local_sh
         with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.VMInfo, "load", return_value=node),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(
-                vm_cluster.subprocess,
-                "run",
-                return_value=MagicMock(returncode=0),
-            ) as run,
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ) as deploy_one,
+            fake_deploy.faked(cluster, fake_deploy.node()) as fakes,
             patch(
-                "ltvm_pkg.cli.deploy._refresh_staged_sources",
+                "ltvm_pkg.lustre_deploy.refresh_staged_sources",
                 return_value=None,
             ) as refresh,
-            patch.object(vm_cluster, "probe_mgs_lnet", return_value=None),
             patch.object(
                 vm_cluster, "_setup_shared_nfs", return_value=shared_nfs
             ) as setup,
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (name, 0, ""),
-            ) as write,
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
         ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3",
-                    lustre_source=str(tree),
-                    mount=False,
-                    userspace_only=True,
-                    **flags,
-                )
-            )
-        return run, deploy_one, refresh, setup, write
+            fakes.probe.return_value = None
+            fakes.local_sh.side_effect = real_local_sh
+            fake_deploy.deploy("co3", tree, userspace_only=True, **flags)
+        return fakes, refresh, setup
 
     @pytest.mark.parametrize("shared_nfs", [False, True])
     def test_no_build_and_userspace_reaches_each_node(
@@ -2031,15 +1691,13 @@ class TestCmdClusterDeployUserspaceOnly:
             str(tmp_path), "rocky9", arch="x86_64", kernel="k", variant="base"
         )
         staging.mkdir(parents=True)
-        run, deploy_one, refresh, setup, write = self._deploy(
-            tmp_path, shared_nfs=shared_nfs
-        )
-        run.assert_not_called()
-        assert deploy_one.call_args.kwargs["userspace_only"] is True
+        fakes, refresh, setup = self._deploy(tmp_path, shared_nfs=shared_nfs)
+        assert not fakes.builds
+        assert fakes.sent.call_args.kwargs["userspace_only"] is True
         assert refresh.call_args.args[0] == staging
         setup.assert_called_once()
-        assert write.call_count == 3
-        for call in write.call_args_list:
+        assert fakes.written.call_count == 3
+        for call in fakes.written.call_args_list:
             block = call.args[2]
             if shared_nfs:
                 assert "SHARED_DIRECTORY=${SHARED_DIRECTORY:-/mnt/shared}" in (
@@ -2837,66 +2495,13 @@ class TestCmdClusterDeployServersOrClients:
             ],
         )
 
-        class _TC:
-            os_family = "rhel"
-
-        def vm(name: str) -> MagicMock:
-            client = name.endswith("c1")
-            return MagicMock(
-                ost_pi="",
-                os_id="rocky9" if client else "rocky8",
-                arch="x86_64",
-                variant="base",
-                kernel=f"/a/kernels/{'k9' if client else 'k8'}/vmlinuz",
-                ip="10.0.0.5",
-                disk_size=500 << 20,
-            )
-
-        builds: list[list[str]] = []
-
-        def run(cmd: list[str], *a: object, **k: object) -> MagicMock:
-            if cmd[2:4] == ["build", "lustre"]:
-                builds.append(cmd)
-            return MagicMock(returncode=0, stdout="", stderr="")
-
-        deployed: list[str] = []
-        written: list[str] = []
-        with (
-            patch.object(ClusterInfo, "load", return_value=cluster),
-            patch.object(ClusterInfo, "save"),
-            patch.object(vm_cluster.VMInfo, "load", side_effect=vm),
-            patch.object(vm_cluster, "_validate_lustre_source"),
-            patch("ltvm_pkg.target_config.TargetConfig", return_value=_TC()),
-            patch.object(vm_cluster.subprocess, "run", side_effect=run),
-            patch.object(
-                vm_cluster,
-                "_deploy_one_node",
-                side_effect=lambda name, *a, **k: (
-                    deployed.append(name) or (name, 0, "")
-                ),
-            ),
-            patch.object(vm_cluster, "probe_mgs_lnet"),
-            patch.object(vm_cluster, "generate_local_sh", return_value=""),
-            patch.object(
-                vm_cluster,
-                "_write_cluster_local_sh",
-                side_effect=lambda name, *a, **k: (
-                    written.append(name) or (name, 0, "")
-                ),
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_deploy(
-                argparse.Namespace(
-                    name="co3",
-                    lustre_source=str(tmp_path),
-                    mount=False,
-                    **flags,
-                )
-            )
-        return builds, deployed, written
+        servers = fake_deploy.node("k8", os_id="rocky8")
+        vms = dict.fromkeys(("co3-mds", "co3-oss"), servers)
+        vms["co3-c1"] = fake_deploy.node("k9")
+        with fake_deploy.faked(cluster, vms) as fakes:
+            fake_deploy.deploy("co3", tmp_path, **flags)
+        written = [c.args[0] for c in fakes.written.call_args_list]
+        return fakes.builds, fake_deploy.nodes(fakes.sent), written
 
     def test_server_only_skips_the_client_and_its_target(
         self, tmp_path: Path

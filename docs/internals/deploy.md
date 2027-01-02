@@ -1,11 +1,50 @@
 # Deploying Lustre into a VM
 
-Read this before changing `deploy.py`, `cli/deploy.py`, `e2fsprogs.py`
-or what a deploy leaves in a guest.  Two deploys into one VM are kept
-apart by a lock ([vm-lifecycle.md](vm-lifecycle.md), Claims); the
-staging lock and the build turn are in
-[lustre-build.md](lustre-build.md), ZFS's own steps in [zfs.md](zfs.md),
-and a cluster's deploy in [clusters.md](clusters.md).
+Read this before changing `lustre_deploy.py`, `deploy.py`,
+`cli/deploy.py`, `e2fsprogs.py` or what a deploy leaves in a guest.  Two
+deploys into one VM are kept apart by a lock
+([vm-lifecycle.md](vm-lifecycle.md), Claims); the staging lock and the
+build turn are in [lustre-build.md](lustre-build.md), ZFS's own steps in
+[zfs.md](zfs.md), and what makes the nodes one cluster in
+[clusters.md](clusters.md).
+
+## Deploying: one path
+
+`deploy-lustre` and `cluster deploy` are both `run()` in
+[ltvm_pkg/lustre_deploy.py](../../ltvm_pkg/lustre_deploy.py).  A single VM
+is a cluster of one node there (`vm_state.load_nodes`), as it is for a
+mount.  Each command had its own copy of all this once, and a check, an
+option or a fix in one was missing from the other.
+
+A deploy goes like this:
+
+1. Check the options and the nodes, before anything is built
+   (`_options`, `_chosen`, `_guest`).
+2. Decide which Lustre each node gets, and group the nodes that need the
+   same one: same target, kernel, arch and variant (`_builds`).  It is a
+   source tree's staging, or the bundled Lustre (below), which has to be
+   for the kernel that the node boots, and for the build of it that is
+   there (`_require_fit`).
+3. Build each tree whose staging is stale, and bring the scripts of the
+   others up to date (`_prepare`).
+4. Under the nodes' deploy locks, send every node its Lustre and the ZFS
+   that this was built with (`_shipment`, `send`), and record both with
+   the VM (`record`).  The stagings stay locked until all nodes have them.
+5. For a cluster, write what makes the nodes one
+   (`vm_cluster._configure_cluster`).
+6. Mount, if asked (below).
+
+`--image-lustre` does steps 1, 5 and 6.  `ltvm import` has its stagings
+ready, and uses `send` and `record`.  `deploy.deploy_to_vm()` changes one
+guest and knows nothing of clusters or stale stagings.
+
+What only one of the two needs is in `run()` under `c.single`, with the
+reason.  An option that one of them does not take is in the whiteouts of
+`deploy_options.py`, also with the reason, and `IMAGE_WHITEOUTS` has
+those that `--image-lustre` refuses.  `tests/test_one_deploy.py` runs
+both commands for each of its `CASES` and compares the builds, the locks,
+what the guest is sent, the record and the errors; a new option or check
+gets a case there.
 
 ## Time limits, and the guest password
 
@@ -251,7 +290,7 @@ record yet has nothing removed by it.
 ## Without `--lustre-tree`: the bundled Lustre
 
 `deploy-lustre` without `--lustre-tree` deploys the bundled Lustre from
-`ltvm target fetch`
+`ltvm target fetch` or `build all`
 (`kernels/<kver>/lustre-artifacts[/<variant>]/`, marked by
 `.ltvm-snapshot.json`) for the kernel the VM boots, straight from the
 artifacts dir, with nothing written there but the lock file
@@ -262,6 +301,16 @@ booted, and to mirror the snapshot into a staging dir beneath itself,
 which failed with EROFS. With no bundle for the VM's kernel it falls
 back to the current directory, and if that is no Lustre tree, the error
 names the kernels that do have one.
+
+`cluster deploy` without a tree looks in the other order, the current
+directory first, because it always took that one and would otherwise
+deploy another Lustre than it did.
+
+A kernel that is built again keeps its name, and the bundled Lustre
+beside it stays.  The deploy compares the two
+(`kernel_fit.staging_mismatch`) and refuses a Lustre for another build,
+where a tree's staging would be rebuilt.  A bundle from before ltvm
+recorded this is deployed unchecked.
 
 ## Another e2fsprogs: `--e2fsprogs`
 

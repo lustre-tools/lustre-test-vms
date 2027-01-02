@@ -8,15 +8,20 @@ nothing said so.
 
 from __future__ import annotations
 
+import argparse
+import ast
 from dataclasses import fields
+from pathlib import Path
 
 import pytest
 
+from ltvm_pkg import lustre_deploy
 from ltvm_pkg.deploy_options import (
     CLUSTER_WHITEOUTS,
     DEPLOY_OPTIONS,
     MOUNT_OPTIONS,
     VM_WHITEOUTS,
+    given,
 )
 from ltvm_pkg.lustre_mount import MountOptions
 from ltvm_pkg.vm_options import Option
@@ -85,3 +90,26 @@ def test_a_time_limit_reaches_the_mount(kind: tuple[str, ...]) -> None:
         assert _given(*kind, *words) == MountOptions(timeout=77)
     for words in (["llmount", "x"], [deploy, "x", "--mount"]):
         assert _given(*kind, *words) == MountOptions()
+
+
+def test_a_deploy_reads_only_its_options() -> None:
+    """given() has the table's options and a few more; what is read beside
+    them would be missing at run time, or be one command's alone."""
+    tree = ast.parse(Path(lustre_deploy.__file__).read_text())
+    read = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and ast.unparse(node.value) == "a"
+    }
+    options = {option.name for option in DEPLOY_OPTIONS}
+    given_too = vars(given(argparse.Namespace())).keys() - options
+    assert given_too == {"target", "json"}
+    assert read <= options | given_too
+    # MountOptions.of() reads the first two, vm_cluster._backends() the rest.
+    assert options - read == {
+        "quick_mount",
+        "mount_timeout",
+        "mdt_fstype",
+        "ost_fstype",
+        "mgt_fstype",
+    }

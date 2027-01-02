@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from ltvm_pkg import lustre_build as lb
-from ltvm_pkg.cli.deploy import staging_is_fresh
+from ltvm_pkg.lustre_deploy import staging_is_fresh
 
 pytestmark = pytest.mark.usefixtures("no_container_image")
 

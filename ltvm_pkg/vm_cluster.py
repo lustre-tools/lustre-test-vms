@@ -17,12 +17,11 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import (
-    fast_copy,
     host_dump,
     interrupts,
     node_state,
@@ -2226,7 +2225,7 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         print(f"  {n.name:<20} {n.ip:<18} {'+'.join(n.roles)}{partner}")
     if getattr(args, "image_lustre", False):
         print()
-        _deploy_image_lustre(
+        cmd_cluster_deploy(
             argparse.Namespace(
                 name=cluster_name,
                 image_lustre=True,
@@ -2240,91 +2239,6 @@ def cmd_cluster_create(args: argparse.Namespace) -> None:
         f"  or, with no tree: ltvm cluster deploy {cluster_name} "
         f"--image-lustre [--mount]"
     )
-
-
-def _deploy_one_node(
-    node_name: str,
-    lustre_tree: str | Path,
-    os_family: str = "rhel",
-    zfs_staging: Path | None = None,
-    userspace_only: bool = False,
-    need_zfs: bool = False,
-    zfs_arc_max: str | None = None,
-    e2fsprogs: str | None = None,
-) -> tuple[str, int, str]:
-    """Deploy Lustre to one cluster node.
-
-    ``need_zfs`` refuses a node that has no ZFS to run its targets on.
-    ``zfs_arc_max`` is --zfs-arc-max (deploy.configure_zfs_arc) and
-    ``e2fsprogs`` --e2fsprogs, which a Debian family node goes without.
-
-    Returns (node_name, returncode, output_message).
-
-    `lustre_tree` is the source tree the cluster's `--build` was
-    pointed at; it determines where the per-tree staging dir lives.
-    """
-    from ltvm_pkg.deploy import (
-        configure_zfs_arc,
-        configure_zfs_mmp,
-        deploy_to_vm,
-        require_zfs_modules,
-    )
-    from ltvm_pkg.lustre_build import staging_path as _staging_path
-
-    vm = VMInfo.load(node_name)
-    if not vm.os_id:
-        raise RuntimeError(f"VM '{vm.name}' has no os_id; recreate it")
-    target = vm.os_id
-    # Pass vm.arch + kernel so the staging dir matches what
-    # build-lustre wrote.  Staging is keyed per-kernel so two kernels'
-    # userland can coexist under one lustre tree.
-    vm_arch = vm.arch
-    deploy_kernel: str | None = None
-    if vm.kernel:
-        vm_kernel_name = Path(vm.kernel).parent.name
-        if vm_kernel_name:
-            deploy_kernel = vm_kernel_name
-    if deploy_kernel is None:
-        return (
-            node_name,
-            1,
-            f"cannot resolve kernel for {node_name}: vm.kernel is unset",
-        )
-    staging = _staging_path(
-        lustre_tree,
-        target,
-        arch=vm_arch,
-        kernel=deploy_kernel,
-        variant=vm.variant,
-    )
-    try:
-        if need_zfs:
-            require_zfs_modules(vm)
-            configure_zfs_mmp(vm)
-            configure_zfs_arc(vm, zfs_arc_max)
-        # No fstype here: the cluster block written further down
-        # (generate_local_sh) sets FSTYPE for every node, after anything
-        # written here.
-        deploy_to_vm(
-            vm,
-            staging,
-            os_family=os_family,
-            zfs_staging=zfs_staging,
-            userspace_only=userspace_only,
-            zfs_arc_max=zfs_arc_max,
-        )
-        if e2fsprogs:
-            from ltvm_pkg.e2fsprogs import OS_FAMILIES
-            from ltvm_pkg.e2fsprogs import install as install_e2fsprogs
-
-            if os_family in OS_FAMILIES:
-                now = install_e2fsprogs(vm, e2fsprogs)
-                print(f"    {node_name}: installed {now} from {e2fsprogs}")
-            else:
-                print(f"    {node_name}: keeps its e2fsprogs (no packages)")
-        return node_name, 0, "ok"
-    except RuntimeError as e:
-        return node_name, 1, str(e)
 
 
 def _deployed_fstype(cluster: ClusterInfo, os_family: str) -> str | None:
@@ -2631,14 +2545,7 @@ def _parallel_cluster_op(
             try:
                 name, rc, output = future.result()
             except Exception as e:
-                # _deploy_one_node can raise past its own except
-                # RuntimeError -- VMInfo.load raises VMNotFound, which
-                # is not a RuntimeError -- and an unguarded result()
-                # aborted the whole fan-out with a Python traceback:
-                # no per-node report, no "deploy failed for: ...",
-                # update_deploy never recorded, local.sh never
-                # distributed.  cmd_cluster_create already wraps its
-                # result() for exactly this reason.
+                # Not out of here: the other nodes are to be reported too.
                 name = getattr(node, "name", str(node))
                 print(f"\n--- {name}: {failure_verb} ---\n{e}")
                 failed.append(name)
@@ -2764,165 +2671,6 @@ def _setup_shared_nfs(cluster: ClusterInfo, node_ips: dict[str, str]) -> bool:
     return not failed
 
 
-def _validate_lustre_source(path: Path) -> None:
-    """Die with a clear message if path is not a Lustre source tree.
-
-    Only checks that the directory looks like a Lustre tree.
-    Cluster deploy runs `ltvm build lustre` itself, so a freshly
-    cloned tree (no .ko files yet) is valid input.
-    """
-    if not path.is_dir():
-        die(f"--build:'{path}' is not a directory")
-
-    missing = [
-        name
-        for name in ("configure.ac", "lustre", "lnet")
-        if not (path / name).exists()
-    ]
-    if missing:
-        die(
-            f"--build:'{path}' does not look like a Lustre "
-            f"source tree (missing: {', '.join(missing)})"
-        )
-
-
-def _refresh_fresh_staging(staging: Path, src: Path) -> None:
-    """Bring a staging the build is skipped for in line with the tree's
-    scripts and test files, as single-node deploy does."""
-    from .cli.deploy import _refresh_staged_sources
-    from .lustre_build import staging_lock
-    from .staging_sources import needs_refresh
-
-    with staging_lock(staging, exclusive=False):
-        try:
-            copies = needs_refresh(staging, src)
-        except OSError:
-            copies = True
-    if not copies:
-        return
-    with staging_lock(staging, exclusive=True):
-        err = _refresh_staged_sources(
-            staging, src, userspace_only=False, quiet=False
-        )
-    if err is not None:
-        die(err)
-
-
-def _cluster_staging_fresh(
-    staging: Path,
-    src: Path,
-    *,
-    target: str,
-    kernel_name: str,
-    arch: str,
-    variant: str,
-    want_zfs: bool,
-    zfs_version: str | None,
-    zfs_source: str | None,
-    configure: str | None,
-    want_dkms: bool = False,
-) -> bool:
-    """Can cluster deploy ship this staging without a build?
-
-    The same test as deploy-lustre's.  Without it every cluster deploy
-    rebuilt, and one without ZFS reconfigured a shared tree that a ZFS
-    deploy had just built, so the next ZFS deploy rebuilt in turn.
-    """
-    if configure or not (staging / ".ltvm-staging-stamp").is_file():
-        return False
-    from .cli.deploy import staging_is_fresh
-    from .target_config import TargetConfig
-
-    if zfs_source:
-        from .zfs_build import ZfsBuildError, source_label
-
-        try:
-            zfs_version = source_label(Path(zfs_source))
-        except ZfsBuildError:
-            return False
-    tc = TargetConfig(target, arch=arch, variant=variant)
-    return staging_is_fresh(
-        staging,
-        src,
-        tc=tc,
-        target=target,
-        kernel=tc.resolve_kernel(kernel_name),
-        want_zfs=want_zfs,
-        zfs_version=zfs_version,
-        quiet=False,
-        want_dkms=want_dkms,
-    )
-
-
-def _staged_zfs(
-    build: str,
-    target: str,
-    kernel_name: str | None,
-    arch: str,
-    variant: str,
-    zfs_version_arg: str | None,
-) -> Path:
-    """Return the ZFS staging dir the Lustre build for this kernel used."""
-    from .lustre_build import read_staging_meta
-    from .lustre_build import staging_path as _staging_path
-    from .target_config import TargetConfig
-    from .zfs_build import ZfsBuildError, find_zfs_staging, rebuild_flag
-
-    tc = TargetConfig(target, arch=arch, variant=variant)
-    meta = read_staging_meta(
-        _staging_path(
-            build,
-            target,
-            arch=arch,
-            kernel=kernel_name or tc.default_kernel,
-            variant=variant,
-        )
-    )
-    staged_zfs = meta.get("zfs_version") if isinstance(meta, dict) else None
-    if not staged_zfs:
-        die(
-            "ZFS was requested but the Lustre build produced no ZFS "
-            "record -- rerun with --force to reconfigure"
-        )
-    try:
-        zfs_staging = find_zfs_staging(
-            tc,
-            kernel_name,
-            staged_zfs,
-            recorded=meta.get("zfs_dir") if isinstance(meta, dict) else None,
-        )
-    except ZfsBuildError as e:
-        die(
-            f"{e}\n  Rebuild Lustre with it: ltvm build lustre {target} "
-            f"--lustre-tree {build} --kernel {kernel_name} "
-            f"{rebuild_flag(staged_zfs)} --force"
-        )
-    print(f"    ZFS: {staged_zfs} ({target})")
-    from .cli.deploy import dkms_note
-
-    if note := dkms_note(meta):
-        print(f"  {note}")
-    return zfs_staging
-
-
-def _node_vm_family(cluster: ClusterInfo, name: str) -> tuple[VMInfo, str]:
-    """A node's VM record and the OS family of its target."""
-    try:
-        vm = VMInfo.load(name)
-    except VMNotFound as e:
-        die(f"cluster {cluster.name!r}: cannot load node: {e}")
-    if not vm.os_id:
-        return vm, "rhel"
-    from .target_config import TargetConfig
-
-    # Not DEFAULT_TARGET on a bad target: that deployed rocky9 modules
-    # onto whatever the cluster ran.
-    try:
-        return vm, TargetConfig(vm.os_id, arch=vm.arch or None).os_family
-    except ValueError as e:
-        die(f"cluster {cluster.name!r}: target {vm.os_id!r}: {e}")
-
-
 # Run on each node by --image-lustre: the Lustre its image holds, or
 # why it cannot run its roles from it.  argv: libdir, server (0 or 1),
 # the deploy record.
@@ -2990,729 +2738,10 @@ def image_lustre_versions(
     return {name: msg for name, _, msg in results}
 
 
-def _deploy_image_lustre(args: argparse.Namespace) -> None:
-    """`cluster deploy --image-lustre`: configure the cluster to run the
-    Lustre its images were built with, building and installing nothing."""
-    from . import lustre_mount
+def cmd_cluster_deploy(args: argparse.Namespace) -> int:
+    from .lustre_deploy import run
 
-    given = [
-        opt
-        for opt, dest in (
-            ("--build", "lustre_source"),
-            ("--userspace-only", "userspace_only"),
-            ("--server-only", "server_only"),
-            ("--client-only", "client_only"),
-            ("--zfs", "zfs"),
-            ("--zfs-version", "zfs_version"),
-            ("--zfs-source", "zfs_source"),
-            ("--dkms", "dkms"),
-            ("--e2fsprogs", "e2fsprogs"),
-            ("--configure", "configure"),
-            ("--force-compat", "force_compat"),
-        )
-        if getattr(args, dest, None)
-    ]
-    if given:
-        die(f"--image-lustre builds and installs nothing; drop {given[0]}")
-    if getattr(args, "fstype", None) == "zfs":
-        die("--image-lustre runs on ldiskfs: the published images have no ZFS")
-    if getattr(args, "zfs_arc_max", None) is not None:
-        die(
-            "--image-lustre runs on ldiskfs: the published images have no "
-            "ZFS; drop --zfs-arc-max"
-        )
-    cluster = ClusterInfo.load(args.name)
-    lustre_mount.before_deploy(cluster, args)
-    nodes = cluster.get_nodes()
-    names = [n.name for n in nodes]
-    vm_claim.require_all(names, "deploy to")
-    try:
-        for name in names:
-            vm_claim.auto_claim(name)
-    except vm_claim.ClaimHeld as e:
-        die(str(e))
-    try:
-        vm_claim.require_no_deploy(sorted(names))
-    except vm_claim.DeployInProgress as e:
-        die(str(e))
-    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
-    lnet = probe_mgs_lnet(cluster, ip_family)
-    node_families: dict[str, str] = {}
-    node_ips: dict[str, str] = {}
-    for n in nodes:
-        vm, node_families[n.name] = _node_vm_family(cluster, n.name)
-        node_ips[n.name] = vm.ssh_host
-    os_family = _cluster_os_family(node_families)
-
-    print(
-        f"=== Configuring cluster '{cluster.name}' to run its images' "
-        f"Lustre (nothing built or installed) ===",
-        flush=True,
-    )
-    versions = image_lustre_versions(cluster, nodes, node_ips, node_families)
-    for n in nodes:
-        print(f"    {n.name:<20} {versions[n.name]}  ({'+'.join(n.roles)})")
-
-    ost_count_arg = getattr(args, "ost_count", None)
-    if ost_count_arg is not None and ost_count_arg < 0:
-        die("--ost-count must be 0 or more")
-    ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
-    recorded_placement = cluster.mdt_placement
-    placement_arg = getattr(args, "mdt_placement", None)
-    if placement_arg is not None:
-        cluster.mdt_placement = (
-            "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
-        )
-    with lustre_mount.working_on(cluster, "deploy"):
-        _configure_cluster(
-            cluster,
-            nodes,
-            node_families,
-            os_family,
-            fstype="ldiskfs",
-            lnet=lnet,
-            ip_family=ip_family,
-            ost_count=ost_count,
-            ost_count_arg=ost_count_arg,
-            recorded_placement=recorded_placement,
-            prune=True,
-        )
-        lustre_mount.after_deploy(cluster, args, os_family)
-    print(
-        f"\n=== Cluster '{cluster.name}' runs its images' Lustre "
-        f"({', '.join(sorted(set(versions.values())))}) ==="
-    )
-
-
-@dataclass(frozen=True)
-class _DeployScope:
-    """The nodes a cluster deploy builds for and deploys to."""
-
-    nodes: list[ClusterNode]
-    server_only: bool
-    client_only: bool
-
-    @property
-    def names(self) -> list[str]:
-        return sorted({n.name for n in self.nodes})
-
-    @property
-    def to_servers(self) -> bool:
-        return any(n.is_server for n in self.nodes)
-
-
-def _deploy_scope(
-    args: argparse.Namespace, cluster: ClusterInfo, nodes: list[ClusterNode]
-) -> _DeployScope:
-    """Choose the nodes for --server-only, --client-only or --node, else
-    all of them."""
-    # The nodes built for and deployed to.  The rest of the cluster keeps
-    # the Lustre it has, which is how one cluster runs two trees (2.15
-    # servers under a master client): every node still gets the cluster's
-    # local.sh, /etc/hosts and pdsh.
-    server_only = bool(getattr(args, "server_only", False))
-    client_only = bool(getattr(args, "client_only", False))
-    chosen = list(getattr(args, "only_nodes", None) or [])
-    if server_only + client_only + bool(chosen) > 1:
-        die("--server-only, --client-only and --node exclude each other")
-    deploy_nodes = nodes
-    if server_only:
-        deploy_nodes = [n for n in nodes if n.is_server]
-    elif client_only:
-        # A node that is also a server would lose its server build.
-        deploy_nodes = [n for n in nodes if n.is_client and not n.is_server]
-    elif chosen:
-        if unknown := sorted(set(chosen) - {n.name for n in nodes}):
-            die(f"cluster {cluster.name!r} has no node {', '.join(unknown)}")
-        deploy_nodes = [n for n in nodes if n.name in chosen]
-    if not deploy_nodes:
-        die(
-            f"cluster {cluster.name!r} has no "
-            f"{'server' if server_only else 'client-only'} nodes to deploy to"
-        )
-    return _DeployScope(deploy_nodes, server_only, client_only)
-
-
-@dataclass(frozen=True)
-class _BuildGroup:
-    """Nodes that run the same Lustre build, and what it is built for."""
-
-    target: str
-    kernel: str | None
-    arch: str
-    variant: str
-    nodes: list[str]
-
-    def staging(self, src: Path) -> Path | None:
-        """Where a build of *src* for these nodes goes, or None when they
-        have no kernel to build it for."""
-        from .lustre_build import staging_path
-
-        if not self.kernel:
-            return None
-        return staging_path(
-            src,
-            self.target,
-            arch=self.arch,
-            kernel=self.kernel,
-            variant=self.variant,
-        )
-
-
-def _build_groups(
-    cluster: ClusterInfo, nodes: list[ClusterNode], deploying: list[str]
-) -> tuple[list[_BuildGroup], dict[str, str]]:
-    """The builds that the *deploying* nodes need, and the OS family of
-    every node."""
-    # Group the nodes by what their Lustre build depends on, from each
-    # VM's own metadata: a cluster may mix targets (e.g. 4 KiB-page
-    # servers with a 16 KiB-page client), and build-lustre needs the
-    # kernel tree and arch the VM actually runs -- not just the target's
-    # defaults.
-    groups: dict[tuple[str, str | None, str, str], list[str]] = {}
-    node_families: dict[str, str] = {}
-    for n in nodes:
-        vm, node_families[n.name] = _node_vm_family(cluster, n.name)
-        target = vm.os_id or DEFAULT_TARGET
-        # vm.kernel points at .../kernels/<name>/vmlinuz; extract <name>
-        kernel_name = Path(vm.kernel).parent.name if vm.kernel else None
-        key = (target, kernel_name, vm.arch or "x86_64", vm.variant)
-        if n.name in deploying:
-            groups.setdefault(key, []).append(n.name)
-    builds = [_BuildGroup(*key, names) for key, names in groups.items()]
-    return builds, node_families
-
-
-def _print_deploy_header(
-    cluster: ClusterInfo,
-    nodes: list[ClusterNode],
-    scope: _DeployScope,
-    build: str,
-) -> None:
-    print(f"=== Deploying to cluster '{cluster.name}' ===")
-    print(f"    Build: {build}")
-    if len(scope.nodes) < len(nodes):
-        kept = [n.name for n in nodes if n.name not in scope.names]
-        which = (
-            "Servers"
-            if scope.server_only
-            else "Clients"
-            if scope.client_only
-            else "Nodes"
-        )
-        print(
-            f"    {which} only: {', '.join(scope.names)}; leaving "
-            f"{', '.join(kept)} as they are"
-        )
-
-
-@dataclass(frozen=True)
-class _DeployOptions:
-    """A cluster deploy's options, checked against its nodes.
-
-    *fstypes* gives the backend of each kind of target whose backend is
-    not *fstype*.  *on_zfs* is whether any target's is ZFS, *want_zfs*
-    whether the deploy ships ZFS with its Lustre.
-    """
-
-    userspace_only: bool
-    fstype: str
-    fstypes: dict[str, str]
-    on_zfs: bool
-    want_zfs: bool
-    zfs_version: str | None
-    zfs_source: str | None
-    zfs_arc_max: str | None
-    dkms: bool
-    e2fsprogs: str | None
-    ost_count: int
-    ost_count_arg: int | None
-
-
-def _deploy_options(
-    args: argparse.Namespace,
-    cluster: ClusterInfo,
-    scope: _DeployScope,
-    os_family: str,
-) -> _DeployOptions:
-    """Check the deploy's options, with what the cluster's record keeps
-    for those not given."""
-    # --zfs-version implies --zfs; --fstype zfs implies both, since
-    # the cluster cannot mount a ZFS target without ZFS on its nodes.
-    # And --zfs on a deploy means "run on ZFS" unless --fstype says
-    # otherwise -- same rule as single-node deploy-lustre.
-    # Without --fstype or --zfs the cluster stays on the backend its
-    # last deploy ran it on.
-    fstype = getattr(args, "fstype", None)
-    zfs_version_arg = getattr(args, "zfs_version", None)
-    zfs_source = getattr(args, "zfs_source", None)
-    if zfs_source and zfs_version_arg:
-        die("pass --zfs-version or --zfs-source, not both")
-    zfs_arc_max = getattr(args, "zfs_arc_max", None)
-    if zfs_arc_max is not None:
-        from ltvm_pkg.deploy import parse_zfs_arc_max
-
-        try:
-            zfs_arc_max = parse_zfs_arc_max(zfs_arc_max)
-        except ValueError as e:
-            die(f"--zfs-arc-max: {e}")
-    if zfs_source:
-        zfs_source = str(Path(zfs_source).expanduser().resolve())
-    e2fsprogs = getattr(args, "e2fsprogs", None)
-    if e2fsprogs:
-        from ltvm_pkg.e2fsprogs import E2fsprogsError
-        from ltvm_pkg.e2fsprogs import check as check_e2fsprogs
-
-        try:
-            e2fsprogs = check_e2fsprogs(e2fsprogs)
-        except E2fsprogsError as e:
-            die(str(e))
-    dkms = bool(getattr(args, "dkms", False))
-    ship_zfs = (
-        bool(getattr(args, "zfs", False))
-        or dkms
-        or bool(zfs_version_arg)
-        or bool(zfs_source)
-    )
-    userspace_only = bool(getattr(args, "userspace_only", False))
-    if ship_zfs and userspace_only:
-        die(
-            "--zfs and --userspace-only are incompatible: a "
-            "userspace-only deploy ships no kernel modules (--fstype zfs "
-            "alone keeps a cluster that already has ZFS on it)"
-        )
-    if ship_zfs and not scope.to_servers:
-        die(
-            "--zfs ships ZFS for the servers' targets, and "
-            f"{'--client-only' if scope.client_only else '--node'} deploys "
-            "to no server"
-        )
-    if ship_zfs and fstype is None:
-        fstype = "zfs"
-    fstype, fstypes = _backends(args, cluster, fstype, os_family)
-    on_zfs = "zfs" in (fstype, *fstypes.values())
-    # A pure client never mounts a ZFS target.
-    want_zfs = ship_zfs or (on_zfs and not userspace_only and scope.to_servers)
-    ost_count_arg = getattr(args, "ost_count", None)
-    if (fstypes.get("ost", fstype) != "ldiskfs" or ost_count_arg) and any(
-        VMInfo.load(oss.name).ost_pi for oss in cluster.oss_nodes()
-    ):
-        die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
-    if ost_count_arg is not None and ost_count_arg < 0:
-        die("--ost-count must be 0 or more")
-    ost_count = cluster.ost_count if ost_count_arg is None else ost_count_arg
-    return _DeployOptions(
-        userspace_only=userspace_only,
-        fstype=fstype,
-        fstypes=fstypes,
-        on_zfs=on_zfs,
-        want_zfs=want_zfs,
-        zfs_version=zfs_version_arg,
-        zfs_source=zfs_source,
-        zfs_arc_max=zfs_arc_max,
-        dkms=dkms,
-        e2fsprogs=e2fsprogs,
-        ost_count=ost_count,
-        ost_count_arg=ost_count_arg,
-    )
-
-
-def _refresh_userspace(
-    cluster: ClusterInfo, group: _BuildGroup, which: str, src: Path
-) -> None:
-    """Bring a group's staging in line with the tree's scripts, for a
-    deploy that builds nothing."""
-    from .lustre_build import staging_lock
-
-    # As single-node deploy --userspace-only: no build, the staging
-    # as it stands plus any edited scripts copied into it.
-    staging = group.staging(src)
-    if staging is None:
-        die(f"cluster {cluster.name!r}: {group.nodes[0]} has no kernel")
-    if not staging.is_dir():
-        die(
-            f"No staging for {group.target}{which} -- run: ltvm build "
-            f"lustre {group.target} --lustre-tree {src} --kernel "
-            f"{group.kernel}"
-        )
-    from .cli.deploy import _refresh_staged_sources
-
-    with staging_lock(staging, exclusive=True):
-        err = _refresh_staged_sources(
-            staging, src, userspace_only=True, quiet=False
-        )
-    if err is not None:
-        die(err)
-
-
-def _build_if_stale(
-    args: argparse.Namespace,
-    group: _BuildGroup,
-    which: str,
-    src: Path,
-    opts: _DeployOptions,
-) -> None:
-    """Build the tree for a group's nodes, unless their staging will do.
-
-    *which* names them in messages, when they are not all of the nodes.
-    """
-    from .lustre_build import build_turn
-    from .lustre_version import version_warning
-
-    # The staging another deploy built since needs no build of its own.
-    built = group.staging(src)
-    with build_turn(built) if built is not None else contextlib.nullcontext():
-        if (
-            built is not None
-            and group.kernel
-            and _cluster_staging_fresh(
-                built,
-                src,
-                target=group.target,
-                kernel_name=group.kernel,
-                arch=group.arch,
-                variant=group.variant,
-                want_zfs=opts.want_zfs,
-                zfs_version=opts.zfs_version,
-                zfs_source=opts.zfs_source,
-                configure=getattr(args, "configure", None),
-                want_dkms=opts.dkms,
-            )
-        ):
-            print(
-                f"--- Staging up to date{which}, skipping build",
-                flush=True,
-            )
-            if warning := version_warning(src):
-                print(warning, flush=True)
-            _refresh_fresh_staging(built, src)
-            return
-        build_cmd = _lustre_build_cmd(args, group, src, opts)
-        # Flush first: with stdout not a terminal, this and the deploy
-        # header above would otherwise land after the build's own output.
-        print(
-            f"--- Building Lustre against {group.target} kernel tree{which}...",
-            flush=True,
-        )
-        rb = subprocess.run(build_cmd)
-        if rb.returncode != 0:
-            die(f"Lustre build failed (rc={rb.returncode})")
-
-
-def _lustre_build_cmd(
-    args: argparse.Namespace,
-    group: _BuildGroup,
-    src: Path,
-    opts: _DeployOptions,
-) -> list[str]:
-    """The `ltvm build lustre` that makes what a group's nodes are sent."""
-    build_cmd = [
-        *_ltvm(),
-        "build",
-        "lustre",
-        group.target,
-        "--lustre-tree",
-        str(src),
-    ]
-    if group.kernel:
-        build_cmd += ["--kernel", group.kernel]
-    # Forward --arch unconditionally.  Comparing against the literal
-    # "x86_64" is wrong for a target whose default arch is something
-    # else -- see the matching cmd_deploy comment.
-    build_cmd += ["--arch", group.arch]
-    # Each node deploys from its variant's staging dir, which a base
-    # build does not write.
-    if group.variant != "base":
-        build_cmd += ["--variant", group.variant]
-    if getattr(args, "force_compat", False):
-        build_cmd += ["--force-compat"]
-    # Without this a tree last built with `build lustre --configure`
-    # is reconfigured with the defaults by every deploy.
-    configure = getattr(args, "configure", None)
-    if configure:
-        build_cmd += [f"--configure={configure}"]
-    if opts.want_zfs:
-        build_cmd += ["--zfs"]
-        if zfs_source := opts.zfs_source:
-            build_cmd += ["--zfs-source", zfs_source]
-        elif opts.zfs_version:
-            build_cmd += ["--zfs-version", opts.zfs_version]
-    if opts.dkms:
-        build_cmd += ["--dkms"]
-    sudo_user = os.environ.get("SUDO_USER")
-    if sudo_user:
-        build_cmd = ["sudo", "-u", sudo_user] + build_cmd
-    return build_cmd
-
-
-def _prepare_stagings(
-    args: argparse.Namespace,
-    cluster: ClusterInfo,
-    groups: list[_BuildGroup],
-    src: Path,
-    opts: _DeployOptions,
-) -> None:
-    """Make each group's staging what the deploy is to ship."""
-    from .lustre_version import version_warning
-
-    if opts.userspace_only:
-        print("--- Userspace-only deploy (skipping build and kernel modules)")
-        if warning := version_warning(src):
-            print(warning, flush=True)
-    # Build Lustre from source before deploying, once per distinct
-    # target+kernel+arch+variant: nodes sharing one rsync from the same
-    # staging dir.
-    for group in groups:
-        which = f" for {', '.join(group.nodes)}" if len(groups) > 1 else ""
-        if opts.userspace_only:
-            _refresh_userspace(cluster, group, which, src)
-        else:
-            _build_if_stale(args, group, which, src, opts)
-
-
-def _group_shipment(
-    args: argparse.Namespace,
-    group: _BuildGroup,
-    src: Path,
-    opts: _DeployOptions,
-    held: contextlib.ExitStack[bool | None],
-) -> tuple[Path | None, str]:
-    """The ZFS that a group's nodes are sent with their Lustre, if any, and
-    the setup_source that says what they were sent.  The locks that keep
-    it as it is go into ``held``."""
-    from . import artifact_lock
-    from .lustre_build import read_staging_meta, staging_lock
-    from .setup_source import deployed_id, deployment
-    from .target_config import ARTIFACTS_DIR
-
-    if opts.want_zfs:
-        held.enter_context(
-            artifact_lock.using(ARTIFACTS_DIR / group.target / group.arch)
-        )
-    staging = group.staging(src)
-    if staging is not None:
-        held.enter_context(staging_lock(staging, exclusive=False))
-    # Which ZFS to ship is the staged build's decision (osd_zfs.ko
-    # is linked against one specific build), so resolve it once
-    # per build rather than per node.
-    zfs_staging: Path | None = None
-    if opts.want_zfs:
-        zfs_staging = _staged_zfs(
-            str(src),
-            group.target,
-            group.kernel,
-            group.arch,
-            group.variant,
-            opts.zfs_version,
-        )
-    if staging is None:
-        return zfs_staging, ""
-    meta = read_staging_meta(staging)
-    record = deployment(
-        src,
-        meta,
-        stage_id=deployed_id(staging),
-        zfs_id=deployed_id(zfs_staging) if zfs_staging else "",
-        userspace=opts.userspace_only,
-        configure=getattr(args, "configure", None),
-        unsupported=bool(
-            opts.e2fsprogs or opts.zfs_source or opts.zfs_arc_max is not None
-        ),
-    )
-    return zfs_staging, record
-
-
-def _write_fork_stamp(stamp: str, groups: list[_BuildGroup], src: Path) -> None:
-    """Tell the fork template's builder which staging its nodes were sent."""
-    from .vm_fork import staging_id
-
-    for group in groups:
-        staging = group.staging(src)
-        if staging is None:
-            continue
-        Path(stamp).write_text(json.dumps([str(staging), staging_id(staging)]))
-
-
-def _ship_lustre(
-    args: argparse.Namespace,
-    scope: _DeployScope,
-    groups: list[_BuildGroup],
-    node_families: dict[str, str],
-    src: Path,
-    opts: _DeployOptions,
-) -> dict[str, str]:
-    """Send every node its group's staging, all at once, and return each
-    node's setup_source."""
-    from .deploy import fits_kernel, unmount_clients
-
-    setup_sources: dict[str, str] = {}
-    zfs_by_node: dict[str, Path | None] = {}
-    # Shared from here to the end of the streams: they may run beside
-    # another deploy's, but no other build or refresh may rewrite these
-    # stagings under them.  No kernel means that group's nodes fail anyway.
-    with contextlib.ExitStack() as stream_locks:
-        for group in groups:
-            zfs_staging, record = _group_shipment(
-                args, group, src, opts, stream_locks
-            )
-            setup_sources.update(dict.fromkeys(group.nodes, record))
-            zfs_by_node.update(dict.fromkeys(group.nodes, zfs_staging))
-
-        if not opts.userspace_only:
-            # A node whose kernel these modules do not fit refuses them
-            # below, with its Lustre, and so its client, left as it is.
-            # The other nodes are deployed, and force their clients off.
-            stagings = [
-                (n, d) for g in groups if (d := g.staging(src)) for n in g.nodes
-            ]
-            with ThreadPoolExecutor(max_workers=len(scope.nodes)) as pool:
-                fit = all(pool.map(lambda nd: fits_kernel(*nd), stagings))
-            if fit:
-                unmount_clients(n.name for n in scope.nodes)
-
-        print(f"    Deploying to {len(scope.nodes)} nodes in parallel...")
-
-        # Deploy to the nodes in parallel -- same as single-node deploy,
-        # just run concurrently.
-        failed = _parallel_cluster_op(
-            scope.nodes,
-            lambda node: _deploy_one_node(
-                node.name,
-                str(src),
-                node_families[node.name],
-                zfs_by_node.get(node.name),
-                userspace_only=opts.userspace_only,
-                need_zfs=(
-                    opts.userspace_only and opts.on_zfs and node.is_server
-                ),
-                zfs_arc_max=opts.zfs_arc_max,
-                e2fsprogs=opts.e2fsprogs,
-            ),
-            success_verb="deployed",
-            failure_verb="FAILED",
-        )
-        if not failed and (stamp := os.environ.get("LTVM_FORK_DEPLOY_STAMP")):
-            _write_fork_stamp(stamp, groups, src)
-
-    if failed:
-        die(f"deploy failed for: {', '.join(failed)}")
-    return setup_sources
-
-
-def _record_deploys(
-    nodes: list[ClusterNode], build: str, setup_sources: dict[str, str]
-) -> None:
-    """Note on each node's VM what was deployed to it, and when."""
-    # Record successful deploys on each VMInfo so `ltvm list` shows
-    # last_deploy/build_path/kver -- single-node cmd_deploy does this
-    # at the end of its flow; cluster deploy was missing it.
-    import time as _time
-
-    _now = int(_time.time())
-    unrecorded: list[str] = []
-    for node in nodes:
-        try:
-            vm = VMInfo.load(node.name)
-            vm.update_deploy(_now, build, vm.kver, setup_sources[node.name])
-        except VMNotFound:
-            pass
-        except PermissionError:
-            # Same as single-node deploy: cluster deploy is unprivileged
-            # and update_deploy never prompts, so a root-owned sockets/
-            # without cached sudo costs only the bookkeeping.
-            unrecorded.append(node.name)
-    if unrecorded:
-        print(
-            f"  Warning: deploy metadata not recorded for "
-            f"{', '.join(unrecorded)} (sockets dir is root-owned and "
-            f"sudo needs a password); the deploy itself succeeded.",
-            file=sys.stderr,
-        )
-
-
-def cmd_cluster_deploy(args: argparse.Namespace) -> None:
-    from . import lustre_mount
-    from .deploy import step_timeout
-
-    if getattr(args, "image_lustre", False):
-        _deploy_image_lustre(args)
-        return
-    cluster = ClusterInfo.load(args.name)
-    lustre_mount.before_deploy(cluster, args)
-    nodes = cluster.get_nodes()
-    src = Path(args.lustre_source or ".").expanduser().resolve()
-    _validate_lustre_source(src)
-    build = str(src)
-    vm_claim.require_all([n.name for n in nodes], "deploy to")
-    try:
-        for n in nodes:
-            vm_claim.auto_claim(n.name, build)
-    except vm_claim.ClaimHeld as e:
-        die(str(e))
-
-    scope = _deploy_scope(args, cluster, nodes)
-    # Before the build, not after it: deploy_to_vm would refuse these.
-    try:
-        vm_claim.require_no_deploy(scope.names)
-    except vm_claim.DeployInProgress as e:
-        die(str(e))
-
-    # Before the build: a cluster whose MGS cannot name its NID is an
-    # error to report now, not after every node is deployed.
-    ip_family = getattr(args, "ip_family", None) or cluster.ip_family or "ipv4"
-    lnet = probe_mgs_lnet(cluster, ip_family)
-
-    groups, node_families = _build_groups(cluster, nodes, scope.names)
-    os_family = _cluster_os_family(node_families)
-
-    _print_deploy_header(cluster, nodes, scope, build)
-
-    opts = _deploy_options(args, cluster, scope, os_family)
-    # Kept by later deploys, as --ip-family and --ost-count are.
-    recorded_placement = cluster.mdt_placement
-    placement_arg = getattr(args, "mdt_placement", None)
-    if placement_arg is not None:
-        cluster.mdt_placement = (
-            "" if placement_arg == MDT_PLACEMENTS[0] else placement_arg
-        )
-
-    _prepare_stagings(args, cluster, groups, src, opts)
-
-    # The deployed nodes stay locked until their cluster block and the
-    # cluster record are written: a snapshot between the two would save
-    # the new Lustre under the old record.
-    # One connection to each node for all of it, up to the mount.
-    hosts = [VMInfo.load(name).ssh_host for name in scope.names]
-    # A mount is on every node, whichever were deployed to, and real NIDs
-    # are set on every node.
-    all_nodes = args.mount or getattr(args, "real_nids", None) is not None
-    names = None if all_nodes else scope.names
-    with (
-        lustre_mount.working_on(cluster, "deploy", names),
-        fast_copy.sessions(hosts, step_timeout()) as close_sessions,
-    ):
-        setup_sources = _ship_lustre(
-            args, scope, groups, node_families, src, opts
-        )
-        _record_deploys(scope.nodes, build, setup_sources)
-        _configure_cluster(
-            cluster,
-            nodes,
-            node_families,
-            os_family,
-            fstype=opts.fstype,
-            fstypes=opts.fstypes,
-            lnet=lnet,
-            ip_family=ip_family,
-            ost_count=opts.ost_count,
-            ost_count_arg=opts.ost_count_arg,
-            recorded_placement=recorded_placement,
-            prune=not opts.userspace_only,
-        )
-        close_sessions()
-        lustre_mount.after_deploy(cluster, args, os_family)
-
-    print(f"\n=== Cluster '{cluster.name}' deployed ===")
+    return run(args.name, "cluster", args)
 
 
 def _configure_cluster(
@@ -3722,22 +2751,32 @@ def _configure_cluster(
     os_family: str,
     *,
     fstype: str,
-    lnet: ClusterLnet,
+    lnet: ClusterLnet | None,
     ip_family: str,
-    ost_count: int,
-    ost_count_arg: int | None,
-    recorded_placement: str,
+    ost_count: int | None,
+    mdt_placement: str | None,
     prune: bool,
     fstypes: dict[str, str] | None = None,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
     Lustre they hold: file OSTs, /etc/hosts, pdsh, the guest helpers,
     the Lustre directory links and every node's cluster block, then the
-    record."""
+    record.  *ost_count* and *mdt_placement* are None to keep those of the
+    last deploy."""
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
-    fstypes = fstypes or {}
+    was = replace(cluster)
+    cluster.ip_family = ip_family
+    cluster.fstype, cluster.fstypes = fstype, fstypes or {}
+    if mdt_placement is not None:
+        cluster.mdt_placement = (
+            "" if mdt_placement == MDT_PLACEMENTS[0] else mdt_placement
+        )
+    # Also when going back to 0, to remove the files.
+    plan_files = bool(cluster.ost_count) or ost_count is not None
+    if ost_count is not None:
+        cluster.ost_count = ost_count
     disk_sizes = {}
     ost_pi = {}
     for node in nodes:
@@ -3752,7 +2791,9 @@ def _configure_cluster(
                 nvme_pi.require_devices(vm.ssh_host, node.name, vm.ost_disks)
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 die(str(e))
-    if ost_pi and (fstypes.get("ost", fstype) != "ldiskfs" or ost_count):
+    if ost_pi and (
+        cluster.fstypes.get("ost", fstype) != "ldiskfs" or cluster.ost_count
+    ):
         die("--ost-pi requires ldiskfs and the cluster's configured OSTs")
     ssh_opts = SSH_OPTS
     try:
@@ -3760,12 +2801,11 @@ def _configure_cluster(
     except VMNotFound as e:
         die(f"cluster node missing: {e}")
     ssh_hosts = {name: _node_ssh(name, ip) for name, ip in node_ips.items()}
-    # Also when going back to 0, to remove the files.
     ost_files = None
-    if ost_count or ost_count_arg is not None:
+    if plan_files:
         ost_files = plan_ost_files(
             cluster,
-            ost_count,
+            cluster.ost_count,
             ssh_hosts,
             disk_sizes,
             prune=prune,
@@ -3808,11 +2848,11 @@ def _configure_cluster(
         fstype=fstype,
         lnet=lnet,
         disk_sizes=disk_sizes,
-        ost_count=ost_count,
+        ost_count=cluster.ost_count,
         ost_files=ost_files,
         shared_nfs=_setup_shared_nfs(cluster, node_ips),
         **({"ost_pi": ost_pi} if ost_pi else {}),
-        **({"fstypes": fstypes} if fstypes else {}),
+        **({"fstypes": cluster.fstypes} if cluster.fstypes else {}),
     )
     print("\n--- Distributing cluster config (local.sh)...")
     print(local_sh)
@@ -3834,23 +2874,13 @@ def _configure_cluster(
 
     # Only once every node holds the new local.sh, so the record always
     # describes what the nodes run.
-    if (
-        cluster.ip_family != ip_family
-        or cluster.ost_count != ost_count
-        or cluster.fstype != fstype
-        or cluster.fstypes != fstypes
-        or cluster.mdt_placement != recorded_placement
-    ):
-        cluster.ip_family = ip_family
-        cluster.ost_count = ost_count
-        cluster.fstype = fstype
-        cluster.fstypes = fstypes
+    if cluster != was:
         try:
             cluster.save()
         except OSError as e:
             print(
                 f"    warning: cannot record ip_family={ip_family} "
-                f"ost_count={ost_count} fstype={fstype} "
+                f"ost_count={cluster.ost_count} fstype={fstype} "
                 f"mdt_placement={mdt_placement_name(cluster)}: {e}"
             )
 

@@ -75,7 +75,7 @@ goes there, or the next cluster of the name finds it
 
 `cluster deploy --server-only` and `--client-only` build for and deploy
 to the MGS/MDS/OSS nodes, or the pure clients, alone
-(`vm_cluster._deploy_scope`): the rest keep the Lustre they
+(`lustre_deploy._chosen`): the rest keep the Lustre they
 have, so two trees share a cluster (2.15 servers, a master client).
 Every node still gets local.sh, /etc/hosts and pdsh.  `--server-only`
 used to mean only `llmount.sh --server-only` and required `--mount`,
@@ -91,12 +91,13 @@ options).
 
 ## The Lustre of the image: `--image-lustre`
 
-`cluster deploy --image-lustre` (`_deploy_image_lustre`) builds and
+`cluster deploy --image-lustre` (`image_lustre_versions`) builds and
 installs nothing: the nodes run the Lustre their images carry.  It runs
 `_IMAGE_LUSTRE_PROBE` on every node first (lustre.ko's version, the
 server modules on a server, the test scripts, and no
 `/var/lib/ltvm/deployed-files`, which any deploy leaves), then the same
-`_configure_cluster` a tree deploy ends with.  `cluster create
+`_configure_cluster` a tree deploy ends with.  An option that it could
+only ignore is refused (`deploy_options.IMAGE_WHITEOUTS`).  `cluster create
 --image-lustre [--mount]` calls it after the create.  The run record
 reads the same deploy marker on each node for `lustre_from`.  `suite
 queue --image-lustre` plans from the image's tests, copied out of the

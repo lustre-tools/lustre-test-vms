@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import re
 import shlex
@@ -12,7 +13,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import deploy, node_state, vm_cluster
+from ltvm_pkg import (
+    deploy,
+    deploy_options,
+    lustre_deploy,
+    node_state,
+    vm_cluster,
+)
 from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
 from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_options import VMOptions
@@ -433,7 +440,7 @@ class TestGenerateLocalSh:
         assert "LOAD_MODULES_REMOTE=${LOAD_MODULES_REMOTE:-true}" in text
 
 
-# ── _validate_lustre_source ──────────────────────────────
+# -- which Lustre tree -----------------------------------------------------
 
 
 # ── the MGS's LNet net, as the node reports it ──────────
@@ -685,25 +692,38 @@ class TestLnetFromProbe:
         assert "MGSNID=172.16.100.23@o2ib" in text
 
 
-class TestValidateLustreSource:
-    """_validate_lustre_source catches obvious non-Lustre-tree inputs."""
+class TestWhichTree:
+    """A deploy refuses a --lustre-tree that is not a Lustre tree, and
+    takes the current directory only if it is one."""
+
+    def _tree(self, tree: Path | None) -> Any:
+        args = argparse.Namespace(lustre_source=str(tree) if tree else None)
+        cluster = ClusterInfo("cx", [{"name": "a", "roles": ["mgs"]}])
+        return lustre_deploy._tree(deploy_options.given(args), cluster)
 
     def test_rejects_non_directory(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):
-            vm_cluster._validate_lustre_source(tmp_path / "nope")
+            self._tree(tmp_path / "nope")
 
-    def test_rejects_missing_files(self, tmp_path: Path) -> None:
+    def test_rejects_missing_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Empty dir is missing configure.ac, lustre/, lnet/."""
         with pytest.raises(SystemExit):
-            vm_cluster._validate_lustre_source(tmp_path)
+            self._tree(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        assert self._tree(None).path is None
 
-    def test_accepts_minimal_tree(self, tmp_path: Path) -> None:
+    def test_accepts_minimal_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A tree with the three sentinel entries passes."""
         (tmp_path / "configure.ac").write_text("")
         (tmp_path / "lustre").mkdir()
         (tmp_path / "lnet").mkdir()
-        # Should not raise
-        vm_cluster._validate_lustre_source(tmp_path)
+        assert self._tree(tmp_path).path == tmp_path
+        monkeypatch.chdir(tmp_path)
+        assert self._tree(None).path == tmp_path
 
 
 # ── ClusterInfo helpers used by generate_local_sh ────────

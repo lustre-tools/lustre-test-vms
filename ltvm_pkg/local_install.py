@@ -32,6 +32,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ltvm_pkg.lustre_build import TREE_MARKERS
 from ltvm_pkg.priv import sudo_run
 
 if TYPE_CHECKING:
@@ -112,10 +113,6 @@ _LTVM_IMAGE_MARKERS = (
     Path("/usr/local/sbin/setup-lnet-config.sh"),
     Path("/usr/local/sbin/setup-nic-softroce.sh"),
 )
-
-# What a Lustre source tree must contain.  Same shape cmd_deploy
-# checks for, so "not a Lustre tree" means the same thing everywhere.
-_LUSTRE_TREE_MARKERS = ("configure.ac", "lustre", "lnet")
 
 
 class LocalInstallError(RuntimeError):
@@ -348,7 +345,7 @@ def check_in_lustre_tree(path: Path | None = None) -> Path:
     tree = Path(path).expanduser().resolve() if path else Path.cwd()
     if not tree.is_dir():
         raise LocalInstallError(f"Not a directory: {tree}")
-    missing = [m for m in _LUSTRE_TREE_MARKERS if not (tree / m).exists()]
+    missing = [m for m in TREE_MARKERS if not (tree / m).exists()]
     if missing:
         raise LocalInstallError(
             f"{tree} is not a Lustre source tree (missing: "

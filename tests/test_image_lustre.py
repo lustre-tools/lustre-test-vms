@@ -8,6 +8,7 @@ import argparse
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -107,11 +108,6 @@ def _deploy_ns(**kw: Any) -> argparse.Namespace:
 
 
 class TestDeploy:
-    def test_routes_to_image_path(self) -> None:
-        with patch.object(vm_cluster, "_deploy_image_lustre") as img:
-            vm_cluster.cmd_cluster_deploy(_deploy_ns())
-        assert img.called
-
     @pytest.mark.parametrize(
         "kw,flag",
         [
@@ -126,14 +122,14 @@ class TestDeploy:
         self, kw: dict[str, Any], flag: str, capsys: pytest.CaptureFixture[str]
     ) -> None:
         with pytest.raises(SystemExit):
-            vm_cluster._deploy_image_lustre(_deploy_ns(**kw))
+            vm_cluster.cmd_cluster_deploy(_deploy_ns(**kw))
         assert f"drop {flag}" in capsys.readouterr().err
 
     def test_refuses_zfs_backend(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         with pytest.raises(SystemExit):
-            vm_cluster._deploy_image_lustre(_deploy_ns(fstype="zfs"))
+            vm_cluster.cmd_cluster_deploy(_deploy_ns(fstype="zfs"))
         assert "ldiskfs" in capsys.readouterr().err
 
     @pytest.mark.parametrize("size", ["1G", "auto", ""])
@@ -147,7 +143,7 @@ class TestDeploy:
             ),
             pytest.raises(SystemExit),
         ):
-            vm_cluster._deploy_image_lustre(_deploy_ns(zfs_arc_max=size))
+            vm_cluster.cmd_cluster_deploy(_deploy_ns(zfs_arc_max=size))
         err = capsys.readouterr().err
         assert "no ZFS" in err
         assert "drop --zfs-arc-max" in err
@@ -160,13 +156,10 @@ class TestDeploy:
         vm = VMInfo("co9", "10.0.0.1", fork_ram=fork_ram)
         with (
             patch.object(vm_cluster.ClusterInfo, "load", return_value=cluster),
-            patch.object(vm_cluster.vm_claim, "require_all"),
-            patch.object(vm_cluster.vm_claim, "auto_claim"),
-            patch.object(vm_cluster.vm_claim, "require_no_deploy"),
-            patch.object(vm_cluster, "probe_mgs_lnet") as lnet,
             patch.object(
-                vm_cluster, "_node_vm_family", return_value=(vm, "rhel")
+                VMInfo, "load", side_effect=lambda name: replace(vm, name=name)
             ),
+            patch.object(vm_cluster, "probe_mgs_lnet") as lnet,
             patch.object(
                 vm_cluster,
                 "image_lustre_versions",
@@ -176,10 +169,11 @@ class TestDeploy:
             patch.object(vm_cluster.subprocess, "run") as run,
             patch.object(lustre_mount, "mount") as mount,
         ):
-            vm_cluster._deploy_image_lustre(_deploy_ns(mount=True))
+            vm_cluster.cmd_cluster_deploy(_deploy_ns(mount=True))
         assert not run.called, "nothing is built"
         assert versions.call_args.args[2] == {
-            node.name: vm.ssh_host for node in cluster.get_nodes()
+            node.name: replace(vm, name=node.name).ssh_host
+            for node in cluster.get_nodes()
         }
         kw = conf.call_args.kwargs
         assert kw["fstype"] == "ldiskfs"
