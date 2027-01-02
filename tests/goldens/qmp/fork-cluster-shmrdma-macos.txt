@@ -32,7 +32,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.100,10.79.0.1 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f001 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.100,10.79.0.1 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f001 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -115,7 +115,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.101,10.79.0.9 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f009 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.101,10.79.0.9 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f009 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -206,7 +206,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.102,10.79.0.17 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f017 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.102,10.79.0.17 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f017 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -281,7 +281,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.103,10.79.0.25 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f025 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.103,10.79.0.25 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f025 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -424,7 +424,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.100,10.79.0.1 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f001 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.100 fc_gw=10.78.0.2 fc_name=tpl-mds1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.100,10.79.0.1 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f001 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -510,7 +510,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.101,10.79.0.9 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f009 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.101 fc_gw=10.78.0.2 fc_name=tpl-oss1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.101,10.79.0.9 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f009 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -604,7 +604,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.102,10.79.0.17 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f017 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.102 fc_gw=10.78.0.2 fc_name=tpl-c1 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.102,10.79.0.17 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f017 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic
@@ -682,7 +682,7 @@ QEMU
   -kernel
   @ROOT@/artifacts/rocky9/aarch64/kernels/5.14-rhel9.7/vmlinuz
   -append
-  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.103,10.79.0.25 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f025 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 quiet page_reporting.page_reporting_order=3
+  console=ttyAMA0 reboot=k panic=20 oops=panic systemd.mask=kdump.service systemd.mask=kdump-tools.service systemd.mask=kdump-early.service net.ifnames=0 biosdevname=0 systemd.journald.forward_to_console=1 systemd.log_target=console root=/dev/vda rootflags=discard rw fc_ip=10.78.0.103 fc_gw=10.78.0.2 fc_name=tpl-c2 fc_nics=shmrdma,tcp fc_nic_ips=10.77.0.103,10.79.0.25 fc_nic_prefixes=24,24 fc_nic_ip6s=,fd17:2016:1000:f100:f010:f079:f000:f025 fc_nic_ip6_prefixes=,64 fc_nic_nets=,tcp1 kfence.deferrable=1 quiet page_reporting.page_reporting_order=3
   -nodefaults
   -no-user-config
   -nographic

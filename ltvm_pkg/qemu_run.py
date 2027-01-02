@@ -763,6 +763,11 @@ NMI_PANIC_ARGS = (
     " sysctl.kernel.panic_on_io_nmi=1"
 )
 
+# KFENCE samples an allocation every 100 ms, on a timer that wakes an idle
+# CPU.  Deferrable, it waits until the CPU is awake anyway.  A kernel
+# without KFENCE ignores it.
+KFENCE_ARGS = " kfence.deferrable=1"
+
 # With [host] tick = periodic (docs/VM_EXIT_OVERHEAD.md).
 KVM_TICK_ARGS = " nohz=off"
 TICK_SETTINGS = ("auto", "periodic", "tickless")
@@ -948,6 +953,7 @@ def _boot_args(vm: VMInfo, clock: str, memory: str) -> str:
         )
     if vm.arch in ("", "x86_64"):
         boot_args += NMI_PANIC_ARGS
+    boot_args += KFENCE_ARGS
     boot_args += clock
     # Quiet kernel boot messages: each console byte is a VM exit, and
     # nested on a loaded host the kernel's boot log alone cost 2.5s of
