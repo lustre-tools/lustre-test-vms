@@ -63,6 +63,7 @@ def _force_linux_host() -> Any:
     with (
         patch("ltvm_pkg.admission.is_macos", return_value=False),
         patch("ltvm_pkg.host_memory.is_macos", return_value=False),
+        patch("ltvm_pkg.processes.is_macos", return_value=False),
         patch("ltvm_pkg.qemu_run.is_macos", return_value=False),
         patch("ltvm_pkg.vm_launch.is_macos", return_value=False),
         patch("ltvm_pkg.qemu_run.sudo_run", side_effect=routed_sudo_run),

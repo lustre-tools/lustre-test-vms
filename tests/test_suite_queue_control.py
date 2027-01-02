@@ -559,9 +559,11 @@ class TestDiskWatch:
             time.sleep(0.01)
         assert not [c for c in ops.calls if c[0] == "create"]
         free["/"] = 100 * G
-        with q.disk.cond:
-            q.disk.cond.notify_all()
-        t.join(10)
+        # More than once: it says that it waits before it does.
+        while t.is_alive() and time.monotonic() < deadline + 10:
+            with q.disk.cond:
+                q.disk.cond.notify_all()
+            t.join(0.1)
         assert not t.is_alive()
         assert jobs[0].state == "done"
         assert "held" in _log(tmp_path)
