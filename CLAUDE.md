@@ -276,6 +276,10 @@ workspace CLAUDE.md.
 New features go to master through a pull request on
 `lustre-tools/lustre-test-vms`: a branch, a PR whose description says
 what it adds and how it was tested, and CI passing before it merges.
+If `tests-macos` fails for lack of a runner, and the other jobs have
+passed, merge anyway: macOS runners are scarce.  The job's annotation then
+says "was not acquired by Runner".  One that ran its tests and failed does
+hold up the merge.
 A feature is anything that adds a command, option, role or behaviour,
 or changes what an existing one does.  Bug fixes, test fixes and
 documentation corrections may be pushed straight to master.  A change
