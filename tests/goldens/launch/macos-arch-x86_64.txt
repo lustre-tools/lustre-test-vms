@@ -5,6 +5,7 @@ $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-vm.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk1.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk2.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk3.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-x86_64
   -name

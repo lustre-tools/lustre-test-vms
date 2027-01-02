@@ -27,8 +27,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import disk_floor, disk_reserve, p2pmem, whpx, whpx_state
+from . import (
+    disk_floor,
+    disk_reserve,
+    p2pmem,
+    processes,
+    whpx,
+    whpx_state,
+)
 from . import mem_snapshot_qmp as qmp
+from .processes import is_macos
 from .vm_state import (
     OVERLAYS,
     QEMU_IMG,
@@ -175,16 +183,9 @@ def effective_of(vm: VMInfo) -> dict[str, Any]:
     return out
 
 
-def _argv(vm: VMInfo) -> list[bytes]:
-    try:
-        return Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return []
-
-
 def _runs_bound(vm: VMInfo) -> bool:
     """Whether *vm*'s own QEMU binds its RAM to a host node."""
-    return any(b",host-nodes=" in arg for arg in _argv(vm))
+    return any(b",host-nodes=" in arg for arg in processes.argv(vm.pid))
 
 
 def _runs_recorded_machine(vm: VMInfo) -> bool:
@@ -193,7 +194,7 @@ def _runs_recorded_machine(vm: VMInfo) -> bool:
     from .qemu_run import machine_for
 
     try:
-        argv = _argv(vm)
+        argv = processes.argv(vm.pid)
         value = argv[argv.index(b"-machine") + 1].decode()
     except (ValueError, IndexError):
         return False
@@ -241,6 +242,11 @@ def unsupported(vm: VMInfo) -> list[str]:
 
         return whpx_snapshot.unsupported(vm)
     why = []
+    if vm.nesting and is_macos():
+        why.append(
+            "--nesting on macOS (such a guest often hangs after its state "
+            "is loaded)"
+        )
     if vm.p2pmem:
         why.append("--p2pmem (ivshmem on shared memory)")
     passthrough = [str(n) for n in vm.nics if n.type == "passthrough"]
@@ -264,10 +270,7 @@ def host_problems() -> list[str]:
     and on a classic host the overlays directory is root's.
     """
     from . import rootless
-    from .host_setup import is_macos
 
-    if is_macos():
-        return ["memory snapshots are not supported on macOS hosts yet"]
     if os.geteuid() == 0:
         return ["run memory snapshots as the VMs' owner, not under sudo"]
     if not rootless.ready():
@@ -380,14 +383,12 @@ def _copy(src: Path, dst: Path, *, sparse: bool) -> None:
     filesystem can."""
     if sparse and whpx.copy_snapshot_disk(src, dst):
         return
+    if is_macos():
+        how = ["-c"]  # an APFS clone, holes and all; a copy elsewhere
+    else:
+        how = ["--reflink=auto", f"--sparse={'always' if sparse else 'never'}"]
     r = subprocess.run(
-        [
-            "cp",
-            "--reflink=auto",
-            f"--sparse={'always' if sparse else 'never'}",
-            str(src),
-            str(dst),
-        ],
+        ["cp", *how, str(src), str(dst)],
         capture_output=True,
         text=True,
     )
@@ -604,7 +605,7 @@ def _version_problems(
 ) -> list[str]:
     """A node whose own QEMU saves what the installed one cannot load:
     refuse it now rather than at the restore."""
-    from . import host_dump
+    from . import host_dump, qemu_run
 
     out = []
     if builds is None:
@@ -615,6 +616,12 @@ def _version_problems(
                 f"{vm.name}: crash policy changed since QEMU started; stop "
                 f"and start it first"
             )
+        if is_macos() and not vm.backend and not qemu_run.can_save_gic(vm):
+            out.append(
+                f"{vm.name}: an older ltvm started its QEMU, which would "
+                f"abort while it is saved; stop and start it first"
+            )
+            continue
         if vm.backend:
             from . import whpx_snapshot
 

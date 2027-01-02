@@ -21,10 +21,11 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import host_dump, remote_host, suite_run
+from . import host_dump, mem_snapshot_qmp, remote_host, suite_run
 from .priv import invoking_user, sudo_run
 from .suite_run import Unreachable
 from .vm_commands import qmp_execute, run_state
@@ -353,14 +354,22 @@ def capture_failure(
         info["dumps"] = dumps
 
 
-def _qmp_all(nodes: list[str], command: str) -> dict[str, str]:
+def _qmp(
+    vm: VMInfo, command: str, arguments: dict[str, Any] | None, timeout: float
+) -> Any:
+    return qmp_execute(vm.socket_path, command, arguments, timeout)
+
+
+def _each(
+    nodes: list[str], what: str, act: Callable[[VMInfo], None]
+) -> dict[str, str]:
     out: dict[str, str] = {}
     for node in nodes:
         try:
             info = VMInfo.load(node)
-            qmp_execute(info.socket_path, command)
+            act(info)
         except (VMNotFound, *_QMP_ERRORS) as e:
-            out[node] = f"error: {command}: {e}"
+            out[node] = f"error: {what}: {e}"
             continue
         out[node] = run_state(info) or "error: no run state"
     return out
@@ -377,12 +386,14 @@ def freeze(nodes: list[str]) -> dict[str, str]:
     if away:
         why = f"error: not stopped: nodes on {', '.join(away)}"
         return dict.fromkeys(nodes, why)
-    return _qmp_all(nodes, "stop")
+    return _each(nodes, "stop", lambda vm: mem_snapshot_qmp.pause(vm, qmp=_qmp))
 
 
 def thaw(nodes: list[str]) -> dict[str, str]:
     """QMP cont on each node; {node: run state after, or "error: ..."}."""
-    return _qmp_all(nodes, "cont")
+    return _each(
+        nodes, "cont", lambda vm: mem_snapshot_qmp.resume(vm, qmp=_qmp)
+    )
 
 
 def _qemu_uid(pid: int) -> int | None:

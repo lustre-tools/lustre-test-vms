@@ -185,7 +185,29 @@ CASES = [
     Case("vm-save-nvme", ((*VM, "--nvme", "1G"),), (SAVE,)),
     Case("vm-restore-nvme", ((*VM, "--nvme", "1G"), SAVE), (RESTORE,)),
     Case("vm-save-ost-pi", ((*VM, "--ost-pi", "512"),), (SAVE,)),
-    Case("vm-save-macos", (VM,), (SAVE,), kind=MACOS),
+    # There a hold keeps the host's network going around the pause.
+    Case("vm-save-macos", ((*VM, "--nic", "tcp"),), (SAVE,), kind=MACOS),
+    Case(
+        "vm-save-pause-fails-macos",
+        (VM,),
+        (SAVE,),
+        kind=MACOS,
+        arrange=_fails("stop", RuntimeError("refused")),
+    ),
+    Case(
+        "vm-save-hold-fails-macos",
+        (VM,),
+        (SAVE,),
+        kind=MACOS,
+        arrange=_fails("object-add", RuntimeError("refused")),
+    ),
+    Case("vm-save-nesting-macos", ((*VM, "--nesting"),), (SAVE,), kind=MACOS),
+    Case(
+        "vm-restore-macos",
+        ((*VM, "--nic", "tcp"), SAVE),
+        (RESTORE,),
+        kind=MACOS,
+    ),
     Case(
         "vm-save-shmrdma",
         ((*VM, "--shmrdma"),),
@@ -202,6 +224,12 @@ CASES = [
         "cluster-restore",
         (CLUSTER, ("cluster", "snapshot", "co2", "t1")),
         (("cluster", "restore", "co2", "t1"),),
+    ),
+    Case(
+        "cluster-restore-macos",
+        (CLUSTER, ("cluster", "snapshot", "co2", "t1")),
+        (("cluster", "restore", "co2", "t1"),),
+        kind=MACOS,
     ),
     # The disk snapshot has no QMP: it stops QEMU and starts it again.
     Case("disk-snapshot", (VM,), (("vm", "snapshot", "co1-vm", "d1"),)),

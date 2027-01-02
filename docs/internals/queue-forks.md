@@ -49,8 +49,9 @@ clusters as for single VMs. On macOS:
 - A guest with `virtualization=on` hung in 5 of 9 restores, so
   `accel_options` leaves it out when the VM has `fork_ram`.
 - Saving the GIC's state calls Objective-C in the process `-daemonize`
-  forked, which macOS aborts, so `_fork_env` sets
-  `OBJC_DISABLE_INITIALIZE_FORK_SAFETY`.
+  forked, which macOS aborts, so `qemu_run._qemu_env` sets
+  `OBJC_DISABLE_INITIALIZE_FORK_SAFETY`, for every QEMU there since any
+  may be snapshotted.
 - There is no PSS, so every budget is the guest's whole `-m`. That is
   also what a fork comes to hold: 1.8 GB of 1792 MiB a minute into
   recovery-small.

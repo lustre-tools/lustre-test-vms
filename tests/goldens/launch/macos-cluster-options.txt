@@ -8,6 +8,7 @@ $ truncate -s 524288000 @ROOT@/vms/overlays/co3-srv-disk3.img
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co3-c1.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co3-c1.qcow2 8589934592
 $ truncate -s 1073741824 @ROOT@/vms/overlays/co3-c1-nvme0.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name
@@ -77,6 +78,7 @@ QEMU
   -device
   virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on
 watcher co3-srv 0
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

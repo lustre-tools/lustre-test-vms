@@ -115,6 +115,26 @@ class TestThisMac:
         assert abs(used - time.process_time()) < 1
 
 
+@on_macos
+def test_a_process_s_command_line_and_environment() -> None:
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()", "", "a b"],
+        stdin=subprocess.PIPE,
+        env={**os.environ, "LTVM_PLANTED": "YES"},
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while mac_host.argv(child.pid)[-2:] != ["", "a b"]:
+            assert time.monotonic() < deadline, "child never exec'd"
+            time.sleep(0.01)
+        assert mac_host.started_with(child.pid, "LTVM_PLANTED=YES")
+        assert not mac_host.started_with(child.pid, "LTVM_PLANTED=NO")
+        assert not mac_host.started_with(child.pid, "a b")
+    finally:
+        child.communicate(b"")
+    assert mac_host.argv(child.pid) == []
+
+
 class TestHeld:
     def test_the_answers_are_shared_for_a_while(
         self, macos: None, monkeypatch: pytest.MonkeyPatch

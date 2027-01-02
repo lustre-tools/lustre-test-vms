@@ -7,6 +7,7 @@ facets co2-c1 move mds1
 exit 0
 > ltvm cluster failback co2 co2-mds
 $ ltvm start co2-mds
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

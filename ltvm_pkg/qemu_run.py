@@ -28,6 +28,8 @@ from . import (
     host_ksm,
     host_nics,
     l3_bind,
+    mac_host,
+    net_hold,
     numa_dist,
     page_reporting,
     power_api,
@@ -1403,14 +1405,24 @@ def _fork_args(vm: VMInfo, fork_ram: tuple[str, str]) -> list[str]:
     ]
 
 
-def _fork_env(private: bool, macos: bool) -> dict[str, str]:
-    """The environment of a fork's QEMU, or a fork template's."""
-    env = dict(os.environ, QEMU_TEMPLATE_ANON_RECLAIM="1" if private else "0")
+# Saving the state of Apple's GIC uses Objective-C, which without this
+# aborts a process that -daemonize forked.
+_SAVES_GIC = ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+
+
+def can_save_gic(vm: VMInfo) -> bool:
+    """Whether *vm*'s running QEMU, on macOS, survives being saved."""
+    return mac_host.started_with(vm.pid, "=".join(_SAVES_GIC))
+
+
+def _qemu_env(fork: bool, private: bool, macos: bool) -> dict[str, str] | None:
+    """The environment of a VM's QEMU; None for ltvm's own."""
+    env = {}
+    if fork:
+        env["QEMU_TEMPLATE_ANON_RECLAIM"] = "1" if private else "0"
     if macos:
-        # Saving the GIC's state uses Objective-C, which otherwise
-        # aborts a process that -daemonize forked.
-        env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
-    return env
+        env.update([_SAVES_GIC])
+    return {**os.environ, **env} if env else None
 
 
 def _run_qemu(
@@ -1613,14 +1625,13 @@ def _start_qemu(
     qemu_args += data_disk_args(vm, _BLK_DRIVER)
     qemu_args += nvme_disk_args(vm)
     qemu_args += page_reporting.qemu_args(vm)
-    env = None
     private = _maps_template_privately(vm, incoming, ram)
     if fork_ram:
         vm.identity_path.unlink(missing_ok=True)
         qemu_args += _fork_args(vm, fork_ram)
-        env = _fork_env(private, macos)
+    env = _qemu_env(bool(fork_ram), private, macos)
     if incoming:
-        qemu_args += ["-S", "-incoming", "defer"]
+        qemu_args += ["-S", "-incoming", "defer", *net_hold.qemu_args(vm)]
 
     pin_plan, l3 = place.pin, place.l3
     # QEMU's threads inherit the affinity across -daemonize.

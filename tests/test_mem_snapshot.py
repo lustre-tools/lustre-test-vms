@@ -33,7 +33,7 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(vm_state, "SOCKETS", sockets)
     monkeypatch.setenv("LTVM_SNAPSHOT_DIR", str(tmp_path / "snaps"))
     monkeypatch.setattr(ms, "qemu_build", lambda arch: "QEMU emulator 9.2.2")
-    monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: False)
+    monkeypatch.setattr(ms, "is_macos", lambda: False)
     monkeypatch.setattr("ltvm_pkg.page_reporting.is_macos", lambda: False)
     monkeypatch.setattr("ltvm_pkg.admission._cluster_nodes", lambda: set())
     monkeypatch.setattr("ltvm_pkg.rootless.ready", lambda: True)
@@ -44,8 +44,8 @@ def vmdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     monkeypatch.setattr("ltvm_pkg.image_store.check_backing", lambda vm: None)
     monkeypatch.setattr("ltvm_pkg.kernel_store.check_kernel", lambda vm: None)
-    # GNU cp's --reflink and --sparse are not on macOS; one test below
-    # runs the real copy where they are.
+    # These hosts are Linux, and GNU cp's options are not on a Mac; one
+    # test below runs the real copy, with this machine's.
     monkeypatch.setattr(
         ms, "_copy", lambda src, dst, sparse: copyfile(src, dst)
     )
@@ -254,8 +254,26 @@ class TestRefusals:
 
     def test_macos(self, vmdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("ltvm_pkg.qemu_run.is_running", lambda vm: True)
-        monkeypatch.setattr("ltvm_pkg.host_setup.is_macos", lambda: True)
-        assert "macOS" in ms.refusals([_vm("co1-a")], single=False)[0]
+        monkeypatch.setattr(ms, "is_macos", lambda: True)
+        vm = _vm("co1-a")
+        assert ms.refusals([vm], single=True) == []
+        vm.nesting = True
+        (why,) = ms.refusals([vm], single=True)
+        assert "--nesting on macOS" in why
+
+    @pytest.mark.parametrize("can", [True, False])
+    def test_a_mac_qemu_that_would_abort(
+        self, monkeypatch: pytest.MonkeyPatch, can: bool
+    ) -> None:
+        vm = VMInfo(name="co1-a", ip="", pid=7, arch="aarch64", kdump=True)
+        monkeypatch.setattr(ms, "is_macos", lambda: True)
+        monkeypatch.setattr(ms.processes, "argv", lambda _pid: [])
+        monkeypatch.setattr("ltvm_pkg.qemu_run.can_save_gic", lambda _vm: can)
+        effective = {vm.name: ms.effective_of(vm)}
+        got = ms._version_problems([vm], effective, {vm.arch: "unknown"})
+        assert ["would abort while it is saved" in w for w in got] == (
+            [] if can else [True]
+        )
 
 
 def test_a_shared_disk_is_saved_once_under_its_owner(vmdir: Path) -> None:
@@ -355,8 +373,9 @@ def test_a_vm_whose_qemu_binds_otherwise_is_not_saved(
         ",host-nodes=0,policy=bind" if ran_bound else ""
     )
     argv = ["qemu", "-machine", qemu_run.machine_for(vm), "-object", ram]
+    monkeypatch.setattr(ms, "is_macos", lambda: False)
     monkeypatch.setattr(
-        ms.Path, "read_bytes", lambda _p: "\0".join(argv).encode()
+        ms.processes, "argv", lambda _pid: [a.encode() for a in argv]
     )
     monkeypatch.setattr(
         ms.qmp,
@@ -374,13 +393,14 @@ def test_a_vm_an_older_ltvm_started_is_not_saved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vm = VMInfo(name="co1-a", ip="", pid=7, machine="pc-q35-9.2", kdump=True)
-    argv = ""
-    monkeypatch.setattr(ms.Path, "read_bytes", lambda _p: argv.encode())
+    argv: list[bytes] = []
+    monkeypatch.setattr(ms, "is_macos", lambda: False)
+    monkeypatch.setattr(ms.processes, "argv", lambda _pid: argv)
     for extra in ("", ",mem-merge=off"):
         machine = qemu_run.machine_for(vm) + extra
-        argv = "\0".join(["qemu", "-machine", machine, "-m", "1"])
+        argv = [b"qemu", b"-machine", machine.encode(), b"-m", b"1"]
         assert ms._runs_recorded_machine(vm)
-    argv = "\0".join(["qemu", "-machine", "q35,accel=kvm"])
+    argv = [b"qemu", b"-machine", b"q35,accel=kvm"]
     (why,) = ms._version_problems([vm], {vm.name: ms.effective_of(vm)})
     assert "was not started with machine type pc-q35-9.2" in why
 
@@ -1183,6 +1203,7 @@ class TestReviewChecks:
         self, vmdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.undo()
+        monkeypatch.setattr(ms, "is_macos", lambda: False)
         monkeypatch.setattr(
             ms, "qemu_build", lambda arch: "QEMU emulator version 9.2.2"
         )
@@ -1215,8 +1236,9 @@ def test_a_vm_started_under_another_crash_policy_is_not_saved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vm = VMInfo(name="co1-a", ip="", pid=7, kdump=True)
-    argv = b"qemu\0-qmp\0unix:/s/co1-a.watch.qmp,server=on,wait=off"
-    monkeypatch.setattr(ms.Path, "read_bytes", lambda _p: argv)
+    argv = [b"qemu", b"-qmp", b"unix:/s/co1-a.watch.qmp,server=on,wait=off"]
+    monkeypatch.setattr(ms, "is_macos", lambda: False)
+    monkeypatch.setattr(ms.processes, "argv", lambda _pid: argv)
     builds = {vm.arch: "unknown"}
     effective = {vm.name: ms.effective_of(vm)}
     (why,) = ms._version_problems([vm], effective, builds)
@@ -1254,7 +1276,7 @@ def test_a_qemu_that_does_not_run_has_no_version(
 
 
 @pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="GNU cp options"
+    sys.platform not in ("linux", "darwin"), reason="GNU's or macOS's cp"
 )
 def test_the_real_copy_keeps_holes(tmp_path: Path) -> None:
     src = tmp_path / "disk.img"

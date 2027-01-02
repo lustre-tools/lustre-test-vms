@@ -50,6 +50,11 @@ on) and the move on `fail <facet>`.
   Hence **nothing may send QMP `cont` to a VM that could be off**: the
   memory watcher's pause and resume leave out such nodes
   (`queue_ops.Ops._powered`).
+- **Whatever sends QMP `stop` takes `net_hold`'s hold first** and
+  releases it after `cont`, or on macOS the paused guest stops every VM's
+  network ([CLUSTER_SNAPSHOTS.md](../CLUSTER_SNAPSHOTS.md#network)).
+  `mem_snapshot_qmp.pause` and `resume` do both.  Power off needs it only
+  until its links are down.
 - The service is one process per cluster, the deploying user's, on the
   bridge address with a port of its own.  `cluster deploy` starts it and
   writes `/etc/ltvm-power.conf` (address, token) to the nodes;

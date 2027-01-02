@@ -33,6 +33,8 @@ for the nodes that are down, the restore ends before it stops any node.
 |---|---|---|---|
 | Sookie, QEMU 8.2.2 | 2 nodes x 2.5 GB, Lustre mounted | 4.5 s (2.2 s) | 5.9 to 8.6 s |
 | WSL host, QEMU 9.2.2 | 1 VM x 2.5 GB | 1.8 s (1.4 s) | 0.9 s |
+| Apple M5, QEMU 11.2.0 | 3 nodes x 1.5 GB, Lustre mounted | 2.7 s (2.4 s) | 1.1 s |
+| Apple M5, QEMU 11.2.0 | 1 VM x 1.5 GB | 0.5 s (0.3 s) | 0.6 s |
 
 On the same Sookie cluster, `cluster llumount` took 21 to 23 s and
 `cluster llmount` 44 to 47 s, so a restore replaces about 70 s.  Loading
@@ -88,7 +90,7 @@ is never touched, so "image files are never replaced" holds.  The data
 disks are raw and small (500 MiB apparent by default, mostly holes), so
 a sparse copy costs little, and raw files cannot hold an internal
 snapshot.  Both hosts in use have ext4 (no reflink); `cp --reflink=auto`
-makes the copies free on XFS or btrfs.
+makes the copies free on XFS or btrfs, and `cp -c` does on a Mac's APFS.
 
 An external overlay per data disk (restore by making a fresh empty
 overlay on the frozen copy) would restore in constant time, but would
@@ -196,6 +198,24 @@ measurements above used it).  Connections to anything outside the
 snapshot, such as an ssh session from the host, do not survive a
 restore.
 
+**On macOS a paused guest would stop every VM's network.**  socket_vmnet
+passes each frame to every QEMU on the host and waits for each to take
+it.  A QEMU whose guest is stopped keeps the next frame for the guest
+and reads no more, so once its socket is full socket_vmnet waits on it,
+and no VM on the Mac gets a frame until that guest runs again.  Setting
+the link down after the stop does not help, and before it the guest
+sees its cable pulled.  So whatever pauses a guest there first puts a
+`filter-buffer` on each of its socket_vmnet netdevs
+([ltvm_pkg/net_hold.py](../ltvm_pkg/net_hold.py)): QEMU then goes on
+reading, and keeps the guest's frames (up to 10000; the rest are
+dropped, as on a busy link).  The guest gets them when it resumes, and
+the filter goes.  A QEMU waiting for its state to load
+starts with the same filter.  The queue's memory watcher, the flake
+farm's freeze, the crash dump and `vm power off` pause guests too, and
+take the same hold.  Measured with about 20 MB/s between two other VMs,
+as answered pings of about 20 a second: 16 with nothing paused, none
+with a guest stopped without the hold, 16.6 with it.
+
 ### shmrdma and shmnet
 
 A device of `--shmrdma`, `--nic shmrdma` or `--nic shmnet` lives in
@@ -230,7 +250,11 @@ Refused, each naming the node and the feature:
   namespace device, which protection information needs.
 - Local NVMe disks (`--nvme`) on QEMU before 11.1, the first that can
   save its NVMe device.
-- macOS hosts, and hosts that run VMs as root (the classic layout
+- On macOS, a VM made with `--nesting`: such a guest hung after its
+  state was loaded in 5 of 9 tries.  Also a VM whose QEMU an older ltvm
+  started, until it is stopped and started: saving the interrupt
+  controller's state would abort that QEMU (`qemu_run.can_save_gic`).
+- Hosts that run VMs as root (the classic layout
   without `sudo ltvm install`, or ltvm run under sudo).  There QEMU
   writes its RAM file 0600 as root and the overlays directory is
   root's, so the user's ltvm can neither finish nor restore the
@@ -258,6 +282,21 @@ and a new file written and read:
 - An aarch64 guest under TCG (rocky9 aarch64, Lustre formatted and
   mounted by hand, since its image has no test suite).  Its
   arch_sys_counter clock continued from the snapshot as kvm-clock does.
+
+Run on a Mac (Apple M5, QEMU 11.2.0, rocky9 aarch64, 2027-01-01) with
+the same checks:
+
+- a server and two clients over TCP, 16 restores, with two other VMs
+  exchanging data throughout;
+- a failover pair, 3 restores, then one after `cluster failover --how
+  kill` had moved its targets, which put them back;
+- a cluster on `--shmrdma` with a shmnet and a TCP NIC, 4 restores.  A
+  client panicked after one was dumped by the watcher in 3 s, and
+  another restore brought the cluster back.
+
+A single VM without Lustre, with an NVMe disk, a SoftRoCE NIC, two NUMA
+nodes and `--disk-prealloc`, came back twice with its RAM, disks and
+clock as saved.
 
 A failover pair whose LNet runs on a data NIC does not fail over, with
 or without a snapshot, unless the Lustre tree has LU-21336 (Gerrit
@@ -561,8 +600,9 @@ rounds took 5 minutes.
 `ltvm_pkg/mem_snapshot.py` (manifest, refusals, disks, the sequence),
 `ltvm_pkg/mem_snapshot_qmp.py` (pause, resume, RAM save and load, the
 root disk snapshot), `ltvm_pkg/cli/snapshot.py`, and
-`launch_qemu(incoming=True)` in `ltvm_pkg/vm_launch.py`; the queue's
+`launch_qemu(incoming=True)` in `ltvm_pkg/vm_launch.py`, and
+`ltvm_pkg/net_hold.py` (the network of a paused guest on macOS); the queue's
 part is in `ltvm_pkg/queue_mounts.py` (`Mounts.snapshot_start` and what
 it calls) and `ltvm_pkg/queue_watch.py` (`DiskWatch.snapshot_room`).  Tests:
 `tests/test_mem_snapshot.py`, `tests/test_mem_snapshot_qmp.py`,
-`tests/test_suite_queue_snapshots.py`.
+`tests/test_net_hold.py`, `tests/test_suite_queue_snapshots.py`.

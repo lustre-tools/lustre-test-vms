@@ -24,7 +24,8 @@ ltvm vm restore co1-single base --memory
 - Guest wall clocks resume from the snapshot's moment, so they lag the
   host by the snapshot's age.  Do not step them: Lustre would evict.
 - Refused: `--p2pmem`, passthrough NICs, `--ost-pi`, `--nvme` disks on
-  QEMU before 11.1, macOS, and a host not set up for unprivileged VMs.
+  QEMU before 11.1, `--nesting` VMs on macOS, and a host not set up for
+  unprivileged VMs.
   Failover pairs, shmrdma, shmnet, SoftRoCE and extra TCP NICs,
   `--disk-prealloc` and aarch64 guests are verified.
 - A failed restore leaves the nodes stopped: restore again.
@@ -33,8 +34,8 @@ ltvm vm restore co1-single base --memory
 - `ltvm suite queue --snapshots` does this for every machine: it mounts
   once, saves the mount, and restores it before each later job instead
   of cleaning up and formatting.  Shapes it cannot save (failover
-  pairs, shmrdma, shmnet, the refused devices above) format as before;
-  the plan says which.
+  pairs, the refused devices above) format as before; the plan says
+  which.
 - Without `--memory`, `ltvm vm snapshot co1-single before-test` and `ltvm
   vm restore co1-single [tag]` (no tag: list them) save and put back the
   root disk alone, not the MDT and OST disks, and stop and restart a

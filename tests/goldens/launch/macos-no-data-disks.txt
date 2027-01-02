@@ -2,6 +2,7 @@
 > ltvm create co1-vm rocky9 --owner golden --mdt-disks 0 --ost-disks 0
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co1-vm.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-vm.qcow2 8589934592
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

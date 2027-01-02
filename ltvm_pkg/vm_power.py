@@ -30,7 +30,7 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from . import remote_host, vm_claim
+from . import net_hold, remote_host, vm_claim
 from .qmp import Qmp
 from .vm_state import CommandError, VMInfo
 
@@ -48,23 +48,10 @@ _BUSY = (
 )
 # A loaded host can take a while to end the requests in flight.
 _TIMEOUT = 30.0
-_LINKED = ("tcp", "softroce")
 
 
 class PowerError(RuntimeError):
     """The VM's power could not be changed or read."""
-
-
-def _netdevs(vm: VMInfo) -> list[str]:
-    """The netdevs whose link set_link moves.  A passthrough, shmnet or
-    shmrdma NIC has none here: the reset stops the device itself."""
-    ids = ["net0"]
-    if vm.fork_network:
-        ids.append("forklan")
-    ids += [
-        f"net{idx}" for idx, nic, _, _ in vm.extra_nics() if nic.type in _LINKED
-    ]
-    return ids
 
 
 class _Machine:
@@ -89,7 +76,7 @@ class _Machine:
         return str(self.run("query-status")["status"])
 
     def links(self, up: bool) -> None:
-        for netdev in _netdevs(self.vm):
+        for netdev in net_hold.netdevs(self.vm):
             self.run("set_link", name=netdev, up=up)
 
 
@@ -127,10 +114,15 @@ def state(vm: VMInfo) -> str:
 def off(vm: VMInfo) -> None:
     """Cut *vm*'s power.  Nothing to do when it is off already."""
     with _machine(vm) as machine:
+
+        def hold(command: str, arguments: dict[str, Any]) -> Any:
+            return machine.run(command, **arguments)
+
         now = machine.state()
         if now in _BUSY:
             raise PowerError(f"{vm.name} is being saved or loaded ({now})")
         if now != OFF:
+            net_hold.take(vm, hold)
             machine.run("stop")
             machine.run("system_reset")
             # QEMU replies before its main loop does the reset.
@@ -143,8 +135,10 @@ def off(vm: VMInfo) -> None:
                     )
                 time.sleep(0.02)
         # A stopped QEMU leaves its packets queued: the next boot would
-        # get them, and on macOS they hold up every VM on the switch.
+        # get them, and on macOS they hold up every VM on the switch, so
+        # there net_hold takes them until the links are down.
         machine.links(up=False)
+        net_hold.release(vm, hold)
 
 
 def on(vm: VMInfo) -> None:
