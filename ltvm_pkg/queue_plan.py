@@ -195,9 +195,12 @@ def plan_timewarp(cfg: dict[str, Any], jobs: list[Job]) -> None:
     create.add_argument("--share-disks", action="store_true")
     create.add_argument("--disks-from")
     create.add_argument("--kernel-args", default="")
+    create.add_argument("--timewarp", action=argparse.BooleanOptionalAction)
     opts, _ = create.parse_known_args(cfg.get("create_opts") or [])
     eligible = []
-    if not (opts.ost_pi or opts.share_disks or opts.disks_from):
+    if opts.timewarp is not False and not (
+        opts.ost_pi or opts.share_disks or opts.disks_from
+    ):
         ops = Ops(cfg, Path("."))
         for name in sorted({job_shape(j) for j in jobs}):
             spec = ops.spec(name)
@@ -229,8 +232,8 @@ def plan_timewarp_only(cfg: dict[str, Any], jobs: list[Job]) -> None:
         die(timewarp_nodes.refusal("a cluster"))
     die(
         "--timewarp cannot run on these machines: it takes an unshared "
-        "single VM without --ost-pi, of a target and an architecture that "
-        "docs/TIMEWARP.md names"
+        "single VM without --ost-pi or --no-timewarp, of a target and an "
+        "architecture that docs/TIMEWARP.md names"
     )
 
 

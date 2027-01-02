@@ -265,7 +265,8 @@ def suspend_sync() -> None:
         # None, or an earlier command left them so: Lustre is still loaded.
         return
     if unmasked := [u for u, state in units.items() if not state["masked"]]:
-        command("systemctl", "mask", "--runtime", *unmasked)
+        # Quiet, as this is the stderr of the command in the VM.
+        command("systemctl", "mask", "--runtime", "--quiet", *unmasked)
     command("systemctl", "stop", *units)
     for unit, state in sync_units().items():
         if state["active"] or not state["masked"]:
@@ -298,7 +299,7 @@ def restore_sync(saved: dict[str, dict[str, bool]]) -> None:
         for unit, state in saved.items()
         if not state["masked"] and current[unit]["masked"]
     ]:
-        command("systemctl", "unmask", "--runtime", *unmask)
+        command("systemctl", "unmask", "--runtime", "--quiet", *unmask)
     if start := [
         unit
         for unit, state in saved.items()

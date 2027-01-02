@@ -719,6 +719,8 @@ def test_queue_timewarp_vcpus_needs_timewarp(tmp_path: Path) -> None:
         ["--share-disks"],
         ["--disks-from=partner"],
         ["--kernel-args=nohz=off"],
+        ["--no-timewarp"],
+        ["--timewarp", "--no-timewarp"],
     ],
 )
 def test_queue_ineligible_create_options(
@@ -1154,7 +1156,8 @@ class Systemd:
         for name in names:
             state = self.units[name]
             if op in ("mask", "unmask"):
-                assert argv[2] == "--runtime"
+                # Without the latter it reports each link on stderr.
+                assert argv[2:4] == ("--runtime", "--quiet")
                 state["masked"] = op == "mask"
             else:
                 # As systemd does.
