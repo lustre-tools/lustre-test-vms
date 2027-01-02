@@ -523,6 +523,16 @@ OPTIONS: tuple[Option, ...] = (
         set_help="Nested virtualization on a Mac, as `ltvm create --nesting`",
     ),
     Option(
+        ("--no-fork",),
+        spelling="switch",
+        recorded=False,
+        help="Boot the VM, and save no boot.  By default a VM starts from "
+        "the saved boot of an earlier one like it, which is faster and "
+        "shares its memory (docs/SAVED_BOOTS.md)",
+        node_help="Boot every node independently, even when nodes can share "
+        "a boot",
+    ),
+    Option(
         ("--no-ksm",),
         spelling="switch",
         help="Keep this VM's memory out of the host's page merging (KSM), "
@@ -884,6 +894,7 @@ class VMOptions:
     kernel_args: str = ""
     disable_nesting: bool = False
     nesting: bool = False
+    no_fork: bool = False
     no_ksm: bool = False
     backend: str | None = None
     numa_nodes: int = 0

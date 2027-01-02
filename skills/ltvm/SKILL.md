@@ -26,7 +26,7 @@ every option.
 | Choose sizes for many or big VMs; a `create` or `start` was refused, or waits, for memory, CPU or disk; "SSH not ready" | `references/host-room.md` |
 | Give a VM NVMe drives, a real host disk, NUMA nodes, a NIC speed, `--timewarp`, kernel arguments; make timing runs | `references/vm-options.md` |
 | Run a reproducer, not the test suite, against a build; edit and reload over and over | `references/quick-mount.md` |
-| ZFS; configure flags; a build that fails; a refused target; more OSTs than disks; compile-check several targets | `references/build-deploy.md` |
+| A VM that must boot; ZFS; configure flags; a build that fails; a refused target; more OSTs than disks; compile-check several targets | `references/build-deploy.md` |
 | A cluster with mixed OSes, kernels or Lustre versions (interop), SLES or 16K-page clients, SSK or Kerberos, the images' own Lustre; wait until a cluster has recovered | `references/clusters.md` |
 | LNet on o2ib/RDMA, a fast path between VMs, breaking a link under Lustre, IPv6 NIDs | `references/networks.md` |
 | A server with a failover partner: make the pair, move targets, cut its power, `FAILURE_MODE=HARD` | `references/failover.md` |
@@ -53,12 +53,12 @@ ltvm suite run bl1-single sanity --only '39r 42a' --wait
 ltvm destroy bl1-single
 ```
 
-On a host with no artifacts for the target yet, `ltvm target fetch
+With no artifacts for the target yet, `ltvm target fetch
 rocky9` first; a fetched image has Lustre in it, so without a tree of
 your own `ltvm llmount` alone mounts it.
 
 `create` is idempotent: it starts a stopped VM and no-ops on a running
-one. So success does not mean the VM is new: an existing one keeps its
+one. So the VM may not be new: an existing one keeps its
 disks, its Lustre and its size whatever you asked for (a different size
 only gets a warning), and it may be another session's. With `--require-new` a
 taken name fails with `bl1-single already exists` and that VM is not

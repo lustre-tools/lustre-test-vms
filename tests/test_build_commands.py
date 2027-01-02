@@ -500,12 +500,14 @@ class TestCmdBuildImageExtras:
         with (
             patch.object(cli_mod, "TargetConfig", return_value=tc),
             patch.object(cli_mod, "build_image") as mock_bi,
+            patch("ltvm_pkg.vm_create.save_default_boot") as save,
         ):
             mock_bi.return_value = Path("/fake/base.ext4")
             rc = _run_main(
                 ["build", "image", "rocky9", "--no-lustre", "--force"]
             )
         assert rc == EXIT_OK
+        assert save.call_args.args[0] == "rocky9"
         _, kwargs = mock_bi.call_args
         assert kwargs.get("force") is True
 

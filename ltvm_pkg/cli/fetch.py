@@ -45,6 +45,7 @@ from ltvm_pkg.cli.util import (
     arch_for,
     host_arch,
     resolve_arch,
+    save_default_boot,
 )
 from ltvm_pkg.completion import (
     complete_fetch_filter,
@@ -945,7 +946,10 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     ):
         return _fetch(args)
     with _fetch_lock(target, resolve_arch(args, target) or _native_arch()):
-        return _fetch(args)
+        rc = _fetch(args)
+    if rc == EXIT_OK:
+        save_default_boot(args)
+    return rc
 
 
 def _fetch(args: argparse.Namespace) -> int:

@@ -1447,6 +1447,15 @@ def _create_overlay(
     make([QEMU_IMG, "resize", str(overlay), str(vm.root_size)])
 
 
+def _create_root(vm: VMInfo, image: str) -> None:
+    """Make *vm*'s root disk over *image*, as _create_disks() does."""
+    as_user = _user_can_write(vm.overlay_path.parent)
+    make = _checked if as_user else _sudo_checked
+    _create_overlay(vm, image, vm.overlay_path, make)
+    if not as_user:
+        _chown_disks_to_sudo_user(vm)
+
+
 def _create_disks(vm: VMInfo, image: str) -> bool:
     """Create overlay + backing disks for *vm*.  True when the files were
     made as root and belong to the invoking user instead.

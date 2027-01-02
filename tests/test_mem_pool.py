@@ -420,6 +420,33 @@ class TestSettled:
         assert r.growth == self.WORST - 500
         assert (r.settled, r.margin) == (0, 0)
 
+    def test_one_that_resumed_a_saved_boot_settles_at_once(self) -> None:
+        r = self._plan(_own("new", 140, age=1.0, resumed=True))
+        assert (r.settled, r.growth) == (1, self.EXPECT - 140)
+        assert r.swing == self.WORST - self.EXPECT
+
+    def test_new_ones_that_resume_a_saved_boot(self) -> None:
+        def admit(running: int, *new: mem_pool.New) -> mem_pool.Room:
+            guests = [_own(f"d{i}", 500) for i in range(running)]
+            return mem_pool.plan(90000, 0, guests, [], new, P, True)
+
+        boots = mem_pool.New(2048, SINGLE, False, False)
+        resumes = boots._replace(resumed=True)
+        # Alone, either may go to its worst.
+        for new in (boots, resumes):
+            r = admit(0, new)
+            assert r.need + r.margin == self.WORST
+        r = admit(30, resumes)
+        assert (r.need, r.fixed) == (self.EXPECT, 0)
+        # The one that may go to its worst may as well be a running one.
+        sigma = 3 * self.SD * 2048 * math.sqrt(31)
+        swing = self.WORST - self.EXPECT
+        rise = mem_pool.RISE_MB_S * 4 * math.sqrt(31)
+        assert r.margin == math.ceil(math.hypot(sigma, swing) + rise)
+        r = admit(30, boots, resumes, resumes)
+        assert r.need == self.WORST + 2 * self.EXPECT
+        assert r.margin > admit(30, resumes).margin
+
     def test_unmerged_ones_count_as_without_ksm(self) -> None:
         mean, sd = mem_pool.PRIORS[(False, SINGLE)]
         expect = math.ceil(mean * 2048)
@@ -1202,7 +1229,8 @@ class TestAdmission:
             "c-mds": 1500,
             "c-oss": 400,
         }
-        assert [g.name for g in guests if g.forked] == ["c-oss"]
+        # Its size is its -m, so it teaches the shares.
+        assert not any(g.forked for g in guests)
 
     def test_a_clusters_nodes_swing_together(
         self,

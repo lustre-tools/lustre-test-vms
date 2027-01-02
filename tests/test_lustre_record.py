@@ -266,7 +266,7 @@ def test_an_older_ltvm_reads_a_forks_template(
     (partial / "v").mkdir(parents=True)
     with pytest.raises(InterruptedError):
         vm_fork.freeze([box.vm], partial, partial, {}, "", 0.0, cluster, {})
-    assert "lustre" not in kept["sources"][0]
+    assert not {"lustre", "resumes"} & kept["sources"][0].keys()
     assert kept["cluster"].keys() == {"name", "nodes", "owner_id"}
     monkeypatch.undo()
     (tmp_path / vm_fork.MANIFEST).write_text(

@@ -180,7 +180,7 @@ class Cache:
                 or self._unused_days(path, days) is None
                 or self._in_use(path)
             ):
-                return "a queue has started to use it"
+                return "something has started to use it"
             shutil.rmtree(path)
         vm_fork.expire_bases(self.root)
         return ""

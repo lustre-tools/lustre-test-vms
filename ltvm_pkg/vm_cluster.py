@@ -1269,7 +1269,6 @@ def _create_cluster(args: argparse.Namespace) -> ClusterInfo | None:
                 specs,
                 getattr(args, "wait", 0),
                 cluster=cluster_name,
-                fork=not getattr(args, "no_fork", False),
             ) as vms:
                 _set_addresses(nodes, vms, placement)
                 with VMInfo(cluster_name, "")._info_lock():

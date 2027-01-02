@@ -940,14 +940,14 @@ def _fake_forks(host: Host) -> None:
     mp.setattr(fork_net, "own", own)
 
     @contextlib.contextmanager
-    def shared_ram(vm: Any) -> Iterator[Path]:
-        # The simulated save writes no RAM file to copy.
-        Path(vm.fork_ram).touch()
+    def memory_file(vm: Any) -> Iterator[Path]:
+        # The simulated guests write no RAM: one file is there to copy.
         path = host.root / "memfd" / vm.name
         path.parent.mkdir(exist_ok=True)
+        Path(vm.fork_ram or path).touch()
         yield path
 
-    mp.setattr(vm_fork, "_shared_ram", shared_ram)
+    mp.setattr(vm_fork, "memory_file", memory_file)
 
 
 def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # noqa: C901, PLR0915
@@ -969,6 +969,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         qemu_run,
         qemu_scope,
         rootless,
+        saved_boot,
         shmrdma,
         shmrdma_req,
         vcpu_pin,
@@ -1152,6 +1153,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         qemu_run,
         qemu_scope,
         vcpu_pin,
+        saved_boot,
         vm_commands,
         vm_create,
         cluster_failover,

@@ -623,7 +623,7 @@ class TestAnotherDirectorysTap:
     ) -> None:
         vm = self._vm(tmp_vmdir, running_qemu)
         with interrupts.handled():
-            vm_create._undo([vm], vm_commands.Boots())
+            vm_create._undo([vm], [vm_commands.Boots()])
         assert not vm.info_path.exists()
         # The extra NIC's TAP is nobody else's.
         assert set(deleted) == {vm.extra_nics()[0][2]}

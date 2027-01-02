@@ -171,6 +171,7 @@ def counted(vm: VMInfo) -> dict[str, Any]:
     return {
         **{k: getattr(vm, k) for k in _COUNTED},
         "unmerged": vm.unmerged_ram,
+        "resumes": vm.resumes,
     }
 
 
@@ -194,6 +195,7 @@ def of_counted(d: Any) -> VMInfo | None:
             # An ltvm from before the option does not write it.
             init_on_free=flag("init_on_free") if "init_on_free" in d else None,
             no_ksm=bool(d["unmerged"]),
+            resumes=bool(d.get("resumes")),
         )
     except (KeyError, TypeError, ValueError, OverflowError):
         return None

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import getpass
 import io
 import itertools
@@ -19,7 +20,6 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -38,10 +38,12 @@ from . import (
     p2pmem,
     remote_host,
     rootless,
+    saved_boot,
     shmrdma,
     timewarp,
     vfio,
     vm_fork,
+    vm_net,
     whpx,
     whpx_create,
 )
@@ -60,6 +62,7 @@ from .vm_commands import (
     _chown_disks_to_sudo_user,
     _create_addresses,
     _create_disks,
+    _create_root,
     _destroy,
     _finish_boot,
     _handle_existing_vm,
@@ -91,7 +94,6 @@ from .vm_owner import resolve_owner_id
 from .vm_state import (
     CLUSTER_SSH_TIMEOUT,
     DEFAULT_TARGET,
-    OVERLAYS,
     SSH_TIMEOUT,
     CommandError,
     VMInfo,
@@ -131,21 +133,79 @@ def cmd_create(args: argparse.Namespace) -> None:
     _print_report(args, vm)
 
 
+def save_default_boot(
+    target: str,
+    arch: str | None = None,
+    variant: str | None = None,
+    kernel: str | None = None,
+) -> None:
+    """Save the boot that `ltvm create` starts a VM of *target* from when it
+    is given no other options, unless there is one: what fetches or builds
+    an image does this last, so that the first create need not.
+
+    Says why if it cannot, and never fails.  Where no such VM forks (macOS,
+    another architecture, a host where VMs need root), there is nothing to
+    say.  Call it with none of the target's artifacts locked, and last:
+    `sudo ltvm` goes on as the user who typed it, as it does for a create."""
+    from . import suite_fork
+    from .cli.util import arch_for, died_as_error
+
+    if (
+        sys.platform != "linux"
+        or arch_for(target, arch) != "x86_64"
+        or suite_fork.host_arch() != "x86_64"
+    ):
+        return
+    rootless.drop_to_sudo_user()
+    if os.geteuid() == 0 or not rootless.ready():
+        return
+    args = VMOptions().parsed(
+        name=f"saved-boot-{os.getpid()}",
+        target=target,
+        arch=arch,
+        variant=variant or "base",
+        kernel=kernel or "",
+        json=True,  # no banner
+    )
+    try:
+        with interrupts.handled(), died_as_error():
+            if why := suite_fork.host_problem():
+                raise CommandError(why)
+            _check_options(args)
+            vm = _checked(args)
+            with _picking([args]):
+                _pick(args, vm)
+                if not _forkable([vm]) or saved_boot.Store().has(
+                    saved_boot.key_of(vm)
+                ):
+                    return
+            print(f"Saving a boot of {target}, for the next VMs", flush=True)
+            with create_nodes([args]):
+                pass
+            # Signals are ignored from the end of a create.
+            _destroy([args.name])
+    except Exception as e:  # noqa: BLE001 - only the next create is slower
+        why = str(e).partition("\n")[0]
+        print(
+            f"No boot of {target} is saved, so the first VM will boot: {why}",
+            file=sys.stderr,
+        )
+
+
 @contextlib.contextmanager
 def create_nodes(
     specs: Sequence[argparse.Namespace],
     wait: int = 0,
     *,
     cluster: str = "",
-    fork: bool = False,
 ) -> Iterator[list[VMInfo]]:
     """Create the VMs of *specs*, each as `ltvm create` parses it, and
     yield them once their guests are up.  They wait up to *wait* seconds,
     in all, for room on the host.
 
     They are the nodes of *cluster*, if that is given.  The ltvm of a
-    spec's ``host`` creates one that goes on another host.  With *fork*,
-    those that are alike may boot once, for all of them.
+    spec's ``host`` creates one that goes on another host.  Those that can
+    start from a saved boot do (saved_boot).
 
     If this or the block fails, or a signal interrupts it, every VM it has
     made is destroyed again.
@@ -162,6 +222,8 @@ def create_nodes(
     made: list[VMInfo] = []
     there: list[_Elsewhere] = []
     boots = Boots()
+    saving = Boots()
+    undoing = False
     with interrupts.handled(), contextlib.ExitStack() as held:
         vms: dict[str, VMInfo] = {}
         for args in here:
@@ -173,17 +235,51 @@ def create_nodes(
             for args in here:
                 with _about(args.name, cluster):
                     _pick(args, vms[args.name])
+            forks = _forkable(
+                [
+                    vms[args.name]
+                    for args in here
+                    if not getattr(args, "no_fork", False)
+                ]
+            )
+            try:
+                store = saved_boot.Store()
+                kinds = _kinds(forks)
+            except OSError as e:
+                print(f"No saved boot can be used: {e}", file=sys.stderr)
+                forks, kinds = [], {}
         new = list(vms.values())
         if windows := [vm for vm in new if vm.backend]:
             for arch in sorted({vm.arch for vm in windows}):
                 whpx_create.prepare_host(arch)
             whpx_create.check_memory(windows, wait)
-        fork = fork and not away
         if new:
             floor = getattr(here[0], "disk_floor", None)
-            fork &= _take_disk(new, floor, wait, cluster, _alike(new, fork))
-        kind = mem_pool.NODE if cluster else ""
-        held.enter_context(room_for(new, left(), kind=kind))
+            missing = [alike for k, alike in kinds.items() if not store.has(k)]
+            if not _take_disk(new, floor, wait, cluster, missing):
+                for vm in itertools.chain(*missing):
+                    forks.remove(vm)
+                missing = []
+            # The first one of a kind boots, if none has been saved.
+            booting = {alike[0].name for alike in missing}
+            for vm in forks:
+                vm.resumes = vm.name not in booting
+        room = held.enter_context(contextlib.ExitStack())
+
+        def reserve() -> None:
+            kind = mem_pool.NODE if cluster else ""
+            room.enter_context(room_for(new, left(), kind=kind))
+
+        def boot_after_all(vms: Sequence[VMInfo]) -> None:
+            """Wait for the room to boot *vms*, of which some were to
+            start from a saved boot and have only the room for that."""
+            if any(vm.resumes for vm in vms):
+                for vm in vms:
+                    vm.resumes = False
+                room.close()
+                reserve()
+
+        reserve()
         try:
             with interrupts.undoable(), died_as_error():
                 for args in away:
@@ -192,17 +288,26 @@ def create_nodes(
                     boots.wait_for(there[-1].wait)
                 if len(new) > 1:
                     _probe_addresses(new)
-                # What a fetch or a build has replaced since is picked
-                # again: the lock is not held while waiting for room.
-                with _picking(here):
-                    for args in here:
-                        _pick(args, vms[args.name])
-                    groups = _alike(new, fork)
-                    for vm in itertools.chain(*groups):
-                        vm.cluster_fork = True
-                    for args in here:
-                        with _about(args.name, cluster):
-                            _make(args, vms[args.name], made)
+                end = time.monotonic() + SSH_TIMEOUT
+                saved = None
+                while saved is None:
+                    # What a fetch or a build has replaced since is picked
+                    # again: the lock is not held while waiting for room,
+                    # or for another create to save a boot.
+                    with _picking(here):
+                        for args in here:
+                            _pick(args, vms[args.name])
+                        saved = held.enter_context(
+                            saved_boot.take(_kinds(forks), end)
+                        )
+                        if saved is not None:
+                            for vm in itertools.chain(*(b.vms for b in saved)):
+                                vm.cluster_fork = True
+                            for args in here:
+                                with _about(args.name, cluster):
+                                    _make(args, vms[args.name], made)
+                    if saved is None:
+                        time.sleep(saved_boot.POLL_S)
                 for vm in new:
                     with _about(vm.name, cluster):
                         _bind_passthrough(vm)
@@ -215,23 +320,42 @@ def create_nodes(
                         print(f"  {vm.name}: up\n", end="", flush=True)
 
                 alone = [vm for vm in new if not vm.cluster_fork]
-                kept = _keep_boots(held, groups)
-                first = {
-                    group[0].name: path / vm_fork.RAM
-                    for path, group in kept.items()
-                }
-                launch_together(
-                    [vm for vm in new if vm in alone or vm.name in first],
-                    wait_seconds=left(),
-                    ram=first,
-                )
-                for vm in alone:
-                    boots.wait_for(partial(up, vm))
-                if kept:
-                    _freeze(kept, boots, timeout)
-                    vm_fork.fork_nodes(kept, left())
-                    for vm in itertools.chain(*groups):
+                unsaved = [boot for boot in saved if not boot.saved]
+                with contextlib.ExitStack() as rams:
+                    first = {
+                        vm.name: rams.enter_context(vm_fork.memory_file(vm))
+                        for vm in (boot.vms[0] for boot in unsaved)
+                    }
+                    if first or alone:
+                        booting_now = [
+                            vm for vm in new if vm in alone or vm.name in first
+                        ]
+                        boot_after_all(booting_now)
+                        launch_together(
+                            booting_now, wait_seconds=left(), ram=first
+                        )
+                    for vm in alone:
                         boots.wait_for(partial(up, vm))
+                    if unsaved:
+                        _save_boots(saving, store, unsaved, first, timeout)
+                if saved:
+                    _start_forks(saved, left, boot_after_all)
+                    if unsaved:
+                        boots.wait_for(store.tidy)
+
+                    def forked(vm: VMInfo, boot: saved_boot.Boot) -> None:
+                        try:
+                            up(vm)
+                        except BaseException:
+                            _refuse_destroyed(vm)
+                            if not undoing:
+                                # The next create would fail alike.
+                                boot.discard()
+                            raise
+
+                    for boot in saved:
+                        for vm in boot.vms:
+                            boots.wait_for(partial(forked, vm, boot))
                 boots.finish()
                 for vm in new:
                     _refuse_destroyed(vm)
@@ -242,9 +366,10 @@ def create_nodes(
                 # the room that it held for them.
                 interrupts.ignore()
         except BaseException:
+            undoing = True
             if cluster:
                 print("destroying the cluster's nodes...", file=sys.stderr)
-            _undo(made, boots, there)
+            _undo(made, (boots, saving), there)
             raise
 
 
@@ -420,23 +545,21 @@ def _pick(args: argparse.Namespace, vm: VMInfo) -> None:
 # -- the steps -------------------------------------------------------------
 
 
-def _alike(vms: list[VMInfo], fork: bool) -> list[list[VMInfo]]:
-    """The groups of *vms* that can each be forked from one boot, if *fork*
-    asks for that and this host can: QEMU loads the state of a VM only into
-    one with the same devices, and ltvm forks plain VMs only."""
+def _forkable(vms: Sequence[VMInfo]) -> list[VMInfo]:
+    """Those of *vms* that this host can start from a saved boot."""
     from . import suite_fork
 
     if not (
-        fork
-        and sys.platform == "linux"
+        sys.platform == "linux"
         and (os.geteuid() == 0 or rootless.ready())
         and suite_fork.host_arch() == "x86_64"
-        and not any(vm.disks_from for vm in vms)
     ):
         return []
-    groups: dict[tuple[object, ...], list[VMInfo]] = {}
-    for vm in vms:
-        if (vm.os_id, vm.variant, vm.arch) != ("rocky9", "base", "x86_64") or (
+    found = [
+        vm
+        for vm in vms
+        if vm.arch == "x86_64"
+        and not (
             vm.fork_ram
             or vm.backend
             or vm.nics
@@ -446,18 +569,24 @@ def _alike(vms: list[VMInfo], fork: bool) -> list[list[VMInfo]]:
             or vm.p2pmem
             or vm.numa_nodes
             or vm.host_node >= 0
-            or vm.kernel_args
+            or vm.share_disks
+            or vm.disks_from
             or host_dump.kdump_wanted(vm)
-        ):
-            continue
-        key = (vm.image, vm.kernel, vm.mem, vm.vcpus, vm.root_size)
-        disks = (vm.mdt_disks, vm.ost_disks, vm.disk_size)
-        groups.setdefault((*key, *disks), []).append(vm)
-    found = [group for group in groups.values() if len(group) > 1]
+        )
+    ]
     if found and (why := suite_fork.host_problem()):
-        print(f"Booting nodes independently: {why}")
+        if len(found) > 1:
+            print(f"Booting nodes independently: {why}")
         return []
     return found
+
+
+def _kinds(vms: Sequence[VMInfo]) -> dict[str, list[VMInfo]]:
+    """*vms* by the saved boot that they can start from."""
+    kinds: dict[str, list[VMInfo]] = {}
+    for vm in vms:
+        kinds.setdefault(saved_boot.key_of(vm), []).append(vm)
+    return kinds
 
 
 def _take_disk(
@@ -474,7 +603,8 @@ def _take_disk(
     for its usual growth, and data disks for half of their size, or all
     of it preallocated.
 
-    False if there is none for what _keep_boots() needs for *groups* too."""
+    False if there is none for the boots to save, one of each of *groups*,
+    too."""
     try:
         floor = disk_floor.floor_of({"disk_floor": floor_arg})
     except disk_floor.SizeError as e:
@@ -497,16 +627,17 @@ def _take_disk(
         name=cluster,
         **room,
     )
-    if groups:
-        boot = sum(
-            (group[0].mem << 20) + disk_floor.ROOT_GROWTH for group in groups
-        )
-        with_boot = replace(machine, root=machine.root + boot)
-        if not disk_floor.create_shortfall(floor, with_boot, extra_root=boot):
-            return True
-        print("No disk room for temporary RAM files, booting independently")
     disk_floor.wait_for_room(floor, machine, wait)
-    return False
+    if not groups:
+        return False
+    # Apart from the VMs' own, which counts for as long as they run.
+    boot = sum(
+        (group[0].mem << 20) + disk_floor.ROOT_GROWTH for group in groups
+    )
+    if disk_floor.create_shortfall(floor, machine, extra_root=boot):
+        print("No disk room to save a boot, booting each VM", file=sys.stderr)
+        return False
+    return True
 
 
 def _make(args: argparse.Namespace, vm: VMInfo, made: list[VMInfo]) -> None:
@@ -574,41 +705,73 @@ def _bind_passthrough(vm: VMInfo) -> None:
             vm.save()
 
 
-def _keep_boots(
-    held: contextlib.ExitStack, groups: list[list[VMInfo]]
-) -> dict[Path, list[VMInfo]]:
-    """A directory for the boot of each of *groups*, while *held* is."""
-    kept: dict[Path, list[VMInfo]] = {}
-    if groups:
-        top = held.enter_context(
-            tempfile.TemporaryDirectory(prefix=".cluster-boot-", dir=OVERLAYS)
-        )
-        for n, group in enumerate(groups):
-            path = Path(top, str(n))
-            path.mkdir()
-            kept[path] = group
-    return kept
-
-
-def _freeze(
-    kept: dict[Path, list[VMInfo]], boots: Boots, ssh_timeout: int
+def _save_boots(
+    saving: Boots,
+    store: saved_boot.Store,
+    boots: list[saved_boot.Boot],
+    ram: Mapping[str, Path],
+    ssh_timeout: int,
 ) -> None:
-    """Wait for the first VM of each group in *kept*, and keep its boot for
-    the group."""
+    """Wait in *saving* for the first VM of each of *boots*, which has its
+    RAM in the file that *ram* has for it, and save its boot.  Says why,
+    where that does not work."""
 
-    def freeze(vm: VMInfo, path: Path) -> None:
+    def save(boot: saved_boot.Boot) -> None:
+        vm = boot.vms[0]
         with _about(vm.name):
-            vm_fork.freeze_node(vm, path, ssh_timeout)
+            vm_net.provision_vm_ssh(vm, ssh_timeout)
+        try:
+            with _about(vm.name):
+                vm_fork.freeze_node(vm, boot.path, ram[vm.name])
+            boot.publish(store)
+        except Exception as e:  # noqa: BLE001 - it can boot again
+            print(f"{vm.name}: its boot is not saved: {e}", file=sys.stderr)
+            # Another create may save one now.
+            fcntl.flock(boot.lock, fcntl.LOCK_UN)
 
-    freezing = []
-    for path, (first, *rest) in kept.items():
-        alike = ", ".join(vm.name for vm in rest)
-        print(f"  {first.name}: booting for {alike} too", flush=True)
-        freezing.append(boots.wait_for(partial(freeze, first, path)))
-    for thread in freezing:
-        thread.join()
-    if boots.failed:
-        boots.finish()
+    for boot in boots:
+        first, *rest = (vm.name for vm in boot.vms)
+        others = f" {', '.join(rest)} and" if rest else ""
+        print(
+            f"  {first}: saving its boot, for{others} the next VMs like it",
+            file=sys.stderr,
+            flush=True,
+        )
+        saving.wait_for(partial(save, boot))
+    saving.finish()
+
+
+def _start_forks(
+    boots: list[saved_boot.Boot],
+    left: Callable[[], int],
+    boot_after_all: Callable[[Sequence[VMInfo]], None],
+) -> None:
+    """Start the VMs of *boots* from them, or boot those that cannot."""
+    groups = {boot.path: boot.vms for boot in boots if boot.saved}
+    for vm in itertools.chain(*groups.values()):
+        _refuse_destroyed(vm)
+    try:
+        if groups:
+            with _about("starting from a saved boot"):
+                vm_fork.fork_nodes(groups, left())
+    except Exception as e:  # noqa: BLE001 - whatever it is, they can boot
+        for boot in boots:
+            for vm in boot.vms:
+                _refuse_destroyed(vm)
+        print(f"{e}; booting instead", file=sys.stderr)
+        for boot in boots:
+            boot.discard()
+    vms = [vm for boot in boots if not boot.saved for vm in boot.vms]
+    for vm in vms:
+        _refuse_destroyed(vm)
+        kill_qemu(vm)
+        _unlink([vm.overlay_path])
+        _create_root(vm, vm.image)
+        vm.cluster_fork = False
+        vm.save()
+    if vms:
+        boot_after_all(vms)
+        launch_together(vms, wait_seconds=left())
 
 
 class _Elsewhere:
@@ -675,7 +838,9 @@ class _Elsewhere:
 
 
 def _undo(
-    made: list[VMInfo], boots: Boots, there: Sequence[_Elsewhere] = ()
+    made: list[VMInfo],
+    boots: Sequence[Boots],
+    there: Sequence[_Elsewhere] = (),
 ) -> None:
     """Destroy the VMs *made* here and *there*, but keep the logs of the
     QEMUs here."""
@@ -700,7 +865,8 @@ def _undo(
                 print(f"  QEMU log preserved at {kept}", file=sys.stderr)
         with contextlib.suppress(Exception), died_as_error():
             kill_qemu(vm)
-    boots.join(_UNDO_JOIN_S)
+    for waiting in boots:
+        waiting.join(_UNDO_JOIN_S)
     undoing: list[tuple[str, Callable[[], None]]] = [
         # A partner before its primary.
         *((vm.name, partial(_destroy, [vm.name])) for vm in reversed(ours)),

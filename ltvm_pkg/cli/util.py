@@ -120,6 +120,20 @@ class _HeldError(threading.local):
         return len(text)
 
 
+def save_default_boot(args: argparse.Namespace) -> None:
+    """At the end of a fetch or a build of what *args* name, save the boot
+    that the next VMs of it start from."""
+    from ltvm_pkg import vm_create
+
+    with _stdout_to_stderr(bool(getattr(args, "json", False))):
+        vm_create.save_default_boot(
+            args.target,
+            getattr(args, "arch", None),
+            getattr(args, "variant", None),
+            getattr(args, "kernel", None),
+        )
+
+
 @contextlib.contextmanager
 def died_as_error() -> Iterator[None]:
     """Raise the error that a die() in the block exits on as a

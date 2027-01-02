@@ -240,6 +240,7 @@ def live_admits(
     owner: str | None = None,
     reclaim: bool = False,
     vm: VMInfo | None = None,
+    resumed: bool | Sequence[bool] = False,
 ) -> tuple[bool, int, int, LiveMemory] | None:
     """Whether guests of *mems* MiB fit the host's live numbers now,
     with what they must find room for, the room and those numbers; None
@@ -261,7 +262,7 @@ def live_admits(
             fits = need <= headroom and live.pressure != REFUSING_PRESSURE
             return fits, need, headroom, live
         pool, live = pooled_room(
-            mems, unmerged, skip, packing, live, kind, owner, reclaim
+            mems, unmerged, skip, packing, live, kind, owner, reclaim, resumed
         )
         headroom, need = pool.room, pool.need
     else:
@@ -323,10 +324,11 @@ def pooled_room(
     kind: str = "single",
     owner: str | None = None,
     reclaim: bool = False,
+    resumed: bool | Sequence[bool] = False,
 ) -> tuple[mem_pool.Room, LiveMemory]:
     """The pooled count (mem_pool) for new guests of *mems* MiB owned by
-    *owner* (*skip* names the new guest), booted with guest reclaim when
-    *reclaim*, with the live numbers;
+    *owner* (*skip* names the new guest), with guest reclaim when
+    *reclaim*, *resumed* from a saved boot or not, with the live numbers;
     critical pressure when memory PSI is over packing_psi."""
     psi = mem_packing.psi_some_avg10()
     if psi is not None and psi > packing.psi:
@@ -343,8 +345,10 @@ def pooled_room(
         guests,
         tenants,
         [
-            (m, kind, u and not counts, evict)
-            for m, u in zip(mems, _each(unmerged, mems), strict=True)
+            mem_pool.New(m, kind, u and not counts, evict, r)
+            for m, u, r in zip(
+                mems, _each(unmerged, mems), _each(resumed, mems), strict=True
+            )
         ],
         packing,
         ksm,
@@ -410,8 +414,11 @@ def pooled_inputs(
         )
         # A fork maps its template's file, whose pages held_mb counts whole
         # in each.
-        fork = o.fork_mb or o.cluster_fork
-        pss = mem_packing.recent_pss_mb(o.pid) if fork else None
+        pss = (
+            mem_packing.recent_pss_mb(o.pid)
+            if o.fork_mb or o.cluster_fork
+            else None
+        )
         held = mem_pool.held_mb(o.pid, counters) if pss is None else pss
         guests.append(
             mem_pool.Guest(
@@ -426,13 +433,14 @@ def pooled_inputs(
                 evict,
                 o.unmerged_ram and not _forecast_counts(forecast),
                 _age(o, now),
+                mem_pool.resumed(o.pid) if o.pid else o.resumes,
                 o.owner_id or "",
                 reclaim=guest_reclaim.booted_with(o.pid)
                 if o.pid
                 else guest_reclaim.expected(o),
                 memory=forecast.memory if forecast else None,
                 cpu=forecast.cpu if forecast else None,
-                forked=bool(fork or (forecast and forecast.forked)),
+                forked=bool(o.fork_mb or (forecast and forecast.forked)),
                 cgroup=_cgroup_of(o),
                 cluster=clusters.get(o.name, ""),
                 swapped=mem_pool.swapped_mb(o.pid, counters),
@@ -632,6 +640,7 @@ def _live_shortfall(
     fixed = packing is not None and macos_fixed(packing, vm.owner_id, vm.name)
     mems = [v.mem if fixed else v.fork_mb or v.mem for v in (vm, *others)]
     unmerged = [v.unmerged_ram for v in (vm, *others)]
+    resumed = [v.resumes for v in (vm, *others)]
     asked = [v.mem for v in (vm, *others)]
     verdict = live_admits(
         mems,
@@ -641,6 +650,7 @@ def _live_shortfall(
         owner=vm.owner_id,
         reclaim=reclaim,
         vm=vm,
+        resumed=resumed,
     )
     if verdict is None:
         return None
@@ -661,6 +671,7 @@ def _live_shortfall(
             kind,
             owner=vm.owner_id,
             reclaim=reclaim,
+            resumed=resumed,
         )
         lines += pool.describe()
     elif need != sum(asked):
@@ -1101,6 +1112,7 @@ def reserved(vms: Sequence[VMInfo]) -> bool:
         v.name in room
         and room[v.name].mem >= (v.fork_mb or v.mem)
         and room[v.name].vcpus >= v.vcpus
+        and (v.resumes or not room[v.name].resumes)
         for v in vms
     )
 

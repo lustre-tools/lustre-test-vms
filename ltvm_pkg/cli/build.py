@@ -53,6 +53,7 @@ from ltvm_pkg.cli.util import (
     _stdout_to_stderr,
     has_recorded_components,
     resolve_arch,
+    save_default_boot,
     staleness_reasons,
 )
 from ltvm_pkg.host_setup import (
@@ -391,7 +392,9 @@ def cmd_build_all(args: argparse.Namespace) -> int:
         rc = _cmd_build_all_body(args, tc, use_json, held)
         if rc == EXIT_OK:
             autostop.success = True
-        return rc
+    if rc == EXIT_OK:
+        save_default_boot(args)
+    return rc
 
 
 def _cmd_build_all_body(
@@ -682,7 +685,10 @@ def cmd_build_kernel(args: argparse.Namespace) -> int:
         _output(meta, use_json)
         autostop.success = True
         timer.report()
-        return EXIT_OK
+    # Without an image for it yet, the build of that one does this.
+    if tc.outputs_complete("image", kernel=tc.resolve_kernel(kernel)):
+        save_default_boot(args)
+    return EXIT_OK
 
 
 # ------------------------------------------------------------------
@@ -1161,7 +1167,8 @@ def cmd_build_image(args: argparse.Namespace) -> int:
         _output(result, use_json)
         autostop.success = True
         timer.report()
-        return EXIT_OK
+    save_default_boot(args)
+    return EXIT_OK
 
 
 # ------------------------------------------------------------------

@@ -1072,7 +1072,7 @@ class TestQueueTemplates:
         )
         assert _run_prune(tmp_targets, apply=True) != EXIT_OK
         assert path.exists()
-        assert "a queue has started to use it" in capsys.readouterr().out
+        assert "something has started to use it" in capsys.readouterr().out
 
     def test_a_shared_base_image_counts_once_and_goes_with_the_last(
         self,
@@ -1106,3 +1106,17 @@ class TestQueueTemplates:
         assert base.exists()
         assert _run_prune(tmp_targets, apply=True, template_days=0) == EXIT_OK
         assert not base.exists()
+
+    def test_saved_boots_too(
+        self, tmp_targets: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from ltvm_pkg.saved_boot import Store
+
+        root = Store().root
+        root.mkdir(parents=True)
+        old = self._template(root, "a" * 64, 8)
+        new = self._template(root, "b" * 64, 6)
+        assert _run_prune(tmp_targets, apply=True) == EXIT_OK
+        out = capsys.readouterr().out
+        assert "saved boot unused for 7+ days" in out
+        assert new.exists() and not old.exists()

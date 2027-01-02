@@ -592,11 +592,6 @@ def _add_create_parser(cluster_sub: Subparsers, shared: ParentParsers) -> None:
         "any drives from --client-nvme. Repeat for more drives.",
     )
     ccp.add_argument(
-        "--no-fork",
-        action="store_true",
-        help="Boot every node independently, even when nodes can share a boot",
-    )
-    ccp.add_argument(
         "--image-lustre",
         dest="image_lustre",
         action="store_true",

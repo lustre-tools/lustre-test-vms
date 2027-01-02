@@ -59,6 +59,12 @@ Each use touches the template's directory, and
 removing one takes its lock and looks again.  One a VM on
 this host was forked from always stays.
 
+It offers the saved boots of `ltvm create` the same way
+(`overlays/.saved-boots-<uid>/`, `saved_boot.Store`), also by
+`--template-days`.  Creates remove them too (`Store.tidy`), but only a
+create that saves one looks.  VMs do not keep them: a QEMU has the RAM file
+open and a root overlay of its own ([saved-boots.md](saved-boots.md)).
+
 What a build makes dead it removes itself, so none of this
 piles up between cleans:
 

@@ -64,6 +64,16 @@ uses the target's defaults, so a tree built with `build lustre
 --configure=...` loses those flags at its next deploy: pass the same
 `--configure` to `deploy-lustre` or `cluster deploy`.
 
+## A VM that must boot
+
+`create` and `cluster create` usually start a VM from the saved state of
+one like it that has already booted, in about 4 seconds. It has its own
+name, addresses, host keys and disks, and no Lustre yet. Add `--no-fork`
+when you test the boot itself, since `uptime`, `dmesg` and `fc_name` in
+`/proc/cmdline` are of the saved VM, or when you measure how fast something
+is, since there are no huge pages behind such a VM's RAM. A VM that was
+stopped and started again has booted. `docs/SAVED_BOOTS.md` has the rest.
+
 ## Two build failures that look like something else
 
 ltvm's build path detects two staleness traps that a host build still
