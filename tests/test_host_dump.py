@@ -20,8 +20,8 @@ from unittest.mock import patch
 import pytest
 
 from ltvm_pkg import host_dump, queue_ops, suite_capture
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
+from tests.cluster_nodes import node_argv
 from tests.host_marks import needs_proc
 from tests.ltvm_script import load_ltvm
 
@@ -557,20 +557,12 @@ class TestOption:
         assert parser.parse_args([*argv, "--kdump"]).kdump is True
 
     def test_cluster_nodes_get_it(self) -> None:
-        from unittest.mock import MagicMock
-
         from ltvm_pkg import vm_cluster
 
         node = vm_cluster.parse_node_spec("oss:co9-oss:3")
         for kdump, flag in ((True, "--kdump"), (False, "--no-kdump")):
-            with patch.object(vm_cluster, "_run_prefixed") as run:
-                run.return_value = MagicMock(returncode=0, stdout="")
-                vm_cluster._create_one_node(node, VMOptions(kdump=kdump))
-            assert flag in run.call_args.args[0]
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="")
-            vm_cluster._create_one_node(node, VMOptions())
-        assert not any("kdump" in a for a in run.call_args.args[0])
+            assert flag in node_argv(node, kdump=kdump)
+        assert not any("kdump" in a for a in node_argv(node))
 
     def test_vm_set(self, parser: Any) -> None:
         assert parser.parse_args(["vm", "set", "x"]).kdump is None

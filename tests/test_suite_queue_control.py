@@ -29,6 +29,7 @@ from ltvm_pkg import (
     queue_ops,
     queue_watch,
     suite_schedule,
+    vm_create,
     vm_state,
 )
 from ltvm_pkg import suite_queue as sq
@@ -978,17 +979,17 @@ class TestCreateFloor:
         preallocate: bool,
         need: int,
     ) -> None:
-        from ltvm_pkg import vm_cluster
-
+        own: dict[str, Any] = {
+            "disk_size": 1 * G,
+            "disk_prealloc": "falloc" if preallocate else "",
+        }
         nodes = [
-            vm_cluster.parse_node_spec("mgs+mds:cl-mds:1"),
-            vm_cluster.parse_node_spec("oss:cl-oss:1"),
+            VMInfo("cl-mds", "", mdt_disks=1, ost_disks=0, **own),
+            VMInfo("cl-oss", "", mdt_disks=0, ost_disks=1, **own),
         ]
         self._free(monkeypatch, {"/": 15 * G})
         with pytest.raises(SystemExit):
-            vm_cluster._require_cluster_disk(
-                "cl", nodes, {}, "1G", None, "15G", 0, preallocate=preallocate
-            )
+            vm_create._take_disk(nodes, "15G", 0, "cl")
         assert f"the new one's {need}.0G" in capsys.readouterr().err
 
     def test_a_failover_partner_has_no_data_disks(

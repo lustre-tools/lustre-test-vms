@@ -10,9 +10,7 @@ import pytest
 
 from ltvm_pkg import vm_cluster
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError, load_stored, numa_problem
-from ltvm_pkg.vm_cluster import ClusterNode
-from ltvm_pkg.vm_options import VMOptions
-from ltvm_pkg.vm_state import VMInfo
+from tests.cluster_nodes import FakeNodes
 from tests.test_failover_pair import vm_dirs  # noqa: F401
 
 
@@ -142,13 +140,11 @@ class TestClusterCreate:
         self,
         vm_dirs: Any,  # noqa: F811
         capsys: pytest.CaptureFixture[str],
+        fake_nodes: FakeNodes,
     ) -> None:
-        with (
-            patch.object(vm_cluster, "_create_one_node") as create,
-            pytest.raises(SystemExit),
-        ):
+        with pytest.raises(SystemExit):
             vm_cluster.cmd_cluster_create(self._args(["tcp", "tcp:bogus=1"]))
-        create.assert_not_called()
+        assert not fake_nodes.specs
         assert "unknown key 'bogus'" in capsys.readouterr().err
 
     @pytest.mark.parametrize(
@@ -175,28 +171,11 @@ class TestClusterCreate:
         vm_dirs: Any,  # noqa: F811
         raw: list[str],
         expected: list[str],
+        fake_nodes: FakeNodes,
     ) -> None:
         """Every node receives all NIC options in their canonical spelling."""
-        seen: list[list[str]] = []
-
-        def fake_create(
-            node: ClusterNode, options: VMOptions, **kw: Any
-        ) -> Any:
-            seen.append(list(options.nic))
-            VMInfo(
-                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
-            ).save()
-            return node.name, 0, ""
-
-        with (
-            patch.object(
-                vm_cluster, "_create_one_node", side_effect=fake_create
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_create(self._args(raw))
+        vm_cluster.cmd_cluster_create(self._args(raw))
+        seen = [list(args.nic) for args in fake_nodes.specs.values()]
         assert seen == [expected] * 2
 
     @pytest.mark.parametrize(
@@ -211,6 +190,7 @@ class TestClusterCreate:
         self,
         capsys: pytest.CaptureFixture[str],
         subnets: tuple[str, str],
+        fake_nodes: FakeNodes,
     ) -> None:
         """A layout error must not create a partial cluster."""
         with (
@@ -222,7 +202,6 @@ class TestClusterCreate:
                     "2001:db8::/64",
                 ),
             ),
-            patch.object(vm_cluster, "_create_one_node") as create,
             pytest.raises(SystemExit),
         ):
             vm_cluster.cmd_cluster_create(
@@ -230,20 +209,18 @@ class TestClusterCreate:
                     [f"tcp:net=tcp0,subnet={network}" for network in subnets]
                 )
             )
-        create.assert_not_called()
+        assert not fake_nodes.specs
         assert "overlap" in capsys.readouterr().err
 
     def test_node_beyond_numa_nodes_fails_before_any_node(
         self,
         vm_dirs: Any,  # noqa: F811
         capsys: pytest.CaptureFixture[str],
+        fake_nodes: FakeNodes,
     ) -> None:
         args = self._args(["tcp:node=2"])
         args.numa_nodes = 2
-        with (
-            patch.object(vm_cluster, "_create_one_node") as create,
-            pytest.raises(SystemExit),
-        ):
+        with pytest.raises(SystemExit):
             vm_cluster.cmd_cluster_create(args)
-        create.assert_not_called()
+        assert not fake_nodes.specs
         assert "node 2 does not exist" in capsys.readouterr().err

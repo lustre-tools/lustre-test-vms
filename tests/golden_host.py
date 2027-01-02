@@ -46,8 +46,11 @@ import pytest
 # The conftest stubs both functions; bound here, before any test.
 from ltvm_pkg import mac_host
 from ltvm_pkg.qemu_run import machine_types, newest_machine
+from ltvm_pkg.vm_commands import Boots
 from tests.conftest import _returns, fake_ext4
 from tests.ltvm_script import load_ltvm
+
+_wait_for = Boots.wait_for
 
 REPO = Path(__file__).resolve().parent.parent
 GOLDENS = Path(__file__).resolve().parent / "goldens"
@@ -302,6 +305,8 @@ class _Identity:
 
     def sendall(self, data: bytes) -> None:
         self.host.note(f"identity {self.vm} {data.decode().strip()}")
+        if data == b"disconnect\n":
+            return
         self.replies = [b"HOSTKEY ssh-ed25519 AAAA\n", b"READY\n"]
 
     def readline(self, _limit: int) -> bytes:
@@ -862,6 +867,13 @@ def _sequential(items: Iterable[Any], fn: Callable[[Any], Any]) -> list[str]:
     return errors
 
 
+def _in_turn(boots: Any, boot: Callable[[], object]) -> threading.Thread:
+    """vm_commands.Boots.wait_for, for one guest after another."""
+    thread = _wait_for(boots, boot)
+    thread.join()
+    return thread
+
+
 def _run_sequential(
     vms: Iterable[Any], fn: Callable[[Any], object], *, timeout: Any = None
 ) -> dict[str, BaseException | None]:
@@ -870,6 +882,8 @@ def _run_sequential(
     for vm in vms:
         try:
             fn(vm)
+        except KeyboardInterrupt:  # which only the main thread gets
+            raise
         except BaseException as e:  # noqa: BLE001
             results[vm.name] = e
         else:
@@ -949,6 +963,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         vm_claim,
         vm_cluster,
         vm_commands,
+        vm_create,
         vm_fork,
         vm_net,
         vm_state,
@@ -1118,6 +1133,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         qemu_scope,
         vcpu_pin,
         vm_commands,
+        vm_create,
         cluster_failover,
         vm_fork,
     ):
@@ -1192,17 +1208,12 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         "unregister_ssh_name",
     ):
         mp.setattr(vm_commands, name, _returns(None))
+    mp.setattr(vm_net, "provision_vm_ssh", _returns(None))
+    mp.setattr(Boots, "wait_for", _in_turn)
     mp.setattr(vm_cluster, "_distribute_cluster_hosts", _returns([]))
-    mp.setattr(vm_cluster, "_node_memory", _returns({}))
     mp.setattr(vm_cluster, "uuid", _Proxy(uuid, uuid4=lambda: uuid.UUID(int=1)))
-    # Cluster nodes are created one after another, in this process.
     mp.setattr(vm_cluster, "ThreadPoolExecutor", SerialExecutor)
     mp.setattr(vm_cluster, "as_completed", _as_completed)
-    mp.setattr(
-        vm_cluster,
-        "_run_prefixed",
-        lambda cmd, name, *, timeout, tied=False: host._run(cmd),
-    )
 
     # -- every external command --
     mp.setattr(subprocess, "run", host._run)

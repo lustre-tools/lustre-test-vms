@@ -2130,21 +2130,15 @@ def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
     monkeypatch.setattr(vm_state, "OVERLAYS", tmp_path)
     monkeypatch.setattr(vm_state, "SOCKETS", tmp_path)
     nodes = [
-        VMInfo(f"co1-c{i}", f"192.0.2.{i}", cluster_fork=True, kernel_id=k)
-        for i, k in enumerate(["a", "a", "b"], 1)
+        VMInfo(f"co1-c{i}", f"192.0.2.{i}", cluster_fork=True)
+        for i in (1, 2, 3)
     ]
-    boots = []
     restored = {}
     identities = []
 
-    def launch(vms, *, ram, incoming=False, **kwargs):
-        (vm,) = vms
-        if incoming:
-            restored[vm.name] = ram[vm.name]
-        else:
-            boots.append(vm.name)
-            ram[vm.name].write_text(vm.name)
-            vm.overlay_path.write_text(vm.name)
+    def launch(vms, *, ram, incoming, **kwargs):
+        assert incoming
+        restored.update({vm.name: ram[vm.name] for vm in vms})
 
     def save(vm, path, **kwargs):
         path.write_text(vm.name)
@@ -2167,15 +2161,23 @@ def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
     monkeypatch.setattr(qmp, "resume_all", lambda vms: None)
     monkeypatch.setattr(qmp, "save_ram", save)
     monkeypatch.setattr(qmp, "load_ram", load)
+    groups = {tmp_path / "0": nodes[:2], tmp_path / "1": nodes[2:]}
     for vm in nodes:
         vm.save()
-        vm_fork.boot_node(vm, tmp_path, 0, 30)
+    for kept, (first, *_) in groups.items():
+        kept.mkdir()
+        (kept / vm_fork.RAM).write_text(first.name)
+        first.overlay_path.write_text(first.name)
+        vm_fork.freeze_node(first, kept, 30)
+        assert not first.overlay_path.exists()
+    vm_fork.fork_nodes(groups, 0)
+    for vm in nodes:
         saved = VMInfo.load(vm.name)
         assert saved.cluster_fork and not saved.fork_ram
         assert saved.ssh_host == vm.ip
-    assert boots == ["co1-c1", "co1-c3"]
+        assert vm.overlay_path.read_text() == "private"
     assert restored["co1-c1"] == restored["co1-c2"] != restored["co1-c3"]
-    assert identities == [vm.name for vm in nodes]
+    assert sorted(identities) == [vm.name for vm in nodes]
 
 
 def test_kerberos_setup_is_part_of_the_template_key(tmp_path, monkeypatch):

@@ -25,6 +25,7 @@ import yaml
 
 if TYPE_CHECKING:
     from ltvm_pkg.target_config import TargetConfig
+    from tests.cluster_nodes import FakeNodes
 
 # git exports GIT_DIR, GIT_CONFIG_PARAMETERS, GIT_PREFIX and others
 # to whatever it runs: hooks, `rebase -x`, a worktree's exec.  A
@@ -1127,19 +1128,17 @@ def _neutralize_deployed_fstype() -> object:
         yield
 
 
-@pytest.fixture(autouse=True)
-def _no_real_node_create() -> object:
-    """Fail a test whose cluster create reaches a real `ltvm create`.
+@pytest.fixture
+def fake_nodes(monkeypatch: pytest.MonkeyPatch) -> FakeNodes:
+    """`ltvm cluster create` makes no VMs, only their records."""
+    from tests.cluster_nodes import FakeNodes
 
-    cluster create runs each node's create as a child through
-    vm_cluster._run_prefixed; a test that gets that far patches it.
-    """
-
-    def refuse(cmd: object, *_a: object, **_k: object) -> None:
-        raise AssertionError(f"test ran a real child command: {cmd}")
-
-    with patch("ltvm_pkg.vm_cluster._run_prefixed", new=refuse):
-        yield
+    fake = FakeNodes()
+    monkeypatch.setattr("ltvm_pkg.vm_create.create_nodes", fake)
+    monkeypatch.setattr(
+        "ltvm_pkg.vm_cluster._distribute_cluster_hosts", _returns([])
+    )
+    return fake
 
 
 @pytest.fixture(autouse=True)

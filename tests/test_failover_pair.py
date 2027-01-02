@@ -9,7 +9,6 @@ host.  None of it may change a VM or cluster that does not ask for it.
 from __future__ import annotations
 
 import argparse
-import contextlib
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -17,8 +16,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ltvm_pkg import qemu_run, vm_cluster, vm_commands
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
+from tests.cluster_nodes import FakeNodes, node_argv
 
 
 @pytest.fixture
@@ -253,13 +252,7 @@ class TestFailoverPartners:
                 name="g-mds2", roles=["failover"], failover_for="g-mds1"
             ),
         )
-        argvs = []
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(primary, VMOptions(share_disks=True))
-            argvs.append(run.call_args.args[0])
-            vm_cluster._create_one_node(partner, VMOptions())
-            argvs.append(run.call_args.args[0])
+        argvs = [node_argv(primary, share_disks=True), node_argv(partner)]
         assert "--share-disks" in argvs[0]
         assert "--disks-from" not in argvs[0]
         i = argvs[1].index("--disks-from")
@@ -269,27 +262,13 @@ class TestFailoverPartners:
 
     def test_plain_node_create_is_unchanged(self) -> None:
         node = vm_cluster.parse_node_spec("oss:g-oss:2")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions())
-        argv = run.call_args.args[0]
+        argv = node_argv(node)
         assert "--share-disks" not in argv
         assert "--disks-from" not in argv
 
     def test_cluster_creates_partners_after_primaries(
-        self, vm_dirs: Any
+        self, vm_dirs: Any, fake_nodes: FakeNodes
     ) -> None:
-        order: list[tuple[str, bool]] = []
-
-        def fake_create(
-            node: ClusterNode, options: VMOptions, **kw: Any
-        ) -> Any:
-            order.append((node.name, options.share_disks))
-            VMInfo(
-                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
-            ).save()
-            return node.name, 0, ""
-
         args = argparse.Namespace(
             name="g",
             nodes=["mgs+mds:g-mds1:1", "client:g-c"],
@@ -302,35 +281,18 @@ class TestFailoverPartners:
             nic=[],
             owner_id=None,
         )
-        with (
-            patch.object(
-                vm_cluster, "_create_one_node", side_effect=fake_create
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-            patch.object(
-                vm_cluster,
-                "room_for",
-                return_value=contextlib.nullcontext(),
-            ),
-        ):
-            vm_cluster.cmd_cluster_create(args)
-        assert order[-1] == ("g-mds2", False)
-        assert ("g-mds1", True) in order[:-1]
-        assert ("g-c", False) in order[:-1]
+        vm_cluster.cmd_cluster_create(args)
+        made = {n: a.share_disks for n, a in fake_nodes.specs.items()}
+        assert list(made)[-1] == "g-mds2"
+        assert made == {"g-mds1": True, "g-c": False, "g-mds2": False}
         nodes = {n.name: n for n in ClusterInfo.load("g").get_nodes()}
         assert nodes["g-mds2"].failover_for == "g-mds1"
         assert nodes["g-mds2"].roles == ["failover"]
         assert ClusterInfo.load("g").failover_partners() == {"g-mds1": "g-mds2"}
 
-    def test_record_without_failover_has_no_new_key(self, vm_dirs: Any) -> None:
-        def fake_create(node: ClusterNode, *a: Any, **kw: Any) -> Any:
-            VMInfo(
-                name=node.name, ip="192.0.2.30", creation_id=kw["creation_id"]
-            ).save()
-            return node.name, 0, ""
-
+    def test_record_without_failover_has_no_new_key(
+        self, vm_dirs: Any, fake_nodes: FakeNodes
+    ) -> None:
         args = argparse.Namespace(
             name="g",
             nodes=["mgs+mds:g-mds1:1"],
@@ -342,15 +304,7 @@ class TestFailoverPartners:
             nic=[],
             owner_id=None,
         )
-        with (
-            patch.object(
-                vm_cluster, "_create_one_node", side_effect=fake_create
-            ),
-            patch.object(
-                vm_cluster, "_distribute_cluster_hosts", return_value=[]
-            ),
-        ):
-            vm_cluster.cmd_cluster_create(args)
+        vm_cluster.cmd_cluster_create(args)
         assert "failover_for" not in ClusterInfo.load("g").path.read_text()
 
 

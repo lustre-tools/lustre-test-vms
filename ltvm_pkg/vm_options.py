@@ -750,7 +750,7 @@ OPTIONS: tuple[Option, ...] = (
         set_help="New link speed for eth0 in Mbps; 0 or 'none' advertises "
         f"none, 'default' is ltvm's ({DEFAULT_SPEED})",
     ),
-    # What a node's create is not given, or only by _create_one_node().
+    # What no node is given, or not as one of its options.
     Option(("--ip",), passed=False, help="Static IP address", fixed=True),
     Option(
         ("--image",), passed=False, help="Explicit base image path", fixed=True
@@ -910,6 +910,15 @@ class VMOptions:
             if value is not None:
                 given[name] = value
         return cls(**given)
+
+    def parsed(self, **more: Any) -> argparse.Namespace:
+        """What `ltvm create` has these options as, and *more*."""
+        parser = argparse.ArgumentParser()
+        add_options(parser)
+        for declared in ("--target", "--arch"):
+            parser.add_argument(declared)
+        args = parser.parse_args(self.argv())
+        return argparse.Namespace(**{**vars(args), **more})
 
     def argv(self, *, cluster: bool = False) -> list[str]:
         """The flags that give `ltvm create` these options, or, with

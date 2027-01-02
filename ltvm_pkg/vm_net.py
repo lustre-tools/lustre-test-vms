@@ -470,6 +470,30 @@ def _candidates(name: str, subnet: str) -> Iterator[str]:
         yield f"{subnet}.{(first + delta) % 244 + 10}"
 
 
+def likely_addresses(
+    name: str,
+    count: int,
+    explicit_ip: str | None,
+    private_nics: tuple[int, ...] = (),
+) -> list[str]:
+    """What alloc_ip() will take, unless another create gets there first."""
+    used = _used_ips_by_net(name)
+    return [
+        next(
+            (
+                ip
+                for ip in _candidates(name, subnet_for_nic(idx))
+                if ip not in used.get(subnet_for_nic(idx), set())
+            ),
+            "",
+        )
+        if idx or not explicit_ip
+        else explicit_ip
+        for idx in range(count)
+        if idx not in private_nics
+    ]
+
+
 @contextmanager
 def alloc_ip(
     name: str,
@@ -502,23 +526,8 @@ def alloc_ip(
     """
     if count < 1:
         raise ValueError(f"alloc_ip count must be >= 1, got {count}")
-    # The addresses it will take, unless another create gets there first.
-    used = _used_ips_by_net(name)
     bridge_addresses.probe(
-        [
-            next(
-                (
-                    ip
-                    for ip in _candidates(name, subnet_for_nic(idx))
-                    if ip not in used.get(subnet_for_nic(idx), set())
-                ),
-                "",
-            )
-            if idx or not explicit_ip
-            else explicit_ip
-            for idx in range(count)
-            if idx not in private_nics
-        ]
+        likely_addresses(name, count, explicit_ip, private_nics)
     )
     with (
         _ip_alloc_lock(),

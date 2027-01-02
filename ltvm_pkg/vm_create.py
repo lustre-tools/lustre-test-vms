@@ -13,12 +13,15 @@ import argparse
 import contextlib
 import getpass
 import io
+import itertools
 import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -27,10 +30,14 @@ from . import (
     artifact_lock,
     disk_floor,
     fork_net,
+    host_dump,
     interrupts,
+    mem_pool,
     numa_dist,
     nvme_pi,
     p2pmem,
+    remote_host,
+    rootless,
     shmrdma,
     timewarp,
     vfio,
@@ -57,6 +64,7 @@ from .vm_commands import (
     _image_id,
     _parse_disk_size,
     _parse_root_size,
+    _probe_addresses,
     _refuse_destroyed,
     _resolve_os_and_kernel,
     _Unfit,
@@ -78,7 +86,17 @@ from .vm_net import (
 )
 from .vm_options import OPTIONS, VMOptions
 from .vm_owner import resolve_owner_id
-from .vm_state import DEFAULT_TARGET, SSH_TIMEOUT, VMInfo
+from .vm_state import (
+    CLUSTER_SSH_TIMEOUT,
+    DEFAULT_TARGET,
+    OVERLAYS,
+    SSH_TIMEOUT,
+    CommandError,
+    VMInfo,
+    VMNotFound,
+    cluster_ssh_timeout,
+    remote_dir,
+)
 
 # How long an undo waits for the threads that wait for guests, once it has
 # killed their QEMUs.
@@ -110,11 +128,19 @@ def cmd_create(args: argparse.Namespace) -> None:
 
 @contextlib.contextmanager
 def create_nodes(
-    specs: Sequence[argparse.Namespace], wait: int = 0
+    specs: Sequence[argparse.Namespace],
+    wait: int = 0,
+    *,
+    cluster: str = "",
+    fork: bool = False,
 ) -> Iterator[list[VMInfo]]:
     """Create the VMs of *specs*, each as `ltvm create` parses it, and
     yield them once their guests are up.  They wait up to *wait* seconds,
     in all, for room on the host.
+
+    They are the nodes of *cluster*, if that is given.  The ltvm of a
+    spec's ``host`` creates one that goes on another host.  With *fork*,
+    those that are alike may boot once, for all of them.
 
     If this or the block fails, or a signal interrupts it, every VM it has
     made is destroyed again.
@@ -126,46 +152,111 @@ def create_nodes(
     def left() -> int:
         return max(1, math.ceil(begun + wait - time.monotonic())) if wait else 0
 
+    away = [args for args in specs if getattr(args, "host", None)]
+    here = [args for args in specs if args not in away]
     made: list[VMInfo] = []
+    there: list[_Elsewhere] = []
     boots = Boots()
     with interrupts.handled(), contextlib.ExitStack() as held:
         vms: dict[str, VMInfo] = {}
-        for args in specs:
-            vms[args.name] = _checked(args, vms)
-        with _picking(specs):
-            for args in specs:
-                _pick(args, vms[args.name])
+        for args in here:
+            with _about(args.name, cluster):
+                if cluster:  # cmd_create has done it
+                    _check_options(args)
+                vms[args.name] = _checked(args, vms)
+        with _picking(here):
+            for args in here:
+                with _about(args.name, cluster):
+                    _pick(args, vms[args.name])
         new = list(vms.values())
-        for arch in sorted({vm.arch for vm in new if vm.backend}):
-            whpx_create.prepare_host(arch)
-        _take_disk(new, getattr(specs[0], "disk_floor", None), wait)
-        held.enter_context(room_for(new, left(), kind=""))
+        if windows := [vm for vm in new if vm.backend]:
+            for arch in sorted({vm.arch for vm in windows}):
+                whpx_create.prepare_host(arch)
+            whpx_create.check_memory(windows, wait)
+        fork = fork and not away
+        if new:
+            floor = getattr(here[0], "disk_floor", None)
+            fork &= _take_disk(new, floor, wait, cluster, _alike(new, fork))
+        kind = mem_pool.NODE if cluster else ""
+        held.enter_context(room_for(new, left(), kind=kind))
         try:
-            with died_as_error():
+            with interrupts.undoable(), died_as_error():
+                for args in away:
+                    with interrupts.deferred():
+                        there.append(_Elsewhere(args, left()))
+                    boots.wait_for(there[-1].wait)
+                if len(new) > 1:
+                    _probe_addresses(new)
                 # What a fetch or a build has replaced since is picked
                 # again: the lock is not held while waiting for room.
-                with _picking(specs):
-                    for args in specs:
+                with _picking(here):
+                    for args in here:
                         _pick(args, vms[args.name])
-                        _make(args, vms[args.name], made)
+                    groups = _alike(new, fork)
+                    for vm in itertools.chain(*groups):
+                        vm.cluster_fork = True
+                    for args in here:
+                        with _about(args.name, cluster):
+                            _make(args, vms[args.name], made)
                 for vm in new:
-                    _bind_passthrough(vm)
-                if new[0].cluster_fork:
-                    vm_fork.boot_node(
-                        new[0],
-                        Path(os.environ[vm_fork.CLUSTER_BOOT]),
-                        left(),
-                        SSH_TIMEOUT,
-                    )
-                else:
-                    launch_together(new, wait_seconds=left())
-                for vm in new:
-                    boots.wait_for(partial(_finish_boot, vm))
+                    with _about(vm.name, cluster):
+                        _bind_passthrough(vm)
+                timeout = cluster_ssh_timeout() if cluster else SSH_TIMEOUT
+
+                def up(vm: VMInfo) -> None:
+                    with _about(vm.name, cluster):
+                        _finish_boot(vm, ssh_timeout=timeout)
+                    if cluster:
+                        print(f"  {vm.name}: up\n", end="", flush=True)
+
+                alone = [vm for vm in new if not vm.cluster_fork]
+                kept = _keep_boots(held, groups)
+                first = {
+                    group[0].name: path / vm_fork.RAM
+                    for path, group in kept.items()
+                }
+                launch_together(
+                    [vm for vm in new if vm in alone or vm.name in first],
+                    wait_seconds=left(),
+                    ram=first,
+                )
+                for vm in alone:
+                    boots.wait_for(partial(up, vm))
+                if kept:
+                    _freeze(kept, boots, timeout)
+                    vm_fork.fork_nodes(kept, left())
+                    for vm in itertools.chain(*groups):
+                        boots.wait_for(partial(up, vm))
                 boots.finish()
-                yield new
+                for vm in new:
+                    _refuse_destroyed(vm)
+                for node in there:
+                    vms[node.name] = node.copy_record()
+                yield [vms[args.name] for args in specs]
+                # They are whole: nothing undoes them while this lets go of
+                # the room that it held for them.
+                interrupts.ignore()
         except BaseException:
-            _undo(made, boots)
+            if cluster:
+                print("destroying the cluster's nodes...", file=sys.stderr)
+            _undo(made, boots, there)
             raise
+
+
+@contextlib.contextmanager
+def _about(name: str, cluster: str | bool = True) -> Iterator[None]:
+    """Say of which node an error is, if VM *name* is one of a cluster."""
+    from .cli.util import died_as_error
+
+    if not cluster:
+        yield
+        return
+    try:
+        with died_as_error():
+            yield
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        why = str(e)
+        raise CommandError(why if name in why else f"{name}: {why}") from e
 
 
 # -- checks ----------------------------------------------------------------
@@ -244,8 +335,6 @@ def _checked(
         ip=ip,
         fork_ram=fork_ram,
         fork_network=fork_network,
-        cluster_fork=bool(os.environ.get(vm_fork.CLUSTER_BOOT))
-        and not fork_ram,
         tap="" if fork_ram else tap_for_name(args.name),
         mac=mac_for_name(args.name),
         # A partner's disks are its primary's.
@@ -316,13 +405,61 @@ def _pick(args: argparse.Namespace, vm: VMInfo) -> None:
 # -- the steps -------------------------------------------------------------
 
 
-def _take_disk(vms: list[VMInfo], floor_arg: str | None, wait: int) -> None:
+def _alike(vms: list[VMInfo], fork: bool) -> list[list[VMInfo]]:
+    """The groups of *vms* that can each be forked from one boot, if *fork*
+    asks for that and this host can: QEMU loads the state of a VM only into
+    one with the same devices, and ltvm forks plain VMs only."""
+    from . import suite_fork
+
+    if not (
+        fork
+        and sys.platform == "linux"
+        and (os.geteuid() == 0 or rootless.ready())
+        and suite_fork.host_arch() == "x86_64"
+        and not any(vm.disks_from for vm in vms)
+    ):
+        return []
+    groups: dict[tuple[object, ...], list[VMInfo]] = {}
+    for vm in vms:
+        if (vm.os_id, vm.variant, vm.arch) != ("rocky9", "base", "x86_64") or (
+            vm.fork_ram
+            or vm.backend
+            or vm.nics
+            or vm.nvme_sizes
+            or vm.ost_pi
+            or vm.shmrdma
+            or vm.p2pmem
+            or vm.numa_nodes
+            or vm.host_node >= 0
+            or vm.kernel_args
+            or host_dump.kdump_wanted(vm)
+        ):
+            continue
+        key = (vm.image, vm.kernel, vm.mem, vm.vcpus, vm.root_size)
+        disks = (vm.mdt_disks, vm.ost_disks, vm.disk_size)
+        groups.setdefault((*key, *disks), []).append(vm)
+    found = [group for group in groups.values() if len(group) > 1]
+    if found and (why := suite_fork.host_problem()):
+        print(f"Booting nodes independently: {why}")
+        return []
+    return found
+
+
+def _take_disk(
+    vms: list[VMInfo],
+    floor_arg: str | None,
+    wait: int,
+    cluster: str = "",
+    groups: Sequence[list[VMInfo]] = (),
+) -> bool:
     """Reserve the room that the disks of *vms* may grow to (disk_reserve),
     as one, waiting up to *wait* seconds for it, or die: a filesystem they
     go on would keep less than the disk floor (disk_floor) once they and
     every machine admitted on the host have grown.  A root overlay counts
     for its usual growth, and data disks for half of their size, or all
-    of it preallocated."""
+    of it preallocated.
+
+    False if there is none for what _keep_boots() needs for *groups* too."""
     try:
         floor = disk_floor.floor_of({"disk_floor": floor_arg})
     except disk_floor.SizeError as e:
@@ -342,15 +479,27 @@ def _take_disk(vms: list[VMInfo], floor_arg: str | None, wait: int) -> None:
         len(vms) * disk_floor.ROOT_GROWTH,
         disk_floor.data_growth(data, bool(first.disk_prealloc)),
         nodes=[vm.name for vm in vms],
+        name=cluster,
         **room,
     )
+    if groups:
+        boot = sum(
+            (group[0].mem << 20) + disk_floor.ROOT_GROWTH for group in groups
+        )
+        with_boot = replace(machine, root=machine.root + boot)
+        if not disk_floor.create_shortfall(floor, with_boot, extra_root=boot):
+            return True
+        print("No disk room for temporary RAM files, booting independently")
     disk_floor.wait_for_room(floor, machine, wait)
+    return False
 
 
 def _make(args: argparse.Namespace, vm: VMInfo, made: list[VMInfo]) -> None:
     """Give *vm* its addresses, and make its disks and its record.  It is
     in *made* from the moment that it has a record."""
     name = vm.name
+    # One made since _checked looked, maybe by this create.
+    check_tap_collision(name, len(vm.nics))
     # The addresses are reserved until the record shows them to others.
     with contextlib.ExitStack() as held:
         if vm.fork_ram:
@@ -383,11 +532,12 @@ def _make(args: argparse.Namespace, vm: VMInfo, made: list[VMInfo]) -> None:
             with open(vm.fork_ram, "wb") as ram_file:
                 ram_file.truncate(vm.mem << 20)
         try:
-            if _create_disks(vm, backing):
-                _chown_disks_to_sudo_user(vm)
-            with interrupts.deferred():
-                vm.save()
-                made.append(vm)
+            with interrupts.undoable():
+                if _create_disks(vm, backing):
+                    _chown_disks_to_sudo_user(vm)
+                with interrupts.deferred():
+                    vm.save()
+                    made.append(vm)
         except BaseException:
             if vm not in made:
                 _unlink([vm.overlay_path, *vm.disk_paths(), *vm.nvme_paths()])
@@ -409,11 +559,118 @@ def _bind_passthrough(vm: VMInfo) -> None:
             vm.save()
 
 
-def _undo(made: list[VMInfo], boots: Boots) -> None:
-    """Destroy the VMs *made*, but keep their QEMUs' logs."""
+def _keep_boots(
+    held: contextlib.ExitStack, groups: list[list[VMInfo]]
+) -> dict[Path, list[VMInfo]]:
+    """A directory for the boot of each of *groups*, while *held* is."""
+    kept: dict[Path, list[VMInfo]] = {}
+    if groups:
+        top = held.enter_context(
+            tempfile.TemporaryDirectory(prefix=".cluster-boot-", dir=OVERLAYS)
+        )
+        for n, group in enumerate(groups):
+            path = Path(top, str(n))
+            path.mkdir()
+            kept[path] = group
+    return kept
+
+
+def _freeze(
+    kept: dict[Path, list[VMInfo]], boots: Boots, ssh_timeout: int
+) -> None:
+    """Wait for the first VM of each group in *kept*, and keep its boot for
+    the group."""
+
+    def freeze(vm: VMInfo, path: Path) -> None:
+        with _about(vm.name):
+            vm_fork.freeze_node(vm, path, ssh_timeout)
+
+    freezing = []
+    for path, (first, *rest) in kept.items():
+        alike = ", ".join(vm.name for vm in rest)
+        print(f"  {first.name}: booting for {alike} too", flush=True)
+        freezing.append(boots.wait_for(partial(freeze, first, path)))
+    for thread in freezing:
+        thread.join()
+    if boots.failed:
+        boots.finish()
+
+
+class _Elsewhere:
+    """A node that the ltvm of another host is creating.  That one undoes
+    it when its connection to this one ends (remote_host._TIED)."""
+
+    def __init__(self, args: argparse.Namespace, wait: int) -> None:
+        self.name, self.host = args.name, args.host
+        options = VMOptions.from_args(args)
+        self.creation_id = options.creation_id
+        argv = ["create", self.name, *options.argv()]
+        if wait:
+            argv += ["--wait", str(wait)]
+        self.proc = remote_host.start_create(
+            self.host,
+            argv,
+            env={"LTVM_SSH_TIMEOUT_DEFAULT": str(CLUSTER_SSH_TIMEOUT)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+
+    def wait(self) -> None:
+        """Show what it says, until it is done."""
+        last = why = ""
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            last = line.strip() or last
+            if line.startswith("error: "):
+                why = last
+            print(f"  {self.name}: {line.rstrip()}\n", end="", flush=True)
+        if rc := self.proc.wait():
+            why = why.removeprefix("error: ") or f"{last} (exit code {rc})"
+            raise CommandError(f"{self.name} on {self.host}: {why}")
+
+    def copy_record(self) -> VMInfo:
+        """Its record, of which this host has a copy from now on."""
+        name = self.name
+        try:
+            with VMInfo(name, "")._info_lock():
+                if (remote_dir() / f"{name}.info").exists():
+                    die(f"{name} already exists")
+                remote_host.mirror_record(self.host, name)
+        except (remote_host.RemoteHostError, ValueError, OSError) as e:
+            die(f"{name}: {e}")
+        vm = VMInfo.load(name)
+        if vm.creation_id != self.creation_id:
+            die(f"{name} was replaced during cluster creation")
+        return vm
+
+    def undo(self) -> None:
+        remote_host.stop_tied(self.proc)
+        # It may have been done already.
+        argv = ["destroy", self.name, "--if-creation-id", self.creation_id]
+        r = remote_host.run_host_ltvm(self.host, argv, timeout=120)
+        if r.returncode:
+            raise CommandError((r.stderr or r.stdout).strip()[-300:])
+        with contextlib.suppress(VMNotFound):
+            vm = VMInfo.load(self.name)
+            if (vm.remote_host, vm.creation_id) == (
+                self.host,
+                self.creation_id,
+            ):
+                remote_host.drop_record(self.name)
+
+
+def _undo(
+    made: list[VMInfo], boots: Boots, there: Sequence[_Elsewhere] = ()
+) -> None:
+    """Destroy the VMs *made* here and *there*, but keep the logs of the
+    QEMUs here."""
     from .cli.util import died_as_error
 
-    interrupts.ignore()
+    for node in there:
+        # All at once: each takes a while to undo what it did.
+        with contextlib.suppress(OSError):
+            if node.proc.stdin is not None:
+                node.proc.stdin.close()
     ours = []
     for vm in made:
         # Not one that somebody destroyed, and maybe made again.
@@ -429,12 +686,17 @@ def _undo(made: list[VMInfo], boots: Boots) -> None:
         with contextlib.suppress(Exception), died_as_error():
             kill_qemu(vm)
     boots.join(_UNDO_JOIN_S)
-    for vm in reversed(ours):  # a partner before its primary
+    undoing: list[tuple[str, Callable[[], None]]] = [
+        # A partner before its primary.
+        *((vm.name, partial(_destroy, [vm.name])) for vm in reversed(ours)),
+        *((f"{node.name} on {node.host}", node.undo) for node in there),
+    ]
+    for name, destroy in undoing:
         try:
             with died_as_error(), contextlib.redirect_stdout(io.StringIO()):
-                _destroy([vm.name])
+                destroy()
         except Exception as e:  # noqa: BLE001 - the others have to go too
-            print(f"warning: {vm.name} is left behind: {e}", file=sys.stderr)
+            print(f"warning: {name} is left behind: {e}", file=sys.stderr)
 
 
 # -- what it says ----------------------------------------------------------

@@ -10,14 +10,13 @@ import signal
 import subprocess
 import sys
 import time
+from typing import Any
 
 import pytest
 
-from ltvm_pkg import interrupts, remote_host, vm_cluster, vm_state
+from ltvm_pkg import interrupts, remote_host, vm_cluster
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
-
-# conftest stubs it out in every test.
-_run_prefixed = vm_cluster._run_prefixed
+from tests.cluster_nodes import FakeNodes, OtherHost
 
 
 class TestHandled:
@@ -257,152 +256,73 @@ def test_a_cluster_whole_on_one_host_needs_no_shared_network() -> None:
     assert hosts == {"s1": "h1", "c1": "h1"} and addrs == {}
 
 
+ARGS = {
+    "name": "cx",
+    "nodes": ["mgs+mds:s1:1", "client:c1"],
+    "vcpus": 2,
+    "mem": 2048,
+    "node_hosts": {"s1": "h1", "c1": "h1"},
+}
+
+
 def test_its_nodes_know_each_other_by_that_hosts_addresses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ips = {"s1": "192.168.100.5", "c1": "192.168.100.6"}
-
-    attempts: dict[str, str] = {}
-
-    def create(
-        n: ClusterNode, *_a: object, **kw: object
-    ) -> tuple[str, int, str]:
-        attempts[n.name] = str(kw["creation_id"])
-        return n.name, 0, ""
-
-    def mirror(host: str, name: str) -> None:
-        VMInfo(
-            creation_id=attempts[name],
-            name=name,
-            ip=remote_host.join(ips[name], host),
-            remote_host=host,
-        ).save()
-
+    OtherHost(monkeypatch)
     told: list[list[str]] = []
-    monkeypatch.setattr(remote_host, "mirror_record", mirror)
-    monkeypatch.setattr(vm_cluster, "_preflight_hosts", lambda *_a: None)
-    monkeypatch.setattr(vm_cluster, "_create_one_node", create)
     monkeypatch.setattr(
         vm_cluster,
         "_distribute_cluster_hosts",
         lambda _name, nodes, *_a: told.append([n.addr for n in nodes]) or [],
     )
-    hosts = {"node_hosts": {"s1": "h1", "c1": "h1"}}
-    args = argparse.Namespace(**TestUnmade.ARGS, **hosts)
-    vm_cluster.cmd_cluster_create(args)
-    assert told == [list(ips.values())]
+    vm_cluster.cmd_cluster_create(argparse.Namespace(**ARGS))
+    assert told == [["192.0.2.40", "192.0.2.41"]]
     nodes = ClusterInfo.load("cx").get_nodes()
-    assert [n.addr for n in nodes] == list(ips.values())
+    assert [n.addr for n in nodes] == told[0]
 
 
-class TestUnmade:
-    """A cluster create that does not finish leaves nothing."""
+def test_an_interrupt_ends_the_creates_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    there = OtherHost(monkeypatch)
+    made = remote_host.start_create
+    children: list[subprocess.Popen[str]] = []
+    script = "trap 'exit 6' TERM; echo up; while :; do sleep 0.05; done"
 
-    ARGS = {
-        "name": "cx",
-        "nodes": ["mgs+mds:s1:1", "client:c1"],
-        "vcpus": 2,
-        "mem": 2048,
-        "disk_dir": "",
-        "disk_cache": "",
-        "disk_prealloc": "",
-    }
-
-    @pytest.fixture
-    def destroyed(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-        gone: list[str] = []
-
-        def destroy(
-            nodes: list[ClusterNode], _hosts: object, _creation_id: str
-        ) -> list[str]:
-            assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
-            for n in nodes:
-                (vm_state.SOCKETS / f"{n.name}.info").unlink(missing_ok=True)
-                gone.append(n.name)
-            return []
-
-        def create(node: ClusterNode, *_a: object, **_kw: object) -> object:
-            VMInfo(
-                name=node.name,
-                ip="192.168.100.7",
-                creation_id=str(_kw["creation_id"]),
-            ).save()
-            return node.name, 0, ""
-
-        for name in ("_node_memory", "_require_cluster_disk"):
-            monkeypatch.setattr(vm_cluster, name, lambda *_a, **_kw: {})
-        monkeypatch.setattr(vm_cluster, "_create_one_node", create)
-        monkeypatch.setattr(vm_cluster, "_destroy_created", destroy)
-        # An interrupt ends every create after it, in later tests too.
-        monkeypatch.setattr(vm_cluster, "_creates", vm_cluster._Creates())
-        return gone
-
-    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
-    def test_interrupted_after_its_record_is_written(
-        self,
-        destroyed: list[str],
-        monkeypatch: pytest.MonkeyPatch,
-        sig: signal.Signals,
-    ) -> None:
-        def hosts(*_a: object) -> list[str]:
-            assert (vm_state.SOCKETS / "cx.cluster").exists()
-            os.kill(os.getpid(), sig)
-            time.sleep(5)
-            return []
-
-        monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", hosts)
-        with pytest.raises(KeyboardInterrupt):
-            vm_cluster.cmd_cluster_create(argparse.Namespace(**self.ARGS))
-        assert sorted(destroyed) == ["c1", "s1"]
-        assert not (vm_state.SOCKETS / "cx.cluster").exists()
-
-    def test_rollback_keeps_a_replacement_cluster(
-        self, destroyed: list[str], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def hosts(*_a: object) -> list[str]:
-            ClusterInfo("cx", [{"name": "replacement"}]).save()
-            raise KeyboardInterrupt
-
-        monkeypatch.setattr(vm_cluster, "_distribute_cluster_hosts", hosts)
-        with pytest.raises(KeyboardInterrupt):
-            vm_cluster.cmd_cluster_create(argparse.Namespace(**self.ARGS))
-        assert sorted(destroyed) == ["c1", "s1"]
-        assert ClusterInfo.load("cx").nodes == [{"name": "replacement"}]
-
-    def test_interrupted_creates_are_ended(
-        self, destroyed: list[str], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Leaving the pool waits for them, so they must not run on."""
-
-        def create(node: ClusterNode, *_a: object, **_kw: object) -> object:
-            r = _run_prefixed(
-                ["sh", "-c", "echo up; exec sleep 30"],
-                node.name,
-                timeout=60,
-                tied=False,
-            )
-            return node.name, r.returncode, ""
-
-        monkeypatch.setattr(vm_cluster, "_create_one_node", create)
-        began = time.monotonic()
-        old = signal.signal(
-            signal.SIGALRM, lambda *_a: os.kill(os.getpid(), signal.SIGINT)
+    def create(host: str, argv: list[str], **how: Any) -> Any:
+        made(host, argv)
+        child = subprocess.Popen(
+            ["sh", "-c", remote_host._TIED, "ltvm", "sh", "-c", script],
+            stdin=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            stdout=how["stdout"],
         )
-        signal.setitimer(signal.ITIMER_REAL, 0.5)
-        try:
-            with pytest.raises(KeyboardInterrupt):
-                vm_cluster.cmd_cluster_create(argparse.Namespace(**self.ARGS))
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old)
-        assert time.monotonic() - began < 10
-        assert sorted(destroyed) == ["c1", "s1"]
+        children.append(child)
+        return child
 
-    def test_a_node_name_in_use_on_another_host_is_taken(
-        self, destroyed: list[str], there: There
-    ) -> None:
-        remote_host.mirror_record("h1", "v")
-        args = {**self.ARGS, "nodes": ["mgs+mds:v:1"]}
-        with pytest.raises(SystemExit):
-            vm_cluster.cmd_cluster_create(argparse.Namespace(**args))
-        assert destroyed == [] and VMInfo.remote_names() == ["v"]
+    monkeypatch.setattr(remote_host, "start_create", create)
+    began = time.monotonic()
+    old = signal.signal(
+        signal.SIGALRM, lambda *_a: os.kill(os.getpid(), signal.SIGINT)
+    )
+    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            vm_cluster.cmd_cluster_create(argparse.Namespace(**ARGS))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    assert time.monotonic() - began < 10
+    assert [child.returncode for child in children] == [6, 6]
+    assert there.vms == {}
+
+
+def test_a_node_name_in_use_on_another_host_is_taken(
+    fake_nodes: FakeNodes, there: There
+) -> None:
+    remote_host.mirror_record("h1", "v")
+    args = {**ARGS, "nodes": ["mgs+mds:v:1"], "node_hosts": {}}
+    with pytest.raises(SystemExit):
+        vm_cluster.cmd_cluster_create(argparse.Namespace(**args))
+    assert not fake_nodes.specs and VMInfo.remote_names() == ["v"]

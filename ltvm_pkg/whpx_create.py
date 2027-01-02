@@ -10,7 +10,7 @@ import argparse
 import contextlib
 import os
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ from typing import Any
 from . import qemu_run, vm_claim, vm_state, whpx
 from .nic_spec import NicSpec
 from .vm_options import SET_OPTIONS
-from .vm_state import DEFAULT_TARGET, QEMU_IMG, ClusterNode, VMInfo
+from .vm_state import QEMU_IMG, VMInfo
 
 # -- the backend ---------------------------------------------------------
 
@@ -267,54 +267,16 @@ def queue_ram(
     return dict.fromkeys(nodes, size)
 
 
-# -- clusters ------------------------------------------------------------
-
-
-def cluster_sizes(
-    nodes: list[ClusterNode],
-    mem: int | None,
-    node_targets: dict[str, str | None],
-    os_target: str | None,
-) -> dict[str, int]:
-    """Each node's memory in MiB."""
-    from .target_config import TargetConfig
-
-    if mem is not None:
-        return {node.name: mem for node in nodes}
-    return {
-        node.name: TargetConfig(
-            node_targets.get(node.name) or os_target or DEFAULT_TARGET
-        ).default_mem
-        for node in nodes
-    }
-
-
-def cluster_memory(
-    nodes: list[ClusterNode],
-    mem: int | None,
-    node_targets: dict[str, str | None],
-    os_target: str | None,
-    p2pmem: str,
-    wait_seconds: int,
-) -> None:
-    """Refuse a cluster Windows has no memory for. A shortage that can
-    clear is left to the nodes when they may wait."""
-    try:
-        sizes = cluster_sizes(nodes, mem, node_targets, os_target)
-    except (ValueError, FileNotFoundError):
-        return
+def check_memory(vms: Sequence[VMInfo], wait_seconds: int) -> None:
+    """Refuse *vms*, if Windows has no memory for all of them.  A shortage
+    that can clear is left to their launches when they may wait."""
     try:
         ram_dir = whpx.file_ram_dir()
     except (OSError, whpx.WhpxError) as exc:
         qemu_run.die(str(exc))
     problem = whpx.memory_shortfall(
-        [
-            whpx.guest_memory_mb(
-                sizes[node.name], p2pmem if node.is_client else "", ram_dir
-            )
-            for node in nodes
-        ],
-        ram_files=(ram_dir, sum(sizes.values())) if ram_dir else None,
+        [whpx.guest_memory_mb(vm.mem, vm.p2pmem, ram_dir) for vm in vms],
+        ram_files=(ram_dir, sum(vm.mem for vm in vms)) if ram_dir else None,
     )
     if problem and (not wait_seconds or not problem[1]):
         qemu_run.die(problem[0])

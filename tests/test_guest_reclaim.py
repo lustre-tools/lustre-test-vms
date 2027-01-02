@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -15,9 +15,10 @@ from ltvm_pkg import (
     page_reporting,
     vm_cluster,
     vm_commands,
+    vm_create,
 )
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import VMInfo
+from tests.cluster_nodes import node_argv
 from tests.ltvm_script import load_ltvm
 from tests.test_qemu_run import (  # noqa: F401
     _force_linux_host,
@@ -399,10 +400,7 @@ class TestVmSet:
 class TestCluster:
     def _argv(self, **kw: object) -> list[str]:
         node = vm_cluster.parse_node_spec("oss:k-oss:2")
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions(**kw))  # type: ignore[arg-type]
-        return list(run.call_args.args[0])
+        return node_argv(node, **kw)
 
     def test_reaches_each_node(self) -> None:
         assert "--guest-reclaim" in self._argv(guest_reclaim=True)
@@ -436,9 +434,10 @@ class TestCluster:
             patch.object(cli_cluster, "_cluster_privileges", return_value=None),
             patch.object(guest_reclaim, "is_macos", return_value=False),
             patch.object(page_reporting, "is_macos", return_value=False),
-            patch.object(vm_cluster, "_require_cluster_disk"),
+            patch.object(vm_create, "_pick"),
+            patch.object(vm_create, "_take_disk"),
             patch.object(
-                vm_cluster, "room_for", side_effect=SystemExit(0)
+                vm_create, "room_for", side_effect=SystemExit(0)
             ) as check,
         ):
             args.func(args)

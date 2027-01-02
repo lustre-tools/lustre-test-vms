@@ -32,6 +32,8 @@ from ltvm_pkg.cli.util import (
     _cli_attr,
     _error,
     _qemu_ns,
+    _root_nic,
+    _vm_privileges,
     run_handler,
 )
 from ltvm_pkg.completion import (
@@ -210,6 +212,14 @@ def cmd_cluster_create(args: argparse.Namespace) -> int:
                 use_json,
             )
         node_nics.setdefault(vm, []).append(spec)
+    # Before the nodes, whose output a prompt would be lost in.
+    here = [n for n in names if n not in node_hosts]
+    nics = [spec for n in here for spec in node_nics.get(n, [])]
+    why = _root_nic([*nics, *(args.nic or [])] if here else [])
+    if why and not args.dry_run:
+        err = _vm_privileges(why, use_json, root_nic=why)
+        if err is not None:
+            return err
 
     # --failover PARTNER=PRIMARY: PARTNER is a new node, so it is not
     # among the spec names; vm_cluster checks the rest.

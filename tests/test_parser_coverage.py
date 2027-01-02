@@ -682,6 +682,7 @@ class TestCmdCreateIdempotence:
         class CapturingVMInfo(real_VMInfo):  # type: ignore[misc]
             def save(self) -> None:
                 created_vms.append(self)
+                super().save()
 
         args = self._make_create_args()
 
@@ -867,7 +868,6 @@ class TestCmdCreateIdempotence:
         with contextlib.ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
-            stack.enter_context(patch("ltvm_pkg.vm_create.VMInfo.save"))
             vm_create.cmd_create(args)
 
         assert resolve_calls, (

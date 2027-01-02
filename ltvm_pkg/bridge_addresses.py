@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -249,17 +249,29 @@ def probe(addresses: list[str], own: frozenset[str] = frozenset()) -> None:
         return
 
     def look(address: str) -> None:
-        _silent.pop((address, own), None)
-        if not _answers(address, own):
+        if not _was_silent(address, own) and not _answers(address, own):
             _silent[address, own] = time.monotonic()
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=32) as pool:
         list(pool.map(look, filter(None, addresses)))
 
 
+def probe_starts(vms: Sequence[VMInfo]) -> None:
+    """probe() for the addresses of *vms*, which are about to start one
+    after another, all at once."""
+    with ThreadPoolExecutor(max_workers=max(1, len(vms))) as pool:
+        list(pool.map(lambda vm: probe(vm_ips(vm), _own_macs(vm)), vms))
+
+
+def _was_silent(address: str, own: frozenset[str]) -> bool:
+    at = _silent.get((address, own), -math.inf)
+    return time.monotonic() - at <= _SILENT_S
+
+
 def _taken(address: str, own: frozenset[str]) -> bool:
-    at = _silent.pop((address, own), -math.inf)
-    return time.monotonic() - at > _SILENT_S and _answers(address, own)
+    silent = _was_silent(address, own)
+    _silent.pop((address, own), None)
+    return not silent and _answers(address, own)
 
 
 @functools.cache

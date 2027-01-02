@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -25,8 +25,8 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.cli import clean as _clean_mod
 from ltvm_pkg.findings import ADVICE
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterNode, VMInfo
+from tests.cluster_nodes import node_argv
 from tests.ltvm_script import load_ltvm
 from tests.settled import settled
 from tests.test_qemu_run import (  # noqa: F401
@@ -859,10 +859,7 @@ class TestVmSet:
 
 class TestCluster:
     def _argv(self, node: ClusterNode, **kw: Any) -> list[str]:
-        with patch.object(vm_cluster, "_run_prefixed") as run:
-            run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-            vm_cluster._create_one_node(node, VMOptions(**kw))
-        return run.call_args.args[0]
+        return node_argv(node, **kw)
 
     def test_options_reach_each_node(self) -> None:
         argv = self._argv(
@@ -894,7 +891,7 @@ class TestCluster:
         }
         argv = self._argv(
             nodes[0],
-            nvme=tuple(vm_commands._size_label(s) for s in sizes["d-m"]),
+            nvme=sizes["d-m"],
         )
         assert [
             argv[i + 1] for i, item in enumerate(argv) if item == "--nvme"

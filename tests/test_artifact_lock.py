@@ -999,7 +999,8 @@ def test_create_keeps_its_kernel_until_the_vm_records_it(
     monkeypatch.setattr(vm_create, "_check_root_size_fits", lambda *a: None)
     monkeypatch.setattr(vm_create, "_make", step)
     monkeypatch.setattr(vm_create, "launch_together", lambda *a, **kw: finish())
-    monkeypatch.setattr(vm_create, "_finish_boot", lambda *a: None)
+    for name in ("_finish_boot", "_refuse_destroyed"):
+        monkeypatch.setattr(vm_create, name, lambda *a, **kw: None)
     vm_create.cmd_create(_create_args(name="co1-single", arch="x86_64"))
     assert seen == ["vmlinuz b1", "vmlinuz b1"]
 

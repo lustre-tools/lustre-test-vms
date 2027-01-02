@@ -53,6 +53,20 @@ def ignore(*, children: bool = True) -> None:
 
 
 @contextlib.contextmanager
+def undoable() -> Iterator[None]:
+    """For the block of a `try` whose handler undoes it, inside handled().
+    Nothing interrupts that handler, whatever ended the block, and it can
+    print though the terminal is gone."""
+    try:
+        yield
+    except BaseException:
+        if _handling and threading.current_thread() is threading.main_thread():
+            ignore()
+            outlive_terminal()
+        raise
+
+
+@contextlib.contextmanager
 def deferred() -> Iterator[None]:
     """Hold back the KeyboardInterrupt of handled() to the end of the
     block: for a process that is started and then noted down."""

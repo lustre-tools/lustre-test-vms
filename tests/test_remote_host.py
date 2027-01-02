@@ -22,7 +22,6 @@ from ltvm_pkg import (
 )
 from ltvm_pkg.nic_spec import NicSpec, NicSpecError
 from ltvm_pkg.vm_net import sshpass_scp_argv, sshpass_ssh_argv
-from ltvm_pkg.vm_options import VMOptions
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo, remote_dir
 from tests.test_one_start import _ltvm
 
@@ -426,40 +425,6 @@ class TestPlacement:
         ):
             with pytest.raises(SystemExit):
                 vm_cluster._placement(args, self._nodes(), [], [])
-
-
-def test_remote_create_argv() -> None:
-    """A node on another host is created by ltvm there, without sudo."""
-    node = ClusterNode(name="s1", roles=["oss"], ost_disks=2)
-    seen: list[list[str]] = []
-
-    def fake_run(
-        cmd: list[str], name: str, *, timeout: float, tied: bool
-    ) -> object:
-        assert tied
-        seen.append(cmd)
-
-        class R:
-            returncode = 0
-            stdout = ""
-            stderr = ""
-
-        return R()
-
-    with patch.object(vm_cluster, "_run_prefixed", fake_run):
-        vm_cluster._create_one_node(
-            node,
-            VMOptions(
-                mem=2560, target="rocky9", nic=("passthrough:0000:02:00.1",)
-            ),
-            host="cluster1.local",
-        )
-    argv = seen[0]
-    assert argv[0] == "ssh" and argv[-2] == "cluster1.local"
-    assert "sudo" not in argv[-1]
-    assert " LTVM_SSH_TIMEOUT_DEFAULT=" in argv[-1]
-    assert " ltvm create s1 " in argv[-1]
-    assert "--nic passthrough:0000:02:00.1" in argv[-1]
 
 
 def test_via_splits_a_remote_address():
@@ -894,33 +859,6 @@ def test_crash_collect_passes_on_the_hosts_error(
     assert e.value.code == 3
     assert err.splitlines()[-1] == said
     assert ('{"error"' in err) == ("broken" in stderr)
-
-
-def test_failed_create_destroys_each_node_on_its_host(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ran: list[list[str]] = []
-
-    def run(argv: list[str], **_kw: object) -> object:
-        ran.append(argv)
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(vm_cluster.subprocess, "run", run)
-    vm_cluster._destroy_created(
-        [
-            ClusterNode(name="n1", roles=["mgs"]),
-            ClusterNode(name="n2", roles=["client"]),
-        ],
-        {"n1": "h1"},
-        "attempt",
-    )
-    assert ran[0][-2] == "h1" and ran[0][-1].endswith(
-        "ltvm destroy n1 --if-creation-id attempt"
-    )
-    assert (
-        ran[1][-4:] == ["destroy", "n2", "--if-creation-id", "attempt"]
-        and "ssh" not in ran[1]
-    )
 
 
 def test_link_addresses_have_the_subnets_prefix(

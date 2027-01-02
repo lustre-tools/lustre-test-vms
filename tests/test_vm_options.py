@@ -2,8 +2,8 @@
 the `ltvm create` that makes each node.
 
 An option that one layer forgets raises nothing: the node is made
-without it.  So these run the real parser and command and look at the
-argv of the nodes' own creates.
+without it.  So these run the real parser and command and look at what
+each node is to be made with, as the argv that says so.
 
 The last tests hold vm_options.py's table against what is made from it,
 for options that do not exist yet.
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import subprocess
 import uuid
 from collections.abc import Callable
 from dataclasses import fields
@@ -22,17 +21,18 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from ltvm_pkg import remote_host, vm_cluster, whpx, whpx_create
+from ltvm_pkg import remote_host, vm_cluster, whpx
 from ltvm_pkg.cli import cluster as cli_cluster
 from ltvm_pkg.vm_options import CLUSTER_WHITEOUTS, OPTIONS, Option, VMOptions
 from ltvm_pkg.vm_state import VMInfo
-from tests.test_cluster_create import Children, children  # noqa: F401
+from tests.cluster_nodes import FakeNodes
+from tests.test_cluster_create import nodes  # noqa: F401
 from tests.test_parser_coverage import ltvm
 
 
 class Case(NamedTuple):
-    """An option as `cluster create` takes it, the words it gives a
-    node's `ltvm create`, and the words there without it."""
+    """An option as `cluster create` takes it, the words that give it to
+    a node, and the words there without it."""
 
     given: list[str]
     child: list[str]
@@ -111,47 +111,38 @@ Create = Callable[..., dict[str, list[str]]]
 
 @pytest.fixture
 def create(
-    children: Children,  # noqa: F811
+    nodes: FakeNodes,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> Create:
-    """`ltvm cluster create cx` with some more words: what each node's
-    `ltvm create` was given, by node name."""
-    argvs: dict[str, list[str]] = {}
+    """`ltvm cluster create cx` with some more words: the words for each
+    node, by its name."""
 
-    def child(
-        cmd: list[str], name: str, **kw: Any
-    ) -> subprocess.CompletedProcess[str]:
-        words = cmd[cmd.index("create") :]
-        assert words[:2] == ["create", name]
-        assert name not in argvs
-        argvs[name] = words[2:]
-        argvs[name][argvs[name].index("--creation-id") + 1] = "ID"
-        return children.create(cmd, name, **kw)
+    def words(name: str) -> list[str]:
+        argv = nodes.argv(name)
+        argv[argv.index("--creation-id") + 1] = "ID"
+        return argv
 
     def refuse_nothing(*_a: Any, **_kw: Any) -> None:
         return None
 
     monkeypatch.setenv("LTVM_OWNER_ID", "env")
-    monkeypatch.setattr(vm_cluster, "_run_prefixed", child)
     monkeypatch.setattr(cli_cluster, "_cluster_privileges", refuse_nothing)
     # What this host has room for, and can do, is not the subject.
-    monkeypatch.setattr(vm_cluster, "_node_memory", lambda *_a, **_kw: {})
     monkeypatch.setattr(vm_cluster, "host_node_problem", refuse_nothing)
     monkeypatch.setattr(vm_cluster, "shared_numa_problem", refuse_nothing)
     monkeypatch.setattr(vm_cluster.shmrdma_req, "refusal", refuse_nothing)
     for check in ("disk_problem", "platform_problem", "shared_create_problem"):
         monkeypatch.setattr(whpx, check, refuse_nothing)
-    monkeypatch.setattr(whpx_create, "disk_room", lambda *_a: {})
-    monkeypatch.setattr(whpx_create, "cluster_memory", refuse_nothing)
     monkeypatch.setattr(remote_host, "mirror_record", refuse_nothing)
 
-    def run(*words: str) -> dict[str, list[str]]:
-        argvs.clear()
+    def run(*given: str) -> dict[str, list[str]]:
+        nodes.specs.clear()
         args = ltvm.parse_cli(
-            ltvm.build_parser(), ["cluster", "create", "cx", *words]
+            ltvm.build_parser(), ["cluster", "create", "cx", *given]
         )
         assert args.func(args) == 0
-        return argvs
+        wait = ["--wait", str(nodes.wait)] if nodes.wait else []
+        return {name: words(name) + wait for name in nodes.specs}
 
     return run
 
@@ -256,12 +247,8 @@ def test_a_nodes_own_nics_follow_the_clusters(create: Create) -> None:
 
 
 def test_a_node_on_another_host_gets_the_same_words(
-    create: Create, monkeypatch: pytest.MonkeyPatch
+    create: Create,
 ) -> None:
-    def ssh(host: str, argv: list[str], **_kw: Any) -> list[str]:
-        return ["ssh", host, *argv]
-
-    monkeypatch.setattr(remote_host, "host_ltvm_argv", ssh)
     # shmrdma is memory that hosts do not share.
     every = [c for c in TOGETHER if c.given != ["--shmrdma"]]
     given = [word for c in every for word in c.given]

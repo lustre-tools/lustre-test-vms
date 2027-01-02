@@ -29,9 +29,7 @@ from ltvm_pkg import (
     suite_shape,
     vm_cluster,
     vm_create,
-    vm_state,
     whpx,
-    whpx_create,
     whpx_launch,
 )
 from ltvm_pkg.queue_job import Job
@@ -857,23 +855,13 @@ class TestFileBackedRam:
     def test_cluster_combines_backing_before_the_first_node(
         self, windows: Path
     ) -> None:
+        own = {"backend": "whpx", "mem": 4096, "disk_size": 1 * G}
         nodes = [
-            vm_state.ClusterNode("cl-mds", ["mgs", "mds"], mdt_disks=1),
-            vm_state.ClusterNode("cl-client", ["client"]),
+            VMInfo("cl-mds", "", mdt_disks=1, ost_disks=0, **own),
+            VMInfo("cl-client", "", mdt_disks=0, ost_disks=0, **own),
         ]
         with pytest.raises(SystemExit):
-            vm_cluster._require_cluster_disk(
-                "cl",
-                nodes,
-                {},
-                "1G",
-                "",
-                "15G",
-                0,
-                room=whpx_create.disk_room(
-                    "whpx", lambda: {"cl-mds": 4096, "cl-client": 4096}
-                ),
-            )
+            vm_create._take_disk(nodes, "15G", 0, "cl")
         assert dr._mine == {}
 
     def test_queue_reserves_backing_once_until_launch_allocates_it(

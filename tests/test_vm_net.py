@@ -404,6 +404,7 @@ class TestAllocIp:
         monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
         monkeypatch.setattr(bridge_addresses, "_answers", lambda *_: False)
         monkeypatch.setattr(bridge_addresses, "_warned", set())
+        monkeypatch.setattr(bridge_addresses, "_silent", {})
         return shared
 
     @pytest.mark.parametrize(

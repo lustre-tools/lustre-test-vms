@@ -22,6 +22,7 @@ from collections.abc import (
     Iterable,
     Iterator,
     Mapping,
+    Sequence,
 )
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from functools import partial
@@ -78,6 +79,7 @@ from .vm_net import (
     _real_user_ssh_dir,
     alloc_ip,
     alloc_vm_addresses,
+    likely_addresses,
     nic_network_problem,
     provision_vm_ssh,
     register_ssh_name,
@@ -153,14 +155,10 @@ def _os_family_for_vm(vm: VMInfo, context: str = "") -> str:
 
 
 # _seed_kdump_boot's ssh steps: the probe, an initramfs rebuild when the
-# image lacks one, and the kdump restart.  cluster create budgets a
-# node's create on their sum.
+# image lacks one, and the kdump restart.
 KDUMP_PROBE_TIMEOUT = 30
 KDUMP_REGEN_TIMEOUT = 600
 KDUMP_RELOAD_TIMEOUT = 300
-KDUMP_SEED_BUDGET = (
-    KDUMP_PROBE_TIMEOUT + KDUMP_REGEN_TIMEOUT + KDUMP_RELOAD_TIMEOUT
-)
 
 
 NMI_SYSCTL_CONF = "/etc/sysctl.d/90-ltvm-nmi.conf"
@@ -977,11 +975,7 @@ def _create_addresses(
             with alloc_vm_addresses(name, nics, explicit_ip) as addresses:
                 yield addresses
         else:
-            private_nics = tuple(
-                idx
-                for idx, nic in enumerate(nics, 1)
-                if nic.type not in bridge_addresses.NIC_TYPES
-            )
+            private_nics = _private_nics(nics)
             with alloc_ip(
                 name,
                 count=1 + len(nics),
@@ -991,6 +985,30 @@ def _create_addresses(
                 yield ips, [nic_ip6(address) for address in ips[1:]]
     except (bridge_addresses.AddressError, ValueError) as exc:
         die(str(exc))
+
+
+def _private_nics(nics: list[NicSpec]) -> tuple[int, ...]:
+    """The numbers of those of *nics* that are not on the host's bridge."""
+    return tuple(
+        idx
+        for idx, nic in enumerate(nics, 1)
+        if nic.type not in bridge_addresses.NIC_TYPES
+    )
+
+
+def _probe_addresses(vms: Sequence[VMInfo]) -> None:
+    """Look at once whether the addresses that _create_addresses() will
+    give each of *vms* are free, which takes it a second for each."""
+    bridge_addresses.probe(
+        [
+            ip
+            for vm in vms
+            if not vm.fork_ram
+            for ip in likely_addresses(
+                vm.name, 1 + len(vm.nics), None, _private_nics(vm.nics)
+            )
+        ]
+    )
 
 
 def _resolve_os_and_kernel(
@@ -1559,7 +1577,12 @@ def _chown_disks_to_sudo_user(vm: VMInfo) -> None:
     )
 
 
-def _finish_boot(vm: VMInfo, *, register_first: bool = False) -> None:
+def _finish_boot(
+    vm: VMInfo,
+    *,
+    register_first: bool = False,
+    ssh_timeout: int = SSH_TIMEOUT,
+) -> None:
     """What follows every launch of *vm*'s QEMU: wait for its ssh, and
     set up and check what the guest needs.
 
@@ -1569,7 +1592,7 @@ def _finish_boot(vm: VMInfo, *, register_first: bool = False) -> None:
     """
     # Repeating deploy_ssh_key costs little, and sets up a VM whose create
     # was interrupted before it.
-    provision_vm_ssh(vm, SSH_TIMEOUT, register_before_wait=register_first)
+    provision_vm_ssh(vm, ssh_timeout, register_before_wait=register_first)
     check_layout(vm)
     _seed_kdump_boot(vm)
     _check_nic_numa(vm)
@@ -1709,7 +1732,7 @@ class Boots:
         self.failed: list[BaseException] = []
         self._threads: list[threading.Thread] = []
 
-    def wait_for(self, boot: Callable[[], object]) -> None:
+    def wait_for(self, boot: Callable[[], object]) -> threading.Thread:
         """Run *boot* in a thread.  What goes wrong there is for finish()."""
         from .cli.util import died_as_error
 
@@ -1724,6 +1747,7 @@ class Boots:
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         self._threads.append(thread)
+        return thread
 
     def join(self, seconds: float | None = None) -> None:
         end = None if seconds is None else time.monotonic() + seconds
@@ -2134,14 +2158,19 @@ def drop_orphan_clusters(members: set[str]) -> None:
             print(f"removed cluster record {cname}: all its VMs are gone")
 
 
-def forget_if_gone(name: str) -> bool:
+def forget_if_gone(name: str, record: os.stat_result | None = None) -> bool:
     """Forget cluster *name* if all its VMs are gone.  Looks again under
     the lock that `cluster create` records a cluster under: there may be a
-    new one of the name by now."""
+    new one of the name by now.  With *record*, only if that is still its
+    file."""
     with VMInfo(name, "")._info_lock():
         try:
+            if record and not os.path.samestat(
+                record, ClusterInfo(name, []).path.stat()
+            ):
+                return False
             cluster = ClusterInfo.load(name)
-        except ClusterNotFound:
+        except (ClusterNotFound, FileNotFoundError):
             return False
         if len(cluster.missing()) != len(cluster.nodes):
             return False

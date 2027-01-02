@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import (
     admission,
+    bridge_addresses,
     fork_net,
     host_nics,
     interrupts,
@@ -194,6 +195,8 @@ def launch_together(
             waits=waits,
             admitted=lambda: kept or admission.reserved(vms),
         )
+        if len(vms) > 1:
+            bridge_addresses.probe_starts(vms)
         for v, place in zip(vms, places, strict=True):
             # An interrupt waits until the record has its pid.
             with (

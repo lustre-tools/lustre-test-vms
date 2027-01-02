@@ -20,7 +20,7 @@ import pytest
 from ltvm_pkg import timewarp, vm_commands, vm_create, whpx_create
 from ltvm_pkg.vm_options import CLUSTER_WHITEOUTS, OPTIONS, SET_OPTIONS
 from ltvm_pkg.vm_state import VMInfo
-from tests.test_cluster_create import children  # noqa: F401
+from tests.test_cluster_create import nodes  # noqa: F401
 from tests.test_one_start import Guest, _ltvm, guest  # noqa: F401
 from tests.test_vm_options import NODES, Create, _options, create  # noqa: F401
 
