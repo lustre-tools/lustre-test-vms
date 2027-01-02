@@ -592,7 +592,8 @@ def queue_want(mem: int, kind: str, unmerged: bool) -> tuple[int, float]:
 def _clusters() -> dict[str, str]:
     """Every cluster's nodes, each with its cluster's name; one name for
     all of those being created."""
-    out = {vm.name: "(being created)" for vm in launch_hold.reserved()}
+    nodes = launch_hold.reserved(nodes=True)
+    out = {vm.name: "(being created)" for vm in nodes}
     return out | clusters_of_vms()
 
 
@@ -1078,10 +1079,14 @@ def room_for(
     if not vms:
         yield
         return
+    kind = kind or _kind(vms[0])
+    single = kind == mem_pool.SINGLE
     with contextlib.ExitStack() as holds:
         _admit(
             vms,
-            lambda loads: holds.enter_context(launch_hold.reserve(vms)),
+            lambda loads: holds.enter_context(
+                launch_hold.reserve(vms, single=single)
+            ),
             wait_seconds=wait_seconds,
             admitted=lambda: reserved(vms),
             kind=kind,

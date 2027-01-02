@@ -200,15 +200,17 @@ def of_counted(d: Any) -> VMInfo | None:
 
 
 @contextmanager
-def reserve(vms: Iterable[VMInfo]) -> Iterator[None]:
+def reserve(vms: Iterable[VMInfo], *, single: bool = False) -> Iterator[None]:
     """Count *vms* as running until the block ends.  Taken under the
-    launch lock, once there is room for all of them."""
+    launch lock, once there is room for all of them.  They are the nodes of
+    a cluster unless *single*."""
     held = queue_share.hold(
         RESERVE_PREFIX,
         {
             "owner": "",
             "dir": str(vm_state.SOCKETS),
             "vms": [counted(vm) for vm in vms],
+            "single": single,
         },
     )
     try:
@@ -218,14 +220,17 @@ def reserve(vms: Iterable[VMInfo]) -> Iterator[None]:
             held.close()
 
 
-def reserved() -> list[VMInfo]:
-    """The VMs of this VM directory whose room is reserved."""
+def reserved(*, nodes: bool = False) -> list[VMInfo]:
+    """The VMs of this VM directory whose room is reserved, or, with
+    *nodes*, those of them that are a cluster's."""
     out = []
     for e in queue_share.entries(queue_share.registry_dir(), RESERVE_PREFIX):
         vms = e.data.get("vms")
         if e.data.get("dir") != str(vm_state.SOCKETS) or not isinstance(
             vms, list
         ):
+            continue
+        if nodes and e.data.get("single"):
             continue
         out += [vm for d in vms if (vm := of_counted(d)) is not None]
     return out
