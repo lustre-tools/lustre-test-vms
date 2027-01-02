@@ -980,6 +980,28 @@ class TestRunKernelPodman:
         ):
             _run_kernel_podman(["podman", "run", "foo"], tmp_path)
 
+    def test_builds_on_a_volume(self, tmp_path: Path) -> None:
+        """Not in the container's layer, which may be fuse-overlayfs."""
+        with patch(
+            "ltvm_pkg.kernel_build.run_podman_with_cleanup",
+            return_value=MagicMock(returncode=0),
+        ) as podman:
+            _run_kernel_podman(
+                ["podman", "run", "--rm", "img", "-c", "x.sh"], tmp_path
+            )
+        cmd = podman.call_args.args[0]
+        assert cmd[cmd.index("/build") - 1] == "-v"
+        assert cmd.index("/build") < cmd.index("img")
+
+    def test_the_inner_scripts_build_in_it(self) -> None:
+        for script in (
+            kernel_build.INNER_SCRIPT,
+            kernel_build.INNER_SCRIPT_DEB,
+            kernel_build.INNER_SCRIPT_SUSE,
+            kernel_build.INNER_SCRIPT_UPSTREAM,
+        ):
+            assert "BUILD=/build/kernel-src\n" in script.read_text()
+
     def test_reclaims_ownership_even_when_podman_fails(
         self, tmp_path: Path
     ) -> None:

@@ -96,8 +96,9 @@ def mac(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mac]:
 
 def test_the_need_is_a_kernel_builds_own_limit() -> None:
     grant = build_budget.plan(
-        build_budget.settings(),
-        base_mb=build_budget.BASE_MB["kernel"],
+        build_budget.settings("kernel"),
+        base_mb=build_budget.BASE_MB,
+        link_mb=build_budget.LINK_MB["kernel"],
         avail_mb=None,
         others=[],
         want=4,  # kernel_build._kernel_build_jobs on macOS
