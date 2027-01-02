@@ -91,6 +91,20 @@ class TestOff:
         assert acts == ["stop", "system_reset", "set_link"]
         assert qemu.closed == 1
 
+    def test_the_hosts_network_goes_on_on_macos(
+        self, qemu: FakeQemu, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("ltvm_pkg.net_hold.is_macos", lambda: True)
+        vm_power.off(_vm())
+        did = [c for c in qemu.commands if c != "query-status"]
+        assert did == [
+            "object-add",
+            "stop",
+            "system_reset",
+            "set_link",
+            "object-del",
+        ]
+
     def test_off_twice_does_not_reset_again(self, qemu: FakeQemu) -> None:
         qemu.state = vm_power.OFF
         vm_power.off(_vm())

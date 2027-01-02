@@ -5,6 +5,7 @@ $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-vm.qcow2 8589934592
 $ @ROOT@/qemu/bin/qemu-img create -q -f raw -o preallocation=full @ROOT@/vms/overlays/co1-vm-disk1.img 524288000
 $ @ROOT@/qemu/bin/qemu-img create -q -f raw -o preallocation=full @ROOT@/vms/overlays/co1-vm-disk2.img 524288000
 $ @ROOT@/qemu/bin/qemu-img create -q -f raw -o preallocation=full @ROOT@/vms/overlays/co1-vm-disk3.img 524288000
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

@@ -6,6 +6,7 @@ $ @ROOT@/qemu/bin/qemu-img create -q -f raw -o preallocation=falloc @ROOT@/vms/o
 $ @ROOT@/qemu/bin/qemu-img create -q -f raw -o preallocation=falloc @ROOT@/vms/overlays/co1-vm-disk2.img 524288000
 $ @ROOT@/qemu/bin/qemu-img create -q -f raw -o preallocation=falloc @ROOT@/vms/overlays/co1-vm-disk3.img 524288000
 $ @ROOT@/qemu/bin/qemu-img create -q -f raw -o preallocation=falloc @ROOT@/vms/overlays/co1-vm-nvme0.img 1073741824
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

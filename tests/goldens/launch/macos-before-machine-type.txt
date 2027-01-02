@@ -5,6 +5,7 @@ $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-old.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-old-disk1.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-old-disk2.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-old-disk3.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name
@@ -78,6 +79,7 @@ signal SIGTERM co1-old
 exit 0
 # co1-old: MACHINE dropped from its record
 > ltvm start co1-old
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name
@@ -150,6 +152,7 @@ $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-new.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-new-disk1.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-new-disk2.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-new-disk3.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

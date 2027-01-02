@@ -1,0 +1,7 @@
+# host: macos
+# after: ltvm create co1-vm rocky9 --owner golden --nesting
+> ltvm vm snapshot co1-vm t1 --memory
+qmp co1-vm query-status
+! error: cannot snapshot:
+!   co1-vm: --nesting on macOS (such a guest often hangs after its state is loaded)
+exit 1

@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Thread
 from typing import Any
 
+from . import net_hold
 from .vm_state import VMInfo
 
 Qmp = Callable[[VMInfo, str, dict[str, Any] | None, float], Any]
@@ -86,6 +87,22 @@ def _failures(results: dict[str, BaseException | None]) -> dict[str, str]:
     }
 
 
+def _runner(vm: VMInfo, qmp: Qmp) -> net_hold.Run:
+    return lambda command, arguments: qmp(vm, command, arguments, _QMP_TIMEOUT)
+
+
+def pause(vm: VMInfo, *, qmp: Qmp = default_qmp) -> None:
+    """QMP stop, with the host's network kept going (net_hold)."""
+    net_hold.take(vm, _runner(vm, qmp))
+    qmp(vm, "stop", None, _QMP_TIMEOUT)
+
+
+def resume(vm: VMInfo, *, qmp: Qmp = default_qmp) -> None:
+    """QMP cont, and the network back to the guest."""
+    qmp(vm, "cont", None, _QMP_TIMEOUT)
+    net_hold.release(vm, _runner(vm, qmp))
+
+
 def pause_all(vms: Iterable[VMInfo], *, qmp: Qmp = default_qmp) -> None:
     """Pause all nodes, resuming every one if any stop fails.
 
@@ -93,9 +110,7 @@ def pause_all(vms: Iterable[VMInfo], *, qmp: Qmp = default_qmp) -> None:
     on a running node does nothing, so all of them are resumed.
     """
     nodes = list(vms)
-    failures = _failures(
-        run_parallel(nodes, lambda vm: qmp(vm, "stop", None, _QMP_TIMEOUT))
-    )
+    failures = _failures(run_parallel(nodes, lambda vm: pause(vm, qmp=qmp)))
     if failures:
         resume_failed = False
         try:
@@ -113,9 +128,7 @@ def pause_all(vms: Iterable[VMInfo], *, qmp: Qmp = default_qmp) -> None:
 
 def resume_all(vms: Iterable[VMInfo], *, qmp: Qmp = default_qmp) -> None:
     """Attempt to resume every node before reporting failures."""
-    failures = _failures(
-        run_parallel(vms, lambda vm: qmp(vm, "cont", None, _QMP_TIMEOUT))
-    )
+    failures = _failures(run_parallel(vms, lambda vm: resume(vm, qmp=qmp)))
     if failures:
         raise SnapshotQmpError(failures)
 

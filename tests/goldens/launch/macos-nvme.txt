@@ -7,6 +7,7 @@ $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk2.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk3.img
 $ truncate -s 2147483648 @ROOT@/vms/overlays/co1-vm-nvme0.img
 $ truncate -s 536870912 @ROOT@/vms/overlays/co1-vm-nvme1.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

@@ -38,7 +38,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import site_config, vm_power, vm_state
+from . import net_hold, processes, site_config, vm_power, vm_state
 from .qmp import Qmp, QmpClosed
 from .vm_state import VMInfo
 
@@ -133,12 +133,11 @@ def qemu_args(vm: VMInfo) -> list[str]:
 def booted_with(vm: VMInfo) -> bool:
     """Whether the running QEMU of *vm* dumps from the host.
 
-    Its command line says (the watcher's QMP socket); where /proc cannot
-    (macOS, another user's QEMU), the VM's setting does.
+    Its command line says (the watcher's QMP socket); where that cannot
+    be read (on macOS, another user's QEMU), the VM's setting does.
     """
-    try:
-        argv = Path(f"/proc/{vm.pid}/cmdline").read_bytes().split(b"\0")
-    except OSError:
+    argv = processes.argv(vm.pid)
+    if not argv:
         return not kdump_wanted(vm)
     if vm.backend:
         return _watch_arg(vm).encode() in argv
@@ -446,6 +445,9 @@ def _connect(path: Path, wait: float = 30) -> Qmp | None:
 def handle_panic(qmp: Qmp, vm: VMInfo, console: Console, how: str) -> None:
     """Stop the guest, dump it, and reset it."""
     try:
+        # A guest without a dump is worse than a network that waits.
+        with contextlib.suppress(OSError, RuntimeError):
+            net_hold.take(vm, qmp.execute)
         qmp.execute("stop")
         console.read()
         d = new_dump_dir(vm.name)
@@ -488,6 +490,7 @@ def handle_panic(qmp: Qmp, vm: VMInfo, console: Console, how: str) -> None:
                 qmp.execute("cont")
         except Exception as e:  # noqa: BLE001
             _log(f"{vm.name}: reset failed: {e}")
+        net_hold.release(vm, qmp.execute)
         console.rebooted()
 
 

@@ -79,7 +79,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 
 | Files and commands | Read |
 |---|---|
-| `mem_snapshot.py`, `mem_snapshot_qmp.py`, `cli/snapshot.py` | [CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md) |
+| `mem_snapshot.py`, `mem_snapshot_qmp.py`, `net_hold.py`, `cli/snapshot.py` | [CLUSTER_SNAPSHOTS.md](docs/CLUSTER_SNAPSHOTS.md) |
 | `shmrdma/`, `shmrdma.py`, `shmrdma_req.py`, `shmlink.py`, `p2pmem.py` | [SHMRDMA.md](docs/SHMRDMA.md) |
 | `timewarp/`, `timewarp*.py` | [TIMEWARP.md](docs/TIMEWARP.md) |
 | `whpx*.py`, `host-config/whpx/` | [WHPX.md](docs/WHPX.md) |

@@ -33,6 +33,19 @@ def die(msg: str, code: int = EXIT_ERROR) -> NoReturn:
     sys.exit(code)
 
 
+def argv(pid: int) -> list[bytes]:
+    """*pid*'s command line, or [] where it cannot be read: gone, or on
+    macOS another user's."""
+    if is_macos():
+        from . import mac_host
+
+        return [os.fsencode(a) for a in mac_host.argv(pid)]
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return []
+
+
 def is_running(vm: VMInfo) -> bool:
     """True iff vm.pid is alive AND points at a qemu process for this VM.
 

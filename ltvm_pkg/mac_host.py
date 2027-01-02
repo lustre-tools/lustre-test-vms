@@ -168,23 +168,35 @@ def exe(pid: int) -> str:
     return buf.raw[:n].decode(errors="replace") if n > 0 else ""
 
 
-def argv(pid: int) -> list[str]:
-    """*pid*'s command line, or [] (another user's process, or gone)."""
+def _args_and_env(pid: int) -> tuple[list[bytes], list[bytes]]:
+    """*pid*'s command line and its environment when it was started, both
+    empty for another user's process and for one that is gone."""
     lib = _libc()
     mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
     size = ctypes.c_size_t(0)
     if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
-        return []
+        return [], []
     buf = ctypes.create_string_buffer(size.value)
     if lib.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-        return []
-    # argc, the program's path, NUL padding, then argv.
+        return [], []
+    # argc, the program's path, NUL padding, argv, then the environment.
     raw = buf.raw[: size.value]
     if len(raw) < 4:
-        return []
+        return [], []
     argc = int.from_bytes(raw[:4], "little")
-    rest = raw[4:].partition(b"\0")[2].lstrip(b"\0")
-    return [a.decode(errors="replace") for a in rest.split(b"\0")[:argc]]
+    rest = raw[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")
+    return rest[:argc], rest[argc:]
+
+
+def argv(pid: int) -> list[str]:
+    """*pid*'s command line, or [] (another user's process, or gone)."""
+    return [a.decode(errors="replace") for a in _args_and_env(pid)[0]]
+
+
+def started_with(pid: int, variable: str) -> bool:
+    """Whether *pid* was started with *variable* ("NAME=value") in its
+    environment.  False for another user's process."""
+    return variable.encode() in _args_and_env(pid)[1]
 
 
 def started(pid: int) -> tuple[int, int] | None:

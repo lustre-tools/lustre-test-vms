@@ -5,6 +5,7 @@ $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-oss.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/co2-oss-disk1.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co2-oss-disk2.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co2-oss-disk3.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name
@@ -71,6 +72,7 @@ exit 0
 $ @ROOT@/qemu/bin/qemu-img create -f qcow2 -b @ROOT@/artifacts/rocky9/aarch64/images/5.14-rhel9.7/base/base.ext4 -F raw @ROOT@/vms/overlays/co2-oss-fo.qcow2
 $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co2-oss-fo.qcow2 8589934592
 $ truncate -s 1073741824 @ROOT@/vms/overlays/co2-oss-fo-nvme0.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name

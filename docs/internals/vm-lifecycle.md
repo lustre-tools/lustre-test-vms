@@ -95,8 +95,10 @@ In `ltvm_pkg/mem_snapshot.py`, with the QMP half in
 file, root overlay by an internal qcow2 snapshot (a random suffix keeps
 VM and cluster tags apart), raw data disks copied; restore starts each
 QEMU with `launch_qemu(incoming=True)` (`-S -incoming defer`) and
-resumes all together.  The manifest's `.info` fields must match before
-anything is stopped.  Design, measurements and the refusals:
+resumes all together.  On macOS a hold on the netdevs (`net_hold.py`)
+keeps the other VMs' network going meanwhile.  The manifest's `.info`
+fields must match before anything is stopped.  Design, measurements and
+the refusals:
 [docs/CLUSTER_SNAPSHOTS.md](../CLUSTER_SNAPSHOTS.md).
 
 ## Records from earlier versions

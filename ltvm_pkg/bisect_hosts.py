@@ -689,9 +689,23 @@ def start_queue(host: Host, qdir: str) -> None:
     )
 
 
+def _local_queue_state(host: Host, qdir: Path) -> str:
+    """queue_state on this host, without flock(1), which macOS lacks."""
+    from .queue_base import LOCK, runner_alive
+
+    summary, lock = qdir / "summary.json", qdir / LOCK
+    if summary.exists() and summary.stat().st_size:
+        return "done"
+    if lock.exists() and not os.access(lock, os.R_OK):
+        raise HostError(f"{host.name}: cannot test the lock of {qdir}")
+    return "running" if runner_alive(qdir) else "dead"
+
+
 def queue_state(host: Host, qdir: str) -> str:
     """``done`` once the queue wrote its summary, ``running`` while its
     runner holds the lock, else ``dead``."""
+    if not host.remote:
+        return _local_queue_state(host, Path(qdir))
     q = shlex.quote(qdir)
     # flock -n exits 1 when the lock is held; anything else (no flock,
     # no permission) is the host's trouble, not a live runner.
@@ -719,11 +733,11 @@ def stop_queue(host: Host, qdir: str) -> None:
 
 
 def check_tools(host: Host) -> None:
-    """That *host* has git, rsync and flock, which a bisect needs."""
+    """That *host* has what a bisect needs there: git and rsync, and on
+    another host flock, for queue_state."""
     if not host.remote:
-        missing = have_rsync_flock()
-        if missing:
-            raise HostError(f"{missing} is needed on this host")
+        if shutil.which("rsync") is None:
+            raise HostError("rsync is needed on this host")
         return
     out = host.sh(
         "for t in git rsync flock; do command -v $t >/dev/null || "
@@ -748,11 +762,3 @@ def check_controller(hosts: list[Host]) -> None:
     lacks = [t for t in need if shutil.which(t) is None]
     if lacks:
         raise HostError(f"this host lacks {', '.join(lacks)}")
-
-
-def have_rsync_flock() -> str | None:
-    """What this host lacks of rsync and flock, which every host needs."""
-    for tool in ("rsync", "flock"):
-        if shutil.which(tool) is None:
-            return tool
-    return None

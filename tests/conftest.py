@@ -431,6 +431,12 @@ def _no_recorded_machine(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_net_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A paused VM's QMP commands are Linux's, whatever this machine is."""
+    monkeypatch.setattr("ltvm_pkg.net_hold.is_macos", _returns(False))
+
+
+@pytest.fixture(autouse=True)
 def _plain_disk_io(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Linux host whose QEMU lacks ltvm's additions, whatever this
     machine is and has."""

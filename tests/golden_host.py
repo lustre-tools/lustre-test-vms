@@ -361,6 +361,12 @@ class Host:
     events: list[str] = field(default_factory=list)
     lock: threading.RLock = field(default_factory=threading.RLock)
     procs: dict[int, Qemu] = field(default_factory=dict)
+    # On macOS, each QEMU's command line and what ltvm set in its
+    # environment; then the latter, of the last one started.
+    mac_procs: dict[int, tuple[list[str], set[str]]] = field(
+        default_factory=dict
+    )
+    qemu_env: set[str] = field(default_factory=set)
     next_pid: int = FIRST_PID
     no_signals: bool = False  # neither kill() nor sudo reaches a QEMU
     # Internal snapshots of each qcow2, as qemu-img and QMP make them.
@@ -576,9 +582,13 @@ class Host:
         with self.lock:
             if "-pidfile" in argv:
                 # What this launch alone sets in QEMU's environment.
-                for var, value in sorted((kwargs.get("env") or {}).items()):
-                    if os.environ.get(var) != value:
-                        self.note(f"env {var}={value}")
+                self.qemu_env = {
+                    f"{var}={value}"
+                    for var, value in (kwargs.get("env") or {}).items()
+                    if os.environ.get(var) != value
+                }
+                for setting in sorted(self.qemu_env):
+                    self.note(f"env {setting}")
             return self._dispatch(argv)
 
     def _popen(self, cmd: Any, **kwargs: Any) -> Any:
@@ -717,7 +727,9 @@ class Host:
         # What the process shows once its launchers have exec'd it.
         first = next(i for i, a in enumerate(argv) if "/qemu-system-" in a)
         seen = argv[first:]
-        if not self.kind.macos:
+        if self.kind.macos:
+            self.mac_procs[pid] = (seen, self.qemu_env)
+        else:
             proc_dir = self.rootfs / "proc" / str(pid)
             proc_dir.mkdir(parents=True)
             (proc_dir / "comm").write_text(Path(seen[0]).name[:15] + "\n")
@@ -1015,7 +1027,14 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     _everywhere(mp, "is_macos", _returns(kind.macos))
     # What pooled packing would read of a real Mac: no other process.
     mp.setattr(mac_host, "pids", _returns([]))
-    mp.setattr(mac_host, "argv", _returns([]))
+    mp.setattr(
+        mac_host, "argv", lambda pid: host.mac_procs.get(pid, ([], set()))[0]
+    )
+    mp.setattr(
+        mac_host,
+        "started_with",
+        lambda pid, setting: setting in host.mac_procs[pid][1],
+    )
     mp.setattr(mac_host, "footprints", _returns({}))
     mp.setattr(mac_host, "started", _returns((0, 0)))
     mp.setattr(mac_host, "cpu_ticks", _returns(None))

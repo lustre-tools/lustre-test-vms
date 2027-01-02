@@ -27,6 +27,7 @@ from ltvm_pkg import (
     suite_schedule,
 )
 from ltvm_pkg.bisect_search import FAIL, INFRA, MISSING, PASS, SKIP
+from ltvm_pkg.queue_base import try_runner_lock
 from ltvm_pkg.queue_job import Job
 from tests.test_suite_plan import results_yml
 from tests.test_suite_queue import FakeOps, _queue
@@ -452,9 +453,8 @@ class Fake:
         return [(t, status, 2) for t in job["only"]]
 
     def install(self, mp: pytest.MonkeyPatch) -> None:
-        # The host's own rsync and flock are not under test (macOS has
-        # no flock).
-        mp.setattr(bh, "have_rsync_flock", lambda: None)
+        # The host's own rsync is not under test.
+        mp.setattr(bh, "check_tools", lambda h: None)
         # Whether this host can take memory snapshots is not under test.
         mp.setattr(mem_snapshot, "host_problems", lambda: [])
         mp.setattr(bh.Git, "ensure", lambda g, shas: None)
@@ -1584,16 +1584,37 @@ class TestReview:
                 [bh.parse_host("far:ssh=me@far,dir=/d,ltvm=l", 1, "p")]
             )
 
-    def test_a_local_host_without_flock_is_refused(
+    def test_a_local_host_needs_rsync_but_not_flock(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """macOS has no flock command."""
         monkeypatch.setattr(
             bh.shutil, "which", lambda t: None if t == "flock" else "/x"
         )
-        with pytest.raises(bh.HostError, match="flock is needed"):
-            bh.check_tools(bh.Host("local"))
-        monkeypatch.setattr(bh.shutil, "which", lambda t: "/x")
         bh.check_tools(bh.Host("local"))
+        monkeypatch.setattr(bh.shutil, "which", lambda t: None)
+        with pytest.raises(bh.HostError, match="rsync is needed"):
+            bh.check_tools(bh.Host("local"))
+
+    def test_the_state_of_a_queue_on_this_host(self, tmp_path: Path) -> None:
+        h = bh.Host("local")
+        assert bh.queue_state(h, str(tmp_path)) == "dead"
+        runner = try_runner_lock(tmp_path)
+        assert runner is not None
+        assert bh.queue_state(h, str(tmp_path)) == "running"
+        (tmp_path / "summary.json").touch()
+        assert bh.queue_state(h, str(tmp_path)) == "running"
+        (tmp_path / "summary.json").write_text("{}")
+        assert bh.queue_state(h, str(tmp_path)) == "done"
+        (tmp_path / "summary.json").unlink()
+        runner.close()
+        assert bh.queue_state(h, str(tmp_path)) == "dead"
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+    def test_a_lock_it_cannot_read_is_an_error(self, tmp_path: Path) -> None:
+        (tmp_path / ".runner.lock").touch(0o000)
+        with pytest.raises(bh.HostError, match="cannot test the lock"):
+            bh.queue_state(bh.Host("local"), str(tmp_path))
 
     @pytest.mark.skipif(
         shutil.which("flock") is None, reason="needs flock (not on macOS)"
@@ -1604,17 +1625,20 @@ class TestReview:
         q = tmp_path / "q"
         q.mkdir()
         (q / ".runner.lock").write_text("")
-        h = bh.Host("local")
-        assert bh.queue_state(h, str(q)) == "dead"
-        orig = bh.Host.sh
+        # Another host's script, run on this one.
+        h = bh.Host("far", ssh="me@far")
+        flock = "flock -n"
 
         def sh(self: bh.Host, script: str, **k: Any) -> str:
-            return orig(
-                self, script.replace("flock -n", "no-such-flock -n"), **k
-            )
+            script = script.replace("flock -n", flock)
+            return subprocess.run(
+                ["sh", "-c", script], capture_output=True, text=True
+            ).stdout
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(bh.Host, "sh", sh)
+            assert bh.queue_state(h, str(q)) == "dead"
+            flock = "no-such-flock -n"
             with pytest.raises(bh.HostError):
                 bh.queue_state(h, str(q))
 

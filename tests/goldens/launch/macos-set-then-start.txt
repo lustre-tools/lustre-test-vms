@@ -5,6 +5,7 @@ $ @ROOT@/qemu/bin/qemu-img resize @ROOT@/vms/overlays/co1-vm.qcow2 8589934592
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk1.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk2.img
 $ truncate -s 524288000 @ROOT@/vms/overlays/co1-vm-disk3.img
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name
@@ -75,6 +76,7 @@ exit 0
 > ltvm vm set co1-vm --vcpus 4 --mem 4096 --numa-nodes 2 --disk-cache none
 exit 0
 > ltvm start co1-vm
+env OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 QEMU
   @ROOT@/qemu/bin/qemu-system-aarch64
   -name
