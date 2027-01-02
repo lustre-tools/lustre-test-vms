@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qemu_run, storage
+from ltvm_pkg import processes, storage
 from ltvm_pkg.vm_state import VMInfo
 from tests.settled import settled
 
@@ -577,7 +577,7 @@ class TestVMReferences:
     def test_a_running_vm_blocks_even_with_force(self, tiers: dict) -> None:
         self._vm("co1-live", tiers["image"], tiers["kernel"])
         with (
-            patch.object(qemu_run, "is_running", return_value=True),
+            patch.object(processes, "is_running", return_value=True),
             pytest.raises(storage.StorageError, match="running"),
         ):
             storage.move_target("rocky8", None, to_cold=True, force=True)

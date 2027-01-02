@@ -28,7 +28,7 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
         help="What this host would admit now",
     )
     host_sub = host_parser.add_subparsers(
-        dest="host_command", metavar="<subcommand>"
+        dest="host_action", metavar="<subcommand>"
     )
     hcp = host_sub.add_parser(
         "capacity",

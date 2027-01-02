@@ -25,7 +25,7 @@ from ltvm_pkg import (
     kernel_store,
     launch_hold,
     mem_snapshot,
-    qemu_run,
+    processes,
     storage,
     vm_fork,
     vm_state,
@@ -143,7 +143,7 @@ def host(tmp_targets: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
     with ExitStack() as held:
         h = Host(tmp_targets / "artifacts" / "rocky9" / "x86_64", held)
         monkeypatch.setattr(
-            qemu_run, "is_running", lambda vm: vm.name in h.running
+            processes, "is_running", lambda vm: vm.name in h.running
         )
         yield h
 
@@ -679,7 +679,7 @@ def test_a_check_that_fails_counts_as_running(
     def fail(vm: Any) -> bool:
         raise OSError("no /proc")
 
-    monkeypatch.setattr(qemu_run, "is_running", fail)
+    monkeypatch.setattr(processes, "is_running", fail)
     host.vm()
     assert all(u.running for u in artifact_users.scan().uses)
 

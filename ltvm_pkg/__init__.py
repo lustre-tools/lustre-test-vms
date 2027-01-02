@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 
+from . import prompt_wait as prompt_wait
 from .version_info import BASE_VERSION, git_version, read_baked_version
 
 __all__ = ["BASE_VERSION", "__version__"]
@@ -55,4 +56,10 @@ def _compute_version(refresh: bool = False) -> str:
     return got[0] if got else BASE_VERSION
 
 
-__version__ = _compute_version()
+def __getattr__(name: str) -> str:
+    # Few commands ask for it, and without a baked one git has to say.
+    if name != "__version__":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    version = _compute_version()
+    globals()[name] = version
+    return version

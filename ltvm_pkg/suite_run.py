@@ -69,7 +69,7 @@ from . import (
     wait_census,
 )
 from .mount_check import DROP_PAGE_CACHE
-from .qemu_run import die
+from .processes import die
 from .suite_active import SUITE_ROOT, active_run_check
 from .suite_nested import only_var
 from .timewarp import clock_stats, guard_tripped, stop_script, unpack

@@ -45,7 +45,7 @@ from . import (
     suite_shape,
 )
 from .bisect_hosts import Host, HostError
-from .qemu_run import die
+from .processes import die
 from .queue_base import LOG, STATE, _fmt, job_shape
 from .queue_job import Job, dumps, read_state
 from .vm_state import EXIT_ERROR, EXIT_OK

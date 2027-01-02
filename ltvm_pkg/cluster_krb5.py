@@ -23,7 +23,7 @@ import subprocess
 from pathlib import Path
 
 from . import vm_claim
-from .qemu_run import die
+from .processes import die
 from .vm_net import run_ssh
 from .vm_state import ClusterInfo, ClusterNode, VMInfo
 

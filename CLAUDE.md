@@ -24,7 +24,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | Files and commands | Read |
 |---|---|
 | `host_setup.py`, `host_setup_version.py`, `host_uninstall.py`, `host_subids.py`, `host_nics.py`, `vfio.py`, `vhost_net.py`, `host_firewall.py`, `host_cpufreq.py`, `host_ksm.py`, `host_map_count.py`, `kernel_setting.py`, `host_checks.py`, `findings.py`, `vm_net.py`, `rootless.py`, `priv.py`, `skills.py`, `host-config/`; `ltvm install`, `uninstall`, `doctor --fix`; anything that elevates or writes under `/opt/qemu-vms` | [host-setup.md](docs/internals/host-setup.md) |
-| `ltvm`, `cli/` (a new command or option), `vm_options.py`, `completion.py`, `shell_completion.py`, `version_info.py`, `update_check.py`, `telemetry.py` | [cli.md](docs/internals/cli.md) |
+| `ltvm`, `cli/` (a new command or option), `processes.py`, `prompt_wait.py`, `vm_options.py`, `completion.py`, `shell_completion.py`, `version_info.py`, `update_check.py`, `telemetry.py` | [cli.md](docs/internals/cli.md) |
 
 ### Artifacts and builds
 
@@ -46,7 +46,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 
 | Files and commands | Read |
 |---|---|
-| `vm_commands.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `node_state.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
+| `vm_commands.py`, `vm_exec.py`, `vm_state.py`, `vm_claim.py`, `vm_owner.py`, `node_state.py`, `remote_host.py`, `qmp.py`, `host_dump.py`, `interrupts.py`; a new VM command | [vm-lifecycle.md](docs/internals/vm-lifecycle.md) |
 | `disk_floor.py`, `disk_reserve.py`, `disk_usage.py`, `disk_io.py`, `sizes.py`; `--disk-*`, `--root-size` | [vm-disks.md](docs/internals/vm-disks.md) |
 | `vm_launch.py`, `qemu_run.py`, `qemu_scope.py`, `host_wait.py`, `lockfiles.py`, `launch_hold.py`, `launch_waits.py`, `bridge_addresses.py`, `vcpu_pin.py`, `l3_bind.py` | [vm-launch.md](docs/internals/vm-launch.md) |
 | `admission.py`, `host_memory.py`, `meminfo.py`, `mem_pool.py`, `mem_packing.py`, `mac_host.py`, `resource_estimate.py`, `refusal_log.py`; `[memory]` in `/etc/ltvm.conf` | [memory-admission.md](docs/internals/memory-admission.md) |

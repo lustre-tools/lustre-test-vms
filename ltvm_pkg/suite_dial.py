@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import suite_plan, suite_shape
-from .qemu_run import die
+from .processes import die
 from .vm_state import EXIT_OK
 
 

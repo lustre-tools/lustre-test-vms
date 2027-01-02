@@ -23,7 +23,7 @@ from .nic_allocation import nic_network_problem as nic_network_problem
 from .priv import atomic_write as _priv_atomic_write
 from .priv import ensure_dir as _ensure_dir
 from .priv import sudo_ready, sudo_run
-from .qemu_run import die, is_running, run
+from .processes import die, is_running, run
 from .vm_state import (
     MARKER,
     ROOT_PASSWORD,

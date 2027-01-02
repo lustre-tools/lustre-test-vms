@@ -40,7 +40,7 @@ from .deploy import (
     ROLE_FSTYPES,
     UNMOUNT_CLIENTS,
 )
-from .qemu_run import die, is_running
+from .processes import die, is_running
 from .vm_cluster import CLUSTER_BLOCK_BEGIN, CLUSTER_BLOCK_END, _node_state
 from .vm_commands import _in_hand, _os_family_for_vm
 from .vm_net import (

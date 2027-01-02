@@ -91,7 +91,7 @@ def cmd_crash_collect(args: argparse.Namespace) -> int:
 
 def cmd_exec(args: argparse.Namespace) -> int:
     use_json = args.json
-    from ltvm_pkg.vm_commands import cmd_exec as _exec
+    from ltvm_pkg.vm_exec import cmd_exec as _exec
 
     return run_handler(_exec, args, use_json)
 

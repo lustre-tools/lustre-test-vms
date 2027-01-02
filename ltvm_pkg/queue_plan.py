@@ -30,7 +30,7 @@ from . import (
     suite_slow,
     timewarp_nodes,
 )
-from .qemu_run import die
+from .processes import die
 from .queue_base import (
     _fmt,
     _named_roles,

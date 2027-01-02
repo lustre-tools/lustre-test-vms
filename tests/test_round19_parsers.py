@@ -15,12 +15,12 @@ behavior here so the next refactor can't quietly break either one.
 from __future__ import annotations
 
 import json
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from ltvm_pkg import cli
 from ltvm_pkg.cli import _artifact_label, _gh_api, _gh_next_link
 from ltvm_pkg.mem_snapshot import overlay_tags
 from ltvm_pkg.vm_state import VMInfo
@@ -120,9 +120,7 @@ class TestGhApiSplit:
     def test_parses_body_after_single_header_block(self) -> None:
         body = json.dumps([{"tag_name": "v1"}])
         stdout = f"HTTP/2 200\ncontent-type: application/json\n\n{body}"
-        with patch.object(
-            cli.subprocess, "run", return_value=_fake_curl(stdout)
-        ):
+        with patch.object(subprocess, "run", return_value=_fake_curl(stdout)):
             result = _gh_api("releases")
         assert result == [{"tag_name": "v1"}]
 
@@ -141,9 +139,7 @@ class TestGhApiSplit:
             "\n"
             f"{body}"
         )
-        with patch.object(
-            cli.subprocess, "run", return_value=_fake_curl(stdout)
-        ):
+        with patch.object(subprocess, "run", return_value=_fake_curl(stdout)):
             result = _gh_api("releases")
         assert result == [{"tag_name": "v2"}]
 
@@ -151,9 +147,7 @@ class TestGhApiSplit:
         """Non-list responses (e.g. a single release) don't paginate."""
         body = json.dumps({"tag_name": "v1", "id": 42})
         stdout = f"HTTP/2 200\ncontent-type: application/json\n\n{body}"
-        with patch.object(
-            cli.subprocess, "run", return_value=_fake_curl(stdout)
-        ):
+        with patch.object(subprocess, "run", return_value=_fake_curl(stdout)):
             result = _gh_api("releases/42")
         assert result == {"tag_name": "v1", "id": 42}
 
@@ -161,9 +155,7 @@ class TestGhApiSplit:
         """When the body genuinely isn't JSON, the error surfaces the
         first 200 chars so the caller can debug."""
         stdout = "HTTP/2 500\ncontent-type: text/html\n\n<html>boom</html>"
-        with patch.object(
-            cli.subprocess, "run", return_value=_fake_curl(stdout)
-        ):
+        with patch.object(subprocess, "run", return_value=_fake_curl(stdout)):
             with pytest.raises(RuntimeError, match="non-JSON"):
                 _gh_api("releases")
 
@@ -175,7 +167,7 @@ class TestGhApiSplit:
         def _raise_timeout(*args: object, **kwargs: object) -> None:
             raise sp.TimeoutExpired(cmd=["curl"], timeout=35)
 
-        with patch.object(cli.subprocess, "run", side_effect=_raise_timeout):
+        with patch.object(subprocess, "run", side_effect=_raise_timeout):
             with pytest.raises(RuntimeError, match="timed out after 35s"):
                 _gh_api("releases")
 

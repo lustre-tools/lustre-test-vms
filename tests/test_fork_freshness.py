@@ -124,7 +124,9 @@ def fork(
         target_config,
         "TargetConfig",
         lambda *a, **kw: SimpleNamespace(
-            arch="x86_64", kernel_output_dir=lambda kernel: fork.tree.kernel
+            arch="x86_64",
+            arch_is_declared=True,
+            kernel_output_dir=lambda kernel: fork.tree.kernel,
         ),
     )
     return fork

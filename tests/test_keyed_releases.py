@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1785,7 +1787,7 @@ def test_a_draft_upload_ends_a_draft(tmp_path: Path) -> None:
 
     with (
         patch.object(cli_mod, "_gh_release_info", return_value=_info("draft")),
-        patch("ltvm_pkg.cli.subprocess.run", side_effect=run),
+        patch("subprocess.run", side_effect=run),
     ):
         rc, _ = cli_mod._gh_release_upload("t", [a], "n", True, public=False)
     assert rc is None
@@ -1822,7 +1824,7 @@ def test_the_completion_mark_goes_first_and_comes_back_last(
             "_gh_release_info",
             return_value=_info(state) if state != "absent" else _absent(),
         ),
-        patch("ltvm_pkg.cli.subprocess.run", side_effect=run),
+        patch("subprocess.run", side_effect=run),
     ):
         cli_mod._gh_release_upload("t", [a], notes, True, public=True)
     first, last = calls[0], calls[-1]
@@ -1861,7 +1863,7 @@ def test_an_interrupted_replacement_is_never_promoted_or_fetched(
             "_gh_release_info",
             return_value={"state": "published", "body": notes, "assets": []},
         ),
-        patch("ltvm_pkg.cli.subprocess.run", side_effect=run),
+        patch("subprocess.run", side_effect=run),
     ):
         rc, err = cli_mod._gh_release_upload(tag, [a, b], notes, True)
     assert rc == EXIT_ERROR and err is not None
@@ -1912,7 +1914,7 @@ def test_gh_release_info_reads_drafts() -> None:
         (_proc(1, err="HTTP 401"), None),
         (_proc(0, "garbage"), None),
     ):
-        with patch("ltvm_pkg.cli.subprocess.run", return_value=result) as run:
+        with patch("subprocess.run", return_value=result) as run:
             assert _gh_release_info("t") == want
         assert run.call_args.args[0][:4] == ["gh", "release", "view", "t"]
 
@@ -2158,7 +2160,7 @@ def test_gh_draft_releases_lists_drafts_only() -> None:
     ]
     with (
         patch(
-            "ltvm_pkg.cli.subprocess.run",
+            "subprocess.run",
             return_value=_proc(0, json.dumps(rows)),
         ),
         patch.object(
@@ -2181,7 +2183,7 @@ def test_gh_draft_releases_lists_drafts_only() -> None:
     # One that cannot be read is kept, so promote can report it.
     with (
         patch(
-            "ltvm_pkg.cli.subprocess.run",
+            "subprocess.run",
             return_value=_proc(0, json.dumps(rows)),
         ),
         patch.object(cli_mod, "_gh_release_info", return_value=None),
@@ -2190,7 +2192,7 @@ def test_gh_draft_releases_lists_drafts_only() -> None:
     assert [(r["tag_name"], r.get("lookup_failed")) for r in got] == [
         ("rel-a-1111111111", True)
     ]
-    with patch("ltvm_pkg.cli.subprocess.run", return_value=_proc(1, err="x")):
+    with patch("subprocess.run", return_value=_proc(1, err="x")):
         with pytest.raises(RuntimeError):
             _gh_draft_releases()
 
@@ -2345,7 +2347,6 @@ def test_archives_saved_by_id_and_by_tag_load_under_the_tag(
     """Against real podman, with a throwaway image: an archive saved by
     id, as export now writes, and one saved by tag, as releases before
     it carry, both load as the same id under the name loaders use."""
-    import os
     import subprocess
 
     from ltvm_pkg import release_package as rp
@@ -3002,7 +3003,7 @@ def test_the_upload_writes_the_finish_time_in_its_last_edit(
         )
     with (
         patch.object(cli_mod, "_gh_release_info", return_value=_absent()),
-        patch("ltvm_pkg.cli.subprocess.run", side_effect=run),
+        patch("subprocess.run", side_effect=run),
     ):
         cli_mod._gh_release_upload("t", [a], notes, True)
     assert rt.Publisher.of({"body": _notes_of(calls[0])}).built_at is None

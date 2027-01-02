@@ -953,6 +953,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
         mem_snapshot_qmp,
         page_reporting,
         priv,
+        processes,
         qemu_run,
         qemu_scope,
         rootless,
@@ -1080,7 +1081,7 @@ def make_host(kind: HostKind, root: Path, mp: pytest.MonkeyPatch) -> Host:  # no
     # -- host state the launch reads --
     _fake_kernel_files(host)
     confined = _confined(host.rootfs)
-    for mod in (qemu_run, host_dump, vm_commands, mem_snapshot):
+    for mod in (processes, qemu_run, host_dump, vm_commands, mem_snapshot):
         mp.setattr(mod, "Path", confined)
     system = host.rootfs / "sys" / "devices" / "system"
     for mod in (vcpu_pin, l3_bind):

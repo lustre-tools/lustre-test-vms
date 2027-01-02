@@ -27,6 +27,9 @@ import pytest
 
 from ltvm_pkg import (
     build_budget,
+    host_setup,
+    module_build,
+    paths,
     queue_base,
     queue_collect,
     queue_command,
@@ -34,6 +37,7 @@ from ltvm_pkg import (
     queue_plan,
     queue_summary,
     real_nids,
+    release_package,
     suite_active,
     suite_fork,
     suite_plan,
@@ -41,6 +45,7 @@ from ltvm_pkg import (
     suite_run,
     suite_timings,
     suite_watch,
+    target_config,
     timewarp,
     timewarp_module,
     vm_claim,
@@ -217,7 +222,7 @@ def test_where_a_new_vm_cannot(monkeypatch: pytest.MonkeyPatch) -> None:
     assert args("", "rocky9", "x86_64") == ""
     monkeypatch.delenv("LTVM_FORCE_TCG")
     # That host's choice.
-    monkeypatch.setattr(timewarp_module, "periodic_tick", lambda: True)
+    monkeypatch.setattr("ltvm_pkg.qemu_run.periodic_tick", lambda: True)
     assert args("", "rocky9", "x86_64") == ""
     assert timewarp.boot_args("") == _BOTH
 
@@ -293,13 +298,11 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     vm = VMInfo(
         "test", "", os_id="rocky9", kernel=str(kernel), kver="test-kernel"
     )
-    monkeypatch.setattr(timewarp_module, "user_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(paths, "user_cache_root", lambda: tmp_path)
     monkeypatch.setattr(timewarp_module, "is_macos", lambda: False)
+    monkeypatch.setattr(host_setup, "check_podman_machine_macos", lambda: None)
     monkeypatch.setattr(
-        timewarp_module, "check_podman_machine_macos", lambda: None
-    )
-    monkeypatch.setattr(
-        timewarp_module,
+        target_config,
         "TargetConfig",
         lambda _, arch: SimpleNamespace(
             container_tag="builder", container_output_dir=lambda: tmp_path
@@ -316,12 +319,12 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     archive.touch()
 
     monkeypatch.setattr(
-        timewarp_module.release_package,
+        release_package,
         "container_image_id",
         lambda _: "image-id" if loads else None,
     )
     monkeypatch.setattr(
-        timewarp_module.release_package,
+        release_package,
         "load_container_archive",
         lambda path, tag: loads.append((path, tag)),
     )
@@ -348,9 +351,7 @@ def test_build_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         return real_slot(kind, **kw)
 
     monkeypatch.setattr(build_budget, "slot", slot)
-    monkeypatch.setattr(
-        timewarp_module.module_build, "run_podman_with_cleanup", run
-    )
+    monkeypatch.setattr(module_build, "run_podman_with_cleanup", run)
     first = timewarp_module.build(vm)
     assert machine.success
     # The VM waits for it, so it must not wait behind other builds.

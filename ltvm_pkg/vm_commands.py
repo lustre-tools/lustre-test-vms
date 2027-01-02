@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import getpass
 import io
 import json
 import os
 import re
-import select
 import shlex
 import stat
-import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 from collections import Counter
@@ -32,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from functools import partial
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from . import (
     admission,
@@ -68,16 +64,11 @@ from .nic_spec import DEFAULT_SPEED, NicSpec, NicSpecError
 from .nic_spec import numa_problem as nic_numa_problem
 from .paths import format_bytes, load_meta_safe
 from .priv import SudoUnavailable, chmod_regular, sudo_prime, sudo_run
-from .qemu_run import (
-    die,
-    host_node_problem,
-    is_running,
-    kill_qemu,
-    numa_problem,
-    run,
-)
+from .processes import die, is_running, run
+from .qemu_run import host_node_problem, kill_qemu, numa_problem
 from .qmp import qmp_execute
 from .sizes import label as _size_label
+from .vm_exec import _die_on_stdout
 from .vm_launch import launch_qemu
 from .vm_net import (
     GUEST_HOSTS_DEFAULT_SCRIPT,
@@ -2755,67 +2746,6 @@ def paused_hint(vm: VMInfo, state: str) -> str:
     )
 
 
-def _die_on_stdout(msg: str, code: int = EXIT_ERROR) -> NoReturn:
-    """die(), for a command whose --json error is a line on stdout."""
-    raise CommandError(msg, code, json_line="stdout")
-
-
-def cmd_exec(args: argparse.Namespace) -> int:
-    if not args.exec_command:
-        _die_on_stdout("vm exec requires a command to run")
-    vm_claim.require(args.name, "run commands on")
-    use_json = bool(getattr(args, "json", False))
-    command = remote_command(args.exec_command)
-    warp = timewarp.Timewarp.of(args, args.name)
-    if warp and (why := _reads_stdin(warp.asked)):
-        if warp.asked:
-            _die_on_stdout(f"--timewarp: {why}")
-        warp.give_up(why)
-    r, why = exec_on(
-        VMInfo.load(args.name),
-        command,
-        args.timeout,
-        use_json=use_json,
-        warp=warp,
-    )
-    if warp:
-        warp.say()
-        if warp.ran:
-            r["timewarp"] = warp.record()
-    if why and not (use_json and r["timed_out"]):
-        _die_on_stdout(why, r["rc"])
-    if use_json:
-        doc = {"name": args.name, "command": command, **r}
-        print(json.dumps(doc, indent=2))
-    return int(r["rc"])
-
-
-def _reads_stdin(certain: bool) -> str:
-    """Why the command may need our standard input, which ssh passes on and
-    a detached command cannot have, or "".  A pipe that is open and empty
-    may yet be written to; *certain* lets that pass."""
-    try:
-        st = os.fstat(0)
-        if stat.S_ISREG(st.st_mode):
-            waiting = st.st_size > os.lseek(0, 0, os.SEEK_CUR)
-            closed = not waiting
-        elif stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
-            n = struct.unpack("i", fcntl.ioctl(0, termios.FIONREAD, bytes(4)))
-            waiting = n[0] > 0
-            # At its end it can be read, and has nothing.
-            closed = not waiting and bool(select.select([0], [], [], 0)[0])
-        else:
-            return ""
-    except (OSError, ValueError):
-        return ""
-    if closed or (certain and not waiting):
-        return ""
-    return (
-        "the command would not get its standard input (</dev/null says "
-        "that it needs none)"
-    )
-
-
 def cmd_timewarp(args: argparse.Namespace) -> int:
     """Show or set whether commands skip a VM's idle time by themselves."""
     vm = timewarp.one_vm(args.name)
@@ -2838,69 +2768,6 @@ def cmd_timewarp(args: argparse.Namespace) -> int:
     if why:
         print(f"  {why}")
     return 0
-
-
-def remote_command(argv: list[str]) -> str:
-    """One argument is a command line the user already quoted; several
-    are an argv, which has to survive the remote shell's re-parse."""
-    return argv[0] if len(argv) == 1 else shlex.join(argv)
-
-
-def exec_on(
-    vm: VMInfo,
-    command: str,
-    timeout: int,
-    *,
-    use_json: bool,
-    warp: timewarp.Timewarp | None = None,
-) -> tuple[dict[str, Any], str]:
-    """Run *command* on *vm* for `vm exec` and `cluster exec`: what their
-    JSON says about it, and why ltvm gave up, or "".  Without *use_json*
-    the output goes to the terminal as it comes, with the hint."""
-
-    def gave_up(rc: int, why: str) -> tuple[dict[str, Any], str]:
-        timed_out = rc == EXIT_TIMEOUT
-        r = {"rc": rc, "timed_out": timed_out, "stdout": "", "stderr": why}
-        return r, why
-
-    # A cluster node on another host has no QEMU here: ssh, which goes
-    # through that host, finds out whether it is up.
-    if not remote_host.host_of(vm) and not is_running(vm):
-        return gave_up(EXIT_UNREACHABLE, f"VM '{vm.name}' not running")
-    stream = None if use_json else sys.stdout
-    try:
-        r = warp.run(command, timeout, stream=stream) if warp else None
-        if r is None:
-            r = run_ssh(vm.ssh_host, command, timeout=timeout, stream=stream)
-    except subprocess.TimeoutExpired:
-        return gave_up(EXIT_TIMEOUT, f"timeout after {timeout}s")
-    hint = _connection_lost_hint(vm.name, r.returncode, r.stderr)
-    if hint and not use_json:
-        print(hint, file=sys.stderr)
-    return {
-        "rc": r.returncode,
-        "timed_out": False,
-        "stdout": r.stdout or "",
-        "stderr": r.stderr or "",
-        **({"hint": hint} if hint else {}),
-    }, ""
-
-
-def _connection_lost_hint(
-    name: str, returncode: int, stderr: str | None
-) -> str:
-    """What to look at when ssh lost a guest mid-command, or "".
-
-    A guest that panics (an LBUG) drops the connection with nothing but
-    ssh's 255, which read as a command that ended silently.
-    """
-    if returncode != 255 or ssh_never_connected(returncode, stderr):
-        return ""
-    return (
-        f"ssh lost the connection to {name} mid-command; if the guest "
-        f"crashed, `ltvm vm console-log {name}` shows the panic and "
-        f"`ltvm vm crash-collect {name}` collects the vmcore"
-    )
 
 
 def _sysrq_trigger_error(name: str, r: subprocess.CompletedProcess) -> str:

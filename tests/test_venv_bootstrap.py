@@ -9,6 +9,7 @@ must refuse to ``os.execv`` -- otherwise the user gets trapped in
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -210,13 +211,34 @@ class TestMissingDependency:
 
         assert "argcomplete" in capsys.readouterr().err
 
-    def test_the_guard_only_covers_known_deps(self) -> None:
-        """A typo'd import inside ltvm_pkg must still raise, not read as
-        a missing dependency the user is supposed to install."""
-        src = LTVM.read_text()
-        guard = src[src.index("except ModuleNotFoundError") :]
-        assert 'e.name not in ("yaml", "argcomplete")' in guard
-        assert "raise" in guard
+    @pytest.mark.parametrize("name", ["yaml", "ltvm_pkg.vm_state"])
+    def test_only_a_missing_dependency_gets_the_hint(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """A wrong import inside ltvm_pkg must still raise, not read as
+        a dependency the user is supposed to install."""
+        hide = f"import sys; sys.modules[{name!r}] = None\n"
+        (tmp_path / "sitecustomize.py").write_text(hide)
+        r = subprocess.run(
+            [sys.executable, str(LTVM), "list"],
+            env={**os.environ, "PYTHONPATH": str(tmp_path)},
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 1
+        assert ("pip install PyYAML" in r.stderr) == (name == "yaml")
+        assert ("Traceback" in r.stderr) == (name != "yaml")
+
+
+@pytest.mark.parametrize("completing", [False, True])
+def test_only_a_completion_needs_argcomplete(
+    monkeypatch: pytest.MonkeyPatch, completing: bool
+) -> None:
+    monkeypatch.setitem(sys.modules, "argcomplete", None)
+    monkeypatch.delenv("_ARGCOMPLETE", raising=False)
+    if completing:
+        monkeypatch.setenv("_ARGCOMPLETE", "1")
+    assert ltvm._have_deps() != completing
 
 
 class TestFindPython:

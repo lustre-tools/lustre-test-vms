@@ -68,7 +68,7 @@ from . import (
     timewarp_nodes,
 )
 from .flake_stats import StopRule, Tally
-from .qemu_run import die
+from .processes import die
 from .queue_job import Job
 from .queue_plan import plan_timewarp_only
 from .suite_run import SuiteTarget, Unreachable

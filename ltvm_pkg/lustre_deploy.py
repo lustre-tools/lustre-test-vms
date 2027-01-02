@@ -54,7 +54,7 @@ from .kernel_fit import snapshot_mismatch, staging_mismatch
 from .lustre_build import _stamp_suffix, read_staging_meta
 from .lustre_version import version_warning
 from .paths import load_meta_safe
-from .qemu_run import die
+from .processes import die
 from .target_config import TargetConfig
 from .vm_state import (
     ClusterInfo,

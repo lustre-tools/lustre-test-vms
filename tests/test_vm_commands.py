@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import qmp, vm_cluster, vm_commands, vm_create
+from ltvm_pkg import qmp, vm_cluster, vm_commands, vm_create, vm_exec
 from ltvm_pkg.cli.util import run_handler
 from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.target_config import TARGETS_DIR
@@ -1836,7 +1836,7 @@ class TestCmdExec:
     def test_no_command_is_an_error(
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        rc = _run(vm_commands.cmd_exec, self._args("x-none", []))
+        rc = _run(vm_exec.cmd_exec, self._args("x-none", []))
         assert rc == 1
         assert "requires a command" in capsys.readouterr().err
 
@@ -1844,8 +1844,8 @@ class TestCmdExec:
         self, tmp_vmdir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _seed_vm_files(tmp_vmdir, "x-stopped")
-        with patch("ltvm_pkg.vm_commands.is_running", return_value=False):
-            rc = _run(vm_commands.cmd_exec, self._args("x-stopped", ["true"]))
+        with patch("ltvm_pkg.vm_exec.is_running", return_value=False):
+            rc = _run(vm_exec.cmd_exec, self._args("x-stopped", ["true"]))
         assert rc == 4
         assert "not running" in capsys.readouterr().err
 
@@ -1855,10 +1855,10 @@ class TestCmdExec:
         _seed_vm_files(tmp_vmdir, "x-ok")
         r = MagicMock(returncode=3, stdout=None, stderr=None)
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
+            patch("ltvm_pkg.vm_exec.is_running", return_value=True),
+            patch("ltvm_pkg.vm_exec.run_ssh", return_value=r) as ssh,
         ):
-            rc = _run(vm_commands.cmd_exec, self._args("x-ok", ["echo", "a b"]))
+            rc = _run(vm_exec.cmd_exec, self._args("x-ok", ["echo", "a b"]))
         assert rc == 3
         assert ssh.call_args.args[1] == "echo 'a b'"
         assert ssh.call_args.kwargs["timeout"] == 7
@@ -1867,10 +1867,10 @@ class TestCmdExec:
         _seed_vm_files(tmp_vmdir, "x-one")
         r = MagicMock(returncode=0, stdout=None, stderr=None)
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
+            patch("ltvm_pkg.vm_exec.is_running", return_value=True),
+            patch("ltvm_pkg.vm_exec.run_ssh", return_value=r) as ssh,
         ):
-            _run(vm_commands.cmd_exec, self._args("x-one", ["lctl dl | wc -l"]))
+            _run(vm_exec.cmd_exec, self._args("x-one", ["lctl dl | wc -l"]))
         assert ssh.call_args.args[1] == "lctl dl | wc -l"
 
     def test_timeout(
@@ -1878,13 +1878,13 @@ class TestCmdExec:
     ) -> None:
         _seed_vm_files(tmp_vmdir, "x-slow")
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
+            patch("ltvm_pkg.vm_exec.is_running", return_value=True),
             patch(
-                "ltvm_pkg.vm_commands.run_ssh",
+                "ltvm_pkg.vm_exec.run_ssh",
                 side_effect=subprocess.TimeoutExpired("ssh", 7),
             ),
         ):
-            rc = _run(vm_commands.cmd_exec, self._args("x-slow", ["sleep 99"]))
+            rc = _run(vm_exec.cmd_exec, self._args("x-slow", ["sleep 99"]))
         assert rc == 3
         assert "timeout after 7s" in capsys.readouterr().err
 
@@ -1896,10 +1896,10 @@ class TestCmdExec:
         args = self._args("x-json", ["echo hi"])
         args.json = True
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r) as ssh,
+            patch("ltvm_pkg.vm_exec.is_running", return_value=True),
+            patch("ltvm_pkg.vm_exec.run_ssh", return_value=r) as ssh,
         ):
-            rc = _run(vm_commands.cmd_exec, args)
+            rc = _run(vm_exec.cmd_exec, args)
         assert rc == 0
         assert ssh.call_args.kwargs["stream"] is None
         out = json.loads(capsys.readouterr().out)
@@ -1918,13 +1918,13 @@ class TestCmdExec:
             stderr="Connection to 192.0.2.9 closed by remote host.\n",
         )
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
+            patch("ltvm_pkg.vm_exec.is_running", return_value=True),
+            patch("ltvm_pkg.vm_exec.run_ssh", return_value=r),
         ):
-            rc = _run(vm_commands.cmd_exec, self._args("x-lbug", ["dd ..."]))
+            rc = _run(vm_exec.cmd_exec, self._args("x-lbug", ["dd ..."]))
             args = self._args("x-lbug", ["dd ..."])
             args.json = True
-            _run(vm_commands.cmd_exec, args)
+            _run(vm_exec.cmd_exec, args)
         assert rc == 255
         captured = capsys.readouterr()
         assert "ltvm vm crash-collect x-lbug" in captured.err
@@ -1940,10 +1940,10 @@ class TestCmdExec:
             stderr="ssh: connect to host 192.0.2.9 port 22: Connection refused\n",
         )
         with (
-            patch("ltvm_pkg.vm_commands.is_running", return_value=True),
-            patch("ltvm_pkg.vm_commands.run_ssh", return_value=r),
+            patch("ltvm_pkg.vm_exec.is_running", return_value=True),
+            patch("ltvm_pkg.vm_exec.run_ssh", return_value=r),
         ):
-            _run(vm_commands.cmd_exec, self._args("x-boot", ["true"]))
+            _run(vm_exec.cmd_exec, self._args("x-boot", ["true"]))
         assert "crash-collect" not in capsys.readouterr().err
 
 

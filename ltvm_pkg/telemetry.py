@@ -60,8 +60,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
@@ -837,6 +835,9 @@ def _payload() -> dict[str, Any]:
 
 def _post(payload: dict[str, Any]) -> bool:
     """POST the payload.  True if the server took it."""
+    import urllib.error
+    import urllib.request
+
     body = json.dumps(payload).encode()
     req = urllib.request.Request(
         ENDPOINT,
